@@ -841,10 +841,6 @@ note = "Recompile gate: output path for the recompilation report."
 class = "test-only"
 note = "Recompile gate: cap on concurrent generated-shard rustc processes; corpus sweeps set it because direct rustc spawns bypass Cargo's job limit."
 
-[FN64_ANGRYLION_ORACLE]
-class = "test-only"
-note = "render-conformance parity runner: path to the angrylion oracle output for comparison."
-
 [FN64_CONFORMANCE_ENV_SENTINEL]
 class = "test-only"
 note = "render-conformance test runner: sentinel variable used to prove env propagation into the test process."

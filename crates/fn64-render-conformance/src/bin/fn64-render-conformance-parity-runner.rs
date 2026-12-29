@@ -1,15 +1,9 @@
-//! The parity differential: fn64's shipping wgpu backend against RT64, the
-//! oracle. The reference backend is run and reported alongside, but it is
-//! NOT an authority and never enters a verdict.
-//!
-//! **`fn64-render-reference` is a second fn64 implementation, not a third
-//! opinion.** It is unproven against hardware, and it has been WRONG on this
-//! corpus's own cases: on every textured case here it returns a third set of
-//! values that matches neither the hand-derived key nor RT64
-//! (`RT64-HANDOFF.md` §3f records the one-cycle case where wgpu was right and
-//! the reference was wrong). Read its column as a hint about where to look,
-//! never as evidence for or against wgpu. Every verdict below is computed
-//! from the wgpu/RT64 pair and the key alone.
+//! Compare fn64's shipping wgpu backend against pinned MIT RT64.
+//! Hand-authored cases have independent answer keys and explicit limits
+//! on RT64 authority. `fn64-render-reference` supplies a diagnostic reading.
+//! Generated cases have no keys. They report only which backends agreed
+//! or refused, without inferring hardware correctness from consensus.
+//! See `docs/CLEAN-ROOM.md` and `docs/rt64/RT64-PARITY.md`.
 //!
 //! # Why this binary exists
 //!
@@ -32,21 +26,11 @@
 //! hardware downstream of coverage: memory alpha is hardcoded to `1.0f` under
 //! the comment "Coverage is not emulated" (`hle/rt64_blender.h:355-357`),
 //! there is no hidden-bits sidecar, and `AA_EN` / `ALPHA_CVG_SEL` reach only a
-//! debugger text line. angrylion is the sole authority there.
+//! debugger text line. Coverage-dependent cases remain ungraded.
 //!
-//! A parity percentage that silently included coverage-dependent cases would
-//! be measuring the wrong thing: a wgpu-vs-RT64 difference in such a case is
-//! evidence about RT64's modelling gap, not about wgpu. So every case
-//! declares an [`Authority`], the two partitions are counted separately, and
-//! they are never added together into one percentage.
-//!
-//! # The answer key is a third authority, not either backend
-//!
-//! Every case carries a hand-derived `expected` function computed as
-//! arithmetic over its own display list from public RDP semantics. It exists
-//! so that when two backends disagree, the row can say which one the key
-//! blesses -- attribution, not merely a count. No key is ever captured from a
-//! backend's output.
+//! Each hand-authored case declares its [`Authority`]. The runner counts
+//! the two partitions separately and compares each result with a key
+//! derived from the display list independently of the framebuffer outputs.
 
 #![allow(unsafe_code)]
 
@@ -86,8 +70,7 @@ use generated_cases_fn::*;
 use generated_machinery::*;
 use grading::*;
 
-/// Run the synthetic generator corpus, three-way comparing every case against
-/// angrylion ground truth and classifying each per the triage rubric.
+/// Report three-way agreement on synthetic streams without a hand key.
 fn run_generated() -> Value {
     let mut cases = generated_cases();
     cases.sort_by_key(|c| (c.priority, c.name.clone()));
@@ -100,14 +83,15 @@ fn run_generated() -> Value {
     }
 
     let mut rows = Vec::new();
-    let mut counts: std::collections::BTreeMap<&'static str, usize> = std::collections::BTreeMap::new();
+    let mut counts: std::collections::BTreeMap<&'static str, usize> =
+        std::collections::BTreeMap::new();
 
     for case in &cases {
-        let angrylion = angrylion_bytes(&case.commands);
+        let reference = reference_outcome(&case.commands);
         let wgpu = wgpu_outcome(&case.commands);
         let rt64 = rt64_bytes(&case.commands);
 
-        let classification = triage(&angrylion, &wgpu, &rt64);
+        let classification = triage(&reference, &wgpu, &rt64);
         *counts.entry(classification).or_default() += 1;
 
         rows.push(json!({
@@ -116,34 +100,21 @@ fn run_generated() -> Value {
             "intent": case.intent,
             "command_words": case.commands.len(),
             "classification": classification,
-            "angrylion": if angrylion_is_skipped(&angrylion) {
-                json!("skipped")
-            } else {
-                outcome_wire(&angrylion)
-            },
+            "reference": outcome_wire(&reference),
             "wgpu": outcome_wire(&wgpu),
             "rt64": outcome_wire(&rt64),
-            "wgpu_vs_angrylion_diff_pixels": diff_count(&angrylion, &wgpu),
-            "rt64_vs_angrylion_diff_pixels": diff_count(&angrylion, &rt64),
-            "wgpu_vs_angrylion_first_diff": first_diff(&angrylion, &wgpu),
-            "rt64_vs_angrylion_first_diff": first_diff(&angrylion, &rt64),
+            "wgpu_vs_rt64": pixel_diff(&wgpu, &rt64),
+            "wgpu_vs_reference": pixel_diff(&wgpu, &reference),
+            "rt64_vs_reference": pixel_diff(&rt64, &reference),
         }));
     }
 
     json!({
-        "schema": "fn64.render-conformance.parity.generated.v1",
-        "oracle": "angrylion-rdp-plus (bit-accurate hardware ground truth)",
-        "candidates": ["fn64-render-wgpu", "fn64-render-rt64"],
+        "schema": "fn64.render-conformance.parity.generated.v2",
+        "backends": ["fn64-render-reference", "fn64-render-wgpu", "fn64-render-rt64"],
         "target": { "width": WIDTH, "height": HEIGHT, "format": "rgba16" },
         "corpus_provenance": "hand-derived synthetic streams; NO case captured from a running ROM",
-        "triage_legend": {
-            "pass-all-match-hardware": "wgpu==angrylion and rt64==angrylion",
-            "fn64-defect": "wgpu != angrylion, rt64 == angrylion (fn64 wrong)",
-            "rt64-hle-defect": "wgpu == angrylion, rt64 != angrylion (RT64 HLE wrong)",
-            "shared-ported-bug": "wgpu != angrylion, rt64 != angrylion, wgpu == rt64",
-            "all-three-differ-inspect-construction": "all three differ; suspect stream",
-            "angrylion-skipped-fallback-wgpu-vs-rt64": "oracle missing; only wgpu-vs-rt64 known",
-        },
+        "note": "Agreement describes framebuffer bytes only. No hardware verdict is assigned.",
         "triage_counts": counts,
         "case_count": cases.len(),
         "rows": rows,
@@ -152,9 +123,7 @@ fn run_generated() -> Value {
 
 fn run() -> Value {
     // Debug hatch: FN64_DUMP_CASE=<name> writes that case's seeded RDRAM image
-    // to <name>.rdram.bin and its command words to stderr, then exits. Used to
-    // reproduce a single case through the standalone oracle while iterating on
-    // the angrylion byte domain. Never on in normal runs.
+    // to <name>.rdram.bin and its command words to stderr, then exits.
     if let Ok(target) = std::env::var("FN64_DUMP_CASE") {
         for case in cases() {
             if case.name == target {
@@ -162,7 +131,10 @@ fn run() -> Value {
                 let path = format!("/tmp/{}.rdram.bin", case.name);
                 std::fs::write(&path, &rdram).unwrap();
                 eprintln!("wrote {path}");
-                eprintln!("cmd_start=0x{COMMAND_START:x} cmd_end=0x{:x}", command_end(&case.commands));
+                eprintln!(
+                    "cmd_start=0x{COMMAND_START:x} cmd_end=0x{:x}",
+                    command_end(&case.commands)
+                );
                 for (i, (w0, w1)) in case.commands.iter().enumerate() {
                     eprintln!("  [{i:2}] {w0:#010x} {w1:#010x}  op={:#04x}", w0 >> 24);
                 }
@@ -172,8 +144,7 @@ fn run() -> Value {
         return json!({"error": "case not found"});
     }
 
-    // Generator mode: FN64_GENERATE=1 emits the synthetic corpus and compares
-    // wgpu and RT64 against ANGRYLION as ground truth. There is no hand key.
+    // FN64_GENERATE=1 selects synthetic cases without hand-derived keys.
     if std::env::var("FN64_GENERATE").as_deref() == Ok("1") {
         return run_generated();
     }
@@ -187,30 +158,12 @@ fn run() -> Value {
         let rt64 = rt64_bytes(&case.commands);
         let wgpu = wgpu_outcome(&case.commands);
         let reference = reference_outcome(&case.commands);
-        let angrylion = angrylion_bytes(&case.commands);
-
-        // angrylion is bit-accurate ground truth. Classify each backend's
-        // agreement with it (when it produced a reading) so the report carries
-        // the truth partition directly, not only the wgpu-vs-RT64 differential.
-        let agrees_with_angrylion = |outcome: &Result<Vec<u8>, String>| -> Value {
-            match (&angrylion, outcome) {
-                (Ok(truth), Ok(bytes)) => json!(pixels(truth) == pixels(bytes)),
-                _ => Value::Null,
-            }
-        };
-        let angrylion_matches_key = match &angrylion {
-            Ok(bytes) => json!(pixels(bytes) == key),
-            Err(_) => Value::Null,
-        };
 
         let verdict = Verdict::of(&rt64, &wgpu);
         match case.authority {
             Authority::Rt64Authoritative => authoritative.record(verdict),
-            Authority::CoverageDependentRt64NotAuthoritative => non_authoritative.record(verdict),
-            // Counted with the other non-authoritative partition for the same
-            // reason: the oracle is the lane that is not modelling the
-            // command, so a difference is not evidence against wgpu.
-            Authority::RawTrianglePlaneScaleDisagreement => non_authoritative.record(verdict),
+            Authority::CoverageDependentRt64NotAuthoritative
+            | Authority::RawTrianglePlaneScaleDisagreement => non_authoritative.record(verdict),
         }
 
         let matches_key = |outcome: &Result<Vec<u8>, String>| match outcome {
@@ -296,7 +249,6 @@ fn run() -> Value {
                 "rt64": read(&rt64),
                 "wgpu": read(&wgpu),
                 "reference": read(&reference),
-                "angrylion": read(&angrylion),
             })
         };
 
@@ -316,22 +268,14 @@ fn run() -> Value {
             "rt64": outcome_wire(&rt64),
             "wgpu": outcome_wire(&wgpu),
             "reference": outcome_wire(&reference),
-            "angrylion": if angrylion_is_skipped(&angrylion) {
-                json!("skipped")
-            } else {
-                outcome_wire(&angrylion)
-            },
             "rt64_matches_key": matches_key(&rt64),
             "wgpu_matches_key": matches_key(&wgpu),
             "reference_matches_key": matches_key(&reference),
-            "angrylion_matches_key": angrylion_matches_key,
-            "wgpu_agrees_with_angrylion": agrees_with_angrylion(&wgpu),
-            "rt64_agrees_with_angrylion": agrees_with_angrylion(&rt64),
         }));
     }
 
     json!({
-        "schema": "fn64.render-conformance.parity.v1",
+        "schema": "fn64.render-conformance.parity.v2",
         "oracle": "fn64-render-rt64",
         "candidate": "fn64-render-wgpu",
         "third_reading": "fn64-render-reference",
@@ -342,10 +286,7 @@ fn run() -> Value {
             "rt64_not_authoritative_coverage": non_authoritative.wire(),
         },
         "captured_corpus": captured_row(),
-        "note": "The two partitions are never summed. RT64 does not model \
-                 coverage, AA or dither (docs/rt64/RT64-GUARD-AUDIT.md), so a \
-                 difference in the second partition is evidence about RT64's \
-                 modelling gap, not about wgpu.",
+        "note": "The partitions are never summed. Coverage, AA and dither cases are diagnostic only.",
         "rows": rows,
     })
 }

@@ -1131,11 +1131,9 @@ const TEXELS: [u16; 4] = [0xF801, 0x07C1, 0x003F, 0xFFFF];
 
 /// **One texel of S, in the non-perspective plane's own units.**
 ///
-/// Derived from the s15.16 wire scale, not from fn64's code: `G_TP_NONE` converts an
-/// s15.16 plane value to S10.5 with `ss = s >> 16` (`rasterizer.c:479`) --
-/// `tcdiv_nopersp` itself applies no scale -- and one whole texel is 32 in
-/// S10.5 (`*S = locs >> 5`, `tcoord.c:143`). So one texel is
-/// `32 * 2^16 = 2^21` plane units.
+/// MIT RT64's triangle UV scale (`gbi/rt64_gbi_rdp.cpp:506-509,535-537`)
+/// and correction (`shaders/TextureSampler.hlsli:218-223`) give
+/// `65536 * (16384 / 1024) * 2 = 2^21` plane units per texel.
 ///
 /// **This was `2^26`, derived from the premise that `2^21` is the
 /// plane->S10.5 divisor.** That premise was the `PLANE_TO_TEXEL` defect: the

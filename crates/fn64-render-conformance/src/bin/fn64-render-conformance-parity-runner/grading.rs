@@ -329,18 +329,3 @@ pub(crate) fn captured_row() -> Value {
                  115,200 differing for all three pairings on WM2000 frame 0.",
     })
 }
-
-// ---------------------------------------------------------------------------
-// Programmatic corpus generator (Track B).
-//
-// The hand corpus above is a fixed set of authored cases with hand-derived
-// keys. The generator instead emits VALID SYNTHETIC RDP command streams across
-// the command/mode matrix, ranked by real-ROM usage, and compares wgpu and
-// RT64 against ANGRYLION as ground truth -- there is no hand key, because the
-// point is systematic coverage no human wrote a key for.
-//
-// Streams are HAND-DERIVED / SYNTHETIC (built from the same wire encoders the
-// hand corpus uses); NEVER captured from a running ROM. Every stream is a
-// complete, valid frame: SetColorImage + SetScissor + SetOtherModes + (tile/
-// load if textured) + draw + SyncFull, so all three backends can render it.
-// ---------------------------------------------------------------------------

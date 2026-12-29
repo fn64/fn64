@@ -62,13 +62,9 @@ const SET_CONVERT: u8 = 0x2c;
 /// tracked state only -- see [`RawDpcCommandKind::SetScissor`].
 const SET_SCISSOR: u8 = 0xed & 0x3f;
 const SET_COLOR_IMAGE: u8 = 0x3f;
-/// The depth-buffer binder. **Two wire opcodes decode to this same masked
-/// value**: `G_SETZIMG` (`0xfe`, public SGI *RDP Command Summary* "Set Z
-/// Image") and `G_SETMASKIMG` (`0x3e`, "Set Mask Image"). Both mask to
-/// `0x3e` under `& 0x3f`, and angrylion binds the z-buffer base address on
-/// either (`rdp_set_depth_image` / `rdp_set_mask_image` both do
-/// `zb_address = args[1] & 0x00ffffff`), so a single dispatch arm honours
-/// both -- exactly what `gen-zbuffer-setmaskimage-binds-z-image` probes.
+/// Pinned MIT RT64 (`gbi/rt64_gbi_rdp.cpp:599-602`) masks raw opcodes
+/// to six bits before dispatch. Both 0xfe and 0x3e therefore select
+/// `setDepthImage`, which takes the base address from word 1.
 const SET_Z_IMAGE: u8 = 0xfe & 0x3f;
 const SET_FILL_COLOR: u8 = 0x37;
 const FILL_RECTANGLE: u8 = 0x36;

@@ -1769,13 +1769,9 @@ mod tests {
         }
     }
 
-    /// Pins the addressing of a texrect's RIGHTMOST column when it lands ONE
-    /// texel past the tile's loaded S extent -- the shape task 35 inferred
-    /// and task 36 built into the parity corpus
-    /// (`gen-texrect-right-edge-overread-{clamp,wrap}`). The corpus proved
-    /// wgpu == angrylion == RT64 on that column for both addressing modes;
-    /// this test freezes the underlying texel address so a revert of the
-    /// addressing math re-breaks it.
+    /// At the right edge one texel beyond the loaded row, clamp selects
+    /// the final texel and wrapping at the row width selects the first.
+    /// See the paired `gen-texrect-right-edge-overread-{clamp,wrap}` cases.
     ///
     /// A four-texel row (`low_s = 0`, `high_s = 3` texels, i.e. `3 << 2` in
     /// S10.2) sampled at S10.5 coordinate `4 << 5 = 128` -- integer texel 4,

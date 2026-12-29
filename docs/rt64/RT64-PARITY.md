@@ -2,23 +2,22 @@
 
 [![RT64 oracle parity](https://github.com/fn64/fn64/actions/workflows/rt64-oracle.yml/badge.svg?event=schedule)](https://github.com/fn64/fn64/actions/workflows/rt64-oracle.yml)
 
+The current runner follows the [clean-room protocol](../CLEAN-ROOM.md).
+Earlier reports cited an excluded reference. Hardware claims based solely
+on that reference are inadmissible. The measurements below describe historical runs.
 
-> **PROVENANCE WARNING.** This document's stated authority is
-> angrylion-rdp-plus, which `AGENTS.md:26-45` EXCLUDES from fn64's clean-room
-> protocol (`docs/DISCOVER-PLAN.md:2260` records the exclusion). Its
-> observations about WM2000 and about fn64's own behaviour remain valid --
-> measured facts about a ROM are explicitly allowed -- but **any claim here
-> about what HARDWARE does, sourced only to angrylion, is not admissible as
-> fn64 authority.** Re-ground such a claim on pinned RT64 (MIT), the public
-> libultra headers, or a fresh measurement before acting on it.
+The hand-authored report (`fn64.render-conformance.parity.v2`) compares
+wgpu with pinned MIT RT64. Each row also records how the backends compare
+with the hand-derived key. The reference renderer is diagnostic. Only the
+RT64-authoritative partition contributes to the parity score.
 
-This project has reported renderer progress as *ported module counts* and as
-*per-card results*. Neither is a parity measurement. This doc defines one,
-reports its current value, and — the part that matters most — states plainly
-what the number **cannot** prove.
-
-Every claim below is marked **CONFIRMED** (measured on this run) or
-**HYPOTHESIS** (read, inferred, or quoted from another doc).
+With `FN64_GENERATE=1`, the runner emits
+`fn64.render-conformance.parity.generated.v2`. These synthetic streams have
+no answer keys. The report groups completed rows by which of wgpu, RT64
+and fn64-render-reference produced identical bytes. Each pair records the
+number of differing pixels and the first difference in the order named by
+the field. A refusal leaves that pair null and preserves the reason in the
+backend's result. Agreement alone cannot establish hardware correctness.
 
 Companion docs: [`RT64-GUARD-AUDIT.md`](RT64-GUARD-AUDIT.md) (the coverage
 caveat this metric is built around), [`RT64-WM2000-THREE-WAY.md`](RT64-WM2000-THREE-WAY.md)
@@ -67,17 +66,10 @@ guard audit, quoting RT64's own source:
 - There is no hidden-bits sidecar, so the RDP's real 3-bit coverage count
   stored in the RGBA16 alpha bit has nowhere to live.
 - `AA_EN` and `ALPHA_CVG_SEL` are modelled **only in debugger text**.
-- RGB and alpha dither are applied at a different stage with different
-  arithmetic than angrylion's, and the guard audit records the authority
-  question as **UNSETTLED** (its U2/U3).
+- The guard audit leaves RGB and alpha dither unsettled (U2/U3).
 
-**angrylion is the sole authority there.**
-
-So a wgpu-vs-RT64 difference in a coverage-dependent case is evidence about
-**RT64's modelling gap**, not about wgpu — it would look exactly like a wgpu
-defect while being the opposite. A single blended percentage would therefore
-be measuring the wrong thing. The runner declares an authority per case,
-tallies the two partitions separately, and never adds them.
+The runner reports coverage-dependent cases separately. A difference on
+these cases cannot establish which backend is correct.
 
 The partition is enforced in code, not by convention: a case that sets
 `AA_EN` while claiming RT64 authority fails
@@ -130,8 +122,11 @@ drop is not automatically a backend finding.
 | byte-identical | 1 |
 | one backend refused | 1 |
 
-**Reported, never added to Partition A.** A difference here is not a wgpu
-finding.
+**Reported, never added to Partition A.** The two historical case names
+overstate what they exercise. In the fill control bit 3 is set in word 0,
+while AA_EN is in word 1. The second control selects copy cycle with both
+dither selectors disabled (MIT RT64 `shared/rt64_other_mode.h` and
+`shared/rt64_f3d_defines.h`). Neither row proves AA or dither behaviour.
 
 ### 3.3 The denominator's provenance — read this before quoting §3.1
 
@@ -190,12 +185,9 @@ non-identical cases in Partition A.
 RT64 and wgpu are **byte-identical**, and **both disagree with the
 hand-derived key**, which `fn64-render-reference` matches.
 
-This is the one row where the oracle *vindicates* wgpu, and it is why the
-runner reports per-backend key agreement rather than just a pairwise count.
-The guard audit records (its §on scissor rounding) that RT64 and angrylion
-genuinely disagree on **subpixel scissor rounding** — angrylion clips exactly,
-RT64 snaps outward with `(x + 3) >> 2`. **HYPOTHESIS:** that disagreement is
-the cause here. Settling it needs angrylion, which this lane did not run.
+The runner preserves per-backend key agreement so this discrepancy stays
+visible. **HYPOTHESIS** Subpixel scissor rounding could explain it.
+A hardware capture at the fractional edge would test that hypothesis.
 
 ---
 
@@ -258,8 +250,7 @@ exactly the failure mode this doc exists to prevent.
    with a hand-derived key on the very same row.
 3. **It says nothing about anything downstream of coverage.** Anti-aliasing,
    coverage-dependent blending, and dither are excluded *by construction*. A
-   perfect Partition A score would leave those entirely unmeasured. Only
-   angrylion can settle them.
+   perfect Partition A score would leave those entirely unmeasured.
 4. **It covers fill cycle only.** No triangles, no textures, no combiner
    modes, no TMEM, no multi-cycle blending, no VI. The overwhelming majority
    of what a real frame does is outside this corpus.

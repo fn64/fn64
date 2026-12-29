@@ -67,7 +67,7 @@
 //
 // The odd-row XOR4 bank exchange follows the TILE-RELATIVE row alone -- see
 // the block above `TEXEL_FRACTION_BITS` below, and the CPU oracle's
-// `tmem/read.rs::odd_row_exchange`, which carries the angrylion citation.
+// `tmem/read.rs::odd_row_exchange`.
 //
 // GPU-side validity-sentinel encoding (card §6, matching
 // `tmem/gpu_projection.rs`'s own doc verbatim): a parallel bitmap, one bit
@@ -102,23 +102,11 @@ const TMEM_ADDRESS_MASK: u32 = 0x0fffu;
 // refusal. Mirrors `tmem/read.rs`'s `AddressScope::LowHalf`.
 const TMEM_LOW_HALF_MASK: u32 = 0x07ffu;
 
-// **The odd-row XOR4 exchange is the TILE-RELATIVE row's parity, and nothing
-// else** -- the same rule, and the same one-line expression, as the CPU
-// oracle's `tmem/read.rs::odd_row_exchange`, which carries the full
-// angrylion citation. In short: `fetch_texel` (`tmem.c:63-129`) XORs on
-// `(t & 1)` and never reads `tile->tl`, and `loading_pipeline`'s write-side
-// `dswap = sst & 1` (`tex.c:583`) is taken after `TRELATIVE` has made the
-// row tile-relative (`tcoord.c:998-999`), so the T origin cancels out of
-// both sides.
-//
-// This module used to derive a `first_row_parity` from the bound tile's
-// `low_t` and XOR it in, mirroring a CPU reader that did the same. That term
-// is not on hardware. It was self-cancelling for LoadTile, whose writer
-// carried the identical term, but the LoadBlock writer derived its own
-// parity from `source_t.raw()` -- a different field in a different unit --
-// so the two disagreed and every texel on a disagreeing row was fetched from
-// the wrong 4-byte half of its 64-bit word.
-// See the texel localisation report in docs for the measured row mismatch.
+// Pinned MIT RT64, shaders/TextureDecoder.hlsli, sampleTMEM and
+// implLoadTMEM. Odd tile-relative rows exchange the two 32-bit halves
+// of a 64-bit word. Toggling the word index's low bit preserves the
+// byte offset within each half and is equivalent to XOR 4 in bytes.
+// Including low_t again would reverse the exchange for odd origins.
 //
 // The `low_t` the tile binding uploads is still used for the tile-relative
 // coordinate itself (the origin subtraction in `relative_axis_coordinate`);

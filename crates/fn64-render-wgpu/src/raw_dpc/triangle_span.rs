@@ -890,15 +890,9 @@ fn coefficient_components(
 /// (`raster/draw.rs:898`), which derived them against WM2000's own title
 /// screen and recorded what getting them wrong looks like.
 ///
-/// 1. **Perspective.** Hardware `tcdiv` is not a bare `S/W` ratio. The
-///    pipeline feeds tcdiv the HIGH bits of the s15.16 attribute planes and
-///    multiplies by a 2^15-normalized reciprocal of W, so the output is
-///    `(S/W) * 2^15` in S10.5 units = `(S/W) * 2^10` texels (pinned RT64's
-///    `tcdiv` perspective path; RT64 divides `s.w` by `w` and scales
-///    identically). So the RAW S10.5 value this function returns carries
-///    `2^15`, and `2^10` is what that same value denotes in TEXELS -- the
-///    two differ by the field's five fractional bits, and confusing them is
-///    exactly the defect fixed here.
+/// 1. **Perspective.** RT64 multiplies S/W by 1024 in texels.
+///    The S10.5 result needs another factor of 32 for the fractional
+///    bits. See [`PERSPECTIVE_TEXEL_SCALE`].
 ///
 ///    **This constant was `1024.0` until measured.** It was fitted
 ///    empirically against WM2000's title screen, where the reference had
@@ -997,25 +991,15 @@ fn saturate_s10_5(value: f32) -> i16 {
 /// function produces S10.5, which carries five fractional bits, so the
 /// equivalent plane scale is `1024 * 2^5 = 2^15 = 32768`. That reconciles
 /// exactly, and the `2^15` here is the S10.5 spelling of RT64's `* 1024`.
-///
-/// RT64's non-perspective arm in the same block is `(texcoord * 1024) /
-/// 16384`, consistent with the `2^16` sibling constant below composing with
-/// the sampler's own `>>5`.
 const PERSPECTIVE_TEXEL_SCALE: f32 = 32768.0;
 
 /// s15.16 plane value -> S10.5 texel coordinate, for the `G_TP_NONE` path.
 ///
-/// **`2^16`, because this produces S10.5 and NOT texels.** Hardware reaches
-/// the texel in two steps and fn64 does the same, in the same two places:
-///
-/// | step | hardware | fn64 |
-/// |---|---|---|
-/// | plane -> S10.5 | `>> 16`, the s15.16 wire scale | this constant |
-/// | S10.5 -> texel | `*S = locs >> 5` (`tcoord.c:143`) | `sample.rs`'s `div_euclid(TEXEL_FRACTION_SCALE)` |
-///
-/// `tcdiv_nopersp` itself applies NO scale at all (`tcoord.c:1024`: it is
-/// `SIGN16(ss) & 0x1ffff`), so the whole non-perspective conversion is
-/// `>>16` composed with `>>5` = `2^21` from plane to whole texel.
+/// MIT RT64 (`gbi/rt64_gbi_rdp.cpp:506-509,535-537`) divides the plane
+/// by 65536 and scales by 1024/16384. For non-perspective triangles
+/// `shaders/TextureSampler.hlsli:218-223` halves that result, giving
+/// one texel per 2^21 plane units. fn64 divides by 2^16 here and the
+/// sampler accounts for the remaining five S10.5 fractional bits.
 ///
 /// **This was `2^21` and that was wrong**: the function's result is consumed
 /// as S10.5 by `TextureCoordinateS10_5::from_raw`, so the sampler applied
@@ -1023,7 +1007,7 @@ const PERSPECTIVE_TEXEL_SCALE: f32 = 32768.0;
 /// `2^26` per texel instead of `2^21`. Measured on the parity corpus's
 /// `textured-triangle-point-sampled`: with `2^21` here, RT64 reproduced the
 /// hand-derived key and wgpu read texel 0 everywhere; the two swapped at
-/// `2^26`. RT64 agrees with hardware, and this constant is why fn64 did not.
+/// `2^26`.
 const PLANE_TO_TEXEL: f32 = (1u32 << 16) as f32;
 
 #[cfg(test)]

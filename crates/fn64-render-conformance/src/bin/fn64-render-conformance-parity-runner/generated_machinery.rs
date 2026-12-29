@@ -2,8 +2,7 @@
 
 use super::*;
 
-/// One generated case: a name, a priority rank (1 = highest, do first), and a
-/// valid RDP command stream. No hand key -- angrylion is the oracle.
+/// One synthetic RDP stream without a hand-derived answer key.
 pub(crate) struct GeneratedCase {
     pub(crate) name: String,
     /// Priority per the brief's real-ROM-usage order. Lower = render first.
@@ -82,22 +81,8 @@ pub(crate) fn primitive_rgba8888(color: u16) -> u32 {
     (expand(r5) << 24) | (expand(g5) << 16) | (expand(b5) << 8) | 0xff
 }
 
-/// Set `BI_LERP_0` (SetOtherModes word0 bit 11) on every one-cycle textured
-/// SetOtherModes in the stream.
-///
-/// **This corrects a corpus-wide fixture gap the angrylion leg surfaced.** The
-/// hand corpus's `OTHER_MODES_ONE_CYCLE_TEXTURED = 0xef0000f0` leaves bit 11
-/// clear. Bit-accurate hardware (angrylion) then routes an RGBA texel through
-/// the colour-convert/YUV unit — with zero SetConvert coefficients that
-/// collapses every channel to the texel's blue channel (grayscale). wgpu and
-/// RT64 both ignore the missing bit and pass the full RGBA texel through, so
-/// they agree with the hand key yet diverge from hardware. IA/I textures are
-/// unaffected because their value already lives in the blue channel. Proven by
-/// instrumenting angrylion: setting bit 11 makes all three backends agree.
-///
-/// SetOtherModes is opcode `0xef` in word0's top byte; bit 11 is the mode-word
-/// `bi_lerp0`. The fill/copy other-modes (cycle-type 3/2) are left untouched —
-/// bilerp is meaningless there — by only touching one-cycle/two-cycle words.
+/// Toggle the BI_LERP_0 bit on for one- and two-cycle draws while
+/// preserving fill and copy modes. Paired controls leave bit 11 clear.
 pub(crate) fn set_bilerp0(mut stream: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
     for (word0, _) in stream.iter_mut() {
         if *word0 >> 24 == 0xef {
@@ -122,9 +107,7 @@ pub(crate) fn gen_triangle_variant(opcode: u32) -> Vec<(u32, u32)> {
     let texture = opcode & 0x02 != 0;
     let _zbuf = opcode & 0x01 != 0;
     if texture {
-        // A textured triangle needs a loaded tile; reuse the proven textured
-        // triangle builder, which emits the S/T/W coefficient block. Correct
-        // its missing BI_LERP_0 so angrylion samples the full RGBA texel.
+        // Reuse the staged tile and S/T/W coefficients of the triangle fixture.
         return set_bilerp0(one_textured_triangle());
     }
     if shade {
@@ -350,10 +333,8 @@ pub(crate) fn gen_alpha_compare_rect(
 //   bit  13       ALPHA_CVG_SEL   0x2000
 //   bit  14       FORCE_BL        0x4000
 //
-// These are switches the RT64 guard audit names as unmodeled
-// ("Coverage is not emulated" in `rt64_blender.h`). Every case here routes
-// through angrylion as the oracle, so wgpu-vs-RT64 disagreement on these
-// rows is evidence about RT64's own modelling gap, not a wgpu defect.
+// RT64 omits coverage (rt64_blender.h). Compare these streams only
+// for agreement among implementations.
 
 /// A fill-cycle full-target box with `word1` set directly, everything else
 /// identical to [`gen_fill_frame`] at `cycle_type = 3`.
@@ -638,14 +619,8 @@ pub(crate) fn ci8_textured_triangle() -> Vec<(u32, u32)> {
 //   word1 bit 4       Z_CMP             z_compare_en
 //   word1 bit 5       Z_UPD             z_update_en
 //
-// SetZImage (0xfe) / SetMaskImage (0x3e): opcode in top byte of word0,
-// address in low 24 bits of word1 -- byte-identical wire handling in
-// angrylion (`rdp_set_depth_image` / `rdp_set_mask_image` both do
-// `wstate->zb_address = args[1] & 0x00ffffff`).
-//
-// **fn64 gap under test.** wgpu's raw-DPC decoder has no dispatch arm for
-// opcode 0x3e (own unit test asserts `UnsupportedCommand`). Case 6 below is
-// expected to make wgpu REFUSE while angrylion and RT64 accept and agree.
+// MIT RT64 (`gbi/rt64_gbi_rdp.cpp:599-602`) masks raw opcodes to six
+// bits, so 0xfe and 0x3e both bind the depth image from word 1.
 
 pub(crate) const ZBUF_Z_IMAGE: u32 = 0x9000;
 
@@ -1382,17 +1357,6 @@ pub(crate) fn push_blend_deep_cases(
         gen_blend_im_rd_over_striped(HALF_ALPHA_RED, 0xf801, 0x003f),
     );
 
-    // DROPPED (task 21): `gen-blend-deep-two-cycle-textured-bilerp` classified
-    // all-three-differ-inspect-construction (wgpu 0x07ff, RT64 0xf801, angrylion
-    // 0x66f7; wgpu_d=9, rt64_d=12 -- wgpu != RT64). It layered a two-cycle
-    // combiner over a TEXTURED triangle without a valid two-cycle combine word,
-    // so cycle 1 fell into the unsettled second-cycle-texel path that wgpu and
-    // RT64 model differently (the same axis the wgpu-refused
-    // `gen-two-cycle-texel1-*` cases already isolate). It tested no single clean
-    // cause; the two-cycle blender axis is covered by
-    // `gen-blend-deep-two-cycle-both-stages` (shared-ported-bug) and
-    // `gen-two-cycle-wm2000-*` instead.
-
     push(
         7,
         "gen-blend-aa-sloped-edge".into(),
@@ -1972,18 +1936,8 @@ pub(crate) fn gen_zbuffer_pixel_zplane_gradient_split() -> Vec<(u32, u32)> {
 // slice formats-wider (Pass 2)
 // -----------------------------------------------------------------------
 
-// NOTE: the four RGBA32-DESTINATION cases this slice originally proposed
-// (fill / one-cycle / two-cycle / IA16 drawn onto an RGBA32 SetColorImage at
-// a separate address) are NOT integrated. This runner's observation window is
-// fixed at `FRAMEBUFFER` (RGBA16, `FRAMEBUFFER_BYTES` = pixels*2) and every
-// backend is handed that same target address. An RGBA32 color image at a
-// different address is never observed: RT64 and angrylion both leave the
-// observed window untouched and "pass" vacuously (0 diff on all-STALE), while
-// wgpu refuses on the STALE-prelude/color-image mismatch. Neither is a valid
-// RGBA32 signal, so the cases are dropped rather than shipped as a vacuous
-// pass masking a refusal. The remaining formats-wider cases below (I8
-// fill-cycle control, CI8 two-cycle) draw into the observed window and give a
-// real verdict.
+// The observation window is fixed to RGBA16 at FRAMEBUFFER. Drawing
+// to a separate RGBA32 destination could compare two stale buffers.
 
 pub(crate) fn i8_fill_vs_one_cycle_pair() -> (Vec<(u32, u32)>, Vec<(u32, u32)>) {
     let one_cycle = direct_format_textured_triangle(I8_SOURCE, 8, 4, 1, 1);
@@ -2017,14 +1971,4 @@ pub(crate) fn push_formats_wider_cases(
             fill,
         );
     }
-
-    // DROPPED (task 21): `gen-widerformats-ci8-triangle-two-cycle` classified
-    // all-three-differ-inspect-construction (wgpu 0x0001, RT64 0xf801, angrylion
-    // 0x0843; wgpu_d=12, rt64_d=24 -- wgpu != RT64), refuting its own EXPECTED
-    // "wgpu==RT64" note. It flipped a one-cycle CI8-TLUT triangle to two-cycle
-    // WITHOUT supplying a matching two-cycle combine, so cycle 1 read the
-    // unsettled second-cycle-texel path where wgpu and RT64 diverge -- masking,
-    // not widening, the #20 CI8+TLUT S-plane divergence. That divergence is
-    // already covered cleanly one-cycle by `gen-triangle-ci8-bilerp`
-    // (shared-ported-bug, wgpu==RT64, d=24).
 }

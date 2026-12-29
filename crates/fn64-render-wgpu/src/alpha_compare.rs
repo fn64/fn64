@@ -443,15 +443,8 @@ mod tests {
         }
     }
 
-    /// Retargeted from the three `reserved_*_panics_loudly` /
-    /// `require_supported_alpha_compare_*` tests, which pinned wire encoding 2
-    /// as a refusal. There is no reserved encoding: other-mode low bits 1:0
-    /// are two independent hardware bits (pinned RT64
-    /// `shaders/RasterPS.hlsl:203-213`) and `rdp/blender.c`'s
-    /// `alpha_compare` returns 1 whenever bit 0 (`alpha_compare_en`) is clear,
-    /// so wire 2 decodes to `None` and always passes. The copy path gates on
-    /// the same bit alone (`rdp/rasterizer.c:1971`).
-    /// See `docs/rt64/RT64-GUARD-AUDIT.md` finding A3.
+    /// MIT RT64 (`shaders/RasterPS.hlsl:203-213`) only compares in modes
+    /// 1 and 3. Check that fn64 passes mode 2 on both paths.
     #[test]
     fn wire_encoding_two_decodes_to_none_and_always_passes() {
         use crate::state::OtherMode;
@@ -1092,14 +1085,8 @@ mod tests {
                 copy_cycle_rgba16: 0,
                 expected: true,
             },
-            // Wire encoding 2 -- `dither_alpha_en` set, `alpha_compare_en`
-            // clear (pinned RT64 `shaders/RasterPS.hlsl:203-213`). Hardware
-            // never compares (`rdp/blender.c`'s `alpha_compare` returns 1 on
-            // a clear bit 0), so this PASSES. Hand-derived, not read off the
-            // code under test. Deliberately uses alpha 0 with threshold 255
-            // and noise 255: every other mode rejects that triple, so a
-            // decoder that treated 2 as Threshold/Dither -- or a shader that
-            // fell through to `return false` -- is caught here.
+            // Mode 2 bypasses both comparisons in RT64's RasterPS.hlsl.
+            // Alpha zero with maximal threshold and noise would fail either.
             AlphaCompareFixture {
                 name: "dither_bit_without_enable_bit_always_passes",
                 mode: WIRE_MODE_DITHER_BIT_WITHOUT_ENABLE,
@@ -1109,9 +1096,7 @@ mod tests {
                 copy_cycle_rgba16: 0,
                 expected: true,
             },
-            // Same encoding on the copy path: `rasterizer.c:1971` gates the
-            // whole inline copy-mode compare on bit 0 alone, so the RGBA16
-            // hard-alpha-bit special case does not apply either.
+            // Disabled comparison also bypasses fn64's RGBA16 copy test.
             AlphaCompareFixture {
                 name: "dither_bit_without_enable_bit_passes_in_copy_rgba16",
                 mode: WIRE_MODE_DITHER_BIT_WITHOUT_ENABLE,

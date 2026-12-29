@@ -680,15 +680,8 @@ pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sy
         }
         .into());
     }
-    // The loop walks the CLIPPED offsets, but `t_at`/`s_at` are still
-    // indexed by the offset from the rectangle's own unclipped origin --
-    // that is the whole reason `clip_texrect_extent` returns offsets rather
-    // than a narrowed `TexrectDraw`. `rdp_tex_rect` loads the S/T origin and
-    // steps once from the unclipped command (`rasterizer.c:2657-2677`) and
-    // the edgewalker's clip touches only `majorx`/`minorx` (`:2349-2363`),
-    // so a clipped rectangle samples the same texel at a given screen pixel
-    // that an unclipped one would. Rebasing the ramp onto the clipped left
-    // edge would slide the texture sideways by the clipped amount.
+    // Keep the offsets relative to the original rectangle so scissoring
+    // preserves the sampled texel at each surviving pixel (ClippedTexrectExtent).
     let row_pixels = extent.width() as usize;
     let row_bytes = row_pixels * bytes_per_pixel;
     let first_screen_row = (draw.top() + clipped.first_row) as usize;

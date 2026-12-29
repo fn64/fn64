@@ -3,8 +3,8 @@ use super::*;
 /// The partition is the metric's load-bearing claim, so a case may not
 /// claim RT64 authority while enabling a stage RT64 does not model.
 ///
-/// AA_EN is bit 3 of `SetOtherModes` word 0's low byte. Derived by hand
-/// from the RDP wire layout, not from any backend.
+/// MIT RT64 `shared/rt64_other_mode.h` masks AA_EN in the low word
+/// (`shared/rt64_f3d_defines.h`, bit 3).
 #[test]
 fn authority_matches_the_commands() {
     for case in cases() {
@@ -13,7 +13,7 @@ fn authority_matches_the_commands() {
             .iter()
             .find(|&&(word0, _)| word0 >> 24 == 0xef)
             .expect("every case sets other modes");
-        let aa_enabled = other_modes.0 & 0x0000_0008 != 0;
+        let aa_enabled = other_modes.1 & 0x0000_0008 != 0;
         if aa_enabled {
             assert_eq!(
                 case.authority,
@@ -27,12 +27,9 @@ fn authority_matches_the_commands() {
 
 /// **`SetScissor` splits its bounds across BOTH words.**
 ///
-/// angrylion reads the upper-left from word 0 and the lower-right from
-/// word 1 (`rasterizer.c:2779`). Packing both into word 0 -- which every
-/// scissor in this corpus did until it was measured -- decodes as an
-/// INVERTED box, and an inverted scissor is a degenerate input the two
-/// backends answer differently. That is silent: it reads as a renderer
-/// disagreement rather than a fixture defect.
+/// MIT RT64's `setScissor` (`gbi/rt64_gbi_rdp.cpp:135-141`) reads the
+/// upper-left from word 0 and the lower-right from word 1. Packing both
+/// into word 0 can invert the box and invalidate the comparison.
 #[test]
 fn set_scissor_splits_its_bounds_across_both_words() {
     let (word0, word1) = set_scissor(0, 0, WIDTH / 2, HEIGHT);
@@ -228,14 +225,8 @@ fn authoritative_cases_use_the_no_coverage_other_modes_word() {
             .iter()
             .find(|&&(word0, _)| word0 >> 24 == 0xef)
             .expect("every case sets other modes");
-        // **The property, not the literal.** This used to require the
-        // exact `OTHER_MODES_FILL_NO_AA` word, which made the corpus
-        // structurally incapable of holding a non-fill case -- a
-        // textured draw cannot run in fill cycle. What the partition
-        // actually requires is that an RT64-authoritative case stay out
-        // of the modes RT64 does not model, so the three coverage/dither
-        // fields are checked directly against angrylion's own bit
-        // positions (`rdp.c:623-660`).
+        // MIT RT64 shared/rt64_other_mode.h and shared/rt64_f3d_defines.h
+        // put the dither selectors in H and the coverage controls in L.
         assert!(
             *other_modes == OTHER_MODES_FILL_NO_AA
                 || *other_modes == OTHER_MODES_ONE_CYCLE_TEXTURED
@@ -653,4 +644,44 @@ fn key_is_materialised_in_guest_byte_order() {
     let key = pixels(&key_bytes(&case));
     assert_eq!(key.len(), PIXEL_COUNT as usize);
     assert!(key.iter().all(|&pixel| pixel == RED));
+}
+
+#[test]
+fn generated_triage_reports_agreement_without_assigning_fault() {
+    let a = Ok(vec![0, 0]);
+    let b = Ok(vec![1, 0]);
+    let c = Ok(vec![2, 0]);
+    let refused = Err("unsupported".to_owned());
+
+    assert_eq!(triage(&a, &a, &a), "all-agree");
+    assert_eq!(triage(&a, &a, &b), "rt64-differs");
+    assert_eq!(triage(&a, &b, &a), "wgpu-differs");
+    assert_eq!(triage(&a, &b, &b), "reference-differs");
+    assert_eq!(triage(&a, &b, &c), "all-differ");
+    assert_eq!(triage(&refused, &a, &a), "reference-refused");
+    assert_eq!(triage(&a, &refused, &a), "wgpu-refused");
+    assert_eq!(triage(&a, &a, &refused), "rt64-refused");
+    assert_eq!(triage(&a, &refused, &refused), "multiple-refusals");
+}
+
+#[test]
+fn generated_pixel_diff_distinguishes_refusal_from_agreement() {
+    let left = Ok(vec![0; FRAMEBUFFER_BYTES as usize]);
+    let mut right = vec![0; FRAMEBUFFER_BYTES as usize];
+    let index = (WIDTH + 2) as usize;
+    right[index * 2..index * 2 + 2].copy_from_slice(&0x1234_u16.to_ne_bytes());
+    right[index * 2 + 2] = 1;
+
+    assert_eq!(pixel_diff(&left, &Err("unsupported".into())), Value::Null);
+    assert_eq!(
+        pixel_diff(&left, &left),
+        json!({"diff_pixels": 0, "first_diff": null})
+    );
+    assert_eq!(
+        pixel_diff(&left, &Ok(right)),
+        json!({
+            "diff_pixels": 2,
+            "first_diff": {"pixel": index, "x": 2, "y": 1, "left": "0x0000", "right": "0x1234"},
+        })
+    );
 }

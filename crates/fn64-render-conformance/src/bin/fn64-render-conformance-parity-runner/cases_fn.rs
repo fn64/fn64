@@ -125,13 +125,8 @@ pub(crate) fn cases() -> Vec<Case> {
                      for the whole target. A backend that ignores the scissor \
                      paints the right half too. MEASURED: RT64 paints it -- \
                      all 38,400 excluded pixels -- and wgpu does not, so wgpu \
-                     matches the key here. The scissor's own encoding was \
-                     verified against angrylion's `rdp_set_scissor` first: \
-                     the bounds split across BOTH words, and this corpus \
-                     packed them into word 0 until that was measured, which \
-                     made every scissor an inverted box. Correcting it did \
-                     NOT change the outcome, so this is a real difference on \
-                     a correctly encoded command and not a fixture defect.",
+                     matches the key here. The upper-left and lower-right \
+                     bounds occupy separate command words.",
             authority: Authority::Rt64Authoritative,
             commands: {
                 let mut words = one_fill(RED, 0, 0, WIDTH - 1, HEIGHT - 1);
@@ -435,11 +430,7 @@ pub(crate) fn cases() -> Vec<Case> {
             name: "textured-rect-wide-line-two",
             intent: "the first case with a tile `line` other than 1. An 8x2 \
                      RGBA16 texture puts TWO 64-bit words in each TMEM row, \
-                     so the row stride is `line * t` rather than just `t` -- \
-                     angrylion's own `tile->line * (t & 0xff)`. A wrong \
-                     multiplier is INVISIBLE at line 1 (any multiplier times \
-                     row 0 is still row 0), which is exactly why every case \
-                     above can be green while a stride defect ships. Row 1 \
+                     so row 1 starts two words after row 0. Row 1 \
                      carries a bit no row-0 texel has, so reading the wrong \
                      row shows up even if the columns coincide.",
             authority: Authority::Rt64Authoritative,
@@ -553,16 +544,11 @@ pub(crate) fn cases() -> Vec<Case> {
         // ------------------------------------------------------------------
         Case {
             name: "coverage-aa-enabled-fill",
-            intent: "identical to full-target-red except AA_EN is SET in \
-                     SetOtherModes. RT64 hardcodes memory alpha to 1.0f under \
-                     'Coverage is not emulated' (rt64_blender.h:355-357) and \
-                     routes AA_EN only to a debugger string, so RT64's answer \
-                     here is not evidence about the hardware. Reported \
-                     separately; angrylion is the authority.",
+            intent: "Legacy fill control with bit 3 set in the high word. \
+                     AA_EN is in the low word, so this case cannot establish AA behavior.",
             authority: Authority::CoverageDependentRt64NotAuthoritative,
             commands: {
                 let mut words = one_fill(RED, 0, 0, WIDTH - 1, HEIGHT - 1);
-                // AA_EN is bit 3 of the low half of SetOtherModes word 1.
                 words[0] = (0xef30_00f8, 0);
                 words
             },
@@ -570,16 +556,11 @@ pub(crate) fn cases() -> Vec<Case> {
         },
         Case {
             name: "coverage-alpha-dither-enabled",
-            intent: "alpha dither enabled. The guard audit's U2/U3 record that \
-                     angrylion and RT64 apply dither at different stages with \
-                     different arithmetic and the authority question is \
-                     UNSETTLED, so neither reference can bless this. Counted \
-                     in the non-authoritative partition.",
+            intent: "Legacy copy-cycle control with both dither fields disabled. \
+                     Excluded from the RT64 parity score.",
             authority: Authority::CoverageDependentRt64NotAuthoritative,
             commands: {
                 let mut words = one_fill(BLUE, 0, 0, WIDTH - 1, HEIGHT - 1);
-                // Select an RGB/alpha dither mode rather than the
-                // no-dither encoding the other cases use.
                 words[0] = (0xef30_00f0, 0x0000_0000);
                 words[0].0 = 0xef20_00f0;
                 words

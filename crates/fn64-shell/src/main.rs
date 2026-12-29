@@ -1,6 +1,6 @@
 //! fn64-shell (`fn64`): the interactive, windowed harness -- the thing that
-//! makes a recompiled N64 game PLAYABLE. It does the SAME boot + executor
-//! drive as the headless `examples/oot-boot` (load ROM, register sections
+//! runs a recompiled N64 game. It uses the headless harness's boot and
+//! execution sequence (load ROM, register sections
 //! via the C bridge, boot thread 0 on `recomp_entrypoint`, drive
 //! `run_one_step`/`advance_virtual_time`), but instead of dumping the VI
 //! framebuffer to PNGs it:
@@ -55,7 +55,7 @@
 //! audio. The headless `--input-probe` and `--wm2000-capture-dir` modes stay
 //! single-threaded and open no event loop.
 //!
-//! ## Game intake (same contract as oot-boot)
+//! ## Game intake
 //!
 //! A recompiled game is linked at BUILD time from `RECOMPILED_DIR`/
 //! `RECOMP_H_DIR`/`ROM` (see `build.rs`). When those are unset the shell
@@ -64,10 +64,10 @@
 //! ROM is given (`rom_drop.rs`). `cargo build --workspace` stays green with
 //! zero game content either way.
 //!
-//! Run it (OoT):
+//! Run with a locally recompiled test ROM
 //! ```text
-//! RECOMPILED_DIR=.../OOTU/RecompiledFuncs \
-//! ROM=.../oot-ntsc-1.0.z64 \
+//! RECOMPILED_DIR=.../synthetic/RecompiledFuncs \
+//! ROM=.../synthetic.z64 \
 //! cargo run -p fn64-shell
 //! ```
 

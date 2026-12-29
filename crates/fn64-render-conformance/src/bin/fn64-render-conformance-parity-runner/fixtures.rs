@@ -48,15 +48,8 @@ pub(crate) enum Authority {
     /// `PLANE_TO_TEXEL = 2^21` and returned a value its caller consumed as
     /// S10.5 through `TextureCoordinateS10_5::from_raw`, so the sampler
     /// applied its own `>>5` on top and the S10.5 `2^5` was counted TWICE --
-    /// a plane of `2^26` per texel where hardware and RT64 use `2^21`.
-    ///
-    /// Hardware, from angrylion: `ss = s >> 16` to S10.5
-    /// (`rasterizer.c:479`), `tcdiv_nopersp` applies no scale
-    /// (`tcoord.c:1024`), `*S = locs >> 5` to whole texels
-    /// (`tcoord.c:143`). The corpus found it: at `2^21` RT64 reproduced the
-    /// key and wgpu read texel 0 everywhere; at `2^26` they swapped. Fixing
-    /// `PLANE_TO_TEXEL` to `2^16` -- the plane->S10.5 divisor, leaving the
-    /// `>>5` to the sampler where it belongs -- made all three agree.
+    /// a plane of `2^26` per texel instead of `2^21`. See [`PLANE_PER_TEXEL`]
+    /// for the independent RT64 derivation.
     RawTrianglePlaneScaleDisagreement,
 }
 
@@ -363,11 +356,8 @@ pub(crate) const TEXTURE_TEXELS: [u16; 8] = [
 /// cannot regress when this one changes.
 ///
 /// 8x2 RGBA16 texels: one row is 16 bytes = TWO 64-bit TMEM words, so
-/// `SetTile`'s `line` is 2. That is the field every case above leaves at 1,
-/// and it is the multiplier in angrylion's own row address
-/// (`tile->line * (t & 0xff)`, `tmem.c:65`) -- a stride defect is invisible
-/// while `line` is 1, because a wrong multiplier times one row index is
-/// still the right address on row 0.
+/// `SetTile`'s `line` is 2. Row 1 therefore starts two words after row 0,
+/// exposing samplers that assume a single word per row.
 pub(crate) const WIDE_SOURCE: u32 = 0x3000;
 pub(crate) const WIDE_WIDTH: u32 = 8;
 pub(crate) const WIDE_HEIGHT: u32 = 2;
@@ -635,9 +625,8 @@ pub(crate) fn texture_rectangle_at_t(
 /// `Combined` before any first-cycle result exists, which the reference lane
 /// refuses by name.
 ///
-/// Packed by hand from angrylion's `rdp_set_combine`
-/// (`src/core/n64video/rdp/combiner.c:522-539`), which is the authority for
-/// every bit position:
+/// MIT RT64's `gbi/rt64_gbi_rdp.cpp::setCombine` packs w0 low and w1
+/// high. The field accessors in `shared/rt64_color_combiner.h` select:
 ///
 /// | field | word | bits |
 /// |---|---|---|
@@ -650,7 +639,7 @@ pub(crate) fn texture_rectangle_at_t(
 /// | `sub_b_a0` / `sub_b_a1` | w1 | 14:12 / 5:3 |
 /// | `add_a0` / `add_a1` | w1 | 11:9 / 2:0 |
 ///
-/// and the `Zero` encodings from the same file's input tables (`:6-100`):
+/// The same header's input selectors give these zero encodings.
 /// sub_a RGB and sub_b RGB take `Zero` at code >= 8, mul RGB at code >= 16,
 /// add RGB at code 7, and every alpha input at code 7. `Texel0` is code 1 in
 /// the add-RGB and add-alpha tables alike.
@@ -1078,15 +1067,10 @@ pub(crate) fn one_ci8_rect() -> Vec<(u32, u32)> {
 
 /// **One texel of S, in the non-perspective plane's own units.**
 ///
-/// Derived from the cited scale, not read back from any implementation:
-/// `G_TP_NONE` converts an s15.16 plane value to S10.5 by dividing by `2^21`,
-/// and one whole texel is 32 in S10.5, so one texel is `32 * 2^21 = 2^26`.
-///
-/// **Non-perspective deliberately.** The perspective path's own scale carries
-/// a documented history of having been fitted circularly against fn64's
-/// constant before being re-derived; `2^21` is the independent one. A
-/// perspective case is worth adding but must derive its expectation from
-/// angrylion, not from either renderer.
+/// MIT RT64's `gbi/rt64_gbi_rdp.cpp:506-509,535-537` scales the raw
+/// plane by `(1 / 65536) * (1024 / 16384)`. For non-perspective triangles
+/// `shaders/TextureSampler.hlsli:218-223` applies another factor of 1/2.
+/// The resulting scale is 1/2^21 texels per plane unit.
 pub(crate) const PLANE_PER_TEXEL: i32 = 1 << 21;
 
 /// Half a texel, the anti-coincidence offset every plane base carries.

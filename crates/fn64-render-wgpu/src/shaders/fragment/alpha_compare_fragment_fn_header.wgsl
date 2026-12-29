@@ -14,12 +14,10 @@
 // transcription of `alpha_compare_value`/`copy_alpha_compare_value`
 // (`fn64-render-reference/src/raster/blend.rs:105-149`): mode 0=None always
 // passes, mode 1=Threshold passes iff `alpha >= threshold_alpha`, mode
-// 3=Dither cross-multiplies `alpha*256 > noise_byte*255`. Mode 2 is NOT a
-// reserved encoding: other-mode low bits 1:0 are two independent hardware
-// bits (angrylion `src/core/n64video/rdp.c:659-660`), and `rdp/blender.c`'s
-// `alpha_compare` returns 1 whenever bit 0 (`alpha_compare_en`) is clear.
-// Mode 2 is `alpha_compare_en = 0`, so it always PASSES, exactly like mode 0
-// (`docs/RT64-GUARD-AUDIT.md` finding A3). When `copy_cycle_rgba16` is
+// 3=Dither cross-multiplies `alpha*256 > noise_byte*255`. Pinned MIT RT64
+// (`shared/rt64_f3d_defines.h`, `shaders/RasterPS.hlsl:203-213`) compares
+// only in modes 1 and 3. Mode 2 therefore passes like mode 0.
+// When `copy_cycle_rgba16` is
 // nonzero and mode is Threshold or Dither, the RGBA16 copy-cycle
 // hard-alpha-bit special case applies instead of the general arithmetic.
 //

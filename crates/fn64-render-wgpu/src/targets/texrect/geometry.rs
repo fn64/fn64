@@ -410,16 +410,10 @@ impl RdpScissorRect {
 /// rectangle's own span** so the texture-coordinate ramp stays anchored at
 /// the unclipped origin.
 ///
-/// ## Why the ramp must not move
-///
-/// `rdp_tex_rect` loads the S/T origin into `ewdata[24]` and the per-pixel
-/// steps into `ewdata[26..39]` once, from the *unclipped* command
-/// (`rasterizer.c:2657-2677`), and the edgewalker then clips the span
-/// without touching them (`:2349-2363` writes only `majorx`/`minorx`).
-/// A clipped rectangle therefore samples the SAME texel at a given screen
-/// pixel that the unclipped one would have -- the texture does not slide.
-/// Recomputing `s_start` from the clipped left edge would slide it, which is
-/// why this carries offsets rather than a narrowed [`TexrectDraw`].
+/// MIT RT64's `RDP::drawRect` (`hle/rt64_rdp.cpp:1214-1296`) keeps the
+/// command's texture endpoints separate from the scissor intersection.
+/// Rebasing S/T at the clipped edge would slide the texture by the
+/// discarded columns or rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClippedTexrectExtent {
     pub(super) first_column: u32,

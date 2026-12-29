@@ -90,27 +90,10 @@ use crate::tmem::TmemState;
 /// Texture lookup-table interpretation selected by `SetOtherModes` high bits
 /// 15:14 (`G_MDSFT_TEXTLUT`).
 ///
-/// **There is no two-bit TLUT enum on hardware.** Pinned RT64 decodes
-/// bits 15 and 14 as two *independent* one-bit fields
-/// (`src/core/n64video/rdp.c:630-631`):
-///
-/// ```c
-/// wstate->other_modes.en_tlut   = (args[0] >> 15) & 1;
-/// wstate->other_modes.tlut_type = (args[0] >> 14) & 1;
-/// ```
-///
-/// Every consumer gates on `en_tlut` alone (`rdp/rasterizer.c:73`, `:89`;
-/// `rdp/tex.c:180`, `:243`, `:385`; `rdp/tmem.c:2014`, `:2043`) and reads
-/// `tlut_type` only *inside* an `en_tlut`-true branch (`rasterizer.c:76`:
-/// `tformat = tlut_type ? FORMAT_IA : FORMAT_RGBA`; `tmem.c:1612`, `:1799`
-/// live inside `fetch_texel_entlut_quadro*`, only reached when the TLUT is
-/// on). Wire encoding 1 is therefore `en_tlut = 0, tlut_type = 1`: the TLUT
-/// is simply **off** and the type bit is dead. It is decoded as
-/// [`TextureLutMode::Disabled`], not refused.
-///
-/// The earlier "reserved encoding" refusal came from RT64's *header macros*
-/// (`shared/rt64_f3d_defines.h`), which name only 0/2/3. A missing macro is
-/// not an illegal encoding. See `docs/rt64/RT64-GUARD-AUDIT.md` finding A2.
+/// MIT RT64 names modes 2 and 3 RGBA16 and IA16 in
+/// `shared/rt64_f3d_defines.h`. Its tile dump maps both other values to
+/// None (`hle/rt64_rdp_tmem.cpp:176-185`). fn64 uses the same mapping,
+/// so the format bit alone does not enable lookup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextureLutMode {
     Disabled,
@@ -258,10 +241,8 @@ impl OtherMode {
         }
     }
 
-    /// Decodes other-mode high bits 15:14 as the two independent hardware
-    /// bits they are: bit 15 is `en_tlut`, bit 14 is `tlut_type`
-    /// (pinned RT64 `hle/rt64_rdp_tmem.cpp:176-185`). With `en_tlut` clear
-    /// the type bit is dead, so both encodings 0 and 1 are `Disabled`.
+    /// Bit 15 enables lookup and bit 14 selects IA16 when enabled.
+    /// See [`TextureLutMode`] for the wire encodings.
     pub const fn texture_lut_mode(self) -> TextureLutMode {
         let enabled = self.high & (1 << 15) != 0;
         let ia = self.high & (1 << 14) != 0;
@@ -352,22 +333,9 @@ impl OtherMode {
         self.high & (1 << 23) != 0
     }
 
-    /// Other-mode low bits 0:1 (`G_MDSFT_ALPHACOMPARE`). **Not a two-bit
-    /// enum on hardware:** pinned RT64 decodes two independent bits
-    /// (`src/core/n64video/rdp.c:659-660`):
-    ///
-    /// ```c
-    /// wstate->other_modes.dither_alpha_en  = (args[1] >> 1) & 1;
-    /// wstate->other_modes.alpha_compare_en = (args[1] >> 0) & 1;
-    /// ```
-    ///
-    /// `rdp/blender.c`'s `alpha_compare` short-circuits on bit 0 alone
-    /// (`if (!alpha_compare_en) return 1;`), and the separate copy-mode
-    /// inline compare gates on the same bit alone
-    /// (`rdp/rasterizer.c:1971`). Wire encoding 2 is therefore
-    /// `alpha_compare_en = 0, dither_alpha_en = 1`: the compare is **off**
-    /// and the dither bit is ignored, i.e. behaviourally `G_AC_NONE`.
-    /// See `docs/rt64/RT64-GUARD-AUDIT.md` finding A3.
+    /// RT64 masks the low two bits (`shared/rt64_other_mode.h`) and
+    /// tests only 1 (threshold) and 3 (dither) in `shaders/RasterPS.hlsl`.
+    /// Thus 0 and 2 both disable comparison in fn64.
     pub const fn alpha_compare(self) -> AlphaCompare {
         if self.low & 0x1 == 0 {
             AlphaCompare::None
@@ -544,8 +512,8 @@ pub struct ColorImage {
 /// (`0x3e`) alias. The RDP's Z image carries only a base address -- no
 /// format, size, or width field, unlike `SetColorImage` -- because its
 /// pixel format is fixed (the 18-bit exponent/mantissa depth-memory
-/// encoding, N64 Programming Manual Ch. 16). angrylion binds both opcodes
-/// identically as `zb_address = args[1] & 0x00ffffff`.
+/// encoding, N64 Programming Manual Ch. 16). Both encodings select the
+/// same raw command in MIT RT64 (`gbi/rt64_gbi_rdp.cpp:25-28,599-602`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ZImage {
     address: PhysicalAddress,
@@ -1862,14 +1830,8 @@ mod tests {
     }
 
     #[test]
-    /// Hand-derived from the bit layout, not from the code under test:
-    /// bit 15 is `en_tlut`, bit 14 is `tlut_type` (pinned RT64 `hle/rt64_rdp_tmem.cpp:176-185`
-    /// ). With `en_tlut` clear the type bit
-    /// is dead, so encodings 0 and 1 both mean the TLUT is off; with it set,
-    /// `tlut_type` picks IA16 over RGBA16 (`rdp/rasterizer.c:76`).
-    ///
-    /// Retargeted from `..._without_normalization`, which pinned encoding 1
-    /// as a refusal. See `docs/rt64/RT64-GUARD-AUDIT.md` finding A2.
+    /// Exercise all four encodings from [`TextureLutMode`], including
+    /// the unnamed value 1 with only the format bit set.
     fn texture_lut_mode_decodes_two_independent_bits_not_a_reserved_enum() {
         assert_eq!(
             OtherMode::from_wire(0 << 14, u32::MAX).texture_lut_mode(),
@@ -2049,15 +2011,8 @@ mod tests {
     }
 
     #[test]
-    /// Hand-derived from the bit layout, not from the code under test: bit 0
-    /// is `alpha_compare_en`, bit 1 is `dither_alpha_en` (pinned RT64
-    /// `src/core/n64video/rdp.c:659-660`), and `rdp/blender.c`'s
-    /// `alpha_compare` returns 1 unconditionally when bit 0 is clear. So
-    /// encoding 2 (`dither_alpha_en` set, `alpha_compare_en` clear) is
-    /// behaviourally `G_AC_NONE`, exactly like encoding 0.
-    ///
-    /// Retargeted from `..._including_reserved`, which pinned encoding 2 as a
-    /// distinct `Reserved` variant. See `docs/rt64/RT64-GUARD-AUDIT.md` finding A3.
+    /// MIT RT64's `shaders/RasterPS.hlsl` compares only for threshold
+    /// and dither, so encoding 2 must behave like 0.
     fn alpha_compare_decodes_two_independent_bits_not_a_reserved_enum() {
         assert_eq!(
             OtherMode::from_wire(0, 0).alpha_compare(),

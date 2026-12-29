@@ -14,8 +14,7 @@ pub(crate) fn generated_cases() -> Vec<GeneratedCase> {
     };
 
     // (5) Mode matrix -- cycle type x fill box. Fill/copy through the fill
-    // path, 1cyc/2cyc through the pixel pipe. These are texture-source-
-    // independent, so they give clean angrylion signal today.
+    // path, 1cyc/2cyc through the pixel pipe. No texture source required.
     for (cycle, label) in [(3u32, "fill"), (0, "one-cycle"), (1, "two-cycle")] {
         push(
             5,
@@ -81,54 +80,41 @@ pub(crate) fn generated_cases() -> Vec<GeneratedCase> {
         );
     }
 
-    // (1) LOADBLOCK + (4) TexRectFlip come from the proven textured builders
-    // that stage RGBA16 source. Their angrylion reading depends on the RGBA16
-    // texture-source staging domain (under investigation), so they are the
-    // highest priority but their triage waits on that resolution.
-    // Textured rects/blocks: correct the missing BI_LERP_0 so angrylion
-    // samples the full RGBA texel instead of collapsing it to the blue
-    // channel. Also emit the UNCORRECTED loadblock-linear as an explicit
-    // regression witness for the bilerp finding.
+    // Vary BI_LERP_0 while holding the RGBA16 source constant.
     push(
         1,
         "gen-loadblock-linear".into(),
-        "LoadBlock linear row advance (bilerp corrected)",
+        "LoadBlock linear row advance (BI_LERP_0 set)",
         set_bilerp0(load_block_textured_rect(8, 0, 2, 8, 1, 2)),
     );
     push(
         1,
         "gen-loadblock-dxt".into(),
-        "LoadBlock DxT row advance (bilerp corrected)",
+        "LoadBlock DxT row advance (BI_LERP_0 set)",
         set_bilerp0(load_block_textured_rect(16, 0x400, 2, 8, 2, 4)),
     );
     push(
         4,
         "gen-texrect-flip".into(),
-        "TexRectFlip S/T swap (bilerp corrected)",
+        "TexRectFlip S/T swap (BI_LERP_0 set)",
         set_bilerp0(one_textured_rect_flip()),
     );
     push(
         2,
         "gen-textured-triangle".into(),
-        "textured triangle (bilerp corrected)",
+        "textured triangle (BI_LERP_0 set)",
         set_bilerp0(one_textured_triangle()),
     );
-    // Witness: the SAME loadblock WITHOUT the bilerp correction. Expected to
-    // reproduce the wgpu==RT64 vs angrylion divergence — documents the finding
-    // as a live, reproducible corpus row.
     push(
         1,
         "gen-loadblock-linear-missing-bilerp".into(),
-        "LoadBlock WITHOUT BI_LERP_0 (bilerp-gap witness)",
+        "LoadBlock WITHOUT BI_LERP_0 (paired control)",
         load_block_textured_rect(8, 0, 2, 8, 1, 2),
     );
 
     // Right-edge texel over-read (task 36 reproduction). A one-cycle texrect
     // drawn one pixel wider than the loaded tile, so the rightmost column
-    // samples texel TEXTURE_WIDTH -- one past the loaded S extent. The two
-    // addressing modes give a DIFFERENT rightmost-column texel, so whichever
-    // the sampler produces, a right-edge over-read shows up as a wgpu-vs-
-    // angrylion divergence on the last column.
+    // samples texel TEXTURE_WIDTH. Clamp and wrap disagree at this column.
     push(1, "gen-texrect-right-edge-overread-clamp".into(), "texrect right edge one past loaded S extent, CLAMP (mask_s==0): last column must clamp to the last loaded texel", right_edge_overread_rect(RightEdgeAddressing::Clamp));
     push(1, "gen-texrect-right-edge-overread-wrap".into(), "texrect right edge one past loaded S extent, WRAP (mask_s==2): last column must wrap to texel 0", right_edge_overread_rect(RightEdgeAddressing::Wrap));
 
@@ -278,8 +264,7 @@ pub(crate) fn generated_cases() -> Vec<GeneratedCase> {
 
     // (6) Coverage-modes matrix -- cvg_dest x color_on_cvg x cvg_x_alpha x
     // force_blend, across fill and one-cycle rects. RT64-non-authoritative
-    // per guard-audit C4-C6 ("Coverage is not emulated"); angrylion is the
-    // sole judge for these rows.
+    // per guard audit C4-C6 ("Coverage is not emulated").
     push_coverage_mode_cases(&mut push);
 
     // (6) Formats-deep -- direct/CI texture formats sampled by a TEXTURED
@@ -320,25 +305,25 @@ pub(crate) fn generated_cases() -> Vec<GeneratedCase> {
     push(
         6,
         "gen-triangle-rgba32-bilerp".into(),
-        "RGBA32 as a textured-triangle source (bilerp corrected: BI_LERP_0 set so RGBA is not collapsed to blue)",
+        "RGBA32 textured triangle with BI_LERP_0 set",
         rgba32_textured_triangle(true),
     );
     push(
         1,
         "gen-triangle-rgba32-missing-bilerp".into(),
-        "RGBA32 textured triangle WITHOUT BI_LERP_0 (bilerp-gap witness, triangle path)",
+        "RGBA32 textured triangle WITHOUT BI_LERP_0 (paired control, triangle path)",
         rgba32_textured_triangle(false),
     );
     push(
         6,
         "gen-triangle-ci4-bilerp".into(),
-        "CI4+16-entry TLUT as a textured-triangle source (bilerp corrected), en_tlut bit set; expects palette lookup via triangle decode",
+        "CI4+16-entry TLUT as a textured-triangle source (BI_LERP_0 set), en_tlut bit set; expects palette lookup via triangle decode",
         ci4_textured_triangle(),
     );
     push(
         6,
         "gen-triangle-ci8-bilerp".into(),
-        "CI8+256-entry TLUT as a textured-triangle source (bilerp corrected); expects sparse palette lookup via triangle decode",
+        "CI8+256-entry TLUT as a textured-triangle source (BI_LERP_0 set); expects sparse palette lookup via triangle decode",
         ci8_textured_triangle(),
     );
 
@@ -393,10 +378,7 @@ pub(crate) fn generated_cases() -> Vec<GeneratedCase> {
         6,
         "gen-zbuffer-setmaskimage-binds-z-image".into(),
         "SetMaskImage (0x3e) as an alternate z-image binding, otherwise identical \
-         to gen-zbuffer-nearer-wins. EXPECTED wgpu-refused: wgpu's raw-DPC \
-         decoder has no dispatch arm for 0x3e (own unit test asserts \
-         UnsupportedCommand) -- a real fn64 gap, logged here rather than fixed, \
-         since angrylion and RT64 both treat 0x3e as a plain SetZImage alias.",
+         to gen-zbuffer-nearer-wins. Raw dispatch masks the opcode to six bits.",
         gen_zbuffer_setmaskimage_binds_z_image(),
     );
 
@@ -408,29 +390,28 @@ pub(crate) fn generated_cases() -> Vec<GeneratedCase> {
         1,
         "gen-loadblock-deep-rgba16-dxt400-triangle".into(),
         "LOADBLOCK 0x33 RGBA16, DXT=0x400 crossing 0x800 three times over four \
-         rows, sampled by a textured TRIANGLE (bilerp corrected)",
+         rows, sampled by a textured TRIANGLE (BI_LERP_0 set)",
         set_bilerp0(load_block_deep_triangle(32, 0x400, 2, 8, 4, 2)),
     );
     push(
         1,
         "gen-loadblock-deep-rgba16-dxt800-triangle".into(),
         "LOADBLOCK 0x33 RGBA16, DXT=0x800 advances every word (max stride), \
-         sampled by a textured TRIANGLE (bilerp corrected)",
+         sampled by a textured TRIANGLE (BI_LERP_0 set)",
         set_bilerp0(load_block_deep_triangle(16, 0x800, 1, 4, 4, 1)),
     );
     push(
         1,
         "gen-loadblock-deep-rgba16-dxt-fractional-triangle".into(),
         "LOADBLOCK 0x33 RGBA16, DXT=0x300 crosses the 0x800 accumulator on a \
-         fractional-word boundary, sampled by a textured TRIANGLE (bilerp \
-         corrected)",
+         fractional-word boundary, sampled by a textured TRIANGLE (BI_LERP_0 set)",
         set_bilerp0(load_block_deep_triangle(24, 0x300, 3, 8, 3, 2)),
     );
     push(
         1,
         "gen-loadblock-deep-ci8-dxt400-triangle".into(),
         "LOADBLOCK 0x33 CI8, DXT=0x400 row-advance at the CI8 (8 texels/word) \
-         cadence, sampled by a textured TRIANGLE (bilerp corrected)",
+         cadence, sampled by a textured TRIANGLE (BI_LERP_0 set)",
         set_bilerp0(load_block_ci8_deep_triangle(
             LOADBLOCK_DEEP_CI8_SOURCE,
             &LOADBLOCK_DEEP_CI8_INDICES,
@@ -446,7 +427,7 @@ pub(crate) fn generated_cases() -> Vec<GeneratedCase> {
         1,
         "gen-loadblock-deep-ci8-dxt800-triangle".into(),
         "LOADBLOCK 0x33 CI8, DXT=0x800 advances every word (8 texels/row), \
-         sampled by a textured TRIANGLE (bilerp corrected)",
+         sampled by a textured TRIANGLE (BI_LERP_0 set)",
         set_bilerp0(load_block_ci8_deep_triangle(
             LOADBLOCK_DEEP_CI8_SOURCE,
             &LOADBLOCK_DEEP_CI8_INDICES,
@@ -463,7 +444,7 @@ pub(crate) fn generated_cases() -> Vec<GeneratedCase> {
         "gen-loadblock-deep-ci8-dxt-fractional-triangle".into(),
         "LOADBLOCK 0x33 CI8, DXT=0x600 crosses the 0x800 accumulator on a \
          fractional-word boundary at the CI8 cadence, sampled by a textured \
-         TRIANGLE (bilerp corrected)",
+         TRIANGLE (BI_LERP_0 set)",
         set_bilerp0(load_block_ci8_deep_triangle(
             LOADBLOCK_DEEP_CI8_SOURCE,
             &LOADBLOCK_DEEP_CI8_INDICES,
@@ -521,9 +502,7 @@ pub(crate) fn generated_cases() -> Vec<GeneratedCase> {
     push(
         1,
         "gen-two-cycle-lod-fraction-gap".into(),
-        "two-cycle: cycle 1 reads LodFraction as its RGB multiplier. NOT \
-         expected to pass: wgpu hardcodes lod_fraction=0.0 while non-mipmap \
-         hardware/RT64 use 1.0 -- a NEW gap distinct from two-cycle-textured",
+        "Two-cycle draw using LodFraction as the second RGB multiplier without mipmapping",
         two_cycle_two_tile_rect(SET_COMBINE_LOD_FRACTION_GAP, 0xff00_00ff),
     );
 
@@ -535,43 +514,42 @@ pub(crate) fn generated_cases() -> Vec<GeneratedCase> {
         6,
         "gen-tlut-ci4-palette-bank-0".into(),
         "CI4 textured triangle, tile palette field = 0 (bank 0) into a 32-entry \
-         two-bank TLUT; baseline reading. EXPECTED shared-ported-bug (#20).",
+         two-bank TLUT; baseline reading.",
         ci4_palette_bank_textured_triangle(0),
     );
     push(
         6,
         "gen-tlut-ci4-palette-bank-1".into(),
         "SAME CI4 image and TLUT but tile palette field = bank 1: selects 16 \
-         DIFFERENT entries despite identical low-TMEM bytes. EXPECTED \
-         shared-ported-bug (#20); bank-select exonerated if delta is consistent.",
+         different entries despite identical low-TMEM bytes.",
         ci4_palette_bank_textured_triangle(1),
     );
     push(
         6,
         "gen-tlut-ci8-full-range-ramp".into(),
         "CI8 textured triangle sampling 32 texels across a contiguous index \
-         ramp crossing every high nibble 0x0..0x7. EXPECTED shared-ported-bug (#20).",
+         ramp crossing every high nibble 0x0..0x7.",
         ci8_full_range_textured_triangle(),
     );
     push(
         6,
         "gen-tlut-type-rgba16".into(),
         "tlut_type = G_TT_RGBA16 on a CI8 textured triangle: entry decodes as \
-         RGBA5551. Paired with gen-tlut-type-ia16. EXPECTED shared-ported-bug (#20).",
+         RGBA5551. Paired with gen-tlut-type-ia16.",
         tlut_type_textured_triangle(2),
     );
     push(
         6,
         "gen-tlut-type-ia16".into(),
         "IA16 twin of gen-tlut-type-rgba16: same bytes, only tlut_type differs; \
-         entries must decode as [hi,hi,hi,lo]. EXPECTED shared-ported-bug (#20).",
+         entries must decode as [hi,hi,hi,lo].",
         tlut_type_textured_triangle(3),
     );
     push(
         6,
         "gen-tlut-loadtlut-nonzero-origin".into(),
         "LoadTlut whose SetTextureImage address points 40 texels into its source \
-         array; entries before the offset are a marker. EXPECTED shared-ported-bug (#20).",
+         array; entries before the offset are a marker.",
         palette_origin_textured_triangle(),
     );
 
@@ -594,14 +572,14 @@ pub(crate) fn generated_cases() -> Vec<GeneratedCase> {
         3,
         "gen-lod-two-tile-mip-chain-disabled".into(),
         "Control twin: identical staging, texture_lod_en OFF (G_TL_TILE). \
-         EXPECTED pass-all-match -- a second tile alone is not the defect.",
+         Isolates the effect of a second tile.",
         two_level_textured_triangle(OTHER_MODES_ONE_CYCLE_TEXTURED),
     );
     push(
         4,
         "gen-lod-fraction-combiner-disabled".into(),
         "LOD_FRACTION as two-cycle combiner output, texture_lod_en OFF: \
-         lodFraction=1.0 unconditionally. EXPECTED pass-all-match (control).",
+         control for the enabled case.",
         lod_fraction_combiner_case(OTHER_MODES_TWO_CYCLE_TEXTURED),
     );
     push(
@@ -623,47 +601,39 @@ pub(crate) fn generated_cases() -> Vec<GeneratedCase> {
     push(
         6,
         "gen-zbuffer-zmode-inter-tie".into(),
-        "ZMODE_INTER, tied Z on both draws: hardware's nearer relation passes \
-         the tie (red wins), fn64's strict in_front rejects it (green). \
-         EXPECTED wgpu diverges from angrylion==RT64.",
+        "ZMODE_INTER with tied depths distinguishes nearer from strict in_front",
         gen_zbuffer_zmode_inter_tie(),
     );
     push(
         6,
         "gen-zbuffer-zmode-translucent-control".into(),
-        "ZMODE_XLU control: mode_passes(Translucent,_) IS the in_front relation \
-         fn64 always uses. EXPECTED pass-all-match.",
+        "ZMODE_XLU control for the strict in_front relation",
         gen_zbuffer_zmode_translucent_control(),
     );
     push(
         6,
         "gen-zbuffer-zmode-decal-correlated-wins".into(),
-        "ZMODE_DECAL, second draw coplanar (same Z): hardware passes the decal \
-         (red wins), fn64's strict compare rejects it (green). EXPECTED wgpu \
-         diverges from angrylion==RT64.",
+        "ZMODE_DECAL with a coplanar second draw tests acceptance of equal depths",
         gen_zbuffer_zmode_decal_correlated_wins(),
     );
     push(
         6,
         "gen-zbuffer-zmode-decal-uncorrelated-control".into(),
-        "ZMODE_DECAL alone over a zero z-image at large Z: both relations reject. \
-         EXPECTED pass-all-match; isolates the correlated-acceptance path.",
+        "ZMODE_DECAL over a zero z-image at large Z, isolating correlated acceptance",
         gen_zbuffer_zmode_decal_uncorrelated_control(),
     );
     push(
         6,
         "gen-zbuffer-primdepth-three-tier-chain".into(),
         "G_ZS_PRIM through 3 SetPrimDepth draws (far, mid, near), ZMODE_OPAQUE: \
-         a strictly-decreasing chain can't distinguish nearer from in_front. \
-         EXPECTED pass-all-match.",
+         a strictly-decreasing chain can't distinguish nearer from in_front.",
         gen_zbuffer_primdepth_three_tier_chain(),
     );
     push(
         6,
         "gen-zbuffer-pixel-zplane-gradient-split".into(),
         "G_ZS_PIXEL raw triangle with nonzero dzdx overlapped by a flat \
-         G_ZS_PRIM triangle at a straddling Z: hardware shows a two-region \
-         split, fn64 flattens the gradient. EXPECTED wgpu diverges from angrylion==RT64.",
+         G_ZS_PRIM triangle at a straddling Z to expose a flattened gradient",
         gen_zbuffer_pixel_zplane_gradient_split(),
     );
 
@@ -673,72 +643,50 @@ pub(crate) fn generated_cases() -> Vec<GeneratedCase> {
     cases
 }
 
-/// The triage classification for one generated case, per the brief's rubric.
+/// Only completed framebuffers participate in the equality comparison.
 pub(crate) fn triage(
-    angrylion: &Result<Vec<u8>, String>,
+    reference: &Result<Vec<u8>, String>,
     wgpu: &Result<Vec<u8>, String>,
     rt64: &Result<Vec<u8>, String>,
 ) -> &'static str {
-    if angrylion_is_skipped(angrylion) {
-        return "angrylion-skipped-fallback-wgpu-vs-rt64";
+    match (reference, wgpu, rt64) {
+        (Ok(reference), Ok(wgpu), Ok(rt64)) => match (wgpu == reference, rt64 == reference) {
+            (true, true) => "all-agree",
+            (true, false) => "rt64-differs",
+            (false, true) => "wgpu-differs",
+            (false, false) if wgpu == rt64 => "reference-differs",
+            (false, false) => "all-differ",
+        },
+        (Err(_), Ok(_), Ok(_)) => "reference-refused",
+        (Ok(_), Err(_), Ok(_)) => "wgpu-refused",
+        (Ok(_), Ok(_), Err(_)) => "rt64-refused",
+        _ => "multiple-refusals",
     }
-    let (a, w, r) = match (angrylion, wgpu, rt64) {
-        (Ok(a), Ok(w), Ok(r)) => (pixels(a), pixels(w), pixels(r)),
-        // A backend refused: not a pixel verdict. Name which lane failed.
-        _ => {
-            return match (angrylion.is_ok(), wgpu.is_ok(), rt64.is_ok()) {
-                (false, _, _) => "angrylion-error",
-                (_, false, _) => "wgpu-refused",
-                (_, _, false) => "rt64-refused",
-                _ => "unknown-refusal",
-            };
-        }
+}
+
+/// A refusal leaves the pair unmeasured, distinct from zero differences.
+pub(crate) fn pixel_diff(left: &Result<Vec<u8>, String>, right: &Result<Vec<u8>, String>) -> Value {
+    let (Ok(left), Ok(right)) = (left, right) else {
+        return Value::Null;
     };
-    let wgpu_ok = w == a;
-    let rt64_ok = r == a;
-    match (wgpu_ok, rt64_ok) {
-        (true, true) => "pass-all-match-hardware",
-        (true, false) => "rt64-hle-defect", // wgpu matches truth, RT64 diverges
-        (false, true) => "fn64-defect",     // fn64 wrong, RT64 matches truth
-        (false, false) => {
-            if w == r {
-                "shared-ported-bug" // both ported engines share a bug angrylion exposes
-            } else {
-                "all-three-differ-inspect-construction"
-            }
-        }
-    }
-}
-
-/// First differing pixel between two readings, as a JSON object or null.
-pub(crate) fn first_diff(a: &Result<Vec<u8>, String>, b: &Result<Vec<u8>, String>) -> Value {
-    match (a, b) {
-        (Ok(a), Ok(b)) => {
-            let (a, b) = (pixels(a), pixels(b));
-            (0..PIXEL_COUNT as usize)
-                .find(|&i| a[i] != b[i])
-                .map(|i| {
-                    json!({
-                        "pixel": i,
-                        "x": i as u32 % WIDTH,
-                        "y": i as u32 / WIDTH,
-                        "angrylion": format!("{:#06x}", a[i]),
-                        "other": format!("{:#06x}", b[i]),
-                    })
-                })
-                .unwrap_or(Value::Null)
-        }
-        _ => Value::Null,
-    }
-}
-
-/// Count of differing pixels between two readings, or null if either refused.
-pub(crate) fn diff_count(a: &Result<Vec<u8>, String>, b: &Result<Vec<u8>, String>) -> Value {
-    match (a, b) {
-        (Ok(a), Ok(b)) => {
-            let (a, b) = (pixels(a), pixels(b));
-            json!((0..PIXEL_COUNT as usize).filter(|&i| a[i] != b[i]).count())
-        }
-        _ => Value::Null,
-    }
+    assert_eq!(left.len(), FRAMEBUFFER_BYTES as usize);
+    assert_eq!(right.len(), FRAMEBUFFER_BYTES as usize);
+    let mut differences = left
+        .chunks_exact(2)
+        .zip(right.chunks_exact(2))
+        .enumerate()
+        .filter(|(_, (a, b))| a != b);
+    let first = differences.next().map(|(i, (a, b))| {
+        json!({
+            "pixel": i,
+            "x": i as u32 % WIDTH,
+            "y": i as u32 / WIDTH,
+            "left": format!("{:#06x}", u16::from_ne_bytes([a[0], a[1]])),
+            "right": format!("{:#06x}", u16::from_ne_bytes([b[0], b[1]])),
+        })
+    });
+    json!({
+        "diff_pixels": usize::from(first.is_some()) + differences.count(),
+        "first_diff": first,
+    })
 }

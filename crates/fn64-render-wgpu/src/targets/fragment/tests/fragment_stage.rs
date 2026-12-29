@@ -514,17 +514,10 @@ fn a_zero_coverage_fragment_writes_nothing() {
     assert_eq!(u16::from_be_bytes(stored), 0x0001);
 }
 
-/// `CLR_ON_CVG` + `CVG_DST_WRAP` with `IM_RD`/`AA_EN`/`FORCE_BL` clear:
-/// a FULL-coverage fragment MUST be written, matching angrylion + RT64
-/// (the `gen-coverage-color-on-cvg-one-cycle` parity case). This pins the
-/// write decision against the pre-fix `!coverage.wraps` gate, which
-/// short-circuited `wraps` to `false` on clear `IM_RD` and dropped the
-/// write -- reverting to that gate re-drops this pixel and fails here.
-///
-/// The hardware rule (angrylion `blender_1cycle`): `color_on_cvg` never
-/// gates the color write itself; the write is gated by the coverage
-/// carry-out (`prewrap = (memcvg + cvg) & 8`, `memcvg = 0` with no
-/// `IM_RD` read), which a full-coverage fragment (`cvg = 8`) always sets.
+/// With `IM_RD` clear, `fn64-render-reference/src/raster/coverage.rs`
+/// (`memory_coverage`, `coverage_result`) uses full memory coverage.
+/// Adding a full fragment gives 8 + 8 > 8, so coverage wraps and the
+/// `CLR_ON_CVG` non-wrapping path must not preserve the stale pixel.
 #[test]
 fn clr_on_cvg_with_wrap_writes_a_full_coverage_fragment_without_image_read() {
     // Only CLR_ON_CVG (bit 7) + CVG_DST_WRAP (bits 9:8 == 1): no IM_RD,
@@ -556,8 +549,7 @@ fn clr_on_cvg_with_wrap_writes_a_full_coverage_fragment_without_image_read() {
     assert_ne!(
         u16::from_be_bytes(stored),
         0xffff,
-        "CLR_ON_CVG + CVG_DST_WRAP must WRITE a full-coverage fragment \
-         (angrylion + RT64 both do); the pixel stayed STALE"
+        "CLR_ON_CVG + CVG_DST_WRAP left the full-coverage pixel stale"
     );
 }
 

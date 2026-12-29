@@ -38,7 +38,7 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 
 ## Environment variables
 
-304 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
+303 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
 
 | Crate | Name | First site | Reads | Read kind | Class | Note |
 |---|---|---|---|---|---|---|
@@ -238,7 +238,6 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 | fn64-release-harness | `FN64_WM_PREPARED_TREE_DESCRIPTOR_SHA256` | `crates/fn64-release-harness/src/generated_runner_build/build.rs` | 1 | unknown | diagnostic | Generated-runner build provenance: content hash of the prepared tree descriptor. |
 | fn64-release-harness | `FN64_WM_SHARD_DIR` | `crates/fn64-release-harness/src/generated_runner_build/build.rs` | 10 | build-time | build-time | Generated-runner build: working directory for one WM shard, read only via env!() (all 10 call sites in generated_runner_build/{mod,build}.rs) -- no runtime env::var/var_os read exists for this name; it is emitted by build.rs's cargo:rustc-env and baked in at compile time. |
 | fn64-release-harness | `FN64_WM_SHARD_TITLE` | `crates/fn64-release-harness/src/generated_runner_build/mod.rs` | 1 | unknown | diagnostic | Generated-runner build: title label for one WM shard. |
-| fn64-render-conformance | `FN64_ANGRYLION_ORACLE` | `crates/fn64-render-conformance/src/bin/fn64-render-conformance-parity-runner/backends.rs` | 1 | unknown | test-only | render-conformance parity runner: path to the angrylion oracle output for comparison. |
 | fn64-render-conformance | `FN64_CONFORMANCE_ENV_SENTINEL` | `crates/fn64-render-conformance/src/bin/fn64-render-conformance-test-runner.rs` | 1 | runtime | test-only | render-conformance test runner: sentinel variable used to prove env propagation into the test process. |
 | fn64-render-conformance | `FN64_DUMP_CASE` | `crates/fn64-render-conformance/src/bin/fn64-render-conformance-parity-runner.rs` | 2 | runtime | test-only | render-conformance: dumps one named test case's intermediate state. |
 | fn64-render-conformance | `FN64_GBI_PACKET_DUMP` | `crates/fn64-render-conformance/src/bin/fn64-render-conformance-parity-runner/grading.rs` | 7 | unknown | test-only | render-conformance parity runner: dumps captured GBI packets for a case. |
