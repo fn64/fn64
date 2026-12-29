@@ -345,6 +345,14 @@ pub struct Cli {
     #[arg(long, value_name = "BOOL")]
     pub input_overlay: Option<bool>,
 
+    /// Show one split-screen seat (auto, p1-p4, 2p-top/bottom/left/right, off).
+    #[arg(long, value_parser = |raw: &str| fn64_ui::settings::SoloScreenCrop::try_from(raw.to_owned()))]
+    pub solo_screen_crop: Option<fn64_ui::settings::SoloScreenCrop>,
+
+    /// Trim this many source pixels from each edge of the selected seat.
+    #[arg(long)]
+    pub crop_inset_px: Option<u32>,
+
     /// Overscan crop in pixels applied to the presented field. Overrides the
     /// persisted video config for this session only. (`FN64_OVERSCAN`)
     #[arg(long, value_name = "PIXELS")]
@@ -852,6 +860,8 @@ pub struct FileAudio {
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct FileVideo {
+    pub solo_screen_crop: Option<fn64_ui::settings::SoloScreenCrop>,
+    pub crop_inset_px: Option<u32>,
     #[serde(default)]
     pub hud: Option<bool>,
     #[serde(default)]
@@ -1364,6 +1374,8 @@ impl AudioKnobs {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoKnobs {
+    pub solo_screen_crop: Option<fn64_ui::settings::SoloScreenCrop>,
+    pub crop_inset_px: Option<u32>,
     /// Session override for the HUD visibility saved in video.toml.
     pub hud: Option<bool>,
     /// Session override for the Presentation-only live N64 controller input overlay.
@@ -1578,6 +1590,8 @@ impl Default for Knobs {
             video: VideoKnobs {
                 hud: None,
                 input_overlay: None,
+                solo_screen_crop: None,
+                crop_inset_px: None,
                 overscan: None,
                 camera: None,
                 render_scale: None,
@@ -1643,6 +1657,8 @@ impl Default for Knobs {
             video_cli_overrides: VideoKnobs {
                 hud: None,
                 input_overlay: None,
+                solo_screen_crop: None,
+                crop_inset_px: None,
                 overscan: None,
                 camera: None,
                 render_scale: None,
@@ -2211,6 +2227,8 @@ impl Knobs {
             video: VideoKnobs {
                 hud,
                 input_overlay: cli.input_overlay.or(file.video.input_overlay),
+                solo_screen_crop: cli.solo_screen_crop.or(file.video.solo_screen_crop),
+                crop_inset_px: cli.crop_inset_px.or(file.video.crop_inset_px),
                 overscan,
                 camera: cli.camera.or(file.video.camera),
                 render_scale: cli.render_scale.or(file.video.render_scale),
@@ -2310,6 +2328,8 @@ impl Knobs {
             video_cli_overrides: VideoKnobs {
                 hud: cli_hud,
                 input_overlay: cli.input_overlay,
+                solo_screen_crop: cli.solo_screen_crop,
+                crop_inset_px: cli.crop_inset_px,
                 overscan: cli_overscan,
                 camera: cli.camera,
                 render_scale: cli.render_scale,
@@ -2373,6 +2393,8 @@ impl Knobs {
         VideoKnobs {
             hud: self.video.hud,
             input_overlay: self.video.input_overlay,
+            solo_screen_crop: self.video.solo_screen_crop,
+            crop_inset_px: self.video.crop_inset_px,
             overscan: game.overscan.or(self.video.overscan),
             camera: game.camera.or(self.video.camera),
             render_scale: game.render_scale.or(self.video.render_scale),
@@ -2921,6 +2943,12 @@ impl Knobs {
         }
         if let Some(input_overlay) = self.video.input_overlay {
             out.push_str(&format!("input-overlay = {input_overlay}\n"));
+        }
+        if let Some(mode) = self.video.solo_screen_crop {
+            out.push_str(&format!("solo-screen-crop = {:?}\n", mode.key()));
+        }
+        if let Some(px) = self.video.crop_inset_px {
+            out.push_str(&format!("crop-inset-px = {px}\n"));
         }
         match self.video.overscan {
             Some(px) => out.push_str(&format!("overscan = {px}\n")),
@@ -5193,6 +5221,29 @@ frame-rate = \"120hz\"
             cli_knobs.video_for_game(&sha).remaster_lighting,
             Some(RemasterLightingMode::Subtle)
         );
+    }
+
+    #[test]
+    fn crop_cli_overrides_file_and_round_trips_print_config() {
+        for mode in fn64_ui::settings::SoloScreenCrop::ALL {
+            let file =
+                toml::from_str("[video]\nsolo-screen-crop = 'p3'\ncrop-inset-px = 1").unwrap();
+            let knobs = Knobs::resolve(
+                Cli::parse_from([
+                    "fn64",
+                    "--solo-screen-crop",
+                    mode.key(),
+                    "--crop-inset-px",
+                    "2",
+                ]),
+                Some(file),
+                |_| None,
+            );
+            let printed: FileConfig = toml::from_str(&knobs.to_toml()).unwrap();
+            assert_eq!(printed.video.solo_screen_crop, Some(mode));
+            assert_eq!(printed.video.crop_inset_px, Some(2));
+        }
+        assert!(Cli::try_parse_from(["fn64", "--solo-screen-crop", "p5"]).is_err());
     }
 
     #[test]

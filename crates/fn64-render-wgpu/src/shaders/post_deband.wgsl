@@ -33,8 +33,11 @@ const SPAN_THRESHOLD: f32 = 22.0 / 255.0;
 const MID_THRESHOLD: f32 = 10.0 / 255.0;
 const TAU: f32 = 6.28318530718;
 
-fn load_linear(p: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
-    return textureLoad(frame, clamp(p, vec2<i32>(0), size - vec2<i32>(1)), 0);
+@group(0) @binding(1) var<uniform> present: array<vec4<u32>, 2>;
+var<private> region: vec4<i32>;
+
+fn load_linear(p: vec2<i32>) -> vec4<f32> {
+    return textureLoad(frame, clamp(p, region.xy, region.zw - 1), 0);
 }
 
 fn linear_to_srgb_ch(c: f32) -> f32 {
@@ -82,10 +85,21 @@ fn hash_u32(p: vec2<u32>, salt: u32) -> f32 {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let size = vec2<i32>(textureDimensions(frame));
+    region = vec4<i32>(0, 0, vec2<i32>(textureDimensions(frame)));
+    return filter_field(input);
+}
+
+@fragment
+fn fs_crop(input: VertexOutput) -> @location(0) vec4<f32> {
+    let packed = present[1].zw;
+    region = vec4<i32>(vec4<u32>(packed & vec2<u32>(65535u), packed >> vec2<u32>(16u)).xzyw);
+    return filter_field(input);
+}
+
+fn filter_field(input: VertexOutput) -> vec4<f32> {
     let p = vec2<i32>(floor(input.position.xy));
     let up = vec2<u32>(max(p, vec2<i32>(0)));
-    let center = load_linear(p, size);
+    let center = load_linear(p);
     let c_srgb = linear_to_srgb(center.rgb);
 
     let base_angle = hash_u32(up, 1u) * (TAU * 0.25);
@@ -104,8 +118,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
             if off.x == 0 && off.y == 0 {
                 continue;
             }
-            let a_srgb = linear_to_srgb(load_linear(p + off, size).rgb);
-            let b_srgb = linear_to_srgb(load_linear(p - off, size).rgb);
+            let a_srgb = linear_to_srgb(load_linear(p + off).rgb);
+            let b_srgb = linear_to_srgb(load_linear(p - off).rgb);
             let avg = 0.5 * (a_srgb + b_srgb);
 
             let diff_ca = max_ch(abs(c_srgb - a_srgb));

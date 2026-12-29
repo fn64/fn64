@@ -152,6 +152,7 @@ pub(super) fn draw_quick_drawer(
                 );
             }
             QuickSubview::Display => {
+                draw_solo_screen(ui, snapshot, commands);
                 draw_visuals_display_controls(ui, snapshot, commands);
             }
             QuickSubview::ControllersAndPaks => {
@@ -1313,6 +1314,24 @@ fn section(ui: &mut Ui, label: &str) {
 fn draw_visuals_tab(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec<CouchCommand>) {
     draw_visuals_display_controls(ui, snapshot, commands);
     draw_textures_section(ui, snapshot, commands);
+}
+
+fn draw_solo_screen(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec<CouchCommand>) {
+    section(ui, "SOLO SCREEN");
+    let crop = snapshot.visuals.solo_screen_crop;
+    let mut enabled = crop != crate::settings::SoloScreenCrop::Off;
+    if ui.checkbox(&mut enabled, "Solo screen (F7)").changed() {
+        commands.push(CouchCommand::ToggleSoloScreenCrop);
+    }
+    egui::ComboBox::from_id_salt("solo-screen-crop")
+        .selected_text(crop.label())
+        .show_ui(ui, |ui| {
+            for mode in crate::settings::SoloScreenCrop::ALL {
+                if ui.selectable_label(mode == crop, mode.label()).clicked() {
+                    commands.push(CouchCommand::SetSoloScreenCrop(mode));
+                }
+            }
+        });
 }
 
 fn draw_visuals_display_controls(

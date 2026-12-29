@@ -235,35 +235,7 @@ pub fn presentation_viewport(
     surface_size: (u32, u32),
     shape: PresentationFrameShape,
 ) -> PresentationViewport {
-    let (surface_width, surface_height) = (surface_size.0.max(1), surface_size.1.max(1));
-    if shape == PresentationFrameShape::Stretch {
-        return PresentationViewport {
-            x: 0,
-            y: 0,
-            width: surface_width,
-            height: surface_height,
-        };
-    }
-
-    let (n, d) = match shape {
-        PresentationFrameShape::Widescreen => (16u64, 9u64),
-        PresentationFrameShape::Ultrawide => (21u64, 9u64),
-        PresentationFrameShape::Original => (4u64, 3u64),
-        PresentationFrameShape::Stretch => unreachable!("handled above"),
-    };
-    let (sw, sh) = (u64::from(surface_width), u64::from(surface_height));
-    let (width, height) = if sw * d >= sh * n {
-        ((sh * n / d) as u32, surface_height)
-    } else {
-        (surface_width, (sw * d / n) as u32)
-    };
-    let height = height.max(1);
-    PresentationViewport {
-        x: (surface_width - width) / 2,
-        y: (surface_height - height) / 2,
-        width: width.max(1),
-        height,
-    }
+    presentation_viewport_for_config(surface_size, (1, 1), shape, false)
 }
 
 /// Derive host composition bounds with optional integer vertical scaling.
@@ -285,13 +257,36 @@ pub fn presentation_viewport_for_config(
     shape: PresentationFrameShape,
     integer_scale: bool,
 ) -> PresentationViewport {
-    if !integer_scale {
-        return presentation_viewport(surface_size, shape);
-    }
-    let (surface_width, surface_height) = (surface_size.0.max(1), surface_size.1.max(1));
-    let (src_width, src_height) = (source_size.0.max(1), source_size.1.max(1));
+    presentation_viewport_for_crop(
+        surface_size,
+        source_size,
+        shape,
+        integer_scale,
+        Default::default(),
+    )
+}
 
+/// Fit the selected texel rectangle using the original display pixel aspect.
+pub fn presentation_viewport_for_crop(
+    surface_size: (u32, u32),
+    source_size: (u32, u32),
+    shape: PresentationFrameShape,
+    integer_scale: bool,
+    crop: crate::CropSettings,
+) -> PresentationViewport {
+    let (surface_width, surface_height) = (surface_size.0.max(1), surface_size.1.max(1));
+    let (w, h) = (source_size.0.max(1), source_size.1.max(1));
+    let [l, t, r, b] = crop.bounds((w, h));
+    let (src_width, src_height) = (r - l, b - t);
     if shape == PresentationFrameShape::Stretch {
+        if !integer_scale {
+            return PresentationViewport {
+                x: 0,
+                y: 0,
+                width: surface_width,
+                height: surface_height,
+            };
+        }
         let width = if surface_width >= src_width {
             (surface_width / src_width) * src_width
         } else {
@@ -316,25 +311,48 @@ pub fn presentation_viewport_for_config(
         PresentationFrameShape::Original => (4u64, 3u64),
         PresentationFrameShape::Stretch => unreachable!("handled above"),
     };
-    let max_k = surface_height / src_height;
-    for k in (1..=max_k).rev() {
-        let height = k * src_height;
-        let width = ((u64::from(height) * n + d / 2) / d) as u32;
-        if width <= surface_width && height <= surface_height {
-            return PresentationViewport {
-                x: (surface_width - width) / 2,
-                y: (surface_height - height) / 2,
-                width: width.max(1),
-                height: height.max(1),
-            };
+    let (n, d) = if crop.mode == crate::SoloScreenCrop::Off {
+        (n, d)
+    } else {
+        (
+            n * u64::from(src_width) * u64::from(h),
+            d * u64::from(src_height) * u64::from(w),
+        )
+    };
+    if integer_scale {
+        let max_k = surface_height / src_height;
+        for k in (1..=max_k).rev() {
+            let height = k * src_height;
+            let width = ((u64::from(height) * n + d / 2) / d) as u32;
+            if width <= surface_width && height <= surface_height {
+                return PresentationViewport {
+                    x: (surface_width - width) / 2,
+                    y: (surface_height - height) / 2,
+                    width: width.max(1),
+                    height: height.max(1),
+                };
+            }
         }
     }
-    presentation_viewport(surface_size, shape)
+    let (sw, sh) = (u64::from(surface_width), u64::from(surface_height));
+    let (width, height) = if sw * d >= sh * n {
+        ((sh * n / d) as u32, surface_height)
+    } else {
+        (surface_width, (sw * d / n) as u32)
+    };
+    let height = height.max(1);
+    PresentationViewport {
+        x: (surface_width - width) / 2,
+        y: (surface_height - height) / 2,
+        width: width.max(1),
+        height,
+    }
 }
 
 /// Presentation-only post-processing settings consumed by [`PostProcessChain`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PostProcessConfig {
+    pub crop: crate::CropSettings,
     pub display_filter: PresentationDisplayFilter,
     pub anti_aliasing: PresentationAntiAliasing,
     pub vi_deblur: bool,
@@ -348,6 +366,7 @@ pub struct PostProcessConfig {
 impl Default for PostProcessConfig {
     fn default() -> Self {
         Self {
+            crop: Default::default(),
             display_filter: PresentationDisplayFilter::Sharp,
             anti_aliasing: PresentationAntiAliasing::Fxaa,
             vi_deblur: false,
@@ -426,6 +445,7 @@ pub const HDR_OVERLAY_TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PresentUniformKey {
+    bounds: [u16; 4],
     viewport: (u32, u32),
     smooth_filter: bool,
     output_encoding: PostOutputEncoding,
@@ -443,6 +463,7 @@ impl PresentUniformKey {
     ) -> Self {
         Self {
             viewport,
+            bounds: [0; 4],
             smooth_filter: filter == PresentationDisplayFilter::Smooth,
             output_encoding,
             hdr_peak_scale_bits: hdr_peak_scale.to_bits(),
@@ -452,6 +473,9 @@ impl PresentUniformKey {
 
     fn to_bytes(self) -> [u8; 32] {
         let mut bytes = [0u8; 32];
+        for (dst, value) in bytes[24..].as_chunks_mut::<2>().0.iter_mut().zip(self.bounds) {
+            dst.copy_from_slice(&value.to_le_bytes());
+        }
         bytes[0..4].copy_from_slice(&self.viewport.0.to_le_bytes());
         bytes[4..8].copy_from_slice(&self.viewport.1.to_le_bytes());
         bytes[8..12].copy_from_slice(&u32::from(self.smooth_filter).to_le_bytes());
@@ -633,6 +657,7 @@ pub struct PostProcessChain {
     queue: wgpu::Queue,
     source: wgpu::Texture,
     source_extent: wgpu::Extent3d,
+    crop_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     present_shader: wgpu::ShaderModule,
     present_bgl: wgpu::BindGroupLayout,
     present_pipeline_layout: wgpu::PipelineLayout,
@@ -656,9 +681,9 @@ pub struct PostProcessChain {
     /// Linear-light `Rgba16Float` present pipeline used as input to the
     /// remaster lighting or CRT passes.
     crt_stage_present_pipeline: Option<wgpu::RenderPipeline>,
-    vi_deblur: Option<FieldPassPipeline>,
-    deband: Option<FieldPassPipeline>,
-    fxaa: Option<FieldPassPipeline>,
+    vi_deblur: [Option<FieldPassPipeline>; 2],
+    fxaa: [Option<FieldPassPipeline>; 2],
+    deband: [Option<FieldPassPipeline>; 2],
     field_ping_pong: Option<FieldPingPong>,
     remaster_bloom: Option<RemasterBloomPipelines>,
     remaster_shader: Option<wgpu::ShaderModule>,
@@ -811,6 +836,7 @@ impl PostProcessChain {
             queue: queue.clone(),
             source: source.clone(),
             source_extent: source.size(),
+            crop_pipelines: Vec::new(),
             present_shader,
             present_bgl,
             present_pipeline_layout,
@@ -830,9 +856,9 @@ impl PostProcessChain {
             },
             alt_output: None,
             crt_stage_present_pipeline: None,
-            vi_deblur: None,
-            deband: None,
-            fxaa: None,
+            vi_deblur: [None, None],
+            fxaa: [None, None],
+            deband: [None, None],
             field_ping_pong: None,
             remaster_bloom: None,
             remaster_shader: None,
@@ -1054,38 +1080,74 @@ impl PostProcessChain {
         let vp_w = viewport.width.max(1);
         let vp_h = viewport.height.max(1);
         let mut current_slot: Option<usize> = None;
+        let mut key = PresentUniformKey::new(
+            (vp_w, vp_h),
+            config.display_filter,
+            if present_to_intermediate {
+                PostOutputEncoding::SdrSrgb
+            } else {
+                plan.output_encoding
+            },
+            if present_to_intermediate { 1.0 } else { self.hdr_peak_scale },
+            self.hdr_sdr_white_nits,
+        );
+        let mut scan_height = self.source_extent.height;
+        let mut crop_pipeline = None;
+        if config.crop.mode != crate::SoloScreenCrop::Off {
+            let bounds = config
+                .crop
+                .bounds((self.source_extent.width, self.source_extent.height));
+            scan_height = bounds[3] - bounds[1];
+            // Reuse the original uniform padding. Host texture limits fit in 16 bits.
+            key.bounds = bounds
+                .map(|edge| u16::try_from(edge).expect("crop exceeds 16-bit texture coordinates"));
+            let format = if present_to_intermediate {
+                wgpu::TextureFormat::Rgba16Float
+            } else {
+                target_format
+            };
+            crop_pipeline = Some(self.crop_pipeline(format));
+        }
 
+        let (buffer, written) = if present_to_intermediate {
+            &mut self.crt_stage_present_params[filter_slot]
+        } else {
+            &mut self.present_params[filter_slot]
+        };
+        if *written != Some(key) {
+            self.queue.write_buffer(buffer, 0, &key.to_bytes());
+            *written = Some(key);
+        }
+        let crop_inputs = crop_pipeline.as_ref().map(|_| (filter_slot, present_to_intermediate));
         for pass_kind in plan.passes {
             match pass_kind {
                 PostPassKind::ViDeblur => {
-                    current_slot =
-                        Some(self.run_field_pass(encoder, FieldPassKind::ViDeblur, current_slot));
+                    current_slot = Some(self.run_field_pass(
+                        encoder,
+                        FieldPassKind::ViDeblur,
+                        current_slot,
+                        crop_inputs,
+                    ));
                 }
                 PostPassKind::Deband => {
                     current_slot =
-                        Some(self.run_field_pass(encoder, FieldPassKind::Deband, current_slot));
+                        Some(self.run_field_pass(encoder, FieldPassKind::Deband, current_slot, crop_inputs));
                 }
                 PostPassKind::Fxaa => {
-                    current_slot =
-                        Some(self.run_field_pass(encoder, FieldPassKind::Fxaa, current_slot));
+                    current_slot = Some(self.run_field_pass(
+                        encoder,
+                        FieldPassKind::Fxaa,
+                        current_slot,
+                        crop_inputs,
+                    ));
                 }
                 PostPassKind::Present if !present_to_intermediate => {
                     // Direct path: Present writes straight to `target` with `plan.output_encoding`.
                     let present_bg = self.field_output_present_bg(current_slot, filter_slot, false);
-                    let key = PresentUniformKey::new(
-                        (vp_w, vp_h),
-                        config.display_filter,
-                        plan.output_encoding,
-                        self.hdr_peak_scale,
-                        self.hdr_sdr_white_nits,
-                    );
-                    let (buffer, written) = &mut self.present_params[filter_slot];
-                    if *written != Some(key) {
-                        self.queue.write_buffer(buffer, 0, &key.to_bytes());
-                        *written = Some(key);
-                    }
                     self.ensure_output_pipelines(target_format, false, false);
-                    let pipeline = self.output_present_pipeline(target_format);
+                    let pipeline = crop_pipeline
+                        .as_ref()
+                        .unwrap_or_else(|| self.output_present_pipeline(target_format));
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("fn64 post-process present pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1134,21 +1196,9 @@ impl PostProcessChain {
                             .clone()
                     };
                     let present_bg = self.field_output_present_bg(current_slot, filter_slot, true);
-                    let present_key = PresentUniformKey::new(
-                        (vp_w, vp_h),
-                        config.display_filter,
-                        PostOutputEncoding::SdrSrgb,
-                        1.0,
-                        self.hdr_sdr_white_nits,
-                    );
-                    let (pbuf, pwritten) = &mut self.crt_stage_present_params[filter_slot];
-                    if *pwritten != Some(present_key) {
-                        self.queue.write_buffer(pbuf, 0, &present_key.to_bytes());
-                        *pwritten = Some(present_key);
-                    }
-                    let crt_stage_pipeline = self
-                        .crt_stage_present_pipeline
+                    let crt_stage_pipeline = crop_pipeline
                         .as_ref()
+                        .or(self.crt_stage_present_pipeline.as_ref())
                         .expect("crt_stage_present_pipeline ensured");
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("fn64 post-process present-to-intermediate pass"),
@@ -1350,7 +1400,7 @@ impl PostProcessChain {
                     }
                 }
                 PostPassKind::Crt => {
-                    let scanlines = effective_crt_scanlines(self.source_extent.height, vp_h);
+                    let scanlines = effective_crt_scanlines(scan_height, vp_h);
                     let crt_key = CrtUniformKey::new(
                         (vp_w, vp_h),
                         scanlines,
@@ -1440,6 +1490,7 @@ impl PostProcessChain {
         encoder: &mut wgpu::CommandEncoder,
         kind: FieldPassKind,
         input_slot: Option<usize>,
+        crop_inputs: Option<(usize, bool)>,
     ) -> usize {
         let output_slot = match input_slot {
             None => 0,
@@ -1449,7 +1500,8 @@ impl PostProcessChain {
         let format = self.source.format();
         let extent = self.source_extent;
 
-        self.ensure_field_pass_pipeline(kind, format);
+        let cropped = crop_inputs.is_some();
+        self.ensure_field_pass_pipeline(kind, format, cropped);
         self.ensure_field_ping_pong_slot(extent, format, output_slot);
 
         let input_bg = match input_slot {
@@ -1465,10 +1517,19 @@ impl PostProcessChain {
                     .field_input_bg
             }
         };
+        let crop_bg =
+            crop_inputs.map(|(filter, crt)| self.field_output_present_bg(input_slot, filter, crt));
+        let input_bg = crop_bg.as_ref().unwrap_or(input_bg);
         let pass_pipeline = match kind {
-            FieldPassKind::ViDeblur => self.vi_deblur.as_ref().expect("vi_deblur pipeline"),
-            FieldPassKind::Deband => self.deband.as_ref().expect("deband pipeline"),
-            FieldPassKind::Fxaa => self.fxaa.as_ref().expect("fxaa pipeline"),
+            FieldPassKind::ViDeblur => self.vi_deblur[usize::from(cropped)]
+                .as_ref()
+                .expect("vi_deblur pipeline"),
+            FieldPassKind::Fxaa => self.fxaa[usize::from(cropped)]
+                .as_ref()
+                .expect("fxaa pipeline"),
+            FieldPassKind::Deband => self.deband[usize::from(cropped)]
+                .as_ref()
+                .expect("deband pipeline"),
         };
         let output_view = &self
             .field_ping_pong
@@ -1501,11 +1562,16 @@ impl PostProcessChain {
         output_slot
     }
 
-    fn ensure_field_pass_pipeline(&mut self, kind: FieldPassKind, format: wgpu::TextureFormat) {
+    fn ensure_field_pass_pipeline(
+        &mut self,
+        kind: FieldPassKind,
+        format: wgpu::TextureFormat,
+        cropped: bool,
+    ) {
         let slot = match kind {
-            FieldPassKind::ViDeblur => &mut self.vi_deblur,
-            FieldPassKind::Deband => &mut self.deband,
-            FieldPassKind::Fxaa => &mut self.fxaa,
+            FieldPassKind::ViDeblur => &mut self.vi_deblur[usize::from(cropped)],
+            FieldPassKind::Fxaa => &mut self.fxaa[usize::from(cropped)],
+            FieldPassKind::Deband => &mut self.deband[usize::from(cropped)],
         };
         if slot.as_ref().is_some_and(|p| p.format == format) {
             return;
@@ -1520,7 +1586,11 @@ impl PostProcessChain {
             .device
             .recorded_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(kind.pipeline_label()),
-                layout: Some(&self.field_pipeline_layout),
+                layout: Some(if cropped {
+                    &self.present_pipeline_layout
+                } else {
+                    &self.field_pipeline_layout
+                }),
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_main"),
@@ -1532,7 +1602,7 @@ impl PostProcessChain {
                 multisample: wgpu::MultisampleState::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: Some("fs_main"),
+                    entry_point: Some(if cropped { "fs_crop" } else { "fs_main" }),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
@@ -2237,12 +2307,39 @@ impl PostProcessChain {
         }
     }
 
+    fn crop_pipeline(&mut self, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+        if let Some((_, pipeline)) = self.crop_pipelines.iter().find(|(f, _)| *f == format) {
+            return pipeline.clone();
+        }
+        let pipeline = Self::build_fullscreen_entry(
+            &self.device,
+            "fn64 solo screen present",
+            &self.present_pipeline_layout,
+            &self.present_shader,
+            format,
+            "fs_crop",
+        );
+        self.crop_pipelines.push((format, pipeline.clone()));
+        pipeline
+    }
+
     fn build_fullscreen_pipeline(
         device: &wgpu::Device,
         label: &str,
         layout: &wgpu::PipelineLayout,
         shader: &wgpu::ShaderModule,
         format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        Self::build_fullscreen_entry(device, label, layout, shader, format, "fs_main")
+    }
+
+    fn build_fullscreen_entry(
+        device: &wgpu::Device,
+        label: &str,
+        layout: &wgpu::PipelineLayout,
+        shader: &wgpu::ShaderModule,
+        format: wgpu::TextureFormat,
+        entry: &str,
     ) -> wgpu::RenderPipeline {
         device.recorded_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
@@ -2258,7 +2355,7 @@ impl PostProcessChain {
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: shader,
-                entry_point: Some("fs_main"),
+                entry_point: Some(entry),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
@@ -2452,6 +2549,7 @@ mod tests {
         );
 
         let full = PostProcessConfig {
+            crop: Default::default(),
             display_filter: PresentationDisplayFilter::Smooth,
             anti_aliasing: PresentationAntiAliasing::Fxaa,
             vi_deblur: true,
@@ -2616,6 +2714,26 @@ mod tests {
     }
 
     #[test]
+    fn crop_viewport_preserves_split_aspect_and_fill() {
+        use crate::SoloScreenCrop::*;
+        use PresentationFrameShape::*;
+        let fit = |mode, shape, integer| {
+            let vp = presentation_viewport_for_crop(
+                (1280, 960),
+                (320, 240),
+                shape,
+                integer,
+                crate::CropSettings { mode, inset_px: 0 },
+            );
+            (vp.width, vp.height)
+        };
+        assert_eq!(fit(QuadP2, Original, false), (1280, 960));
+        assert_eq!(fit(Split2pBottom, Original, true), (1280, 480));
+        assert_eq!(fit(Split2pRight, Original, false), (640, 960));
+        assert_eq!(fit(Split2pRight, Stretch, false), (1280, 960));
+    }
+
+    #[test]
     fn effective_crt_scanlines_keeps_high_res_fields_in_crt_band() {
         assert_eq!(effective_crt_scanlines(240, 1080), 240);
         assert_eq!(effective_crt_scanlines(237, 948), 237);
@@ -2674,6 +2792,10 @@ mod gpu_tests {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
             .expect("host graphics adapter");
+        eprintln!(
+            "Presentation test adapter: {:?}",
+            adapter.get_info().backend
+        );
         let poll_timeout = crate::device::adapter_selection::poll_timeout_for_device_type(
             adapter.get_info().device_type,
         );
@@ -2777,6 +2899,35 @@ mod gpu_tests {
         data.chunks_exact(pitch as usize)
             .flat_map(|row| row[..target.0 as usize * 4].to_vec())
             .collect()
+    }
+
+    #[test]
+    fn crop_preserves_off_and_isolates_every_quadrant() {
+        use crate::SoloScreenCrop::*;
+        let colors = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 0, 255],
+        ];
+        let pixels: Vec<u8> = (0..64)
+            .flat_map(|i| colors[(i / 32) * 2 + (i % 8) / 4])
+            .collect();
+        let mut config = PostProcessConfig {
+            anti_aliasing: PresentationAntiAliasing::Off,
+            ..Default::default()
+        };
+        assert_eq!(render_chain_rgba8((8, 8, &pixels), (8, 8), config), pixels);
+        config.display_filter = PresentationDisplayFilter::Smooth;
+        config.anti_aliasing = PresentationAntiAliasing::Fxaa;
+        config.vi_deblur = true;
+        for (mode, color) in [QuadP1, QuadP2, QuadP3, QuadP4].into_iter().zip(colors) {
+            config.crop.mode = mode;
+            assert_eq!(
+                render_chain_rgba8((8, 8, &pixels), (32, 24), config),
+                color.repeat(32 * 24)
+            );
+        }
     }
 
     #[test]
@@ -2997,6 +3148,7 @@ mod gpu_tests {
             mapped_at_creation: false,
         });
         let full_cfg = PostProcessConfig {
+            crop: Default::default(),
             display_filter: PresentationDisplayFilter::Smooth,
             anti_aliasing: PresentationAntiAliasing::Fxaa,
             vi_deblur: true,

@@ -482,6 +482,8 @@ pub fn run(knobs: &crate::cli::Knobs) {
                 profile.is_isolated().then(|| profile.config_dir()).flatten(),
                 None,
             );
+            video.solo_screen_crop_override = knobs.video.solo_screen_crop;
+            video.crop_inset_px_override = knobs.video.crop_inset_px;
             video.hud_override = knobs.video.hud;
             video.input_overlay_override = knobs.video.input_overlay;
             video
@@ -497,6 +499,8 @@ pub fn run(knobs: &crate::cli::Knobs) {
                 anti_aliasing_override: knobs.video.anti_aliasing,
                 vi_deblur_override: knobs.video.vi_deblur,
                 crt_override: knobs.video.crt,
+                solo_screen_crop_override: knobs.video.solo_screen_crop,
+                crop_inset_px_override: knobs.video.crop_inset_px,
                 integer_scale_override: knobs.video.integer_scale,
                 hdr_override: knobs.video.hdr,
                 remaster_lighting_override: knobs.video.remaster_lighting,

@@ -38,8 +38,7 @@ struct PresentParams {
     hdr_peak_scale: f32,
     // Reference SDR white in nits for PQ (ITU-R BT.2408 default = 203.0).
     hdr_sdr_white_nits: f32,
-    _pad0: u32,
-    _pad1: u32,
+    bounds: vec2<u32>,
 }
 
 @group(0) @binding(0) var frame: texture_2d<f32>;
@@ -185,9 +184,19 @@ fn encode_output(color: vec4<f32>) -> vec4<f32> {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let size = vec2<i32>(textureDimensions(frame));
+    return sample_region(input.uv, vec2<i32>(0), vec2<i32>(textureDimensions(frame)));
+}
+
+@fragment
+fn fs_crop(input: VertexOutput) -> @location(0) vec4<f32> {
+    let packed = params.bounds;
+    let bounds = vec4<i32>(vec4<u32>(packed & vec2<u32>(65535u), packed >> vec2<u32>(16u)).xzyw);
+    return sample_region(input.uv, bounds.xy, bounds.zw - bounds.xy);
+}
+
+fn sample_region(uv: vec2<f32>, origin: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
     let destination = vec2<f32>(max(params.viewport, vec2<u32>(1u)));
-    let index = floor(input.uv * destination);
+    let index = floor(uv * destination);
     let x = make_axis(index.x, size.x, destination.x);
     let y = make_axis(index.y, size.y, destination.y);
     var color = vec4<f32>(0.0);
@@ -196,7 +205,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         let ty = axis_texel(y, j, size.y);
         for (var i = 0; i < x.count; i++) {
             let tx = axis_texel(x, i, size.x);
-            color += textureLoad(frame, vec2<i32>(tx, ty), 0) * (axis_weight(x, i) * wy);
+            color += textureLoad(frame, origin + vec2<i32>(tx, ty), 0) * (axis_weight(x, i) * wy);
         }
     }
     return encode_output(color);

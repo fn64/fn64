@@ -1916,6 +1916,8 @@ mod game {
             video.anti_aliasing_override = session_video.anti_aliasing;
             video.vi_deblur_override = session_video.vi_deblur;
             video.crt_override = session_video.crt;
+            video.solo_screen_crop_override = session_video.solo_screen_crop;
+            video.crop_inset_px_override = session_video.crop_inset_px;
             video.integer_scale_override = session_video.integer_scale;
             video.hdr_override = session_video.hdr;
             video.remaster_lighting_override = session_video.remaster_lighting;

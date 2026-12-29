@@ -25,6 +25,10 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
 
 @group(0) @binding(0) var frame: texture_2d<f32>;
 
+// The final two words of PresentParams pack (left, top) and (right, bottom).
+@group(0) @binding(1) var<uniform> present: array<vec4<u32>, 2>;
+var<private> region: vec4<i32>;
+
 // Contrast gate: skip pixels whose local luma range is below
 // max(EDGE_MIN, EDGE_RELATIVE * local maximum).
 const EDGE_RELATIVE: f32 = 0.125;
@@ -33,8 +37,7 @@ const SUBPIXEL: f32 = 0.75;
 const SEARCH_STEPS: i32 = 8;
 
 fn load(p: vec2<i32>) -> vec4<f32> {
-    let size = vec2<i32>(textureDimensions(frame));
-    return textureLoad(frame, clamp(p, vec2<i32>(0), size - 1), 0);
+    return textureLoad(frame, clamp(p, region.xy, region.zw - 1), 0);
 }
 
 fn luma(color: vec4<f32>) -> f32 {
@@ -62,6 +65,18 @@ fn search_step(i: i32) -> f32 {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    region = vec4<i32>(0, 0, vec2<i32>(textureDimensions(frame)));
+    return filter_field(input);
+}
+
+@fragment
+fn fs_crop(input: VertexOutput) -> @location(0) vec4<f32> {
+    let packed = present[1].zw;
+    region = vec4<i32>(vec4<u32>(packed & vec2<u32>(65535u), packed >> vec2<u32>(16u)).xzyw);
+    return filter_field(input);
+}
+
+fn filter_field(input: VertexOutput) -> vec4<f32> {
     let p = vec2<i32>(floor(input.position.xy));
     let center = load(p);
     let m = luma(center);

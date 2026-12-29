@@ -767,6 +767,7 @@ pub struct LocalTextures<'a> {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VisualsState {
+    pub solo_screen_crop: crate::settings::SoloScreenCrop,
     pub resolution: InternalResolution,
     /// Resolved scale factor (`1`, `2`, `4`) when `resolution == Auto`.
     pub resolved_scale: Option<u32>,
@@ -1158,6 +1159,8 @@ pub enum CouchCommand {
     SetResolution(InternalResolution),
     SetAspect(GameAspect),
     SetFilter(ViewFilter),
+    SetSoloScreenCrop(crate::settings::SoloScreenCrop),
+    ToggleSoloScreenCrop,
     SetVsync(bool),
     SetSmoothMotion(bool),
     SetLatencyPreset(LatencyPresetChoice),

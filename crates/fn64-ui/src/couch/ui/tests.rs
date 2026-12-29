@@ -2165,6 +2165,25 @@ fn home_mod_profile_preview_renders_and_emits_approval_unmodified_and_dismiss() 
 }
 
 #[test]
+fn quick_drawer_crop_toggle_works_in_match() {
+    let mut ui = CouchUi::new();
+    ui.set_drawer_open(false);
+    ui.set_quick_drawer_open(true);
+    let snapshot = GameSnapshot {
+        in_match: true,
+        ..game()
+    };
+    let frame = game_frame(&mut ui, &snapshot);
+    click(&mut ui, &frame, "4:3 · Clean ›");
+    let display = game_frame(&mut ui, &snapshot);
+    click(&mut ui, &display, "Solo screen (F7)");
+    assert_eq!(
+        game_frame(&mut ui, &snapshot).commands,
+        [CouchCommand::ToggleSoloScreenCrop]
+    );
+}
+
+#[test]
 fn floating_f1_quick_drawer_works_and_coexists_cleanly_with_tab_docked_chat() {
     use crate::couch::{
         InternalResolution, LatencyPresetChoice, LatencyState, PresentModeOption, UiScaleMode,

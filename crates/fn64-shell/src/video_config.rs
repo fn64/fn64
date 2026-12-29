@@ -14,6 +14,7 @@
 //! not a geometry-derived crop. `overscan=0` presents the raw full scanout.
 
 mod presets;
+use fn64_ui::settings::SoloScreenCrop;
 pub use presets::PresetHistory;
 
 use serde::{Deserialize, Serialize};
@@ -603,6 +604,16 @@ impl FrameRateTarget {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VideoConfig {
+    pub solo_screen_crop: SoloScreenCrop,
+    pub crop_inset_px: u32,
+    #[serde(skip)]
+    pub solo_screen_crop_override: Option<SoloScreenCrop>,
+    #[serde(skip)]
+    pub crop_inset_px_override: Option<u32>,
+    #[serde(skip)]
+    pub auto_crop: fn64_render_wgpu::SoloScreenCrop,
+    #[serde(skip)]
+    pub previous_crop: Option<SoloScreenCrop>,
     /// Columns cropped from the right edge on present. `0` = full raw scanout
     /// (the stale overscan column shows); `N` = crop N columns so the
     /// uncovered overscan isn't displayed. Display-time only: guest RDRAM and
@@ -735,6 +746,12 @@ impl Default for VideoConfig {
     fn default() -> Self {
         VideoConfig {
             overscan: DEFAULT_OVERSCAN,
+            solo_screen_crop: SoloScreenCrop::Off,
+            crop_inset_px: 0,
+            solo_screen_crop_override: None,
+            crop_inset_px_override: None,
+            auto_crop: Default::default(),
+            previous_crop: None,
             saved_overscan: None,
             zoom_fill: false,
             widescreen_mode: WidescreenMode::Classic,
@@ -1106,6 +1123,56 @@ impl VideoConfig {
         }
     }
 
+    pub fn effective_solo_screen_crop(&self) -> SoloScreenCrop {
+        self.solo_screen_crop_override
+            .unwrap_or(self.solo_screen_crop)
+    }
+
+    pub fn set_solo_screen_crop(&mut self, mode: SoloScreenCrop) {
+        let current = self.effective_solo_screen_crop();
+        if current != SoloScreenCrop::Off {
+            self.previous_crop = Some(current);
+        }
+        self.solo_screen_crop_override = None;
+        self.solo_screen_crop = mode;
+    }
+
+    pub fn toggle_solo_screen_crop(&mut self) {
+        let mode = if self.effective_solo_screen_crop() == SoloScreenCrop::Off {
+            self.previous_crop.unwrap_or(
+                if self.auto_crop == fn64_render_wgpu::SoloScreenCrop::Off {
+                    SoloScreenCrop::QuadP1
+                } else {
+                    SoloScreenCrop::Auto
+                },
+            )
+        } else {
+            SoloScreenCrop::Off
+        };
+        self.set_solo_screen_crop(mode);
+    }
+
+    pub fn crop_settings(&self) -> fn64_render_wgpu::CropSettings {
+        use fn64_render_wgpu::SoloScreenCrop as Crop;
+        use SoloScreenCrop::*;
+        let mode = match self.effective_solo_screen_crop() {
+            Off => Crop::Off,
+            Auto => self.auto_crop,
+            QuadP1 => Crop::QuadP1,
+            QuadP2 => Crop::QuadP2,
+            QuadP3 => Crop::QuadP3,
+            QuadP4 => Crop::QuadP4,
+            Split2pTop => Crop::Split2pTop,
+            Split2pBottom => Crop::Split2pBottom,
+            Split2pLeft => Crop::Split2pLeft,
+            Split2pRight => Crop::Split2pRight,
+        };
+        fn64_render_wgpu::CropSettings {
+            mode,
+            inset_px: self.crop_inset_px_override.unwrap_or(self.crop_inset_px),
+        }
+    }
+
     pub fn post_process_config(&self) -> fn64_render_wgpu::PostProcessConfig {
         // Run at most one VI de-blur mechanism and never sharpen 2x/4x
         // MSAA-resolved edges: under `WgpuBackend` (`geometry_control` set), its
@@ -1117,6 +1184,7 @@ impl VideoConfig {
             && self.geometry_control.is_none()
             && self.staged_render_scale <= 1;
         fn64_render_wgpu::PostProcessConfig {
+            crop: self.crop_settings(),
             display_filter: self.display_filter.presentation(),
             anti_aliasing: self.effective_anti_aliasing().presentation(),
             vi_deblur: wgsl_vi_deblur,
@@ -1232,6 +1300,8 @@ impl VideoConfig {
                         if let Some(overscan) = file.video.overscan {
                             config.overscan = overscan;
                         }
+                        config.solo_screen_crop = file.video.solo_screen_crop.unwrap_or_default();
+                        config.crop_inset_px = file.video.crop_inset_px.unwrap_or_default();
                         if let Some(zoom_fill) = file.video.zoom_fill {
                             config.zoom_fill = zoom_fill;
                         }
@@ -1383,6 +1453,14 @@ impl VideoConfig {
         video_table.insert(
             "overscan".into(),
             toml::Value::Integer(i64::from(saved_overscan)),
+        );
+        video_table.insert(
+            "solo-screen-crop".into(),
+            toml::Value::String(self.solo_screen_crop.key().into()),
+        );
+        video_table.insert(
+            "crop-inset-px".into(),
+            toml::Value::Integer(self.crop_inset_px.into()),
         );
         video_table.insert("zoom-fill".into(), toml::Value::Boolean(self.zoom_fill));
         video_table.insert(
@@ -1643,9 +1721,29 @@ mod tests {
     }
 
     #[test]
+    fn crop_profile_keeps_session_overrides_out_of_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut video = VideoConfig::load_in(Some(dir.path()), None);
+        video.set_solo_screen_crop(SoloScreenCrop::QuadP3);
+        video.crop_inset_px = 2;
+        video.solo_screen_crop_override = Some(SoloScreenCrop::Split2pLeft);
+        video.crop_inset_px_override = Some(8);
+        video.save();
+        let back = VideoConfig::load_in(Some(dir.path()), None);
+        assert_eq!(back.effective_solo_screen_crop(), SoloScreenCrop::QuadP3);
+        assert_eq!(back.crop_settings().inset_px, 2);
+    }
+
+    #[test]
     fn roundtrips_through_toml() {
         let c = VideoConfig {
             overscan: 4,
+            solo_screen_crop: SoloScreenCrop::Off,
+            crop_inset_px: 0,
+            solo_screen_crop_override: None,
+            crop_inset_px_override: None,
+            auto_crop: Default::default(),
+            previous_crop: None,
             saved_overscan: None,
             zoom_fill: true,
             widescreen_mode: WidescreenMode::Ultra21x9,

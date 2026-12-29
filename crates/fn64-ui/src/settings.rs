@@ -292,6 +292,88 @@ impl SettingDecl {
     }
 }
 
+/// Host display choice. Only the shell resolves Auto against the room view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "&'static str")]
+pub enum SoloScreenCrop {
+    #[default]
+    Off,
+    Auto,
+    QuadP1,
+    QuadP2,
+    QuadP3,
+    QuadP4,
+    Split2pTop,
+    Split2pBottom,
+    Split2pLeft,
+    Split2pRight,
+}
+
+impl SoloScreenCrop {
+    pub const ALL: [Self; 10] = [
+        Self::Off,
+        Self::Auto,
+        Self::QuadP1,
+        Self::QuadP2,
+        Self::QuadP3,
+        Self::QuadP4,
+        Self::Split2pTop,
+        Self::Split2pBottom,
+        Self::Split2pLeft,
+        Self::Split2pRight,
+    ];
+
+    pub fn key(self) -> &'static str {
+        CROP_VARIANTS[self as usize].0
+    }
+
+    pub fn label(self) -> &'static str {
+        CROP_VARIANTS[self as usize].1
+    }
+}
+
+impl From<SoloScreenCrop> for &'static str {
+    fn from(value: SoloScreenCrop) -> Self {
+        value.key()
+    }
+}
+
+impl TryFrom<String> for SoloScreenCrop {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.key() == value)
+            .ok_or("expected off, auto, p1 through p4, or 2p-top/bottom/left/right")
+    }
+}
+
+const CROP_VARIANTS: &[(&str, &str)] = &[
+    ("off", "Off"),
+    ("auto", "Auto (My Seat)"),
+    ("p1", "P1 · top left"),
+    ("p2", "P2 · top right"),
+    ("p3", "P3 · bottom left"),
+    ("p4", "P4 · bottom right"),
+    ("2p-top", "2P · top"),
+    ("2p-bottom", "2P · bottom"),
+    ("2p-left", "2P · left"),
+    ("2p-right", "2P · right"),
+];
+
+pub const SOLO_SCREEN_CROP_SETTING: SettingDecl = SettingDecl {
+    key: "solo-screen-crop",
+    label: "Solo screen",
+    description: "Show only one split-screen view on this display.",
+    scope: SettingScope::Presentation,
+    requires_restart: false,
+    kind: SettingKind::Enum {
+        variants: CROP_VARIANTS,
+    },
+    default: SettingDefault::Enum("off"),
+};
+
 /// Canonical [`SettingDecl`] for the Presentation-only host display frame-rate
 /// target (`Native`, `30 Hz`, `60 Hz`, `120 Hz`).
 ///
@@ -603,6 +685,23 @@ mod tests {
             default: SettingDefault::Enum("a"),
         };
         bad.validate_schema();
+    }
+
+    #[test]
+    fn crop_is_live_and_excluded_from_simulation_digest() {
+        let crop = SOLO_SCREEN_CROP_SETTING;
+        crop.validate_schema();
+        assert_eq!(crop.scope, SettingScope::Presentation);
+        assert!(!crop.requires_restart);
+        let decls = [DECLS[0], crop];
+        let mut store = SettingStore::new();
+        let baseline = simulation_settings_digest(&decls, &store);
+        for mode in SoloScreenCrop::ALL {
+            store
+                .set(&crop, SettingValue::Enum(mode.key().into()))
+                .unwrap();
+            assert_eq!(simulation_settings_digest(&decls, &store), baseline);
+        }
     }
 
     #[test]

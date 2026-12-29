@@ -157,6 +157,8 @@ mod knobs;
 mod pipeline_timing;
 pub use pipeline_timing::pipeline_totals;
 pub mod post_process;
+mod solo_screen;
+pub use solo_screen::{CropSettings, SoloScreenCrop};
 mod production;
 mod raw_dpc;
 pub mod hle;

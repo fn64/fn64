@@ -230,6 +230,19 @@ geometry untouched),
 `--hdr off|auto`, and `--remaster-lighting off|subtle`, or the matching keys
 under `[video]` in `fn64.toml`.
 `--widescreen-mode classic|16:9|21:9` (or `[video] widescreen-mode = "classic" | "16:9" | "21:9"` in `fn64.toml`, also live-switchable from the Visuals drawer's **Aspect** control) enables presentation-only True Widescreen 3D on the HLE host HD path without modifying guest RDRAM, CPU/RSP state, save states, or netplay simulation digests. When `16:9` or `21:9` is active, genuine 3D perspective projections widen cleanly into the extended side regions using a `2×` minimum internal geometry scale, 2D HUD / `TextureRectangle` / `FillRectangle` / orthographic overlays stay unstretched and centered in the 4:3 safe region, and pure 2D/orthographic or LLE/raw-RDP scenes fall back gracefully to pillarboxed 4:3. Per-title camera profiles ignore `widescreen-mode` to prevent double-widening.
+For split-screen play, open **F1 → Display & Latency** and choose **Solo screen**.
+**F7** toggles the last selection during play. **Auto (My Seat)** follows the
+local room seat, using top/bottom for two players and quadrants in reading
+order for three or four. Without an assigned seat, Auto shows the full frame.
+Use the manual left/right choices for vertical splits. The crop affects only
+your display and stays available during online matches.
+
+Set `solo-screen-crop = "p2"` under `[video]` or pass `--solo-screen-crop p2`
+for one launch. Choices are `off` (default), `auto`, `p1`, `p2`, `p3`, `p4`,
+`2p-top`, `2p-bottom`, `2p-left`, and `2p-right`. To hide divider bars, set
+`crop-inset-px = 2` or pass `--crop-inset-px 2` to trim two source pixels
+from each edge (default zero). Fill stretches the selection. Other aspect
+settings preserve its proportions. Use `--print-config` to check overrides.
 
 `--frame-rate native|60hz|120hz` (or `[video] frame-rate`) configures the
 presentation-only `FrameRateTarget` transform-interpolation hook target in

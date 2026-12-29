@@ -209,11 +209,12 @@ pub fn presentation_viewport_for_video(
     source_size: (u32, u32),
     video: &VideoConfig,
 ) -> PresentationViewport {
-    fn64_render_wgpu::presentation_viewport_for_config(
+    fn64_render_wgpu::post_process::presentation_viewport_for_crop(
         surface_size,
         source_size,
         video.frame_shape().presentation(),
         video.effective_integer_scale(),
+        video.crop_settings(),
     )
 }
 
@@ -303,6 +304,7 @@ impl FramePresenter {
         anti_aliasing: AntiAliasing,
     ) {
         let config = fn64_render_wgpu::PostProcessConfig {
+            crop: Default::default(),
             display_filter: filter.presentation(),
             anti_aliasing: anti_aliasing.presentation(),
             vi_deblur: false,

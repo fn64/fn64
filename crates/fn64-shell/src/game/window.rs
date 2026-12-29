@@ -1711,6 +1711,16 @@ impl WindowApp {
                     self.invalidate_present_cache();
                 }
             }
+            CouchCommand::SetSoloScreenCrop(mode) => {
+                self.video.set_solo_screen_crop(mode);
+                self.video.save();
+                self.invalidate_present_cache();
+            }
+            CouchCommand::ToggleSoloScreenCrop => {
+                self.video.toggle_solo_screen_crop();
+                self.video.save();
+                self.invalidate_present_cache();
+            }
             CouchCommand::SetFilter(filter) => {
                 crate::couch_dock::apply_filter(&mut self.video, filter);
                 self.video.save();
@@ -2528,6 +2538,16 @@ impl WindowApp {
             }
             return;
         }
+        if code == KeyCode::F7
+            && !self.overlay.open
+            && crate::overlay::shortcut_unbound(&self.config, code)
+        {
+            if pressed {
+                self.apply_couch_command(CouchCommand::ToggleSoloScreenCrop);
+                self.request_redraw_if_visible();
+            }
+            return;
+        }
         if code == KeyCode::F6
             && !self.overlay.open
             && crate::overlay::shortcut_unbound(&self.config, code)
@@ -2674,7 +2694,9 @@ impl WindowApp {
         }
         // Chat and notices must show even while the game waits for a player.
         let dock = self.presenter.as_mut().and_then(Presenter::dock_mut);
-        if dock.is_some_and(CouchDock::take_room_change) {
+        if let Some(crop) = dock.and_then(|dock| dock.take_room_change().then(|| dock.auto_crop()))
+        {
+            self.video.auto_crop = crop;
             self.request_redraw_if_visible();
         }
         self.overlay.poll_gamepads(&mut self.gamepads);
@@ -3086,6 +3108,28 @@ fn apply_visual_preset_choice(
 
 #[cfg(test)]
 mod latency_and_auto_tests {
+    #[test]
+    fn crop_changes_only_the_window_presentation() {
+        use fn64_ui::settings::SoloScreenCrop;
+        let mut video = crate::video_config::VideoConfig::default();
+        let baseline = super::video_key(&video);
+        video.auto_crop = fn64_render_wgpu::SoloScreenCrop::Split2pBottom;
+        video.toggle_solo_screen_crop();
+        assert_eq!(video.effective_solo_screen_crop(), SoloScreenCrop::Auto);
+        assert_eq!(video.post_process_config().crop.mode, video.auto_crop);
+        for mode in SoloScreenCrop::ALL {
+            video.set_solo_screen_crop(mode);
+            assert_eq!(super::video_key(&video), baseline);
+        }
+        video.toggle_solo_screen_crop();
+        assert_eq!(video.effective_solo_screen_crop(), SoloScreenCrop::Off);
+        video.toggle_solo_screen_crop();
+        assert_eq!(
+            video.effective_solo_screen_crop(),
+            SoloScreenCrop::Split2pRight
+        );
+    }
+
     #[test]
     fn restore_preset_to_auto_recomputes_current_viewport_scale() {
         use crate::video_config::{PresetHistory, RenderResolution, ResolvedScale, VideoConfig};

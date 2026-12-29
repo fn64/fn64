@@ -252,7 +252,40 @@ pub struct CouchDock {
     preview: PreviewSampler,
 }
 
+fn crop_for_seat(seat: Option<usize>, players: usize) -> fn64_render_wgpu::SoloScreenCrop {
+    use fn64_render_wgpu::SoloScreenCrop::*;
+    match (seat, players) {
+        (Some(0), 2) => Split2pTop,
+        (Some(1), 2) => Split2pBottom,
+        (Some(0), 3..=4) => QuadP1,
+        (Some(1), 3..=4) => QuadP2,
+        (Some(2), 3..=4) => QuadP3,
+        (Some(3), 3..=4) => QuadP4,
+        _ => Off,
+    }
+}
+
 impl CouchDock {
+    pub fn auto_crop(&self) -> fn64_render_wgpu::SoloScreenCrop {
+        let Some(view) = self
+            .shown
+            .as_ref()
+            .filter(|view| view.status == RoomStatus::Open)
+        else {
+            return Default::default();
+        };
+        let seat = view
+            .member(view.me)
+            .and_then(|member| member.seat)
+            .map(|seat| seat.index());
+        let players = view
+            .members
+            .iter()
+            .filter(|member| member.seat.is_some())
+            .count();
+        crop_for_seat(seat, players)
+    }
+
     pub fn new(room: Option<RoomLinkClient>) -> Self {
         Self {
             ui: CouchUi::new(),
@@ -700,6 +733,7 @@ fn visuals(
         Some("Only V-Sync present modes are supported on this surface.")
     };
     VisualsState {
+        solo_screen_crop: video.effective_solo_screen_crop(),
         resolution: match video.game_resolution() {
             RenderResolution::Native => InternalResolution::Original,
             RenderResolution::Double => InternalResolution::Double,
@@ -892,6 +926,18 @@ mod tests {
         until_changed(&mut dock);
         assert!(!dock.in_room());
         assert!(!dock.send_to_room(&CouchCommand::SendChat("gg".into())));
+    }
+
+    #[test]
+    fn auto_crop_follows_seats_and_leaves_spectators_uncropped() {
+        use fn64_render_wgpu::SoloScreenCrop::*;
+        assert_eq!(crop_for_seat(Some(0), 2), Split2pTop);
+        assert_eq!(crop_for_seat(Some(1), 2), Split2pBottom);
+        for (seat, mode) in [QuadP1, QuadP2, QuadP3, QuadP4].into_iter().enumerate() {
+            assert_eq!(crop_for_seat(Some(seat), 4), mode);
+        }
+        assert_eq!(crop_for_seat(None, 4), Off);
+        assert_eq!(crop_for_seat(Some(0), 1), Off);
     }
 
     #[test]
