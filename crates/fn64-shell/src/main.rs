@@ -2037,10 +2037,6 @@ mod game {
                 session_video.overscan,
             );
             video.rom_sha = Some(identity.id().to_owned());
-            // With the Couch Drawer carrying telemetry, a saved HUD choice
-            // does not cover the game at launch.
-            #[cfg(not(fn64_game_linked))]
-            video.start_with_hud_hidden();
             crate::apply_launch_video_overrides(
                 &mut video,
                 &session_video,
@@ -7931,6 +7927,10 @@ pub(crate) fn apply_launch_video_overrides(
     in_online_room: bool,
 ) {
     video.hud_override = session_video.hud;
+    // With the Couch Drawer carrying telemetry, a saved HUD choice does not
+    // cover the game at launch unless explicitly requested via `--hud`.
+    #[cfg(not(fn64_game_linked))]
+    video.start_with_hud_hidden();
     video.instant_replay_override = session_video.instant_replay;
     video.input_overlay_override = session_video.input_overlay;
     video.resolution_override = session_video
@@ -7964,6 +7964,7 @@ pub(crate) fn apply_launch_video_overrides(
 /// interactive desktop play (never in netplay/rooms or scripted/replay/perf/
 /// capture measurement runs).
 #[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
+#[cfg_attr(fn64_game_linked, allow(dead_code))]
 pub(crate) fn should_autoload_offline_cheats(knobs: &crate::cli::Knobs) -> bool {
     knobs.netplay.is_none()
         && knobs.room_link.is_none()
@@ -8041,6 +8042,42 @@ mod launch_wiring_tests {
         );
         assert_eq!(video_off.game_resolution(), RenderResolution::Auto);
         assert_eq!(video_off.effective_solo_screen_crop(), SoloScreenCrop::Off);
+
+        // 4. Saved `hud = true` stays hidden at launch when `session_video.hud`
+        //    is None, while explicit `--hud` (`Some(true)`) shows the HUD.
+        #[cfg(not(fn64_game_linked))]
+        {
+            let mut saved_hud = VideoConfig {
+                hud: true,
+                persist: false,
+                ..VideoConfig::default()
+            };
+            let no_hud_knobs = base_knobs();
+            let session_no_hud =
+                no_hud_knobs.session_video_overrides_for_game(&"b".repeat(64), Some(dir.path()));
+            assert_eq!(session_no_hud.hud, None);
+            apply_launch_video_overrides(&mut saved_hud, &session_no_hud, false, true, false);
+            assert!(
+                !saved_hud.hud_visible(),
+                "saved hud=true must start hidden when --hud was not explicitly passed"
+            );
+
+            let mut explicit_hud = VideoConfig {
+                hud: true,
+                persist: false,
+                ..VideoConfig::default()
+            };
+            let mut with_hud_knobs = base_knobs();
+            with_hud_knobs.video_cli_overrides.hud = Some(true);
+            let session_with_hud =
+                with_hud_knobs.session_video_overrides_for_game(&"b".repeat(64), Some(dir.path()));
+            assert_eq!(session_with_hud.hud, Some(true));
+            apply_launch_video_overrides(&mut explicit_hud, &session_with_hud, false, true, false);
+            assert!(
+                explicit_hud.hud_visible(),
+                "explicit --hud (Some(true)) must remain visible at launch"
+            );
+        }
     }
 
     #[test]
