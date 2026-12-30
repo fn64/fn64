@@ -262,8 +262,7 @@ pub fn build_return_to_home_argv(
         ) && !crate::cli::is_room_deep_link_arg(arg)
     });
     if let Some(text) = notice.map(str::trim).filter(|text| !text.is_empty()) {
-        argv.push(OsString::from(HOME_NOTICE_FLAG));
-        argv.push(OsString::from(text));
+        argv.push(OsString::from(format!("{HOME_NOTICE_FLAG}={text}")));
     }
     argv
 }
@@ -1101,5 +1100,44 @@ mod tests {
         let parsed_next = crate::cli::Cli::parse_from(&next_game);
         assert_eq!(parsed_next.rom.as_deref(), Some(Path::new("/games/other.z64")));
         assert_eq!(parsed_next.home_notice, None);
+    }
+
+    #[test]
+    fn return_to_home_argv_clears_configured_rom_and_preserves_hyphen_leading_notice() {
+        use clap::Parser as _;
+        let notice = "-DEMO- stopped unexpectedly and returned to Home. Your library and saves are intact. (raw_mmio_read)";
+        let raw = os(&[
+            "/app/fn64",
+            "--profile-dir",
+            "/tmp/profile",
+            "--rom",
+            "/games/demo.z64",
+            "--players-game",
+        ]);
+        let argv = build_return_to_home_argv(&raw, Some(notice));
+        assert!(
+            argv.iter()
+                .any(|arg| arg == &OsString::from(format!("{HOME_NOTICE_FLAG}={notice}"))),
+            "expected single --home-notice=<text> argv element: {argv:?}"
+        );
+        let parsed = crate::cli::Cli::parse_from(&argv);
+        assert_eq!(parsed.home_notice.as_deref(), Some(notice));
+
+        let file: crate::cli::FileConfig = toml::from_str(
+            r#"
+rom = "/games/configured.z64"
+quick-launch = true
+mod-profile = "/mods/profile.toml"
+"#,
+        )
+        .expect("parse FileConfig");
+        let knobs = crate::cli::Knobs::resolve(parsed, Some(file), |key| match key {
+            "FN64_ROM" => Some("/games/env_fn64.z64".to_owned()),
+            "ROM" => Some("/games/env_rom.z64".to_owned()),
+            _ => None,
+        });
+        assert!(knobs.check_launch_mode().is_ok());
+        assert!(knobs.rom.is_none(), "Home return must not inherit configured/env ROM");
+        assert_eq!(knobs.home_notice.as_deref(), Some(notice));
     }
 }

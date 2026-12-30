@@ -570,6 +570,9 @@ fn run_unlinked() {
     let Some(mut knobs) = launch_knobs() else {
         return;
     };
+    if knobs.home_notice.is_some() {
+        knobs.rom = None;
+    }
     #[cfg(fn64_runtime_rom)]
     if knobs.finish_native_build {
         return finishing::run(&knobs);

@@ -1915,6 +1915,8 @@ impl Knobs {
         // aborting a run that never asked for it.
         let env_str = |name: &str| env(name).filter(|value| !value.is_empty());
 
+        let returning_to_home = cli.home_notice.is_some();
+
         let cli_switches_configured_rom = cli
             .rom
             .as_ref()
@@ -1926,12 +1928,18 @@ impl Knobs {
         // examples/oot-boot, every runner script), so dropping it would break
         // every existing invocation, but it is also an unprefixed name in a
         // shared namespace and so should lose to the prefixed one.
-        let rom = cli
-            .rom
-            .or(file.rom)
-            .or_else(|| env_str("FN64_ROM").map(PathBuf::from))
-            .or_else(|| env_str("ROM").map(PathBuf::from))
-            .or(default.rom);
+        // An explicit return-to-Home relaunch (`--home-notice`) must never
+        // inherit a ROM from `fn64.toml`, `FN64_ROM`, or `ROM`, or a boot
+        // fault under `quick-launch = true` would loop back into `game::run`.
+        let rom = if returning_to_home {
+            None
+        } else {
+            cli.rom
+                .or(file.rom)
+                .or_else(|| env_str("FN64_ROM").map(PathBuf::from))
+                .or_else(|| env_str("ROM").map(PathBuf::from))
+                .or(default.rom)
+        };
 
         // Strictly CLI > fn64.toml > default (no environment-variable path).
         // `--no-patch` suppresses any `patch` in `fn64.toml`, overriding a
@@ -1940,7 +1948,7 @@ impl Knobs {
         // (while an explicit CLI `--patch` + `--mod-profile` stays visible so
         // `check_launch_mode` rejects the combination loudly).
         let explicit_cli_mod_profile = cli.mod_profile.is_some();
-        let patch = if cli.no_patch {
+        let patch = if returning_to_home || cli.no_patch {
             None
         } else if cli.patch.is_some() {
             cli.patch
@@ -2344,7 +2352,7 @@ impl Knobs {
         }
         games.retain(|_, entry| !entry.is_empty());
 
-        let memory_rules = if cli.no_memory_rules {
+        let memory_rules = if returning_to_home || cli.no_memory_rules {
             None
         } else if cli.memory_rules.is_some() {
             cli.memory_rules
@@ -2354,7 +2362,7 @@ impl Knobs {
             file.memory_rules
         };
 
-        let mod_profile = if cli.no_mod_profile {
+        let mod_profile = if returning_to_home || cli.no_mod_profile {
             None
         } else if cli.mod_profile.is_some() {
             cli.mod_profile
