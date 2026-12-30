@@ -56,6 +56,32 @@ impl core::fmt::Display for TexrectNoiseStage {
     }
 }
 
+/// Programming Manual section 15.5.4: in `CycleType::Copy` targeting a
+/// non-8-bit color buffer, an RGBA5551 source (direct `RGBA16` or an
+/// `Rgba16` TLUT lookup) bypasses the 8-bit `blend_color.a` comparator; its
+/// single alpha bit (`alpha != 0`) is the write enable for both
+/// `AlphaCompare::Threshold` and `AlphaCompare::Dither`. 8-bit targets copy
+/// raw/high bytes and retain the 8-bit comparator.
+#[inline]
+pub(in crate::targets) const fn is_copy_rgba16_source(
+    target_format: ColorTargetFormat,
+    cycle_type: CycleType,
+    tile_format: Option<(ImageFormat, PixelSize)>,
+    lut_mode: crate::TextureLutMode,
+) -> bool {
+    if !matches!(cycle_type, CycleType::Copy) || matches!(target_format, ColorTargetFormat::Index8)
+    {
+        return false;
+    }
+    match lut_mode {
+        crate::TextureLutMode::Rgba16 => true,
+        crate::TextureLutMode::Ia16 => false,
+        crate::TextureLutMode::Disabled => {
+            matches!(tile_format, Some((ImageFormat::Rgba, PixelSize::Bits16)))
+        }
+    }
+}
+
 /// The four pipeline stages between the combiner and the framebuffer write,
 /// resolved once per rectangle from the latched other-mode word.
 ///
@@ -69,8 +95,10 @@ pub struct TexrectFragmentStages {
     /// `Threshold` compare with no `SetBlendColor` tests `alpha >= 0`,
     /// which passes -- the reference lane's own behaviour
     /// (`raster/blend.rs:113` against the zero-initialized
-    /// `other_mode.blend_color_alpha`).
+    /// `other_mode.blend_color_alpha`), except for RGBA5551 Copy-cycle
+    /// sources where `copy_rgba16_alpha_bit` keys strictly on `alpha != 0`.
     threshold_alpha: u8,
+    copy_rgba16_alpha_bit: bool,
     pub(super) alpha_dither: AlphaDither,
     pub(super) rgb_dither: RgbDither,
     coverage_times_alpha: bool,
@@ -196,6 +224,7 @@ impl TexrectFragmentStages {
         Ok(Self {
             alpha_compare,
             threshold_alpha: blend_color.rgba8()[3],
+            copy_rgba16_alpha_bit: false,
             alpha_dither,
             rgb_dither,
             coverage_times_alpha: other_mode.coverage_times_alpha(),
@@ -203,6 +232,20 @@ impl TexrectFragmentStages {
             coverage_mode,
             dither_sample,
         })
+    }
+
+    /// Configures Copy-cycle RGBA5551 1-bit alpha keying from the target
+    /// format, cycle type, source tile format/size, and TLUT mode.
+    pub(in crate::targets) const fn with_copy_source_format(
+        mut self,
+        target_format: ColorTargetFormat,
+        cycle_type: CycleType,
+        tile_format: Option<(ImageFormat, PixelSize)>,
+        lut_mode: crate::TextureLutMode,
+    ) -> Self {
+        self.copy_rgba16_alpha_bit =
+            is_copy_rgba16_source(target_format, cycle_type, tile_format, lut_mode);
+        self
     }
 
 }
@@ -721,6 +764,7 @@ impl PreparedAlphaDither {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreparedAlphaCompare {
     None,
+    CopyRgba16NonZero,
     Threshold(u8),
     Dither(Option<DitherSample>),
 }
@@ -729,6 +773,9 @@ impl PreparedAlphaCompare {
     const fn new(stages: TexrectFragmentStages) -> Self {
         match stages.alpha_compare {
             AlphaCompare::None => Self::None,
+            AlphaCompare::Threshold | AlphaCompare::Dither if stages.copy_rgba16_alpha_bit => {
+                Self::CopyRgba16NonZero
+            }
             AlphaCompare::Threshold => Self::Threshold(stages.threshold_alpha),
             AlphaCompare::Dither => Self::Dither(stages.dither_sample),
         }
@@ -738,6 +785,7 @@ impl PreparedAlphaCompare {
     fn passes(self, alpha: u8, column: u32, row: u32) -> Result<bool, TexrectExecutionError> {
         match self {
             Self::None => Ok(true),
+            Self::CopyRgba16NonZero => Ok(alpha != 0),
             Self::Threshold(threshold) => Ok(alpha >= threshold),
             Self::Dither(Some(sample)) => Ok(alpha_compare_value(
                 AlphaCompare::Dither,
@@ -939,6 +987,7 @@ impl PreparedFragmentTerminal {
 
         let threshold = match alpha_compare {
             PreparedAlphaCompare::None => Some(None),
+            PreparedAlphaCompare::CopyRgba16NonZero => Some(Some(1)),
             PreparedAlphaCompare::Threshold(t) => Some(Some(t)),
             PreparedAlphaCompare::Dither(_) => None,
         };

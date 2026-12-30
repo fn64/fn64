@@ -7143,3 +7143,148 @@ fn cross_backend_differential_hidden_coverage_blend() {
         }
     }
 }
+
+#[test]
+fn cross_backend_differential_copy_rgba5551_alpha_compare() {
+    use fn64_render::RenderConfig;
+
+    const W: u32 = 8;
+    const H: u32 = 4;
+    const CBUF: u32 = TARGET_ADDRESS;
+    const TEX: u32 = 0x0400;
+    const TARGET_BYTES: usize = (W * H * 2) as usize;
+    const BG: u16 = 0x003f; // opaque blue background
+
+    // 4 RGBA5551 texels: transparent black, opaque green, transparent red, opaque white.
+    let texels: [u16; 4] = [0x0000, 0x07c1, 0xf800, 0xffff];
+    let tex_bytes: Vec<u8> = texels.iter().flat_map(|px| px.to_be_bytes()).collect();
+
+    let build_stream = |cycle_bits: u32, alpha_compare_low: u32, blend_color: Option<u32>| {
+        let mut words = Vec::new();
+        // SetScissor: 4-pixel aligned for Copy mode.
+        words.extend([(0x2du32 << 24), ((W * 4) << 12) | (H * 4)]);
+        // Fill mode clear of framebuffer to opaque blue (BG).
+        words.extend([0x2f30_0000, 0]);
+        words.extend([(0x3fu32 << 24) | (2 << 19) | (W - 1), CBUF]);
+        words.extend([0x37u32 << 24, (u32::from(BG) << 16) | u32::from(BG)]);
+        words.extend([(0x36u32 << 24) | (((W - 1) * 4) << 12) | ((H - 1) * 4), 0]);
+        // Load 4x1 RGBA16 texture into TMEM word 0 via tile 0.
+        words.extend([(0x3du32 << 24) | (2 << 19) | 3, TEX]);
+        words.extend([(0x35u32 << 24) | (2 << 19) | (1 << 9), 0]);
+        words.extend([0x26u32 << 24, 0]);
+        words.extend([(0x34u32 << 24), (3 * 4) << 12]);
+        words.extend([(0x32u32 << 24), (3 * 4) << 12]);
+        if let Some(color) = blend_color {
+            words.extend([0x39u32 << 24, color]);
+        }
+        // 1-cycle: (G_CC_DECALRGBA, G_CC_DECALRGBA); 2-cycle: (G_CC_DECALRGBA, G_CC_PASS2).
+        let combine_w1 = if cycle_bits == (1 << 20) {
+            0xfffc_f238
+        } else {
+            0xfffc_f279
+        };
+        words.extend([0x3cff_ffff, combine_w1]);
+        // G_TC_FILT (6 << 9) plus disabled RGB/alpha dither so 1/2-cycle compares deterministically.
+        let high = cycle_bits | (6 << 9) | (3 << 6) | (3 << 4);
+        // Passthrough blender for 1/2-cycle (P = Combined, M = Combined, A = 0, B = 0).
+        let low = alpha_compare_low;
+        words.extend([(0x2fu32 << 24) | high, low]);
+        // Inclusive 4x1 in Copy (lrx=3, lry=0, dsdx=4<<10); exclusive 4x1 in 1/2-cycle (lrx=4, lry=1, dsdx=1<<10).
+        let is_copy = cycle_bits == (2 << 20);
+        let (lrx, lry, dsdx) = if is_copy {
+            (3 * 4, 0, 4u32 << 10)
+        } else {
+            (4 * 4, 1 * 4, 1u32 << 10)
+        };
+        words.extend([
+            (0x24u32 << 24) | (lrx << 12) | lry,
+            0,
+            0,
+            (dsdx << 16) | (1 << 10),
+        ]);
+        words
+    };
+
+    let run_diff = |name: &str, words: &[u32]| -> [u16; 4] {
+        let mut ref_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        for (i, &w) in words.iter().enumerate() {
+            let off = COMMAND_START as usize + i * 4;
+            ref_rdram[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+        }
+        for (i, &b) in tex_bytes.iter().enumerate() {
+            ref_rdram[(TEX as usize + i) ^ 3] = b;
+        }
+        let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+        ref_backend
+            .create(&RenderConfig {
+                width: W,
+                height: H,
+                tv_type: fn64_runtime::TvType::default(),
+            })
+            .unwrap();
+        let end = COMMAND_START + (words.len() * 4) as u32;
+        ref_backend
+            .process_rdp_commands(&mut ref_rdram, COMMAND_START, end, CBUF, true)
+            .unwrap_or_else(|e| panic!("[{name}] reference failed: {e}"));
+        let expected: Vec<u8> = (0..TARGET_BYTES)
+            .map(|i| ref_rdram[(CBUF as usize + i) ^ 3])
+            .collect();
+
+        let actual = run_raw_dpc_wgpu(W, H, CBUF, TARGET_BYTES, words, &[(TEX, &tex_bytes)]);
+        assert_eq!(
+            actual, expected,
+            "[{name}] fn64-render-wgpu diverged from fn64-render-reference"
+        );
+        [
+            u16::from_be_bytes([actual[0], actual[1]]),
+            u16::from_be_bytes([actual[2], actual[3]]),
+            u16::from_be_bytes([actual[4], actual[5]]),
+            u16::from_be_bytes([actual[6], actual[7]]),
+        ]
+    };
+
+    // 1. Copy + AlphaCompare::Threshold with unset SetBlendColor (blend_color.a == 0):
+    //    RGBA5551 texels with alpha=0 are discarded; alpha=1 texels overwrite background.
+    let copy_threshold_zero = run_diff(
+        "copy_rgba5551_threshold_blend_alpha_zero",
+        &build_stream(2 << 20, 1, None),
+    );
+    assert_eq!(copy_threshold_zero, [BG, 0x07c1, BG, 0xffff]);
+
+    // 2. Copy + AlphaCompare::Threshold with blend_color.a == 255:
+    //    RGBA5551 still keys strictly on its 1-bit alpha (alpha != 0).
+    let copy_threshold_max = run_diff(
+        "copy_rgba5551_threshold_blend_alpha_255",
+        &build_stream(2 << 20, 1, Some(0x0000_00ff)),
+    );
+    assert_eq!(copy_threshold_max, [BG, 0x07c1, BG, 0xffff]);
+
+    // 3. Copy + AlphaCompare::Dither with unset SetBlendColor (blend_color.a == 0):
+    //    RGBA5551 alpha bit still acts as hard write enable (no noise dependence).
+    let copy_dither_zero = run_diff(
+        "copy_rgba5551_dither_blend_alpha_zero",
+        &build_stream(2 << 20, 3, None),
+    );
+    assert_eq!(copy_dither_zero, [BG, 0x07c1, BG, 0xffff]);
+
+    // 4. Copy + AlphaCompare::None:
+    //    Transparent texels are NOT discarded when alpha compare is disabled.
+    let copy_none = run_diff("copy_rgba5551_none", &build_stream(2 << 20, 0, None));
+    assert_eq!(copy_none, [0x0001, 0x07c1, 0xf801, 0xffff]);
+
+    // 5. 1-cycle + AlphaCompare::Threshold + blend_color.a == 0:
+    //    Normal threshold semantics: 0 >= 0 passes, so alpha=0 texels are written.
+    let one_cycle_threshold_zero = run_diff(
+        "one_cycle_rgba5551_threshold_blend_alpha_zero",
+        &build_stream(0 << 20, 1, Some(0x0000_0000)),
+    );
+    assert_eq!(one_cycle_threshold_zero, [0x0001, 0x07c1, 0xf801, 0xffff]);
+
+    // 6. 2-cycle + AlphaCompare::Threshold + blend_color.a == 0:
+    //    Normal threshold semantics: 0 >= 0 passes, so alpha=0 texels are written.
+    let two_cycle_threshold_zero = run_diff(
+        "two_cycle_rgba5551_threshold_blend_alpha_zero",
+        &build_stream(1 << 20, 1, Some(0x0000_0000)),
+    );
+    assert_eq!(two_cycle_threshold_zero, [0x0001, 0x07c1, 0xf801, 0xffff]);
+}

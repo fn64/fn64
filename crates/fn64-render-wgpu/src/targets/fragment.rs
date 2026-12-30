@@ -62,9 +62,9 @@ pub(in crate::targets) use stages::{
     blend_and_write_pixel, blend_and_write_pixel_with_coverage, require_blendable_mode,
 };
 pub(in crate::targets) use stages::{
-    blend_state_reads_shade_alpha, count_rectangle_shade_alpha_zero, note_visible_rectangle_blend,
-    require_blendable_mode_for, BlendShadeAlphaSource, PreparedFragmentTerminal,
-    TexrectFragmentStages, NOISE_DITHER_THRESHOLD,
+    blend_state_reads_shade_alpha, count_rectangle_shade_alpha_zero, is_copy_rgba16_source,
+    note_visible_rectangle_blend, require_blendable_mode_for, BlendShadeAlphaSource,
+    PreparedFragmentTerminal, TexrectFragmentStages, NOISE_DITHER_THRESHOLD,
 };
 
 /// The blender stage this executor runs, checked against hand-derived

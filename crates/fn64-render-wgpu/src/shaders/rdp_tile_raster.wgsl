@@ -23,6 +23,7 @@ const TEXRECT_FLAG_IMAGE_READ_EN: u32 = 1u << 9u;
 const TEXRECT_FLAG_FORCE_BLEND: u32 = 1u << 10u;
 const TEXRECT_FLAG_AA_EN: u32 = 1u << 11u;
 const TEXRECT_FLAG_COLOR_ON_CVG: u32 = 1u << 12u;
+const TEXRECT_FLAG_COPY_RGBA16_ALPHA_BIT: u32 = 1u << 13u;
 
 const TRI_FLAG_LEFT_MAJOR: u32 = 1u << 0u;
 const TRI_FLAG_BILERP: u32 = 1u << 1u;
@@ -511,10 +512,19 @@ fn rdp_texrect_u32(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = y * op.target_width + x;
 
     // Copy cycle: alpha compare only, always writes Coverage::FULL; RGBA32
-    // alpha keeps five bits beside that coverage.
+    // alpha keeps five bits beside that coverage. Programming Manual 15.5.4:
+    // RGBA16 sources key on their single alpha bit (`a != 0u`), ignoring
+    // `blend_alpha_threshold`.
     if cycle_mode == 0u {
-        if (op.flags & TEXRECT_FLAG_ALPHA_COMPARE_THRESHOLD) != 0u && a < op.blend_alpha_threshold {
-            return;
+        if (op.flags & TEXRECT_FLAG_ALPHA_COMPARE_THRESHOLD) != 0u {
+            let failed = select(
+                a < op.blend_alpha_threshold,
+                a == 0u,
+                (op.flags & TEXRECT_FLAG_COPY_RGBA16_ALPHA_BIT) != 0u,
+            );
+            if failed {
+                return;
+            }
         }
         if op.target_format == 0u {
             rdp_color_cov[idx] = pack_rgba16_from_u8(r, g, b, 8u);

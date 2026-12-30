@@ -300,6 +300,12 @@ fn rdp_tile_raster_wgsl_validates_with_naga_and_flag_bits_match_rust() {
             gpu::TEXRECT_FLAG_COLOR_ON_CVG,
             1u32 << 12,
         ),
+        (
+            "TEXRECT_FLAG_COPY_RGBA16_ALPHA_BIT",
+            "1u << 13u",
+            gpu::TEXRECT_FLAG_COPY_RGBA16_ALPHA_BIT,
+            1u32 << 13,
+        ),
         ("TRI_FLAG_LEFT_MAJOR", "1u << 0u", gpu::TRI_FLAG_LEFT_MAJOR, 1u32 << 0),
         ("TRI_FLAG_HAS_SHADE", "1u << 13u", gpu::TRI_FLAG_HAS_SHADE, 1u32 << 13),
         ("TRI_FLAG_HAS_TEX", "1u << 14u", gpu::TRI_FLAG_HAS_TEX, 1u32 << 14),
@@ -3105,4 +3111,139 @@ fn hw3b_r2_cvg_x_alpha_zero_alpha_opaque_z_matches_cpu_and_gpu() {
     gpu.release_surface(gpu_surf).unwrap();
     cpu.release_z_buffer(cpu_z).unwrap();
     cpu.release_surface(cpu_surf).unwrap();
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn copy_rgba5551_alpha_compare_matches_cpu_and_gpu_compute() {
+    use super::gpu::GpuRdpRasterBackend;
+    use crate::combiner::CombineParams;
+    use crate::state::{Color4, PrimColor};
+    use crate::targets::fragment::TexrectShading;
+
+    let (device, queue) = request_host_gpu_device();
+    let mut gpu = GpuRdpRasterBackend::new(device, queue);
+    let mut cpu = CpuRdpRasterBackend::new();
+    let key = test_key(8, 4, ColorTargetFormat::Rgba16);
+    // Build an 8x4 RGBA5551 texture with alternating opaque (alpha=1) and
+    // transparent (alpha=0) texels so (0,0) is opaque green (0x07c1) and
+    // (1,0) is transparent black (0x0000).
+    let (mut tmem_proj, tile) = {
+        let (snap, binding) = make_rgba16_tmem_snapshot(8, 4, 1);
+        (*snap.projection(), binding)
+    };
+    let line_words = (8usize * 2).div_ceil(8);
+    let row_bytes = line_words * 8;
+    for y in 0..4usize {
+        for x in 0..8usize {
+            let px: u16 = match (x + y) % 4 {
+                0 => 0x07c1, // opaque green (alpha=1)
+                1 => 0x0000, // transparent black (alpha=0)
+                2 => 0xffff, // opaque white (alpha=1)
+                _ => 0xf800, // transparent red (alpha=0)
+            };
+            let mut addr = y * row_bytes + x * 2;
+            if y % 2 == 1 {
+                addr ^= 4;
+            }
+            let [hi, lo] = px.to_be_bytes();
+            tmem_proj.bytes[addr] = hi;
+            tmem_proj.bytes[addr + 1] = lo;
+        }
+    }
+    let tmem = TmemSnapshot::new(tmem_proj);
+
+    let bg_fill = RdpFillRectOp::try_new(
+        key,
+        fill_other_mode(),
+        FillColor::from_wire(0x003f_003f),
+        crate::FillRectangle::from_wire_fields(0, 0, 7 * 4, 3 * 4),
+        full_scissor(8, 4),
+    )
+    .unwrap()
+    .unwrap();
+    let draw = TexrectDraw::try_from_viewport_and_texcoords(
+        RectViewportPixels {
+            left: 0,
+            top: 0,
+            right: 8,
+            bottom: 4,
+        },
+        [0.0, 0.0],
+        [8.0, 4.0],
+    )
+    .unwrap();
+    // G_CC_DECALRGBA in both cycles: (0 - 0)*0 + TEXEL0 (color and alpha).
+    let tex0_passthrough = CombineParams::from_wire(0x00ff_ffff, 0xfffc_f279);
+
+    let cases: [(&str, OtherMode, u32); 4] = [
+        // Copy + Threshold with unset blend_color.a == 0 -> alpha=0 discarded, alpha=1 written.
+        ("copy_threshold_zero", OtherMode::from_wire((2 << 20) | (3 << 6) | (3 << 4), 1), 0x0000_0000),
+        // Copy + Threshold with blend_color.a == 255 -> alpha=0 discarded, alpha=1 still written.
+        ("copy_threshold_max", OtherMode::from_wire((2 << 20) | (3 << 6) | (3 << 4), 1), 0x0000_00ff),
+        // Copy + None -> alpha=0 NOT discarded.
+        ("copy_none", OtherMode::from_wire((2 << 20) | (3 << 6) | (3 << 4), 0), 0x0000_0000),
+        // 1-cycle + Threshold + blend_color.a == 0 -> 0 >= 0 passes, alpha=0 written.
+        ("one_cycle_threshold_zero", OtherMode::from_wire((3 << 6) | (3 << 4), 1), 0x0000_0000),
+    ];
+
+    for (name, mode, blend_wire) in cases {
+        let mut regs = TexrectBlendRegisters::default();
+        regs.blend_color = Color4::from_wire(blend_wire);
+        let op = RdpTexRectOp::try_new(
+            mode,
+            draw,
+            crate::targets::TexrectTileBindings::single(tile),
+            tmem.clone(),
+            TextureLutMode::Disabled,
+            TexrectShading::new(
+                tex0_passthrough,
+                Color4::from_wire(0),
+                PrimColor::from_wire(0, 0),
+            ),
+            regs,
+            Some(full_scissor(8, 4)),
+        )
+        .unwrap();
+        let batch = RdpDrawBatch::try_new(
+            key,
+            vec![
+                RdpDrawCommand::FillRect(bg_fill),
+                RdpDrawCommand::TexRect(op),
+            ],
+        )
+        .unwrap();
+        let mut cpu_surf = cpu
+            .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+            .unwrap();
+        let mut gpu_surf = gpu
+            .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+            .unwrap();
+        let cf = cpu
+            .submit_batch(&mut cpu_surf, RdpBatchDepthAttachment::None, &batch)
+            .unwrap();
+        let gf = gpu
+            .submit_batch(&mut gpu_surf, RdpBatchDepthAttachment::None, &batch)
+            .unwrap();
+        let cpu_rb = cpu.readback_surface(&cpu_surf, cf.color_fence()).unwrap();
+        let gpu_rb = gpu.readback_surface(&gpu_surf, gf.color_fence()).unwrap();
+        assert_eq!(gpu_rb.bytes, cpu_rb.bytes, "case {name}: GPU/CPU byte mismatch");
+        assert_eq!(
+            gpu_rb.coverage.cells(),
+            cpu_rb.coverage.cells(),
+            "case {name}: GPU/CPU coverage mismatch"
+        );
+        // make_rgba16_tmem_snapshot sets alpha bit iff (x + y) % 2 == 0, so pixel (1,0) has alpha=0
+        // and pixel (0,0) has alpha=1.
+        let p00 = u16::from_be_bytes([gpu_rb.bytes[0], gpu_rb.bytes[1]]);
+        let p10 = u16::from_be_bytes([gpu_rb.bytes[2], gpu_rb.bytes[3]]);
+        assert_ne!(p00, 0x003f, "case {name}: opaque texel (0,0) must overwrite BG");
+        if name == "copy_threshold_zero" || name == "copy_threshold_max" {
+            assert_eq!(p10, 0x003f, "case {name}: transparent texel (1,0) must preserve BG");
+        } else {
+            assert_ne!(p10, 0x003f, "case {name}: transparent texel (1,0) must overwrite BG");
+        }
+        cpu.release_surface(cpu_surf).unwrap();
+        gpu.release_surface(gpu_surf).unwrap();
+    }
 }

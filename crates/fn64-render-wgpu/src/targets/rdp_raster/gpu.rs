@@ -66,6 +66,7 @@ pub(super) const TEXRECT_FLAG_IMAGE_READ_EN: u32 = 1 << 9;
 pub(super) const TEXRECT_FLAG_FORCE_BLEND: u32 = 1 << 10;
 pub(super) const TEXRECT_FLAG_AA_EN: u32 = 1 << 11;
 pub(super) const TEXRECT_FLAG_COLOR_ON_CVG: u32 = 1 << 12;
+pub(super) const TEXRECT_FLAG_COPY_RGBA16_ALPHA_BIT: u32 = 1 << 13;
 pub(super) const FLAG_RGB_DITHER_SHIFT: u32 = 22;
 
 pub(super) const TRI_FLAG_LEFT_MAJOR: u32 = 1 << 0;
@@ -749,6 +750,17 @@ impl GpuRdpRasterBackend {
         flags |= (cycle_code & 3) << TEXRECT_FLAG_CYCLE_SHIFT;
         if op.other_mode().alpha_compare() == AlphaCompare::Threshold {
             flags |= TEXRECT_FLAG_ALPHA_COMPARE_THRESHOLD;
+        }
+        let tile0_format = op
+            .tile()
+            .map(|tile| (tile.descriptor().format(), tile.descriptor().size()));
+        if crate::targets::fragment::is_copy_rgba16_source(
+            key.format(),
+            op.combiner().cycle_type(),
+            tile0_format,
+            op.lut_mode(),
+        ) {
+            flags |= TEXRECT_FLAG_COPY_RGBA16_ALPHA_BIT;
         }
         if op.coverage_mode().alpha_cvg_sel() == CoverageToggle::Enabled {
             flags |= TEXRECT_FLAG_ALPHA_CVG_SEL;

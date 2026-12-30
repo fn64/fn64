@@ -233,10 +233,19 @@ impl CpuRdpRasterBackend {
         let mut bound1 = sampler1.as_ref().map(|(s, p)| (s.bind(&tmem_source), *p));
 
         let blend_state = op.blend_registers().mode_state(op.other_mode());
+        let tile0_format = op
+            .tile()
+            .map(|tile| (tile.descriptor().format(), tile.descriptor().size()));
         let stages = crate::targets::fragment::TexrectFragmentStages::try_new(
             op.other_mode(),
             op.blend_registers().blend_color,
-        )?;
+        )?
+        .with_copy_source_format(
+            format,
+            op.other_mode().cycle_type(),
+            tile0_format,
+            op.lut_mode(),
+        );
         let terminal = PreparedFragmentTerminal::new(format, blend_state, stages);
 
         let prepared_combiner = match evaluation {
