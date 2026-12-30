@@ -45,6 +45,11 @@ const MAX_KNOWN_RECTS: usize = 64;
 /// Exceeding it merges the pair adding minimal bounding-box area (a strictly
 /// more conservative superset, never weakening fail-closed checks).
 const MAX_STEP_COVER_RECTS: usize = 16;
+/// Maximum disjoint rectangles tracked inside `DepthLineage::prune_overwritten`'s
+/// temporary overwritten-area accumulator. Keeping this constant bounds each
+/// prune pass to O(ops.len()); a smaller accumulator only prunes less, never
+/// affecting fail-closed soundness.
+const MAX_PRUNE_OVERWRITTEN_RECTS: usize = 16;
 
 /// Half-open guest pixel rectangle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,6 +231,29 @@ impl DepthRegion {
         self.rects.push(rect);
         self.compact_exact();
         self.rects.len() <= MAX_KNOWN_RECTS
+    }
+
+    /// Bounded exact union insertion: refuses to push a new disjoint rectangle
+    /// once `self.rects.len() >= max_rects` (returning `false` without mutating
+    /// `self`), while still absorbing rectangles that are already covered,
+    /// subsume an existing rectangle, or merge cleanly via `exact_rect_union`.
+    fn try_insert_bounded(&mut self, rect: Rect, max_rects: usize) -> bool {
+        if rect.is_empty() || self.contains_rect(rect) {
+            return true;
+        }
+        if self.rects.len() >= max_rects {
+            let can_shrink_or_merge = self
+                .rects
+                .iter()
+                .any(|&existing| rect.contains(existing) || existing.exact_rect_union(rect).is_some());
+            if !can_shrink_or_merge {
+                return false;
+            }
+        }
+        self.rects.retain(|&existing| !rect.contains(existing));
+        self.rects.push(rect);
+        self.compact_exact();
+        true
     }
 
     /// Conservative union insertion for batched draw coverage: never drops any
@@ -493,6 +521,10 @@ pub(in crate::production) struct MemberPlan {
     steps: Vec<Step>,
     triangles: usize,
     raw_triangles: Vec<Option<crate::raw_dpc::RawTriangle>>,
+    /// Conservative per-target write bounds (using full `draw_scissor_covers`
+    /// for draws) so `written_rows` preserves exact overlapping-framebuffer
+    /// invalidation even when `step.covers` is tightened to primitive bounds.
+    written_rects: Vec<(ColorTargetKey, Rect)>,
     /// Each target's guest bytes from before the packet, where it read them.
     backgrounds: Vec<(ColorTargetKey, Arc<Vec<u8>>)>,
 }
@@ -534,6 +566,7 @@ impl MemberPlan {
             steps: Vec::new(),
             triangles: 0,
             raw_triangles: Vec::new(),
+            written_rects: Vec::new(),
             backgrounds: Vec::new(),
         };
         for (index, command) in decoded.commands().iter().enumerate() {
@@ -595,6 +628,7 @@ impl MemberPlan {
                             });
                             if !covers.is_empty() {
                                 last_draw_scissor = None;
+                                plan.record_written(key, covers);
                                 plan.push(
                                     key,
                                     None,
@@ -645,7 +679,9 @@ impl MemberPlan {
                                     prim_depth,
                                     combiner_constants: Default::default(),
                                 });
-                            let covers = draw_scissor_covers(scissor, whole).intersect(Rect {
+                            let scissor_covers = draw_scissor_covers(scissor, whole);
+                            plan.record_written(key, scissor_covers);
+                            let covers = scissor_covers.intersect(Rect {
                                 x0: viewport.left as u32,
                                 y0: viewport.top as u32,
                                 x1: viewport.right as u32,
@@ -658,6 +694,7 @@ impl MemberPlan {
                         }
                         _ => {
                             last_draw_scissor = None;
+                            plan.record_written(key, clip);
                             plan.push(key, None, clip, StepKind::Unsupported);
                         }
                     }
@@ -692,8 +729,12 @@ impl MemberPlan {
                     } else {
                         plan.raw_triangles.extend(std::iter::repeat_n(None, count));
                     }
-                    let Some(key) = target else { continue };
+                    let Some(key) = target else {
+                        last_draw_scissor = None;
+                        continue;
+                    };
                     let scissor_covers = draw_scissor_covers(scissor, Rect::of(key));
+                    plan.record_written(key, scissor_covers);
                     let covers = if let Some(raw) = raw_triangle {
                         raw_triangle_bounds(&raw, scissor_covers)
                     } else if let Some(vp) = texrect_viewport {
@@ -726,6 +767,7 @@ impl MemberPlan {
                         continue;
                     }
                     if covers.is_empty() {
+                        last_draw_scissor = None;
                         continue;
                     }
                     let tiles = match &shared {
@@ -757,6 +799,17 @@ impl MemberPlan {
         plan
     }
 
+    fn record_written(&mut self, key: ColorTargetKey, rect: Rect) {
+        if rect.is_empty() {
+            return;
+        }
+        if let Some((_, existing)) = self.written_rects.iter_mut().find(|(k, _)| *k == key) {
+            *existing = existing.union(rect);
+        } else {
+            self.written_rects.push((key, rect));
+        }
+    }
+
     fn push(&mut self, key: ColorTargetKey, depth: Option<DepthUse>, covers: Rect, kind: StepKind) {
         let depth_covers = if depth.is_some() {
             DepthRegion::single(covers)
@@ -772,7 +825,7 @@ impl MemberPlan {
         });
     }
 
-    /// Extend the preceding draw step when only triangles separate the two.
+    /// Extend the preceding draw step when only contiguous triangles separate the two.
     fn push_draw(
         &mut self,
         key: ColorTargetKey,
@@ -788,10 +841,17 @@ impl MemberPlan {
                 depth: last_depth,
                 covers: last_covers,
                 depth_covers: last_depth_covers,
-                kind: StepKind::Draw { tiles, .. },
+                kind:
+                    StepKind::Draw {
+                        first: last_first,
+                        tiles,
+                    },
             }) = self.steps.last_mut()
             {
-                if *last_key == key && *last_depth == depth {
+                if *last_key == key
+                    && *last_depth == depth
+                    && *last_first + tiles.len() == first
+                {
                     *last_covers = last_covers.union(covers);
                     if depth.is_some() {
                         last_depth_covers
@@ -855,10 +915,10 @@ impl MemberPlan {
     /// The span of rows the packet can have written in `key`.
     fn written_rows(&self, key: ColorTargetKey) -> std::ops::Range<u32> {
         let covers = self
-            .steps
+            .written_rects
             .iter()
-            .filter(|step| step.key == key)
-            .fold(Rect::EMPTY, |rows, step| rows.union(step.covers));
+            .find(|(k, _)| *k == key)
+            .map_or(Rect::EMPTY, |(_, rect)| *rect);
         covers.y0..covers.y1
     }
 
@@ -988,21 +1048,43 @@ struct DepthLineage {
     version: u64,
     /// When a fill or a draw last bound it.
     used: u64,
+    /// Amortized backoff after low-yield prunes: prevents O(N^2) rescans on
+    /// thousands of scattered non-covering partial depth fills while keeping
+    /// split-screen frame clears eager.
+    prune_cooldown: usize,
+    /// Prevents repeated forced prunes from oscillating in O(N^2) right at
+    /// `MAX_DRAWS` when fills reclaim < 12.5% of ops.
+    limit_prune_low_yield: bool,
 }
 
 impl DepthLineage {
     /// Drop earlier ops whose entire coverage is unconditionally overwritten
     /// by `newly_cleared` combined with later surviving `DepthFill`s.
-    fn prune_overwritten(&mut self, newly_cleared: Rect) {
+    ///
+    /// Bounded to O(ops.len()) per call via `MAX_PRUNE_OVERWRITTEN_RECTS`, and
+    /// amortized to O(N) total across N scattered non-covering fills via
+    /// `prune_cooldown`.
+    fn prune_overwritten(&mut self, newly_cleared: Rect, at_limit: bool) {
+        if self.ops.len() > 64 && self.prune_cooldown > 0 {
+            if !at_limit || self.limit_prune_low_yield {
+                return;
+            }
+        }
+        let before = self.ops.len();
         let mut overwritten = DepthRegion::single(newly_cleared);
-        let mut keep = vec![false; self.ops.len()];
+        let mut overwritten_full = false;
+        let mut keep = vec![false; before];
         for (slot, entry) in keep.iter_mut().zip(&self.ops).rev() {
             if overwritten.contains_region(&entry.covers) {
                 continue;
             }
             *slot = true;
-            if let Op::DepthFill { rect, .. } = entry.op {
-                let _ = overwritten.insert(rect);
+            if !overwritten_full {
+                if let Op::DepthFill { rect, .. } = entry.op {
+                    if !overwritten.try_insert_bounded(rect, MAX_PRUNE_OVERWRITTEN_RECTS) {
+                        overwritten_full = true;
+                    }
+                }
             }
         }
         let mut index = 0;
@@ -1011,7 +1093,25 @@ impl DepthLineage {
             index += 1;
             kept
         });
+        let after = self.ops.len();
         self.count = self.ops.iter().map(|entry| entry.op.draws()).sum();
+        let removed = before - after;
+        if after > 64 && removed.saturating_mul(8) < before {
+            self.prune_cooldown = (after / 4).max(16);
+            self.limit_prune_low_yield = at_limit;
+        } else {
+            self.prune_cooldown = 0;
+            self.limit_prune_low_yield = false;
+        }
+    }
+
+    fn note_op_pushed(&mut self) {
+        if self.prune_cooldown > 0 {
+            self.prune_cooldown -= 1;
+            if self.prune_cooldown == 0 {
+                self.limit_prune_low_yield = false;
+            }
+        }
     }
 }
 
@@ -1397,7 +1497,7 @@ impl Histories {
             Some(lineage)
                 if lineage.width == key.extent().width() && !lineage.known.is_contained_by(rect) =>
             {
-                lineage.prune_overwritten(rect);
+                lineage.prune_overwritten(rect, lineage.count + op.draws() > MAX_DRAWS);
                 if lineage.count + op.draws() > MAX_DRAWS {
                     self.depth.remove(&address);
                     return;
@@ -1412,6 +1512,7 @@ impl Histories {
                     covers: DepthRegion::single(rect),
                     version,
                 });
+                lineage.note_op_pushed();
                 lineage.version = version;
                 lineage.used = version;
             }
@@ -1430,6 +1531,8 @@ impl Histories {
                         base_version: version,
                         version,
                         used: version,
+                        prune_cooldown: 0,
+                        limit_prune_low_yield: false,
                     },
                 );
             }
@@ -1574,6 +1677,7 @@ impl Histories {
                 covers: step.depth_covers.clone(),
                 version: next,
             });
+            lineage.note_op_pushed();
             lineage.version = next;
         }
         fits
@@ -2347,6 +2451,7 @@ mod tests {
             steps: Vec::new(),
             triangles: 0,
             raw_triangles: Vec::new(),
+            written_rects: Vec::new(),
             backgrounds: Vec::new(),
         };
         // Full color clear of FB so FB starts a valid bank; Z has NO prior
@@ -2939,6 +3044,246 @@ mod tests {
             assert_eq!(SplitScreenHost::sample_rgb(&img, 16, 16), [255, 0, 0]);
             assert_eq!(SplitScreenHost::sample_rgb(&img, 48, 16), [0, 255, 0]);
         }
+
+        #[test]
+        fn host_4x_off_scissor_triangle_between_visible_triangles_keeps_exact_colors() {
+            let mut host = SplitScreenHost::new();
+            let whole = Rect { x0: 0, y0: 0, x1: W, y1: H };
+            let left = Rect { x0: 0, y0: 0, x1: 6, y1: H };
+            let right = Rect { x0: 6, y0: 0, x1: 12, y1: H };
+            // Off-scissor rect strictly past x1=12 of SetScissor(0, 0, 12, H).
+            let off_scissor = Rect { x0: 13, y0: 0, x1: 16, y1: H };
+            let mut words = Vec::new();
+            words.extend(set_scissor(0, 0, W, H));
+            words.extend(fill_rect_cmd(FB_ADDR, 1, whole));
+            words.extend(fill_rect_cmd(Z_ADDR, 0xfffc, whole));
+            words.extend(set_scissor(0, 0, 12, H));
+            // Same color target, depth state, and SetScissor across all three:
+            // Tri 0..1 (left, RED), Tri 2..3 (off-scissor, skipped), Tri 4..5 (right, GREEN).
+            words.extend(solid_depth(RED));
+            words.extend(depth_rect_triangles(left, 0x2000));
+            words.extend([w(0x3a, 0), BLUE]);
+            words.extend(depth_rect_triangles(off_scissor, 0x2000));
+            words.extend([w(0x3a, 0), GREEN]);
+            words.extend(depth_rect_triangles(right, 0x2000));
+            host.submit(words);
+            let img = host
+                .present_4x()
+                .expect("off-scissor triangle must stay 4x HD without shifting draw indices");
+            assert_eq!((img.0, img.1), (W * 4, H * 4));
+            assert_eq!(SplitScreenHost::sample_rgb(&img, 12, 16), [255, 0, 0]);
+            assert_eq!(SplitScreenHost::sample_rgb(&img, 36, 16), [0, 255, 0]);
+            assert_eq!(SplitScreenHost::sample_rgb(&img, 56, 16), [0, 0, 0]);
+        }
+    }
+
+    fn decode_words_for_plan(
+        words: Vec<u32>,
+        layout: fn64_render_ir::PhysicalMemoryLayout,
+        state: &RdpState,
+    ) -> crate::raw_dpc::PlanningDecodedRawDpc {
+        let end = 0x4000 + u32::try_from(words.len() * 4).unwrap();
+        let sub =
+            fn64_render::OwnedRawDpcSubmission::from_rdram_words(0x4000, end, words).unwrap();
+        let cap = fn64_render::OwnedRawDpcCapture::new(
+            sub.clone(),
+            layout,
+            1,
+            fn64_render_ir::TemporalBoundary::new(1, fn64_render_ir::DpInterruptState::Clear),
+        );
+        let seed = crate::production::plan::planning_seed_journal(&sub, layout).unwrap();
+        let decoded_ticket =
+            crate::production::plan::finalize_capture_with_zero_reads(&cap, seed).unwrap();
+        let (mut queue, _, _) = fn64_render_ir::TicketAuthoritySet::try_new()
+            .unwrap()
+            .into_roles();
+        let ticket = queue.submit(decoded_ticket).unwrap();
+        crate::raw_dpc::decode_raw_dpc_for_planning(ticket, state).unwrap()
+    }
+
+    #[test]
+    fn skipped_empty_bounds_triangle_preserves_draw_indices_and_tiles() {
+        let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x10_0000).unwrap();
+        let w = |opcode: u8, low: u32| (u32::from(opcode) << 24) | (low & 0x00ff_ffff);
+        let tri_words = |tile: u32, x0: i32, x1: i32| -> Vec<u32> {
+            let edges = crate::wire_words::EdgeWords {
+                lft: true,
+                tile,
+                yl: crate::wire_words::line(8),
+                ym: crate::wire_words::line(0),
+                yh: crate::wire_words::line(0),
+                xh: crate::wire_words::px(x0),
+                xm: crate::wire_words::px(x1),
+                xl: crate::wire_words::px(x1),
+                ..crate::wire_words::EdgeWords::zeroed()
+            };
+            edges.words(0, 0x08).to_vec()
+        };
+        let mut words = Vec::new();
+        // SetColorImage 16px RGBA16 at 0x1000, SetZImage 0x3000, SetScissor [0..10, 0..8)
+        words.extend([w(0x3f, (2 << 19) | (EXTENT.0 - 1)), 0x1000]);
+        words.extend([w(0x3e, 0), 0x3000]);
+        words.extend([w(0x2d, 0), ((10u32 << 2) << 12) | (EXTENT.1 << 2)]);
+        words.extend([w(0x2f, 0), 0x30]);
+        // Tri 0: visible [0..4), tile 1
+        words.extend(tri_words(1, 0, 4));
+        // Tri 1: completely off-scissor [12..16), tile 2 (must be skipped without corrupting Tri 2)
+        words.extend(tri_words(2, 12, 16));
+        // Tri 2: visible [4..8), tile 3
+        words.extend(tri_words(3, 4, 8));
+
+        let state = RdpState::default();
+        let decoded = decode_words_for_plan(words, layout, &state);
+        let plan = MemberPlan::from_decode(&decoded, &state, layout, 1, |_| EXTENT.1);
+
+        assert_eq!(plan.triangles(), 3);
+        let draw_steps: Vec<(usize, Vec<u8>)> = plan
+            .steps
+            .iter()
+            .filter_map(|step| match &step.kind {
+                StepKind::Draw { first, tiles } => {
+                    Some((*first, tiles.iter().map(|t| t.base).collect()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            draw_steps,
+            vec![(0, vec![1]), (2, vec![3])],
+            "skipped empty-bounds triangle must break draw merging and preserve exact indices"
+        );
+        let tiles = plan.tiles();
+        assert_eq!(tiles.len(), 3);
+        assert_eq!(tiles[0].as_ref().map(|t| t.base), Some(1));
+        assert!(tiles[1].is_none());
+        assert_eq!(tiles[2].as_ref().map(|t| t.base), Some(3));
+
+        // Direct push_draw guard: non-contiguous `first` never merges even if `same_scissor == true`.
+        let key = image(0x1000);
+        let mut direct = MemberPlan {
+            stamp: 1,
+            steps: Vec::new(),
+            triangles: 3,
+            raw_triangles: Vec::new(),
+            written_rects: Vec::new(),
+            backgrounds: Vec::new(),
+        };
+        let t1 = Arc::new(DrawTiles {
+            table: [TileBindingParams::unbound(); 8],
+            base: 1,
+            max_level: 0,
+        });
+        let t3 = Arc::new(DrawTiles {
+            table: [TileBindingParams::unbound(); 8],
+            base: 3,
+            max_level: 0,
+        });
+        let r = Rect { x0: 0, y0: 0, x1: 4, y1: 4 };
+        direct.push_draw(key, None, r, true, 0, vec![Arc::clone(&t1)]);
+        direct.push_draw(key, None, r, true, 2, vec![Arc::clone(&t3)]);
+        assert_eq!(direct.steps.len(), 2);
+        assert_eq!(direct.tiles()[0].as_ref().map(|t| t.base), Some(1));
+        assert!(direct.tiles()[1].is_none());
+        assert_eq!(direct.tiles()[2].as_ref().map(|t| t.base), Some(3));
+    }
+
+    #[test]
+    fn scattered_non_covering_depth_fills_stay_fast_and_bounded() {
+        let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x10_0000).unwrap();
+        let z_key = ColorTargetKey::try_new(
+            layout.address(0x1000).unwrap(),
+            crate::ColorTargetExtent::try_new(320, 240).unwrap(),
+            ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let whole = Rect::of(z_key);
+        let mut histories = Histories::default();
+        histories.fill_depth(z_key, whole, FillColor::from_wire(0xfffc_fffc));
+
+        let start = std::time::Instant::now();
+        // 2,500 scattered non-adjacent 1x1 partial Z fills inside `whole`.
+        for i in 0..2_500u32 {
+            let x = (i * 2) % 320;
+            let y = ((i * 2) / 320) * 2;
+            let pixel = Rect {
+                x0: x,
+                y0: y,
+                x1: x + 1,
+                y1: y + 1,
+            };
+            histories.fill_depth(z_key, pixel, FillColor::from_wire(0xfffc_fffc));
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "2,500 scattered depth fills took {elapsed:?} (must stay O(N) amortized)"
+        );
+        let lineage = &histories.depth[&0x1000];
+        assert!(lineage.count <= MAX_DRAWS);
+        assert!(lineage.known.contains_rect(whole));
+        assert_eq!(lineage.known.rects, vec![whole]);
+
+        // A full-frame clear still resets immediately back to 1 op (count == 2).
+        histories.fill_depth(z_key, whole, FillColor::from_wire(0xfffc_fffc));
+        assert_eq!(histories.depth[&0x1000].count, 2);
+        assert_eq!(histories.depth[&0x1000].ops.len(), 1);
+    }
+
+    #[test]
+    fn written_rows_preserves_full_scissor_span_for_tight_and_hairline_draws() {
+        let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x10_0000).unwrap();
+        let w = |opcode: u8, low: u32| (u32::from(opcode) << 24) | (low & 0x00ff_ffff);
+        // Zero-width hairline triangle at x = 4 spanning y = 2..4, under
+        // SetScissor [0..16, 0..8), plus a small visible triangle at y = 2..4.
+        let hairline = crate::wire_words::EdgeWords {
+            lft: true,
+            yl: crate::wire_words::line(4),
+            ym: crate::wire_words::line(2),
+            yh: crate::wire_words::line(2),
+            xh: crate::wire_words::px(4),
+            xm: crate::wire_words::px(4),
+            xl: crate::wire_words::px(4),
+            ..crate::wire_words::EdgeWords::zeroed()
+        }
+        .words(0, 0x08);
+        let small = crate::wire_words::EdgeWords {
+            lft: true,
+            yl: crate::wire_words::line(4),
+            ym: crate::wire_words::line(2),
+            yh: crate::wire_words::line(2),
+            xh: crate::wire_words::px(8),
+            xm: crate::wire_words::px(12),
+            xl: crate::wire_words::px(12),
+            ..crate::wire_words::EdgeWords::zeroed()
+        }
+        .words(0, 0x08);
+        let mut words = Vec::new();
+        words.extend([w(0x3f, (2 << 19) | (EXTENT.0 - 1)), 0x1000]);
+        words.extend([w(0x3e, 0), 0x3000]);
+        words.extend([w(0x2d, 0), ((EXTENT.0 << 2) << 12) | (EXTENT.1 << 2)]);
+        words.extend([w(0x2f, 0), 0x30]);
+        words.extend(hairline);
+        words.extend(small);
+
+        let state = RdpState::default();
+        let decoded = decode_words_for_plan(words, layout, &state);
+        let plan = MemberPlan::from_decode(&decoded, &state, layout, 1, |_| EXTENT.1);
+
+        let key = image(0x1000);
+        // `written_rows` preserves full SetScissor span (0..8) for conservative
+        // overlapping-framebuffer invalidation, while `depth_covers` stays
+        // tight to the visible triangle's [8..12, 2..4) bounds.
+        assert_eq!(plan.written_rows(key), 0..EXTENT.1);
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(
+            plan.steps[0].covers,
+            Rect {
+                x0: 8,
+                y0: 2,
+                x1: 12,
+                y1: 4
+            }
+        );
     }
 
     #[test]
