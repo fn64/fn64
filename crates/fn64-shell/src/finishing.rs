@@ -44,12 +44,10 @@ pub fn detached(program: &Path, args: &[OsString]) -> Command {
 
 /// Be that process. Returns when the game is built, or had to give way.
 pub fn run(knobs: &Knobs) {
-    let Some(rom) = &knobs.rom else {
+    let Some(target) = crate::aot_manager::EffectiveRomSource::from_knobs(knobs) else {
         return;
     };
-    // As the shelf names it.
-    let rom = std::path::absolute(rom).unwrap_or_else(|_| rom.to_path_buf());
     let (paths, config_file) = (knobs.profile_paths(), knobs.config_file());
     let beside_game = knobs.native.beside_game;
-    AotManager::new(&paths, config_file, beside_game, Play::Nothing, || {}).finish(rom);
+    AotManager::new(&paths, config_file, beside_game, Play::Nothing, || {}).finish_target(target);
 }

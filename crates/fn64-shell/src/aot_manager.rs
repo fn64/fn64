@@ -95,16 +95,135 @@ pub fn engine_revision() -> Option<&'static str> {
         .filter(|revision| !revision.is_empty())
 }
 
+/// What ROM image a native AOT build, cache lookup, or launch operates on.
+///
+/// Base ROM files on disk are never modified. Soft patches and mod profiles
+/// materialize the post-patch normalized `.z64` image strictly in memory and
+/// key `aot-cache/<effective-sha>/` by that effective SHA-256.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum EffectiveRomSource {
+    BaseRom(PathBuf),
+    SoftPatch {
+        rom: PathBuf,
+        patch: PathBuf,
+    },
+    ModProfile {
+        rom: PathBuf,
+        profile: PathBuf,
+        approved_receipt: Option<String>,
+        render_backend: crate::cli::RenderBackendKind,
+    },
+}
+
+impl EffectiveRomSource {
+    pub fn from_knobs(knobs: &crate::cli::Knobs) -> Option<Self> {
+        let rom = knobs.rom.as_ref()?;
+        let rom = std::path::absolute(rom).unwrap_or_else(|_| rom.to_path_buf());
+        if let Some(profile) = &knobs.mod_profile {
+            let profile = std::path::absolute(profile).unwrap_or_else(|_| profile.to_path_buf());
+            return Some(Self::ModProfile {
+                rom,
+                profile,
+                approved_receipt: knobs.approved_mod_receipt.clone(),
+                render_backend: knobs.render.backend,
+            });
+        }
+        if let Some(patch) = &knobs.patch {
+            let patch = std::path::absolute(patch).unwrap_or_else(|_| patch.to_path_buf());
+            return Some(Self::SoftPatch { rom, patch });
+        }
+        Some(Self::BaseRom(rom))
+    }
+
+    pub fn base_rom_path(&self) -> &Path {
+        match self {
+            Self::BaseRom(rom)
+            | Self::SoftPatch { rom, .. }
+            | Self::ModProfile { rom, .. } => rom,
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::BaseRom(rom) => rom.display().to_string(),
+            Self::SoftPatch { rom, patch } => {
+                format!("{} + {}", rom.display(), patch.display())
+            }
+            Self::ModProfile { rom, profile, .. } => {
+                format!("{} [{}]", rom.display(), profile.display())
+            }
+        }
+    }
+}
+
+/// Optional provenance metadata recorded in `aot-cache/<effective-sha>/fn64-<effective-sha>.json`
+/// for soft-patched ROMs and mod profiles (omitted for base ROM builds).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NativeBuildProvenance {
+    SoftPatch {
+        source_sha256: String,
+        patch_sha256: String,
+        derived_sha256: String,
+        format: String,
+    },
+    ModProfile {
+        profile_id: String,
+        source_sha256: String,
+        derived_sha256: String,
+        receipt_sha256: String,
+        simulation_policy_sha256: String,
+        patch_steps_sha256: Vec<String>,
+    },
+}
+
+/// Resolved effective ROM identity and provenance for launch / cache lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveRomIdentity {
+    pub effective_sha256: String,
+    pub source_sha256: String,
+    pub provenance: Option<NativeBuildProvenance>,
+    pub approved_mod_receipt: Option<String>,
+}
+
+/// Compute the post-patch effective normalized ROM SHA-256 and provenance for
+/// `target` without mutating any ROM file on disk.
+pub fn effective_rom_identity(
+    paths: &ProfilePaths,
+    target: &EffectiveRomSource,
+) -> Result<EffectiveRomIdentity, String> {
+    let image = RomImage::read_target(target, paths)?;
+    let (source_sha256, approved_mod_receipt) = match &image.provenance {
+        None => (image.sha256.clone(), None),
+        Some(NativeBuildProvenance::SoftPatch { source_sha256, .. }) => {
+            (source_sha256.clone(), None)
+        }
+        Some(NativeBuildProvenance::ModProfile {
+            source_sha256,
+            receipt_sha256,
+            ..
+        }) => (source_sha256.clone(), Some(receipt_sha256.clone())),
+    };
+    Ok(EffectiveRomIdentity {
+        effective_sha256: image.sha256,
+        source_sha256,
+        provenance: image.provenance,
+        approved_mod_receipt,
+    })
+}
+
 /// SHA-256 (hex) of a ROM's normalized bytes, whatever its byte order on disk.
 pub fn rom_sha256(rom: &Path) -> Result<String, String> {
     RomImage::read(rom).map(|image| image.sha256)
 }
 
-/// One read of a ROM file. A build digests and compiles these bytes, never the
-/// path again, so replacing the file cannot file one game under another.
+/// One read of a ROM image (base, soft-patched, or mod-profiled). A build
+/// digests and compiles these bytes, never the path again, so replacing the
+/// file cannot file one game under another.
 struct RomImage {
     bytes: Vec<u8>,
     sha256: String,
+    provenance: Option<NativeBuildProvenance>,
 }
 
 impl RomImage {
@@ -113,7 +232,97 @@ impl RomImage {
         Ok(Self {
             sha256: image.sha256,
             bytes: image.bytes,
+            provenance: None,
         })
+    }
+
+    fn read_target(target: &EffectiveRomSource, outer_paths: &ProfilePaths) -> Result<Self, String> {
+        match target {
+            EffectiveRomSource::BaseRom(rom) => Self::read(rom),
+            EffectiveRomSource::SoftPatch { rom, patch } => {
+                let patch_bytes =
+                    fn64_rom_intake::read_patch_file(patch).map_err(|e| e.to_string())?;
+                if matches!(
+                    fn64_rom_intake::detect_patch_format(&patch_bytes),
+                    Ok(fn64_rom_intake::PatchFormat::Vcdiff)
+                ) {
+                    return Err(fn64_rom_intake::PatchError::VcdiffRequiresProfile.to_string());
+                }
+                let source =
+                    fn64_rom_intake::ingest_rom_file(rom).map_err(|e| e.to_string())?;
+                let patched =
+                    fn64_rom_intake::apply_soft_patch_to_image(&source, &patch_bytes)
+                        .map_err(|e| e.to_string())?;
+                let provenance = NativeBuildProvenance::SoftPatch {
+                    source_sha256: patched.provenance.source_sha256,
+                    patch_sha256: patched.provenance.patch_sha256,
+                    derived_sha256: patched.provenance.derived_sha256,
+                    format: patched.provenance.patch_format.to_string(),
+                };
+                Ok(Self {
+                    sha256: patched.image.sha256,
+                    bytes: patched.image.bytes,
+                    provenance: Some(provenance),
+                })
+            }
+            EffectiveRomSource::ModProfile {
+                rom,
+                profile,
+                approved_receipt,
+                render_backend,
+            } => {
+                let resolved = crate::mod_profile::resolve_mod_profile(
+                    rom,
+                    profile,
+                    outer_paths,
+                    *render_backend,
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+                let actual_receipt = resolved.receipt_sha256.to_hex();
+                if let Some(pinned) = approved_receipt {
+                    if pinned != &actual_receipt {
+                        return Err(
+                            crate::mod_profile::ModProfileError::ApprovedReceiptPinMismatch {
+                                pinned: pinned.clone(),
+                                actual: actual_receipt,
+                            }
+                            .to_string(),
+                        );
+                    }
+                }
+                let approved = crate::mod_profile::check_receipt_approved(
+                    outer_paths,
+                    resolved.receipt_sha256,
+                    &resolved.canonical_receipt_bytes,
+                )
+                .map_err(|e| e.to_string())?;
+                if !approved {
+                    return Err(crate::mod_profile::ModProfileError::ApprovalRequired {
+                        receipt: actual_receipt,
+                    }
+                    .to_string());
+                }
+                let patch_steps_sha256 = resolved
+                    .patch_steps
+                    .iter()
+                    .map(|step| crate::mod_profile::encode_hex_32(&step.patch_sha256))
+                    .collect();
+                let provenance = NativeBuildProvenance::ModProfile {
+                    profile_id: resolved.preview.profile_id,
+                    source_sha256: resolved.source_sha256.to_hex(),
+                    derived_sha256: resolved.derived_sha256.to_hex(),
+                    receipt_sha256: actual_receipt,
+                    simulation_policy_sha256: resolved.sim_policy_sha256.to_hex(),
+                    patch_steps_sha256,
+                };
+                Ok(Self {
+                    sha256: resolved.derived_image.sha256,
+                    bytes: resolved.derived_image.bytes,
+                    provenance: Some(provenance),
+                })
+            }
+        }
     }
 }
 
@@ -327,6 +536,8 @@ struct Receipt {
     identity: Identity,
     executable_sha256: String,
     build_secs: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provenance: Option<NativeBuildProvenance>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -957,6 +1168,11 @@ impl Cache {
             observed_plan_digest: ObservedPlanDigest::none(),
         };
         let receipt = self.intact_exact(sha, &cold_expected)?;
+        // Soft-patched and mod-profiled native builds are strictly offline and
+        // never enter online room negotiation.
+        if receipt.provenance.is_some() {
+            return None;
+        }
         if self.active_crash_reason(sha, &receipt).is_some() {
             return None;
         }
@@ -1001,12 +1217,24 @@ impl Cache {
 
     /// Write the receipt of the finished build at `built` beside it, so a full
     /// disk leaves the earlier build alone.
+    #[cfg(test)]
     fn stage(&self, built: &Path, identity: CacheIdentity, build_secs: f64) -> std::io::Result<()> {
+        self.stage_with_provenance(built, identity, build_secs, None)
+    }
+
+    fn stage_with_provenance(
+        &self,
+        built: &Path,
+        identity: CacheIdentity,
+        build_secs: f64,
+        provenance: Option<NativeBuildProvenance>,
+    ) -> std::io::Result<()> {
         let receipt = Receipt {
             schema: RECEIPT_SCHEMA.to_owned(),
             identity,
             executable_sha256: hex_digest(&std::fs::read(built)?),
             build_secs,
+            provenance,
         };
         let receipt = serde_json::to_vec_pretty(&receipt)?;
         std::fs::write(built.with_extension("json"), receipt)
@@ -1437,17 +1665,31 @@ pub fn cold_aot_build(paths: &ProfilePaths, rom_sha256: &str) -> Option<ColdAotB
     Cache::new(paths.aot_cache_dir(), revision).cold_aot_build(rom_sha256)
 }
 
-/// How this process should play `rom`, given the profile's native builds.
-pub fn choose_start(paths: &ProfilePaths, rom: &Path, verified: Option<&str>) -> Start {
+/// How this process should play `target` (base ROM, soft-patched ROM, or
+/// approved mod profile), keyed by the post-patch effective normalized ROM
+/// SHA-256 in `aot-cache/<effective-sha>/`.
+pub fn choose_start_target(
+    paths: &ProfilePaths,
+    target: &EffectiveRomSource,
+    verified_base_sha: Option<&str>,
+) -> Start {
     let Some(revision) = engine_revision() else {
         return Start::AsIs;
     };
     let cache = Cache::new(paths.aot_cache_dir(), revision);
     let installed = crate::native_program::installed();
     let exe = std::env::current_exe().ok();
-    match verified {
-        Some(sha) => cache.start(sha, installed.as_deref(), exe.as_deref()),
-        None => cache.start_rom(rom, installed.as_deref(), exe.as_deref()),
+    match target {
+        EffectiveRomSource::BaseRom(rom) => match verified_base_sha {
+            Some(sha) => cache.start(sha, installed.as_deref(), exe.as_deref()),
+            None => cache.start_rom(rom, installed.as_deref(), exe.as_deref()),
+        },
+        EffectiveRomSource::SoftPatch { .. } | EffectiveRomSource::ModProfile { .. } => {
+            let Ok(image) = RomImage::read_target(target, paths) else {
+                return Start::AsIs;
+            };
+            cache.start(&image.sha256, installed.as_deref(), exe.as_deref())
+        }
     }
 }
 
@@ -1820,7 +2062,7 @@ struct Patience {
 }
 
 struct Running {
-    build: Build<PathBuf>,
+    build: Build<EffectiveRomSource>,
     started_at: Instant,
     patience: Option<Patience>,
     /// The builder's processes, while there are any.
@@ -1834,14 +2076,17 @@ struct Running {
 
 #[derive(Default)]
 struct State {
-    phases: HashMap<PathBuf, Phase>,
-    standings: HashMap<PathBuf, Standing>,
-    meta: HashMap<PathBuf, GameCacheMeta>,
+    phases: HashMap<EffectiveRomSource, Phase>,
+    standings: HashMap<EffectiveRomSource, Standing>,
+    meta: HashMap<EffectiveRomSource, GameCacheMeta>,
     /// Ready native builds whose last launch crashed early once, so the next
     /// launch will fall back to Dynamic (`NotNative::CrashedEarly`).
-    early_crashes: HashSet<PathBuf>,
+    early_crashes: HashSet<EffectiveRomSource>,
     shelf: Vec<Shelved>,
-    waiting: Vec<Job<PathBuf>>,
+    /// Optional non-shelf active target (e.g. soft-patched or mod-profiled
+    /// session) included in automatic replanning without adding it to the shelf.
+    active_target: Option<EffectiveRomSource>,
+    waiting: Vec<Job<EffectiveRomSource>>,
     running: Vec<Running>,
     /// Requests so far, which orders them.
     requests: u64,
@@ -1871,16 +2116,16 @@ struct State {
 }
 
 impl State {
-    /// The build of `rom` that is not being cancelled.
-    fn live(&mut self, rom: &Path) -> Option<&mut Running> {
+    /// The build of `target` that is not being cancelled.
+    fn live(&mut self, target: &EffectiveRomSource) -> Option<&mut Running> {
         self.running
             .iter_mut()
-            .find(|running| !running.cancelled && running.build.job.key == rom)
+            .find(|running| !running.cancelled && &running.build.job.key == target)
     }
 
-    /// Kill the build of `rom`, if there is one, and return its job.
-    fn kill(&mut self, rom: &Path) -> Option<Job<PathBuf>> {
-        let running = self.live(rom)?;
+    /// Kill the build of `target`, if there is one, and return its job.
+    fn kill(&mut self, target: &EffectiveRomSource) -> Option<Job<EffectiveRomSource>> {
+        let running = self.live(target)?;
         running.cancelled = true;
         if let Some(leash) = &mut running.leash {
             leash.kill();
@@ -1888,25 +2133,25 @@ impl State {
         Some(running.build.job.clone())
     }
 
-    /// Forget that `rom` waits, or kill what runs for it.
-    fn cancel(&mut self, rom: &Path) {
-        let running = self.kill(rom);
-        let waiting = self.waiting.iter().find(|job| job.key == rom);
+    /// Forget that `target` waits, or kill what runs for it.
+    fn cancel(&mut self, target: &EffectiveRomSource) {
+        let running = self.kill(target);
+        let waiting = self.waiting.iter().find(|job| &job.key == target);
         let work = running.as_ref().or(waiting).map(|job| job.work);
-        self.waiting.retain(|job| job.key != rom);
-        let phase = if self.standings.get(rom).is_some_and(is_refresh_standing) {
+        self.waiting.retain(|job| &job.key != target);
+        let phase = if self.standings.get(target).is_some_and(is_refresh_standing) {
             Phase::Ready
         } else {
             work.map_or(Phase::InstantReady, Phase::without)
         };
-        self.phases.insert(rom.to_path_buf(), phase);
+        self.phases.insert(target.clone(), phase);
     }
 
-    /// The player stopped `rom`: leave it alone until asked. The policy builds
+    /// The player stopped `target`: leave it alone until asked. The policy builds
     /// nothing unasked whose standing it does not know.
-    fn stop(&mut self, rom: &Path) {
-        self.cancel(rom);
-        self.standings.remove(rom);
+    fn stop(&mut self, target: &EffectiveRomSource) {
+        self.cancel(target);
+        self.standings.remove(target);
     }
 
     fn idle(&self) -> bool {
@@ -1947,6 +2192,7 @@ struct Shared {
     changed: Condvar,
     notify: Box<dyn Fn() + Send + Sync>,
     cache: Cache,
+    outer_paths: ProfilePaths,
     engine: Result<Engine, String>,
     profile: ProfileState,
     beside_game: BesideGame,
@@ -1992,14 +2238,14 @@ impl Shared {
             Err(error) => unknown("whether play-while-building is enabled", error),
         }
         let asked_to_stop = |lock: &File| lock.metadata().is_ok_and(|file| file.len() > 0);
-        let stopped: Vec<PathBuf> = state
+        let stopped: Vec<EffectiveRomSource> = state
             .running
             .iter()
             .filter(|run| !run.cancelled && run.lock.as_ref().is_some_and(asked_to_stop))
             .map(|running| running.build.job.key.clone())
             .collect();
-        for rom in &stopped {
-            state.stop(rom);
+        for target in &stopped {
+            state.stop(target);
         }
         let now = Instant::now();
         for running in &mut state.running {
@@ -2016,55 +2262,68 @@ impl Shared {
         self.drive(state) || !stopped.is_empty()
     }
 
-    /// Queue the automatic builds and trials the shelf calls for.
+    /// Queue the automatic builds and trials the shelf (and optional active
+    /// soft-patched/mod-profiled target) calls for.
     fn replan(&self, state: &mut State) {
         // A process that cannot run them leaves the player's button alone.
         if !aot_policy::automatic_may_run(self.rules(state), state.play) {
             return;
         }
-        let waiting = state.waiting.iter().enumerate();
-        let waiting: HashMap<_, _> = waiting.map(|(at, job)| (job.key.clone(), at)).collect();
-        for (order, game) in std::mem::take(&mut state.shelf).into_iter().enumerate() {
-            let order = order as u64;
-            if let Some(at) = waiting.get(&game.path) {
+        let waiting: HashMap<EffectiveRomSource, usize> = state
+            .waiting
+            .iter()
+            .enumerate()
+            .map(|(at, job)| (job.key.clone(), at))
+            .collect();
+        let mut order: u64 = 0;
+        let mut consider = |state: &mut State, key: EffectiveRomSource, source: Source| {
+            let current_order = order;
+            order += 1;
+            if let Some(at) = waiting.get(&key) {
                 let job = &mut state.waiting[*at];
                 if job.reason.is_automatic() {
-                    job.order = order;
+                    job.order = current_order;
                 }
             } else {
                 let in_flight = state
                     .running
                     .iter()
-                    .any(|run| !run.cancelled && run.build.job.key == game.path);
+                    .any(|run| !run.cancelled && run.build.job.key == key);
                 let is_refresh = state
                     .standings
-                    .get(&game.path)
+                    .get(&key)
                     .is_some_and(is_refresh_standing);
                 let eligible = !in_flight
                     && (is_refresh
                         || matches!(
-                            state.phases.get(&game.path),
+                            state.phases.get(&key),
                             Some(Phase::InstantReady | Phase::Untried)
                         ));
                 if eligible {
-                    let due = state.standings.get(&game.path).and_then(|standing| {
+                    let due = state.standings.get(&key).and_then(|standing| {
                         Work::after(standing)
-                            .zip(aot_policy::reason_to_build(game.source, standing))
+                            .zip(aot_policy::reason_to_build(source, standing))
                     });
                     if let Some((work, reason)) = due {
                         if !is_refresh {
                             let phase = Phase::waiting_for(work);
-                            state.phases.insert(game.path.clone(), phase);
+                            state.phases.insert(key.clone(), phase);
                         }
                         state.waiting.push(Job {
-                            key: game.path.clone(),
+                            key,
                             work,
                             reason,
-                            order,
+                            order: current_order,
                         });
                     }
                 }
             }
+        };
+        if let Some(active) = state.active_target.clone() {
+            consider(state, active, Source::Played);
+        }
+        for game in std::mem::take(&mut state.shelf) {
+            consider(state, EffectiveRomSource::BaseRom(game.path.clone()), game.source);
             state.shelf.push(game);
         }
     }
@@ -2074,14 +2333,14 @@ impl Shared {
         if state.closing || state.idle() {
             return false;
         }
-        let live: Vec<Build<PathBuf>> = state
+        let live: Vec<Build<EffectiveRomSource>> = state
             .running
             .iter()
             .filter(|running| !running.cancelled)
             .map(|running| running.build.clone())
             .collect();
-        // One build per ROM file: its cancelled one has to be gone first.
-        let ready: Vec<Job<PathBuf>> = state
+        // One build per target: its cancelled one has to be gone first.
+        let ready: Vec<Job<EffectiveRomSource>> = state
             .waiting
             .iter()
             .filter(|job| state.running.iter().all(|run| run.build.job.key != job.key))
@@ -2091,17 +2350,17 @@ impl Shared {
         let changed = !steps.is_empty();
         for step in steps {
             match step {
-                Step::Start(rom, pace) => self.start(state, &rom, pace),
-                Step::PutBack(rom) => {
-                    let job = state.kill(&rom).expect("only live builds are put back");
-                    if !state.standings.get(&rom).is_some_and(is_refresh_standing) {
-                        state.phases.insert(rom, Phase::waiting_for(job.work));
+                Step::Start(target, pace) => self.start(state, &target, pace),
+                Step::PutBack(target) => {
+                    let job = state.kill(&target).expect("only live builds are put back");
+                    if !state.standings.get(&target).is_some_and(is_refresh_standing) {
+                        state.phases.insert(target, Phase::waiting_for(job.work));
                     }
                     state.waiting.push(job);
                     // Even if that game is over before this process ended.
                     state.closing |= state.finishing;
                 }
-                Step::Cancel(rom) => state.cancel(&rom),
+                Step::Cancel(target) => state.cancel(&target),
             }
         }
         if changed {
@@ -2114,8 +2373,8 @@ impl Shared {
         changed
     }
 
-    fn start(self: &Arc<Self>, state: &mut State, rom: &Path, pace: Pace) {
-        let waiting = state.waiting.iter().position(|job| job.key == rom);
+    fn start(self: &Arc<Self>, state: &mut State, target: &EffectiveRomSource, pace: Pace) {
+        let waiting = state.waiting.iter().position(|job| &job.key == target);
         let job = state.waiting.remove(waiting.expect("started builds wait"));
         let work = job.work;
         state.running.push(Running {
@@ -2127,12 +2386,12 @@ impl Shared {
             cancelled: false,
         });
         let shared = Arc::clone(self);
-        let path = rom.to_path_buf();
-        if let Err(error) = spawn("fn64-aot-build", move || shared.run(&path, work, pace)) {
+        let owned = target.clone();
+        if let Err(error) = spawn("fn64-aot-build", move || shared.run(&owned, work, pace)) {
             state.running.pop();
-            if !state.standings.get(rom).is_some_and(is_refresh_standing) {
+            if !state.standings.get(target).is_some_and(is_refresh_standing) {
                 let phase = Phase::Failed(format!("cannot start a build: {error}"));
-                state.phases.insert(rom.to_path_buf(), phase);
+                state.phases.insert(target.clone(), phase);
             }
         }
     }
@@ -2155,14 +2414,14 @@ impl Shared {
         state.watching = false;
     }
 
-    fn run(self: &Arc<Self>, rom: &Path, work: Work, pace: Pace) {
+    fn run(self: &Arc<Self>, target: &EffectiveRomSource, work: Work, pace: Pace) {
         if pace == Pace::Background {
             aot_guard::run_thread_in_background();
         }
-        let result = self.do_work(rom, work, pace);
-        let refreshed_meta = rom_sha256(rom)
+        let result = self.do_work(target, work, pace);
+        let refreshed_meta = RomImage::read_target(target, &self.outer_paths)
             .ok()
-            .map(|sha| self.cache.inspect_meta(&sha));
+            .map(|img| self.cache.inspect_meta(&img.sha256));
         let (cache_total_bytes, cache_entry_count) = self.cache.footprint();
         let free_space_bytes = self.probe_free_space();
         let mut state = self.state();
@@ -2172,12 +2431,12 @@ impl Shared {
             state.free_space_bytes = free_space_bytes;
         }
         if let Some(meta) = refreshed_meta {
-            state.meta.insert(rom.to_path_buf(), meta);
+            state.meta.insert(target.clone(), meta);
         }
         let at = state
             .running
             .iter()
-            .position(|running| running.build.job.key == rom)
+            .position(|running| &running.build.job.key == target)
             .expect("only its own thread removes a build");
         let running = state.running.remove(at);
         let standing = match result {
@@ -2191,7 +2450,7 @@ impl Shared {
             if let Standing::Failed(reason) = &standing {
                 eprintln!(
                     "[fn64-shell] native build of {} failed: {reason}",
-                    rom.display()
+                    target.display_label()
                 );
             }
             // Opus R1 S1: when a finishing process (`--finish-native-build`)
@@ -2204,12 +2463,12 @@ impl Shared {
                 && running.build.job.reason != Reason::ObservedUpdated
                 && standing == Standing::RefreshObserved
             {
-                state.waiting.retain(|job| job.key != rom);
-                state.phases.insert(rom.to_path_buf(), Phase::Ready);
-                state.standings.insert(rom.to_path_buf(), Standing::Current);
+                state.waiting.retain(|job| &job.key != target);
+                state.phases.insert(target.clone(), Phase::Ready);
+                state.standings.insert(target.clone(), Standing::Current);
             } else {
                 // It may have finished before the kill of a put-back reached it.
-                let waiting = state.waiting.iter().position(|job| job.key == rom);
+                let waiting = state.waiting.iter().position(|job| &job.key == target);
                 let job = match waiting {
                     Some(at) => Some(state.waiting.remove(at)),
                     None => (!running.cancelled).then_some(running.build.job),
@@ -2225,13 +2484,13 @@ impl Shared {
                         })
                     }
                     // The player stopped it: see [`State::stop`].
-                    (Some(_), None) if !state.standings.contains_key(rom) => None,
+                    (Some(_), None) if !state.standings.contains_key(target) => None,
                     _ => Some((&standing).into()),
                 };
                 if let Some(phase) = phase {
-                    state.phases.insert(rom.to_path_buf(), phase);
-                    state.standings.insert(rom.to_path_buf(), standing);
-                    state.early_crashes.remove(rom);
+                    state.phases.insert(target.clone(), phase);
+                    state.standings.insert(target.clone(), standing);
+                    state.early_crashes.remove(target);
                 }
             }
         }
@@ -2244,31 +2503,31 @@ impl Shared {
     /// See [`AotManager::recheck`]. Keeps the synchronous path fast (used by
     /// `game/window.rs` on the window thread) and refreshes cache footprint and
     /// metadata asynchronously on a background worker.
-    fn recheck(self: &Arc<Self>, rom: &Path) -> Result<(), String> {
-        let sha = rom_sha256(rom)?;
+    fn recheck(self: &Arc<Self>, target: &EffectiveRomSource) -> Result<(), String> {
+        let sha = RomImage::read_target(target, &self.outer_paths)?.sha256;
         let looked = self.cache.before_restart(&sha);
         let (standing, refusal) = looked.map_err(io("cannot read its earlier starts"))?;
         let crashed_early = refusal.as_deref() == Some(native_start::CRASHED_ONCE);
         let mut state = self.state();
-        if state.phases.get(rom).is_some_and(Phase::is_ready) {
-            state.phases.insert(rom.to_path_buf(), (&standing).into());
-            state.standings.insert(rom.to_path_buf(), standing);
+        if state.phases.get(target).is_some_and(Phase::is_ready) {
+            state.phases.insert(target.clone(), (&standing).into());
+            state.standings.insert(target.clone(), standing);
             if crashed_early {
-                state.early_crashes.insert(rom.to_path_buf());
+                state.early_crashes.insert(target.clone());
             } else {
-                state.early_crashes.remove(rom);
+                state.early_crashes.remove(target);
             }
             self.advance(&mut state);
         }
         drop(state);
         (self.notify)();
         let shared = Arc::clone(self);
-        let rom_path = rom.to_path_buf();
+        let owned_target = target.clone();
         let _ = spawn("fn64-aot-recheck-meta", move || {
             let meta = shared.cache.inspect_meta(&sha);
             let (cache_total_bytes, cache_entry_count) = shared.cache.footprint();
             let mut state = shared.state();
-            state.meta.insert(rom_path, meta);
+            state.meta.insert(owned_target, meta);
             state.cache_total_bytes = cache_total_bytes;
             state.cache_entry_count = cache_entry_count;
             drop(state);
@@ -2326,45 +2585,54 @@ impl Shared {
         }
     }
 
-    fn progress(&self, rom: &Path, phase: Phase) {
+    fn progress(&self, target: &EffectiveRomSource, phase: Phase) {
         let mut state = self.state();
-        if state.live(rom).is_some()
-            && !state.standings.get(rom).is_some_and(is_refresh_standing)
+        if state.live(target).is_some()
+            && !state.standings.get(target).is_some_and(is_refresh_standing)
         {
-            state.phases.insert(rom.to_path_buf(), phase);
+            state.phases.insert(target.clone(), phase);
         }
         drop(state);
         (self.notify)();
     }
 
-    /// The build of `rom`, unless it was cancelled or everything is closing.
-    fn uninterrupted<'a>(&self, state: &'a mut State, rom: &Path) -> Result<&'a mut Running, Stop> {
+    /// The build of `target`, unless it was cancelled or everything is closing.
+    fn uninterrupted<'a>(
+        &self,
+        state: &'a mut State,
+        target: &EffectiveRomSource,
+    ) -> Result<&'a mut Running, Stop> {
         if state.closing {
             return Err(Stop::Interrupted);
         }
-        state.live(rom).ok_or(Stop::Interrupted)
+        state.live(target).ok_or(Stop::Interrupted)
     }
 
-    /// Do `work` for `rom` and return where that leaves it. If it already
+    /// Do `work` for `target` and return where that leaves it. If it already
     /// stands elsewhere, because it was not looked at or another window got
     /// there first, that is the answer.
-    fn do_work(self: &Arc<Self>, rom: &Path, work: Work, pace: Pace) -> Result<Standing, Stop> {
+    fn do_work(
+        self: &Arc<Self>,
+        target: &EffectiveRomSource,
+        work: Work,
+        pace: Pace,
+    ) -> Result<Standing, Stop> {
         let engine = self.engine.as_ref().map_err(Clone::clone)?;
         self.progress(
-            rom,
+            target,
             match work {
                 Work::Build => Phase::Discovering,
                 Work::Trial => Phase::Trying,
             },
         );
-        let image = RomImage::read(rom)?;
+        let image = RomImage::read_target(target, &self.outer_paths)?;
         let sha = &image.sha256;
-        self.wait_for_stops(rom)?;
-        let lock = self.lock(rom, sha, BUILD_LOCK)?;
+        self.wait_for_stops(target)?;
+        let lock = self.lock(target, sha, BUILD_LOCK)?;
         // A copy of this ROM, or another fn64, may have built it meanwhile.
         let asked = {
             let mut state = self.state();
-            let running = self.uninterrupted(&mut state, rom)?;
+            let running = self.uninterrupted(&mut state, target)?;
             running.lock = Some(lock);
             running.build.job.reason.asks_again()
         };
@@ -2391,8 +2659,8 @@ impl Shared {
             return Ok(standing);
         }
         let result = match work {
-            Work::Build => self.compile(engine, rom, &image, pace).map(Some),
-            Work::Trial => self.try_out(engine, rom, &image, is_refresh),
+            Work::Build => self.compile(engine, target, &image, pace).map(Some),
+            Work::Trial => self.try_out(engine, target, &image, is_refresh),
         };
         // First, so there is room for the record.
         if work == Work::Build && !matches!(result, Err(Stop::Interrupted)) {
@@ -2426,7 +2694,7 @@ impl Shared {
                 ) {
                     eprintln!(
                         "[fn64-shell] native refresh build of {} failed (keeping active native build): {reason}",
-                        rom.display()
+                        target.display_label()
                     );
                     Ok(after)
                 } else if !matches!(after, Standing::Failed(_)) {
@@ -2434,7 +2702,7 @@ impl Shared {
                     // the newer plan was never built and must not be marked Failed.
                     eprintln!(
                         "[fn64-shell] native build of {} failed on an older observed plan (retrying newer plan): {reason}",
-                        rom.display()
+                        target.display_label()
                     );
                     Ok(after)
                 } else {
@@ -2446,7 +2714,7 @@ impl Shared {
                 // working native build intact and lets a later process retry.
                 eprintln!(
                     "[fn64-shell] native refresh build of {} stopped (keeping active native build): {reason}",
-                    rom.display()
+                    target.display_label()
                 );
                 Ok(Standing::Current)
             }
@@ -2457,10 +2725,10 @@ impl Shared {
     /// The interleaving closed here: the player stops a build and asks for it
     /// again, and the thread of that Stop, slowed by a large ROM, writes to
     /// the lock file only once the new build holds it.
-    fn wait_for_stops(&self, rom: &Path) -> Result<(), Stop> {
+    fn wait_for_stops(&self, target: &EffectiveRomSource) -> Result<(), Stop> {
         let mut state = self.state();
         while state.stops > 0 {
-            self.uninterrupted(&mut state, rom)?;
+            self.uninterrupted(&mut state, target)?;
             state = self
                 .changed
                 .wait_timeout(state, PLAY_POLL)
@@ -2470,8 +2738,8 @@ impl Shared {
         Ok(())
     }
 
-    /// Wait for the lock `name` of `sha`, unless `rom`'s build is interrupted.
-    fn lock(&self, rom: &Path, sha: &str, name: &str) -> Result<File, Stop> {
+    /// Wait for the lock `name` of `sha`, unless `target`'s build is interrupted.
+    fn lock(&self, target: &EffectiveRomSource, sha: &str, name: &str) -> Result<File, Stop> {
         const WHAT: &str = "cannot lock the native cache folder";
         let lock = self.cache.lock_file(sha, name).map_err(io(WHAT))?;
         let (mut waited, mut requested) = (false, false);
@@ -2482,7 +2750,7 @@ impl Shared {
                 Err(TryLockError::Error(error)) => return Err(io(WHAT)(error).into()),
             };
             let mut state = self.state();
-            let reason = self.uninterrupted(&mut state, rom)?.build.job.reason;
+            let reason = self.uninterrupted(&mut state, target)?.build.job.reason;
             // Text in the file stops the build that gets the lock. That is
             // right for one that waited: the player did not stop the one
             // before it to see it go on here. Without a wait the text is old.
@@ -2507,20 +2775,20 @@ impl Shared {
     }
 
     /// Forget the builder's processes, for the caller to drop.
-    fn take_leash(&self, rom: &Path) -> Option<Leash> {
+    fn take_leash(&self, target: &EffectiveRomSource) -> Option<Leash> {
         let mut state = self.state();
         let mut running = state.running.iter_mut();
         running
-            .find(|running| running.build.job.key == rom)
+            .find(|running| &running.build.job.key == target)
             .and_then(|running| running.leash.take())
     }
 
-    /// Run `command` for `rom` and hand on each line it prints. `line` says
+    /// Run `command` for `target` and hand on each line it prints. `line` says
     /// whether that is a sign of life; without one for as long as `patience`
     /// the command is killed. Returns how it ended and whether that was why.
     fn supervise(
         self: &Arc<Self>,
-        rom: &Path,
+        target: &EffectiveRomSource,
         command: &Command,
         stderr: File,
         patience: Option<Duration>,
@@ -2535,10 +2803,10 @@ impl Shared {
             // child, and each guard inherits only its own pipe.
             let mut state = self.state();
             self.advance(&mut state);
-            self.uninterrupted(&mut state, rom)?;
+            self.uninterrupted(&mut state, target)?;
             let Guarded { builder, leash } = aot_guard::spawn(command, stderr.into())
                 .map_err(io("cannot start a native build's process"))?;
-            let running = self.uninterrupted(&mut state, rom)?;
+            let running = self.uninterrupted(&mut state, target)?;
             running.leash = Some(leash);
             running.patience = wait();
             builder
@@ -2551,15 +2819,15 @@ impl Shared {
             // left of the group dies before the child is reaped below.
             let end = std::thread::Builder::new().spawn_scoped(scope, || {
                 aot_guard::wait_for_exit(&child);
-                drop(self.take_leash(rom));
+                drop(self.take_leash(target));
             });
             if let Err(error) = end {
                 eprintln!("[fn64-shell] cannot watch a native build: {error}");
-                drop(self.take_leash(rom));
+                drop(self.take_leash(target));
             }
             for text in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if line(&text) && patience.is_some() {
-                    if let Some(running) = self.state().live(rom) {
+                    if let Some(running) = self.state().live(target) {
                         // Too late once it is over: it is being killed.
                         if running.patience.as_ref().is_some_and(|now| !now.over) {
                             running.patience = wait();
@@ -2570,18 +2838,18 @@ impl Shared {
         });
         let status = child.wait().map_err(io("lost a native build's process"))?;
         let mut state = self.state();
-        let patience = state.live(rom).and_then(|running| running.patience.take());
+        let patience = state.live(target).and_then(|running| running.patience.take());
         self.advance(&mut state);
-        self.uninterrupted(&mut state, rom)?;
+        self.uninterrupted(&mut state, target)?;
         Ok((status, patience.is_some_and(|patience| patience.over)))
     }
 
-    /// Try the finished build of `rom`: see [`crate::aot_trial`]. Needs the
+    /// Try the finished build of `target`: see [`crate::aot_trial`]. Needs the
     /// build lock, so nothing replaces it meanwhile.
     fn try_out(
         self: &Arc<Self>,
         engine: &Engine,
-        rom: &Path,
+        target: &EffectiveRomSource,
         image: &RomImage,
         is_refresh: bool,
     ) -> Result<Option<CacheIdentity>, Stop> {
@@ -2626,7 +2894,7 @@ impl Shared {
         let log = dir.join("trial.log");
         let errors = new_file(&log).map_err(io("cannot create the trial log"))?;
         let play = |native| {
-            self.play_out_of_sight(engine, rom, image, &executable, native, &errors)
+            self.play_out_of_sight(engine, target, image, &executable, native, &errors)
         };
         let verdict = play(true).and_then(|native| aot_trial::judge(native, || play(false)));
         match verdict {
@@ -2635,12 +2903,12 @@ impl Shared {
                 record.passed = Some(Passed { fields, flat });
                 let _ = std::fs::remove_file(log);
                 if is_refresh {
-                    let _publishing = self.lock(rom, sha, PUBLISH_LOCK)?;
+                    let _publishing = self.lock(target, sha, PUBLISH_LOCK)?;
                     // Same interleaving closure as `compile`: never promote a
                     // refresh build after cancellation/shutdown reached it.
                     let mut state = self.state();
                     self.advance(&mut state);
-                    self.uninterrupted(&mut state, rom)?;
+                    self.uninterrupted(&mut state, target)?;
                     self.cache
                         .promote_refresh(sha, &record)
                         .map_err(io("cannot promote upgraded native build"))?;
@@ -2652,7 +2920,7 @@ impl Shared {
                 }
                 println!(
                     "[fn64-shell] the native build of {} played its first {fields} fields{}",
-                    rom.display(),
+                    target.display_label(),
                     if flat { ", without a picture yet" } else { "" }
                 );
                 Ok(Some(built_identity))
@@ -2702,7 +2970,7 @@ impl Shared {
     fn play_out_of_sight(
         self: &Arc<Self>,
         engine: &Engine,
-        rom: &Path,
+        target: &EffectiveRomSource,
         image: &RomImage,
         executable: &Path,
         native: bool,
@@ -2741,7 +3009,7 @@ impl Shared {
         command.env("TMPDIR", temporary);
         let mut last = None;
         let patience = Some(engine.trial_patience);
-        let (status, stalled) = self.supervise(rom, &command, log, patience, |line| {
+        let (status, stalled) = self.supervise(target, &command, log, patience, |line| {
             let progress = Progress::parse(line);
             last = progress.or(last);
             progress.is_some()
@@ -2752,7 +3020,7 @@ impl Shared {
     fn compile(
         self: &Arc<Self>,
         engine: &Engine,
-        rom: &Path,
+        target: &EffectiveRomSource,
         image: &RomImage,
         pace: Pace,
     ) -> Result<CacheIdentity, Stop> {
@@ -2777,7 +3045,7 @@ impl Shared {
         .then_some(observed_dir.as_path());
         let jobs = {
             let mut state = self.state();
-            match self.uninterrupted(&mut state, rom)?.build.job.reason {
+            match self.uninterrupted(&mut state, target)?.build.job.reason {
                 Reason::Launch { .. } => self.cores,
                 _ => (self.cores / self.worker_limit).max(1),
             }
@@ -2793,9 +3061,9 @@ impl Shared {
         );
 
         let mut last = None;
-        let (status, _) = self.supervise(rom, &command, stderr, None, |line| {
+        let (status, _) = self.supervise(target, &command, stderr, None, |line| {
             match BuildLine::parse(line) {
-                Some(BuildLine::Compiling) => self.progress(rom, Phase::Compiling),
+                Some(BuildLine::Compiling) => self.progress(target, Phase::Compiling),
                 Some(BuildLine::Finished(record)) => last = Some(record),
                 None => {}
             }
@@ -2833,7 +3101,12 @@ impl Shared {
                 const WHAT: &str = "cannot store the native game";
                 let built_identity = identity;
                 self.cache
-                    .stage(&out, built_identity.clone(), build_secs)
+                    .stage_with_provenance(
+                        &out,
+                        built_identity.clone(),
+                        build_secs,
+                        image.provenance.clone(),
+                    )
                     .map_err(io(WHAT))?;
                 let failure = self.cache.read_failure(sha);
                 let stage_as_refresh = self
@@ -2847,24 +3120,24 @@ impl Shared {
                     // upgraded candidate waits for its out-of-sight trial.
                     let mut state = self.state();
                     self.advance(&mut state);
-                    self.uninterrupted(&mut state, rom)?;
+                    self.uninterrupted(&mut state, target)?;
                     self.cache.commit_refresh(sha, &out).map_err(io(WHAT))?;
                     drop(state);
                 } else {
-                    let _publishing = self.lock(rom, sha, PUBLISH_LOCK)?;
+                    let _publishing = self.lock(target, sha, PUBLISH_LOCK)?;
                     // The interleaving closed here: the build is cancelled while it
                     // waits for a launch to let go of that lock. No cancellation
                     // fits between this look and the renames, which take the mutex
                     // only for as long as two renames do.
                     let mut state = self.state();
                     self.advance(&mut state);
-                    self.uninterrupted(&mut state, rom)?;
+                    self.uninterrupted(&mut state, target)?;
                     self.cache.commit(sha, &out).map_err(io(WHAT))?;
                     drop(state);
                 }
                 println!(
                     "[fn64-shell] compiled {} natively in {build_secs:.1}s",
-                    rom.display()
+                    target.display_label()
                 );
                 Ok(built_identity)
             }
@@ -3043,11 +3316,41 @@ impl AotManager {
         let revision = engine_revision().unwrap_or_default();
         let cache = Cache::new(paths.aot_cache_dir(), revision);
         let profile = ProfileState::new(paths, config_file);
-        Self::with_engine(cache, engine, profile, beside_game, play, notify)
+        Self::with_engine_and_paths(
+            cache,
+            paths.clone(),
+            engine,
+            profile,
+            beside_game,
+            play,
+            notify,
+        )
     }
 
+    #[cfg(test)]
     fn with_engine(
         cache: Cache,
+        engine: Result<Engine, String>,
+        profile: ProfileState,
+        beside_game: BesideGame,
+        play: Play,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let outer_paths = ProfilePaths::resolve(cache.root.parent());
+        Self::with_engine_and_paths(
+            cache,
+            outer_paths,
+            engine,
+            profile,
+            beside_game,
+            play,
+            notify,
+        )
+    }
+
+    fn with_engine_and_paths(
+        cache: Cache,
+        outer_paths: ProfilePaths,
         engine: Result<Engine, String>,
         profile: ProfileState,
         beside_game: BesideGame,
@@ -3066,6 +3369,7 @@ impl AotManager {
             changed: Condvar::new(),
             notify: Box::new(notify),
             cache,
+            outer_paths,
             engine,
             profile,
             beside_game,
@@ -3147,7 +3451,7 @@ impl AotManager {
             .iter()
             .filter(|run| !run.cancelled)
             .map(|run| QueueEntry {
-                path: run.build.job.key.clone(),
+                path: run.build.job.key.base_rom_path().to_path_buf(),
                 work: run.build.job.work,
                 reason: run.build.job.reason,
                 running: true,
@@ -3156,7 +3460,7 @@ impl AotManager {
             })
             .collect();
         queue.extend(state.waiting.iter().map(|job| QueueEntry {
-            path: job.key.clone(),
+            path: job.key.base_rom_path().to_path_buf(),
             work: job.work,
             reason: job.reason,
             running: false,
@@ -3165,43 +3469,49 @@ impl AotManager {
         }));
 
         let mut seen = HashSet::new();
-        let mut ordered_paths: Vec<PathBuf> = Vec::new();
-        for entry in &queue {
-            if seen.insert(entry.path.clone()) {
-                ordered_paths.push(entry.path.clone());
+        let mut ordered_targets: Vec<EffectiveRomSource> = Vec::new();
+        for run in state.running.iter().filter(|run| !run.cancelled) {
+            if seen.insert(run.build.job.key.clone()) {
+                ordered_targets.push(run.build.job.key.clone());
+            }
+        }
+        for job in &state.waiting {
+            if seen.insert(job.key.clone()) {
+                ordered_targets.push(job.key.clone());
             }
         }
         for shelved in &state.shelf {
-            if seen.insert(shelved.path.clone()) {
-                ordered_paths.push(shelved.path.clone());
+            let key = EffectiveRomSource::BaseRom(shelved.path.clone());
+            if seen.insert(key.clone()) {
+                ordered_targets.push(key);
             }
         }
-        let mut extras: Vec<PathBuf> = state
+        let mut extras: Vec<EffectiveRomSource> = state
             .phases
             .keys()
-            .filter(|path| !seen.contains(*path))
+            .filter(|key| !seen.contains(*key))
             .cloned()
             .collect();
-        extras.sort();
-        ordered_paths.extend(extras);
+        extras.sort_by_key(EffectiveRomSource::display_label);
+        ordered_targets.extend(extras);
 
-        let games: Vec<GameBuildReport> = ordered_paths
+        let games: Vec<GameBuildReport> = ordered_targets
             .into_iter()
-            .filter_map(|path| {
-                let phase = state.phases.get(&path)?.clone();
-                let meta = state.meta.get(&path).cloned().unwrap_or_default();
+            .filter_map(|key| {
+                let phase = state.phases.get(&key)?.clone();
+                let meta = state.meta.get(&key).cloned().unwrap_or_default();
                 let active_elapsed = state
                     .running
                     .iter()
-                    .find(|run| !run.cancelled && run.build.job.key == path)
+                    .find(|run| !run.cancelled && run.build.job.key == key)
                     .map(|run| now.saturating_duration_since(run.started_at));
                 let failure_reason = match &phase {
                     Phase::Failed(reason) => Some(reason.clone()),
                     _ => meta.failure_reason,
                 };
                 Some(GameBuildReport {
-                    crashed_early: state.early_crashes.contains(&path),
-                    path,
+                    crashed_early: state.early_crashes.contains(&key),
+                    path: key.base_rom_path().to_path_buf(),
                     phase,
                     trial: meta.trial,
                     failure_reason,
@@ -3267,15 +3577,29 @@ impl AotManager {
     /// Build a game this profile just closed, and return once that is over.
     /// Another game, whatever `beside-game` says, a match, the switch or
     /// [`Self::stop`] ends it for good.
+    #[cfg(test)]
     pub fn finish(&self, rom: PathBuf) {
+        self.finish_target(EffectiveRomSource::BaseRom(rom));
+    }
+
+    /// [`Self::finish`] for any [`EffectiveRomSource`] (base ROM, soft-patched
+    /// ROM, or approved mod profile).
+    pub fn finish_target(&self, target: EffectiveRomSource) {
         let mut state = self.shared.state();
         state.finishing = true;
         state.swept = true; // The home window tidies up.
         drop(state);
-        self.shelve(vec![Shelved {
-            path: rom,
-            source: Source::Played,
-        }]);
+        match target {
+            EffectiveRomSource::BaseRom(rom) => {
+                self.shelve(vec![Shelved {
+                    path: rom,
+                    source: Source::Played,
+                }]);
+            }
+            other => {
+                self.shelve_with_active_target(Vec::new(), Some(other));
+            }
+        }
         let mut state = self.shared.state();
         while state.working() {
             state = self
@@ -3292,17 +3616,22 @@ impl AotManager {
     /// Stop building `rom`, whichever window or process of the profile does
     /// it. This one then leaves it alone until it is asked for.
     pub fn stop(&self, rom: &Path) {
+        self.stop_target(&EffectiveRomSource::BaseRom(rom.to_path_buf()));
+    }
+
+    /// [`Self::stop`] for any [`EffectiveRomSource`].
+    pub fn stop_target(&self, target: &EffectiveRomSource) {
         self.update(|state| {
             // It may just have finished.
-            if !state.phases.get(rom).is_some_and(Phase::is_ready) {
-                state.stop(rom);
+            if !state.phases.get(target).is_some_and(Phase::is_ready) {
+                state.stop(target);
             }
             state.stops += 1;
         });
-        let (shared, rom) = (Arc::clone(&self.shared), rom.to_path_buf());
+        let (shared, owned) = (Arc::clone(&self.shared), target.clone());
         let stop = spawn("fn64-aot-stop", move || {
-            let asked = rom_sha256(&rom).and_then(|sha| {
-                let asked = shared.cache.ask_to_stop(&sha);
+            let asked = RomImage::read_target(&owned, &shared.outer_paths).and_then(|img| {
+                let asked = shared.cache.ask_to_stop(&img.sha256);
                 asked.map_err(|error| error.to_string())
             });
             if let Err(error) = asked {
@@ -3321,6 +3650,17 @@ impl AotManager {
     /// those the policy picks. Without a compiler, only the builds that can
     /// start get a phase.
     pub fn shelve(&self, shelf: Vec<Shelved>) {
+        self.shelve_with_active_target(shelf, None);
+    }
+
+    /// [`Self::shelve`] plus an optional active non-shelf target (soft-patched
+    /// or mod-profiled ROM) to track and build automatically without adding it
+    /// to the persistent shelf.
+    pub fn shelve_with_active_target(
+        &self,
+        shelf: Vec<Shelved>,
+        active_target: Option<EffectiveRomSource>,
+    ) {
         let compiles = self.unavailable().is_none();
         // A build outlives its compiler, and the player can still switch it.
         if !compiles && !self.shared.cache.has_any() {
@@ -3330,18 +3670,30 @@ impl AotManager {
         let mut sweep = false;
         let mut playing = false;
         self.update(|state| {
-            for game in &shelf {
+            if let Some(active) = &active_target {
                 let known = if compiles {
-                    state.phases.contains_key(&game.path)
+                    state.phases.contains_key(active)
                 } else {
-                    state.standings.contains_key(&game.path)
+                    state.standings.contains_key(active)
                 };
                 if !known {
-                    unknown.push(game.path.clone());
+                    unknown.push(active.clone());
+                }
+            }
+            for game in &shelf {
+                let key = EffectiveRomSource::BaseRom(game.path.clone());
+                let known = if compiles {
+                    state.phases.contains_key(&key)
+                } else {
+                    state.standings.contains_key(&key)
+                };
+                if !known {
+                    unknown.push(key);
                 }
             }
             playing = state.play != Play::Nothing;
             if compiles {
+                state.active_target = active_target;
                 state.shelf = shelf;
                 sweep = !playing && !std::mem::replace(&mut state.swept, true);
             }
@@ -3357,21 +3709,26 @@ impl AotManager {
                     eprintln!("[fn64-shell] cannot tidy the native cache: {error}");
                 }
             }
-            for rom in unknown {
+            for target in unknown {
                 if shared.state().closing {
                     break;
                 }
-                let (standing, crashed_early, meta) = match rom_sha256(&rom) {
-                    Ok(sha) => {
-                        let (standing, crashed) = shared.cache.scan_standing(&sha);
-                        let meta = shared.cache.inspect_meta(&sha);
-                        (standing, crashed, meta)
-                    }
-                    Err(reason) => (Standing::Failed(reason.clone()), false, GameCacheMeta {
-                        failure_reason: Some(reason),
-                        ..GameCacheMeta::default()
-                    }),
-                };
+                let (standing, crashed_early, meta) =
+                    match RomImage::read_target(&target, &shared.outer_paths) {
+                        Ok(img) => {
+                            let (standing, crashed) = shared.cache.scan_standing(&img.sha256);
+                            let meta = shared.cache.inspect_meta(&img.sha256);
+                            (standing, crashed, meta)
+                        }
+                        Err(reason) => (
+                            Standing::Failed(reason.clone()),
+                            false,
+                            GameCacheMeta {
+                                failure_reason: Some(reason),
+                                ..GameCacheMeta::default()
+                            },
+                        ),
+                    };
                 let mut state = shared.state();
                 // Without a compiler there is nothing to say about the others.
                 if compiles
@@ -3386,16 +3743,16 @@ impl AotManager {
                     // Requested meanwhile: the build's phase is newer.
                     state
                         .phases
-                        .entry(rom.clone())
+                        .entry(target.clone())
                         .or_insert_with(|| (&standing).into());
                 }
                 if crashed_early {
-                    state.early_crashes.insert(rom.clone());
+                    state.early_crashes.insert(target.clone());
                 } else {
-                    state.early_crashes.remove(&rom);
+                    state.early_crashes.remove(&target);
                 }
-                state.meta.insert(rom.clone(), meta);
-                state.standings.entry(rom).or_insert(standing);
+                state.meta.insert(target.clone(), meta);
+                state.standings.entry(target).or_insert(standing);
                 shared.advance(&mut state);
                 drop(state);
                 (shared.notify)();
@@ -3422,40 +3779,62 @@ impl AotManager {
     /// Build and try ROMs the player asked for, before any others. A failed ROM
     /// is retried.
     pub fn request(&self, roms: impl IntoIterator<Item = PathBuf>) {
-        self.enqueue(roms, Reason::Requested);
+        self.enqueue(
+            roms.into_iter().map(EffectiveRomSource::BaseRom),
+            Reason::Requested,
+        );
+    }
+
+    /// [`Self::request`] for a single [`EffectiveRomSource`].
+    pub fn request_target(&self, target: EffectiveRomSource) {
+        self.enqueue([target], Reason::Requested);
     }
 
     /// Go on with what the player asked an earlier process for. A ROM that has
     /// failed since stays so until they ask again.
     pub fn resume(&self, roms: impl IntoIterator<Item = PathBuf>) {
-        self.enqueue(roms, Reason::Resumed);
+        self.enqueue(
+            roms.into_iter().map(EffectiveRomSource::BaseRom),
+            Reason::Resumed,
+        );
+    }
+
+    /// [`Self::resume`] for a single [`EffectiveRomSource`].
+    pub fn resume_target(&self, target: EffectiveRomSource) {
+        self.enqueue([target], Reason::Resumed);
     }
 
     /// Build and try `rom` before anything else, with every core: the player
     /// started it and waits. A failure stays one unless they ask for it `again`.
+    #[cfg(test)]
     pub fn launch(&self, rom: PathBuf, again: bool) {
-        self.enqueue([rom], Reason::Launch { again });
+        self.launch_target(EffectiveRomSource::BaseRom(rom), again);
     }
 
-    fn enqueue(&self, roms: impl IntoIterator<Item = PathBuf>, reason: Reason) {
+    /// [`Self::launch`] for any [`EffectiveRomSource`].
+    pub fn launch_target(&self, target: EffectiveRomSource, again: bool) {
+        self.enqueue([target], Reason::Launch { again });
+    }
+
+    fn enqueue(&self, targets: impl IntoIterator<Item = EffectiveRomSource>, reason: Reason) {
         if self.unavailable().is_some() {
             return;
         }
         self.update(|state| {
-            for rom in roms {
-                if state.phases.get(&rom).is_some_and(Phase::is_ready) {
+            for target in targets {
+                if state.phases.get(&target).is_some_and(Phase::is_ready) {
                     continue;
                 }
-                let work = match state.standings.get(&rom) {
+                let work = match state.standings.get(&target) {
                     Some(Standing::Untried) => Work::Trial,
                     // A failed or unknown one may turn out to need no build.
                     _ => Work::Build,
                 };
                 let order = state.requests;
                 state.requests += 1;
-                let known = match state.live(&rom) {
+                let known = match state.live(&target) {
                     Some(running) => Some(&mut running.build.job),
-                    None => state.waiting.iter_mut().find(|job| job.key == rom),
+                    None => state.waiting.iter_mut().find(|job| job.key == target),
                 };
                 match known {
                     Some(job) => {
@@ -3466,9 +3845,9 @@ impl AotManager {
                         job.reason = job.reason.joined_by(reason);
                     }
                     None => {
-                        state.phases.insert(rom.clone(), Phase::waiting_for(work));
+                        state.phases.insert(target.clone(), Phase::waiting_for(work));
                         state.waiting.push(Job {
-                            key: rom,
+                            key: target,
                             work,
                             reason,
                             order,
@@ -3480,53 +3859,70 @@ impl AotManager {
     }
 
     pub fn phase(&self, rom: &Path) -> Option<Phase> {
-        self.shared.state().phases.get(rom).cloned()
+        self.phase_target(&EffectiveRomSource::BaseRom(rom.to_path_buf()))
+    }
+
+    pub fn phase_target(&self, target: &EffectiveRomSource) -> Option<Phase> {
+        self.shared.state().phases.get(target).cloned()
     }
 
     /// Whether `rom`'s cached native build crashed early on its previous launch,
     /// meaning the next launch will fall back to Dynamic (`NotNative::CrashedEarly`).
     pub fn crashed_early(&self, rom: &Path) -> bool {
-        self.shared.state().early_crashes.contains(rom)
+        self.shared
+            .state()
+            .early_crashes
+            .contains(&EffectiveRomSource::BaseRom(rom.to_path_buf()))
     }
 
     /// Look again whether `rom` can still be restarted into its native
     /// version, which another window may have ruled out or replaced since this
     /// one last looked. `Err` says why not. Changes only an offer that is
     /// there: what this window failed at or was told to stop stays as it is.
+    #[cfg(test)]
     pub fn recheck(&self, rom: &Path) -> Result<(), String> {
-        self.shared.recheck(rom)
+        self.recheck_target(&EffectiveRomSource::BaseRom(rom.to_path_buf()))
+    }
+
+    pub fn recheck_target(&self, target: &EffectiveRomSource) -> Result<(), String> {
+        self.shared.recheck(target)
     }
 
     /// [`Self::recheck`] off this thread, for the phase alone.
+    #[cfg(test)]
     pub fn recheck_soon(&self, rom: &Path) {
-        if !self.phase(rom).is_some_and(|phase| phase.is_ready()) {
+        self.recheck_target_soon(&EffectiveRomSource::BaseRom(rom.to_path_buf()));
+    }
+
+    pub fn recheck_target_soon(&self, target: &EffectiveRomSource) {
+        if !self.phase_target(target).is_some_and(|phase| phase.is_ready()) {
             return;
         }
-        let (shared, rom) = (Arc::clone(&self.shared), rom.to_path_buf());
+        let (shared, owned) = (Arc::clone(&self.shared), target.clone());
         // Reported by `spawn`; the click asks again.
-        let _ = spawn("fn64-aot-recheck", move || drop(shared.recheck(&rom)));
+        let _ = spawn("fn64-aot-recheck", move || drop(shared.recheck(&owned)));
     }
 
     /// Recheck every currently ready shelf build sequentially off the UI thread
     /// (for example when the home window regains focus after a game exited).
     pub fn recheck_ready_soon(&self) {
-        let ready: Vec<PathBuf> = self
+        let ready: Vec<EffectiveRomSource> = self
             .shared
             .state()
             .phases
             .iter()
-            .filter_map(|(rom, phase)| phase.is_ready().then(|| rom.clone()))
+            .filter_map(|(target, phase)| phase.is_ready().then(|| target.clone()))
             .collect();
         if ready.is_empty() {
             return;
         }
         let shared = Arc::clone(&self.shared);
         let _ = spawn("fn64-aot-recheck-shelf", move || {
-            for rom in ready {
+            for target in ready {
                 if shared.state().closing {
                     break;
                 }
-                let _ = shared.recheck(&rom);
+                let _ = shared.recheck(&target);
             }
         });
     }
@@ -3534,14 +3930,22 @@ impl AotManager {
     /// Remember which engine the player wants for `rom`, which has a native
     /// build. The next build is another question.
     pub fn prefer(&self, rom: &Path, mode: EngineMode) -> Result<(), String> {
+        self.prefer_target(&EffectiveRomSource::BaseRom(rom.to_path_buf()), mode)
+    }
+
+    pub fn prefer_target(&self, target: &EffectiveRomSource, mode: EngineMode) -> Result<(), String> {
         let decline = mode == EngineMode::InstantPlay;
-        let saved = rom_sha256(rom).and_then(|sha| {
-            let saved = self.shared.cache.decline(&sha, decline);
+        let saved = RomImage::read_target(target, &self.shared.outer_paths).and_then(|img| {
+            let saved = self.shared.cache.decline(&img.sha256, decline);
             saved.map_err(|error| error.to_string())
         });
         saved.map_err(|error| format!("Cannot save this choice: {error}"))?;
         self.update(|state| {
-            if let Some(phase) = state.phases.get_mut(rom).filter(|phase| phase.is_ready()) {
+            if let Some(phase) = state
+                .phases
+                .get_mut(target)
+                .filter(|phase| phase.is_ready())
+            {
                 *phase = if decline {
                     Phase::Declined
                 } else {
@@ -3568,15 +3972,21 @@ impl AotManager {
 
     /// Whether `rom` already has a working native build and a newer observed
     /// plan awaits a background refresh build or trial.
+    #[cfg(test)]
     pub fn needs_observed_refresh(&self, rom: &Path) -> bool {
+        self.needs_observed_refresh_target(&EffectiveRomSource::BaseRom(rom.to_path_buf()))
+    }
+
+    pub fn needs_observed_refresh_target(&self, target: &EffectiveRomSource) -> bool {
         self.shared
             .state()
             .standings
-            .get(rom)
+            .get(target)
             .is_some_and(is_refresh_standing)
     }
 
-    /// Kill running builds and return the player's unfinished requests.
+    /// Kill running builds and return the player's unfinished base-ROM requests
+    /// (ephemeral soft-patched/mod-profiled targets never enter the ROM shelf).
     pub fn shutdown(&self) -> Vec<PathBuf> {
         let mut state = self.shared.state();
         state.closing = true;
@@ -3597,7 +4007,15 @@ impl AotManager {
             .shared
             .changed
             .wait_timeout_while(state, SHUTDOWN_GRACE, |state| !state.running.is_empty());
-        unfinished.into_iter().map(|job| job.key).collect()
+        unfinished
+            .into_iter()
+            .filter_map(|job| match job.key {
+                EffectiveRomSource::BaseRom(path) => Some(path),
+                EffectiveRomSource::SoftPatch { .. } | EffectiveRomSource::ModProfile { .. } => {
+                    None
+                }
+            })
+            .collect()
     }
 }
 
@@ -6586,7 +7004,7 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
         manager.shelve(shelf(&[(&rom, Source::Played)]));
         let until_when = || {
             let mut state = manager.shared.state();
-            let running = state.live(&rom)?;
+            let running = state.live(&EffectiveRomSource::BaseRom(rom.clone()))?;
             running.patience.as_ref().map(|patience| patience.until)
         };
         until("started", || until_when().is_some());
@@ -6953,5 +7371,304 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
         )
         .unwrap();
         assert_eq!(cache.cold_aot_build(&sha), None);
+    }
+
+    fn encode_test_vcdiff_varint(mut v: u64, out: &mut Vec<u8>) {
+        let mut buf = [0u8; 10];
+        let mut n = 0usize;
+        buf[n] = (v & 0x7f) as u8;
+        n += 1;
+        v >>= 7;
+        while v > 0 {
+            buf[n] = ((v & 0x7f) as u8) | 0x80;
+            n += 1;
+            v >>= 7;
+        }
+        while n > 0 {
+            n -= 1;
+            out.push(buf[n]);
+        }
+    }
+
+    fn build_test_vcdiff_suffix(source: &[u8], suffix: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let prefix_len = source.len() - suffix.len();
+        let mut target = source[..prefix_len].to_vec();
+        target.extend_from_slice(suffix);
+        let mut inst = Vec::new();
+        inst.push(19); // COPY size=0 mode=SELF
+        encode_test_vcdiff_varint(prefix_len as u64, &mut inst);
+        inst.push(1); // ADD size=0
+        encode_test_vcdiff_varint(suffix.len() as u64, &mut inst);
+        let addr = [0u8];
+        let mut delta = Vec::new();
+        encode_test_vcdiff_varint(target.len() as u64, &mut delta);
+        delta.push(0);
+        encode_test_vcdiff_varint(suffix.len() as u64, &mut delta);
+        encode_test_vcdiff_varint(inst.len() as u64, &mut delta);
+        encode_test_vcdiff_varint(addr.len() as u64, &mut delta);
+        delta.extend_from_slice(suffix);
+        delta.extend_from_slice(&inst);
+        delta.extend_from_slice(&addr);
+        let mut out = vec![0xd6, 0xc3, 0xc4, 0x00, 0x00, 0x01];
+        encode_test_vcdiff_varint(source.len() as u64, &mut out);
+        encode_test_vcdiff_varint(0, &mut out);
+        encode_test_vcdiff_varint(delta.len() as u64, &mut out);
+        out.extend_from_slice(&delta);
+        (out, target)
+    }
+
+    fn build_test_ips(offset: usize, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::from(&b"PATCH"[..]);
+        out.push((offset >> 16) as u8);
+        out.push((offset >> 8) as u8);
+        out.push(offset as u8);
+        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        out.extend_from_slice(data);
+        out.extend_from_slice(b"EOF");
+        out
+    }
+
+    fn synthetic_elf_z64(seed: u8) -> Vec<u8> {
+        let mut rom = vec![seed; 0x4000];
+        rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        rom[0x20..0x34].fill(b' ');
+        rom[0x20..0x29].copy_from_slice(b"SYNTHROM ");
+        rom[0x3e] = b'E';
+        let elf = &mut rom[0x1900..];
+        elf[0..6].copy_from_slice(&[0x7f, b'E', b'L', b'F', 1, 2]);
+        elf[0x10..0x14].copy_from_slice(&[0, 2, 0, 8]);
+        let entry: u32 = 0x8000_0400;
+        elf[0x18..0x1c].copy_from_slice(&entry.to_be_bytes());
+        elf[0x1c..0x20].copy_from_slice(&0x34u32.to_be_bytes());
+        elf[0x2a..0x2c].copy_from_slice(&0x20u16.to_be_bytes());
+        elf[0x2c..0x2e].copy_from_slice(&1u16.to_be_bytes());
+        let words: [u32; 4] = [0x3c08_8000, 0x2508_0001, 0x1000_ffff, 0];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let file_at = 0x400u32;
+        let len = code.len() as u32;
+        elf[0x34..0x38].copy_from_slice(&1u32.to_be_bytes());
+        elf[0x38..0x3c].copy_from_slice(&file_at.to_be_bytes());
+        elf[0x3c..0x40].copy_from_slice(&entry.to_be_bytes());
+        elf[0x40..0x44].copy_from_slice(&0u32.to_be_bytes());
+        elf[0x44..0x48].copy_from_slice(&len.to_be_bytes());
+        elf[0x48..0x4c].copy_from_slice(&len.to_be_bytes());
+        elf[0x4c..0x50].copy_from_slice(&5u32.to_be_bytes());
+        elf[file_at as usize..file_at as usize + code.len()].copy_from_slice(&code);
+        rom
+    }
+
+    #[test]
+    fn soft_patch_compiles_caches_under_effective_sha_isolates_base_and_invalidates_on_change() {
+        let bench = Bench::new(&format!("game native\n{BUILT}"));
+        let base_z64 = synthetic_elf_z64(0x11);
+        let base_sha = hex_digest(&base_z64);
+        // Write base ROM byte-swapped (.v64) to prove base ROM immutability on disk.
+        let mut base_v64 = base_z64.clone();
+        for pair in base_v64.as_chunks_mut::<2>().0 {
+            pair.swap(0, 1);
+        }
+        let rom_path = bench.dir.path().join("base.v64");
+        std::fs::write(&rom_path, &base_v64).unwrap();
+
+        let patch_v1 = build_test_ips(0x20, b"MODV1   ");
+        let patch_v2 = build_test_ips(0x20, b"MODV2   ");
+        let patch_path = bench.dir.path().join("mod.ips");
+        std::fs::write(&patch_path, &patch_v1).unwrap();
+
+        let paths = ProfilePaths::resolve(Some(bench.dir.path()));
+        let target = EffectiveRomSource::SoftPatch {
+            rom: rom_path.clone(),
+            patch: patch_path.clone(),
+        };
+        let id_v1 = effective_rom_identity(&paths, &target).expect("resolve v1");
+        assert_eq!(id_v1.source_sha256, base_sha);
+        assert_ne!(id_v1.effective_sha256, base_sha);
+
+        // Compile base ROM and soft-patched v1 via AotManager.
+        let manager = bench.without_a_game();
+        manager.launch(rom_path.clone(), false);
+        manager.launch_target(target.clone(), false);
+        until("base ready", || manager.phase(&rom_path) == Some(Phase::Ready));
+        until("v1 ready", || {
+            manager.phase_target(&target) == Some(Phase::Ready)
+        });
+
+        let cache = bench.cache(REVISION);
+        // Cache directories are strictly isolated (`aot-cache/<B>/` vs `aot-cache/<D1>/`).
+        assert!(cache.executable(&base_sha).is_file());
+        assert!(cache.executable(&id_v1.effective_sha256).is_file());
+        let base_receipt = cache.read_receipt(&base_sha).unwrap();
+        assert_eq!(base_receipt.provenance, None);
+        let v1_receipt = cache.read_receipt(&id_v1.effective_sha256).unwrap();
+        assert!(matches!(
+            v1_receipt.provenance,
+            Some(NativeBuildProvenance::SoftPatch {
+                ref source_sha256,
+                ref derived_sha256,
+                ..
+            }) if source_sha256 == &base_sha && derived_sha256 == &id_v1.effective_sha256
+        ));
+        // Soft-patched builds never enter online room negotiation.
+        assert_eq!(cache.cold_aot_build(&id_v1.effective_sha256), None);
+        assert!(cache.cold_aot_build(&base_sha).is_some());
+
+        // Starting with base binary installed must switch to D1, never run B.
+        let exe = std::env::current_exe().unwrap();
+        let chosen = cache.start(&id_v1.effective_sha256, Some(&base_sha), Some(&exe));
+        match chosen {
+            Start::Become(launch) => {
+                assert_eq!(launch.game, cache.executable(&id_v1.effective_sha256));
+                launch.give_up();
+            }
+            _ => panic!("expected Start::Become for D1"),
+        }
+
+        // Mutating patch bytes (`v1 -> v2`) changes effective SHA (`D1 -> D2`),
+        // invalidating D1 cleanly and building a fresh isolated cache entry.
+        std::fs::write(&patch_path, &patch_v2).unwrap();
+        let id_v2 = effective_rom_identity(&paths, &target).expect("resolve v2");
+        assert_ne!(id_v2.effective_sha256, id_v1.effective_sha256);
+        assert_ne!(id_v2.effective_sha256, base_sha);
+        assert!(matches!(
+            cache.start(
+                &id_v2.effective_sha256,
+                Some(&id_v1.effective_sha256),
+                Some(&exe),
+            ),
+            Start::Dynamic(NotNative::NoBuild)
+        ));
+
+        let manager2 = bench.without_a_game();
+        manager2.launch_target(target.clone(), false);
+        until("v2 ready", || {
+            manager2.phase_target(&target) == Some(Phase::Ready)
+        });
+        assert!(cache.executable(&id_v2.effective_sha256).is_file());
+        // Base ROM file on disk is 100% untouched throughout.
+        assert_eq!(std::fs::read(&rom_path).unwrap(), base_v64);
+    }
+
+    #[test]
+    fn mod_profile_vcdiff_compiles_under_effective_sha_requires_approval_and_invalidates() {
+        let bench = Bench::new(&format!("game native\n{BUILT}"));
+        let base_z64 = synthetic_elf_z64(0x22);
+        let base_sha = hex_digest(&base_z64);
+        let rom_path = bench.dir.path().join("source.z64");
+        std::fs::write(&rom_path, &base_z64).unwrap();
+
+        let (vcdiff_v1, derived_v1) = build_test_vcdiff_suffix(&base_z64, &[0xaa; 16]);
+        let patch_sha_v1 = hex_digest(&vcdiff_v1);
+        let derived_sha_v1 = hex_digest(&derived_v1);
+        assert_ne!(derived_sha_v1, base_sha);
+
+        let profile_dir = bench.dir.path().join("mod-vcdiff");
+        std::fs::create_dir_all(profile_dir.join("patches")).unwrap();
+        let patch_file = profile_dir.join("patches/step1.vcdiff");
+        std::fs::write(&patch_file, &vcdiff_v1).unwrap();
+        let profile_path = profile_dir.join("profile.toml");
+        let write_profile = |patch_sha: &str, out_sha: &str| {
+            let toml = format!(
+                r#"schema = "fn64.mod-profile.v1"
+id = "synthetic-vcdiff-aot"
+source_sha256 = "{base_sha}"
+output_sha256 = "{out_sha}"
+
+[[packages]]
+id = "core"
+version = "1.0.0"
+dependencies = []
+permissions = ["image.patch"]
+settings = []
+memory_rules = []
+
+[[packages.patches]]
+path = "patches/step1.vcdiff"
+sha256 = "{patch_sha}"
+format = "vcdiff"
+input_sha256 = "{base_sha}"
+output_sha256 = "{out_sha}"
+"#
+            );
+            std::fs::write(&profile_path, toml).unwrap();
+        };
+        write_profile(&patch_sha_v1, &derived_sha_v1);
+
+        let paths = ProfilePaths::resolve(Some(bench.dir.path()));
+        let target = EffectiveRomSource::ModProfile {
+            rom: rom_path.clone(),
+            profile: profile_path.clone(),
+            approved_receipt: None,
+            render_backend: crate::cli::RenderBackendKind::Reference,
+        };
+
+        // Unapproved mod profile is refused before compiling or caching.
+        assert!(effective_rom_identity(&paths, &target).is_err());
+
+        // Approve receipt R1 and compile via AotManager.
+        let resolved = crate::mod_profile::resolve_mod_profile(
+            &rom_path,
+            &profile_path,
+            &paths,
+            crate::cli::RenderBackendKind::Reference,
+            None,
+        )
+        .expect("resolve vcdiff profile");
+        let receipt_v1 = resolved.receipt_sha256.to_hex();
+        crate::mod_profile::record_receipt_approval(
+            &paths,
+            resolved.receipt_sha256,
+            &resolved.canonical_receipt_bytes,
+        )
+        .expect("approve R1");
+
+        let pinned_target = EffectiveRomSource::ModProfile {
+            rom: rom_path.clone(),
+            profile: profile_path.clone(),
+            approved_receipt: Some(receipt_v1.clone()),
+            render_backend: crate::cli::RenderBackendKind::Reference,
+        };
+        let id = effective_rom_identity(&paths, &pinned_target).expect("approved profile resolves");
+        assert_eq!(id.effective_sha256, derived_sha_v1);
+        assert_eq!(id.approved_mod_receipt.as_deref(), Some(receipt_v1.as_str()));
+
+        let manager = bench.without_a_game();
+        manager.launch_target(pinned_target.clone(), false);
+        until("vcdiff profile ready", || {
+            manager.phase_target(&pinned_target) == Some(Phase::Ready)
+        });
+
+        let cache = bench.cache(REVISION);
+        assert!(cache.executable(&derived_sha_v1).is_file());
+        assert!(!cache.executable(&base_sha).exists());
+        let receipt = cache.read_receipt(&derived_sha_v1).unwrap();
+        assert!(matches!(
+            receipt.provenance,
+            Some(NativeBuildProvenance::ModProfile {
+                ref source_sha256,
+                ref derived_sha256,
+                ref receipt_sha256,
+                ref patch_steps_sha256,
+                ..
+            }) if source_sha256 == &base_sha
+                && derived_sha256 == &derived_sha_v1
+                && receipt_sha256 == &receipt_v1
+                && patch_steps_sha256 == &[patch_sha_v1.clone()]
+        ));
+        // Offline mod-profile builds never enter online room negotiation.
+        assert_eq!(cache.cold_aot_build(&derived_sha_v1), None);
+
+        // Changing the VCDIFF patch invalidates both the receipt pin and the cached effective SHA.
+        let (vcdiff_v2, derived_v2) = build_test_vcdiff_suffix(&base_z64, &[0xbb; 16]);
+        let patch_sha_v2 = hex_digest(&vcdiff_v2);
+        let derived_sha_v2 = hex_digest(&derived_v2);
+        std::fs::write(&patch_file, &vcdiff_v2).unwrap();
+        write_profile(&patch_sha_v2, &derived_sha_v2);
+        assert!(effective_rom_identity(&paths, &pinned_target).is_err());
+        assert!(matches!(
+            cache.start(&derived_sha_v2, Some(&derived_sha_v1), Some(&std::env::current_exe().unwrap())),
+            Start::Dynamic(NotNative::NoBuild)
+        ));
+        // Base ROM untouched on disk.
+        assert_eq!(std::fs::read(&rom_path).unwrap(), base_z64);
     }
 }

@@ -34,16 +34,8 @@ pub enum SessionError {
     Elf(#[from] ElfBootError),
     #[error("generated runner belongs to another ROM")]
     GeneratedProgramMismatch,
-    #[error(
-        "generated native runners are not yet supported for soft-patched ROMs; \
-         run on the isolated dynamic runtime"
-    )]
-    PatchedGeneratedProgramUnsupported,
-    #[error(
-        "generated native runners are not supported for mod-profiled sessions; \
-         run on the isolated dynamic runtime"
-    )]
-    ProfiledGeneratedProgramUnsupported,
+    #[error("generated runner provenance mismatch: {0}")]
+    GeneratedProvenanceMismatch(String),
     #[error("invalid mod profile provenance: {0}")]
     InvalidProfileProvenance(String),
     #[error("generated runner clock {artifact:?} differs from engine clock {engine:?}")]
@@ -174,6 +166,66 @@ impl ModProfileProvenance {
 
     pub fn steps(&self) -> &[fn64_rom_intake::PatchStackStepReceipt] {
         &self.steps
+    }
+
+    /// Re-verify chain invariants and confirm `derived_sha256` matches the
+    /// active normalized ROM image digest.
+    pub fn verify_for_rom(&self, rom_sha256: [u8; 32]) -> Result<(), SessionError> {
+        if self.derived_sha256 != rom_sha256 {
+            return Err(SessionError::InvalidProfileProvenance(
+                "mod-profile derived digest does not match effective ROM digest".into(),
+            ));
+        }
+        Self::try_new(
+            self.source_sha256,
+            self.derived_sha256,
+            self.receipt_sha256,
+            self.simulation_policy_sha256,
+            self.steps.clone(),
+        )?;
+        Ok(())
+    }
+}
+
+/// Typed provenance binding verified before executing a generated native runner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GeneratedProvenance {
+    /// Unpatched base ROM (neither soft patch nor mod profile active).
+    BaseRom,
+    /// Single soft-patch provenance (`source -> patch -> derived`).
+    SoftPatch {
+        source_sha256: [u8; 32],
+        patch_sha256: [u8; 32],
+        derived_sha256: [u8; 32],
+    },
+    /// Validated mod-profile provenance (`B`, `D`, `R`, `S`).
+    ModProfile {
+        source_sha256: [u8; 32],
+        derived_sha256: [u8; 32],
+        receipt_sha256: [u8; 32],
+        simulation_policy_sha256: [u8; 32],
+    },
+}
+
+pub(crate) fn parse_sha256_hex(raw: &str) -> Option<[u8; 32]> {
+    if raw.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (idx, chunk) in raw.as_bytes().chunks_exact(2).enumerate() {
+        let hi = hex_nibble(chunk[0])?;
+        let lo = hex_nibble(chunk[1])?;
+        out[idx] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -493,6 +545,48 @@ impl PreparedRom {
     /// True when this session runs under an active mod profile.
     pub fn is_mod_profiled(&self) -> bool {
         self.mod_profile_provenance.is_some()
+    }
+
+    /// Active provenance binding for native runner verification, keyed by the
+    /// post-patch effective normalized ROM digest.
+    pub fn generated_provenance(&self) -> Result<GeneratedProvenance, SessionError> {
+        if let Some(prov) = &self.mod_profile_provenance {
+            prov.verify_for_rom(self.sha256)?;
+            return Ok(GeneratedProvenance::ModProfile {
+                source_sha256: prov.source_sha256(),
+                derived_sha256: prov.derived_sha256(),
+                receipt_sha256: prov.receipt_sha256(),
+                simulation_policy_sha256: prov.simulation_policy_sha256(),
+            });
+        }
+        if let Some(prov) = &self.patch_provenance {
+            let source_sha256 = parse_sha256_hex(&prov.source_sha256).ok_or_else(|| {
+                SessionError::GeneratedProvenanceMismatch(
+                    "invalid source digest in patch provenance".into(),
+                )
+            })?;
+            let patch_sha256 = parse_sha256_hex(&prov.patch_sha256).ok_or_else(|| {
+                SessionError::GeneratedProvenanceMismatch(
+                    "invalid patch digest in patch provenance".into(),
+                )
+            })?;
+            let derived_sha256 = parse_sha256_hex(&prov.derived_sha256).ok_or_else(|| {
+                SessionError::GeneratedProvenanceMismatch(
+                    "invalid derived digest in patch provenance".into(),
+                )
+            })?;
+            if derived_sha256 != self.sha256 || derived_sha256 == source_sha256 {
+                return Err(SessionError::GeneratedProvenanceMismatch(
+                    "patch provenance derived digest does not match effective ROM".into(),
+                ));
+            }
+            return Ok(GeneratedProvenance::SoftPatch {
+                source_sha256,
+                patch_sha256,
+                derived_sha256,
+            });
+        }
+        Ok(GeneratedProvenance::BaseRom)
     }
 }
 

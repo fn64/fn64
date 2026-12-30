@@ -523,7 +523,7 @@ pub(super) struct WindowApp {
 struct NativeBuild {
     builds: crate::aot_manager::AotManager,
     changed: Arc<std::sync::atomic::AtomicBool>,
-    rom: std::path::PathBuf,
+    target: crate::aot_manager::EffectiveRomSource,
     /// This process already runs it.
     running: bool,
     /// Nothing compiles during a match.
@@ -543,10 +543,10 @@ impl NativeBuild {
     fn is_unfinished(&self) -> bool {
         use crate::aot_manager::Phase;
         let settled = matches!(
-            self.builds.phase(&self.rom),
+            self.builds.phase_target(&self.target),
             Some(Phase::Ready | Phase::Declined | Phase::Failed(_))
         );
-        ((!settled && !self.running) || self.builds.needs_observed_refresh(&self.rom))
+        ((!settled && !self.running) || self.builds.needs_observed_refresh_target(&self.target))
             && !self.in_match
             && self.builds.automatic() == Some(true)
     }
@@ -557,7 +557,7 @@ impl NativeBuild {
         use crate::aot_manager::Phase;
         !self.in_match
             && self.builds.automatic() == Some(true)
-            && self.builds.phase(&self.rom) != Some(Phase::Declined)
+            && self.builds.phase_target(&self.target) != Some(Phase::Declined)
     }
 
     /// Whether this process is building any game, if that may have changed
@@ -576,10 +576,10 @@ impl NativeBuild {
         match (mode, self.running) {
             (EngineMode::InstantPlay, true) => Restart,
             (EngineMode::LocalNativeAot, false) => {
-                let phase = self.builds.phase(&self.rom);
+                let phase = self.builds.phase_target(&self.target);
                 // It may have crashed in another window since it was offered.
                 if phase.as_ref().is_some_and(Phase::is_ready) {
-                    return match self.builds.recheck(&self.rom) {
+                    return match self.builds.recheck_target(&self.target) {
                         Ok(()) => Restart,
                         Err(why) => Note(format!("Cannot restart in Native: {why}.")),
                     };
@@ -605,7 +605,7 @@ impl NativeBuild {
     /// launch. A refused restart changes nothing.
     fn prefer(&self, mode: EngineMode, restart: &Restart) -> Result<(), String> {
         restart.allowed()?;
-        self.builds.prefer(&self.rom, mode)
+        self.builds.prefer_target(&self.target, mode)
     }
 }
 
@@ -771,20 +771,19 @@ impl WindowApp {
         }
     }
 
-    /// Build this ROM natively, then the rest of the shelf, as far as the
-    /// settings allow beside a game. The drawer reports and starts builds.
+    /// Build this ROM (base, soft-patched, or mod-profiled) natively, then the
+    /// rest of the shelf, as far as the settings allow beside a game. The
+    /// drawer reports and starts builds.
     #[cfg(not(fn64_game_linked))]
     pub(super) fn offer_native_build(
         &mut self,
         knobs: &crate::cli::Knobs,
-        rom: &std::path::Path,
+        target: crate::aot_manager::EffectiveRomSource,
         running: bool,
     ) {
-        use crate::aot_manager::{AotManager, Shelved};
+        use crate::aot_manager::{AotManager, EffectiveRomSource, Shelved};
         use crate::aot_policy::{Play, Source};
         let paths = knobs.profile_paths();
-        // As the shelf names it, so both mean the same game.
-        let rom = std::path::absolute(rom).unwrap_or_else(|_| rom.to_path_buf());
         let in_match = knobs.netplay.is_some();
         let play = if in_match { Play::Match } else { Play::Solo };
         let config_file = knobs.config_file();
@@ -799,22 +798,34 @@ impl WindowApp {
                 notify.store(true, std::sync::atomic::Ordering::Release);
             },
         );
-        let mut shelf = vec![Shelved {
-            path: rom.clone(),
-            source: Source::Played,
-        }];
-        if builds.may_build_automatically() {
-            let others = crate::rom_shelf::build_candidates(&paths);
-            shelf.extend(others.into_iter().filter(|game| game.path != rom));
+        match &target {
+            EffectiveRomSource::BaseRom(rom) => {
+                let mut shelf = vec![Shelved {
+                    path: rom.clone(),
+                    source: Source::Played,
+                }];
+                if builds.may_build_automatically() {
+                    let others = crate::rom_shelf::build_candidates(&paths);
+                    shelf.extend(others.into_iter().filter(|game| &game.path != rom));
+                }
+                builds.shelve(shelf);
+            }
+            EffectiveRomSource::SoftPatch { .. } | EffectiveRomSource::ModProfile { .. } => {
+                let shelf = if builds.may_build_automatically() {
+                    crate::rom_shelf::build_candidates(&paths)
+                } else {
+                    Vec::new()
+                };
+                builds.shelve_with_active_target(shelf, Some(target.clone()));
+            }
         }
-        builds.shelve(shelf);
         if crate::before_play::builds_beside(knobs) && !running {
-            builds.resume([rom.clone()]);
+            builds.resume_target(target.clone());
         }
         self.native = Some(NativeBuild {
             changed,
             builds,
-            rom,
+            target,
             running,
             in_match,
             paths,
@@ -840,7 +851,7 @@ impl WindowApp {
             EngineChoice::Nothing => {}
             EngineChoice::Note(text) => self.couch_note(&text),
             EngineChoice::Build(note) => {
-                native.builds.request([native.rom.clone()]);
+                native.builds.request_target(native.target.clone());
                 self.couch_note(note);
             }
             EngineChoice::Restart if self.census_armed => {
@@ -1898,7 +1909,10 @@ impl WindowApp {
         #[cfg(not(fn64_game_linked))]
         let (engine, phase) = match &self.native {
             Some(native) if native.running => (EngineMode::LocalNativeAot, None),
-            Some(native) => (EngineMode::InstantPlay, native.builds.phase(&native.rom)),
+            Some(native) => (
+                EngineMode::InstantPlay,
+                native.builds.phase_target(&native.target),
+            ),
             None if crate::native_program::running() => (EngineMode::LocalNativeAot, None),
             None => (EngineMode::InstantPlay, None),
         };
@@ -2301,7 +2315,7 @@ impl WindowApp {
                 self.note_auto_scale_viewport(Instant::now());
                 #[cfg(not(fn64_game_linked))]
                 if let Some(native) = self.native.as_ref().filter(|_| open) {
-                    native.builds.recheck_soon(&native.rom);
+                    native.builds.recheck_target_soon(&native.target);
                 }
                 #[cfg(fn64_game_linked)]
                 let _ = open;
@@ -4363,7 +4377,7 @@ mod tests {
         let mut native = NativeBuild {
             builds: bench.sharing_with_a_game(|| {}),
             changed: Arc::new(AtomicBool::new(true)),
-            rom: rom.clone(),
+            target: crate::aot_manager::EffectiveRomSource::BaseRom(rom.clone()),
             running: false,
             in_match: true,
             paths: crate::profile_paths::ProfilePaths::resolve(rom.parent()),
@@ -4429,7 +4443,7 @@ mod tests {
         let native = NativeBuild {
             builds: bench.sharing_with_a_game(|| {}),
             changed: Arc::new(AtomicBool::new(true)),
-            rom: played.clone(),
+            target: crate::aot_manager::EffectiveRomSource::BaseRom(played.clone()),
             running: false,
             in_match: false,
             paths: crate::profile_paths::ProfilePaths::resolve(played.parent()),
@@ -4473,7 +4487,7 @@ mod tests {
             let native = NativeBuild {
                 builds: bench.sharing_with_a_game(move || notify.store(true, Ordering::Release)),
                 changed,
-                rom: played.clone(),
+                target: crate::aot_manager::EffectiveRomSource::BaseRom(played.clone()),
                 running: false,
                 in_match: false,
                 paths: crate::profile_paths::ProfilePaths::resolve(played.parent()),

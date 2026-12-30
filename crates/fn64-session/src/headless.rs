@@ -226,6 +226,7 @@ pub fn boot_prepared(
     installed
         .start(StartOptions {
             generated,
+            expected_provenance: None,
             wait_pc_telemetry: options.wait_pc_telemetry,
             diag_entry_count: options.diag_entry_count,
             diag_ipl3_stage2: options.diag_ipl3_stage2,

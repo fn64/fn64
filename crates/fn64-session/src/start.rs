@@ -3,7 +3,7 @@
 
 use crate::bindings::KernelPlan;
 use crate::context::derive_cic_boot_context;
-use crate::discover::{PreparedRom, SessionError};
+use crate::discover::{parse_sha256_hex, GeneratedProvenance, PreparedRom, SessionError};
 use crate::elf_boot::ElfBoot;
 use fn64_abi::recompiled::{CatalogGenerationInstallV1, CatalogResolverInstallV1};
 use fn64_cpu_runtime::{
@@ -32,6 +32,9 @@ pub struct StartOptions {
     /// An AOT resident bank. `None` runs every block through the
     /// dynamic-mapped runtime.
     pub generated: Option<GeneratedProgram>,
+    /// Optional provenance binding verified against the active session's
+    /// soft-patch or mod-profile provenance before executing `generated`.
+    pub expected_provenance: Option<GeneratedProvenance>,
     /// Execution-destination history plus spin telemetry, for wait-PC sampling.
     pub wait_pc_telemetry: bool,
     /// Diagnostic: CP0 Count at game entry, in Count ticks (46.875 MHz).
@@ -117,6 +120,7 @@ impl InstalledRom {
     pub fn start(self, options: StartOptions) -> Result<(), SessionError> {
         let StartOptions {
             generated,
+            expected_provenance,
             wait_pc_telemetry,
             diag_entry_count,
             diag_ipl3_stage2,
@@ -143,14 +147,55 @@ impl InstalledRom {
             }
         };
         if let Some(image) = &generated {
-            if mod_profile_provenance.is_some() {
-                return Err(SessionError::ProfiledGeneratedProgramUnsupported);
-            }
-            if patch_provenance.is_some() {
-                return Err(SessionError::PatchedGeneratedProgramUnsupported);
-            }
             if image.rom_digest != sha256 {
                 return Err(SessionError::GeneratedProgramMismatch);
+            }
+            let active_provenance = if let Some(prov) = &mod_profile_provenance {
+                prov.verify_for_rom(sha256)?;
+                GeneratedProvenance::ModProfile {
+                    source_sha256: prov.source_sha256(),
+                    derived_sha256: prov.derived_sha256(),
+                    receipt_sha256: prov.receipt_sha256(),
+                    simulation_policy_sha256: prov.simulation_policy_sha256(),
+                }
+            } else if let Some(prov) = &patch_provenance {
+                let source_sha256 = parse_sha256_hex(&prov.source_sha256).ok_or_else(|| {
+                    SessionError::GeneratedProvenanceMismatch(
+                        "invalid source digest in patch provenance".into(),
+                    )
+                })?;
+                let patch_sha256 = parse_sha256_hex(&prov.patch_sha256).ok_or_else(|| {
+                    SessionError::GeneratedProvenanceMismatch(
+                        "invalid patch digest in patch provenance".into(),
+                    )
+                })?;
+                let derived_sha256 = parse_sha256_hex(&prov.derived_sha256).ok_or_else(|| {
+                    SessionError::GeneratedProvenanceMismatch(
+                        "invalid derived digest in patch provenance".into(),
+                    )
+                })?;
+                if derived_sha256 != sha256
+                    || derived_sha256 == source_sha256
+                    || image.rom_digest == source_sha256
+                {
+                    return Err(SessionError::GeneratedProvenanceMismatch(
+                        "patch provenance does not match post-patch effective ROM digest".into(),
+                    ));
+                }
+                GeneratedProvenance::SoftPatch {
+                    source_sha256,
+                    patch_sha256,
+                    derived_sha256,
+                }
+            } else {
+                GeneratedProvenance::BaseRom
+            };
+            if let Some(expected) = expected_provenance {
+                if expected != active_provenance {
+                    return Err(SessionError::GeneratedProvenanceMismatch(
+                        "active session provenance differs from expected runner provenance".into(),
+                    ));
+                }
             }
             let engine = fn64_runtime::TimingRevision::PLAY;
             if image.timing_revision != engine {
@@ -476,7 +521,7 @@ mod tests {
     }
 
     #[test]
-    fn soft_patched_session_refuses_generated_native_runner_and_boots_dynamically() {
+    fn soft_patched_session_executes_matching_generated_runner_and_rejects_stale_or_base() {
         crate::on_session_thread(|| {
             let base = synthetic_kernel();
             let base_bytes = base.rom.clone();
@@ -506,9 +551,36 @@ mod tests {
             assert!(prepared.is_soft_patched());
             assert_eq!(prepared.sha256_hex(), derived_sha_hex);
             assert_ne!(prepared.sha256(), base.sha256());
+            let expected_prov = prepared
+                .generated_provenance()
+                .expect("valid soft-patch provenance");
 
-            // Refuses GeneratedProgram even when rom_digest matches the derived ROM!
-            let generated = GeneratedProgram {
+            // 1. Unpatched base ROM generated runner is refused (cache isolation).
+            let base_runner = GeneratedProgram {
+                timing_revision: fn64_runtime::TimingRevision::PLAY,
+                rom_digest: base.sha256(),
+                code: CodeBank::new(
+                    BankId::new(1),
+                    GuestPc::new(IPL3_COPY_VA_START),
+                    vec![base.entry_word()],
+                )
+                .unwrap(),
+                runner: withheld_entry_runner,
+                artifact: ProgramArtifactIdentity::new([1; 32]),
+            };
+            let err = prepared
+                .install()
+                .start(StartOptions {
+                    generated: Some(base_runner),
+                    ..StartOptions::default()
+                })
+                .unwrap_err();
+            assert!(matches!(err, SessionError::GeneratedProgramMismatch), "{err:?}");
+
+            // 2. Mismatched expected provenance (e.g. BaseRom or different patch hash) is refused.
+            let _ = fn64_abi::teardown_and_reset_session();
+            let prepared = make_prepared();
+            let matching_runner = GeneratedProgram {
                 timing_revision: fn64_runtime::TimingRevision::PLAY,
                 rom_digest: prepared.sha256(),
                 code: CodeBank::new(
@@ -518,25 +590,45 @@ mod tests {
                 )
                 .unwrap(),
                 runner: withheld_entry_runner,
-                artifact: ProgramArtifactIdentity::new([1; 32]),
+                artifact: ProgramArtifactIdentity::new([2; 32]),
             };
             let err = prepared
                 .install()
                 .start(StartOptions {
-                    generated: Some(generated),
+                    generated: Some(matching_runner),
+                    expected_provenance: Some(GeneratedProvenance::BaseRom),
                     ..StartOptions::default()
                 })
                 .unwrap_err();
             assert!(
-                matches!(err, SessionError::PatchedGeneratedProgramUnsupported),
+                matches!(err, SessionError::GeneratedProvenanceMismatch(_)),
                 "{err:?}"
             );
 
-            // Reset thread-local ABI state after refused start, then boot dynamically.
+            // 3. Matching post-patch effective ROM digest + soft-patch provenance boots native AOT!
             let _ = fn64_abi::teardown_and_reset_session();
-            let installed = make_prepared().install();
+            let prepared = make_prepared();
+            let derived_runner = GeneratedProgram {
+                timing_revision: fn64_runtime::TimingRevision::PLAY,
+                rom_digest: prepared.sha256(),
+                code: CodeBank::new(
+                    BankId::new(1),
+                    GuestPc::new(IPL3_COPY_VA_START),
+                    vec![prepared.entry_word()],
+                )
+                .unwrap(),
+                runner: withheld_entry_runner,
+                artifact: ProgramArtifactIdentity::new([2; 32]),
+            };
+            let installed = prepared.install();
             configure_interactive_observation();
-            installed.start(StartOptions::default()).expect("dynamic start");
+            installed
+                .start(StartOptions {
+                    generated: Some(derived_runner),
+                    expected_provenance: Some(expected_prov),
+                    ..StartOptions::default()
+                })
+                .expect("soft-patched native start");
             let stored = || {
                 fn64_abi::with_registered_physical_rdram_read(|rdram| {
                     rdram.read_u32(fn64_runtime::RdramAddr::from_offset(FIRST_STORE.0 & 0xff_ffff))
@@ -590,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn mod_profile_provenance_validates_chain_is_exclusive_and_blocks_generated_code() {
+    fn mod_profile_provenance_validates_chain_verifies_receipt_and_allows_matching_native_code() {
         use crate::discover::ModProfileProvenance;
 
         // Empty stack with source != derived fails without panicking.
@@ -616,18 +708,31 @@ mod tests {
             Err(SessionError::InvalidProfileProvenance(_))
         ));
 
-        // Settings-only profile (source == derived, 0 patch steps) still refuses GeneratedProgram.
+        // 1. Settings-only profile (source == derived, 0 patch steps) verifies
+        //    both ROM digest and mod-profile provenance before running native code.
         crate::on_session_thread(|| {
-            let base = synthetic_kernel();
-            let digest = base.sha256();
-            let prov = ModProfileProvenance::try_new(digest, digest, [0xAA; 32], [0xBB; 32], Vec::new())
-                .expect("settings-only provenance");
-            let prepared = base
-                .try_with_mod_profile_provenance(prov)
-                .expect("attach profile provenance");
+            let make_profiled = |receipt: [u8; 32], sim_policy: [u8; 32]| {
+                let base = synthetic_kernel();
+                let digest = base.sha256();
+                let prov =
+                    ModProfileProvenance::try_new(digest, digest, receipt, sim_policy, Vec::new())
+                        .expect("settings-only provenance");
+                base.try_with_mod_profile_provenance(prov)
+                    .expect("attach profile provenance")
+            };
+
+            let prepared = make_profiled([0xAA; 32], [0xBB; 32]);
             assert!(prepared.is_mod_profiled());
             assert!(!prepared.is_soft_patched());
-
+            let expected_ok = prepared
+                .generated_provenance()
+                .expect("mod-profile provenance");
+            let stale_receipt = GeneratedProvenance::ModProfile {
+                source_sha256: prepared.sha256(),
+                derived_sha256: prepared.sha256(),
+                receipt_sha256: [0xCC; 32],
+                simulation_policy_sha256: [0xBB; 32],
+            };
             let generated = GeneratedProgram {
                 timing_revision: fn64_runtime::TimingRevision::PLAY,
                 rom_digest: prepared.sha256(),
@@ -640,17 +745,165 @@ mod tests {
                 runner: withheld_entry_runner,
                 artifact: ProgramArtifactIdentity::new([1; 32]),
             };
+            // Stale receipt is refused loudly.
             let err = prepared
                 .install()
                 .start(StartOptions {
                     generated: Some(generated),
+                    expected_provenance: Some(stale_receipt),
                     ..StartOptions::default()
                 })
                 .unwrap_err();
             assert!(
-                matches!(err, SessionError::ProfiledGeneratedProgramUnsupported),
+                matches!(err, SessionError::GeneratedProvenanceMismatch(_)),
                 "{err:?}"
             );
+
+            // Matching receipt + effective digest boots native AOT cleanly.
+            let _ = fn64_abi::teardown_and_reset_session();
+            let prepared = make_profiled([0xAA; 32], [0xBB; 32]);
+            let generated = GeneratedProgram {
+                timing_revision: fn64_runtime::TimingRevision::PLAY,
+                rom_digest: prepared.sha256(),
+                code: CodeBank::new(
+                    BankId::new(1),
+                    GuestPc::new(IPL3_COPY_VA_START),
+                    vec![prepared.entry_word()],
+                )
+                .unwrap(),
+                runner: withheld_entry_runner,
+                artifact: ProgramArtifactIdentity::new([1; 32]),
+            };
+            let installed = prepared.install();
+            configure_interactive_observation();
+            installed
+                .start(StartOptions {
+                    generated: Some(generated),
+                    expected_provenance: Some(expected_ok),
+                    ..StartOptions::default()
+                })
+                .expect("profiled native start");
+            let stored = || {
+                fn64_abi::with_registered_physical_rdram_read(|rdram| {
+                    rdram.read_u32(fn64_runtime::RdramAddr::from_offset(FIRST_STORE.0 & 0xff_ffff))
+                })
+                .expect("ABI owns guest RDRAM")
+            };
+            for _ in 0..8 {
+                if stored() == 0 {
+                    assert!(fn64_abi::run_one_step());
+                }
+            }
+            assert_eq!(stored(), FIRST_STORE.1);
+        });
+    }
+
+    #[test]
+    fn mod_profile_vcdiff_stack_rejects_base_runner_and_executes_derived_native_code() {
+        use crate::discover::ModProfileProvenance;
+
+        // Patched VCDIFF mod-profile stack rejects base ROM runner (`B`) and
+        // executes native runner bound to post-patch effective digest (`D`).
+        crate::on_session_thread(|| {
+            let base = synthetic_kernel();
+            let source_sha = base.sha256();
+            let mut derived_bytes = base.rom.clone();
+            derived_bytes[0x20..0x27].copy_from_slice(b"VCDMOD!");
+            use sha2::Digest as _;
+            let derived_sha: [u8; 32] = sha2::Sha256::digest(&derived_bytes).into();
+            assert_ne!(source_sha, derived_sha);
+
+            let step = fn64_rom_intake::PatchStackStepReceipt {
+                step_index: 0,
+                format: fn64_rom_intake::PatchFormat::Vcdiff,
+                input_sha256: source_sha,
+                input_len: base.rom.len(),
+                patch_sha256: [0x55; 32],
+                patch_len: 64,
+                output_sha256: derived_sha,
+                output_len: derived_bytes.len(),
+                source_verified_by_patch: false,
+            };
+            let make_vcdiff_prepared = || {
+                let prov = ModProfileProvenance::try_new(
+                    source_sha,
+                    derived_sha,
+                    [0xD1; 32],
+                    [0xE1; 32],
+                    vec![step.clone()],
+                )
+                .expect("valid vcdiff stack provenance");
+                PreparedRom::from_boot_bank_for_test(
+                    derived_bytes.clone(),
+                    base.bank.rom_start,
+                    base.bank.rom_end,
+                    base.bank.va_start,
+                    DiscoverOptions::default(),
+                )
+                .try_with_mod_profile_provenance(prov)
+                .expect("attach vcdiff provenance")
+            };
+
+            // Base ROM runner (`source_sha`) is rejected with GeneratedProgramMismatch.
+            let prepared = make_vcdiff_prepared();
+            let base_runner = GeneratedProgram {
+                timing_revision: fn64_runtime::TimingRevision::PLAY,
+                rom_digest: source_sha,
+                code: CodeBank::new(
+                    BankId::new(1),
+                    GuestPc::new(IPL3_COPY_VA_START),
+                    vec![base.entry_word()],
+                )
+                .unwrap(),
+                runner: withheld_entry_runner,
+                artifact: ProgramArtifactIdentity::new([3; 32]),
+            };
+            let err = prepared
+                .install()
+                .start(StartOptions {
+                    generated: Some(base_runner),
+                    ..StartOptions::default()
+                })
+                .unwrap_err();
+            assert!(matches!(err, SessionError::GeneratedProgramMismatch), "{err:?}");
+
+            // Derived effective ROM runner (`derived_sha`) + matching provenance succeeds.
+            let _ = fn64_abi::teardown_and_reset_session();
+            let prepared = make_vcdiff_prepared();
+            let expected_prov = prepared.generated_provenance().expect("provenance");
+            let derived_runner = GeneratedProgram {
+                timing_revision: fn64_runtime::TimingRevision::PLAY,
+                rom_digest: derived_sha,
+                code: CodeBank::new(
+                    BankId::new(1),
+                    GuestPc::new(IPL3_COPY_VA_START),
+                    vec![prepared.entry_word()],
+                )
+                .unwrap(),
+                runner: withheld_entry_runner,
+                artifact: ProgramArtifactIdentity::new([4; 32]),
+            };
+            let installed = prepared.install();
+            configure_interactive_observation();
+            installed
+                .start(StartOptions {
+                    generated: Some(derived_runner),
+                    expected_provenance: Some(expected_prov),
+                    ..StartOptions::default()
+                })
+                .expect("vcdiff mod-profile native start");
+            let stored = || {
+                fn64_abi::with_registered_physical_rdram_read(|rdram| {
+                    rdram.read_u32(fn64_runtime::RdramAddr::from_offset(FIRST_STORE.0 & 0xff_ffff))
+                })
+                .expect("ABI owns guest RDRAM")
+            };
+            for _ in 0..8 {
+                if stored() == 0 {
+                    assert!(fn64_abi::run_one_step());
+                }
+            }
+            assert_eq!(stored(), FIRST_STORE.1);
         });
     }
 

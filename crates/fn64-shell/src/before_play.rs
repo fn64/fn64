@@ -6,17 +6,37 @@
 //! [`Waiting`] is a game held back in the home window ([`crate::rom_drop`])
 //! while [`AotManager`] compiles and tries it.
 
-#[cfg(test)]
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use fn64_ui::couch::{LaunchCard, LaunchRoute, LaunchStage};
 
-use crate::aot_manager::{AotManager, NotNative, Phase};
+use crate::aot_manager::{AotManager, EffectiveRomSource, NotNative, Phase};
 use crate::cli::Knobs;
 use crate::relaunch::StartedBy;
 
 pub use crate::relaunch::VettedRom;
+
+/// A vetted launch target held back until its native build is ready.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldLaunch {
+    pub rom: VettedRom,
+    pub target: EffectiveRomSource,
+    /// Isolated save path used to verify single-instance ownership (for soft
+    /// patches and mod profiles, keyed by the post-patch effective ROM digest).
+    pub save_path: Option<PathBuf>,
+}
+
+impl HeldLaunch {
+    pub fn base(rom: VettedRom) -> Self {
+        let target = EffectiveRomSource::BaseRom(rom.path.clone());
+        Self {
+            rom,
+            target,
+            save_path: None,
+        }
+    }
+}
 
 /// What a start that is not the native game does.
 #[derive(Debug, PartialEq, Eq)]
@@ -31,7 +51,7 @@ pub enum Next {
 pub fn next(knobs: &Knobs, why: &NotNative, engine: Result<(), String>) -> Next {
     if !knobs.is_attended()
         || knobs.no_native
-        || knobs.is_offline_mod_isolated()
+        || knobs.bypasses_native_aot()
         || !knobs.native.automatic
     {
         return Next::Dynamic(None);
@@ -58,7 +78,7 @@ pub fn next(knobs: &Knobs, why: &NotNative, engine: Result<(), String>) -> Next 
 pub fn builds_beside(knobs: &Knobs) -> bool {
     knobs.effective_play_while_building()
         && !knobs.explicit_no_native
-        && !knobs.is_offline_mod_isolated()
+        && !knobs.bypasses_native_aot()
         && knobs.native.automatic
         && knobs.is_attended()
 }
@@ -252,6 +272,8 @@ pub fn plan_launch_with_policy(
 #[derive(Debug)]
 pub struct Waiting {
     pub rom: VettedRom,
+    pub target: EffectiveRomSource,
+    pub save_path: Option<PathBuf>,
     pub started_by: StartedBy,
     title: String,
     since: Instant,
@@ -264,11 +286,19 @@ pub struct Waiting {
 impl Waiting {
     /// Ask for the native build of `rom` before any other.
     pub fn begin(native: &AotManager, rom: VettedRom, started_by: StartedBy) -> Self {
-        native.launch(rom.path.clone(), false);
-        let title = rom.path.file_stem().unwrap_or(rom.path.as_os_str());
+        Self::begin_held(native, HeldLaunch::base(rom), started_by)
+    }
+
+    /// Ask for the native build of `held` (base ROM, soft-patched ROM, or
+    /// approved mod profile) before any other.
+    pub fn begin_held(native: &AotManager, held: HeldLaunch, started_by: StartedBy) -> Self {
+        native.launch_target(held.target.clone(), false);
+        let title = held.rom.path.file_stem().unwrap_or(held.rom.path.as_os_str());
         Self {
             title: title.to_string_lossy().into_owned(),
-            rom,
+            rom: held.rom,
+            target: held.target,
+            save_path: held.save_path,
             started_by,
             since: Instant::now(),
             stopped: None,
@@ -281,7 +311,7 @@ impl Waiting {
         if self.stopped.is_some() {
             return false;
         }
-        match native.phase(&self.rom.path) {
+        match native.phase_target(&self.target) {
             Some(phase) if phase.is_ready() => return true,
             Some(Phase::Failed(reason)) => self.stopped = Some(reason),
             // Nobody works on it any more: another window was told to stop it.
@@ -295,7 +325,7 @@ impl Waiting {
 
     /// The player gives a build that failed another chance.
     pub fn retry(&mut self, native: &AotManager) {
-        native.launch(self.rom.path.clone(), true);
+        native.launch_target(self.target.clone(), true);
         (self.since, self.stopped, self.painted) = (Instant::now(), None, None);
     }
 
@@ -305,7 +335,7 @@ impl Waiting {
         // The build can fail after the last look and before this click.
         self.follow(native);
         if self.stopped.is_none() {
-            native.stop(&self.rom.path);
+            native.stop_target(&self.target);
         }
     }
 
@@ -437,10 +467,20 @@ mod tests {
             &[now],
             "[native]\nautomatic = false"
         )));
-        assert!(!builds_beside(&knobs(&[now, "--patch", "mod.bps"], "")));
+        assert!(builds_beside(&knobs(&[now, "--patch", "mod.bps"], "")));
+        assert!(builds_beside(&knobs(&[now, "--mod-profile", "p.toml"], "")));
+        assert!(!builds_beside(&knobs(&[now, "--memory-rules", "r.gs"], "")));
         assert_eq!(
             next(&knobs(&["--patch", "mod.bps"], ""), &NotNative::NoBuild, Ok(())),
-            Next::Dynamic(None)
+            Next::BuildFirst
+        );
+        assert_eq!(
+            next(
+                &knobs(&["--mod-profile", "p.toml"], ""),
+                &NotNative::NoBuild,
+                Ok(())
+            ),
+            Next::BuildFirst
         );
     }
 

@@ -124,7 +124,7 @@ impl PatchedLaunchPreview {
     /// and home-window diagnostics.
     pub fn summary_line(&self) -> String {
         format!(
-            "{} | save: {} | mode: isolated offline dynamic runtime",
+            "{} | save: {} | mode: isolated offline",
             self.provenance.identity_preview(),
             self.derived_save_path.display(),
         )
@@ -220,6 +220,96 @@ pub fn vet_rom(path: &Path) -> Result<VettedRom, String> {
 /// [`vet_rom`], and that no other window plays it.
 pub fn vet_to_play(path: &Path, saves: &Path) -> Result<VettedRom, String> {
     free_to_play(vet_rom(path)?, saves)
+}
+
+/// Vet a launch target (base ROM, soft-patched ROM, or approved mod profile)
+/// for the build-first holding screen, checking single-instance save ownership
+/// against the post-patch effective save path.
+pub fn vet_held_launch(
+    knobs: &Knobs,
+    paths: &ProfilePaths,
+) -> Result<crate::before_play::HeldLaunch, String> {
+    let target = crate::aot_manager::EffectiveRomSource::from_knobs(knobs)
+        .ok_or_else(|| "missing ROM path".to_owned())?;
+    match &target {
+        crate::aot_manager::EffectiveRomSource::BaseRom(rom) => {
+            vet_to_play(rom, paths.saves_dir()).map(crate::before_play::HeldLaunch::base)
+        }
+        crate::aot_manager::EffectiveRomSource::SoftPatch { rom, patch } => {
+            let vetted = vet_patched_to_play(rom, patch, paths)?;
+            let rom_path = vetted.preview.rom_path.clone();
+            let patch_path = vetted.preview.patch_path.clone();
+            let source_sha256 = vetted.preview.provenance.source_sha256.clone();
+            Ok(crate::before_play::HeldLaunch {
+                rom: VettedRom {
+                    path: rom_path.clone(),
+                    sha256: source_sha256,
+                },
+                target: crate::aot_manager::EffectiveRomSource::SoftPatch {
+                    rom: rom_path,
+                    patch: patch_path,
+                },
+                save_path: Some(vetted.preview.derived_save_path),
+            })
+        }
+        crate::aot_manager::EffectiveRomSource::ModProfile {
+            rom,
+            profile,
+            approved_receipt,
+            render_backend,
+        } => {
+            let resolved = crate::mod_profile::resolve_mod_profile(
+                rom,
+                profile,
+                paths,
+                *render_backend,
+                None,
+            )
+            .map_err(|error| error.to_string())?;
+            let actual_hex = resolved.receipt_sha256.to_hex();
+            if let Some(pinned) = approved_receipt {
+                if pinned != &actual_hex {
+                    return Err(
+                        crate::mod_profile::ModProfileError::ApprovedReceiptPinMismatch {
+                            pinned: pinned.clone(),
+                            actual: actual_hex,
+                        }
+                        .to_string(),
+                    );
+                }
+            }
+            let approved = crate::mod_profile::check_receipt_approved(
+                paths,
+                resolved.receipt_sha256,
+                &resolved.canonical_receipt_bytes,
+            )
+            .map_err(|error| error.to_string())?;
+            if !approved {
+                return Err(crate::mod_profile::ModProfileError::ApprovalRequired {
+                    receipt: actual_hex,
+                }
+                .to_string());
+            }
+            if in_use(&resolved.preview.isolated_save_path) {
+                return Err(IN_USE.to_owned());
+            }
+            let rom_path = resolved.preview.rom_path.clone();
+            let profile_path = resolved.preview.profile_path.clone();
+            Ok(crate::before_play::HeldLaunch {
+                rom: VettedRom {
+                    path: rom_path.clone(),
+                    sha256: resolved.source_sha256.to_hex(),
+                },
+                target: crate::aot_manager::EffectiveRomSource::ModProfile {
+                    rom: rom_path,
+                    profile: profile_path,
+                    approved_receipt: Some(actual_hex),
+                    render_backend: *render_backend,
+                },
+                save_path: Some(resolved.preview.isolated_save_path),
+            })
+        }
+    }
 }
 
 /// The ROM to start, unless another window plays it.
@@ -439,12 +529,36 @@ fn follow(
 }
 
 fn boot(waiting: &Waiting, saves: &Path, build_first: bool) -> Result<Boot, String> {
-    let rom = free_to_play(waiting.rom.clone(), saves)?;
+    let rom = match &waiting.save_path {
+        Some(save_path) => {
+            if in_use(save_path) {
+                return Err(IN_USE.to_owned());
+            }
+            waiting.rom.clone()
+        }
+        None => free_to_play(waiting.rom.clone(), saves)?,
+    };
+    let (patch, mod_profile) = match &waiting.target {
+        crate::aot_manager::EffectiveRomSource::BaseRom(_) => (None, None),
+        crate::aot_manager::EffectiveRomSource::SoftPatch { patch, .. } => {
+            (Some(patch.clone()), None)
+        }
+        crate::aot_manager::EffectiveRomSource::ModProfile {
+            profile,
+            approved_receipt,
+            ..
+        } => (
+            None,
+            approved_receipt
+                .as_ref()
+                .map(|receipt| (profile.clone(), receipt.clone())),
+        ),
+    };
     Ok(Boot {
         source_sha256: rom.sha256,
         rom: rom.path,
-        patch: None,
-        mod_profile: None,
+        patch,
+        mod_profile,
         started_by: waiting.started_by,
         build_first,
     })
@@ -1748,7 +1862,7 @@ impl RomDropApp {
             })
         };
         let launching =
-            (self.waiting.as_ref()).map(|game| (game, self.native.phase(&game.rom.path)));
+            (self.waiting.as_ref()).map(|game| (game, self.native.phase_target(&game.target)));
         let mod_profile_pkg_rows: Vec<ModProfilePackageUi<'_>> = self
             .mod_profile_preview
             .as_ref()
@@ -2824,8 +2938,12 @@ mod macos_deep_link {
 }
 
 /// Run the window, then relaunch into the chosen ROM or exit the process.
-/// `given` is the ROM of the command line, to be compiled first.
-pub fn run(knobs: &Knobs, given: Option<VettedRom>, launch_error: Option<String>) -> ! {
+/// `given` is the launch target of the command line, to be compiled first.
+pub fn run(
+    knobs: &Knobs,
+    given: Option<crate::before_play::HeldLaunch>,
+    launch_error: Option<String>,
+) -> ! {
     let event_loop = EventLoop::<Wake>::with_user_event()
         .build()
         .expect("fn64-shell: failed to build winit event loop");
@@ -2939,7 +3057,7 @@ pub fn run(knobs: &Knobs, given: Option<VettedRom>, launch_error: Option<String>
         shortcut_held: false,
     };
     let has_explicit_launch = given.is_some() || knobs.room_invite.is_some() || app.error.is_some();
-    app.waiting = given.map(|rom| Waiting::begin(&app.native, rom, StartedBy::CommandLine));
+    app.waiting = given.map(|held| Waiting::begin_held(&app.native, held, StartedBy::CommandLine));
     app.refresh_shelf();
     app.ftue_visible = initial_ftue_visible(
         &app.profile_state,
@@ -3462,7 +3580,7 @@ mod tests {
         let summary = vetted.preview.summary_line();
         assert!(summary.contains(&vetted.preview.provenance.source_sha256), "{summary}");
         assert!(summary.contains(&vetted.preview.provenance.derived_sha256), "{summary}");
-        assert!(summary.contains("isolated offline dynamic runtime"), "{summary}");
+        assert!(summary.contains("mode: isolated offline"), "{summary}");
         // Original byte-swapped ROM file on disk stays untouched.
         assert_eq!(std::fs::read(&rom_path).unwrap(), v64);
 

@@ -992,4 +992,79 @@ mod tests {
         assert!(!store.state_path().exists());
         let _ = fn64_abi::teardown_and_reset_session();
     }
+
+    #[cfg(fn64_runtime_rom)]
+    #[test]
+    fn quick_launch_soft_patch_and_mod_profile_isolate_by_effective_sha_and_invalidate_on_change() {
+        use fn64_session::save_states::{ModProfileStatePolicy, SaveStatePolicy};
+        use fn64_session::{PreparedRom, StartOptions};
+
+        const ENTRY: u32 = 0x8000_0400;
+        let mut base = vec![0u8; 0x2000];
+        base[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        base[8..12].copy_from_slice(&ENTRY.to_be_bytes());
+        base[0x1000..0x1004].copy_from_slice(&0x1000_ffff_u32.to_be_bytes());
+        base[0x1004..0x1008].copy_from_slice(&0x2508_0001_u32.to_be_bytes());
+
+        let base_img = fn64_rom_intake::normalize_rom_bytes(base).unwrap();
+        let mut ips_v1 = Vec::from(&b"PATCH"[..]);
+        ips_v1.extend_from_slice(&[0x00, 0x00, 0x20, 0x00, 0x04]);
+        ips_v1.extend_from_slice(b"MOD1");
+        ips_v1.extend_from_slice(b"EOF");
+        let patched_v1 = fn64_rom_intake::apply_soft_patch_to_image(&base_img, &ips_v1).unwrap();
+        let base_digest: [u8; 32] = Sha256::digest(&base_img.bytes).into();
+        let v1_digest: [u8; 32] = Sha256::digest(&patched_v1.image.bytes).into();
+        assert_ne!(base_digest, v1_digest);
+
+        let (_root, paths) = profile();
+        let base_store = QuickLaunchStore::new(&paths, base_digest);
+        let v1_store = QuickLaunchStore::new(&paths, v1_digest);
+        assert_ne!(base_store.state_path(), v1_store.state_path());
+
+        let prepared = PreparedRom::from_boot_bank_for_test(
+            patched_v1.image.bytes.clone(),
+            0x1000,
+            0x2000,
+            ENTRY,
+            Default::default(),
+        )
+        .with_patch_provenance(patched_v1.provenance);
+        let installed = prepared.install();
+        fn64_session::configure_interactive_observation();
+        installed.start(StartOptions::default()).unwrap();
+        assert!(fn64_abi::run_one_step());
+
+        let policy_r1 = SaveStatePolicy::default().with_mod_profile(ModProfileStatePolicy {
+            receipt_sha256: [0x11; 32],
+            simulation_policy_sha256: [0x22; 32],
+        });
+        let policy_r2 = SaveStatePolicy::default().with_mod_profile(ModProfileStatePolicy {
+            receipt_sha256: [0x33; 32],
+            simulation_policy_sha256: [0x44; 32],
+        });
+
+        let mut session = QuickLaunchSession::start(true, false, false, &v1_store, &policy_r1);
+        assert!(session.should_turbo_warp());
+        let field = picture();
+        for _ in 0..MIN_BOOT_FIELDS {
+            assert!(fn64_abi::run_one_step());
+            session
+                .on_vi_field(&v1_store, &policy_r1, Some(&field), true)
+                .unwrap();
+        }
+        assert_eq!(session.phase(), Ready);
+        assert!(v1_store.state_path().exists());
+        assert!(!base_store.state_path().exists());
+
+        // Matching effective SHA + mod-profile policy restores immediately without warping.
+        let restored = QuickLaunchSession::start(true, false, false, &v1_store, &policy_r1);
+        assert_eq!(restored.phase(), Ready);
+        assert!(!restored.should_turbo_warp());
+
+        // Changing mod-profile receipt/policy (`R1 -> R2`) rejects & clears the stale snapshot.
+        let invalidated = QuickLaunchSession::start(true, false, false, &v1_store, &policy_r2);
+        assert!(invalidated.should_turbo_warp());
+        assert!(!v1_store.state_path().exists());
+        let _ = fn64_abi::teardown_and_reset_session();
+    }
 }

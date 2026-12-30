@@ -23,7 +23,15 @@ pub(super) enum Command {
     /// Assemble a standalone game.
     Pack(Pack),
     /// Show normalized identity, header and native build status.
-    Inspect { rom: PathBuf },
+    Inspect {
+        rom: PathBuf,
+        /// Optional BPS or IPS soft-patch applied in memory before inspecting.
+        #[arg(long, conflicts_with = "mod_profile")]
+        patch: Option<PathBuf>,
+        /// Optional mod profile manifest applied in memory before inspecting.
+        #[arg(long)]
+        mod_profile: Option<PathBuf>,
+    },
     /// Check the local installation without starting the app.
     Doctor {
         /// Test the default relay's TCP endpoint for at most two seconds.
@@ -88,6 +96,12 @@ pub(super) struct Recompile {
     /// Play the result of a single build.
     #[arg(long)]
     run: bool,
+    /// Optional BPS or IPS soft-patch applied in memory before recompiling.
+    #[arg(long, conflicts_with = "mod_profile")]
+    patch: Option<PathBuf>,
+    /// Optional mod profile manifest applied in memory before recompiling.
+    #[arg(long)]
+    mod_profile: Option<PathBuf>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -101,6 +115,12 @@ pub(super) struct Pack {
     /// Source ROM when packaging a binary.
     #[arg(long)]
     rom: Option<PathBuf>,
+    /// Optional BPS or IPS soft-patch applied in memory before packaging.
+    #[arg(long, conflicts_with = "mod_profile")]
+    patch: Option<PathBuf>,
+    /// Optional mod profile manifest applied in memory before packaging.
+    #[arg(long)]
+    mod_profile: Option<PathBuf>,
     /// Verify that the bundle contains no ROM slices.
     #[arg(long, requires = "romless")]
     audit_rom: bool,
@@ -151,8 +171,108 @@ fn completions(shell: Shell) -> String {
     }
 }
 
-fn inspect(rom: &Path, paths: &ProfilePaths) -> Result<Value> {
-    let image = fn64_rom_intake::ingest_rom_file(rom).map_err(|e| e.to_string())?;
+pub(super) struct ResolvedCliRom {
+    pub image: fn64_rom_intake::NormalizedRomImage,
+    pub source_sha256: String,
+    #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+    pub provenance: Option<crate::aot_manager::NativeBuildProvenance>,
+    pub patch_sha256: Option<String>,
+    pub mod_profile_receipt_sha256: Option<String>,
+}
+
+pub(super) fn resolve_cli_rom(
+    rom: &Path,
+    patch: Option<&Path>,
+    mod_profile: Option<&Path>,
+    paths: &ProfilePaths,
+) -> Result<ResolvedCliRom> {
+    if let Some(profile_path) = mod_profile {
+        #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+        {
+            let resolved = crate::mod_profile::resolve_mod_profile(
+                rom,
+                profile_path,
+                paths,
+                super::RenderBackendKind::Wgpu,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            let source_sha256 = resolved.source_sha256.to_hex();
+            let receipt_sha256 = resolved.receipt_sha256.to_hex();
+            let patch_steps_sha256 = resolved
+                .patch_steps
+                .iter()
+                .map(|step| crate::mod_profile::encode_hex_32(&step.patch_sha256))
+                .collect();
+            let provenance = crate::aot_manager::NativeBuildProvenance::ModProfile {
+                profile_id: resolved.preview.profile_id,
+                source_sha256: source_sha256.clone(),
+                derived_sha256: resolved.derived_sha256.to_hex(),
+                receipt_sha256: receipt_sha256.clone(),
+                simulation_policy_sha256: resolved.sim_policy_sha256.to_hex(),
+                patch_steps_sha256,
+            };
+            return Ok(ResolvedCliRom {
+                image: resolved.derived_image,
+                source_sha256,
+                provenance: Some(provenance),
+                patch_sha256: None,
+                mod_profile_receipt_sha256: Some(receipt_sha256),
+            });
+        }
+        #[cfg(not(all(fn64_runtime_rom, not(fn64_game_linked))))]
+        {
+            let _ = (profile_path, paths);
+            return Err("Mod profiles require a runtime-rom desktop build of fn64.".into());
+        }
+    }
+    let source = fn64_rom_intake::ingest_rom_file(rom).map_err(|e| e.to_string())?;
+    let source_sha256 = source.sha256.clone();
+    if let Some(patch_path) = patch {
+        let patch_bytes = fn64_rom_intake::read_patch_file(patch_path).map_err(|e| e.to_string())?;
+        if matches!(
+            fn64_rom_intake::detect_patch_format(&patch_bytes),
+            Ok(fn64_rom_intake::PatchFormat::Vcdiff)
+        ) {
+            return Err(fn64_rom_intake::PatchError::VcdiffRequiresProfile.to_string());
+        }
+        let patched = fn64_rom_intake::apply_soft_patch_to_image(&source, &patch_bytes)
+            .map_err(|e| e.to_string())?;
+        let patch_sha256 = patched.provenance.patch_sha256.clone();
+        #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+        let provenance = Some(crate::aot_manager::NativeBuildProvenance::SoftPatch {
+            source_sha256: patched.provenance.source_sha256,
+            patch_sha256: patch_sha256.clone(),
+            derived_sha256: patched.provenance.derived_sha256,
+            format: patched.provenance.patch_format.to_string(),
+        });
+        return Ok(ResolvedCliRom {
+            image: patched.image,
+            source_sha256,
+            #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+            provenance,
+            patch_sha256: Some(patch_sha256),
+            mod_profile_receipt_sha256: None,
+        });
+    }
+    Ok(ResolvedCliRom {
+        image: source,
+        source_sha256,
+        #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+        provenance: None,
+        patch_sha256: None,
+        mod_profile_receipt_sha256: None,
+    })
+}
+
+fn inspect(
+    rom: &Path,
+    patch: Option<&Path>,
+    mod_profile: Option<&Path>,
+    paths: &ProfilePaths,
+) -> Result<Value> {
+    let resolved = resolve_cli_rom(rom, patch, mod_profile, paths)?;
+    let image = &resolved.image;
     let bytes = &image.bytes;
     let word = |at| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
     let cic = fn64_runtime::Ipl3Build::identify(bytes);
@@ -171,7 +291,7 @@ fn inspect(rom: &Path, paths: &ProfilePaths) -> Result<Value> {
     #[cfg(not(all(fn64_runtime_rom, not(fn64_game_linked))))]
     let (save, ready, cached) = (None::<String>, false, "unavailable");
     let engine_available = engine(paths).is_ok();
-    Ok(json!({
+    let mut out = json!({
         "sha256": image.sha256, "byte_order": image.source_order.to_string(),
         "size_bytes": bytes.len(), "title": image.header_title,
         "entry_pc": format!("0x{:08x}",word(8)), "crc1": format!("{:08x}",word(16)),
@@ -180,7 +300,17 @@ fn inspect(rom: &Path, paths: &ProfilePaths) -> Result<Value> {
         "boot_ready": ready, "cached_aot": cached, "engine_available": engine_available,
         "recompile_ready": ready && engine_available,
         "hd_texture_key_prefix": image.sha256, "texture_directory": paths.textures_dir().join(&image.sha256).to_string_lossy()
-    }))
+    });
+    if patch.is_some() || mod_profile.is_some() {
+        out["source_sha256"] = json!(resolved.source_sha256);
+    }
+    if let Some(patch_sha) = resolved.patch_sha256 {
+        out["patch_sha256"] = json!(patch_sha);
+    }
+    if let Some(receipt_sha) = resolved.mod_profile_receipt_sha256 {
+        out["mod_profile_receipt_sha256"] = json!(receipt_sha);
+    }
+    Ok(out)
 }
 
 fn engine(paths: &ProfilePaths) -> Result<String> {
@@ -244,7 +374,11 @@ fn doctor(paths: &ProfilePaths, check_relay: bool) -> Result<Value> {
 
 fn execute(command: Command, paths: &ProfilePaths, json: bool) -> Result<Value> {
     match command {
-        Command::Inspect { rom } => inspect(&rom, paths),
+        Command::Inspect {
+            rom,
+            patch,
+            mod_profile,
+        } => inspect(&rom, patch.as_deref(), mod_profile.as_deref(), paths),
         Command::Doctor { check_relay } => doctor(paths, check_relay),
         Command::Cache { action } => cache::report(paths, action),
         Command::Completions { shell } => Ok(Value::String(completions(shell))),
@@ -374,7 +508,13 @@ mod tests {
             "cache clean --keep-current --dry-run --json",
             "recompile games --jobs 2 --recursive --resume --into-app-cache --config defaults.toml --preset crt-purist --pack-standalone --romless --target macos --json",
             "recompile game.n64 --run --out dir",
+            "recompile game.v64 --patch mod.bps --into-app-cache --json",
+            "recompile game.z64 --mod-profile profile.toml --out dir --json",
             "pack exe --target windows --romless --rom original.z64 --audit-rom --out games --json",
+            "pack game.v64 --patch mod.bps --target macos --romless --audit-rom --out games --json",
+            "pack game.z64 --mod-profile profile.toml --target linux --out games --json",
+            "inspect game.v64 --patch mod.bps --json",
+            "inspect game.z64 --mod-profile profile.toml --json",
             "completions bash",
         ] {
             let cli = Cli::try_parse_from(std::iter::once("fn64").chain(args.split_whitespace())).unwrap();
@@ -383,13 +523,16 @@ mod tests {
         for args in [
             "play",
             "inspect",
+            "inspect game.z64 --patch a.bps --mod-profile b.toml",
             "cache",
             "completions unknown",
             "recompile file --jobs 0",
             "recompile file --romless",
             "recompile file --out x --into-app-cache",
+            "recompile file --patch a.bps --mod-profile b.toml",
             "pack file",
             "pack file --target linux --audit-rom",
+            "pack file --target linux --patch a.bps --mod-profile b.toml",
             "--volume 101",
             "--box-art-index-url http://example.invalid",
             "--preset unknown",

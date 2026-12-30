@@ -403,11 +403,12 @@ pub fn start_from_home(
     }
 }
 
-/// Construct the argv list for launching a soft-patched ROM on the isolated
-/// offline dynamic runtime: replaces `--rom` and `--patch`, strips any prior
-/// `--no-patch` and `--memory-rules`, emits `--no-memory-rules` so `fn64.toml`
-/// rules cannot leak into a home-launched patched ROM, forces `--no-native`,
-/// and strips any stale `--netplay-*` options.
+/// Construct the argv list for launching a soft-patched ROM: replaces `--rom`
+/// and `--patch`, strips any prior `--no-patch` and `--memory-rules`, emits
+/// `--no-memory-rules` and `--no-mod-profile` so `fn64.toml` rules/profiles
+/// cannot leak into a home-launched patched ROM, and strips any stale
+/// `--netplay-*` options. Native AOT selection runs against the post-patch
+/// effective ROM SHA-256.
 pub fn build_patched_relaunch_argv(
     current_args: &[OsString],
     rom: &Path,
@@ -431,7 +432,6 @@ pub fn build_patched_relaunch_argv(
     }
     argv.push(OsString::from("--patch"));
     argv.push(patch.as_os_str().to_os_string());
-    argv.push(OsString::from("--no-native"));
     argv
 }
 
@@ -464,8 +464,9 @@ pub fn start_patched_from_home(
 
 /// Construct the argv list for launching an approved mod profile from the home
 /// window: passes absolute base ROM and profile paths, internal
-/// `--approved-mod-receipt <R>`, `--no-patch --no-memory-rules --no-native`,
-/// and strips netplay/room/build flags.
+/// `--approved-mod-receipt <R>`, `--no-patch --no-memory-rules`, and strips
+/// netplay/room/build flags. Native AOT selection runs against the post-patch
+/// effective ROM SHA-256 and verifies `<R>` before executing.
 pub fn build_mod_profile_relaunch_argv(
     current_args: &[OsString],
     rom: &Path,
@@ -501,8 +502,24 @@ pub fn build_mod_profile_relaunch_argv(
     argv.push(profile.as_os_str().to_os_string());
     argv.push(OsString::from(APPROVED_MOD_RECEIPT_FLAG));
     argv.push(OsString::from(approved_receipt_hex));
-    argv.push(OsString::from("--no-native"));
     argv
+}
+
+/// Exec into a native binary with `--approved-mod-receipt <receipt_hex>` pinned
+/// in argv (replacing any prior value) so the exec'd native runner verifies the
+/// exact approved mod-profile receipt before executing.
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+pub fn exec_with_approved_mod_receipt(program: &Path, receipt_hex: &str) -> io::Error {
+    let current_args: Vec<OsString> = std::env::args_os().collect();
+    let mut argv = without_option(&current_args, APPROVED_MOD_RECEIPT_FLAG);
+    if argv.is_empty() {
+        argv.push(program.as_os_str().to_os_string());
+    } else {
+        argv[0] = program.as_os_str().to_os_string();
+    }
+    argv.push(OsString::from(APPROVED_MOD_RECEIPT_FLAG));
+    argv.push(OsString::from(receipt_hex));
+    exec_args(program, argv)
 }
 
 /// Relaunch into an approved mod profile from the home window.
@@ -849,7 +866,7 @@ mod tests {
     }
 
     #[test]
-    fn patched_relaunch_sets_rom_patch_and_no_native_and_strips_stale_flags() {
+    fn patched_relaunch_sets_rom_patch_and_strips_stale_flags() {
         let base = os(&[
             "/app/fn64",
             "--profile-dir",
@@ -875,7 +892,6 @@ mod tests {
                 "--no-mod-profile",
                 "--patch",
                 "/mod.bps",
-                "--no-native",
             ])
         );
         // Switching back to an unpatched ROM drops `--patch` and adds `--no-patch`,
@@ -960,7 +976,7 @@ mod tests {
             launched.iter().filter(|a| *a == NO_MEMORY_RULES_FLAG).count(),
             1
         );
-        assert!(launched.iter().any(|a| a == "--no-native"));
+        assert!(!launched.iter().any(|a| a == "--no-native"));
         assert!(!launched.iter().any(|a| a == NO_MOD_PROFILE_FLAG));
         assert!(!launched.iter().any(|a| a == "--finish-native-build"));
         assert!(!launched.iter().any(|a| a == "--build-first"));

@@ -115,6 +115,27 @@ fn install_native(rom: [u8; 32]) {
     native_program::install(rom, NativeCode::Resident, native_build);
 }
 
+static CUSTOM_NATIVE_DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+
+fn native_build_for_custom_digest() -> GeneratedProgram {
+    let mut program = native_build();
+    program.rom_digest = *CUSTOM_NATIVE_DIGEST
+        .get()
+        .expect("custom native digest installed");
+    program
+}
+
+/// Makes this process a native build of a synthetic [`Game`] variant keyed by
+/// its post-patch effective normalized ROM digest.
+fn install_native_for_digest(rom_digest: [u8; 32]) {
+    CUSTOM_NATIVE_DIGEST.set(rom_digest).expect("one digest per process");
+    native_program::install(
+        rom_digest,
+        NativeCode::Resident,
+        native_build_for_custom_digest,
+    );
+}
+
 impl Game {
     fn code(self) -> Vec<u32> {
         use asm::*;
@@ -434,6 +455,8 @@ fn child() {
         #[cfg(feature = "play-recording")]
         "record flight dynamic" => record_flight_scene(&dir, true),
         "soft patch isolated" => run_soft_patch_isolated_scene(&dir),
+        "soft patch native aot" => run_soft_patch_native_aot_scene(&dir, false),
+        "soft patch native invalidated" => run_soft_patch_native_aot_scene(&dir, true),
         other => panic!("no scene {other}"),
     }
     // Guest threads outlive the shell; see `BootedShell`.
@@ -1565,8 +1588,8 @@ fn soft_patch_boots_v64_source_immutably_isolates_saves_and_refuses_unpatched_na
     assert!(stdout.contains(&derived_sha), "missing derived digest in stdout:\n{stdout}");
     assert!(stdout.contains("engine: dynamic"), "must boot dynamic lane:\n{stdout}");
     assert!(
-        stderr.contains("refusing cached native binary"),
-        "expected refusal of installed unpatched native binary in stderr:\n{stderr}"
+        stderr.contains("cached native binary is bound to"),
+        "expected mismatch notice for installed unpatched native binary in stderr:\n{stderr}"
     );
 
     // Original byte-swapped ROM file on disk is 100% unchanged.
@@ -1581,4 +1604,173 @@ fn soft_patch_boots_v64_source_immutably_isolates_saves_and_refuses_unpatched_na
         &[0x07, 0xc1, 0x07, 0xc1],
         "derived SRAM must contain the patched game's GREEN color words"
     );
+}
+
+fn run_soft_patch_native_aot_scene(dir: &Path, stale_patch_digest: bool) {
+    let installed_hex = std::fs::read_to_string(dir.join("installed-sha")).unwrap();
+    let derived_hex = std::fs::read_to_string(dir.join("derived-sha")).unwrap();
+    let installed_digest = crate::mod_profile::parse_sha256_hex(installed_hex.trim()).unwrap();
+    install_native_for_digest(installed_digest);
+
+    let mut knobs = Knobs {
+        rom: Some(dir.join("base.v64")),
+        patch: Some(dir.join("mod.bps")),
+        profile_dir: Some(dir.join("profile")),
+        ..Knobs::default()
+    };
+    knobs.audio.enabled = false;
+    knobs.render.backend = RenderBackendKind::Reference;
+    knobs
+        .games
+        .entry(derived_hex.trim().to_owned())
+        .or_default()
+        .settings
+        .insert("save-type".to_owned(), "sram".into());
+
+    assert!(knobs.check_launch_mode().is_ok());
+    assert!(crate::enter_native_build(&mut knobs).is_none());
+    if stale_patch_digest {
+        assert!(knobs.no_native, "stale patch runner must fall back to dynamic");
+    } else {
+        assert!(!knobs.no_native, "matching effective-SHA runner must stay native");
+    }
+
+    let (mut shell, mut abi) = boot(&knobs);
+    if stale_patch_digest {
+        assert!(
+            !native_program::running(),
+            "stale patch binary must never execute compiled code for a changed patch"
+        );
+    } else {
+        assert!(
+            native_program::running(),
+            "soft-patched session with matching effective-SHA runner must run native AOT"
+        );
+    }
+    for _ in 0..3 {
+        shell.pump_one_frame();
+        let _ = shell.prepare_frame();
+    }
+    super::prepare_clean_exit(&mut shell, "soft-patch-native-aot", &mut abi);
+}
+
+#[test]
+fn soft_patch_native_aot_executes_matching_effective_digest_and_invalidates_on_patch_change() {
+    const GREEN: u16 = 0x07c1;
+    const BLUE: u16 = 0x003f;
+    let base_z64 = Game {
+        colour: RED,
+        spot: None,
+        saves: Some("sram"),
+    }
+    .rom();
+    let patched_v1_z64 = Game {
+        colour: GREEN,
+        spot: None,
+        saves: Some("sram"),
+    }
+    .rom();
+    let patched_v2_z64 = Game {
+        colour: BLUE,
+        spot: None,
+        saves: Some("sram"),
+    }
+    .rom();
+    let source_sha = format!("{:x}", sha2::Sha256::digest(&base_z64));
+    let v1_sha = format!("{:x}", sha2::Sha256::digest(&patched_v1_z64));
+    let v2_sha = format!("{:x}", sha2::Sha256::digest(&patched_v2_z64));
+    assert_ne!(source_sha, v1_sha);
+    assert_ne!(v1_sha, v2_sha);
+
+    let mut base_v64 = base_z64.clone();
+    for pair in base_v64.as_chunks_mut::<2>().0 {
+        pair.swap(0, 1);
+    }
+
+    // 1. Matching effective-SHA native runner boots native AOT and isolates saves.
+    let dir = tempfile::tempdir().unwrap();
+    let rom_path = dir.path().join("base.v64");
+    let patch_path = dir.path().join("mod.bps");
+    std::fs::write(&rom_path, &base_v64).unwrap();
+    std::fs::write(
+        &patch_path,
+        build_test_bps_target_read(&base_z64, &patched_v1_z64),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("installed-sha"), &v1_sha).unwrap();
+    std::fs::write(dir.path().join("derived-sha"), &v1_sha).unwrap();
+    std::fs::write(dir.path().join("game.z64"), &base_z64).unwrap();
+
+    let profile_paths =
+        crate::profile_paths::ProfilePaths::resolve(Some(&dir.path().join("profile")));
+    let base_save = crate::save_file::save_path_for_sha(profile_paths.saves_dir(), &source_sha);
+    let v1_save = crate::save_file::save_path_for_sha(profile_paths.saves_dir(), &v1_sha);
+    std::fs::create_dir_all(profile_paths.saves_dir()).unwrap();
+    let sentinel = vec![0x55u8; 32 * 1024];
+    std::fs::write(&base_save, &sentinel).unwrap();
+
+    let _forks = crate::hold_test_forks();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "game::test_game::child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(SCENE, "soft patch native aot")
+        .env(FOLDER, dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "soft patch native aot child failed:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("engine: native"),
+        "expected native AOT lane:\n{stdout}"
+    );
+    assert_eq!(std::fs::read(&rom_path).unwrap(), base_v64);
+    assert_eq!(std::fs::read(&base_save).unwrap(), sentinel);
+    assert_eq!(&std::fs::read(&v1_save).unwrap()[..4], &[0x07, 0xc1, 0x07, 0xc1]);
+
+    // 2. Changing patch bytes (`v1 -> v2`) invalidates the v1 native runner and
+    //    falls back cleanly to dynamic, isolating v2's save from both base and v1.
+    std::fs::write(
+        &patch_path,
+        build_test_bps_target_read(&base_z64, &patched_v2_z64),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("derived-sha"), &v2_sha).unwrap();
+    let output2 = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "game::test_game::child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(SCENE, "soft patch native invalidated")
+        .env(FOLDER, dir.path())
+        .output()
+        .unwrap();
+    let stdout2 = String::from_utf8_lossy(&output2.stdout);
+    let stderr2 = String::from_utf8_lossy(&output2.stderr);
+    assert!(
+        output2.status.success(),
+        "soft patch invalidated child failed:\nstdout: {stdout2}\nstderr: {stderr2}"
+    );
+    assert!(
+        stdout2.contains("engine: dynamic"),
+        "stale v1 runner must fall back to dynamic:\n{stdout2}"
+    );
+    assert!(
+        stderr2.contains("cached native binary is bound to"),
+        "expected mismatch notice in stderr:\n{stderr2}"
+    );
+    let v2_save = crate::save_file::save_path_for_sha(profile_paths.saves_dir(), &v2_sha);
+    assert_eq!(&std::fs::read(&v2_save).unwrap()[..4], &[0x00, 0x3f, 0x00, 0x3f]);
+    assert_eq!(&std::fs::read(&v1_save).unwrap()[..4], &[0x07, 0xc1, 0x07, 0xc1]);
+    assert_eq!(std::fs::read(&base_save).unwrap(), sentinel);
+    assert_eq!(std::fs::read(&rom_path).unwrap(), base_v64);
 }

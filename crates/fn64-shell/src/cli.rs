@@ -217,7 +217,7 @@ impl RecompLane {
 }
 
 /// Which render backend draws the frame.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Deserialize)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, clap::ValueEnum, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RenderBackendKind {
     /// The pure-Rust wgpu backend (the all-Rust stack's GPU half).
@@ -2769,8 +2769,6 @@ impl Knobs {
             && self.home_action != HomeAction::ManageSaves
             && self.is_players_own_game()
             && self.is_attended()
-            && self.patch.is_none()
-            && self.mod_profile.is_none()
     }
 
     /// Online, or with input that is recorded or scripted, or with a picture
@@ -2955,10 +2953,15 @@ impl Knobs {
     }
 
     /// True when an offline mod-isolation surface (`--mod-profile`, `--patch`,
-    /// or `--memory-rules`) is active, excluding native AOT builds, observed
-    /// code recording, and online play.
+    /// or `--memory-rules`) is active, excluding online play.
     pub fn is_offline_mod_isolated(&self) -> bool {
         self.mod_profile.is_some() || self.patch.is_some() || self.memory_rules.is_some()
+    }
+
+    /// True when the launch must bypass cached/automatic native AOT builds
+    /// (standalone `--memory-rules` runs on the dynamic runtime lane).
+    pub fn bypasses_native_aot(&self) -> bool {
+        self.memory_rules.is_some()
     }
 
     /// Reject alternate launch modes that resolved together from any mix of
@@ -2997,8 +3000,6 @@ impl Knobs {
                 (self.debug.replay_flight.is_some(), "--replay-flight"),
                 (self.debug.export_video.is_some(), "--export-video"),
                 (self.demo, "--demo"),
-                (self.finish_native_build, "--finish-native-build"),
-                (self.trial_start, "--trial-start"),
                 (self.diagnostics.input_probe.is_some(), "--input-probe"),
                 capture,
                 (self.export_app_identity.is_some(), "--export-app-identity"),
@@ -3103,8 +3104,6 @@ impl Knobs {
                 (self.debug.replay_flight.is_some(), "--replay-flight"),
                 (self.debug.export_video.is_some(), "--export-video"),
                 (self.demo, "--demo"),
-                (self.finish_native_build, "--finish-native-build"),
-                (self.trial_start, "--trial-start"),
                 (self.diagnostics.input_probe.is_some(), "--input-probe"),
                 capture,
                 (self.export_app_identity.is_some(), "--export-app-identity"),
@@ -5792,7 +5791,8 @@ session = \"0123456789abcdef0123456789abcdef\"
             Err(LaunchConflict::NetplayWith("--patch"))
         );
 
-        // `--patch` with `--finish-native-build` or `--demo` is refused.
+        // `--patch` allows `--finish-native-build` and `--trial-start` for
+        // native AOT compilation, while still refusing `--demo`.
         let finish_knobs = Knobs::resolve(
             Cli::parse_from([
                 "fn64",
@@ -5805,10 +5805,22 @@ session = \"0123456789abcdef0123456789abcdef\"
             None,
             |_| None,
         );
-        assert_eq!(
-            finish_knobs.check_launch_mode(),
-            Err(LaunchConflict::PatchWith("--finish-native-build"))
+        assert_eq!(finish_knobs.check_launch_mode(), Ok(()));
+        let trial_knobs = Knobs::resolve(
+            Cli::parse_from([
+                "fn64",
+                "--rom",
+                "base.z64",
+                "--patch",
+                "mod.bps",
+                "--trial-start",
+                "--profile-dir",
+                "/tmp/p",
+            ]),
+            None,
+            |_| None,
         );
+        assert_eq!(trial_knobs.check_launch_mode(), Ok(()));
         let demo_knobs = Knobs::resolve(
             Cli::parse_from(["fn64", "--rom", "base.z64", "--patch", "mod.bps", "--demo"]),
             None,
@@ -6153,7 +6165,9 @@ present-mode = "mailbox"
             Err(LaunchConflict::ApprovedModReceiptWithoutProfile)
         );
 
-        // Offline/mode exclusions: netplay, demo, finish-native-build, trial-start, patch, memory-rules.
+        // Offline/mode exclusions: netplay, demo, patch, memory-rules; native
+        // AOT lifecycle flags (`--finish-native-build`, `--trial-start`) and
+        // Quick Launch are allowed for mod profiles.
         let netplay_conflict = Knobs::resolve(
             Cli::parse_from([
                 "fn64",
@@ -6178,17 +6192,26 @@ present-mode = "mailbox"
             Err(LaunchConflict::ModProfileWith("--netplay-*"))
         );
 
-        for (flag, expected) in [
-            ("--demo", LaunchConflict::ModProfileWith("--demo")),
-            (
-                "--finish-native-build",
-                LaunchConflict::ModProfileWith("--finish-native-build"),
-            ),
-            (
-                "--trial-start",
-                LaunchConflict::ModProfileWith("--trial-start"),
-            ),
-        ] {
+        let demo_k = Knobs::resolve(
+            Cli::parse_from([
+                "fn64",
+                "--rom",
+                "/roms/a.z64",
+                "--profile-dir",
+                "/tmp/p",
+                "--mod-profile",
+                "/m.toml",
+                "--demo",
+            ]),
+            None,
+            |_| None,
+        );
+        assert_eq!(
+            demo_k.check_launch_mode(),
+            Err(LaunchConflict::ModProfileWith("--demo"))
+        );
+
+        for flag in ["--finish-native-build", "--trial-start"] {
             let k = Knobs::resolve(
                 Cli::parse_from([
                     "fn64",
@@ -6203,7 +6226,31 @@ present-mode = "mailbox"
                 None,
                 |_| None,
             );
-            assert_eq!(k.check_launch_mode(), Err(expected), "{flag}");
+            assert_eq!(k.check_launch_mode(), Ok(()), "{flag}");
+        }
+
+        // Quick Launch is allowed for both `--patch` and `--mod-profile`.
+        for extra in [
+            &["--patch", "/p/a.bps"][..],
+            &["--mod-profile", "/mods/a.toml"][..],
+        ] {
+            let k = Knobs::resolve(
+                Cli::parse_from(
+                    [
+                        "fn64",
+                        "--rom",
+                        "/roms/a.z64",
+                        "--players-game",
+                        "--home-action",
+                        "quick-launch",
+                    ]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+                ),
+                None,
+                |_| None,
+            );
+            assert!(k.quick_launch_allowed(), "{extra:?}");
         }
     }
 

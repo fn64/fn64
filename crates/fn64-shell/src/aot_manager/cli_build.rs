@@ -129,9 +129,10 @@ impl Compiler {
         })
     }
 
-    pub(crate) fn compile(
+    pub(crate) fn compile_with_provenance(
         &self,
         image: &fn64_rom_intake::NormalizedRomImage,
+        provenance: Option<NativeBuildProvenance>,
         resume: bool,
         progress: impl Fn(&str),
     ) -> Result<Output, Box<dyn std::error::Error>> {
@@ -230,7 +231,7 @@ impl Compiler {
             }
         };
         progress("Saving executable");
-        cache.stage(&out, identity, build_secs)?;
+        cache.stage_with_provenance(&out, identity, build_secs, provenance)?;
         let _publish = lock(cache, sha, PUBLISH_LOCK)?;
         if self.shared && cache.has_working_native(sha, &expected, None).is_some() {
             cache.commit_refresh(sha, &out)?;

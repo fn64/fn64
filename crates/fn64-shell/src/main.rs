@@ -468,67 +468,113 @@ pub fn run_native(rom_digest: [u8; 32], code: NativeCode, program: fn() -> Gener
     run_unlinked();
 }
 
-/// Become the native build of `--rom` if one is cached. Every way of starting
-/// a game goes through here: the command line, and the relaunches behind the
-/// shelf, a dropped ROM and a restart. Returns the game if it is to be held
-/// back until it has such a build.
+/// Become the native build of `--rom` (or its post-patch effective image when
+/// `--patch` or an approved `--mod-profile` is active) if one is cached under
+/// `aot-cache/<effective-sha>/`. Every way of starting a game goes through
+/// here: the command line, and the relaunches behind the shelf, a dropped ROM
+/// and a restart. Returns the launch target if it is to be held back until it
+/// has such a build.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
-fn enter_native_build(knobs: &mut cli::Knobs) -> Option<before_play::VettedRom> {
-    use aot_manager::{NotNative, Start};
+fn enter_native_build(knobs: &mut cli::Knobs) -> Option<before_play::HeldLaunch> {
+    use aot_manager::{EffectiveRomSource, NotNative, Start};
     use before_play::Next;
-    if knobs.patch.is_some() {
-        if let Some(installed) = native_program::installed() {
-            eprintln!(
-                "[fn64-shell] refusing cached native binary (bound to {installed}) for \
-                 soft-patched launch; running isolated dynamic engine"
-            );
-        }
-        knobs.no_native = true;
-        return None;
-    }
-    if knobs.mod_profile.is_some() {
-        if let Some(installed) = native_program::installed() {
-            eprintln!(
-                "[fn64-shell] refusing cached native binary (bound to {installed}) for \
-                 mod-profile launch; running isolated dynamic engine"
-            );
-        }
-        knobs.no_native = true;
-        return None;
-    }
     #[cfg(feature = "play-recording")]
     if knobs.debug.record_flight.is_some() {
         return None;
     }
-    // Cached unpatched AOT native builds are bypassed when memory rules are
-    // supplied so the dynamic-mapped runtime can enforce data-only coherence.
+    // Cached unpatched AOT native builds are bypassed when standalone memory
+    // rules are supplied so the dynamic-mapped runtime can enforce data-only
+    // coherence.
     if knobs.memory_rules.is_some() {
         knobs.no_native = true;
         return None;
     }
     // Online netplay runners must run the exact binary chosen by the room
-    // negotiator (cold Static AOT or `--no-native` Dynamic) or caller — never
+    // negotiator (cold Static AOT or `--no-native` Dynamic) or caller -- never
     // auto-exec a machine-local cached build (which may include PlayObserved
     // pages) and never hold on the interactive build-first screen.
     if knobs.netplay.is_some() {
         return None;
     }
-    let rom = knobs.rom.clone().filter(|_| !knobs.no_native)?;
+    if knobs.no_native {
+        return None;
+    }
+    let target = EffectiveRomSource::from_knobs(knobs)?;
     let paths = knobs.profile_paths();
-    let start = aot_manager::choose_start(&paths, &rom, knobs.expected_rom_sha256.as_deref());
+    let (effective_sha, approved_mod_receipt) = match &target {
+        EffectiveRomSource::BaseRom(_) => (None, None),
+        EffectiveRomSource::SoftPatch { .. } => {
+            match aot_manager::effective_rom_identity(&paths, &target) {
+                Ok(id) => {
+                    if let Some(installed) = native_program::installed() {
+                        if installed != id.effective_sha256 {
+                            eprintln!(
+                                "[fn64-shell] cached native binary is bound to {installed}, \
+                                 not soft-patched effective ROM {}; looking up isolated AOT cache",
+                                id.effective_sha256
+                            );
+                        }
+                    }
+                    (Some(id.effective_sha256), None)
+                }
+                Err(_) => {
+                    // Patch invalid or unreadable: let `Shell::boot` report the
+                    // exact error without executing any installed native binary.
+                    knobs.no_native = true;
+                    return None;
+                }
+            }
+        }
+        EffectiveRomSource::ModProfile { .. } => {
+            match aot_manager::effective_rom_identity(&paths, &target) {
+                Ok(id) => {
+                    if let Some(installed) = native_program::installed() {
+                        if installed != id.effective_sha256 {
+                            eprintln!(
+                                "[fn64-shell] cached native binary is bound to {installed}, \
+                                 not mod-profile effective ROM {}; looking up isolated AOT cache",
+                                id.effective_sha256
+                            );
+                        }
+                    }
+                    (Some(id.effective_sha256), id.approved_mod_receipt)
+                }
+                Err(_) => {
+                    // Unapproved receipt, pin mismatch, or manifest error:
+                    // never run native code or build-first before approval; let
+                    // `Shell::boot` handle confirmation or loud refusal.
+                    knobs.no_native = true;
+                    return None;
+                }
+            }
+        }
+    };
+    let start = aot_manager::choose_start_target(
+        &paths,
+        &target,
+        knobs.expected_rom_sha256.as_deref(),
+    );
+    let installed_mismatches_effective = effective_sha
+        .as_deref()
+        .is_some_and(|eff| native_program::installed().is_some_and(|inst| inst != eff));
     let (why, dynamic) = match start {
         // An ordinary build of fn64 compiles nothing, and says so.
         Start::AsIs
             if aot_manager::engine_revision().is_none()
-                && native_program::installed().is_none() =>
+                && (native_program::installed().is_none() || installed_mismatches_effective) =>
         {
-            (NotNative::NoBuild, false)
+            (NotNative::NoBuild, installed_mismatches_effective)
         }
         Start::AsIs => return None,
         Start::Dynamic(why) => (why, true),
         Start::Become(launch) => {
             println!("[fn64-shell] starting native build {}", launch.game.display());
-            let error = relaunch::exec(&launch.game, None);
+            let error = match (&approved_mod_receipt, knobs.approved_mod_receipt.is_none()) {
+                (Some(receipt), true) => {
+                    relaunch::exec_with_approved_mod_receipt(&launch.game, receipt)
+                }
+                _ => relaunch::exec(&launch.game, None),
+            };
             launch.give_up();
             eprintln!("[fn64-shell] cannot start it ({error}); using the dynamic engine");
             let why = format!("its native version cannot be started ({error})");
@@ -542,7 +588,7 @@ fn enter_native_build(knobs: &mut cli::Knobs) -> Option<before_play::VettedRom> 
         }
         // A file that cannot boot, or a game another window plays, is refused
         // by the boot path, as ever.
-        Next::BuildFirst => rom_drop::vet_to_play(&rom, paths.saves_dir()).ok(),
+        Next::BuildFirst => rom_drop::vet_held_launch(knobs, &paths).ok(),
     };
     knobs.no_native |= dynamic && held.is_none();
     held
@@ -2975,11 +3021,25 @@ mod game {
             #[cfg(not(fn64_game_linked))]
             let (generated, lane) = crate::native_program::select(
                 identity.id(),
-                !knobs.no_native
-                    && knobs.patch.is_none()
-                    && !mod_profile_pinned
-                    && parsed_memory_rules.is_none(),
+                !knobs.no_native && knobs.memory_rules.is_none(),
             );
+            #[cfg(not(fn64_game_linked))]
+            let expected_provenance = if generated.is_some() {
+                Some(
+                    installed_rom
+                        .rom()
+                        .generated_provenance()
+                        .unwrap_or_else(|error| {
+                            eprintln!(
+                                "[fn64-shell] native runner provenance invalid for {}: {error}",
+                                rom_path.display()
+                            );
+                            std::process::exit(2);
+                        }),
+                )
+            } else {
+                None
+            };
             #[cfg(not(fn64_game_linked))]
             if let (Some(_), Some(program)) = (&knobs.netplay, &generated) {
                 netplay_boot_policy.extend(program.artifact.bytes());
@@ -2999,6 +3059,7 @@ mod game {
             installed_rom
                 .start(fn64_session::StartOptions {
                     generated,
+                    expected_provenance,
                     ..Default::default()
                 })
                 .unwrap_or_else(|error| {
@@ -3055,24 +3116,32 @@ mod game {
                 );
             }
             #[cfg(not(fn64_game_linked))]
-            let observed_store_dir = if knobs.is_attended()
-                && knobs.patch.is_none()
-                && !mod_profile_pinned
-                && !knobs.trial_start
-                && knobs.netplay.is_none()
-                && knobs.memory_rules.is_none()
-                && (!cfg!(feature = "play-recording") || knobs.debug.record_flight.is_none())
-            {
-                fn64_session::enable_observed_code_recording();
-                Some(
-                    profile_paths
-                        .aot_cache_dir()
-                        .join(identity.id())
-                        .join("observed"),
-                )
-            } else {
-                fn64_session::disable_observed_code_recording();
-                None
+            let observed_store_dir = {
+                let profile_allows_observed = !mod_profile_pinned
+                    || resolved_mod_profile.as_ref().is_some_and(|p| {
+                        p.source_sha256.as_bytes() != p.derived_sha256.as_bytes()
+                            && p.expected_m1_rules_digest.is_none()
+                            && p.extension_digest.is_none()
+                    });
+                if knobs.is_attended()
+                    && profile_allows_observed
+                    && !knobs.trial_start
+                    && knobs.netplay.is_none()
+                    && knobs.memory_rules.is_none()
+                    && (!cfg!(feature = "play-recording") || knobs.debug.record_flight.is_none())
+                {
+                    fn64_session::enable_observed_code_recording();
+                    Some(
+                        knobs
+                            .profile_paths()
+                            .aot_cache_dir()
+                            .join(identity.id())
+                            .join("observed"),
+                    )
+                } else {
+                    fn64_session::disable_observed_code_recording();
+                    None
+                }
             };
             #[cfg(not(fn64_game_linked))]
             if let Some(states) = &mut save_states {
@@ -6653,13 +6722,14 @@ mod game {
         app.fullscreen = effective_knobs.fullscreen;
         app.manage_saves = effective_knobs.home_action == crate::cli::HomeAction::ManageSaves;
         #[cfg(not(fn64_game_linked))]
-        if let Some(rom) = effective_knobs.rom.as_ref().filter(|_| {
-            effective_knobs.patch.is_none()
-                && effective_knobs.mod_profile.is_none()
-                && (!cfg!(feature = "play-recording") || effective_knobs.debug.record_flight.is_none())
-        }) {
-            let running = crate::native_program::running();
-            app.offer_native_build(&effective_knobs, rom, running);
+        if effective_knobs.memory_rules.is_none()
+            && (!cfg!(feature = "play-recording") || effective_knobs.debug.record_flight.is_none())
+        {
+            if let Some(target) = crate::aot_manager::EffectiveRomSource::from_knobs(&effective_knobs)
+            {
+                let running = crate::native_program::running();
+                app.offer_native_build(&effective_knobs, target, running);
+            }
         }
         event_loop.set_control_flow(ControlFlow::Poll);
         if let Err(e) = event_loop.run_app(&mut app) {

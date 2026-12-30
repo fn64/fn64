@@ -123,7 +123,19 @@ Four distinct SHA-256 newtypes prevent identity confusion:
 - Previewing a profile never writes approvals or materializes the child
   profile. Lock or storage failures under a mod profile abort launch instead of
   falling back to volatile saves or outer files. Derived ROM bytes never enter
-  the ROM shelf, global ROM store, observed-build cache, or AOT native builds.
+  the ROM shelf or global ROM store.
+- **Native AOT caching & Quick Launch:** Approved mod profiles and in-memory
+  soft-patched ROMs (`.bps`/`.ips`/`.xdelta`/VCDIFF) compile, trial, cache, and
+  execute native AOT builds keyed cleanly by the post-patch effective
+  normalized ROM SHA-256 (`aot-cache/<D>/fn64-<D>`), recording provenance in
+  `fn64-<D>.json` while leaving base ROM files untouched on disk and keeping
+  derived builds isolated from unpatched base ROM caches and online room
+  negotiation. Generated native runners verify both the post-patch effective
+  ROM digest (`D`) and active soft-patch / mod-profile provenance (`B`, `D`,
+  `R`, `S`, and patch-step chain) before executing, falling back and
+  re-discovering safely whenever patch bytes or the mod profile change. Quick
+  Launch snapshots are stored under `<child>/states/<D>/` (or `<states>/<D>/`
+  for legacy `--patch`) and gated by the same `D`/`R`/`S` save-state policy.
 
 ### Save-State Header Bit 5 (`FLAG_MOD_PROFILE`)
 
@@ -145,8 +157,11 @@ fn64 --rom path/to/source.z64 --mod-profile path/to/profile.toml
 
 - Pass `--no-mod-profile` to ignore a `mod-profile` configured in `fn64.toml`.
 - Combining `--mod-profile` with `--patch`, `--memory-rules`, `--netplay-*`,
-  `--room-link`, `--record-flight`, `--replay-flight`, `--export-video`,
-  `--demo`, `--finish-native-build`, or `--trial-start` fails closed.
+  `--room-link`, `--record-flight`, `--replay-flight`, `--export-video`, or
+  `--demo` fails closed. Native AOT lifecycle flags (`--finish-native-build`,
+  `--trial-start`) and CLI `fn64 recompile` / `fn64 pack` / `fn64 inspect`
+  accept `--patch` and `--mod-profile` (mutually exclusive) and key outputs by
+  the post-patch effective normalized ROM SHA-256 (`D`).
 - The Home UI previews packages, permissions, `B`/`D`/`R` prefixes, and child
   profile path before asking for explicit confirmation, provides a separate
   "Launch Unmodified" action, and passes internal `--approved-mod-receipt <R>`
