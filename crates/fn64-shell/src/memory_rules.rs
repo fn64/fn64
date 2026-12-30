@@ -959,8 +959,8 @@ value = 1
         assert!(sheet.entries.is_empty());
 
         // Reject unsupported opcode before mutating the sheet.
-        let err = sheet.add_block("[Bad]\n88100000 0001\n").unwrap_err();
-        assert!(matches!(err, MemoryRuleError::UnsupportedOpcode { opcode: 0x88, .. }));
+        let err = sheet.add_block("[Bad]\nF0100000 0001\n").unwrap_err();
+        assert!(matches!(err, MemoryRuleError::UnsupportedOpcode { opcode: 0xF0, .. }));
         assert!(sheet.entries.is_empty());
 
         // Add two labeled blocks and persist.
@@ -1051,14 +1051,14 @@ A1100030 1234 -- trailing\n";
     fn invalid_disabled_gameshark_rule_cannot_be_re_enabled_or_saved() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("corrupt.gs");
-        // Simulate a hand-edited disabled entry with an unsupported opcode (0x88).
-        std::fs::write(&path, "# [disabled] [Bad]\n# 88100000 0001\n").unwrap();
+        // Simulate a hand-edited disabled entry with an unsupported opcode (0xF0).
+        std::fs::write(&path, "# [disabled] [Bad]\n# F0100000 0001\n").unwrap();
         let mut sheet = GameSharkCheatSheet::load_from_file(&path).unwrap();
         assert_eq!(sheet.entries.len(), 1);
         assert!(!sheet.entries[0].enabled);
 
         let err = sheet.set_enabled("Bad", true).unwrap_err();
-        assert!(matches!(err, MemoryRuleError::UnsupportedOpcode { opcode: 0x88, .. }));
+        assert!(matches!(err, MemoryRuleError::UnsupportedOpcode { opcode: 0xF0, .. }));
         assert!(!sheet.entries[0].enabled, "failed enable must not mutate state");
 
         // Even if an invalid entry is forced enabled in memory, save_to_file refuses it.
