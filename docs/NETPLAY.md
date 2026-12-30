@@ -651,12 +651,13 @@ lowest free seat. Guests ask for changes; only the host's roster and match messa
 and the relay stamps every message with its real sender. If the host's app leaves, the room closes.
 Seats are fixed from the proposal of a match to its end.
 
-The guest queues `Hello` before its first latency probe. The host kicks a peer that has no
-roster entry 10 seconds after `PeerJoined`, even if it completed `KeyHello` or sent other traffic.
+Desktop guests queue `Preview` before the first latency probe. The host allows 60 seconds
+from `PeerJoined` to review and confirm the live roster. Other peers have 10 seconds to send
+`Hello`. An active policy requires review even for a direct `Hello`.
 Only roster members can contribute chat or receive `Pong` replies. Each link allows four replies
 in a sliding second, enough for the three initial latency samples at 200 ms intervals.
 
-Room protocol version is `ROOM_PROTOCOL_VERSION = 3`. Hosts also enforce room moderation:
+Room protocol version is `ROOM_PROTOCOL_VERSION = 4`. Hosts also enforce room moderation:
 
 - **Mute chat and voice (`RoomCommand::SetPeerChatMuted`):** Host toggles `MemberView.chat_muted` (also
   exported as `PeerView`) in the authoritative `Roster`. Muted guests are blocked from sending chat
@@ -736,6 +737,31 @@ the same reason the relay does not give a departed member's ID to the next newco
 
 Chat lines hold at most 280 characters. Control and text-direction characters are removed before
 sending, and a received line that contains them is refused.
+
+### Host-synced cheats
+
+Every room and every game selection starts with **Cheats: Off (host disallowed)**.
+Only the host can opt in from the lobby. The encrypted roster carries a snapshot of
+enabled GameShark sections. Invites and the public directory have no live policy.
+After connecting to the relay, desktop guests see the exact list before accepting
+membership. Anyone already in the room must also accept active cheats before playing.
+The lobby and Quick Drawer show **Host Cheats Active (N)** with the names, and a
+small on-screen indicator stays visible in play. The policy is fixed from proposal
+through match end. Runners ignore local cheat files, including the host's.
+
+The canonical text is at most 4096 bytes with up to 32 printable ASCII names of
+1 to 64 bytes each. Names exclude brackets and comment markers. Codes use uppercase
+hexadecimal pairs, one per line. Only constant writes (`80`, `81`, `A0`, `A1`),
+repeaters (`50`) and memory conditions (`D0` through `D3`) are allowed. Local GS
+button writes (`88`, `89`) cannot synchronize and are rejected. Synced matches use
+Instant Play. The ABI validates RDRAM targets and executes at committed VI retraces.
+
+`ConfirmPolicy`, `MatchPropose` and `MatchReady` bind the game, mode, text (including
+names) and canonical simulation digest with SHA-256. Each runner reads the confirmed
+snapshot over RoomLink and independently recomputes the ABI digest before offering
+its simulation settings. A mismatch prevents play. These checks detect disagreement
+between cooperating clients. They cannot attest to a modified executable or the
+accuracy of a host's descriptions.
 
 ### Starting a match
 

@@ -444,6 +444,10 @@ impl VoiceState<'_> {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RoomInfo<'a> {
+    pub cheat_labels: &'a [String],
+    pub host_cheats: Option<Result<&'a [String], &'a str>>,
+    pub review_policy: Option<[u8; 32]>,
+    pub policy_error: Option<&'a str>,
     pub code: &'a str,
     pub is_host: bool,
     pub game: Option<&'a str>,
@@ -1801,6 +1805,8 @@ pub enum CouchCommand {
     SetPlayerName(String),
     /// Switch the active WebSocket relay URL (production or custom/local) without restarting.
     SetRelayUrl(String),
+    SetHostCheats(bool),
+    ConfirmRoomPolicy([u8; 32]),
     StartMatch,
     /// End the match (host), or leave it (guest).
     EndMatch,

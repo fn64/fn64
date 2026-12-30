@@ -809,6 +809,48 @@ fn normalize_gameshark_pair_line(line: &str) -> Option<String> {
     }
 }
 
+/// Snapshot enabled sections once for the host's lobby. Validate the input
+/// before normalizing it: the editor skips malformed lines when importing.
+pub fn host_cheats(path: &Path) -> Result<fn64_net::room::HostSyncedCheats, String> {
+    use fn64_net::room::{Hex, HostSyncedCheats};
+    const EMPTY: &str = "No enabled cheats saved for this game.";
+    if !path.is_file() {
+        return Err(EMPTY.into());
+    }
+    let raw = read_memory_rules_bytes(path).map_err(|e| e.to_string())?;
+    let text = std::str::from_utf8(&raw).map_err(|e| e.to_string())?;
+    for line in text.lines() {
+        let line = strip_gs_comment(line).trim();
+        if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            HostSyncedCheats::validate_label(name)?;
+        }
+    }
+    let parsed =
+        parse_gameshark_rules("host-synced", "Host Cheats", text).map_err(|e| e.to_string())?;
+    let digest = parsed.active_simulation_rules_digest().ok_or(EMPTY)?;
+    let sheet = GameSharkCheatSheet::parse_sheet(text);
+    let mut source = String::new();
+    for entry in sheet.entries.iter().filter(|entry| entry.enabled) {
+        source.push_str(&format!("[{}]\n", entry.label));
+        for line in &entry.lines {
+            source.push_str(&line.to_ascii_uppercase());
+            source.push('\n');
+        }
+    }
+    let cheats = HostSyncedCheats::new(source, Hex(digest))?;
+    verify_host_cheats(&cheats)?;
+    Ok(cheats)
+}
+
+pub fn verify_host_cheats(cheats: &fn64_net::room::HostSyncedCheats) -> Result<(), String> {
+    let group = parse_gameshark_rules("host-synced", "Host Cheats", cheats.source())
+        .map_err(|e| e.to_string())?;
+    if group.active_simulation_rules_digest() != Some(cheats.digest().0) {
+        return Err("Host cheats do not match the agreed rules digest.".into());
+    }
+    Ok(())
+}
+
 /// Load a per-ROM offline cheats `.gs` file when it exists and contains at
 /// least one enabled rule. Returns `Ok(None)` when absent or all entries are
 /// toggled off.
@@ -1065,5 +1107,34 @@ A1100030 1234 -- trailing\n";
         sheet.entries[0].enabled = true;
         let save_err = sheet.save_to_file(&path).unwrap_err();
         assert_eq!(save_err.kind(), std::io::ErrorKind::InvalidData);
+    }
+}
+
+#[test]
+fn online_cheats_snapshot_shares_only_enabled_codes_and_verifies_guest_digest() {
+    use fn64_abi::memory_rules as abi;
+    use fn64_net::room::{Hex, HostSyncedCheats};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("saved.gs");
+    assert!(host_cheats(&file).is_err());
+    std::fs::write(&file, "[Boost]\n80100000 00ab # private\n# [disabled] [Hidden]\n# 88100000 0001\n[Extra time]\n81100002 1234\n").unwrap();
+    let host = host_cheats(&file).unwrap();
+    assert_eq!(host.labels(), ["Boost", "Extra time"]);
+    assert_eq!(
+        host.source(),
+        "[Boost]\n80100000 00AB\n[Extra time]\n81100002 1234\n"
+    );
+    let guest = serde_json::from_slice(&serde_json::to_vec(&host).unwrap()).unwrap();
+    for cheats in [&host, &guest] {
+        verify_host_cheats(cheats).unwrap();
+        abi::install_synced_netplay_rule_group(cheats.source(), cheats.digest().0).unwrap();
+        assert_eq!(abi::active_simulation_rules_digest(), Some(host.digest().0));
+        abi::set_netplay_session_active(false).unwrap();
+    }
+    let altered = HostSyncedCheats::new(host.source().to_owned(), Hex([0; 32])).unwrap();
+    assert!(verify_host_cheats(&altered).is_err());
+    for code in ["88100000 0001", "89100000 0002", "invalid", "# disabled"] {
+        std::fs::write(&file, format!("[Boost]\n{code}\n")).unwrap();
+        assert!(host_cheats(&file).is_err());
     }
 }

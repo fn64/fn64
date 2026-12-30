@@ -15,6 +15,7 @@ use super::view::{
     StallAttribution,
 };
 use super::voice::VoiceCommand;
+use super::OnlineCheatsPolicy;
 use crate::PeerId;
 use crate::admission::{compare, validate_offer};
 use fn64_runtime::multiplayer::wire::{HandshakeConfig, NetplayPeer, WireDatagram};
@@ -68,6 +69,11 @@ pub enum RoomCommand {
         member: MemberId,
     },
     SelectGame(GameRef),
+    SetCheats {
+        rom: Hex<32>,
+        policy: OnlineCheatsPolicy,
+    },
+    ConfirmPolicy(Hex<32>),
     StartMatch,
     EndMatch,
     LeaveRoom,
@@ -158,6 +164,8 @@ impl SendWindow {
 }
 
 struct Link {
+    reviewing: bool,
+    confirmed: Option<Hex<32>>,
     joined_at: Instant,
     last_heard: Instant,
     recent_ms: VecDeque<u32>,
@@ -199,6 +207,7 @@ pub struct RoomService {
     invite: String,
     status: RoomStatus,
     roster: Roster,
+    confirmed: Option<Hex<32>>,
     peers: BTreeMap<MemberId, Link>,
     /// Host: the slowest round trip each member reported.
     reported_ms: BTreeMap<MemberId, u32>,
@@ -219,6 +228,17 @@ impl RoomService {
         invite: String,
         now: Instant,
     ) -> Self {
+        Self::with_preflight(me, name, code, invite, now, false)
+    }
+
+    pub(super) fn with_preflight(
+        me: MemberId,
+        name: Option<MemberName>,
+        code: String,
+        invite: String,
+        now: Instant,
+        preview: bool,
+    ) -> Self {
         let name = name.unwrap_or_else(|| {
             MemberName::new(&format!("Player {}", me.0 + 1)).expect("a printable name")
         });
@@ -229,6 +249,7 @@ impl RoomService {
             invite,
             status: RoomStatus::Open,
             roster: Roster::default(),
+            confirmed: None,
             peers: BTreeMap::new(),
             reported_ms: BTreeMap::new(),
             chat: VecDeque::new(),
@@ -241,6 +262,9 @@ impl RoomService {
         };
         if service.is_host() {
             service.add_member(me, name);
+        } else if preview {
+            service.status = RoomStatus::Connecting;
+            service.send_to_host(ControlMessage::Preview);
         } else {
             service.say_hello();
         }
@@ -303,6 +327,16 @@ impl RoomService {
         });
     }
 
+    fn review_policy(&self) -> Option<Hex<32>> {
+        if self.is_host() || self.roster.members.is_empty() {
+            return None;
+        }
+        let binding = self.roster.policy_binding();
+        (self.roster.member(self.me).is_none()
+            || (self.roster.cheats.synced().is_some() && self.confirmed != Some(binding)))
+        .then_some(binding)
+    }
+
     fn say_hello(&mut self) {
         let hello = ControlMessage::Hello {
             protocol: ROOM_PROTOCOL_VERSION,
@@ -355,6 +389,8 @@ impl RoomService {
 
     pub fn peer_joined(&mut self, id: MemberId, now: Instant) {
         self.peers.entry(id).or_insert_with(|| Link {
+            reviewing: false,
+            confirmed: None,
             joined_at: now,
             last_heard: now,
             recent_ms: VecDeque::new(),
@@ -437,7 +473,9 @@ impl RoomService {
         match command {
             RoomCommand::SetName(name) => {
                 self.name = name;
-                self.say_hello();
+                if self.roster.member(self.me).is_some() {
+                    self.say_hello();
+                }
             }
             RoomCommand::Chat(text) => {
                 if self
@@ -486,11 +524,35 @@ impl RoomService {
             RoomCommand::SelectGame(game) if self.is_host() && self.active.is_none() => {
                 self.outcome = None;
                 self.roster.game = Some(game);
+                self.roster.cheats = OnlineCheatsPolicy::Disallowed;
+                self.roster.policy_revision += 1;
                 for member in &mut self.roster.members {
                     member.rom = RomStatus::Checking;
                     member.cold_aot = None;
                 }
                 self.publish_roster();
+            }
+            RoomCommand::SetCheats { rom, policy }
+                if self.is_host()
+                    && self.active.is_none()
+                    && self
+                        .roster
+                        .game
+                        .as_ref()
+                        .is_some_and(|game| game.rom_sha256 == rom)
+                    && self.roster.cheats != policy =>
+            {
+                self.roster.cheats = policy;
+                self.roster.policy_revision += 1;
+                self.outcome = None;
+                self.publish_roster();
+            }
+            RoomCommand::ConfirmPolicy(binding) if self.review_policy() == Some(binding) => {
+                self.confirmed = Some(binding);
+                self.send_to_host(ControlMessage::ConfirmPolicy {
+                    name: self.name.clone(),
+                    binding,
+                });
             }
             RoomCommand::StartMatch => match self.start_block() {
                 None => self.out.push(Output::ReadSaves),
@@ -513,6 +575,8 @@ impl RoomService {
             | RoomCommand::SetPeerChatMuted { .. }
             | RoomCommand::KickPeer { .. }
             | RoomCommand::BanPeer { .. }
+            | RoomCommand::SetCheats { .. }
+            | RoomCommand::ConfirmPolicy(_)
             | RoomCommand::SelectGame(_) => {}
         }
     }
@@ -590,6 +654,16 @@ impl RoomService {
             }
         }
         let players = self.planned_players();
+        if self.roster.cheats.synced().is_some() {
+            let binding = self.roster.policy_binding();
+            for player in &players {
+                if player.id != self.me
+                    && self.peers.get(&player.id).and_then(|peer| peer.confirmed) != Some(binding)
+                {
+                    return Some(StartBlock::ReviewingCheats { member: player.id });
+                }
+            }
+        }
         let seated = players.iter().any(|player| player.seat.is_some());
         (players.len() < 2 || !seated).then_some(StartBlock::NeedPlayers)
     }
@@ -607,6 +681,9 @@ impl RoomService {
     }
 
     fn negotiated_cold_aot(&self) -> Option<Hex<32>> {
+        if self.roster.cheats.synced().is_some() {
+            return None;
+        }
         let mut keys = self
             .roster
             .members
@@ -635,7 +712,8 @@ impl RoomService {
             cold_aot: self.negotiated_cold_aot(),
         };
         let players = plan.players.clone();
-        self.announce(ControlMessage::MatchPropose { plan }, now);
+        let binding = self.roster.policy_binding();
+        self.announce(ControlMessage::MatchPropose { plan, binding }, now);
         for save in saves {
             for player in players.iter().filter(|player| player.id != self.me) {
                 self.out.push(Output::Send {
@@ -660,7 +738,8 @@ impl RoomService {
         };
         let peer = NetplayPeer::Host;
         let offer = crate::hex(&WireDatagram::HandshakeOffer { peer, config }.encode());
-        self.send_to_host(ControlMessage::MatchReady { id, offer });
+        let binding = self.roster.policy_binding();
+        self.send_to_host(ControlMessage::MatchReady { id, offer, binding });
         if self.is_host() {
             self.check_offers(now);
         }
@@ -971,6 +1050,28 @@ impl RoomService {
                 let protocol = ROOM_PROTOCOL_VERSION;
                 self.send(from, ControlMessage::WrongVersion { protocol });
             }
+            ControlMessage::Preview => self.preview(from),
+            ControlMessage::ConfirmPolicy { name, binding } => {
+                if binding != self.roster.policy_binding() {
+                    self.preview(from);
+                    return;
+                }
+                let Some(peer) = self.peers.get_mut(&from) else {
+                    return;
+                };
+                peer.confirmed = Some(binding);
+                if self.roster.member(from).is_none() {
+                    self.add_member(from, name);
+                }
+                self.publish_roster();
+            }
+            ControlMessage::Hello { .. }
+                if self.roster.member(from).is_none()
+                    && (self.roster.cheats.synced().is_some()
+                        || self.peers.get(&from).is_some_and(|peer| peer.reviewing)) =>
+            {
+                self.preview(from);
+            }
             ControlMessage::Hello { name, .. } => {
                 if let Some(member) = self.roster.member_mut(from) {
                     member.name = name;
@@ -1005,10 +1106,22 @@ impl RoomService {
             ControlMessage::LinkReport { worst_ping_ms } => {
                 self.reported_ms.insert(from, worst_ping_ms);
             }
-            ControlMessage::MatchReady { id, offer } => {
+            ControlMessage::MatchReady { id, offer, binding } => {
+                let expected = self.roster.policy_binding();
                 if let Some(active) = self.active.as_mut().filter(|active| {
                     active.plan.id == id && !active.started && active.playing.contains(&from)
                 }) {
+                    if binding != expected {
+                        let block = StartBlock::Mismatch {
+                            member: from,
+                            field: crate::IdentityField::SimulationSettings,
+                            expected: crate::hex(&expected.0),
+                            found: crate::hex(&binding.0),
+                        };
+                        self.announce(ControlMessage::MatchRefused { id, block }, self.last_tick);
+                        self.publish_roster();
+                        return;
+                    }
                     if let Some(offer) = decode_offer(&offer) {
                         active.offers.insert(from, offer);
                     }
@@ -1030,10 +1143,25 @@ impl RoomService {
         }
     }
 
+    fn preview(&mut self, from: MemberId) {
+        if let Some(peer) = self.peers.get_mut(&from) {
+            peer.reviewing = true;
+            self.publish_roster();
+        }
+    }
+
     /// The host decided something.
     fn on_announcement(&mut self, message: ControlMessage, now: Instant) {
         match message {
             ControlMessage::Roster { roster } if !self.is_host() => {
+                if self.roster.policy_binding() != roster.policy_binding() {
+                    if self.active.is_some() {
+                        self.close("The host changed the game or cheats during the match.");
+                        return;
+                    }
+                    self.confirmed = None;
+                }
+                self.status = RoomStatus::Open;
                 let changed = |id| roster.member(id).is_some() != self.roster.member(id).is_some();
                 let joined: Vec<String> = roster
                     .members
@@ -1055,7 +1183,15 @@ impl RoomService {
                      yours is {ROOM_PROTOCOL_VERSION})."
                 ));
             }
-            ControlMessage::MatchPropose { plan } => {
+            ControlMessage::MatchPropose { plan, binding } => {
+                if plan.player(self.me).is_some()
+                    && (binding != self.roster.policy_binding()
+                        || self.review_policy().is_some()
+                        || self.roster.member(self.me).is_none())
+                {
+                    self.close("The proposed game or host cheats were not confirmed.");
+                    return;
+                }
                 if self.active.is_some() {
                     self.finish_match(None);
                 }
@@ -1145,13 +1281,18 @@ impl RoomService {
         }
         let mut changed = self.update_stall_tracking(now);
         if self.is_host() {
-            // Encrypted traffic updates last_heard but cannot extend the Hello deadline.
+            // Both deadlines run from PeerJoined, even on repeated preview requests.
             let expired: Vec<_> = self
                 .peers
                 .iter()
                 .filter_map(|(&id, link)| {
+                    let grace = if link.reviewing {
+                        Duration::from_secs(60)
+                    } else {
+                        HELLO_GRACE
+                    };
                     (id != MemberId::HOST
-                        && now.duration_since(link.joined_at) >= HELLO_GRACE
+                        && now.duration_since(link.joined_at) >= grace
                         && self.roster.member(id).is_none())
                     .then_some(id)
                 })
@@ -1336,6 +1477,8 @@ impl RoomService {
             .filter_map(|(_, link)| link.typical())
             .max();
         RoomView {
+            cheats: self.roster.cheats.clone(),
+            review_policy: self.review_policy(),
             status: self.status.clone(),
             code: self.code.clone(),
             invite: self.invite.clone(),

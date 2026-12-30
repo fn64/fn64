@@ -13,7 +13,7 @@ use std::fmt;
 
 /// Bump on any change to these messages. Members with another version are
 /// turned away with an explanation.
-pub const ROOM_PROTOCOL_VERSION: u16 = 3;
+pub const ROOM_PROTOCOL_VERSION: u16 = 4;
 pub const CHAT_CHAR_LIMIT: usize = 280;
 pub const MAX_CONTROL_BYTES: usize = 16 * 1024;
 
@@ -228,6 +228,8 @@ pub struct Member {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Roster {
+    pub cheats: super::OnlineCheatsPolicy,
+    pub policy_revision: u64,
     pub members: Vec<Member>,
     pub game: Option<GameRef>,
     /// Whether some members are playing, for those who joined since.
@@ -235,6 +237,13 @@ pub struct Roster {
 }
 
 impl Roster {
+    pub fn policy_binding(&self) -> Hex<32> {
+        self.cheats.binding(
+            self.game.as_ref().map(|game| game.rom_sha256),
+            self.policy_revision,
+        )
+    }
+
     pub fn member(&self, id: MemberId) -> Option<&Member> {
         self.members.iter().find(|member| member.id == id)
     }
@@ -359,6 +368,9 @@ pub struct HeldInput {
 #[serde(tag = "why", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum StartBlock {
     NotHost,
+    ReviewingCheats {
+        member: MemberId,
+    },
     NoGame,
     NeedPlayers,
     MatchRunning,
@@ -386,6 +398,11 @@ pub enum StartBlock {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum ControlMessage {
+    Preview,
+    ConfirmPolicy {
+        name: MemberName,
+        binding: Hex<32>,
+    },
     Hello {
         protocol: u16,
         name: MemberName,
@@ -420,10 +437,12 @@ pub enum ControlMessage {
         worst_ping_ms: u32,
     },
     MatchPropose {
+        binding: Hex<32>,
         plan: MatchPlan,
     },
     /// The sender's runner has booted. `offer` is its handshake offer.
     MatchReady {
+        binding: Hex<32>,
         id: MatchId,
         offer: String,
     },
@@ -600,7 +619,7 @@ impl RoomMessage {
             }
             KIND_CONTROL => {
                 let message = serde_json::from_slice(body)?;
-                if matches!(&message, ControlMessage::MatchPropose { plan } if !plan.is_well_formed())
+                if matches!(&message, ControlMessage::MatchPropose { plan, .. } if !plan.is_well_formed())
                 {
                     return Err(MessageError::Plan);
                 }
@@ -737,7 +756,10 @@ mod tests {
             RoomMessage::Control(ControlMessage::Chat {
                 text: ChatText::new("gg \u{1F3AE}").unwrap(),
             }),
-            RoomMessage::Control(ControlMessage::MatchPropose { plan }),
+            RoomMessage::Control(ControlMessage::MatchPropose {
+                plan,
+                binding: Hex([0; 32]),
+            }),
             RoomMessage::Control(ControlMessage::SeatDrop {
                 id: id(),
                 member: MemberId(2),

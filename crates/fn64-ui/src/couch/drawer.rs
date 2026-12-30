@@ -249,6 +249,9 @@ pub(super) fn draw_quick_drawer(
             )
             .truncate(),
         );
+        if let Some(room) = &snapshot.room {
+            super::room::draw_cheats(ui, room);
+        }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
@@ -733,6 +736,7 @@ fn draw_quick_online_room(
         });
     }
     if let Some(room) = &snapshot.room {
+        super::room::draw_cheats(ui, room);
         if let Some(link) = room.link {
             ui.add_space(4.0);
             link_indicator(ui, link);
@@ -1029,6 +1033,7 @@ fn draw_couch_tab(
                         member_controls(ui, room, member, None, commands);
                     }
                 }
+                super::room::draw_cheats(ui, room);
                 if let Some(link) = room.link {
                     link_indicator(ui, link);
                 }

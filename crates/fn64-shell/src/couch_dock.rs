@@ -2129,6 +2129,7 @@ mod tests {
             }),
             notice: None,
             voice: None,
+            ..RoomInfo::default()
         };
         {
             let mut ui = CouchUi::new();

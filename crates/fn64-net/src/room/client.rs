@@ -62,6 +62,8 @@ pub enum RoomTarget {
         public_listing: Option<PublicListingMeta>,
     },
     Join(Invite),
+    /// Fetch the authoritative roster before asking for membership.
+    Preview(Invite),
 }
 
 pub struct RoomConfig {
@@ -277,12 +279,13 @@ fn run(
         _ => None,
     };
     let now = Instant::now();
-    let service = RoomService::new(
+    let service = RoomService::with_preflight(
         me,
         config.name,
         invite.code.clone(),
         invite.link(),
         now,
+        matches!(config.target, RoomTarget::Preview(_)),
     );
     let voice_view = voice.snapshot();
     let mut supervisor = Supervisor {
@@ -352,7 +355,7 @@ fn enter(
             };
             Ok((transport, invite))
         }
-        RoomTarget::Join(invite) => {
+        RoomTarget::Join(invite) | RoomTarget::Preview(invite) => {
             let relay_url = invite.relay_url.as_ref().unwrap_or(&config.relay_url);
             let entry = RoomEntry::Join {
                 code: &invite.code,
@@ -375,7 +378,7 @@ fn refusal(target: &RoomTarget, error: &TransportError) -> String {
             RoomTarget::Create { .. } => {
                 "The relay rejected the room creation proof of work. Try again.".to_owned()
             }
-            RoomTarget::Join(_) => {
+            RoomTarget::Join(_) | RoomTarget::Preview(_) => {
                 if error
                     .refused_body()
                     .is_some_and(|body| body.contains("banned_from_room"))
@@ -393,7 +396,9 @@ fn refusal(target: &RoomTarget, error: &TransportError) -> String {
             RoomTarget::Create { .. } => {
                 "Too many rooms created recently. Try again in ten minutes.".to_owned()
             }
-            RoomTarget::Join(_) => "Too many failed attempts. Try again in ten minutes.".to_owned(),
+            RoomTarget::Join(_) | RoomTarget::Preview(_) => {
+                "Too many failed attempts. Try again in ten minutes.".to_owned()
+            }
         },
         Some(503) => "The relay has no free rooms. Try again later.".to_owned(),
         _ => format!("Cannot reach the relay: {error}"),
@@ -1362,6 +1367,54 @@ mod tests {
             assert_eq!(accepts_voice(&room, guest), !muted);
             assert!(accepts_voice(&room, other));
         }
+    }
+
+    #[test]
+    fn online_cheats_encrypted_preview_precedes_membership() {
+        use super::super::{GameRef, GameTitle, HostSyncedCheats, OnlineCheatsPolicy};
+
+        let relay =
+            LocalRelayServer::bind("127.0.0.1:0".parse().unwrap(), RelayConfig::default()).unwrap();
+        let open = |target| {
+            RoomClient::open(
+                RoomConfig {
+                    relay_url: relay.ws_base_url(),
+                    target,
+                    name: None,
+                },
+                Box::new(NoopHost),
+                || {},
+            )
+            .unwrap()
+        };
+        let host = open(RoomTarget::Create {
+            private: true,
+            public_listing: None,
+        });
+        let view = wait_status(&host, |s| matches!(s, RoomStatus::Open));
+        let rom = Hex([7; 32]);
+        host.command(RoomCommand::SelectGame(GameRef {
+            rom_sha256: rom,
+            title: GameTitle::new("Test cartridge").unwrap(),
+            game_code: Hex([0; 4]),
+        }));
+        let policy = OnlineCheatsPolicy::HostSynced(
+            HostSyncedCheats::new("[Boost]\n80100000 0001\n".to_owned(), Hex([4; 32])).unwrap(),
+        );
+        host.command(RoomCommand::SetCheats {
+            rom,
+            policy: policy.clone(),
+        });
+        wait_view(&host, "opt in", |v| v.cheats == policy);
+        let guest = open(RoomTarget::Preview(Invite::parse(&view.invite).unwrap()));
+        let review = wait_view(&guest, "review", |v| v.review_policy.is_some());
+        assert_eq!(review.cheats, policy);
+        assert_eq!(host.view().members.len(), 1);
+        guest.command(RoomCommand::ConfirmPolicy(review.review_policy.unwrap()));
+        wait_view(&host, "confirmed guest", |v| v.members.len() == 2);
+        wait_view(&guest, "membership", |v| {
+            v.review_policy.is_none() && v.members.len() == 2
+        });
     }
 
     #[test]

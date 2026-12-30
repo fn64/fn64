@@ -1025,3 +1025,74 @@ fn predicate_read_on_gpu_resident_surface_does_not_suppress_subsequent_write_inv
         );
     });
 }
+
+#[test]
+fn online_cheats_are_verified_immutable_and_execute_identically_at_retrace() {
+    let play = || {
+        run_on_fresh_session(|| {
+            let mut rdram = vec![0u8; DEFAULT_RDRAM_SIZE];
+            unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+            register_reference_backend(rdram.len());
+            let source = "[Boost]\n80100000 0007\nD0100000 0007\n81100002 1234\n";
+            let group = parse_gameshark_rules("offline", "Local", source).unwrap();
+            let digest = group.active_simulation_rules_digest().unwrap();
+            install_rule_group(group.clone()).unwrap();
+            assert_eq!(
+                install_synced_netplay_rule_group(source, digest),
+                Err(MemoryRuleError::DisallowedInNetplay)
+            );
+            clear_rule_group();
+            set_netplay_session_active(true).unwrap();
+            assert_eq!(
+                install_synced_netplay_rule_group(source, digest),
+                Err(MemoryRuleError::DisallowedInNetplay)
+            );
+            assert_eq!(
+                install_rule_group(group.clone()),
+                Err(MemoryRuleError::DisallowedInNetplay)
+            );
+            set_netplay_session_active(false).unwrap();
+            assert_eq!(
+                install_synced_netplay_rule_group(source, [0; 32]),
+                Err(MemoryRuleError::SyncedDigestMismatch)
+            );
+            for code in ["88100000 0001", "D0100000 0007\n89100002 0001"] {
+                assert_eq!(
+                    install_synced_netplay_rule_group(code, digest),
+                    Err(MemoryRuleError::LocalButtonInNetplay)
+                );
+            }
+            assert!(!has_installed_rules());
+            install_synced_netplay_rule_group(source, digest).unwrap();
+            assert_eq!(
+                install_rule_group(group),
+                Err(MemoryRuleError::DisallowedInNetplay)
+            );
+            assert_eq!(
+                set_rules_enabled(false),
+                Err(MemoryRuleError::DisallowedInNetplay)
+            );
+            assert_eq!(
+                set_rule_enabled("gs-0001", false),
+                Err(MemoryRuleError::DisallowedInNetplay)
+            );
+            assert_eq!(
+                set_gameshark_button_pressed(true),
+                Err(MemoryRuleError::DisallowedInNetplay)
+            );
+            crate::vi::arm_vi_retrace(10);
+            assert_eq!(crate::advance_virtual_time(10).vi_retrace_ticks(), 1);
+            let storage = unsafe { RdramPtr::from_storage_ptr(rdram.as_mut_ptr()) };
+            assert_eq!(
+                unsafe { storage.read_u16(RdramAddr::from_offset(0x100002)) },
+                0x1234
+            );
+            let result = (active_simulation_rules_digest(), last_execution_report());
+            assert_eq!(result.0, Some(digest));
+            set_netplay_session_active(false).unwrap();
+            assert!(!has_installed_rules());
+            result
+        })
+    };
+    assert_eq!(play(), play());
+}

@@ -240,6 +240,7 @@ fn a_guest_cannot_speak_for_the_host() {
             roster: Roster::default(),
         },
         ControlMessage::MatchPropose {
+            binding: Hex([0; 32]),
             plan: MatchPlan {
                 id: MATCH,
                 rom_sha256: game().rom_sha256,
@@ -1205,5 +1206,135 @@ fn lag_switch_stall_attributes_stalled_peer_past_grace_and_evicts_at_timeout_eve
             bundle.input(Seat::ALL[3].port()),
             Some(ContInput::default())
         );
+    }
+}
+
+fn synced(label: &str) -> OnlineCheatsPolicy {
+    OnlineCheatsPolicy::HostSynced(
+        super::super::HostSyncedCheats::new(format!("[{label}]\n80100000 0001\n"), Hex([7; 32]))
+            .unwrap(),
+    )
+}
+
+fn set_cheats(policy: OnlineCheatsPolicy) -> RoomCommand {
+    RoomCommand::SetCheats {
+        rom: game().rom_sha256,
+        policy,
+    }
+}
+
+#[test]
+fn online_cheats_require_host_and_current_consent_before_membership_and_start() {
+    let mut room = Room::new(1);
+    room.pick_game(&[RomStatus::HasGame]);
+    assert_eq!(room.at(0).view().cheats, OnlineCheatsPolicy::Disallowed);
+    room.connect(1);
+    room.held_hello.insert(
+        1,
+        vec![Output::Send {
+            to: MemberId::HOST,
+            message: RoomMessage::Control(ControlMessage::Preview),
+        }],
+    );
+    room.notice(1);
+    room.settle();
+    let off = room.at(1).view().review_policy.unwrap();
+    assert!(room.at(0).roster().member(MemberId(1)).is_none());
+    room.command(0, set_cheats(synced("Boost")));
+    room.command(1, RoomCommand::ConfirmPolicy(off));
+    assert!(room.at(0).roster().member(MemberId(1)).is_none());
+    let binding = room.at(1).view().review_policy.unwrap();
+    room.command(1, RoomCommand::ConfirmPolicy(binding));
+    room.at(1)
+        .set_rom_status(game().rom_sha256, RomStatus::HasGame);
+    room.settle();
+    room.command(1, set_cheats(synced("Other")));
+    assert_eq!(room.at(0).view().cheats, synced("Boost"));
+    assert_eq!(room.at(0).start_block(), None);
+    room.command(0, set_cheats(synced("Renamed")));
+    assert_eq!(
+        room.at(0).start_block(),
+        Some(StartBlock::ReviewingCheats {
+            member: MemberId(1)
+        })
+    );
+    let new = room.at(1).view().review_policy.unwrap();
+    assert_ne!(new, binding);
+    room.command(1, RoomCommand::ConfirmPolicy(new));
+    room.propose(vec![]);
+    room.command(0, set_cheats(OnlineCheatsPolicy::Disallowed));
+    for id in 0..2 {
+        assert_eq!(room.at(id).view().cheats, synced("Renamed"));
+        room.ready(id, identity());
+    }
+    for id in 0..2 {
+        assert!(room.taken(id).contains(&Output::StartRunner));
+    }
+    room.command(0, RoomCommand::EndMatch);
+    room.command(0, RoomCommand::SelectGame(game()));
+    assert_eq!(room.at(1).view().cheats, OnlineCheatsPolicy::Disallowed);
+}
+
+#[test]
+fn online_cheats_mismatched_simulation_digest_stops_both_runners() {
+    let mut room = Room::new(2);
+    room.pick_game(&[RomStatus::HasGame; 2]);
+    room.command(0, set_cheats(synced("Boost")));
+    let binding = room.at(1).view().review_policy.unwrap();
+    room.command(1, RoomCommand::ConfirmPolicy(binding));
+    room.propose(vec![]);
+    room.ready(0, identity());
+    room.ready(
+        1,
+        SemanticIdentity {
+            simulation_settings: SimulationPolicyDigest::from_bytes([0xee; 32]),
+            ..identity()
+        },
+    );
+    for id in 0..2 {
+        let outputs = room.taken(id);
+        assert!(outputs.contains(&Output::StopRunner));
+        assert!(!outputs.contains(&Output::StartRunner));
+    }
+}
+
+#[test]
+fn online_cheats_reject_stale_approval_and_mismatched_ready_binding() {
+    let mut room = Room::new(2);
+    room.pick_game(&[RomStatus::HasGame; 2]);
+    room.command(0, set_cheats(synced("Boost")));
+    let first = room.at(1).view().review_policy.unwrap();
+    room.command(1, RoomCommand::ConfirmPolicy(first));
+
+    // A rate-limited roster can coalesce Off then On into a single update.
+    let now = room.now;
+    room.at(0)
+        .command(set_cheats(OnlineCheatsPolicy::Disallowed), now);
+    room.at(0).take_outputs();
+    room.command(0, set_cheats(synced("Boost")));
+    let current = room.at(1).view().review_policy.unwrap();
+    assert_ne!(current, first);
+    room.command(1, RoomCommand::ConfirmPolicy(current));
+    room.propose(vec![]);
+    room.ready(0, identity());
+    room.at(0).receive(
+        MemberId(1),
+        RoomMessage::Control(ControlMessage::MatchReady {
+            id: MATCH,
+            binding: first,
+            offer: crate::hex(
+                &WireDatagram::HandshakeOffer {
+                    peer: NetplayPeer::Host,
+                    config: runner_offer(1, identity()),
+                }
+                .encode(),
+            ),
+        }),
+        now,
+    );
+    room.settle();
+    for id in 0..2 {
+        assert_eq!(room.at(id).view().phase, MatchPhase::Lobby);
+        assert!(!room.taken(id).contains(&Output::StartRunner));
     }
 }

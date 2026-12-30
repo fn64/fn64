@@ -64,6 +64,24 @@ the command line or in `fn64.toml`.
 Otherwise the saved video settings apply.
 For example, `--render-scale 2x` adds `render-scale = "2x"` under `[video]`.
 
+## Online cheats
+
+Rooms start with **Cheats: Off (host disallowed)**. To share cheats, save and
+enable them in the game's Offline Cheats panel before hosting. In the lobby,
+review the names and choose **Enable Host-Synced Cheats**. Only the host can
+do this. Selecting another game resets the choice. With no eligible codes,
+the lobby explains why cheats stay off.
+
+Guests review the live policy before joining. **Join with Host Cheats** accepts
+the displayed list. Cancel to leave. If the host enables cheats later, players
+must accept them before play. Local files never override the room. During play,
+the active count appears on screen. Open **F1** for the read-only names or
+**Cheats: Off**. End the match before changing the policy.
+
+Only constant writes, repeaters and memory conditions can be shared. GS button
+codes (`88` and `89`) depend on local input and are refused. See
+[Host-synced cheats](NETPLAY.md#host-synced-cheats) for limits and validation.
+
 ## Cartridge saves
 
 The desktop app [detects the save chip](../crates/fn64-discover-core/src/host_bindings/save_chip.rs)

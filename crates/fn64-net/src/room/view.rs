@@ -88,6 +88,8 @@ pub enum MatchOutcome {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomView {
+    pub cheats: super::OnlineCheatsPolicy,
+    pub review_policy: Option<super::Hex<32>>,
     pub status: RoomStatus,
     pub code: String,
     /// Link others can join with.
@@ -187,6 +189,9 @@ impl RoomView {
             )
         };
         match block {
+            StartBlock::ReviewingCheats { member } => {
+                format!("Waiting for {} to review host cheats.", name(member))
+            }
             StartBlock::NotHost => "The host starts the match.".to_owned(),
             StartBlock::NoGame => "Pick a game from your library first.".to_owned(),
             StartBlock::NeedPlayers => "Waiting for another player.".to_owned(),

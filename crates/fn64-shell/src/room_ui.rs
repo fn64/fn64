@@ -967,6 +967,7 @@ pub struct RoomScreen {
     start_block: Option<String>,
     notice: Option<Notice>,
     voice_peers: Vec<VoicePeerUi>,
+    policy_error: Option<String>,
 }
 
 enum Notice {
@@ -1001,6 +1002,10 @@ impl RoomScreen {
                 .as_ref()
                 .map(|block| explain_start_block(&view, block)),
             notice: view.outcome.as_ref().map(|outcome| notice(&view, outcome)),
+            policy_error: view
+                .review_policy
+                .and_then(|_| view.cheats.synced())
+                .and_then(|cheats| crate::memory_rules::verify_host_cheats(cheats).err()),
             voice_peers,
             view,
         }
@@ -1069,6 +1074,10 @@ impl RoomScreen {
             peers: &self.voice_peers,
         };
         RoomInfo {
+            cheat_labels: self.view.cheats.synced().map_or(&[], |c| c.labels()),
+            host_cheats: None,
+            review_policy: self.view.review_policy.map(|b| b.0),
+            policy_error: self.policy_error.as_deref(),
             code: &self.view.code,
             is_host: self.view.is_host(),
             game: self.view.game.as_ref().map(|game| game.title.as_str()),

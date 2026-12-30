@@ -629,6 +629,13 @@ fn draw_preflight_summary(
                     });
                 });
             }
+            if preflight.ready_to_join {
+                ui.label(
+                    RichText::new("Next, review the host's cheat policy before joining.")
+                        .font(ui_medium(12.5))
+                        .color(TEXT_SECONDARY),
+                );
+            }
             if !preflight.host_save_disclosure.is_empty()
                 && !preflight
                     .checks

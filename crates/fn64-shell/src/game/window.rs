@@ -810,6 +810,7 @@ impl WindowApp {
             .video
             .rom_sha
             .as_deref()
+            .filter(|_| !ready.netplay_active && room.is_none())
             .map(|sha| {
                 let path = profile_paths.offline_cheats_file(sha);
                 crate::memory_rules::GameSharkCheatSheet::load_from_file(&path).unwrap_or_default()
@@ -3331,6 +3332,8 @@ impl WindowApp {
             | CouchCommand::PlayDynamic { .. }
             | CouchCommand::HostOnline { .. }
             | CouchCommand::HostPublicRoom { .. }
+            | CouchCommand::SetHostCheats(_)
+            | CouchCommand::ConfirmRoomPolicy(_)
             | CouchCommand::JoinRoom { .. }
             | CouchCommand::LeaveRoom
             | CouchCommand::SetPlayerName(_)

@@ -1540,6 +1540,25 @@ impl CouchUi {
         let mut close_quick = false;
         let mut toggle_docked = false;
         let full_output = ctx.run_ui(raw, |ui| {
+            if let Some(room) = snapshot.room.filter(|room| !room.cheat_labels.is_empty()) {
+                let painter = ui.painter();
+                let text = format!("Host Cheats Active ({})", room.cheat_labels.len());
+                let galley = painter.layout_no_wrap(
+                    text,
+                    super::theme::ui_semibold(12.0),
+                    super::theme::AMBER,
+                );
+                let rect = egui::Rect::from_min_size(
+                    ui.max_rect().left_bottom() + egui::vec2(12.0, -38.0),
+                    galley.size() + egui::vec2(20.0, 10.0),
+                );
+                painter.rect_filled(rect, 12, super::theme::CANVAS);
+                painter.galley(
+                    rect.min + egui::vec2(10.0, 5.0),
+                    galley,
+                    super::theme::AMBER,
+                );
+            }
             if docked_open {
                 // When the Floating Quick Drawer is open, keep the docked Tab
                 // drawer visible beside it but disable its interactive widgets

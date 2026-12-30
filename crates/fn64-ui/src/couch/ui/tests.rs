@@ -1292,7 +1292,7 @@ fn hosted() -> RoomInfo<'static> {
     }
 }
 
-fn lobby(room: RoomInfo<'static>) -> CouchHomeSnapshot<'static> {
+fn lobby(room: RoomInfo<'_>) -> CouchHomeSnapshot<'_> {
     CouchHomeSnapshot {
         room: Some(room),
         chat: &[
@@ -3886,6 +3886,81 @@ fn unloadable_save_slot_displays_honest_reason_per_failure_kind() {
                 label(&frame, "Made with an older fn64. Your in-game save is safe.").is_none(),
                 "reason {reason:?} must NOT falsely claim older fn64"
             );
+        }
+    }
+}
+
+#[test]
+fn online_cheats_preflight_lobby_drawer_and_pill_disclose_active_names_read_only() {
+    let names = ["Boost".to_owned(), "Extra time".to_owned()];
+    let mut ui = multiplayer_tab();
+    let off = "Cheats: Off (host disallowed)";
+    let active = "Host Cheats Active (2): Boost, Extra time";
+    let enable = "Enable Host-Synced Cheats";
+    let host = RoomInfo {
+        host_cheats: Some(Ok(&names)),
+        ..hosted()
+    };
+    let snap = lobby(host);
+    let frame = home_frame(&mut ui, &snap);
+    assert!(label(&frame, off).is_some());
+    assert!(label(&frame, "Share with everyone: Boost, Extra time").is_some());
+    click(&mut ui, &frame, enable);
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::SetHostCheats(true)]
+    );
+
+    for (labels, status, action) in [
+        (&names[..], active, "Join with Host Cheats"),
+        (&[][..], off, "Join Room"),
+    ] {
+        let guest = RoomInfo {
+            cheat_labels: labels,
+            is_host: false,
+            members: &[],
+            review_policy: Some([6; 32]),
+            ..host
+        };
+        let snap = lobby(guest);
+        let frame = home_frame(&mut ui, &snap);
+        assert!(label(&frame, status).is_some());
+        assert!(label(&frame, enable).is_none());
+        click(&mut ui, &frame, action);
+        assert_eq!(
+            home_frame(&mut ui, &snap).commands,
+            [CouchCommand::ConfirmRoomPolicy([6; 32])]
+        );
+
+        for is_host in [true, false] {
+            let mut drawer = CouchUi::new();
+            drawer.set_drawer_open(false);
+            let room = RoomInfo {
+                phase: RoomPhase::Playing,
+                is_host,
+                review_policy: None,
+                ..guest
+            };
+            let playing = GameSnapshot {
+                room: Some(room),
+                in_match: true,
+                ..game()
+            };
+            let frame = game_frame(&mut drawer, &playing);
+            assert_eq!(
+                label(&frame, "Host Cheats Active (2)").is_some(),
+                !labels.is_empty()
+            );
+            drawer.set_quick_drawer_open(true);
+            let frame = game_frame(&mut drawer, &playing);
+            assert!(label(&frame, status).is_some());
+            assert!(label(&frame, enable).is_none());
+            assert!(label(&frame, "Turn Cheats Off").is_none());
+            if !is_host {
+                assert!(label(&frame, "Controlled by host").is_some());
+            } else if !labels.is_empty() {
+                assert!(label(&frame, "Active for all players").is_some());
+            }
         }
     }
 }

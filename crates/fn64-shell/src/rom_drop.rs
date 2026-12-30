@@ -643,6 +643,7 @@ fn boot(waiting: &Waiting, saves: &Path, build_first: bool) -> Result<Boot, Stri
 /// The room this window is in, and what it did about the room's game.
 struct Room {
     client: RoomClient,
+    host_cheats: Option<Result<fn64_net::room::HostSyncedCheats, String>>,
     /// The game last searched for, so each is searched for once.
     searched: Option<[u8; 32]>,
 }
@@ -1109,6 +1110,7 @@ impl RomDropApp {
         };
         let cheats = sha
             .as_deref()
+            .filter(|_| self.room.is_none())
             .map(|s| {
                 let path = self.paths.offline_cheats_file(s);
                 crate::memory_rules::GameSharkCheatSheet::load_from_file(&path).unwrap_or_default()
@@ -1898,6 +1900,40 @@ impl RomDropApp {
                     self.identify(path, target);
                 }
             }
+            CouchCommand::SetHostCheats(enabled) => {
+                use fn64_net::room::OnlineCheatsPolicy;
+                let Some(room) = &self.room else { return };
+                let view = room.client.view();
+                let Some(game) = &view.game else { return };
+                if !view.is_host() || room.searched != Some(game.rom_sha256.0) {
+                    return;
+                }
+                let policy = if enabled {
+                    let Some(Ok(cheats)) = &room.host_cheats else {
+                        return;
+                    };
+                    OnlineCheatsPolicy::HostSynced(cheats.clone())
+                } else {
+                    OnlineCheatsPolicy::Disallowed
+                };
+                room.client.command(RoomCommand::SetCheats {
+                    rom: game.rom_sha256,
+                    policy,
+                });
+            }
+            CouchCommand::ConfirmRoomPolicy(binding) => {
+                let Some(room) = &self.room else { return };
+                let view = room.client.view();
+                if view.review_policy.map(|b| b.0) == Some(binding)
+                    && view
+                        .cheats
+                        .synced()
+                        .is_none_or(|c| crate::memory_rules::verify_host_cheats(c).is_ok())
+                {
+                    room.client
+                        .command(RoomCommand::ConfirmPolicy(fn64_net::room::Hex(binding)));
+                }
+            }
             CouchCommand::HostPublicRoom { id } => {
                 if let Some(path) = self.available_shelf_path(&id) {
                     self.identify(path, public_room_target(None, "", 4, false));
@@ -1985,7 +2021,7 @@ impl RomDropApp {
                 ) {
                     Ok(handoff) => {
                         self.close_join_modal();
-                        self.enter_room(RoomTarget::Join(handoff.invite));
+                        self.enter_room(RoomTarget::Preview(handoff.invite));
                     }
                     Err(CustomRelayJoinError::UnconfirmedCustomRelay { host }) => {
                         self.pending_custom_relay_confirmation = Some(host.clone());
@@ -2107,6 +2143,8 @@ impl RomDropApp {
         };
         let rom_sha256 = game.rom_sha256.0;
         let cold_aot = crate::room_games::cold_aot_key(&self.paths, &rom_sha256);
+        let path = self.paths.offline_cheats_file(&fn64_net::hex(&rom_sha256));
+        room.host_cheats = Some(crate::memory_rules::host_cheats(&path));
         room.searched = Some(rom_sha256);
         room.client.command(RoomCommand::SelectGame(game));
         room.client
@@ -2139,6 +2177,7 @@ impl RomDropApp {
                 self.room = Some(Room {
                     client,
                     searched: None,
+                    host_cheats: None,
                 });
                 self.couch.select_home_tab(HomeTab::Multiplayer);
             }
@@ -2168,6 +2207,10 @@ impl RomDropApp {
             self.error = Some(reason.clone());
             self.room = None;
             self.set_match_running(false);
+            return;
+        }
+        if view.review_policy.is_some() {
+            self.couch.select_home_tab(HomeTab::Multiplayer);
             return;
         }
         if let Some(game) = view.game.clone() {
@@ -2584,7 +2627,12 @@ impl RomDropApp {
             controller: controller.as_deref(),
             room: screen
                 .as_ref()
-                .map(|screen| screen.info(&members, &input_devices)),
+                .map(|screen| {
+                    let mut info = screen.info(&members, &input_devices);
+                    info.host_cheats = self.room.as_ref().and_then(|room| room.host_cheats.as_ref())
+                        .map(|result| result.as_ref().map(|c| c.labels()).map_err(String::as_str));
+                    info
+                }),
             chat: &chat,
             status: self
                 .vetting

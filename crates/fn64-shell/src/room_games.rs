@@ -315,7 +315,7 @@ fn runner_args(
         // The host's own saves folder may be on a disk that went away.
         args = crate::relaunch::with_players_game_flag(args);
     }
-    // Online rooms forbid memory rules and mod profiles, including any
+    // Online rooms forbid local memory rules and mod profiles, including any
     // configured in `fn64.toml`. Cold Static AOT runs only when every peer
     // negotiated an identical cold-AOT key (`spec.plan.cold_aot.is_some()`);
     // otherwise all peers run Dynamic via `--no-native`.

@@ -134,7 +134,11 @@ pub enum MemoryRuleError {
     DanglingActivator { line: usize },
     #[error("unknown memory rule_id `{rule_id}`")]
     UnknownRuleId { rule_id: String },
-    #[error("memory rules are offline-only and cannot be activated during netplay")]
+    #[error("GS button codes (88/89) cannot be synced online")]
+    LocalButtonInNetplay,
+    #[error("Host cheats do not match the agreed simulation rules digest")]
+    SyncedDigestMismatch,
+    #[error("Local memory rules cannot be activated during netplay")]
     DisallowedInNetplay,
     #[error("memory rules cannot execute because no guest RDRAM is registered")]
     NoRegisteredRdram,
@@ -793,23 +797,73 @@ pub fn set_gameshark_button_pressed(pressed: bool) -> Result<(), MemoryRuleError
 /// Mark whether this thread is running an online netplay session.
 ///
 /// Refuses to enter netplay if any memory rule group or WASM extension is
-/// installed, and while active prevents any memory rule group or WASM
-/// extension from being installed or enabled.
+/// installed. Only the separate synced entry point can start with rules.
 pub fn set_netplay_session_active(active: bool) -> Result<(), MemoryRuleError> {
     if active && crate::extension::has_installed_extension() {
         return Err(MemoryRuleError::DisallowedInNetplay);
     }
     MEMORY_RULES_ENGINE.with(|cell| {
         let mut engine = cell.borrow_mut();
-        if active && engine.group.is_some() {
+        if active && (engine.netplay_active || engine.group.is_some()) {
             return Err(MemoryRuleError::DisallowedInNetplay);
         }
         if active {
             engine.gs_button_pressed = false;
         }
+        if !active && engine.netplay_active {
+            *engine = MemoryRuleEngine::default();
+            sync_armed_flag(&engine);
+        }
         engine.netplay_active = active;
         Ok(())
     })
+}
+
+/// Enter netplay once, before the runner offers its simulation fingerprint.
+/// Only the GameShark importer can supply actions here. Check the complete
+/// predicate tree because an activator can wrap a local button condition.
+pub fn install_synced_netplay_rule_group(
+    source: &str,
+    expected: [u8; 32],
+) -> Result<(), MemoryRuleError> {
+    fn deterministic(predicate: &MemoryRulePredicate) -> bool {
+        match predicate {
+            MemoryRulePredicate::Always
+            | MemoryRulePredicate::Eq { .. }
+            | MemoryRulePredicate::Ne { .. } => true,
+            MemoryRulePredicate::All(parts) => parts.iter().all(deterministic),
+            MemoryRulePredicate::GsButton => false,
+        }
+    }
+
+    if is_netplay_session_active()
+        || has_installed_rules()
+        || crate::extension::has_installed_extension()
+    {
+        return Err(MemoryRuleError::DisallowedInNetplay);
+    }
+    let group = parse_gameshark_rules("host-synced", "Host Cheats", source)?;
+    if !group
+        .rules()
+        .iter()
+        .all(|rule| deterministic(&rule.predicate))
+    {
+        return Err(MemoryRuleError::LocalButtonInNetplay);
+    }
+    if group.active_simulation_rules_digest() != Some(expected) {
+        return Err(MemoryRuleError::SyncedDigestMismatch);
+    }
+    validate_group_against_live_session(&group)?;
+    MEMORY_RULES_ENGINE.with_borrow_mut(|engine| {
+        *engine = MemoryRuleEngine {
+            netplay_active: true,
+            group: Some(group),
+            globally_enabled: true,
+            ..Default::default()
+        };
+        sync_armed_flag(engine);
+    });
+    Ok(())
 }
 
 /// Whether this thread is currently marked as an online netplay session.
@@ -948,6 +1002,10 @@ pub fn install_rule_group(group: MemoryRuleGroup) -> Result<Option<[u8; 32]>, Me
 pub fn clear_rule_group() {
     MEMORY_RULES_ENGINE.with(|cell| {
         let mut engine = cell.borrow_mut();
+        assert!(
+            !engine.netplay_active || engine.group.is_none(),
+            "cannot clear host cheats during netplay"
+        );
         engine.group = None;
         engine.gs_button_pressed = false;
         engine.globally_enabled = false;
@@ -964,7 +1022,7 @@ pub fn clear_rule_group() {
 pub fn set_rules_enabled(enabled: bool) -> Result<Option<[u8; 32]>, MemoryRuleError> {
     MEMORY_RULES_ENGINE.with(|cell| {
         let mut engine = cell.borrow_mut();
-        if enabled && engine.netplay_active {
+        if engine.netplay_active {
             return Err(MemoryRuleError::DisallowedInNetplay);
         }
         if enabled && !engine.globally_enabled {
@@ -986,7 +1044,7 @@ pub fn set_rule_enabled(
 ) -> Result<Option<[u8; 32]>, MemoryRuleError> {
     MEMORY_RULES_ENGINE.with(|cell| {
         let mut engine = cell.borrow_mut();
-        if enabled && engine.netplay_active {
+        if engine.netplay_active {
             return Err(MemoryRuleError::DisallowedInNetplay);
         }
         let Some(group) = engine.group.as_mut() else {

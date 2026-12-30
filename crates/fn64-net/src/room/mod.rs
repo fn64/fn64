@@ -14,6 +14,7 @@
 //! bulk payload is a [`BootSave`], whose length must be a cartridge save or
 //! Controller Pak size.
 
+mod cheats;
 mod client;
 mod crypto;
 mod invite;
@@ -26,6 +27,7 @@ mod service;
 mod view;
 mod voice;
 
+pub use cheats::{HostSyncedCheats, OnlineCheatsPolicy, MAX_SYNCED_CHEAT_BYTES};
 pub use client::{GameHost, RoomClient, RoomConfig, RoomSupervisor, RoomTarget};
 pub use crypto::{CryptoError, CryptoEvent, ENVELOPE_MAGIC, PREVIOUS_EPOCH_GRACE, RoomCipher};
 pub use invite::Invite;

@@ -204,6 +204,28 @@ impl RoomLinkClient {
         })
     }
 
+    pub fn connect_for_match(
+        address: SocketAddr,
+        session: &[u8; 16],
+    ) -> io::Result<(Self, Arc<RoomView>)> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let client = Self::connect(address, session, move || {
+            let _ = tx.try_send(());
+        })?;
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(io::Error::other)?;
+        let view = client
+            .view()
+            .filter(|view| {
+                view.is_open()
+                    && view.phase == super::MatchPhase::Preparing
+                    && view.review_policy.is_none()
+                    && view.link.is_some()
+            })
+            .ok_or_else(|| io::Error::other("no confirmed match"))?;
+        Ok((client, view))
+    }
+
     /// `None` until the app has sent the first view.
     pub fn view(&self) -> Option<Arc<RoomView>> {
         self.view
@@ -244,6 +266,34 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn online_cheats_runner_waits_for_confirmed_room_view() {
+        use super::super::{
+            HostSyncedCheats, LinkStats, MatchPhase, OnlineCheatsPolicy, RoomStatus,
+        };
+        let mut server = RoomLinkServer::bind(&Hex([4; 16])).unwrap();
+        let address = server.local_addr().unwrap();
+        let runner = std::thread::spawn(move || {
+            RoomLinkClient::connect_for_match(address, &[4; 16]).unwrap()
+        });
+        until(|| server.poll().connected.then_some(()));
+        let view = RoomView {
+            status: RoomStatus::Open,
+            phase: MatchPhase::Preparing,
+            link: Some(LinkStats {
+                delay_ms: 33,
+                ping_ms: 12,
+            }),
+            cheats: OnlineCheatsPolicy::HostSynced(
+                HostSyncedCheats::new("[Boost]\n80100000 0001\n".into(), Hex([7; 32])).unwrap(),
+            ),
+            ..RoomView::default()
+        };
+        assert!(!server.show(&view));
+        let (_client, snapshot) = runner.join().unwrap();
+        assert_eq!(*snapshot, view);
     }
 
     #[test]

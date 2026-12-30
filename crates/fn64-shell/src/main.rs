@@ -1578,6 +1578,7 @@ mod game {
                 rumble_latch,
                 FastForwardLatch::default(),
                 AccessoryBridge::default(),
+                None,
                 #[cfg(not(fn64_game_linked))]
                 None,
             )
@@ -1592,6 +1593,7 @@ mod game {
             rumble_latch: RumbleLatch,
             fast_forward_latch: FastForwardLatch,
             accessories: AccessoryBridge,
+            room_view: Option<&fn64_net::room::RoomView>,
             #[cfg(not(fn64_game_linked))] preloaded_rom: Option<PreloadedSourceRom>,
         ) -> (BootedShell, AbiTeardown) {
             let (shell, abi, _) = Self::boot_inner(
@@ -1603,6 +1605,7 @@ mod game {
                 rumble_latch,
                 fast_forward_latch,
                 accessories,
+                room_view,
                 #[cfg(not(fn64_game_linked))]
                 preloaded_rom,
                 None,
@@ -1634,6 +1637,7 @@ mod game {
                 RumbleLatch::default(),
                 FastForwardLatch::default(),
                 AccessoryBridge::default(),
+                None,
                 Some((bundle, audio_backend)),
             )?;
             let (gate, handle) =
@@ -1650,6 +1654,7 @@ mod game {
             rumble_latch: RumbleLatch,
             fast_forward_latch: FastForwardLatch,
             accessories: AccessoryBridge,
+            room_view: Option<&fn64_net::room::RoomView>,
             #[cfg(not(fn64_game_linked))] preloaded_rom: Option<PreloadedSourceRom>,
             mut offline_flight: Option<(
                 &crate::flight_recorder::FlightRecorderBundle,
@@ -3251,14 +3256,23 @@ mod game {
                     std::process::exit(2);
                 }
                 let install = || -> Result<NetplaySession, NetplayError> {
-                    let handshake = config.handshake(fn64_net::SemanticIdentity {
-                        rom_sha256: crate::netplay::parse_hex(identity.id())
-                            .expect("validated game identity is a SHA-256"),
+                    let rom_sha256 = crate::netplay::parse_hex(identity.id())
+                        .expect("validated game identity is a SHA-256");
+                    if let Some(view) = room_view {
+                        if view.game.as_ref().map(|g| g.rom_sha256.0) != Some(rom_sha256) {
+                            return Err(NetplayError::HandshakeConfig);
+                        }
+                    }
+                    let offer = || config.handshake(fn64_net::SemanticIdentity {
+                        rom_sha256,
                         tv_type,
                         save_type: crate::netplay::save_type_mode(save_chip),
                         simulation_settings: simulation_digest(config.ports()),
                     });
-                    NetplaySession::install(config, handshake)
+                    match room_view.and_then(|view| view.cheats.synced()) {
+                        Some(cheats) => NetplaySession::install_room(config, cheats, offer),
+                        None => NetplaySession::install(config, offer()),
+                    }
                 };
                 install().unwrap_or_else(|error| {
                     eprintln!("[fn64-netplay] setup failed: {error}");
@@ -6391,6 +6405,7 @@ mod game {
     /// boot panics.
     fn emulation_thread(
         knobs: crate::cli::Knobs,
+        room_view: Option<Arc<fn64_net::room::RoomView>>,
         #[cfg(not(fn64_game_linked))] preloaded_rom: Option<PreloadedSourceRom>,
         mut endpoint: Endpoint,
     ) -> ExitReport {
@@ -6403,6 +6418,7 @@ mod game {
             endpoint.rumble(),
             endpoint.fast_forward(),
             endpoint.accessories(),
+            room_view.as_deref(),
             #[cfg(not(fn64_game_linked))]
             preloaded_rom,
         );
@@ -6718,10 +6734,25 @@ mod game {
             }
             pads
         });
+        // RoomLink is the only source of online rules. Wait for the frozen
+        // match view before the emulation thread constructs its offer.
+        let room =
+            effective_knobs
+                .room_link
+                .zip(effective_knobs.netplay)
+                .map(|(address, config)| {
+                    fn64_net::room::RoomLinkClient::connect_for_match(address, config.session())
+                        .unwrap_or_else(|error| {
+                            eprintln!("[fn64-shell] cannot verify the room policy: {error}");
+                            std::process::exit(1);
+                        })
+                });
+        let (room, room_view) = room.unzip();
         let emu_knobs = effective_knobs.clone();
         let session = EmuSession::spawn(waker, move |endpoint| {
             emulation_thread(
                 emu_knobs,
+                room_view,
                 #[cfg(not(fn64_game_linked))]
                 preloaded_rom,
                 endpoint,
@@ -6747,16 +6778,6 @@ mod game {
             // As a failure, so it stays long enough to read.
             ready.save_states.post(note.clone(), true);
         }
-        let room = effective_knobs
-            .room_link
-            .zip(effective_knobs.netplay)
-            .and_then(|(address, netplay)| {
-                fn64_net::room::RoomLinkClient::connect(address, netplay.session(), || {})
-                    .inspect_err(|error| {
-                        eprintln!("[fn64-shell] cannot reach the room's app: {error}");
-                    })
-                    .ok()
-            });
         let display_title = ready.title.clone();
         let mut app = WindowApp::new(
             session,

@@ -606,6 +606,8 @@ pub enum NetplayError {
     Stopped,
     #[error("netplay cannot start while memory rules are active")]
     MemoryRulesActive,
+    #[error(transparent)]
+    HostCheats(#[from] fn64_abi::memory_rules::MemoryRuleError),
     #[error("netplay cannot start while a mod profile is active")]
     ModProfileActive,
 }
@@ -699,10 +701,37 @@ impl NetplaySession {
         config: NetplayConfig,
         handshake: HandshakeConfig,
     ) -> Result<Self, NetplayError> {
+        Self::install_inner(socket, config, None, || handshake)
+    }
+
+    pub(crate) fn install_room(
+        config: NetplayConfig,
+        cheats: &fn64_net::room::HostSyncedCheats,
+        offer: impl FnOnce() -> HandshakeConfig,
+    ) -> Result<Self, NetplayError> {
+        Self::install_inner(UdpSocket::bind(config.bind)?, config, Some(cheats), offer)
+    }
+
+    fn install_inner(
+        socket: UdpSocket,
+        config: NetplayConfig,
+        cheats: Option<&fn64_net::room::HostSyncedCheats>,
+        offer: impl FnOnce() -> HandshakeConfig,
+    ) -> Result<Self, NetplayError> {
         if is_mod_profile_session_active() {
             return Err(NetplayError::ModProfileActive);
         }
         validate_addresses(socket.local_addr()?, config.peer)?;
+        if let Some(cheats) = cheats {
+            fn64_abi::memory_rules::install_synced_netplay_rule_group(
+                cheats.source(),
+                cheats.digest().0,
+            )?;
+        } else {
+            fn64_abi::memory_rules::set_netplay_session_active(true)
+                .map_err(|_| NetplayError::MemoryRulesActive)?;
+        }
+        let handshake = offer();
         if handshake
             != config.handshake_with(
                 handshake.rom_sha256,
@@ -711,10 +740,9 @@ impl NetplaySession {
                 handshake.tv_type,
             )
         {
+            let _ = fn64_abi::memory_rules::set_netplay_session_active(false);
             return Err(NetplayError::HandshakeConfig);
         }
-        fn64_abi::memory_rules::set_netplay_session_active(true)
-            .map_err(|_| NetplayError::MemoryRulesActive)?;
         NETPLAY_SESSION_ACTIVE.with(|cell| cell.set(true));
         let (transport, source) = match LoopbackUdpTransport::connect_with_retry_policy(
             socket,

@@ -149,6 +149,69 @@ pub(super) fn chat_composer(
     field
 }
 
+pub(super) fn draw_cheats(ui: &mut Ui, room: &RoomInfo<'_>) {
+    let labels = room.cheat_labels;
+    let (text, color) = if labels.is_empty() {
+        ("Cheats: Off (host disallowed)".to_owned(), TEXT_SECONDARY)
+    } else {
+        (
+            format!(
+                "Host Cheats Active ({}): {}",
+                labels.len(),
+                labels.join(", ")
+            ),
+            AMBER,
+        )
+    };
+    ui.add(egui::Label::new(RichText::new(text).strong().color(color)).wrap());
+    let scope = if !room.is_host {
+        "Controlled by host"
+    } else if labels.is_empty() {
+        "Off for all players"
+    } else {
+        "Active for all players"
+    };
+    ui.label(RichText::new(scope).small().color(TEXT_MUTED));
+}
+
+fn host_cheats_control(
+    ui: &mut Ui,
+    room: &RoomInfo<'_>,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) {
+    if !room.is_host || room.phase != RoomPhase::Lobby {
+        return;
+    }
+    let Some(saved) = room.host_cheats else {
+        return;
+    };
+    let active = !room.cheat_labels.is_empty();
+    if !active {
+        match saved {
+            Ok(names) => {
+                ui.add(
+                    egui::Label::new(format!("Share with everyone: {}", names.join(", "))).wrap(),
+                );
+            }
+            Err(reason) => {
+                ui.label(RichText::new(reason).color(TEXT_SECONDARY));
+                return;
+            }
+        }
+    }
+    let label = if active {
+        "Turn Cheats Off"
+    } else {
+        "Enable Host-Synced Cheats"
+    };
+    let button = secondary_button(ui, label);
+    zone.register(button.id);
+    if button.clicked() {
+        commands.push(CouchCommand::SetHostCheats(!active));
+    }
+}
+
 /// De-boxed Full-Stage Active 4P Online Room:
 /// 4 spacious horizontal seat tiles (`P1–P4`), hero 6-char room code +
 /// `Copy Room Link`, non-boxed Room Chat rail, and Match Setup + `Start Match`.
@@ -164,6 +227,37 @@ pub(super) fn draw_lobby(
 ) -> bool {
     let mut ptt_held = false;
     let mut zone = FocusZone::new(FocusZoneId("room.lobby"));
+
+    if let Some(binding) = room.review_policy {
+        ui.label(RichText::new("Review room before playing").font(display_font(24.0)));
+        ui.label(room.game.unwrap_or("Waiting for the host to choose a game"));
+        ui.add_space(12.0);
+        draw_cheats(ui, room);
+        ui.add_space(12.0);
+        if let Some(error) = room.policy_error {
+            ui.label(RichText::new(error).color(ALERT));
+        } else {
+            let label = if room.members.iter().any(|m| m.me) {
+                "Accept Host Cheats"
+            } else if room.cheat_labels.is_empty() {
+                "Join Room"
+            } else {
+                "Join with Host Cheats"
+            };
+            let accept = primary_button(ui, label);
+            zone.register(accept.id);
+            if accept.clicked() {
+                commands.push(CouchCommand::ConfirmRoomPolicy(binding));
+            }
+        }
+        let cancel = secondary_button(ui, "Cancel");
+        zone.register(cancel.id);
+        if cancel.clicked() {
+            commands.push(CouchCommand::LeaveRoom);
+        }
+        focus.register_zone(zone);
+        return false;
+    }
 
     if let Some(notice) = room.notice {
         notice_card(ui, notice);
@@ -268,6 +362,8 @@ pub(super) fn draw_lobby(
                 });
         });
     });
+    draw_cheats(ui, room);
+    host_cheats_control(ui, room, &mut zone, commands);
     if room.muted_by_host() {
         ui.label(RichText::new("Chat and voice muted by host").color(ALERT));
     }
