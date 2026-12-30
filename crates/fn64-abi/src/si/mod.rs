@@ -64,7 +64,13 @@ fn accessory_data_crc(data: &[u8; ACCESSORY_BLOCK_BYTES]) -> u8 {
     joybus_data_crc(data)
 }
 
-fn trap_raw_voice(command: u8, port: usize, now: Cycles, detail: impl AsRef<str>) -> ! {
+fn record_raw_voice_fault(
+    observations: &mut PifExecutionObservations,
+    command: u8,
+    port: usize,
+    now: Cycles,
+    detail: impl AsRef<str>,
+) {
     let context = format!(
         "SI PIF Voice command {command:#04x} on channel {port} is unsupported: {}",
         detail.as_ref()
@@ -76,7 +82,9 @@ fn trap_raw_voice(command: u8, port: usize, now: Cycles, detail: impl AsRef<str>
         Some(now),
         fn64_runtime::UnsupportedDisposition::LoudTrap,
     );
-    panic!("{context}")
+    if observations.fault.is_none() {
+        observations.fault = Some(context);
+    }
 }
 
 fn record_rejected_pif_command(header: &PifCommandHeader, port: usize, now: Cycles) {
@@ -105,22 +113,25 @@ fn accessory_address_parts(pif_ram: &[u8; 64], cursor: usize) -> (u16, u8, u8) {
 }
 
 fn voice_zero_address(
+    observations: &mut PifExecutionObservations,
     pif_ram: &[u8; 64],
     cursor: usize,
     command: u8,
     port: usize,
     now: Cycles,
-) -> u16 {
+) -> Option<u16> {
     let (address, _, _) = accessory_address_parts(pif_ram, cursor);
     if address != 0 {
-        trap_raw_voice(
+        record_raw_voice_fault(
+            observations,
             command,
             port,
             now,
             format!("address {address:#06x}; public Voice captures establish only address 0x0000"),
         );
+        return None;
     }
-    address
+    Some(address)
 }
 
 fn voice_result_payload(result: fn64_runtime::VoiceData) -> [u8; 36] {
@@ -179,6 +190,7 @@ pub(crate) struct PifExecutionObservations {
     pub(crate) save_operations: Vec<fn64_runtime::SaveOperationEvent>,
     pub(crate) controller_operations: Vec<fn64_runtime::ControllerOperationEvent>,
     pub(crate) committed_polls: Vec<CommittedControllerPollObservation>,
+    pub(crate) fault: Option<String>,
 }
 
 impl PifExecutionObservations {
@@ -242,18 +254,19 @@ enum PifWalkError {
 }
 
 impl PifWalkError {
-    fn trap(self, pif_ram: &[u8; 64], cursor: usize) -> ! {
-        match self {
+    fn raise_fault(self, pif_ram: &[u8; 64], cursor: usize) -> ! {
+        let message = match self {
             Self::TruncatedHeader => {
-                panic!(
+                format!(
                     "SI PIF command header at {cursor:#x} exceeds the 63-byte Joybus command block"
                 )
             }
             Self::Overrun { tx_size, rx_size } => {
                 let raw_tx = pif_ram[cursor];
-                panic!("SI PIF command at {cursor:#x} overruns the 63-byte Joybus command block: raw_tx={raw_tx:#04x} tx={tx_size} rx={rx_size} pif_ram={pif_ram:02x?}");
+                format!("SI PIF command at {cursor:#x} overruns the 63-byte Joybus command block: raw_tx={raw_tx:#04x} tx={tx_size} rx={rx_size} pif_ram={pif_ram:02x?}")
             }
-        }
+        };
+        crate::guest_crash::raise_guest_fault("si_pif_parse", message)
     }
 }
 
@@ -714,8 +727,13 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                         let physical_offset = usize::from(pak.active_bank())
                             * fn64_runtime::pfs::PFS_BANK_CAPACITY
                             + usize::from(address);
-                        pak.raw_read_block(address as usize, &mut data)
-                            .expect("validated Controller Pak block address was rejected");
+                        if pak.raw_read_block(address as usize, &mut data).is_err() {
+                            pif_ram[rx_off..rx_off + ACCESSORY_BLOCK_BYTES].fill(0);
+                            pif_ram[next - 1] = !joybus_data_crc(&[0u8; ACCESSORY_BLOCK_BYTES]);
+                            cursor = next;
+                            port += 1;
+                            continue;
+                        }
                         if usize::from(address) < fn64_runtime::pfs::PFS_BANK_CAPACITY {
                             observations
                                 .save_operations
@@ -741,12 +759,16 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                             fn64_runtime::ControllerOperationKind::Read,
                         );
                     }
-                    fn64_runtime::PortState::VoiceRecognitionUnit => trap_raw_voice(
-                        command,
-                        port,
-                        now,
-                        "the standard accessory-read packet has no established Voice semantics",
-                    ),
+                    fn64_runtime::PortState::VoiceRecognitionUnit => {
+                        record_raw_voice_fault(
+                            observations,
+                            command,
+                            port,
+                            now,
+                            "the standard accessory-read packet has no established Voice semantics",
+                        );
+                        return;
+                    }
                 }
                 pif_ram[rx_off..rx_off + ACCESSORY_BLOCK_BYTES].copy_from_slice(&data);
                 pif_ram[next - 1] = joybus_data_crc(&data);
@@ -825,12 +847,16 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                         );
                         pif_ram[rx_off] = data_crc;
                     }
-                    fn64_runtime::PortState::VoiceRecognitionUnit => trap_raw_voice(
-                        command,
-                        port,
-                        now,
-                        "the standard accessory-write packet has no established Voice semantics",
-                    ),
+                    fn64_runtime::PortState::VoiceRecognitionUnit => {
+                        record_raw_voice_fault(
+                            observations,
+                            command,
+                            port,
+                            now,
+                            "the standard accessory-write packet has no established Voice semantics",
+                        );
+                        return;
+                    }
                 }
             }
             0x04 if port == EEPROM_CHANNEL => {
@@ -862,7 +888,8 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
             {
                 let arguments = [pif_ram[cursor + 3], pif_ram[cursor + 4]];
                 if arguments != [0, 0] {
-                    trap_raw_voice(
+                    record_raw_voice_fault(
+                        observations,
                         command,
                         port,
                         now,
@@ -871,6 +898,7 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                             arguments[0], arguments[1]
                         ),
                     );
+                    return;
                 }
                 let status = executor
                     .voice_unit(port)
@@ -887,21 +915,28 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                         fn64_runtime::PortState::VoiceRecognitionUnit
                     ) =>
             {
-                voice_zero_address(pif_ram, cursor, command, port, now);
-                let result = executor
+                if voice_zero_address(observations, pif_ram, cursor, command, port, now).is_none() {
+                    return;
+                }
+                let result = match executor
                     .voice_unit_mut(port)
                     .expect("VRU identity exists without VoiceUnit state")
                     .take_result()
-                    .unwrap_or_else(|error| {
-                        trap_raw_voice(
+                {
+                    Ok(result) => result,
+                    Err(error) => {
+                        record_raw_voice_fault(
+                            observations,
                             command,
                             port,
                             now,
                             format!(
                                 "result read without a captured host-injected result: {error:?}"
                             ),
-                        )
-                    });
+                        );
+                        return;
+                    }
+                };
                 let payload = voice_result_payload(result);
                 pif_ram[rx_off..rx_off + payload.len()].copy_from_slice(&payload);
                 pif_ram[rx_off + payload.len()] = joybus_data_crc(&payload);
@@ -919,7 +954,9 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                         fn64_runtime::PortState::VoiceRecognitionUnit
                     ) =>
             {
-                voice_zero_address(pif_ram, cursor, command, port, now);
+                if voice_zero_address(observations, pif_ram, cursor, command, port, now).is_none() {
+                    return;
+                }
                 let data: [u8; 4] = pif_ram[cursor + 5..cursor + 9]
                     .try_into()
                     .expect("fixed Voice control payload must be four bytes");
@@ -927,31 +964,44 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                     .voice_unit_mut(port)
                     .expect("VRU identity exists without VoiceUnit state");
                 match data {
-                    [0x02, 0, words, 0] => voice.clear_dictionary(words).unwrap_or_else(|error| {
-                        panic!(
-                            "SI PIF Voice clear-dictionary command 0x0c on channel {port} failed for {words} words: {error:?}"
-                        )
-                    }),
-                    [0x00, 0, 0x01, 0] => voice.finish_raw_initialize().unwrap_or_else(|error| {
-                        panic!(
-                            "SI PIF Voice raw initialization-finalize command 0x0c on channel {port} failed: {error:?}"
-                        )
-                    }),
-                    [0x00, 0, 0x06, 0] => voice.start().unwrap_or_else(|error| {
-                        panic!(
-                            "SI PIF Voice start command 0x0c on channel {port} failed: {error:?}"
-                        )
-                    }),
+                    [0x02, 0, words, 0] => {
+                        if let Err(error) = voice.clear_dictionary(words) {
+                            observations.fault = Some(format!(
+                                "SI PIF Voice clear-dictionary command 0x0c on channel {port} failed for {words} words: {error:?}"
+                            ));
+                            return;
+                        }
+                    }
+                    [0x00, 0, 0x01, 0] => {
+                        if let Err(error) = voice.finish_raw_initialize() {
+                            observations.fault = Some(format!(
+                                "SI PIF Voice raw initialization-finalize command 0x0c on channel {port} failed: {error:?}"
+                            ));
+                            return;
+                        }
+                    }
+                    [0x00, 0, 0x06, 0] => {
+                        if let Err(error) = voice.start() {
+                            observations.fault = Some(format!(
+                                "SI PIF Voice start command 0x0c on channel {port} failed: {error:?}"
+                            ));
+                            return;
+                        }
+                    }
                     [0x05, 0, 0, 0] => voice.stop(),
-                    _ => trap_raw_voice(
-                        command,
-                        port,
-                        now,
-                        format!(
-                            "control payload {:02x} {:02x} {:02x} {:02x}; only captured initialization-finalize 00 00 01 00, clear-dictionary 02 00 nn 00, start 00 00 06 00, and stop 05 00 00 00 forms are modeled",
-                            data[0], data[1], data[2], data[3]
-                        ),
-                    ),
+                    _ => {
+                        record_raw_voice_fault(
+                            observations,
+                            command,
+                            port,
+                            now,
+                            format!(
+                                "control payload {:02x} {:02x} {:02x} {:02x}; only captured initialization-finalize 00 00 01 00, clear-dictionary 02 00 nn 00, start 00 00 06 00, and stop 05 00 00 00 forms are modeled",
+                                data[0], data[1], data[2], data[3]
+                            ),
+                        );
+                        return;
+                    }
                 }
                 pif_ram[rx_off] = joybus_data_crc(&data);
                 observations.record_controller(
@@ -969,20 +1019,22 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                     ) =>
             {
                 let (address, _, _) = accessory_address_parts(pif_ram, cursor);
-                executor
+                if let Err(error) = executor
                     .voice_unit_mut(port)
                     .expect("VRU identity exists without VoiceUnit state")
                     .raw_initialize_step(address)
-                    .unwrap_or_else(|error| {
-                        trap_raw_voice(
-                            command,
-                            port,
-                            now,
-                            format!(
-                                "address {address:#06x} is not the next captured raw initialization write: {error:?}; power and gain writes remain unestablished"
-                            ),
-                        )
-                    });
+                {
+                    record_raw_voice_fault(
+                        observations,
+                        command,
+                        port,
+                        now,
+                        format!(
+                            "address {address:#06x} is not the next captured raw initialization write: {error:?}; power and gain writes remain unestablished"
+                        ),
+                    );
+                    return;
+                }
                 pif_ram[rx_off] = 0;
                 observations.record_controller(
                     now,
@@ -998,12 +1050,14 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                         fn64_runtime::PortState::VoiceRecognitionUnit
                     ) =>
             {
-                trap_raw_voice(
+                record_raw_voice_fault(
+                    observations,
                     command,
                     port,
                     now,
                     "public captures do not establish the complete packet, sequencing, and error semantics",
-                )
+                );
+                return;
             }
             _ => unreachable!("PIF command {command:#04x} on channel {port} has a modeled shape but no handler"),
         }
@@ -1032,7 +1086,7 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
     }
 }
 
-pub(crate) fn execute_controller_pif<R: fn64_runtime::RomStorage>(
+pub(crate) fn try_execute_controller_pif<R: fn64_runtime::RomStorage>(
     now: Cycles,
     pif_ram: &mut [u8; 64],
     pi_dma: &mut fn64_runtime::PiDma<R>,
@@ -1041,6 +1095,19 @@ pub(crate) fn execute_controller_pif<R: fn64_runtime::RomStorage>(
     with_executor(|executor| {
         execute_pif_commands(now, pif_ram, executor, pi_dma, &mut observations, PifInput::Live)
     });
+    observations
+}
+
+#[cfg(test)]
+pub(crate) fn execute_controller_pif<R: fn64_runtime::RomStorage>(
+    now: Cycles,
+    pif_ram: &mut [u8; 64],
+    pi_dma: &mut fn64_runtime::PiDma<R>,
+) -> PifExecutionObservations {
+    let observations = try_execute_controller_pif(now, pif_ram, pi_dma);
+    if let Some(fault) = observations.fault {
+        panic!("{fault}");
+    }
     observations
 }
 
@@ -1773,7 +1840,9 @@ fn completed_controller_channels(
             command,
             rx_off,
             next,
-        } = match decode_pif_step(packet, cursor).unwrap_or_else(|err| err.trap(packet, cursor)) {
+        } = match decode_pif_step(packet, cursor)
+            .unwrap_or_else(|err| err.raise_fault(packet, cursor))
+        {
             PifWalkStep::End => break,
             PifWalkStep::Command(header) => header,
             PifWalkStep::SkipChannel { .. }

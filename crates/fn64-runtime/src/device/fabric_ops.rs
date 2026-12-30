@@ -217,6 +217,18 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         // OSTask pointers may be physical or direct-mapped KSEG0/KSEG1.
         // Both reduce to the public 29-bit physical bus address this way.
         let boot_addr = (header.ucode_boot & 0x1fff_ffff) & !7;
+        let installed_len = rdram.installed_len();
+        if (boot_addr as usize)
+            .checked_add(boot_size)
+            .is_none_or(|end| end > installed_len)
+        {
+            return Err(DeviceFault::SpTaskRdramOutOfBounds {
+                field: "ucode_boot",
+                offset: boot_addr,
+                len: boot_size,
+                installed_len,
+            });
+        }
         let boot = rdram.dma_read_bytes_flat(boot_addr as usize, boot_size);
         self.admit_sp_task_with_boot_image(rdram, task_addr, header, &boot)
     }
@@ -252,7 +264,20 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             "osSpTaskLoad cached rspboot image has {} bytes; aligned task size requires {boot_size}",
             boot.len()
         );
-        let task_bytes = rdram.dma_read_bytes_flat(task_addr.offset() as usize, 64);
+        let task_offset = task_addr.offset();
+        let installed_len = rdram.installed_len();
+        if (task_offset as usize)
+            .checked_add(64)
+            .is_none_or(|end| end > installed_len)
+        {
+            return Err(DeviceFault::SpTaskRdramOutOfBounds {
+                field: "OSTask header",
+                offset: task_offset,
+                len: 64,
+                installed_len,
+            });
+        }
+        let task_bytes = rdram.dma_read_bytes_flat(task_offset as usize, 64);
         self.rsp_memory
             .write_bytes(RspMemAddr::from_register(0x0fc0), &task_bytes)
             .map_err(DeviceFault::SpDmaMemory)?;

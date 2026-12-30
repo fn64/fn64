@@ -51,7 +51,7 @@ fn with_voice<R>(
 }
 
 fn handle_channel(storage: fn64_runtime::RdramPtr, raw: u64) -> Result<usize, u32> {
-    let handle = RdramAddr::from_gpr(raw);
+    let handle = crate::checked_guest_rdram_span("voice.handle_channel", raw, 13);
     let mode = unsafe {
         storage.read_u32(
             handle
@@ -76,6 +76,7 @@ fn set_result(ctx: &mut RecompContext, result: Result<(), u32>) {
 }
 
 fn update_handle_status(storage: fn64_runtime::RdramPtr, handle_raw: u64, channel: usize) {
+    let handle = crate::checked_guest_rdram_span("voice.update_handle_status", handle_raw, 13);
     let status = with_executor(|exec| {
         exec.voice_unit_mut(channel)
             .expect("initialized voice handle lost its VRU")
@@ -83,7 +84,7 @@ fn update_handle_status(storage: fn64_runtime::RdramPtr, handle_raw: u64, channe
     });
     unsafe {
         storage.write_u8(
-            RdramAddr::from_gpr(handle_raw)
+            handle
                 .checked_add(12)
                 .expect("OSVoiceHandle status field overflow"),
             status,
@@ -92,15 +93,25 @@ fn update_handle_status(storage: fn64_runtime::RdramPtr, handle_raw: u64, channe
 }
 
 fn read_voice_word(storage: fn64_runtime::RdramPtr, raw: u64) -> Result<Vec<u8>, u32> {
-    let base = RdramAddr::from_gpr(raw);
+    let base = crate::checked_guest_rdram_span("voice.read_voice_word", raw, 1);
+    let limit = crate::guest_rdram_limit();
     let mut bytes = Vec::new();
     for index in 0..=34u32 {
-        let byte = unsafe {
-            storage.read_u8(
-                base.checked_add(index)
-                    .expect("voice word guest address overflow"),
-            )
+        let Some(addr) = base.checked_add(index) else {
+            crate::guest_crash::raise_guest_fault(
+                "voice.read_voice_word",
+                format!("voice.read_voice_word: guest address {raw:#018x}+{index} overflowed"),
+            );
         };
+        if (addr.offset() as usize) >= limit {
+            crate::guest_crash::raise_guest_fault(
+                "voice.read_voice_word",
+                format!(
+                    "voice.read_voice_word: guest word at {raw:#018x} exceeds RDRAM ({limit:#x} bytes)"
+                ),
+            );
+        }
+        let byte = unsafe { storage.read_u8(addr) };
         if byte == 0 {
             return (!bytes.is_empty())
                 .then_some(bytes)
@@ -112,7 +123,7 @@ fn read_voice_word(storage: fn64_runtime::RdramPtr, raw: u64) -> Result<Vec<u8>,
 }
 
 unsafe fn copy_from_guest(storage: fn64_runtime::RdramPtr, raw: u64, len: usize) -> Vec<u8> {
-    let base = RdramAddr::from_gpr(raw);
+    let base = crate::checked_guest_rdram_span("voice.copy_from_guest", raw, len);
     (0..len)
         .map(|index| unsafe {
             storage.read_u8(
@@ -167,7 +178,7 @@ pub unsafe extern "C" fn osVoiceInit_recomp(rdram: *mut u8, ctx: *mut RecompCont
         );
         if result.is_ok() {
             let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-            let handle = RdramAddr::from_gpr(ctx.r5);
+            let handle = crate::checked_guest_rdram_span("osVoiceInit_recomp", ctx.r5, 13);
             unsafe {
                 storage.write_u32(handle, ctx.r4 as u32);
                 storage.write_u32(
@@ -359,7 +370,7 @@ pub unsafe extern "C" fn osVoiceGetReadData_recomp(rdram: *mut u8, ctx: *mut Rec
             );
             update_handle_status(storage, ctx.r4, channel);
             result.map(|data| {
-                let out = RdramAddr::from_gpr(ctx.r5);
+                let out = crate::checked_guest_rdram_span("osVoiceGetReadData_recomp", ctx.r5, 30);
                 let mut values = [0u16; 15];
                 values[0] = data.warning;
                 values[1] = data.answer_num;

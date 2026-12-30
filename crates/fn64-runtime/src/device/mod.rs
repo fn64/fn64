@@ -1173,6 +1173,15 @@ pub enum DeviceFault {
     },
     #[error("SP task load while the RSP is not halted")]
     SpTaskNotHalted,
+    #[error(
+        "SP task {field} RDRAM span [{offset:#010X}, +{len:#X}) exceeds installed RDRAM ({installed_len:#X} bytes)"
+    )]
+    SpTaskRdramOutOfBounds {
+        field: &'static str,
+        offset: u32,
+        len: usize,
+        installed_len: usize,
+    },
     #[error("SP task boot microcode size {size:#x} does not fit the 4 KiB IMEM bank")]
     InvalidSpTaskBootSize {
         size: u32,

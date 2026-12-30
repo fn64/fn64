@@ -7,10 +7,11 @@ hardware responses or typed errors rather than panicking the host process.
 
 # Rule
 
-In non-test library sources under the protected hardware/device paths:
-  - `crates/fn64-runtime/src/device/`
-  - `crates/fn64-runtime/src/mmio.rs`, `pfs.rs`, `rdram.rs`, `save.rs`, `si.rs`, `transfer_pak.rs`
-  - `crates/fn64-abi/src/pi/`, `crates/fn64-abi/src/save.rs`, `crates/fn64-abi/src/si/`, `crates/fn64-abi/src/task_dispatch/`
+In non-test library sources under the protected hardware/device/HLE paths:
+  - `crates/fn64-runtime/src/device/`, `crates/fn64-runtime/src/executor/`
+  - `crates/fn64-runtime/src/mmio.rs`, `pfs.rs`, `rdram.rs`, `rom.rs`, `save.rs`, `si.rs`, `transfer_pak.rs`
+  - `crates/fn64-abi/src/pi/`, `crates/fn64-abi/src/si/`, `crates/fn64-abi/src/task_dispatch/`
+  - `crates/fn64-abi/src/ai.rs`, `gbpak.rs`, `guest_crash.rs`, `mesgqueue.rs`, `pfs.rs`, `save.rs`, `sp_dp.rs`, `vi.rs`, `voice.rs`
   - `crates/fn64-audio/src/rsp/recomp/runtime/`
 
 every non-test occurrence of:
@@ -70,16 +71,26 @@ SCHEMA = "fn64.guest-panics-baseline.v1"
 # Protected guest-reachable hardware, device, MMIO, DMA, Joybus, and RSP paths.
 TARGET_PATHS: tuple[str, ...] = (
     "crates/fn64-runtime/src/device",
+    "crates/fn64-runtime/src/executor",
     "crates/fn64-runtime/src/mmio.rs",
     "crates/fn64-runtime/src/pfs.rs",
     "crates/fn64-runtime/src/rdram.rs",
+    "crates/fn64-runtime/src/rom.rs",
     "crates/fn64-runtime/src/save.rs",
     "crates/fn64-runtime/src/si.rs",
     "crates/fn64-runtime/src/transfer_pak.rs",
+    "crates/fn64-abi/src/ai.rs",
+    "crates/fn64-abi/src/gbpak.rs",
+    "crates/fn64-abi/src/guest_crash.rs",
+    "crates/fn64-abi/src/mesgqueue.rs",
+    "crates/fn64-abi/src/pfs.rs",
     "crates/fn64-abi/src/pi",
     "crates/fn64-abi/src/save.rs",
     "crates/fn64-abi/src/si",
+    "crates/fn64-abi/src/sp_dp.rs",
     "crates/fn64-abi/src/task_dispatch",
+    "crates/fn64-abi/src/vi.rs",
+    "crates/fn64-abi/src/voice.rs",
     "crates/fn64-audio/src/rsp/recomp/runtime",
 )
 

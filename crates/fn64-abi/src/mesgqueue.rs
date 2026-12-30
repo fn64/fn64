@@ -144,7 +144,8 @@ pub unsafe extern "C" fn osRecvMesg_recomp(rdram: *mut u8, ctx: *mut RecompConte
         // 0x8000_0000-ish inside `DmaMgr_Init`, thread 1's very first blocking
         // receive). Fixed by testing the UNTRANSLATED register value for zero.
         let msg_out_is_null = ctx.r5 == 0;
-        let msg_out_addr = RdramAddr::from_gpr(ctx.r5);
+        let msg_out_addr = (!msg_out_is_null)
+            .then(|| crate::checked_guest_rdram_span("osRecvMesg_recomp", ctx.r5, 4));
         let may_block = ctx.r6 == OS_MESG_BLOCK;
 
         let delivered = match suspend_active_coroutine_clean_prefix(Yield::BlockOnRecv {
@@ -162,7 +163,7 @@ pub unsafe extern "C" fn osRecvMesg_recomp(rdram: *mut u8, ctx: *mut RecompConte
         #[cfg(feature = "recomp-rs")]
         let mut write_bound = crate::recompiled::clean_handoff::HostWriteBound::Unchanged;
         if let Some(msg) = delivered {
-            if !msg_out_is_null {
+            if let Some(msg_out_addr) = msg_out_addr {
                 let o = msg_out_addr.offset() as usize;
                 // Native byte order, matching MEM_W's real semantics -- see
                 // `read_stack_word`'s doc comment for the full correction this

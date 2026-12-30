@@ -55,6 +55,7 @@ pub use boot_globals::{
     OS_ROM_TYPE_ADDR, OS_VERSION_ADDR,
     OS_TV_TYPE_ADDR,
 };
+pub use thread::is_coroutine_forced_unwind;
 pub use clock::{EmulatedInstant, OsTime};
 pub use device::{
     AiDmaAdmission, AiDmaId, AiDmaRequest, AiDmaStart, Cycles, DeviceEvidenceSnapshot,
@@ -110,8 +111,8 @@ pub use mesgqueue::{
     WaiterPriority,
 };
 pub use mmio::{
-    is_mmio_offset, AiRegs, MmioSpace, AI_STATUS_BUSY, AI_STATUS_ENABLED, AI_STATUS_FULL,
-    RDRAM_MMIO_WINDOW_END, RDRAM_MMIO_WINDOW_START, RDRAM_RCP_MMIO_END,
+    is_mmio_offset, AiRegs, MmioError, MmioSpace, AI_STATUS_BUSY, AI_STATUS_ENABLED,
+    AI_STATUS_FULL, RDRAM_MMIO_WINDOW_END, RDRAM_MMIO_WINDOW_START, RDRAM_RCP_MMIO_END,
 };
 pub use multiplayer::{
     bounded_input_loopback, AuthoritativeControllerPolls, BrokerConfigError, BrokerSubmitError,

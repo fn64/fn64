@@ -2321,6 +2321,25 @@ pub(crate) unsafe fn run_registered_entry(
     initial_status: Option<u32>,
     dispatch_gprs: crate::thread::OsThreadDispatchGprs,
 ) -> bool {
+    if crate::guest_crash::in_guest_coroutine() {
+        crate::guest_crash::guest_boundary("recompiled_guest", || unsafe {
+            run_registered_entry_inner(rdram, entry_vram, arg, sp, initial_status, dispatch_gprs)
+        })
+    } else {
+        unsafe {
+            run_registered_entry_inner(rdram, entry_vram, arg, sp, initial_status, dispatch_gprs)
+        }
+    }
+}
+
+unsafe fn run_registered_entry_inner(
+    rdram: *mut u8,
+    entry_vram: u32,
+    arg: u64,
+    sp: u64,
+    initial_status: Option<u32>,
+    dispatch_gprs: crate::thread::OsThreadDispatchGprs,
+) -> bool {
     let new_osthread_context = |status| {
         let mut ctx = new_osthread_context(status);
         ctx.set_gprs(dispatch_gprs.gprs());

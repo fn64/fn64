@@ -1332,6 +1332,10 @@ pub(crate) fn recompiled_gap_panic(context: impl Into<String>) -> ! {
             }
         }
     }
+    // Unwind pure-Rust recompiled frames so any live `RefMut` (e.g.
+    // `dynamic_host_bindings`) drops cleanly before the coroutine-root
+    // `guest_boundary("recompiled_guest", ...)` converts the panic into a
+    // recoverable `GuestCrashReport`.
     panic!("{context}")
 }
 
@@ -1511,26 +1515,28 @@ unsafe fn boot_thread0_config(
             move |yielder, first_input| {
             let rdram_ptr = rdram_addr as *mut u8;
             with_active_yielder(thread_id, rdram_ptr, yielder, || {
-                let _ = first_input;
-                // SAFETY: the boot host guarantees the allocation outlives all
-                // executor coroutines and contains exactly `rdram_len` bytes.
-                let bytes = unsafe { std::slice::from_raw_parts_mut(rdram_ptr, rdram_len) };
-                let mut mem = Rdram::new(bytes);
-                let mut ctx = RsContext::new();
-                ctx.initialize_invalid_tlb_entries();
-                if let Some(context) = boot_context.as_ref() {
-                    ctx.restore_boot_context(context)
-                        .unwrap_or_else(|error| panic!("restoring function-lane BootContext: {error}"));
-                    let mismatches = ctx
-                        .boot_context_state_mismatches(context)
-                        .expect("validating restored function-lane BootContext");
-                    assert!(
-                        mismatches.is_empty(),
-                        "function-lane context differs from BootContext before 0x{:08x}: {mismatches:?}",
-                        context.entry_pc,
-                    );
-                }
-                super::runners::run_function_entry(entry, &mut ctx, &mut mem);
+                crate::guest_crash::guest_boundary("recompiled_guest", || {
+                    let _ = first_input;
+                    // SAFETY: the boot host guarantees the allocation outlives all
+                    // executor coroutines and contains exactly `rdram_len` bytes.
+                    let bytes = unsafe { std::slice::from_raw_parts_mut(rdram_ptr, rdram_len) };
+                    let mut mem = Rdram::new(bytes);
+                    let mut ctx = RsContext::new();
+                    ctx.initialize_invalid_tlb_entries();
+                    if let Some(context) = boot_context.as_ref() {
+                        ctx.restore_boot_context(context)
+                            .unwrap_or_else(|error| panic!("restoring function-lane BootContext: {error}"));
+                        let mismatches = ctx
+                            .boot_context_state_mismatches(context)
+                            .expect("validating restored function-lane BootContext");
+                        assert!(
+                            mismatches.is_empty(),
+                            "function-lane context differs from BootContext before 0x{:08x}: {mismatches:?}",
+                            context.entry_pc,
+                        );
+                    }
+                    super::runners::run_function_entry(entry, &mut ctx, &mut mem);
+                });
             });
         });
         exec.start_thread(thread_id);
@@ -1960,18 +1966,20 @@ pub(super) unsafe fn boot_thread0_catalog_live_v1(
             move |yielder, first_input| {
                 let rdram_ptr = rdram_addr as *mut u8;
                 with_active_yielder(thread_id, rdram_ptr, yielder, || {
-                    let _ = first_input;
-                    // SAFETY: the boot host guarantees this one allocation
-                    // outlives every executor coroutine.
-                    let bytes = unsafe { std::slice::from_raw_parts_mut(rdram_ptr, rdram_len) };
-                    let mut mem = Rdram::new(bytes);
-                    let mut ctx = RsContext::new();
-                ctx.initialize_invalid_tlb_entries();
-                    ctx.restore_boot_context(&boot_context)
-                        .unwrap_or_else(|error| panic!("restoring catalog BootContext: {error}"));
-                    validate_restored_catalog_boot_context(entry, &boot_context, &ctx);
-                    ctx.set_thread_return_pc(Some(boot_return_pc));
-                    run_catalog_block_program(live.as_ref(), entry, &mut ctx, &mut mem);
+                    crate::guest_crash::guest_boundary("recompiled_guest", || {
+                        let _ = first_input;
+                        // SAFETY: the boot host guarantees this one allocation
+                        // outlives every executor coroutine.
+                        let bytes = unsafe { std::slice::from_raw_parts_mut(rdram_ptr, rdram_len) };
+                        let mut mem = Rdram::new(bytes);
+                        let mut ctx = RsContext::new();
+                        ctx.initialize_invalid_tlb_entries();
+                        ctx.restore_boot_context(&boot_context)
+                            .unwrap_or_else(|error| panic!("restoring catalog BootContext: {error}"));
+                        validate_restored_catalog_boot_context(entry, &boot_context, &ctx);
+                        ctx.set_thread_return_pc(Some(boot_return_pc));
+                        run_catalog_block_program(live.as_ref(), entry, &mut ctx, &mut mem);
+                    });
                 });
             },
         );
@@ -2073,24 +2081,26 @@ unsafe fn boot_thread0_block_program_config(
             move |yielder, first_input| {
                 let rdram_ptr = rdram_addr as *mut u8;
                 with_active_yielder(thread_id, rdram_ptr, yielder, || {
-                    let _ = first_input;
-                    // SAFETY: the boot host guarantees this one allocation
-                    // outlives every executor coroutine.
-                    let bytes = unsafe { std::slice::from_raw_parts_mut(rdram_ptr, rdram_len) };
-                    let mut mem = Rdram::new(bytes);
-                    let mut ctx = RsContext::new();
-                ctx.initialize_invalid_tlb_entries();
-                    ctx.restore_boot_context(&boot_context)
-                        .unwrap_or_else(|error| {
-                            panic!("restoring block-lane BootContext: {error}")
-                        });
-                    // IPL3 enters the ROM header with `jalr`, so a normal return
-                    // targets the captured `$ra` in SP DMEM rather than the
-                    // synthetic sentinel used for later OSThreads. That return
-                    // terminates the bootstrap coroutine; IPL3 is outside the
-                    // game AOT pack and must not be admitted as guest game code.
-                    ctx.set_thread_return_pc(Some(boot_return_pc));
-                    run_block_program(&live, entry, &mut ctx, &mut mem);
+                    crate::guest_crash::guest_boundary("recompiled_guest", || {
+                        let _ = first_input;
+                        // SAFETY: the boot host guarantees this one allocation
+                        // outlives every executor coroutine.
+                        let bytes = unsafe { std::slice::from_raw_parts_mut(rdram_ptr, rdram_len) };
+                        let mut mem = Rdram::new(bytes);
+                        let mut ctx = RsContext::new();
+                        ctx.initialize_invalid_tlb_entries();
+                        ctx.restore_boot_context(&boot_context)
+                            .unwrap_or_else(|error| {
+                                panic!("restoring block-lane BootContext: {error}")
+                            });
+                        // IPL3 enters the ROM header with `jalr`, so a normal return
+                        // targets the captured `$ra` in SP DMEM rather than the
+                        // synthetic sentinel used for later OSThreads. That return
+                        // terminates the bootstrap coroutine; IPL3 is outside the
+                        // game AOT pack and must not be admitted as guest game code.
+                        ctx.set_thread_return_pc(Some(boot_return_pc));
+                        run_block_program(&live, entry, &mut ctx, &mut mem);
+                    });
                 });
             },
         );

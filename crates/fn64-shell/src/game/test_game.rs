@@ -327,6 +327,7 @@ fn child() {
                 ExitReport {
                     exit_code: None,
                     observed_plan_updated: false,
+                    guest_crash: None,
                 }
             })
             .unwrap();
@@ -565,6 +566,7 @@ fn leave_during_a_pak_write(knobs: Knobs) {
         ExitReport {
             exit_code: None,
             observed_plan_updated: false,
+            guest_crash: None,
         }
     })
     .unwrap();
@@ -772,6 +774,7 @@ fn saved_game(knobs: Knobs, disk: Disk) -> (EmuSession, Receiver<SessionEvent>, 
         ExitReport {
             exit_code: None,
             observed_plan_updated: false,
+            guest_crash: None,
         }
     })
     .unwrap();

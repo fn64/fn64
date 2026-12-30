@@ -324,41 +324,52 @@ pub(crate) unsafe fn deliver_ai_buffer(
 /// Run one renderer operation through the process's single registered backend.
 /// Missing registration and named backend errors are one loud failure class;
 /// no caller may independently turn either into a successful task completion.
-pub(crate) fn with_render_backend<T>(
+pub(crate) fn try_with_render_backend<T>(
     context: &'static str,
     operation: impl FnOnce(&mut dyn FullBackend) -> Result<T, fn64_render::RenderError>,
-) -> T {
-    RENDER_BACKEND.with(|cell| {
+) -> Result<T, crate::GuestCrashReport> {
+    let outcome = RENDER_BACKEND.with(|cell| {
         let mut registered = cell.borrow_mut();
         let backend = registered
             .as_mut()
             .unwrap_or_else(|| panic!("{context}: no render backend registered"));
-        match operation(backend.backend_mut(context)) {
-            Ok(value) => {
-                RENDER_LAST_ERROR.with(|last| last.replace(None));
-                value
-            }
-            Err(error) => {
-                let reason = error.to_string();
-                if let fn64_render::RenderError::UnsupportedUcode { ucode_addr } = &error {
-                    // Format the wrapped offset so this evidence string stays
-                    // byte-identical to its pre-`RdramAddr` form.
-                    let ucode_addr = ucode_addr.offset();
-                    fn64_runtime::record_unsupported_event(
-                        fn64_runtime::UnsupportedSubsystem::Render,
-                        "render.backend.unsupported-ucode",
-                        format!(
-                            "{context}: backend rejected unlisted microcode at RDRAM offset {ucode_addr:#010x}"
-                        ),
-                        Some(fn64_runtime::Cycles::new(crate::sim_time())),
-                        fn64_runtime::UnsupportedDisposition::LoudTrap,
-                    );
-                }
-                RENDER_LAST_ERROR.with(|last| last.replace(Some(reason.clone())));
-                panic!("{context}: {reason}");
-            }
+        operation(backend.backend_mut(context))
+    });
+    match outcome {
+        Ok(value) => {
+            RENDER_LAST_ERROR.with(|last| last.replace(None));
+            Ok(value)
         }
-    })
+        Err(error) => {
+            let reason = error.to_string();
+            if let fn64_render::RenderError::UnsupportedUcode { ucode_addr } = &error {
+                // Format the wrapped offset so this evidence string stays
+                // byte-identical to its pre-`RdramAddr` form.
+                let ucode_addr = ucode_addr.offset();
+                fn64_runtime::record_unsupported_event(
+                    fn64_runtime::UnsupportedSubsystem::Render,
+                    "render.backend.unsupported-ucode",
+                    format!(
+                        "{context}: backend rejected unlisted microcode at RDRAM offset {ucode_addr:#010x}"
+                    ),
+                    Some(fn64_runtime::Cycles::new(crate::sim_time())),
+                    fn64_runtime::UnsupportedDisposition::LoudTrap,
+                );
+            }
+            RENDER_LAST_ERROR.with(|last| last.replace(Some(reason.clone())));
+            Err(crate::guest_crash::raise_or_return_fault(
+                context,
+                format!("{context}: {reason}"),
+            ))
+        }
+    }
+}
+
+pub(crate) fn with_render_backend<T>(
+    context: &'static str,
+    operation: impl FnOnce(&mut dyn FullBackend) -> Result<T, fn64_render::RenderError>,
+) -> T {
+    crate::guest_crash::panic_on_crash(try_with_render_backend(context, operation))
 }
 
 /// Deliver one completed CPU halfword store to the currently registered

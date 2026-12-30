@@ -390,15 +390,22 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
         crate::render_observation::PendingGuestTaskObservation,
         crate::GuestTaskOutcome,
     )>,
-) -> RawDpcTaskBatchDispatch {
+) -> Result<RawDpcTaskBatchDispatch, crate::GuestCrashReport> {
     assert!(
         !runs.is_empty(),
         "a task batch must contain at least one DPC run"
     );
     let task_census_started = task_batch_phase_census::started();
     let setup_census_started = task_batch_phase_census::started();
-    let closed_streams =
-        assemble_closed_dp_streams(runs).unwrap_or_else(|incomplete| panic!("{incomplete}"));
+    let closed_streams = match assemble_closed_dp_streams(runs) {
+        Ok(streams) => streams,
+        Err(incomplete) => {
+            return Err(crate::guest_crash::raise_or_return_fault(
+                "dispatch_raw_dpc_task_batch",
+                incomplete.to_string(),
+            ));
+        }
+    };
     let member_count = closed_streams.len();
     let real = unsafe { renderer_rdram_slice(rdram) };
     let mut structural_workloads =
@@ -518,7 +525,7 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
     for _ in 0..member_count {
         crate::session_phase_census::note_submission();
     }
-    let planned = RENDER_BACKEND.with(|backend_cell| {
+    let planned_result = RENDER_BACKEND.with(|backend_cell| {
         RAW_DPC_SESSION.with(|session_cell| {
             let mut backend = backend_cell.borrow_mut();
             let backend = backend
@@ -539,10 +546,18 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
                 backend
                     .backend_mut("plan_raw_dpc_task_batch")
                     .plan_raw_dpc_task_batch(plan_requests)
-                    .unwrap_or_else(|error| panic!("plan_raw_dpc_task_batch: {error}"))
             })
         })
     });
+    let planned = match planned_result {
+        Ok(planned) => planned,
+        Err(error) => {
+            return Err(crate::guest_crash::raise_or_return_fault(
+                "plan_raw_dpc_task_batch",
+                format!("plan_raw_dpc_task_batch: {error}"),
+            ));
+        }
+    };
     let released_cycles = run_planner
         .as_ref()
         .map(|planner| planner.completion_cycles());
@@ -650,7 +665,7 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
             .collect();
         PendingRawDpcVisualBatchEvidence { identity, members }
     });
-    let bounds =
+    let bounds_result =
         crate::session_phase_census::timed(crate::session_phase_census::Phase::Finalize, || {
             RAW_DPC_SESSION.with(|session_cell| {
                 let mut session = session_cell.borrow_mut();
@@ -659,27 +674,42 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
                     .expect("task-batch raw-DPC session vanished");
                 planned_with_reads
                     .into_iter()
-                    .map(|(member, reads)| {
-                        session
-                            .finalize_and_submit(member, reads)
-                            .unwrap_or_else(|error| {
-                                panic!("task-batch finalize_and_submit: {error}")
-                            })
-                    })
-                    .collect::<Vec<_>>()
+                    .map(|(member, reads)| session.finalize_and_submit(member, reads))
+                    .collect::<Result<Vec<_>, _>>()
             })
         });
+    let bounds = match bounds_result {
+        Ok(bounds) => bounds,
+        Err(error) => {
+            return Err(crate::guest_crash::raise_or_return_fault(
+                "task_batch_finalize_and_submit",
+                format!("task-batch finalize_and_submit: {error}"),
+            ));
+        }
+    };
     // The RDP becomes busy when the first command range is handed off, not
     // when host rasterization later finishes. Activate that exact reserved
     // identity before the worker starts; its cancellation guard remains on
     // the emulation thread while immutable render inputs move away.
     let first_expected = reserved[0];
-    let first_active = with_host(|host| {
+    let first_active = match with_host(|host| {
         host.device_fabric
             .activate_reserved_dpc_submission(&mut reservation)
-    })
-    .unwrap_or_else(|error| panic!("activating initial raw-DPC task member: {error}"))
-    .expect("a completed RSP task cannot activate a frozen DPC reservation");
+    }) {
+        Ok(Some(active)) => active,
+        Ok(None) => {
+            return Err(crate::guest_crash::raise_or_return_fault(
+                "activate_raw_dpc_task_batch",
+                "a completed RSP task cannot activate a frozen DPC reservation".to_owned(),
+            ));
+        }
+        Err(error) => {
+            return Err(crate::guest_crash::raise_or_return_fault(
+                "activate_raw_dpc_task_batch",
+                format!("activating initial raw-DPC task member: {error}"),
+            ));
+        }
+    };
     assert_eq!(first_active, first_expected);
     let render_observation =
         crate::render_observation::begin(member_count, crate::emulated_now(), timing_members);
@@ -718,7 +748,7 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
         run_schedule,
     };
     let Some(prepared) = prepared else {
-        return RawDpcTaskBatchDispatch::Pending(pending);
+        return Ok(RawDpcTaskBatchDispatch::Pending(pending));
     };
     if let Some(observation) = pending.render_observation.as_mut() {
         observation.set_worker_span(prepared.worker_span);
@@ -726,9 +756,15 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
     }
     pending.worker_span = prepared.worker_span;
     pending.execution_mechanism = prepared.mechanism;
-    let prepared = prepared
-        .result
-        .unwrap_or_else(|error| panic!("execute_raw_dpc_task_batch: {error}"));
+    let prepared = match prepared.result {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            return Err(crate::guest_crash::raise_or_return_fault(
+                "execute_raw_dpc_task_batch",
+                format!("execute_raw_dpc_task_batch: {error}"),
+            ));
+        }
+    };
     if let Some(work) = pending.work.take() {
         crate::task_dispatch::rdp_cost_shadow::finished(
             work.total(),
@@ -736,7 +772,7 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
             with_host(|host| host.device_fabric.now().get()),
         );
     }
-    finish_raw_dpc_task_batch_via_session(prepared, pending)
+    Ok(finish_raw_dpc_task_batch_via_session(prepared, pending))
 }
 
 fn finish_raw_dpc_task_batch_via_session(

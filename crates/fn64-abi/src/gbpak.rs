@@ -37,7 +37,7 @@ fn set_result(ctx: &mut RecompContext, result: Result<(), u32>) {
 }
 
 fn gbpak_channel(storage: fn64_runtime::RdramPtr, raw: u64) -> Result<usize, u32> {
-    let pfs = RdramAddr::from_gpr(raw);
+    let pfs = crate::checked_guest_rdram_span("gbpak.channel", raw, 12);
     if unsafe { storage.read_u32(pfs) } != PFS_GBPAK_INITIALIZED {
         return Err(PFS_ERR_INVALID);
     }
@@ -109,7 +109,7 @@ fn advance_wait(cycles: u64) {
 }
 
 unsafe fn copy_from_guest(storage: fn64_runtime::RdramPtr, raw: u64, len: usize) -> Vec<u8> {
-    let base = RdramAddr::from_gpr(raw);
+    let base = crate::checked_guest_rdram_span("gbpak.copy_from_guest", raw, len);
     (0..len)
         .map(|index| unsafe {
             storage.read_u8(
@@ -121,7 +121,7 @@ unsafe fn copy_from_guest(storage: fn64_runtime::RdramPtr, raw: u64, len: usize)
 }
 
 unsafe fn copy_to_guest(storage: fn64_runtime::RdramPtr, raw: u64, bytes: &[u8]) {
-    let base = RdramAddr::from_gpr(raw);
+    let base = crate::checked_guest_rdram_span("gbpak.copy_to_guest", raw, bytes.len());
     for (index, &byte) in bytes.iter().enumerate() {
         unsafe {
             storage.write_u8(
@@ -191,7 +191,7 @@ pub unsafe extern "C" fn osGbpakInit_recomp(rdram: *mut u8, ctx: *mut RecompCont
         });
         if result.is_ok() {
             let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-            let pfs = RdramAddr::from_gpr(ctx.r5);
+            let pfs = crate::checked_guest_rdram_span("osGbpakInit_recomp", ctx.r5, 12);
             unsafe {
                 storage.write_u32(pfs, PFS_GBPAK_INITIALIZED);
                 storage.write_u32(
@@ -243,8 +243,9 @@ pub unsafe extern "C" fn osGbpakGetStatus_recomp(rdram: *mut u8, ctx: *mut Recom
         let ctx = unsafe { &mut *ctx };
         let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
         let result = gbpak_channel(storage, ctx.r4).and_then(|channel| {
+            let status_addr = crate::checked_guest_rdram_span("osGbpakGetStatus_recomp", ctx.r5, 1);
             observe_status(channel).and_then(|(status, result)| {
-                unsafe { storage.write_u8(RdramAddr::from_gpr(ctx.r5), status_byte(status)) };
+                unsafe { storage.write_u8(status_addr, status_byte(status)) };
                 result
             })
         });
@@ -271,6 +272,10 @@ pub unsafe extern "C" fn osGbpakReadWrite_recomp(rdram: *mut u8, ctx: *mut Recom
             Err(PFS_ERR_INVALID)
         } else {
             gbpak_channel(storage, ctx.r4).and_then(|channel| {
+                // Validate guest buffer span BEFORE borrowing EXECUTOR inside
+                // `with_transfer_pak`, so a wild guest pointer faults cleanly
+                // without leaking an active RefCell borrow.
+                let _ = crate::checked_guest_rdram_span("osGbpakReadWrite_recomp", ctx.r7, size);
                 with_transfer_pak(channel, |pak| {
                     if !pak.has_cartridge() {
                         return Err(PFS_ERR_NO_GBCART);
@@ -319,8 +324,14 @@ pub unsafe extern "C" fn osGbpakReadId_recomp(rdram: *mut u8, ctx: *mut RecompCo
         let ctx = unsafe { &mut *ctx };
         let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
         let result = gbpak_channel(storage, ctx.r4).and_then(|channel| {
+            let status_addr = crate::checked_guest_rdram_span("osGbpakReadId_recomp", ctx.r6, 1);
+            let _ = crate::checked_guest_rdram_span(
+                "osGbpakReadId_recomp",
+                ctx.r5,
+                GB_REGISTRATION_SIZE,
+            );
             observe_status(channel).and_then(|(status, status_result)| {
-                unsafe { storage.write_u8(RdramAddr::from_gpr(ctx.r6), status_byte(status)) };
+                unsafe { storage.write_u8(status_addr, status_byte(status)) };
                 if status_result == Err(PFS_ERR_NO_GBCART) {
                     return Err(PFS_ERR_NO_GBCART);
                 }
@@ -358,8 +369,10 @@ pub unsafe extern "C" fn osGbpakCheckConnector_recomp(rdram: *mut u8, ctx: *mut 
         let ctx = unsafe { &mut *ctx };
         let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
         let result = gbpak_channel(storage, ctx.r4).and_then(|channel| {
+            let status_addr =
+                crate::checked_guest_rdram_span("osGbpakCheckConnector_recomp", ctx.r5, 1);
             observe_status(channel).and_then(|(status, status_result)| {
-                unsafe { storage.write_u8(RdramAddr::from_gpr(ctx.r5), status_byte(status)) };
+                unsafe { storage.write_u8(status_addr, status_byte(status)) };
                 if status_result == Err(PFS_ERR_NO_GBCART) {
                     return Err(PFS_ERR_NO_GBCART);
                 }

@@ -2809,11 +2809,77 @@ impl RecompContext {
 /// byte order, no byte-lane XOR at word granularity) directly against the
 /// raw pointer.
 ///
+/// Active guest RDRAM byte limit for HLE shim pointer validation.
+pub(crate) fn guest_rdram_limit() -> usize {
+    let registered_len = with_host(|host| host.runtime_rdram_len);
+    if registered_len == 0 {
+        fn64_runtime::rdram::DEFAULT_RDRAM_SIZE
+    } else {
+        registered_len.min(fn64_runtime::rdram::DEFAULT_RDRAM_SIZE)
+    }
+}
+
+/// Validate that a raw guest register address and byte length stay inside the
+/// active direct-mapped RDRAM allocation (`KSEG0`/`KSEG1`, within
+/// [`guest_rdram_limit`]). Rejects wild guest pointers with a typed
+/// recoverable fault instead of reading or writing out-of-bounds host memory.
+pub(crate) fn checked_guest_rdram_span(shim: &'static str, raw: u64, len: usize) -> RdramAddr {
+    let vram = raw as u32;
+    let canonical_kseg = (0x8000_0000..0xC000_0000).contains(&vram)
+        && (raw == u64::from(vram) || raw == vram as i32 as u64);
+    if !canonical_kseg {
+        crate::guest_crash::raise_guest_fault(
+            shim,
+            format!("{shim}: guest address {raw:#018x} is outside KSEG0/KSEG1"),
+        );
+    }
+    let physical = (vram & 0x1fff_ffff) as usize;
+    let limit = guest_rdram_limit();
+    if physical > limit || len > limit - physical || (len > 0 && physical == limit) {
+        crate::guest_crash::raise_guest_fault(
+            shim,
+            format!("{shim}: guest buffer {vram:#010x} ({len} bytes) exceeds RDRAM ({limit:#x} bytes)"),
+        );
+    }
+    RdramAddr::from_gpr(raw)
+}
+
+/// Validate an already-translated RDRAM byte offset plus extra byte offset and
+/// byte length against [`guest_rdram_limit`].
+pub(crate) fn checked_guest_rdram_offset_span(
+    shim: &'static str,
+    base_offset: u32,
+    extra_offset: u32,
+    len: usize,
+) -> usize {
+    let limit = guest_rdram_limit();
+    let Some(start) = base_offset
+        .checked_add(extra_offset)
+        .and_then(|offset| usize::try_from(offset).ok())
+    else {
+        crate::guest_crash::raise_guest_fault(
+            shim,
+            format!("{shim}: guest offset {base_offset:#x}+{extra_offset:#x} overflowed"),
+        );
+    };
+    if start > limit || len > limit - start || (len > 0 && start == limit) {
+        crate::guest_crash::raise_guest_fault(
+            shim,
+            format!("{shim}: guest offset {start:#x} ({len} bytes) exceeds RDRAM ({limit:#x} bytes)"),
+        );
+    }
+    start
+}
+
 /// # Safety
-/// `rdram` must be a valid pointer to at least `base_gpr + stack_offset +
-/// 4` bytes, per every shim's own contract in this file.
+/// `rdram` must point to the active guest RDRAM allocation covering at least
+/// [`guest_rdram_limit`] bytes.
 unsafe fn read_stack_word(rdram: *mut u8, base_gpr: u64, stack_offset: u32) -> u32 {
-    let addr = RdramAddr::from_gpr(base_gpr.wrapping_add(stack_offset as u64));
+    let addr = checked_guest_rdram_span(
+        "read_stack_word",
+        base_gpr.wrapping_add(u64::from(stack_offset)),
+        4,
+    );
     let o = addr.offset() as usize;
     let mut bytes = [0u8; 4];
     unsafe {
@@ -2832,10 +2898,10 @@ unsafe fn read_stack_word(rdram: *mut u8, base_gpr: u64, stack_offset: u32) -> u
 /// comment for the real double-translation bug this distinction fixes.
 ///
 /// # Safety
-/// `rdram` must be a valid pointer to at least `base_offset + extra_offset
-/// + 4` bytes.
+/// `rdram` must point to the active guest RDRAM allocation covering at least
+/// [`guest_rdram_limit`] bytes.
 unsafe fn read_offset_word(rdram: *mut u8, base_offset: u32, extra_offset: u32) -> u32 {
-    let o = (base_offset + extra_offset) as usize;
+    let o = checked_guest_rdram_offset_span("read_offset_word", base_offset, extra_offset, 4);
     let mut bytes = [0u8; 4];
     unsafe {
         std::ptr::copy_nonoverlapping(rdram.add(o), bytes.as_mut_ptr(), 4);

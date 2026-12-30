@@ -655,7 +655,7 @@ fn run_unlinked() {
             fn64_abi::install_crash_panic_hook();
             game::run(&knobs);
         } else {
-            rom_drop::run(&knobs, None, None);
+            rom_drop::run(&knobs, None, knobs.home_notice.clone());
         }
     }
     #[cfg(not(fn64_runtime_rom))]
@@ -1292,6 +1292,9 @@ mod game {
         frame_trip_verdict: Option<crate::frame_trip::Verdict>,
         /// Exit code to propagate once the event loop has returned.
         exit_code: Option<i32>,
+        /// Recoverable guest fault that stopped the session cleanly without
+        /// panicking the host process.
+        guest_crash: Option<fn64_abi::GuestCrashReport>,
         /// `--frame-dump <dir>`: write each tripwire frame as a PNG.
         frame_dump_dir: Option<std::path::PathBuf>,
         last_presented_source_generation: Option<fn64_abi::PresentedSourceFieldGeneration>,
@@ -3345,6 +3348,7 @@ mod game {
                 frame_trip: crate::frame_trip::FrameTrip::from_knobs(&knobs.diagnostics.sinks),
                 frame_trip_verdict: None,
                 exit_code: None,
+                guest_crash: None,
                 frame_dump_dir: knobs.diagnostics.frame_dump.clone(),
                 last_presented_source_generation: None,
                 last_presented_post_vi_generation: None,
@@ -3467,11 +3471,11 @@ mod game {
         fn advance_device(
             &mut self,
             target: u64,
-        ) -> Result<(bool, AdvanceDisposition), NetplayError> {
+        ) -> Result<(bool, AdvanceDisposition), PumpError> {
             let advance = {
                 let _phase =
                     fn64_abi::host_execution_phase(fn64_audio::HostExecutionPhase::DeviceAdvance);
-                fn64_abi::advance_virtual_time(target)
+                fn64_abi::try_advance_virtual_time(target)?
             };
             #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
             self.observe_play(true);
@@ -3483,17 +3487,17 @@ mod game {
 
         /// Complete an ABI-held time target raised inside a prior `run_one_step`
         /// without executing another guest step or stepping an HLE render chunk.
-        fn resume_held_step_wait(&mut self) -> Result<AdvanceDisposition, NetplayError> {
+        fn resume_held_step_wait(&mut self) -> Result<AdvanceDisposition, PumpError> {
             let _advance = {
                 let _phase =
                     fn64_abi::host_execution_phase(fn64_audio::HostExecutionPhase::DeviceAdvance);
-                fn64_abi::resume_held_controller_time_target()
+                fn64_abi::try_resume_held_controller_time_target()?
             };
-            self.after_advance()
+            Ok(self.after_advance()?)
         }
 
         /// One field of the guest, by the rule its lane and clock allow.
-        fn pump_field(&mut self) -> Result<Option<RetraceOutcome>, NetplayError> {
+        fn pump_field(&mut self) -> Result<Option<RetraceOutcome>, PumpError> {
             #[cfg(fn64_game_linked)]
             if !field_ends_at_vi_edge() {
                 return self.pump_edge_then_drain();
@@ -3547,7 +3551,7 @@ mod game {
         ///
         /// Under netplay the field can stop at a controller poll whose input has
         /// not arrived; it returns `None` and the next call resumes it.
-        fn pump_to_vi_edge(&mut self) -> Result<Option<RetraceOutcome>, NetplayError> {
+        fn pump_to_vi_edge(&mut self) -> Result<Option<RetraceOutcome>, PumpError> {
             #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
             self.begin_play_pump();
             let vi_interrupts = || fn64_abi::device_trace_summary().vi_interrupts;
@@ -3599,7 +3603,7 @@ mod game {
                             let _phase = fn64_abi::host_execution_phase(
                                 fn64_audio::HostExecutionPhase::GuestStep,
                             );
-                            fn64_abi::run_one_step()
+                            fn64_abi::try_run_one_step()?
                         };
                     if !stepped {
                         let Some(deadline) = fn64_abi::next_device_deadline() else {
@@ -3660,7 +3664,7 @@ mod game {
         /// At most one VI edge per field. A wait may interrupt either the
         /// advance to that edge or the sub-field work it wakes.
         #[cfg(fn64_game_linked)]
-        fn pump_edge_then_drain(&mut self) -> Result<Option<RetraceOutcome>, NetplayError> {
+        fn pump_edge_then_drain(&mut self) -> Result<Option<RetraceOutcome>, PumpError> {
             let mut field = self.in_flight_field.take().unwrap_or_else(|| {
                 self.prepare_field_live_input();
                 InFlightFieldPump {
@@ -3747,7 +3751,7 @@ mod game {
                 let stepped = {
                     let _phase =
                         fn64_abi::host_execution_phase(fn64_audio::HostExecutionPhase::GuestStep);
-                    fn64_abi::run_one_step()
+                    fn64_abi::try_run_one_step()?
                 };
                 let priority = next_priority.expect("drain authorized a step without work");
                 if stepped || fn64_abi::controller_input_wait().is_none() {
@@ -3792,7 +3796,7 @@ mod game {
             &mut self,
             field: &mut InFlightFieldPump,
             target: u64,
-        ) -> Result<AdvanceDisposition, NetplayError> {
+        ) -> Result<AdvanceDisposition, PumpError> {
             let (reached, disposition) = self.advance_device(target)?;
             field.held_advance = (!reached).then_some(HeldAdvance::Idle(target));
             if reached && field.retrace == Some(target) {
@@ -5184,7 +5188,7 @@ mod game {
 
         /// Before programming VI, boot can only pace against guest work and
         /// exact device deadlines.
-        fn boot_step(&mut self) -> Result<AdvanceDisposition, NetplayError> {
+        fn boot_step(&mut self) -> Result<AdvanceDisposition, PumpError> {
             #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
             self.begin_play_pump();
             if let Some(target) = self.boot_held_advance {
@@ -5208,7 +5212,7 @@ mod game {
             let stepped = {
                 let _phase =
                     fn64_abi::host_execution_phase(fn64_audio::HostExecutionPhase::GuestStep);
-                fn64_abi::run_one_step()
+                fn64_abi::try_run_one_step()?
             };
             let disposition = self.after_advance()?;
             #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
@@ -5239,6 +5243,24 @@ mod game {
             self.exit_path = "netplay-error";
             self.exit_code = Some(1);
             Flow::Exit
+        }
+
+        fn exit_guest_crash(&mut self, report: fn64_abi::GuestCrashReport) -> Flow {
+            eprintln!("[fn64-shell] guest stopped: {report}");
+            if let Some(netplay) = &mut self.netplay {
+                netplay.shutdown(DisconnectReason::ProtocolError);
+            }
+            self.guest_crash = Some(report);
+            self.exit_path = "guest-crash";
+            self.exit_code = Some(1);
+            Flow::Exit
+        }
+
+        fn exit_pump_error(&mut self, error: PumpError) -> Flow {
+            match error {
+                PumpError::Netplay(error) => self.exit_netplay(error),
+                PumpError::GuestCrash(report) => self.exit_guest_crash(report),
+            }
         }
 
         fn resume_netplay_clock(&mut self, now: std::time::Instant) {
@@ -5396,7 +5418,7 @@ mod game {
                         self.netplay_was_stalled = true;
                         Flow::Continue
                     }
-                    Err(error) => self.exit_netplay(error),
+                    Err(error) => self.exit_pump_error(error),
                 };
             };
 
@@ -5424,7 +5446,7 @@ mod game {
                     self.netplay_was_stalled = true;
                     return Flow::Continue;
                 }
-                Err(error) => return self.exit_netplay(error),
+                Err(error) => return self.exit_pump_error(error),
             };
             if let Some(netplay) = &mut self.netplay {
                 netplay.note_field();
@@ -6282,7 +6304,40 @@ mod game {
             exit_code: shell.exit_code,
             #[cfg(not(fn64_game_linked))]
             observed_plan_updated: shell.observed_plan_updated,
+            guest_crash: shell.guest_crash.take(),
         }
+    }
+
+    #[derive(Debug)]
+    enum PumpError {
+        Netplay(NetplayError),
+        GuestCrash(fn64_abi::GuestCrashReport),
+    }
+
+    impl From<NetplayError> for PumpError {
+        fn from(error: NetplayError) -> Self {
+            Self::Netplay(error)
+        }
+    }
+
+    impl From<fn64_abi::GuestCrashReport> for PumpError {
+        fn from(report: fn64_abi::GuestCrashReport) -> Self {
+            Self::GuestCrash(report)
+        }
+    }
+
+    /// Format a calm, player-facing Home notice when a game stops on a caught
+    /// guest fault instead of panicking the desktop process.
+    pub(crate) fn format_guest_crash_home_notice(
+        title: &str,
+        report: &fn64_abi::GuestCrashReport,
+    ) -> String {
+        let name = title.trim();
+        let name = if name.is_empty() { "This game" } else { name };
+        format!(
+            "{name} stopped unexpectedly and returned to Home. Your library and saves are intact. ({})",
+            report.export
+        )
     }
 
     pub(super) fn run_linker_or_exit(
@@ -6583,6 +6638,7 @@ mod game {
                     })
                     .ok()
             });
+        let display_title = ready.title.clone();
         let mut app = WindowApp::new(
             session,
             ready,
@@ -6613,11 +6669,25 @@ mod game {
             crate::stack::banner(&effective_knobs, Some(app.active_renderer()))
         );
         let emulation_code = report.as_ref().and_then(|report| report.exit_code);
+        let guest_crash = report
+            .as_ref()
+            .and_then(|report| report.guest_crash.as_ref());
         let exit_code = emulation_code
             .filter(|&code| effective_knobs.netplay.is_some() && code != 0)
             .or_else(|| app.exit_code())
             .or(emulation_code)
             .unwrap_or(0);
+        if let Some(crash) = guest_crash {
+            let notice = format_guest_crash_home_notice(&display_title, crash);
+            eprintln!("[fn64-shell] {notice}");
+            #[cfg(not(fn64_game_linked))]
+            if effective_knobs.is_players_own_game() && !effective_knobs.standalone {
+                drop(playing);
+                let err = crate::relaunch::return_to_home(Some(&notice));
+                eprintln!("[fn64-shell] FATAL: return to Home failed: {err}");
+                std::process::exit(1);
+            }
+        }
         if app.restart_requested()
             && exit_code == 0
             && effective_knobs.netplay.is_none()
@@ -7686,5 +7756,27 @@ mod cold_running_thread_tests {
         #[cfg(fn64_cold_host_lookup)]
         assert_eq!(crate::host_lookup::GUEST_RUNNING_THREAD_GLOBAL, None);
         exercise_synthetic_boot_rs_session(None, SENTINEL);
+    }
+
+    #[test]
+    fn guest_crash_home_notice_is_calm_ascii_and_reassures_player() {
+        let report = fn64_abi::GuestCrashReport {
+            export: "raw_mmio_read",
+            message: "unmodeled register".to_owned(),
+            location: None,
+            backtrace: None,
+            guest_thread: Some(1),
+            device_time: None,
+            vi_field: None,
+        };
+        let notice = crate::game::format_guest_crash_home_notice("Homebrew Sample", &report);
+        assert!(notice.is_ascii(), "notice must be pure ASCII: {notice}");
+        assert!(notice.contains("Homebrew Sample"), "{notice}");
+        assert!(notice.contains("returned to Home"), "{notice}");
+        assert!(notice.contains("library and saves are intact"), "{notice}");
+        assert!(notice.contains("raw_mmio_read"), "{notice}");
+
+        let fallback = crate::game::format_guest_crash_home_notice("   ", &report);
+        assert!(fallback.starts_with("This game stopped unexpectedly"), "{fallback}");
     }
 }

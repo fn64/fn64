@@ -57,8 +57,12 @@ pub unsafe extern "C" fn osAiSetFrequency_recomp(_rdram: *mut u8, ctx: *mut Reco
             let dac_rate = dac_rate.expect("validated AI divisor");
             let true_rate = vi_clock / dac_rate;
             let bit_rate = (dac_rate / 66).min(AI_MAX_BIT_RATE);
-            crate::pi::set_live_ai_rates(dac_rate - 1, bit_rate - 1)
-                .unwrap_or_else(|error| panic!("osAiSetFrequency_recomp: {error}"));
+            if let Err(error) = crate::pi::set_live_ai_rates(dac_rate - 1, bit_rate - 1) {
+                crate::guest_crash::raise_guest_fault(
+                    "osAiSetFrequency_recomp",
+                    format!("osAiSetFrequency_recomp: {error}"),
+                );
+            }
             AI_FREQUENCY.with(|cell| cell.set(freq));
             true_rate as u64
         };
@@ -219,7 +223,10 @@ pub unsafe extern "C" fn osAiSetNextBuffer_recomp(rdram: *mut u8, ctx: *mut Reco
         {
             Ok(()) => true,
             Err(DeviceFault::AiFull) => false,
-            Err(error) => panic!("osAiSetNextBuffer_recomp: {error}"),
+            Err(error) => crate::guest_crash::raise_guest_fault(
+                "osAiSetNextBuffer_recomp",
+                format!("osAiSetNextBuffer_recomp: {error}"),
+            ),
         };
         if !accepted {
             ctx.r2 = u64::MAX;

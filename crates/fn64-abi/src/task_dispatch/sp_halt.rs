@@ -40,23 +40,30 @@ fn cancel_running_hle_continuation_on_cpu_halt() {
         return;
     };
 
-    RENDER_BACKEND.with(|cell| {
-        if let Some(backend) = cell.borrow_mut().as_mut() {
+    let cancel_err = RENDER_BACKEND.with(|cell| {
+        cell.borrow_mut().as_mut().and_then(|backend| {
             backend
                 .backend_mut("cancel HLE continuation on CPU SP_SET_HALT")
                 .cancel_task_continuation(pending.token)
-                .unwrap_or_else(|error| {
-                    panic!("CPU SP_SET_HALT failed to cancel HLE continuation: {error}")
-                });
-        }
+                .err()
+        })
     });
+    if let Some(error) = cancel_err {
+        crate::guest_crash::raise_guest_fault(
+            "sp_set_halt",
+            format!("CPU SP_SET_HALT failed to cancel HLE continuation: {error}"),
+        );
+    }
 
     if unscheduled_hle_dp_full_sync(pending.dp_full_sync, pending.dp_full_sync_scheduled)
         == fn64_render::DpFullSyncStatus::Reached
     {
-        crate::pi::start_live_dp_full_sync().unwrap_or_else(|error| {
-            panic!("CPU SP_SET_HALT failed to schedule already-reached HLE DP FullSync: {error}")
-        });
+        if let Err(error) = crate::pi::start_live_dp_full_sync() {
+            crate::guest_crash::raise_guest_fault(
+                "sp_set_halt",
+                format!("CPU SP_SET_HALT failed to schedule already-reached HLE DP FullSync: {error}"),
+            );
+        }
     }
 
     commit_rsp_hle_compatibility(pending.task_addr, pending.rspboot_state);

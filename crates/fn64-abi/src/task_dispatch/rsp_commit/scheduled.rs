@@ -338,12 +338,23 @@ fn xbus_submission(
 }
 
 /// Take the command that `words` ends inside off its end, or return `None`
-/// when the range is whole. A malformed opcode still panics, as it always has.
-fn take_cut_raw_dpc_command(start: u32, words: &mut Vec<u32>) -> Option<CutRawDpcCommand> {
-    match fn64_render::count_raw_rdp_full_sync_sites(words)
-        .unwrap_or_else(|error| panic!("dispatch_raw_rdp: {error}"))
-    {
-        fn64_render::RawRdpScan::Complete(_) => None,
+/// when the range is whole. A malformed opcode returns a typed recoverable
+/// guest fault.
+fn take_cut_raw_dpc_command(
+    start: u32,
+    words: &mut Vec<u32>,
+) -> Result<Option<CutRawDpcCommand>, crate::GuestCrashReport> {
+    let scan = match fn64_render::count_raw_rdp_full_sync_sites(words) {
+        Ok(scan) => scan,
+        Err(error) => {
+            return Err(crate::guest_crash::raise_or_return_fault(
+                "dispatch_raw_rdp",
+                format!("dispatch_raw_rdp: {error}"),
+            ));
+        }
+    };
+    match scan {
+        fn64_render::RawRdpScan::Complete(_) => Ok(None),
         fn64_render::RawRdpScan::Incomplete {
             command_start,
             bytes_required,
@@ -351,13 +362,13 @@ fn take_cut_raw_dpc_command(start: u32, words: &mut Vec<u32>) -> Option<CutRawDp
         } => {
             let offset =
                 u32::try_from(command_start).expect("stalled raw-DPC command offset exceeds u32");
-            Some(CutRawDpcCommand {
+            Ok(Some(CutRawDpcCommand {
                 start: start
                     .checked_add(offset)
                     .expect("stalled raw-DPC command address overflow"),
                 bytes_required,
                 retained_words: words.split_off(offset as usize / size_of::<u32>()),
-            })
+            }))
         }
     }
 }
@@ -367,11 +378,25 @@ fn take_cut_raw_dpc_command(start: u32, words: &mut Vec<u32>) -> Option<CutRawDp
 /// at the accepted END boundary. Renderer acceptance commits CURRENT before
 /// FullSync can schedule DP completion; rejection cancels the token and
 /// records no observation.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) unsafe fn dispatch_dpc_submission(
     rdram: *mut u8,
     submission: fn64_runtime::DpcSubmission,
     retained_tail: Vec<u32>,
 ) {
+    crate::guest_crash::panic_on_crash(unsafe {
+        try_dispatch_dpc_submission(rdram, submission, retained_tail)
+    });
+}
+
+/// Fallible counterpart to [`dispatch_dpc_submission`], returning a typed
+/// [`crate::GuestCrashReport`] when the raw RDP stream or backend rejects the
+/// submission.
+pub(crate) unsafe fn try_dispatch_dpc_submission(
+    rdram: *mut u8,
+    submission: fn64_runtime::DpcSubmission,
+    retained_tail: Vec<u32>,
+) -> Result<(), crate::GuestCrashReport> {
     // A CPU-direct DPC_END write must wait for any earlier threaded RSP batch
     // before borrowing `RENDER_BACKEND`, and before its commands are captured:
     // that batch may still write the memory they are in.
@@ -386,7 +411,7 @@ pub(crate) unsafe fn dispatch_dpc_submission(
         fn64_diag::hit(fn64_diag::Kind::Unmodeled, "write.dpc_headless");
         with_host(|host| host.device_fabric.cancel_dpc_submission(submission.token))
             .expect("headless raw DPC range must still own its transaction");
-        return;
+        return Ok(());
     }
 
     // **Stall before routing.** The DPC accepts END extensions in 8-byte
@@ -401,35 +426,49 @@ pub(crate) unsafe fn dispatch_dpc_submission(
     // XBUS DMEM can change between END writes, so the bytes admitted with the
     // first END are the bytes that must be decoded.
     let mut words = unsafe { capture_raw_dpc_words(rdram, submission, retained_tail) };
-    let Some(cut) = take_cut_raw_dpc_command(submission.start, &mut words) else {
-        unsafe { dispatch_whole_dpc_submission(rdram, submission, words) };
-        return;
+    let Some(cut) = take_cut_raw_dpc_command(submission.start, &mut words)? else {
+        return unsafe { try_dispatch_whole_dpc_submission(rdram, submission, words) };
     };
     if cut.start == submission.start {
         cut.park(submission);
-        return;
+        return Ok(());
     }
-    let whole = with_host(|host| {
+    let whole = match with_host(|host| {
         host.device_fabric
             .shorten_dpc_submission(submission.token, cut.start)
-    })
-    .unwrap_or_else(|error| panic!("splitting raw DPC transaction before a cut command: {error}"));
-    unsafe { dispatch_whole_dpc_submission(rdram, whole, words) };
-    let rest = with_host(|host| {
+    }) {
+        Ok(whole) => whole,
+        Err(error) => {
+            return Err(crate::guest_crash::raise_or_return_fault(
+                "dispatch_raw_rdp",
+                format!("splitting raw DPC transaction before a cut command: {error}"),
+            ));
+        }
+    };
+    unsafe { try_dispatch_whole_dpc_submission(rdram, whole, words)? };
+    let rest = match with_host(|host| {
         host.device_fabric
             .readmit_cut_dpc_command(submission.source, submission.end)
-    })
-    .unwrap_or_else(|error| panic!("readmitting a cut raw DPC command: {error}"));
+    }) {
+        Ok(rest) => rest,
+        Err(error) => {
+            return Err(crate::guest_crash::raise_or_return_fault(
+                "dispatch_raw_rdp",
+                format!("readmitting a cut raw DPC command: {error}"),
+            ));
+        }
+    };
     cut.park(rest);
+    Ok(())
 }
 
 /// Render and commit an admitted range that ends on a command boundary.
 /// `words` are its captured commands.
-unsafe fn dispatch_whole_dpc_submission(
+unsafe fn try_dispatch_whole_dpc_submission(
     rdram: *mut u8,
     submission: fn64_runtime::DpcSubmission,
     words: Vec<u32>,
-) {
+) -> Result<(), crate::GuestCrashReport> {
     let start = submission.start;
     let end = submission.end;
     if let Some(mut work) = TaskWork::begin() {
@@ -449,22 +488,33 @@ unsafe fn dispatch_whole_dpc_submission(
     if session_registered {
         let owned_submission = match submission.source {
             fn64_runtime::DpcSubmissionSource::Rdram => {
-                fn64_render::OwnedRawDpcSubmission::from_rdram_words(start, end, words)
-                    .unwrap_or_else(|error| {
-                        panic!(
-                            "dispatch_raw_rdp: fabric-admitted DRAM range does not admit a T4 \
-                             capture: {error:?}"
-                        )
-                    })
+                match fn64_render::OwnedRawDpcSubmission::from_rdram_words(start, end, words) {
+                    Ok(submission) => submission,
+                    Err(error) => {
+                        return Err(crate::guest_crash::raise_or_return_fault(
+                            "dispatch_raw_rdp",
+                            format!(
+                                "dispatch_raw_rdp: fabric-admitted DRAM range does not admit a T4 \
+                                 capture: {error:?}"
+                            ),
+                        ));
+                    }
+                }
             }
             fn64_runtime::DpcSubmissionSource::Dmem => {
                 let payload: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
-                xbus_submission(start, &payload).unwrap_or_else(|error| {
-                    panic!(
-                        "dispatch_raw_rdp_xbus: fabric-admitted XBUS range does not admit a \
-                             T4 capture: {error:?}"
-                    )
-                })
+                match xbus_submission(start, &payload) {
+                    Ok(submission) => submission,
+                    Err(error) => {
+                        return Err(crate::guest_crash::raise_or_return_fault(
+                            "dispatch_raw_rdp_xbus",
+                            format!(
+                                "dispatch_raw_rdp_xbus: fabric-admitted XBUS range does not admit a \
+                                 T4 capture: {error:?}"
+                            ),
+                        ));
+                    }
+                }
             }
         };
         let (transaction, ack) = LiveDpcTransaction::new(submission);
@@ -479,15 +529,18 @@ unsafe fn dispatch_whole_dpc_submission(
             transaction,
             ack,
             None,
-        )
+        )?
         .expect("session_registered was already checked true under the same borrow");
         record_rsp_rdp_observations(vec![observation]);
         if full_sync == fn64_render::DpFullSyncStatus::Reached {
-            crate::pi::start_live_dp_full_sync().unwrap_or_else(|error| {
-                panic!("dispatch_raw_rdp: DP FullSync completion: {error}")
-            });
+            if let Err(error) = crate::pi::start_live_dp_full_sync() {
+                return Err(crate::guest_crash::raise_or_return_fault(
+                    "dispatch_raw_rdp",
+                    format!("dispatch_raw_rdp: DP FullSync completion: {error}"),
+                ));
+            }
         }
-        return;
+        return Ok(());
     }
 
     let (mut transaction, ack) = LiveDpcTransaction::new(submission);
@@ -508,7 +561,7 @@ unsafe fn dispatch_whole_dpc_submission(
         let real = unsafe { renderer_rdram_slice(rdram) };
         let mut image = real.to_vec();
         let inspected = preflight_raw_dpc_completion(&image, start, end, "dispatch_raw_rdp");
-        let result = with_render_backend("dispatch_raw_rdp", |backend| {
+        let result = try_with_render_backend("dispatch_raw_rdp", |backend| {
             // `true`: this call site is single-shot per invocation,
             // not the coalesced-submission loop in
             // `dispatch_captured_raw_rdp` below, which is the one
@@ -520,7 +573,7 @@ unsafe fn dispatch_whole_dpc_submission(
                 status,
                 dp_full_sync: backend.last_dp_full_sync(),
             })
-        });
+        })?;
         let rendered = require_committed_full_sync_evidence(result, "dispatch_raw_rdp");
         let full_sync = require_matching_raw_dpc_completion(
             require_complete_raw_dpc_scan(inspected, "dispatch_raw_rdp"),
@@ -536,6 +589,7 @@ unsafe fn dispatch_whole_dpc_submission(
         }
     };
     complete_committed_dpc(transaction, full_sync, observation, operation);
+    Ok(())
 }
 
 #[cfg_attr(not(test), allow(dead_code))]

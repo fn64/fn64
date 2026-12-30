@@ -506,6 +506,40 @@ impl GameThread {
     }
 }
 
+thread_local! {
+    static COROUTINE_DROP_UNWIND_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether the current thread is inside `GameThread::drop` force-unwinding a
+/// suspended `corosensei::Coroutine` (or already in TLS destruction). Any
+/// `catch_unwind` on a coroutine stack must resume unwinding rather than
+/// treating `corosensei`'s internal `ForcedUnwind` payload as a guest crash.
+pub fn is_coroutine_forced_unwind() -> bool {
+    COROUTINE_DROP_UNWIND_DEPTH
+        .try_with(|depth| depth.get() > 0)
+        .unwrap_or(true)
+}
+
+impl Drop for GameThread {
+    fn drop(&mut self) {
+        if let Some(coroutine) = self.coroutine.take() {
+            struct DepthGuard;
+            impl Drop for DepthGuard {
+                fn drop(&mut self) {
+                    let _ = COROUTINE_DROP_UNWIND_DEPTH.try_with(|depth| {
+                        depth.set(depth.get().saturating_sub(1));
+                    });
+                }
+            }
+            let _ = COROUTINE_DROP_UNWIND_DEPTH.try_with(|depth| {
+                depth.set(depth.get().saturating_add(1));
+            });
+            let _guard = DepthGuard;
+            drop(coroutine);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

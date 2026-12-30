@@ -459,12 +459,17 @@ fn read_raw_mmio_word_inner(vaddr: u64, elapsed: Cycles) -> Option<u32> {
     }
     trap_absent_pi_domain1_device(vaddr);
     let offset = RdramAddr::from_gpr(vaddr).offset();
-    fn64_runtime::is_mmio_offset(offset).then(|| {
-        crate::ai::MMIO.with(|cell| {
-            cell.borrow_mut()
-                .read_w(offset - fn64_runtime::RDRAM_MMIO_WINDOW_START)
-        })
-    })
+    if !fn64_runtime::is_mmio_offset(offset) {
+        return None;
+    }
+    let read = crate::ai::MMIO.with(|cell| {
+        cell.borrow_mut()
+            .try_read_w(offset - fn64_runtime::RDRAM_MMIO_WINDOW_START)
+    });
+    match read {
+        Ok(value) => Some(value),
+        Err(error) => crate::guest_crash::raise_guest_fault("raw_mmio_read", error.to_string()),
+    }
 }
 
 pub(crate) fn write_raw_mmio_word(vaddr: u64, value: u32) -> bool {
@@ -513,8 +518,9 @@ pub(crate) fn write_raw_mmio_word_at(vaddr: u64, value: u32, elapsed: Cycles) ->
         match with_host(|host| host.device_fabric.pif_ram_cpu_write_w(offset, value)) {
             // The fabric has already latched DMA_ERROR and kept the first owner.
             Ok(()) | Err(fn64_runtime::DeviceFault::SiBusy) => {}
-            Err(fault) => panic!(
-                "direct PIF RAM write at {vaddr:#018x} value {value:#010x} failed: {fault}"
+            Err(fault) => crate::guest_crash::raise_guest_fault(
+                "raw_mmio_write",
+                format!("direct PIF RAM write at {vaddr:#018x} value {value:#010x} failed: {fault}"),
             ),
         }
         return true;
@@ -577,10 +583,13 @@ pub(crate) fn write_raw_mmio_word_at(vaddr: u64, value: u32, elapsed: Cycles) ->
         return false;
     }
     observe_live_interrupt_mmio(vaddr, value);
-    crate::ai::MMIO.with(|cell| {
+    let write = crate::ai::MMIO.with(|cell| {
         cell.borrow_mut()
-            .write_w(offset - fn64_runtime::RDRAM_MMIO_WINDOW_START, value);
+            .try_write_w(offset - fn64_runtime::RDRAM_MMIO_WINDOW_START, value)
     });
+    if let Err(error) = write {
+        crate::guest_crash::raise_guest_fault("raw_mmio_write", error.to_string());
+    }
     true
 }
 
@@ -619,7 +628,12 @@ pub fn print_device_advance_census() {
     });
 }
 
+#[cfg(all(test, feature = "recomp-rs"))]
 pub(crate) fn advance_device_time(now: u64) -> u32 {
+    crate::guest_crash::panic_on_crash(try_advance_device_time(now))
+}
+
+pub(crate) fn try_advance_device_time(now: u64) -> Result<u32, crate::GuestCrashReport> {
     // Fast path: nothing to commit.
     //
     // This runs after EVERY guest step, and the loop below always performs at
@@ -652,7 +666,7 @@ pub(crate) fn advance_device_time(now: u64) -> u32 {
             .advance_clock_if_idle(fn64_runtime::EmulatedInstant::new(now))
     });
     if advanced {
-        return 0;
+        return Ok(0);
     }
     // NOTE: an earlier version of this fast path advanced the fabric with an
     // EMPTY `RdramViewMut::from_storage(&mut [])`, on the reasoning that with
@@ -686,8 +700,9 @@ pub(crate) fn advance_device_time(now: u64) -> u32 {
                 .filter(|deadline| deadline.get() <= now)
                 .map_or(now, fn64_runtime::EmulatedInstant::get)
         });
+        let step_ticks = try_advance_device_time_step(step)?;
         vi_retrace_ticks = vi_retrace_ticks
-            .checked_add(advance_device_time_step(step))
+            .checked_add(step_ticks)
             .expect("VI retrace count overflow during one virtual-time advance");
         if crate::si::controller_gate_hold_pending() {
             break;
@@ -696,12 +711,12 @@ pub(crate) fn advance_device_time(now: u64) -> u32 {
         // a polling RSP while the fabric still held the previous time could
         // schedule a new DPC retirement inside the advance, past that check.
         // Retry only after the whole boundary commits, including any SI gate.
-        crate::task_dispatch::advance_lle_poll();
+        crate::task_dispatch::try_advance_lle_poll()?;
         if step == now {
             break;
         }
     }
-    vi_retrace_ticks
+    Ok(vi_retrace_ticks)
 }
 
 /// Apply the common (non-field) half of a queued OSViMode. The first mode
@@ -857,19 +872,29 @@ pub(crate) fn commit_due_host_kernel_work() {
 /// handling at this boundary lets a VI mode latch reschedule the following
 /// field before the fabric advances again, while executor wakeups remain
 /// deferred until the committed event has been converted to owned messages.
+#[cfg(all(test, feature = "recomp-rs"))]
 pub(crate) fn advance_device_time_step(now: u64) -> u32 {
-    advance_device_time_step_inner(now, false)
+    crate::guest_crash::panic_on_crash(try_advance_device_time_step(now))
+}
+
+pub(crate) fn try_advance_device_time_step(now: u64) -> Result<u32, crate::GuestCrashReport> {
+    try_advance_device_time_step_inner(now, false)
 }
 
 /// Advance same-cycle events at `now` up to (and stopping before) any unjoined
 /// `DeviceEvent::DpcRetire`. Used when an authoritative SI poll shares `now`
 /// ahead of a DPC retirement and must be gated after earlier same-cycle DMAs
 /// commit without prematurely joining the later DPC batch on `Missing`.
-pub(crate) fn advance_device_time_before_dpc_retire(now: u64) -> u32 {
-    advance_device_time_step_inner(now, true)
+pub(crate) fn try_advance_device_time_before_dpc_retire(
+    now: u64,
+) -> Result<u32, crate::GuestCrashReport> {
+    try_advance_device_time_step_inner(now, true)
 }
 
-fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u32 {
+fn try_advance_device_time_step_inner(
+    now: u64,
+    stop_before_unjoined_dpc: bool,
+) -> Result<u32, crate::GuestCrashReport> {
     if crate::boot_probe_enabled() {
         let next = with_host(|host| host.device_fabric.next_deadline().map(|d| d.get()));
         if next.is_some_and(|d| d <= now) {
@@ -892,7 +917,7 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
 
     let pending_vi_framebuffer =
         with_executor(|exec| exec.vi().next_framebuffer.map(RdramAddr::offset));
-    let (events, overlays, committed_polls) = with_host(|host| {
+    let host_advance = with_host(|host| -> Result<_, String> {
         let pending_pi = host.pending_pi_completions.front().copied();
         let pending_si = host.pending_si_completion;
         let sp_memory = host
@@ -927,6 +952,7 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
         let mut raw_save_operations = Vec::new();
         let mut raw_controller_operations = Vec::new();
         let mut raw_committed_polls = Vec::new();
+        let mut raw_pif_fault: Option<String> = None;
         let fabric = &mut host.device_fabric;
         let sections = &mut host.sections;
         let pending_pi_completions = &host.pending_pi_completions;
@@ -987,11 +1013,14 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
                     stop_before_unjoined_dpc,
                     |device_time, pif_ram, pi_dma| {
                         raw_save_operations.extend(pi_dma.take_save_operations());
-                        let observations = crate::si::execute_controller_pif(
+                        let observations = crate::si::try_execute_controller_pif(
                             Cycles::new(device_time.get()),
                             pif_ram,
                             pi_dma,
                         );
+                        if raw_pif_fault.is_none() {
+                            raw_pif_fault = observations.fault;
+                        }
                         raw_save_operations.extend(observations.save_operations);
                         raw_controller_operations.extend(observations.controller_operations);
                         raw_committed_polls.extend(observations.committed_polls);
@@ -1001,7 +1030,7 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
                     &mut apply_pi_static_mirror,
                     &mut dom2_handler,
                 )
-                .unwrap_or_else(|error| panic!("device advance failed: {error}"))
+                .map_err(|error| format!("device advance failed: {error}"))
         } else {
             let mut empty = fn64_runtime::RdramViewMut::from_storage(&mut []);
             fabric
@@ -1011,11 +1040,14 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
                     stop_before_unjoined_dpc,
                     |device_time, pif_ram, pi_dma| {
                         raw_save_operations.extend(pi_dma.take_save_operations());
-                        let observations = crate::si::execute_controller_pif(
+                        let observations = crate::si::try_execute_controller_pif(
                             Cycles::new(device_time.get()),
                             pif_ram,
                             pi_dma,
                         );
+                        if raw_pif_fault.is_none() {
+                            raw_pif_fault = observations.fault;
+                        }
                         raw_save_operations.extend(observations.save_operations);
                         raw_controller_operations.extend(observations.controller_operations);
                         raw_committed_polls.extend(observations.committed_polls);
@@ -1024,8 +1056,12 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
                     |_, image| crate::si::gate_pif_execution(image),
                     &mut apply_pi_static_mirror,
                 )
-                .unwrap_or_else(|error| panic!("device clock advance failed: {error}"))
+                .map_err(|error| format!("device clock advance failed: {error}"))
         };
+        let notifications = notifications?;
+        if let Some(message) = raw_pif_fault {
+            return Err(message);
+        }
 
         raw_save_operations.extend(fabric.pi_dma_mut().take_save_operations());
         host.save_operations.extend(raw_save_operations);
@@ -1237,8 +1273,17 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
                 }
             }
         }
-        (events, overlays, raw_committed_polls)
+        Ok((events, overlays, raw_committed_polls))
     });
+    let (events, overlays, committed_polls) = match host_advance {
+        Ok(result) => result,
+        Err(message) => {
+            return Err(crate::guest_crash::raise_or_return_fault(
+                "advance_virtual_time",
+                message,
+            ));
+        }
+    };
 
     #[cfg(feature = "recomp-rs")]
     crate::recompiled::process_live_executable_writes_from_host();
@@ -1378,7 +1423,8 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
             }
         }
     }
-    committed_vi_ticks
+    crate::guest_crash::ensure_running()?;
+    Ok(committed_vi_ticks)
 }
 
 // ---------------------------------------------------------------------

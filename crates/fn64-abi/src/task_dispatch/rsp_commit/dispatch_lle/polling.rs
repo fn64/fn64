@@ -134,17 +134,18 @@ pub(crate) fn rsp_wait_deadline() -> Option<u64> {
 /// after every device event of the same cycle, so a transfer landing now is
 /// visible to it. On the block clock, a clock that moved past several slices at
 /// once runs them all; the issue clock stops at each.
-pub(crate) fn advance_due_rsp_waits() {
+pub(crate) fn try_advance_due_rsp_waits() -> Result<(), crate::GuestCrashReport> {
     if crate::pi::issue_clock() {
-        advance_lle_poll();
+        try_advance_lle_poll()?;
         if next_hle_chunk_at().is_some_and(|at| at <= crate::sim_time()) {
             step_hle_render_chunk();
         }
-        return;
+        return Ok(());
     }
     while paced_rsp_deadline().is_some_and(|at| at <= crate::sim_time()) {
-        advance_lle_poll();
+        try_advance_lle_poll()?;
     }
+    Ok(())
 }
 
 /// Which suspended wait holds the retained RSP interpreter phase, for
@@ -264,7 +265,12 @@ fn sees_new_status(task: &PollingTask) -> bool {
     looks && crate::pi::live_sp_status() != task.state.architectural_state().sp_status()
 }
 
+#[cfg(test)]
 pub(crate) fn advance_lle_poll() {
+    crate::guest_crash::panic_on_crash(try_advance_lle_poll());
+}
+
+pub(crate) fn try_advance_lle_poll() -> Result<(), crate::GuestCrashReport> {
     // Returning to the CPU lets it set SIG0 or patch the buffer that
     // the next read DMA will fetch. Only the microcode can acknowledge
     // that signal or execute BREAK. The SP token stays busy throughout.
@@ -274,8 +280,9 @@ pub(crate) fn advance_lle_poll() {
     if let Some(task) =
         take_poll_if(|task| wakes(task) || crate::sim_time() >= task.next_poll)
     {
-        resume(task);
+        resume(task)?;
     }
+    Ok(())
 }
 
 /// The CPU wrote an SP register: on the issue clock a polling RSP phase sees the
@@ -288,11 +295,13 @@ pub(crate) fn wake_rsp_poll_on_cpu_write() {
         (counted || crate::pi::issue_clock()) && wakes(task)
     };
     if let Some(task) = take_poll_if(sees) {
-        resume(task);
+        if let Err(report) = resume(task) {
+            let _ = crate::guest_crash::park_or_return_fault(report);
+        }
     }
 }
 
-fn resume(mut task: Box<PollingTask>) {
+fn resume(mut task: Box<PollingTask>) -> Result<(), crate::GuestCrashReport> {
     catch_up(&mut task, now());
     let addr = match task.owner {
         RspInterpreterOwner::Task { offset, .. } => Some(RdramAddr::from_offset(offset)),
@@ -312,21 +321,33 @@ fn resume(mut task: Box<PollingTask>) {
             task.observation.take(),
             Segment::Resume(task),
         )
+    }?;
+    let Some(mut result) = result else {
+        return Ok(());
     };
-    let Some(mut result) = result else { return };
     let plan = if addr.is_none() {
         result.raw_completion_plan("resumed raw RSP")
     } else {
         result.completion_plan("resumed RSP")
     };
-    crate::pi::publish_live_sp_signals(result.rsp_cycles, &result.signal_writes)
-        .unwrap_or_else(|error| panic!("resumed RSP signals: {error}"));
-    crate::pi::finish_live_rcp_task(plan, result.rsp_cycles)
-        .unwrap_or_else(|error| panic!("resumed RSP completion: {error}"));
+    if let Err(error) = crate::pi::publish_live_sp_signals(result.rsp_cycles, &result.signal_writes)
+    {
+        return Err(crate::guest_crash::raise_or_return_fault(
+            "resumed_rsp",
+            format!("resumed RSP signals: {error}"),
+        ));
+    }
+    if let Err(error) = crate::pi::finish_live_rcp_task(plan, result.rsp_cycles) {
+        return Err(crate::guest_crash::raise_or_return_fault(
+            "resumed_rsp",
+            format!("resumed RSP completion: {error}"),
+        ));
+    }
     if let Some(batch) = result.pending_raw_dpc_task_batch.take() {
         schedule_raw_dpc_task_batch(batch, result.rsp_cycles);
     }
     if let Some(addr) = addr {
         retire_rsp_task_lineage_after_synchronous_result(addr, "resumed RSP");
     }
+    Ok(())
 }

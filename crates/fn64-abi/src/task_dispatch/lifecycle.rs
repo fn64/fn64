@@ -1278,8 +1278,13 @@ pub(crate) fn retain_running_hle_continuation(
 ///
 /// Block clock only. The issue clock runs each chunk at its own deadline.
 pub(crate) fn advance_hle_render_task() {
-    advance_lle_poll();
+    crate::guest_crash::panic_on_crash(try_advance_hle_render_task());
+}
+
+pub(crate) fn try_advance_hle_render_task() -> Result<(), crate::GuestCrashReport> {
+    try_advance_lle_poll()?;
     step_hle_render_chunk();
+    Ok(())
 }
 
 /// When the running HLE task's next chunk starts, on the issue clock.

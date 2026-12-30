@@ -263,6 +263,13 @@ pub trait SaveStorage {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+
+    /// Last latched host I/O error observed during live read/write operations,
+    /// if any. Calling [`Self::flush`] retries durability and surfaces any
+    /// remaining error to the host shell.
+    fn last_io_error(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// In-memory `SaveStorage` -- what this crate's own tests use, and a valid
@@ -330,6 +337,8 @@ impl SaveStorage for InMemorySaveStorage {
 pub struct FileSaveStorage {
     file: std::fs::File,
     len: usize,
+    cache: Vec<u8>,
+    last_io_error: Option<String>,
 }
 
 impl FileSaveStorage {
@@ -349,8 +358,8 @@ impl FileSaveStorage {
             .open(path)
         {
             Ok(mut file) => {
+                let pad = vec![0xFFu8; len];
                 let init_result = (|| -> std::io::Result<()> {
-                    let pad = vec![0xFFu8; len];
                     file.write_all(&pad)?;
                     file.flush()?;
                     file.sync_data()?;
@@ -366,10 +375,15 @@ impl FileSaveStorage {
                         let _ = dir.sync_all();
                     }
                 }
-                Ok(FileSaveStorage { file, len })
+                Ok(FileSaveStorage {
+                    file,
+                    len,
+                    cache: pad,
+                    last_io_error: None,
+                })
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                let file = std::fs::OpenOptions::new()
+                let mut file = std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
                     .open(path)?;
@@ -384,7 +398,15 @@ impl FileSaveStorage {
                         ),
                     ));
                 }
-                Ok(FileSaveStorage { file, len })
+                let mut cache = vec![0xFFu8; len];
+                file.seek(SeekFrom::Start(0))?;
+                file.read_exact(&mut cache)?;
+                Ok(FileSaveStorage {
+                    file,
+                    len,
+                    cache,
+                    last_io_error: None,
+                })
             }
             Err(err) => Err(err),
         }
@@ -392,6 +414,14 @@ impl FileSaveStorage {
 
     pub fn open_for_device(path: &std::path::Path, ty: SaveType) -> std::io::Result<Self> {
         Self::open(path, ty.byte_len())
+    }
+
+    fn latch_io_error(&mut self, operation: &str, err: std::io::Error) {
+        let message = format!("FileSaveStorage::{operation}: {err}");
+        if self.last_io_error.is_none() {
+            let _ = writeln!(std::io::stderr().lock(), "[fn64-runtime] ERROR: {message}");
+        }
+        self.last_io_error = Some(message);
     }
 }
 
@@ -402,43 +432,60 @@ impl SaveStorage for FileSaveStorage {
 
     fn read_into(&mut self, offset: usize, buf: &mut [u8]) {
         assert!(
-            offset + buf.len() <= self.len,
+            offset.checked_add(buf.len()).is_some_and(|end| end <= self.len),
             "FileSaveStorage::read_into: range {offset:#x}..{:#x} exceeds device length {:#x}",
-            offset + buf.len(),
+            offset.saturating_add(buf.len()),
             self.len
         );
-        self.file
-            .seek(SeekFrom::Start(offset as u64))
-            .expect("FileSaveStorage::read_into: seek failed -- save file I/O error");
-        self.file
-            .read_exact(buf)
-            .expect("FileSaveStorage::read_into: read failed -- save file I/O error");
+        let end = offset + buf.len();
+        if self.last_io_error.is_none() {
+            match self
+                .file
+                .seek(SeekFrom::Start(offset as u64))
+                .and_then(|_| self.file.read_exact(buf))
+            {
+                Ok(()) => {
+                    self.cache[offset..end].copy_from_slice(buf);
+                    return;
+                }
+                Err(err) => self.latch_io_error("read_into", err),
+            }
+        }
+        buf.copy_from_slice(&self.cache[offset..end]);
     }
 
     fn write_from(&mut self, offset: usize, data: &[u8]) {
         assert!(
-            offset + data.len() <= self.len,
+            offset.checked_add(data.len()).is_some_and(|end| end <= self.len),
             "FileSaveStorage::write_from: range {offset:#x}..{:#x} exceeds device length {:#x}",
-            offset + data.len(),
+            offset.saturating_add(data.len()),
             self.len
         );
-        self.file
+        let end = offset + data.len();
+        self.cache[offset..end].copy_from_slice(data);
+        let write_res = self
+            .file
             .seek(SeekFrom::Start(offset as u64))
-            .expect("FileSaveStorage::write_from: seek failed -- save file I/O error");
-        self.file
-            .write_all(data)
-            .expect("FileSaveStorage::write_from: write failed -- save file I/O error");
-        // Explicit flush -- see struct doc comment: once the device model
-        // commits a write, it must be durable rather than merely buffered in
-        // the host's page cache.
-        self.file
-            .flush()
-            .expect("FileSaveStorage::write_from: flush failed -- save file I/O error");
+            .and_then(|_| self.file.write_all(data))
+            .and_then(|_| self.file.flush());
+        if let Err(err) = write_res {
+            self.latch_io_error("write_from", err);
+        }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        if self.last_io_error.is_some() {
+            self.file.seek(SeekFrom::Start(0))?;
+            self.file.write_all(&self.cache)?;
+        }
         self.file.flush()?;
-        self.file.sync_data()
+        self.file.sync_data()?;
+        self.last_io_error = None;
+        Ok(())
+    }
+
+    fn last_io_error(&self) -> Option<&str> {
+        self.last_io_error.as_deref()
     }
 }
 
@@ -793,6 +840,38 @@ mod tests {
                 "opening as {mismatched:?} must preserve existing 4K EEPROM save verbatim"
             );
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn file_backed_storage_latches_live_io_errors_instead_of_panicking() {
+        let dir = std::env::temp_dir().join(format!(
+            "fn64_latched_io_error_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("readonly_backing.sav");
+        // Seed a valid save file, then open read-only to force write_all failure.
+        let _seed = FileSaveStorage::open_for_device(&path, SaveType::Eeprom4k).unwrap();
+        let ro_file = std::fs::File::open(&path).unwrap();
+        let mut storage = FileSaveStorage {
+            file: ro_file,
+            len: SaveType::Eeprom4k.byte_len(),
+            cache: vec![0xFF; SaveType::Eeprom4k.byte_len()],
+            last_io_error: None,
+        };
+        // Writing to a read-only descriptor must NOT panic; it keeps in-memory
+        // coherence, latches the error, and reports it on flush().
+        storage.write_from(0, &[0x12, 0x34, 0x56, 0x78]);
+        assert!(storage.last_io_error().is_some());
+        let mut readback = [0u8; 4];
+        storage.read_into(0, &mut readback);
+        assert_eq!(readback, [0x12, 0x34, 0x56, 0x78]);
+        assert!(storage.flush().is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 

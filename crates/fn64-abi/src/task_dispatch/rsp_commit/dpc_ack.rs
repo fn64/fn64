@@ -316,7 +316,7 @@ impl Drop for LiveDpcTransaction {
         let Some(token) = self.token.take() else {
             return;
         };
-        if !std::thread::panicking() {
+        if !std::thread::panicking() && crate::guest_crash::session_crash().is_none() {
             with_host(|host| host.device_fabric.cancel_dpc_submission(token))
                 .unwrap_or_else(|error| panic!("cancelling rejected DPC transaction: {error}"));
             return;

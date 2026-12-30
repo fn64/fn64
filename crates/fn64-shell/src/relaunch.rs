@@ -30,6 +30,9 @@ pub const NO_MOD_PROFILE_FLAG: &str = "--no-mod-profile";
 /// Internal receipt pin passed from the home window to the child process.
 pub const APPROVED_MOD_RECEIPT_FLAG: &str = "--approved-mod-receipt";
 
+/// Internal calm notice passed when returning cleanly from a stopped game to Home.
+pub const HOME_NOTICE_FLAG: &str = "--home-notice";
+
 /// Strip any `--memory-rules` argument (in either spelling) and ensure
 /// `--no-memory-rules` is present so `fn64.toml` rules cannot leak into this
 /// launch.
@@ -198,6 +201,7 @@ pub fn build_relaunch_argv(current_args: &[OsString], rom_override: Option<&Path
     }
     if let Some(rom) = rom_override {
         out = without_option(&out, "--home-action");
+        out = without_option(&out, HOME_NOTICE_FLAG);
         if rom_changed {
             out = without_option(&out, "--expected-rom-sha256");
         }
@@ -205,6 +209,80 @@ pub fn build_relaunch_argv(current_args: &[OsString], rom_override: Option<&Path
         out.push(rom.as_os_str().to_os_string());
     }
     out
+}
+
+/// Construct the argv list for returning cleanly from a running game to Home,
+/// stripping game/match flags while preserving profile, config, and renderer
+/// flags, and optionally attaching a calm `--home-notice` banner.
+pub fn build_return_to_home_argv(
+    current_args: &[OsString],
+    notice: Option<&str>,
+) -> Vec<OsString> {
+    let normalized = crate::cli::normalize_rom_argv(current_args.to_vec());
+    let mut argv = normalized;
+    for opt in [
+        "--rom",
+        "--expected-rom-sha256",
+        "--patch",
+        "--memory-rules",
+        "--mod-profile",
+        APPROVED_MOD_RECEIPT_FLAG,
+        "--home-action",
+        HOME_NOTICE_FLAG,
+        "--player-id",
+        "--room-invite",
+        "--room-link",
+        "--boot-context",
+        "--netplay-role",
+        "--netplay-bind",
+        "--netplay-peer",
+        "--netplay-session",
+        "--netplay-delay",
+        "--netplay-ports",
+        "--netplay-soak-fields",
+    ] {
+        argv = without_option(&argv, opt);
+    }
+    argv.retain(|arg| {
+        !matches!(
+            arg.to_str(),
+            Some(
+                PLAYERS_GAME_FLAG
+                    | NO_BUILD_FIRST_FLAG
+                    | NO_PATCH_FLAG
+                    | NO_MEMORY_RULES_FLAG
+                    | NO_MOD_PROFILE_FLAG
+                    | "--build-first"
+                    | "--no-native"
+                    | "--no-launcher"
+                    | "--standalone"
+                    | "--finish-native-build"
+                    | "--trial-start"
+            )
+        ) && !crate::cli::is_room_deep_link_arg(arg)
+    });
+    if let Some(text) = notice.map(str::trim).filter(|text| !text.is_empty()) {
+        argv.push(OsString::from(HOME_NOTICE_FLAG));
+        argv.push(OsString::from(text));
+    }
+    argv
+}
+
+/// Relaunch into the Home window with an optional calm notice banner.
+pub fn return_to_home(notice: Option<&str>) -> io::Error {
+    match std::env::current_exe() {
+        Ok(exe) => {
+            let current_args: Vec<OsString> = std::env::args_os().collect();
+            let mut argv = build_return_to_home_argv(&current_args, notice);
+            if argv.is_empty() {
+                argv.push(exe.as_os_str().to_os_string());
+            } else {
+                argv[0] = exe.as_os_str().to_os_string();
+            }
+            exec_args(&exe, argv)
+        }
+        Err(error) => error,
+    }
 }
 
 /// `args` without `option` and its value, in either spelling.
@@ -984,5 +1062,44 @@ mod tests {
             assert_eq!(parsed.room_invite, None);
             assert_eq!(parsed.profile_dir.as_deref(), Some(Path::new("/tmp/p")));
         }
+    }
+
+    #[test]
+    fn return_to_home_argv_strips_game_flags_preserves_profile_and_carries_notice() {
+        use clap::Parser as _;
+        let notice = "Demo stopped unexpectedly and returned to Home. Your library and saves are intact. (raw_mmio_read)";
+        let raw = os(&[
+            "/app/fn64",
+            "--profile-dir",
+            "/tmp/profile",
+            "--rom",
+            "/games/demo.z64",
+            "--expected-rom-sha256",
+            "0123456789abcdef",
+            "--players-game",
+            "--no-build-first",
+            "--home-action",
+            "quick-launch",
+            "--player-id",
+            "player-1",
+            "--patch",
+            "/patches/mod.bps",
+        ]);
+        let argv = build_return_to_home_argv(&raw, Some(notice));
+        let parsed = crate::cli::Cli::parse_from(&argv);
+        assert_eq!(parsed.rom, None);
+        assert_eq!(parsed.expected_rom_sha256, None);
+        assert!(!parsed.players_game);
+        assert_eq!(parsed.home_action, None);
+        assert_eq!(parsed.player_id, None);
+        assert_eq!(parsed.patch, None);
+        assert_eq!(parsed.profile_dir.as_deref(), Some(Path::new("/tmp/profile")));
+        assert_eq!(parsed.home_notice.as_deref(), Some(notice));
+
+        // Launching a new game from Home strips the previous --home-notice.
+        let next_game = build_relaunch_argv(&argv, Some(Path::new("/games/other.z64")));
+        let parsed_next = crate::cli::Cli::parse_from(&next_game);
+        assert_eq!(parsed_next.rom.as_deref(), Some(Path::new("/games/other.z64")));
+        assert_eq!(parsed_next.home_notice, None);
     }
 }

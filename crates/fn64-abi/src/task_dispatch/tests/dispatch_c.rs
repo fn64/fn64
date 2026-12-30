@@ -3721,7 +3721,8 @@ fn task_batch_executes_ring_wrapped_texrect_and_advances_dpc_registers_to_post_w
         fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(seg1_start, seg1_end, part1),
     ]);
     let dispatch =
-        dispatch_raw_dpc_task_batch_via_session(rdram.as_mut_ptr(), runs, &history, None);
+        dispatch_raw_dpc_task_batch_via_session(rdram.as_mut_ptr(), runs, &history, None)
+            .expect("valid wrapped raw-DPC task batch must succeed");
     let (full_sync, observations) = match dispatch {
         RawDpcTaskBatchDispatch::Complete(sync, obs, _, _) => (sync, obs),
         RawDpcTaskBatchDispatch::Pending(pending) => {

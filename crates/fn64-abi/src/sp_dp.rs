@@ -98,10 +98,18 @@ pub unsafe extern "C" fn osDpSetNextBuffer_recomp(rdram: *mut u8, ctx: *mut Reco
                 ctx.r2 = u64::MAX;
                 return;
             }
-            Err(error) => panic!("osDpSetNextBuffer_recomp: {error}"),
+            Err(error) => crate::guest_crash::raise_guest_fault(
+                "osDpSetNextBuffer_recomp",
+                format!("osDpSetNextBuffer_recomp: {error}"),
+            ),
         };
         if let Some(submission) = submission {
-            unsafe { crate::task_dispatch::dispatch_dpc_submission(rdram, submission, Vec::new()) };
+            if let Err(report) = unsafe {
+                crate::task_dispatch::try_dispatch_dpc_submission(rdram, submission, Vec::new())
+            } {
+                let _ = crate::guest_crash::park_or_return_fault(report);
+                return;
+            }
         }
         ctx.r2 = 0;
     })

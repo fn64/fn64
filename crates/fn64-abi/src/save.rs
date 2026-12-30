@@ -1044,25 +1044,8 @@ fn require_flash_initialized(shim: &str) {
     }
 }
 
-fn flash_guest_span(shim: &str, raw: u64, len: usize) -> RdramAddr {
-    let vram = raw as u32;
-    assert!(
-        (0x8000_0000..0xC000_0000).contains(&vram)
-            && (raw == u64::from(vram) || raw == vram as i32 as u64),
-        "{shim}: guest address {raw:#018x} is outside KSEG0/KSEG1"
-    );
-    let physical = (vram & 0x1fff_ffff) as usize;
-    let registered_len = with_host(|host| host.runtime_rdram_len);
-    let limit = if registered_len == 0 {
-        fn64_runtime::rdram::DEFAULT_RDRAM_SIZE
-    } else {
-        registered_len.min(fn64_runtime::rdram::DEFAULT_RDRAM_SIZE)
-    };
-    assert!(
-        physical < limit && len <= limit - physical,
-        "{shim}: guest buffer {vram:#010x} ({len} bytes) exceeds RDRAM"
-    );
-    RdramAddr::from_gpr(raw)
+fn flash_guest_span(shim: &'static str, raw: u64, len: usize) -> RdramAddr {
+    crate::checked_guest_rdram_span(shim, raw, len)
 }
 
 fn post_flash_completion(queue: u32) {
@@ -1163,7 +1146,7 @@ fn flash_sector(page: u32) -> Option<FlashOperation> {
     })
 }
 
-fn flash_handle_base(shim: &str, handle: u32, cart_handle: Option<u32>) -> RdramAddr {
+fn flash_handle_base(shim: &'static str, handle: u32, cart_handle: Option<u32>) -> RdramAddr {
     // Public libultra <PR/os.h>, o32: 20-byte prefix including speed, followed
     // by __OSTranxInfo (24 bytes of fields and two 36-byte __OSBlockInfo records).
     const HANDLE_LEN: usize = 20 + 24 + 2 * 36;

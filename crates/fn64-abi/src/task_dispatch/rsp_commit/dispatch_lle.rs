@@ -59,10 +59,12 @@ mod polling;
 use fn64_audio::rsp::{interpreter::RspSliceWait, rsp_cycles_to_master};
 use polling::{CountedWait, PollingTask, RspWait};
 pub(crate) use polling::{
-    abandon_lle_poll, advance_due_rsp_waits, advance_lle_poll, cancel_lle_poll_on_cpu_halt,
-    lle_poll_pending, rsp_wait_deadline, take_poll_observation, wake_rsp_poll_on_cpu_write,
-    with_suspended_rsp, SuspendedRspWait,
+    abandon_lle_poll, cancel_lle_poll_on_cpu_halt, lle_poll_pending, rsp_wait_deadline,
+    take_poll_observation, try_advance_due_rsp_waits, try_advance_lle_poll,
+    wake_rsp_poll_on_cpu_write, with_suspended_rsp, SuspendedRspWait,
 };
+#[cfg(test)]
+pub(crate) use polling::advance_lle_poll;
 #[cfg(feature = "recomp-rs")]
 pub(crate) use polling::{load_lle_poll, save_lle_poll, SavedPollingTask};
 
@@ -86,7 +88,7 @@ pub(crate) unsafe fn dispatch_lle_task(
     authoritative_family: Option<fn64_render::UcodeId>,
     guest_task_observation: Option<crate::render_observation::PendingGuestTaskObservation>,
 ) -> LleTaskResult {
-    unsafe {
+    let result = unsafe {
         run_segment(
             rdram,
             task_addr,
@@ -97,8 +99,16 @@ pub(crate) unsafe fn dispatch_lle_task(
             guest_task_observation,
             Segment::Atomic,
         )
+    };
+    match result {
+        Ok(Some(res)) => res,
+        // host-invariant: Segment::Atomic never suspends to PollingTask
+        Ok(None) => panic!("atomic RSP dispatch cannot suspend"),
+        Err(report) => {
+            let _ = crate::guest_crash::park_or_return_fault(report.clone());
+            crate::guest_crash::panic_on_crash(Err(report))
+        }
     }
-    .expect("atomic RSP dispatch cannot suspend")
 }
 
 pub(crate) unsafe fn start_pollable_lle(
@@ -110,7 +120,7 @@ pub(crate) unsafe fn start_pollable_lle(
     authoritative_family: Option<fn64_render::UcodeId>,
     guest_task_observation: Option<crate::render_observation::PendingGuestTaskObservation>,
 ) -> Option<LleTaskResult> {
-    unsafe {
+    match unsafe {
         run_segment(
             rdram,
             task_addr,
@@ -121,6 +131,12 @@ pub(crate) unsafe fn start_pollable_lle(
             guest_task_observation,
             Segment::Start(loader_cycles),
         )
+    } {
+        Ok(res) => res,
+        Err(report) => {
+            let _ = crate::guest_crash::park_or_return_fault(report.clone());
+            crate::guest_crash::panic_on_crash(Err(report))
+        }
     }
 }
 
@@ -135,7 +151,7 @@ unsafe fn run_segment(
     authoritative_family: Option<fn64_render::UcodeId>,
     mut guest_task_observation: Option<crate::render_observation::PendingGuestTaskObservation>,
     segment: Segment,
-) -> Option<LleTaskResult> {
+) -> Result<Option<LleTaskResult>, crate::GuestCrashReport> {
     const CHUNK_STEPS: u64 = 1 << 20;
     const MAX_TASK_STEPS: u64 = 1 << 26;
     /// How far a paced audio task may read RDRAM ahead of the master clock.
@@ -642,7 +658,7 @@ unsafe fn run_segment(
                     gfx_started,
                     &mut raw_rdp_ns,
                 )
-            };
+            }?;
             if let Some(mut pending) = settled.pending_raw_dpc_task_batch {
                 let mut dpc = settled.dpc_observations;
                 dpc.append(&mut pending.observations);
@@ -651,9 +667,12 @@ unsafe fn run_segment(
             } else {
                 record_rsp_rdp_observations(settled.dpc_observations);
                 if settled.dp_full_sync == fn64_render::DpFullSyncStatus::Reached {
-                    crate::pi::start_live_dp_full_sync().unwrap_or_else(|error| {
-                        panic!("suspended RSP DPC FullSync completion: {error}")
-                    });
+                    if let Err(error) = crate::pi::start_live_dp_full_sync() {
+                        return Err(crate::guest_crash::raise_or_return_fault(
+                            "dispatch_lle",
+                            format!("suspended RSP DPC FullSync completion: {error}"),
+                        ));
+                    }
                 }
             }
             let live_dpc_status = with_host(|host| host.device_fabric.snapshot().dpc_status);
@@ -696,7 +715,7 @@ unsafe fn run_segment(
             rsp_execution_ns,
             raw_rdp_ns,
         );
-        return None;
+        return Ok(None);
     }
 
     let mut observations = Vec::new();
@@ -784,7 +803,7 @@ unsafe fn run_segment(
             gfx_started,
             &mut raw_rdp_ns,
         )
-    };
+    }?;
     let dp_full_sync = settled.dp_full_sync;
     let dpc_observations = settled.dpc_observations;
     let mut pending_raw_dpc_task_batch = settled.pending_raw_dpc_task_batch;
@@ -830,7 +849,7 @@ unsafe fn run_segment(
         raw_rdp_ns,
     );
 
-    Some(LleTaskResult {
+    Ok(Some(LleTaskResult {
         steps: total_steps.max(1),
         rsp_cycles: total_rsp_cycles.max(1),
         signal_writes,
@@ -838,7 +857,7 @@ unsafe fn run_segment(
         stop,
         dp_full_sync,
         pending_raw_dpc_task_batch,
-    })
+    }))
 }
 
 fn resolve_graphics_microcode_recognitions(
@@ -915,7 +934,7 @@ unsafe fn settle_rsp_dp_submissions(
     guest_task_outcome: crate::GuestTaskOutcome,
     gfx_started: Option<std::time::Instant>,
     raw_rdp_ns: &mut u64,
-) -> SettledRspDpSubmissions {
+) -> Result<SettledRspDpSubmissions, crate::GuestCrashReport> {
     let coalesced_dp_runs = coalesce_dp_submissions(dp_submissions);
     maybe_report_rsp_dpc_task_shape(task_addr, raw_dp_submission_count, &coalesced_dp_runs);
     let mut dp_full_sync = fn64_render::DpFullSyncStatus::NotReached;
@@ -977,7 +996,7 @@ unsafe fn settle_rsp_dp_submissions(
             guest_task_observation
                 .take()
                 .map(|observation| (observation, guest_task_outcome)),
-        );
+        )?;
         if let Some(started) = started {
             *raw_rdp_ns = raw_rdp_ns.saturating_add(started.elapsed().as_nanos() as u64);
         }
@@ -1000,8 +1019,15 @@ unsafe fn settle_rsp_dp_submissions(
             }
         }
     } else if RAW_DPC_SESSION.with(|cell| cell.borrow().is_some()) {
-        let closed_streams = assemble_closed_dp_streams(coalesced_dp_runs)
-            .unwrap_or_else(|incomplete| panic!("{incomplete}"));
+        let closed_streams = match assemble_closed_dp_streams(coalesced_dp_runs) {
+            Ok(streams) => streams,
+            Err(incomplete) => {
+                return Err(crate::guest_crash::raise_or_return_fault(
+                    "dispatch_lle",
+                    incomplete.to_string(),
+                ));
+            }
+        };
         task_work = TaskWork::begin();
         for stream in closed_streams {
             if let Some(limit) = trace_limit {
@@ -1016,7 +1042,7 @@ unsafe fn settle_rsp_dp_submissions(
                 }
             }
             let (start, end) = stream.final_segment_range();
-            let submission = if stream.segments.len() == 1 {
+            let submission_result = if stream.segments.len() == 1 {
                 with_host(|host| {
                     host.device_fabric
                         .request_dpc_submission(stream.dpc_source(), start, end)
@@ -1030,8 +1056,16 @@ unsafe fn settle_rsp_dp_submissions(
                     host.device_fabric
                         .activate_reserved_dpc_submission(&mut reservation)
                 })
-            }
-            .unwrap_or_else(|error| panic!("RSP DPC submission rejected: {error}"));
+            };
+            let submission = match submission_result {
+                Ok(submission) => submission,
+                Err(error) => {
+                    return Err(crate::guest_crash::raise_or_return_fault(
+                        "dispatch_lle",
+                        format!("RSP DPC submission rejected: {error}"),
+                    ));
+                }
+            };
             let Some(submission) = submission else {
                 continue;
             };
@@ -1051,7 +1085,7 @@ unsafe fn settle_rsp_dp_submissions(
                 transaction,
                 ack,
                 deferred_dpc_history,
-            );
+            )?;
             if let Some(started) = rdp_started {
                 *raw_rdp_ns = raw_rdp_ns.saturating_add(started.elapsed().as_nanos() as u64);
             }
@@ -1081,11 +1115,18 @@ unsafe fn settle_rsp_dp_submissions(
             } else {
                 fn64_runtime::DpcSubmissionSource::Rdram
             };
-            let submission = with_host(|host| {
+            let submission = match with_host(|host| {
                 host.device_fabric
                     .request_dpc_submission(source, start, end)
-            })
-            .unwrap_or_else(|error| panic!("RSP DPC submission rejected: {error}"));
+            }) {
+                Ok(submission) => submission,
+                Err(error) => {
+                    return Err(crate::guest_crash::raise_or_return_fault(
+                        "dispatch_lle",
+                        format!("RSP DPC submission rejected: {error}"),
+                    ));
+                }
+            };
             let Some(submission) = submission else {
                 continue;
             };
@@ -1143,12 +1184,12 @@ unsafe fn settle_rsp_dp_submissions(
         );
     }
 
-    SettledRspDpSubmissions {
+    Ok(SettledRspDpSubmissions {
         dp_full_sync,
         dpc_observations,
         pending_raw_dpc_task_batch,
         completed_guest_task_observation,
-    }
+    })
 }
 
 /// Execute the admitted rspboot until control first reaches bytes loaded by

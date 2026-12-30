@@ -90,10 +90,7 @@ pub(crate) fn reset_for_session() {
     LAST_PANIC_SITE.with(|site| site.borrow_mut().take());
 }
 
-/// Record a non-coroutine host-side fatal fault (such as a trapped WASM
-/// extension event) into `SESSION_CRASH` so no subsequent step or virtual-time
-/// advance can resume the guest with a silently disabled module.
-pub(crate) fn record_session_fault(export: &'static str, message: String) {
+fn build_direct_report(export: &'static str, message: String) -> GuestCrashReport {
     let (device_time, vi_field) = crate::HOST
         .try_with(|host| {
             host.try_borrow()
@@ -103,7 +100,7 @@ pub(crate) fn record_session_fault(export: &'static str, message: String) {
         .ok()
         .flatten()
         .map_or((None, None), |(time, field)| (Some(time), Some(field)));
-    let report = GuestCrashReport {
+    GuestCrashReport {
         export,
         message,
         location: None,
@@ -114,14 +111,112 @@ pub(crate) fn record_session_fault(export: &'static str, message: String) {
             .flatten(),
         device_time,
         vi_field,
-    };
+    }
+}
+
+fn mark_executor_host_fault() {
+    let _ = crate::EXECUTOR.try_with(|exec| {
+        exec.with(|slot| {
+            if let crate::ExecutorSlot::Active(exec) = slot {
+                exec.mark_host_fault();
+            }
+        });
+    });
+}
+
+fn latch_report(report: GuestCrashReport) -> GuestCrashReport {
+    let mut latched = report.clone();
     let _ = SESSION_CRASH.try_with(|slot| {
         if let Ok(mut slot) = slot.try_borrow_mut() {
-            if slot.is_none() {
+            if let Some(existing) = slot.as_ref() {
+                latched = existing.clone();
+            } else {
                 *slot = Some(report);
             }
         }
     });
+    latched
+}
+
+/// Record a non-coroutine host-side fatal fault (such as a trapped WASM
+/// extension event or a recoverable device/RDP error) into `SESSION_CRASH` so
+/// no subsequent step or virtual-time advance can resume the guest.
+pub(crate) fn record_session_fault(export: &'static str, message: String) {
+    let _ = record_host_fault(export, message);
+}
+
+/// Record a host-side recoverable guest fault, freeze the executor against
+/// further guest scheduling, log the report loudly to stderr, and return the
+/// latched [`GuestCrashReport`] for propagation to `try_*` callers.
+#[cold]
+#[inline(never)]
+pub(crate) fn record_host_fault(export: &'static str, message: String) -> GuestCrashReport {
+    let report = build_direct_report(export, message);
+    let _ = writeln!(std::io::stderr().lock(), "[fn64-abi] {report}");
+    let latched = latch_report(report);
+    #[cfg(feature = "recomp-rs")]
+    crate::recompiled::clean_handoff::clear_all();
+    mark_executor_host_fault();
+    latched
+}
+
+/// Whether the current call is executing on a live guest coroutine stack.
+pub(crate) fn in_guest_coroutine() -> bool {
+    crate::ACTIVE_YIELDER
+        .try_with(std::cell::Cell::get)
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+/// Raise a typed recoverable guest fault without panicking when running on a
+/// guest coroutine stack.
+///
+/// Inside a guest coroutine (`ACTIVE_YIELDER` armed), callers must drop all
+/// `RefCell` borrows (`HOST`, `EXECUTOR`, `MMIO`, `RENDER_BACKEND`,
+/// `RAW_DPC_SESSION`) before calling this: it records [`GuestCrashReport`] and
+/// suspends directly with [`Yield::GuestCrashed`] (zero Rust panic, zero
+/// unwind). On the host thread without an active coroutine, it records the
+/// fault and panics loudly so legacy host callers and unit tests still observe
+/// the refusal.
+#[cold]
+#[inline(never)]
+pub(crate) fn raise_guest_fault(export: &'static str, message: String) -> ! {
+    if in_guest_coroutine() {
+        {
+            let report = build_direct_report(export, message);
+            let _ = writeln!(std::io::stderr().lock(), "[fn64-abi] {report}");
+            let _ = latch_report(report);
+            #[cfg(feature = "recomp-rs")]
+            crate::recompiled::clean_handoff::clear_all();
+        }
+        park_crashed_coroutine()
+    }
+    let report = record_host_fault(export, message);
+    panic!("{report}")
+}
+
+/// Park an active guest coroutine on an already-recorded fault, or return it
+/// as `Err(report)` when executing on the host thread (`try_*` callers).
+#[cold]
+#[inline(never)]
+pub(crate) fn park_or_return_fault(report: GuestCrashReport) -> Result<(), GuestCrashReport> {
+    if in_guest_coroutine() {
+        drop(report);
+        park_crashed_coroutine()
+    }
+    Err(report)
+}
+
+/// Record a fault and either park the active guest coroutine cleanly (when on
+/// a coroutine stack) or return `GuestCrashReport` to the host-thread caller.
+#[cold]
+#[inline(never)]
+pub(crate) fn raise_or_return_fault(export: &'static str, message: String) -> GuestCrashReport {
+    if in_guest_coroutine() {
+        raise_guest_fault(export, message)
+    }
+    record_host_fault(export, message)
 }
 
 /// Record panic locations and backtraces for [`GuestCrashReport`]. Opt-in:
@@ -154,7 +249,12 @@ pub fn install_crash_panic_hook() {
 pub(crate) fn guest_boundary<R>(export: &'static str, body: impl FnOnce() -> R) -> R {
     match catch_unwind(AssertUnwindSafe(body)) {
         Ok(value) => value,
-        Err(payload) => crash(export, payload),
+        Err(payload) => {
+            if fn64_runtime::is_coroutine_forced_unwind() {
+                std::panic::resume_unwind(payload);
+            }
+            crash(export, payload)
+        }
     }
 }
 

@@ -625,6 +625,8 @@ pub struct Cli {
     pub player_id: Option<String>,
     #[arg(long, hide = true, requires = "rom")]
     pub home_action: Option<HomeAction>,
+    #[arg(long, hide = true)]
+    pub home_notice: Option<String>,
 
     /// Print the fully resolved configuration as TOML and exit. Save the
     /// output as `fn64.toml` to make this run's settings the default.
@@ -1317,6 +1319,8 @@ pub struct Knobs {
     /// The player picked `rom` in the app; see [`Self::is_players_own_game`].
     pub players_game: bool,
     pub home_action: HomeAction,
+    /// Calm notice displayed in Home after returning cleanly from a stopped game.
+    pub home_notice: Option<String>,
     pub settings: bool,
     /// Content-free UI demo instead of a game boot.
     pub demo: bool,
@@ -1420,6 +1424,7 @@ impl PartialEq for Knobs {
             && self.trial_start == other.trial_start
             && self.players_game == other.players_game
             && self.home_action == other.home_action
+            && self.home_notice == other.home_notice
             && self.settings == other.settings
             && self.demo == other.demo
             && self.print_config == other.print_config
@@ -1789,6 +1794,7 @@ impl Default for Knobs {
             trial_start: false,
             players_game: false,
             home_action: HomeAction::ColdBoot,
+            home_notice: None,
             settings: false,
             demo: false,
             print_config: false,
@@ -2487,6 +2493,7 @@ impl Knobs {
             trial_start: cli.trial_start,
             players_game: cli.players_game || quick_launch == Some(true),
             home_action: cli.home_action.unwrap_or_default(),
+            home_notice: cli.home_notice,
             settings: cli.settings,
             demo: cli.demo,
             print_config: cli.print_config,

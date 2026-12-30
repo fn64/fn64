@@ -189,6 +189,9 @@ pub(super) struct ExitReport {
     /// on clean exit (warranting a background `RefreshObserved` build).
     #[cfg(not(fn64_game_linked))]
     pub observed_plan_updated: bool,
+    /// Recoverable guest fault that stopped the session cleanly without
+    /// panicking the host process, when any occurred.
+    pub guest_crash: Option<fn64_abi::GuestCrashReport>,
 }
 
 /// The window-owned settings of [`VideoConfig`] the emulation side reads.

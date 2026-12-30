@@ -32,7 +32,7 @@ fn set_result(ctx: &mut RecompContext, result: Result<(), u32>) {
 }
 
 unsafe fn read_logical<const N: usize>(storage: fn64_runtime::RdramPtr, raw: u64) -> [u8; N] {
-    let base = RdramAddr::from_gpr(raw);
+    let base = crate::checked_guest_rdram_span("pfs.read_logical", raw, N);
     std::array::from_fn(|index| unsafe {
         storage.read_u8(
             base.checked_add(u32::try_from(index).expect("PFS field length exceeds u32"))
@@ -42,7 +42,7 @@ unsafe fn read_logical<const N: usize>(storage: fn64_runtime::RdramPtr, raw: u64
 }
 
 unsafe fn copy_from_guest(storage: fn64_runtime::RdramPtr, raw: u64, len: usize) -> Vec<u8> {
-    let base = RdramAddr::from_gpr(raw);
+    let base = crate::checked_guest_rdram_span("pfs.copy_from_guest", raw, len);
     (0..len)
         .map(|index| unsafe {
             storage.read_u8(
@@ -54,7 +54,7 @@ unsafe fn copy_from_guest(storage: fn64_runtime::RdramPtr, raw: u64, len: usize)
 }
 
 unsafe fn copy_to_guest(storage: fn64_runtime::RdramPtr, raw: u64, bytes: &[u8]) {
-    let base = RdramAddr::from_gpr(raw);
+    let base = crate::checked_guest_rdram_span("pfs.copy_to_guest", raw, bytes.len());
     for (index, &byte) in bytes.iter().enumerate() {
         unsafe {
             storage.write_u8(
@@ -92,7 +92,7 @@ fn read_key(
 }
 
 fn pfs_channel(storage: fn64_runtime::RdramPtr, pfs_raw: u64) -> Result<usize, u32> {
-    let pfs = RdramAddr::from_gpr(pfs_raw);
+    let pfs = crate::checked_guest_rdram_span("pfs.channel", pfs_raw, 12);
     let status = unsafe { storage.read_u32(pfs) };
     if status & PFS_INITIALIZED == 0 {
         return Err(PFS_ERR_INVALID);
@@ -312,7 +312,7 @@ pub unsafe extern "C" fn osPfsInitPak_recomp(rdram: *mut u8, ctx: *mut RecompCon
         let result = with_controller_pak(channel, |pak| pak.check_and_repair());
         if result.is_ok() {
             let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-            let pfs = RdramAddr::from_gpr(ctx.r5);
+            let pfs = crate::checked_guest_rdram_span("osPfsInitPak_recomp", ctx.r5, 12);
             unsafe {
                 storage.write_u32(pfs, PFS_INITIALIZED);
                 storage.write_u32(
@@ -341,8 +341,11 @@ pub unsafe extern "C" fn osPfsFreeBlocks_recomp(rdram: *mut u8, ctx: *mut Recomp
         let ctx = unsafe { &mut *ctx };
         let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
         let result = pfs_channel(storage, ctx.r4).and_then(|channel| {
-            with_controller_pak(channel, |pak| pak.free_bytes()).map(|free| unsafe {
-                storage.write_u32(RdramAddr::from_gpr(ctx.r5), free as u32);
+            with_controller_pak(channel, |pak| pak.free_bytes()).map(|free| {
+                let out = crate::checked_guest_rdram_span("osPfsFreeBlocks_recomp", ctx.r5, 4);
+                unsafe {
+                    storage.write_u32(out, free as u32);
+                }
             })
         });
         set_result(ctx, result);
@@ -363,8 +366,11 @@ pub unsafe extern "C" fn osPfsAllocateFile_recomp(rdram: *mut u8, ctx: *mut Reco
         let file_no = unsafe { read_stack_word(rdram, ctx.r29, 0x18) } as u64;
         let key = read_key(storage, ctx.r5, ctx.r6, ctx.r7, ext_name);
         let result = pfs_channel(storage, ctx.r4).and_then(|channel| {
-            with_controller_pak(channel, |pak| pak.allocate(key, length)).map(|slot| unsafe {
-                storage.write_u32(RdramAddr::from_gpr(file_no), slot as u32);
+            with_controller_pak(channel, |pak| pak.allocate(key, length)).map(|slot| {
+                let out = crate::checked_guest_rdram_span("osPfsAllocateFile_recomp", file_no, 4);
+                unsafe {
+                    storage.write_u32(out, slot as u32);
+                }
             })
         });
         set_result(ctx, result);
@@ -401,8 +407,11 @@ pub unsafe extern "C" fn osPfsFindFile_recomp(rdram: *mut u8, ctx: *mut RecompCo
         let file_no = unsafe { read_stack_word(rdram, ctx.r29, 0x14) } as u64;
         let key = read_key(storage, ctx.r5, ctx.r6, ctx.r7, ext_name);
         let result = pfs_channel(storage, ctx.r4).and_then(|channel| {
-            with_controller_pak(channel, |pak| pak.find(key)).map(|slot| unsafe {
-                storage.write_u32(RdramAddr::from_gpr(file_no), slot as u32);
+            with_controller_pak(channel, |pak| pak.find(key)).map(|slot| {
+                let out = crate::checked_guest_rdram_span("osPfsFindFile_recomp", file_no, 4);
+                unsafe {
+                    storage.write_u32(out, slot as u32);
+                }
             })
         });
         set_result(ctx, result);
@@ -420,7 +429,7 @@ pub unsafe extern "C" fn osPfsFileState_recomp(rdram: *mut u8, ctx: *mut RecompC
         let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
         let result = pfs_channel(storage, ctx.r4).and_then(|channel| {
             with_controller_pak(channel, |pak| pak.state(ctx.r5 as usize)).map(|state| {
-                let out = RdramAddr::from_gpr(ctx.r6);
+                let out = crate::checked_guest_rdram_span("osPfsFileState_recomp", ctx.r6, 30);
                 unsafe {
                     storage.write_u32(out, state.file_size);
                     storage.write_u32(

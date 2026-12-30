@@ -49,10 +49,10 @@ pub(super) fn try_dispatch_raw_dpc_via_session(
         &fn64_audio::rsp::runtime::RspDeferredDpcHistory,
         &[CommandReadEpochBoundary],
     )>,
-) -> Option<(fn64_render::DpFullSyncStatus, RspRdpObservationKind)> {
+) -> Result<Option<(fn64_render::DpFullSyncStatus, RspRdpObservationKind)>, crate::GuestCrashReport> {
     let registered = RAW_DPC_SESSION.with(|cell| cell.borrow().is_some());
     if !registered {
-        return None;
+        return Ok(None);
     }
 
     // The live RDRAM allocation is the sole guest-read byte source for both
@@ -61,10 +61,17 @@ pub(super) fn try_dispatch_raw_dpc_via_session(
     // (`DmemRange`, the 4 KiB DMEM bank) inside `preflight_raw_dpc_capture`,
     // never through this `memory_layout`.
     let real = unsafe { renderer_rdram_slice(rdram) };
-    let memory_layout = fn64_render::ir::PhysicalMemoryLayout::try_new(
+    let memory_layout = match fn64_render::ir::PhysicalMemoryLayout::try_new(
         u32::try_from(real.len()).expect("registered RDRAM allocation fits a u32 byte length"),
-    )
-    .unwrap_or_else(|error| panic!("try_dispatch_raw_dpc_via_session: {error}"));
+    ) {
+        Ok(layout) => layout,
+        Err(error) => {
+            return Err(crate::guest_crash::raise_or_return_fault(
+                "try_dispatch_raw_dpc_via_session",
+                format!("try_dispatch_raw_dpc_via_session: {error}"),
+            ));
+        }
+    };
     // The `cmd_end` interrupt snapshot is a fixed `Clear`. That is exact, not
     // an assumption: the DP interrupt for a raw FullSync is raised inside
     // `DeviceFabric::advance_to`'s `DeviceEvent::Dp` arm, and device
@@ -103,20 +110,29 @@ pub(super) fn try_dispatch_raw_dpc_via_session(
     // parked in the fabric and never dispatched. So `Incomplete` here means
     // an assembler upstream broke its contract, and it stays a loud panic
     // rather than silently stranding a completed transaction.
-    let full_sync_sites = match fn64_render::count_raw_rdp_full_sync_sites(&observation_words)
-        .unwrap_or_else(|error| panic!("try_dispatch_raw_dpc_via_session: {error}"))
-    {
-        fn64_render::RawRdpScan::Complete(sites) => sites,
-        fn64_render::RawRdpScan::Incomplete {
+    let full_sync_sites = match fn64_render::count_raw_rdp_full_sync_sites(&observation_words) {
+        Ok(fn64_render::RawRdpScan::Complete(sites)) => sites,
+        Ok(fn64_render::RawRdpScan::Incomplete {
             command_start,
             bytes_required,
             bytes_available,
             ..
-        } => panic!(
-            "try_dispatch_raw_dpc_via_session: a dispatched stream ends inside the command at \
-             byte {command_start:#x} ({bytes_available} of {bytes_required} bytes present); \
-             incomplete tails must be parked by the fabric, never dispatched"
-        ),
+        }) => {
+            return Err(crate::guest_crash::raise_or_return_fault(
+                "try_dispatch_raw_dpc_via_session",
+                format!(
+                    "try_dispatch_raw_dpc_via_session: a dispatched stream ends inside the command at \
+                     byte {command_start:#x} ({bytes_available} of {bytes_required} bytes present); \
+                     incomplete tails must be parked by the fabric, never dispatched"
+                ),
+            ));
+        }
+        Err(error) => {
+            return Err(crate::guest_crash::raise_or_return_fault(
+                "try_dispatch_raw_dpc_via_session",
+                format!("try_dispatch_raw_dpc_via_session: {error}"),
+            ));
+        }
     };
     let capture = if wrapped {
         let lengths: Vec<usize> = source
@@ -134,13 +150,15 @@ pub(super) fn try_dispatch_raw_dpc_via_session(
         // closes it on the legacy path: a prior FullSync may still be
         // pending, and observing an occupied slot here rejects before the
         // backend or RDRAM is touched.
-        with_host(|host| {
+        if let Err(error) = with_host(|host| {
             host.device_fabric
                 .preflight_dp_full_sync(fn64_runtime::Cycles::new(1))
-        })
-        .unwrap_or_else(|error| {
-            panic!("try_dispatch_raw_dpc_via_session: DP FullSync completion: {error}")
-        });
+        }) {
+            return Err(crate::guest_crash::raise_or_return_fault(
+                "try_dispatch_raw_dpc_via_session",
+                format!("try_dispatch_raw_dpc_via_session: DP FullSync completion: {error}"),
+            ));
+        }
 
         // HONESTY BOUNDARY -- read this before changing either state below.
         //
@@ -202,8 +220,8 @@ pub(super) fn try_dispatch_raw_dpc_via_session(
         transaction,
         ack,
         temporal_guest_reads,
-    );
-    Some((full_sync, observation))
+    )?;
+    Ok(Some((full_sync, observation)))
 }
 
 pub(super) fn dispatch_closed_dp_stream_via_session(
@@ -212,7 +230,7 @@ pub(super) fn dispatch_closed_dp_stream_via_session(
     transaction: LiveDpcTransaction,
     ack: DpcAckGuard,
     deferred_dpc_history: &fn64_audio::rsp::runtime::RspDeferredDpcHistory,
-) -> (fn64_render::DpFullSyncStatus, Vec<RspRdpObservationKind>) {
+) -> Result<(fn64_render::DpFullSyncStatus, Vec<RspRdpObservationKind>), crate::GuestCrashReport> {
     let real = unsafe { renderer_rdram_slice(rdram) };
     let token = transaction
         .token
@@ -226,8 +244,8 @@ pub(super) fn dispatch_closed_dp_stream_via_session(
         transaction,
         ack,
         Some((deferred_dpc_history, &boundaries)),
-    );
-    (full_sync, observations)
+    )?;
+    Ok((full_sync, observations))
 }
 
 fn dispatch_owned_raw_dpc_capture_via_session(
@@ -240,9 +258,9 @@ fn dispatch_owned_raw_dpc_capture_via_session(
         &fn64_audio::rsp::runtime::RspDeferredDpcHistory,
         &[CommandReadEpochBoundary],
     )>,
-) -> fn64_render::DpFullSyncStatus {
+) -> Result<fn64_render::DpFullSyncStatus, crate::GuestCrashReport> {
     crate::session_phase_census::note_submission();
-    let planned =
+    let planned_result =
         crate::session_phase_census::timed(crate::session_phase_census::Phase::Plan, || {
             RENDER_BACKEND.with(|backend_cell| {
                 RAW_DPC_SESSION.with(|session_cell| {
@@ -255,13 +273,19 @@ fn dispatch_owned_raw_dpc_capture_via_session(
                         "try_dispatch_raw_dpc_via_session: session vanished under this borrow",
                     );
                     let request = session.plan_request(capture);
-                    backend
-                        .backend_mut("plan_raw_dpc")
-                        .plan_raw_dpc(request)
-                        .unwrap_or_else(|error| panic!("plan_raw_dpc: {error}"))
+                    backend.backend_mut("plan_raw_dpc").plan_raw_dpc(request)
                 })
             })
         });
+    let planned = match planned_result {
+        Ok(planned) => planned,
+        Err(error) => {
+            return Err(crate::guest_crash::raise_or_return_fault(
+                "plan_raw_dpc",
+                format!("plan_raw_dpc: {error}"),
+            ));
+        }
+    };
 
     if has_gpu_resident_ranges() {
         for read in planned.guest_read_plan().reads() {
@@ -322,30 +346,43 @@ fn dispatch_owned_raw_dpc_capture_via_session(
         )
     };
 
-    let bound = RAW_DPC_SESSION.with(|cell| {
+    let bound_result = RAW_DPC_SESSION.with(|cell| {
         let mut session = cell.borrow_mut();
         let session = session
             .as_mut()
             .expect("try_dispatch_raw_dpc_via_session: session vanished under this borrow");
         crate::session_phase_census::timed(crate::session_phase_census::Phase::Finalize, || {
-            session
-                .finalize_and_submit(planned, guest_capture)
-                .unwrap_or_else(|error| panic!("finalize_and_submit: {error}"))
+            session.finalize_and_submit(planned, guest_capture)
         })
     });
+    let bound = match bound_result {
+        Ok(bound) => bound,
+        Err(error) => {
+            return Err(crate::guest_crash::raise_or_return_fault(
+                "finalize_and_submit",
+                format!("finalize_and_submit: {error}"),
+            ));
+        }
+    };
 
-    let prepared = RENDER_BACKEND.with(|cell| {
+    let prepared_result = RENDER_BACKEND.with(|cell| {
         let mut backend = cell.borrow_mut();
         let backend = backend
             .as_mut()
             .expect("try_dispatch_raw_dpc_via_session: no render backend registered");
         crate::session_phase_census::timed(crate::session_phase_census::Phase::Execute, || {
-            backend
-                .backend_mut("execute_raw_dpc")
-                .execute_raw_dpc(bound)
-                .unwrap_or_else(|error| panic!("execute_raw_dpc: {error}"))
+            backend.backend_mut("execute_raw_dpc").execute_raw_dpc(bound)
         })
     });
+    let prepared = match prepared_result {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            return Err(crate::guest_crash::raise_or_return_fault(
+                "execute_raw_dpc",
+                format!("execute_raw_dpc: {error}"),
+            ));
+        }
+    };
 
     // The guest-visible `RenderTarget` writes the backend staged for THIS
     // submission during the `execute_raw_dpc` call just above, read back in
@@ -472,9 +509,9 @@ fn dispatch_owned_raw_dpc_capture_via_session(
     // `Asserted`, and this path supplies `Clear` -- see the honesty boundary
     // comment where the boundaries are built.
     if full_sync_sites == 0 {
-        fn64_render::DpFullSyncStatus::NotReached
+        Ok(fn64_render::DpFullSyncStatus::NotReached)
     } else {
-        fn64_render::DpFullSyncStatus::Reached
+        Ok(fn64_render::DpFullSyncStatus::Reached)
     }
 }
 

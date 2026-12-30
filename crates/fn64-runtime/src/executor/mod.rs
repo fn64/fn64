@@ -360,12 +360,14 @@ impl StoppedQueueWait {
     }
 }
 
-/// Whether a host ABI entry point has crashed this executor's session.
+/// Whether a host ABI entry point or host device fault has stopped this
+/// executor's session.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum GuestCrashState {
     #[default]
     Running,
     Crashed { thread: ThreadId },
+    HostFault,
 }
 
 #[derive(Default)]
@@ -1426,11 +1428,20 @@ impl Executor {
         rcp_interrupt_mask: SavedRcpInterruptMask,
         body: impl FnOnce(&corosensei::Yielder<Resume, Yield>, Resume) + 'static,
     ) {
-        if let GuestCrashState::Crashed { thread } = self.guest_crash {
-            panic!(
-                "cannot create guest thread {id}: guest thread {thread} crashed this session; \
-                 tear the session down first"
-            );
+        match self.guest_crash {
+            GuestCrashState::Running => {}
+            GuestCrashState::Crashed { thread } => {
+                panic!(
+                    "cannot create guest thread {id}: guest thread {thread} crashed this session; \
+                     tear the session down first"
+                );
+            }
+            GuestCrashState::HostFault => {
+                panic!(
+                    "cannot create guest thread {id}: a host device fault stopped this session; \
+                     tear the session down first"
+                );
+            }
         }
         assert!(
             !self.threads.contains_key(&id),
@@ -1600,14 +1611,15 @@ impl Executor {
     /// objects are detached so their `Drop` implementation cannot force an
     /// unwind through generated C and non-unwind ABI frames.
     pub fn prepare_process_exit(&mut self) -> ProcessExitSummary {
-        assert!(
-            self.running.is_none(),
-            "Executor::prepare_process_exit cannot run while guest thread {:?} owns the run token",
-            self.running
-        );
-        // A crashed session may have panicked mid-update; its control
-        // evidence is not expected to hold, and stacks are reclaimed anyway.
-        if self.guest_crash == GuestCrashState::Running {
+        // A crashed session or an active unwind may have left a thread holding
+        // the run token or mid-update; skipping the invariants prevents a
+        // double-panic abort and still detaches every unfinished coroutine.
+        if self.guest_crash == GuestCrashState::Running && !std::thread::panicking() {
+            assert!(
+                self.running.is_none(),
+                "Executor::prepare_process_exit cannot run while guest thread {:?} owns the run token",
+                self.running
+            );
             self.validate_teardown_invariants()
                 .unwrap_or_else(|error| {
                     panic!("Executor::prepare_process_exit found corrupt scheduler state: {error:?}")
@@ -1622,6 +1634,7 @@ impl Executor {
             .sum::<usize>();
         self.threads.clear();
         self.run_queue.clear();
+        self.running = None;
         self.continuing = None;
         self.pending_resume.clear();
         self.stopped_waits.clear();
@@ -1640,12 +1653,12 @@ impl Executor {
     /// Verify that this executor is between scheduling steps and satisfies all
     /// control invariants required before tearing down a session.
     pub fn preflight_session_teardown(&self) {
-        assert!(
-            self.running.is_none(),
-            "Executor::teardown_and_reset cannot run while guest thread {:?} owns the run token",
-            self.running
-        );
-        if self.guest_crash == GuestCrashState::Running {
+        if self.guest_crash == GuestCrashState::Running && !std::thread::panicking() {
+            assert!(
+                self.running.is_none(),
+                "Executor::teardown_and_reset cannot run while guest thread {:?} owns the run token",
+                self.running
+            );
             self.validate_teardown_invariants()
                 .unwrap_or_else(|error| {
                     panic!("Executor::teardown_and_reset found corrupt scheduler state: {error:?}")
@@ -2862,13 +2875,30 @@ impl Executor {
     // ---- The run loop ----------------------------------------------------
 
     fn pick_next(&self) -> Option<ThreadId> {
-        if let GuestCrashState::Crashed { .. } = self.guest_crash {
+        if self.guest_crash != GuestCrashState::Running {
             return None;
         }
         if self.continuing_masked() {
             return self.continuing;
         }
         self.run_queue.first().copied()
+    }
+
+    /// Mark the session as stopped by a recoverable host/device fault so no
+    /// further guest thread can run and teardown skips live-session invariants.
+    pub fn mark_host_fault(&mut self) {
+        if self.guest_crash == GuestCrashState::Running {
+            self.guest_crash = GuestCrashState::HostFault;
+        }
+        self.run_queue.clear();
+        self.running = None;
+        self.continuing = None;
+        self.pending_resume.clear();
+        self.pending_time_target = None;
+        self.pending_cp0_write = None;
+        self.cp0_compare_write_at = None;
+        self.cp0_count_write_at = None;
+        self.host_kernel_work = None;
     }
 
     /// The thread whose host ABI call panicked, once the session has crashed.

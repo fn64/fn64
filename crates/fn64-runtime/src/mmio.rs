@@ -435,6 +435,30 @@ fn census_unknown_register(id: &'static str, window_offset: u32) {
     );
 }
 
+/// Typed recoverable error returned when guest MMIO hits an unmodeled register
+/// in [`MmioSpace::try_read_w`] or [`MmioSpace::try_write_w`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum MmioError {
+    #[error(
+        "MmioSpace::read_w: unmodeled hardware register at rdram-relative offset \
+         {window_offset:#010x} (real KSEG1 address {kseg1_addr:#010x}) -- add it to this module's \
+         decode table rather than silently returning 0, per AGENTS.md's \"loud traps, no \
+         silent shrugs\""
+    )]
+    UnmodeledRead { window_offset: u32, kseg1_addr: u32 },
+    #[error(
+        "MmioSpace::write_w: unmodeled hardware register at rdram-relative offset \
+         {window_offset:#010x} (real KSEG1 address {kseg1_addr:#010x}, value {value:#010x}) -- add \
+         it to this module's decode table rather than silently dropping the write, per \
+         AGENTS.md's \"loud traps, no silent shrugs\""
+    )]
+    UnmodeledWrite {
+        window_offset: u32,
+        kseg1_addr: u32,
+        value: u32,
+    },
+}
+
 // `base::UNIT | 0x00` below is deliberate, uniform "base + register offset"
 // notation matching every other arm's `base::UNIT | 0xNN` shape (kept
 // consistent rather than special-casing offset 0 as a bare `base::UNIT`) --
@@ -452,29 +476,29 @@ impl MmioSpace {
     /// the raw KSEG1 address to an `RdramAddr` first (`RdramAddr`'s own
     /// existing "translate once, pass a resolved offset" convention), then
     /// subtract this module's window base before calling in.
-    pub fn read_w(&mut self, window_offset: u32) -> u32 {
+    pub fn try_read_w(&mut self, window_offset: u32) -> Result<u32, MmioError> {
         let addr = canonical_register(0xa400_0000u32.wrapping_add(window_offset));
         let window_offset = addr.wrapping_sub(0xa400_0000);
         if let Some(value) = board_register(addr) {
-            return value;
+            return Ok(value);
         }
         match window_offset {
-            o if o == base::AI | 0x0C => self.ai.status(),
-            o if o == base::AI | 0x04 => self.ai.length(),
-            o if o == base::AI | 0x00 => self.ai.length(),
-            o if o == base::AI | 0x08 => self.ai.length(),
-            o if o == base::AI | 0x10 => self.ai.length(),
-            o if o == base::AI | 0x14 => self.ai.length(),
+            o if o == base::AI | 0x0C => Ok(self.ai.status()),
+            o if o == base::AI | 0x04 => Ok(self.ai.length()),
+            o if o == base::AI | 0x00 => Ok(self.ai.length()),
+            o if o == base::AI | 0x08 => Ok(self.ai.length()),
+            o if o == base::AI | 0x10 => Ok(self.ai.length()),
+            o if o == base::AI | 0x14 => Ok(self.ai.length()),
 
-            o if o == base::VI | 0x10 => self.vi.current_line,
-            o if o == base::VI | 0x00 /* VI_STATUS shares offset 0 with mode in some maps */ => self.vi.status,
+            o if o == base::VI | 0x10 => Ok(self.vi.current_line),
+            o if o == base::VI | 0x00 /* VI_STATUS shares offset 0 with mode in some maps */ => Ok(self.vi.status),
 
-            o if o == base::PI | 0x00 => self.pi.dram_addr,
-            o if o == base::PI | 0x04 => self.pi.cart_addr,
-            o if o == base::PI | 0x08 || o == base::PI | 0x0c => 0x7f,
-            o if o == base::PI | 0x10 => self.pi.status,
+            o if o == base::PI | 0x00 => Ok(self.pi.dram_addr),
+            o if o == base::PI | 0x04 => Ok(self.pi.cart_addr),
+            o if o == base::PI | 0x08 || o == base::PI | 0x0c => Ok(0x7f),
+            o if o == base::PI | 0x10 => Ok(self.pi.status),
 
-            o if o == base::SI | 0x18 => self.si.status,
+            o if o == base::SI | 0x18 => Ok(self.si.status),
             o if matches!(
                 o,
                 x if x == (base::SI | 0x04)
@@ -483,36 +507,38 @@ impl MmioSpace {
                     || x == (base::SI | 0x10)
                     || x == (base::SI | 0x14)
                     || x == (base::SI | 0x1C)
-            ) => 0,
+            ) => Ok(0),
 
-            o if o == base::DP_CMD | 0x00 => self.dp.start,
-            o if o == base::DP_CMD | 0x04 => self.dp.end,
-            o if o == base::DP_CMD | 0x08 => self.dp.current,
-            o if o == base::DP_CMD | 0x0C => self.dp.status,
+            o if o == base::DP_CMD | 0x00 => Ok(self.dp.start),
+            o if o == base::DP_CMD | 0x04 => Ok(self.dp.end),
+            o if o == base::DP_CMD | 0x08 => Ok(self.dp.current),
+            o if o == base::DP_CMD | 0x0C => Ok(self.dp.status),
 
-            o if o == base::MI | 0x00 => self.mi.mode,
-            o if o == base::MI | 0x0C => self.mi.intr_mask,
-            o if o == base::MI | 0x08 => self.mi.intr,
+            o if o == base::MI | 0x00 => Ok(self.mi.mode),
+            o if o == base::MI | 0x0C => Ok(self.mi.intr_mask),
+            o if o == base::MI | 0x08 => Ok(self.mi.intr),
 
             _ => {
                 census_unknown_register("read.mmio_unknown_register", window_offset);
-                panic!(
-                    "MmioSpace::read_w: unmodeled hardware register at rdram-relative offset \
-                     {window_offset:#010x} (real KSEG1 address {:#010x}) -- add it to this module's \
-                     decode table rather than silently returning 0, per AGENTS.md's \"loud traps, no \
-                     silent shrugs\"",
-                    (RDRAM_MMIO_WINDOW_START + window_offset).wrapping_add(0x8000_0000)
-                )
+                Err(MmioError::UnmodeledRead {
+                    window_offset,
+                    kseg1_addr: (RDRAM_MMIO_WINDOW_START + window_offset).wrapping_add(0x8000_0000),
+                })
             }
         }
     }
 
-    /// Word write, same `window_offset` convention as `read_w`.
-    pub fn write_w(&mut self, window_offset: u32, value: u32) {
+    pub fn read_w(&mut self, window_offset: u32) -> u32 {
+        self.try_read_w(window_offset)
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Word write, same `window_offset` convention as `try_read_w`.
+    pub fn try_write_w(&mut self, window_offset: u32, value: u32) -> Result<(), MmioError> {
         let addr = canonical_register(0xa400_0000u32.wrapping_add(window_offset));
         let window_offset = addr.wrapping_sub(0xa400_0000);
         if ignores_register_write(addr) {
-            return;
+            return Ok(());
         }
         match window_offset {
             o if o == base::AI | 0x00 => self.ai.dram_addr = value,
@@ -544,15 +570,20 @@ impl MmioSpace {
 
             _ => {
                 census_unknown_register("write.mmio_unknown_register", window_offset);
-                panic!(
-                    "MmioSpace::write_w: unmodeled hardware register at rdram-relative offset \
-                     {window_offset:#010x} (real KSEG1 address {:#010x}, value {value:#010x}) -- add \
-                     it to this module's decode table rather than silently dropping the write, per \
-                     AGENTS.md's \"loud traps, no silent shrugs\"",
-                    (RDRAM_MMIO_WINDOW_START + window_offset).wrapping_add(0x8000_0000)
-                )
+                return Err(MmioError::UnmodeledWrite {
+                    window_offset,
+                    kseg1_addr: (RDRAM_MMIO_WINDOW_START + window_offset).wrapping_add(0x8000_0000),
+                    value,
+                });
             }
         }
+        Ok(())
+    }
+
+    /// Word write, same `window_offset` convention as `read_w`.
+    pub fn write_w(&mut self, window_offset: u32, value: u32) {
+        self.try_write_w(window_offset, value)
+            .unwrap_or_else(|error| panic!("{error}"))
     }
 
     /// The exact set of rdram-relative offsets (window-relative, i.e. what
@@ -733,6 +764,19 @@ mod tests {
         let mut mmio = MmioSpace::new();
         // AI base + some far offset with no modeled register.
         mmio.read_w(base::AI | 0xFF);
+    }
+
+    #[test]
+    fn try_read_and_write_return_typed_errors_for_unmodeled_registers() {
+        let mut mmio = MmioSpace::new();
+        let read_err = mmio
+            .try_read_w(base::AI | 0xFF)
+            .expect_err("unmodeled AI+0xFF read must return typed MmioError");
+        assert!(read_err.to_string().contains("unmodeled hardware register"));
+        let write_err = mmio
+            .try_write_w(base::AI | 0xFF, 0x1234_5678)
+            .expect_err("unmodeled AI+0xFF write must return typed MmioError");
+        assert!(write_err.to_string().contains("unmodeled hardware register"));
     }
 
     /// The real bug this module fixes end to end: a raw guest `lw` at

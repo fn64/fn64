@@ -1509,12 +1509,14 @@ pub(crate) fn observe_live_interrupt_mmio(vaddr: u64, value: u32) {
 
 pub(crate) fn read_live_device_mmio(vaddr: u64) -> Option<u32> {
     let addr = live_device_mmio_addr(vaddr, false)?;
-    Some(with_host(|host| {
-        let fabric = &mut host.device_fabric;
-        fabric
-            .read_mmio(addr)
-            .unwrap_or_else(|error| panic!("raw MMIO read failed: {error}"))
-    }))
+    let read = with_host(|host| host.device_fabric.read_mmio(addr));
+    match read {
+        Ok(value) => Some(value),
+        Err(error) => crate::guest_crash::raise_guest_fault(
+            "raw_mmio_read",
+            format!("raw MMIO read failed: {error}"),
+        ),
+    }
 }
 
 pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
@@ -1525,7 +1527,7 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
         write_raw_si_status(value);
         return true;
     }
-    let (effect, rdram, rdram_len, raw_pi_sync) = with_host(|host| {
+    let write_outcome = with_host(|host| -> Result<_, String> {
         let is_pi_dma_start = matches!(addr.get(), 0xA460_0008 | 0xA460_000C);
         let is_si_dma_start = matches!(addr.get(), 0xA480_0004 | 0xA480_0010);
         let is_sp_dma_start = matches!(addr.get(), 0xA404_0008 | 0xA404_000C);
@@ -1534,7 +1536,7 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
             0xA410_0004 | 0xA460_0008 | 0xA460_000C | 0xA480_0004 | 0xA480_0010
         );
         if is_pi_dma_start && !host.rom_installed {
-            panic!("raw MMIO PI DMA start has no installed cartridge ROM");
+            return Err("raw MMIO PI DMA start has no installed cartridge ROM".to_owned());
         }
         let (rdram, rdram_len) = (host.runtime_rdram, host.runtime_rdram_len);
         if (is_pi_dma_start
@@ -1543,8 +1545,9 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
             || is_host_memory_transaction_start)
             && (rdram.is_null() || rdram_len == 0)
         {
-            panic!(
+            return Err(
                 "raw MMIO device DMA start has no registered process RDRAM; boot through the typed runtime entrypoint first"
+                    .to_owned(),
             );
         }
         let fabric = &mut host.device_fabric;
@@ -1556,12 +1559,12 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
             };
             match fabric.write_pi_length(direction, value, rdram_len) {
                 Ok(None) => {
-                    return (
+                    return Ok((
                         fn64_runtime::DeviceMmioWriteEffect::None,
                         rdram,
                         rdram_len,
                         None,
-                    )
+                    ))
                 }
                 Ok(Some(_)) => Ok(fn64_runtime::DeviceMmioWriteEffect::None),
                 Err(error) => Err(error),
@@ -1572,14 +1575,14 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
         if (is_si_dma_start || matches!(addr.get(), 0xA480_0008 | 0xA480_0014))
             && matches!(write_result, Err(DeviceFault::SiBusy))
         {
-            return (
+            return Ok((
                 fn64_runtime::DeviceMmioWriteEffect::None,
                 rdram,
                 rdram_len,
                 None,
-            );
+            ));
         }
-        let effect = write_result.unwrap_or_else(|error| panic!("raw MMIO write failed: {error}"));
+        let effect = write_result.map_err(|error| format!("raw MMIO write failed: {error}"))?;
         let mut raw_pi_sync = None;
         if is_pi_dma_start {
             let request = fabric
@@ -1587,11 +1590,13 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
                 .expect("PI length write succeeded without a pending transfer");
             let end = request
                 .rdram_end()
-                .expect("raw PI DMA RDRAM range overflow") as usize;
-            assert!(
-                end <= rdram_len,
-                "raw PI DMA RDRAM range ends at {end:#x}, beyond registered allocation {rdram_len:#x}"
-            );
+                .and_then(|end| usize::try_from(end).ok())
+                .ok_or_else(|| "raw PI DMA RDRAM range overflow".to_owned())?;
+            if end > rdram_len {
+                return Err(format!(
+                    "raw PI DMA RDRAM range ends at {end:#x}, beyond registered allocation {rdram_len:#x}"
+                ));
+            }
             host.pending_pi_completions.push_back(PendingPiCompletion {
                 request,
                 rdram,
@@ -1624,8 +1629,12 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
             host.pending_pi_completions.clear();
             fn64_runtime::device_history::forget_early_pi_copies();
         }
-        (effect, rdram, rdram_len, raw_pi_sync)
+        Ok((effect, rdram, rdram_len, raw_pi_sync))
     });
+    let (effect, rdram, rdram_len, raw_pi_sync) = match write_outcome {
+        Ok(outcome) => outcome,
+        Err(message) => crate::guest_crash::raise_guest_fault("raw_mmio_write", message),
+    };
     if let Some((direction, range)) = raw_pi_sync {
         match direction {
             DmaDirection::FromRdram => {
@@ -1662,9 +1671,12 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
                     .expect("unpopulated raw DPC range must still own its transaction");
                 return true;
             }
-            unsafe {
-                crate::task_dispatch::dispatch_dpc_submission(rdram, submission, retained_tail)
-            };
+            if let Err(report) = unsafe {
+                crate::task_dispatch::try_dispatch_dpc_submission(rdram, submission, retained_tail)
+            } {
+                let _ = crate::guest_crash::park_or_return_fault(report.clone());
+                crate::guest_crash::panic_on_crash::<()>(Err(report));
+            }
         }
         fn64_runtime::DeviceMmioWriteEffect::RspStartRequested { pc } => {
             // A guest kicked the RSP through raw MMIO rather than through the

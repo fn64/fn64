@@ -103,11 +103,14 @@ fn with_device_deadline(executor: u64) -> u64 {
 /// itself without spending time.
 const SAME_CYCLE_PASS_LIMIT: u32 = 4096;
 
-fn commit_time_target(target: u64) -> u32 {
+fn commit_time_target(target: u64) -> Result<u32, GuestCrashReport> {
     commit_time_target_with_settle(target, settle_renderer_before_boundary)
 }
 
-fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u64)) -> u32 {
+fn commit_time_target_with_settle(
+    target: u64,
+    mut settle_renderer: impl FnMut(u64),
+) -> Result<u32, GuestCrashReport> {
     let current = sim_time();
     assert!(
         target >= current,
@@ -116,6 +119,7 @@ fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u
     let mut vi_retrace_ticks = 0u32;
     let mut same_cycle_passes = 0u32;
     loop {
+        crate::guest_crash::ensure_running()?;
         let boundary = next_central_deadline()
             .filter(|deadline| *deadline <= target)
             .unwrap_or(target);
@@ -138,7 +142,7 @@ fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u
         // missing poll from guest context is a loud trap.
         if let Err(wait) = crate::si::admit_due_controller_poll(boundary) {
             hold_or_trap_on_missing_poll(wait, boundary, target);
-            return vi_retrace_ticks;
+            return Ok(vi_retrace_ticks);
         }
         // Exact interleaving closed here: when ANY device event (such as a PI
         // DMA block landing, SP DMA, or an authoritative SI poll) shares
@@ -154,7 +158,7 @@ fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u
                 ))
         }) {
             with_executor(|exec| exec.advance_clock_to(boundary));
-            let ticks = crate::pi::advance_device_time_before_dpc_retire(boundary);
+            let ticks = crate::pi::try_advance_device_time_before_dpc_retire(boundary)?;
             #[cfg(feature = "recomp-rs")]
             crate::recompiled::exception_forensics::note_vi_interrupts(ticks);
             vi_retrace_ticks = vi_retrace_ticks
@@ -162,10 +166,11 @@ fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u
                 .expect("VI retrace count overflow during pre-DPC same-cycle advance");
             if let Some(wait) = crate::si::take_controller_gate_hold() {
                 hold_or_trap_on_missing_poll(wait, boundary, target);
-                return vi_retrace_ticks;
+                return Ok(vi_retrace_ticks);
             }
         }
         settle_renderer(boundary);
+        crate::guest_crash::ensure_running()?;
         let refreshed_boundary = next_central_deadline()
             .filter(|deadline| *deadline <= target)
             .unwrap_or(target);
@@ -184,7 +189,7 @@ fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u
             continue;
         }
         with_executor(|exec| exec.advance_clock_to(boundary));
-        let ticks = crate::pi::advance_device_time(boundary);
+        let ticks = crate::pi::try_advance_device_time(boundary)?;
         #[cfg(feature = "recomp-rs")]
         crate::recompiled::exception_forensics::note_vi_interrupts(ticks);
         vi_retrace_ticks = vi_retrace_ticks
@@ -192,11 +197,12 @@ fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u
             .expect("VI retrace count overflow during central time advance");
         if let Some(wait) = crate::si::take_controller_gate_hold() {
             hold_or_trap_on_missing_poll(wait, boundary, target);
-            return vi_retrace_ticks;
+            return Ok(vi_retrace_ticks);
         }
-        crate::task_dispatch::advance_due_rsp_waits();
+        crate::task_dispatch::try_advance_due_rsp_waits()?;
         crate::pi::commit_due_host_kernel_work();
         with_executor(fn64_runtime::Executor::commit_due_time_events);
+        crate::guest_crash::ensure_running()?;
 
         if crate::pi::issue_clock() {
             // Exact interleaving: a stage above may insert work due in this
@@ -216,7 +222,7 @@ fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u
         }
         if boundary == target {
             crate::si::release_reached_controller_time_target(target);
-            return vi_retrace_ticks;
+            return Ok(vi_retrace_ticks);
         }
         let next = next_central_deadline().unwrap_or(target);
         assert!(
@@ -305,9 +311,9 @@ pub fn try_advance_virtual_time(now: u64) -> Result<VirtualTimeAdvance, GuestCra
     // On the issue clock a chunk is a central deadline, not a host step.
     let steps_hle = !crate::pi::issue_clock();
     if steps_hle && !crate::si::take_hle_stepped_before_wait() {
-        crate::task_dispatch::advance_hle_render_task();
+        crate::task_dispatch::try_advance_hle_render_task()?;
     }
-    let vi_retrace_ticks = commit_time_target(now);
+    let vi_retrace_ticks = commit_time_target(now)?;
     if steps_hle && crate::si::controller_input_wait().is_some() {
         crate::si::mark_hle_stepped_before_wait();
     }
@@ -368,7 +374,7 @@ pub fn try_resume_held_controller_time_target() -> Result<VirtualTimeAdvance, Gu
         });
     };
     let hle_stepped = crate::si::take_hle_stepped_before_wait();
-    let vi_retrace_ticks = commit_time_target(held_target);
+    let vi_retrace_ticks = commit_time_target(held_target)?;
     if hle_stepped && crate::si::controller_input_wait().is_some() {
         crate::si::mark_hle_stepped_before_wait();
     }
@@ -776,7 +782,7 @@ pub fn try_run_one_step() -> Result<bool, GuestCrashReport> {
         // A previous step's committed time target stopped at a controller poll
         // whose input had not arrived. No guest may run until that target is
         // reached, or it would observe an instant a replay never exposes.
-        commit_time_target(held_target);
+        commit_time_target(held_target)?;
         if crate::si::controller_input_wait().is_some() {
             return Ok(false);
         }
@@ -789,7 +795,7 @@ pub fn try_run_one_step() -> Result<bool, GuestCrashReport> {
         // interrupted thread while leaving it runnable -> the outer host asks
         // for another scheduling step -> central time reaches and commits the
         // exact HostKernel work before any thread can receive a new RunToken.
-        commit_time_target(deadline);
+        commit_time_target(deadline)?;
         if crate::si::controller_input_wait().is_some() {
             return Ok(false);
         }
@@ -861,10 +867,18 @@ pub fn try_run_one_step() -> Result<bool, GuestCrashReport> {
             .unwrap_or_else(|| exec.sim_time());
         (stepped, target, exec.guest_crash())
     });
-    if let fn64_runtime::GuestCrashState::Crashed { thread } = crash {
-        return Err(crate::guest_crash::session_crash().unwrap_or_else(|| {
-            panic!("guest thread {thread} parked as crashed without a crash report")
-        }));
+    match crash {
+        fn64_runtime::GuestCrashState::Running => {}
+        fn64_runtime::GuestCrashState::Crashed { thread } => {
+            return Err(crate::guest_crash::session_crash().unwrap_or_else(|| {
+                panic!("guest thread {thread} parked as crashed without a crash report")
+            }));
+        }
+        fn64_runtime::GuestCrashState::HostFault => {
+            return Err(crate::guest_crash::session_crash().unwrap_or_else(|| {
+                panic!("host device fault stopped the session without a crash report")
+            }));
+        }
     }
     // Closes over the whole `with_executor` body -- scheduler pick, the
     // mirror boundary, and the coroutine resume. `exec_mirror_ns` is nested
@@ -881,11 +895,11 @@ pub fn try_run_one_step() -> Result<bool, GuestCrashReport> {
         // translated block before bytes/MI/queue state became observable.
         match split.then(std::time::Instant::now) {
             Some(at) => {
-                commit_time_target(now);
+                commit_time_target(now)?;
                 note_executor_split(&EXEC_DEVTIME_NS, None, at.elapsed().as_nanos() as u64);
             }
             None => {
-                commit_time_target(now);
+                commit_time_target(now)?;
             }
         }
     }
@@ -1899,7 +1913,8 @@ mod tests {
                 inserted = true;
                 crate::pi::start_live_dp_full_sync().unwrap();
             }
-        });
+        })
+        .expect("re-anchored settle succeeds");
 
         assert_eq!(candidates, [(10, 0), (1, 0), (10, 1)]);
         assert_eq!(vi_ticks, 1);
@@ -1937,7 +1952,7 @@ mod tests {
         ));
         let mut ram = vec![0u8; 0x100];
         let ram = ram.as_mut_ptr();
-        commit_time_target_with_settle(0, |_| {
+        let _ = commit_time_target_with_settle(0, |_| {
             for _ in 0..2 {
                 assert!(crate::pi::start_raw_pi_dma(
                     ram,

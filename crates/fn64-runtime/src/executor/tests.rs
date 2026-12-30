@@ -1133,6 +1133,39 @@ fn process_exit_rejects_an_active_run_token_owner() {
     exec.running = None;
 }
 
+#[test]
+fn process_exit_does_not_double_panic_during_unwind_with_active_run_token() {
+    struct ExitGuard(Executor);
+    impl Drop for ExitGuard {
+        fn drop(&mut self) {
+            let summary = self.0.prepare_process_exit();
+            assert_eq!(summary.threads, 1);
+        }
+    }
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut exec = Executor::new();
+        exec.create_thread(77, 10, |_, _| {});
+        exec.running = Some(77);
+        let _guard = ExitGuard(exec);
+        panic!("simulated guest fault unwind");
+    }));
+    assert!(result.is_err(), "outer unwind completes without aborting");
+}
+
+#[test]
+fn process_exit_succeeds_after_host_fault_even_if_run_token_was_set() {
+    let mut exec = Executor::new();
+    exec.create_thread(1, 10, |_, _| {});
+    exec.mark_host_fault();
+    exec.running = Some(1);
+    assert_eq!(exec.guest_crash(), GuestCrashState::HostFault);
+    assert_eq!(exec.peek_next_thread(), None);
+    let summary = exec.prepare_process_exit();
+    assert_eq!(summary.threads, 1);
+    assert_eq!(exec.running, None);
+}
+
 fn saved_mask(bits: u8) -> SavedRcpInterruptMask {
     SavedRcpInterruptMask::from_bits(bits).expect("test mask must be six bits")
 }
