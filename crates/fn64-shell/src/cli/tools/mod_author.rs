@@ -1,5 +1,8 @@
 use super::{PathBuf, ProfilePaths, Result, Subcommand, Value};
 
+#[cfg(fn64_runtime_rom)]
+mod bundle;
+
 #[derive(Debug, Subcommand)]
 pub(in crate::cli) enum Action {
     /// Copy an ordered patch stack and write a verified profile.toml.
@@ -14,6 +17,26 @@ pub(in crate::cli) enum Action {
         /// Label converted to a lowercase profile identifier.
         #[arg(long, default_value = "local-mod")]
         name: String,
+    },
+    /// Package a profile and its referenced assets without a ROM.
+    Build {
+        dir: PathBuf,
+        /// Defaults to <directory-name>.fn64mod beside the source directory.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Replace an existing bundle after validation.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Verify and install a romless .fn64mod bundle without approving it.
+    Install {
+        bundle: PathBuf,
+        /// Install here instead of the profile's mods directory.
+        #[arg(long)]
+        dest: Option<PathBuf>,
+        /// Replace the entire destination after verification.
+        #[arg(long)]
+        force: bool,
     },
     /// Check the full profile against a local base ROM without approving it.
     Validate {
@@ -50,6 +73,14 @@ mod desktop {
                 out,
                 name,
             } => init(&base_rom, &patch, &out, &name, paths),
+            Action::Build { dir, out, force } => {
+                bundle::build(&dir, out.as_deref(), force).map_err(|e| e.to_string())
+            }
+            Action::Install {
+                bundle,
+                dest,
+                force,
+            } => bundle::install(&bundle, dest.as_deref(), force, paths).map_err(|e| e.to_string()),
             Action::Validate { profile, rom } => validate(&profile, &rom, paths),
         }
     }

@@ -20,6 +20,8 @@ fn run(root: &Path, args: &[&str], success: bool) -> Value {
 fn mod_author_requires_production_discovery() {
     let dir = tempfile::tempdir().unwrap();
     for args in [
+        &["build", "new"][..],
+        &["install", "new.fn64mod"],
         &["validate", "profile.toml", "--rom", "base.z64"][..],
         &["init", "base.z64", "--patch", "a.ips", "--out", "new"],
     ] {
@@ -143,4 +145,89 @@ fn mod_author_pins_ordered_stack_and_validates_without_storage() {
     fs::write(root.join("package/rules.gs"), overlap).unwrap();
     doc["packages"][0]["memory_rules"][0]["sha256"] = hash(overlap).into();
     reject(&doc, "writer conflict");
+}
+
+#[cfg(fn64_runtime_rom)]
+#[test]
+fn mod_bundle_deterministic_build_install_validate_round_trip() {
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let image = elf_rom::elf_rom(false, elf_rom::ENTRY, &elf_rom::segments());
+    fs::write(root.join("base.z64"), image).unwrap();
+    fs::write(root.join("change.ips"), b"PATCH\x00\x00\x3f\x00\x01\x01EOF").unwrap();
+    let original = run(
+        root,
+        &[
+            "init",
+            "base.z64",
+            "--patch",
+            "change.ips",
+            "--out",
+            "sample",
+        ],
+        true,
+    );
+    fs::create_dir(root.join("sample/docs")).unwrap();
+    fs::write(root.join("sample/docs/tips.txt"), "Some tips").unwrap();
+    fs::write(root.join("sample/README.md"), "Example").unwrap();
+    fs::write(root.join("sample/unrelated.bin"), "private").unwrap();
+    let build = ["build", "sample"];
+    let first = run(root, &build, true);
+    let bytes = fs::read(root.join("sample.fn64mod")).unwrap();
+    assert_eq!(first["entry_count"], 5);
+    assert_eq!(first["bytes"], bytes.len());
+    assert_eq!(first["sha256"], format!("{:x}", Sha256::digest(&bytes)));
+    assert!(run(root, &build, false)["error"]
+        .as_str()
+        .unwrap()
+        .contains("--force"));
+    fs::rename(
+        root.join("sample/profile.toml"),
+        root.join("sample/mod.toml"),
+    )
+    .unwrap();
+    run(
+        root,
+        &["build", "sample/mod.toml", "--out", "second.fn64mod"],
+        true,
+    );
+    assert_eq!(bytes, fs::read(root.join("second.fn64mod")).unwrap());
+    assert_eq!(first, run(root, &["build", "sample", "--force"], true));
+    let install = ["install", "sample.fn64mod", "--dest", "installed"];
+    let result = run(root, &install, true);
+    assert_eq!(result["profile"], "installed/mod.toml");
+    assert_eq!(
+        fs::read(root.join("installed/docs/tips.txt")).unwrap(),
+        b"Some tips"
+    );
+    assert!(!root.join("installed/unrelated.bin").exists());
+    let resolved = run(
+        root,
+        &["validate", "installed/mod.toml", "--rom", "base.z64"],
+        true,
+    );
+    assert_eq!(resolved["receipt_sha256"], original["receipt_sha256"]);
+    assert!(run(root, &install, false)["error"]
+        .as_str()
+        .unwrap()
+        .contains("--force"));
+    fs::write(root.join("installed/old"), b"keep").unwrap();
+    let replace = [
+        "install",
+        "sample.fn64mod",
+        "--dest",
+        "installed",
+        "--force",
+    ];
+    fs::write(root.join("sample.fn64mod"), b"broken").unwrap();
+    run(root, &replace, false);
+    assert_eq!(fs::read(root.join("installed/old")).unwrap(), b"keep");
+    fs::write(root.join("sample.fn64mod"), &bytes).unwrap();
+    run(root, &replace, true);
+    assert!(!root.join("installed/old").exists());
+    fs::remove_file(root.join("sample/step-00.ips")).unwrap();
+    run(root, &["build", "sample", "--force"], false);
+    assert_eq!(fs::read(root.join("sample.fn64mod")).unwrap(), bytes);
 }

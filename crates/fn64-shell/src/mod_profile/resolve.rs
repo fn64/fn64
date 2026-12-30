@@ -1112,261 +1112,24 @@ fn resolve_mod_profile_with_handle(
         decl.validate_schema();
     }
 
-    // Step 5: Resolve settings in memory from declared defaults + profile overrides.
-    let mut setting_store = SettingStore::new();
-    let mut title_settings_overrides: BTreeMap<String, SettingValue> = BTreeMap::new();
-    let mut pkg_required_perms: Vec<BTreeSet<Permission>> =
-        vec![BTreeSet::new(); manifest.packages.len()];
-    let mut pkg_receipt_settings: Vec<Vec<ReceiptSettingRecord>> =
-        vec![Vec::new(); manifest.packages.len()];
-
-    for (pkg_idx, pkg) in manifest.packages.iter().enumerate() {
-        if !pkg.patches.is_empty() {
-            pkg_required_perms[pkg_idx].insert(Permission::ImagePatch);
-        }
-        for setting in &pkg.settings {
-            let key = setting.key.as_str();
-            if title_settings_overrides.contains_key(key) {
-                return Err(ModProfileError::Setting {
-                    package: pkg.id.to_string(),
-                    key: key.to_owned(),
-                    detail: "duplicate setting override key in profile".into(),
-                });
-            }
-            // Explicitly reject special boot keys that are not declared title settings.
-            if matches!(key, "save-type" | "flash-handle-vram") {
-                return Err(ModProfileError::Setting {
-                    package: pkg.id.to_string(),
-                    key: key.to_owned(),
-                    detail: "undeclared special boot key is forbidden in mod profiles".into(),
-                });
-            }
-            let decl = discovered
-                .setting_decls
-                .iter()
-                .find(|d| d.key == key)
-                .ok_or_else(|| ModProfileError::Setting {
-                    package: pkg.id.to_string(),
-                    key: key.to_owned(),
-                    detail: "unknown title setting key for derived ROM".into(),
-                })?;
-
-            let typed_val = match (decl.kind, &setting.value) {
-                (SettingKind::Bool, ProfileSettingValue::Bool(b)) => SettingValue::Bool(*b),
-                (SettingKind::Enum { .. }, ProfileSettingValue::Enum(s)) => {
-                    SettingValue::Enum(s.clone())
-                }
-                (SettingKind::IntRange { .. }, ProfileSettingValue::Int(i)) => SettingValue::Int(*i),
-                (SettingKind::FloatRange { .. }, ProfileSettingValue::Float(f)) => {
-                    SettingValue::Float(*f)
-                }
-                _ => {
-                    return Err(ModProfileError::Setting {
-                        package: pkg.id.to_string(),
-                        key: key.to_owned(),
-                        detail: format!(
-                            "setting kind `{}` does not match host declaration",
-                            setting.value.kind_token()
-                        ),
-                    });
-                }
-            };
-            setting_store
-                .set(decl, typed_val.clone())
-                .map_err(|err| ModProfileError::Setting {
-                    package: pkg.id.to_string(),
-                    key: key.to_owned(),
-                    detail: err.to_string(),
-                })?;
-            title_settings_overrides.insert(key.to_owned(), typed_val);
-            match decl.scope {
-                SettingScope::Simulation => {
-                    pkg_required_perms[pkg_idx].insert(Permission::SettingsSimulation);
-                }
-                SettingScope::Presentation => {
-                    pkg_required_perms[pkg_idx].insert(Permission::SettingsPresentation);
-                }
-            }
-            pkg_receipt_settings[pkg_idx].push(ReceiptSettingRecord {
-                key: key.to_owned(),
-                value: setting.value.clone(),
-                scope: decl.scope,
-            });
-        }
-    }
-    let active_title_simulation_digest =
-        simulation_settings_digest(discovered.setting_decls, &setting_store);
-
-    // Step 6: Resolve and merge memory rules into ONE `MemoryRuleGroup`.
-    // Mutating rules receive dense global sequence numbers `1..` while
-    // read-only `Watch` rules receive disjoint global sequence numbers starting
-    // at `WATCH_RULE_SEQUENCE_BASE`, so adding/removing/reordering watch-only
-    // rules never shifts any mutator's sequence number or alters M1's digest / `S`.
-    let mut merged_rules: Vec<MemoryRule> = Vec::new();
-    let mut rule_sequence_map: Vec<RuleSequenceMapping> = Vec::new();
-    let mut next_mutator_seq: u64 = 1;
-    let mut next_watch_seq: u64 = WATCH_RULE_SEQUENCE_BASE;
-
-    for (pkg_idx, pkg) in manifest.packages.iter().enumerate() {
-        for (file_idx, rule_decl) in pkg.memory_rules.iter().enumerate() {
-            pkg_required_perms[pkg_idx].insert(Permission::MemoryRead);
-            let bytes = read_confined_rel_file_once_from(
-                manifest_dir_handle,
-                &rule_decl.path,
-                MAX_RULE_FILE_BYTES as usize,
-            )?;
-            let actual_sha: [u8; 32] = Sha256::digest(&bytes).into();
-            if actual_sha != rule_decl.sha256 {
-                return Err(ModProfileError::MemoryRules {
-                    package: pkg.id.to_string(),
-                    path: rule_decl.path.to_string(),
-                    detail: format!(
-                        "SHA-256 mismatch (expected {}, got {})",
-                        encode_hex_32(&rule_decl.sha256),
-                        encode_hex_32(&actual_sha)
-                    ),
-                });
-            }
-            let stable_default_id = format!("{}/rules-{file_idx}", pkg.id.as_str());
-            let parsed_group = parse_memory_rules_bytes(
-                Path::new(rule_decl.path.as_str()),
-                rule_decl.format,
-                &stable_default_id,
-                &bytes,
-            )
-            .map_err(|err: MemoryRulesFileError| ModProfileError::MemoryRules {
-                package: pkg.id.to_string(),
-                path: rule_decl.path.to_string(),
-                detail: err.to_string(),
-            })?;
-
-            // Sort validated file rules by original sequence number.
-            let mut file_rules: Vec<MemoryRule> = parsed_group.rules().to_vec();
-            file_rules.sort_by_key(|r| r.sequence_number);
-
-            if merged_rules.len().saturating_add(file_rules.len()) > MAX_RULES_PER_GROUP {
-                return Err(ModProfileError::MemoryRules {
-                    package: pkg.id.to_string(),
-                    path: rule_decl.path.to_string(),
-                    detail: format!(
-                        "combined rule count exceeds maximum {MAX_RULES_PER_GROUP}"
-                    ),
-                });
-            }
-
-            for mut rule in file_rules {
-                let is_watch = matches!(rule.action, MemoryRuleAction::Watch);
-                if !is_watch {
-                    // Any mutator (even when disabled) requires `memory.write`.
-                    pkg_required_perms[pkg_idx].insert(Permission::MemoryWrite);
-                }
-                let orig_id = rule.rule_id.clone();
-                let orig_seq = rule.sequence_number;
-                let final_id = format!("{}/{file_idx}/{orig_id}", pkg.id.as_str());
-                let final_seq = if is_watch {
-                    let s = next_watch_seq;
-                    next_watch_seq += 1;
-                    s
-                } else {
-                    let s = next_mutator_seq;
-                    next_mutator_seq += 1;
-                    s
-                };
-
-                rule.rule_id = final_id.clone();
-                rule.sequence_number = final_seq;
-                rule_sequence_map.push(RuleSequenceMapping {
-                    package_id: pkg.id.to_string(),
-                    file_index: file_idx,
-                    original_rule_id: orig_id,
-                    original_sequence: orig_seq,
-                    final_rule_id: final_id,
-                    final_sequence: final_seq,
-                });
-                merged_rules.push(rule);
-            }
-        }
-    }
-
-    // Check pairwise writer overlap across ALL mutating rules (even disabled,
-    // predicated, or KSEG-aliased, including partial U8/U16 overlaps).
-    validate_disjoint_writer_spans(&merged_rules)?;
-
-    let (memory_rules, expected_m1_rules_digest, active_write_once_sequences) =
-        if merged_rules.is_empty() {
-            (None, None, BTreeSet::new())
-        } else {
-            let group = MemoryRuleGroup::new("mod-profile", manifest.id.as_str(), merged_rules)
-                .map_err(|err: MemoryRuleError| ModProfileError::MemoryRules {
-                    package: manifest.id.to_string(),
-                    path: "merged".into(),
-                    detail: err.to_string(),
-                })?;
-            let digest = group.active_simulation_rules_digest();
-            let active_wo: BTreeSet<u64> = group
-                .rules()
-                .iter()
-                .filter(|r| r.enabled && matches!(r.action, MemoryRuleAction::WriteOnce { .. }))
-                .map(|r| r.sequence_number)
-                .collect();
-            (Some(group), digest, active_wo)
-        };
-
-    // Step 7: Resolve strict flat F1 texture pack (if present).
-    let mut resolved_pack: Option<ResolvedTexturePack> = None;
-    for (pkg_idx, pkg) in manifest.packages.iter().enumerate() {
-        let Some(pack_decl) = &pkg.texture_pack else {
-            continue;
-        };
-        pkg_required_perms[pkg_idx].insert(Permission::TexturesPresent);
-        let pack = resolve_strict_f1_pack(
-            manifest_dir_handle,
-            pkg.id.as_str(),
-            &pack_decl.path,
-            pack_decl.tree_sha256,
-            derived_sha256,
-        )?;
-        resolved_pack = Some(pack);
-    }
-
-    // Step 7b: Resolve optional v2 WASM extension (feature-gated, admitted,
-    // compiled eagerly without instantiation, range-verified).
-    let resolved_extension =
-        if let Some((ext_pkg_idx, ext_pkg, ext_decl)) = find_manifest_extension(&manifest) {
-            pkg_required_perms[ext_pkg_idx].extend(ext_decl.required_permissions());
-            let m1_slice = memory_rules
-                .as_ref()
-                .map(MemoryRuleGroup::rules)
-                .unwrap_or(&[]);
-            Some(resolve_extension(
-                manifest_dir_handle,
-                ext_pkg,
-                ext_decl,
-                derived_sha256,
-                m1_slice,
-                confirmed_data_ranges,
-            )?)
-        } else {
-            None
-        };
+    let ProfileAssets {
+        title_settings_overrides,
+        active_title_simulation_digest,
+        memory_rules,
+        active_write_once_sequences,
+        expected_m1_rules_digest,
+        rule_sequence_map,
+        mut pkg_receipt_settings,
+        resolved_pack,
+        resolved_extension,
+    } = resolve_assets(
+        &manifest,
+        manifest_dir_handle,
+        discovered.setting_decls,
+        derived_sha256,
+        confirmed_data_ranges,
+    )?;
     let extension_digest = resolved_extension.as_ref().map(|e| e.extension_digest);
-
-    // Step 8: Enforce exact permission set equality per package (no missing or surplus grants).
-    for (pkg_idx, pkg) in manifest.packages.iter().enumerate() {
-        if pkg.permissions != pkg_required_perms[pkg_idx] {
-            let fmt_set = |set: &BTreeSet<Permission>| -> String {
-                set.iter()
-                    .map(|p| p.token())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            return Err(ModProfileError::PermissionMismatch {
-                package: pkg.id.to_string(),
-                declared: fmt_set(&pkg.permissions),
-                required: fmt_set(&pkg_required_perms[pkg_idx]),
-            });
-        }
-    }
 
     // Step 9: Compute canonical S (`fn64.mod.sim.v1`) and R (`fn64.mod.receipt.v1`).
     let patch_tuples: Vec<CanonicalPatchTuple> = patch_steps
@@ -1567,6 +1330,309 @@ fn resolve_mod_profile_with_handle(
         preview,
         #[cfg(fn64_runtime_rom)]
         prepared_rom: discovered.prepared_rom,
+    })
+}
+
+struct ProfileAssets {
+    title_settings_overrides: BTreeMap<String, SettingValue>,
+    active_title_simulation_digest: [u8; 32],
+    memory_rules: Option<MemoryRuleGroup>,
+    active_write_once_sequences: BTreeSet<u64>,
+    expected_m1_rules_digest: Option<[u8; 32]>,
+    rule_sequence_map: Vec<RuleSequenceMapping>,
+    pkg_receipt_settings: Vec<Vec<ReceiptSettingRecord>>,
+    resolved_pack: Option<ResolvedTexturePack>,
+    resolved_extension: Option<ResolvedExtension>,
+}
+
+/// Both runtime save-chip variants expose the same setting types and scopes.
+/// Bundle checks need neither the chip-dependent defaults nor a launch receipt.
+#[cfg(fn64_runtime_rom)]
+pub(crate) fn validate_bundle_assets(
+    manifest: &ModProfileManifest,
+    dir: &PinnedDirHandle,
+) -> Result<(), ModProfileError> {
+    resolve_assets(
+        manifest,
+        dir,
+        runtime_derived_setting_decls(CartridgeSaveChip::None),
+        DerivedRomDigest::from_bytes(manifest.output_sha256),
+        &[],
+    )?;
+    Ok(())
+}
+
+fn resolve_assets(
+    manifest: &ModProfileManifest,
+    manifest_dir_handle: &PinnedDirHandle,
+    setting_decls: &'static [SettingDecl],
+    derived_sha256: DerivedRomDigest,
+    confirmed_data_ranges: &[HostConfirmedDataRange],
+) -> Result<ProfileAssets, ModProfileError> {
+    // Step 5: Resolve settings in memory from declared defaults + profile overrides.
+    let mut setting_store = SettingStore::new();
+    let mut title_settings_overrides: BTreeMap<String, SettingValue> = BTreeMap::new();
+    let mut pkg_required_perms: Vec<BTreeSet<Permission>> =
+        vec![BTreeSet::new(); manifest.packages.len()];
+    let mut pkg_receipt_settings: Vec<Vec<ReceiptSettingRecord>> =
+        vec![Vec::new(); manifest.packages.len()];
+
+    for (pkg_idx, pkg) in manifest.packages.iter().enumerate() {
+        if !pkg.patches.is_empty() {
+            pkg_required_perms[pkg_idx].insert(Permission::ImagePatch);
+        }
+        for setting in &pkg.settings {
+            let key = setting.key.as_str();
+            if title_settings_overrides.contains_key(key) {
+                return Err(ModProfileError::Setting {
+                    package: pkg.id.to_string(),
+                    key: key.to_owned(),
+                    detail: "duplicate setting override key in profile".into(),
+                });
+            }
+            // Explicitly reject special boot keys that are not declared title settings.
+            if matches!(key, "save-type" | "flash-handle-vram") {
+                return Err(ModProfileError::Setting {
+                    package: pkg.id.to_string(),
+                    key: key.to_owned(),
+                    detail: "undeclared special boot key is forbidden in mod profiles".into(),
+                });
+            }
+            let decl = setting_decls
+                .iter()
+                .find(|d| d.key == key)
+                .ok_or_else(|| ModProfileError::Setting {
+                    package: pkg.id.to_string(),
+                    key: key.to_owned(),
+                    detail: "unknown title setting key for derived ROM".into(),
+                })?;
+
+            let typed_val = match (decl.kind, &setting.value) {
+                (SettingKind::Bool, ProfileSettingValue::Bool(b)) => SettingValue::Bool(*b),
+                (SettingKind::Enum { .. }, ProfileSettingValue::Enum(s)) => {
+                    SettingValue::Enum(s.clone())
+                }
+                (SettingKind::IntRange { .. }, ProfileSettingValue::Int(i)) => SettingValue::Int(*i),
+                (SettingKind::FloatRange { .. }, ProfileSettingValue::Float(f)) => {
+                    SettingValue::Float(*f)
+                }
+                _ => {
+                    return Err(ModProfileError::Setting {
+                        package: pkg.id.to_string(),
+                        key: key.to_owned(),
+                        detail: format!(
+                            "setting kind `{}` does not match host declaration",
+                            setting.value.kind_token()
+                        ),
+                    });
+                }
+            };
+            setting_store
+                .set(decl, typed_val.clone())
+                .map_err(|err| ModProfileError::Setting {
+                    package: pkg.id.to_string(),
+                    key: key.to_owned(),
+                    detail: err.to_string(),
+                })?;
+            title_settings_overrides.insert(key.to_owned(), typed_val);
+            match decl.scope {
+                SettingScope::Simulation => {
+                    pkg_required_perms[pkg_idx].insert(Permission::SettingsSimulation);
+                }
+                SettingScope::Presentation => {
+                    pkg_required_perms[pkg_idx].insert(Permission::SettingsPresentation);
+                }
+            }
+            pkg_receipt_settings[pkg_idx].push(ReceiptSettingRecord {
+                key: key.to_owned(),
+                value: setting.value.clone(),
+                scope: decl.scope,
+            });
+        }
+    }
+    let active_title_simulation_digest =
+        simulation_settings_digest(setting_decls, &setting_store);
+
+    // Step 6: Resolve and merge memory rules into ONE `MemoryRuleGroup`.
+    // Mutating rules receive dense global sequence numbers `1..` while
+    // read-only `Watch` rules receive disjoint global sequence numbers starting
+    // at `WATCH_RULE_SEQUENCE_BASE`, so adding/removing/reordering watch-only
+    // rules never shifts any mutator's sequence number or alters M1's digest / `S`.
+    let mut merged_rules: Vec<MemoryRule> = Vec::new();
+    let mut rule_sequence_map: Vec<RuleSequenceMapping> = Vec::new();
+    let mut next_mutator_seq: u64 = 1;
+    let mut next_watch_seq: u64 = WATCH_RULE_SEQUENCE_BASE;
+
+    for (pkg_idx, pkg) in manifest.packages.iter().enumerate() {
+        for (file_idx, rule_decl) in pkg.memory_rules.iter().enumerate() {
+            pkg_required_perms[pkg_idx].insert(Permission::MemoryRead);
+            let bytes = read_confined_rel_file_once_from(
+                manifest_dir_handle,
+                &rule_decl.path,
+                MAX_RULE_FILE_BYTES as usize,
+            )?;
+            let actual_sha: [u8; 32] = Sha256::digest(&bytes).into();
+            if actual_sha != rule_decl.sha256 {
+                return Err(ModProfileError::MemoryRules {
+                    package: pkg.id.to_string(),
+                    path: rule_decl.path.to_string(),
+                    detail: format!(
+                        "SHA-256 mismatch (expected {}, got {})",
+                        encode_hex_32(&rule_decl.sha256),
+                        encode_hex_32(&actual_sha)
+                    ),
+                });
+            }
+            let stable_default_id = format!("{}/rules-{file_idx}", pkg.id.as_str());
+            let parsed_group = parse_memory_rules_bytes(
+                Path::new(rule_decl.path.as_str()),
+                rule_decl.format,
+                &stable_default_id,
+                &bytes,
+            )
+            .map_err(|err: MemoryRulesFileError| ModProfileError::MemoryRules {
+                package: pkg.id.to_string(),
+                path: rule_decl.path.to_string(),
+                detail: err.to_string(),
+            })?;
+
+            // Sort validated file rules by original sequence number.
+            let mut file_rules: Vec<MemoryRule> = parsed_group.rules().to_vec();
+            file_rules.sort_by_key(|r| r.sequence_number);
+
+            if merged_rules.len().saturating_add(file_rules.len()) > MAX_RULES_PER_GROUP {
+                return Err(ModProfileError::MemoryRules {
+                    package: pkg.id.to_string(),
+                    path: rule_decl.path.to_string(),
+                    detail: format!(
+                        "combined rule count exceeds maximum {MAX_RULES_PER_GROUP}"
+                    ),
+                });
+            }
+
+            for mut rule in file_rules {
+                let is_watch = matches!(rule.action, MemoryRuleAction::Watch);
+                if !is_watch {
+                    // Any mutator (even when disabled) requires `memory.write`.
+                    pkg_required_perms[pkg_idx].insert(Permission::MemoryWrite);
+                }
+                let orig_id = rule.rule_id.clone();
+                let orig_seq = rule.sequence_number;
+                let final_id = format!("{}/{file_idx}/{orig_id}", pkg.id.as_str());
+                let final_seq = if is_watch {
+                    let s = next_watch_seq;
+                    next_watch_seq += 1;
+                    s
+                } else {
+                    let s = next_mutator_seq;
+                    next_mutator_seq += 1;
+                    s
+                };
+
+                rule.rule_id = final_id.clone();
+                rule.sequence_number = final_seq;
+                rule_sequence_map.push(RuleSequenceMapping {
+                    package_id: pkg.id.to_string(),
+                    file_index: file_idx,
+                    original_rule_id: orig_id,
+                    original_sequence: orig_seq,
+                    final_rule_id: final_id,
+                    final_sequence: final_seq,
+                });
+                merged_rules.push(rule);
+            }
+        }
+    }
+
+    // Check pairwise writer overlap across ALL mutating rules (even disabled,
+    // predicated, or KSEG-aliased, including partial U8/U16 overlaps).
+    validate_disjoint_writer_spans(&merged_rules)?;
+
+    let (memory_rules, expected_m1_rules_digest, active_write_once_sequences) =
+        if merged_rules.is_empty() {
+            (None, None, BTreeSet::new())
+        } else {
+            let group = MemoryRuleGroup::new("mod-profile", manifest.id.as_str(), merged_rules)
+                .map_err(|err: MemoryRuleError| ModProfileError::MemoryRules {
+                    package: manifest.id.to_string(),
+                    path: "merged".into(),
+                    detail: err.to_string(),
+                })?;
+            let digest = group.active_simulation_rules_digest();
+            let active_wo: BTreeSet<u64> = group
+                .rules()
+                .iter()
+                .filter(|r| r.enabled && matches!(r.action, MemoryRuleAction::WriteOnce { .. }))
+                .map(|r| r.sequence_number)
+                .collect();
+            (Some(group), digest, active_wo)
+        };
+
+    // Step 7: Resolve strict flat F1 texture pack (if present).
+    let mut resolved_pack: Option<ResolvedTexturePack> = None;
+    for (pkg_idx, pkg) in manifest.packages.iter().enumerate() {
+        let Some(pack_decl) = &pkg.texture_pack else {
+            continue;
+        };
+        pkg_required_perms[pkg_idx].insert(Permission::TexturesPresent);
+        let pack = resolve_strict_f1_pack(
+            manifest_dir_handle,
+            pkg.id.as_str(),
+            &pack_decl.path,
+            pack_decl.tree_sha256,
+            derived_sha256,
+        )?;
+        resolved_pack = Some(pack);
+    }
+
+    // Step 7b: Resolve optional v2 WASM extension (feature-gated, admitted,
+    // compiled eagerly without instantiation, range-verified).
+    let resolved_extension =
+        if let Some((ext_pkg_idx, ext_pkg, ext_decl)) = find_manifest_extension(manifest) {
+            pkg_required_perms[ext_pkg_idx].extend(ext_decl.required_permissions());
+            let m1_slice = memory_rules
+                .as_ref()
+                .map(MemoryRuleGroup::rules)
+                .unwrap_or(&[]);
+            Some(resolve_extension(
+                manifest_dir_handle,
+                ext_pkg,
+                ext_decl,
+                derived_sha256,
+                m1_slice,
+                confirmed_data_ranges,
+            )?)
+        } else {
+            None
+        };
+
+    // Step 8: Enforce exact permission set equality per package (no missing or surplus grants).
+    for (pkg_idx, pkg) in manifest.packages.iter().enumerate() {
+        if pkg.permissions != pkg_required_perms[pkg_idx] {
+            let fmt_set = |set: &BTreeSet<Permission>| -> String {
+                set.iter()
+                    .map(|p| p.token())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            return Err(ModProfileError::PermissionMismatch {
+                package: pkg.id.to_string(),
+                declared: fmt_set(&pkg.permissions),
+                required: fmt_set(&pkg_required_perms[pkg_idx]),
+            });
+        }
+    }
+
+    Ok(ProfileAssets {
+        title_settings_overrides,
+        active_title_simulation_digest,
+        memory_rules,
+        active_write_once_sequences,
+        expected_m1_rules_digest,
+        rule_sequence_map,
+        pkg_receipt_settings,
+        resolved_pack,
+        resolved_extension,
     })
 }
 

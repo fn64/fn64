@@ -160,7 +160,14 @@ fn play_exports_portable_defaults_and_shell_scripts() {
             .unwrap();
         assert!(out.status.success(), "{out:?}");
         let script = String::from_utf8(out.stdout).unwrap();
-        assert!(script.contains("recompile") && script.contains("--resume"));
+        for word in [
+            "recompile", "--resume", "mod", "init", "validate", "build", "install", "--dest",
+        ] {
+            assert!(
+                script.split_whitespace().any(|token| token == word),
+                "{shell}: {word}"
+            );
+        }
     }
 }
 

@@ -52,7 +52,7 @@ pub(super) enum Command {
         #[command(subcommand)]
         action: saves::Action,
     },
-    /// Author or check an offline mod profile without launching.
+    /// Author, check, bundle or install offline mod profiles without launching.
     #[command(name = "mod")]
     Mod {
         #[command(subcommand)]
@@ -545,6 +545,8 @@ mod tests {
             "pack game.z64 --mod-profile profile.toml --target linux --out games --json",
             "inspect game.v64 --patch mod.bps --json",
             "inspect game.z64 --mod-profile profile.toml --json",
+            "mod build project --out demo.fn64mod --force",
+            "mod install demo.fn64mod --dest installed --force",
             "completions bash",
         ] {
             let cli = Cli::try_parse_from(std::iter::once("fn64").chain(args.split_whitespace())).unwrap();

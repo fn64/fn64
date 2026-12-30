@@ -64,6 +64,72 @@ and rule counts, permissions and `"valid": true`. Failure returns a nonzero
 exit status and an `error` string. Patch steps are numbered from zero.
 Neither command launches the game, grants approval or creates child storage.
 
+## Share a romless mod bundle
+
+Use a desktop build with `runtime-rom`. To share a v1 profile, first check
+it against your own base ROM. Then build the bundle and send only the
+`.fn64mod` file.
+
+```sh
+fn64 mod validate my-mod/profile.toml --rom base.v64
+fn64 mod build my-mod
+fn64 mod build my-mod/mod.toml --out releases/my-mod.fn64mod --force
+```
+
+The first build writes `my-mod.fn64mod` beside the directory. The last
+command shows an alternative for a manifest named `mod.toml` and an existing
+`releases` directory. Build accepts either manifest path or a directory.
+In a directory it looks for `mod.toml` first, then the `profile.toml` made
+by `mod init`. The archive always uses `mod.toml`. Use `--force` to replace
+an existing output. The report includes the path, file count, archive size
+in bytes and SHA-256. Identical inputs produce identical archives.
+
+Only the manifest, referenced patches, memory rules (including `.gs`),
+texture files, optional `README.md` and a flat `docs/` folder of `.md` or
+`.txt` files are included. A referenced flat ZIP of native textures is
+expanded into a folder at the same relative path before texture validation.
+Keep ROMs out of the package. Build and install reject ROM extensions and
+all three N64 byte-order signatures, links, unsafe paths and case aliases.
+
+## Install and play a bundle
+
+```sh
+fn64 mod install my-mod.fn64mod
+```
+
+This verifies the bundle and prints the installed directory and launch
+command. Replace `base.z64` in that command with your own matching ROM.
+The default directory is `<user-data>/fn64/mods/<profile-id>/` or
+`<profile-dir>/mods/<profile-id>/` with `--profile-dir`. Reserved names
+are prefixed with `mod-` and trailing dots are removed. To pick a directory
+and check the installed profile before playing, use
+
+```sh
+fn64 mod install my-mod.fn64mod --dest installed
+fn64 mod validate installed/mod.toml --rom base.v64
+fn64 --mod-profile installed/mod.toml --rom base.v64
+```
+
+Choose a new or empty directory. **Install with `--force` replaces the
+entire destination**, including local edits, only after the staged copy
+passes verification. Replacement requires atomic directory exchange on
+the destination filesystem (macOS or Linux).
+
+Both commands check the closed manifest, patch formats, hashes and declared
+chain, settings, memory rules, textures and permissions without a ROM.
+Only validation with `--rom` or launch can check the actual base, apply
+the patches and verify the resulting image. Neither bundle command grants
+approval. Only install mods from trusted sources. Internal checksums catch
+corruption but do not identify the publisher.
+
+The format is ZIP32 with sorted forward-slash names, Stored entries, mode
+0644 and a fixed timestamp of 1980-01-01 00:00:00. The generated
+`bundle-sha256.txt` lists every other file in path order, one lowercase
+SHA-256, two spaces, path and LF per line. Install also accepts bounded
+Deflate entries. Limits include 4,096 entries, 65 MiB per entry, 512 MiB
+total expanded, 516 MiB on disk and 100:1 expansion. The profile limits
+below also apply.
+
 ## Closed Manifest Schema (`fn64.mod-profile.v1`)
 
 A mod profile is a single UTF-8 TOML file (`<= 256 KiB`, nesting depth `<= 16`,
