@@ -421,6 +421,116 @@ impl AutoSaveScreenshotHook for AutoSaveScreenshotController {
     }
 }
 
+/// Live Push-to-Talk state machine owned by the window thread.
+///
+/// Enforces two invariants:
+/// 1. Any transition where UI takes input ownership (Quick Drawer, Settings
+///    overlay, docked chat, or window blur) immediately releases held PTT so a
+///    player can never latch a hot mic.
+/// 2. PTT key-up events ALWAYS clear `key_held` regardless of whether UI
+///    currently owns input.
+#[derive(Debug, Default)]
+struct LivePttState {
+    /// `Some(false)` = listening for keyboard PTT key, `Some(true)` = listening
+    /// for gamepad PTT button.
+    remap_mode: Option<bool>,
+    key_held: bool,
+    pad_held: bool,
+    sent_active: bool,
+}
+
+impl LivePttState {
+    fn sync_command(&mut self) -> Option<CouchCommand> {
+        let active = self.key_held || self.pad_held;
+        if active == self.sent_active {
+            None
+        } else {
+            self.sent_active = active;
+            Some(CouchCommand::SetPushToTalk(active))
+        }
+    }
+
+    fn clear_held(&mut self) -> Option<CouchCommand> {
+        self.key_held = false;
+        self.pad_held = false;
+        self.sync_command()
+    }
+
+    fn cancel_remap(&mut self) -> bool {
+        self.remap_mode.take().is_some()
+    }
+
+    #[cfg(test)]
+    fn on_ui_took_input(&mut self, cancel_remap: bool) -> Option<CouchCommand> {
+        if cancel_remap {
+            self.remap_mode = None;
+        }
+        self.clear_held()
+    }
+
+    fn on_key_release(&mut self, config: &InputConfig, code: KeyCode) -> Option<CouchCommand> {
+        if self.key_held
+            && (config.effective_ptt_key() == Some(code) || config.ptt_key == Some(code))
+        {
+            self.key_held = false;
+            return self.sync_command();
+        }
+        None
+    }
+
+    fn on_key_event(
+        &mut self,
+        config: &InputConfig,
+        code: KeyCode,
+        pressed: bool,
+        ui_owns_input: bool,
+    ) -> (bool, Option<CouchCommand>) {
+        if !pressed {
+            if let Some(cmd) = self.on_key_release(config, code) {
+                return (true, Some(cmd));
+            }
+            if config.effective_ptt_key() == Some(code) {
+                return (true, None);
+            }
+            return (false, None);
+        }
+        if !ui_owns_input && config.effective_ptt_key() == Some(code) {
+            self.key_held = true;
+            return (true, self.sync_command());
+        }
+        (false, None)
+    }
+
+    /// Intercept a keyboard press while listening for a keyboard PTT binding
+    /// (called ahead of Quick Drawer event dispatch so non-function keys are
+    /// never swallowed by the drawer).
+    ///
+    /// Returns `None` when not listening for a keyboard PTT binding; returns
+    /// `Some(Some(message))` when bound or cancelled by `Esc`; returns
+    /// `Some(None)` when a reserved shell key (`F1`/`F2`/`F3`/`F11`) was ignored.
+    fn on_remap_key_press(
+        &mut self,
+        config: &mut InputConfig,
+        code: KeyCode,
+    ) -> Option<Option<String>> {
+        if self.remap_mode != Some(false) {
+            return None;
+        }
+        if code == KeyCode::Escape {
+            self.remap_mode = None;
+            return Some(Some("Cancelled Push-to-Talk remap.".to_owned()));
+        }
+        if matches!(code, KeyCode::F1 | KeyCode::F2 | KeyCode::F3 | KeyCode::F11) {
+            return Some(None);
+        }
+        config.ptt_key = Some(code);
+        config.save();
+        self.remap_mode = None;
+        let label = config.ptt_key_label();
+        Some(Some(format!("Bound Push-to-Talk key to {label}.")))
+    }
+}
+
 pub(super) struct WindowApp {
     session: Option<EmuSession>,
     joined: Option<std::thread::Result<ExitReport>>,
@@ -466,10 +576,7 @@ pub(super) struct WindowApp {
     screenshot_dir: std::path::PathBuf,
     remap_capture: InteractiveRemapCapture,
     selected_controller_port: usize,
-    ptt_remap_mode: Option<bool>,
-    ptt_key_held: bool,
-    ptt_pad_held: bool,
-    ptt_sent_active: bool,
+    ptt: LivePttState,
     last_remap_secs: Option<u8>,
     auto_save_screenshot: AutoSaveScreenshotController,
     input_device: ActiveInputDeviceTracker,
@@ -757,10 +864,7 @@ impl WindowApp {
             screenshot_dir: ready.screenshot_dir,
             remap_capture: InteractiveRemapCapture::new(),
             selected_controller_port: 0,
-            ptt_remap_mode: None,
-            ptt_key_held: false,
-            ptt_pad_held: false,
-            ptt_sent_active: false,
+            ptt: LivePttState::default(),
             last_remap_secs: None,
             auto_save_screenshot: AutoSaveScreenshotController::new(auto_save_enabled),
             input_device: ActiveInputDeviceTracker::default(),
@@ -1288,7 +1392,7 @@ impl WindowApp {
             quick_drawer_open: self.quick_drawer_visible(),
             modal_or_ftue_open: self.overlay.before_game,
             chat_text_focused: docked_open && self.dock_chat_keyboard_active,
-            remap_listening: self.remap_capture.is_listening(),
+            remap_listening: self.remap_capture.is_listening() || self.ptt.remap_mode.is_some(),
         }
     }
 
@@ -1299,15 +1403,17 @@ impl WindowApp {
         }
         self.last_quick_drawer_open = now_open;
         if now_open {
-            // Clear held keys and cursor capture so nothing latches into the game.
+            // Clear held keys, live PTT, and cursor capture so nothing latches.
             self.pad.clear();
             self.set_fast_forward_held(false);
+            self.clear_live_ptt();
             if self.mouse_capture.on_drawer_visibility_changed(true) {
                 self.release_mouse_capture();
             }
         } else {
-            // Cancel any in-progress quick-drawer remap or stick sweep cleanly.
+            // Cancel any in-progress quick-drawer remap, PTT capture, or stick sweep.
             let _ = self.remap_capture.cancel();
+            self.ptt.cancel_remap();
             self.last_remap_secs = None;
             self.gamepads.sticks.cancel_studio_sweep();
             // Suppress P1 until UI nav buttons release so closing via B/Guide/F1
@@ -1343,6 +1449,11 @@ impl WindowApp {
                 || self.effective_fast_forward_block_reason().is_some())
         {
             self.set_fast_forward_held(false);
+        }
+        if (self.ptt.key_held || self.ptt.pad_held)
+            && (!self.window_focused || self.overlay.open || self.ui_owns_input())
+        {
+            self.clear_live_ptt();
         }
         let restore_done = self
             .session
@@ -2014,8 +2125,8 @@ impl WindowApp {
             .is_some_and(|s| s.fast_forward().is_active());
         let ptt_key_label = self.config.ptt_key_label();
         let ptt_gamepad_label = self.config.ptt_gamepad_label();
-        let ptt_listening_keyboard = self.ptt_remap_mode == Some(false);
-        let ptt_listening_gamepad = self.ptt_remap_mode == Some(true);
+        let ptt_listening_keyboard = self.ptt.remap_mode == Some(false);
+        let ptt_listening_gamepad = self.ptt.remap_mode == Some(true);
         let controls = ControlsState {
             per_game_profile: self.config.has_active_game_profile(),
             can_use_per_game: self.config.active_game_id().is_some(),
@@ -2217,6 +2328,9 @@ impl WindowApp {
                 controller_studio: Some(controller_studio),
                 auto_save_enabled: self.auto_save_screenshot.auto_save_enabled(),
                 auto_save_card: Some(auto_save_card),
+                auto_save_unloadable_reason: auto_save_slot
+                    .as_ref()
+                    .and_then(|info| info.unloadable_reason),
                 save_chip_choice,
                 save_chip_restart_required,
                 offline_cheats: offline_cheats_state,
@@ -2410,6 +2524,8 @@ impl WindowApp {
                     self.overlay.toggle();
                     self.pad.clear();
                     self.set_fast_forward_held(false);
+                    self.ptt.cancel_remap();
+                    self.clear_live_ptt();
                     if self.mouse_capture.on_overlay_visibility_changed(true) {
                         self.release_mouse_capture();
                     }
@@ -2871,8 +2987,11 @@ impl WindowApp {
             | CouchCommand::ResetStickCalibration
             | CouchCommand::SetStickDeadzonePercent(_)
             | CouchCommand::SetRumbleEnabled(_)) => {
-                if matches!(cmd, CouchCommand::CancelButtonRemap) {
-                    self.ptt_remap_mode = None;
+                if matches!(
+                    cmd,
+                    CouchCommand::CancelButtonRemap | CouchCommand::BeginButtonRemap(_)
+                ) {
+                    self.ptt.cancel_remap();
                 }
                 let selected_port = self.selected_controller_port.min(3);
                 let prefer_gamepad = selected_port > 0
@@ -2906,17 +3025,18 @@ impl WindowApp {
             }
             CouchCommand::BeginPttRemap { gamepad } => {
                 let _ = self.remap_capture.cancel();
-                self.ptt_remap_mode = Some(gamepad);
+                self.ptt.remap_mode = Some(gamepad);
+                self.clear_live_ptt();
                 self.invalidate_present_cache();
             }
             CouchCommand::ClearPttBinding { gamepad } => {
-                self.ptt_remap_mode = None;
+                self.ptt.cancel_remap();
                 if gamepad {
                     self.config.ptt_gamepad_button = None;
-                    self.ptt_pad_held = false;
+                    self.ptt.pad_held = false;
                 } else {
                     self.config.ptt_key = None;
-                    self.ptt_key_held = false;
+                    self.ptt.key_held = false;
                 }
                 self.sync_live_ptt();
                 self.config.save();
@@ -3019,31 +3139,41 @@ impl WindowApp {
                     return;
                 }
                 if let Some(sha) = self.video.rom_sha.clone() {
-                    if self.offline_cheats.set_enabled(&label, enabled) {
-                        let paths = crate::profile_paths::ProfilePaths::from_config_override(
-                            self.config_dir_override.as_deref(),
-                        );
-                        match self
-                            .offline_cheats
-                            .save_to_file(&paths.offline_cheats_file(&sha))
-                        {
-                            Ok(()) => {
-                                self.cheats_restart_required = true;
-                                self.cheats_status = Some((
-                                    format!(
-                                        "{} '{}'.",
-                                        if enabled { "Enabled" } else { "Disabled" },
-                                        label
-                                    ),
-                                    false,
-                                ));
+                    match self.offline_cheats.set_enabled(&label, enabled) {
+                        Ok(true) => {
+                            let paths = crate::profile_paths::ProfilePaths::from_config_override(
+                                self.config_dir_override.as_deref(),
+                            );
+                            match self
+                                .offline_cheats
+                                .save_to_file(&paths.offline_cheats_file(&sha))
+                            {
+                                Ok(()) => {
+                                    self.cheats_restart_required = true;
+                                    self.cheats_status = Some((
+                                        format!(
+                                            "{} '{}'.",
+                                            if enabled { "Enabled" } else { "Disabled" },
+                                            label
+                                        ),
+                                        false,
+                                    ));
+                                }
+                                Err(err) => {
+                                    self.cheats_status = Some((
+                                        format!("Cannot write offline cheats: {err}"),
+                                        true,
+                                    ));
+                                }
                             }
-                            Err(err) => {
-                                self.cheats_status =
-                                    Some((format!("Cannot write offline cheats: {err}"), true));
-                            }
+                            self.invalidate_present_cache();
                         }
-                        self.invalidate_present_cache();
+                        Ok(false) => {}
+                        Err(err) => {
+                            self.cheats_status =
+                                Some((format!("Invalid GameShark code: {err}"), true));
+                            self.invalidate_present_cache();
+                        }
                     }
                 }
             }
@@ -3451,6 +3581,29 @@ impl WindowApp {
                 window.request_redraw();
             }
         }
+        // Always honor PTT key-up ahead of UI event routing so a held key can
+        // never stay latched if the Quick Drawer, overlay, or chat consumes it.
+        if let WindowEvent::KeyboardInput { event: key_ev, .. } = &event {
+            if let Some(code) = crate::overlay::resolve_shell_key(
+                key_ev.physical_key,
+                &key_ev.logical_key,
+            ) {
+                if key_ev.state == ElementState::Released {
+                    if let Some(cmd) = self.ptt.on_key_release(&self.config, code) {
+                        self.emit_ptt_command(cmd);
+                    }
+                } else if !key_ev.repeat && self.ptt.remap_mode == Some(false) {
+                    if let Some(note) = self.ptt.on_remap_key_press(&mut self.config, code) {
+                        if let Some(msg) = note {
+                            self.couch_note(&msg);
+                        }
+                        self.invalidate_present_cache();
+                        self.request_redraw_if_visible();
+                        return;
+                    }
+                }
+            }
+        }
         // Interactive button remapping captures keyboard presses ahead of the
         // Quick Drawer so the drawer's key-isolation never swallows the bound key.
         if self.remap_capture.is_listening() {
@@ -3528,6 +3681,11 @@ impl WindowApp {
                         self.pad.clear();
                         if !quick_now && docked_now {
                             self.dock_chat_keyboard_active = !ends_chat;
+                            if self.dock_chat_keyboard_active {
+                                if let Some(cmd) = self.ptt.clear_held() {
+                                    let _ = dock.send_to_room(&cmd);
+                                }
+                            }
                         }
                     } else if !consumed || is_tab || !docked_now {
                         self.dock_chat_keyboard_active = false;
@@ -3601,9 +3759,8 @@ impl WindowApp {
                 self.window_focused = focused;
                 if !focused {
                     self.dock_chat_keyboard_active = false;
-                    self.ptt_key_held = false;
-                    self.ptt_pad_held = false;
-                    self.sync_live_ptt();
+                    self.ptt.cancel_remap();
+                    self.clear_live_ptt();
                 }
                 if self.mouse_capture.on_focus_changed(focused) {
                     self.release_mouse_capture();
@@ -3730,6 +3887,11 @@ impl WindowApp {
     }
 
     fn handle_key(&mut self, code: KeyCode, pressed: bool) {
+        if !pressed {
+            if let Some(cmd) = self.ptt.on_key_release(&self.config, code) {
+                self.emit_ptt_command(cmd);
+            }
+        }
         #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
         if self.recording.strong_count() != 0 && super::recording::blocked_key(code) {
             return;
@@ -3748,20 +3910,15 @@ impl WindowApp {
             }
         }
         // Shell chords, never game input, checked ahead of `pad.apply`.
-        if pressed && self.ptt_remap_mode == Some(false) {
-            if code == KeyCode::Escape {
-                self.ptt_remap_mode = None;
-                self.couch_note("Cancelled Push-to-Talk remap.");
-            } else if !matches!(code, KeyCode::F1 | KeyCode::F2 | KeyCode::F3 | KeyCode::F11) {
-                self.config.ptt_key = Some(code);
-                self.config.save();
-                self.ptt_remap_mode = None;
-                let label = self.config.ptt_key_label();
-                self.couch_note(&format!("Bound Push-to-Talk key to {label}."));
+        if pressed && self.ptt.remap_mode == Some(false) {
+            if let Some(note) = self.ptt.on_remap_key_press(&mut self.config, code) {
+                if let Some(msg) = note {
+                    self.couch_note(&msg);
+                }
+                self.invalidate_present_cache();
+                self.request_redraw_if_visible();
+                return;
             }
-            self.invalidate_present_cache();
-            self.request_redraw_if_visible();
-            return;
         }
         if pressed
             && self.remap_capture.is_listening()
@@ -3882,6 +4039,8 @@ impl WindowApp {
                 if self.overlay.open {
                     self.pad.clear();
                     self.set_fast_forward_held(false);
+                    self.ptt.cancel_remap();
+                    self.clear_live_ptt();
                     if self.mouse_capture.on_overlay_visibility_changed(true) {
                         self.release_mouse_capture();
                     }
@@ -3952,6 +4111,8 @@ impl WindowApp {
                 if self.overlay.open {
                     self.pad.clear();
                     self.set_fast_forward_held(false);
+                    self.ptt.cancel_remap();
+                    self.clear_live_ptt();
                     if self.mouse_capture.on_overlay_visibility_changed(true) {
                         self.release_mouse_capture();
                     }
@@ -3961,12 +4122,16 @@ impl WindowApp {
             }
             return;
         }
-        if !self.overlay.open
-            && !self.ui_owns_input()
-            && self.config.effective_ptt_key() == Some(code)
-        {
-            self.ptt_key_held = pressed;
-            self.sync_live_ptt();
+        let (handled_ptt, ptt_cmd) = self.ptt.on_key_event(
+            &self.config,
+            code,
+            pressed,
+            self.overlay.open || self.ui_owns_input(),
+        );
+        if let Some(cmd) = ptt_cmd {
+            self.emit_ptt_command(cmd);
+        }
+        if handled_ptt {
             return;
         }
         if !self.overlay.open && self.config.effective_fast_forward_key() == Some(code) {
@@ -4081,12 +4246,12 @@ impl WindowApp {
                 self.overlay.apply_pad_capture(&mut self.config, button);
             }
             let _ = self.gamepads.poll_ui_nav(Instant::now(), false);
-        } else if self.ptt_remap_mode == Some(true) {
+        } else if self.ptt.remap_mode == Some(true) {
             if let Some(button) = pad_press {
                 if button != gilrs::Button::Unknown {
                     self.config.ptt_gamepad_button = Some(button);
                     self.config.save();
-                    self.ptt_remap_mode = None;
+                    self.ptt.cancel_remap();
                     let label = self.config.ptt_gamepad_label();
                     self.couch_note(&format!("Bound Push-to-Talk button to {label}."));
                     self.invalidate_present_cache();
@@ -4199,10 +4364,11 @@ impl WindowApp {
                 return;
             }
         }
-        self.ptt_pad_held = self.window_focused
+        self.ptt.pad_held = self.window_focused
             && !self.overlay.open
+            && !self.ui_owns_input()
             && !self.remap_capture.is_listening()
-            && self.ptt_remap_mode.is_none()
+            && self.ptt.remap_mode.is_none()
             && self
                 .config
                 .ptt_gamepad_button
@@ -4314,14 +4480,21 @@ impl WindowApp {
         }
     }
 
-    fn sync_live_ptt(&mut self) {
-        let active = self.ptt_key_held || self.ptt_pad_held;
-        if active == self.ptt_sent_active {
-            return;
-        }
-        self.ptt_sent_active = active;
+    fn emit_ptt_command(&mut self, cmd: CouchCommand) {
         if let Some(dock) = self.presenter.as_mut().and_then(Presenter::dock_mut) {
-            let _ = dock.send_to_room(&CouchCommand::SetPushToTalk(active));
+            let _ = dock.send_to_room(&cmd);
+        }
+    }
+
+    fn sync_live_ptt(&mut self) {
+        if let Some(cmd) = self.ptt.sync_command() {
+            self.emit_ptt_command(cmd);
+        }
+    }
+
+    fn clear_live_ptt(&mut self) {
+        if let Some(cmd) = self.ptt.clear_held() {
+            self.emit_ptt_command(cmd);
         }
     }
 
@@ -4762,6 +4935,95 @@ mod latency_and_auto_tests {
         // Saved `[video] present-mode = "mailbox"` remains untouched on disk.
         let reloaded = VideoConfig::load_in(Some(dir.path()), None);
         assert_eq!(reloaded.present_mode, PresentModePreference::Mailbox);
+    }
+
+    #[test]
+    fn ptt_clears_on_quick_drawer_overlay_and_chat_and_honors_release_while_ui_owns_input() {
+        use super::LivePttState;
+        use crate::input_map::InputConfig;
+        use fn64_ui::couch::CouchCommand;
+        use winit::keyboard::KeyCode;
+
+        let mut cfg = InputConfig::default();
+        cfg.persist = false;
+        let mut ptt = LivePttState::default();
+
+        // 1. Hold PTT during gameplay -> SetPushToTalk(true) emitted.
+        let (handled, cmd) = ptt.on_key_event(&cfg, KeyCode::KeyV, true, false);
+        assert!(handled);
+        assert_eq!(cmd, Some(CouchCommand::SetPushToTalk(true)));
+        assert!(ptt.key_held);
+
+        // 2. Open Quick Drawer (UI takes input ownership) -> immediately releases PTT.
+        assert_eq!(
+            ptt.on_ui_took_input(false),
+            Some(CouchCommand::SetPushToTalk(false))
+        );
+        assert!(!ptt.key_held);
+
+        // 3. Release PTT while Quick Drawer is open -> stays cleared, no duplicate command.
+        let (handled_up, cmd_up) = ptt.on_key_event(&cfg, KeyCode::KeyV, false, true);
+        assert!(handled_up);
+        assert_eq!(cmd_up, None);
+        assert!(!ptt.key_held);
+
+        // 4. Close Quick Drawer -> stays cleared (no latched hot mic).
+        assert_eq!(ptt.sync_command(), None);
+        assert!(!ptt.key_held);
+
+        // 5. Even if key_held were true while UI owns input (e.g. overlay or chat),
+        //    key-up ALWAYS clears key_held and emits SetPushToTalk(false).
+        let (_, cmd2) = ptt.on_key_event(&cfg, KeyCode::KeyV, true, false);
+        assert_eq!(cmd2, Some(CouchCommand::SetPushToTalk(true)));
+        let (handled_force_up, cmd_force_up) = ptt.on_key_event(&cfg, KeyCode::KeyV, false, true);
+        assert!(handled_force_up);
+        assert_eq!(cmd_force_up, Some(CouchCommand::SetPushToTalk(false)));
+        assert!(!ptt.key_held);
+
+        // 6. Pressing PTT while UI owns input is ignored (does not activate mic).
+        let (handled_blocked, cmd_blocked) = ptt.on_key_event(&cfg, KeyCode::KeyV, true, true);
+        assert!(!handled_blocked);
+        assert_eq!(cmd_blocked, None);
+        assert!(!ptt.key_held);
+    }
+
+    #[test]
+    fn ptt_keyboard_remap_intercepts_before_drawer_and_cancels_on_esc_close_overlay_and_blur() {
+        use super::LivePttState;
+        use crate::input_map::InputConfig;
+        use winit::keyboard::KeyCode;
+
+        let mut cfg = InputConfig::default();
+        cfg.persist = false;
+        let mut ptt = LivePttState::default();
+
+        // Start keyboard PTT remap while Quick Drawer is open; pressing a
+        // non-function key (KeyB) binds it ahead of Quick Drawer isolation.
+        ptt.remap_mode = Some(false);
+        let note = ptt
+            .on_remap_key_press(&mut cfg, KeyCode::KeyB)
+            .expect("keyboard PTT remap must intercept KeyB")
+            .expect("binding message");
+        assert!(note.contains("Bound Push-to-Talk key"), "{note}");
+        assert_eq!(cfg.effective_ptt_key(), Some(KeyCode::KeyB));
+        assert_eq!(ptt.remap_mode, None);
+
+        // Pressing Esc while listening cancels without changing the binding.
+        ptt.remap_mode = Some(false);
+        let cancelled = ptt
+            .on_remap_key_press(&mut cfg, KeyCode::Escape)
+            .expect("Esc intercepted")
+            .expect("cancel message");
+        assert!(cancelled.contains("Cancelled"), "{cancelled}");
+        assert_eq!(ptt.remap_mode, None);
+        assert_eq!(cfg.effective_ptt_key(), Some(KeyCode::KeyB));
+
+        // Closing the drawer / opening overlay / losing focus cancels listening cleanly.
+        ptt.remap_mode = Some(false);
+        assert!(ptt.cancel_remap());
+        assert_eq!(ptt.remap_mode, None);
+        assert_eq!(ptt.on_remap_key_press(&mut cfg, KeyCode::KeyM), None);
+        assert_eq!(cfg.effective_ptt_key(), Some(KeyCode::KeyB));
     }
 }
 

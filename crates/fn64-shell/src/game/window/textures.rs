@@ -1297,12 +1297,12 @@ fn run(
     match action {
         TextureAction::OpenFolder => {
             match crate::save_file::open_folder_in_os(&active_path) {
-                Ok(child) => (
+                Ok(()) => (
                     WorkerOutcome::Message {
                         message: "Folder opener started.".into(),
                         invalidate: false,
                     },
-                    Some(child),
+                    None,
                 ),
                 Err(err) => (WorkerOutcome::Error(err), None),
             }

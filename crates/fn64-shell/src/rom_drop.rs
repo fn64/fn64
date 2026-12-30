@@ -1738,8 +1738,8 @@ impl RomDropApp {
                 let Some(sha) = panel.rom_sha256.clone() else {
                     return;
                 };
-                if panel.cheats.set_enabled(&label, enabled) {
-                    match panel
+                match panel.cheats.set_enabled(&label, enabled) {
+                    Ok(true) => match panel
                         .cheats
                         .save_to_file(&self.paths.offline_cheats_file(&sha))
                     {
@@ -1757,6 +1757,11 @@ impl RomDropApp {
                             panel.cheats_status =
                                 Some((format!("Cannot write offline cheats: {err}"), true));
                         }
+                    },
+                    Ok(false) => {}
+                    Err(err) => {
+                        panel.cheats_status =
+                            Some((format!("Invalid GameShark code: {err}"), true));
                     }
                 }
             }

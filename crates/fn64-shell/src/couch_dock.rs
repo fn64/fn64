@@ -72,6 +72,7 @@ pub struct DockHost<'a> {
     pub controller_studio: Option<ControllerStudioState<'a>>,
     pub auto_save_enabled: bool,
     pub auto_save_card: Option<SlotCardState<'a>>,
+    pub auto_save_unloadable_reason: Option<fn64_ui::couch::UnloadableReason>,
     pub save_chip_choice: Option<SaveChipChoice>,
     pub save_chip_restart_required: bool,
     pub offline_cheats: Option<OfflineCheatsState<'a>>,
@@ -701,6 +702,11 @@ impl CouchDock {
             supported_present_modes: &supported_modes,
         });
         let motion = self.showing_visuals().then(|| motion_label(host.video));
+        let unloadable_reasons = StateSlot::ALL.map(|slot| {
+            board.slots[slot.index()]
+                .as_ref()
+                .and_then(|info| info.unloadable_reason)
+        });
         let snapshot = GameSnapshot {
             game_title: host.game_title,
             game_audio: host.game_audio,
@@ -712,6 +718,7 @@ impl CouchDock {
                 live_preview: self.preview.current().map(Thumbnail::as_ui),
                 live_play_time: live_play_time.as_deref(),
                 cards,
+                unloadable_reasons,
                 undo_banner,
                 undo_depth: board.undo_depth,
                 redo_depth: board.redo_depth,
@@ -757,6 +764,7 @@ impl CouchDock {
             controller_studio: host.controller_studio,
             auto_save_enabled: host.auto_save_enabled,
             auto_save_card: host.auto_save_card,
+            auto_save_unloadable_reason: host.auto_save_unloadable_reason,
             save_chip_choice: host.save_chip_choice,
             save_chip_restart_required: host.save_chip_restart_required,
             offline_cheats: host.offline_cheats,
@@ -1527,6 +1535,7 @@ mod tests {
             controller_studio: None,
             auto_save_enabled: false,
             auto_save_card: None,
+            auto_save_unloadable_reason: None,
             save_chip_choice: None,
             save_chip_restart_required: false,
             offline_cheats: None,
@@ -1608,6 +1617,7 @@ mod tests {
                     play_time_secs: Some(750),
                     thumbnail: Some(thumb1.clone()),
                     loadable: true,
+                    unloadable_reason: None,
                 }),
                 None,
                 Some(BoardSlot {
@@ -1615,12 +1625,14 @@ mod tests {
                     play_time_secs: None,
                     thumbnail: None,
                     loadable: false,
+                    unloadable_reason: Some(fn64_ui::couch::UnloadableReason::OlderVersion),
                 }),
                 Some(BoardSlot {
                     saved_at: now - Duration::from_secs(3600),
                     play_time_secs: Some(3660),
                     thumbnail: Some(thumb3.clone()),
                     loadable: true,
+                    unloadable_reason: None,
                 }),
             ],
             pending_slot: None,
@@ -1651,6 +1663,7 @@ mod tests {
                     play_time_secs: Some(750),
                     thumbnail: Some(thumb1),
                     loadable: true,
+                    unloadable_reason: None,
                 }),
                 None,
                 Some(BoardSlot {
@@ -1658,6 +1671,7 @@ mod tests {
                     play_time_secs: Some(3660),
                     thumbnail: Some(thumb3),
                     loadable: true,
+                    unloadable_reason: None,
                 }),
                 None,
             ],

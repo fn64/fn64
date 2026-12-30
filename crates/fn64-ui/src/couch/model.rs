@@ -1679,6 +1679,8 @@ pub struct GameSnapshot<'a> {
     pub auto_save_enabled: bool,
     /// Dedicated pinned Auto-Save slot card (strictly separate from manual Slots 1–4).
     pub auto_save_card: Option<SlotCardState<'a>>,
+    /// Exact unloadable reason when `auto_save_card` is `Filled { loadable: false, .. }`.
+    pub auto_save_unloadable_reason: Option<super::save_model::UnloadableReason>,
     /// Per-game Save Chip override selector for the running ROM.
     pub save_chip_choice: Option<SaveChipChoice>,
     /// True when a Save Chip override change requires a restart to take effect.

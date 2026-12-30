@@ -20,6 +20,38 @@ pub struct ThumbnailImage<'a> {
     pub rgba: &'a [u8],
 }
 
+/// Specific player-facing reason an existing save-state file cannot load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnloadableReason {
+    OlderVersion,
+    DifferentCheats,
+    DifferentModProfile,
+    DifferentExtension,
+    DifferentGame,
+    Damaged,
+    Incompatible,
+}
+
+impl UnloadableReason {
+    pub const fn player_note(self) -> &'static str {
+        match self {
+            Self::OlderVersion => "Made with an older fn64. Your in-game save is safe.",
+            Self::DifferentCheats => "Made with different cheats. Your in-game save is safe.",
+            Self::DifferentModProfile => {
+                "Made with a different mod profile. Your in-game save is safe."
+            }
+            Self::DifferentExtension => {
+                "Made with a different extension. Your in-game save is safe."
+            }
+            Self::DifferentGame => "Belongs to a different game. Your in-game save is safe.",
+            Self::Damaged => "Save state file is damaged. Your in-game save is safe.",
+            Self::Incompatible => {
+                "Incompatible with this session. Your in-game save is safe."
+            }
+        }
+    }
+}
+
 /// Visual and interactive state of one save-state slot card.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SlotCardState<'a> {
@@ -106,6 +138,8 @@ pub struct SaveStates<'a> {
     pub live_play_time: Option<&'a str>,
     /// Visual state for slots 1 through 4.
     pub cards: [SlotCardState<'a>; 4],
+    /// Exact unloadable reason per slot when `loadable == false`.
+    pub unloadable_reasons: [Option<UnloadableReason>; 4],
     /// Persistent `"Loaded slot N / Undo"` / `"Before your last load / Undo"`
     /// row (with `"Redo"` only when redo history is non-empty).
     pub undo_banner: Option<UndoBanner<'a>>,
@@ -156,6 +190,7 @@ pub struct AutoSaveCard<'a> {
     pub enabled: bool,
     pub availability: AutoSaveAvailability<'a>,
     pub slot: SlotCardState<'a>,
+    pub unloadable_reason: Option<UnloadableReason>,
     pub interval_minutes: u32,
 }
 
@@ -165,6 +200,7 @@ impl Default for AutoSaveCard<'_> {
             enabled: false,
             availability: AutoSaveAvailability::default(),
             slot: SlotCardState::Empty,
+            unloadable_reason: None,
             interval_minutes: DEFAULT_AUTO_SAVE_INTERVAL_MINUTES,
         }
     }
@@ -204,6 +240,7 @@ impl<'a> SaveManagerView<'a> {
                 enabled: snapshot.auto_save_enabled,
                 availability,
                 slot: snapshot.auto_save_card.unwrap_or(SlotCardState::Empty),
+                unloadable_reason: snapshot.auto_save_unloadable_reason,
                 interval_minutes: DEFAULT_AUTO_SAVE_INTERVAL_MINUTES,
             },
             glyph_set: snapshot.glyph_set,

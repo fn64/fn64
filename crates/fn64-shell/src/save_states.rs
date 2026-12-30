@@ -126,6 +126,7 @@ pub struct BoardSlot {
     pub play_time_secs: Option<u64>,
     pub thumbnail: Option<Thumbnail>,
     pub loadable: bool,
+    pub unloadable_reason: Option<fn64_ui::couch::UnloadableReason>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -403,9 +404,14 @@ impl SaveStateBoard {
     }
 
     #[cfg(fn64_runtime_rom)]
-    fn set_slot_loadable(&self, slot: StateSlot, loadable: bool) {
+    fn set_slot_unloadable(
+        &self,
+        slot: StateSlot,
+        reason: fn64_ui::couch::UnloadableReason,
+    ) {
         if let Some(info) = &mut self.lock().snapshot.slots[slot.index()] {
-            info.loadable = loadable;
+            info.loadable = false;
+            info.unloadable_reason = Some(reason);
         }
     }
 
@@ -454,9 +460,11 @@ impl SaveStateBoard {
     }
 }
 
+#[cfg(fn64_runtime_rom)]
 pub(crate) const OLDER_FN64_STATE_NOTE: &str =
-    "Made with an older fn64. Your in-game save is safe.";
+    fn64_ui::couch::UnloadableReason::OlderVersion.player_note();
 
+#[cfg(fn64_runtime_rom)]
 pub(crate) fn player_blocker_reason(raw: &str) -> String {
     if raw.contains("catalog lane") {
         "Save states are not available for this build mode. Your in-game save is safe.".to_owned()
@@ -593,22 +601,26 @@ mod session {
             let live_rules = fn64_abi::memory_rules::active_simulation_rules_digest();
             match read_file_meta(self.rom_sha256, &path) {
                 Ok(meta) => {
-                    let loadable = validate_slot_meta_policy(&meta, live_rules, &self.policy)
-                        .is_ok()
-                        && validate_extension_checkpoint_policy(
-                            meta.extension_checkpoint.as_ref(),
-                            self.policy.extension_digest,
-                            true,
-                        )
-                        .is_ok();
+                    let unloadable_reason =
+                        validate_slot_meta_policy(&meta, live_rules, &self.policy)
+                            .and_then(|()| {
+                                validate_extension_checkpoint_policy(
+                                    meta.extension_checkpoint.as_ref(),
+                                    self.policy.extension_digest,
+                                    true,
+                                )
+                            })
+                            .err()
+                            .map(|err| classify_state_file_error(&err));
                     Some(BoardSlot {
                         saved_at: meta.saved_at().unwrap_or(SystemTime::UNIX_EPOCH),
                         play_time_secs: meta.play_time_secs,
                         thumbnail: meta.thumbnail.as_ref().map(Thumbnail::from_slot_thumbnail),
-                        loadable,
+                        loadable: unloadable_reason.is_none(),
+                        unloadable_reason,
                     })
                 }
-                Err(_) => {
+                Err(err) => {
                     let saved_at = std::fs::metadata(&path)
                         .ok()
                         .and_then(|m| m.modified().ok())
@@ -618,6 +630,7 @@ mod session {
                         play_time_secs: None,
                         thumbnail: None,
                         loadable: false,
+                        unloadable_reason: Some(classify_state_file_error(&err)),
                     })
                 }
             }
@@ -746,7 +759,7 @@ mod session {
             let auto_save = AutoSaveSlot::from_slots(&slots, confined);
             let undo = slots.open_undo_ring();
             let board = SaveStateBoard::default();
-            let initial_slots = summaries_to_board_slots(slots.slot_summaries());
+            let initial_slots = summaries_to_board_slots(&slots, slots.slot_summaries());
             let initial_banner = (!undo.is_empty() || undo.has_redo()).then(|| {
                 let label = if !undo.is_empty() {
                     "Before your last load"
@@ -817,7 +830,7 @@ mod session {
         /// and redo entries.
         pub fn refresh_slots(&mut self) {
             self.undo.reload_from_disk();
-            let slots = summaries_to_board_slots(self.slots.slot_summaries());
+            let slots = summaries_to_board_slots(&self.slots, self.slots.slot_summaries());
             let banner = (!self.undo.is_empty() || self.undo.has_redo()).then(|| {
                 let label = if !self.undo.is_empty() {
                     "Before your last load"
@@ -896,6 +909,7 @@ mod session {
                 play_time_secs,
                 thumbnail,
                 loadable: true,
+                unloadable_reason: None,
             };
             let (tx, rx) = mpsc::sync_channel(1);
             match std::thread::Builder::new()
@@ -1030,9 +1044,10 @@ mod session {
                     }
                 }
                 Err(error) => {
-                    if is_unloadable_slot_error(error.as_ref()) {
+                    if let Some(reason) = classify_slot_error(error.as_ref()) {
                         if let Some(mut info) = self.board.auto_save() {
                             info.loadable = false;
+                            info.unloadable_reason = Some(reason);
                             self.board.set_auto_save(Some(info));
                         }
                     }
@@ -1111,6 +1126,7 @@ mod session {
                         play_time_secs,
                         thumbnail,
                         loadable: true,
+                        unloadable_reason: None,
                     };
                     let slots = self.slots.clone();
                     let write = move || slots.write_with_meta(session_slot(slot), &meta, &payload);
@@ -1172,8 +1188,8 @@ mod session {
                     }
                 }
                 Err(error) => {
-                    if is_unloadable_slot_error(error.as_ref()) {
-                        self.board.set_slot_loadable(slot, false);
+                    if let Some(reason) = classify_slot_error(error.as_ref()) {
+                        self.board.set_slot_unloadable(slot, reason);
                     }
                     let msg = player_slot_error(error.as_ref());
                     self.report_failed("load", slot, &msg);
@@ -1587,10 +1603,34 @@ mod session {
         }
     }
 
+    fn classify_state_file_error(error: &StateFileError) -> fn64_ui::couch::UnloadableReason {
+        use fn64_ui::couch::UnloadableReason;
+        match error {
+            StateFileError::OtherFormat { .. } => UnloadableReason::OlderVersion,
+            StateFileError::MemoryRulesMismatch => UnloadableReason::DifferentCheats,
+            StateFileError::ModProfileMismatch => UnloadableReason::DifferentModProfile,
+            StateFileError::ExtensionMismatch | StateFileError::ExtensionMetadataRequired => {
+                UnloadableReason::DifferentExtension
+            }
+            StateFileError::OtherRom => UnloadableReason::DifferentGame,
+            StateFileError::Damaged | StateFileError::NotAState => UnloadableReason::Damaged,
+            _ => UnloadableReason::Incompatible,
+        }
+    }
+
     fn player_slot_error(error: &(dyn Error + 'static)) -> String {
         if let Some(file_err) = error.downcast_ref::<StateFileError>() {
-            if matches!(file_err, StateFileError::OtherFormat { .. }) {
-                return OLDER_FN64_STATE_NOTE.to_owned();
+            match file_err {
+                StateFileError::OtherFormat { .. }
+                | StateFileError::MemoryRulesMismatch
+                | StateFileError::ModProfileMismatch
+                | StateFileError::ExtensionMismatch
+                | StateFileError::OtherRom
+                | StateFileError::Damaged
+                | StateFileError::NotAState => {
+                    return classify_state_file_error(file_err).player_note().to_owned();
+                }
+                _ => {}
             }
         }
         if let Some(state_err) = error.downcast_ref::<SaveStateError>() {
@@ -1625,7 +1665,10 @@ mod session {
         text
     }
 
-    fn is_unloadable_slot_error(error: &(dyn Error + 'static)) -> bool {
+    fn classify_slot_error(
+        error: &(dyn Error + 'static),
+    ) -> Option<fn64_ui::couch::UnloadableReason> {
+        use fn64_ui::couch::UnloadableReason;
         if let Some(file_err) = error.downcast_ref::<StateFileError>() {
             return matches!(
                 file_err,
@@ -1636,28 +1679,69 @@ mod session {
                     | StateFileError::ModProfileMismatch
                     | StateFileError::ExtensionMismatch
                     | StateFileError::Damaged
-            );
+            )
+            .then(|| classify_state_file_error(file_err));
         }
         if let Some(state_err) = error.downcast_ref::<SaveStateError>() {
-            return matches!(
-                state_err,
-                SaveStateError::Malformed(_) | SaveStateError::Incompatible(_)
-            );
+            return match state_err {
+                SaveStateError::Malformed(_) => Some(UnloadableReason::Damaged),
+                SaveStateError::Incompatible(detail)
+                    if detail.contains("format") || detail.contains("version") =>
+                {
+                    Some(UnloadableReason::OlderVersion)
+                }
+                SaveStateError::Incompatible(_) => Some(UnloadableReason::Incompatible),
+                _ => None,
+            };
         }
-        if let Some(undo_err) = error.downcast_ref::<fn64_session::save_states::UndoLoadError<io::Error>>() {
-            return matches!(
-                undo_err,
+        if let Some(undo_err) =
+            error.downcast_ref::<fn64_session::save_states::UndoLoadError<io::Error>>()
+        {
+            return match undo_err {
                 fn64_session::save_states::UndoLoadError::Restore(
-                    SaveStateError::Malformed(_) | SaveStateError::Incompatible(_)
-                )
-            );
+                    SaveStateError::Malformed(_),
+                ) => Some(UnloadableReason::Damaged),
+                fn64_session::save_states::UndoLoadError::Restore(
+                    SaveStateError::Incompatible(detail),
+                ) if detail.contains("format") || detail.contains("version") => {
+                    Some(UnloadableReason::OlderVersion)
+                }
+                fn64_session::save_states::UndoLoadError::Restore(
+                    SaveStateError::Incompatible(_),
+                ) => Some(UnloadableReason::Incompatible),
+                _ => None,
+            };
         }
-        false
+        None
     }
 
-    fn summaries_to_board_slots(summaries: [Option<SlotSummary>; 4]) -> [Option<BoardSlot>; 4] {
-        summaries.map(|summary| {
-            let summary = summary?;
+    fn summaries_to_board_slots(
+        slots: &StateSlots,
+        summaries: [Option<SlotSummary>; 4],
+    ) -> [Option<BoardSlot>; 4] {
+        let live_rules = fn64_abi::memory_rules::active_simulation_rules_digest();
+        let mut iter = summaries.into_iter();
+        StateSlot::ALL.map(|slot| {
+            let summary = iter.next().flatten()?;
+            let unloadable_reason = if summary.loadable {
+                None
+            } else {
+                let reason = match slots.read_meta(session_slot(slot)) {
+                    Ok(meta) => validate_slot_meta_policy(&meta, live_rules, slots.policy())
+                        .and_then(|()| {
+                            validate_extension_checkpoint_policy(
+                                meta.extension_checkpoint.as_ref(),
+                                slots.policy().extension_digest,
+                                true,
+                            )
+                        })
+                        .err()
+                        .map(|err| classify_state_file_error(&err))
+                        .unwrap_or(fn64_ui::couch::UnloadableReason::Damaged),
+                    Err(err) => classify_state_file_error(&err),
+                };
+                Some(reason)
+            };
             Some(BoardSlot {
                 saved_at: summary.meta.saved_at().unwrap_or(SystemTime::UNIX_EPOCH),
                 play_time_secs: summary.meta.play_time_secs,
@@ -1667,6 +1751,7 @@ mod session {
                     .as_ref()
                     .map(Thumbnail::from_slot_thumbnail),
                 loadable: summary.loadable,
+                unloadable_reason,
             })
         })
     }
@@ -2773,6 +2858,50 @@ mod session {
                 );
             });
         }
+        #[test]
+        fn unloadable_save_state_reasons_are_classified_honestly() {
+            use fn64_ui::couch::UnloadableReason;
+            assert_eq!(
+                classify_state_file_error(&StateFileError::OtherFormat { found: 99 }),
+                UnloadableReason::OlderVersion
+            );
+            assert_eq!(
+                classify_state_file_error(&StateFileError::MemoryRulesMismatch),
+                UnloadableReason::DifferentCheats
+            );
+            assert_eq!(
+                classify_state_file_error(&StateFileError::ModProfileMismatch),
+                UnloadableReason::DifferentModProfile
+            );
+            assert_eq!(
+                classify_state_file_error(&StateFileError::ExtensionMismatch),
+                UnloadableReason::DifferentExtension
+            );
+            assert_eq!(
+                classify_state_file_error(&StateFileError::OtherRom),
+                UnloadableReason::DifferentGame
+            );
+            assert_eq!(
+                classify_state_file_error(&StateFileError::Damaged),
+                UnloadableReason::Damaged
+            );
+            assert_eq!(
+                classify_state_file_error(&StateFileError::NotAState),
+                UnloadableReason::Damaged
+            );
+            assert_eq!(
+                player_slot_error(&StateFileError::MemoryRulesMismatch),
+                "Made with different cheats. Your in-game save is safe."
+            );
+            assert_eq!(
+                player_slot_error(&StateFileError::Damaged),
+                "Save state file is damaged. Your in-game save is safe."
+            );
+            assert_eq!(
+                player_slot_error(&StateFileError::OtherRom),
+                "Belongs to a different game. Your in-game save is safe."
+            );
+        }
     }
 }
 
@@ -2851,6 +2980,7 @@ mod tests {
         board.finish_transition();
     }
 
+    #[cfg(fn64_runtime_rom)]
     #[test]
     fn catalog_lane_blocker_is_translated_to_player_friendly_message() {
         let translated = player_blocker_reason("this program does not run in the catalog lane");

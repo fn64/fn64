@@ -3828,36 +3828,64 @@ fn home_game_settings_panel_renders_save_chip_show_files_and_offline_cheats_only
 }
 
 #[test]
-fn unloadable_save_slot_displays_honest_older_fn64_message() {
-    let mut ui = CouchUi::new();
-    ui.set_drawer_open(false);
-    ui.set_quick_drawer_open(true);
-    ui.drawer.quick_opened_at = None;
+fn unloadable_save_slot_displays_honest_reason_per_failure_kind() {
+    use crate::couch::UnloadableReason;
 
-    let snap = GameSnapshot {
-        save_states: Some(SaveStates {
-            availability: SaveStatesAvailability::Available,
-            active: StateSlot::One,
-            cards: [
-                SlotCardState::Filled {
-                    thumbnail: None,
-                    relative_time: "5 days ago",
-                    absolute_time: "2026-12-23 10:00:00 UTC",
-                    play_time: None,
-                    loadable: false,
-                },
-                SlotCardState::Empty,
-                SlotCardState::Empty,
-                SlotCardState::Empty,
-            ],
-            ..SaveStates::default()
-        }),
-        ..game()
-    };
+    for (reason, expected) in [
+        (
+            UnloadableReason::OlderVersion,
+            "Made with an older fn64. Your in-game save is safe.",
+        ),
+        (
+            UnloadableReason::DifferentCheats,
+            "Made with different cheats. Your in-game save is safe.",
+        ),
+        (
+            UnloadableReason::DifferentGame,
+            "Belongs to a different game. Your in-game save is safe.",
+        ),
+        (
+            UnloadableReason::Damaged,
+            "Save state file is damaged. Your in-game save is safe.",
+        ),
+    ] {
+        let mut ui = CouchUi::new();
+        ui.set_drawer_open(false);
+        ui.set_quick_drawer_open(true);
+        ui.drawer.quick_opened_at = None;
 
-    let frame = game_frame(&mut ui, &snap);
-    assert!(
-        label(&frame, "Made with an older fn64. Your in-game save is safe.").is_some(),
-        "unloadable older save state must display honest player message"
-    );
+        let snap = GameSnapshot {
+            save_states: Some(SaveStates {
+                availability: SaveStatesAvailability::Available,
+                active: StateSlot::One,
+                cards: [
+                    SlotCardState::Filled {
+                        thumbnail: None,
+                        relative_time: "5 days ago",
+                        absolute_time: "2026-12-23 10:00:00 UTC",
+                        play_time: None,
+                        loadable: false,
+                    },
+                    SlotCardState::Empty,
+                    SlotCardState::Empty,
+                    SlotCardState::Empty,
+                ],
+                unloadable_reasons: [Some(reason), None, None, None],
+                ..SaveStates::default()
+            }),
+            ..game()
+        };
+
+        let frame = game_frame(&mut ui, &snap);
+        assert!(
+            label(&frame, expected).is_some(),
+            "reason {reason:?} must display {expected:?}"
+        );
+        if reason != UnloadableReason::OlderVersion {
+            assert!(
+                label(&frame, "Made with an older fn64. Your in-game save is safe.").is_none(),
+                "reason {reason:?} must NOT falsely claim older fn64"
+            );
+        }
+    }
 }

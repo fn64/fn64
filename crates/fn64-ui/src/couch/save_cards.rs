@@ -10,7 +10,8 @@ use super::glyphs::{draw_footer_hint_bar, UiAction, UiActionHint};
 use super::model::{CouchCommand, GameSnapshot, InputGlyphSet, SaveChipChoice, StateSlot};
 use super::save_model::{
     AutoSaveCard, SaveManagerView, SaveStateBindings, SaveStates, SaveStatesAvailability,
-    SlotCardState, ThumbnailImage, UndoBanner, THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH,
+    SlotCardState, ThumbnailImage, UndoBanner, UnloadableReason, THUMBNAIL_HEIGHT,
+    THUMBNAIL_WIDTH,
 };
 use super::theme::{
     mono_medium, ui_medium, ui_regular, ui_semibold, BUILDING, CANVAS, FOCUS_RING, HAIRLINE,
@@ -19,7 +20,10 @@ use super::theme::{
 use super::widgets::{card_frame, primary_button, secondary_button, status_dot};
 
 const DEFAULT_UNAVAILABLE_REASON: &str = "Save states are not available in this session.";
-pub(super) const OLDER_STATE_NOTE: &str = "Made with an older fn64. Your in-game save is safe.";
+
+fn unloadable_note(reason: Option<UnloadableReason>) -> &'static str {
+    reason.unwrap_or(UnloadableReason::Incompatible).player_note()
+}
 
 #[derive(Default)]
 pub(super) struct SaveCardsState {
@@ -330,7 +334,7 @@ pub(super) fn draw_quick_save_strip(
 
     if let SlotCardState::Filled { loadable: false, .. } = active_card {
         ui.label(
-            RichText::new(OLDER_STATE_NOTE)
+            RichText::new(unloadable_note(states.unloadable_reasons[active_slot.index()]))
                 .font(ui_regular(11.0))
                 .color(BUILDING),
         );
@@ -464,9 +468,11 @@ pub(super) fn draw_active_save_summary(
                                 .on_hover_text(absolute_time);
                                 if !loadable {
                                     ui.label(
-                                        RichText::new(OLDER_STATE_NOTE)
-                                            .font(ui_regular(11.0))
-                                            .color(BUILDING),
+                                        RichText::new(unloadable_note(
+                                            states.unloadable_reasons[states.active.index()],
+                                        ))
+                                        .font(ui_regular(11.0))
+                                        .color(BUILDING),
                                     );
                                 }
                             }
@@ -606,6 +612,7 @@ pub(super) fn draw_saves_tab_with_focus(
             active,
             transition_busy,
             states.cards[index],
+            states.unloadable_reasons[index],
             states.bindings,
             show_keyboard_hotkeys,
             &mut state.slot_textures[index],
@@ -771,6 +778,7 @@ pub(crate) fn draw_saves_manager(
             active,
             transition_busy,
             states.cards[index],
+            states.unloadable_reasons[index],
             states.bindings,
             show_keyboard_hotkeys,
             &mut state.slot_textures[index],
@@ -939,7 +947,7 @@ fn draw_pinned_auto_save_card(
                                 .on_hover_text(absolute_time);
                                 if !loadable {
                                     ui.label(
-                                        RichText::new(OLDER_STATE_NOTE)
+                                        RichText::new(unloadable_note(auto_save.unloadable_reason))
                                             .font(ui_regular(11.0))
                                             .color(BUILDING),
                                     );
@@ -1257,6 +1265,7 @@ fn draw_slot_card(
     active: bool,
     transition_busy: bool,
     card: SlotCardState<'_>,
+    unloadable_reason: Option<UnloadableReason>,
     bindings: SaveStateBindings<'_>,
     show_keyboard_hotkeys: bool,
     cached_tex: &mut Option<(u64, egui::TextureHandle)>,
@@ -1363,7 +1372,7 @@ fn draw_slot_card(
                                 }
                                 if !loadable {
                                     ui.label(
-                                        RichText::new(OLDER_STATE_NOTE)
+                                        RichText::new(unloadable_note(unloadable_reason))
                                             .font(ui_regular(11.5))
                                             .color(BUILDING),
                                     );

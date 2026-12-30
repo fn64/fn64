@@ -2037,42 +2037,21 @@ mod game {
                 session_video.overscan,
             );
             video.rom_sha = Some(identity.id().to_owned());
-            video.hud_override = session_video.hud;
-            video.instant_replay_override = session_video.instant_replay;
             // With the Couch Drawer carrying telemetry, a saved HUD choice
             // does not cover the game at launch.
             #[cfg(not(fn64_game_linked))]
             video.start_with_hud_hidden();
-            video.input_overlay_override = session_video.input_overlay;
-            video.resolution_override = session_video
-                .render_scale
-                .or_else(|| capture.then_some(crate::video_config::RenderResolution::Native));
-            if !capture && knobs.is_interactive_desktop_play() {
-                video.apply_interactive_player_defaults(knobs.room_link.is_some());
-            }
+            crate::apply_launch_video_overrides(
+                &mut video,
+                &session_video,
+                capture,
+                knobs.is_interactive_desktop_play(),
+                knobs.room_link.is_some(),
+            );
             #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
             if recorded_file.is_some() {
                 video.resolution_override = Some(crate::video_config::RenderResolution::Quadruple);
             }
-            video.upscale_style_override = session_video.upscale_style;
-            video.sprite_filter_override = session_video.sprite_filter;
-            video.anisotropic_filtering_override = session_video.anisotropic_filtering;
-            video.texture_filter_override = session_video.texture_filter;
-            video.color_32bit_override = session_video.color_32bit;
-            video.geometry_precision_override = session_video.geometry_precision;
-            video.msaa_override = session_video.msaa;
-            video.anti_aliasing_override = session_video.anti_aliasing;
-            video.vi_deblur_override = session_video.vi_deblur;
-            video.crt_override = session_video.crt;
-            video.solo_screen_crop_override = session_video.solo_screen_crop;
-            video.crop_inset_px_override = session_video.crop_inset_px;
-            video.integer_scale_override = session_video.integer_scale;
-            video.hdr_override = session_video.hdr;
-            video.remaster_lighting_override = session_video.remaster_lighting;
-            video.frame_rate_override = session_video.frame_rate;
-            video.motion_interpolation_override = session_video.motion_interpolation;
-            video.widescreen_mode_override = session_video.widescreen_mode;
-            video.present_mode_override = session_video.present_mode;
             crate::widescreen::initialize(identity.id());
             let flash_handle_setting = raw_title_settings
                 .get("flash-handle-vram")
@@ -3054,10 +3033,7 @@ mod game {
                         )),
                         None,
                     )
-                } else if knobs.netplay.is_none()
-                    && knobs.room_link.is_none()
-                    && !knobs.no_memory_rules
-                {
+                } else if crate::should_autoload_offline_cheats(knobs) {
                     let cheats_path = profile_paths.offline_cheats_file(identity.id());
                     let loaded = match crate::memory_rules::load_active_offline_cheats(&cheats_path)
                     {
@@ -7936,5 +7912,175 @@ mod cold_running_thread_tests {
 
         let fallback = crate::game::format_guest_crash_home_notice("   ", &report);
         assert!(fallback.starts_with("This game stopped unexpectedly"), "{fallback}");
+    }
+}
+
+/// Apply per-session CLI/external-config video overrides and, when launching an
+/// interactive non-capture desktop session, promote unconfigured player defaults
+/// (Auto HD internal resolution, and Solo Screen Auto inside online rooms).
+///
+/// Explicit overrides (`session_video.*`) are applied BEFORE interactive player
+/// defaults so `session_video.solo_screen_crop = None` never clobbers the
+/// online-room Auto default while `Some(...)` overrides are strictly honored.
+#[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
+pub(crate) fn apply_launch_video_overrides(
+    video: &mut crate::video_config::VideoConfig,
+    session_video: &crate::cli::VideoKnobs,
+    capture: bool,
+    interactive_desktop: bool,
+    in_online_room: bool,
+) {
+    video.hud_override = session_video.hud;
+    video.instant_replay_override = session_video.instant_replay;
+    video.input_overlay_override = session_video.input_overlay;
+    video.resolution_override = session_video
+        .render_scale
+        .or_else(|| capture.then_some(crate::video_config::RenderResolution::Native));
+    video.upscale_style_override = session_video.upscale_style;
+    video.sprite_filter_override = session_video.sprite_filter;
+    video.anisotropic_filtering_override = session_video.anisotropic_filtering;
+    video.texture_filter_override = session_video.texture_filter;
+    video.color_32bit_override = session_video.color_32bit;
+    video.geometry_precision_override = session_video.geometry_precision;
+    video.msaa_override = session_video.msaa;
+    video.anti_aliasing_override = session_video.anti_aliasing;
+    video.vi_deblur_override = session_video.vi_deblur;
+    video.crt_override = session_video.crt;
+    video.solo_screen_crop_override = session_video.solo_screen_crop;
+    video.crop_inset_px_override = session_video.crop_inset_px;
+    video.integer_scale_override = session_video.integer_scale;
+    video.hdr_override = session_video.hdr;
+    video.remaster_lighting_override = session_video.remaster_lighting;
+    video.frame_rate_override = session_video.frame_rate;
+    video.motion_interpolation_override = session_video.motion_interpolation;
+    video.widescreen_mode_override = session_video.widescreen_mode;
+    video.present_mode_override = session_video.present_mode;
+    if !capture && interactive_desktop {
+        video.apply_interactive_player_defaults(in_online_room);
+    }
+}
+
+/// Only auto-load per-ROM `<data_dir>/fn64/cheats/<sha256>.gs` for offline
+/// interactive desktop play (never in netplay/rooms or scripted/replay/perf/
+/// capture measurement runs).
+#[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
+pub(crate) fn should_autoload_offline_cheats(knobs: &crate::cli::Knobs) -> bool {
+    knobs.netplay.is_none()
+        && knobs.room_link.is_none()
+        && !knobs.no_memory_rules
+        && knobs.is_interactive_desktop_play()
+}
+
+#[cfg(test)]
+mod launch_wiring_tests {
+    use super::*;
+    use crate::cli::{FieldReplayPaths, Knobs};
+    use crate::video_config::{RenderResolution, VideoConfig};
+    use fn64_ui::settings::SoloScreenCrop;
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+
+    fn base_knobs() -> Knobs {
+        let mut knobs = Knobs::default();
+        knobs.rom = Some(PathBuf::from("sample.z64"));
+        knobs
+    }
+
+    fn loopback_room() -> SocketAddr {
+        "127.0.0.1:4567".parse().unwrap()
+    }
+
+    #[test]
+    fn launch_video_overrides_preserve_online_solo_screen_auto_and_honor_explicit_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = "a".repeat(64);
+
+        // 1. Online room with unset solo-screen -> Auto HD + Solo Screen Auto.
+        let mut online_knobs = base_knobs();
+        online_knobs.room_link = Some(loopback_room());
+        let session_video = online_knobs.session_video_overrides_for_game(&sha, Some(dir.path()));
+        let mut video = VideoConfig::load_in(Some(dir.path()), session_video.overscan);
+        video.rom_sha = Some(sha.clone());
+        apply_launch_video_overrides(
+            &mut video,
+            &session_video,
+            false,
+            online_knobs.is_interactive_desktop_play(),
+            online_knobs.room_link.is_some(),
+        );
+        assert_eq!(video.game_resolution(), RenderResolution::Auto);
+        assert_eq!(video.effective_solo_screen_crop(), SoloScreenCrop::Auto);
+
+        // 2. Online room with explicit CLI override (--solo-screen=off) -> Off honored.
+        let mut explicit_cli = base_knobs();
+        explicit_cli.room_link = Some(loopback_room());
+        explicit_cli.video_cli_overrides.solo_screen_crop = Some(SoloScreenCrop::Off);
+        let session_cli = explicit_cli.session_video_overrides_for_game(&sha, Some(dir.path()));
+        let mut video_cli = VideoConfig::load_in(Some(dir.path()), session_cli.overscan);
+        video_cli.rom_sha = Some(sha.clone());
+        apply_launch_video_overrides(
+            &mut video_cli,
+            &session_cli,
+            false,
+            explicit_cli.is_interactive_desktop_play(),
+            explicit_cli.room_link.is_some(),
+        );
+        assert_eq!(video_cli.effective_solo_screen_crop(), SoloScreenCrop::Off);
+
+        // 3. Offline desktop play with unset solo-screen -> Auto HD, Solo Screen stays Off.
+        let offline_knobs = base_knobs();
+        let session_off = offline_knobs.session_video_overrides_for_game(&sha, Some(dir.path()));
+        let mut video_off = VideoConfig::load_in(Some(dir.path()), session_off.overscan);
+        video_off.rom_sha = Some(sha);
+        apply_launch_video_overrides(
+            &mut video_off,
+            &session_off,
+            false,
+            offline_knobs.is_interactive_desktop_play(),
+            offline_knobs.room_link.is_some(),
+        );
+        assert_eq!(video_off.game_resolution(), RenderResolution::Auto);
+        assert_eq!(video_off.effective_solo_screen_crop(), SoloScreenCrop::Off);
+    }
+
+    #[test]
+    fn offline_cheats_autoload_only_in_interactive_desktop_play() {
+        let interactive = base_knobs();
+        assert!(should_autoload_offline_cheats(&interactive));
+
+        let mut field_replay = base_knobs();
+        field_replay.field_replay = Some(FieldReplayPaths {
+            input: PathBuf::from("in.fields"),
+            output: PathBuf::from("out.fields"),
+        });
+        assert!(!should_autoload_offline_cheats(&field_replay));
+
+        let mut controller_replay = base_knobs();
+        controller_replay.controller_replay = Some(PathBuf::from("pad.rec"));
+        assert!(!should_autoload_offline_cheats(&controller_replay));
+
+        let mut replay_flight = base_knobs();
+        replay_flight.debug.replay_flight = Some(PathBuf::from("flight.bin"));
+        assert!(!should_autoload_offline_cheats(&replay_flight));
+
+        let mut input_probe = base_knobs();
+        input_probe.diagnostics.input_probe = Some("probe".to_owned());
+        assert!(!should_autoload_offline_cheats(&input_probe));
+
+        let mut perf = base_knobs();
+        perf.diagnostics.perf_report = Some(PathBuf::from("perf.json"));
+        assert!(!should_autoload_offline_cheats(&perf));
+
+        let mut frame_dump = base_knobs();
+        frame_dump.diagnostics.frame_dump = Some(PathBuf::from("frame.png"));
+        assert!(!should_autoload_offline_cheats(&frame_dump));
+
+        let mut room = base_knobs();
+        room.room_link = Some(loopback_room());
+        assert!(!should_autoload_offline_cheats(&room));
+
+        let mut disabled = base_knobs();
+        disabled.no_memory_rules = true;
+        assert!(!should_autoload_offline_cheats(&disabled));
     }
 }

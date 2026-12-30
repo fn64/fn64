@@ -61,7 +61,7 @@ pub use model::{
     ThumbnailImage, Toast, UndoBanner, ViewFilter, VisualPreset, VisualsState, VoiceModeChoice,
     VoicePeerUi, VoiceState, WidescreenMode,
 };
-pub use save_model::{THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH};
+pub use save_model::{UnloadableReason, THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH};
 pub use theme::{
     UiScaleMode, ALERT, AMBER, BUILDING, CANVAS, EMERALD, FOCUS_RING, GLASS, HAIRLINE,
     HAIRLINE_STRONG, RAISED, READY, SURFACE, SURFACE_ELEVATED, TEXT, TEXT_MUTED, TEXT_SECONDARY,

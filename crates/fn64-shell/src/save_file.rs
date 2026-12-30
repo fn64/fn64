@@ -55,8 +55,10 @@ pub(crate) fn open_folder_with_command(
         .map_err(|_| "Cannot open this folder. Use Copy Path to open it manually.".into())
 }
 
-/// Open `path` in the host OS file manager (`open`, `explorer.exe`, or `xdg-open`).
-pub(crate) fn open_folder_in_os(path: &Path) -> Result<std::process::Child, String> {
+/// Open `path` in the host OS file manager (`open`, `explorer.exe`, or `xdg-open`),
+/// reaping the spawned launcher process on a detached helper thread so repeated
+/// reveals never leave Unix zombie processes behind.
+pub(crate) fn open_folder_in_os(path: &Path) -> Result<(), String> {
     let opener = if cfg!(target_os = "macos") {
         "/usr/bin/open"
     } else if cfg!(windows) {
@@ -64,7 +66,13 @@ pub(crate) fn open_folder_in_os(path: &Path) -> Result<std::process::Child, Stri
     } else {
         "xdg-open"
     };
-    open_folder_with_command(path, &mut std::process::Command::new(opener))
+    let mut child = open_folder_with_command(path, &mut std::process::Command::new(opener))?;
+    let _ = std::thread::Builder::new()
+        .name("open-folder-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
 }
 
 /// Legacy file-stem save path (`<saves_dir>/<rom-file-stem>.sav`), retained
