@@ -2269,12 +2269,22 @@ impl RomDropApp {
             .iter()
             .map(|rom| rom.available.then(|| self.native.phase(&rom.path)).flatten())
             .collect();
+        let elapsed_times: Vec<Option<Duration>> = self
+            .shelf
+            .iter()
+            .map(|rom| {
+                rom.available
+                    .then(|| self.native.active_elapsed(&rom.path))
+                    .flatten()
+            })
+            .collect();
         let details: Vec<std::borrow::Cow<'static, str>> =
             self.shelf.iter().map(ShelfRom::detail).collect();
         let automatic = self.native.automatic();
         let play_while_building = self.native.play_while_building();
         let play_now = play_while_building == Some(true);
         let unavailable = self.native.unavailable();
+        let engine_unavailable_note = self.native.unavailable_player_note();
         let in_room = self.room.is_some();
         let routes: Vec<LaunchPlan> = self
             .shelf
@@ -2299,10 +2309,11 @@ impl RomDropApp {
             .iter()
             .zip(&self.shelf_ids)
             .zip(&phases)
+            .zip(&elapsed_times)
             .zip(&details)
             .zip(&routes)
             .zip(&pref_keys)
-            .map(|(((((rom, id), phase), detail), route), pref_key)| {
+            .map(|((((((rom, id), phase), elapsed), detail), route), pref_key)| {
                 let custom_cover = self.covers.get(pref_key).map(|img| ThumbnailImage {
                     id: img.id,
                     width: img.width,
@@ -2316,6 +2327,7 @@ impl RomDropApp {
                     disambiguator: rom.disambiguator.as_deref(),
                     content_hash: rom.canonical_sha256.as_deref().unwrap_or(""),
                     native: phase.as_ref().map(Phase::to_ui).unwrap_or_default(),
+                    native_elapsed: *elapsed,
                     recent: rom.is_recent(),
                     available: rom.available,
                     launch_route: route.as_ui(),
@@ -2618,6 +2630,7 @@ impl RomDropApp {
             automatic_native: automatic,
             play_while_building,
             build_center,
+            engine_unavailable_note,
             library_indexing: self.library_indexing,
             invite_preflight,
             relay_url: &self.relay_url,

@@ -16,8 +16,9 @@ use super::join_modal::{invite_layout, JoinModalState};
 use super::logo::paint_app_mark;
 use super::model::{
     save_label, BuildCenterUi, BuildTrialUi, CouchCommand, CouchGame, CouchHomeSnapshot,
-    EngineMode, GameSettingsModalState, HomeTab, LaunchCard, LaunchStage, ModProfilePreviewUi,
-    NativeStatus, PortOccupant, SaveChipChoice, LOCAL_RELAY_URL, PRODUCTION_RELAY_URL,
+    EngineMode, EnginePillTone, EngineStatusPill, GameSettingsModalState, HomeTab, LaunchCard,
+    LaunchStage, ModProfilePreviewUi, NativeStatus, PortOccupant, SaveChipChoice, LOCAL_RELAY_URL,
+    PRODUCTION_RELAY_URL,
 };
 use super::room::draw_lobby;
 use super::theme::{
@@ -26,9 +27,10 @@ use super::theme::{
     TEXT_MUTED, TEXT_SECONDARY,
 };
 use super::widgets::{
-    automatic_native_switch, card_frame, child_at, drop_zone, elevated_card_frame, hline,
-    native_status, paint_focus_ring, port_badge, port_status, primary_button, secondary_button,
-    status_dot, tab, COMPILE_NATIVE, STOP_NATIVE,
+    automatic_native_switch, card_frame, child_at, compact_action_button, drop_zone,
+    elevated_card_frame, engine_status_pill, hline, native_status, paint_focus_ring, port_badge,
+    port_status, primary_button, secondary_button, status_dot, tab, BUILD_NATIVE, COMPILE_NATIVE,
+    STOP_NATIVE,
 };
 
 const TOP_BAR: f32 = 56.0;
@@ -1154,9 +1156,28 @@ fn draw_library(
                                 .truncate(),
                             );
                         }
-                        if !matches!(game.native, NativeStatus::Ready) {
-                            native_status(ui, game.native, false);
+                        let pill = EngineStatusPill::for_home(
+                            game.native,
+                            game.native_elapsed,
+                            snapshot.engine_unavailable_note,
+                        );
+                        if game.native.in_progress() {
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_secs(1));
                         }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            engine_status_pill(ui, &pill, true);
+                            if game.native.can_compile() {
+                                let build = compact_action_button(ui, BUILD_NATIVE);
+                                if build.clicked() {
+                                    commands.push(CouchCommand::CompileNative {
+                                        id: game.id.to_owned(),
+                                    });
+                                }
+                            }
+                        });
                     }
                 });
             }
@@ -1494,10 +1515,10 @@ fn draw_hero(
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let compact = size.y < 220.;
     let width = (size.x * 0.66).max(458.).min(size.x);
-    let height = if compact { 138. } else { 194. };
+    let height = if compact { 164. } else { 220. };
     let pos = rect.left_center() - Vec2::new(0., height * 0.5);
     let mut content = child_at(ui, Rect::from_min_size(pos, Vec2::new(width, height)));
-    content.spacing_mut().item_spacing.y = if compact { 4. } else { 10. };
+    content.spacing_mut().item_spacing.y = if compact { 4. } else { 8. };
     if hovering_file {
         content.label(RichText::new("Release to add").color(FOCUS_RING));
     }
@@ -1510,8 +1531,17 @@ fn draw_hero(
         )
         .truncate(),
     );
-    content.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 16.0;
+    let engine_pill = EngineStatusPill::for_home(
+        game.native,
+        game.native_elapsed,
+        snapshot.engine_unavailable_note,
+    );
+    if game.native.in_progress() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(1));
+    }
+    content.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
         if let Some(detail) = game.detail {
             ui.add(
                 egui::Label::new(
@@ -1522,6 +1552,7 @@ fn draw_hero(
                 .truncate(),
             );
         }
+        engine_status_pill(ui, &engine_pill, false);
         if let Some(route) = game.launch_route.label() {
             let r = egui::Frame::new()
                 .fill(SURFACE_ELEVATED)
@@ -1538,10 +1569,19 @@ fn draw_hero(
             if let Some(detail) = game.launch_route.detail() {
                 r.on_hover_text(detail);
             }
-        } else if game.native.label().is_some() {
-            native_status(ui, game.native, true);
         }
     });
+    if let Some(note) = engine_pill.detail.as_deref() {
+        let note_color = if engine_pill.tone == EnginePillTone::Failed {
+            ALERT
+        } else {
+            TEXT_MUTED
+        };
+        content.add(
+            egui::Label::new(RichText::new(note).font(ui_regular(12.0)).color(note_color))
+                .truncate(),
+        );
+    }
     let id = || game.id.to_owned();
     if !game.available {
         content.label(
@@ -1591,6 +1631,13 @@ fn draw_hero(
                 });
             }
             state.tab = HomeTab::Multiplayer;
+        }
+        if game.native.can_compile() {
+            let build = secondary_button(ui, BUILD_NATIVE);
+            hero_zone.register(build.id);
+            if build.clicked() {
+                commands.push(CouchCommand::CompileNative { id: id() });
+            }
         }
         ui.spacing_mut().button_padding.x = 10.;
         let more = secondary_button(ui, "…").on_hover_text("Game actions");
@@ -1660,7 +1707,7 @@ fn draw_hero(
             }
             let other = match game.native {
                 NativeStatus::Ready => {
-                    Some((EngineMode::InstantPlay.label(), EngineMode::InstantPlay))
+                    Some(("Switch to Instant Play", EngineMode::InstantPlay))
                 }
                 NativeStatus::Declined => Some(("Use Native", EngineMode::LocalNativeAot)),
                 _ => None,
@@ -2065,6 +2112,7 @@ mod tests {
                 disambiguator: None,
                 content_hash: "11",
                 native: NativeStatus::Ready,
+                native_elapsed: None,
                 recent: false,
                 available: true,
                 launch_route: LaunchRoute::CachedNative,
@@ -2080,6 +2128,7 @@ mod tests {
                 disambiguator: None,
                 content_hash: "22",
                 native: NativeStatus::Compiling,
+                native_elapsed: None,
                 recent: true,
                 available: true,
                 launch_route: LaunchRoute::CachedNative,

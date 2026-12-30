@@ -4,7 +4,9 @@ use egui::{
     Align2, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
-use super::model::{CouchCommand, CouchPort, NativeStatus, PortOccupant, Toast};
+use super::model::{
+    CouchCommand, CouchPort, EnginePillTone, EngineStatusPill, NativeStatus, PortOccupant, Toast,
+};
 use super::theme::{
     mono_medium, ui_medium, ui_regular, ui_semibold, ALERT, BUILDING, CANVAS, FOCUS_RING,
     HAIRLINE, HAIRLINE_STRONG, RAISED, READY, SURFACE, SURFACE_ELEVATED, TEXT, TEXT_MUTED,
@@ -207,7 +209,68 @@ pub(super) fn automatic_native_switch(
 }
 
 pub(super) const COMPILE_NATIVE: &str = "Compile Native";
+pub(super) const BUILD_NATIVE: &str = "Build Native";
+pub(super) const RESTART_IN_NATIVE: &str = "Restart in Native";
 pub(super) const STOP_NATIVE: &str = "Stop Building";
+
+/// Crisp, scannable engine status pill (`Native`, `Building Native (<stage>, <elapsed>s)`,
+/// `Native Ready (Restart)`, or `Instant Play`).
+pub(super) fn engine_status_pill(
+    ui: &mut Ui,
+    pill: &EngineStatusPill,
+    compact: bool,
+) -> egui::Response {
+    let (dot_color, stroke_color, text_color) = match pill.tone {
+        EnginePillTone::Native => (READY, READY.gamma_multiply(0.55), TEXT),
+        EnginePillTone::Building => (BUILDING, BUILDING.gamma_multiply(0.55), TEXT),
+        EnginePillTone::Failed => (ALERT, ALERT.gamma_multiply(0.55), ALERT),
+        EnginePillTone::InstantPlay => (TEXT_MUTED, HAIRLINE_STRONG, TEXT_SECONDARY),
+    };
+    let font_size = if compact { 11.5 } else { 12.5 };
+    let margin = if compact {
+        egui::Margin::symmetric(8, 2)
+    } else {
+        egui::Margin::symmetric(10, 4)
+    };
+    let response = egui::Frame::new()
+        .fill(SURFACE_ELEVATED)
+        .stroke(Stroke::new(1.0, stroke_color))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(margin)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                status_dot(ui, dot_color);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&pill.label)
+                            .font(ui_medium(font_size))
+                            .color(text_color),
+                    )
+                    .truncate(),
+                );
+            });
+        })
+        .response;
+    if let Some(detail) = pill.detail.as_deref() {
+        response.clone().on_hover_text(detail);
+    }
+    response
+}
+
+/// Compact 1-click action pill used beside engine status pills on shelf cards
+/// and at the top of the in-game Quick Drawer.
+pub(super) fn compact_action_button(ui: &mut Ui, label: &str) -> egui::Response {
+    let response = ui.add(
+        egui::Button::new(RichText::new(label).font(ui_semibold(11.5)).color(TEXT))
+            .min_size(Vec2::new(0.0, 24.0))
+            .fill(RAISED)
+            .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+            .corner_radius(CornerRadius::same(12)),
+    );
+    paint_focus_ring(ui, &response);
+    response
+}
 
 pub(super) fn card_frame() -> egui::Frame {
     egui::Frame::new()

@@ -310,12 +310,14 @@ impl SpriteFilter {
 }
 
 /// Screen-space anti-aliasing applied to the presented field.
+/// Defaults to `Off` so hardware 4x MSAA handles 3D edge smoothing without
+/// double-stacking FXAA on top.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum AntiAliasing {
+    #[default]
     Off,
     /// Luma-edge FXAA over the field before it is resized to the window.
-    #[default]
     Fxaa,
 }
 
@@ -679,6 +681,17 @@ pub struct VideoConfig {
     /// Debounced display-fit target scale used when `game_resolution() == Auto`.
     #[serde(skip)]
     pub auto_resolved_scale: ResolvedScale,
+    /// Optional runtime upper bound on `Auto` scale (used on Instant Play
+    /// dynamic fallback when the player has no explicit per-game override).
+    #[serde(skip)]
+    pub auto_scale_cap: Option<ResolvedScale>,
+    /// True when the player explicitly set `msaa` in config or during play.
+    #[serde(skip)]
+    pub msaa_explicit: bool,
+    /// Runtime session-only MSAA suppression on Instant Play dynamic fallback
+    /// when no explicit MSAA preference or override was set.
+    #[serde(skip)]
+    pub dynamic_fallback_msaa_off: bool,
     /// Session override for `upscale_style`; never saved.
     #[serde(skip)]
     pub upscale_style_override: Option<UpscaleStyle>,
@@ -783,7 +796,7 @@ impl Default for VideoConfig {
             color_32bit: Color32BitMode::Off,
             geometry_precision: GeometryPrecision::Standard,
             msaa: MsaaMode::X4,
-            anti_aliasing: AntiAliasing::Fxaa,
+            anti_aliasing: AntiAliasing::Off,
             vi_deblur: false,
             crt: CrtMode::Off,
             integer_scale: false,
@@ -797,6 +810,9 @@ impl Default for VideoConfig {
             resolution_override: None,
             default_resolution: RenderResolution::Native,
             auto_resolved_scale: ResolvedScale::X1,
+            auto_scale_cap: None,
+            msaa_explicit: false,
+            dynamic_fallback_msaa_off: false,
             upscale_style_override: None,
             sprite_filter_override: None,
             anisotropic_filtering_override: None,
@@ -867,12 +883,42 @@ impl VideoConfig {
     /// - Online multiplayer room launches default Solo Screen to `Auto (My Seat)`
     ///   unless the player explicitly configured a solo-screen crop.
     pub fn apply_interactive_player_defaults(&mut self, in_online_room: bool) {
+        self.apply_interactive_player_defaults_for_engine(in_online_room, false);
+    }
+
+    /// Apply interactive desktop player defaults with optional conservative
+    /// dynamic-interpreter fallback capping (`2x` auto scale / `MSAA Off` when
+    /// no explicit user override exists) so Instant Play stays responsive.
+    pub fn apply_interactive_player_defaults_for_engine(
+        &mut self,
+        in_online_room: bool,
+        dynamic_fallback: bool,
+    ) {
         self.default_resolution = RenderResolution::Auto;
         if in_online_room
             && !self.solo_screen_crop_explicit
             && self.solo_screen_crop_override.is_none()
         {
             self.solo_screen_crop_override = Some(SoloScreenCrop::Auto);
+        }
+        if dynamic_fallback {
+            self.apply_dynamic_fallback_cap();
+        }
+    }
+
+    /// Cap auto render scale to `2x` and default MSAA to `Off` during Instant
+    /// Play (dynamic interpreter) sessions unless the player explicitly
+    /// configured a per-game or session override. Never mutates saved settings.
+    pub fn apply_dynamic_fallback_cap(&mut self) {
+        let has_explicit_scale = self.resolution_override.is_some()
+            || self
+                .resolution_key()
+                .is_some_and(|id| self.game_resolutions.contains_key(id));
+        if !has_explicit_scale {
+            self.auto_scale_cap = Some(ResolvedScale::X2);
+        }
+        if !self.msaa_explicit && self.msaa_override.is_none() {
+            self.dynamic_fallback_msaa_off = true;
         }
     }
 
@@ -887,6 +933,7 @@ impl VideoConfig {
 
     pub fn set_game_resolution(&mut self, id: &str, resolution: RenderResolution) {
         self.resolution_override = None;
+        self.auto_scale_cap = None;
         self.game_resolutions.insert(id.into(), resolution);
         self.apply_resolution();
     }
@@ -896,10 +943,12 @@ impl VideoConfig {
     }
 
     pub fn effective_scale(&self) -> ResolvedScale {
-        let base = self
-            .game_resolution()
-            .fixed_scale()
-            .unwrap_or(self.auto_resolved_scale);
+        let base = self.game_resolution().fixed_scale().unwrap_or_else(|| {
+            match self.auto_scale_cap {
+                Some(cap) => self.auto_resolved_scale.min(cap),
+                None => self.auto_resolved_scale,
+            }
+        });
         if self.geometry_control.is_some() && self.effective_widescreen_mode().is_widened() {
             base.max(ResolvedScale::X2)
         } else {
@@ -1138,11 +1187,19 @@ impl VideoConfig {
     }
 
     pub fn effective_msaa(&self) -> MsaaMode {
-        self.msaa_override.unwrap_or(self.msaa)
+        if let Some(override_msaa) = self.msaa_override {
+            return override_msaa;
+        }
+        if !self.msaa_explicit && self.dynamic_fallback_msaa_off {
+            return MsaaMode::Off;
+        }
+        self.msaa
     }
 
     pub fn set_msaa(&mut self, msaa: MsaaMode) {
         self.msaa_override = None;
+        self.msaa_explicit = true;
+        self.dynamic_fallback_msaa_off = false;
         self.msaa = msaa;
         self.apply_resolution();
     }
@@ -1459,6 +1516,7 @@ impl VideoConfig {
                         }
                         if let Some(msaa) = file.video.msaa {
                             config.msaa = msaa;
+                            config.msaa_explicit = true;
                         }
                         if let Some(aa) = file.video.anti_aliasing {
                             config.anti_aliasing = aa;
@@ -1519,7 +1577,10 @@ impl VideoConfig {
     fn load_from(path: &Path) -> Self {
         match fs::read_to_string(path) {
             Ok(text) => match toml::from_str::<Self>(&text) {
-                Ok(config) => {
+                Ok(mut config) => {
+                    if let Ok(raw) = toml::from_str::<toml::Table>(&text) {
+                        config.msaa_explicit = raw.contains_key("msaa");
+                    }
                     println!("[fn64-shell] video config loaded from {}", path.display());
                     return config;
                 }
@@ -2013,6 +2074,9 @@ mod tests {
             resolution_override: None,
             default_resolution: RenderResolution::Native,
             auto_resolved_scale: ResolvedScale::X2,
+            auto_scale_cap: None,
+            msaa_explicit: false,
+            dynamic_fallback_msaa_off: false,
             upscale_style_override: None,
             sprite_filter_override: None,
             anisotropic_filtering_override: None,
@@ -2141,7 +2205,8 @@ mod tests {
             VideoConfig::default().sprite_filter,
             SpriteFilter::EdgeSmooth
         );
-        assert_eq!(VideoConfig::default().anti_aliasing, AntiAliasing::Fxaa);
+        assert_eq!(VideoConfig::default().anti_aliasing, AntiAliasing::Off);
+        assert_eq!(VideoConfig::default().msaa, MsaaMode::X4);
         let control = fn64_render_wgpu::PresentationGeometryControl::default();
         let mut video = VideoConfig {
             sprite_filter: SpriteFilter::Smooth,
@@ -2266,7 +2331,7 @@ mod tests {
         assert_eq!(back.display_filter, DisplayFilter::Sharp);
         assert_eq!(back.upscale_style, UpscaleStyle::CrispHd);
         assert_eq!(back.sprite_filter, SpriteFilter::EdgeSmooth);
-        assert_eq!(back.anti_aliasing, AntiAliasing::Fxaa);
+        assert_eq!(back.anti_aliasing, AntiAliasing::Off);
         assert_eq!(back.remaster_lighting, RemasterLightingMode::Off);
     }
 
@@ -2668,5 +2733,75 @@ mod tests {
         );
         let cleared = fs::read_to_string(dir.path().join("fn64.toml")).unwrap();
         assert!(!cleared.contains("save-type"), "{cleared}");
+    }
+
+    #[test]
+    fn default_aa_hygiene_never_stacks_msaa_and_fxaa() {
+        let defaults = VideoConfig::default();
+        assert_eq!(defaults.msaa, MsaaMode::X4);
+        assert_eq!(defaults.anti_aliasing, AntiAliasing::Off);
+        assert_eq!(
+            defaults.post_process_config().anti_aliasing,
+            fn64_render_wgpu::PresentationAntiAliasing::Off
+        );
+    }
+
+    #[test]
+    fn dynamic_fallback_caps_auto_scale_and_msaa_without_clobbering_explicit_overrides() {
+        let sha = "c".repeat(64);
+        let control = fn64_render_wgpu::PresentationGeometryControl::default();
+
+        // 1. Unconfigured Instant Play dynamic fallback caps Auto 4x -> 2x and MSAA -> Off.
+        let mut fallback = VideoConfig {
+            rom_sha: Some(sha.clone()),
+            geometry_control: Some(control.clone()),
+            persist: false,
+            ..VideoConfig::default()
+        };
+        fallback.apply_interactive_player_defaults_for_engine(false, true);
+        fallback.set_auto_resolved_scale(ResolvedScale::X4);
+        assert_eq!(fallback.game_resolution(), RenderResolution::Auto);
+        assert_eq!(fallback.effective_scale(), ResolvedScale::X2);
+        assert_eq!(fallback.effective_msaa(), MsaaMode::Off);
+        assert_eq!(control.msaa(), fn64_render_wgpu::PresentationMsaa::Off);
+        // Persisted default stays untouched (4x MSAA for native runs).
+        let saved: VideoConfig = toml::from_str(&fallback.saved_toml()).unwrap();
+        assert_eq!(saved.msaa, MsaaMode::X4);
+
+        // 2. Native interactive play keeps full Auto 4x and 4x MSAA.
+        let mut native = VideoConfig {
+            rom_sha: Some(sha.clone()),
+            persist: false,
+            ..VideoConfig::default()
+        };
+        native.apply_interactive_player_defaults_for_engine(false, false);
+        native.set_auto_resolved_scale(ResolvedScale::X4);
+        assert_eq!(native.effective_scale(), ResolvedScale::X4);
+        assert_eq!(native.effective_msaa(), MsaaMode::X4);
+
+        // 3. Explicit per-game resolution and explicit MSAA override survive dynamic fallback.
+        let mut explicit = VideoConfig {
+            rom_sha: Some(sha.clone()),
+            persist: false,
+            ..VideoConfig::default()
+        };
+        explicit.set_game_resolution(&sha, RenderResolution::Quadruple);
+        explicit.set_msaa(MsaaMode::X4);
+        explicit.apply_interactive_player_defaults_for_engine(false, true);
+        assert_eq!(explicit.effective_scale(), ResolvedScale::X4);
+        assert_eq!(explicit.effective_msaa(), MsaaMode::X4);
+
+        // 4. Explicit CLI overrides survive dynamic fallback.
+        let mut cli_override = VideoConfig {
+            rom_sha: Some(sha),
+            resolution_override: Some(RenderResolution::Auto),
+            msaa_override: Some(MsaaMode::X4),
+            persist: false,
+            ..VideoConfig::default()
+        };
+        cli_override.apply_interactive_player_defaults_for_engine(false, true);
+        cli_override.set_auto_resolved_scale(ResolvedScale::X4);
+        assert_eq!(cli_override.effective_scale(), ResolvedScale::X4);
+        assert_eq!(cli_override.effective_msaa(), MsaaMode::X4);
     }
 }

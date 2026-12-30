@@ -2062,21 +2062,37 @@ impl WindowApp {
             .map(|folder| folder.snapshot(&self.video));
         let textures = textures_snap.as_ref().map(textures::TextureSnapshot::as_ui);
         #[cfg(not(fn64_game_linked))]
-        let (engine, phase) = match &self.native {
-            Some(native) if native.running => (EngineMode::LocalNativeAot, None),
+        let (engine, phase, native_elapsed, native_unavailable_note) = match &self.native {
+            Some(native) if native.running => (EngineMode::LocalNativeAot, None, None, None),
             Some(native) => (
                 EngineMode::InstantPlay,
                 native.builds.phase_target(&native.target),
+                native.builds.active_elapsed_target(&native.target),
+                native.builds.unavailable_player_note(),
             ),
-            None if crate::native_program::running() => (EngineMode::LocalNativeAot, None),
-            None => (EngineMode::InstantPlay, None),
+            None if crate::native_program::running() => {
+                (EngineMode::LocalNativeAot, None, None, None)
+            }
+            None => (
+                EngineMode::InstantPlay,
+                None,
+                None,
+                crate::aot_manager::engine_revision()
+                    .is_none()
+                    .then_some(fn64_ui::couch::PORTABLE_PREVIEW_ENGINE_NOTE),
+            ),
         };
         #[cfg(not(fn64_game_linked))]
         let native = phase
             .as_ref()
             .map_or(NativeStatus::Unavailable, |phase| phase.to_ui());
         #[cfg(fn64_game_linked)]
-        let (engine, native) = (EngineMode::LocalNativeAot, NativeStatus::Unavailable);
+        let (engine, native, native_elapsed, native_unavailable_note) = (
+            EngineMode::LocalNativeAot,
+            NativeStatus::Unavailable,
+            None,
+            None,
+        );
         #[cfg(not(fn64_game_linked))]
         let automatic_native = self
             .native
@@ -2291,6 +2307,8 @@ impl WindowApp {
                 diagnostics: self.overlay.diagnostics.status(),
                 engine,
                 native,
+                native_elapsed,
+                native_unavailable_note,
                 automatic_native,
                 in_match,
                 video: &self.video,
@@ -3486,14 +3504,12 @@ impl WindowApp {
                 // guest time (the first real field once paid 113 ms of debt).
                 framebuffer::fill_opaque_black(px.frame_mut());
                 let mut frame_presenter = crate::zoom_fill::FramePresenter::new(&px);
+                let prewarm_size = (win_size.width.max(1), win_size.height.max(1));
+                frame_presenter.prewarm(&mut px, prewarm_size, &self.video);
                 let warm = if self.surface_occluded {
                     Ok(crate::present::PresentOutcome::Skipped)
                 } else {
-                    frame_presenter.render(
-                        &mut px,
-                        (win_size.width.max(1), win_size.height.max(1)),
-                        &self.video,
-                    )
+                    frame_presenter.render(&mut px, prewarm_size, &self.video)
                 };
                 match warm {
                     Ok(

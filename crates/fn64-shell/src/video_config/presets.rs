@@ -76,7 +76,7 @@ impl Look {
                 upscale_style: UpscaleStyle::CrispHd,
                 sprite_filter: SpriteFilter::EdgeSmooth,
                 msaa: MsaaMode::X4,
-                anti_aliasing: AntiAliasing::Fxaa,
+                anti_aliasing: AntiAliasing::Off,
                 crt: CrtMode::Off,
                 remaster_lighting: RemasterLightingMode::Off,
                 ..self
@@ -89,7 +89,7 @@ impl Look {
                 anisotropic_filtering: AnisotropicFiltering::X16,
                 color_32bit: Color32BitMode::On,
                 msaa: MsaaMode::X4,
-                anti_aliasing: AntiAliasing::Fxaa,
+                anti_aliasing: AntiAliasing::Off,
                 crt: CrtMode::Off,
                 remaster_lighting: RemasterLightingMode::Subtle,
                 ..self
@@ -100,6 +100,7 @@ impl Look {
     fn apply(self, video: &mut VideoConfig, id: String) {
         if let Some(res) = self.resolution {
             video.game_resolutions.insert(id, res);
+            video.auto_scale_cap = None;
         } else {
             video.game_resolutions.remove(&id);
         }
@@ -115,6 +116,8 @@ impl Look {
         video.anisotropic_filtering = self.anisotropic_filtering;
         video.color_32bit = self.color_32bit;
         video.msaa = self.msaa;
+        video.msaa_explicit = true;
+        video.dynamic_fallback_msaa_off = false;
         video.anti_aliasing = self.anti_aliasing;
         video.vi_deblur = self.vi_deblur;
         video.crt = self.crt;
@@ -341,7 +344,8 @@ controller-pak = true
                         SpriteFilter::EdgeSmooth.presentation()
                     );
                     assert_eq!(control.msaa(), MsaaMode::X4.presentation());
-                    assert_eq!(plan.passes, [PostPassKind::Fxaa, PostPassKind::Present]);
+                    assert_eq!(video.effective_anti_aliasing(), AntiAliasing::Off);
+                    assert_eq!(plan.passes, [PostPassKind::Present]);
                 }
                 VisualPreset::Remaster => {
                     assert_eq!(video.game_resolution(), RenderResolution::Auto);
@@ -360,6 +364,7 @@ controller-pak = true
                         RemasterLightingMode::Subtle
                     );
                     assert_eq!(control.msaa(), MsaaMode::X4.presentation());
+                    assert_eq!(video.effective_anti_aliasing(), AntiAliasing::Off);
                 }
             }
             let saved = VideoConfig::load_in(Some(dir.path()), None);

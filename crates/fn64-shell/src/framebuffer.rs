@@ -202,7 +202,7 @@ impl PresentPolicy {
             color_32bit: crate::video_config::Color32BitMode::Off,
             geometry_precision: crate::video_config::GeometryPrecision::Standard,
             msaa: crate::video_config::MsaaMode::X4,
-            anti_aliasing: crate::video_config::AntiAliasing::Fxaa,
+            anti_aliasing: crate::video_config::AntiAliasing::Off,
             vi_deblur: false,
             crt: crate::video_config::CrtMode::Off,
             integer_scale: false,
@@ -1379,7 +1379,7 @@ mod tests {
             assert!(!cache.is_current(&rdram, 0, 8, 8, 2, false));
         };
         check_invalidates(&|v| v.set_msaa(crate::video_config::MsaaMode::Off));
-        check_invalidates(&|v| v.set_anti_aliasing(crate::video_config::AntiAliasing::Off));
+        check_invalidates(&|v| v.set_anti_aliasing(crate::video_config::AntiAliasing::Fxaa));
         check_invalidates(&|v| v.set_vi_deblur(true));
         check_invalidates(&|v| v.set_crt(crate::video_config::CrtMode::ApertureGrille));
         check_invalidates(&|v| v.set_crt(crate::video_config::CrtMode::StudioMonitor));

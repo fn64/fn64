@@ -71,8 +71,8 @@ pub enum PresentationDisplayFilter {
 /// Screen-space anti-aliasing stage in the presentation post-processing chain.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum PresentationAntiAliasing {
-    Off,
     #[default]
+    Off,
     Fxaa,
 }
 
@@ -368,7 +368,7 @@ impl Default for PostProcessConfig {
         Self {
             crop: Default::default(),
             display_filter: PresentationDisplayFilter::Sharp,
-            anti_aliasing: PresentationAntiAliasing::Fxaa,
+            anti_aliasing: PresentationAntiAliasing::Off,
             vi_deblur: false,
             deband: false,
             crt: PresentationCrtMode::Off,
@@ -977,6 +977,78 @@ impl PostProcessChain {
         // Retire field ping-pong textures so an A -> B -> A extent cycle never
         // reads a retired texture or mismatched format.
         self.field_ping_pong = None;
+    }
+
+    /// Prewarm every presentation and post-process render pipeline required by
+    /// `config` and `output_encoding` at session startup so first-frame and
+    /// first-menu transitions never stutter on lazy pipeline creation.
+    pub fn prewarm_pipelines(
+        &mut self,
+        config: PostProcessConfig,
+        output_encoding: PostOutputEncoding,
+        surface_size: (u32, u32),
+    ) {
+        let format = self.output.format;
+        self.prewarm_pipelines_for_format(config, output_encoding, format, surface_size);
+        if output_encoding != PostOutputEncoding::SdrSrgb {
+            let extent = (surface_size.0.max(1), surface_size.1.max(1));
+            self.ensure_hdr_overlay_resources(extent, format);
+            self.prewarm_pipelines_for_format(
+                config,
+                PostOutputEncoding::HdrScRgbLinear,
+                wgpu::TextureFormat::Rgba16Float,
+                extent,
+            );
+        }
+    }
+
+    fn prewarm_pipelines_for_format(
+        &mut self,
+        config: PostProcessConfig,
+        output_encoding: PostOutputEncoding,
+        target_format: wgpu::TextureFormat,
+        surface_size: (u32, u32),
+    ) {
+        let plan = PostProcessPlan::build(config, output_encoding);
+        let has_remaster = plan.passes.contains(&PostPassKind::RemasterLighting);
+        let has_crt = plan.passes.contains(&PostPassKind::Crt);
+        let present_to_intermediate = has_remaster || has_crt;
+        let cropped = config.crop.mode != crate::SoloScreenCrop::Off;
+        let field_format = self.source.format();
+        let extent = (surface_size.0.max(1), surface_size.1.max(1));
+
+        if cropped {
+            let crop_format = if present_to_intermediate {
+                CRT_INTERMEDIATE_FORMAT
+            } else {
+                target_format
+            };
+            let _ = self.crop_pipeline(crop_format);
+        }
+        for pass_kind in plan.passes {
+            match pass_kind {
+                PostPassKind::ViDeblur => {
+                    self.ensure_field_pass_pipeline(FieldPassKind::ViDeblur, field_format, cropped);
+                }
+                PostPassKind::Deband => {
+                    self.ensure_field_pass_pipeline(FieldPassKind::Deband, field_format, cropped);
+                }
+                PostPassKind::Fxaa => {
+                    self.ensure_field_pass_pipeline(FieldPassKind::Fxaa, field_format, cropped);
+                }
+                PostPassKind::Present => {
+                    if !present_to_intermediate {
+                        self.ensure_output_pipelines(target_format, OutputPass::Present);
+                    }
+                }
+                PostPassKind::RemasterLighting => {
+                    self.ensure_remaster_resources(extent, target_format, has_crt);
+                }
+                PostPassKind::Crt => {
+                    self.ensure_crt_resources(extent, target_format);
+                }
+            }
+        }
     }
 
     /// Encode the composed post-processing chain into `target`, which has
@@ -2484,7 +2556,7 @@ mod tests {
 
         let default_plan =
             PostProcessPlan::build(PostProcessConfig::default(), PostOutputEncoding::SdrSrgb);
-        assert_eq!(default_plan.passes, vec![Fxaa, Present]);
+        assert_eq!(default_plan.passes, vec![Present]);
 
         let remaster_only = PostProcessConfig {
             anti_aliasing: PresentationAntiAliasing::Off,
@@ -4365,6 +4437,135 @@ mod gpu_tests {
         assert!(
             hi_r > 1.0 && hi_r.is_finite(),
             "HDR highlight must lift > 1.0 finitely, got {hi_r}"
+        );
+    }
+
+    #[test]
+    fn prewarm_pipelines_eliminates_lazy_pipeline_creation_on_first_encode() {
+        let (device, queue, _timeout) = gpu_device();
+        let (w, h) = (32u32, 24u32);
+        let field = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("prewarm-test-field"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let sdr_format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("prewarm-test-target"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: sdr_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let vp = PresentationViewport {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        };
+
+        // 1. Default preset (Present only, no FXAA).
+        let default_cfg = PostProcessConfig::default();
+        let mut chain = PostProcessChain::new(&device, &queue, &field, sdr_format);
+        chain.prewarm_pipelines(default_cfg, PostOutputEncoding::SdrSrgb, (w, h));
+        assert!(chain.fxaa[0].is_none());
+        let before = crate::pipeline_timing::pipeline_totals().0;
+        let mut encoder = device.create_command_encoder(&Default::default());
+        chain.encode(&mut encoder, &target_view, vp, default_cfg, PostOutputEncoding::SdrSrgb);
+        queue.submit([encoder.finish()]);
+        assert_eq!(crate::pipeline_timing::pipeline_totals().0, before);
+
+        // 2. FXAA + Deband + Remaster Lighting preset.
+        let remaster_cfg = PostProcessConfig {
+            anti_aliasing: PresentationAntiAliasing::Fxaa,
+            deband: true,
+            remaster_lighting: RemasterLightingMode::Subtle,
+            ..PostProcessConfig::default()
+        };
+        let mut remaster_chain = PostProcessChain::new(&device, &queue, &field, sdr_format);
+        remaster_chain.prewarm_pipelines(remaster_cfg, PostOutputEncoding::SdrSrgb, (w, h));
+        assert!(remaster_chain.fxaa[0].is_some());
+        assert!(remaster_chain.deband[0].is_some());
+        assert!(remaster_chain.remaster_bloom.is_some());
+        assert!(remaster_chain.output.remaster.is_some());
+        let before = crate::pipeline_timing::pipeline_totals().0;
+        let mut encoder = device.create_command_encoder(&Default::default());
+        remaster_chain.encode(
+            &mut encoder,
+            &target_view,
+            vp,
+            remaster_cfg,
+            PostOutputEncoding::SdrSrgb,
+        );
+        queue.submit([encoder.finish()]);
+        assert_eq!(crate::pipeline_timing::pipeline_totals().0, before);
+
+        // 3. Studio Monitor CRT preset.
+        let crt_cfg = PostProcessConfig {
+            crt: PresentationCrtMode::StudioMonitor,
+            ..PostProcessConfig::default()
+        };
+        let mut crt_chain = PostProcessChain::new(&device, &queue, &field, sdr_format);
+        crt_chain.prewarm_pipelines(crt_cfg, PostOutputEncoding::SdrSrgb, (w, h));
+        assert!(crt_chain.output.crt.is_some());
+        let before = crate::pipeline_timing::pipeline_totals().0;
+        let mut encoder = device.create_command_encoder(&Default::default());
+        crt_chain.encode(&mut encoder, &target_view, vp, crt_cfg, PostOutputEncoding::SdrSrgb);
+        queue.submit([encoder.finish()]);
+        assert_eq!(crate::pipeline_timing::pipeline_totals().0, before);
+
+        // 4. HDR overlay transition (first menu open) is also prewarmed.
+        let hdr_format = wgpu::TextureFormat::Rgba16Float;
+        let hdr_target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("prewarm-test-hdr-target"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: hdr_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let hdr_view = hdr_target.create_view(&wgpu::TextureViewDescriptor::default());
+        let hdr_cfg = PostProcessConfig {
+            hdr: PresentationHdrMode::Auto,
+            remaster_lighting: RemasterLightingMode::Subtle,
+            ..PostProcessConfig::default()
+        };
+        let mut hdr_chain = PostProcessChain::new(&device, &queue, &field, hdr_format);
+        hdr_chain.prewarm_pipelines(hdr_cfg, PostOutputEncoding::HdrScRgbLinear, (w, h));
+        assert!(hdr_chain.output.hdr_overlay.is_some());
+        assert!(hdr_chain.output.remaster.is_some());
+        let before = crate::pipeline_timing::pipeline_totals().0;
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let _overlay = hdr_chain.encode_hdr_scene(&mut encoder, (w, h), vp, hdr_cfg);
+        hdr_chain.composite_hdr_overlay(&mut encoder, &hdr_view, PostOutputEncoding::HdrScRgbLinear);
+        queue.submit([encoder.finish()]);
+        assert_eq!(
+            crate::pipeline_timing::pipeline_totals().0,
+            before,
+            "first HDR overlay transition after prewarm_pipelines must create zero pipelines"
         );
     }
 }

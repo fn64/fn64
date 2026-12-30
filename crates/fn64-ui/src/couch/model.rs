@@ -114,6 +114,8 @@ pub struct CouchGame<'a> {
     /// Content hash seeding the placeholder cover; the title seeds it if empty.
     pub content_hash: &'a str,
     pub native: NativeStatus<'a>,
+    /// Live elapsed duration when a native build or trial is running for this game.
+    pub native_elapsed: Option<Duration>,
     /// Whether this game belongs to the recently played list.
     pub recent: bool,
     /// `false` when a remembered or added ROM path is currently unreachable.
@@ -261,7 +263,141 @@ pub enum NativeStatus<'a> {
     },
 }
 
+/// Plain-English explanation shown when a portable preview build ships without
+/// a bundled native AOT compiler.
+pub const PORTABLE_PREVIEW_ENGINE_NOTE: &str =
+    "Instant Play only in this portable preview build (no native compiler bundled)";
+
+/// Visual semantic tone for [`EngineStatusPill`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnginePillTone {
+    Native,
+    Building,
+    InstantPlay,
+    Failed,
+}
+
+/// Crisp, scannable engine status pill shared by Home game cards, the Home
+/// launch strip, and the top of the in-game Quick Drawer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineStatusPill {
+    pub label: String,
+    pub tone: EnginePillTone,
+    pub detail: Option<String>,
+}
+
+impl EngineStatusPill {
+    /// Classify a shelf game's engine status for Home cards and the launch strip.
+    pub fn for_home(
+        status: NativeStatus<'_>,
+        elapsed: Option<Duration>,
+        unavailable_note: Option<&str>,
+    ) -> Self {
+        match status {
+            NativeStatus::Ready => Self {
+                label: "Native".to_owned(),
+                tone: EnginePillTone::Native,
+                detail: None,
+            },
+            NativeStatus::Queued
+            | NativeStatus::Discovering
+            | NativeStatus::Compiling
+            | NativeStatus::TrialQueued
+            | NativeStatus::Trying => {
+                let stage = status.stage_name().unwrap_or("building");
+                let secs = elapsed.unwrap_or_default().as_secs();
+                Self {
+                    label: format!("Building Native ({stage}, {secs}s)"),
+                    tone: EnginePillTone::Building,
+                    detail: None,
+                }
+            }
+            NativeStatus::Declined => Self {
+                label: "Instant Play".to_owned(),
+                tone: EnginePillTone::InstantPlay,
+                detail: Some("Cached native build ready on next launch if enabled.".to_owned()),
+            },
+            NativeStatus::Failed { reason } => Self {
+                label: "Instant Play".to_owned(),
+                tone: EnginePillTone::Failed,
+                detail: Some(format!("Native build failed: {reason}")),
+            },
+            NativeStatus::Unavailable => Self {
+                label: "Instant Play".to_owned(),
+                tone: EnginePillTone::InstantPlay,
+                detail: unavailable_note.map(str::to_owned),
+            },
+            NativeStatus::InstantReady | NativeStatus::Untried => Self {
+                label: "Instant Play".to_owned(),
+                tone: EnginePillTone::InstantPlay,
+                detail: None,
+            },
+        }
+    }
+
+    /// Classify the running session's engine status for the top of the in-game
+    /// Quick Drawer.
+    pub fn for_game(
+        engine: EngineMode,
+        status: NativeStatus<'_>,
+        elapsed: Option<Duration>,
+        unavailable_note: Option<&str>,
+    ) -> Self {
+        if engine == EngineMode::LocalNativeAot {
+            return Self {
+                label: "Native".to_owned(),
+                tone: EnginePillTone::Native,
+                detail: None,
+            };
+        }
+        if status.in_progress() {
+            let stage = status.stage_name().unwrap_or("building");
+            let secs = elapsed.unwrap_or_default().as_secs();
+            return Self {
+                label: format!("Building Native ({stage}, {secs}s)"),
+                tone: EnginePillTone::Building,
+                detail: Some("Applies after a restart once testing passes.".to_owned()),
+            };
+        }
+        if status.is_ready() {
+            return Self {
+                label: "Native Ready (Restart)".to_owned(),
+                tone: EnginePillTone::Native,
+                detail: None,
+            };
+        }
+        match status {
+            NativeStatus::Failed { reason } => Self {
+                label: "Instant Play".to_owned(),
+                tone: EnginePillTone::Failed,
+                detail: Some(format!("Native build failed: {reason}")),
+            },
+            NativeStatus::Unavailable => Self {
+                label: "Instant Play".to_owned(),
+                tone: EnginePillTone::InstantPlay,
+                detail: unavailable_note.map(str::to_owned),
+            },
+            _ => Self {
+                label: "Instant Play".to_owned(),
+                tone: EnginePillTone::InstantPlay,
+                detail: None,
+            },
+        }
+    }
+}
+
 impl NativeStatus<'_> {
+    pub const fn stage_name(self) -> Option<&'static str> {
+        match self {
+            Self::Queued => Some("queued"),
+            Self::Discovering => Some("discovering"),
+            Self::Compiling => Some("compiling"),
+            Self::TrialQueued => Some("trial queued"),
+            Self::Trying => Some("testing"),
+            _ => None,
+        }
+    }
+
     pub const fn label(self) -> Option<&'static str> {
         match self {
             Self::Unavailable => None,
@@ -1018,6 +1154,8 @@ pub struct CouchHomeSnapshot<'a> {
     pub play_while_building: Option<bool>,
     /// Native Build Center snapshot (queue, trials, cache footprint, engine requirements).
     pub build_center: Option<BuildCenterUi<'a>>,
+    /// Honest plain-English 1-line note when no native compiler is bundled/available.
+    pub engine_unavailable_note: Option<&'a str>,
     /// True while the background library folder indexer is actively scanning.
     pub library_indexing: bool,
     /// Pre-join netplay invite preflight card shown in Multiplayer before joining.
@@ -1659,6 +1797,10 @@ pub struct GameSnapshot<'a> {
     pub export: ExportStatus<'a>,
     /// The running game's native build. `engine` says what is running now.
     pub native: NativeStatus<'a>,
+    /// Live elapsed duration when a background native build or trial is running.
+    pub native_elapsed: Option<Duration>,
+    /// Honest plain-English 1-line note when no native compiler is bundled/available.
+    pub native_unavailable_note: Option<&'a str>,
     /// See [`CouchHomeSnapshot::automatic_native`].
     pub automatic_native: Option<bool>,
     /// An online match is on, with or without a room. A restart would end it.

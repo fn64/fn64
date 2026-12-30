@@ -16,6 +16,7 @@ const GAMES: [CouchGame<'static>; 2] = [
         disambiguator: None,
         content_hash: "01",
         native: NativeStatus::InstantReady,
+        native_elapsed: None,
         recent: true,
         available: true,
         launch_route: LaunchRoute::Unknown,
@@ -31,6 +32,7 @@ const GAMES: [CouchGame<'static>; 2] = [
         disambiguator: None,
         content_hash: "02",
         native: NativeStatus::Unavailable,
+        native_elapsed: None,
         recent: false,
         available: true,
         launch_route: LaunchRoute::Unknown,
@@ -165,7 +167,8 @@ fn home_invite_hint_fits_the_couch_field() {
         .full_output
         .textures_delta
         .clear();
-    let home_bar = ui.run_home((1920, 1080), 1.5, &home());
+    let mut home_bar = ui.run_home((1920, 1080), 1.5, &home());
+    home_bar.full_output.textures_delta.clear();
     click(&mut ui, &home_bar, "Join by Code");
     ui.run_home((1920, 1080), 1.5, &home())
         .full_output
@@ -859,7 +862,8 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
         assert!(label(&settings, name).is_none(), "{name}");
     }
     let frame = open_home_menu(&mut ui, &idle, "…");
-    assert!(label(&frame, "Ready").is_some());
+    assert!(label(&frame, "Instant Play").is_some());
+    assert!(label(&frame, "Build Native").is_some());
     assert!(label(&frame, "No Native Build").is_none());
     click(&mut ui, &frame, "Compile Native");
     assert_eq!(
@@ -880,14 +884,15 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
     };
     let frame = open_home_menu(&mut ui, &busy, "…");
     for text in [
-        "Building native version...",
-        "Waiting to build",
+        "Building Native (compiling, 0s)",
+        "Building Native (queued, 0s)",
         "Optimizing 2 games…",
         "Quick Launch",
     ] {
         assert!(label(&frame, text).is_some(), "{text}");
     }
     assert!(label(&frame, "Compile Native").is_none());
+    assert!(label(&frame, "Build Native").is_none());
     click(&mut ui, &frame, "Stop Building");
     assert_eq!(
         home_frame(&mut ui, &busy).commands,
@@ -905,9 +910,11 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
         ..home()
     };
     let frame = open_home_menu(&mut ui, &done, "…");
-    assert!(label(&frame, "Native Unavailable: discovery rejected").is_some());
+    assert!(label(&frame, "Native build failed: discovery rejected").is_some());
+    assert!(label(&frame, "Native").is_some());
     assert!(label(&frame, "Native Ready").is_none());
     assert!(label(&frame, "Compile Native").is_some(), "retry");
+    assert!(label(&frame, "Build Native").is_some(), "1-click retry");
     assert!(label(&frame, "Stop Building").is_none());
 }
 
@@ -915,7 +922,11 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
 fn the_shelf_switches_a_native_game_to_instant_play_and_back() {
     let mut ui = CouchUi::new();
     for (native, button, mode) in [
-        (NativeStatus::Ready, "Instant Play", EngineMode::InstantPlay),
+        (
+            NativeStatus::Ready,
+            "Switch to Instant Play",
+            EngineMode::InstantPlay,
+        ),
         (
             NativeStatus::Declined,
             "Use Native",
@@ -942,7 +953,7 @@ fn the_shelf_switches_a_native_game_to_instant_play_and_back() {
             ..home()
         };
         let frame = open_home_menu(&mut ui, &shelf, "…");
-        for button in ["Instant Play", "Use Native"] {
+        for button in ["Switch to Instant Play", "Use Native"] {
             assert!(label(&frame, button).is_none(), "{native:?}: {button}");
         }
     }
@@ -2068,6 +2079,7 @@ fn shelf_filter_recent_toggle_duplicates_disconnected_paths_and_stable_identity(
             disambiguator: Some("us/alpha.z64"),
             content_hash: "01",
             native: NativeStatus::Ready,
+            native_elapsed: None,
             recent: true,
             available: true,
             launch_route: LaunchRoute::CachedNative,
@@ -2083,6 +2095,7 @@ fn shelf_filter_recent_toggle_duplicates_disconnected_paths_and_stable_identity(
             disambiguator: Some("eu/alpha.z64"),
             content_hash: "02",
             native: NativeStatus::InstantReady,
+            native_elapsed: None,
             recent: false,
             available: true,
             launch_route: LaunchRoute::BuildAndWait,
@@ -2098,6 +2111,7 @@ fn shelf_filter_recent_toggle_duplicates_disconnected_paths_and_stable_identity(
             disambiguator: None,
             content_hash: "03",
             native: NativeStatus::Unavailable,
+            native_elapsed: None,
             recent: true,
             available: false,
             launch_route: LaunchRoute::Unknown,
@@ -2283,6 +2297,7 @@ fn filtered_selection_stays_stable_across_reorders_and_drives_multiplayer_host()
             disambiguator: None,
             content_hash: "01",
             native: NativeStatus::Ready,
+            native_elapsed: None,
             recent: true,
             available: true,
             launch_route: LaunchRoute::CachedNative,
@@ -2298,6 +2313,7 @@ fn filtered_selection_stays_stable_across_reorders_and_drives_multiplayer_host()
             disambiguator: None,
             content_hash: "02",
             native: NativeStatus::InstantReady,
+            native_elapsed: None,
             recent: false,
             available: true,
             launch_route: LaunchRoute::BuildAndWait,
@@ -2313,6 +2329,7 @@ fn filtered_selection_stays_stable_across_reorders_and_drives_multiplayer_host()
             disambiguator: None,
             content_hash: "03",
             native: NativeStatus::InstantReady,
+            native_elapsed: None,
             recent: false,
             available: true,
             launch_route: LaunchRoute::BuildAndWait,
@@ -2390,6 +2407,7 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
             native: NativeStatus::Failed {
                 reason: "compiler error",
             },
+            native_elapsed: None,
             recent: true,
             available: true,
             launch_route: LaunchRoute::Dynamic {
@@ -2413,6 +2431,7 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
             disambiguator: None,
             content_hash: "02",
             native: NativeStatus::Unavailable,
+            native_elapsed: None,
             recent: false,
             available: false,
             launch_route: LaunchRoute::Unknown,
@@ -3963,4 +3982,199 @@ fn online_cheats_preflight_lobby_drawer_and_pill_disclose_active_names_read_only
             }
         }
     }
+}
+
+#[test]
+fn home_engine_status_pills_cover_all_states_portable_preview_and_one_click_build() {
+    use crate::couch::PORTABLE_PREVIEW_ENGINE_NOTE;
+    use std::time::Duration;
+
+    let mut ui = CouchUi::new();
+    let games = [
+        CouchGame {
+            id: "a",
+            title: "Alpha Racer",
+            detail: Some("NTSC"),
+            disambiguator: None,
+            content_hash: "01",
+            native: NativeStatus::Ready,
+            native_elapsed: None,
+            recent: true,
+            available: true,
+            launch_route: LaunchRoute::CachedNative,
+            favorite: false,
+            duplicate_count: 0,
+            custom_cover: None,
+            has_custom_cover: false,
+        },
+        CouchGame {
+            id: "b",
+            title: "Beta Quest",
+            detail: Some("NTSC"),
+            disambiguator: None,
+            content_hash: "02",
+            native: NativeStatus::Compiling,
+            native_elapsed: Some(Duration::from_secs(42)),
+            recent: false,
+            available: true,
+            launch_route: LaunchRoute::BuildingAndWait,
+            favorite: false,
+            duplicate_count: 0,
+            custom_cover: None,
+            has_custom_cover: false,
+        },
+        CouchGame {
+            id: "c",
+            title: "Gamma Drift",
+            detail: Some("NTSC"),
+            disambiguator: None,
+            content_hash: "03",
+            native: NativeStatus::InstantReady,
+            native_elapsed: None,
+            recent: false,
+            available: true,
+            launch_route: LaunchRoute::Dynamic {
+                reason: "Instant Play ready",
+                background_note: None,
+            },
+            favorite: false,
+            duplicate_count: 0,
+            custom_cover: None,
+            has_custom_cover: false,
+        },
+    ];
+    let snap = CouchHomeSnapshot {
+        games: &games,
+        automatic_native: Some(true),
+        ..home()
+    };
+    let frame = home_frame(&mut ui, &snap);
+    assert!(label(&frame, "Native").is_some());
+    assert!(label(&frame, "Building Native (compiling, 42s)").is_some());
+    assert!(label(&frame, "Instant Play").is_some());
+    assert!(label(&frame, "Build Native").is_some());
+
+    // 1-click Build Native right on the unbuilt card ("c") emits CompileNative for "c".
+    click_last(&mut ui, &frame, "Build Native");
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::CompileNative { id: "c".into() }]
+    );
+
+    // Selecting "c" puts 1-click Build Native in the hero launch strip too.
+    assert!(ui.select_game("c"));
+    let hero_frame = home_frame(&mut ui, &snap);
+    click(&mut ui, &hero_frame, "Build Native");
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::CompileNative { id: "c".into() }]
+    );
+
+    // Portable preview build with no bundled native compiler shows honest 1-line note
+    // and never offers a bogus Build Native button.
+    let portable_games = [CouchGame {
+        native: NativeStatus::Unavailable,
+        native_elapsed: None,
+        ..GAMES[0]
+    }];
+    let portable = CouchHomeSnapshot {
+        games: &portable_games,
+        automatic_native: None,
+        engine_unavailable_note: Some(PORTABLE_PREVIEW_ENGINE_NOTE),
+        ..home()
+    };
+    let mut portable_ui = CouchUi::new();
+    let frame = home_frame(&mut portable_ui, &portable);
+    assert!(label(&frame, "Instant Play").is_some());
+    assert!(label(&frame, PORTABLE_PREVIEW_ENGINE_NOTE).is_some());
+    assert!(label(&frame, "Build Native").is_none());
+}
+
+#[test]
+fn quick_drawer_engine_status_pills_cover_all_four_states_and_one_click_actions() {
+    use crate::couch::PORTABLE_PREVIEW_ENGINE_NOTE;
+    use std::time::Duration;
+
+    let mut ui = CouchUi::new();
+    ui.set_drawer_open(false);
+    ui.set_quick_drawer_open(true);
+
+    // 1. Native running.
+    let native_snap = GameSnapshot {
+        engine: EngineMode::LocalNativeAot,
+        native: NativeStatus::Ready,
+        ..game()
+    };
+    let frame = game_frame(&mut ui, &native_snap);
+    assert!(label(&frame, "Native").is_some());
+    assert!(label(&frame, "Build Native").is_none());
+    assert!(label(&frame, "Restart in Native").is_none());
+
+    // 2. Building Native (<stage>, <elapsed>s) in background during Instant Play.
+    let building_snap = GameSnapshot {
+        engine: EngineMode::InstantPlay,
+        native: NativeStatus::Compiling,
+        native_elapsed: Some(Duration::from_secs(19)),
+        ..game()
+    };
+    let frame = game_frame(&mut ui, &building_snap);
+    assert!(label(&frame, "Building Native (compiling, 19s)").is_some());
+    assert!(label(&frame, "Build Native").is_none());
+    assert!(label(&frame, "Restart in Native").is_none());
+
+    // 3. Native Ready (Restart) with 1-click Restart in Native action.
+    let ready_snap = GameSnapshot {
+        engine: EngineMode::InstantPlay,
+        native: NativeStatus::Ready,
+        in_match: false,
+        ..game()
+    };
+    let frame = game_frame(&mut ui, &ready_snap);
+    assert!(label(&frame, "Native Ready (Restart)").is_some());
+    assert!(label(&frame, "Restart in Native").is_some());
+    click(&mut ui, &frame, "Restart in Native");
+    assert_eq!(
+        game_frame(&mut ui, &ready_snap).commands,
+        [CouchCommand::SetEngineMode(EngineMode::LocalNativeAot)]
+    );
+
+    // 3b. Native Ready during an online match blocks Restart in Native honestly.
+    let in_match_snap = GameSnapshot {
+        in_match: true,
+        ..ready_snap
+    };
+    let frame = game_frame(&mut ui, &in_match_snap);
+    assert!(label(&frame, "Native Ready (Restart)").is_some());
+    assert!(label(&frame, "Restart in Native").is_none());
+    assert!(label(&frame, "Leave the match to restart in native.").is_some());
+
+    // 4a. Instant Play with native compiler available -> 1-click Build Native button.
+    let instant_buildable = GameSnapshot {
+        engine: EngineMode::InstantPlay,
+        native: NativeStatus::InstantReady,
+        automatic_native: Some(false),
+        ..game()
+    };
+    let frame = game_frame(&mut ui, &instant_buildable);
+    assert!(label(&frame, "Instant Play").is_some());
+    assert!(label(&frame, "Build Native").is_some());
+    click(&mut ui, &frame, "Build Native");
+    assert_eq!(
+        game_frame(&mut ui, &instant_buildable).commands,
+        [CouchCommand::SetEngineMode(EngineMode::LocalNativeAot)]
+    );
+
+    // 4b. Instant Play on portable preview build (no native compiler bundled).
+    let portable_snap = GameSnapshot {
+        engine: EngineMode::InstantPlay,
+        native: NativeStatus::Unavailable,
+        native_unavailable_note: Some(PORTABLE_PREVIEW_ENGINE_NOTE),
+        automatic_native: None,
+        ..game()
+    };
+    let frame = game_frame(&mut ui, &portable_snap);
+    assert!(label(&frame, "Instant Play").is_some());
+    assert!(label(&frame, PORTABLE_PREVIEW_ENGINE_NOTE).is_some());
+    assert!(label(&frame, "Build Native").is_none());
+    assert!(label(&frame, "Restart in Native").is_none());
 }

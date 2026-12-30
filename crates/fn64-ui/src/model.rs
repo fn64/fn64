@@ -313,8 +313,8 @@ pub enum SpriteFilter {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AntiAliasing {
-    Off,
     #[default]
+    Off,
     Fxaa,
 }
 
@@ -688,7 +688,7 @@ impl Default for VideoSnapshot<'_> {
             upscale_style: UpscaleStyle::CrispHd,
             sprite_filter: SpriteFilter::EdgeSmooth,
             msaa: MsaaMode::X4,
-            anti_aliasing: AntiAliasing::Fxaa,
+            anti_aliasing: AntiAliasing::Off,
             vi_deblur: false,
             crt_mode: CrtMode::Off,
             display_filter: DisplayFilter::Sharp,

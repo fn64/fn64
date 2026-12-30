@@ -307,8 +307,8 @@ Measurements live in the
   Fill off, raw overscan and sharp sampling without smoothing, FXAA, MSAA,
   VI deblur, integer scaling, HDR or CRT. CRT adds the Studio Monitor CRT
   aperture-grille phosphor preset and Gaussian scanlines to that baseline.
-  Crisp HD requests 2× Direct with Edge Smooth, FXAA and 4× MSAA. The drawer
-  explains when 2× requires switching to wgpu.
+  Crisp HD requests 2x Direct with Edge Smooth and 4x MSAA (without redundant
+  FXAA). The drawer explains when 2x requires switching to wgpu.
   Resolution belongs to the current game. Other preset preferences are shared.
   Restore returns to the settings from before the first preset in a sequence
   during this session. Session overrides retain precedence and profiled

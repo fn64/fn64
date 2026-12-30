@@ -461,6 +461,25 @@ impl FramePresenter {
         self.refresh_texture(presenter);
     }
 
+    /// Prewarm the active presentation and post-process pipelines for `video`
+    /// at session startup so first-frame and first-menu transitions never
+    /// stutter on lazy pipeline creation.
+    pub fn prewarm(
+        &mut self,
+        presenter: &mut Presenter,
+        surface_size: (u32, u32),
+        video: &VideoConfig,
+    ) {
+        presenter.set_hdr_mode(video.effective_hdr().presentation());
+        self.refresh_texture(presenter);
+        let mut config = video.post_process_config();
+        // If 32-bit color is Auto and HD scale is active, prewarm Deband even
+        // before the first HD field raises `staged_render_scale`.
+        config.deband |= video.effective_color_32bit_for_geometry();
+        self.chain
+            .prewarm_pipelines(config, presenter.output_encoding(), surface_size);
+    }
+
     pub fn encode_replay(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,

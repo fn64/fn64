@@ -562,6 +562,7 @@ mod tests {
             disambiguator: None,
             content_hash: "aa",
             native: NativeStatus::Ready,
+            native_elapsed: None,
             recent: false,
             available: true,
             launch_route: LaunchRoute::CachedNative,

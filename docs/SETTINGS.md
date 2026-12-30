@@ -187,10 +187,13 @@ straight strokes stay sharp, **Smart 2D** applies edge-aware pixel-art
 upscaling (45° and 2:1 directional AA with sharp 90° corners and exact tile-edge
 clamping) strictly to 2D texture-rectangle HUD, fonts, and sprites while leaving
 3D perspective geometry untouched, **Smooth** blends neighboring pixels, and
-**Off** keeps the console's square pixels. **MSAA** controls 4× hardware multisampling for 2× and 4× 3D geometry
-(**4×** by default, or **Off** for single-sample).
-**Anti-aliasing** defaults to **FXAA**, which softens jagged edges across the
-whole image before it is scaled to the window (**Off** disables it).
+**Off** keeps the console's square pixels. **MSAA** controls 4x hardware multisampling for 2x and 4x 3D geometry
+(**4x** by default on native builds, or **Off** for single-sample; Instant Play
+dynamic fallback conservatively caps auto scale to 2x with MSAA Off unless
+explicitly overridden).
+**Anti-aliasing** defaults to **Off** so hardware MSAA is never stacked with
+FXAA by default; enable **FXAA** to soften jagged edges across the whole image
+before it is scaled to the window.
 
 **VI de-blur** sharpens the native 1× picture. On wgpu titles with
 presentation geometry control, it bypasses the N64 VI horizontal

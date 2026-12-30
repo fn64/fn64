@@ -532,6 +532,22 @@ impl Identity {
 
 type CacheIdentity = Identity;
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct BuildPhaseTimings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    discover_secs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compile_secs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    total_secs: Option<f64>,
+}
+
+impl BuildPhaseTimings {
+    fn is_empty(&self) -> bool {
+        self.discover_secs.is_none() && self.compile_secs.is_none() && self.total_secs.is_none()
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Receipt {
     schema: String,
@@ -539,6 +555,8 @@ struct Receipt {
     identity: Identity,
     executable_sha256: String,
     build_secs: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phase_timings: Option<BuildPhaseTimings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provenance: Option<NativeBuildProvenance>,
 }
@@ -1222,7 +1240,7 @@ impl Cache {
     /// disk leaves the earlier build alone.
     #[cfg(test)]
     fn stage(&self, built: &Path, identity: CacheIdentity, build_secs: f64) -> std::io::Result<()> {
-        self.stage_with_provenance(built, identity, build_secs, None)
+        self.stage_with_provenance(built, identity, build_secs, None, None)
     }
 
     fn stage_with_provenance(
@@ -1230,6 +1248,7 @@ impl Cache {
         built: &Path,
         identity: CacheIdentity,
         build_secs: f64,
+        phase_timings: Option<BuildPhaseTimings>,
         provenance: Option<NativeBuildProvenance>,
     ) -> std::io::Result<()> {
         let receipt = Receipt {
@@ -1237,6 +1256,7 @@ impl Cache {
             identity,
             executable_sha256: hex_digest(&std::fs::read(built)?),
             build_secs,
+            phase_timings: phase_timings.filter(|timings| !timings.is_empty()),
             provenance,
         };
         let receipt = serde_json::to_vec_pretty(&receipt)?;
@@ -3048,10 +3068,8 @@ impl Shared {
         .then_some(observed_dir.as_path());
         let jobs = {
             let mut state = self.state();
-            match self.uninterrupted(&mut state, target)?.build.job.reason {
-                Reason::Launch { .. } => self.cores,
-                _ => (self.cores / self.worker_limit).max(1),
-            }
+            let reason = self.uninterrupted(&mut state, target)?.build.job.reason;
+            aot_policy::compiler_jobs(self.cores, self.worker_limit, reason, pace)
         };
         let command = engine.command(
             &expected_identity,
@@ -3063,21 +3081,28 @@ impl Shared {
             pace,
         );
 
+        let compile_started = Instant::now();
+        let mut compiling_started: Option<Instant> = None;
         let mut last = None;
         let (status, _) = self.supervise(target, &command, stderr, None, |line| {
             match BuildLine::parse(line) {
-                Some(BuildLine::Compiling) => self.progress(target, Phase::Compiling),
+                Some(BuildLine::Compiling) => {
+                    compiling_started.get_or_insert_with(Instant::now);
+                    self.progress(target, Phase::Compiling);
+                }
                 Some(BuildLine::Finished(record)) => last = Some(record),
                 None => {}
             }
             true
         })?;
+        let compile_finished = Instant::now();
         match last {
             Some(BuildRecord::Built {
                 rom_sha256,
                 identity,
                 dirty,
                 build_secs,
+                phase_timings,
             }) if status.success() => {
                 if rom_sha256 != *sha {
                     return Err(Stop::Rejected {
@@ -3103,11 +3128,37 @@ impl Shared {
                 }
                 const WHAT: &str = "cannot store the native game";
                 let built_identity = identity;
+                let measured_timings = BuildPhaseTimings {
+                    discover_secs: phase_timings
+                        .as_ref()
+                        .and_then(|t| t.discover_secs)
+                        .or_else(|| {
+                            compiling_started.map(|t| {
+                                t.saturating_duration_since(compile_started).as_secs_f64()
+                            })
+                        }),
+                    compile_secs: phase_timings
+                        .as_ref()
+                        .and_then(|t| t.compile_secs)
+                        .or_else(|| {
+                            compiling_started.map(|t| {
+                                compile_finished.saturating_duration_since(t).as_secs_f64()
+                            })
+                        }),
+                    total_secs: phase_timings.as_ref().and_then(|t| t.total_secs).or_else(|| {
+                        Some(
+                            compile_finished
+                                .saturating_duration_since(compile_started)
+                                .as_secs_f64(),
+                        )
+                    }),
+                };
                 self.cache
                     .stage_with_provenance(
                         &out,
                         built_identity.clone(),
                         build_secs,
+                        Some(measured_timings),
                         image.provenance.clone(),
                     )
                     .map_err(io(WHAT))?;
@@ -3200,6 +3251,7 @@ enum BuildRecord {
         identity: Identity,
         dirty: String,
         build_secs: f64,
+        phase_timings: Option<BuildPhaseTimings>,
     },
     Refused {
         reason: String,
@@ -3224,33 +3276,41 @@ impl BuildLine {
         match value["schema"].as_str()? {
             "fn64.aot-probe.stage.v1" => (value["stage"] == "compiling").then_some(Self::Compiling),
             "fn64.aot-probe.build.v1" => Some(Self::Finished(match value["status"].as_str()? {
-                "built" => BuildRecord::Built {
-                    rom_sha256: text("rom_sha256"),
-                    identity: CacheIdentity {
-                        timing_revision: if value.get("timing_revision").is_none() {
-                            legacy_timing()
-                        } else {
-                            text("timing_revision")
-                        },
-                        engine_revision: text("fn64_sha"),
-                        profile: text("profile"),
-                        overlays: text("overlay_policy"),
-                        capture_policy: value
-                            .get("capture")
-                            .and_then(|v| v.as_str())
-                            .map(CapturePolicy::parse_builder_stamp)
-                            .unwrap_or_default(),
-                        observed_plan_digest: ObservedPlanDigest(
-                            value
-                                .get("observed_plan_digest")
+                "built" => {
+                    let parsed_timings = BuildPhaseTimings {
+                        discover_secs: value.get("discover_secs").and_then(|v| v.as_f64()),
+                        compile_secs: value.get("compile_secs").and_then(|v| v.as_f64()),
+                        total_secs: value.get("total_secs").and_then(|v| v.as_f64()),
+                    };
+                    BuildRecord::Built {
+                        rom_sha256: text("rom_sha256"),
+                        identity: CacheIdentity {
+                            timing_revision: if value.get("timing_revision").is_none() {
+                                legacy_timing()
+                            } else {
+                                text("timing_revision")
+                            },
+                            engine_revision: text("fn64_sha"),
+                            profile: text("profile"),
+                            overlays: text("overlay_policy"),
+                            capture_policy: value
+                                .get("capture")
                                 .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned),
-                        ),
-                    },
-                    dirty: text("dirty"),
-                    build_secs: value["build_secs"].as_f64()?,
-                },
+                                .map(CapturePolicy::parse_builder_stamp)
+                                .unwrap_or_default(),
+                            observed_plan_digest: ObservedPlanDigest(
+                                value
+                                    .get("observed_plan_digest")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned),
+                            ),
+                        },
+                        dirty: text("dirty"),
+                        build_secs: value["build_secs"].as_f64()?,
+                        phase_timings: (!parsed_timings.is_empty()).then_some(parsed_timings),
+                    }
+                }
                 "refused" => BuildRecord::Refused {
                     reason: value["refusal"]["reason"].as_str()?.to_owned(),
                 },
@@ -3391,6 +3451,19 @@ impl AotManager {
     /// Why nothing can be compiled, if so.
     pub fn unavailable(&self) -> Option<&str> {
         self.shared.engine.as_ref().err().map(String::as_str)
+    }
+
+    /// Plain-English 1-line note explaining why this build cannot compile
+    /// native executables (suitable for Library and Quick Drawer copy).
+    pub fn unavailable_player_note(&self) -> Option<&'static str> {
+        if self.unavailable().is_none() {
+            return None;
+        }
+        if engine_revision().is_none() {
+            Some(fn64_ui::couch::PORTABLE_PREVIEW_ENGINE_NOTE)
+        } else {
+            Some("Instant Play only on this machine (no native compiler bundled or found)")
+        }
     }
 
     /// The player's setting; `None` if there is no engine to apply it to.
@@ -3869,6 +3942,22 @@ impl AotManager {
 
     pub fn phase_target(&self, target: &EffectiveRomSource) -> Option<Phase> {
         self.shared.state().phases.get(target).cloned()
+    }
+
+    /// Elapsed duration of an actively running build or trial for `rom`.
+    pub fn active_elapsed(&self, rom: &Path) -> Option<Duration> {
+        self.active_elapsed_target(&EffectiveRomSource::BaseRom(rom.to_path_buf()))
+    }
+
+    /// Elapsed duration of an actively running build or trial for `target`.
+    pub fn active_elapsed_target(&self, target: &EffectiveRomSource) -> Option<Duration> {
+        let now = Instant::now();
+        self.shared
+            .state()
+            .running
+            .iter()
+            .find(|run| !run.cancelled && &run.build.job.key == target)
+            .map(|run| now.saturating_duration_since(run.started_at))
     }
 
     /// Whether `rom`'s cached native build crashed early on its previous launch,
@@ -7847,5 +7936,86 @@ target_sha256 = "{derived_sha}"
         let cache = bench.cache(REVISION);
         assert!(!cache.dir(&derived_sha).exists());
         assert!(!cache.dir(&base_sha).exists());
+    }
+
+    #[test]
+    fn receipt_phase_timings_default_for_legacy_json_and_roundtrip_when_present() {
+        let legacy_json = r#"{
+            "schema": "fn64.native-game.v1",
+            "timing_revision": "block",
+            "engine_revision": "0123abcd",
+            "profile": "play-native",
+            "overlays": "native",
+            "executable_sha256": "deadbeef",
+            "build_secs": 12.5
+        }"#;
+        let legacy: Receipt = serde_json::from_str(legacy_json).expect("legacy receipt");
+        assert!(legacy.phase_timings.is_none());
+        assert_eq!(legacy.build_secs, 12.5);
+
+        let with_timings = Receipt {
+            phase_timings: Some(BuildPhaseTimings {
+                discover_secs: Some(1.25),
+                compile_secs: Some(11.25),
+                total_secs: Some(12.5),
+            }),
+            ..legacy
+        };
+        let encoded = serde_json::to_string(&with_timings).expect("serialize receipt");
+        let decoded: Receipt = serde_json::from_str(&encoded).expect("roundtrip receipt");
+        assert_eq!(
+            decoded.phase_timings,
+            Some(BuildPhaseTimings {
+                discover_secs: Some(1.25),
+                compile_secs: Some(11.25),
+                total_secs: Some(12.5),
+            })
+        );
+    }
+
+    #[test]
+    fn background_build_caps_recompile_jobs_during_solo_play() {
+        let script = format!(
+            "echo \"$FN64_RECOMPILE_JOBS\" > \"$B/jobs.txt\"\n\
+             echo '{{\"schema\":\"fn64.aot-probe.stage.v1\",\"stage\":\"compiling\"}}'\n\
+             game native\n\
+             {BUILT}",
+        );
+        let bench = Bench::new(&script);
+        let rom = bench.rom("alpha.z64", 1);
+        let sha = rom_sha256(&rom).unwrap();
+        let manager = bench.beside_a_game(BesideGame::Background);
+        manager.request([rom.clone()]);
+        until("background build finished", || {
+            matches!(
+                manager.phase(&rom),
+                Some(Phase::Untried | Phase::TrialQueued)
+            )
+        });
+        manager.shutdown();
+
+        let recorded: usize = bench
+            .lines("jobs.txt")
+            .first()
+            .expect("jobs line")
+            .trim()
+            .parse()
+            .expect("jobs count");
+        let cores = std::thread::available_parallelism().map_or(4, usize::from);
+        let expected_cap = (cores / 2).clamp(1, 2);
+        assert_eq!(
+            recorded, expected_cap,
+            "background build during Play::Solo must cap FN64_RECOMPILE_JOBS"
+        );
+        let receipt = bench
+            .cache(REVISION)
+            .read_receipt(&sha)
+            .expect("persisted receipt");
+        let timings = receipt
+            .phase_timings
+            .expect("phase_timings persisted on new build receipt");
+        assert!(timings.discover_secs.is_some());
+        assert!(timings.compile_secs.is_some());
+        assert!(timings.total_secs.is_some());
     }
 }

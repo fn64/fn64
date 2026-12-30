@@ -170,6 +170,23 @@ pub enum Pace {
     Background,
 }
 
+/// Cap compiler job concurrency (`FN64_RECOMPILE_JOBS`) for one build.
+///
+/// During active gameplay ([`Pace::Background`]), cap compiler parallelism at
+/// `min(2, max(1, cores / 2))` so background builds never starve gameplay
+/// audio or frame pacing. When idle or waiting before launch ([`Pace::Full`]),
+/// keep full parallelism.
+pub fn compiler_jobs(cores: usize, worker_limit: usize, reason: Reason, pace: Pace) -> usize {
+    let cores = cores.max(1);
+    match pace {
+        Pace::Background => (cores / 2).clamp(1, 2),
+        Pace::Full => match reason {
+            Reason::Launch { .. } => cores,
+            _ => (cores / worker_limit.max(1)).max(1),
+        },
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job<K> {
     pub key: K,
@@ -609,5 +626,28 @@ mod tests {
                 assert!(running.len() <= most, "{case:#b} {play:?}");
             }
         }
+    }
+
+    #[test]
+    fn background_pace_caps_compiler_jobs_during_active_play() {
+        for (cores, expected_bg) in [(1, 1), (2, 1), (3, 1), (4, 2), (8, 2), (16, 2)] {
+            for reason in [
+                Reason::Requested,
+                Reason::Played,
+                Reason::Launch { again: false },
+            ] {
+                assert_eq!(
+                    compiler_jobs(cores, 2, reason, Pace::Background),
+                    expected_bg,
+                    "cores={cores} reason={reason:?}"
+                );
+            }
+        }
+        assert_eq!(
+            compiler_jobs(16, 4, Reason::Launch { again: false }, Pace::Full),
+            16
+        );
+        assert_eq!(compiler_jobs(16, 4, Reason::Played, Pace::Full), 4);
+        assert_eq!(compiler_jobs(8, 2, Reason::Requested, Pace::Full), 4);
     }
 }

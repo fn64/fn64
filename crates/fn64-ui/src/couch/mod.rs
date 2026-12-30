@@ -44,7 +44,8 @@ pub use logo::{paint_app_mark, paint_controller_port};
 pub use model::{
     AccessoriesState, BuildCenterUi, BuildQueueRow, BuildTrialUi, ChatLine, CheatRuleItem,
     ControllerFamily, ControllerPreset, ControllerStudioState, ControlsState, CouchCommand,
-    CouchGame, CouchHomeSnapshot, CouchPort, DrawerTab, EngineMode, EnhancementsState,
+    CouchGame, CouchHomeSnapshot, CouchPort, DrawerTab, EngineMode, EnginePillTone,
+    EngineStatusPill, EnhancementsState,
     ExportStatus, FastForwardHotkey, FeatureAvailability, FtueState, GameAspect, GameAudio,
     GameAudioChange, GameSettingsModalState, GameSnapshot, HdCoverageStats, HomeTab,
     HomebrewCatalogState, HomebrewGameItem, HomebrewInstallStatus, HomebrewShelfUi, HudUpscaleMode,
@@ -59,7 +60,7 @@ pub use model::{
     TextureAction, TextureConflictItem, TextureImportAction, TextureImportNrmInfo,
     TextureImportPreview, TextureImportRowItem, TextureInvalidItem, TextureMatchedItem,
     ThumbnailImage, Toast, UndoBanner, ViewFilter, VisualPreset, VisualsState, VoiceModeChoice,
-    VoicePeerUi, VoiceState, WidescreenMode,
+    VoicePeerUi, VoiceState, WidescreenMode, PORTABLE_PREVIEW_ENGINE_NOTE,
 };
 pub use save_model::{UnloadableReason, THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH};
 pub use theme::{

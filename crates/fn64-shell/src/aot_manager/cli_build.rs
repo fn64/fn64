@@ -180,6 +180,8 @@ impl Compiler {
             self.jobs,
         );
         progress("Discovering functions");
+        let compile_started = Instant::now();
+        let mut compiling_started: Option<Instant> = None;
         let mut child = command
             .stdout(Stdio::piped())
             .stderr(File::create(staging.0.join("compiler.log"))?)
@@ -191,7 +193,10 @@ impl Compiler {
             .map_while(Result::ok)
         {
             match BuildLine::parse(&line) {
-                Some(BuildLine::Compiling) => progress("Compiling native code"),
+                Some(BuildLine::Compiling) => {
+                    compiling_started.get_or_insert_with(Instant::now);
+                    progress("Compiling native code");
+                }
                 Some(BuildLine::Finished(record)) => {
                     let data: serde_json::Value = serde_json::from_str(&line)?;
                     summary.functions = data["functions"].as_u64();
@@ -206,17 +211,44 @@ impl Compiler {
             }
         }
         let status = child.wait()?;
-        let (identity, build_secs) = match result {
+        let compile_finished = Instant::now();
+        let (identity, build_secs, phase_timings) = match result {
             Some(BuildRecord::Built {
                 identity,
                 rom_sha256,
                 dirty,
                 build_secs,
+                phase_timings,
             }) if status.success() => {
                 if identity != expected || rom_sha256 != *sha || dirty != "false" {
                     return Err("Compiler identity mismatch. Reinstall the matching engine.".into());
                 }
-                (identity, build_secs)
+                let measured = BuildPhaseTimings {
+                    discover_secs: phase_timings
+                        .as_ref()
+                        .and_then(|t| t.discover_secs)
+                        .or_else(|| {
+                            compiling_started.map(|t| {
+                                t.saturating_duration_since(compile_started).as_secs_f64()
+                            })
+                        }),
+                    compile_secs: phase_timings
+                        .as_ref()
+                        .and_then(|t| t.compile_secs)
+                        .or_else(|| {
+                            compiling_started.map(|t| {
+                                compile_finished.saturating_duration_since(t).as_secs_f64()
+                            })
+                        }),
+                    total_secs: phase_timings.as_ref().and_then(|t| t.total_secs).or_else(|| {
+                        Some(
+                            compile_finished
+                                .saturating_duration_since(compile_started)
+                                .as_secs_f64(),
+                        )
+                    }),
+                };
+                (identity, build_secs, Some(measured))
             }
             Some(BuildRecord::Refused { reason }) => {
                 return Err(format!("Cannot compile this ROM: {}", reason.replace('_', " ")).into())
@@ -231,7 +263,7 @@ impl Compiler {
             }
         };
         progress("Saving executable");
-        cache.stage_with_provenance(&out, identity, build_secs, provenance)?;
+        cache.stage_with_provenance(&out, identity, build_secs, phase_timings, provenance)?;
         let _publish = lock(cache, sha, PUBLISH_LOCK)?;
         if self.shared && cache.has_working_native(sha, &expected, None).is_some() {
             cache.commit_refresh(sha, &out)?;

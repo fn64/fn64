@@ -16,11 +16,11 @@ use super::glyphs::{
 };
 use super::icons::{paint_icon, Icon};
 use super::model::{
-    save_label, AccessoriesState, ControlsState, CouchCommand, DrawerTab, EngineMode, ExportStatus,
-    FastForwardHotkey, GameAspect, GameAudio, GameAudioChange, GameSnapshot, InputGlyphSet,
-    InternalResolution, LatencyPresetChoice, LiveStats, MouseRouteMode, OfflineCheatsState,
-    P1AccessoryChoice, PortOccupant, PresentModeOption, RoomPhase, TextureAction,
-    TextureImportAction, ViewFilter, VisualPreset,
+    save_label, AccessoriesState, ControlsState, CouchCommand, DrawerTab, EngineMode,
+    EnginePillTone, EngineStatusPill, ExportStatus, FastForwardHotkey, GameAspect, GameAudio,
+    GameAudioChange, GameSnapshot, InputGlyphSet, InternalResolution, LatencyPresetChoice,
+    LiveStats, MouseRouteMode, OfflineCheatsState, P1AccessoryChoice, PortOccupant,
+    PresentModeOption, RoomPhase, TextureAction, TextureImportAction, ViewFilter, VisualPreset,
 };
 use super::room::{
     chat_composer, chat_lines, link_indicator, member_controls, notice_card, voice_controls,
@@ -35,8 +35,9 @@ use super::theme::{
     TEXT_MUTED, TEXT_SECONDARY,
 };
 use super::widgets::{
-    automatic_native_switch, card_frame, child_at, hline, native_status, paint_focus_ring,
-    port_badge, port_status, primary_button, secondary_button, segmented, tab, COMPILE_NATIVE,
+    automatic_native_switch, card_frame, child_at, compact_action_button, engine_status_pill,
+    hline, native_status, paint_focus_ring, port_badge, port_status, primary_button,
+    secondary_button, segmented, tab, BUILD_NATIVE, COMPILE_NATIVE, RESTART_IN_NATIVE,
 };
 
 const CHAT_MIN_HEIGHT: f32 = 96.0;
@@ -249,6 +250,8 @@ pub(super) fn draw_quick_drawer(
             )
             .truncate(),
         );
+        ui.add_space(6.0);
+        draw_quick_engine_strip(ui, snapshot, commands);
         if let Some(room) = &snapshot.room {
             super::room::draw_cheats(ui, room);
         }
@@ -470,6 +473,56 @@ pub(super) fn draw_quick_drawer(
     draw_footer_hint_bar(&mut footer, glyph_set, &QUICK_DRAWER_FOOTER_HINTS);
 
     outcome
+}
+
+fn draw_quick_engine_strip(
+    ui: &mut Ui,
+    snapshot: &GameSnapshot<'_>,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let pill = EngineStatusPill::for_game(
+        snapshot.engine,
+        snapshot.native,
+        snapshot.native_elapsed,
+        snapshot.native_unavailable_note,
+    );
+    if snapshot.engine == EngineMode::InstantPlay && snapshot.native.in_progress() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(1));
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.spacing_mut().item_spacing.y = 4.0;
+        engine_status_pill(ui, &pill, true);
+        if snapshot.engine == EngineMode::InstantPlay {
+            if snapshot.native.is_ready() && !snapshot.in_match {
+                if compact_action_button(ui, RESTART_IN_NATIVE).clicked() {
+                    commands.push(CouchCommand::SetEngineMode(EngineMode::LocalNativeAot));
+                }
+            } else if snapshot.native.can_compile()
+                && compact_action_button(ui, BUILD_NATIVE).clicked()
+            {
+                commands.push(CouchCommand::SetEngineMode(EngineMode::LocalNativeAot));
+            }
+        }
+    });
+    if snapshot.engine == EngineMode::InstantPlay
+        && snapshot.native.is_ready()
+        && snapshot.in_match
+    {
+        ui.label(
+            RichText::new("Leave the match to restart in native.")
+                .font(ui_regular(11.5))
+                .color(TEXT_MUTED),
+        );
+    } else if let Some(note) = pill.detail.as_deref() {
+        let color = if pill.tone == EnginePillTone::Failed {
+            ALERT
+        } else {
+            TEXT_MUTED
+        };
+        ui.label(RichText::new(note).font(ui_regular(11.5)).color(color));
+    }
 }
 
 fn draw_quick_subview_header(ui: &mut Ui, state: &mut DrawerState, glyph_set: InputGlyphSet) {
