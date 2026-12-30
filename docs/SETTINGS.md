@@ -17,12 +17,13 @@ fn64 --demo                       # try the window without a ROM
 fn64 --help                       # list flags for this build
 ```
 
-With the native engine installed, fn64 normally waits for the first build.
-Enable **Settings → Advanced → Play while building** or pass `--no-build-first`
-to start playing while it compiles. To keep that choice in the config file,
-set `play-while-building = true` under `[native]` in `fn64.toml`. Use `--build-first`
-to wait for a particular launch. A ready build takes effect at launch. Switching
-engines during play requires a restart.
+With the native engine installed, fn64 defaults to **play while building**
+(`play-while-building = true` under `[native]` in `fn64.toml`), starting
+immediately on Instant Play while compiling the native build in the background
+for a future launch. Turn off **Settings -> Advanced -> Play while building**
+or pass `--build-first` to wait for the build before starting. Use
+`--no-build-first` to force an immediate launch. A ready build takes effect at
+launch. Switching engines during play requires a restart.
 
 To join an [online room](NETPLAY.md#entering-a-room), paste the complete invite
 into **Multiplayer → Join**. The source installer creates a standalone executable,
@@ -70,9 +71,13 @@ from the cartridge's boot code. Standard EEPROM, SRAM and FlashRAM drivers norma
 no configuration. The separate [embedded accessory table](../crates/fn64-shell/src/cartridge_accessories.rs)
 helps select a controller accessory.
 
-If the driver is hidden in compressed code, detection can miss it. Check the
-`save chip` line in the launch log. To override the result for one image,
-replace `<sha256>` with the normalized ROM's SHA-256 in `fn64.toml`.
+If the driver is hidden in compressed code, detection can miss it. Open
+**Manage Saves** from the game menu in the Library or **Save States** in the
+Quick Drawer to pick a per-game **Save Chip** (`Auto`, `EEPROM 4k`,
+`EEPROM 16k`, `SRAM`, `FlashRAM`, or `None`) without editing `fn64.toml` by
+hand, or click **Show Save Files** to open the saves folder in your file
+manager. To override the result manually in `fn64.toml`, replace `<sha256>`
+with the normalized ROM's SHA-256:
 
 ```toml
 [game."<sha256>".settings]
@@ -107,10 +112,12 @@ Pak images to a new directory without loading the state into a game.
 | **F2** | Save a screenshot at the displayed size, aspect and filter. It includes the game's HUD and excludes the shell UI and black bars. |
 | **F3** | Toggle the performance HUD. Pass `--hud` to show it at launch. |
 | **F4** | With the HUD visible and geometry controls available, cycle Native, 2×, 4× and Auto if the key is unbound. |
-| **F5**, **F9** | Save or load the active state slot. With instant replay on, **F9** saves a clip. Load states from the **Tab** drawer. |
+| **F5**, **F9** | Save or load the active state slot. **F9** always loads the active state slot even when Instant Replay is enabled. |
 | **F6**, **F7** | Cycle the host frame rate or toggle the last Solo screen selection. |
-| **F10** | Save an instant replay if enabled and the key is unbound. |
-| **F11**, **Esc** | Toggle fullscreen or exit. |
+| **F10** | Save an Instant Replay clip if enabled and the key is unbound. |
+| **F11** | Toggle fullscreen. |
+| **Esc** | Exit fullscreen first if fullscreen; otherwise toggle the Quick Drawer (never quits the game silently). Quit from **Quit** in the Quick Drawer (online matches require confirmation). |
+| **V** | Hold for Push-to-Talk in online room voice chat (rebindable to any free key or gamepad button in **Controllers & Paks** or **Online Room**). |
 
 Loading a state replaces the cartridge save after copying the current file to
 `.pre-load.bak`. Save states are unavailable online and in linked builds.
@@ -139,11 +146,17 @@ edges and **Smooth** blends adjacent pixels when the image is enlarged. When
 the image is larger than the window, both filters average every source pixel
 that a window pixel covers. The selection is saved for the
 next launch. **3D resolution** controls how densely the GPU draws supported
-geometry. **Native**, **2×**, **4×** and **Auto** are offered for every ROM under the
-wgpu renderer and saved per ROM. Menus and fields that cannot be reconstructed
-use the game's own VI image, so some ROMs show no change. A single launch accepts
-`--render-scale 1x|2x|4x|auto`. The same values work for `render-scale` under
-`[video]` in `fn64.toml`. A saved `8x` setting loads as 4×.
+geometry. **Native**, **2x**, **4x** and **Auto** are offered for every ROM under the
+wgpu renderer and saved per ROM. Interactive desktop launches default to
+**Auto** (fitting HD resolution to the window); scripted, headless, and capture
+runs stay at deterministic 1x unless overridden. Menus and fields that cannot be
+reconstructed use the game's own VI image, so some ROMs show no change. A single
+launch accepts `--render-scale 1x|2x|4x|auto`. The same values work for
+`render-scale` under `[video]` in `fn64.toml`. A saved `8x` setting loads as 4x.
+
+The Quick Drawer Look Presets offer **Original**, **Crisp HD**, **Remaster**
+(Auto HD, subtle Remaster Lighting, 32-bit color debanding, and 16x anisotropic
+filtering), and **Studio CRT**.
 
 **Upscale style** chooses how that image is shown.
 **Crisp HD** (the default) shows the GPU image directly. **Native Match** keeps
@@ -216,7 +229,8 @@ Use the manual left/right choices for vertical splits. The crop affects only
 your display and stays available during online matches.
 
 Set `solo-screen-crop = "p2"` under `[video]` or pass `--solo-screen-crop p2`
-for one launch. Choices are `off` (default), `auto`, `p1`, `p2`, `p3`, `p4`,
+for one launch. Choices are `off` (offline default), `auto` (default in online
+multiplayer rooms unless explicitly overridden), `p1`, `p2`, `p3`, `p4`,
 `2p-top`, `2p-bottom`, `2p-left`, and `2p-right`. To hide divider bars, set
 `crop-inset-px = 2` or pass `--crop-inset-px 2` to trim two source pixels
 from each edge (default zero). Fill stretches the selection. Other aspect
@@ -252,6 +266,12 @@ to select a microphone. The **Tab** drawer also has controls during play.
 ## Controllers
 
 Gamepads use the right stick for C directions and South and West for A and B.
+The **Modern Dual-Stick** preset also binds the two spare face buttons (East
+and North) to C-Down and C-Left alongside the right stick so players have both
+digital and stick C-button access out of the box. In **Controllers & Paks**,
+use the **Port 1..4** selector to inspect and rebind any player port, and use
+the **Push-to-Talk** row to bind a keyboard key (default `V`) or gamepad button
+for mid-game room voice chat.
 On an SDL mapping named with an `N64` token and no West button, East
 substitutes for the missing West binding. With West and all four spare
 digital controls present, North, East, LeftThumb and RightThumb give C up,
@@ -323,7 +343,7 @@ simulation timing.
 **Instant replay** is off by default. Enable it for one launch with
 `--instant-replay`, or persist it with `instant-replay = true` under `[video]`
 or the **Instant Replay** toggle in **Display & Latency** or **Visuals & Mods**.
-Press **F9** or **F10** when unbound or choose
+Press **F10** when unbound or choose
 **Save Last 15s Clip** in the Quick Drawer to export the available history to `screenshots/`
 (or `--screenshot-dir`). Turning replay off discards the buffer.
 

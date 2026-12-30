@@ -132,6 +132,16 @@ impl ProfilePaths {
         self.saves_dir.with_file_name("states")
     }
 
+    /// Offline per-ROM GameShark rules directory: `<data_dir>/fn64/cheats/`.
+    pub fn cheats_dir(&self) -> PathBuf {
+        self.saves_dir.with_file_name("cheats")
+    }
+
+    /// Offline per-ROM GameShark rules file: `<data_dir>/fn64/cheats/<rom-digest>.gs`.
+    pub fn offline_cheats_file(&self, rom_sha256: &str) -> PathBuf {
+        self.cheats_dir().join(format!("{rom_sha256}.gs"))
+    }
+
     /// Natively compiled games. Private: they contain code derived from the
     /// user's ROMs.
     pub fn aot_cache_dir(&self) -> PathBuf {

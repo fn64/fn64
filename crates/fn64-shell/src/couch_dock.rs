@@ -11,9 +11,9 @@ use fn64_ui::couch::{
     compute_game_viewport_rect, AccessoriesState, ChatLine, ControllerStudioState, ControlsState,
     CouchCommand, CouchPort, CouchUi, DrawerTab, EngineMode, EnhancementsState, GameAspect,
     GameSnapshot, HdCoverageStats, InputGlyphSet, InternalResolution, LatencyPresetChoice,
-    LatencyState, LiveStats, NativeStatus, PortOccupant, PresentModeOption, SaveStateBindings,
-    SaveStates, SaveStatesAvailability, SlotCardState, StateSlot, Toast, UndoBanner, ViewFilter,
-    ViewportRect, VisualsState,
+    LatencyState, LiveStats, NativeStatus, OfflineCheatsState, PortOccupant, PresentModeOption,
+    SaveChipChoice, SaveStateBindings, SaveStates, SaveStatesAvailability, SlotCardState,
+    StateSlot, Toast, UndoBanner, ViewFilter, ViewportRect, VisualsState,
 };
 use fn64_ui::PreparedOverlayPaint;
 
@@ -72,6 +72,9 @@ pub struct DockHost<'a> {
     pub controller_studio: Option<ControllerStudioState<'a>>,
     pub auto_save_enabled: bool,
     pub auto_save_card: Option<SlotCardState<'a>>,
+    pub save_chip_choice: Option<SaveChipChoice>,
+    pub save_chip_restart_required: bool,
+    pub offline_cheats: Option<OfflineCheatsState<'a>>,
     pub glyph_set: InputGlyphSet,
 }
 
@@ -754,6 +757,9 @@ impl CouchDock {
             controller_studio: host.controller_studio,
             auto_save_enabled: host.auto_save_enabled,
             auto_save_card: host.auto_save_card,
+            save_chip_choice: host.save_chip_choice,
+            save_chip_restart_required: host.save_chip_restart_required,
+            offline_cheats: host.offline_cheats,
             glyph_set: host.glyph_set,
             ..GameSnapshot::default()
         };
@@ -1521,6 +1527,9 @@ mod tests {
             controller_studio: None,
             auto_save_enabled: false,
             auto_save_card: None,
+            save_chip_choice: None,
+            save_chip_restart_required: false,
+            offline_cheats: None,
             glyph_set: InputGlyphSet::default(),
             diagnostics: Default::default(),
         };

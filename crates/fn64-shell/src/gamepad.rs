@@ -155,6 +155,7 @@ pub enum RemapCaptureOutcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ActiveRemap {
+    port: usize,
     button: N64Button,
     mode: RemapInputMode,
     deadline: Instant,
@@ -186,8 +187,19 @@ impl InteractiveRemapCapture {
     }
 
     pub fn begin(&mut self, button: N64Button, mode: RemapInputMode, now: Instant) {
+        self.begin_for_port(0, button, mode, now);
+    }
+
+    pub fn begin_for_port(
+        &mut self,
+        port: usize,
+        button: N64Button,
+        mode: RemapInputMode,
+        now: Instant,
+    ) {
         self.last_outcome = None;
         self.active = Some(ActiveRemap {
+            port: port.min(3),
             button,
             mode,
             deadline: now + REMAP_CAPTURE_TIMEOUT,
@@ -269,7 +281,7 @@ impl InteractiveRemapCapture {
         if button == Button::Unknown {
             return true;
         }
-        let swapped_with = config.remap_pad_swap(active.button, button);
+        let swapped_with = config.remap_pad_swap_for_port(active.port, active.button, button);
         config.save();
         self.active = None;
         self.last_outcome = Some(RemapCaptureOutcome::BoundPad {
@@ -1360,18 +1372,53 @@ impl Gamepads {
     /// Build a live P1 [`calibration::OwnedLivePadPreview`] snapshot for FTUE
     /// Step 02 and the Quick Drawer octagonal calibration visualizer.
     pub fn live_pad_preview(&self, config: &InputConfig) -> calibration::OwnedLivePadPreview {
-        let family = self.p1_family();
-        let connected = self.p1_pad().is_some();
-        let name = self
-            .active_name()
-            .unwrap_or_else(|| family.label().to_owned());
+        self.live_pad_preview_for_port(config, 0)
+    }
+
+    /// Build a live [`calibration::OwnedLivePadPreview`] snapshot for 0-based
+    /// controller `port in 0..4`.
+    pub fn live_pad_preview_for_port(
+        &self,
+        config: &InputConfig,
+        port: usize,
+    ) -> calibration::OwnedLivePadPreview {
+        let port = port.min(3);
+        let pad = if port == 0 {
+            self.p1_pad()
+        } else {
+            self.pad_for_port(port)
+        };
+        let connected = pad.is_some();
+        let family = match pad {
+            Some(p) => detect_controller_family(p.uuid(), p.map_name(), |b| {
+                p.button_code(b).is_some()
+            }),
+            None => ControllerFamily::Unknown,
+        };
+        let name = pad
+            .map(|p| p.name().to_string())
+            .unwrap_or_else(|| {
+                if port == 0 {
+                    family.label().to_owned()
+                } else {
+                    "No gamepad connected".to_owned()
+                }
+            });
         let preset = if connected {
             config.effective_controller_preset()
-        } else {
+        } else if port == 0 {
             preset_for_family(family)
+        } else {
+            fn64_ui::couch::ControllerPreset::ModernDualStick
         };
-        let raw_stick = self.raw_stick();
-        let (buttons_mask, _, _) = self.resolve(config);
+        let raw_stick = if port == 0 {
+            self.raw_stick()
+        } else {
+            pad.map_or((0.0, 0.0), |p| {
+                (p.value(Axis::LeftStickX), p.value(Axis::LeftStickY))
+            })
+        };
+        let (buttons_mask, _, _) = self.resolve_port(port, config);
         calibration::build_owned_live_pad_preview(
             name,
             family,

@@ -265,16 +265,16 @@ impl NativeStatus<'_> {
     pub const fn label(self) -> Option<&'static str> {
         match self {
             Self::Unavailable => None,
-            Self::InstantReady => Some("No Native Build"),
+            Self::InstantReady => Some("Ready"),
             Self::Queued => Some("Waiting to build"),
-            Self::Discovering => Some("Reading the game…"),
-            Self::Compiling => Some("Building native version…"),
-            Self::Untried => Some("Native Not Tested"),
-            Self::TrialQueued => Some("Waiting to test"),
-            Self::Trying => Some("Testing native version…"),
+            Self::Discovering => Some("Reading the game..."),
+            Self::Compiling => Some("Building native version..."),
+            Self::Untried => Some("Pending Check"),
+            Self::TrialQueued => Some("Waiting to check"),
+            Self::Trying => Some("Checking native version..."),
             Self::Ready => Some("Native Ready"),
-            Self::Declined => Some("Instant Play Chosen"),
-            Self::Failed { .. } => Some("Native Failed"),
+            Self::Declined => Some("Using Instant Play"),
+            Self::Failed { .. } => Some("Native Unavailable"),
         }
     }
 
@@ -805,9 +805,101 @@ pub enum StickCalibrationUiState {
     },
 }
 
+/// Per-game cartridge save chip selection surfaced in Home and Drawer settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum SaveChipChoice {
+    #[default]
+    Auto,
+    Eeprom4k,
+    Eeprom16k,
+    Sram,
+    FlashRam,
+    None,
+}
+
+impl SaveChipChoice {
+    pub const ALL: [Self; 6] = [
+        Self::Auto,
+        Self::Eeprom4k,
+        Self::Eeprom16k,
+        Self::Sram,
+        Self::FlashRam,
+        Self::None,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Eeprom4k => "EEPROM 4k",
+            Self::Eeprom16k => "EEPROM 16k",
+            Self::Sram => "SRAM",
+            Self::FlashRam => "FlashRAM",
+            Self::None => "None",
+        }
+    }
+
+    pub const fn toml_token(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Eeprom4k => Some("eeprom4k"),
+            Self::Eeprom16k => Some("eeprom16k"),
+            Self::Sram => Some("sram"),
+            Self::FlashRam => Some("flash"),
+            Self::None => Some("none"),
+        }
+    }
+
+    pub fn from_toml_token(token: &str) -> Option<Self> {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "eeprom4k" | "eeprom-4k" => Some(Self::Eeprom4k),
+            "eeprom16k" | "eeprom-16k" => Some(Self::Eeprom16k),
+            "sram" => Some(Self::Sram),
+            "flash" | "flashram" => Some(Self::FlashRam),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+/// One labeled GameShark cheat entry shown in the Offline Cheats panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheatRuleItem<'a> {
+    pub label: &'a str,
+    pub enabled: bool,
+    pub line_count: usize,
+}
+
+/// Per-ROM offline GameShark cheats snapshot (strictly offline only).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OfflineCheatsState<'a> {
+    pub entries: &'a [CheatRuleItem<'a>],
+    pub status: Option<&'a str>,
+    pub status_is_error: bool,
+    pub restart_required: bool,
+    pub cheats_path: Option<&'a str>,
+}
+
+/// Per-game Saves, Save Chip, and Offline Cheats panel opened from Home
+/// without forcing a full game boot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GameSettingsModalState<'a> {
+    pub game_id: &'a str,
+    pub title: &'a str,
+    pub rom_sha256: Option<&'a str>,
+    pub save_chip: SaveChipChoice,
+    pub detected_save_chip: Option<&'a str>,
+    pub save_file_summary: &'a str,
+    pub in_room: bool,
+    pub cheats: Option<OfflineCheatsState<'a>>,
+    pub notice: Option<&'a str>,
+}
+
 /// Snapshot rendered by the Quick Drawer's Controllers & Paks studio panel.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ControllerStudioState<'a> {
+    /// Active 1-based controller port (`1..=4`; `0` defaults to `1`).
+    pub selected_port: u8,
     pub pad_preview: LivePadPreview<'a>,
     pub active_preset: ControllerPreset,
     pub deadzone_percent: u8,
@@ -816,7 +908,20 @@ pub struct ControllerStudioState<'a> {
     pub remap_listening: Option<RemapListeningState>,
     pub bindings: &'a [(crate::model::N64Button, &'a str)],
     pub rumble_enabled: bool,
+    pub ptt_key_label: &'a str,
+    pub ptt_gamepad_label: &'a str,
+    pub ptt_listening_keyboard: bool,
+    pub ptt_listening_gamepad: bool,
     pub glyph_set: InputGlyphSet,
+}
+
+impl ControllerStudioState<'_> {
+    pub const fn active_port(&self) -> u8 {
+        match self.selected_port {
+            1..=4 => self.selected_port,
+            _ => 1,
+        }
+    }
 }
 
 /// Per-entry install status in the Free Open-Source Games modal (`#1280`).
@@ -917,6 +1022,8 @@ pub struct CouchHomeSnapshot<'a> {
     pub relay_url: &'a str,
     /// Pre-launch mod profile preview & approval card (when a profile is staged for review).
     pub mod_profile_preview: Option<ModProfilePreviewUi<'a>>,
+    /// Per-game Saves, Save Chip, and Offline Cheats panel opened from Home.
+    pub game_settings: Option<GameSettingsModalState<'a>>,
     /// Ports P1 through P4.
     pub ports: [CouchPort<'a>; 4],
     /// Connected controller name, if any.
@@ -1135,6 +1242,7 @@ pub struct LiveStats<'a> {
 pub enum VisualPreset {
     Original,
     CrispHd,
+    Remaster,
     Crt,
 }
 
@@ -1390,6 +1498,10 @@ pub struct ControlsState<'a> {
     pub fast_forward_hotkey: FastForwardHotkey,
     pub fast_forward_active: bool,
     pub fast_forward_blocked: Option<&'a str>,
+    pub ptt_key_label: &'a str,
+    pub ptt_gamepad_label: &'a str,
+    pub ptt_listening_keyboard: bool,
+    pub ptt_listening_gamepad: bool,
 }
 
 /// Honest host physical haptic support on one controller port, strictly
@@ -1567,6 +1679,12 @@ pub struct GameSnapshot<'a> {
     pub auto_save_enabled: bool,
     /// Dedicated pinned Auto-Save slot card (strictly separate from manual Slots 1–4).
     pub auto_save_card: Option<SlotCardState<'a>>,
+    /// Per-game Save Chip override selector for the running ROM.
+    pub save_chip_choice: Option<SaveChipChoice>,
+    /// True when a Save Chip override change requires a restart to take effect.
+    pub save_chip_restart_required: bool,
+    /// Per-ROM offline GameShark cheats panel (strictly hidden during online matches).
+    pub offline_cheats: Option<OfflineCheatsState<'a>>,
     /// Single active input glyph family for in-game drawer hints.
     pub glyph_set: InputGlyphSet,
 }
@@ -1833,6 +1951,51 @@ pub enum CouchCommand {
     SetHudSpriteUpscale(HudUpscaleMode),
     /// Explicitly confirm connecting to a non-default custom relay host.
     ConfirmCustomRelay(String),
+    /// Select active controller port (`1..=4`) in the Controllers & Paks studio.
+    SelectControllerPort(u8),
+    /// Begin listening for a Push-to-Talk keyboard key or gamepad button.
+    BeginPttRemap {
+        gamepad: bool,
+    },
+    /// Clear the Push-to-Talk keyboard key or gamepad button binding.
+    ClearPttBinding {
+        gamepad: bool,
+    },
+    /// Open the saves folder in the host OS file manager.
+    ShowSaveFiles {
+        id: Option<String>,
+    },
+    /// Close the per-game Saves, Save Chip, and Cheats panel in Home.
+    CloseGameSettings,
+    /// Explicitly launch the game directly into the in-game Save States manager.
+    BootToSaveManager {
+        id: String,
+    },
+    /// Persist a per-game cartridge Save Chip override in `fn64.toml`.
+    SetGameSaveChip {
+        id: Option<String>,
+        chip: SaveChipChoice,
+    },
+    /// Parse and append a GameShark `.gs` code block to the game's offline rules file.
+    AddOfflineCheatBlock {
+        id: Option<String>,
+        source: String,
+    },
+    /// Toggle an individual labeled offline GameShark rule on or off.
+    ToggleOfflineCheat {
+        id: Option<String>,
+        label: String,
+        enabled: bool,
+    },
+    /// Remove an individual labeled offline GameShark rule.
+    RemoveOfflineCheat {
+        id: Option<String>,
+        label: String,
+    },
+    /// Clear all offline GameShark rules for the selected or active game.
+    ClearOfflineCheats {
+        id: Option<String>,
+    },
 }
 
 #[cfg(test)]

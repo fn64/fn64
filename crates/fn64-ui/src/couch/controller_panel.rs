@@ -93,6 +93,7 @@ fn resolved_studio<'a>(snapshot: &'a GameSnapshot<'a>) -> ControllerStudioState<
         _ => ControllerPreset::ModernDualStick,
     };
     ControllerStudioState {
+        selected_port: 1,
         pad_preview: LivePadPreview {
             device_name,
             family,
@@ -111,6 +112,10 @@ fn resolved_studio<'a>(snapshot: &'a GameSnapshot<'a>) -> ControllerStudioState<
         remap_listening: None,
         bindings: &[],
         rumble_enabled: true,
+        ptt_key_label: "V",
+        ptt_gamepad_label: "Off",
+        ptt_listening_keyboard: false,
+        ptt_listening_gamepad: false,
         glyph_set: snapshot.glyph_set,
     }
 }
@@ -123,6 +128,19 @@ fn draw_inner(
 ) {
     let studio = resolved_studio(snapshot);
     let glyph_set = studio.glyph_set;
+    let active_port = studio.active_port();
+
+    // 0. Port 1..4 Selector so players can inspect and rebind every port.
+    section_heading(ui, "CONTROLLER PORT");
+    draw_fullwidth_segmented(
+        ui,
+        active_port,
+        &[(1u8, "Port 1"), (2u8, "Port 2"), (3u8, "Port 3"), (4u8, "Port 4")],
+        true,
+        zone,
+        |port| commands.push(CouchCommand::SelectControllerPort(port)),
+    );
+    ui.add_space(10.0);
 
     // 1. Device Header Card + Per-Game profile toggle.
     draw_device_header(ui, &studio, snapshot, commands, zone);
@@ -141,6 +159,11 @@ fn draw_inner(
     // 4. Interactive Button Remapper + All 14 bindings & Mouse routing disclosure.
     section_heading(ui, "BUTTON REMAPPER");
     draw_button_remapper(ui, &studio, snapshot, glyph_set, commands, zone);
+    ui.add_space(10.0);
+
+    // 4b. Bindable Push-to-Talk key / button for mid-game room voice chat.
+    section_heading(ui, "PUSH-TO-TALK (VOICE)");
+    draw_ptt_binding_card(ui, &studio, commands, zone);
     ui.add_space(10.0);
 
     // 5. Port 1 Pak & Rumble + P1-P4 status bar + Pak backups.
@@ -175,15 +198,16 @@ fn draw_device_header(
     zone: &mut FocusZone,
 ) {
     let preview = studio.pad_preview;
+    let active_port = studio.active_port();
     let device_name = if preview.device_name.is_empty() {
         preview.family.label()
     } else {
         preview.device_name
     };
-    let subtitle = if studio.has_custom_calibration {
-        format!("Port 1 / {}\nCalibrated", preview.family.label())
+    let subtitle = if studio.has_custom_calibration && active_port == 1 {
+        format!("Port {active_port} / {}\nCalibrated", preview.family.label())
     } else {
-        format!("Port 1 / {}", preview.family.label())
+        format!("Port {active_port} / {}", preview.family.label())
     };
     let dot_color = if preview.connected { READY } else { TEXT_MUTED };
 
@@ -803,6 +827,77 @@ fn draw_listening_row(
         });
 }
 
+fn draw_ptt_binding_card(
+    ui: &mut Ui,
+    studio: &ControllerStudioState<'_>,
+    commands: &mut Vec<CouchCommand>,
+    zone: &mut FocusZone,
+) {
+    let key_label = if studio.ptt_key_label.is_empty() {
+        "Off"
+    } else {
+        studio.ptt_key_label
+    };
+    let pad_label = if studio.ptt_gamepad_label.is_empty() {
+        "Off"
+    } else {
+        studio.ptt_gamepad_label
+    };
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.label(
+            RichText::new("Hold in-game to talk in online rooms without opening the drawer.")
+                .font(ui_regular(11.5))
+                .color(TEXT_MUTED),
+        );
+        for (label, current, listening, is_gamepad) in [
+            ("Keyboard Key", key_label, studio.ptt_listening_keyboard, false),
+            ("Gamepad Button", pad_label, studio.ptt_listening_gamepad, true),
+        ] {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).font(ui_medium(12.5)).color(TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if listening {
+                        let cancel = secondary_button(ui, "Cancel");
+                        zone.register(cancel.id);
+                        if cancel.clicked() {
+                            commands.push(CouchCommand::CancelButtonRemap);
+                        }
+                        ui.label(
+                            RichText::new(if is_gamepad {
+                                "Press button..."
+                            } else {
+                                "Press key..."
+                            })
+                            .font(mono_medium(11.0))
+                            .color(BUILDING),
+                        );
+                    } else {
+                        if current != "Off" {
+                            let clear = secondary_button(ui, "Clear");
+                            zone.register(clear.id);
+                            if clear.clicked() {
+                                commands.push(CouchCommand::ClearPttBinding {
+                                    gamepad: is_gamepad,
+                                });
+                            }
+                        }
+                        let rebind = secondary_button(ui, current);
+                        zone.register(rebind.id);
+                        if rebind.clicked() {
+                            commands.push(CouchCommand::BeginPttRemap {
+                                gamepad: is_gamepad,
+                            });
+                        }
+                    }
+                });
+            });
+        }
+    });
+}
+
 fn draw_pak_and_rumble(
     ui: &mut Ui,
     studio: &ControllerStudioState<'_>,
@@ -871,13 +966,15 @@ fn draw_pak_and_rumble(
     }
 
     ui.add_space(8.0);
-    let p1 = accessories.ports[0];
-    let motor_text = if p1.guest_motor_active {
+    let active_port = studio.active_port();
+    let selected_idx = usize::from(active_port.saturating_sub(1)).min(3);
+    let active_pad = accessories.ports[selected_idx];
+    let motor_text = if active_pad.guest_motor_active {
         "Motor active"
     } else {
         "Motor idle"
     };
-    let haptics_sub = format!("{} / {motor_text}", p1.host_haptics.label());
+    let haptics_sub = format!("Port {active_port} / {} / {motor_text}", active_pad.host_haptics.label());
     egui::Frame::new()
         .fill(SURFACE_ELEVATED)
         .stroke(Stroke::new(1.0, HAIRLINE))
@@ -939,10 +1036,10 @@ fn draw_pak_and_rumble(
 
     ui.add_space(6.0);
     let can_test = studio.rumble_enabled
-        && p1.host_haptics.can_test()
-        && !p1.test_rumble_active;
+        && active_pad.host_haptics.can_test()
+        && !active_pad.test_rumble_active;
     ui.horizontal(|ui| {
-        let status_color = if studio.rumble_enabled && p1.host_haptics.can_test() {
+        let status_color = if studio.rumble_enabled && active_pad.host_haptics.can_test() {
             READY
         } else {
             TEXT_MUTED
@@ -950,7 +1047,7 @@ fn draw_pak_and_rumble(
         status_dot(ui, status_color);
         ui.label(
             RichText::new(if studio.rumble_enabled {
-                p1.host_haptics.label()
+                active_pad.host_haptics.label()
             } else {
                 "Host haptics muted"
             })
@@ -958,7 +1055,7 @@ fn draw_pak_and_rumble(
             .color(TEXT_MUTED),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let test_label = if p1.test_rumble_active {
+            let test_label = if active_pad.test_rumble_active {
                 "Testing..."
             } else {
                 "Test Rumble"
@@ -968,13 +1065,20 @@ fn draw_pak_and_rumble(
                 .inner;
             zone.register_enabled(test_resp.id, can_test);
             if test_resp.clicked() {
-                commands.push(CouchCommand::TestPortRumble { port: 1 });
+                commands.push(CouchCommand::TestPortRumble { port: active_port });
             }
         });
     });
 
     ui.add_space(8.0);
-    draw_port_status_bar(ui, &accessories.ports, studio.pad_preview.connected);
+    draw_port_status_bar(
+        ui,
+        &accessories.ports,
+        active_port,
+        studio.pad_preview.connected,
+        commands,
+        zone,
+    );
 
     if snapshot.accessories.is_some() {
         ui.add_space(6.0);
@@ -1037,25 +1141,36 @@ fn draw_pak_and_rumble(
 fn draw_port_status_bar(
     ui: &mut Ui,
     ports: &[PortAccessoryStatus<'_>; 4],
-    p1_studio_connected: bool,
+    selected_port: u8,
+    selected_studio_connected: bool,
+    commands: &mut Vec<CouchCommand>,
+    zone: &mut FocusZone,
 ) {
     let gap = 6.0;
     let pill_w = ((ui.available_width() - gap * 3.0) * 0.25).max(52.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         for (idx, port) in ports.iter().enumerate() {
-            let connected = if idx == 0 {
-                port.gamepad_connected || port.guest_connected || p1_studio_connected
+            let port_num = (idx + 1) as u8;
+            let is_selected = port_num == selected_port;
+            let connected = if is_selected {
+                port.gamepad_connected || port.guest_connected || selected_studio_connected
             } else {
                 port.gamepad_connected || port.guest_connected
             };
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(pill_w, 26.0), Sense::hover());
-            let fill = if connected {
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(pill_w, 26.0), Sense::CLICK | Sense::FOCUSABLE);
+            zone.register(resp.id);
+            let fill = if is_selected {
+                RAISED
+            } else if connected {
                 SURFACE_ELEVATED
             } else {
                 SURFACE
             };
-            let stroke = if connected {
+            let stroke = if resp.has_focus() || is_selected {
+                Stroke::new(1.5, FOCUS_RING)
+            } else if connected {
                 Stroke::new(1.0, HAIRLINE_STRONG)
             } else {
                 Stroke::new(1.0, HAIRLINE)
@@ -1066,9 +1181,9 @@ fn draw_port_status_bar(
             ui.painter().text(
                 Pos2::new(rect.left() + 9.0, rect.center().y),
                 Align2::LEFT_CENTER,
-                format!("P{}", idx + 1),
+                format!("P{port_num}"),
                 mono_medium(11.0),
-                if connected { TEXT } else { TEXT_MUTED },
+                if is_selected || connected { TEXT } else { TEXT_MUTED },
             );
             let dot_color = if port.guest_motor_active {
                 BUILDING
@@ -1084,15 +1199,18 @@ fn draw_port_status_bar(
             );
 
             let tip = match port.device_name {
-                Some(name) => format!("P{}: {name} ({})", idx + 1, port.host_haptics.label()),
-                None if connected => format!("P{}: Connected", idx + 1),
+                Some(name) => format!("P{port_num}: {name} ({})", port.host_haptics.label()),
+                None if connected => format!("P{port_num}: Connected"),
                 None => format!(
-                    "P{}: Disconnected ({})",
-                    idx + 1,
+                    "P{port_num}: Disconnected ({})",
                     PortHapticCapability::NoGamepad.label()
                 ),
             };
+            let clicked = resp.clicked();
             resp.on_hover_text(tip);
+            if clicked && !is_selected {
+                commands.push(CouchCommand::SelectControllerPort(port_num));
+            }
         }
     });
 }
@@ -1168,6 +1286,7 @@ mod tests {
                 pak_restore_busy: false,
             }),
             controller_studio: Some(ControllerStudioState {
+                selected_port: 1,
                 pad_preview: LivePadPreview {
                     device_name: "Classic 6-Button Controller",
                     family: ControllerFamily::ClassicSixButton,
@@ -1186,6 +1305,10 @@ mod tests {
                 remap_listening: listening,
                 bindings,
                 rumble_enabled: true,
+                ptt_key_label: "V",
+                ptt_gamepad_label: "Off",
+                ptt_listening_keyboard: false,
+                ptt_listening_gamepad: false,
                 glyph_set,
             }),
             glyph_set,

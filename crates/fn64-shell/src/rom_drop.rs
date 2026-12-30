@@ -717,6 +717,18 @@ fn run_osascript_picker(script: &str) -> Result<Option<PathBuf>, String> {
     Ok((!path.is_empty()).then(|| PathBuf::from(path)))
 }
 
+struct HomeGameSettings {
+    game_id: String,
+    title: String,
+    rom_sha256: Option<String>,
+    save_chip: fn64_ui::couch::SaveChipChoice,
+    detected_save_chip: Option<String>,
+    save_file_summary: String,
+    cheats: crate::memory_rules::GameSharkCheatSheet,
+    cheats_status: Option<(String, bool)>,
+    notice: Option<String>,
+}
+
 struct Vetting {
     message: String,
     build_first: bool,
@@ -773,6 +785,8 @@ struct RomDropApp {
     invite_preflight: Option<PreflightUiState>,
     /// Resolved M2 mod-profile preview waiting for explicit user approval.
     mod_profile_preview: Option<PendingModProfile>,
+    /// Per-game Saves, Save Chip, and Offline Cheats panel opened from Home.
+    game_settings: Option<HomeGameSettings>,
     /// Configured renderer backend for mod-profile texture pack admission.
     render_backend: crate::cli::RenderBackendKind,
     /// Monotonic generation for invite preflight requests (discards stale replies).
@@ -1057,6 +1071,66 @@ impl RomDropApp {
             room.searched = None;
         }
         self.follow_room();
+    }
+
+    fn open_game_settings(&mut self, id: &str) {
+        let Some(rom) = self.shelf_entry(id).cloned() else {
+            return;
+        };
+        let sha = rom.canonical_sha256.clone();
+        let save_chip = sha
+            .as_deref()
+            .map(|s| crate::video_config::load_game_save_type(self.paths.config_dir(), s))
+            .unwrap_or_default();
+        let saves_dir = self.paths.saves_dir();
+        let save_file_summary = match sha.as_deref() {
+            Some(s) => {
+                let sav_path = crate::save_file::save_path_for_sha(saves_dir, s);
+                let states_dir = self.paths.states_dir().join(s);
+                let has_sav = sav_path.is_file();
+                let has_states = states_dir.is_dir();
+                match (has_sav, has_states) {
+                    (true, true) => format!(
+                        "In-game save and save states stored in {}",
+                        saves_dir.display()
+                    ),
+                    (true, false) => format!("In-game save stored at {}", sav_path.display()),
+                    (false, true) => format!(
+                        "Save states stored in {}",
+                        states_dir.display()
+                    ),
+                    (false, false) => format!(
+                        "No save files yet. New saves will be stored in {}",
+                        saves_dir.display()
+                    ),
+                }
+            }
+            None => format!("Saves folder: {}", saves_dir.display()),
+        };
+        let cheats = sha
+            .as_deref()
+            .map(|s| {
+                let path = self.paths.offline_cheats_file(s);
+                crate::memory_rules::GameSharkCheatSheet::load_from_file(&path).unwrap_or_default()
+            })
+            .unwrap_or_default();
+        let detail = rom.detail();
+        let detected_save_chip = detail
+            .split(" / ")
+            .last()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self.game_settings = Some(HomeGameSettings {
+            game_id: id.to_owned(),
+            title: rom.title,
+            rom_sha256: sha,
+            save_chip,
+            detected_save_chip,
+            save_file_summary,
+            cheats,
+            cheats_status: None,
+            notice: None,
+        });
     }
 
     fn set_play_while_building(&mut self, on: bool) {
@@ -1552,13 +1626,188 @@ impl RomDropApp {
             }
             CouchCommand::Play { .. }
             | CouchCommand::ColdBoot { .. }
-            | CouchCommand::ManageSaves { .. }
+            | CouchCommand::BootToSaveManager { .. }
             | CouchCommand::PlayDynamic { .. }
             | CouchCommand::ChooseModProfile { .. }
             | CouchCommand::ApproveAndLaunchModProfile
                 if self.room.is_some() =>
             {
                 self.status = Some(LEAVE_THE_ROOM.to_owned());
+            }
+            CouchCommand::ShowSaveFiles { .. } => {
+                match crate::save_file::open_folder_in_os(self.paths.saves_dir()) {
+                    Ok(_) => self.status = Some("Opened save files folder.".to_owned()),
+                    Err(err) => self.error = Some(err),
+                }
+            }
+            CouchCommand::ManageSaves { id } => {
+                self.open_game_settings(&id);
+            }
+            CouchCommand::CloseGameSettings => {
+                self.game_settings = None;
+            }
+            CouchCommand::SetGameSaveChip { id, chip } => {
+                if self.room.is_some() {
+                    self.status = Some(LEAVE_THE_ROOM.to_owned());
+                    return;
+                }
+                let target_sha = id
+                    .as_deref()
+                    .and_then(|game_id| self.shelf_entry(game_id))
+                    .and_then(|rom| rom.canonical_sha256.clone())
+                    .or_else(|| {
+                        self.game_settings
+                            .as_ref()
+                            .and_then(|s| s.rom_sha256.clone())
+                    });
+                let Some(sha) = target_sha else {
+                    self.error = Some(
+                        "Cannot save chip override before this ROM is indexed.".to_owned(),
+                    );
+                    return;
+                };
+                match crate::video_config::save_game_save_type(
+                    self.paths.config_dir(),
+                    &sha,
+                    chip,
+                ) {
+                    Ok(()) => {
+                        if let Some(panel) = &mut self.game_settings {
+                            if panel.rom_sha256.as_deref() == Some(sha.as_str()) {
+                                panel.save_chip = chip;
+                                panel.notice = Some(format!(
+                                    "Save chip set to {}. Takes effect on next launch.",
+                                    chip.label()
+                                ));
+                            }
+                        }
+                        self.status = Some(format!("Saved save chip ({}).", chip.label()));
+                    }
+                    Err(err) => {
+                        self.error = Some(format!("Cannot save chip setting: {err}"));
+                    }
+                }
+            }
+            CouchCommand::AddOfflineCheatBlock { source, .. } => {
+                if self.room.is_some() {
+                    self.status = Some("Offline cheats are disabled in online rooms.".to_owned());
+                    return;
+                }
+                let Some(panel) = &mut self.game_settings else {
+                    return;
+                };
+                let Some(sha) = panel.rom_sha256.clone() else {
+                    panel.cheats_status = Some((
+                        "Index or launch this game once before adding offline cheats.".to_owned(),
+                        true,
+                    ));
+                    return;
+                };
+                match panel.cheats.add_block(&source) {
+                    Ok(added) => match panel
+                        .cheats
+                        .save_to_file(&self.paths.offline_cheats_file(&sha))
+                    {
+                        Ok(()) => {
+                            panel.cheats_status = Some((
+                                format!(
+                                    "Saved {added} offline cheat{}.",
+                                    if added == 1 { "" } else { "s" }
+                                ),
+                                false,
+                            ));
+                        }
+                        Err(err) => {
+                            panel.cheats_status =
+                                Some((format!("Cannot write offline cheats: {err}"), true));
+                        }
+                    },
+                    Err(err) => {
+                        panel.cheats_status =
+                            Some((format!("Invalid GameShark code: {err}"), true));
+                    }
+                }
+            }
+            CouchCommand::ToggleOfflineCheat { label, enabled, .. } => {
+                if self.room.is_some() {
+                    return;
+                }
+                let Some(panel) = &mut self.game_settings else {
+                    return;
+                };
+                let Some(sha) = panel.rom_sha256.clone() else {
+                    return;
+                };
+                if panel.cheats.set_enabled(&label, enabled) {
+                    match panel
+                        .cheats
+                        .save_to_file(&self.paths.offline_cheats_file(&sha))
+                    {
+                        Ok(()) => {
+                            panel.cheats_status = Some((
+                                format!(
+                                    "{} '{}'.",
+                                    if enabled { "Enabled" } else { "Disabled" },
+                                    label
+                                ),
+                                false,
+                            ));
+                        }
+                        Err(err) => {
+                            panel.cheats_status =
+                                Some((format!("Cannot write offline cheats: {err}"), true));
+                        }
+                    }
+                }
+            }
+            CouchCommand::RemoveOfflineCheat { label, .. } => {
+                if self.room.is_some() {
+                    return;
+                }
+                let Some(panel) = &mut self.game_settings else {
+                    return;
+                };
+                let Some(sha) = panel.rom_sha256.clone() else {
+                    return;
+                };
+                if panel.cheats.remove(&label) {
+                    match panel
+                        .cheats
+                        .save_to_file(&self.paths.offline_cheats_file(&sha))
+                    {
+                        Ok(()) => {
+                            panel.cheats_status = Some((format!("Removed '{label}'."), false));
+                        }
+                        Err(err) => {
+                            panel.cheats_status =
+                                Some((format!("Cannot write offline cheats: {err}"), true));
+                        }
+                    }
+                }
+            }
+            CouchCommand::ClearOfflineCheats { .. } => {
+                if self.room.is_some() {
+                    return;
+                }
+                let Some(panel) = &mut self.game_settings else {
+                    return;
+                };
+                let Some(sha) = panel.rom_sha256.clone() else {
+                    return;
+                };
+                panel.cheats.clear();
+                match panel
+                    .cheats
+                    .save_to_file(&self.paths.offline_cheats_file(&sha))
+                {
+                    Ok(()) => {
+                        panel.cheats_status = Some(("Cleared offline cheats.".to_owned(), false));
+                    }
+                    Err(err) => {
+                        panel.cheats_status =
+                            Some((format!("Cannot clear offline cheats: {err}"), true));
+                    }
+                }
             }
             CouchCommand::ChooseModProfile { id } => {
                 if let Some(rom) = self.available_shelf_path(&id) {
@@ -1609,13 +1858,14 @@ impl RomDropApp {
             }
             CouchCommand::Play { ref id }
             | CouchCommand::ColdBoot { ref id }
-            | CouchCommand::ManageSaves { ref id } => {
+            | CouchCommand::BootToSaveManager { ref id } => {
                 use crate::cli::HomeAction;
                 if self.vetting.is_none() && self.waiting.is_none() {
                     if let Some(path) = self.available_shelf_path(id) {
+                        self.game_settings = None;
                         let action = match command {
                             CouchCommand::Play { .. } => HomeAction::QuickLaunch,
-                            CouchCommand::ManageSaves { .. } => HomeAction::ManageSaves,
+                            CouchCommand::BootToSaveManager { .. } => HomeAction::ManageSaves,
                             _ => HomeAction::ColdBoot,
                         };
                         self.vet(path.clone(), true);
@@ -2261,6 +2511,45 @@ impl RomDropApp {
             .iter()
             .map(|(id, t)| (id.clone(), t.id()))
             .collect();
+        let game_settings_cheats: Vec<fn64_ui::couch::CheatRuleItem<'_>> = self
+            .game_settings
+            .as_ref()
+            .map(|panel| {
+                panel
+                    .cheats
+                    .entries
+                    .iter()
+                    .map(|entry| fn64_ui::couch::CheatRuleItem {
+                        label: entry.label.as_str(),
+                        enabled: entry.enabled,
+                        line_count: entry.lines.len(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let game_settings_ui = self.game_settings.as_ref().map(|panel| {
+            let in_room = self.room.is_some();
+            let cheats = (!in_room && panel.rom_sha256.is_some()).then(|| {
+                fn64_ui::couch::OfflineCheatsState {
+                    entries: &game_settings_cheats,
+                    status: panel.cheats_status.as_ref().map(|(s, _)| s.as_str()),
+                    status_is_error: panel.cheats_status.as_ref().is_some_and(|(_, err)| *err),
+                    restart_required: false,
+                    cheats_path: None,
+                }
+            });
+            fn64_ui::couch::GameSettingsModalState {
+                game_id: panel.game_id.as_str(),
+                title: panel.title.as_str(),
+                rom_sha256: panel.rom_sha256.as_deref(),
+                save_chip: panel.save_chip,
+                detected_save_chip: panel.detected_save_chip.as_deref(),
+                save_file_summary: panel.save_file_summary.as_str(),
+                in_room,
+                cheats,
+                notice: panel.notice.as_deref(),
+            }
+        });
         let snapshot = CouchHomeSnapshot {
             profiles: self.players.profiles(),
             active_player: Some(&self.players.active_profile().id),
@@ -2285,6 +2574,7 @@ impl RomDropApp {
             invite_preflight,
             relay_url: &self.relay_url,
             mod_profile_preview,
+            game_settings: game_settings_ui,
             ports: screen.as_ref().map_or_else(local, RoomScreen::ports),
             controller: controller.as_deref(),
             room: screen
@@ -2950,9 +3240,9 @@ fn build_center_rows(report: &BuildCenterReport) -> Vec<OwnedBuildRow> {
             });
             let time_to_input_label = match &game.phase {
                 Phase::Ready if !game.crashed_early => "Immediate (Cached Native)".to_owned(),
-                Phase::Ready => "Immediate (Dynamic after early crash)".to_owned(),
+                Phase::Ready => "Immediate (Instant Play after early crash)".to_owned(),
                 Phase::Declined => "Immediate (Instant Play)".to_owned(),
-                Phase::Failed(_) => "Immediate (Dynamic)".to_owned(),
+                Phase::Failed(_) => "Immediate (Instant Play)".to_owned(),
                 Phase::Queued
                 | Phase::Discovering
                 | Phase::Compiling
@@ -2961,7 +3251,7 @@ fn build_center_rows(report: &BuildCenterReport) -> Vec<OwnedBuildRow> {
                 | Phase::Trying
                 | Phase::InstantReady => {
                     if !report.engine.available || !auto_on || play_now {
-                        "Immediate (Dynamic)".to_owned()
+                        "Immediate (Instant Play)".to_owned()
                     } else if let Some(elapsed) = game.active_elapsed {
                         let secs = elapsed.as_secs();
                         format!("Waiting ({}:{:02})", secs / 60, secs % 60)
@@ -3436,6 +3726,7 @@ pub fn run(
         waiting: None,
         invite_preflight: None,
         mod_profile_preview: None,
+        game_settings: None,
         render_backend: knobs.render.backend,
         preflight_seq: 0,
         error: launch_error,

@@ -110,6 +110,8 @@ pub struct CouchUi {
     free_games_modal_open: bool,
     /// Last home frame showed the pre-launch mod profile preview card.
     mod_preview_open: bool,
+    /// Last home frame showed the per-game Saves, Save Chip, and Cheats panel.
+    game_settings_open: bool,
     /// Last home frame had an active online room lobby.
     in_room_lobby: bool,
     events: Vec<egui::Event>,
@@ -161,6 +163,7 @@ impl CouchUi {
             join_modal_open: false,
             free_games_modal_open: false,
             mod_preview_open: false,
+            game_settings_open: false,
             in_room_lobby: false,
             events: Vec::new(),
             pending: Vec::new(),
@@ -241,6 +244,7 @@ impl CouchUi {
             || self.join_modal_open
             || self.free_games_modal_open
             || self.mod_preview_open
+            || self.game_settings_open
             || self.wants_keyboard_input()
             || self.focus.trap_guard().is_editing()
     }
@@ -959,6 +963,8 @@ impl CouchUi {
                     self.set_quick_drawer_open(false);
                 } else if self.view == View::Game {
                     self.set_drawer_open(false);
+                } else if self.view == View::Home && self.game_settings_open {
+                    self.pending.push(CouchCommand::CloseGameSettings);
                 } else if self.home.tab != HomeTab::Library {
                     self.home.tab = HomeTab::Library;
                     self.sync_home_scope();
@@ -1087,6 +1093,7 @@ impl CouchUi {
                                 || self.ftue_active
                                 || self.launching
                                 || self.mod_preview_open
+                                || self.game_settings_open
                                 || focused
                                 || self.home.tab != HomeTab::Library
                                 || (self.home.tab == HomeTab::Library
@@ -1239,6 +1246,7 @@ impl CouchUi {
         self.join_modal_open = snapshot.join_modal_open;
         self.free_games_modal_open = snapshot.homebrew.is_some_and(|hb| hb.open);
         self.mod_preview_open = snapshot.mod_profile_preview.is_some();
+        self.game_settings_open = snapshot.game_settings.is_some();
         self.in_room_lobby = snapshot.room.is_some();
         self.sync_home_scope();
 
@@ -1328,6 +1336,7 @@ impl CouchUi {
                     snapshot.launch.is_none()
                         && snapshot.room.is_none()
                         && snapshot.mod_profile_preview.is_none()
+                        && snapshot.game_settings.is_none()
                 }) {
                     let width = (screen_rect.width() * 0.35).min(238.);
                     let pad = (screen_rect.width() * 0.045).min(58.);

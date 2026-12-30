@@ -3365,7 +3365,9 @@ impl AotManager {
         let shared = Shared {
             state: Mutex::new(State {
                 automatic: profile.automatic().unwrap_or_default(),
-                play_while_building: profile.play_while_building().unwrap_or_default(),
+                play_while_building: profile
+                    .play_while_building()
+                    .unwrap_or(crate::cli::NativeKnobs::default().play_while_building),
                 play,
                 ..State::default()
             }),

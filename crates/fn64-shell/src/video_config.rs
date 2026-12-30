@@ -607,6 +607,8 @@ pub struct VideoConfig {
     pub solo_screen_crop: SoloScreenCrop,
     pub crop_inset_px: u32,
     #[serde(skip)]
+    pub solo_screen_crop_explicit: bool,
+    #[serde(skip)]
     pub solo_screen_crop_override: Option<SoloScreenCrop>,
     #[serde(skip)]
     pub crop_inset_px_override: Option<u32>,
@@ -669,6 +671,11 @@ pub struct VideoConfig {
     pub interpolation_control: Option<fn64_render_wgpu::PresentationInterpolationControl>,
     #[serde(skip)]
     pub resolution_override: Option<RenderResolution>,
+    /// Fallback 3D resolution when neither a session override nor a per-ROM
+    /// saved preference exists. Defaults to `Native` (`1x`) for deterministic
+    /// headless/test runs; interactive desktop play promotes it to `Auto` HD.
+    #[serde(skip)]
+    pub default_resolution: RenderResolution,
     /// Debounced display-fit target scale used when `game_resolution() == Auto`.
     #[serde(skip)]
     pub auto_resolved_scale: ResolvedScale,
@@ -751,6 +758,7 @@ impl Default for VideoConfig {
             overscan: DEFAULT_OVERSCAN,
             solo_screen_crop: SoloScreenCrop::Off,
             crop_inset_px: 0,
+            solo_screen_crop_explicit: false,
             solo_screen_crop_override: None,
             crop_inset_px_override: None,
             auto_crop: Default::default(),
@@ -787,6 +795,7 @@ impl Default for VideoConfig {
             geometry_control: None,
             interpolation_control: None,
             resolution_override: None,
+            default_resolution: RenderResolution::Native,
             auto_resolved_scale: ResolvedScale::X1,
             upscale_style_override: None,
             sprite_filter_override: None,
@@ -849,7 +858,22 @@ impl VideoConfig {
                 self.resolution_key()
                     .and_then(|id| self.game_resolutions.get(id).copied())
             })
-            .unwrap_or_default()
+            .unwrap_or(self.default_resolution)
+    }
+
+    /// Apply interactive desktop player defaults without modifying saved user
+    /// preferences or affecting deterministic headless/capture runs:
+    /// - Unconfigured 3D internal resolution defaults to `Auto` (display-fit HD).
+    /// - Online multiplayer room launches default Solo Screen to `Auto (My Seat)`
+    ///   unless the player explicitly configured a solo-screen crop.
+    pub fn apply_interactive_player_defaults(&mut self, in_online_room: bool) {
+        self.default_resolution = RenderResolution::Auto;
+        if in_online_room
+            && !self.solo_screen_crop_explicit
+            && self.solo_screen_crop_override.is_none()
+        {
+            self.solo_screen_crop_override = Some(SoloScreenCrop::Auto);
+        }
     }
 
     /// What this run's 3D resolution is saved under: the booted ROM, else the
@@ -1232,6 +1256,7 @@ impl VideoConfig {
         if current != SoloScreenCrop::Off {
             self.previous_crop = Some(current);
         }
+        self.solo_screen_crop_explicit = true;
         self.solo_screen_crop_override = None;
         self.solo_screen_crop = mode;
     }
@@ -1402,6 +1427,7 @@ impl VideoConfig {
                         if let Some(overscan) = file.video.overscan {
                             config.overscan = overscan;
                         }
+                        config.solo_screen_crop_explicit = file.video.solo_screen_crop.is_some();
                         config.solo_screen_crop = file.video.solo_screen_crop.unwrap_or_default();
                         config.crop_inset_px = file.video.crop_inset_px.unwrap_or_default();
                         if let Some(zoom_fill) = file.video.zoom_fill {
@@ -1780,6 +1806,106 @@ pub fn save_title_setting(
     write_atomic(&path, &rendered)
 }
 
+/// Read the persisted per-game cartridge Save Chip override from
+/// `[game.<rom_sha256>.settings] save-type` in `<config_dir>/fn64.toml`.
+/// Returns [`fn64_ui::couch::SaveChipChoice::Auto`] when unset or absent.
+pub fn load_game_save_type(
+    config_dir: Option<&Path>,
+    rom_sha256: &str,
+) -> fn64_ui::couch::SaveChipChoice {
+    if !fn64_boot_harness::is_valid_sha256_hex(rom_sha256) {
+        return fn64_ui::couch::SaveChipChoice::Auto;
+    }
+    let Some(dir) = config_dir
+        .map(Path::to_path_buf)
+        .or_else(VideoConfig::config_dir)
+    else {
+        return fn64_ui::couch::SaveChipChoice::Auto;
+    };
+    let path = dir.join("fn64.toml");
+    let Ok(root) = read_preferences(&path) else {
+        return fn64_ui::couch::SaveChipChoice::Auto;
+    };
+    root.get("game")
+        .and_then(toml::Value::as_table)
+        .and_then(|games| games.get(rom_sha256))
+        .and_then(toml::Value::as_table)
+        .and_then(|game| game.get("settings"))
+        .and_then(toml::Value::as_table)
+        .and_then(|settings| settings.get("save-type"))
+        .and_then(toml::Value::as_str)
+        .and_then(fn64_ui::couch::SaveChipChoice::from_toml_token)
+        .unwrap_or(fn64_ui::couch::SaveChipChoice::Auto)
+}
+
+/// Persist or clear `[game.<rom_sha256>.settings] save-type` in
+/// `<config_dir>/fn64.toml`. Selecting `Auto` removes the explicit override so
+/// cartridge boot-code auto-detection applies on the next launch.
+pub fn save_game_save_type(
+    config_dir: Option<&Path>,
+    rom_sha256: &str,
+    choice: fn64_ui::couch::SaveChipChoice,
+) -> io::Result<()> {
+    assert!(
+        fn64_boot_harness::is_valid_sha256_hex(rom_sha256),
+        "save_game_save_type: invalid ROM SHA-256 {rom_sha256:?}"
+    );
+    let Some(dir) = config_dir
+        .map(Path::to_path_buf)
+        .or_else(VideoConfig::config_dir)
+    else {
+        return Ok(());
+    };
+    let path = dir.join("fn64.toml");
+    let mut root = read_preferences(&path)?;
+    match choice.toml_token() {
+        Some(token) => {
+            let game_table = root
+                .entry("game".to_owned())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "expected table at [game]")
+                })?;
+            let per_game = game_table
+                .entry(rom_sha256.to_owned())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("expected table at [game.{rom_sha256}]"),
+                    )
+                })?;
+            let settings = per_game
+                .entry("settings".to_owned())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("expected table at [game.{rom_sha256}.settings]"),
+                    )
+                })?;
+            settings.insert("save-type".to_owned(), toml::Value::String(token.to_owned()));
+        }
+        None => {
+            if let Some(settings) = root
+                .get_mut("game")
+                .and_then(toml::Value::as_table_mut)
+                .and_then(|games| games.get_mut(rom_sha256))
+                .and_then(toml::Value::as_table_mut)
+                .and_then(|game| game.get_mut("settings"))
+                .and_then(toml::Value::as_table_mut)
+            {
+                settings.remove("save-type");
+            }
+        }
+    }
+    let rendered = toml::to_string_pretty(&root).expect("serialize fn64.toml");
+    write_atomic(&path, &rendered)
+}
+
 pub(crate) fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     crate::save_file::write_atomic(path, text.as_bytes())
 }
@@ -1846,6 +1972,7 @@ mod tests {
             overscan: 4,
             solo_screen_crop: SoloScreenCrop::Off,
             crop_inset_px: 0,
+            solo_screen_crop_explicit: false,
             solo_screen_crop_override: None,
             crop_inset_px_override: None,
             auto_crop: Default::default(),
@@ -1884,6 +2011,7 @@ mod tests {
             geometry_control: None,
             interpolation_control: None,
             resolution_override: None,
+            default_resolution: RenderResolution::Native,
             auto_resolved_scale: ResolvedScale::X2,
             upscale_style_override: None,
             sprite_filter_override: None,
@@ -2479,5 +2607,66 @@ mod tests {
             assert_eq!(video.hud_upscale_mode(), mode);
             assert_eq!(control.sprite_filter(), expected_filter.presentation());
         }
+    }
+
+    #[test]
+    fn interactive_player_defaults_enable_auto_hd_and_online_solo_screen_without_clobbering_explicit_overrides() {
+        // Default VideoConfig stays deterministic 1x Native for headless/tests.
+        let mut video = VideoConfig::default();
+        assert_eq!(video.game_resolution(), RenderResolution::Native);
+        assert_eq!(video.effective_solo_screen_crop(), SoloScreenCrop::Off);
+
+        // Interactive desktop play promotes unconfigured resolution to Auto HD and
+        // enables Solo Screen Auto in online rooms.
+        video.apply_interactive_player_defaults(true);
+        assert_eq!(video.game_resolution(), RenderResolution::Auto);
+        assert_eq!(video.effective_solo_screen_crop(), SoloScreenCrop::Auto);
+
+        // Offline interactive play enables Auto HD without forcing Solo Screen Auto.
+        let mut offline = VideoConfig::default();
+        offline.apply_interactive_player_defaults(false);
+        assert_eq!(offline.game_resolution(), RenderResolution::Auto);
+        assert_eq!(offline.effective_solo_screen_crop(), SoloScreenCrop::Off);
+
+        // Explicit per-game resolution and explicit Solo Screen Off survive.
+        let sha = "a".repeat(64);
+        let mut explicit = VideoConfig {
+            rom_sha: Some(sha.clone()),
+            persist: false,
+            ..VideoConfig::default()
+        };
+        explicit.set_game_resolution(&sha, RenderResolution::Native);
+        explicit.set_solo_screen_crop(SoloScreenCrop::Off);
+        explicit.apply_interactive_player_defaults(true);
+        assert_eq!(explicit.game_resolution(), RenderResolution::Native);
+        assert_eq!(explicit.effective_solo_screen_crop(), SoloScreenCrop::Off);
+    }
+
+    #[test]
+    fn per_game_save_chip_persists_and_clears_back_to_auto_in_fn64_toml() {
+        use fn64_ui::couch::SaveChipChoice;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sha = "b".repeat(64);
+        assert_eq!(
+            load_game_save_type(Some(dir.path()), &sha),
+            SaveChipChoice::Auto
+        );
+
+        save_game_save_type(Some(dir.path()), &sha, SaveChipChoice::FlashRam).unwrap();
+        assert_eq!(
+            load_game_save_type(Some(dir.path()), &sha),
+            SaveChipChoice::FlashRam
+        );
+        let text = fs::read_to_string(dir.path().join("fn64.toml")).unwrap();
+        assert!(text.contains("save-type = \"flash\""), "{text}");
+
+        save_game_save_type(Some(dir.path()), &sha, SaveChipChoice::Auto).unwrap();
+        assert_eq!(
+            load_game_save_type(Some(dir.path()), &sha),
+            SaveChipChoice::Auto
+        );
+        let cleared = fs::read_to_string(dir.path().join("fn64.toml")).unwrap();
+        assert!(!cleared.contains("save-type"), "{cleared}");
     }
 }

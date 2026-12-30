@@ -42,6 +42,31 @@ pub fn saves_dir(data_dir: Option<PathBuf>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".fn64").join("saves"))
 }
 
+/// Ensure `path` exists and launch the host OS file manager to reveal it.
+/// Shared by "Open Texture Folder" and "Show Save Files".
+pub(crate) fn open_folder_with_command(
+    path: &Path,
+    opener: &mut std::process::Command,
+) -> Result<std::process::Child, String> {
+    std::fs::create_dir_all(path).map_err(|err| format!("Cannot create folder. {err}"))?;
+    opener
+        .arg(path)
+        .spawn()
+        .map_err(|_| "Cannot open this folder. Use Copy Path to open it manually.".into())
+}
+
+/// Open `path` in the host OS file manager (`open`, `explorer.exe`, or `xdg-open`).
+pub(crate) fn open_folder_in_os(path: &Path) -> Result<std::process::Child, String> {
+    let opener = if cfg!(target_os = "macos") {
+        "/usr/bin/open"
+    } else if cfg!(windows) {
+        "explorer.exe"
+    } else {
+        "xdg-open"
+    };
+    open_folder_with_command(path, &mut std::process::Command::new(opener))
+}
+
 /// Legacy file-stem save path (`<saves_dir>/<rom-file-stem>.sav`), retained
 /// solely as the one-time migration source for [`prepare_save_path`].
 pub fn legacy_save_path_for_rom(saves_dir: &Path, rom_path: &Path) -> PathBuf {

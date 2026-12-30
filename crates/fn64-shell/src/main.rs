@@ -2047,6 +2047,9 @@ mod game {
             video.resolution_override = session_video
                 .render_scale
                 .or_else(|| capture.then_some(crate::video_config::RenderResolution::Native));
+            if !capture && knobs.is_interactive_desktop_play() {
+                video.apply_interactive_player_defaults(knobs.room_link.is_some());
+            }
             #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
             if recorded_file.is_some() {
                 video.resolution_override = Some(crate::video_config::RenderResolution::Quadruple);
@@ -3041,24 +3044,42 @@ mod game {
                         resolved.memory_rules.take(),
                         resolved.expected_m1_rules_digest,
                     )
-                } else {
+                } else if let Some(path) = knobs.memory_rules.as_deref() {
                     (
-                        knobs.memory_rules.as_deref().map(|path| {
-                            crate::memory_rules::load_memory_rules_file(path).unwrap_or_else(
-                                |error| {
-                                    eprintln!("[fn64-shell] {error}");
-                                    std::process::exit(2);
-                                },
-                            )
-                        }),
+                        Some(crate::memory_rules::load_memory_rules_file(path).unwrap_or_else(
+                            |error| {
+                                eprintln!("[fn64-shell] {error}");
+                                std::process::exit(2);
+                            },
+                        )),
                         None,
                     )
+                } else if knobs.netplay.is_none()
+                    && knobs.room_link.is_none()
+                    && !knobs.no_memory_rules
+                {
+                    let cheats_path = profile_paths.offline_cheats_file(identity.id());
+                    let loaded = match crate::memory_rules::load_active_offline_cheats(&cheats_path)
+                    {
+                        Ok(group) => group,
+                        Err(error) => {
+                            eprintln!(
+                                "[fn64-shell] ignoring invalid offline cheats {}: {error}",
+                                cheats_path.display()
+                            );
+                            None
+                        }
+                    };
+                    (loaded, None)
+                } else {
+                    (None, None)
                 };
             #[cfg(not(fn64_game_linked))]
             let (generated, lane) = crate::native_program::select(
                 identity.id(),
                 !knobs.no_native
                     && knobs.memory_rules.is_none()
+                    && parsed_memory_rules.is_none()
                     && mod_profile_native_aot_eligible,
             );
             #[cfg(not(fn64_game_linked))]

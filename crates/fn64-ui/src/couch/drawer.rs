@@ -18,9 +18,9 @@ use super::icons::{paint_icon, Icon};
 use super::model::{
     save_label, AccessoriesState, ControlsState, CouchCommand, DrawerTab, EngineMode, ExportStatus,
     FastForwardHotkey, GameAspect, GameAudio, GameAudioChange, GameSnapshot, InputGlyphSet,
-    InternalResolution, LatencyPresetChoice, LiveStats, MouseRouteMode, P1AccessoryChoice,
-    PortOccupant, PresentModeOption, RoomPhase, TextureAction, TextureImportAction, ViewFilter,
-    VisualPreset,
+    InternalResolution, LatencyPresetChoice, LiveStats, MouseRouteMode, OfflineCheatsState,
+    P1AccessoryChoice, PortOccupant, PresentModeOption, RoomPhase, TextureAction,
+    TextureImportAction, ViewFilter, VisualPreset,
 };
 use super::room::{
     chat_composer, chat_lines, link_indicator, member_controls, notice_card, voice_controls,
@@ -64,7 +64,9 @@ pub(super) struct DrawerState {
     pub quick_subview: QuickSubview,
     pub quick_opened_at: Option<Instant>,
     pub focus_resume_next_frame: bool,
+    pub confirm_leave_match: bool,
     pub chat_input: String,
+    pub cheat_input: String,
     pub save_cards: SaveCardsState,
     pub volume_slider: Option<egui::Id>,
 }
@@ -74,11 +76,13 @@ impl DrawerState {
         self.quick_subview = QuickSubview::Root;
         self.quick_opened_at = Some(Instant::now());
         self.focus_resume_next_frame = true;
+        self.confirm_leave_match = false;
     }
 
     pub(super) fn return_to_quick_root(&mut self) {
         self.quick_subview = QuickSubview::Root;
         self.focus_resume_next_frame = true;
+        self.confirm_leave_match = false;
     }
 
     pub(super) fn quick_wants_textures(&self) -> bool {
@@ -189,6 +193,19 @@ pub(super) fn draw_quick_drawer(
             }
             QuickSubview::ModsAndTextures => {
                 draw_textures_section(ui, snapshot, commands);
+                if !snapshot.in_match && snapshot.room.is_none() {
+                    if let Some(cheats) = snapshot.offline_cheats {
+                        ui.add_space(10.0);
+                        draw_offline_cheats_section(
+                            ui,
+                            None,
+                            cheats,
+                            &mut state.cheat_input,
+                            true,
+                            commands,
+                        );
+                    }
+                }
             }
             QuickSubview::OnlineRoom => {
                 outcome.ptt_held = draw_quick_online_room(
@@ -244,9 +261,40 @@ pub(super) fn draw_quick_drawer(
                 .on_hover_text("Return to Library")
                 .clicked()
             {
-                commands.push(CouchCommand::ReturnToLibrary);
+                if snapshot.in_match {
+                    state.confirm_leave_match = true;
+                } else {
+                    commands.push(CouchCommand::ReturnToLibrary);
+                }
             }
         });
+        if !snapshot.in_match {
+            state.confirm_leave_match = false;
+        }
+        if state.confirm_leave_match && snapshot.in_match {
+            ui.add_space(8.0);
+            card_frame()
+                .stroke(Stroke::new(1.2, ALERT))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Leave this online match and return to Library?")
+                            .font(ui_medium(12.5))
+                            .color(TEXT),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if primary_button(ui, "Leave Match").clicked() {
+                            state.confirm_leave_match = false;
+                            commands.push(CouchCommand::ReturnToLibrary);
+                        }
+                        if secondary_button(ui, "Stay").clicked() {
+                            state.confirm_leave_match = false;
+                        }
+                    });
+                });
+        }
         ui.add_space(14.0);
 
         if snapshot.visuals.instant_replay {
@@ -711,6 +759,38 @@ fn draw_quick_online_room(
         });
         ui.add_space(4.0);
         ptt_held = drawer_voice(ui, snapshot, commands);
+        if let Some(controls) = snapshot.controls {
+            let key_lbl = if controls.ptt_key_label.is_empty() {
+                "Off"
+            } else {
+                controls.ptt_key_label
+            };
+            let pad_lbl = if controls.ptt_gamepad_label.is_empty() {
+                "Off"
+            } else {
+                controls.ptt_gamepad_label
+            };
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!("Push-to-Talk: Key {key_lbl} / Pad {pad_lbl}"))
+                        .font(mono_medium(11.0))
+                        .color(TEXT_MUTED),
+                );
+                if controls.ptt_listening_keyboard {
+                    ui.label(
+                        RichText::new("Press a key...")
+                            .font(mono_medium(11.0))
+                            .color(BUILDING),
+                    );
+                    if ui.small_button("Cancel").clicked() {
+                        commands.push(CouchCommand::CancelButtonRemap);
+                    }
+                } else if ui.small_button("Bind PTT Key").clicked() {
+                    commands.push(CouchCommand::BeginPttRemap { gamepad: false });
+                }
+            });
+        }
         ui.add_space(8.0);
         ui.label(
             RichText::new("ROOM CHAT")
@@ -822,7 +902,7 @@ pub(super) fn draw_drawer(
         }
         DrawerTab::VisualsAndMods => {
             scroll(&mut body_ui, "fn64-drawer-visuals", |ui| {
-                draw_visuals_tab(ui, snapshot, commands);
+                draw_visuals_tab(ui, snapshot, &mut state.cheat_input, commands);
             });
             false
         }
@@ -1257,9 +1337,19 @@ fn section(ui: &mut Ui, label: &str) {
     );
 }
 
-fn draw_visuals_tab(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec<CouchCommand>) {
+fn draw_visuals_tab(
+    ui: &mut Ui,
+    snapshot: &GameSnapshot<'_>,
+    cheat_input: &mut String,
+    commands: &mut Vec<CouchCommand>,
+) {
     draw_visuals_display_controls(ui, snapshot, commands);
     draw_textures_section(ui, snapshot, commands);
+    if !snapshot.in_match && snapshot.room.is_none() {
+        if let Some(cheats) = snapshot.offline_cheats {
+            draw_offline_cheats_section(ui, None, cheats, cheat_input, true, commands);
+        }
+    }
 }
 
 fn draw_solo_screen(
@@ -1304,6 +1394,7 @@ pub(super) fn draw_visuals_display_controls(
         for (preset, name) in [
             (VisualPreset::Original, "Original"),
             (VisualPreset::CrispHd, "Crisp HD"),
+            (VisualPreset::Remaster, "Remaster"),
             (VisualPreset::Crt, "CRT"),
         ] {
             if secondary_button(ui, name).clicked() {
@@ -1690,7 +1781,7 @@ fn draw_texture_tools(
 
     ui.add_space(4.0);
     ui.label(
-        RichText::new("CONVERT / INSPECT (EVIDENCE-BACKED)")
+        RichText::new("IMPORT & INSPECT PACKS")
             .font(ui_semibold(11.5))
             .color(TEXT_MUTED),
     );
@@ -1990,6 +2081,117 @@ fn draw_texture_tools(
             );
         }
     }
+}
+
+/// Shared Offline Cheats (GameShark) section rendered in per-game Home settings
+/// and the in-game Drawer when strictly offline (never shown in online rooms).
+pub(super) fn draw_offline_cheats_section(
+    ui: &mut Ui,
+    game_id: Option<&str>,
+    cheats: OfflineCheatsState<'_>,
+    cheat_input: &mut String,
+    allow_restart_button: bool,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let target_id = || game_id.map(str::to_owned);
+    section(ui, "OFFLINE CHEATS (GAMESHARK)");
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Offline only")
+                    .font(ui_semibold(11.5))
+                    .color(BUILDING),
+            );
+            ui.label(
+                RichText::new("Saved per game without modifying your ROM.")
+                    .font(ui_regular(11.5))
+                    .color(TEXT_MUTED),
+            );
+        });
+        ui.add_space(4.0);
+        ui.add(
+            egui::TextEdit::multiline(cheat_input)
+                .desired_rows(3)
+                .desired_width(ui.available_width())
+                .hint_text("[Cheat Label]\n80100000 0063"),
+        );
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let trimmed = cheat_input.trim();
+            if ui
+                .add_enabled(!trimmed.is_empty(), egui::Button::new("Add Codes"))
+                .clicked()
+            {
+                let source = cheat_input.clone();
+                cheat_input.clear();
+                commands.push(CouchCommand::AddOfflineCheatBlock {
+                    id: target_id(),
+                    source,
+                });
+            }
+            if !cheats.entries.is_empty() && secondary_button(ui, "Clear All").clicked() {
+                commands.push(CouchCommand::ClearOfflineCheats { id: target_id() });
+            }
+        });
+        if let Some(status) = cheats.status {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(status)
+                    .font(ui_regular(11.5))
+                    .color(if cheats.status_is_error { ALERT } else { READY }),
+            );
+        }
+        if cheats.restart_required && allow_restart_button {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Restart the game to apply cheat changes.")
+                        .font(ui_regular(11.5))
+                        .color(BUILDING),
+                );
+                if secondary_button(ui, "Restart Now").clicked() {
+                    commands.push(CouchCommand::RestartForAccessory);
+                }
+            });
+        }
+        if cheats.entries.is_empty() {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("No offline cheats added for this game yet.")
+                    .font(ui_regular(11.5))
+                    .color(TEXT_MUTED),
+            );
+        } else {
+            ui.add_space(6.0);
+            for entry in cheats.entries {
+                ui.horizontal(|ui| {
+                    let mut enabled = entry.enabled;
+                    if ui.checkbox(&mut enabled, entry.label).changed() {
+                        commands.push(CouchCommand::ToggleOfflineCheat {
+                            id: target_id(),
+                            label: entry.label.to_owned(),
+                            enabled,
+                        });
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Remove").clicked() {
+                            commands.push(CouchCommand::RemoveOfflineCheat {
+                                id: target_id(),
+                                label: entry.label.to_owned(),
+                            });
+                        }
+                        let lines_word = if entry.line_count == 1 { "line" } else { "lines" };
+                        ui.label(
+                            RichText::new(format!("{} {lines_word}", entry.line_count))
+                                .font(mono_medium(10.5))
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                });
+            }
+        }
+    });
 }
 
 fn draw_export_tab(ui: &mut Ui, snapshot: &GameSnapshot<'_>, commands: &mut Vec<CouchCommand>) {
@@ -2574,6 +2776,7 @@ mod controls_and_accessories_tests {
                 fast_forward_hotkey: FastForwardHotkey::Space,
                 fast_forward_active: false,
                 fast_forward_blocked: Some("Fast-forward is unavailable during online netplay."),
+                ..ControlsState::default()
             }),
             accessories: Some(AccessoriesState {
                 ports: [

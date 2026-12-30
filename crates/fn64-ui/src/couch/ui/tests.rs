@@ -859,7 +859,8 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
         assert!(label(&settings, name).is_none(), "{name}");
     }
     let frame = open_home_menu(&mut ui, &idle, "…");
-    assert!(label(&frame, "No Native Build").is_some());
+    assert!(label(&frame, "Ready").is_some());
+    assert!(label(&frame, "No Native Build").is_none());
     click(&mut ui, &frame, "Compile Native");
     assert_eq!(
         home_frame(&mut ui, &idle).commands,
@@ -879,7 +880,7 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
     };
     let frame = open_home_menu(&mut ui, &busy, "…");
     for text in [
-        "Building native version…",
+        "Building native version...",
         "Waiting to build",
         "Optimizing 2 games…",
         "Quick Launch",
@@ -904,7 +905,7 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
         ..home()
     };
     let frame = open_home_menu(&mut ui, &done, "…");
-    assert!(label(&frame, "Native Failed: discovery rejected").is_some());
+    assert!(label(&frame, "Native Unavailable: discovery rejected").is_some());
     assert!(label(&frame, "Native Ready").is_none());
     assert!(label(&frame, "Compile Native").is_some(), "retry");
     assert!(label(&frame, "Stop Building").is_none());
@@ -1046,7 +1047,7 @@ fn a_waiting_game_shows_its_build_and_leaves_two_ways_out() {
     let mut ui = CouchUi::new();
     let compiling = building(NativeStatus::Compiling);
     let frame = home_frame(&mut ui, &compiling);
-    for text in ["Alpha Racer", "Preparing your game…"] {
+    for text in ["Alpha Racer", "Building native version...", "Elapsed 1:15"] {
         assert!(label(&frame, text).is_some(), "missing {text:?}");
     }
     for hidden in ["Compile All Native", "LIBRARY", "Try Again"] {
@@ -1071,7 +1072,7 @@ fn a_waiting_game_shows_its_build_and_leaves_two_ways_out() {
         reason: "not supported yet",
     });
     let frame = home_frame(&mut ui, &stopped);
-    for text in ["Couldn’t finish preparing the game.", "Details"] {
+    for text in ["Couldn't finish preparing the game.", "Details"] {
         assert!(label(&frame, text).is_some(), "missing {text:?}");
     }
     for (text, command) in [
@@ -3667,4 +3668,196 @@ fn quick_drawer_game_volume_and_mute_are_independent_of_voice_chat() {
     let inactive = game_frame(&mut ui, &snap);
     assert!(label(&inactive, "Game audio unavailable").is_some());
     assert!(ui.drawer.volume_slider.is_none());
+}
+
+#[test]
+fn online_match_quit_requires_explicit_confirmation_while_offline_returns_immediately() {
+    let mut ui = CouchUi::new();
+    ui.set_drawer_open(false);
+    ui.set_quick_drawer_open(true);
+    ui.drawer.quick_opened_at = None;
+
+    let online = GameSnapshot {
+        in_match: true,
+        ..game()
+    };
+    let frame = game_frame(&mut ui, &online);
+    click(&mut ui, &frame, "Quit");
+    let confirm = game_frame(&mut ui, &online);
+    assert!(
+        confirm.commands.is_empty(),
+        "clicking Quit during an active online match must ask for confirmation first"
+    );
+    assert!(label(&confirm, "Leave this online match and return to Library?").is_some());
+    assert!(label(&confirm, "Stay").is_some());
+    assert!(label(&confirm, "Leave Match").is_some());
+
+    // Stay dismisses the confirmation without leaving.
+    click(&mut ui, &confirm, "Stay");
+    let stayed = game_frame(&mut ui, &online);
+    assert!(stayed.commands.is_empty());
+    assert!(label(&stayed, "Leave this online match and return to Library?").is_none());
+
+    // Clicking Quit -> Leave Match emits ReturnToLibrary.
+    click(&mut ui, &stayed, "Quit");
+    let confirm_again = game_frame(&mut ui, &online);
+    click(&mut ui, &confirm_again, "Leave Match");
+    assert_eq!(
+        game_frame(&mut ui, &online).commands,
+        [CouchCommand::ReturnToLibrary]
+    );
+}
+
+#[test]
+fn controller_studio_port_selector_and_ptt_controls_emit_commands() {
+    use crate::couch::ControllerStudioState;
+
+    let mut ui = CouchUi::new();
+    ui.set_drawer_open(false);
+    ui.set_quick_drawer_open(true);
+    ui.drawer.quick_opened_at = None;
+
+    let studio = ControllerStudioState {
+        selected_port: 1,
+        ptt_key_label: "V",
+        ptt_gamepad_label: "Off",
+        ..ControllerStudioState::default()
+    };
+    let snap = GameSnapshot {
+        controller_studio: Some(studio),
+        ..game()
+    };
+
+    let root = game_frame_at(&mut ui, &snap, (1600, 1400));
+    click(&mut ui, &root, "Controllers & Paks");
+    let panel = game_frame_at(&mut ui, &snap, (1600, 1400));
+    assert!(label(&panel, "Port 1").is_some());
+    assert!(label(&panel, "Port 2").is_some());
+    assert!(label(&panel, "PUSH-TO-TALK (VOICE)").is_some());
+
+    click(&mut ui, &panel, "Port 2");
+    assert_eq!(
+        game_frame_at(&mut ui, &snap, (1600, 1400)).commands,
+        [CouchCommand::SelectControllerPort(2)]
+    );
+
+    let panel = game_frame_at(&mut ui, &snap, (1600, 1400));
+    click(&mut ui, &panel, "V");
+    assert_eq!(
+        game_frame_at(&mut ui, &snap, (1600, 1400)).commands,
+        [CouchCommand::BeginPttRemap { gamepad: false }]
+    );
+}
+
+#[test]
+fn home_game_settings_panel_renders_save_chip_show_files_and_offline_cheats_only_offline() {
+    use crate::couch::{
+        CheatRuleItem, GameSettingsModalState, OfflineCheatsState, SaveChipChoice,
+    };
+
+    let mut ui = CouchUi::new();
+    let rules = [CheatRuleItem {
+        label: "Infinite Lives",
+        enabled: true,
+        line_count: 1,
+    }];
+    let cheats = OfflineCheatsState {
+        entries: &rules,
+        status: None,
+        status_is_error: false,
+        restart_required: false,
+        cheats_path: None,
+    };
+    let modal = GameSettingsModalState {
+        game_id: "sample-game",
+        title: "Sample Game",
+        rom_sha256: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        save_chip: SaveChipChoice::Auto,
+        detected_save_chip: Some("EEPROM 4k"),
+        save_file_summary: "No save file yet",
+        in_room: false,
+        cheats: Some(cheats),
+        notice: None,
+    };
+    let snap = CouchHomeSnapshot {
+        game_settings: Some(modal),
+        ..home()
+    };
+
+    let frame = home_frame(&mut ui, &snap);
+    assert!(label(&frame, "Show Save Files").is_some());
+    assert!(label(&frame, "OFFLINE CHEATS (GAMESHARK)").is_some());
+    assert!(label(&frame, "Offline only").is_some());
+    assert!(label(&frame, "Infinite Lives").is_some());
+
+    click(&mut ui, &frame, "Show Save Files");
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::ShowSaveFiles {
+            id: Some("sample-game".to_owned()),
+        }]
+    );
+
+    let frame = home_frame(&mut ui, &snap);
+    click(&mut ui, &frame, "SRAM");
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::SetGameSaveChip {
+            id: Some("sample-game".to_owned()),
+            chip: SaveChipChoice::Sram,
+        }]
+    );
+
+    // Inside an online room, offline cheats must be hidden from the drawer.
+    let mut drawer_ui = CouchUi::new();
+    drawer_ui.set_drawer_open(false);
+    drawer_ui.set_quick_drawer_open(true);
+    drawer_ui.drawer.quick_opened_at = None;
+    let online_game = GameSnapshot {
+        in_match: true,
+        offline_cheats: Some(cheats),
+        ..game()
+    };
+    let online_root = game_frame_at(&mut drawer_ui, &online_game, (1600, 1400));
+    click(&mut drawer_ui, &online_root, "Mods & Textures");
+    let mods_view = game_frame_at(&mut drawer_ui, &online_game, (1600, 1400));
+    assert!(
+        label(&mods_view, "OFFLINE CHEATS (GAMESHARK)").is_none(),
+        "offline cheats section must be hidden during online matches"
+    );
+}
+
+#[test]
+fn unloadable_save_slot_displays_honest_older_fn64_message() {
+    let mut ui = CouchUi::new();
+    ui.set_drawer_open(false);
+    ui.set_quick_drawer_open(true);
+    ui.drawer.quick_opened_at = None;
+
+    let snap = GameSnapshot {
+        save_states: Some(SaveStates {
+            availability: SaveStatesAvailability::Available,
+            active: StateSlot::One,
+            cards: [
+                SlotCardState::Filled {
+                    thumbnail: None,
+                    relative_time: "5 days ago",
+                    absolute_time: "2026-12-23 10:00:00 UTC",
+                    play_time: None,
+                    loadable: false,
+                },
+                SlotCardState::Empty,
+                SlotCardState::Empty,
+                SlotCardState::Empty,
+            ],
+            ..SaveStates::default()
+        }),
+        ..game()
+    };
+
+    let frame = game_frame(&mut ui, &snap);
+    assert!(
+        label(&frame, "Made with an older fn64. Your in-game save is safe.").is_some(),
+        "unloadable older save state must display honest player message"
+    );
 }

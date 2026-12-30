@@ -465,11 +465,23 @@ pub(super) struct WindowApp {
     replay_title_until: Option<Instant>,
     screenshot_dir: std::path::PathBuf,
     remap_capture: InteractiveRemapCapture,
+    selected_controller_port: usize,
+    ptt_remap_mode: Option<bool>,
+    ptt_key_held: bool,
+    ptt_pad_held: bool,
+    ptt_sent_active: bool,
     last_remap_secs: Option<u8>,
     auto_save_screenshot: AutoSaveScreenshotController,
     input_device: ActiveInputDeviceTracker,
     last_quick_drawer_open: bool,
     dock_chat_keyboard_active: bool,
+    /// Saved per-game Save Chip override (for restart notice).
+    initial_save_chip: fn64_ui::couch::SaveChipChoice,
+    saved_save_chip: fn64_ui::couch::SaveChipChoice,
+    /// Per-ROM offline GameShark cheats loaded for the Drawer (offline only).
+    offline_cheats: crate::memory_rules::GameSharkCheatSheet,
+    cheats_status: Option<(String, bool)>,
+    cheats_restart_required: bool,
     /// Taken from the mailbox, not yet presented.
     pending: Option<FramePayload>,
     /// Presentation-only host display pacer (`Native` / `30` / `60` / `120` Hz)
@@ -676,6 +688,26 @@ impl WindowApp {
             .map(|state| state.auto_save_on_exit)
             .unwrap_or(true);
         ready.save_states.set_auto_save_enabled(auto_save_enabled);
+        let initial_save_chip = ready
+            .video
+            .rom_sha
+            .as_deref()
+            .map(|sha| {
+                crate::video_config::load_game_save_type(
+                    ready.config_dir_override.as_deref(),
+                    sha,
+                )
+            })
+            .unwrap_or_default();
+        let offline_cheats = ready
+            .video
+            .rom_sha
+            .as_deref()
+            .map(|sha| {
+                let path = profile_paths.offline_cheats_file(sha);
+                crate::memory_rules::GameSharkCheatSheet::load_from_file(&path).unwrap_or_default()
+            })
+            .unwrap_or_default();
         Self {
             session: Some(session),
             joined: None,
@@ -724,11 +756,21 @@ impl WindowApp {
             replay_title_until: None,
             screenshot_dir: ready.screenshot_dir,
             remap_capture: InteractiveRemapCapture::new(),
+            selected_controller_port: 0,
+            ptt_remap_mode: None,
+            ptt_key_held: false,
+            ptt_pad_held: false,
+            ptt_sent_active: false,
             last_remap_secs: None,
             auto_save_screenshot: AutoSaveScreenshotController::new(auto_save_enabled),
             input_device: ActiveInputDeviceTracker::default(),
             last_quick_drawer_open: false,
             dock_chat_keyboard_active: false,
+            initial_save_chip,
+            saved_save_chip: initial_save_chip,
+            offline_cheats,
+            cheats_status: None,
+            cheats_restart_required: false,
             pending: None,
             display_pacer,
             motion: motion::WindowMotionController::new(),
@@ -931,8 +973,8 @@ impl WindowApp {
         self.video.instant_replay_override = Some(true);
         self.run_dock();
         assert!(self.replay.is_some());
-        self.handle_key(KeyCode::F9, true);
-        self.handle_key(KeyCode::F9, false);
+        self.handle_key(KeyCode::F10, true);
+        self.handle_key(KeyCode::F10, false);
         let notice = self.replay.as_ref().unwrap().wait_for_notice();
         assert_eq!(notice.unwrap_err(), "No recent replay frames yet");
         assert!(self.finish().is_some());
@@ -969,7 +1011,8 @@ impl WindowApp {
             if let Some(native) = self.native.take() {
                 let clean_close = !self.restart.requested()
                     && !self.census_armed
-                    && ["window-close", "escape-key"].contains(&self.exit_path);
+                    && ["window-close", "escape-key", "return-to-library"]
+                        .contains(&self.exit_path);
                 let was_unfinished = native.is_unfinished();
                 let can_finish_refresh = native.may_finish_observed_refresh();
                 let unfinished = native.builds.shutdown();
@@ -1969,6 +2012,10 @@ impl WindowApp {
             .session
             .as_ref()
             .is_some_and(|s| s.fast_forward().is_active());
+        let ptt_key_label = self.config.ptt_key_label();
+        let ptt_gamepad_label = self.config.ptt_gamepad_label();
+        let ptt_listening_keyboard = self.ptt_remap_mode == Some(false);
+        let ptt_listening_gamepad = self.ptt_remap_mode == Some(true);
         let controls = ControlsState {
             per_game_profile: self.config.has_active_game_profile(),
             can_use_per_game: self.config.active_game_id().is_some(),
@@ -1988,6 +2035,10 @@ impl WindowApp {
             fast_forward_hotkey: key_to_fast_forward_hotkey(self.config.fast_forward_key),
             fast_forward_active: ff_active,
             fast_forward_blocked: ff_blocked,
+            ptt_key_label: ptt_key_label.as_str(),
+            ptt_gamepad_label,
+            ptt_listening_keyboard,
+            ptt_listening_gamepad,
         };
         let port_reports = self.gamepads.port_hardware_reports(Instant::now());
         let ui_ports = std::array::from_fn(|i| {
@@ -2039,17 +2090,24 @@ impl WindowApp {
         };
         let active_glyph_set = self.input_device.active_glyph_set();
         let enhancements = self.video.enhancements_state(in_match);
-        let pad_preview_owned = self.gamepads.live_pad_preview(&self.config);
+        let selected_port = self.selected_controller_port.min(3);
+        let pad_preview_owned = self
+            .gamepads
+            .live_pad_preview_for_port(&self.config, selected_port);
         let active_preset = self.config.effective_controller_preset();
-        let prefer_gamepad =
-            pad_preview_owned.connected && active_preset != ControllerPreset::Keyboard;
-        let binding_labels_owned =
-            crate::input_presets::build_binding_labels(&self.config, prefer_gamepad);
+        let prefer_gamepad = selected_port > 0
+            || (pad_preview_owned.connected && active_preset != ControllerPreset::Keyboard);
+        let binding_labels_owned = crate::input_presets::build_binding_labels_for_port(
+            &self.config,
+            selected_port,
+            prefer_gamepad,
+        );
         let binding_refs: [(fn64_ui::N64Button, &str); 14] = std::array::from_fn(|i| {
             (binding_labels_owned[i].0, binding_labels_owned[i].1.as_str())
         });
         let remap_listening = self.remap_capture.listening_state(Instant::now());
         let controller_studio = ControllerStudioState {
+            selected_port: (selected_port + 1) as u8,
             pad_preview: pad_preview_owned.as_ui(),
             active_preset,
             deadzone_percent: self.config.effective_deadzone_percent(),
@@ -2058,8 +2116,32 @@ impl WindowApp {
             remap_listening,
             bindings: &binding_refs,
             rumble_enabled: self.config.effective_rumble_enabled(),
+            ptt_key_label: ptt_key_label.as_str(),
+            ptt_gamepad_label,
+            ptt_listening_keyboard,
+            ptt_listening_gamepad,
             glyph_set: active_glyph_set,
         };
+        let cheat_items: Vec<fn64_ui::couch::CheatRuleItem<'_>> = self
+            .offline_cheats
+            .entries
+            .iter()
+            .map(|entry| fn64_ui::couch::CheatRuleItem {
+                label: entry.label.as_str(),
+                enabled: entry.enabled,
+                line_count: entry.lines.len(),
+            })
+            .collect();
+        let offline_cheats_state = (!in_match && !dock_in_room && self.video.rom_sha.is_some())
+            .then(|| fn64_ui::couch::OfflineCheatsState {
+                entries: &cheat_items,
+                status: self.cheats_status.as_ref().map(|(s, _)| s.as_str()),
+                status_is_error: self.cheats_status.as_ref().is_some_and(|(_, err)| *err),
+                restart_required: self.cheats_restart_required,
+                cheats_path: None,
+            });
+        let save_chip_choice = self.video.rom_sha.is_some().then_some(self.saved_save_chip);
+        let save_chip_restart_required = self.saved_save_chip != self.initial_save_chip;
         let auto_save_unavail = self.save_states.auto_save_unavailable_reason();
         let auto_save_slot = self.save_states.auto_save();
         let now_wall = std::time::SystemTime::now();
@@ -2135,6 +2217,9 @@ impl WindowApp {
                 controller_studio: Some(controller_studio),
                 auto_save_enabled: self.auto_save_screenshot.auto_save_enabled(),
                 auto_save_card: Some(auto_save_card),
+                save_chip_choice,
+                save_chip_restart_required,
+                offline_cheats: offline_cheats_state,
                 glyph_set: active_glyph_set,
             },
         );
@@ -2786,11 +2871,16 @@ impl WindowApp {
             | CouchCommand::ResetStickCalibration
             | CouchCommand::SetStickDeadzonePercent(_)
             | CouchCommand::SetRumbleEnabled(_)) => {
-                let prefer_gamepad = self.gamepads.p1_family()
-                    != fn64_ui::couch::ControllerFamily::Unknown
-                    && self.config.effective_controller_preset() != ControllerPreset::Keyboard;
-                let note = apply_controller_studio_command(
+                if matches!(cmd, CouchCommand::CancelButtonRemap) {
+                    self.ptt_remap_mode = None;
+                }
+                let selected_port = self.selected_controller_port.min(3);
+                let prefer_gamepad = selected_port > 0
+                    || (self.gamepads.p1_family() != fn64_ui::couch::ControllerFamily::Unknown
+                        && self.config.effective_controller_preset() != ControllerPreset::Keyboard);
+                let note = apply_controller_studio_command_for_port(
                     &cmd,
+                    selected_port,
                     &mut self.config,
                     &mut self.gamepads,
                     &mut self.remap_capture,
@@ -2807,6 +2897,220 @@ impl WindowApp {
                 }
                 self.invalidate_present_cache();
             }
+            CouchCommand::SelectControllerPort(port) => {
+                if (1..=4).contains(&port) {
+                    self.selected_controller_port = usize::from(port - 1);
+                    self.remap_capture.cancel();
+                    self.invalidate_present_cache();
+                }
+            }
+            CouchCommand::BeginPttRemap { gamepad } => {
+                let _ = self.remap_capture.cancel();
+                self.ptt_remap_mode = Some(gamepad);
+                self.invalidate_present_cache();
+            }
+            CouchCommand::ClearPttBinding { gamepad } => {
+                self.ptt_remap_mode = None;
+                if gamepad {
+                    self.config.ptt_gamepad_button = None;
+                    self.ptt_pad_held = false;
+                } else {
+                    self.config.ptt_key = None;
+                    self.ptt_key_held = false;
+                }
+                self.sync_live_ptt();
+                self.config.save();
+                self.couch_note("Cleared Push-to-Talk binding.");
+                self.invalidate_present_cache();
+            }
+            CouchCommand::ShowSaveFiles { .. } => {
+                let paths = crate::profile_paths::ProfilePaths::from_config_override(
+                    self.config_dir_override.as_deref(),
+                );
+                match crate::save_file::open_folder_in_os(paths.saves_dir()) {
+                    Ok(_) => self.couch_note("Opened save files folder."),
+                    Err(err) => self.couch_note(&err),
+                }
+            }
+            CouchCommand::SetGameSaveChip { chip, .. } => {
+                if self.netplay_active
+                    || self
+                        .presenter
+                        .as_ref()
+                        .and_then(Presenter::dock)
+                        .is_some_and(CouchDock::in_room)
+                {
+                    self.couch_note("Leave the online match to change the save chip.");
+                    return;
+                }
+                let Some(sha) = self.video.rom_sha.clone() else {
+                    self.couch_note("Save chip override requires a ROM identity.");
+                    return;
+                };
+                match crate::video_config::save_game_save_type(
+                    self.config_dir_override.as_deref(),
+                    &sha,
+                    chip,
+                ) {
+                    Ok(()) => {
+                        self.saved_save_chip = chip;
+                        self.couch_note(&format!(
+                            "Saved save chip ({}). Restart to apply.",
+                            chip.label()
+                        ));
+                        self.invalidate_present_cache();
+                    }
+                    Err(err) => self.couch_note(&format!("Cannot save chip setting: {err}")),
+                }
+            }
+            CouchCommand::AddOfflineCheatBlock { source, .. } => {
+                if self.netplay_active
+                    || self
+                        .presenter
+                        .as_ref()
+                        .and_then(Presenter::dock)
+                        .is_some_and(CouchDock::in_room)
+                {
+                    self.couch_note("Offline cheats are disabled in online rooms.");
+                    return;
+                }
+                let Some(sha) = self.video.rom_sha.clone() else {
+                    self.cheats_status =
+                        Some(("ROM identity required for offline cheats.".into(), true));
+                    return;
+                };
+                let paths = crate::profile_paths::ProfilePaths::from_config_override(
+                    self.config_dir_override.as_deref(),
+                );
+                match self.offline_cheats.add_block(&source) {
+                    Ok(added) => match self
+                        .offline_cheats
+                        .save_to_file(&paths.offline_cheats_file(&sha))
+                    {
+                        Ok(()) => {
+                            self.cheats_restart_required = true;
+                            self.cheats_status = Some((
+                                format!(
+                                    "Saved {added} offline cheat{}.",
+                                    if added == 1 { "" } else { "s" }
+                                ),
+                                false,
+                            ));
+                        }
+                        Err(err) => {
+                            self.cheats_status =
+                                Some((format!("Cannot write offline cheats: {err}"), true));
+                        }
+                    },
+                    Err(err) => {
+                        self.cheats_status = Some((format!("Invalid GameShark code: {err}"), true));
+                    }
+                }
+                self.invalidate_present_cache();
+            }
+            CouchCommand::ToggleOfflineCheat { label, enabled, .. } => {
+                if self.netplay_active
+                    || self
+                        .presenter
+                        .as_ref()
+                        .and_then(Presenter::dock)
+                        .is_some_and(CouchDock::in_room)
+                {
+                    return;
+                }
+                if let Some(sha) = self.video.rom_sha.clone() {
+                    if self.offline_cheats.set_enabled(&label, enabled) {
+                        let paths = crate::profile_paths::ProfilePaths::from_config_override(
+                            self.config_dir_override.as_deref(),
+                        );
+                        match self
+                            .offline_cheats
+                            .save_to_file(&paths.offline_cheats_file(&sha))
+                        {
+                            Ok(()) => {
+                                self.cheats_restart_required = true;
+                                self.cheats_status = Some((
+                                    format!(
+                                        "{} '{}'.",
+                                        if enabled { "Enabled" } else { "Disabled" },
+                                        label
+                                    ),
+                                    false,
+                                ));
+                            }
+                            Err(err) => {
+                                self.cheats_status =
+                                    Some((format!("Cannot write offline cheats: {err}"), true));
+                            }
+                        }
+                        self.invalidate_present_cache();
+                    }
+                }
+            }
+            CouchCommand::RemoveOfflineCheat { label, .. } => {
+                if self.netplay_active
+                    || self
+                        .presenter
+                        .as_ref()
+                        .and_then(Presenter::dock)
+                        .is_some_and(CouchDock::in_room)
+                {
+                    return;
+                }
+                if let Some(sha) = self.video.rom_sha.clone() {
+                    if self.offline_cheats.remove(&label) {
+                        let paths = crate::profile_paths::ProfilePaths::from_config_override(
+                            self.config_dir_override.as_deref(),
+                        );
+                        match self
+                            .offline_cheats
+                            .save_to_file(&paths.offline_cheats_file(&sha))
+                        {
+                            Ok(()) => {
+                                self.cheats_restart_required = true;
+                                self.cheats_status = Some((format!("Removed '{label}'."), false));
+                            }
+                            Err(err) => {
+                                self.cheats_status =
+                                    Some((format!("Cannot write offline cheats: {err}"), true));
+                            }
+                        }
+                        self.invalidate_present_cache();
+                    }
+                }
+            }
+            CouchCommand::ClearOfflineCheats { .. } => {
+                if self.netplay_active
+                    || self
+                        .presenter
+                        .as_ref()
+                        .and_then(Presenter::dock)
+                        .is_some_and(CouchDock::in_room)
+                {
+                    return;
+                }
+                if let Some(sha) = self.video.rom_sha.clone() {
+                    self.offline_cheats.clear();
+                    let paths = crate::profile_paths::ProfilePaths::from_config_override(
+                        self.config_dir_override.as_deref(),
+                    );
+                    match self
+                        .offline_cheats
+                        .save_to_file(&paths.offline_cheats_file(&sha))
+                    {
+                        Ok(()) => {
+                            self.cheats_restart_required = true;
+                            self.cheats_status = Some(("Cleared offline cheats.".into(), false));
+                        }
+                        Err(err) => {
+                            self.cheats_status =
+                                Some((format!("Cannot clear offline cheats: {err}"), true));
+                        }
+                    }
+                    self.invalidate_present_cache();
+                }
+            }
+            CouchCommand::CloseGameSettings | CouchCommand::BootToSaveManager { .. } => return,
             CouchCommand::SetHudSpriteUpscale(mode) => {
                 if self.video.geometry_control.is_some() {
                     self.video.set_hud_upscale(mode);
@@ -3297,6 +3601,9 @@ impl WindowApp {
                 self.window_focused = focused;
                 if !focused {
                     self.dock_chat_keyboard_active = false;
+                    self.ptt_key_held = false;
+                    self.ptt_pad_held = false;
+                    self.sync_live_ptt();
                 }
                 if self.mouse_capture.on_focus_changed(focused) {
                     self.release_mouse_capture();
@@ -3441,6 +3748,21 @@ impl WindowApp {
             }
         }
         // Shell chords, never game input, checked ahead of `pad.apply`.
+        if pressed && self.ptt_remap_mode == Some(false) {
+            if code == KeyCode::Escape {
+                self.ptt_remap_mode = None;
+                self.couch_note("Cancelled Push-to-Talk remap.");
+            } else if !matches!(code, KeyCode::F1 | KeyCode::F2 | KeyCode::F3 | KeyCode::F11) {
+                self.config.ptt_key = Some(code);
+                self.config.save();
+                self.ptt_remap_mode = None;
+                let label = self.config.ptt_key_label();
+                self.couch_note(&format!("Bound Push-to-Talk key to {label}."));
+            }
+            self.invalidate_present_cache();
+            self.request_redraw_if_visible();
+            return;
+        }
         if pressed
             && self.remap_capture.is_listening()
             && self.remap_capture.on_key_press(&mut self.config, code)
@@ -3603,9 +3925,6 @@ impl WindowApp {
                 self.request_redraw_if_visible();
                 return;
             }
-            // A bounded census run must end at its pump budget and nowhere
-            // else: a keystroke typed at a terminal once truncated four runs
-            // of a measurement matrix into plausible short logs.
             if self.census_armed {
                 println!(
                     "[fn64-shell] Esc IGNORED: FN64_PUMP_CENSUS is armed and \
@@ -3613,8 +3932,41 @@ impl WindowApp {
                 );
                 return;
             }
-            println!("[fn64-shell] Esc pressed -- exiting");
-            self.close("escape-key");
+            // Esc exits fullscreen first; otherwise toggles the Quick Drawer
+            // and NEVER silently quits a game or drops an online match seat.
+            if let Some(window) = self.window.as_ref().filter(|w| w.fullscreen().is_some()) {
+                window.set_fullscreen(None);
+                self.invalidate_present_cache();
+                self.request_redraw_if_visible();
+                return;
+            }
+            if let Some(dock) = self.presenter.as_mut().and_then(Presenter::dock_mut) {
+                let _ = dock.toggle_quick_drawer();
+                self.reconcile_quick_drawer_transition();
+                self.request_redraw_if_visible();
+            } else {
+                let was_open = self.overlay.open;
+                self.overlay.toggle();
+                self.invalidate_present_cache();
+                self.request_redraw_if_visible();
+                if self.overlay.open {
+                    self.pad.clear();
+                    self.set_fast_forward_held(false);
+                    if self.mouse_capture.on_overlay_visibility_changed(true) {
+                        self.release_mouse_capture();
+                    }
+                } else if was_open {
+                    self.gamepads.suppress_p1_until_nav_release();
+                }
+            }
+            return;
+        }
+        if !self.overlay.open
+            && !self.ui_owns_input()
+            && self.config.effective_ptt_key() == Some(code)
+        {
+            self.ptt_key_held = pressed;
+            self.sync_live_ptt();
             return;
         }
         if !self.overlay.open && self.config.effective_fast_forward_key() == Some(code) {
@@ -3729,6 +4081,19 @@ impl WindowApp {
                 self.overlay.apply_pad_capture(&mut self.config, button);
             }
             let _ = self.gamepads.poll_ui_nav(Instant::now(), false);
+        } else if self.ptt_remap_mode == Some(true) {
+            if let Some(button) = pad_press {
+                if button != gilrs::Button::Unknown {
+                    self.config.ptt_gamepad_button = Some(button);
+                    self.config.save();
+                    self.ptt_remap_mode = None;
+                    let label = self.config.ptt_gamepad_label();
+                    self.couch_note(&format!("Bound Push-to-Talk button to {label}."));
+                    self.invalidate_present_cache();
+                    self.request_redraw_if_visible();
+                }
+            }
+            let _ = self.gamepads.poll_ui_nav(Instant::now(), false);
         } else if self.remap_capture.is_listening() {
             if let Some(button) = pad_press {
                 if self.remap_capture.on_pad_press(&mut self.config, button) {
@@ -3834,6 +4199,15 @@ impl WindowApp {
                 return;
             }
         }
+        self.ptt_pad_held = self.window_focused
+            && !self.overlay.open
+            && !self.remap_capture.is_listening()
+            && self.ptt_remap_mode.is_none()
+            && self
+                .config
+                .ptt_gamepad_button
+                .is_some_and(|btn| self.gamepads.is_pressed(btn));
+        self.sync_live_ptt();
         if self.owes_a_warning {
             // A presentation can be skipped, and a waiting game asks for none.
             self.request_redraw_if_visible();
@@ -3937,6 +4311,17 @@ impl WindowApp {
         if let Some(vp) = self.current_game_viewport() {
             self.auto_scale
                 .note_viewport_change(vp, self.staged_source_size, now);
+        }
+    }
+
+    fn sync_live_ptt(&mut self) {
+        let active = self.ptt_key_held || self.ptt_pad_held;
+        if active == self.ptt_sent_active {
+            return;
+        }
+        self.ptt_sent_active = active;
+        if let Some(dock) = self.presenter.as_mut().and_then(Presenter::dock_mut) {
+            let _ = dock.send_to_room(&CouchCommand::SetPushToTalk(active));
         }
     }
 
@@ -4054,8 +4439,9 @@ fn auto_save_block_reason(netplay_active: bool, recording_active: bool) -> Optio
     }
 }
 
-fn apply_controller_studio_command(
+fn apply_controller_studio_command_for_port(
     command: &CouchCommand,
+    port: usize,
     config: &mut InputConfig,
     gamepads: &mut Gamepads,
     remap_capture: &mut InteractiveRemapCapture,
@@ -4064,17 +4450,17 @@ fn apply_controller_studio_command(
 ) -> Option<&'static str> {
     match command {
         CouchCommand::SelectControllerPreset(preset) => {
-            crate::input_presets::apply_controller_preset(config, *preset);
+            crate::input_presets::apply_controller_preset_for_port(config, port, *preset);
             config.save();
             None
         }
         CouchCommand::BeginButtonRemap(ui_button) => {
-            let mode = if prefer_gamepad {
+            let mode = if prefer_gamepad || port > 0 {
                 RemapInputMode::Gamepad
             } else {
                 RemapInputMode::KeyboardMouse
             };
-            remap_capture.begin(N64Button::from_ui(*ui_button), mode, now);
+            remap_capture.begin_for_port(port, N64Button::from_ui(*ui_button), mode, now);
             None
         }
         CouchCommand::CancelButtonRemap => {
@@ -4105,6 +4491,26 @@ fn apply_controller_studio_command(
         }
         _ => None,
     }
+}
+
+#[cfg(test)]
+fn apply_controller_studio_command(
+    command: &CouchCommand,
+    config: &mut InputConfig,
+    gamepads: &mut Gamepads,
+    remap_capture: &mut InteractiveRemapCapture,
+    prefer_gamepad: bool,
+    now: Instant,
+) -> Option<&'static str> {
+    apply_controller_studio_command_for_port(
+        command,
+        0,
+        config,
+        gamepads,
+        remap_capture,
+        prefer_gamepad,
+        now,
+    )
 }
 
 fn key_to_fast_forward_hotkey(key: crate::input_map::FastForwardKey) -> FastForwardHotkey {
@@ -4606,10 +5012,11 @@ mod tests {
         assert_eq!(resolved.load_key.as_deref(), Some("F9"));
         assert_eq!(resolved.note, None);
 
+        // Instant Replay uses dedicated F10 and NEVER steals F9 Load State.
         let replay = super::resolve_save_state_bindings(&default, false, true);
         assert_eq!(replay.save_key.as_deref(), Some("F5"));
-        assert_eq!(replay.load_key, None);
-        assert!(replay.note.unwrap().contains("F9 saves a clip"));
+        assert_eq!(replay.load_key.as_deref(), Some("F9"));
+        assert_eq!(replay.note, None);
 
         // Rebinding F5 to an N64 button unbinds Save hotkey and names the owning control.
         let mut rebound_save = default.clone();

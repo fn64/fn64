@@ -387,11 +387,11 @@ mod tests {
         let file = dir.path().join("fn64.toml");
         let paths = ProfilePaths::resolve(Some(dir.path()));
         let [win_a, win_b] = [(); 2].map(|()| ProfileState::new(&paths, Some(file.clone())));
-        assert!(!win_a.play_while_building().unwrap(), "off by default");
-        win_a.set_play_while_building(true).unwrap();
-        assert!(win_b.play_while_building().unwrap());
-        win_b.set_play_while_building(false).unwrap();
-        assert!(!win_a.play_while_building().unwrap());
+        assert!(win_a.play_while_building().unwrap(), "on by default");
+        win_a.set_play_while_building(false).unwrap();
+        assert!(!win_b.play_while_building().unwrap());
+        win_b.set_play_while_building(true).unwrap();
+        assert!(win_a.play_while_building().unwrap());
         assert!(ProfileState::new(&paths, None)
             .set_play_while_building(true)
             .is_err());

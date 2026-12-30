@@ -1117,10 +1117,10 @@ pub struct NativeKnobs {
     /// game they start before it starts.
     pub automatic: bool,
     pub beside_game: BesideGame,
-    /// Opt-in play-now preference: on an attended cold launch without a cached
-    /// native build, start immediately on Dynamic and compile in the background
-    /// instead of holding on the build-wait screen. Default `false` preserves
-    /// the no-surprise wait-for-native policy.
+    /// Play-now preference: on an attended cold launch without a cached
+    /// native build, start immediately on Instant Play and compile in the
+    /// background instead of holding on the build-wait screen. Defaults to
+    /// `true`; pass `--build-first` or set `play-while-building = false` to wait.
     pub play_while_building: bool,
 }
 
@@ -1129,7 +1129,7 @@ impl Default for NativeKnobs {
         Self {
             automatic: true,
             beside_game: BesideGame::default(),
-            play_while_building: false,
+            play_while_building: true,
         }
     }
 }
@@ -1299,6 +1299,8 @@ pub struct Knobs {
     pub boot_context: Option<PathBuf>,
     /// Local user-supplied memory rules file (`--memory-rules` / `fn64.toml`).
     pub memory_rules: Option<PathBuf>,
+    /// True when `--no-memory-rules` was explicitly passed on the CLI.
+    pub no_memory_rules: bool,
     /// Closed mod profile manifest (`--mod-profile` / `fn64.toml`).
     pub mod_profile: Option<PathBuf>,
     /// Internal comparison pin for an approved mod profile receipt (`R`).
@@ -1725,6 +1727,7 @@ impl Default for Knobs {
             shard_root: None,
             boot_context: None,
             memory_rules: None,
+            no_memory_rules: false,
             mod_profile: None,
             approved_mod_receipt: None,
             expected_rom_sha256: None,
@@ -2407,6 +2410,7 @@ impl Knobs {
             shard_root,
             boot_context,
             memory_rules,
+            no_memory_rules: cli.no_memory_rules,
             mod_profile,
             approved_mod_receipt,
             expected_rom_sha256: cli.expected_rom_sha256,
@@ -2814,6 +2818,26 @@ impl Knobs {
             && self.diagnostics.perf_probe.is_none()
             && self.diagnostics.perf_report.is_none()
             && self.diagnostics.sinks == SinkKnobs::default()
+    }
+
+    /// Whether this launch is an interactive desktop player session (attended
+    /// solo play or an online room match) rather than a headless, scripted,
+    /// capture, or diagnostic run.
+    pub fn is_interactive_desktop_play(&self) -> bool {
+        let non_measurement = self.rom.is_some()
+            && !self.demo
+            && self.field_replay.is_none()
+            && self.controller_replay.is_none()
+            && self.debug.record_flight.is_none()
+            && self.debug.replay_flight.is_none()
+            && self.debug.export_video.is_none()
+            && self.diagnostics.input_probe.is_none()
+            && !self.diagnostics.linked_capture_requested()
+            && self.diagnostics.frame_dump.is_none()
+            && self.diagnostics.perf_probe.is_none()
+            && self.diagnostics.perf_report.is_none()
+            && self.diagnostics.sinks == SinkKnobs::default();
+        non_measurement && (self.room_link.is_some() || self.netplay.is_none())
     }
 
     /// Resolve the profile directories (`config/`, `saves/`, `roms/`) honoring
@@ -5451,7 +5475,7 @@ session = "0123456789abcdef0123456789abcdef"
             NativeKnobs {
                 automatic: true,
                 beside_game: BesideGame::Hold,
-                play_while_building: false,
+                play_while_building: true,
             }
         );
         let dir = tempfile::tempdir().unwrap();
@@ -5481,10 +5505,11 @@ session = "0123456789abcdef0123456789abcdef"
             let argv = std::iter::once("fn64").chain(args.iter().copied());
             Knobs::resolve(Cli::parse_from(argv), Some(file), |_| None)
         };
-        // Default: wait-for-native on cold launch.
+        // Default: play immediately while building on cold launch.
         let default = knobs(&[], "");
-        assert!(!default.native.play_while_building);
-        assert!(!default.effective_play_while_building());
+        assert!(default.native.play_while_building);
+        assert!(default.effective_play_while_building());
+        assert!(!knobs(&["--build-first"], "").effective_play_while_building());
 
         // Both kebab-case and snake_case keys deserialize cleanly from fn64.toml.
         for snippet in [

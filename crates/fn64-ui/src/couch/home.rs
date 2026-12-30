@@ -16,8 +16,8 @@ use super::join_modal::{invite_layout, JoinModalState};
 use super::logo::paint_app_mark;
 use super::model::{
     save_label, BuildCenterUi, BuildTrialUi, CouchCommand, CouchGame, CouchHomeSnapshot,
-    EngineMode, HomeTab, LaunchCard, LaunchStage, ModProfilePreviewUi, NativeStatus, PortOccupant,
-    LOCAL_RELAY_URL, PRODUCTION_RELAY_URL,
+    EngineMode, GameSettingsModalState, HomeTab, LaunchCard, LaunchStage, ModProfilePreviewUi,
+    NativeStatus, PortOccupant, SaveChipChoice, LOCAL_RELAY_URL, PRODUCTION_RELAY_URL,
 };
 use super::room::draw_lobby;
 use super::theme::{
@@ -80,6 +80,8 @@ pub(super) struct HomeState {
     pub relay_url: String,
     privacy: RoomPrivacy,
     pub chat_input: String,
+    /// Multiline `.gs` cheat paste buffer for the Home per-game settings panel.
+    pub cheat_input: String,
     /// Inline smart join bar input in the Library hero (`#1272`).
     pub inline_join_input: String,
     /// Last `continue_game_id` automatically applied on initial launch (`#1257`).
@@ -305,7 +307,11 @@ pub(super) fn draw_home(
                 game.title,
                 game.custom_cover,
             );
-            if !online_setup && snapshot.launch.is_none() && snapshot.mod_profile_preview.is_none() {
+            if !online_setup
+                && snapshot.launch.is_none()
+                && snapshot.mod_profile_preview.is_none()
+                && snapshot.game_settings.is_none()
+            {
                 let art = Rect::from_min_max(
                     egui::pos2(screen.left() + screen.width() * 0.27, screen.top()),
                     egui::pos2(screen.right(), screen.top() + screen.height() * 0.75),
@@ -386,6 +392,10 @@ pub(super) fn draw_home(
             }
             if let Some(preview) = &snapshot.mod_profile_preview {
                 draw_mod_profile_preview(ui, preview, commands);
+                return;
+            }
+            if let Some(settings) = &snapshot.game_settings {
+                draw_game_settings_panel(ui, settings, &mut state.cheat_input, commands);
                 return;
             }
             match state.tab {
@@ -497,7 +507,10 @@ fn draw_top_bar(
                 commands.push(CouchCommand::OpenJoinModal);
             }
         }
-        if snapshot.launch.is_some() || snapshot.mod_profile_preview.is_some() {
+        if snapshot.launch.is_some()
+            || snapshot.mod_profile_preview.is_some()
+            || snapshot.game_settings.is_some()
+        {
             return;
         }
         let settings = secondary_button(ui, "Settings");
@@ -636,6 +649,126 @@ fn draw_mod_profile_preview(
     });
 }
 
+fn draw_game_settings_panel(
+    ui: &mut Ui,
+    settings: &GameSettingsModalState<'_>,
+    cheat_input: &mut String,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let game_id = settings.game_id.to_owned();
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Saves & Game Settings - {}", settings.title))
+                    .font(display_font(22.0))
+                    .color(TEXT),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if secondary_button(ui, "Back to Library").clicked() {
+                    commands.push(CouchCommand::CloseGameSettings);
+                }
+            });
+        });
+        if let Some(notice) = settings.notice {
+            ui.add_space(4.0);
+            ui.label(RichText::new(notice).font(ui_regular(12.0)).color(READY));
+        }
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("SAVE FILES")
+                .font(ui_semibold(11.5))
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(settings.save_file_summary)
+                .font(ui_regular(12.5))
+                .color(TEXT_SECONDARY),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if primary_button(ui, "Show Save Files").clicked() {
+                commands.push(CouchCommand::ShowSaveFiles {
+                    id: Some(game_id.clone()),
+                });
+            }
+            if ui
+                .add_enabled_ui(!settings.in_room, |ui| {
+                    secondary_button(ui, "Open In-Game Save States")
+                })
+                .inner
+                .clicked()
+            {
+                commands.push(CouchCommand::BootToSaveManager {
+                    id: game_id.clone(),
+                });
+            }
+        });
+
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new("SAVE CHIP")
+                .font(ui_semibold(11.5))
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(4.0);
+        if let Some(detected) = settings.detected_save_chip.filter(|s| !s.is_empty()) {
+            ui.label(
+                RichText::new(format!("Detected: {detected}"))
+                    .font(ui_regular(12.0))
+                    .color(TEXT_MUTED),
+            );
+        }
+        let has_sha = settings.rom_sha256.is_some();
+        ui.add_enabled_ui(has_sha && !settings.in_room, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for chip in SaveChipChoice::ALL {
+                    let active = settings.save_chip == chip;
+                    if ui.selectable_label(active, chip.label()).clicked() && !active {
+                        commands.push(CouchCommand::SetGameSaveChip {
+                            id: Some(game_id.clone()),
+                            chip,
+                        });
+                    }
+                }
+            });
+        });
+        if !has_sha {
+            ui.label(
+                RichText::new("Launch this game once or let library indexing finish to save a per-game chip override.")
+                    .font(ui_regular(11.5))
+                    .color(TEXT_MUTED),
+            );
+        } else {
+            ui.label(
+                RichText::new("Leave on Auto unless a game cannot save with auto-detection.")
+                    .font(ui_regular(11.5))
+                    .color(TEXT_MUTED),
+            );
+        }
+
+        if !settings.in_room {
+            if let Some(cheats) = settings.cheats {
+                ui.add_space(12.0);
+                super::drawer::draw_offline_cheats_section(
+                    ui,
+                    Some(settings.game_id),
+                    cheats,
+                    cheat_input,
+                    false,
+                    commands,
+                );
+            }
+        }
+    });
+}
+
+fn format_build_elapsed(elapsed: std::time::Duration) -> String {
+    let total_secs = elapsed.as_secs();
+    format!("{}:{:02}", total_secs / 60, total_secs % 60)
+}
+
 fn draw_launch(ui: &mut Ui, launch: &LaunchCard<'_>, commands: &mut Vec<CouchCommand>) {
     let size = (ui.available_width() * 0.058).clamp(28.0, 68.0);
     ui.add_space((ui.available_height() * 0.32).clamp(12.0, 290.0));
@@ -650,11 +783,14 @@ fn draw_launch(ui: &mut Ui, launch: &LaunchCard<'_>, commands: &mut Vec<CouchCom
         );
         ui.add_space(18.0);
         match launch.stage {
-            LaunchStage::Building { step, .. } => {
+            LaunchStage::Building { step, elapsed } => {
                 let status = match step {
-                    NativeStatus::Queued => "Waiting to start…",
-                    NativeStatus::TrialQueued | NativeStatus::Trying => "Checking the game…",
-                    _ => "Preparing your game…",
+                    NativeStatus::Queued => "Waiting to start...",
+                    NativeStatus::Discovering => "Reading the game...",
+                    NativeStatus::Compiling => "Building native version...",
+                    NativeStatus::TrialQueued => "Waiting to check...",
+                    NativeStatus::Trying => "Checking native version...",
+                    _ => "Preparing your game...",
                 };
                 let (track, _) = ui.allocate_exact_size(
                     Vec2::new(ui.available_width().min(360.0), 4.0),
@@ -673,6 +809,11 @@ fn draw_launch(ui: &mut Ui, launch: &LaunchCard<'_>, commands: &mut Vec<CouchCom
                 ui.add_space(12.0);
                 ui.label(RichText::new(status).font(ui_medium(16.0)).color(TEXT));
                 ui.label(
+                    RichText::new(format!("Elapsed {}", format_build_elapsed(elapsed)))
+                        .font(mono_medium(12.5))
+                        .color(TEXT_MUTED),
+                );
+                ui.label(
                     RichText::new(
                         "Play now to skip the wait. Optimizations apply on a later launch.",
                     )
@@ -680,8 +821,8 @@ fn draw_launch(ui: &mut Ui, launch: &LaunchCard<'_>, commands: &mut Vec<CouchCom
                 );
             }
             LaunchStage::Stopped { reason } => {
-                ui.label(RichText::new("Couldn’t finish preparing the game.").color(ALERT));
-                ui.label("You can still play in compatibility mode.");
+                ui.label(RichText::new("Couldn't finish preparing the game.").color(ALERT));
+                ui.label("You can still play with Instant Play.");
                 ui.collapsing("Details", |ui| {
                     ui.label(reason);
                 });
@@ -1209,7 +1350,7 @@ fn draw_build_center(ui: &mut Ui, center: &BuildCenterUi<'_>, commands: &mut Vec
                         .checkbox(
                             &mut play_now,
                             RichText::new(
-                                "Play while building (Dynamic now, native after restart)",
+                                "Play while building (Instant Play now, Native Build after restart)",
                             )
                             .font(ui_regular(12.0))
                             .color(TEXT_MUTED),
@@ -1479,6 +1620,11 @@ fn draw_hero(
                 );
             });
             action(ui, "Manage Saves", CouchCommand::ManageSaves { id: id() });
+            action(
+                ui,
+                "Show Save Files",
+                CouchCommand::ShowSaveFiles { id: Some(id()) },
+            );
             action(
                 ui,
                 if game.favorite {

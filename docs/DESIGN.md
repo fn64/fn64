@@ -1431,10 +1431,10 @@ only proposed.
 exposes a collapsible Native Build Center backed by `AotManager::build_center_report`
 (`aot_manager.rs`, `before_play.rs`, `profile_state.rs`, `cli.rs`, `home.rs`).
 `[native] play-while-building` (also accepting `play_while_building` in
-`fn64.toml`, default `false`) persists an opt-in play-now preference synchronized
+`fn64.toml`, default `true`) persists the play-now preference synchronized
 across windows via `ProfileState`. Precedence is `--no-native` >
 `--no-build-first` > `--build-first` > `[native] play-while-building` > default
-(`false`). The Build Center surfaces the active build/trial queue, per-game
+(`true`). The Build Center surfaces the active build/trial queue, per-game
 `trial.json` outcome, failure reason, Retry and Stop actions, on-disk cache
 footprint under `aot-cache` (computed off the UI thread without following
 symlinks and without auto-deleting private builds), local engine/toolchain

@@ -13,7 +13,7 @@ use gilrs::Button as GamepadButton;
 use winit::keyboard::KeyCode;
 
 use crate::input_map::{
-    InputConfig, N64Button, RightStickConfig, StickDir, StoredControllerPreset,
+    InputConfig, N64Button, PlayerPort, RightStickConfig, StickDir, StoredControllerPreset,
 };
 
 /// Auto-select the recommended curated preset from P1's detected hardware family.
@@ -49,13 +49,17 @@ pub fn classic_six_button_gamepad_map() -> BTreeMap<N64Button, GamepadButton> {
     ])
 }
 
-/// Modern dual-stick layout: right stick drives the four C-buttons via
-/// [`RightStickConfig`], L2/ZL drives Z-trigger, face South/West drive A/B,
-/// bumpers drive L/R, and D-Pad maps 1:1.
+/// Modern dual-stick layout: right stick drives all four C-buttons via
+/// [`RightStickConfig`], the two spare face buttons (`East` and `North`) also
+/// drive `C-Down` and `C-Left` out of the box alongside the right stick,
+/// L2/ZL drives Z-trigger, face South/West drive A/B, bumpers drive L/R, and
+/// D-Pad maps 1:1.
 pub fn modern_dual_stick_gamepad_map() -> BTreeMap<N64Button, GamepadButton> {
     BTreeMap::from([
         (N64Button::A, GamepadButton::South),
         (N64Button::B, GamepadButton::West),
+        (N64Button::CDown, GamepadButton::East),
+        (N64Button::CLeft, GamepadButton::North),
         (N64Button::Start, GamepadButton::Start),
         (N64Button::Z, GamepadButton::LeftTrigger2),
         (N64Button::L, GamepadButton::LeftTrigger),
@@ -114,12 +118,7 @@ pub fn apply_controller_preset(config: &mut InputConfig, preset: ControllerPrese
                 ControllerPreset::ModernDualStick => {
                     profile.gamepad = modern_dual_stick_gamepad_map();
                     profile.gamepad_unbound.clear();
-                    for c_btn in [
-                        N64Button::CUp,
-                        N64Button::CDown,
-                        N64Button::CLeft,
-                        N64Button::CRight,
-                    ] {
+                    for c_btn in [N64Button::CUp, N64Button::CRight] {
                         profile.gamepad_unbound.insert(c_btn);
                     }
                     profile.right_stick = Some(RightStickConfig::default());
@@ -206,18 +205,61 @@ pub fn reset_rom_profile_to_preset(
     config.try_save()
 }
 
-/// Build display binding labels for all 14 N64 buttons in canonical UI order.
-pub fn build_binding_labels(
+/// Apply a controller preset to 0-based `port` (`0..4`). Port 0 updates the
+/// primary global or per-game profile; ports 1..3 update their sparse
+/// `port_gamepads` map without disturbing Port 1.
+pub fn apply_controller_preset_for_port(
+    config: &mut InputConfig,
+    port: usize,
+    preset: ControllerPreset,
+) {
+    if port == 0 {
+        apply_controller_preset(config, preset);
+        return;
+    }
+    let Some(player_port) = PlayerPort::from_zero_based(port) else {
+        return;
+    };
+    match preset {
+        ControllerPreset::ClassicSixButton => {
+            config
+                .port_gamepads
+                .insert(player_port, classic_six_button_gamepad_map());
+        }
+        ControllerPreset::ModernDualStick => {
+            config
+                .port_gamepads
+                .insert(player_port, modern_dual_stick_gamepad_map());
+        }
+        ControllerPreset::Keyboard => {
+            let (kb, stick) = default_keyboard_maps();
+            config.keyboard = kb;
+            config.keyboard_stick = stick;
+        }
+    }
+}
+
+/// Build display binding labels for all 14 N64 buttons on 0-based `port` (`0..4`).
+pub fn build_binding_labels_for_port(
     config: &InputConfig,
+    port: usize,
     prefer_gamepad: bool,
 ) -> [(fn64_ui::N64Button, String); 14] {
     std::array::from_fn(|idx| {
         let button = N64Button::ALL[idx];
         (
             button.to_ui(),
-            config.binding_label_for_button(button, prefer_gamepad),
+            config.binding_label_for_button_on_port(port, button, prefer_gamepad),
         )
     })
+}
+
+/// Build display binding labels for all 14 N64 buttons in canonical UI order.
+pub fn build_binding_labels(
+    config: &InputConfig,
+    prefer_gamepad: bool,
+) -> [(fn64_ui::N64Button, String); 14] {
+    build_binding_labels_for_port(config, 0, prefer_gamepad)
 }
 
 #[cfg(test)]
@@ -278,8 +320,9 @@ mod tests {
         assert_eq!(classic.get(&N64Button::CLeft), Some(&GamepadButton::LeftThumb));
         assert_eq!(classic.get(&N64Button::CRight), Some(&GamepadButton::RightThumb));
 
-        // Switch to ModernDualStick: C-buttons clear from face buttons (right-stick driven),
-        // L2/ZL stays Z-trigger, and unrelated settings remain intact.
+        // Switch to ModernDualStick: C-Up and C-Right remain right-stick driven,
+        // East/North bind C-Down and C-Left alongside the right stick, L2/ZL
+        // stays Z-trigger, and unrelated settings remain intact.
         apply_controller_preset(&mut cfg, ControllerPreset::ModernDualStick);
         assert_eq!(
             cfg.effective_controller_preset(),
@@ -288,8 +331,8 @@ mod tests {
         let modern = cfg.effective_gamepad_map_for_port(0);
         assert_eq!(modern.get(&N64Button::Z), Some(&GamepadButton::LeftTrigger2));
         assert!(!modern.contains_key(&N64Button::CUp));
-        assert!(!modern.contains_key(&N64Button::CDown));
-        assert!(!modern.contains_key(&N64Button::CLeft));
+        assert_eq!(modern.get(&N64Button::CDown), Some(&GamepadButton::East));
+        assert_eq!(modern.get(&N64Button::CLeft), Some(&GamepadButton::North));
         assert!(!modern.contains_key(&N64Button::CRight));
 
         // Corrupt keyboard bindings then apply Keyboard preset: restores clean keyboard layout.

@@ -696,6 +696,20 @@ pub struct InputConfig {
         with = "crate::input_map::option_key_serde"
     )]
     pub screenshot_key: Option<KeyCode>,
+    /// Bindable Push-to-Talk keyboard key for online room voice chat.
+    /// Defaults to `V` when unbound to any N64 control; serializes `None` as `"off"`.
+    #[serde(
+        default = "crate::input_map::default_ptt_key",
+        with = "crate::input_map::option_key_serde"
+    )]
+    pub ptt_key: Option<KeyCode>,
+    /// Optional bindable Push-to-Talk gamepad button for online room voice chat.
+    /// Defaults to `None` (`"off"`).
+    #[serde(
+        default,
+        with = "crate::input_map::option_pad_button_serde"
+    )]
+    pub ptt_gamepad_button: Option<gilrs::Button>,
     /// Sparse per-game controller profiles layered over global settings, keyed
     /// by canonical normalized ROM SHA-256 hex digest.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -743,6 +757,40 @@ pub(crate) fn default_rumble_intensity() -> f32 {
 
 pub(crate) fn default_screenshot_key() -> Option<KeyCode> {
     Some(KeyCode::F12)
+}
+
+pub(crate) fn default_ptt_key() -> Option<KeyCode> {
+    Some(KeyCode::KeyV)
+}
+
+/// Custom serde for `Option<gilrs::Button>` so `None` persists as `"off"` in TOML.
+pub(crate) mod option_pad_button_serde {
+    use gilrs::Button;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        value: &Option<Button>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(button) => serde::Serialize::serialize(button, serializer),
+            None => serializer.serialize_str("off"),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Button>, D::Error> {
+        use serde::de::IntoDeserializer;
+        let raw = String::deserialize(deserializer)?;
+        if raw.is_empty()
+            || raw.eq_ignore_ascii_case("off")
+            || raw.eq_ignore_ascii_case("disabled")
+        {
+            return Ok(None);
+        }
+        Button::deserialize(raw.into_deserializer()).map(Some)
+    }
 }
 
 /// Custom serde for `Option<KeyCode>` so `None` persists as `"off"` in TOML
@@ -854,6 +902,8 @@ impl Default for InputConfig {
             mouse_routing: MouseRoutingConfig::default(),
             fast_forward_key: FastForwardKey::default(),
             screenshot_key: default_screenshot_key(),
+            ptt_key: default_ptt_key(),
+            ptt_gamepad_button: None,
             game_profiles: BTreeMap::new(),
             active_game_id: None,
             persist: true,
@@ -1440,6 +1490,62 @@ impl InputConfig {
         conflict
     }
 
+    /// Effective Push-to-Talk keyboard key, suppressed when the key is bound
+    /// to an N64 control or reserved shell hotkey.
+    pub fn effective_ptt_key(&self) -> Option<KeyCode> {
+        self.ptt_key.filter(|&code| shortcut_unbound(self, code))
+    }
+
+    pub fn ptt_key_label(&self) -> String {
+        self.effective_ptt_key()
+            .map(format_key_code_label)
+            .unwrap_or_else(|| "Off".to_owned())
+    }
+
+    pub fn ptt_gamepad_label(&self) -> &'static str {
+        self.ptt_gamepad_button
+            .map(format_pad_button_label)
+            .unwrap_or("Off")
+    }
+
+    /// Bind a gamepad button for 0-based port `port in 0..4`. Port 0 delegates
+    /// to [`Self::bind_pad`]; ports 1..3 store sparse per-port overrides in
+    /// [`Self::port_gamepads`].
+    pub fn bind_pad_for_port(&mut self, port: usize, target: N64Button, button: gilrs::Button) {
+        if port == 0 {
+            self.bind_pad(target, button);
+            return;
+        }
+        let Some(player_port) = PlayerPort::from_zero_based(port) else {
+            return;
+        };
+        let base = self.gamepad.clone();
+        let map = self.port_gamepads.entry(player_port).or_insert(base);
+        map.retain(|_, &mut b| b != button);
+        map.insert(target, button);
+    }
+
+    /// Interactive gamepad remap with conflict swapping for 0-based port `0..4`.
+    pub fn remap_pad_swap_for_port(
+        &mut self,
+        port: usize,
+        target: N64Button,
+        new_button: gilrs::Button,
+    ) -> Option<N64Button> {
+        let effective = self.effective_gamepad_map_for_port(port).into_owned();
+        let prev_button = effective.get(&target).copied();
+        let conflict = effective
+            .iter()
+            .find_map(|(&btn, &pad)| (btn != target && pad == new_button).then_some(btn));
+        self.bind_pad_for_port(port, target, new_button);
+        if let (Some(other), Some(old)) = (conflict, prev_button) {
+            if old != new_button {
+                self.bind_pad_for_port(port, other, old);
+            }
+        }
+        conflict
+    }
+
     /// Interactive gamepad remap with conflict swapping: if `new_button` is
     /// already bound to another N64 button, that button receives `target`'s
     /// previous gamepad button instead of becoming silently unbound. Returns
@@ -1449,18 +1555,7 @@ impl InputConfig {
         target: N64Button,
         new_button: gilrs::Button,
     ) -> Option<N64Button> {
-        let effective = self.effective_gamepad_map_for_port(0).into_owned();
-        let prev_button = effective.get(&target).copied();
-        let conflict = effective
-            .iter()
-            .find_map(|(&btn, &pad)| (btn != target && pad == new_button).then_some(btn));
-        self.bind_pad(target, new_button);
-        if let (Some(other), Some(old)) = (conflict, prev_button) {
-            if old != new_button {
-                self.bind_pad(other, old);
-            }
-        }
-        conflict
+        self.remap_pad_swap_for_port(0, target, new_button)
     }
 
     /// Activate `rom_sha256` and return its persisted per-game profile if one exists.
@@ -1478,11 +1573,16 @@ impl InputConfig {
         self.try_save()
     }
 
-    /// Short ASCII display label for `button`'s active binding in the
-    /// Controllers & Paks studio panel.
-    pub fn binding_label_for_button(&self, button: N64Button, prefer_gamepad: bool) -> String {
-        if prefer_gamepad {
-            if let Some(&pad) = self.effective_gamepad_map_for_port(0).get(&button) {
+    /// Short ASCII display label for `button`'s active binding on 0-based `port`
+    /// (`0..4`) in the Controllers & Paks studio panel.
+    pub fn binding_label_for_button_on_port(
+        &self,
+        port: usize,
+        button: N64Button,
+        prefer_gamepad: bool,
+    ) -> String {
+        if prefer_gamepad || port > 0 {
+            if let Some(&pad) = self.effective_gamepad_map_for_port(port).get(&button) {
                 return format_pad_button_label(pad).to_owned();
             }
             return match button {
@@ -1497,6 +1597,12 @@ impl InputConfig {
             .get(&button)
             .map(|&code| format_key_code_label(code))
             .unwrap_or_else(|| "--".to_owned())
+    }
+
+    /// Short ASCII display label for `button`'s active binding in the
+    /// Controllers & Paks studio panel.
+    pub fn binding_label_for_button(&self, button: N64Button, prefer_gamepad: bool) -> String {
+        self.binding_label_for_button_on_port(0, button, prefer_gamepad)
     }
 
     /// Restore shipped defaults cleanly without destroying unrelated ROMs'
@@ -2496,5 +2602,70 @@ mod tests {
         assert!((reloaded.effective_rumble_intensity() - 0.4).abs() < 1e-6);
         // Rebindable screenshot_key remains untouched.
         assert_eq!(reloaded.effective_screenshot_key(), Some(KeyCode::F12));
+    }
+
+    #[test]
+    fn ptt_key_and_gamepad_button_roundtrip_and_respect_n64_conflicts() {
+        let mut cfg = InputConfig::default();
+        assert_eq!(cfg.ptt_key, Some(KeyCode::KeyV));
+        assert_eq!(cfg.effective_ptt_key(), Some(KeyCode::KeyV));
+        assert_eq!(cfg.ptt_gamepad_button, None);
+
+        // Binding KeyV to an N64 button suppresses the default PTT shortcut cleanly.
+        cfg.bind_key(BindTarget::Button(N64Button::A), KeyCode::KeyV);
+        assert_eq!(cfg.effective_ptt_key(), None);
+        cfg.unbind_key(BindTarget::Button(N64Button::A));
+        assert_eq!(cfg.effective_ptt_key(), Some(KeyCode::KeyV));
+
+        // Explicit rebind + gamepad PTT button round-trips through TOML, and "off" disables it.
+        cfg.ptt_key = Some(KeyCode::KeyB);
+        cfg.ptt_gamepad_button = Some(gilrs::Button::RightThumb);
+        let text = toml::to_string_pretty(&cfg).expect("serialize ptt bindings");
+        let reloaded: InputConfig = toml::from_str(&text).expect("deserialize ptt bindings");
+        assert_eq!(reloaded.effective_ptt_key(), Some(KeyCode::KeyB));
+        assert_eq!(
+            reloaded.ptt_gamepad_button,
+            Some(gilrs::Button::RightThumb)
+        );
+
+        cfg.ptt_key = None;
+        cfg.ptt_gamepad_button = None;
+        let disabled_text = toml::to_string_pretty(&cfg).expect("serialize disabled ptt");
+        assert!(disabled_text.contains("ptt_key = \"off\""), "{disabled_text}");
+        let disabled: InputConfig = toml::from_str(&disabled_text).expect("deserialize disabled ptt");
+        assert_eq!(disabled.effective_ptt_key(), None);
+        assert_eq!(disabled.ptt_gamepad_button, None);
+    }
+
+    #[test]
+    fn port_2_to_4_gamepad_remapping_isolates_overrides_from_port_1() {
+        let mut cfg = InputConfig::default();
+        cfg.persist = false;
+        assert_eq!(
+            cfg.effective_gamepad_map_for_port(0).get(&N64Button::A),
+            Some(&gilrs::Button::South)
+        );
+
+        // Remapping port 2 (index 1) must not alter port 1 or port 3.
+        assert_eq!(
+            cfg.remap_pad_swap_for_port(1, N64Button::A, gilrs::Button::West),
+            Some(N64Button::B)
+        );
+        assert_eq!(
+            cfg.effective_gamepad_map_for_port(1).get(&N64Button::A),
+            Some(&gilrs::Button::West)
+        );
+        assert_eq!(
+            cfg.effective_gamepad_map_for_port(1).get(&N64Button::B),
+            Some(&gilrs::Button::South)
+        );
+        assert_eq!(
+            cfg.effective_gamepad_map_for_port(0).get(&N64Button::A),
+            Some(&gilrs::Button::South)
+        );
+        assert_eq!(
+            cfg.effective_gamepad_map_for_port(2).get(&N64Button::A),
+            Some(&gilrs::Button::South)
+        );
     }
 }

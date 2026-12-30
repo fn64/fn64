@@ -492,6 +492,234 @@ fn parse_u16_toml(
     })
 }
 
+/// One labeled GameShark cheat entry in a per-ROM offline rules file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheatEntry {
+    pub label: String,
+    pub enabled: bool,
+    pub lines: Vec<String>,
+}
+
+/// Per-ROM offline GameShark cheats collection stored as a standard `.gs` file
+/// (`<data_dir>/fn64/cheats/<rom_sha256>.gs`). Disabled entries are persisted as
+/// `# [disabled] [Label]` + `# <code>` comments so the file remains directly
+/// parseable by [`load_memory_rules_file`] without modifying the base ROM.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GameSharkCheatSheet {
+    pub entries: Vec<CheatEntry>,
+}
+
+const DISABLED_HEADER_PREFIX: &str = "# [disabled] [";
+
+impl GameSharkCheatSheet {
+    pub fn load_from_file(path: &Path) -> std::io::Result<Self> {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(err),
+        };
+        Ok(Self::parse_sheet(&raw))
+    }
+
+    pub fn parse_sheet(raw: &str) -> Self {
+        let mut entries: Vec<CheatEntry> = Vec::new();
+        let mut current: Option<CheatEntry> = None;
+        let mut unnamed_idx: usize = 0;
+
+        let flush = |current: &mut Option<CheatEntry>, out: &mut Vec<CheatEntry>| {
+            if let Some(entry) = current.take() {
+                if !entry.lines.is_empty() {
+                    out.push(entry);
+                }
+            }
+        };
+
+        for raw_line in raw.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix(DISABLED_HEADER_PREFIX) {
+                if let Some(label) = rest.strip_suffix(']') {
+                    flush(&mut current, &mut entries);
+                    current = Some(CheatEntry {
+                        label: label.trim().to_owned(),
+                        enabled: false,
+                        lines: Vec::new(),
+                    });
+                    continue;
+                }
+            }
+            if let Some(rest) = trimmed.strip_prefix('[') {
+                if let Some(label) = rest.strip_suffix(']') {
+                    flush(&mut current, &mut entries);
+                    let label = label.trim();
+                    let label = if label.is_empty() {
+                        unnamed_idx += 1;
+                        format!("Code {unnamed_idx}")
+                    } else {
+                        label.to_owned()
+                    };
+                    current = Some(CheatEntry {
+                        label,
+                        enabled: true,
+                        lines: Vec::new(),
+                    });
+                    continue;
+                }
+            }
+            if let Some(commented) = trimmed.strip_prefix('#') {
+                if let Some(entry) = current.as_mut().filter(|e| !e.enabled) {
+                    let code_line = commented.trim();
+                    if is_gameshark_pair_line(code_line) {
+                        entry.lines.push(code_line.to_owned());
+                    }
+                }
+                continue;
+            }
+            if is_gameshark_pair_line(trimmed) {
+                let entry = current.get_or_insert_with(|| {
+                    unnamed_idx += 1;
+                    CheatEntry {
+                        label: format!("Code {unnamed_idx}"),
+                        enabled: true,
+                        lines: Vec::new(),
+                    }
+                });
+                entry.lines.push(trimmed.to_owned());
+            }
+        }
+        flush(&mut current, &mut entries);
+        Self { entries }
+    }
+
+    /// Validate `source` through `parse_gameshark_rules` (failing closed on any
+    /// invalid opcode, malformed line, or non-RDRAM address) and merge all
+    /// labeled blocks into this sheet. Returns the number of added/updated rules.
+    pub fn add_block(&mut self, source: &str) -> Result<usize, MemoryRuleError> {
+        let parsed = parse_gameshark_rules("offline-cheats", "Offline Cheats", source)?;
+        if parsed.rules().is_empty() {
+            return Err(MemoryRuleError::MalformedCodeLine {
+                line: 1,
+                detail: "no valid GameShark code lines found".to_owned(),
+            });
+        }
+        let added_sheet = Self::parse_sheet(source);
+        let mut count = 0usize;
+        for incoming in added_sheet.entries {
+            if let Some(existing) = self
+                .entries
+                .iter_mut()
+                .find(|entry| entry.label.eq_ignore_ascii_case(&incoming.label))
+            {
+                existing.lines = incoming.lines;
+                existing.enabled = true;
+            } else {
+                self.entries.push(incoming);
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    pub fn set_enabled(&mut self, label: &str, enabled: bool) -> bool {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.label == label) {
+            if entry.enabled != enabled {
+                entry.enabled = enabled;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn remove(&mut self, label: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| e.label != label);
+        self.entries.len() != before
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn has_enabled_rules(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.enabled && !entry.lines.is_empty())
+    }
+
+    pub fn to_gs_text(&self) -> String {
+        let mut out = String::new();
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            if entry.enabled {
+                out.push('[');
+                out.push_str(&entry.label);
+                out.push_str("]\n");
+                for line in &entry.lines {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            } else {
+                out.push_str(DISABLED_HEADER_PREFIX);
+                out.push_str(&entry.label);
+                out.push_str("]\n");
+                for line in &entry.lines {
+                    out.push_str("# ");
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        }
+        out
+    }
+
+    pub fn save_to_file(&self, path: &Path) -> std::io::Result<()> {
+        if self.entries.is_empty() {
+            match std::fs::remove_file(path) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(err),
+            }
+        }
+        crate::save_file::write_atomic(path, self.to_gs_text().as_bytes())
+    }
+}
+
+fn is_gameshark_pair_line(line: &str) -> bool {
+    let mut parts = line.split_whitespace();
+    let Some(a) = parts.next() else {
+        return false;
+    };
+    let Some(b) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none()
+        && a.len() == 8
+        && a.bytes().all(|c| c.is_ascii_hexdigit())
+        && b.len() == 4
+        && b.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Load a per-ROM offline cheats `.gs` file when it exists and contains at
+/// least one enabled rule. Returns `Ok(None)` when absent or all entries are
+/// toggled off.
+pub fn load_active_offline_cheats(
+    path: &Path,
+) -> Result<Option<MemoryRuleGroup>, MemoryRulesFileError> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let group = load_memory_rules_file(path)?;
+    if group.rules().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(group))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,5 +842,53 @@ value = 1
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn gameshark_cheat_sheet_persists_toggles_and_fails_closed_on_invalid_opcodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("offline.gs");
+
+        let mut sheet = GameSharkCheatSheet::load_from_file(&path).unwrap();
+        assert!(sheet.entries.is_empty());
+
+        // Reject unsupported opcode before mutating the sheet.
+        let err = sheet.add_block("[Bad]\n88100000 0001\n").unwrap_err();
+        assert!(matches!(err, MemoryRuleError::UnsupportedOpcode { opcode: 0x88, .. }));
+        assert!(sheet.entries.is_empty());
+
+        // Add two labeled blocks and persist.
+        let added = sheet
+            .add_block("[Infinite Lives]\n80100000 0063\n\n[High Score]\n81100010 270F\n")
+            .expect("valid GameShark blocks");
+        assert_eq!(added, 2);
+        sheet.save_to_file(&path).unwrap();
+
+        let active = load_active_offline_cheats(&path)
+            .expect("load active offline cheats")
+            .expect("both enabled");
+        assert_eq!(active.rules().len(), 2);
+
+        // Toggle off one entry: file comments out that block and keeps the other active.
+        assert!(sheet.set_enabled("Infinite Lives", false));
+        sheet.save_to_file(&path).unwrap();
+        let reloaded = GameSharkCheatSheet::load_from_file(&path).unwrap();
+        assert_eq!(reloaded.entries.len(), 2);
+        assert!(!reloaded.entries[0].enabled);
+        assert!(reloaded.entries[1].enabled);
+        let active_one = load_active_offline_cheats(&path)
+            .expect("load after toggle")
+            .expect("one rule still enabled");
+        assert_eq!(active_one.rules().len(), 1);
+
+        // Toggle off remaining rule: load_active_offline_cheats returns Ok(None).
+        assert!(sheet.set_enabled("High Score", false));
+        sheet.save_to_file(&path).unwrap();
+        assert!(load_active_offline_cheats(&path).unwrap().is_none());
+
+        // Clearing removes the file cleanly.
+        sheet.clear();
+        sheet.save_to_file(&path).unwrap();
+        assert!(!path.exists());
     }
 }

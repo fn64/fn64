@@ -303,6 +303,7 @@ pub(super) fn draw_look_presets(
         &[
             (VisualPreset::Original, "Original", true, None),
             (VisualPreset::CrispHd, "Crisp HD", true, None),
+            (VisualPreset::Remaster, "Remaster", true, None),
             (
                 VisualPreset::Crt,
                 "Studio CRT",
@@ -328,6 +329,8 @@ pub(super) fn effective_enhancements<'a>(snapshot: &GameSnapshot<'a>) -> Enhance
 fn inferred_visual_preset(snapshot: &GameSnapshot<'_>, enh: &EnhancementsState<'_>) -> VisualPreset {
     if enh.studio_monitor_crt || snapshot.visuals.filter == ViewFilter::StudioMonitorCrt {
         VisualPreset::Crt
+    } else if enh.remaster_lighting {
+        VisualPreset::Remaster
     } else if snapshot.visuals.resolution != InternalResolution::Original {
         VisualPreset::CrispHd
     } else {

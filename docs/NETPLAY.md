@@ -915,7 +915,11 @@ room voice without redeploying):
   Push-to-Talk, the room supervisor immediately releases Push-to-Talk so the mic cannot stay stuck
   open. Per-peer mute, per-peer volume (`0%..=200%`), on-demand input device refresh/selection, and
   live speaking indicators are available in the Multiplayer lobby. The in-game Couch Drawer
-  routes voice and per-peer controls over `RoomLink`. Change input devices in the lobby.
+  routes voice and per-peer controls over `RoomLink`. Players can also bind a Push-to-Talk
+  keyboard key (default `V` when unbound to game controls) and/or gamepad button in
+  **Controllers & Paks** or **Online Room** (persisted as `ptt_key` and `ptt_gamepad_button`
+  in `input.toml`) to talk mid-match without opening the drawer; losing window focus releases
+  Push-to-Talk immediately. Change input devices in the lobby.
 - **Zero simulation coupling:** Voice capture, per-peer jitter buffering (2-frame / 40 ms prime,
   6-frame drop-oldest burst cap, smooth fade-to-silence concealment), mixing, and its dedicated
   `cpal` playback stream run off the guest emulation/lockstep thread and separate from the game

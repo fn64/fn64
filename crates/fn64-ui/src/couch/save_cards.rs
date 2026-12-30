@@ -7,7 +7,7 @@ use egui::{
 
 use super::focus::{FocusZone, FocusZoneId};
 use super::glyphs::{draw_footer_hint_bar, UiAction, UiActionHint};
-use super::model::{CouchCommand, GameSnapshot, InputGlyphSet, StateSlot};
+use super::model::{CouchCommand, GameSnapshot, InputGlyphSet, SaveChipChoice, StateSlot};
 use super::save_model::{
     AutoSaveCard, SaveManagerView, SaveStateBindings, SaveStates, SaveStatesAvailability,
     SlotCardState, ThumbnailImage, UndoBanner, THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH,
@@ -19,6 +19,7 @@ use super::theme::{
 use super::widgets::{card_frame, primary_button, secondary_button, status_dot};
 
 const DEFAULT_UNAVAILABLE_REASON: &str = "Save states are not available in this session.";
+pub(super) const OLDER_STATE_NOTE: &str = "Made with an older fn64. Your in-game save is safe.";
 
 #[derive(Default)]
 pub(super) struct SaveCardsState {
@@ -327,6 +328,14 @@ pub(super) fn draw_quick_save_strip(
         }
     });
 
+    if let SlotCardState::Filled { loadable: false, .. } = active_card {
+        ui.label(
+            RichText::new(OLDER_STATE_NOTE)
+                .font(ui_regular(11.0))
+                .color(BUILDING),
+        );
+    }
+
     if let Some(note) = states.bindings.note {
         ui.label(
             RichText::new(note)
@@ -444,6 +453,7 @@ pub(super) fn draw_active_save_summary(
                             SlotCardState::Filled {
                                 relative_time,
                                 absolute_time,
+                                loadable,
                                 ..
                             } => {
                                 ui.label(
@@ -452,6 +462,13 @@ pub(super) fn draw_active_save_summary(
                                         .color(TEXT),
                                 )
                                 .on_hover_text(absolute_time);
+                                if !loadable {
+                                    ui.label(
+                                        RichText::new(OLDER_STATE_NOTE)
+                                            .font(ui_regular(11.0))
+                                            .color(BUILDING),
+                                    );
+                                }
                             }
                             SlotCardState::Loading { status, .. } => {
                                 ui.label(
@@ -598,6 +615,11 @@ pub(super) fn draw_saves_tab_with_focus(
         );
         ui.add_space(8.0);
     }
+    let show_files = secondary_button(ui, "Show Save Files");
+    zone.register(show_files.id);
+    if show_files.clicked() {
+        commands.push(CouchCommand::ShowSaveFiles { id: None });
+    }
 }
 
 /// Render the full Save States drawer panel: pinned amber `AUTO-SAVE` card +
@@ -614,6 +636,85 @@ pub(crate) fn draw_saves_manager_from_snapshot(
 ) {
     let view = SaveManagerView::from_game_snapshot(snapshot);
     draw_saves_manager(ui, &view, state, zone, commands);
+    ui.add_space(8.0);
+    let show_files = secondary_button(ui, "Show Save Files");
+    zone.register(show_files.id);
+    if show_files.clicked() {
+        commands.push(CouchCommand::ShowSaveFiles { id: None });
+    }
+    if let Some(current_chip) = snapshot.save_chip_choice {
+        ui.add_space(10.0);
+        draw_save_chip_picker(
+            ui,
+            current_chip,
+            snapshot.save_chip,
+            snapshot.save_chip_restart_required,
+            snapshot.in_match,
+            zone,
+            commands,
+        );
+    }
+}
+
+fn draw_save_chip_picker(
+    ui: &mut Ui,
+    current: SaveChipChoice,
+    detected: Option<&str>,
+    restart_required: bool,
+    locked_in_match: bool,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) {
+    ui.label(
+        RichText::new("SAVE CHIP")
+            .font(ui_semibold(11.0))
+            .color(TEXT_MUTED),
+    );
+    ui.add_space(4.0);
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if let Some(active) = detected.filter(|s| !s.is_empty()) {
+            ui.label(
+                RichText::new(format!("Active: {active}"))
+                    .font(ui_regular(11.5))
+                    .color(TEXT_MUTED),
+            );
+        }
+        let combo = ui.add_enabled_ui(!locked_in_match, |ui| {
+            egui::ComboBox::from_id_salt("fn64-drawer-save-chip")
+                .selected_text(current.label())
+                .show_ui(ui, |ui| {
+                    for chip in SaveChipChoice::ALL {
+                        if ui.selectable_label(chip == current, chip.label()).clicked()
+                            && chip != current
+                        {
+                            commands.push(CouchCommand::SetGameSaveChip { id: None, chip });
+                        }
+                    }
+                })
+        });
+        zone.register_enabled(combo.inner.response.id, !locked_in_match);
+        if locked_in_match {
+            ui.label(
+                RichText::new("Leave the online match to change the save chip.")
+                    .font(ui_regular(11.0))
+                    .color(TEXT_MUTED),
+            );
+        } else if restart_required {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Restart required for the new save chip to take effect.")
+                        .font(ui_regular(11.5))
+                        .color(BUILDING),
+                );
+                let restart = secondary_button(ui, "Restart Now");
+                zone.register(restart.id);
+                if restart.clicked() {
+                    commands.push(CouchCommand::RestartForAccessory);
+                }
+            });
+        }
+    });
 }
 
 #[allow(dead_code)]
@@ -823,6 +924,7 @@ fn draw_pinned_auto_save_card(
                                 relative_time,
                                 absolute_time,
                                 play_time,
+                                loadable,
                                 ..
                             } => {
                                 let meta = match play_time {
@@ -835,6 +937,13 @@ fn draw_pinned_auto_save_card(
                                         .color(TEXT_SECONDARY),
                                 )
                                 .on_hover_text(absolute_time);
+                                if !loadable {
+                                    ui.label(
+                                        RichText::new(OLDER_STATE_NOTE)
+                                            .font(ui_regular(11.0))
+                                            .color(BUILDING),
+                                    );
+                                }
                             }
                             SlotCardState::Loading { status, .. } => {
                                 ui.horizontal(|ui| {
@@ -1250,6 +1359,13 @@ fn draw_slot_card(
                                         RichText::new(format!("Play {pt}"))
                                             .font(mono_medium(11.5))
                                             .color(TEXT_MUTED),
+                                    );
+                                }
+                                if !loadable {
+                                    ui.label(
+                                        RichText::new(OLDER_STATE_NOTE)
+                                            .font(ui_regular(11.5))
+                                            .color(BUILDING),
                                     );
                                 }
                                 let primary = if loadable {

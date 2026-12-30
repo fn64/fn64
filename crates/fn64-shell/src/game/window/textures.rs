@@ -1144,12 +1144,9 @@ fn stage_dropped_path(
     }
 }
 
+#[cfg(test)]
 fn open_folder(path: &Path, opener: &mut Command) -> Result<Child, String> {
-    std::fs::create_dir_all(path).map_err(|err| format!("Cannot create folder. {err}"))?;
-    opener
-        .arg(path)
-        .spawn()
-        .map_err(|_| "Cannot open this folder. Use Copy Path to open it manually.".into())
+    crate::save_file::open_folder_with_command(path, opener)
 }
 
 #[cfg(target_os = "macos")]
@@ -1299,14 +1296,7 @@ fn run(
 ) -> (WorkerOutcome, Option<Child>) {
     match action {
         TextureAction::OpenFolder => {
-            let opener = if cfg!(target_os = "macos") {
-                "/usr/bin/open"
-            } else if cfg!(windows) {
-                "explorer.exe"
-            } else {
-                "xdg-open"
-            };
-            match open_folder(&active_path, &mut Command::new(opener)) {
+            match crate::save_file::open_folder_in_os(&active_path) {
                 Ok(child) => (
                     WorkerOutcome::Message {
                         message: "Folder opener started.".into(),

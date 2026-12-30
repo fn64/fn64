@@ -510,9 +510,11 @@ pub fn shortcut_unbound(config: &InputConfig, code: KeyCode) -> bool {
     config.button_for_key(code).is_none() && config.stick_axis(code).is_none()
 }
 
+/// Dedicated Instant Replay clip shortcut (`F10`), kept strictly separate from
+/// `F9` Load State so enabling Instant Replay never hijacks save-state loads.
 pub fn replay_shortcut_available(config: &InputConfig, overlay_open: bool, code: KeyCode) -> bool {
     !overlay_open
-        && matches!(code, KeyCode::F9 | KeyCode::F10)
+        && code == KeyCode::F10
         && shortcut_unbound(config, code)
         && config.effective_screenshot_key() != Some(code)
 }
@@ -1567,17 +1569,19 @@ mod tests {
     #[test]
     fn instant_replay_shortcut_respects_bindings_and_open_overlay() {
         let unid = PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified);
-        for (named, code) in [(NamedKey::F9, KeyCode::F9), (NamedKey::F10, KeyCode::F10)] {
-            assert_eq!(resolve_shell_key(unid, &Key::Named(named)), Some(code));
-            let mut config = InputConfig::default();
-            assert!(replay_shortcut_available(&config, false, code));
-            assert!(!replay_shortcut_available(&config, true, code));
-            config.screenshot_key = Some(code);
-            assert!(!replay_shortcut_available(&config, false, code));
-            config.screenshot_key = None;
-            config.bind_key(BindTarget::Button(N64Button::A), code);
-            assert!(!replay_shortcut_available(&config, false, code));
-        }
+        assert_eq!(resolve_shell_key(unid, &Key::Named(NamedKey::F9)), Some(KeyCode::F9));
+        assert_eq!(resolve_shell_key(unid, &Key::Named(NamedKey::F10)), Some(KeyCode::F10));
+        let mut config = InputConfig::default();
+        // F9 is reserved for Load State and must never collide with Instant Replay.
+        assert!(!replay_shortcut_available(&config, false, KeyCode::F9));
+        // F10 is the dedicated Instant Replay shortcut.
+        assert!(replay_shortcut_available(&config, false, KeyCode::F10));
+        assert!(!replay_shortcut_available(&config, true, KeyCode::F10));
+        config.screenshot_key = Some(KeyCode::F10);
+        assert!(!replay_shortcut_available(&config, false, KeyCode::F10));
+        config.screenshot_key = None;
+        config.bind_key(BindTarget::Button(N64Button::A), KeyCode::F10);
+        assert!(!replay_shortcut_available(&config, false, KeyCode::F10));
     }
 
     #[test]

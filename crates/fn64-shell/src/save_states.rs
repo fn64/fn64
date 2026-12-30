@@ -454,6 +454,17 @@ impl SaveStateBoard {
     }
 }
 
+pub(crate) const OLDER_FN64_STATE_NOTE: &str =
+    "Made with an older fn64. Your in-game save is safe.";
+
+pub(crate) fn player_blocker_reason(raw: &str) -> String {
+    if raw.contains("catalog lane") {
+        "Save states are not available for this build mode. Your in-game save is safe.".to_owned()
+    } else {
+        format!("Save states are not available: {raw}.")
+    }
+}
+
 pub fn slot_name(slot: StateSlot) -> String {
     format!("Slot {}", slot.label())
 }
@@ -862,11 +873,11 @@ mod session {
                 Ok(captured) => captured,
                 Err(error) => {
                     if let SaveStateError::Unsupported(reason) = error {
-                        self.board
-                            .set_unavailable(format!("Save states are not available: {reason}."));
+                        self.board.set_unavailable(player_blocker_reason(reason));
                     }
+                    let msg = player_slot_error(&error);
                     self.board
-                        .post(format!("Couldn't auto-save: {error}"), true);
+                        .post(format!("Couldn't auto-save: {msg}"), true);
                     return false;
                 }
             };
@@ -1025,8 +1036,9 @@ mod session {
                             self.board.set_auto_save(Some(info));
                         }
                     }
+                    let msg = player_slot_error(error.as_ref());
                     self.board
-                        .post(format!("Couldn't load Auto-Save: {error}"), true);
+                        .post(format!("Couldn't load Auto-Save: {msg}"), true);
                 }
             }
             loaded.is_ok()
@@ -1067,8 +1079,7 @@ mod session {
         /// unsupported peripheral) directly in the drawer.
         pub fn check_runtime_availability(&self) {
             if let Some(SaveBlocker::Unsupported(reason)) = fn64_abi::save_state::blocker() {
-                self.board
-                    .set_unavailable(format!("Save states are not available: {reason}."));
+                self.board.set_unavailable(player_blocker_reason(reason));
             }
         }
 
@@ -1108,10 +1119,10 @@ mod session {
                 Err(error) => {
                     self.board.set_pending_slot(None);
                     if let SaveStateError::Unsupported(reason) = error {
-                        self.board
-                            .set_unavailable(format!("Save states are not available: {reason}."));
+                        self.board.set_unavailable(player_blocker_reason(reason));
                     }
-                    self.report_failed("save", slot, &error);
+                    let msg = player_slot_error(&error);
+                    self.report_failed("save", slot, &msg);
                 }
             }
         }
@@ -1164,7 +1175,8 @@ mod session {
                     if is_unloadable_slot_error(error.as_ref()) {
                         self.board.set_slot_loadable(slot, false);
                     }
-                    self.report_failed("load", slot, error.as_ref());
+                    let msg = player_slot_error(error.as_ref());
+                    self.report_failed("load", slot, &msg);
                 }
             }
             loaded.is_ok()
@@ -1202,8 +1214,9 @@ mod session {
                 Err(error) => {
                     self.board
                         .set_history_depths(self.undo.len(), self.undo.redo_len());
+                    let msg = player_slot_error(error.as_ref());
                     self.board
-                        .post(format!("Couldn't {verb} load: {error}"), true);
+                        .post(format!("Couldn't {verb} load: {msg}"), true);
                     return false;
                 }
             };
@@ -1572,6 +1585,44 @@ mod session {
             Ok(_) => Err(io::Error::other("the cartridge save file differs")),
             Err(error) => Err(error),
         }
+    }
+
+    fn player_slot_error(error: &(dyn Error + 'static)) -> String {
+        if let Some(file_err) = error.downcast_ref::<StateFileError>() {
+            if matches!(file_err, StateFileError::OtherFormat { .. }) {
+                return OLDER_FN64_STATE_NOTE.to_owned();
+            }
+        }
+        if let Some(state_err) = error.downcast_ref::<SaveStateError>() {
+            match state_err {
+                SaveStateError::Incompatible(detail)
+                    if detail.contains("format") || detail.contains("version") =>
+                {
+                    return OLDER_FN64_STATE_NOTE.to_owned();
+                }
+                SaveStateError::Unsupported(raw) if raw.contains("catalog lane") => {
+                    return player_blocker_reason(raw);
+                }
+                _ => {}
+            }
+        }
+        if let Some(undo_err) =
+            error.downcast_ref::<fn64_session::save_states::UndoLoadError<io::Error>>()
+        {
+            if let fn64_session::save_states::UndoLoadError::Restore(
+                SaveStateError::Incompatible(detail),
+            ) = undo_err
+            {
+                if detail.contains("format") || detail.contains("version") {
+                    return OLDER_FN64_STATE_NOTE.to_owned();
+                }
+            }
+        }
+        let text = error.to_string();
+        if text.contains("catalog lane") {
+            return player_blocker_reason(&text);
+        }
+        text
     }
 
     fn is_unloadable_slot_error(error: &(dyn Error + 'static)) -> bool {
@@ -2798,5 +2849,16 @@ mod tests {
         assert!(board.try_begin_transition(None));
         assert!(!board.try_begin_transition(Some(StateSlot::One)));
         board.finish_transition();
+    }
+
+    #[test]
+    fn catalog_lane_blocker_is_translated_to_player_friendly_message() {
+        let translated = player_blocker_reason("this program does not run in the catalog lane");
+        assert!(!translated.contains("catalog lane"), "{translated}");
+        assert!(translated.contains("Your in-game save is safe."), "{translated}");
+        assert_eq!(
+            OLDER_FN64_STATE_NOTE,
+            "Made with an older fn64. Your in-game save is safe."
+        );
     }
 }

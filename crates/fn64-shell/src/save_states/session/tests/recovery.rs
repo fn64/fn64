@@ -934,12 +934,9 @@ fn entries_from_another_version_are_kept_explained_and_passed_over() {
         assert!(!snap.slots[0].as_ref().expect("slot 1").loadable);
         assert!(!states.load(StateSlot::One, None));
         let notice = notices(&states).pop().expect("notice");
-        assert!(
-            notice
-                .text
-                .starts_with("Couldn't load Slot 1: an older version of fn64 made this save state"),
-            "{}",
-            notice.text
+        assert_eq!(
+            notice.text,
+            "Couldn't load Slot 1: Made with an older fn64. Your in-game save is safe."
         );
 
         assert!(states.undo_load(None));

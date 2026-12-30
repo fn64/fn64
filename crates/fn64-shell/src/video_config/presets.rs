@@ -14,6 +14,8 @@ struct Look {
     display_filter: DisplayFilter,
     upscale_style: UpscaleStyle,
     sprite_filter: SpriteFilter,
+    anisotropic_filtering: AnisotropicFiltering,
+    color_32bit: Color32BitMode,
     msaa: MsaaMode,
     anti_aliasing: AntiAliasing,
     vi_deblur: bool,
@@ -32,6 +34,8 @@ impl Look {
             display_filter: video.display_filter,
             upscale_style: video.upscale_style,
             sprite_filter: video.sprite_filter,
+            anisotropic_filtering: video.anisotropic_filtering,
+            color_32bit: video.color_32bit,
             msaa: video.msaa,
             anti_aliasing: video.anti_aliasing,
             vi_deblur: video.vi_deblur,
@@ -49,6 +53,8 @@ impl Look {
             overscan: 0,
             display_filter: DisplayFilter::Sharp,
             sprite_filter: SpriteFilter::Off,
+            anisotropic_filtering: AnisotropicFiltering::Off,
+            color_32bit: Color32BitMode::Off,
             msaa: MsaaMode::Off,
             anti_aliasing: AntiAliasing::Off,
             vi_deblur: false,
@@ -72,6 +78,20 @@ impl Look {
                 msaa: MsaaMode::X4,
                 anti_aliasing: AntiAliasing::Fxaa,
                 crt: CrtMode::Off,
+                remaster_lighting: RemasterLightingMode::Off,
+                ..self
+            },
+            VisualPreset::Remaster => Self {
+                resolution: Some(RenderResolution::Auto),
+                display_filter: DisplayFilter::Sharp,
+                upscale_style: UpscaleStyle::CrispHd,
+                sprite_filter: SpriteFilter::EdgeSmooth,
+                anisotropic_filtering: AnisotropicFiltering::X16,
+                color_32bit: Color32BitMode::On,
+                msaa: MsaaMode::X4,
+                anti_aliasing: AntiAliasing::Fxaa,
+                crt: CrtMode::Off,
+                remaster_lighting: RemasterLightingMode::Subtle,
                 ..self
             },
         }
@@ -92,6 +112,8 @@ impl Look {
         video.display_filter = self.display_filter;
         video.upscale_style = self.upscale_style;
         video.sprite_filter = self.sprite_filter;
+        video.anisotropic_filtering = self.anisotropic_filtering;
+        video.color_32bit = self.color_32bit;
         video.msaa = self.msaa;
         video.anti_aliasing = self.anti_aliasing;
         video.vi_deblur = self.vi_deblur;
@@ -204,14 +226,21 @@ impl PresetHistory {
         };
         if preset.is_none() {
             self.previous = None;
-        } else if preset == Some(VisualPreset::CrispHd) && video.geometry_control.is_none() {
-            message.push_str(" 2× requires wgpu. This renderer stays at 1×.");
+        } else if matches!(preset, Some(VisualPreset::CrispHd | VisualPreset::Remaster))
+            && video.geometry_control.is_none()
+        {
+            message.push_str(" 2x requires wgpu. This renderer stays at 1x.");
         }
         let overrides: Vec<_> = [
             ("resolution", video.resolution_override.is_some()),
             ("overscan", video.saved_overscan.is_some()),
             ("upscale style", video.upscale_style_override.is_some()),
             ("sprite filter", video.sprite_filter_override.is_some()),
+            (
+                "anisotropic filtering",
+                video.anisotropic_filtering_override.is_some(),
+            ),
+            ("32-bit color", video.color_32bit_override.is_some()),
             ("MSAA", video.msaa_override.is_some()),
             ("FXAA", video.anti_aliasing_override.is_some()),
             ("VI deblur", video.vi_deblur_override.is_some()),
@@ -248,6 +277,7 @@ mod tests {
         for choice in [
             VisualPreset::Original,
             VisualPreset::CrispHd,
+            VisualPreset::Remaster,
             VisualPreset::Crt,
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -312,6 +342,24 @@ controller-pak = true
                     );
                     assert_eq!(control.msaa(), MsaaMode::X4.presentation());
                     assert_eq!(plan.passes, [PostPassKind::Fxaa, PostPassKind::Present]);
+                }
+                VisualPreset::Remaster => {
+                    assert_eq!(video.game_resolution(), RenderResolution::Auto);
+                    assert_eq!(control.compose_mode(), PresentationComposeMode::Direct);
+                    assert_eq!(
+                        control.sprite_filter(),
+                        SpriteFilter::EdgeSmooth.presentation()
+                    );
+                    assert_eq!(
+                        control.anisotropy(),
+                        AnisotropicFiltering::X16.presentation()
+                    );
+                    assert_eq!(video.effective_color_32bit_mode(), Color32BitMode::On);
+                    assert_eq!(
+                        video.effective_remaster_lighting(),
+                        RemasterLightingMode::Subtle
+                    );
+                    assert_eq!(control.msaa(), MsaaMode::X4.presentation());
                 }
             }
             let saved = VideoConfig::load_in(Some(dir.path()), None);
@@ -427,7 +475,7 @@ controller-pak = true
                     .message
                     .as_deref()
                     .unwrap()
-                    .contains("2× requires wgpu"),
+                    .contains("2x requires wgpu"),
                 !supported
             );
         }
@@ -466,6 +514,7 @@ controller-pak = true
         for choice in [
             VisualPreset::Original,
             VisualPreset::CrispHd,
+            VisualPreset::Remaster,
             VisualPreset::Crt,
         ] {
             history.select(&mut video, Some(choice));
