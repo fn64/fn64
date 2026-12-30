@@ -2551,8 +2551,25 @@ mod game {
                                             {
                                                 tex_cfg.override_dir.clone_from(path);
                                             }
-                                            tex_cfg.dump_enabled = knobs.debug.dump_textures;
-                                            match control.configure_texture_pack(tex_cfg) {
+                                            let export = knobs.debug.rt64_dump_dir.as_ref();
+                                            tex_cfg.dump_enabled =
+                                                knobs.debug.dump_textures && export.is_none();
+                                            let setup = if knobs.debug.watch_textures
+                                                && !mod_profile_pinned
+                                            {
+                                                control.texture_pack().configure_watched(tex_cfg)
+                                            } else {
+                                                control.configure_texture_pack(tex_cfg)
+                                            };
+                                            if let Some(dir) = export {
+                                                if let Err(err) = control
+                                                    .texture_pack()
+                                                    .set_rt64_dump_dir(dir.clone())
+                                                {
+                                                    eprintln!("[fn64-shell] WARNING: RT64 texture dump disabled: {err}");
+                                                }
+                                            }
+                                            match setup {
                                                 Ok(indexed) if indexed > 0 => {
                                                     eprintln!(
                                                         "[fn64-shell] indexed {indexed} HD texture override(s) for {}",

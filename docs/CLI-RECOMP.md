@@ -198,6 +198,26 @@ and recording restrictions. Select a split-screen seat with
 `--hd-texture-pack` points directly to the replacement files. See the
 [runtime options](RUNTIME-KNOBS.md) for the corresponding keys.
 
+## Edit HD textures during play
+
+```sh
+fn64 --rom "$HOME/Games/cart.z64" --dump-textures "$HOME/Workshop/originals" \
+  --hd-texture-pack "$HOME/Workshop/overrides" --watch-textures
+```
+
+Use the wgpu renderer and an enhanced render scale to see overrides. Both
+workshop options are off by default, launch-only and unavailable in netplay.
+Without a directory, `--dump-textures` retains the profile's native-key dump
+behavior. With a directory, it exports RT64 v5 PNGs and `rt64-associations.json`.
+Use a dedicated output path without symlinks or parent traversal.
+
+For a resolved row, open `<rt64_v5>.png` from originals and save the edited
+copy as `<fn64>.png` in overrides. Keep the 32 lowercase hex digits from
+the manifest. The watcher uses the active folder at launch, including the
+default per-game folder if you omit `--hd-texture-pack`. If a save fails
+validation, the previous image stays live. Pinned mod profiles reject
+watching. See [workshop limits and file naming](TEXTURE-IMPORT.md#live-texture-workshop).
+
 ## Assemble a standalone game
 
 ```sh

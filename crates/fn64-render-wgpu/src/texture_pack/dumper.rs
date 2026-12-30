@@ -17,8 +17,10 @@ use std::time::Duration;
 
 use crate::tmem::{TileBindingParams, TmemGpuProjection};
 
+use super::associations::Associations;
 use super::decode_tile::decode_tmem_tile;
 use super::png_codec::encode_rgba8_png;
+use super::TileObservationStore;
 use super::{DecodedTexture, TextureHash};
 
 const DUMP_CHANNEL_CAPACITY: usize = 256;
@@ -113,6 +115,7 @@ fn fast_tmem_fingerprint(tmem: &TmemGpuProjection) -> (u64, u64) {
 /// Owns a bounded non-blocking channel and dedicated background writer thread.
 pub struct AsyncTextureDumper {
     dump_dir: PathBuf,
+    rt64: bool,
     sender: Option<mpsc::SyncSender<DumpMessage>>,
     seen_decoded: Mutex<HashSet<TextureHash>>,
     seen_raw: Mutex<HashSet<((u64, u64), TileBindingParams)>>,
@@ -124,6 +127,23 @@ impl AsyncTextureDumper {
     /// Spawn a background `"fn64-texture-dumper"` thread writing deduplicated
     /// PNGs into `dump_dir` (created lazily on the first write).
     pub fn spawn(dump_dir: PathBuf) -> std::io::Result<Self> {
+        Self::start(dump_dir, None)
+    }
+
+    pub(super) fn spawn_rt64(
+        dump_dir: PathBuf,
+        store: Arc<TileObservationStore>,
+    ) -> std::io::Result<Self> {
+        let associations = Associations::new(&dump_dir, store)?;
+        Self::start(dump_dir, Some(associations))
+    }
+
+    pub(super) fn is_rt64(&self) -> bool {
+        self.rt64
+    }
+
+    fn start(dump_dir: PathBuf, associations: Option<Associations>) -> std::io::Result<Self> {
+        let rt64 = associations.is_some();
         let (sender, receiver) = mpsc::sync_channel::<DumpMessage>(DUMP_CHANNEL_CAPACITY);
         let metrics = Arc::new(DumperMetrics::default());
         let worker_metrics = Arc::clone(&metrics);
@@ -131,10 +151,13 @@ impl AsyncTextureDumper {
 
         let worker = thread::Builder::new()
             .name("fn64-texture-dumper".into())
-            .spawn(move || dumper_thread_loop(worker_dir, receiver, worker_metrics))?;
+            .spawn(move || {
+                dumper_thread_loop(worker_dir, receiver, worker_metrics, associations)
+            })?;
 
         Ok(Self {
             dump_dir,
+            rt64,
             sender: Some(sender),
             seen_decoded: Mutex::new(HashSet::new()),
             seen_raw: Mutex::new(HashSet::new()),
@@ -156,6 +179,10 @@ impl AsyncTextureDumper {
         let Some(sender) = &self.sender else {
             return DumpEnqueueStatus::Closed;
         };
+        // Decoded pixels alone do not prove an RT64 association.
+        if self.rt64 {
+            return DumpEnqueueStatus::Closed;
+        }
         let mut seen = self
             .seen_decoded
             .lock()
@@ -190,8 +217,7 @@ impl AsyncTextureDumper {
         let Some(sender) = &self.sender else {
             return DumpEnqueueStatus::Closed;
         };
-        let clamped_tile = tile.with_presentation_row_stride_clamp();
-        let fp = (fast_tmem_fingerprint(tmem), clamped_tile);
+        let fp = (fast_tmem_fingerprint(tmem), tile);
         let mut seen = self
             .seen_raw
             .lock()
@@ -201,7 +227,7 @@ impl AsyncTextureDumper {
         }
         match sender.try_send(DumpMessage::RawTile {
             tmem: Box::new(*tmem),
-            tile: clamped_tile,
+            tile,
         }) {
             Ok(()) => {
                 if seen.len() >= MAX_PRODUCER_RAW_SEEN {
@@ -252,13 +278,38 @@ fn dumper_thread_loop(
     dump_dir: PathBuf,
     receiver: mpsc::Receiver<DumpMessage>,
     metrics: Arc<DumperMetrics>,
+    mut associations: Option<Associations>,
 ) {
     let mut written_hashes: HashSet<TextureHash> = HashSet::new();
     let mut dir_created = false;
 
-    while let Ok(msg) = receiver.recv() {
+    let flush = |export: &mut Option<Associations>| {
+        if let Some(export) = export {
+            if let Err(err) = export.flush() {
+                record_error(&metrics, format!("write RT64 associations: {err}"));
+            }
+        }
+    };
+    let mut last = std::time::Instant::now();
+    loop {
+        let msg = if associations.is_some() {
+            let interval = Duration::from_millis(200);
+            if last.elapsed() >= interval {
+                flush(&mut associations);
+                last = std::time::Instant::now();
+            }
+            match receiver.recv_timeout(interval.saturating_sub(last.elapsed())) {
+                Ok(msg) => msg,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            let Ok(msg) = receiver.recv() else { break };
+            msg
+        };
         match msg {
             DumpMessage::Flush(done) => {
+                flush(&mut associations);
                 let _ = done.send(());
             }
             DumpMessage::Decoded { hash, texture } => {
@@ -272,15 +323,21 @@ fn dumper_thread_loop(
                 );
             }
             DumpMessage::RawTile { tmem, tile } => {
-                let tile = tile.with_presentation_row_stride_clamp();
-                let (texture, _) = match decode_tmem_tile(&tmem, tile) {
-                    Ok(decoded) => decoded,
-                    Err(err) => {
-                        metrics.decode_error_count.fetch_add(1, Ordering::Relaxed);
-                        record_last_error(&metrics, format!("raw tile decode skipped: {err}"));
-                        continue;
+                let (texture, _) =
+                    match decode_tmem_tile(&tmem, tile.with_presentation_row_stride_clamp()) {
+                        Ok(decoded) => decoded,
+                        Err(err) => {
+                            metrics.decode_error_count.fetch_add(1, Ordering::Relaxed);
+                            record_last_error(&metrics, format!("raw tile decode skipped: {err}"));
+                            continue;
+                        }
+                    };
+                if let Some(export) = &mut associations {
+                    if let Err(err) = export.record(&tmem, tile, &texture, &metrics) {
+                        record_error(&metrics, format!("dump RT64 texture: {err}"));
                     }
-                };
+                    continue;
+                }
                 let hash = TextureHash::from_decoded(&texture);
                 write_if_new(
                     &dump_dir,
@@ -293,6 +350,7 @@ fn dumper_thread_loop(
             }
         }
     }
+    flush(&mut associations);
 }
 
 fn write_if_new(

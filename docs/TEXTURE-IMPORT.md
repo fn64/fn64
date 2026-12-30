@@ -72,6 +72,44 @@ Implemented in
   foreign ID because v5 rounds down with a one-byte minimum. The multimap
   preserves all candidates.
 
+### Live texture workshop
+
+The [workshop flags](CLI-RECOMP.md#edit-hd-textures-during-play) use the
+same original bindings and admitted v5 layouts as the multimap. The
+presentation-only hooks are `TexturePackControl::set_rt64_dump_dir` and
+`TexturePackControl::configure_watched`. Neither runs by default.
+
+The async dumper writes RGBA8 originals as `<16 lowercase hex digits>.png`.
+Use a dedicated directory per session. The worker replaces its session
+report atomically, refuses symlink components and parent traversal, and
+publishes PNGs without overwriting existing files. If pixels differ from
+an existing file, the row is ambiguous. The export is bounded to 4,096
+associations and 256 MiB of new PNGs. Queue pressure can skip a tile until
+it is drawn again. The observation store still records it synchronously.
+
+`rt64-associations.json` has an `associations` array. Each row records
+`rt64_v5`, native key `fn64`, numeric tile `format`, `bit_depth` in bits
+per texel, decoded `width` and `height`, `tlut_hash`, `ambiguous` and
+`unresolved`. The optional TLUT digest is XXH3-64 over the exact used
+eight-byte palette entries in v5 order. It is an fn64 diagnostic.
+A refused binding has a null v5 ID and no foreign PNG. Repeated bindings
+with the same ID, format and dimensions share a row. Multiple originals
+for one ID leave the first PNG intact and mark the association ambiguous
+and unresolved. Missing evidence, invalidated observations and failed
+writes also leave the row unresolved. Never infer a replacement from an
+unresolved row. The report is for authoring and grants no import authority.
+
+`TexturePackWatcher::poll` checks modification times and sizes on a worker
+every 500 ms. Save changes with a fresh timestamp if the size is unchanged.
+It stages local native-key files using F1 precedence, strictly decodes PNGs,
+builds mipmaps and retains immutable decoded images across frames. The
+watched folder allows 4,096 texture candidates and 512 MiB of decoded
+images including mipmaps. Existing per-file limits apply. The worker
+checks the directory again before committing against the starting generation.
+Partial writes, invalid images and temporarily missing keys preserve the
+previous generation. Correct the file and save again to retry. Use explicit
+reload to remove a key. Switching folders ends the launch-folder watch.
+
 ### Parsers and zero-guess join
 
 Implemented in `crates/fn64-shell/src/game/window/textures/import/`:

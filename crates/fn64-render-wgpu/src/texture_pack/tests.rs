@@ -13,12 +13,12 @@ use crate::tmem::{
     TMEM_VALIDITY_WORDS,
 };
 
-struct TempDir {
+pub(super) struct TempDir {
     path: PathBuf,
 }
 
 impl TempDir {
-    fn new(prefix: &str) -> Self {
+    pub(super) fn new(prefix: &str) -> Self {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -32,7 +32,7 @@ impl TempDir {
         Self { path }
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -84,7 +84,7 @@ fn write_tmem_tlut_entry(tmem: &mut TmemGpuProjection, index: u8, entry: u16) {
     }
 }
 
-fn make_tile_binding(
+pub(super) fn make_tile_binding(
     tmem_word_address: u32,
     line_words: u32,
     width: u32,
@@ -2224,4 +2224,205 @@ fn verified_immutable_and_digest_pinned_pack_entries_reject_mutation_on_lazy_loa
         control.poll_or_request_override(&hash),
         OverrideLoadStatus::Failed(msg) if msg.contains("digest or size mismatch")
     ));
+}
+
+#[test]
+fn workshop_watch_preserves_live_pixels_and_generation_on_failed_saves() {
+    let dir = TempDir::new("watch");
+    let rom = RomSha256::try_new("a".repeat(64)).unwrap();
+    let cfg = TexturePackConfig::for_rom(dir.path(), &rom);
+    let root = cfg.override_dir.clone();
+    fs::create_dir(&root).unwrap();
+    let pack = TexturePackControl::new();
+    pack.configure(cfg).unwrap();
+    let mut watcher = TexturePackWatcher::new(root.clone());
+    assert!(!watcher.poll(&pack).unwrap());
+    let first = TextureHash::from_rgba8(1, 1, &[0; 4]).unwrap();
+    let second = TextureHash::from_rgba8(1, 1, &[1; 4]).unwrap();
+    let file = root.join(format!("{first}.png"));
+    let other = root.join(format!("{second}.png"));
+    let ready = |hash| match pack.poll_or_request_override(&hash) {
+        OverrideLoadStatus::Ready(image) => image,
+        other => panic!("expected immediately ready pixels, got {other:?}"),
+    };
+    let png1 = encode_rgba8_png(1, 1, &[1; 4]).unwrap();
+    let png2 = encode_rgba8_png(1, 1, &[2; 4]).unwrap();
+    fs::write(&file, &png1).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(100))
+        .unwrap();
+    assert!(watcher.poll(&pack).unwrap());
+    let gen1 = pack.overrides_generation();
+    let old = ready(first);
+    assert_eq!(old.mip_levels()[0], [1; 4]);
+    assert!(!watcher.poll(&pack).unwrap());
+
+    fs::write(&file, &png2).unwrap();
+    assert!(watcher.poll(&pack).unwrap());
+    assert_eq!(old.mip_levels()[0], [1; 4]);
+    let gen2 = pack.overrides_generation();
+    assert_eq!(gen2, gen1 + 1);
+    assert_eq!(ready(first).mip_levels()[0], [2; 4]);
+    let active = pack.diagnostics().active_report;
+    fs::write(&other, &png1).unwrap();
+    let mut corrupt = png2.clone();
+    corrupt[30] ^= 1;
+    for bad in [
+        &[][..],
+        &png2[..png2.len() - 1],
+        &corrupt,
+        &[&png2[..], b"x"].concat(),
+    ] {
+        fs::write(&file, bad).unwrap();
+        let warning = watcher.poll(&pack).unwrap_err().to_string();
+        assert!(warning.contains(&first.to_hex()), "{warning}");
+        assert!(!watcher.poll(&pack).unwrap());
+        assert_eq!(pack.overrides_generation(), gen2);
+        assert_eq!(pack.diagnostics().active_report, active);
+        assert!(!pack.contains_override(&second));
+        assert_eq!(ready(first).mip_levels()[0], [2; 4]);
+        assert_eq!(pack.load_override(&first).unwrap().unwrap(), ready(first));
+    }
+    fs::File::create(&file)
+        .unwrap()
+        .set_len(MAX_OVERRIDE_FILE_BYTES + 1)
+        .unwrap();
+    assert!(watcher.poll(&pack).is_err());
+    fs::remove_file(&file).unwrap();
+    assert!(watcher.poll(&pack).is_err());
+    assert_eq!(pack.overrides_generation(), gen2);
+    assert_eq!(ready(first).mip_levels()[0], [2; 4]);
+    fs::write(&file, png2).unwrap();
+    pack.set_hot_replacement_pinned(true);
+    assert!(matches!(
+        watcher.poll(&pack),
+        Err(TexturePackError::HotReplacementPinned)
+    ));
+    assert_eq!(pack.overrides_generation(), gen2);
+    pack.set_hot_replacement_pinned(false);
+    assert!(watcher.poll(&pack).unwrap());
+    assert_eq!(ready(second).mip_levels()[0], [1; 4]);
+    assert_eq!(pack.loaded_override_count(), 2);
+}
+
+#[test]
+fn workshop_rt64_tlut_and_unadmitted_geometry() {
+    let dir = TempDir::new("rt64");
+    let root = dir.path().canonicalize().unwrap();
+    let pack = TexturePackControl::new();
+    let rom = RomSha256::try_new("9".repeat(64)).unwrap();
+    pack.configure(TexturePackConfig::for_rom(&root, &rom))
+        .unwrap();
+    let mut tmem = empty_tmem();
+    write_tmem_byte(&mut tmem, 0, 0);
+    write_tmem_tlut_entry(&mut tmem, 0, 0xf801);
+    let ci4 = make_tile_binding(0, 1, 2, 1, 2, 0, 0, TLUT_MODE_RGBA16);
+    let ci8 = make_tile_binding(0, 1, 1, 1, 2, 1, 0, TLUT_MODE_RGBA16);
+    assert_eq!(
+        pack.enqueue_raw_tile_for_dump(&tmem, ci4),
+        DumpEnqueueStatus::Closed
+    );
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    pack.set_rt64_dump_dir(root.clone()).unwrap();
+    for tile in [
+        ci4,
+        ci8,
+        TileBindingParams {
+            low_s: 3,
+            high_s: 4,
+            ..ci4
+        },
+    ] {
+        assert_eq!(
+            pack.enqueue_raw_tile_for_dump(&tmem, tile),
+            DumpEnqueueStatus::Queued
+        );
+    }
+    assert!(pack.flush_dumps(Duration::from_secs(5)));
+    let json = fs::read_to_string(root.join("rt64-associations.json")).unwrap();
+    let tlut = xxhash_rust::xxh3::xxh3_64(&[0xf8, 1].repeat(4));
+    assert_eq!(
+        json.matches(&format!(r#""tlut_hash":"{tlut:016x}""#))
+            .count(),
+        2
+    );
+    assert_eq!(json.matches(r#""rt64_v5":null"#).count(), 1);
+    assert_eq!(json.matches(r#""unresolved":true"#).count(), 1);
+    assert_eq!(pack.stats().dumped_count, 2);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn workshop_dump_rejects_traversal_symlinks_and_redirects() {
+    use std::os::unix::fs::symlink;
+    let dir = TempDir::new("containment");
+    let root = dir.path().canonicalize().unwrap();
+    let pack = TexturePackControl::new();
+    let output = root.join("output");
+    let outside = root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    symlink(&outside, &output).unwrap();
+    assert!(pack.set_rt64_dump_dir(output.join("nested")).is_err());
+    assert!(pack.set_rt64_dump_dir(root.join("../escape")).is_err());
+    fs::remove_file(&output).unwrap();
+    fs::create_dir(&output).unwrap();
+    let manifest = output.join("rt64-associations.json");
+    symlink(outside.join("manifest"), &manifest).unwrap();
+    assert!(pack.set_rt64_dump_dir(output.clone()).is_err());
+    fs::remove_file(manifest).unwrap();
+    pack.set_rt64_dump_dir(output.clone()).unwrap();
+    let mut tmem = empty_tmem();
+    write_tmem_byte(&mut tmem, 0, 0xff);
+    let tile = make_tile_binding(0, 1, 1, 1, 4, 1, 0, 0);
+    let id = compute_admitted_rt64_v5_hash(&tmem, tile).unwrap().to_hex();
+    symlink(outside.join("victim"), output.join(format!("{id}.png"))).unwrap();
+    pack.enqueue_raw_tile_for_dump(&tmem, tile);
+    assert!(pack.flush_dumps(Duration::from_secs(5)));
+    assert_eq!(pack.stats().error_count, 1);
+    fs::rename(&output, root.join("retired")).unwrap();
+    symlink(&outside, &output).unwrap();
+    tmem.bytes[0] = 0;
+    pack.enqueue_raw_tile_for_dump(&tmem, tile);
+    assert!(pack.flush_dumps(Duration::from_secs(5)));
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+#[test]
+fn workshop_worker_publishes_and_wakes_presentation_without_lazy_reads() {
+    let dir = TempDir::new("watch-worker");
+    let rom = RomSha256::try_new("c".repeat(64)).unwrap();
+    let cfg = TexturePackConfig::for_rom(dir.path(), &rom);
+    fs::create_dir(&cfg.override_dir).unwrap();
+    let hash = TextureHash::from_rgba8(1, 1, &[0; 4]).unwrap();
+    let path = cfg.override_dir.join(format!("{hash}.png"));
+    fs::write(&path, encode_rgba8_png(1, 1, &[1; 4]).unwrap()).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(100))
+        .unwrap();
+    let pack = TexturePackControl::new();
+    let (tx, rx) = mpsc::channel();
+    pack.set_on_override_ready(move || {
+        let _ = tx.send(std::thread::current().id());
+    });
+    assert_eq!(pack.configure_watched(cfg).unwrap(), 0);
+    for expected in [1, 2] {
+        assert_ne!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            std::thread::current().id()
+        );
+        assert!(
+            matches!(pack.poll_or_request_override(&hash), OverrideLoadStatus::Ready(image)
+            if image.mip_levels()[0] == vec![expected; 4 * expected as usize])
+        );
+        if expected == 1 {
+            fs::write(&path, encode_rgba8_png(2, 1, &[2; 8]).unwrap()).unwrap();
+        }
+    }
 }

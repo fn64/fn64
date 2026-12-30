@@ -45,6 +45,8 @@ pub enum Rt64V5Rejection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rt64V5Hash {
     pub hash: u64,
+    /// XXH3 of the used TLUT replicas in the same order as the v5 input.
+    pub tlut_hash: Option<u64>,
     pub geometry: ResolvedTileGeometry,
     pub tmem_offset: usize,
     pub draw_bytes_total: usize,
@@ -255,15 +257,20 @@ pub fn compute_admitted_rt64_v5_hash(
         }
         Ok(())
     })?;
+    let mut tlut_hash = None;
     if let V5Layout::Indexed { palette_base } = tile.layout {
+        let mut palette = Xxh3::new();
         for (group, mut used) in indices.into_iter().enumerate() {
             while used != 0 {
                 let index = group * 64 + used.trailing_zeros() as usize;
                 let start = palette_base + 8 * index;
-                hasher.update(validated_bytes(tmem, start..start + 8)?);
+                let entry = validated_bytes(tmem, start..start + 8)?;
+                hasher.update(entry);
+                palette.update(entry);
                 used &= used - 1;
             }
         }
+        tlut_hash = Some(palette.digest());
     }
     hasher.update(&(tile.geometry.width as u16).to_le_bytes());
     hasher.update(&(tile.geometry.height as u16).to_le_bytes());
@@ -273,6 +280,7 @@ pub fn compute_admitted_rt64_v5_hash(
 
     Ok(Rt64V5Hash {
         hash: hasher.digest(),
+        tlut_hash,
         geometry: tile.geometry,
         tmem_offset: tile.offset,
         draw_bytes_total: tile.span,

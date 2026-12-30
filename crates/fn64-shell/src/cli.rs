@@ -650,10 +650,14 @@ pub struct Cli {
     #[arg(long)]
     pub isviewer: bool,
 
-    /// Debug-mode Presentation-only async texture dumper: write deduplicated
-    /// decoded TMEM textures as PNGs under `<data_dir>/fn64/textures/<rom_sha>/dumps/`.
+    /// Dump original tiles. Supply DIR for RT64 v5 PNGs and associations,
+    /// or omit it for native keys in the profile's dumps folder.
+    #[arg(long, num_args = 0..=1, value_name = "DIR")]
+    pub dump_textures: Option<Option<PathBuf>>,
+
+    /// Reload validated changes to the local HD texture folder during play.
     #[arg(long)]
-    pub dump_textures: bool,
+    pub watch_textures: bool,
 
     /// Presentation-only HD texture overrides from `<data_dir>/fn64/textures/<rom_sha>/`.
     /// Defaults to `true` when override files are present; pass `--hd-textures false`
@@ -1235,6 +1239,8 @@ pub struct DebugKnobs {
     pub isviewer: bool,
     pub ui: bool,
     pub dump_textures: bool,
+    pub rt64_dump_dir: Option<PathBuf>,
+    pub watch_textures: bool,
     pub hd_textures: bool,
     #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
     pub record_controller_pak: Option<bool>,
@@ -1251,6 +1257,8 @@ impl Default for DebugKnobs {
             isviewer: false,
             ui: false,
             dump_textures: false,
+            rt64_dump_dir: None,
+            watch_textures: false,
             hd_textures: true,
             #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
             record_controller_pak: None,
@@ -2470,8 +2478,10 @@ impl Knobs {
             debug: DebugKnobs {
                 isviewer: cli.isviewer,
                 ui: cli.debug_ui || file.debug.ui.unwrap_or(default.debug.ui),
-                dump_textures: cli.dump_textures
+                dump_textures: cli.dump_textures.is_some()
                     || file.debug.dump_textures.unwrap_or(default.debug.dump_textures),
+                rt64_dump_dir: cli.dump_textures.flatten(),
+                watch_textures: cli.watch_textures,
                 hd_textures: cli
                     .hd_textures
                     .or(file.debug.hd_textures)
@@ -2997,6 +3007,7 @@ impl Knobs {
                 return Err(LaunchConflict::ModProfileWithoutRom);
             }
             for (enabled, flag) in [
+                (self.debug.watch_textures, "--watch-textures"),
                 (self.patch.is_some(), "--patch"),
                 (self.memory_rules.is_some(), "--memory-rules"),
                 (self.netplay.is_some(), "--netplay-*"),
@@ -3041,6 +3052,8 @@ impl Knobs {
                 (self.controller_replay.is_some(), "--controller-replay"),
                 (self.debug.ui, "--debug-ui"),
                 (self.debug.isviewer, "--isviewer"),
+                (self.debug.rt64_dump_dir.is_some(), "--dump-textures"),
+                (self.debug.watch_textures, "--watch-textures"),
                 (self.debug.record_flight.is_some(), "--record-flight"),
                 (self.debug.replay_flight.is_some(), "--replay-flight"),
                 (self.debug.export_video.is_some(), "--export-video"),
@@ -3337,7 +3350,7 @@ impl Knobs {
 
         out.push_str("\n[debug]\n");
         out.push_str(&format!("ui = {}\n", self.debug.ui));
-        if self.debug.dump_textures {
+        if self.debug.dump_textures && self.debug.rt64_dump_dir.is_none() {
             out.push_str("dump-textures = true\n");
         }
         if !self.debug.hd_textures {
@@ -5171,6 +5184,117 @@ mod tests {
             knobs.session_audio_overrides(Some(&profile_dir)),
             crate::audio_config::AudioOverrides::default()
         );
+    }
+
+    #[test]
+    fn workshop_cli_dump_exports_exact_pixels_and_flags_rt64_collisions() {
+        use fn64_render_wgpu::texture_pack::*;
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let out = root.join("tiles");
+        let cli = Cli::parse_from([
+            "fn64",
+            "--dump-textures",
+            out.to_str().unwrap(),
+            "--watch-textures",
+        ]);
+        let knobs = Knobs::resolve(cli, None, |_| None);
+        assert_eq!(knobs.debug.rt64_dump_dir.as_ref(), Some(&out));
+        assert!(knobs.debug.watch_textures);
+        assert!(!knobs.to_toml().contains("dump-textures"));
+        let pack = TexturePackControl::new();
+        let rom = RomSha256::try_new("1".repeat(64)).unwrap();
+        pack.configure(TexturePackConfig::for_rom(&root, &rom))
+            .unwrap();
+        pack.set_rt64_dump_dir(knobs.debug.rt64_dump_dir.unwrap())
+            .unwrap();
+        let mut tmem = TmemGpuProjection {
+            bytes: [0; 4096],
+            validity_words: [u32::MAX; 128],
+        };
+        let tile = TileBindingParams {
+            bound: 1,
+            format: 4,
+            high_s: 2 << 2,
+            line_words: 1,
+            ..TileBindingParams::unbound()
+        };
+        let (original, _) = decode_tmem_tile(&tmem, tile).unwrap();
+        let id = compute_admitted_rt64_v5_hash(&tmem, tile).unwrap().to_hex();
+        let png = out.join(format!("{id}.png"));
+        let manifest = || {
+            assert!(pack.flush_dumps(Duration::from_secs(5)));
+            let data = std::fs::read(out.join("rt64-associations.json")).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&data).unwrap()
+        };
+        pack.enqueue_bound_tile_for_dump(&tmem, tile, original.hash(), original.clone());
+        for _ in 0..10 {
+            assert_eq!(
+                pack.enqueue_raw_tile_for_dump(&tmem, tile),
+                DumpEnqueueStatus::AlreadySeen
+            );
+        }
+        let first = manifest();
+        let rows = first["associations"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0],
+            serde_json::json!({
+                "rt64_v5": id, "fn64": original.hash().to_hex(), "format": 4,
+                "width": 3, "height": 1, "bit_depth": 4, "tlut_hash": null,
+                "ambiguous": false, "unresolved": false
+            })
+        );
+        assert_eq!(
+            decode_png_strict(&std::fs::read(&png).unwrap()).unwrap(),
+            original
+        );
+
+        // v5 omits the last nibble of an odd-width I4 tile.
+        tmem.bytes[1] = 0xf0;
+        assert_eq!(
+            compute_admitted_rt64_v5_hash(&tmem, tile).unwrap().to_hex(),
+            id
+        );
+        pack.enqueue_raw_tile_for_dump(&tmem, tile);
+        let second = manifest();
+        assert_eq!(second["associations"].as_array().unwrap().len(), 1);
+        assert_eq!(second["associations"][0]["ambiguous"], true);
+        assert_eq!(second["associations"][0]["unresolved"], true);
+        assert_eq!(
+            decode_png_strict(&std::fs::read(png).unwrap()).unwrap(),
+            original
+        );
+        assert_eq!(pack.stats().dumped_count, 1);
+    }
+
+    #[test]
+    fn workshop_flags_are_opt_in_and_rejected_in_netplay() {
+        let defaults = Knobs::resolve(Cli::parse_from(["fn64"]), None, |_| None);
+        assert!(!defaults.debug.watch_textures);
+        assert!(defaults.debug.rt64_dump_dir.is_none());
+        let session = r#"[netplay]
+role = "host"
+bind = "127.0.0.1:7000"
+peer = "127.0.0.1:7001"
+session = "0123456789abcdef0123456789abcdef"
+"#;
+        for args in [
+            vec!["fn64", "--dump-textures", "tiles"],
+            vec!["fn64", "--watch-textures"],
+        ] {
+            let knobs = Knobs::resolve(
+                Cli::parse_from(&args),
+                Some(toml::from_str(session).unwrap()),
+                |_| None,
+            );
+            assert_eq!(
+                knobs.check_launch_mode(),
+                Err(LaunchConflict::NetplayWith(args[1]))
+            );
+        }
     }
 
     #[test]

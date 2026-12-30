@@ -229,6 +229,7 @@ impl StagedTexturePack {
         Ok(Self {
             index: TexturePackIndex {
                 entries: index_entries,
+                ..Default::default()
             },
             report: TexturePackScanReport {
                 pack_dir,
@@ -663,7 +664,10 @@ pub(super) fn stage_dir_inner(
     });
 
     Ok(StagedTexturePack {
-        index: TexturePackIndex { entries },
+        index: TexturePackIndex {
+            entries,
+            ..Default::default()
+        },
         report: TexturePackScanReport {
             pack_dir: override_dir.to_path_buf(),
             matched,
