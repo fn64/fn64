@@ -40,6 +40,52 @@ reported as unknown when the boot code cannot be analyzed. Readiness means
 the boot image was recognized and the compiler is installed. Only a completed
 build can tell you whether the full program compiled.
 
+## Convert battery saves
+
+Close the game first. These desktop commands use the active player's profile.
+Pass `--profile-dir DIR` to work in an isolated profile. The ROM can be a raw
+image or a single-game archive. All three commands accept `--json`.
+
+```sh
+fn64 saves show cart.z64 --json
+fn64 saves import cart.z64 original.sra --format project64 --chip sram
+fn64 saves export cart.z64 copy.srm --format retroarch-srm
+fn64 saves import cart.z64 original.mpk --format mupen64plus --port 2
+fn64 saves export cart.z64 copy.pak --format everdrive --port 2
+```
+
+`show` lists the resolved chip, cartridge and four Pak paths, and the backup
+count. Import reads one slot, locks the destination and verifies a new
+`.import-<timestamp>.bak` copy of any old image before atomic replacement.
+The original input stays untouched. Export writes one slot and preserves
+the other slots when updating an existing container.
+
+Use `--chip eeprom4k|eeprom16k|sram|flashram|pak` to override discovery for
+this command. It leaves the game's [save setting](SETTINGS.md#cartridge-saves)
+unchanged. A 128 KiB file alone cannot identify FlashRAM. A Pak extension
+or `--port 1` through `--port 4` selects a Pak. The port selects both the
+local file and the container slot, defaulting to 1. Desktop play mounts
+port 1. The other paths are for exchanging images.
+
+| Format | Interchange layout |
+| --- | --- |
+| `fn64` | Raw hardware bytes. EEPROM is 512 or 2048 bytes, SRAM and each Pak are 32 KiB, FlashRAM is 128 KiB. |
+| `ares`, `everdrive`, `summercart64` | Console byte order for `.eep` or `.eeprom`, `.sra` or `.ram`, `.fla` or `.flash`, and `.mpk` or `.pak`. |
+| `project64`, `mupen64plus` | Reverse each four-byte word in SRAM and FlashRAM. Keep EEPROM and Pak order. Accept single Paks and four consecutive Paks in a 128 KiB dump. |
+| `retroarch-srm` | Mupen64Plus-Next combined image with the same word reversal for SRAM and FlashRAM. |
+
+The default `auto` recognizes `.srm`, `.mpk` and unambiguous raw extensions.
+Specify the format for `.sra` and `.fla` because both byte orders use those
+names. Only explicit `project64` and `mupen64plus` imports fill a short,
+nonempty EEPROM with erased bytes (`0xff`). Extra EEPROM bytes must be erased.
+A new separate Pak file contains one port.
+
+The combined layout occupies 296,960 bytes. EEPROM starts at `0x00000`
+and uses 2 KiB, with 4 Kbit devices using only the first 512 bytes. Four
+Paks start at `0x00800`, SRAM at `0x20800` and FlashRAM at `0x28800`.
+New images start erased. Updating an existing image preserves all bytes
+outside the selected device, including EEPROM padding and any trailing data.
+
 ## Build one game or a collection
 
 ```sh
@@ -181,7 +227,7 @@ clean an isolated profile.
 
 ## Script a batch
 
-`inspect`, `doctor`, `cache`, `recompile` and `pack` accept `--json`. Each writes
+`inspect`, `doctor`, `cache`, `saves`, `recompile` and `pack` accept `--json`. Each writes
 one JSON value to standard output. A batch returns a nonzero exit status if
 any game failed, so read its report even on failure.
 

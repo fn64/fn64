@@ -10,7 +10,10 @@
 //! [`crate::save_lock`] keeps other windows of fn64 out. Against another program
 //! that changes the save during play, `expected` is only a best effort.
 
-use std::cell::Cell;
+use fn64_boot_harness::pinned_dir::PinnedDir;
+use fn64_runtime::SaveStorage;
+use std::cell::{Cell, RefCell};
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::ops::Range;
@@ -355,7 +358,7 @@ struct SaveFile {
     /// When `Some`, every open/create/unlink/sync operates through this pinned
     /// child `saves/` directory fd via `openat`/`unlinkat`/`fsync`.
     #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
-    confined: Option<(ConfinedSavesDir, String)>,
+    confined: Option<(Rc<ConfinedSavesDir>, String)>,
 }
 
 /// Where a save at `path` really is, or would be made. Only its own folder is
@@ -508,6 +511,279 @@ impl Disk for SaveFile {
     }
 }
 
+const HISTORY: usize = 5;
+
+pub(crate) fn verified_copy(dir: &PinnedDir, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+    let staged = dir.stage(name, bytes, None)?;
+    if staged.read()? != bytes {
+        return Err(io::Error::other("save copy failed verification"));
+    }
+    staged.install(name)?;
+    dir.sync()?;
+    dir.require_holds(name, bytes)
+}
+
+#[derive(Clone)]
+enum Copies {
+    Profile(PathBuf),
+    #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+    Confined(Rc<ConfinedSavesDir>, PathBuf),
+}
+
+impl Copies {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Profile(path) => path,
+            #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+            Self::Confined(_, path) => path,
+        }
+    }
+
+    fn keep_start(&self, image: &[u8]) -> io::Result<()> {
+        let history = match self {
+            Self::Profile(path) => {
+                let parent = PinnedDir::open(folder(path))?;
+                let name = history_folder(path);
+                let dir = match parent.subdir(&name)? {
+                    Some(dir) => dir,
+                    None => {
+                        parent.create_subdir(&name)?;
+                        parent.sync()?;
+                        parent.subdir(&name)?.ok_or(io::ErrorKind::NotFound)?
+                    }
+                };
+                History::Directory(dir)
+            }
+            #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+            Self::Confined(dir, path) => History::Confined(dir.clone(), path.clone()),
+        };
+        history.keep(image)
+    }
+
+    fn rescue(&self, bytes: &[u8]) -> io::Result<PathBuf> {
+        let path = self.path();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let name = format!(
+            "{}.unsaved-{now}.sav",
+            path.file_stem().unwrap().to_string_lossy()
+        );
+        #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+        if let Self::Confined(dir, _) = self {
+            dir.verified_copy(&name, bytes)?;
+            return Ok(path.with_file_name(name));
+        }
+        let mut errors = Vec::new();
+        for root in [
+            folder(path).with_file_name("recovered"),
+            std::env::temp_dir().join("fn64-recovered"),
+        ] {
+            let create = || -> io::Result<()> {
+                match fs::create_dir(&root) {
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    result => result?,
+                }
+                if !fs::symlink_metadata(&root)?.is_dir() {
+                    return Err(io::Error::other("invalid recovery directory"));
+                }
+                verified_copy(&PinnedDir::open(&root)?, OsStr::new(&name), bytes)
+            };
+            match create() {
+                Ok(()) => return Ok(root.join(name)),
+                Err(error) => errors.push(format!("{}: {error}", root.display())),
+            }
+        }
+        Err(io::Error::other(errors.join(", ")))
+    }
+}
+
+fn history_folder(path: &Path) -> std::ffi::OsString {
+    let mut name = path.file_name().unwrap().to_owned();
+    name.push(".copies");
+    name
+}
+
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+impl ConfinedSavesDir {
+    fn verified_copy(&self, name: &str, image: &[u8]) -> io::Result<()> {
+        let mut file = self.create_new_rw(name)?;
+        file.write_all(image)?;
+        file.sync_all()?;
+        self.sync();
+        let mut check = Vec::new();
+        self.open_existing_rw(name)?
+            .take(image.len() as u64 + 1)
+            .read_to_end(&mut check)?;
+        if check != image {
+            return Err(io::Error::other("save copy failed verification"));
+        }
+        Ok(())
+    }
+}
+
+enum History {
+    Directory(PinnedDir),
+    #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+    Confined(Rc<ConfinedSavesDir>, PathBuf),
+}
+
+impl History {
+    fn read(&self, name: &str) -> io::Result<Option<(Vec<u8>, fs::Metadata)>> {
+        match self {
+            Self::Directory(dir) => dir.read(
+                OsStr::new(name),
+                fn64_boot_harness::pinned_dir::Access::Read,
+            ),
+            #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+            Self::Confined(dir, _) => {
+                let file = match dir.open_existing_rw(name) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    result => result?,
+                };
+                let meta = file.metadata()?;
+                let mut bytes = Vec::new();
+                file.take(fn64_runtime::SaveType::FlashRam.byte_len() as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                Ok(Some((bytes, meta)))
+            }
+        }
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        match self {
+            Self::Directory(dir) => dir.remove(OsStr::new(name)),
+            #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+            Self::Confined(dir, _) => dir.unlink(name),
+        }
+    }
+
+    // One spare name lets us verify a new copy before removing the oldest.
+    fn keep(&self, image: &[u8]) -> io::Result<()> {
+        let mut free = None;
+        let mut history = Vec::new();
+        for index in 0..=HISTORY {
+            let name = format!("session-{index}.bak");
+            #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+            let name = match self {
+                Self::Directory(_) => name,
+                Self::Confined(_, path) => {
+                    format!("{}.{name}", path.file_name().unwrap().to_string_lossy())
+                }
+            };
+            let Some((bytes, meta)) = self.read(&name)? else {
+                free = Some(name);
+                continue;
+            };
+            if bytes.len() != image.len() {
+                return Err(io::Error::other("unexpected save history size"));
+            }
+            history.push((meta.modified()?, name, bytes));
+        }
+        history.sort_by_key(|entry| entry.0);
+        if history.len() > HISTORY {
+            let (_, name, _) = history.remove(0);
+            self.remove(&name)?;
+            free = Some(name);
+        }
+        if history.last().is_some_and(|(_, _, bytes)| bytes == image) {
+            return Ok(());
+        }
+        let name = free.expect("one spare name");
+        match self {
+            Self::Directory(dir) => verified_copy(dir, OsStr::new(&name), image)?,
+            #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+            Self::Confined(dir, _) => dir.verified_copy(&name, image)?,
+        }
+        if history.len() == HISTORY {
+            self.remove(&history[0].1)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+pub fn history_count(path: &Path) -> io::Result<usize> {
+    if !folder(path).try_exists()? {
+        return Ok(0);
+    }
+    let Some(dir) = PinnedDir::open(folder(path))?.subdir(&history_folder(path))? else {
+        return Ok(0);
+    };
+    let history = History::Directory(dir);
+    let mut count = 0;
+    for index in 0..=HISTORY {
+        count += usize::from(history.read(&format!("session-{index}.bak"))?.is_some());
+    }
+    Ok(count)
+}
+
+/// The ABI owns the live device. Teardown needs the same bytes even on
+/// linked builds that have no save-state API.
+#[derive(Clone)]
+pub struct MountedCartridge {
+    storage: Rc<RefCell<dyn SaveStorage>>,
+    volatile: Option<Rc<Cell<bool>>>,
+    copies: Copies,
+}
+
+impl MountedCartridge {
+    pub fn file(file: CartridgeFile) -> Self {
+        let copies = file.copies.clone().expect("mounted file has a destination");
+        Self {
+            storage: Rc::new(RefCell::new(file)),
+            volatile: None,
+            copies,
+        }
+    }
+
+    pub fn volatile(
+        save: crate::save_file::VolatileSave,
+        used: Rc<Cell<bool>>,
+        path: PathBuf,
+    ) -> Self {
+        Self {
+            storage: Rc::new(RefCell::new(save)),
+            volatile: Some(used),
+            copies: Copies::Profile(path),
+        }
+    }
+
+    pub fn flush_or_rescue(&self) -> Result<(), String> {
+        let mut storage = self.storage.borrow_mut();
+        let error = match storage.flush() {
+            Err(error) => error,
+            Ok(()) if self.volatile.as_ref().is_some_and(|used| used.get()) => {
+                io::Error::other("cartridge save is only in memory")
+            }
+            Ok(()) => return Ok(()),
+        };
+        Err(match self.copies.rescue(&storage.snapshot_bytes()) {
+            Ok(path) => format!("{error}. Recovery copy saved to {}", path.display()),
+            Err(second) => format!("{error}. Recovery copy failed: {second}"),
+        })
+    }
+}
+
+impl SaveStorage for MountedCartridge {
+    fn len(&self) -> usize {
+        self.storage.borrow().len()
+    }
+    fn read_into(&mut self, offset: usize, buf: &mut [u8]) {
+        self.storage.borrow_mut().read_into(offset, buf);
+    }
+    fn snapshot_bytes(&mut self) -> Vec<u8> {
+        self.storage.borrow_mut().snapshot_bytes()
+    }
+    fn write_from(&mut self, offset: usize, data: &[u8]) {
+        self.storage.borrow_mut().write_from(offset, data);
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.storage.borrow_mut().flush()
+    }
+}
+
 /// Where a byte of the save is.
 #[derive(Clone, Copy, PartialEq)]
 enum Stored {
@@ -525,6 +801,7 @@ enum Stored {
 /// later. An existing file of another device's size is refused.
 pub struct CartridgeFile {
     disk: Box<dyn Disk>,
+    copies: Option<Copies>,
     /// What the chip holds, as far as this session knows.
     image: Vec<u8>,
     stored: Vec<Stored>,
@@ -563,33 +840,40 @@ impl CartridgeFile {
         let disk = SaveFile {
             path: canonical_path,
             len,
-            confined: Some((dir, name)),
+            confined: Some((Rc::new(dir), name)),
         };
         Self::open_with_disk(disk, save_type)
     }
 
     fn open_with_disk(disk: SaveFile, save_type: fn64_runtime::SaveType) -> io::Result<Self> {
         let len = disk.len;
-        let mut image = vec![0xFF; len];
-        match disk.read_at(0, &mut image) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "{error} as {save_type:?} has; set `save-type` for this ROM in fn64.toml"
-                    ),
-                ))
+        let copies = Copies::Profile(disk.path.clone());
+        #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+        let copies = match &disk.confined {
+            Some((dir, _)) => Copies::Confined(dir.clone(), disk.path.clone()),
+            None => copies,
+        };
+        let image = match crate::save_file::mounted_image(disk.open(), save_type)? {
+            Some(image) => {
+                if let Err(error) = copies.keep_start(&image) {
+                    eprintln!(
+                        "[fn64-shell] WARNING: cannot back up {}: {error}",
+                        disk.path.display()
+                    );
+                }
+                image
             }
-            Err(error) => return Err(error),
-        }
-        Ok(Self::new(Box::new(disk), image))
+            None => vec![0xff; len],
+        };
+        let mut save = Self::new(Box::new(disk), image);
+        save.copies = Some(copies);
+        Ok(save)
     }
 
     fn new(disk: Box<dyn Disk>, image: Vec<u8>) -> Self {
         Self {
             disk,
+            copies: None,
             stored: vec![Stored::Durably; image.len()],
             expected: image.clone(),
             image,
@@ -752,22 +1036,11 @@ impl fn64_runtime::SaveStorage for CartridgeFile {
     }
 
     fn read_into(&mut self, offset: usize, buf: &mut [u8]) {
-        let read = self.disk.read_at(offset, buf);
-        if let Err(error) = &read {
-            if error.kind() != io::ErrorKind::NotFound && !self.behind.get() {
-                eprintln!("[fn64-shell] ERROR: reading the cartridge save failed: {error}");
-            }
-        }
-        for (at, byte) in (offset..).zip(buf) {
-            match self.stored[at] {
-                Stored::Durably if read.is_ok() => {
-                    self.image[at] = *byte;
-                    self.expected[at] = *byte;
-                }
-                Stored::Unsynced if read.is_ok() => {}
-                _ => *byte = self.image[at],
-            }
-        }
+        buf.copy_from_slice(&self.image[offset..][..buf.len()]);
+    }
+
+    fn snapshot_bytes(&mut self) -> Vec<u8> {
+        self.image.clone()
     }
 
     fn write_from(&mut self, offset: usize, data: &[u8]) {
@@ -798,7 +1071,7 @@ impl fn64_runtime::SaveStorage for CartridgeFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fn64_runtime::{SaveStorage as _, SaveType};
+    use fn64_runtime::SaveType;
     use std::cell::RefCell;
 
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -973,13 +1246,72 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_read_gives_the_game_what_it_stored() {
+    fn cartridge_recovery_keeps_five_pre_session_images() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("test.sav");
+        for tag in 1..=8 {
+            fs::write(&path, [tag; 512]).unwrap();
+            let mut save = CartridgeFile::open(&path, SaveType::Eeprom4k).unwrap();
+            save.write_from(0, &[99]);
+            save.flush().unwrap();
+        }
+        let mut tags = Vec::new();
+        for index in 0..=HISTORY {
+            let file = path
+                .with_file_name(history_folder(&path))
+                .join(format!("session-{index}.bak"));
+            if file.exists() {
+                let bytes = fs::read(file).unwrap();
+                assert_eq!(bytes, vec![bytes[0]; 512]);
+                tags.push(bytes[0]);
+            }
+        }
+        tags.sort();
+        assert_eq!(tags, [4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn cartridge_recovery_rescues_failed_and_volatile_saves_without_clobbering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("saves/test.sav");
+        let image = CartridgeFile::open(&path, SaveType::Eeprom4k).unwrap();
+        let mut mounted = MountedCartridge::file(image);
+        fs::write(&path, [6; 31]).unwrap();
+        mounted.write_from(8, &NEW);
+        let recovery = tmp.path().join("recovered");
+        let rescued = |error: String| {
+            let path = PathBuf::from(error.split_once("Recovery copy saved to ").unwrap().1);
+            assert_eq!(
+                path.parent().unwrap().canonicalize().unwrap(),
+                recovery.canonicalize().unwrap()
+            );
+            path
+        };
+        let first = rescued(mounted.flush_or_rescue().unwrap_err());
+        assert_eq!(fs::read(&path).unwrap(), [6; 31]);
+        let (save, used) = crate::save_file::VolatileSave::new(SaveType::Eeprom4k);
+        let mut volatile = MountedCartridge::volatile(save, used, path);
+        volatile.flush_or_rescue().unwrap();
+        volatile.write_from(0, &[8; 512]);
+        let second = rescued(volatile.flush_or_rescue().unwrap_err());
+        assert_ne!(first, second);
+        assert_eq!(fs::read(second).unwrap(), [8; 512]);
+        assert_eq!(fs::read(first).unwrap(), with_new(0xff));
+    }
+
+    #[test]
+    fn mounted_digest_and_guest_reads_ignore_external_edits() {
         let disk = Fake::default();
         let mut save = disk.open(Some(7));
         save.write_from(8, &NEW);
         disk.change(100, 9);
+        disk.steps.borrow_mut().clear();
         let seen = save.snapshot_bytes();
-        assert_eq!((&seen[8..12], seen[100]), (&NEW[..], 9));
+        assert_eq!((&seen[8..12], seen[100]), (&NEW[..], 7));
+        let mut buf = [0];
+        save.read_into(100, &mut buf);
+        assert_eq!(buf, [7]);
+        assert!(disk.steps.borrow().is_empty());
         disk.fails.borrow_mut().push(Step::Read);
         assert!(save.snapshot_bytes() == seen);
     }
@@ -996,7 +1328,7 @@ mod tests {
         let mut both = with_new(7);
         both[100] = 9;
         assert_eq!(disk.held(), Some(both));
-        assert!(save.snapshot_bytes()[100] == 9);
+        assert_eq!(save.snapshot_bytes()[100], 7);
     }
 
     /// The file keeps the other window's save, this game its own, and the
@@ -1057,14 +1389,17 @@ mod tests {
     }
 
     #[test]
-    fn what_the_game_has_read_is_no_conflict() {
+    fn mounted_digest_does_not_clear_publication_conflicts() {
         let disk = Fake::default();
         let mut save = disk.open(Some(7));
         disk.change(9, 6);
-        assert_eq!(save.snapshot_bytes()[9], 6);
+        assert_eq!(save.snapshot_bytes()[9], 7);
         disk.fails.borrow_mut().push(Step::Write);
         save.write_from(8, &NEW);
         disk.fails.borrow_mut().clear();
+        assert!(save.flush().is_err());
+        assert_eq!(disk.held().unwrap()[9], 6);
+        save.write_from(8, &NEW);
         save.flush().unwrap();
         assert_eq!(disk.held(), Some(with_new(7)));
     }

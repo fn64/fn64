@@ -1116,7 +1116,7 @@ mod game {
         rom_sha256: &str,
         acquire: impl FnOnce(&std::path::Path) -> Result<SaveLock, SaveLockError>,
     ) -> Option<SaveLock> {
-        let path = crate::save_file::save_path_for_sha(paths.saves_dir(), rom_sha256);
+        let path = crate::save_file::SavePaths::new(paths.saves_dir(), rom_sha256).cartridge;
         let lock = paths
             .has_saves_dir(knobs)
             .map_err(Into::into)
@@ -1146,7 +1146,7 @@ mod game {
     ) -> Option<crate::cartridge_file::CartridgeFile> {
         let path = lock.save();
         let open = || {
-            // A linked game declares its device, so a shorter file is filled up.
+            // A linked game declares its device. Validate existing files before mounting.
             #[cfg(fn64_game_linked)]
             {
                 let _ = confined_root;
@@ -2251,6 +2251,7 @@ mod game {
             // export, save installation happens right after manifest validation
             // below so a `SaveTypeMismatch` surfaces before `BootSaveLengthMismatch`.
             let mut cartridge_flush = crate::save_file::CartridgeWatch::default();
+            let mut mounted_cartridge = None;
             let mut volatile_save = None;
             let mut save_lock = None;
             if offline_flight.is_none() {
@@ -2307,25 +2308,31 @@ mod game {
                         let file = save_lock.as_ref().and_then(|lock| {
                             save_storage_for_rom(lock, save_type, confined_save_root.as_deref())
                         });
-                        let storage: Box<dyn fn64_runtime::SaveStorage> = match file {
+                        use crate::cartridge_file::MountedCartridge;
+                        let storage = match file {
                             Some(file) => {
                                 cartridge_flush.has_file(file.behind());
-                                Box::new(file)
+                                MountedCartridge::file(file)
                             }
                             None => {
-                                if mod_profile_pinned {
+                                if mod_profile_pinned || knobs.netplay.is_some() {
                                     eprintln!(
-                                        "[fn64-shell] mod-profile save storage unavailable for {}; aborting launch",
+                                        "[fn64-shell] required save storage unavailable for {}; aborting launch",
                                         identity.id()
                                     );
                                     std::process::exit(1);
                                 }
                                 let (save, used) = crate::save_file::VolatileSave::new(save_type);
-                                volatile_save = Some(used);
-                                Box::new(save)
+                                volatile_save = Some(used.clone());
+                                let path = crate::save_file::save_path_for_sha(
+                                    profile_paths.saves_dir(),
+                                    identity.id(),
+                                );
+                                MountedCartridge::volatile(save, used, path)
                             }
                         };
-                        crate::title::install_save_for_chip(save_chip, Some(storage));
+                        mounted_cartridge = Some(storage.clone());
+                        crate::title::install_save_for_chip(save_chip, Some(Box::new(storage)));
                     }
                 }
             }
@@ -3488,6 +3495,7 @@ mod game {
             });
             shell.sync_fast_forward(std::time::Instant::now());
             let abi = AbiTeardown::arm(LiveAbiTeardown {
+                mounted_cartridge,
                 controller_pak_file,
             });
             Ok((shell, abi, offline_replay))
@@ -6225,6 +6233,7 @@ mod game {
     /// live DPC retirement, join the renderer workers, and detach guest
     /// coroutines before that thread's TLS could force-unwind them.
     struct LiveAbiTeardown {
+        mounted_cartridge: Option<crate::cartridge_file::MountedCartridge>,
         controller_pak_file: Option<std::rc::Rc<crate::save_file::ControllerPakFile>>,
     }
 
@@ -6257,7 +6266,13 @@ mod game {
             settle_finished_flash();
             let crash = fn64_abi::session_crash();
             let flush_err = crate::save_file::flush_save_storage_at_exit(crash, || {
-                let cartridge = fn64_abi::flush_save().map_err(|err| err.to_string());
+                if std::thread::panicking() {
+                    return (Err("not written during panic".into()), Ok(()));
+                }
+                let cartridge = self.mounted_cartridge.take().map_or_else(
+                    || fn64_abi::flush_save().map_err(|err| err.to_string()),
+                    |mounted| mounted.flush_or_rescue(),
+                );
                 let controller_pak = self
                     .controller_pak_file
                     .take()

@@ -52,7 +52,68 @@ pub fn legacy_save_path_for_rom(saves_dir: &Path, rom_path: &Path) -> PathBuf {
     saves_dir.join(format!("{stem}.sav"))
 }
 
-/// A cartridge save without a file. It is gone when the game ends.
+/// Runtime ROMs use only the digest key. Legacy stem migration is exclusive
+/// to the linked runner, which holds both locks while moving the save.
+#[derive(Debug)]
+pub struct SavePaths {
+    pub cartridge: PathBuf,
+}
+
+impl SavePaths {
+    pub fn new(dir: &Path, sha: &str) -> Self {
+        Self {
+            cartridge: save_path_for_sha(dir, sha),
+        }
+    }
+
+    pub fn pak(&self, port: u8) -> PathBuf {
+        self.cartridge.with_extension(format!("p{port}.mpk"))
+    }
+}
+
+/// Read the exact bytes to mount, with no migration, padding or creation.
+/// The caller supplies the open handle so confined profiles stay pinned.
+pub fn mounted_image(
+    file: io::Result<fs::File>,
+    chip: fn64_runtime::SaveType,
+) -> io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    let file = match file {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    let len = chip.byte_len();
+    let mut bytes = Vec::new();
+    file.take(len as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() != len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected {len} bytes for {chip:?}. Check save-type in fn64.toml"),
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+pub fn resolved_chip(
+    config: &crate::cli::ConfigLocation,
+    sha: &str,
+    image: impl FnOnce() -> io::Result<Vec<u8>>,
+) -> io::Result<CartridgeSaveChip> {
+    if let Some(value) = config.saved_game_setting(sha, "save-type")? {
+        return value
+            .as_str()
+            .and_then(fn64_boot_harness::parse_save_chip)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid save-type in fn64.toml")
+            });
+    }
+    let prepared = fn64_session::PreparedRom::discover(&image()?, Default::default())
+        .map_err(io::Error::other)?;
+    Ok(crate::title::inferred_save_chip(&prepared))
+}
+
+/// A cartridge save without a writable file. Clean exit attempts rescue.
 pub struct VolatileSave {
     memory: fn64_runtime::InMemorySaveStorage,
     used: Rc<Cell<bool>>,

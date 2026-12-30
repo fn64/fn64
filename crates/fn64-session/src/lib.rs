@@ -24,6 +24,7 @@ mod discover;
 mod elf_boot;
 pub mod headless;
 mod observed;
+pub mod save_convert;
 pub mod save_states;
 mod start;
 #[cfg(test)]

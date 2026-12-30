@@ -983,6 +983,34 @@ fn old_v1_slot_file_loads_into_a_live_session() {
 }
 
 #[test]
+fn battery_salvage_from_decoded_state_is_create_only() {
+    on_session_thread(|| {
+        let root = tempfile::tempdir().unwrap();
+        boot_to_save_point();
+        fn64_abi::set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+            fn64_runtime::SaveType::Eeprom4k,
+        )));
+        attach_pak_filled(0x27);
+        write_eeprom_block([37; 8]);
+        run_field();
+        let bytes = capture_session().unwrap();
+        let state = LoadableState::decode(&bytes).unwrap();
+        let dir = root.path().join("rescued");
+        assert_eq!(InGameSaves::salvage(&state, &dir).unwrap().len(), 2);
+        assert_eq!(
+            std::fs::read(dir.join("p1.mpk")).unwrap(),
+            current_pak_bytes()
+        );
+        let cart = dir.join("cartridge.sav");
+        assert_eq!(&std::fs::read(&cart).unwrap()[..8], &[37; 8]);
+        std::fs::write(&cart, [5]).unwrap();
+        assert!(InGameSaves::salvage(&state, &dir).is_err());
+        assert_eq!(std::fs::read(&cart).unwrap(), [5]);
+        assert_eq!(capture_session().unwrap(), bytes);
+    });
+}
+
+#[test]
 fn load_then_undo_and_undo_of_undo_restore_exact_state_and_save_bytes() {
     const SAVE_A: [u8; 8] = *b"slotA111";
     const SAVE_B: [u8; 8] = *b"liveB222";

@@ -556,6 +556,7 @@ mod session {
         /// and publish atomically to `auto.fn64state`.
         pub fn write_with_meta(&self, meta: &SlotMeta, payload: &[u8]) -> Result<(), StateFileError> {
             let encoded = encode_file_with_meta(self.rom_sha256, meta, payload);
+            fn64_session::save_states::archive_other_format(self.rom_sha256, &self.path())?;
             write_atomically(&self.path(), &encoded)?;
             Ok(())
         }
@@ -2611,6 +2612,60 @@ mod session {
                 );
                 reopened.board().finish_transition();
             });
+        }
+
+        #[test]
+        fn mounted_digest_is_stable_across_external_file_edits() {
+            use crate::cartridge_file::{CartridgeFile, MountedCartridge};
+            use fn64_runtime::{
+                bounded_input_loopback, ControllerPollOrdinal, ControllerPort, ControllerPortSet,
+                NetplaySessionId, SaveStorage as _, SaveType,
+            };
+            on_shell_session_thread(|| {
+                let rig = Rig::new(43);
+                let file = CartridgeFile::open(&rig.save, SaveType::Eeprom4k).unwrap();
+                let mut mounted = MountedCartridge::file(file);
+                fn64_abi::set_save(Box::new(mounted.clone()));
+                let id = NetplaySessionId::from_bytes([42; 16]);
+                let ports = ControllerPortSet::from_ports([ControllerPort::PORT_1]);
+                let first = ControllerPollOrdinal::ZERO;
+                let (_ingress, source) =
+                    bounded_input_loopback(id, ports, std::num::NonZeroUsize::MIN, first).unwrap();
+                let _gate = fn64_abi::AuthoritativeControllerInput::install(
+                    Box::new(source), id, ports, first,
+                ).unwrap();
+                let before = fn64_abi::simulation_state_digest().unwrap();
+                std::fs::write(&rig.save, [17; 512]).unwrap();
+                assert_eq!(fn64_abi::simulation_state_digest().unwrap(), before);
+                mounted.write_from(0, &[34; 8]);
+                assert_ne!(fn64_abi::simulation_state_digest().unwrap(), before);
+            });
+        }
+
+        #[test]
+        fn incompatible_auto_save_is_archived_before_replacement() {
+            let root = tempfile::tempdir().unwrap();
+            let slot =
+                AutoSaveSlot::try_new(root.path().into(), [7; 32], Default::default()).unwrap();
+            let meta = SlotMeta::default();
+            let mut old = encode_file_with_meta([7; 32], &meta, &[1; 512]);
+            let version = fn64_abi::save_state::FORMAT_VERSION - 1;
+            old[8..12].copy_from_slice(&version.to_le_bytes());
+            std::fs::write(slot.path(), &old).unwrap();
+            slot.write_with_meta(&meta, &[2]).unwrap();
+            slot.write_with_meta(&meta, &[3]).unwrap();
+            let archive = std::fs::read_dir(root.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path != &slot.path())
+                .unwrap();
+            assert_eq!(std::fs::read(&archive).unwrap(), old);
+            assert_eq!(slot.read_with_meta().unwrap().1, [3]);
+            std::fs::write(&archive, [9]).unwrap();
+            std::fs::write(slot.path(), &old).unwrap();
+            assert!(slot.write_with_meta(&meta, &[4]).is_err());
+            assert_eq!(std::fs::read(slot.path()).unwrap(), old);
+            assert_eq!(std::fs::read(archive).unwrap(), [9]);
         }
 
         #[test]

@@ -95,6 +95,32 @@ impl InGameSaves {
         }
     }
 
+    /// Recover battery images without applying the machine state. Require a
+    /// fresh directory so a partial recovery can never replace a live save.
+    pub fn salvage(state: &LoadableState, directory: &Path) -> io::Result<Vec<PathBuf>> {
+        let saves = Self::of(state);
+        std::fs::create_dir(directory)?;
+        let mut paths = Vec::new();
+        let mut save = |name: &str, bytes: &[u8]| -> io::Result<()> {
+            let path = directory.join(name);
+            files::write_new(&path, bytes)?;
+            if std::fs::read(&path)? != bytes {
+                return Err(io::Error::other("recovered save failed verification"));
+            }
+            paths.push(path);
+            Ok(())
+        };
+        if let Some(bytes) = saves.cartridge {
+            save("cartridge.sav", &bytes)?;
+        }
+        for (port, image) in saves.controller_paks.into_iter().enumerate() {
+            if let Some(bytes) = image {
+                save(&format!("p{}.mpk", port + 1), &bytes)?;
+            }
+        }
+        Ok(paths)
+    }
+
     fn digest(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         for image in std::iter::once(&self.cartridge).chain(&self.controller_paks) {

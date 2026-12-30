@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 mod build;
 mod cache;
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+mod saves;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -42,6 +44,12 @@ pub(super) enum Command {
     Cache {
         #[command(subcommand)]
         action: cache::Action,
+    },
+    /// Inspect, import or export battery saves for the active player.
+    #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+    Saves {
+        #[command(subcommand)]
+        action: saves::Action,
     },
     /// Print a shell completion script.
     Completions { shell: Shell },
@@ -132,22 +140,13 @@ pub(super) struct Pack {
 
 fn completions(shell: Shell) -> String {
     let cli = Cli::command();
-    let mut words: Vec<_> = cli
-        .get_subcommands()
-        .map(|c| c.get_name().to_string())
-        .collect();
-    words.extend(
-        [
-            "list",
-            "clean",
-            "--keep-current",
-            "--dry-run",
-            "--no-launcher",
-            "--help",
-        ]
-        .map(str::to_owned),
-    );
-    for cmd in std::iter::once(&cli).chain(cli.get_subcommands()) {
+    let mut words = vec!["--no-launcher".to_owned(), "--help".to_owned()];
+    let mut commands = vec![&cli];
+    while let Some(cmd) = commands.pop() {
+        for sub in cmd.get_subcommands() {
+            words.push(sub.get_name().to_string());
+            commands.push(sub);
+        }
         for arg in cmd.get_arguments().filter(|a| !a.is_hide_set()) {
             if let Some(flag) = arg.get_long() {
                 words.push(format!("--{flag}"));
@@ -399,6 +398,8 @@ fn execute(command: Command, paths: &ProfilePaths, json: bool) -> Result<Value> 
         } => inspect(&rom, patch.as_deref(), mod_profile.as_deref(), paths),
         Command::Doctor { check_relay } => doctor(paths, check_relay),
         Command::Cache { action } => cache::report(paths, action),
+        #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+        Command::Saves { action } => saves::run(paths, action).map_err(|error| error.to_string()),
         Command::Completions { shell } => Ok(Value::String(completions(shell))),
         Command::Play { .. } => Err("Use fn64 play <ROM> [options]".into()),
         #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]

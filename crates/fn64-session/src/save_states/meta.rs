@@ -436,6 +436,43 @@ pub(super) fn state_checksum(file: &[u8]) -> Option<[u8; 32]> {
     file.get(at..at + 32)?.try_into().ok()
 }
 
+/// Preserve an incompatible slot before replacing it. Its metadata and
+/// payload can have a different schema, so keep the envelope verbatim.
+pub fn archive_other_format(rom: [u8; 32], path: &Path) -> Result<(), StateFileError> {
+    let mut file = match std::fs::File::open(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    let mut header = [0; 44];
+    match read_exact_or_damaged(&mut file, &mut header) {
+        Err(StateFileError::Damaged) => return Ok(()),
+        result => result?,
+    }
+    let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+    if version == FORMAT_VERSION || !(header.starts_with(&MAGIC_V2) || header.starts_with(&MAGIC)) {
+        return Ok(());
+    }
+    if header[12..] != rom {
+        return Err(StateFileError::OtherRom);
+    }
+    let mut bytes = header.to_vec();
+    file.take(MAX_FILE_BYTES + 1 - header.len() as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(StateFileError::Damaged);
+    }
+    let digest = Sha256::digest(&bytes);
+    let archived = path.with_extension(format!("v{version}-{digest:x}.fn64state"));
+    match super::files::write_new(&archived, &bytes) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        result => result?,
+    }
+    if !archived.symlink_metadata()?.is_file() || std::fs::read(&archived)? != bytes {
+        return Err(StateFileError::Damaged);
+    }
+    Ok(())
+}
+
 /// Read only the header and metadata of `path` without inflating the saved
 /// session payload. Legacy `fn64stat` files return their filesystem modified
 /// time with no thumbnail or play time.

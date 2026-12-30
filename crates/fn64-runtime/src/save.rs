@@ -325,15 +325,8 @@ impl SaveStorage for InMemorySaveStorage {
     }
 }
 
-/// Real, file-backed `SaveStorage` -- one save file per game/device, on
-/// disk. This is the "backed by a file (per-game save file)" deliverable:
-/// opens (creating if absent, zero-padded to the device's real size with
-/// the real erased-state `0xFF` fill) a single flat file and does plain
-/// seek+read/write against it. Every write is followed by an explicit
-/// `flush` (not just buffered) so a host crash/kill after a device-model
-/// commit does not silently lose it. EEPROM writes reach this method only at
-/// their typed programming deadline; command acceptance alone does not flush
-/// latched bytes prematurely.
+/// Mount once and write through to disk. Guest reads and digest snapshots
+/// see only this mount's committed writes, even if another process edits the file.
 pub struct FileSaveStorage {
     file: std::fs::File,
     len: usize,
@@ -438,20 +431,11 @@ impl SaveStorage for FileSaveStorage {
             self.len
         );
         let end = offset + buf.len();
-        if self.last_io_error.is_none() {
-            match self
-                .file
-                .seek(SeekFrom::Start(offset as u64))
-                .and_then(|_| self.file.read_exact(buf))
-            {
-                Ok(()) => {
-                    self.cache[offset..end].copy_from_slice(buf);
-                    return;
-                }
-                Err(err) => self.latch_io_error("read_into", err),
-            }
-        }
         buf.copy_from_slice(&self.cache[offset..end]);
+    }
+
+    fn snapshot_bytes(&mut self) -> Vec<u8> {
+        self.cache.clone()
     }
 
     fn write_from(&mut self, offset: usize, data: &[u8]) {
@@ -714,6 +698,25 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mounted_digest_only_changes_on_guest_write_or_remount() {
+        let path = std::env::temp_dir().join(format!("fn64-mounted-{}.sav", std::process::id()));
+        let mut save = FileSaveStorage::open(&path, 512).unwrap();
+        let mounted = save.snapshot_bytes();
+        std::fs::write(&path, [42; 512]).unwrap();
+        assert_eq!(save.snapshot_bytes(), mounted);
+        save.write_from(8, &[7]);
+        let mut expected = mounted;
+        expected[8] = 7;
+        assert_eq!(save.snapshot_bytes(), expected);
+        drop(save);
+        assert_eq!(
+            FileSaveStorage::open(&path, 512).unwrap().snapshot_bytes()[0],
+            42
+        );
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

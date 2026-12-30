@@ -22,8 +22,8 @@ pub use fn64_abi::save_state::{LoadableState, SaveBlocker, SaveStateError};
 pub use files::write_atomically;
 pub use lock::{StatesLock, StatesLockError};
 pub use meta::{
-    decode_file_with_meta, encode_file_with_meta, read_file_meta, SlotMeta, SlotThumbnail,
-    MASTER_CLOCK_HZ, THUMBNAIL_HEIGHT, THUMBNAIL_RGBA_LEN, THUMBNAIL_WIDTH,
+    archive_other_format, decode_file_with_meta, encode_file_with_meta, read_file_meta, SlotMeta,
+    SlotThumbnail, MASTER_CLOCK_HZ, THUMBNAIL_HEIGHT, THUMBNAIL_RGBA_LEN, THUMBNAIL_WIDTH,
 };
 pub use profile::{validate_slot_meta_policy, ModProfileStatePolicy, SaveStatePolicy};
 use sha2::{Digest, Sha256};

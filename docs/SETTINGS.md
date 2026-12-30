@@ -79,6 +79,26 @@ replace `<sha256>` with the normalized ROM's SHA-256 in `fn64.toml`.
 save-type = "eeprom4k"   # none, eeprom4k, eeprom16k, sram, flash
 ```
 
+Use [the save tools](CLI-RECOMP.md#convert-battery-saves) to find, import
+or export battery images. Desktop play and room hosts use the normalized
+ROM digest for the active player's `.sav` and `.p1.mpk` files. Only linked
+games migrate old filename-based SRAM saves. During play the mounted save
+stays in memory. External edits do not enter guest reads or online checks.
+
+On opening an existing cartridge save, fn64 tries to keep five recent
+pre-session images in `<digest>.sav.copies/session-<number>.bak`. If the cartridge
+cannot flush on clean exit, or a game wrote to temporary memory, fn64 tries
+to verify a new `.unsaved-<timestamp>.sav` in `recovered` beside `saves`,
+then in the system temporary folder under `fn64-recovered`. Check the exit
+log for the path or failure. Confined profiles keep recovery inside their
+own saves folder. A crash or panic skips exit recovery.
+
+Before replacing an automatic state from a different format version,
+fn64 keeps a copy beside it as `auto.v<version>-<digest>.fn64state`.
+This does not upgrade the state. For an intact format 24 state, the session
+library's `InGameSaves::salvage` writes the decoded cartridge and available
+Pak images to a new directory without loading the state into a game.
+
 ## Shortcuts
 
 | Key | During play |
