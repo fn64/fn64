@@ -383,7 +383,7 @@ impl TrianglePipelineRenderer {
 
         let layout = FixtureLayout::new(&self.gpu.device.limits());
         self.fixture_upload
-            .upload(&layout, &self.gpu, fixtures, row_stride_words, false);
+            .upload(&layout, &self.gpu, fixtures, None, row_stride_words, false);
 
         let (color_texture, depth_texture, seeded_color, retained_depth) = match &self.geometry_span
         {

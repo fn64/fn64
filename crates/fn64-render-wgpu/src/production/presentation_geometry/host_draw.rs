@@ -334,6 +334,7 @@ impl Raster {
                 depth_write: depth.is_some(),
                 extra_triangle_count: 0,
                 extra_triangles: EMPTY_EXTRA_TRIANGLES,
+                tile_binding_override: None,
                 words,
             });
         }
@@ -576,6 +577,7 @@ impl Raster {
                 depth_write: false,
                 extra_triangle_count,
                 extra_triangles,
+                tile_binding_override: None,
                 words,
             });
             return;
@@ -638,11 +640,35 @@ impl Raster {
         {
             words[3 + slot] = value.to_bits();
         }
+        let point_sampling = copy || mode.texture_filter() == TextureFilter::Point;
+        let clamp_context = if self.scale > 1
+            && !is_rect
+            && !copy
+            && !lod_tiles
+            && vertices_override.is_none()
+        {
+            raw_triangle.map(|raw| TrailingEdgeClampContext {
+                raw,
+                guest: self.guest,
+                scissor: draw.scissor,
+                texture_perspective: mode.texture_perspective(),
+                point_sampling,
+                primary: &vertices,
+                extra: &extra_triangles[..usize::from(extra_triangle_count)],
+            })
+        } else {
+            None
+        };
         if let Some(tiles) = tiles {
             words[1] = u32::from(tiles.base);
             words[2] = u32::from(tiles.max_level);
             if lod_tiles || texel1 {
-                self.tile_table(&mut words, tiles, mode.texture_lut_mode());
+                self.tile_table(
+                    &mut words,
+                    tiles,
+                    mode.texture_lut_mode(),
+                    clamp_context.as_ref(),
+                );
             }
         }
 
@@ -658,8 +684,16 @@ impl Raster {
             draw.combine_params
         };
         fixture.tmem = tmem;
-        fixture.tile_binding = draw.tile_binding.with_lut_mode(mode.texture_lut_mode());
-        fixture.point_sampling = copy || mode.texture_filter() == TextureFilter::Point;
+        let base_tile = draw.tile_binding.with_lut_mode(mode.texture_lut_mode());
+        let tile_binding_override = if texel0 {
+            clamp_context
+                .as_ref()
+                .and_then(|ctx| ctx.clamp_tile(base_tile))
+        } else {
+            None
+        };
+        fixture.tile_binding = base_tile;
+        fixture.point_sampling = point_sampling;
         fixture.blend_color = draw.blend_color;
         fixture.env_color = draw.env_color;
         fixture.prim_color = draw.prim_color;
@@ -678,6 +712,7 @@ impl Raster {
             depth_write,
             extra_triangle_count,
             extra_triangles,
+            tile_binding_override,
             words,
         });
     }
@@ -687,20 +722,249 @@ impl Raster {
         words: &mut [u32; HOST_WORDS],
         tiles: &DrawTiles,
         lut: crate::TextureLutMode,
+        clamp_context: Option<&TrailingEdgeClampContext<'_>>,
     ) {
         for (tile, slot) in tiles
             .table
             .iter()
             .zip(words[TILE_TABLE..].chunks_exact_mut(TILE_WORDS))
         {
-            let bytes = tile
-                .with_lut_mode(lut)
-                .with_presentation_row_stride_clamp()
-                .to_bytes();
+            let bound_tile = tile.with_lut_mode(lut);
+            let clamped = clamp_context
+                .and_then(|ctx| ctx.clamp_tile(bound_tile))
+                .unwrap_or(bound_tile)
+                .with_presentation_row_stride_clamp();
+            let bytes = clamped.to_bytes();
             for (word, bytes) in slot.iter_mut().zip(bytes.chunks_exact(4)) {
                 *word = u32::from_le_bytes(bytes.try_into().expect("four tile bytes"));
             }
         }
+    }
+}
+
+struct TrailingEdgeClampContext<'a> {
+    raw: &'a crate::raw_dpc::RawTriangle,
+    guest: TriangleTargetExtent,
+    scissor: Option<crate::targets::RdpScissorRect>,
+    texture_perspective: bool,
+    point_sampling: bool,
+    primary: &'a [RasterVertex; 3],
+    extra: &'a [[RasterVertex; 3]],
+}
+
+impl TrailingEdgeClampContext<'_> {
+    /// Presentation-only guard for upscaled `RawTriangle` draws whose clamped
+    /// tile declares one extra trailing texel row/column beyond what any 1x
+    /// hardware-covered integer pixel actually weights (for example, a tiled
+    /// image grid that loads a 1-texel neighbor overlap on every row so
+    /// interior seams filter cleanly, leaving the final row/column holding
+    /// out-of-image RDRAM bytes that 1x RDP span evaluation at integer `(x, y)`
+    /// never reaches).
+    ///
+    /// At `scale > 1`, GPU subpixel centers inside the final guest pixel
+    /// extrapolate up to `1 - 1/(2*scale)` guest pixels past the last 1x
+    /// integer coordinate and bleed into that unreached trailing texel. When
+    /// 1x hardware coverage touches at most `high_rel - 1` and the triangle's
+    /// continuous vertex UVs never exceed `high_rel`, lowering the clamped
+    /// high bound by 1 texel eliminates the subpixel bleed while preserving
+    /// interior overlap seams (where 1x touches `high_rel`) and minified
+    /// sprites (where vertex UVs exceed `high_rel`).
+    fn clamp_tile(&self, tile: TileBindingParams) -> Option<TileBindingParams> {
+        let mut clamped = tile.with_presentation_row_stride_clamp();
+        if clamped.bound == 0 {
+            return None;
+        }
+        let s_eligible = eligible_clamped_axis(
+            clamped.low_s,
+            clamped.high_s,
+            clamped.mask_s,
+            clamped.mode_s_clamp,
+        );
+        let t_eligible = eligible_clamped_axis(
+            clamped.low_t,
+            clamped.high_t,
+            clamped.mask_t,
+            clamped.mode_t_clamp,
+        );
+        if s_eligible.is_none() && t_eligible.is_none() {
+            return None;
+        }
+        let (max_s_1x, max_t_1x) = self.max_1x_raw_st()?;
+
+        let mut changed = false;
+        if let Some((low_s_int, high_s_rel)) = s_eligible {
+            let max_touched = max_touched_rel_texel(
+                max_s_1x,
+                clamped.shift_s,
+                clamped.low_s,
+                self.point_sampling,
+            );
+            if max_touched == (high_s_rel as i32) - 1 {
+                let max_v = self.max_vertex_rel_texel(0, clamped.shift_s, clamped.low_s);
+                if max_v.is_finite() && max_v <= (high_s_rel as f32) + (1.0 / 256.0) {
+                    clamped.high_s = ((low_s_int + high_s_rel - 1) << 2) | (clamped.high_s & 3);
+                    changed = true;
+                }
+            }
+        }
+        if let Some((low_t_int, high_t_rel)) = t_eligible {
+            let max_touched = max_touched_rel_texel(
+                max_t_1x,
+                clamped.shift_t,
+                clamped.low_t,
+                self.point_sampling,
+            );
+            if max_touched == (high_t_rel as i32) - 1 {
+                let max_v = self.max_vertex_rel_texel(1, clamped.shift_t, clamped.low_t);
+                if max_v.is_finite() && max_v <= (high_t_rel as f32) + (1.0 / 256.0) {
+                    clamped.high_t = ((low_t_int + high_t_rel - 1) << 2) | (clamped.high_t & 3);
+                    changed = true;
+                }
+            }
+        }
+        changed.then_some(clamped)
+    }
+
+    fn max_1x_raw_st(&self) -> Option<(i32, i32)> {
+        use crate::raw_dpc::triangle_span::{
+            row_range, scissored_row_x_range, texture_coordinates_s10_5, texture_planes,
+            AttributeSpanRow,
+        };
+
+        let tex_words = self.raw.texture()?;
+
+        let (min_y, max_y) = row_range(self.raw, self.guest.height);
+        if max_y <= min_y {
+            return None;
+        }
+        let y_lo = min_y.max(0) as u32;
+        let y_hi = max_y.max(0) as u32;
+        let first = (y_lo..y_hi).find_map(|y| {
+            scissored_row_x_range(self.raw, y, self.guest.width, self.scissor)
+                .map(|(x0, x1)| (y, x0, x1))
+        })?;
+        let last = (first.0..y_hi).rev().find_map(|y| {
+            scissored_row_x_range(self.raw, y, self.guest.width, self.scissor)
+                .map(|(x0, x1)| (y, x0, x1))
+        })?;
+
+        let mut rows = [Some(first), None, None, None];
+        let mut count = 1usize;
+        if last.0 != first.0 {
+            rows[count] = Some(last);
+            count += 1;
+        }
+        let ym_floor = i32::from(self.raw.ym()) >> 2;
+        for cand in [ym_floor, ym_floor + 1] {
+            if cand > first.0 as i32 && cand < last.0 as i32 {
+                let y = cand as u32;
+                if let Some((x0, x1)) =
+                    scissored_row_x_range(self.raw, y, self.guest.width, self.scissor)
+                {
+                    if count < rows.len() {
+                        rows[count] = Some((y, x0, x1));
+                        count += 1;
+                    }
+                }
+            }
+        }
+
+        let planes = texture_planes(tex_words);
+        let mut max_s = i32::MIN;
+        let mut max_t = i32::MIN;
+        for (y, x0, x1) in rows[..count].iter().flatten().copied() {
+            let span = AttributeSpanRow::new(self.raw, y as i32);
+            let xs = if x1 > x0 + 1 {
+                [Some(x0), Some(x1 - 1)]
+            } else {
+                [Some(x0), None]
+            };
+            for x in xs.into_iter().flatten() {
+                let stw = [
+                    span.interpolate(planes[0], x as i32),
+                    span.interpolate(planes[1], x as i32),
+                    span.interpolate(planes[2], x as i32),
+                ];
+                if self.texture_perspective && stw[2] <= 0 {
+                    return None;
+                }
+                let (s, t) = texture_coordinates_s10_5(stw, self.texture_perspective);
+                max_s = max_s.max(i32::from(s));
+                max_t = max_t.max(i32::from(t));
+            }
+        }
+        (max_s != i32::MIN && max_t != i32::MIN).then_some((max_s, max_t))
+    }
+
+    fn max_vertex_rel_texel(&self, axis: usize, shift: u32, low_raw: u32) -> f32 {
+        let origin = (low_raw as f32) * 8.0;
+        let mut max_texel = f32::NEG_INFINITY;
+        for vertex in self
+            .primary
+            .iter()
+            .chain(self.extra.iter().flat_map(|tri| tri.iter()))
+        {
+            let coord = vertex.uv[axis];
+            if !coord.is_finite() {
+                return f32::NAN;
+            }
+            let shifted = if shift == 0 {
+                coord
+            } else if shift <= 10 {
+                coord / (1u32 << shift) as f32
+            } else if shift <= 15 {
+                coord * (1u32 << (16 - shift)) as f32
+            } else {
+                coord
+            };
+            max_texel = max_texel.max((shifted - origin) / 32.0);
+        }
+        max_texel
+    }
+}
+
+const fn eligible_clamped_axis(
+    low_raw: u32,
+    high_raw: u32,
+    mask: u32,
+    mode_clamp: u32,
+) -> Option<(u32, u32)> {
+    let low_int = low_raw >> 2;
+    let high_int = high_raw >> 2;
+    if high_int <= low_int {
+        return None;
+    }
+    let high_rel = high_int - low_int;
+    let non_wrapping = mask == 0 || (mode_clamp != 0 && mask < 10 && high_rel < (1u32 << mask));
+    if non_wrapping {
+        Some((low_int, high_rel))
+    } else {
+        None
+    }
+}
+
+const fn max_touched_rel_texel(
+    raw_s10_5: i32,
+    shift: u32,
+    low_raw: u32,
+    point_sampling: bool,
+) -> i32 {
+    let shifted = if shift == 0 {
+        raw_s10_5
+    } else if shift <= 10 {
+        raw_s10_5 >> shift
+    } else if shift <= 15 {
+        raw_s10_5.wrapping_mul(1i32 << (16 - shift))
+    } else {
+        raw_s10_5
+    };
+    let rel = shifted - (low_raw as i32) * 8;
+    let base = rel.div_euclid(32);
+    let frac = rel.rem_euclid(32);
+    if point_sampling || frac == 0 {
+        base
+    } else {
+        base + 1
     }
 }
 
@@ -889,5 +1153,170 @@ mod tests {
         let s_left_2 = raster_2x.draw_scissor(Some(left)).unwrap();
         let s_right_2 = raster_2x.draw_scissor(Some(right)).unwrap();
         assert_eq!(s_left_2[0] + s_left_2[2], s_right_2[0]);
+    }
+
+    #[test]
+    fn trailing_edge_clamp_bounds_unreached_row_while_preserving_seams_and_minification() {
+        use crate::wire_words::{coefficient_halves, line, px, EdgeWords};
+
+        let make_raw_tri = |yh_q: i16, yl_q: i16, x0: i32, x1: i32, s_base: i32, t_base: i32, ds_dx: i32, dt_de: i32| {
+            let edges = EdgeWords {
+                lft: true,
+                yh: yh_q,
+                ym: yh_q,
+                yl: yl_q,
+                xh: px(x0),
+                dxhdy: 0,
+                xm: px(x1),
+                dxmdy: 0,
+                xl: px(x1),
+                dxldy: 0,
+                ..EdgeWords::zeroed()
+            };
+            let mut words = edges.words(0, 0x0a).to_vec();
+            words.extend(coefficient_halves(
+                [s_base, t_base, 16_384 << 16, 0],
+                [ds_dx, 0, 0, 0],
+                [0, dt_de, 0, 0],
+                [0, dt_de, 0, 0],
+            ));
+            let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_be_bytes).collect();
+            crate::raw_dpc::RawTriangle::decode(0x0a, &bytes).expect("valid textured RawTriangle")
+        };
+
+        let base_tile = |low_s: u32, high_s: u32, low_t: u32, high_t: u32, mask_t: u32| TileBindingParams {
+            tmem_word_address: 0,
+            line_words: 5,
+            mask_s: 0,
+            shift_s: 0,
+            mode_s_mirror: 0,
+            mode_s_clamp: 0,
+            mask_t,
+            shift_t: 0,
+            mode_t_mirror: 0,
+            mode_t_clamp: 0,
+            low_s: low_s << 2,
+            low_t: low_t << 2,
+            high_s: high_s << 2,
+            high_t: high_t << 2,
+            bound: 1,
+            format: 2,
+            pixel_size: 1,
+            palette: 0,
+            lut_mode: 2,
+            reserved_zero: 0,
+        };
+
+        let guest = TriangleTargetExtent {
+            width: 480,
+            height: 240,
+        };
+
+        let eval_ctx = |raw: &crate::raw_dpc::RawTriangle, tile: TileBindingParams| {
+            let tess = crate::raw_dpc::tessellate_raw_triangle(raw, true);
+            let primary = tess.as_slice()[0].map(|v| RasterVertex {
+                position: [v.x(), v.y(), v.z(), v.w()],
+                uv: v.texcoord().map(|c| c * 32.0),
+                color: v.color(),
+            });
+            let ctx = TrailingEdgeClampContext {
+                raw,
+                guest,
+                scissor: None,
+                texture_perspective: true,
+                point_sampling: false,
+                primary: &primary,
+                extra: &[],
+            };
+            ctx.clamp_tile(tile)
+        };
+
+        // 1) Bottom tile row (yh=186.25, yl=232.0) with 49-row tile (192..=240):
+        //    dt/dy = 48/45.75 (~1.0492 texels/px). At 1x y=231, t_rel=46.93
+        //    (max weighted row 47 < 48), and vertex t_rel at y=232 is 47.98 <= 48.
+        //    Meanwhile S spans 32 texels into x=56.25 (so 1x covers x=56 with
+        //    s_rel=31.65, touching col 32). Clamps high_t from 240<<2 to 239<<2
+        //    while leaving high_s at 32<<2.
+        let bottom_edges = EdgeWords {
+            lft: true,
+            yh: 186 * 4 + 1,
+            ym: 186 * 4 + 1,
+            yl: 232 * 4,
+            xh: px(10),
+            dxhdy: 0,
+            xm: px(56) + (px(1) / 4),
+            dxmdy: 0,
+            xl: px(56) + (px(1) / 4),
+            dxldy: 0,
+            ..EdgeWords::zeroed()
+        };
+        let mut bottom_words = bottom_edges.words(0, 0x0a).to_vec();
+        bottom_words.extend(coefficient_halves(
+            [0, (191.7123 * 16.0 * 65536.0) as i32, 16_384 << 16, 0],
+            [(0.688 * 16.0 * 65536.0) as i32, 0, 0, 0],
+            [0, (1.0492 * 16.0 * 65536.0) as i32, 0, 0],
+            [0, (1.0492 * 16.0 * 65536.0) as i32, 0, 0],
+        ));
+        let bottom_bytes: Vec<u8> = bottom_words.into_iter().flat_map(u32::to_be_bytes).collect();
+        let bottom_raw = crate::raw_dpc::RawTriangle::decode(0x0a, &bottom_bytes)
+            .expect("valid bottom RawTriangle");
+        let bottom_tile = base_tile(0, 32, 192, 240, 0);
+        let clamped_bottom = eval_ctx(&bottom_raw, bottom_tile).expect("bottom trailing row clamps");
+        assert_eq!(clamped_bottom.high_t, 239 << 2);
+        assert_eq!(clamped_bottom.high_s, 32 << 2);
+
+        // 2) Interior seam row (yh=140.25, yl=186.25) with 49-row tile (144..=192):
+        //    1x covers y=186 where t_rel=47.71 -> row 48 IS weighted at 1x.
+        //    Must stay unclamped so the interior overlap seam filters cleanly.
+        let seam_raw = make_raw_tri(
+            140 * 4 + 1,
+            186 * 4 + 1,
+            10,
+            56,
+            0,
+            (143.713 * 16.0 * 65536.0) as i32,
+            (0.688 * 16.0 * 65536.0) as i32,
+            (1.0435 * 16.0 * 65536.0) as i32,
+        );
+        let seam_tile = base_tile(0, 31, 144, 192, 0);
+        assert_eq!(eval_ctx(&seam_raw, seam_tile), None);
+
+        // 3) 2x minified 32-row sprite (y=10..26, t=0..32, high_t=31<<2):
+        //    1x y=25 lands at t=30.0 (max weighted row 30 == 31-1), but vertex
+        //    t at y=26 is 32.0 > 31.0 -> must stay unclamped to keep row 31.
+        let minified_raw = make_raw_tri(
+            line(10),
+            line(26),
+            10,
+            42,
+            0,
+            0,
+            16 << 16,
+            32 << 16,
+        );
+        let sprite_tile = base_tile(0, 31, 0, 31, 0);
+        assert_eq!(eval_ctx(&minified_raw, sprite_tile), None);
+
+        // 4) Wrapping tile (mask_t != 0, clamp == 0): must stay unclamped.
+        let wrapping_tile = base_tile(0, 31, 192, 240, 6);
+        assert_eq!(eval_ctx(&bottom_raw, wrapping_tile), None);
+
+        // 5) Symmetric S-axis 1:1 quad (x=0..32, s=0..32, high_s=32<<2):
+        //    1x x=31 lands at s=31.0 (frac=0 -> max weighted col 31 == 32-1),
+        //    vertex s at x=32 is 32.0 <= 32.0 -> clamps high_s to 31<<2.
+        let s_over_raw = make_raw_tri(
+            line(0),
+            line(32),
+            0,
+            32,
+            0,
+            0,
+            16 << 16,
+            16 << 16,
+        );
+        let s_over_tile = base_tile(0, 32, 0, 31, 0);
+        let clamped_s = eval_ctx(&s_over_raw, s_over_tile).expect("S trailing col clamps");
+        assert_eq!(clamped_s.high_s, 31 << 2);
+        assert_eq!(clamped_s.high_t, 31 << 2);
     }
 }

@@ -271,6 +271,36 @@ pub(crate) fn resident_rows(
     rows
 }
 
+/// One scanline's scissored covered `[x0, x1)` range at 1x hardware resolution,
+/// matching [`scissored_rows`] without allocating the full scanline table.
+pub(crate) fn scissored_row_x_range(
+    triangle: &RawTriangle,
+    y: u32,
+    width: u32,
+    scissor: Option<RdpScissorRect>,
+) -> Option<(u32, u32)> {
+    if let Some(rect) = scissor {
+        if !rect.line_enabled(y)
+            || y * 4 >= u32::from(rect.lower_right_y())
+            || (y + 1) * 4 <= u32::from(rect.upper_left_y())
+        {
+            return None;
+        }
+    }
+    let (x0, x1) = row_pixel_range(triangle, y as i32, width)?;
+    let clip = scissor.filter(|rect| {
+        x0 * 4 < u32::from(rect.upper_left_x())
+            || x1 * 4 > u32::from(rect.lower_right_x())
+            || y * 4 < u32::from(rect.upper_left_y())
+            || (y + 1) * 4 > u32::from(rect.lower_right_y())
+    });
+    if clip.is_some() {
+        AttributeSampleRow::clipped(triangle, y as i32, clip).pixel_bounds(width)
+    } else {
+        Some((x0, x1))
+    }
+}
+
 /// Match the reference's `raw_pixel_coverage_with_row_edges`. A partial
 /// pixel survives if any one sample passes both the edges and the scissor.
 pub(crate) fn scissored_rows(

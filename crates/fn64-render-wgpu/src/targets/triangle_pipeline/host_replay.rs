@@ -10,6 +10,7 @@ use super::submit::{FixtureRunTargets, HdBindGroups};
 use super::{RasterVertex, TriangleFixture, TrianglePipelineRenderer, COLOR_FORMAT, DEPTH_FORMAT};
 use crate::pipeline_timing::PipelineDevice;
 use crate::state::DepthMode;
+use crate::tmem::TileBindingParams;
 
 pub(crate) const HOST_WORDS: usize = 16 + 8 * 20;
 pub(super) const HOST_BLOCK_BYTES: u64 = HOST_WORDS as u64 * 4;
@@ -73,6 +74,10 @@ pub(crate) struct HostDrawState {
     /// RDP `RawTriangle` tessellates into 2..=4 exact trapezoid triangles.
     pub(crate) extra_triangle_count: u8,
     pub(crate) extra_triangles: [[RasterVertex; 3]; 3],
+    /// Optional presentation-only tile binding override (e.g. clamping an
+    /// unreached trailing texel at `scale > 1`) while keeping
+    /// `TriangleFixture::tile_binding` untouched for HD texture hashing/dumping.
+    pub(crate) tile_binding_override: Option<TileBindingParams>,
     /// The block `presentation_host_fragment.wgsl` reads.
     pub(crate) words: [u32; HOST_WORDS],
 }

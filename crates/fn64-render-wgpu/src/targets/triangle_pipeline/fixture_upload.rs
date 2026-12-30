@@ -28,7 +28,7 @@ use super::params::{
 };
 use super::presentation::rect_presentation_uv_bounds;
 use super::{RasterVertex, TriangleFixture};
-use crate::tmem::{TmemGpuProjection, TILE_BINDING_PARAMS_BYTES};
+use crate::tmem::{TileBindingParams, TmemGpuProjection, TILE_BINDING_PARAMS_BYTES};
 
 pub(super) const DRAWS_PER_PAGE: usize = 128;
 pub(super) const TMEM_ENTRY_LIFETIME_FIELDS: u64 = 8;
@@ -83,6 +83,7 @@ impl FixtureLayout {
         &self,
         dest: &mut [u8],
         f: &TriangleFixture,
+        tile_override: Option<TileBindingParams>,
         row_stride_words: u32,
         allow_sprite_filter: bool,
     ) {
@@ -102,7 +103,9 @@ impl FixtureLayout {
             None
         };
         let tile_binding = if allow_sprite_filter {
-            f.tile_binding.with_presentation_row_stride_clamp()
+            tile_override
+                .unwrap_or(f.tile_binding)
+                .with_presentation_row_stride_clamp()
         } else {
             f.tile_binding
         };
@@ -352,6 +355,7 @@ impl FixtureUpload {
         layout: &FixtureLayout,
         gpu: &GpuDevice,
         fixtures: &[TriangleFixture],
+        host_states: Option<&[HostDrawState]>,
         row_stride_words: u32,
         allow_sprite_filter: bool,
     ) {
@@ -360,6 +364,7 @@ impl FixtureUpload {
         self.pool.begin_field();
         let mut previous: Option<(&TmemGpuProjection, u32)> = None;
         for (i, draws) in fixtures.chunks(DRAWS_PER_PAGE).enumerate() {
+            let page_base = i * DRAWS_PER_PAGE;
             if self
                 .pages
                 .get(i)
@@ -392,7 +397,16 @@ impl FixtureUpload {
             for (slot, (bytes, fixture)) in
                 self.scratch.chunks_exact_mut(stride).zip(draws).enumerate()
             {
-                layout.encode(bytes, fixture, row_stride_words, allow_sprite_filter);
+                let tile_override = host_states
+                    .and_then(|states| states.get(page_base + slot))
+                    .and_then(|state| state.tile_binding_override);
+                layout.encode(
+                    bytes,
+                    fixture,
+                    tile_override,
+                    row_stride_words,
+                    allow_sprite_filter,
+                );
                 let entry = match previous {
                     Some((image, entry)) if *image == fixture.tmem => entry,
                     _ => self.pool.intern(layout, &fixture.tmem),

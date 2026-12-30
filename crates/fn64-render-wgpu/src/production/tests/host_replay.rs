@@ -2280,3 +2280,176 @@ fn smart_2d_runtime_toggle_smooths_2d_texrect_and_preserves_native_and_rdram() {
         "host-replay Smart2d diagonal midpoints must anti-alias symmetrically: {mid_a:?} vs {mid_b:?}"
     );
 }
+
+/// Regression guard for upscaled `RawTriangle` draws backed by a clamped tile
+/// with one trailing neighbor-overlap row beyond the 1x hardware-sampled span.
+///
+/// A two-row tiled quad loads 9 rows (`0..=8`) per tile so the interior seam
+/// between row 0 and row 1 filters smoothly across the boundary. On row 1
+/// (`yh=15.25, yl=24.0`), the trailing row 8 holds out-of-image bright-white
+/// RDRAM bytes. At 1x hardware resolution the last covered scanline `y=23`
+/// evaluates `t_rel = 6.92 < 7.0`, never reading row 8. At 2x and 4x without
+/// trailing-edge clamping, subpixel centers inside `y=23` extrapolate into
+/// `t_rel in (7.0, 7.9)` and paint a bright horizontal band along the bottom
+/// edge while row 0's interior seam (`yl=15.25`) genuinely reads row 8 at 1x.
+#[test]
+fn upscaled_clamped_triangle_does_not_bleed_unreached_trailing_tile_row_at_2x_and_4x() {
+    const TEX_ADDR: u32 = 0x4000;
+    const DARK_BROWN_5551: u16 = 0x1885; // ~(24, 16, 16)
+    const SEAM_BLUE_5551: u16 = 0x003f; // ~(0, 0, 255) distinct interior row 0 of tile 1
+    const GARBAGE_WHITE_5551: u16 = 0xffff; // bright white past end of image
+    const COMBINE_TEXEL0: [u32; 2] = [word(0x3c, 0x00ff_ffff), 0xfffc_f279];
+    const BILINEAR_HIGH: u32 = 2 << 12;
+
+    let (w, h) = (32u32, 32u32);
+    // 8-wide x 17-row RGBA16 image in RDRAM:
+    //   rows 0..=7:  dark brown (tile 0 interior)
+    //   row  8:      seam blue  (tile 0 overlap row 8 AND tile 1 row 0)
+    //   rows 9..=15: dark brown (tile 1 interior)
+    //   row  16:     bright white garbage (tile 1 overlap row 8, past image end)
+    let fill_tex_row = |mem: &mut [u8], row: u32, color: u16| {
+        for col in 0..8u32 {
+            let off = (TEX_ADDR + (row * 8 + col) * 2) as usize;
+            mem[off..off + 2].copy_from_slice(&color.to_be_bytes());
+        }
+    };
+
+    let build_quad = |yh_q: i16, yl_q: i16, t_yfloor: f64, dt_dy: f64| -> Vec<u32> {
+        // Upper-left + lower-right axis-aligned quad [4..28] x [yh..yl].
+        let dx_per_y = (24.0 / (f64::from(yl_q - yh_q) * 0.25) * 65536.0) as i32;
+        let top_left = crate::wire_words::EdgeWords {
+            lft: true,
+            yh: yh_q,
+            ym: yh_q,
+            yl: yl_q,
+            xh: crate::wire_words::px(4),
+            dxhdy: 0,
+            xm: crate::wire_words::px(28),
+            dxmdy: -dx_per_y,
+            xl: crate::wire_words::px(28),
+            dxldy: -dx_per_y,
+            ..crate::wire_words::EdgeWords::zeroed()
+        };
+        let mut t0 = top_left.words(0, 0x0a).to_vec();
+        t0.extend(crate::wire_words::coefficient_halves(
+            [0, (t_yfloor * 16.0 * 65536.0) as i32, 16_384 << 16, 0],
+            [0, 0, 0, 0],
+            [0, (dt_dy * 16.0 * 65536.0) as i32, 0, 0],
+            [0, (dt_dy * 16.0 * 65536.0) as i32, 0, 0],
+        ));
+        let bot_right = crate::wire_words::EdgeWords {
+            lft: false,
+            yh: yh_q,
+            ym: yl_q,
+            yl: yl_q,
+            xh: crate::wire_words::px(28),
+            dxhdy: 0,
+            xm: crate::wire_words::px(28),
+            dxmdy: -dx_per_y,
+            xl: crate::wire_words::px(4),
+            dxldy: 0,
+            ..crate::wire_words::EdgeWords::zeroed()
+        };
+        let mut t1 = bot_right.words(0, 0x0a).to_vec();
+        t1.extend(crate::wire_words::coefficient_halves(
+            [0, (t_yfloor * 16.0 * 65536.0) as i32, 16_384 << 16, 0],
+            [0, 0, 0, 0],
+            [0, (dt_dy * 16.0 * 65536.0) as i32, 0, 0],
+            [0, (dt_dy * 16.0 * 65536.0) as i32, 0, 0],
+        ));
+        let mut out = Vec::with_capacity(t0.len() + t1.len());
+        out.extend(t0);
+        out.extend(t1);
+        out
+    };
+
+    for scale in [PresentationGeometryScale::X2, PresentationGeometryScale::X4] {
+        for msaa in [PresentationMsaa::Off, PresentationMsaa::X4] {
+            let mut guest = CustomGuest::new(w, h, scale);
+            guest.backend.presentation_geometry_control().set_msaa(msaa);
+            for row in 0..8u32 {
+                fill_tex_row(&mut guest.memory, row, DARK_BROWN_5551);
+            }
+            fill_tex_row(&mut guest.memory, 8, SEAM_BLUE_5551);
+            for row in 9..16u32 {
+                fill_tex_row(&mut guest.memory, row, DARK_BROWN_5551);
+            }
+            fill_tex_row(&mut guest.memory, 16, GARBAGE_WHITE_5551);
+
+            let mut words = Vec::new();
+            words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (w - 1)), guest.fb_addr]);
+            words.extend(fill_cycle_other_mode(0));
+            words.extend(set_fill_color(0x0001_0001));
+            words.extend(fill_rectangle(0, 0, w - 1, h - 1));
+            words.extend(set_texture_image(0, 2, 8, TEX_ADDR));
+            words.extend(crate::wire_words::set_other_mode_bits(
+                ONE_CYCLE,
+                crate::wire_words::OTHER_MODE_TEXTURE_PERSPECTIVE
+                    | BILINEAR_HIGH
+                    | (3 << 6)
+                    | (3 << 4),
+                0,
+            ));
+            words.extend(COMBINE_TEXEL0);
+
+            // Tile 0: rows 0..=8 (9 rows, line_words=2 for 8 RGBA16 texels), mask=0 implicit clamp.
+            // Drawn over y in [7.5, 15.5] (dt/dy = 1.0 -> y=15.0 evaluates t=7.5, touching row 8,
+            // and 15.25 < 15.5 stays strictly inside Tile 0 at both 2x and 4x).
+            words.extend([word(SET_TILE, (2 << 19) | (2 << 9)), 7 << 24]);
+            words.extend(load_sync());
+            words.extend([word(0x34, 0), (7 << 24) | ((7 * 4) << 12) | (8 * 4)]);
+            words.extend([word(SET_TILE, (2 << 19) | (2 << 9)), 0]);
+            words.extend(set_tile_size_words(0, 7 * 4, 8 * 4));
+            words.extend(build_quad(7 * 4 + 2, 15 * 4 + 2, -0.5, 1.0));
+
+            // Tile 1: rows 8..=16 (9 rows, row 16 = bright white garbage), mask=0 implicit clamp.
+            // Drawn over y in [16.25, 24.0] covering t in [8.0, 15.97]:
+            //   y_floor = 16 -> t(16.0) = 7.742, dt/dy = 7.97 / 7.75 = 1.0284
+            //   y = 23.0 (last 1x scanline): t = 14.941 -> t_rel = 6.941 < 7.0 (rows 6 & 7 only)
+            //   y = 23.875 (4x bottom subpixel): t = 15.841 -> t_rel = 7.841 (would bleed 84% white!)
+            words.extend([word(SET_TILE, (2 << 19) | (2 << 9)), 7 << 24]);
+            words.extend(load_sync());
+            words.extend([
+                word(0x34, 8 * 4),
+                (7 << 24) | ((7 * 4) << 12) | (16 * 4),
+            ]);
+            words.extend([word(SET_TILE, (2 << 19) | (2 << 9)), 0]);
+            words.extend([
+                word(0x32, 8 * 4),
+                ((7 * 4) << 12) | (16 * 4),
+            ]);
+            words.extend(build_quad(16 * 4 + 1, 24 * 4, 7.742, 7.97 / 7.75));
+
+            guest.submit(words);
+            let (native, high) = guest.present();
+            let s = high.width / w;
+
+            // 1) Native 1x bottom row (y=23) is dark brown (no white bleed).
+            let native_bot = native.at(16, 23);
+            assert!(
+                native_bot[0] < 48 && native_bot[1] < 48 && native_bot[2] < 48,
+                "1x baseline at bottom edge must be dark brown, got {native_bot:?}"
+            );
+
+            // 2) Upscaled 2x/4x bottom row (y=23*s .. 24*s) must stay clean dark brown
+            //    with zero bright-white bleed across all subpixels.
+            for y in (23 * s)..(24 * s) {
+                for x in (6 * s)..(26 * s) {
+                    let px = high.at(x, y);
+                    assert!(
+                        px[0] < 48 && px[1] < 48 && px[2] < 48,
+                        "{scale:?}/{msaa:?} trailing-row white bleed at ({x},{y}): got {px:?}"
+                    );
+                }
+            }
+
+            // 3) Interior overlap seam at tile 0's bottom (y=15.0..15.25 -> subpixel 15*s)
+            //    must STILL read tile 0's valid overlap row 8 (SEAM_BLUE_5551)!
+            let seam_px = high.at(16 * s, 15 * s);
+            assert!(
+                seam_px[2] > 150 && seam_px[0] < 48,
+                "{scale:?}/{msaa:?} interior overlap seam must preserve valid row 8 blue: got {seam_px:?}"
+            );
+        }
+    }
+}

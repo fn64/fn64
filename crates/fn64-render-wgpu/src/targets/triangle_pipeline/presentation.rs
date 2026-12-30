@@ -1174,6 +1174,7 @@ impl TrianglePipelineRenderer {
                 &layout,
                 &self.gpu,
                 &replay.fixtures,
+                Some(&replay.states),
                 padded_bytes_per_row / 4,
                 true,
             );
@@ -1493,8 +1494,14 @@ impl TrianglePipelineRenderer {
         let padded_bytes_per_row =
             (extent.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let layout = FixtureLayout::new(&self.gpu.device.limits());
-        self.fixture_upload
-            .upload(&layout, &self.gpu, fixtures, padded_bytes_per_row / 4, true);
+        self.fixture_upload.upload(
+            &layout,
+            &self.gpu,
+            fixtures,
+            host,
+            padded_bytes_per_row / 4,
+            true,
+        );
         let drained_on_realloc =
             self.ensure_presentation_resources(extent, msaa, padded_bytes_per_row)?;
         if host.is_some() {
