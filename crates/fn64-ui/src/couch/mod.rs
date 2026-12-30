@@ -14,6 +14,7 @@
 //! 4. Paint with [`CouchUi::prepare_gpu_frame`], `encode_gpu_frame`, and
 //!    `finish_gpu_frame` (`wgpu-renderer` feature).
 
+mod cjk_fonts;
 pub mod controller_panel;
 mod cover;
 mod drawer;
@@ -36,6 +37,7 @@ mod theme;
 mod ui;
 mod widgets;
 
+pub use cjk_fonts::{CJK_FALLBACK_FONT_KEY, MAX_SYSTEM_FONT_BYTES};
 pub use cover::{cover_art, CoverArt, CoverMotif};
 pub use layout::{
     compute_drawer_rect, compute_floating_drawer_rect, compute_game_viewport_rect, ViewportRect,
@@ -64,7 +66,8 @@ pub use model::{
 };
 pub use save_model::{UnloadableReason, THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH};
 pub use theme::{
-    UiScaleMode, ALERT, AMBER, BUILDING, CANVAS, EMERALD, FOCUS_RING, GLASS, HAIRLINE,
-    HAIRLINE_STRONG, RAISED, READY, SURFACE, SURFACE_ELEVATED, TEXT, TEXT_MUTED, TEXT_SECONDARY,
+    build_font_definitions, UiScaleMode, ALERT, AMBER, BUILDING, CANVAS, EMERALD, FOCUS_RING,
+    GLASS, HAIRLINE, HAIRLINE_STRONG, RAISED, READY, SURFACE, SURFACE_ELEVATED, TEXT, TEXT_MUTED,
+    TEXT_SECONDARY,
 };
 pub use ui::{CouchFrame, CouchUi, RAW_ROM_EXTENSIONS, ROM_EXTENSIONS};

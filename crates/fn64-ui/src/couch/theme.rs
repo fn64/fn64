@@ -111,7 +111,18 @@ pub(crate) fn mono_semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(FAMILY_MONO_SB.into()))
 }
 
-fn build_font_definitions() -> FontDefinitions {
+use super::cjk_fonts::{append_cjk_fallback, system_cjk_fallback_font};
+
+/// Build the shared `fn64-ui` font definitions with bundled SIL OFL-1.1 Latin
+/// weights first and the verified OS Japanese/CJK fallback appended last in
+/// every [`FontFamily`].
+pub fn build_font_definitions() -> FontDefinitions {
+    build_font_definitions_with_fallback(system_cjk_fallback_font())
+}
+
+pub(crate) fn build_font_definitions_with_fallback(
+    cjk_fallback: Option<Arc<FontData>>,
+) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert(
         "instrument-sans-sb".to_owned(),
@@ -189,6 +200,8 @@ fn build_font_definitions() -> FontDefinitions {
     fonts
         .families
         .insert(FontFamily::Name(FAMILY_MONO_SB.into()), mono_sb);
+
+    append_cjk_fallback(&mut fonts, cjk_fallback);
 
     fonts
 }

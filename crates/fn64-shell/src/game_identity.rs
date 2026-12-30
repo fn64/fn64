@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use egui::epaint::text::{Fonts, TextOptions};
-use egui::{Color32, FontDefinitions, FontId};
+use egui::{Color32, FontId};
 use sha2::{Digest, Sha256};
 
 /// Maximum local custom cover PNG file size (8 MiB) accepted off-disk.
@@ -248,8 +248,9 @@ impl GameIdentity {
             .collect()
     }
 
-    /// Square, top-left-origin straight-alpha RGBA8888. Rasterize the same
-    /// bundled egui font at every size, independent of host fonts or display DPI.
+    /// Square, top-left-origin straight-alpha RGBA8888. Rasterize the shared
+    /// `fn64-ui` typography (bundled Latin weights plus OS Japanese/CJK
+    /// fallback) at every size, independent of display DPI.
     pub fn icon_rgba(&self, size: u32) -> Vec<u8> {
         assert!(size > 0, "an app icon must have a nonzero size");
         let short = self.monogram();
@@ -358,7 +359,7 @@ impl Lettering {
             font_hinting: false,
             ..Default::default()
         };
-        let mut fonts = Fonts::new(options, FontDefinitions::default());
+        let mut fonts = Fonts::new(options, fn64_ui::couch::build_font_definitions());
         let line =
             fonts
                 .with_pixels_per_point(1.0)
@@ -541,5 +542,43 @@ mod tests {
         assert!(decode_local_cover_png_bytes(b"not a png").is_err());
         let dir = tempfile::tempdir().unwrap();
         assert!(decode_local_cover_png(&dir.path().join("absent.png")).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn japanese_titles_render_distinct_non_tofu_icons() {
+        let rom = synthetic_rom(b"JP ICON");
+        let hiragana = GameIdentity::from_rom_with_title(
+            &rom,
+            Some("\u{3042}\u{3044}\u{3046}\u{3048}"),
+        )
+        .unwrap();
+        let katakana = GameIdentity::from_rom_with_title(
+            &rom,
+            Some("\u{30A2}\u{30A4}\u{30A6}\u{30A8}"),
+        )
+        .unwrap();
+        let kanji = GameIdentity::from_rom_with_title(
+            &rom,
+            Some("\u{65E5}\u{672C}\u{5927}\u{5C71}"),
+        )
+        .unwrap();
+        let replacement = GameIdentity::from_rom_with_title(
+            &rom,
+            Some("\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"),
+        )
+        .unwrap();
+
+        let h_px = hiragana.icon_rgba(64);
+        let k_px = katakana.icon_rgba(64);
+        let c_px = kanji.icon_rgba(64);
+        let r_px = replacement.icon_rgba(64);
+
+        assert_ne!(h_px, k_px);
+        assert_ne!(h_px, c_px);
+        assert_ne!(k_px, c_px);
+        assert_ne!(h_px, r_px);
+        assert_ne!(k_px, r_px);
+        assert_ne!(c_px, r_px);
     }
 }
