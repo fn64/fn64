@@ -3,10 +3,12 @@
 //! Planning walks one decoded packet and names, in command order, which color
 //! target each fill and draw reaches and which Z image it tests. Publication
 //! folds those steps into one [`Bank`] per color target and one
-//! [`DepthLineage`] per Z image. A lineage starts at a Z clear and keeps every
-//! later depth write, so a bank whose attachment does not hold that depth is
-//! brought up to date by replaying the lineage with color masked. No guest
-//! depth is ever read back or resampled.
+//! [`DepthLineage`] per Z image. A lineage tracks the exact union of cleared
+//! depth rectangles and keeps every surviving depth write, pruning ops whose
+//! coverage is completely overwritten by subsequent depth fills. A bank whose
+//! attachment does not hold that depth is brought up to date by replaying the
+//! unseen lineage ops with color masked. No guest depth is ever read back or
+//! resampled.
 //!
 //! A step the replay cannot represent drops that target's bank. The next
 //! packet restarts it from the target's published guest bytes, so a CPU-drawn
@@ -34,6 +36,15 @@ const RESTART_DRAWS: usize = 2_048;
 const MAX_TARGETS: usize = 8;
 /// Any fill may be a Z clear, so color clears occupy this map too.
 const MAX_DEPTH_IMAGES: usize = 2 * MAX_TARGETS;
+/// Maximum disjoint rectangles tracked in one Z image's known-depth region.
+/// Split-screen layouts use 1-4 (more with divider borders); bounding this
+/// prevents pathological per-pixel Z fills from growing unboundedly while
+/// preserving fail-closed behavior.
+const MAX_KNOWN_RECTS: usize = 64;
+/// Maximum rectangles retained in one batched draw step's depth coverage.
+/// Exceeding it merges the pair adding minimal bounding-box area (a strictly
+/// more conservative superset, never weakening fail-closed checks).
+const MAX_STEP_COVER_RECTS: usize = 16;
 
 /// Half-open guest pixel rectangle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +142,161 @@ impl Rect {
     };
 }
 
+/// Exact union of non-empty half-open guest pixel rectangles.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct DepthRegion {
+    rects: Vec<Rect>,
+}
+
+impl DepthRegion {
+    fn single(rect: Rect) -> Self {
+        if rect.is_empty() {
+            Self::default()
+        } else {
+            Self { rects: vec![rect] }
+        }
+    }
+
+    fn max_y1(&self) -> u32 {
+        self.rects.iter().map(|r| r.y1).max().unwrap_or(0)
+    }
+
+    fn is_contained_by(&self, rect: Rect) -> bool {
+        self.rects.iter().all(|&r| rect.contains(r))
+    }
+
+    /// Returns `true` iff every guest pixel in `target` is covered by the
+    /// union of `self.rects` (exact 2D horizontal-band scanline sweep).
+    fn contains_rect(&self, target: Rect) -> bool {
+        if target.is_empty() {
+            return true;
+        }
+        if self.rects.is_empty() {
+            return false;
+        }
+        if self.rects.iter().any(|r| r.contains(target)) {
+            return true;
+        }
+        let mut ys = Vec::with_capacity(self.rects.len() * 2 + 2);
+        ys.push(target.y0);
+        ys.push(target.y1);
+        for &r in &self.rects {
+            if r.x1 <= target.x0 || r.x0 >= target.x1 || r.y1 <= target.y0 || r.y0 >= target.y1 {
+                continue;
+            }
+            if r.y0 > target.y0 && r.y0 < target.y1 {
+                ys.push(r.y0);
+            }
+            if r.y1 > target.y0 && r.y1 < target.y1 {
+                ys.push(r.y1);
+            }
+        }
+        ys.sort_unstable();
+        ys.dedup();
+        for band in ys.windows(2) {
+            let (y0, y1) = (band[0], band[1]);
+            let mut x = target.x0;
+            while x < target.x1 {
+                let mut next_x = x;
+                for &r in &self.rects {
+                    if r.y0 <= y0 && r.y1 >= y1 && r.x0 <= x && r.x1 > next_x {
+                        next_x = r.x1;
+                    }
+                }
+                if next_x == x {
+                    return false;
+                }
+                x = next_x;
+            }
+        }
+        true
+    }
+
+    fn contains_region(&self, other: &Self) -> bool {
+        other.rects.iter().all(|&r| self.contains_rect(r))
+    }
+
+    /// Exact union insertion without over-approximation. Returns `false` if
+    /// the compacted rectangle count exceeds `MAX_KNOWN_RECTS`.
+    fn insert(&mut self, rect: Rect) -> bool {
+        if rect.is_empty() || self.contains_rect(rect) {
+            return true;
+        }
+        self.rects.retain(|&existing| !rect.contains(existing));
+        self.rects.push(rect);
+        self.compact_exact();
+        self.rects.len() <= MAX_KNOWN_RECTS
+    }
+
+    /// Conservative union insertion for batched draw coverage: never drops any
+    /// covered pixel, and bounds rectangle count by merging the pair whose
+    /// bounding box adds the smallest extra area.
+    fn insert_conservative_bounded(&mut self, rect: Rect, max_rects: usize) {
+        if rect.is_empty() || self.contains_rect(rect) {
+            return;
+        }
+        self.rects.retain(|&existing| !rect.contains(existing));
+        self.rects.push(rect);
+        self.compact_exact();
+        while self.rects.len() > max_rects {
+            let area = |r: Rect| u64::from(r.x1 - r.x0) * u64::from(r.y1 - r.y0);
+            let mut best = (0usize, 1usize, u64::MAX);
+            for i in 0..self.rects.len() {
+                for j in (i + 1)..self.rects.len() {
+                    let a = self.rects[i];
+                    let b = self.rects[j];
+                    let u = a.union(b);
+                    let waste = area(u).saturating_sub(area(a).max(area(b)));
+                    if waste < best.2 {
+                        best = (i, j, waste);
+                    }
+                }
+            }
+            let (i, j, _) = best;
+            let merged = self.rects[i].union(self.rects[j]);
+            self.rects[i] = merged;
+            self.rects.swap_remove(j);
+            self.compact_exact();
+        }
+    }
+
+    fn compact_exact(&mut self) {
+        loop {
+            let mut merged_any = false;
+            'outer: for i in 0..self.rects.len() {
+                for j in (i + 1)..self.rects.len() {
+                    if let Some(merged) = self.rects[i].exact_rect_union(self.rects[j]) {
+                        self.rects[i] = merged;
+                        self.rects.swap_remove(j);
+                        merged_any = true;
+                        break 'outer;
+                    }
+                }
+            }
+            if !merged_any {
+                break;
+            }
+        }
+        let mut idx = 0;
+        while idx < self.rects.len() {
+            let candidate = self.rects.swap_remove(idx);
+            if !self.contains_rect(candidate) {
+                self.rects.push(candidate);
+                let last = self.rects.len() - 1;
+                self.rects.swap(idx, last);
+                idx += 1;
+            }
+        }
+        if self.rects.len() > 1 {
+            let bbox = self.rects.iter().fold(Rect::EMPTY, |acc, &r| acc.union(r));
+            if self.contains_rect(bbox) {
+                self.rects.clear();
+                self.rects.push(bbox);
+            }
+        }
+    }
+}
+
 /// The pixels a fill scissor admits. Field-mode scissors admit every line: the
 /// skipped lines belong to the other field, which the host image also shows.
 pub(super) fn scissor_rect(scissor: Option<crate::targets::RdpScissorRect>, whole: Rect) -> Rect {
@@ -163,6 +329,101 @@ fn draw_scissor_covers(scissor: Option<crate::targets::RdpScissorRect>, whole: R
             x1: u32::from(s.lower_right_x()).div_ceil(4),
             y1: u32::from(s.lower_right_y()).div_ceil(4),
         })
+    })
+}
+
+/// Conservative guest-pixel bounding rectangle of one `RawTriangle` clipped to
+/// `clip` (the conservative `SetScissor` cover rect).
+///
+/// Mirrors `crate::raw_dpc::tessellate_raw_triangle`'s exact upper (`yh..y_mid`)
+/// and lower (`y_mid..yl`) trapezoid edge corners, flooring minimums and
+/// ceiling maximums on the `f32` vertex coordinates handed to the GPU so the
+/// result is always a superset of every rasterized host pixel at every scale.
+fn raw_triangle_bounds(triangle: &crate::raw_dpc::RawTriangle, clip: Rect) -> Rect {
+    if clip.is_empty() {
+        return Rect::EMPTY;
+    }
+    let yh = f64::from(triangle.yh()) * 0.25;
+    let ym = f64::from(triangle.ym()) * 0.25;
+    let yl = f64::from(triangle.yl()) * 0.25;
+    if yl <= yh {
+        return Rect::EMPTY;
+    }
+    let y_floor = f64::from(triangle.yh() & !3) * 0.25;
+    let y_mid = ym.clamp(yh, yl);
+
+    const INV_Q16: f64 = 1.0 / 65536.0;
+    let xh = f64::from(triangle.xh()) * INV_Q16;
+    let dxhdy = f64::from(triangle.dxhdy()) * INV_Q16;
+    let xm = f64::from(triangle.xm()) * INV_Q16;
+    let dxmdy = f64::from(triangle.dxmdy()) * INV_Q16;
+    let xl = f64::from(triangle.xl()) * INV_Q16;
+    let dxldy = f64::from(triangle.dxldy()) * INV_Q16;
+    let left_major = crate::raw_dpc::triangle_span::left_major(triangle);
+
+    let x_h = |y: f64| xh + dxhdy * (y - y_floor);
+    let x_m = |y: f64| xm + dxmdy * (y - y_floor);
+    let x_l = |y: f64| xl + dxldy * (y - ym);
+    let signed_width = |hx: f64, mx: f64| if left_major { mx - hx } else { hx - mx };
+
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut include = |x: f64, y: f64| {
+        let xf = x as f32;
+        let yf = y as f32;
+        min_x = min_x.min(xf);
+        max_x = max_x.max(xf);
+        min_y = min_y.min(yf);
+        max_y = max_y.max(yf);
+    };
+    let mut include_band = |y0: f64, y1: f64, hx0: f64, mx0: f64, hx1: f64, mx1: f64| {
+        if y1 <= y0 {
+            return;
+        }
+        let w0 = signed_width(hx0, mx0);
+        let w1 = signed_width(hx1, mx1);
+        if w0 <= 0.0 && w1 <= 0.0 {
+            return;
+        }
+        if w0 > 0.0 && w1 < 0.0 {
+            let t = w0 / (w0 - w1);
+            let yc = y0 + t * (y1 - y0);
+            let xc = hx0 + t * (hx1 - hx0);
+            include(hx0, y0);
+            include(mx0, y0);
+            include(xc, yc);
+        } else if w0 < 0.0 && w1 > 0.0 {
+            let t = (-w0) / (w1 - w0);
+            let yc = y0 + t * (y1 - y0);
+            let xc = hx0 + t * (hx1 - hx0);
+            include(xc, yc);
+            include(hx1, y1);
+            include(mx1, y1);
+        } else {
+            include(hx0, y0);
+            include(mx0, y0);
+            include(hx1, y1);
+            include(mx1, y1);
+        }
+    };
+
+    include_band(yh, y_mid, x_h(yh), x_m(yh), x_h(y_mid), x_m(y_mid));
+    include_band(y_mid, yl, x_h(y_mid), x_l(y_mid), x_h(yl), x_l(yl));
+
+    if min_x > max_x || min_y > max_y {
+        return Rect::EMPTY;
+    }
+    if !min_x.is_finite() || !max_x.is_finite() || !min_y.is_finite() || !max_y.is_finite() {
+        return clip;
+    }
+    let clamp_u32 = |v: f32, limit: u32| -> u32 { v.clamp(0.0, limit as f32) as u32 };
+    clip.intersect(Rect {
+        x0: clamp_u32(min_x.floor(), clip.x1),
+        y0: clamp_u32(min_y.floor(), clip.y1),
+        x1: clamp_u32(max_x.ceil(), clip.x1),
+        y1: clamp_u32(max_y.ceil(), clip.y1),
     })
 }
 
@@ -212,7 +473,10 @@ struct Step {
     key: ColorTargetKey,
     /// The Z image a draw compares or updates.
     depth: Option<DepthUse>,
+    /// Bounding box of pixels this step may touch.
     covers: Rect,
+    /// Multi-rect region requiring initialized depth (populated when `depth.is_some()`).
+    depth_covers: DepthRegion,
     kind: StepKind,
 }
 
@@ -264,6 +528,7 @@ impl MemberPlan {
             (tile.descriptor(), tile.size())
         });
         let mut shared: Option<Arc<DrawTiles>> = None;
+        let mut last_draw_scissor: Option<Option<crate::targets::RdpScissorRect>> = None;
         let mut plan = Self {
             stamp,
             steps: Vec::new(),
@@ -329,6 +594,7 @@ impl MemberPlan {
                                 y1: pixels.y1() + 1,
                             });
                             if !covers.is_empty() {
+                                last_draw_scissor = None;
                                 plan.push(
                                     key,
                                     None,
@@ -379,26 +645,43 @@ impl MemberPlan {
                                     prim_depth,
                                     combiner_constants: Default::default(),
                                 });
-                            let covers = draw_scissor_covers(scissor, whole);
-                            plan.push(key, depth, covers, StepKind::Shaded(draws.to_vec()));
+                            let covers = draw_scissor_covers(scissor, whole).intersect(Rect {
+                                x0: viewport.left as u32,
+                                y0: viewport.top as u32,
+                                x1: viewport.right as u32,
+                                y1: viewport.bottom as u32,
+                            });
+                            if !covers.is_empty() {
+                                last_draw_scissor = None;
+                                plan.push(key, depth, covers, StepKind::Shaded(draws.to_vec()));
+                            }
                         }
-                        _ => plan.push(key, None, clip, StepKind::Unsupported),
+                        _ => {
+                            last_draw_scissor = None;
+                            plan.push(key, None, clip, StepKind::Unsupported);
+                        }
                     }
                 }
                 Cmd::RawTriangle(_) | Cmd::TextureRectangle(_) => {
-                    let (count, tile, level, raw_triangle) = match command.kind() {
-                        Cmd::RawTriangle(t) => (1, t.tile().array_index() as u8, t.level(), Some(t)),
+                    let (count, tile, level, raw_triangle, texrect_viewport) = match command.kind()
+                    {
+                        Cmd::RawTriangle(t) => {
+                            (1, t.tile().array_index() as u8, t.level(), Some(t), None)
+                        }
                         Cmd::TextureRectangle(rect) => {
-                            if crate::raw_dpc::texture_rectangle_vertices(rect, mode.cycle_type())
-                                .is_none()
-                                || matches!(
-                                    decoded.resource_plan().bind_span_footprint(index as u32),
-                                    Ok(Some(PrimitiveClip::Empty))
-                                )
-                            {
+                            let Some(verts) = crate::raw_dpc::texture_rectangle_vertices(
+                                rect,
+                                mode.cycle_type(),
+                            ) else {
+                                continue;
+                            };
+                            if matches!(
+                                decoded.resource_plan().bind_span_footprint(index as u32),
+                                Ok(Some(PrimitiveClip::Empty))
+                            ) {
                                 continue;
                             }
-                            (2, rect.tile(), 0, None)
+                            (2, rect.tile(), 0, None, Some(verts.viewport))
                         }
                         _ => unreachable!(),
                     };
@@ -410,7 +693,19 @@ impl MemberPlan {
                         plan.raw_triangles.extend(std::iter::repeat_n(None, count));
                     }
                     let Some(key) = target else { continue };
-                    let covers = draw_scissor_covers(scissor, Rect::of(key));
+                    let scissor_covers = draw_scissor_covers(scissor, Rect::of(key));
+                    let covers = if let Some(raw) = raw_triangle {
+                        raw_triangle_bounds(&raw, scissor_covers)
+                    } else if let Some(vp) = texrect_viewport {
+                        scissor_covers.intersect(Rect {
+                            x0: vp.left.max(0) as u32,
+                            y0: vp.top.max(0) as u32,
+                            x1: vp.right.max(0) as u32,
+                            y1: vp.bottom.max(0) as u32,
+                        })
+                    } else {
+                        scissor_covers
+                    };
                     let undecoded_format = matches!(
                         table[usize::from(tile & 7)].0.map(|descriptor| descriptor.format()),
                         Some(crate::ImageFormat::Yuv | crate::ImageFormat::Reserved(_))
@@ -426,7 +721,11 @@ impl MemberPlan {
                             updates: mode.depth_update_enabled(),
                         });
                     if !supported {
+                        last_draw_scissor = None;
                         plan.push(key, depth, covers, StepKind::Unsupported);
+                        continue;
+                    }
+                    if covers.is_empty() {
                         continue;
                     }
                     let tiles = match &shared {
@@ -448,7 +747,9 @@ impl MemberPlan {
                             tiles
                         }
                     };
-                    plan.push_draw(key, depth, covers, first, vec![tiles; count]);
+                    let same_scissor = last_draw_scissor == Some(scissor);
+                    plan.push_draw(key, depth, covers, same_scissor, first, vec![tiles; count]);
+                    last_draw_scissor = Some(scissor);
                 }
                 _ => {}
             }
@@ -457,10 +758,16 @@ impl MemberPlan {
     }
 
     fn push(&mut self, key: ColorTargetKey, depth: Option<DepthUse>, covers: Rect, kind: StepKind) {
+        let depth_covers = if depth.is_some() {
+            DepthRegion::single(covers)
+        } else {
+            DepthRegion::default()
+        };
         self.steps.push(Step {
             key,
             depth,
             covers,
+            depth_covers,
             kind,
         });
     }
@@ -471,19 +778,28 @@ impl MemberPlan {
         key: ColorTargetKey,
         depth: Option<DepthUse>,
         covers: Rect,
+        same_scissor: bool,
         first: usize,
         mut added: Vec<Arc<DrawTiles>>,
     ) {
-        if let Some(Step {
-            key: last_key,
-            depth: last_depth,
-            covers: last_covers,
-            kind: StepKind::Draw { tiles, .. },
-        }) = self.steps.last_mut()
-        {
-            if *last_key == key && *last_depth == depth && *last_covers == covers {
-                tiles.append(&mut added);
-                return;
+        if same_scissor {
+            if let Some(Step {
+                key: last_key,
+                depth: last_depth,
+                covers: last_covers,
+                depth_covers: last_depth_covers,
+                kind: StepKind::Draw { tiles, .. },
+            }) = self.steps.last_mut()
+            {
+                if *last_key == key && *last_depth == depth {
+                    *last_covers = last_covers.union(covers);
+                    if depth.is_some() {
+                        last_depth_covers
+                            .insert_conservative_bounded(covers, MAX_STEP_COVER_RECTS);
+                    }
+                    tiles.append(&mut added);
+                    return;
+                }
             }
         }
         self.push(
@@ -648,16 +964,55 @@ impl Op {
     }
 }
 
-/// Every depth write a Z image received since it was last cleared.
+/// One depth-modifying op in a [`DepthLineage`], tagged with its conservative
+/// pixel footprint and lineage version for pruning and incremental bank sync.
+#[derive(Clone)]
+struct DepthOp {
+    op: Op,
+    covers: DepthRegion,
+    version: u64,
+}
+
+/// Every surviving depth write a Z image received since its cleared regions
+/// were initialized.
 struct DepthLineage {
-    /// Pixels whose depth the lineage knows: the clear's rectangle.
-    known: Rect,
+    /// Exact union of guest pixel rectangles whose depth this lineage knows.
+    known: DepthRegion,
     width: u32,
-    ops: Vec<Op>,
+    ops: Vec<DepthOp>,
     count: usize,
+    /// Version at which this lineage started. A bank holding `(addr, v)` with
+    /// `v >= base_version` already has all state up through `v`, so it only
+    /// replays surviving ops with `op.version > v`.
+    base_version: u64,
     version: u64,
     /// When a fill or a draw last bound it.
     used: u64,
+}
+
+impl DepthLineage {
+    /// Drop earlier ops whose entire coverage is unconditionally overwritten
+    /// by `newly_cleared` combined with later surviving `DepthFill`s.
+    fn prune_overwritten(&mut self, newly_cleared: Rect) {
+        let mut overwritten = DepthRegion::single(newly_cleared);
+        let mut keep = vec![false; self.ops.len()];
+        for (slot, entry) in keep.iter_mut().zip(&self.ops).rev() {
+            if overwritten.contains_region(&entry.covers) {
+                continue;
+            }
+            *slot = true;
+            if let Op::DepthFill { rect, .. } = entry.op {
+                let _ = overwritten.insert(rect);
+            }
+        }
+        let mut index = 0;
+        self.ops.retain(|_| {
+            let kept = keep[index];
+            index += 1;
+            kept
+        });
+        self.count = self.ops.iter().map(|entry| entry.op.draws()).sum();
+    }
 }
 
 /// Only Bank::push can extend this prefix. Replacing or cutting the bank
@@ -732,7 +1087,7 @@ impl Histories {
         self.depth.retain(|&addr, lineage| {
             let z_bytes = lineage
                 .width
-                .saturating_mul(lineage.known.y1)
+                .saturating_mul(lineage.known.max_y1())
                 .saturating_mul(2);
             let z_end = addr.saturating_add(z_bytes.max(2));
             !(addr < range.end() && range.start().get() < z_end)
@@ -818,6 +1173,20 @@ impl Histories {
                         lost.retain(|key| *key != step.key);
                     }
                     let applied = if lost.contains(&step.key) {
+                        // Even when this target's color bank is lost, hardware
+                        // still executes its RDRAM fill or color overwrite, so
+                        // Z-buffer lineage tracking stays accurate for targets
+                        // that bind this address as depth.
+                        match &step.kind {
+                            StepKind::Fill { rect, color } => {
+                                self.fill_depth(step.key, *rect, *color);
+                            }
+                            StepKind::Draw { .. }
+                            | StepKind::Shaded(_)
+                            | StepKind::Unsupported => {
+                                self.depth.remove(&step.key.address().get());
+                            }
+                        }
                         Err(Loss::AlreadyLost)
                     } else {
                         self.apply(step, inputs)
@@ -1004,6 +1373,9 @@ impl Histories {
     /// Any fill may be a Z clear: the image it writes names itself a Z image
     /// only when a later draw binds it.
     fn fill_depth(&mut self, key: ColorTargetKey, rect: Rect, color: FillColor) {
+        if rect.is_empty() {
+            return;
+        }
         let address = key.address().get();
         let halves = [(color.value() >> 16) as u16, color.value() as u16];
         if key.format() != ColorTargetFormat::Rgba16 || halves[0] != halves[1] {
@@ -1023,17 +1395,23 @@ impl Histories {
         let version = self.versions;
         match self.depth.get_mut(&address) {
             Some(lineage)
-                if lineage.width == key.extent().width() && !rect.contains(lineage.known) =>
+                if lineage.width == key.extent().width() && !lineage.known.is_contained_by(rect) =>
             {
+                lineage.prune_overwritten(rect);
                 if lineage.count + op.draws() > MAX_DRAWS {
                     self.depth.remove(&address);
                     return;
                 }
-                if let Some(merged) = lineage.known.exact_rect_union(rect) {
-                    lineage.known = merged;
+                if !lineage.known.insert(rect) {
+                    self.depth.remove(&address);
+                    return;
                 }
                 lineage.count += op.draws();
-                lineage.ops.push(op);
+                lineage.ops.push(DepthOp {
+                    op,
+                    covers: DepthRegion::single(rect),
+                    version,
+                });
                 lineage.version = version;
                 lineage.used = version;
             }
@@ -1041,10 +1419,15 @@ impl Histories {
                 self.depth.insert(
                     address,
                     DepthLineage {
-                        known: rect,
+                        known: DepthRegion::single(rect),
                         width: key.extent().width(),
                         count: op.draws(),
-                        ops: vec![op],
+                        ops: vec![DepthOp {
+                            op,
+                            covers: DepthRegion::single(rect),
+                            version,
+                        }],
+                        base_version: version,
                         version,
                         used: version,
                     },
@@ -1107,32 +1490,66 @@ impl Histories {
             Some(used) => match self.depth.get_mut(&used.address) {
                 Some(lineage)
                     if lineage.width == step.key.extent().width()
-                        && lineage.known.contains(step.covers) =>
+                        && lineage.known.contains_region(&step.depth_covers) =>
                 {
                     if lineage.count + op.draws() > MAX_DRAWS {
                         return Err(Loss::TooManyDraws);
                     }
                     lineage.used = self.versions + 1;
-                    Some((used, lineage.version, lineage.ops.clone()))
+                    let all_depth_fills = lineage
+                        .ops
+                        .iter()
+                        .all(|entry| matches!(entry.op, Op::DepthFill { .. }));
+                    Some((used, lineage.base_version, lineage.version, all_depth_fills))
                 }
                 _ => return Err(Loss::UnknownDepth),
             },
         };
         self.begin_scene(step.key);
         if let Some(bank) = self.banks.iter_mut().find(|bank| bank.key == step.key) {
-            if let Some((used, version, ops)) = &lineage {
-                let new_depth = bank.depth != Some((used.address, *version))
-                    && ops.iter().all(|op| matches!(op, Op::DepthFill { .. }));
+            if let Some((used, _, version, all_depth_fills)) = lineage {
+                let new_depth = bank.depth != Some((used.address, version)) && all_depth_fills;
                 match bank.scene.take() {
                     Some(scene) if new_depth => bank.cut(scene),
                     _ => {}
                 }
             }
         }
+        let depth_replay: Option<(DepthUse, u64, Vec<Op>)> =
+            lineage.map(|(used, base_version, version, _)| {
+                let bank_depth = self
+                    .banks
+                    .iter()
+                    .find(|bank| bank.key == step.key)
+                    .and_then(|bank| bank.depth);
+                let ops = match bank_depth {
+                    Some((addr, bank_ver)) if addr == used.address && bank_ver == version => {
+                        Vec::new()
+                    }
+                    Some((addr, bank_ver))
+                        if addr == used.address
+                            && bank_ver >= base_version
+                            && bank_ver < version =>
+                    {
+                        self.depth[&used.address]
+                            .ops
+                            .iter()
+                            .filter(|entry| entry.version > bank_ver)
+                            .map(|entry| entry.op.clone())
+                            .collect()
+                    }
+                    _ => self.depth[&used.address]
+                        .ops
+                        .iter()
+                        .map(|entry| entry.op.clone())
+                        .collect(),
+                };
+                (used, version, ops)
+            });
         self.versions += 1;
         let next = self.versions;
         let bank = self.bank(step.key).ok_or(Loss::NoGuestBytes)?;
-        if let Some((used, version, ops)) = lineage {
+        if let Some((used, version, ops)) = depth_replay {
             if bank.depth != Some((used.address, version)) {
                 for op in ops {
                     bank.push(op.depth_only());
@@ -1152,7 +1569,11 @@ impl Histories {
                 .get_mut(&used.address)
                 .expect("the lineage admitted this draw");
             lineage.count += op.draws();
-            lineage.ops.push(op);
+            lineage.ops.push(DepthOp {
+                op,
+                covers: step.depth_covers.clone(),
+                version: next,
+            });
             lineage.version = next;
         }
         fits
@@ -1545,26 +1966,80 @@ mod tests {
         let whole = Rect::of(image(0x1000));
         let half = Rect { x1: 8, ..whole };
         clear(&mut histories, 0x1000, whole);
-        let mut longest = 0;
-        let mut dropped = false;
         for _ in 0..MAX_DRAWS {
             clear(&mut histories, 0x1000, half);
-            match histories.depth.get(&0x1000) {
-                Some(lineage) => {
-                    let draws: usize = lineage.ops.iter().map(Op::draws).sum();
-                    assert_eq!(draws, lineage.count);
-                    assert!(draws <= MAX_DRAWS);
-                    longest = longest.max(draws);
-                    // What survives a drop knows only the pixels cleared since.
-                    assert_eq!(lineage.known.contains(whole), !dropped);
-                }
-                None => dropped = true,
-            }
+            let lineage = histories
+                .depth
+                .get(&0x1000)
+                .expect("repeated identical partial clears compact instead of overflowing");
+            let draws: usize = lineage.ops.iter().map(|entry| entry.op.draws()).sum();
+            assert_eq!(draws, lineage.count);
+            assert!(draws <= MAX_DRAWS);
+            // The latest partial clear supersedes all earlier clears of the
+            // same half while keeping the whole-frame base clear intact.
+            assert_eq!(draws, 4);
+            assert!(lineage.known.contains_rect(whole));
         }
-        assert_eq!(longest, MAX_DRAWS);
-        assert!(dropped);
         clear(&mut histories, 0x1000, whole);
         assert_eq!(histories.depth[&0x1000].count, 2);
+    }
+
+    #[test]
+    fn non_superseded_depth_history_drops_past_draw_limit() {
+        let mut histories = Histories::default();
+        let z_addr = 0x1000;
+        let fb = image(0x2000);
+        let whole = Rect::of(fb);
+        let left = Rect { x1: 8, ..whole };
+        let right = Rect { x0: 8, ..whole };
+        histories.published.insert(
+            fb,
+            Published {
+                generation: 0,
+                bytes: Arc::new(vec![0; 256]),
+                commit: 0,
+            },
+        );
+        clear(&mut histories, z_addr, whole);
+        // Depth-updating draws spanning `whole` are NOT superseded by clearing
+        // only `left`, so accumulating them reaches MAX_DRAWS and fails closed.
+        let dummy_inputs = Arc::new(DrawInputs::untextured(Vec::new()));
+        let draw_step = Step {
+            key: fb,
+            depth: Some(DepthUse {
+                address: z_addr,
+                updates: true,
+            }),
+            covers: whole,
+            depth_covers: DepthRegion::single(whole),
+            kind: StepKind::Draw {
+                first: 0,
+                tiles: Vec::new(),
+            },
+        };
+        let draw_op = Op::Draws {
+            inputs: dummy_inputs,
+            first: 0,
+            count: 256,
+            depth_only: false,
+        };
+        let mut hit_limit = false;
+        for _ in 0..=(MAX_DRAWS / 256) {
+            match histories.draw(&draw_step, draw_op.clone()) {
+                Ok(()) => {
+                    // Partial clear of `right` cannot prune draws covering `whole`.
+                    clear(&mut histories, z_addr, right);
+                    assert!(histories.depth[&z_addr].known.contains_rect(left));
+                    assert!(histories.depth[&z_addr].count <= MAX_DRAWS);
+                }
+                Err(Loss::TooManyDraws) => {
+                    hit_limit = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected loss: {other:?}"),
+            }
+        }
+        assert!(hit_limit, "non-superseded depth history must enforce MAX_DRAWS");
     }
 
     #[test]
@@ -1581,7 +2056,7 @@ mod tests {
                 if index == 0 { whole } else { half },
             );
             assert!(histories.depth.len() <= MAX_DEPTH_IMAGES);
-            assert!(histories.depth[&0x1000].known.contains(whole));
+            assert!(histories.depth[&0x1000].known.contains_rect(whole));
         }
         assert_eq!(histories.depth.len(), MAX_DEPTH_IMAGES);
         assert!(!histories.depth.contains_key(&0x2000));
@@ -1602,12 +2077,868 @@ mod tests {
             ..whole
         };
         clear(&mut histories, 0x1000, top);
-        assert!(!histories.depth[&0x1000].known.contains(whole));
+        assert!(!histories.depth[&0x1000].known.contains_rect(whole));
         clear(&mut histories, 0x1000, bottom);
         assert!(
-            histories.depth[&0x1000].known.contains(whole),
+            histories.depth[&0x1000].known.contains_rect(whole),
             "contiguous partial Z clears must cover the union rect"
         );
+        assert_eq!(histories.depth[&0x1000].known.rects.len(), 1);
+    }
+
+    #[test]
+    fn depth_region_exact_sweep_handles_all_quadrant_orders_and_rejects_holes() {
+        let whole = Rect {
+            x0: 0,
+            y0: 0,
+            x1: 16,
+            y1: 8,
+        };
+        let quads = [
+            Rect { x0: 0, y0: 0, x1: 8, y1: 4 },
+            Rect { x0: 8, y0: 0, x1: 16, y1: 4 },
+            Rect { x0: 0, y0: 4, x1: 8, y1: 8 },
+            Rect { x0: 8, y0: 4, x1: 16, y1: 8 },
+        ];
+        // Test all 24 permutations of clearing 4 quadrants.
+        let mut orders = Vec::new();
+        for a in 0..4 {
+            for b in 0..4 {
+                if b == a {
+                    continue;
+                }
+                for c in 0..4 {
+                    if c == a || c == b {
+                        continue;
+                    }
+                    let d = 6 - a - b - c;
+                    orders.push([a, b, c, d]);
+                }
+            }
+        }
+        assert_eq!(orders.len(), 24);
+        for order in orders {
+            let mut region = DepthRegion::default();
+            for (step, &idx) in order.iter().enumerate() {
+                assert!(region.insert(quads[idx]));
+                // Every cleared quadrant is covered; every uncleared one fails closed.
+                for &cleared in &order[..=step] {
+                    assert!(region.contains_rect(quads[cleared]));
+                }
+                for &uncleared in &order[step + 1..] {
+                    assert!(!region.contains_rect(quads[uncleared]));
+                }
+                assert_eq!(region.contains_rect(whole), step == 3);
+            }
+            assert_eq!(region.rects, vec![whole]);
+        }
+
+        // Pinwheel with an uncovered interior 2x2 hole at [4,4)..[6,6).
+        let mut pinwheel = DepthRegion::default();
+        assert!(pinwheel.insert(Rect { x0: 0, y0: 0, x1: 6, y1: 4 }));
+        assert!(pinwheel.insert(Rect { x0: 6, y0: 0, x1: 10, y1: 6 }));
+        assert!(pinwheel.insert(Rect { x0: 4, y0: 6, x1: 10, y1: 10 }));
+        assert!(pinwheel.insert(Rect { x0: 0, y0: 4, x1: 4, y1: 10 }));
+        assert!(!pinwheel.contains_rect(Rect { x0: 0, y0: 0, x1: 10, y1: 10 }));
+        assert!(!pinwheel.contains_rect(Rect { x0: 4, y0: 4, x1: 6, y1: 6 }));
+        assert!(pinwheel.contains_rect(Rect { x0: 0, y0: 0, x1: 10, y1: 4 }));
+        assert!(pinwheel.contains_rect(Rect { x0: 6, y0: 0, x1: 10, y1: 10 }));
+        assert!(pinwheel.insert(Rect { x0: 4, y0: 4, x1: 6, y1: 6 }));
+        assert!(pinwheel.contains_rect(Rect { x0: 0, y0: 0, x1: 10, y1: 10 }));
+        assert_eq!(pinwheel.rects, vec![Rect { x0: 0, y0: 0, x1: 10, y1: 10 }]);
+
+        // 1-pixel horizontal and vertical divider gaps must remain fail-closed.
+        let mut bordered = DepthRegion::default();
+        let tl = Rect { x0: 0, y0: 0, x1: 7, y1: 3 };
+        let tr = Rect { x0: 9, y0: 0, x1: 16, y1: 3 };
+        let bl = Rect { x0: 0, y0: 5, x1: 7, y1: 8 };
+        let br = Rect { x0: 9, y0: 5, x1: 16, y1: 8 };
+        for q in [tl, tr, bl, br] {
+            assert!(bordered.insert(q));
+        }
+        for q in [tl, tr, bl, br] {
+            assert!(bordered.contains_rect(q));
+        }
+        assert!(!bordered.contains_rect(Rect { x0: 0, y0: 0, x1: 16, y1: 3 }));
+        assert!(!bordered.contains_rect(Rect { x0: 0, y0: 0, x1: 7, y1: 8 }));
+        assert!(!bordered.contains_rect(Rect { x0: 7, y0: 0, x1: 9, y1: 3 }));
+    }
+
+    #[test]
+    fn split_screen_four_quadrant_depth_lineage_prunes_across_frames_and_syncs_incrementally() {
+        let mut histories = Histories::default();
+        let z_addr = 0x1000;
+        let fb = image(0x2000);
+        histories.published.insert(
+            fb,
+            Published {
+                generation: 0,
+                bytes: Arc::new(vec![0; 256]),
+                commit: 0,
+            },
+        );
+        let quads = [
+            Rect { x0: 0, y0: 0, x1: 8, y1: 4 },
+            Rect { x0: 8, y0: 4, x1: 16, y1: 8 }, // Diagonal second!
+            Rect { x0: 8, y0: 0, x1: 16, y1: 4 },
+            Rect { x0: 0, y0: 4, x1: 8, y1: 8 },
+        ];
+        let dummy_inputs = Arc::new(DrawInputs::untextured(Vec::new()));
+        let draw_op = Op::Draws {
+            inputs: dummy_inputs,
+            first: 0,
+            count: 10,
+            depth_only: false,
+        };
+        for frame in 0..40u32 {
+            // Fresh color clear each frame so bank ops stay small and we can
+            // verify incremental delta depth replay within each frame.
+            histories
+                .fill(fb, Rect::of(fb), FillColor::from_wire(0x0001_0001))
+                .unwrap();
+            let mut prev_bank_ops = 0usize;
+            for (q_idx, &quad) in quads.iter().enumerate() {
+                clear(&mut histories, z_addr, quad);
+                let step = Step {
+                    key: fb,
+                    depth: Some(DepthUse {
+                        address: z_addr,
+                        updates: true,
+                    }),
+                    covers: quad,
+                    depth_covers: DepthRegion::single(quad),
+                    kind: StepKind::Draw {
+                        first: 0,
+                        tiles: Vec::new(),
+                    },
+                };
+                histories
+                    .draw(&step, draw_op.clone())
+                    .unwrap_or_else(|e| panic!("frame {frame} quad {q_idx} failed: {e:?}"));
+                let bank = histories.banks.iter().find(|b| b.key == fb).unwrap();
+                if q_idx > 0 {
+                    // Incremental delta replay pushes only the new DepthFill +
+                    // the color/depth draw itself (2 ops), never re-replaying
+                    // earlier quadrants' depth-only triangles.
+                    assert_eq!(
+                        bank.ops.len() - prev_bank_ops,
+                        2,
+                        "frame {frame} quad {q_idx} should delta-replay only the new DepthFill"
+                    );
+                }
+                prev_bank_ops = bank.ops.len();
+            }
+            // After all 4 quadrants clear and draw, lineage holds exactly one
+            // frame of ops (4 DepthFills * 2 + 4 Draws * 10 = 48), never growing.
+            let lineage = &histories.depth[&z_addr];
+            assert_eq!(lineage.count, 48, "frame {frame} lineage leaked stale ops");
+            assert!(lineage.known.contains_rect(Rect::of(fb)));
+        }
+    }
+
+    #[test]
+    fn split_screen_two_player_horizontal_and_vertical_and_fail_closed_partial_depth() {
+        let z_addr = 0x1000;
+        let fb = image(0x2000);
+        let whole = Rect::of(fb);
+        let dummy_inputs = Arc::new(DrawInputs::untextured(Vec::new()));
+        let draw_op = Op::Draws {
+            inputs: dummy_inputs,
+            first: 0,
+            count: 2,
+            depth_only: false,
+        };
+        let make_step = |covers: Rect| Step {
+            key: fb,
+            depth: Some(DepthUse {
+                address: z_addr,
+                updates: true,
+            }),
+            covers,
+            depth_covers: DepthRegion::single(covers),
+            kind: StepKind::Draw {
+                first: 0,
+                tiles: Vec::new(),
+            },
+        };
+
+        // 2-player horizontal (top/bottom) and vertical (left/right), both
+        // contiguous and with an uninitialized divider strip.
+        let layouts = [
+            (
+                Rect { x0: 0, y0: 0, x1: 16, y1: 4 },
+                Rect { x0: 0, y0: 4, x1: 16, y1: 8 },
+                None,
+            ),
+            (
+                Rect { x0: 0, y0: 0, x1: 8, y1: 8 },
+                Rect { x0: 8, y0: 0, x1: 16, y1: 8 },
+                None,
+            ),
+            (
+                Rect { x0: 0, y0: 0, x1: 16, y1: 3 },
+                Rect { x0: 0, y0: 5, x1: 16, y1: 8 },
+                Some(Rect { x0: 0, y0: 3, x1: 16, y1: 5 }),
+            ),
+            (
+                Rect { x0: 0, y0: 0, x1: 7, y1: 8 },
+                Rect { x0: 9, y0: 0, x1: 16, y1: 8 },
+                Some(Rect { x0: 7, y0: 0, x1: 9, y1: 8 }),
+            ),
+        ];
+        for (first, second, gap) in layouts {
+            let mut histories = Histories::default();
+            histories.published.insert(
+                fb,
+                Published {
+                    generation: 0,
+                    bytes: Arc::new(vec![0; 256]),
+                    commit: 0,
+                },
+            );
+            // Drawing before any clear fails closed.
+            assert_eq!(
+                histories.draw(&make_step(first), draw_op.clone()),
+                Err(Loss::UnknownDepth)
+            );
+            clear(&mut histories, z_addr, first);
+            // Drawing into the still-uninitialized second half fails closed.
+            assert_eq!(
+                histories.draw(&make_step(second), draw_op.clone()),
+                Err(Loss::UnknownDepth)
+            );
+            assert_eq!(
+                histories.draw(&make_step(whole), draw_op.clone()),
+                Err(Loss::UnknownDepth)
+            );
+            // Drawing into the cleared first half succeeds.
+            histories.draw(&make_step(first), draw_op.clone()).unwrap();
+            // Clear and draw second half.
+            clear(&mut histories, z_addr, second);
+            histories.draw(&make_step(second), draw_op.clone()).unwrap();
+            if let Some(divider) = gap {
+                assert_eq!(
+                    histories.draw(&make_step(divider), draw_op.clone()),
+                    Err(Loss::UnknownDepth)
+                );
+                assert_eq!(
+                    histories.draw(&make_step(whole), draw_op.clone()),
+                    Err(Loss::UnknownDepth)
+                );
+            } else {
+                histories.draw(&make_step(whole), draw_op.clone()).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn lost_z_target_color_bank_still_tracks_subsequent_quadrant_depth_clears() {
+        let mut histories = Histories::default();
+        let z_key = image(0x1000);
+        let fb_key = image(0x2000);
+        let quads = [
+            Rect { x0: 0, y0: 0, x1: 8, y1: 4 },
+            Rect { x0: 8, y0: 0, x1: 16, y1: 4 },
+            Rect { x0: 0, y0: 4, x1: 8, y1: 8 },
+            Rect { x0: 8, y0: 4, x1: 16, y1: 8 },
+        ];
+        let mut plan = MemberPlan {
+            stamp: 1,
+            steps: Vec::new(),
+            triangles: 0,
+            raw_triangles: Vec::new(),
+            backgrounds: Vec::new(),
+        };
+        // Full color clear of FB so FB starts a valid bank; Z has NO prior
+        // published bytes, so its first partial fill returns Loss::NoGuestBytes
+        // and puts z_key into `lost`. Subsequent quadrant Z fills in the same
+        // packet must still update DepthLineage so all 4 FB draws succeed.
+        plan.push(
+            fb_key,
+            None,
+            Rect::of(fb_key),
+            StepKind::Fill {
+                rect: Rect::of(fb_key),
+                color: FillColor::from_wire(0x0001_0001),
+            },
+        );
+        for &quad in &quads {
+            plan.push(
+                z_key,
+                None,
+                quad,
+                StepKind::Fill {
+                    rect: quad,
+                    color: FillColor::from_wire(0xfffc_fffc),
+                },
+            );
+        }
+        for &quad in &quads {
+            plan.push(
+                fb_key,
+                Some(DepthUse {
+                    address: z_key.address().get(),
+                    updates: true,
+                }),
+                quad,
+                StepKind::Shaded(Vec::new()),
+            );
+        }
+        let inputs = Arc::new(DrawInputs::untextured(Vec::new()));
+        let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x10_0000).unwrap();
+        let (mut backend, mut session) = crate::production::WgpuBackend::try_new().unwrap();
+        let raw_sub = fn64_render::OwnedRawDpcSubmission::from_rdram_words(
+            0x1000,
+            0x1008,
+            vec![0x2700_0000, 0],
+        )
+        .unwrap();
+        let cap = fn64_render::OwnedRawDpcCapture::new(
+            raw_sub,
+            layout,
+            1,
+            fn64_render_ir::TemporalBoundary::new(1, fn64_render_ir::DpInterruptState::Clear),
+        );
+        let planned = fn64_render::RawDpcBackend::plan_raw_dpc(
+            &mut backend,
+            session.plan_request(cap),
+        )
+        .unwrap();
+        let submission = session
+            .finalize_and_submit(
+                planned,
+                fn64_render_ir::DeferredGuestReadCapture::new(Vec::new()),
+            )
+            .unwrap()
+            .submission();
+        let bytes = Arc::new(vec![0u8; 256]);
+        let result = histories.commit(
+            &submission,
+            Some((&plan, &inputs)),
+            vec![
+                (z_key, 1, 1, Arc::clone(&bytes)),
+                (fb_key, 1, 1, Arc::clone(&bytes)),
+            ],
+        );
+        // Z's color bank reported NoGuestBytes, never UnknownDepth; FB's bank
+        // stayed intact across all 4 quadrants.
+        assert_eq!(result, Err(Some(Loss::NoGuestBytes)));
+        assert!(
+            histories.banks.iter().any(|b| b.key == fb_key),
+            "FB bank must survive all 4 quadrant draws when Z color bank had NoGuestBytes"
+        );
+        assert!(histories.depth[&z_key.address().get()]
+            .known
+            .contains_rect(Rect::of(fb_key)));
+    }
+
+    #[test]
+    fn raw_triangle_bounds_contains_all_tessellated_vertices_and_tightens_wide_scissor() {
+        let clip_wide = Rect {
+            x0: 0,
+            y0: 0,
+            x1: 320,
+            y1: 120,
+        };
+        let to_q16 = |px: i32| px << 16;
+        let encode_tri = |left_major: bool,
+                          yh: i16,
+                          ym: i16,
+                          yl: i16,
+                          xh: i32,
+                          dxhdy: i32,
+                          xm: i32,
+                          dxmdy: i32,
+                          xl: i32,
+                          dxldy: i32|
+         -> crate::raw_dpc::RawTriangle {
+            let mut words = [0u32; 8];
+            let lft = if left_major { 1u32 << 23 } else { 0 };
+            words[0] = (0x08u32 << 24) | lft | (u32::from(yl as u16));
+            words[1] = (u32::from(ym as u16) << 16) | u32::from(yh as u16);
+            words[2] = xl as u32;
+            words[3] = dxldy as u32;
+            words[4] = xh as u32;
+            words[5] = dxhdy as u32;
+            words[6] = xm as u32;
+            words[7] = dxmdy as u32;
+            crate::raw_dpc::RawTriangle::decode_u32_words(0x08, &words).unwrap()
+        };
+
+        // Top-right quadrant triangle [160..320, 0..120] drawn under a wide
+        // scissor [0..320, 0..120]: bounds must tighten strictly into [160..320, 0..120].
+        let tr_tri = encode_tri(
+            true,
+            0,
+            480,
+            480,
+            to_q16(160),
+            0,
+            to_q16(320),
+            0,
+            to_q16(160),
+            0,
+        );
+        let bounds = raw_triangle_bounds(&tr_tri, clip_wide);
+        assert_eq!(
+            bounds,
+            Rect {
+                x0: 160,
+                y0: 0,
+                x1: 320,
+                y1: 120
+            }
+        );
+
+        // Property check across left-major, right-major, crossing, fractional,
+        // and off-screen triangles: bounds must always enclose every clipped
+        // tessellated vertex.
+        let cases = [
+            tr_tri,
+            encode_tri(
+                false,
+                40,
+                200,
+                360,
+                to_q16(290),
+                -to_q16(1) / 2,
+                to_q16(185),
+                to_q16(1) / 4,
+                to_q16(210),
+                to_q16(1) / 2,
+            ),
+            encode_tri(
+                true,
+                13,
+                57,
+                101,
+                to_q16(50) + 0x4000,
+                to_q16(2),
+                to_q16(120) + 0xC000,
+                -to_q16(2),
+                to_q16(80),
+                to_q16(1),
+            ),
+            encode_tri(
+                true,
+                -20,
+                200,
+                600,
+                -to_q16(40),
+                to_q16(1) / 4,
+                to_q16(400),
+                -to_q16(1) / 4,
+                to_q16(100),
+                0,
+            ),
+        ];
+        let full = Rect {
+            x0: 0,
+            y0: 0,
+            x1: 320,
+            y1: 240,
+        };
+        for tri in cases {
+            let b = raw_triangle_bounds(&tri, full);
+            let tess = crate::raw_dpc::tessellate_raw_triangle(&tri, false);
+            for verts in tess.as_slice() {
+                for v in verts {
+                    let cx = v.x().clamp(0.0, full.x1 as f32);
+                    let cy = v.y().clamp(0.0, full.y1 as f32);
+                    assert!(
+                        (b.x0 as f32) <= cx && cx <= (b.x1 as f32),
+                        "vertex x={cx} outside bounds {b:?}"
+                    );
+                    assert!(
+                        (b.y0 as f32) <= cy && cy <= (b.y1 as f32),
+                        "vertex y={cy} outside bounds {b:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "host-gpu-tests")]
+    mod splitscreen_host_tests {
+        use super::*;
+        use crate::production::presentation_geometry::PresentationGeometryScale;
+        use crate::production::{RawDpcAbiSession, WgpuBackend};
+        use crate::PresentationMsaa;
+        use fn64_render::{
+            OwnedRawDpcCapture, OwnedRawDpcSubmission, PresentRequest,
+            PresentationGeometryUnavailable, PresentedPostViFieldAvailability, RawDpcBackend,
+            RenderBackend, RenderConfig, ViPresentation, ViScanoutRegisters, ViScanoutState,
+        };
+        use fn64_render_ir::{
+            CapturedGuestRead, DeferredGuestReadCapture, DpInterruptState, PhysicalMemoryLayout,
+            ResourceRegion, TemporalBoundary,
+        };
+        use std::time::Duration;
+
+        const W: u32 = 16;
+        const H: u32 = 8;
+        const LAYOUT_BYTES: u32 = 0x10_0000;
+        const CMD_START: u32 = 0x0010_0000 - 0x4000;
+        const FB_ADDR: u32 = 0x1000;
+        const Z_ADDR: u32 = 0x3000;
+        const Z_CMP_UPD: u32 = 0x30;
+        const RED: u32 = 0xff00_00ff;
+        const GREEN: u32 = 0x00ff_00ff;
+        const BLUE: u32 = 0x0000_ffff;
+        const YELLOW: u32 = 0xffff_00ff;
+        const CYAN: u32 = 0x00ff_ffff;
+
+        fn w(opcode: u8, low: u32) -> u32 {
+            (u32::from(opcode) << 24) | (low & 0x00ff_ffff)
+        }
+
+        fn set_scissor(x0: u32, y0: u32, x1: u32, y1: u32) -> [u32; 2] {
+            [
+                w(0x2d, ((x0 << 2) << 12) | (y0 << 2)),
+                ((x1 << 2) << 12) | (y1 << 2),
+            ]
+        }
+
+        fn fill_rect_cmd(address: u32, halfword: u32, rect: Rect) -> Vec<u32> {
+            [
+                [w(0x3f, (2 << 19) | (W - 1)), address],
+                [w(0x2f, 3 << 20), 0],
+                [w(0x37, 0), (halfword << 16) | halfword],
+                [
+                    w(0x36, (((rect.x1 - 1) << 2) << 12) | ((rect.y1 - 1) << 2)),
+                    ((rect.x0 << 2) << 12) | (rect.y0 << 2),
+                ],
+            ]
+            .concat()
+        }
+
+        fn solid_depth(color: u32) -> Vec<u32> {
+            [
+                [w(0x3e, 0), Z_ADDR],
+                [w(0x3f, (2 << 19) | (W - 1)), FB_ADDR],
+                [w(0x2f, 0), Z_CMP_UPD],
+                [w(0x3c, 0x00ff_ffff), 0xfffd_f6db],
+                [w(0x3a, 0), color],
+            ]
+            .concat()
+        }
+
+        /// Axis-aligned rectangle `[rect.x0..rect.x1, rect.y0..rect.y1]` as
+        /// two Z-buffered `RawTriangle`s with constant depth `z_raw`.
+        fn depth_rect_triangles(rect: Rect, z_raw: i32) -> Vec<u32> {
+            let top = crate::wire_words::line(rect.y0 as i16);
+            let bottom = crate::wire_words::line(rect.y1 as i16);
+            let left = rect.x0 as i32;
+            let right = rect.x1 as i32;
+            let diagonal = -((right - left) << 16) / (rect.y1 - rect.y0) as i32;
+            [(true, left, top), (false, right, bottom)]
+                .into_iter()
+                .flat_map(|(left_major, major, ym)| {
+                    let edges = crate::wire_words::EdgeWords {
+                        lft: left_major,
+                        yl: bottom,
+                        ym,
+                        yh: top,
+                        xh: crate::wire_words::px(major),
+                        xm: crate::wire_words::px(right),
+                        dxmdy: diagonal,
+                        xl: crate::wire_words::px(if left_major { right } else { left }),
+                        dxldy: diagonal,
+                        ..crate::wire_words::EdgeWords::zeroed()
+                    };
+                    let mut words = edges.words(0, 0x09).to_vec();
+                    words.extend([z_raw, 0, 0, 0].map(|value| (value << 16) as u32));
+                    words
+                })
+                .collect()
+        }
+
+        struct SplitScreenHost {
+            backend: WgpuBackend,
+            session: RawDpcAbiSession,
+            memory: Vec<u8>,
+        }
+
+        impl SplitScreenHost {
+            fn new() -> Self {
+                let (mut backend, session) = WgpuBackend::try_new().unwrap();
+                backend
+                    .create_inner(&RenderConfig {
+                        width: W,
+                        height: H,
+                        tv_type: fn64_runtime::TvType::default(),
+                    })
+                    .unwrap();
+                backend.enable_presented_post_vi_field_delivery().unwrap();
+                let control = backend.presentation_geometry_control();
+                control.set_msaa(PresentationMsaa::Off);
+                control.set_scale(Some(PresentationGeometryScale::X4));
+                Self {
+                    backend,
+                    session,
+                    memory: vec![0; LAYOUT_BYTES as usize],
+                }
+            }
+
+            fn submit(&mut self, words: Vec<u32>) {
+                let layout = PhysicalMemoryLayout::try_new(LAYOUT_BYTES).unwrap();
+                let end = CMD_START + u32::try_from(words.len() * 4).unwrap();
+                let submission =
+                    OwnedRawDpcSubmission::from_rdram_words(CMD_START, end, words).unwrap();
+                let cap = OwnedRawDpcCapture::new(
+                    submission,
+                    layout,
+                    7,
+                    TemporalBoundary::new(1, DpInterruptState::Clear),
+                );
+                let planned = self
+                    .backend
+                    .plan_raw_dpc(self.session.plan_request(cap))
+                    .unwrap();
+                let reads = DeferredGuestReadCapture::new(
+                    planned
+                        .guest_read_plan()
+                        .reads()
+                        .iter()
+                        .map(|read| {
+                            let start = read.range().start().get() as usize;
+                            let end = start + read.range().len() as usize;
+                            CapturedGuestRead::try_new(*read, self.memory[start..end].to_vec())
+                                .unwrap()
+                        })
+                        .collect(),
+                );
+                let bound = self.session.finalize_and_submit(planned, reads).unwrap();
+                let sub = bound.submission();
+                let prepared = self.backend.execute_raw_dpc(bound).unwrap();
+                let writes = self.backend.staged_guest_render_target_writes(sub);
+                let committed = self
+                    .session
+                    .commit_guest_render_target_writes(prepared, writes.clone())
+                    .unwrap();
+                let payloads = self.backend.committed_guest_render_target_bytes(sub);
+                for (write, bytes) in writes.iter().zip(&payloads) {
+                    let ResourceRegion::Rdram { range, .. } = write.access().region() else {
+                        panic!("render target lives in RDRAM");
+                    };
+                    let start = range.start().get() as usize;
+                    self.memory[start..start + bytes.len()].copy_from_slice(bytes);
+                }
+                let mut fabric = fn64_runtime::DeviceFabric::new(
+                    fn64_runtime::rom::PiDma::new(fn64_runtime::rom::InMemoryRom::new(Vec::new())),
+                    fn64_runtime::FixedPiTiming(fn64_runtime::Cycles::new(0)),
+                );
+                fabric
+                    .request_dpc_submission(
+                        fn64_runtime::DpcSubmissionSource::Rdram,
+                        0x100,
+                        0x108,
+                    )
+                    .unwrap()
+                    .unwrap();
+                let token = fabric.pending_dpc_submission().unwrap().token;
+                let ready = fabric.prepare_dpc_commit(token).unwrap();
+                self.backend
+                    .publish_raw_dpc(self.session.seal_publication(committed, ready).unwrap());
+            }
+
+            fn present_4x(
+                &mut self,
+            ) -> Result<(u32, u32, Vec<u8>), PresentationGeometryUnavailable> {
+                let mut storage = vec![0; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+                fn64_runtime::RdramViewMut::from_storage(&mut storage)
+                    .write_logical_bytes(fn64_runtime::RdramAddr::from_offset(0), &self.memory);
+                let mut regs = [0; ViScanoutRegisters::WORD_COUNT];
+                regs[0] = 0x0202;
+                regs[1] = FB_ADDR;
+                regs[2] = W;
+                regs[9] = W;
+                regs[10] = H * 2;
+                regs[12] = 1024;
+                regs[13] = 1024;
+                self.backend
+                    .present(PresentRequest::live(
+                        ViPresentation {
+                            scanout: ViScanoutState::Registers(ViScanoutRegisters::from_words(
+                                regs,
+                            )),
+                            ..Default::default()
+                        },
+                        fn64_runtime::PhysicalRdramRead::from_storage(&storage),
+                    ))
+                    .unwrap();
+                let PresentedPostViFieldAvailability::Ready(native) =
+                    self.backend.take_presented_post_vi_field()
+                else {
+                    panic!("native field always delivered");
+                };
+                let field = self
+                    .backend
+                    .presentation_geometry_control()
+                    .wait_for_field(
+                        &native,
+                        self.backend.diagnostic_wait_timeout(Duration::from_secs(10)),
+                    )?;
+                field
+                    .presentation_geometry()
+                    .map(|g| (g.width(), g.height(), g.rgba8().to_vec()))
+            }
+
+            fn sample_rgb(img: &(u32, u32, Vec<u8>), x: u32, y: u32) -> [u8; 3] {
+                let idx = ((y * img.0 + x) * 4) as usize;
+                img.2[idx..idx + 3].try_into().unwrap()
+            }
+        }
+
+        #[test]
+        fn host_4x_four_player_quadrant_splitscreen_preserves_4x_hd() {
+            let mut host = SplitScreenHost::new();
+            let whole = Rect { x0: 0, y0: 0, x1: W, y1: H };
+            let quads = [
+                (Rect { x0: 0, y0: 0, x1: 8, y1: 4 }, RED, [255, 0, 0]),
+                (Rect { x0: 8, y0: 0, x1: 16, y1: 4 }, GREEN, [0, 255, 0]),
+                (Rect { x0: 0, y0: 4, x1: 8, y1: 8 }, BLUE, [0, 0, 255]),
+                (Rect { x0: 8, y0: 4, x1: 16, y1: 8 }, YELLOW, [255, 255, 0]),
+            ];
+            // Test 3 frames:
+            // - Frame 0: row-major quadrants with tight per-quadrant SetScissor.
+            // - Frame 1: wide origin-anchored SetScissor(0, 0, q.x1, q.y1)
+            //   (hardware pattern where RSP viewport clips to the quadrant while
+            //   SetScissor leaves ulx=0, uly=0).
+            // - Frame 2: diagonal clear/draw order (TL -> BR -> TR -> BL).
+            let frame_modes = [
+                ([0, 1, 2, 3], false),
+                ([1, 2, 0, 3], true),
+                ([0, 3, 1, 2], false),
+            ];
+            for (frame, (order, wide_origin_scissor)) in frame_modes.into_iter().enumerate() {
+                let mut words = Vec::new();
+                words.extend(set_scissor(0, 0, W, H));
+                words.extend(fill_rect_cmd(FB_ADDR, 1, whole));
+                for idx in order {
+                    let (q, color, _) = quads[idx];
+                    if wide_origin_scissor {
+                        words.extend(set_scissor(0, 0, q.x1, q.y1));
+                    } else {
+                        words.extend(set_scissor(q.x0, q.y0, q.x1, q.y1));
+                    }
+                    words.extend(fill_rect_cmd(Z_ADDR, 0xfffc, q));
+                    // Closer surface (0x2000) drawn first, then farther (0x6000)
+                    // cyan surface: depth test must keep the closer quadrant color.
+                    words.extend(solid_depth(color));
+                    words.extend(depth_rect_triangles(q, 0x2000));
+                    words.extend(solid_depth(CYAN));
+                    words.extend(depth_rect_triangles(q, 0x6000));
+                }
+                host.submit(words);
+                let img = host
+                    .present_4x()
+                    .unwrap_or_else(|e| panic!("frame {frame} dropped from 4x HD: {e:?}"));
+                assert_eq!((img.0, img.1), (W * 4, H * 4));
+                for (q, _, expected) in quads {
+                    let cx = (q.x0 + q.x1) * 2;
+                    let cy = (q.y0 + q.y1) * 2;
+                    assert_eq!(
+                        SplitScreenHost::sample_rgb(&img, cx, cy),
+                        expected,
+                        "frame {frame} quadrant {q:?} depth occlusion mismatch"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn host_4x_two_player_horizontal_and_vertical_splitscreen_preserves_4x_hd() {
+            let whole = Rect { x0: 0, y0: 0, x1: W, y1: H };
+            let splits = [
+                // 2P horizontal (top / bottom)
+                [
+                    (Rect { x0: 0, y0: 0, x1: W, y1: H / 2 }, RED, [255, 0, 0]),
+                    (Rect { x0: 0, y0: H / 2, x1: W, y1: H }, BLUE, [0, 0, 255]),
+                ],
+                // 2P vertical (left / right)
+                [
+                    (Rect { x0: 0, y0: 0, x1: W / 2, y1: H }, GREEN, [0, 255, 0]),
+                    (Rect { x0: W / 2, y0: 0, x1: W, y1: H }, YELLOW, [255, 255, 0]),
+                ],
+                // 2P horizontal with uninitialized 2px center divider
+                [
+                    (Rect { x0: 0, y0: 0, x1: W, y1: 3 }, RED, [255, 0, 0]),
+                    (Rect { x0: 0, y0: 5, x1: W, y1: H }, BLUE, [0, 0, 255]),
+                ],
+            ];
+            for (layout_idx, halves) in splits.into_iter().enumerate() {
+                let mut host = SplitScreenHost::new();
+                for frame in 0..3 {
+                    let mut words = Vec::new();
+                    words.extend(set_scissor(0, 0, W, H));
+                    words.extend(fill_rect_cmd(FB_ADDR, 1, whole));
+                    for (half, color, _) in halves {
+                        words.extend(set_scissor(half.x0, half.y0, half.x1, half.y1));
+                        words.extend(fill_rect_cmd(Z_ADDR, 0xfffc, half));
+                        words.extend(solid_depth(color));
+                        words.extend(depth_rect_triangles(half, 0x2000));
+                        words.extend(solid_depth(CYAN));
+                        words.extend(depth_rect_triangles(half, 0x6000));
+                    }
+                    host.submit(words);
+                    let img = host.present_4x().unwrap_or_else(|e| {
+                        panic!("layout {layout_idx} frame {frame} dropped from 4x HD: {e:?}")
+                    });
+                    assert_eq!((img.0, img.1), (W * 4, H * 4));
+                    for (half, _, expected) in halves {
+                        let cx = (half.x0 + half.x1) * 2;
+                        let cy = (half.y0 + half.y1) * 2;
+                        assert_eq!(
+                            SplitScreenHost::sample_rgb(&img, cx, cy),
+                            expected,
+                            "layout {layout_idx} frame {frame} half {half:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn host_4x_uninitialized_depth_region_fails_closed_with_unknown_depth() {
+            let mut host = SplitScreenHost::new();
+            let whole = Rect { x0: 0, y0: 0, x1: W, y1: H };
+            let tl = Rect { x0: 0, y0: 0, x1: 8, y1: 4 };
+            // Clear ONLY top-left Z quadrant, then draw a depth-tested rect
+            // spanning the whole framebuffer (crossing into uncleared depth).
+            let mut words = Vec::new();
+            words.extend(set_scissor(0, 0, W, H));
+            words.extend(fill_rect_cmd(FB_ADDR, 1, whole));
+            words.extend(fill_rect_cmd(Z_ADDR, 0xfffc, tl));
+            words.extend(solid_depth(RED));
+            words.extend(depth_rect_triangles(whole, 0x2000));
+            host.submit(words);
+            assert_eq!(
+                host.present_4x(),
+                Err(PresentationGeometryUnavailable::UnsupportedTask),
+                "draw covering uninitialized depth must fail closed and drop 4x HD"
+            );
+        }
+
+        #[test]
+        fn host_4x_single_viewport_depth_unchanged() {
+            let mut host = SplitScreenHost::new();
+            let whole = Rect { x0: 0, y0: 0, x1: W, y1: H };
+            let left = Rect { x0: 0, y0: 0, x1: 8, y1: H };
+            let mut words = Vec::new();
+            words.extend(set_scissor(0, 0, W, H));
+            words.extend(fill_rect_cmd(FB_ADDR, 1, whole));
+            words.extend(fill_rect_cmd(Z_ADDR, 0xfffc, whole));
+            words.extend(solid_depth(RED));
+            words.extend(depth_rect_triangles(left, 0x1000));
+            words.extend(solid_depth(GREEN));
+            words.extend(depth_rect_triangles(whole, 0x4000));
+            host.submit(words);
+            let img = host.present_4x().expect("single-viewport 4x HD must stay active");
+            assert_eq!((img.0, img.1), (W * 4, H * 4));
+            assert_eq!(SplitScreenHost::sample_rgb(&img, 16, 16), [255, 0, 0]);
+            assert_eq!(SplitScreenHost::sample_rgb(&img, 48, 16), [0, 255, 0]);
+        }
     }
 
     #[test]
