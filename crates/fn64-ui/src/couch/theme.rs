@@ -20,6 +20,11 @@ pub(crate) const DOCK_BG: Color32 = Color32::from_rgb(0x14, 0x18, 0x21);
 pub(crate) const CTA_BG: Color32 = Color32::from_rgb(0xF4, 0xF6, 0xFA);
 pub(crate) const CTA_FG: Color32 = Color32::from_rgb(0x0B, 0x0D, 0x12);
 pub(crate) const HOME_FOCUS_RING: Color32 = Color32::from_rgb(0xED, 0xF4, 0xFF);
+/// Overlaid right-edge Esc Command Rail tokens (Obsidian Cinema, solid/alpha only).
+pub(crate) const RAIL_BG: Color32 = Color32::from_rgba_premultiplied(10, 12, 17, 240);
+pub(crate) const RAIL_CARD_BG: Color32 = Color32::from_rgb(0x13, 0x16, 0x1F);
+pub(crate) const RAIL_CARD_HOVER: Color32 = Color32::from_rgb(0x1B, 0x20, 0x2C);
+pub(crate) const RAIL_BORDER: Color32 = Color32::from_rgba_premultiplied(24, 24, 24, 24);
 pub const SURFACE: Color32 = Color32::from_rgb(0x0E, 0x10, 0x16);
 pub const SURFACE_ELEVATED: Color32 = Color32::from_rgb(0x14, 0x17, 0x20);
 pub const RAISED: Color32 = Color32::from_rgb(0x1A, 0x1E, 0x2A);

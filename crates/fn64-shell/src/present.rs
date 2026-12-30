@@ -749,6 +749,17 @@ impl Presenter {
         cfg!(target_os = "macos") && self.backend == wgpu::Backend::Metal
     }
 
+    pub(crate) fn backend_label(&self) -> &'static str {
+        match self.backend {
+            wgpu::Backend::Metal => "Metal",
+            wgpu::Backend::Vulkan => "Vulkan",
+            wgpu::Backend::Dx12 => "DX12",
+            wgpu::Backend::Gl => "OpenGL",
+            wgpu::Backend::BrowserWebGpu => "WebGPU",
+            wgpu::Backend::Noop => "Noop",
+        }
+    }
+
     pub(crate) fn set_occluded(&mut self, occluded: bool) {
         self.occluded = occluded;
         if let SurfaceAccess::Nonblocking(worker) = &self.surface {

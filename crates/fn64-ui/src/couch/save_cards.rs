@@ -5,7 +5,9 @@ use egui::{
     Align2, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
-use super::focus::{FocusZone, FocusZoneId};
+use super::focus::FocusZone;
+#[cfg(test)]
+use super::focus::FocusZoneId;
 use super::glyphs::{draw_footer_hint_bar, UiAction, UiActionHint};
 use super::model::{CouchCommand, GameSnapshot, InputGlyphSet, SaveChipChoice, StateSlot};
 use super::save_model::{
@@ -91,6 +93,7 @@ fn load_hotkey_tooltip(bindings: SaveStateBindings<'_>) -> String {
         .unwrap_or_else(|| bindings.note.unwrap_or("No load hotkey").to_owned())
 }
 
+#[allow(dead_code)]
 pub(super) fn quick_save_button(
     ui: &mut Ui,
     states: Option<&SaveStates<'_>>,
@@ -124,6 +127,7 @@ pub(super) fn quick_save_button(
 /// Quick Drawer (Comp `02`): thumbnails for slots 1–4 + `Save Slot N` /
 /// `Load Slot N` / `Undo` actions. Never uploads `live_preview`.
 /// Returns `true` when the player clicked to open the full Save Manager sub-view.
+#[allow(dead_code)]
 pub(super) fn draw_quick_save_strip(
     ui: &mut Ui,
     states: Option<&SaveStates<'_>>,
@@ -355,6 +359,7 @@ pub(super) fn draw_quick_save_strip(
 /// the active slot, its thumbnail, actual hotkeys, and restriction state stay
 /// visible without leaving the default drawer view. Never uploads `live_preview`.
 /// Returns `true` when the player clicked to jump to the full Saves tab.
+#[allow(dead_code)]
 pub(super) fn draw_active_save_summary(
     ui: &mut Ui,
     states: &SaveStates<'_>,
@@ -539,6 +544,7 @@ pub(super) fn draw_active_save_summary(
     open_saves
 }
 
+#[cfg(test)]
 pub(super) fn draw_saves_tab(
     ui: &mut Ui,
     states: Option<&SaveStates<'_>>,
@@ -643,12 +649,8 @@ pub(crate) fn draw_saves_manager_from_snapshot(
 ) {
     let view = SaveManagerView::from_game_snapshot(snapshot);
     draw_saves_manager(ui, &view, state, zone, commands);
-    ui.add_space(8.0);
-    let show_files = secondary_button(ui, "Show Save Files");
-    zone.register(show_files.id);
-    if show_files.clicked() {
-        commands.push(CouchCommand::ShowSaveFiles { id: None });
-    }
+    ui.add_space(10.0);
+    draw_battery_save_card(ui, snapshot, zone, commands);
     if let Some(current_chip) = snapshot.save_chip_choice {
         ui.add_space(10.0);
         draw_save_chip_picker(
@@ -661,6 +663,78 @@ pub(crate) fn draw_saves_manager_from_snapshot(
             commands,
         );
     }
+}
+
+fn draw_battery_save_card(
+    ui: &mut Ui,
+    snapshot: &GameSnapshot<'_>,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) {
+    ui.label(
+        RichText::new("BATTERY SAVE")
+            .font(ui_semibold(11.0))
+            .color(TEXT_MUTED),
+    );
+    ui.add_space(4.0);
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if let Some(chip) = snapshot.save_chip.filter(|s| !s.is_empty()) {
+            ui.label(
+                RichText::new(format!("Cartridge save: {chip}"))
+                    .font(ui_regular(11.5))
+                    .color(TEXT_SECONDARY),
+            );
+            ui.add_space(6.0);
+        }
+        let spacing = 6.0;
+        let btn_w = ((ui.available_width() - spacing * 2.0) / 3.0).max(62.0);
+        let action_btn = |ui: &mut Ui, label: &str, enabled: bool| {
+            let resp = ui.add_enabled(
+                enabled,
+                egui::Button::new(
+                    RichText::new(label)
+                        .font(ui_medium(12.0))
+                        .color(if enabled { TEXT } else { TEXT_MUTED }),
+                )
+                .min_size(Vec2::new(btn_w, 30.0))
+                .fill(SURFACE_ELEVATED)
+                .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                .corner_radius(CornerRadius::same(8)),
+            );
+            super::widgets::paint_focus_ring(ui, &resp);
+            resp
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = spacing;
+            let reveal = action_btn(ui, "Reveal", true)
+                .on_hover_text("Open save files folder");
+            zone.register_enabled(reveal.id, reveal.enabled());
+            if reveal.clicked() {
+                commands.push(CouchCommand::ShowSaveFiles { id: None });
+            }
+
+            let import_enabled = !snapshot.in_match;
+            let import = action_btn(ui, "Import", import_enabled).on_hover_text(
+                if import_enabled {
+                    "Import a battery save file (backs up existing save first)"
+                } else {
+                    "Locked during online matches"
+                },
+            );
+            zone.register_enabled(import.id, import.enabled());
+            if import.clicked() {
+                commands.push(CouchCommand::ImportBatterySave);
+            }
+
+            let export = action_btn(ui, "Export", true)
+                .on_hover_text("Export this game's battery save file");
+            zone.register_enabled(export.id, export.enabled());
+            if export.clicked() {
+                commands.push(CouchCommand::ExportBatterySave);
+            }
+        });
+    });
 }
 
 fn draw_save_chip_picker(
@@ -748,6 +822,12 @@ pub(crate) fn draw_saves_manager(
             .iter()
             .any(|card| matches!(card, SlotCardState::Loading { .. }));
 
+    let show_keyboard_hotkeys = view.glyph_set == InputGlyphSet::KeyboardMouse;
+    if states.live_preview.is_some() {
+        draw_now_preview(ui, states, show_keyboard_hotkeys, state);
+        ui.add_space(8.0);
+    }
+
     // 1. Pinned amber AUTO-SAVE card + inline interval/exit toggle.
     draw_pinned_auto_save_card(
         ui,
@@ -767,8 +847,7 @@ pub(crate) fn draw_saves_manager(
     );
     ui.add_space(4.0);
 
-    // 2. Manual visual thumbnail slot cards (Slots 1–4).
-    let show_keyboard_hotkeys = view.glyph_set == InputGlyphSet::KeyboardMouse;
+    // 2. Manual visual thumbnail slot cards (Slots 1-4).
     for slot in StateSlot::ALL {
         let index = slot.index();
         let active = states.active == slot;
@@ -1449,6 +1528,7 @@ enum PrimaryAction {
     Load,
 }
 
+#[allow(dead_code)]
 fn slot_actions(
     ui: &mut Ui,
     slot: StateSlot,

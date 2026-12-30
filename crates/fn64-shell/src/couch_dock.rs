@@ -7,13 +7,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use fn64_net::room::{RoomLinkClient, RoomStatus, RoomView};
+#[cfg(test)]
+use fn64_ui::couch::DrawerTab;
 use fn64_ui::couch::{
-    compute_game_viewport_rect, AccessoriesState, ChatLine, ControllerStudioState, ControlsState,
-    CouchCommand, CouchPort, CouchUi, DrawerTab, EngineMode, EnhancementsState, GameAspect,
-    GameSnapshot, HdCoverageStats, InputGlyphSet, InternalResolution, LatencyPresetChoice,
-    LatencyState, LiveStats, NativeStatus, OfflineCheatsState, PortOccupant, PresentModeOption,
-    SaveChipChoice, SaveStateBindings, SaveStates, SaveStatesAvailability, SlotCardState,
-    StateSlot, Toast, UndoBanner, ViewFilter, ViewportRect, VisualsState,
+    AccessoriesState, ChatLine, ControllerStudioState, ControlsState, CouchCommand, CouchPort,
+    CouchUi, EngineMode, EnhancementsState, GameAspect, GameSnapshot, HdCoverageStats,
+    InputGlyphSet, InternalResolution, LatencyPresetChoice, LatencyState, LiveStats, NativeStatus,
+    OfflineCheatsState, PortOccupant, PresentModeOption, SaveChipChoice, SaveStateBindings,
+    SaveStates, SaveStatesAvailability, SlotCardState, StateSlot, Toast, UndoBanner, ViewFilter,
+    ViewportRect, VisualsState,
 };
 use fn64_ui::PreparedOverlayPaint;
 
@@ -79,6 +81,7 @@ pub struct DockHost<'a> {
     pub save_chip_restart_required: bool,
     pub offline_cheats: Option<OfflineCheatsState<'a>>,
     pub glyph_set: InputGlyphSet,
+    pub graphics_backend: Option<&'a str>,
 }
 
 /// Owning host subsystem for additional [`CouchCommand`] variants so
@@ -112,9 +115,10 @@ pub const fn classify_additive_command(command: &CouchCommand) -> Option<Command
         | CouchCommand::SetStickDeadzonePercent(_)
         | CouchCommand::SetRumbleEnabled(_) => Some(CommandRoute::InputPresets),
 
-        CouchCommand::SetAutoSaveEnabled(_) | CouchCommand::LoadAutoSave => {
-            Some(CommandRoute::SaveStates)
-        }
+        CouchCommand::SetAutoSaveEnabled(_)
+        | CouchCommand::LoadAutoSave
+        | CouchCommand::ImportBatterySave
+        | CouchCommand::ExportBatterySave => Some(CommandRoute::SaveStates),
 
         CouchCommand::CaptureScreenshot => Some(CommandRoute::Screenshot),
 
@@ -122,7 +126,8 @@ pub const fn classify_additive_command(command: &CouchCommand) -> Option<Command
         | CouchCommand::SetDeband32Bit(_)
         | CouchCommand::SetFloatPrecision(_)
         | CouchCommand::SetRemasterLighting(_)
-        | CouchCommand::SetHudSpriteUpscale(_) => Some(CommandRoute::VideoConfig),
+        | CouchCommand::SetHudSpriteUpscale(_)
+        | CouchCommand::SetMsaa(_) => Some(CommandRoute::VideoConfig),
 
         _ => None,
     }
@@ -144,6 +149,7 @@ struct PublishedLiveStats {
     max_frame_latency: Option<u32>,
     latency_preset_label: Option<&'static str>,
     audio_underrun_delta: Option<u64>,
+    graphics_backend: Option<&'static str>,
 }
 
 impl PublishedLiveStats {
@@ -167,6 +173,7 @@ impl PublishedLiveStats {
             max_frame_latency: self.max_frame_latency,
             latency_preset_label: self.latency_preset_label,
             audio_underrun_delta: self.audio_underrun_delta,
+            graphics_backend: self.graphics_backend,
         }
     }
 }
@@ -186,6 +193,7 @@ struct LiveStatsInput {
     max_frame_latency: Option<u32>,
     latency_preset_label: Option<&'static str>,
     audio_underrun_delta: Option<u64>,
+    graphics_backend: Option<&'static str>,
 }
 
 /// Throttles side-panel stats publication to [`STATS_REFRESH`] (4 Hz) so
@@ -231,6 +239,7 @@ impl LiveStatsThrottle {
                 max_frame_latency: input.max_frame_latency,
                 latency_preset_label: input.latency_preset_label,
                 audio_underrun_delta: input.audio_underrun_delta,
+                graphics_backend: input.graphics_backend,
             };
             self.publishes += 1;
         }
@@ -445,32 +454,29 @@ impl CouchDock {
     }
 
     pub fn showing_visuals(&self) -> bool {
-        !self.suspended
-            && ((self.ui.drawer_open() && self.ui.drawer_tab() == DrawerTab::VisualsAndMods)
-                || self.ui.quick_subview_wants_textures())
+        !self.suspended && self.ui.quick_subview_wants_textures()
     }
 
     pub fn open_saves_tab(&mut self) {
-        self.ui.set_drawer_open(true);
-        self.ui.select_drawer_tab(DrawerTab::Saves);
+        self.ui.open_saves_subview();
     }
 
     pub fn open_visuals_tab(&mut self) {
-        self.ui.set_drawer_open(true);
-        self.ui.select_drawer_tab(DrawerTab::VisualsAndMods);
+        self.ui.open_display_subview();
     }
 
-    /// True when the `Tab` docked drawer is visible and occupying the right 25%.
+    /// Always `false`: the overlaid right-edge Command Rail never docks beside
+    /// or shrinks the gameplay viewport.
     pub fn docked_visible(&self) -> bool {
-        !self.suspended && self.ui.drawer_open()
+        false
     }
 
-    /// True when the floating `F1` Quick Drawer is visible.
+    /// True when the overlaid right-edge `Esc` Command Rail is visible.
     pub fn quick_visible(&self) -> bool {
         !self.suspended && self.ui.quick_drawer_open()
     }
 
-    /// Toggle the floating `F1` Quick Drawer without disturbing `Tab` docked chat.
+    /// Toggle the overlaid right-edge `Esc` Command Rail.
     /// Returns the new open state.
     pub fn toggle_quick_drawer(&mut self) -> bool {
         self.ui.toggle_quick_drawer();
@@ -485,26 +491,24 @@ impl CouchDock {
             .sync_gamepad_ptt(self.quick_visible() && held && !self.wait_for_talk_release)
     }
 
-    /// Route a gamepad UI navigation event into the drawer (primarily the
-    /// floating `F1` Quick Drawer). Returns `true` when consumed.
+    /// Route a gamepad UI navigation event into the Command Rail.
+    /// Returns `true` when consumed.
     pub fn handle_gamepad_nav(&mut self, event: fn64_ui::GamepadNavEvent) -> bool {
         !self.suspended && self.ui.handle_gamepad_nav(event)
     }
 
-    /// True when either the docked drawer or floating `F1` Quick Drawer is visible.
+    /// True when the overlaid Command Rail is visible.
     pub fn visible(&self) -> bool {
-        !self.suspended && (self.ui.drawer_open() || self.ui.quick_drawer_open())
+        self.quick_visible()
     }
 
-    /// True only while a save-manager view with live preview is visible.
+    /// True only while the Save States sub-panel with live preview is visible.
     pub fn wants_live_preview(&self) -> bool {
-        !self.suspended
-            && ((self.ui.drawer_open() && self.ui.drawer_tab() == DrawerTab::Saves)
-                || self.ui.quick_subview_wants_live_preview())
+        !self.suspended && self.ui.quick_subview_wants_live_preview()
     }
 
-    /// Sample the live "now" preview if the drawer is open on the Saves tab and
-    /// the 2 Hz rate limit allows it. Closed drawer => zero thumbnail work.
+    /// Sample the live "now" preview if the Save States sub-panel is open and
+    /// the 2 Hz rate limit allows it. Closed rail => zero thumbnail work.
     pub fn sample_preview<'a>(
         &mut self,
         now: Instant,
@@ -530,12 +534,10 @@ impl CouchDock {
         self.ui.set_drawer_open(open);
     }
 
-    /// The box the game is fitted into beside the `Tab` docked drawer; `None`
-    /// leaves the whole window to the ordinary presentation policy (including
-    /// when only the floating `F1` Quick Drawer is open).
-    pub fn game_area(&self, surface: (u32, u32), shape: FrameShape) -> Option<ViewportRect> {
-        self.docked_visible()
-            .then(|| compute_game_viewport_rect(surface, true, shape == FrameShape::Original))
+    /// Always `None`: opening the overlaid `Esc` Command Rail never resizes or
+    /// re-letterboxes the full-bleed gameplay viewport.
+    pub fn game_area(&self, _surface: (u32, u32), _shape: FrameShape) -> Option<ViewportRect> {
+        None
     }
 
     pub fn replay_toast(&mut self, result: Result<String, String>) {
@@ -685,8 +687,11 @@ impl CouchDock {
                 max_frame_latency: Some(host.max_frame_latency),
                 latency_preset_label: Some(host.latency_preset.label()),
                 audio_underrun_delta: underrun_delta,
+                graphics_backend: None,
             },
         );
+        let mut live_stats = live_stats;
+        live_stats.graphics_backend = host.graphics_backend;
         let supported_modes: Vec<PresentModeOption> = host
             .supported_present_modes
             .iter()
@@ -903,6 +908,10 @@ fn visuals(
             CrtMode::Off if video.display_filter == DisplayFilter::Smooth => ViewFilter::N64Blur,
             CrtMode::Off => ViewFilter::Clean,
         },
+        msaa: match video.effective_msaa() {
+            crate::video_config::MsaaMode::Off => fn64_ui::MsaaMode::Off,
+            crate::video_config::MsaaMode::X4 => fn64_ui::MsaaMode::X4,
+        },
         instant_replay: video.replay_enabled(),
         vsync: negotiated_present_mode.is_vsync(),
         vsync_locked,
@@ -928,15 +937,13 @@ mod tests {
     use crate::save_states::Warning;
 
     #[test]
-    fn open_drawer_boxes_the_game_left_of_it_and_suspension_releases_it() {
+    fn command_rail_never_resizes_the_game_viewport() {
         let mut dock = CouchDock::new(None);
-        let area = dock
-            .game_area((1920, 1080), FrameShape::Original)
-            .expect("the drawer starts open");
-        assert_eq!(
-            (area.x, area.y, area.width, area.height),
-            (0, 0, 1440, 1080)
-        );
+        assert_eq!(dock.game_area((1920, 1080), FrameShape::Original), None);
+        assert!(!dock.docked_visible());
+        assert!(dock.toggle_quick_drawer());
+        assert_eq!(dock.game_area((1920, 1080), FrameShape::Original), None);
+        assert_eq!(dock.game_area((1280, 760), FrameShape::Widescreen), None);
         dock.set_suspended(true);
         assert_eq!(dock.game_area((1920, 1080), FrameShape::Original), None);
     }
@@ -1283,8 +1290,8 @@ mod tests {
         assert_eq!(capture_calls, 0);
         assert_eq!(dock.preview_sample_count(), 0);
 
-        // Reopen drawer on Saves tab -> samples at most 2 Hz.
-        dock.set_drawer_open(true);
+        // Reopen rail on Saves sub-panel -> samples at most 2 Hz.
+        dock.open_saves_tab();
         assert!(dock.wants_live_preview());
         for i in 0..90u64 {
             let t = start + Duration::from_secs(10) + Duration::from_millis(i * 16);
@@ -1546,6 +1553,7 @@ mod tests {
             save_chip_restart_required: false,
             offline_cheats: None,
             glyph_set: InputGlyphSet::default(),
+            graphics_backend: Some("Metal"),
             diagnostics: Default::default(),
         };
 
@@ -2527,6 +2535,297 @@ mod tests {
             (1280, 720),
             UiScaleMode::CouchTv,
             InputGlyphSet::StandardAbxy,
+        );
+    }
+
+    /// Headless wgpu screenshot proof for Layer 2 Overlaid 320px Right-Edge Esc
+    /// Command Rail at Desktop `1280x760 (1.0x)` (Root + Display drill-in) and
+    /// Couch TV `1280x720 (1.5x -> 853x480 logical)` (Root with gamepad tokens).
+    #[test]
+    #[ignore = "requires a host graphics adapter"]
+    fn render_layer2_esc_rail_screenshots() {
+        use fn64_ui::couch::{
+            AccessoriesState, ControllerFamily, ControllerPreset, ControllerStudioState,
+            ControlsState, GameAudio, InputGlyphSet, InternalResolution, LatencyPresetChoice,
+            LatencyState, LivePadPreview, LiveStats, P1AccessoryChoice, PortAccessoryStatus,
+            PortHapticCapability, PresentModeOption, SaveStateBindings, SaveStates,
+            SaveStatesAvailability, SlotCardState, StateSlot, UiScaleMode, VisualsState,
+            WidescreenMode,
+        };
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            crate::present::pollster_block_on(instance.request_adapter(&Default::default()))
+                .expect("host graphics adapter");
+        let backend_name = match adapter.get_info().backend {
+            wgpu::Backend::Metal => "Metal",
+            wgpu::Backend::Vulkan => "Vulkan",
+            wgpu::Backend::Dx12 => "DX12",
+            wgpu::Backend::Gl => "OpenGL",
+            wgpu::Backend::BrowserWebGpu => "WebGPU",
+            wgpu::Backend::Noop => "Noop",
+        };
+        let (device, queue) =
+            crate::present::pollster_block_on(adapter.request_device(&Default::default()))
+                .expect("host graphics device");
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+        let out_dir = std::env::var_os("LAYER2_SCREENSHOT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("fn64-ux-layer2-screenshots"));
+        std::fs::create_dir_all(&out_dir).expect("create layer2 screenshot dir");
+
+        let make_game_backdrop = |width: u32, height: u32| -> Vec<u8> {
+            let mut buf = vec![0u8; (width * height * 4) as usize];
+            let wf = width as f32;
+            let hf = height as f32;
+            for y in 0..height {
+                let fy = y as f32 / hf;
+                for x in 0..width {
+                    let fx = x as f32 / wf;
+                    let idx = ((y * width + x) * 4) as usize;
+                    let (r, g, b) = if fy < 0.42 {
+                        // Twilight sky gradient with warm horizon glow.
+                        let t = fy / 0.42;
+                        let glow = (1.0 - ((fx - 0.34).abs() * 2.4).min(1.0)).powi(2) * t;
+                        let r = (14.0 + 36.0 * t + 110.0 * glow).min(255.0) as u8;
+                        let g = (19.0 + 32.0 * t + 72.0 * glow).min(255.0) as u8;
+                        let b = (42.0 + 48.0 * t + 28.0 * glow).min(255.0) as u8;
+                        (r, g, b)
+                    } else {
+                        // Perspective racetrack extending full-bleed across the entire width.
+                        let road_t = (fy - 0.42) / 0.58;
+                        let center = 0.42;
+                        let half_w = 0.05 + road_t * 0.28;
+                        let dist = (fx - center).abs();
+                        if dist < half_w {
+                            let stripe = (dist < 0.008) && (((road_t * 14.0) as i32) % 2 == 0);
+                            if stripe {
+                                (206, 174, 62)
+                            } else {
+                                (36, 39, 49)
+                            }
+                        } else if dist < half_w + 0.018 {
+                            let curb = ((road_t * 16.0) as i32) % 2 == 0;
+                            if curb { (194, 46, 52) } else { (226, 228, 234) }
+                        } else {
+                            let band = ((road_t * 12.0) as i32) % 2 == 0;
+                            if band { (24, 92, 46) } else { (20, 78, 39) }
+                        }
+                    };
+                    buf[idx] = r;
+                    buf[idx + 1] = g;
+                    buf[idx + 2] = b;
+                    buf[idx + 3] = 255;
+                }
+            }
+            buf
+        };
+
+        let supported = [PresentModeOption::Fifo, PresentModeOption::Mailbox];
+        let bindings: [(fn64_ui::N64Button, &str); 0] = [];
+
+        let render_shot = |file_name: &str,
+                           extent: (u32, u32),
+                           scale_mode: UiScaleMode,
+                           glyph_set: InputGlyphSet,
+                           open_display: bool| {
+            let (width, height) = extent;
+            let backdrop = make_game_backdrop(width, height);
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(file_name),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut ui = CouchUi::new();
+            ui.set_ui_scale_mode(scale_mode);
+            if open_display {
+                ui.open_display_subview();
+            } else {
+                ui.set_quick_drawer_open(true);
+            }
+            std::thread::sleep(Duration::from_millis(160));
+            let snap = GameSnapshot {
+                game_title: Some("Hamlet Kart"),
+                engine: EngineMode::LocalNativeAot,
+                native: NativeStatus::Ready,
+                fps: Some(60.0),
+                glyph_set,
+                game_audio: Some(GameAudio {
+                    volume_percent: 80,
+                    muted: false,
+                }),
+                visuals: VisualsState {
+                    resolution: InternalResolution::Double,
+                    predicted_raster: Some((1280, 960)),
+                    aspect: GameAspect::Wide16x9,
+                    filter: ViewFilter::Clean,
+                    msaa: fn64_ui::MsaaMode::X4,
+                    solo_screen_crop: fn64_ui::settings::SoloScreenCrop::Split2pTop,
+                    ..Default::default()
+                },
+                enhancements: Some(EnhancementsState {
+                    widescreen_mode: WidescreenMode::Wide16x9,
+                    widescreen: fn64_ui::couch::FeatureAvailability::Available,
+                    solo_screen_crop_availability: fn64_ui::couch::FeatureAvailability::Available,
+                    studio_monitor_crt_availability: fn64_ui::couch::FeatureAvailability::Available,
+                    anisotropic_16x_availability: fn64_ui::couch::FeatureAvailability::Available,
+                    deband_32bit_availability: fn64_ui::couch::FeatureAvailability::Available,
+                    float_precision_availability: fn64_ui::couch::FeatureAvailability::Available,
+                    remaster_lighting_availability: fn64_ui::couch::FeatureAvailability::Available,
+                    hud_upscale_availability: fn64_ui::couch::FeatureAvailability::Available,
+                    smooth_motion_availability: fn64_ui::couch::FeatureAvailability::Available,
+                    ..Default::default()
+                }),
+                latency: Some(LatencyState {
+                    preset: LatencyPresetChoice::Low,
+                    audio_target_ms: 40,
+                    audio_available: true,
+                    audio_underrun_delta: Some(0),
+                    negotiated_present_mode: "Mailbox",
+                    max_frame_latency: 2,
+                    selected_present_mode: PresentModeOption::Auto,
+                    supported_present_modes: &supported,
+                }),
+                save_states: Some(SaveStates {
+                    availability: SaveStatesAvailability::Available,
+                    active: StateSlot::One,
+                    bindings: SaveStateBindings {
+                        save_key: Some("F5"),
+                        load_key: Some("F9"),
+                        note: None,
+                    },
+                    cards: [
+                        SlotCardState::Filled {
+                            thumbnail: None,
+                            relative_time: "2m ago",
+                            absolute_time: "2026-12-30 13:40:00 UTC",
+                            play_time: Some("01:14"),
+                            loadable: true,
+                        },
+                        SlotCardState::Empty,
+                        SlotCardState::Empty,
+                        SlotCardState::Empty,
+                    ],
+                    ..SaveStates::default()
+                }),
+                controls: Some(ControlsState::default()),
+                accessories: Some(AccessoriesState {
+                    ports: [
+                        PortAccessoryStatus {
+                            port: 1,
+                            device_name: Some("Pro Pad"),
+                            gamepad_connected: true,
+                            guest_connected: true,
+                            host_haptics: PortHapticCapability::Supported,
+                            ..Default::default()
+                        },
+                        PortAccessoryStatus::default(),
+                        PortAccessoryStatus::default(),
+                        PortAccessoryStatus::default(),
+                    ],
+                    active_p1: P1AccessoryChoice::RumblePak,
+                    saved_p1: P1AccessoryChoice::RumblePak,
+                    ..Default::default()
+                }),
+                controller_studio: Some(ControllerStudioState {
+                    selected_port: 1,
+                    pad_preview: LivePadPreview {
+                        device_name: "Pro Pad",
+                        family: ControllerFamily::StandardAbxy,
+                        connected: true,
+                        preset: ControllerPreset::ModernDualStick,
+                        raw_stick_x: 0.0,
+                        raw_stick_y: 0.0,
+                        n64_stick_x: 0,
+                        n64_stick_y: 0,
+                        buttons_mask: 0,
+                    },
+                    active_preset: ControllerPreset::ModernDualStick,
+                    deadzone_percent: 15,
+                    bindings: &bindings,
+                    glyph_set,
+                    ..Default::default()
+                }),
+                live_stats: Some(LiveStats {
+                    present_fps: Some(60.0),
+                    vi_fps: Some(60.0),
+                    frame_time_ms: Some(16.7),
+                    requested_scale: 2,
+                    actual_scale: 2,
+                    predicted_raster: Some((1280, 960)),
+                    graphics_backend: Some(backend_name),
+                    ..Default::default()
+                }),
+                ..GameSnapshot::default()
+            };
+            for _ in 0..4 {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &backdrop,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width * 4),
+                        rows_per_image: Some(height),
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let frame = ui.run_game(extent, 1.0, &snap);
+                let prepared =
+                    ui.prepare_gpu_frame(&device, &queue, format, frame.full_output, extent);
+                let mut encoder = device.create_command_encoder(&Default::default());
+                ui.encode_gpu_frame(&device, &queue, &mut encoder, &view, &prepared);
+                queue.submit(std::iter::once(encoder.finish()));
+                ui.finish_gpu_frame(prepared);
+            }
+            let rgba = crate::present::read_texture_rgba8(&device, &queue, &tex, width, height)
+                .expect("readback layer2 esc rail");
+            let path = std::path::Path::new(&out_dir).join(file_name);
+            fn64_render_reference::png_dump::write_png(&path, width, height, &rgba)
+                .expect("write layer2 screenshot PNG");
+        };
+
+        render_shot(
+            "esc-root-desktop-1280x760.png",
+            (1280, 760),
+            UiScaleMode::Desktop,
+            InputGlyphSet::KeyboardMouse,
+            false,
+        );
+        render_shot(
+            "esc-display-desktop-1280x760.png",
+            (1280, 760),
+            UiScaleMode::Desktop,
+            InputGlyphSet::KeyboardMouse,
+            true,
+        );
+        render_shot(
+            "esc-root-couch-720p.png",
+            (1280, 720),
+            UiScaleMode::CouchTv,
+            InputGlyphSet::StandardAbxy,
+            false,
         );
     }
 }

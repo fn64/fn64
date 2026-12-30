@@ -40,7 +40,8 @@ mod widgets;
 pub use cjk_fonts::{CJK_FALLBACK_FONT_KEY, MAX_SYSTEM_FONT_BYTES};
 pub use cover::{cover_art, CoverArt, CoverMotif};
 pub use layout::{
-    compute_drawer_rect, compute_floating_drawer_rect, compute_game_viewport_rect, ViewportRect,
+    compute_command_rail_rect, compute_drawer_rect, compute_floating_drawer_rect,
+    compute_game_viewport_rect, ViewportRect, COMMAND_RAIL_WIDTH_PT,
 };
 pub use logo::{paint_app_mark, paint_controller_port};
 pub use model::{

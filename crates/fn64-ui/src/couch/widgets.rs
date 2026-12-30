@@ -14,6 +14,7 @@ use super::theme::{
 };
 
 /// Text tab with a titanium-ivory underline when selected.
+#[allow(dead_code)]
 pub(super) fn tab(ui: &mut Ui, label: &str, selected: bool) -> bool {
     let color = if selected { TEXT } else { TEXT_MUTED };
     let font = if selected {
@@ -215,6 +216,7 @@ pub(super) const STOP_NATIVE: &str = "Stop Building";
 
 /// Crisp, scannable engine status pill (`Native`, `Building Native (<stage>, <elapsed>s)`,
 /// `Native Ready (Restart)`, or `Instant Play`).
+#[allow(dead_code)]
 pub(super) fn engine_status_pill(
     ui: &mut Ui,
     pill: &EngineStatusPill,
@@ -412,6 +414,7 @@ pub(super) fn hline(ui: &Ui, rect: Rect, y: f32) {
 
 /// Shared one-way toggle row: paints a crisp vector capsule
 /// switch and returns `Some(!checked)` when activated while `enabled == true`.
+#[cfg(test)]
 pub(super) fn toggle_row(
     ui: &mut Ui,
     label: &str,

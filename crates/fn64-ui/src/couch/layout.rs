@@ -31,41 +31,42 @@ pub fn compute_drawer_rect(window_size: (u32, u32)) -> ViewportRect {
     }
 }
 
-/// The floating `F1` Quick Drawer, in physical pixels.
+/// Target logical width of the overlaid right-edge `Esc` Command Rail.
+pub const COMMAND_RAIL_WIDTH_PT: f32 = 320.0;
+
+/// Overlaid right-edge `Esc` Command Rail geometry, in physical pixels.
 ///
-/// When the `Tab` docked drawer is closed, floats inset from the right edge so
-/// the full-bleed game frame stays unobstructed on the left. When `Tab` docked
-/// room chat is simultaneously open during an online match, floats immediately
-/// to the left of the docked panel so both coexist without overlapping.
-pub fn compute_floating_drawer_rect(
-    window_size: (u32, u32),
-    scale_factor: f32,
-    docked_open: bool,
-) -> ViewportRect {
+/// Anchored flush to the right edge at full window height (`y = 0`) so the live
+/// gameplay viewport on the left is never resized or re-letterboxed. On narrow
+/// windows, caps to half the window width so gameplay always keeps at least 50%.
+pub fn compute_command_rail_rect(window_size: (u32, u32), scale_factor: f32) -> ViewportRect {
     let (win_w, win_h) = window_size;
     let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
         scale_factor
     } else {
         1.0
     };
-    let margin = (16.0 * scale).round() as u32;
-    let right_limit = if docked_open {
-        compute_drawer_rect(window_size).x.saturating_sub(margin)
-    } else {
-        win_w.saturating_sub(margin)
-    };
-    let desired_w = ((win_w as f32 * 0.25).clamp(340.0 * scale, 440.0 * scale)).round() as u32;
-    let max_w = right_limit.saturating_sub(margin);
-    let width = desired_w.min(max_w);
-    let x = right_limit.saturating_sub(width);
-    let y = margin.min(win_h / 2);
-    let height = win_h.saturating_sub(y.saturating_mul(2));
+    let desired_w = (COMMAND_RAIL_WIDTH_PT * scale).round() as u32;
+    let max_w = (win_w / 2).max(1);
+    let width = desired_w.min(max_w).min(win_w);
     ViewportRect {
-        x,
-        y,
+        x: win_w.saturating_sub(width),
+        y: 0,
         width,
-        height,
+        height: win_h,
     }
+}
+
+/// The overlaid right-edge `Esc` Command Rail, in physical pixels.
+///
+/// Always overlays the right edge of the full-bleed gameplay viewport without
+/// resizing or re-letterboxing the game.
+pub fn compute_floating_drawer_rect(
+    window_size: (u32, u32),
+    scale_factor: f32,
+    _docked_open: bool,
+) -> ViewportRect {
+    compute_command_rail_rect(window_size, scale_factor)
 }
 
 /// Where the game frame goes: the largest 4:3 (or 16:9) rectangle centred in
@@ -115,14 +116,18 @@ mod tests {
     }
 
     #[test]
-    fn narrow_dock_reserves_space_without_overlapping_the_game_or_quick_drawer() {
+    fn narrow_dock_reserves_space_without_overlapping_the_game() {
         for width in [640, 900, 1024, 1199] {
             let window = (width, 720);
             let dock = compute_drawer_rect(window);
             assert_eq!(dock.width, 300);
             assert_eq!(dock.right(), width);
             assert!(compute_game_viewport_rect(window, true, true).right() <= dock.x);
-            assert!(compute_floating_drawer_rect(window, 1.5, true).right() <= dock.x);
+            let rail = compute_command_rail_rect(window, 1.0);
+            assert_eq!(rail.right(), width);
+            assert_eq!(rail.y, 0);
+            assert_eq!(rail.height, 720);
+            assert!(rail.width <= width / 2);
         }
     }
 
@@ -145,18 +150,23 @@ mod tests {
     }
 
     #[test]
-    fn floating_drawer_coexists_with_docked_drawer_without_overlap() {
-        let docked = compute_drawer_rect((1920, 1080));
-        let floating_alone = compute_floating_drawer_rect((1920, 1080), 1.0, false);
-        assert!(floating_alone.right() <= 1920 - 16);
-        assert!(floating_alone.width >= 340 && floating_alone.width <= 440);
+    fn command_rail_overlays_right_edge_at_desktop_and_couch_tv_720p() {
+        // Desktop 1280x760 at 1.0x: exact 320px right-edge rail, full height.
+        let desktop = compute_command_rail_rect((1280, 760), 1.0);
+        assert_eq!(desktop, rect(960, 0, 320, 760));
+        assert_eq!(desktop.right(), 1280);
 
-        let floating_beside_dock = compute_floating_drawer_rect((1920, 1080), 1.0, true);
-        assert!(
-            floating_beside_dock.right() <= docked.x,
-            "floating drawer {floating_beside_dock:?} must not overlap docked drawer {docked:?}"
-        );
-        assert!(floating_beside_dock.x >= 16);
+        // Couch TV 1280x720 at 1.5x (853x480 logical): 320pt = 480px wide, full height.
+        let couch = compute_command_rail_rect((1280, 720), 1.5);
+        assert_eq!(couch, rect(800, 0, 480, 720));
+        assert_eq!(couch.right(), 1280);
+        assert!(couch.x >= 640, "game keeps at least half the width on Couch TV");
+
+        // 1920x1080 at 1.0x: 320px right-edge rail leaving 1600px live game.
+        let hd = compute_command_rail_rect((1920, 1080), 1.0);
+        assert_eq!(hd, rect(1600, 0, 320, 1080));
+        assert_eq!(compute_floating_drawer_rect((1920, 1080), 1.0, false), hd);
+        assert_eq!(compute_floating_drawer_rect((1920, 1080), 1.0, true), hd);
     }
 
     #[test]

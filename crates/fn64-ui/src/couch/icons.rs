@@ -3,6 +3,7 @@
 
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Icon {
     Plus,
@@ -12,6 +13,7 @@ pub(crate) enum Icon {
     Layers,
     ChevronRight,
     ChevronDown,
+    ArrowLeft,
     Search,
 }
 
@@ -93,6 +95,13 @@ pub(crate) fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color
         Icon::ChevronDown => {
             painter.add(Shape::line(
                 vec![at(0.24, 0.38), at(0.50, 0.66), at(0.76, 0.38)],
+                stroke,
+            ));
+        }
+        Icon::ArrowLeft => {
+            painter.line_segment([at(0.24, 0.50), at(0.78, 0.50)], stroke);
+            painter.add(Shape::line(
+                vec![at(0.46, 0.26), at(0.22, 0.50), at(0.46, 0.74)],
                 stroke,
             ));
         }

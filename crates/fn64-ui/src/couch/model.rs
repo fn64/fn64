@@ -1339,15 +1339,6 @@ impl EngineMode {
     }
 }
 
-pub(super) fn save_label(label: &str) -> &str {
-    match label {
-        "EEPROM 16K" | "EEPROM 4K" | "FlashRAM" | "SRAM" | "Eeprom4k" | "Eeprom16k"
-        | "SramBanked" | "FlashRam" => "Save Ready",
-        "None" | "none" => "No Save",
-        other => other,
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScaleRecovery {
     pub consecutive: u16,
@@ -1389,6 +1380,8 @@ pub struct LiveStats<'a> {
     pub latency_preset_label: Option<&'a str>,
     /// Underrun callbacks observed since the active latency preset took effect.
     pub audio_underrun_delta: Option<u64>,
+    /// Active graphics backend label (for example `"Metal"`, `"Vulkan"`, `"DX12"`).
+    pub graphics_backend: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1538,6 +1531,7 @@ pub struct VisualsState {
     /// A camera profile owns framing when present.
     pub camera: Option<&'static str>,
     pub filter: ViewFilter,
+    pub msaa: crate::MsaaMode,
     pub instant_replay: bool,
     pub vsync: bool,
     pub vsync_locked: Option<&'static str>,
@@ -2009,6 +2003,7 @@ pub enum CouchCommand {
     SetResolution(InternalResolution),
     SetAspect(GameAspect),
     SetFilter(ViewFilter),
+    SetMsaa(crate::MsaaMode),
     SetSoloScreenCrop(crate::settings::SoloScreenCrop),
     ToggleSoloScreenCrop,
     SetInstantReplay(bool),
@@ -2126,6 +2121,10 @@ pub enum CouchCommand {
     ShowSaveFiles {
         id: Option<String>,
     },
+    /// Import a battery save file for the active game (backs up any existing save first).
+    ImportBatterySave,
+    /// Export the active game's battery save file to a user-chosen path.
+    ExportBatterySave,
     /// Close the per-game Saves, Save Chip, and Cheats panel in Home.
     CloseGameSettings,
     /// Explicitly launch the game directly into the in-game Save States manager.

@@ -13,6 +13,7 @@ use egui::{
 };
 
 use super::focus::{FocusGraph, FocusZone, FocusZoneId};
+#[cfg(test)]
 use super::glyphs::{draw_footer_hint_bar, UiAction, UiActionHint};
 use super::model::{
     AccessoriesState, ControllerFamily, ControllerPreset, ControllerStudioState, CouchCommand,
@@ -171,6 +172,7 @@ fn draw_inner(
     draw_pak_and_rumble(ui, &studio, snapshot, commands, zone);
 }
 
+#[cfg(test)]
 pub(super) fn draw_footer(ui: &mut Ui, snapshot: &GameSnapshot<'_>) {
     let glyph_set = resolved_studio(snapshot).glyph_set;
     let hints = [

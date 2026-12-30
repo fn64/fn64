@@ -2299,6 +2299,7 @@ impl WindowApp {
         } else {
             SlotCardState::Empty
         };
+        let backend_label = presenter.backend_label();
         let (commands, repaint) = presenter.run_dock(
             (size.width.max(1), size.height.max(1)),
             scale,
@@ -2354,6 +2355,7 @@ impl WindowApp {
                 save_chip_restart_required,
                 offline_cheats: offline_cheats_state,
                 glyph_set: active_glyph_set,
+                graphics_backend: Some(backend_label),
             },
         );
         if repaint {
@@ -2642,6 +2644,15 @@ impl WindowApp {
             }
             CouchCommand::SetFilter(filter) => {
                 crate::couch_dock::apply_filter(&mut self.video, filter);
+                self.video.save();
+                self.invalidate_present_cache();
+            }
+            CouchCommand::SetMsaa(mode) => {
+                let msaa = match mode {
+                    fn64_ui::MsaaMode::Off => crate::video_config::MsaaMode::Off,
+                    fn64_ui::MsaaMode::X4 => crate::video_config::MsaaMode::X4,
+                };
+                self.video.set_msaa(msaa);
                 self.video.save();
                 self.invalidate_present_cache();
             }
@@ -3068,6 +3079,65 @@ impl WindowApp {
                 );
                 match crate::save_file::open_folder_in_os(paths.saves_dir()) {
                     Ok(_) => self.couch_note("Opened save files folder."),
+                    Err(err) => self.couch_note(&err),
+                }
+            }
+            CouchCommand::ImportBatterySave => {
+                if self.netplay_active
+                    || self
+                        .presenter
+                        .as_ref()
+                        .and_then(Presenter::dock)
+                        .is_some_and(CouchDock::in_room)
+                {
+                    self.couch_note("Leave the online match to import a battery save.");
+                    return;
+                }
+                let Some(sha) = self.video.rom_sha.clone() else {
+                    self.couch_note("Battery save import requires a ROM identity.");
+                    return;
+                };
+                let paths = crate::profile_paths::ProfilePaths::from_config_override(
+                    self.config_dir_override.as_deref(),
+                );
+                match pick_battery_save_import_path() {
+                    Ok(Some(src)) => match import_battery_save_file(paths.saves_dir(), &sha, &src) {
+                        Ok(backup) => {
+                            let msg = if backup.is_some() {
+                                "Imported battery save (previous save backed up). Restart to load."
+                            } else {
+                                "Imported battery save. Restart to load."
+                            };
+                            self.couch_note(msg);
+                        }
+                        Err(err) => self.couch_note(&format!("Battery save import failed: {err}")),
+                    },
+                    Ok(None) => {}
+                    Err(err) => self.couch_note(&err),
+                }
+            }
+            CouchCommand::ExportBatterySave => {
+                let Some(sha) = self.video.rom_sha.clone() else {
+                    self.couch_note("Battery save export requires a ROM identity.");
+                    return;
+                };
+                let paths = crate::profile_paths::ProfilePaths::from_config_override(
+                    self.config_dir_override.as_deref(),
+                );
+                let src = crate::save_file::save_path_for_sha(paths.saves_dir(), &sha);
+                if !src.is_file() {
+                    self.couch_note("No battery save file exists yet for this game.");
+                    return;
+                }
+                let suggested = format!("{}.sav", sanitize_save_filename(&self.title));
+                match pick_battery_save_export_path(&suggested) {
+                    Ok(Some(dst)) => match std::fs::read(&src)
+                        .and_then(|bytes| crate::save_file::write_atomic(&dst, &bytes))
+                    {
+                        Ok(()) => self.couch_note("Exported battery save."),
+                        Err(err) => self.couch_note(&format!("Battery save export failed: {err}")),
+                    },
+                    Ok(None) => {}
                     Err(err) => self.couch_note(&err),
                 }
             }
@@ -4685,6 +4755,169 @@ fn apply_controller_studio_command_for_port(
         }
         _ => None,
     }
+}
+
+fn sanitize_save_filename(title: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        "battery_save".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Safely import a battery save file for `sha` into `saves_dir`, backing up any
+/// existing `<sha>.sav` first and writing atomically.
+fn import_battery_save_file(
+    saves_dir: &std::path::Path,
+    sha: &str,
+    src: &std::path::Path,
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    const MAX_BATTERY_SAVE_BYTES: usize = 1024 * 1024;
+    let bytes = std::fs::read(src)?;
+    if bytes.is_empty() || bytes.len() > MAX_BATTERY_SAVE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "battery save must be between 1 byte and 1 MiB",
+        ));
+    }
+    std::fs::create_dir_all(saves_dir)?;
+    let dst = crate::save_file::save_path_for_sha(saves_dir, sha);
+    let mut backup = None;
+    if dst.is_file() {
+        let existing = std::fs::read(&dst)?;
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let bak_path = dst.with_extension(format!("sav.import-{ts}.bak"));
+        crate::save_file::write_atomic(&bak_path, &existing)?;
+        backup = Some(bak_path);
+    }
+    crate::save_file::write_atomic(&dst, &bytes)?;
+    crate::save_file::sync_dir(saves_dir);
+    Ok(backup)
+}
+
+#[cfg(target_os = "macos")]
+fn pick_battery_save_import_path() -> Result<Option<std::path::PathBuf>, String> {
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .args([
+            "-e",
+            "POSIX path of (choose file with prompt \"Import N64 Battery Save\")",
+        ])
+        .output()
+        .map_err(|err| format!("Cannot open file picker: {err}"))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Ok((!path.is_empty()).then(|| std::path::PathBuf::from(path)))
+}
+
+#[cfg(target_os = "macos")]
+fn pick_battery_save_export_path(suggested: &str) -> Result<Option<std::path::PathBuf>, String> {
+    let escaped = suggested.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        "POSIX path of (choose file name with prompt \"Export N64 Battery Save\" default name \"{escaped}\")"
+    );
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|err| format!("Cannot open save dialog: {err}"))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Ok((!path.is_empty()).then(|| std::path::PathBuf::from(path)))
+}
+
+#[cfg(all(not(target_os = "macos"), not(windows)))]
+fn pick_battery_save_import_path() -> Result<Option<std::path::PathBuf>, String> {
+    if let Ok(output) = std::process::Command::new("zenity")
+        .args(["--file-selection", "--title=Import N64 Battery Save"])
+        .output()
+    {
+        if output.status.success() {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            return Ok((!path.is_empty()).then(|| std::path::PathBuf::from(path)));
+        }
+        return Ok(None);
+    }
+    Err("No file picker available (install zenity or use `fn64 saves import`).".to_owned())
+}
+
+#[cfg(all(not(target_os = "macos"), not(windows)))]
+fn pick_battery_save_export_path(suggested: &str) -> Result<Option<std::path::PathBuf>, String> {
+    if let Ok(output) = std::process::Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--save",
+            "--confirm-overwrite",
+            &format!("--filename={suggested}"),
+            "--title=Export N64 Battery Save",
+        ])
+        .output()
+    {
+        if output.status.success() {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            return Ok((!path.is_empty()).then(|| std::path::PathBuf::from(path)));
+        }
+        return Ok(None);
+    }
+    Err("No file picker available (install zenity or use `fn64 saves export`).".to_owned())
+}
+
+#[cfg(windows)]
+fn pick_battery_save_import_path() -> Result<Option<std::path::PathBuf>, String> {
+    let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+        Add-Type -AssemblyName System.Windows.Forms; \
+        $d = New-Object System.Windows.Forms.OpenFileDialog; \
+        $d.Title = 'Import N64 Battery Save'; \
+        $d.Filter = 'Save Files (*.sav;*.srm;*.eep;*.sra;*.fla)|*.sav;*.srm;*.eep;*.sra;*.fla|All Files (*.*)|*.*'; \
+        if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }";
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .output()
+        .map_err(|err| format!("Cannot open file picker: {err}"))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Ok((!path.is_empty()).then(|| std::path::PathBuf::from(path)))
+}
+
+#[cfg(windows)]
+fn pick_battery_save_export_path(suggested: &str) -> Result<Option<std::path::PathBuf>, String> {
+    let escaped = suggested.replace('\'', "''");
+    let script = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+        Add-Type -AssemblyName System.Windows.Forms; \
+        $d = New-Object System.Windows.Forms.SaveFileDialog; \
+        $d.Title = 'Export N64 Battery Save'; \
+        $d.FileName = '{escaped}'; \
+        $d.Filter = 'Battery Save (*.sav)|*.sav|All Files (*.*)|*.*'; \
+        if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.FileName }}"
+    );
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", &script])
+        .output()
+        .map_err(|err| format!("Cannot open save dialog: {err}"))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Ok((!path.is_empty()).then(|| std::path::PathBuf::from(path)))
 }
 
 #[cfg(test)]

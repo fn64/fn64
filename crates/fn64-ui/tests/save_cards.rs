@@ -1,6 +1,6 @@
 use egui::Pos2;
 use fn64_ui::couch::{
-    CouchCommand, CouchFrame, CouchUi, DrawerTab, GameSnapshot, SaveStateBindings, SaveStates,
+    CouchCommand, CouchFrame, CouchUi, GameSnapshot, SaveStateBindings, SaveStates,
     SaveStatesAvailability, SlotCardState, StateSlot, ThumbnailImage, UndoBanner, FOCUS_RING,
     THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH,
 };
@@ -170,7 +170,7 @@ fn click_slot_action(ui: &mut CouchUi, frame: &CouchFrame, slot: StateSlot, acti
 #[test]
 fn empty_card_renders_placeholder_saves_and_disables_load() {
     let mut ui = CouchUi::new();
-    ui.select_drawer_tab(DrawerTab::Saves);
+    ui.open_saves_subview();
     let snapshot = game_with_saves(Some(SaveStates {
         availability: SaveStatesAvailability::Available,
         active: StateSlot::One,
@@ -203,7 +203,7 @@ fn filled_card_with_thumbnail_renders_metadata_hover_tooltip_and_save_load() {
         style.interaction.tooltip_delay = 0.0;
         style.interaction.show_tooltips_only_when_still = false;
     });
-    ui.select_drawer_tab(DrawerTab::Saves);
+    ui.open_saves_subview();
 
     let pixels = [0x42_u8; THUMB_BYTES];
     let snapshot = game_with_saves(Some(SaveStates {
@@ -260,7 +260,7 @@ fn filled_card_with_thumbnail_renders_metadata_hover_tooltip_and_save_load() {
 #[test]
 fn legacy_filled_card_without_thumbnail_or_play_time_renders_no_preview_and_actions() {
     let mut ui = CouchUi::new();
-    ui.select_drawer_tab(DrawerTab::Saves);
+    ui.open_saves_subview();
     let snapshot = game_with_saves(Some(SaveStates {
         availability: SaveStatesAvailability::Available,
         active: StateSlot::One,
@@ -300,7 +300,7 @@ fn legacy_filled_card_without_thumbnail_or_play_time_renders_no_preview_and_acti
 #[test]
 fn loading_card_renders_status_and_disables_save_and_load() {
     let mut ui = CouchUi::new();
-    ui.select_drawer_tab(DrawerTab::Saves);
+    ui.open_saves_subview();
     let snapshot = game_with_saves(Some(SaveStates {
         availability: SaveStatesAvailability::Available,
         active: StateSlot::Four,
@@ -329,7 +329,7 @@ fn loading_card_renders_status_and_disables_save_and_load() {
 #[test]
 fn unavailable_card_lane_and_none_render_exact_reasons_without_commands() {
     let mut ui = CouchUi::new();
-    ui.select_drawer_tab(DrawerTab::Saves);
+    ui.open_saves_subview();
 
     let card_reason = "Snapshot schema version unsupported.";
     let per_card = game_with_saves(Some(SaveStates {
@@ -394,8 +394,7 @@ fn unavailable_card_lane_and_none_render_exact_reasons_without_commands() {
 #[test]
 fn closed_drawer_does_zero_uploads_and_open_saves_tab_caches_thumbnails_by_id() {
     let mut ui = CouchUi::new();
-    ui.select_drawer_tab(DrawerTab::Saves);
-    ui.set_drawer_open(false);
+    ui.set_quick_drawer_open(false);
 
     let live_rgba = [0x11_u8; THUMB_BYTES];
     let slot_rgba = [
@@ -446,23 +445,19 @@ fn closed_drawer_does_zero_uploads_and_open_saves_tab_caches_thumbnails_by_id() 
         ..SaveStates::default()
     }));
 
-    for step in 0..5 {
+    for _step in 0..5 {
         let frame = run_single_frame(&mut ui, &snapshot);
-        if step == 0 {
-            assert_eq!(frame.commands, [CouchCommand::SetDrawerOpen(false)]);
-        } else {
-            assert!(frame.commands.is_empty());
-        }
+        assert!(frame.commands.is_empty());
         assert!(
             frame.full_output.shapes.is_empty(),
-            "closed drawer must not paint drawer widgets"
+            "closed rail must not paint drawer widgets"
         );
         assert_eq!(ui.thumbnail_uploads(), 0);
     }
 
-    ui.set_drawer_open(true);
+    ui.open_saves_subview();
     let opened = run_single_frame(&mut ui, &snapshot);
-    assert_eq!(opened.commands, [CouchCommand::SetDrawerOpen(true)]);
+    assert!(opened.commands.is_empty());
     assert_eq!(ui.thumbnail_uploads(), 5);
     assert!(label(&opened, "NOW").is_some());
     assert!(label(&opened, "09m 30s").is_some());
@@ -530,25 +525,23 @@ fn live_now_placeholder_other_tabs_and_malformed_thumbnails_do_not_upload() {
         ..SaveStates::default()
     }));
 
-    // While open on Couch tab, Saves thumbnails are untouched.
-    let couch_with_live = game_with_saves(Some(SaveStates {
+    // While open on Root or Display sub-panel, Saves thumbnails are untouched.
+    ui.set_quick_drawer_open(true);
+    let root_with_live = game_with_saves(Some(SaveStates {
         availability: SaveStatesAvailability::Available,
         live_preview: Some(thumb(500, &pixels)),
         ..SaveStates::default()
     }));
-    game_frame(&mut ui, &couch_with_live);
-    assert_eq!(ui.drawer_tab(), DrawerTab::Couch);
+    game_frame(&mut ui, &root_with_live);
     assert_eq!(ui.thumbnail_uploads(), 0);
 
-    ui.select_drawer_tab(DrawerTab::Saves);
+    ui.open_saves_subview();
     let frame = game_frame(&mut ui, &snapshot);
     assert_eq!(
         ui.thumbnail_uploads(),
         0,
         "missing live_preview and malformed thumbnails must perform zero uploads"
     );
-    assert!(label(&frame, "Waiting for frame…").is_some());
-    assert!(label(&frame, "Active: Slot 2").is_some());
     assert_eq!(labels_matching(&frame, "No preview").len(), 2);
 }
 
@@ -559,7 +552,7 @@ fn undo_and_redo_banner_shows_buttons_hover_text_disables_while_busy_and_hides_w
         style.interaction.tooltip_delay = 0.0;
         style.interaction.show_tooltips_only_when_still = false;
     });
-    ui.select_drawer_tab(DrawerTab::Saves);
+    ui.open_saves_subview();
 
     // After a load (or restart with undo history): Undo shown, Redo hidden.
     let undo_only = game_with_saves(Some(SaveStates {
@@ -628,7 +621,7 @@ fn undo_and_redo_banner_shows_buttons_hover_text_disables_while_busy_and_hides_w
         style.interaction.tooltip_delay = 0.0;
         style.interaction.show_tooltips_only_when_still = false;
     });
-    redo_hover_ui.select_drawer_tab(DrawerTab::Saves);
+    redo_hover_ui.open_saves_subview();
     let hover_frame = game_frame(&mut redo_hover_ui, &undo_and_redo);
     let redo_pos = label(&hover_frame, "Redo").expect("Redo button");
     redo_hover_ui.push_event(egui::Event::PointerMoved(redo_pos));
@@ -742,31 +735,26 @@ fn clicking_slot_header_selects_inactive_slot_and_gamepad_cycles_all_drawer_tabs
         ..SaveStates::default()
     }));
 
-    // Enter game view on the default Couch tab first.
+    // Open Command Rail on Root and cycle all 6 subviews forward and back.
+    ui.set_quick_drawer_open(true);
     game_frame(&mut ui, &snapshot);
-    assert_eq!(ui.drawer_tab(), DrawerTab::Couch);
+    assert!(!ui.in_quick_subview());
 
-    for expected in [
-        DrawerTab::Saves,
-        DrawerTab::VisualsAndMods,
-        DrawerTab::Export,
-        DrawerTab::Couch,
-    ] {
+    for _ in 0..6 {
         assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
-        assert_eq!(ui.drawer_tab(), expected);
+        assert!(ui.in_quick_subview());
     }
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
+    assert!(!ui.in_quick_subview());
 
-    for expected in [
-        DrawerTab::Export,
-        DrawerTab::VisualsAndMods,
-        DrawerTab::Saves,
-        DrawerTab::Couch,
-    ] {
+    for _ in 0..6 {
         assert!(ui.handle_gamepad_nav(GamepadNavEvent::PrevTab));
-        assert_eq!(ui.drawer_tab(), expected);
+        assert!(ui.in_quick_subview());
     }
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::PrevTab));
+    assert!(!ui.in_quick_subview());
 
-    ui.select_drawer_tab(DrawerTab::Saves);
+    ui.open_saves_subview();
     let frame = game_frame(&mut ui, &snapshot);
     click(&mut ui, &frame, "Slot 1");
     assert!(
@@ -784,7 +772,7 @@ fn clicking_slot_header_selects_inactive_slot_and_gamepad_cycles_all_drawer_tabs
 #[test]
 fn primary_button_highlighting_matches_occupied_empty_unloadable_and_loading_slots() {
     let mut ui = CouchUi::new();
-    ui.select_drawer_tab(DrawerTab::Saves);
+    ui.open_saves_subview();
 
     // Idle drawer with all four slot kinds (active slot 1 occupied, inactive
     // slot 2 occupied, inactive slot 3 empty, inactive slot 4 unloadable).
@@ -892,7 +880,7 @@ fn primary_button_highlighting_matches_occupied_empty_unloadable_and_loading_slo
 #[test]
 fn history_note_is_shown_without_an_undo_banner() {
     let mut ui = CouchUi::new();
-    ui.select_drawer_tab(DrawerTab::Saves);
+    ui.open_saves_subview();
     let note = "1 Undo/Redo step can't load here.";
     let mut states = SaveStates {
         availability: SaveStatesAvailability::Available,
@@ -942,49 +930,36 @@ fn active_slot_thumbnail_actual_bindings_and_restrictions_surface_in_couch_and_s
         ..SaveStates::default()
     }));
 
-    // Default Couch tab renders active slot, its thumbnail, and exact bound keys + conflict note.
-    let couch = game_frame(&mut ui, &snapshot);
-    assert_eq!(ui.drawer_tab(), DrawerTab::Couch);
+    // Root menu previews the active slot without uploading thumbnails and shows honest active bindings.
+    ui.set_quick_drawer_open(true);
+    let root = game_frame(&mut ui, &snapshot);
     assert_eq!(
         ui.thumbnail_uploads(),
-        1,
-        "only the active slot thumbnail is uploaded on Couch tab"
+        0,
+        "root menu must not upload slot thumbnails before drilling into Save States"
     );
-    assert!(label(&couch, "ACTIVE SAVE").is_some());
-    assert!(label(&couch, "Slot 3").is_some());
-    assert!(label(&couch, "5 min ago").is_some());
-    assert!(label(&couch, "Save unbound / F9 Load").is_some());
-    assert!(label(&couch, rebound_note).is_some());
+    assert!(label(&root, "Slot 3").is_some());
+    assert!(label(&root, "5 min ago").is_some());
+    assert!(label(&root, "F9 Load").is_some());
     assert!(
-        label(&couch, "F5 Save / F9 Load").is_none(),
-        "must not hardcode F5 when F5 is rebound to controller input"
+        label(&root, "F5 Save").is_none(),
+        "must not advertise F5 Save when F5 is rebound to controller input"
     );
 
-    // Quick Load on Couch tab acts on active slot 3.
-    click(&mut ui, &couch, "Load");
-    assert_eq!(
-        game_frame(&mut ui, &snapshot).commands,
-        [CouchCommand::LoadState(StateSlot::Three)]
-    );
-
-    // Switching to Saves tab reuses the cached slot 3 thumbnail (zero extra uploads)
-    // and shows the exact same active bindings without hardcoded F5 / F9.
-    ui.select_drawer_tab(DrawerTab::Saves);
+    // Drilling into Save States uploads the slot 3 thumbnail and surfaces honest bindings.
+    ui.open_saves_subview();
     let saves = game_frame(&mut ui, &snapshot);
     assert_eq!(ui.thumbnail_uploads(), 1);
-    assert!(label(&saves, "Save unbound / F9 Load").is_some());
-    assert!(label(&saves, "— / F9").is_some());
+    assert!(label(&saves, "\u{2014} / F9").is_some());
     assert!(label(&saves, "F5 / F9").is_none());
-    assert!(label(&saves, rebound_note).is_some());
 
-    // Hovering Save on Saves tab surfaces the conflict note instead of hardcoded "F5".
+    // Hovering Save on Save States surfaces the conflict note instead of hardcoded "F5".
     let save_pos = slot_action_pos(&saves, StateSlot::Three, "Save");
     ui.push_event(egui::Event::PointerMoved(save_pos));
     let hovered = game_frame(&mut ui, &snapshot);
     assert!(label(&hovered, rebound_note).is_some());
 
-    // Unavailable save states (e.g. netplay or linked builds) show honest restriction on Couch tab too.
-    ui.select_drawer_tab(DrawerTab::Couch);
+    // Unavailable save states show honest restriction in both Root and Save States.
     let netplay_reason = "Save states are disabled during netplay.";
     let restricted = game_with_saves(Some(SaveStates {
         availability: SaveStatesAvailability::Unavailable {
@@ -995,5 +970,4 @@ fn active_slot_thumbnail_actual_bindings_and_restrictions_surface_in_couch_and_s
     let restricted_frame = game_frame(&mut ui, &restricted);
     assert!(label(&restricted_frame, "Save states unavailable").is_some());
     assert!(label(&restricted_frame, netplay_reason).is_some());
-    assert!(label(&restricted_frame, "ACTIVE SAVE").is_none());
 }

@@ -7,14 +7,14 @@ use std::time::Instant;
 
 use egui::{Pos2, Rect, Vec2};
 
-use super::drawer::{draw_drawer, draw_quick_drawer, DrawerState, QuickSubview};
+use super::drawer::{draw_quick_drawer, DrawerState, QuickSubview};
 use super::focus::{
     FocusDirection, FocusGraph, FocusInputMode, FocusViewScope, FocusZone, FocusZoneId, ZoneLayout,
     SCROLL_INTO_VIEW_MARGIN_PT,
 };
 use super::ftue::FtueViewState;
 use super::home::{draw_home, filtered_indices, resolve_selection, HomeState};
-use super::layout::{compute_drawer_rect, compute_floating_drawer_rect, ViewportRect};
+use super::layout::{compute_command_rail_rect, ViewportRect};
 use super::model::{
     CouchCommand, CouchHomeSnapshot, DrawerTab, GameSnapshot, HomeTab, InputGlyphSet, Toast,
 };
@@ -38,12 +38,12 @@ const HOME_COUCH_BAR_PT: f32 = 58.0;
 
 const QUICK_SUBVIEWS: [QuickSubview; 7] = [
     QuickSubview::Root,
-    QuickSubview::SaveManager,
+    QuickSubview::SaveStates,
     QuickSubview::Display,
-    QuickSubview::ControllersAndPaks,
-    QuickSubview::ModsAndTextures,
+    QuickSubview::Audio,
+    QuickSubview::Controls,
+    QuickSubview::Cheats,
     QuickSubview::OnlineRoom,
-    QuickSubview::ExportAndEngine,
 ];
 
 /// Output of one Couch frame.
@@ -148,7 +148,7 @@ impl CouchUi {
             active_glyph_set: InputGlyphSet::KeyboardMouse,
             last_gamepad_glyph_set: None,
             last_host_glyph_set: None,
-            drawer_open: true,
+            drawer_open: false,
             quick_drawer_open: false,
             last_docked_rect: None,
             last_quick_rect: None,
@@ -278,19 +278,32 @@ impl CouchUi {
             self.drawer.tab = tab;
             self.release_focus();
         }
+        if self.quick_drawer_open {
+            let subview = match tab {
+                DrawerTab::Couch => QuickSubview::OnlineRoom,
+                DrawerTab::Saves => QuickSubview::SaveStates,
+                DrawerTab::VisualsAndMods | DrawerTab::Export => QuickSubview::Display,
+            };
+            self.drawer.open_subview(subview);
+            self.focus
+                .replace_top_scope(FocusViewScope::QuickDrawerSubview(quick_subview_index(
+                    subview,
+                )));
+        }
     }
 
+    /// Always `false`: the overlapping docked 4-tab drawer has been retired in
+    /// favor of the overlaid right-edge Command Rail (zero viewport resize).
     pub fn drawer_open(&self) -> bool {
         self.drawer_open
     }
 
-    /// Whether the floating `F1` Quick Drawer is currently open.
+    /// Whether the overlaid right-edge `Esc` Command Rail is currently open.
     pub fn quick_drawer_open(&self) -> bool {
         self.quick_drawer_open
     }
 
-    /// Open or close the floating `F1` Quick Drawer without disturbing the `Tab`
-    /// docked drawer's open state (they coexist cleanly during online matches).
+    /// Open or close the overlaid right-edge `Esc` Command Rail.
     pub fn set_quick_drawer_open(&mut self, open: bool) {
         if self.quick_drawer_open == open {
             return;
@@ -309,14 +322,53 @@ impl CouchUi {
             self.release_focus();
             self.focus.pop_modal_scope();
             self.saved_focus_anchor = self.focus.active_control();
-            if !self.drawer_open {
-                self.release_push_to_talk();
-            }
+            self.release_push_to_talk();
         }
     }
 
     pub fn toggle_quick_drawer(&mut self) {
         self.set_quick_drawer_open(!self.quick_drawer_open);
+    }
+
+    fn open_command_rail_subview(&mut self, subview: QuickSubview) {
+        let was_open = self.quick_drawer_open;
+        self.quick_drawer_open = true;
+        if self.view == View::Game && self.focus.active_scope().is_none() {
+            self.focus
+                .transition_to_scope(FocusViewScope::DockedDrawer);
+        }
+        self.release_focus();
+        self.drawer.open_subview(subview);
+        let scope = if subview == QuickSubview::Root {
+            FocusViewScope::QuickDrawerRoot
+        } else {
+            FocusViewScope::QuickDrawerSubview(quick_subview_index(subview))
+        };
+        if was_open {
+            self.focus.replace_top_scope(scope);
+        } else {
+            self.focus.push_modal_scope(scope);
+        }
+    }
+
+    /// Open the overlaid Command Rail directly to the Save States sub-panel.
+    pub fn open_saves_subview(&mut self) {
+        self.open_command_rail_subview(QuickSubview::SaveStates);
+    }
+
+    /// Open the overlaid Command Rail directly to the Display sub-panel.
+    pub fn open_display_subview(&mut self) {
+        self.open_command_rail_subview(QuickSubview::Display);
+    }
+
+    /// Open the overlaid Command Rail directly to the Controls sub-panel.
+    pub fn open_controls_subview(&mut self) {
+        self.open_command_rail_subview(QuickSubview::Controls);
+    }
+
+    /// Open the overlaid Command Rail directly to the Online Room sub-panel.
+    pub fn open_online_room_subview(&mut self) {
+        self.open_command_rail_subview(QuickSubview::OnlineRoom);
     }
 
     /// True when the Quick Drawer is drilled into the Mods & Textures sub-view.
@@ -389,23 +441,19 @@ impl CouchUi {
         self.home.join_modal.last_preflight_input = code.trim().to_owned();
     }
 
-    /// Open or collapse the `Tab` docked drawer, queuing [`CouchCommand::SetDrawerOpen`].
+    /// Compatibility shim: opens or closes the unified overlaid Command Rail
+    /// without resizing the gameplay viewport.
     pub fn set_drawer_open(&mut self, open: bool) {
-        if self.drawer_open == open {
-            return;
+        self.drawer_open = false;
+        let was_open = self.quick_drawer_open;
+        self.set_quick_drawer_open(open);
+        if was_open != open {
+            self.pending.push(CouchCommand::SetDrawerOpen(open));
         }
-        self.drawer_open = open;
-        if !open {
-            self.release_focus();
-            if !self.quick_drawer_open {
-                self.release_push_to_talk();
-            }
-        }
-        self.pending.push(CouchCommand::SetDrawerOpen(open));
     }
 
     pub fn toggle_drawer(&mut self) {
-        self.set_drawer_open(!self.drawer_open);
+        self.set_drawer_open(!self.quick_drawer_open);
     }
 
     /// True while a text field has focus; keystrokes must not reach the game.
@@ -1034,6 +1082,7 @@ impl CouchUi {
             GamepadNavEvent::Options => {
                 let can_toggle = self.view == View::Home
                     && self.home.tab == HomeTab::Library
+                    && !self.launching
                     && !self.game_settings_open
                     && !self.wants_keyboard_input()
                     && !self.visible_games.is_empty();
@@ -1628,14 +1677,9 @@ impl CouchUi {
         self.sync_host_glyph_set(snapshot.glyph_set);
 
         let (raw, scale) = self.raw_input(viewport_px, scale_factor);
-        let drawer_rect = points(compute_drawer_rect(viewport_px), scale);
-        let quick_rect = points(
-            compute_floating_drawer_rect(viewport_px, scale, self.drawer_open),
-            scale,
-        );
+        let rail_rect = points(compute_command_rail_rect(viewport_px, scale), scale);
         let mut commands = std::mem::take(&mut self.pending);
         let ctx = self.context().clone();
-        let docked_open = self.drawer_open;
         let quick_open = self.quick_drawer_open;
         let active_glyph_set = self.active_glyph_set;
         let mut effective_snapshot = snapshot.clone();
@@ -1647,7 +1691,6 @@ impl CouchUi {
         let (drawer, focus) = (&mut self.drawer, &mut self.focus);
         let mut ptt = false;
         let mut close_quick = false;
-        let mut toggle_docked = false;
         let full_output = ctx.run_ui(raw, |ui| {
             if let Some(room) = snapshot.room.filter(|room| !room.cheat_labels.is_empty()) {
                 let painter = ui.painter();
@@ -1668,38 +1711,22 @@ impl CouchUi {
                     super::theme::AMBER,
                 );
             }
-            if docked_open {
-                // When the Floating Quick Drawer is open, keep the docked Tab
-                // drawer visible beside it but disable its interactive widgets
-                // so focus and pointer clicks stay trapped in Quick Drawer.
-                let docked_ptt = ui
-                    .add_enabled_ui(!quick_open, |ui| {
-                        draw_drawer(ui, drawer_rect, snapshot, drawer, &mut commands)
-                    })
-                    .inner;
-                if !quick_open {
-                    ptt |= docked_ptt;
-                    let _ = focus.apply_scroll_into_view(ui, SCROLL_INTO_VIEW_MARGIN_PT);
-                }
-            }
             if quick_open {
                 let outcome = draw_quick_drawer(
                     ui,
-                    quick_rect,
+                    rail_rect,
                     snapshot,
                     drawer,
-                    docked_open,
                     focus,
                     &mut commands,
                 );
                 let _ = focus.apply_scroll_into_view(ui, SCROLL_INTO_VIEW_MARGIN_PT);
                 close_quick = outcome.close_quick;
-                toggle_docked = outcome.toggle_docked;
                 ptt |= outcome.ptt_held;
             }
             let screen = ui.max_rect();
-            let right = if docked_open {
-                drawer_rect.left()
+            let right = if quick_open {
+                rail_rect.left()
             } else {
                 screen.right()
             };
@@ -1712,25 +1739,17 @@ impl CouchUi {
                 draw_toast(ui, game, toast);
             }
         });
-        self.last_docked_rect = docked_open.then_some(drawer_rect);
-        self.last_quick_rect = quick_open.then_some(quick_rect);
+        self.last_docked_rect = None;
+        self.last_quick_rect = quick_open.then_some(rail_rect);
 
         if quick_open {
             let zone_id = quick_subview_zone_id(self.drawer.quick_subview);
             self.sync_live_focus_graph(
                 zone_id,
                 ZoneLayout::VerticalList,
-                Some(quick_rect),
+                Some(rail_rect),
                 None,
                 true,
-            );
-        } else if docked_open {
-            self.sync_live_focus_graph(
-                FocusZoneId::DRAWER_DOCKED,
-                ZoneLayout::VerticalList,
-                Some(drawer_rect),
-                None,
-                false,
             );
         } else {
             self.focus.begin_frame();
@@ -1738,10 +1757,6 @@ impl CouchUi {
 
         if close_quick {
             self.set_quick_drawer_open(false);
-        }
-        if toggle_docked {
-            self.toggle_drawer();
-            commands.extend(std::mem::take(&mut self.pending));
         }
         if ptt != self.ptt_held {
             self.ptt_held = ptt;
@@ -1883,24 +1898,24 @@ fn harvest_focus_zone_from_pass(
 fn quick_subview_zone_id(subview: QuickSubview) -> FocusZoneId {
     match subview {
         QuickSubview::Root => FocusZoneId::QUICK_ROOT,
-        QuickSubview::SaveManager => FocusZoneId::SAVES,
+        QuickSubview::SaveStates => FocusZoneId::SAVES,
         QuickSubview::Display => FocusZoneId::ENHANCEMENTS,
-        QuickSubview::ControllersAndPaks => FocusZoneId::CONTROLLERS,
-        QuickSubview::ModsAndTextures => FocusZoneId::QUICK_MODS,
+        QuickSubview::Audio => FocusZoneId::ENHANCEMENTS,
+        QuickSubview::Controls => FocusZoneId::CONTROLLERS,
+        QuickSubview::Cheats => FocusZoneId::QUICK_MODS,
         QuickSubview::OnlineRoom => FocusZoneId::QUICK_ROOM,
-        QuickSubview::ExportAndEngine => FocusZoneId::QUICK_EXPORT,
     }
 }
 
 fn quick_subview_index(subview: QuickSubview) -> u8 {
     match subview {
         QuickSubview::Root => 0,
-        QuickSubview::SaveManager => 1,
+        QuickSubview::SaveStates => 1,
         QuickSubview::Display => 2,
-        QuickSubview::ControllersAndPaks => 3,
-        QuickSubview::ModsAndTextures => 4,
-        QuickSubview::OnlineRoom => 5,
-        QuickSubview::ExportAndEngine => 6,
+        QuickSubview::Audio => 3,
+        QuickSubview::Controls => 4,
+        QuickSubview::Cheats => 5,
+        QuickSubview::OnlineRoom => 6,
     }
 }
 
@@ -2318,19 +2333,20 @@ mod dual_input_nav_tests {
     fn quick_drawer_traps_focus_inside_floating_panel_even_when_docked_drawer_is_open() {
         let mut ui = CouchUi::new();
         let snap = sample_game(InputGlyphSet::StandardAbxy);
-        // Open BOTH Tab docked drawer (right quarter x >= 1200) and Floating Quick Drawer.
+        // Opening via either compatibility shim or quick drawer opens the single
+        // overlaid 320px right-edge Command Rail without spawning a second drawer.
         ui.set_drawer_open(true);
         ui.set_quick_drawer_open(true);
         step_game(&mut ui, &snap);
 
-        let quick_rect = ui.last_quick_rect.expect("Quick Drawer rect cached");
-        assert!(
-            quick_rect.right() <= 1200.0,
-            "Quick Drawer {quick_rect:?} sits left of docked drawer"
-        );
+        assert!(!ui.drawer_open());
+        let quick_rect = ui.last_quick_rect.expect("Command Rail rect cached");
+        assert_eq!(quick_rect.left(), 1280.0);
+        assert_eq!(quick_rect.right(), 1600.0);
+        assert_eq!(quick_rect.width(), 320.0);
         assert!(
             !ui.focus_graph().zones().is_empty(),
-            "live FocusGraph must harvest Quick Drawer controls"
+            "live FocusGraph must harvest Command Rail controls"
         );
 
         // Step forward 24 times and backward 24 times: every focused widget must
@@ -2407,10 +2423,11 @@ mod dual_input_nav_tests {
         assert!(ui.ui_owns_input());
         assert_eq!(ui.active_glyph_set(), InputGlyphSet::ShapeButtons);
 
-        // Cycle Root -> SaveManager -> Display (Enhancements) -> ControllersAndPaks
-        // verifying live focusable controls in each subview stay trapped inside Quick Drawer.
+        // Cycle Root -> SaveStates -> Display -> Audio -> Controls
+        // verifying live focusable controls in each subview stay trapped inside Command Rail.
         let expected_zones = [
             FocusZoneId::SAVES,
+            FocusZoneId::ENHANCEMENTS,
             FocusZoneId::ENHANCEMENTS,
             FocusZoneId::CONTROLLERS,
         ];

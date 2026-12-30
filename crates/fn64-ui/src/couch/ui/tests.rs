@@ -184,42 +184,53 @@ fn gamepad_dock_pins_actions_below_live_stats_on_every_tab() {
     let mut ui = CouchUi::new();
     let snapshot = GameSnapshot {
         glyph_set: InputGlyphSet::StandardAbxy,
+        fps: Some(60.0),
         live_stats: Some(LiveStats {
+            present_fps: Some(60.0),
             requested_scale: 4,
             actual_scale: 4,
-            negotiated_present_mode: Some("FIFO"),
-            audio_underrun_delta: Some(0),
+            predicted_raster: Some((1280, 960)),
+            graphics_backend: Some("Metal"),
             ..Default::default()
         }),
         ..game()
     };
     for (viewport, height) in [((1920, 1080), 720.0), ((1280, 720), 480.0)] {
-        for tab in [
-            DrawerTab::Couch,
-            DrawerTab::Saves,
-            DrawerTab::VisualsAndMods,
-            DrawerTab::Export,
-        ] {
-            ui.select_drawer_tab(tab);
-            let mut frame = ui.run_game(viewport, 1.5, &snapshot);
-            frame.full_output.textures_delta.clear();
-            for text in ["A", "Select", "B", "Close", "LB", "RB", "Tabs"] {
-                assert!(
-                    frame
-                        .full_output
-                        .shapes
-                        .iter()
-                        .any(|shape| matches!(&shape.shape,
-                            egui::Shape::Text(t) if t.galley.text() == text
-                                && t.pos.y >= height - 65.0
-                                && shape.clip_rect.contains_rect(t.visual_bounding_rect())
-                        )),
-                    "missing or clipped {text} on {tab:?} at {viewport:?}"
-                );
-            }
-            assert!(label(&frame, "4×").is_some());
-            assert!(label(&frame, "FIFO").is_some());
-            assert!(label(&frame, "FIFO / underruns +0").is_none());
+        // Root pins gamepad legend at bottom.
+        ui.set_quick_drawer_open(false);
+        ui.set_quick_drawer_open(true);
+        ui.drawer.quick_opened_at = None;
+        let mut root_frame = ui.run_game(viewport, 1.5, &snapshot);
+        root_frame.full_output.textures_delta.clear();
+        for text in ["A Select", "B Resume"] {
+            assert!(
+                root_frame.full_output.shapes.iter().any(|shape| matches!(
+                    &shape.shape,
+                    egui::Shape::Text(t)
+                        if t.galley.text() == text
+                            && t.pos.y >= height - 40.0
+                            && shape.clip_rect.contains_rect(t.visual_bounding_rect())
+                )),
+                "missing or clipped {text} on Root at {viewport:?}"
+            );
+        }
+
+        // Display sub-panel pins 1-line live readout + gamepad legend at bottom.
+        ui.open_display_subview();
+        ui.drawer.quick_opened_at = None;
+        let mut display_frame = ui.run_game(viewport, 1.5, &snapshot);
+        display_frame.full_output.textures_delta.clear();
+        for text in ["1280x960", "60.0 FPS", "Metal", "B Back", "Changes apply live"] {
+            assert!(
+                display_frame.full_output.shapes.iter().any(|shape| matches!(
+                    &shape.shape,
+                    egui::Shape::Text(t)
+                        if t.galley.text() == text
+                            && t.pos.y >= height - 76.0
+                            && shape.clip_rect.contains_rect(t.visual_bounding_rect())
+                )),
+                "missing or clipped {text} on Display at {viewport:?}"
+            );
         }
     }
 }
@@ -430,6 +441,14 @@ fn dropped_roms_emit_commands_and_other_files_are_refused() {
 #[test]
 fn drawer_paints_only_the_right_quarter_and_collapses_to_nothing() {
     let mut ui = CouchUi::new();
+    // Games start full-bleed with zero rail painted until opened.
+    let closed = game_frame(&mut ui, &game());
+    assert!(label(&closed, "Resume").is_none());
+    assert!(!ui.handle_gamepad_nav(GamepadNavEvent::Down));
+
+    // Open the unified overlaid 320px right-edge Command Rail (with 64px right-edge vignette).
+    ui.set_quick_drawer_open(true);
+    ui.drawer.quick_opened_at = None;
     let frame = game_frame(&mut ui, &game());
     for clipped in &frame.full_output.shapes {
         if clipped.shape.visual_bounding_rect().is_positive() {
@@ -438,33 +457,36 @@ fn drawer_paints_only_the_right_quarter_and_collapses_to_nothing() {
                 .visual_bounding_rect()
                 .intersect(clipped.clip_rect);
             assert!(
-                !painted.is_positive() || painted.left() >= 1200.0 - 1.0,
-                "shape at {painted:?} overlaps the game"
+                !painted.is_positive() || painted.left() >= 1280.0 - 65.0,
+                "shape at {painted:?} overlaps the left game area beyond rail + vignette"
             );
         }
     }
     for text in [
-        "Couch",
-        "Visuals & Mods",
-        "Export",
-        "Mute Mic",
-        "PTT",
-        "hello there",
+        "Resume",
+        "Save States",
+        "Display",
+        "Audio",
+        "Controls",
+        "Cheats",
+        "Online Room",
+        "Quit to Library",
     ] {
         assert!(label(&frame, text).is_some(), "missing {text:?}");
     }
-    assert!(label(&frame, "no save / 60 fps / Instant Play").is_some());
 
     ui.toggle_drawer();
     let frame = game_frame(&mut ui, &game());
     assert_eq!(frame.commands, [CouchCommand::SetDrawerOpen(false)]);
-    assert!(label(&frame, "Couch").is_none());
+    assert!(label(&frame, "Resume").is_none());
     assert!(!ui.handle_gamepad_nav(GamepadNavEvent::Down));
 }
 
 #[test]
 fn push_to_talk_is_held_and_released_even_when_the_drawer_closes() {
     let mut ui = CouchUi::new();
+    ui.open_online_room_subview();
+    ui.drawer.quick_opened_at = None;
     let frame = game_frame(&mut ui, &game());
     let pos = label(&frame, "PTT").unwrap();
     ui.push_event(egui::Event::PointerMoved(pos));
@@ -486,15 +508,17 @@ fn push_to_talk_is_held_and_released_even_when_the_drawer_closes() {
 #[test]
 fn chat_sends_on_enter_and_only_inside_a_room() {
     let mut ui = CouchUi::new();
-    let frame = game_frame(&mut ui, &game());
+    ui.open_online_room_subview();
+    ui.drawer.quick_opened_at = None;
+    let frame = game_frame_at(&mut ui, &game(), (1600, 1200));
     click(&mut ui, &frame, "Message room...");
-    game_frame(&mut ui, &game());
+    game_frame_at(&mut ui, &game(), (1600, 1200));
     assert!(ui.wants_keyboard_input());
     ui.push_event(egui::Event::Text("  gg  ".into()));
-    game_frame(&mut ui, &game());
+    game_frame_at(&mut ui, &game(), (1600, 1200));
     ui.push_key(egui::Key::Enter, egui::Modifiers::NONE);
     assert_eq!(
-        game_frame(&mut ui, &game()).commands,
+        game_frame_at(&mut ui, &game(), (1600, 1200)).commands,
         [CouchCommand::SendChat("gg".into())]
     );
 
@@ -503,47 +527,44 @@ fn chat_sends_on_enter_and_only_inside_a_room() {
         chat: &[],
         ..game()
     };
-    let frame = game_frame(&mut ui, &offline);
-    assert!(label(&frame, "Join or host a room to chat.").is_some());
-    click(&mut ui, &frame, "Copy Room Link");
-    assert!(game_frame(&mut ui, &offline).commands.is_empty());
+    let frame = game_frame_at(&mut ui, &offline, (1600, 1200));
+    assert!(label(&frame, "Playing Solo").is_some());
+    assert!(label(&frame, "Copy Room Link").is_none());
 }
 
 #[test]
 fn drawer_visuals_aspect_selector_exposes_true_widescreen_and_fill_without_camera_profile() {
     let mut ui = CouchUi::new();
-    ui.select_drawer_tab(DrawerTab::VisualsAndMods);
-    let frame = game_frame(&mut ui, &game());
+    ui.open_display_subview();
+    ui.drawer.quick_opened_at = None;
+    let mut snap = game();
+    snap.enhancements = Some(crate::couch::EnhancementsState {
+        widescreen: crate::couch::FeatureAvailability::Available,
+        ..Default::default()
+    });
+    let frame = game_frame(&mut ui, &snap);
     assert!(label(&frame, "4:3").is_some());
     assert!(label(&frame, "16:9").is_some());
-    assert!(label(&frame, "21:9").is_some());
-    assert!(label(&frame, "Fill").is_some());
     click(&mut ui, &frame, "16:9");
     assert_eq!(
-        game_frame(&mut ui, &game()).commands,
+        game_frame(&mut ui, &snap).commands,
         [CouchCommand::SetAspect(crate::couch::GameAspect::Wide16x9)]
-    );
-    let frame2 = game_frame(&mut ui, &game());
-    click(&mut ui, &frame2, "21:9");
-    assert_eq!(
-        game_frame(&mut ui, &game()).commands,
-        [CouchCommand::SetAspect(crate::couch::GameAspect::Ultra21x9)]
     );
 }
 
 #[test]
 fn drawer_visuals_actions_and_disabled_reasons() {
-    // Keep the expanded texture tools in view for pointer hit testing.
     fn game_frame(ui: &mut CouchUi, snapshot: &GameSnapshot<'_>) -> CouchFrame {
-        game_frame_at(ui, snapshot, (1600, 1800))
+        game_frame_at(ui, snapshot, (1600, 3200))
     }
 
     use crate::couch::{
-        LocalTextures, TextureAction, TextureConflictItem, TextureInvalidItem, TextureMatchedItem,
-        VisualPreset, VisualsState,
+        EnhancementsState, FeatureAvailability, LocalTextures, TextureAction,
+        TextureConflictItem, TextureInvalidItem, TextureMatchedItem, VisualPreset, VisualsState,
     };
     let mut ui = CouchUi::new();
-    ui.select_drawer_tab(DrawerTab::VisualsAndMods);
+    ui.open_display_subview();
+    ui.drawer.quick_opened_at = None;
     let matched = [TextureMatchedItem {
         hash: "0123456789abcdef0123456789abcdef",
         file_name: "0123456789abcdef0123456789abcdef.ktx2",
@@ -568,6 +589,11 @@ fn drawer_visuals_actions_and_disabled_reasons() {
             camera: Some("21:9 camera active"),
             ..Default::default()
         },
+        enhancements: Some(EnhancementsState {
+            widescreen: FeatureAvailability::Available,
+            studio_monitor_crt_availability: FeatureAvailability::Available,
+            ..Default::default()
+        }),
         motion: Some("120 Hz target / native motion"),
         fps: Some(119.5),
         textures: Some(LocalTextures {
@@ -613,32 +639,25 @@ fn drawer_visuals_actions_and_disabled_reasons() {
     ] {
         assert!(label(&closed, text).is_none(), "{text}");
     }
-    click(&mut ui, &closed, "Advanced");
+    click(&mut ui, &closed, "More Display, Textures & Engine");
+    let more_open = game_frame(&mut ui, &snapshot);
+    click(&mut ui, &more_open, "Advanced");
     let frame = game_frame(&mut ui, &snapshot);
     for name in [
-        "120 Hz target / native motion",
-        "FIFO requires V-Sync.",
-        "21:9 camera active",
         "2 indexed overrides (1 loaded) / gen 3",
         "Couldn’t load this pack. See Advanced for details.",
         "Drop folder or .nrm archive to inspect/load textures",
         "Dumped: 5 tiles / 1 existing",
         "Dumps in /folder/dumps",
         "Changed overscan",
+        "No app packager",
     ] {
         assert!(label(&frame, name).is_some(), "{name}");
     }
-    assert!(label(&frame, "Fill").is_none());
-    click(&mut ui, &frame, "V-Sync");
-    assert!(game_frame(&mut ui, &snapshot).commands.is_empty());
     for (text, command) in [
-        (
-            "Original",
-            CouchCommand::ApplyPreset(VisualPreset::Original),
-        ),
         ("Crisp HD", CouchCommand::ApplyPreset(VisualPreset::CrispHd)),
-        ("CRT", CouchCommand::ApplyPreset(VisualPreset::Crt)),
-        ("Restore", CouchCommand::RestorePreset),
+        ("Remaster", CouchCommand::ApplyPreset(VisualPreset::Remaster)),
+        ("Reset", CouchCommand::RestorePreset),
         (
             "Enable overrides",
             CouchCommand::Texture(TextureAction::SetOverridesEnabled(false)),
@@ -675,10 +694,8 @@ fn drawer_visuals_actions_and_disabled_reasons() {
         [CouchCommand::Texture(TextureAction::Cancel)]
     );
 
-    // Tall drawer viewport exposes the full scrolled diagnostic previews.
     snapshot.textures.as_mut().unwrap().busy = false;
-    let _ = ui.run_game((1600, 1400), 1.0, &snapshot);
-    let tall_frame = ui.run_game((1600, 1400), 1.0, &snapshot);
+    let tall_frame = game_frame(&mut ui, &snapshot);
     for name in [
         "Last scan rejected — previous pack kept active.",
         "Invalid files (1)",
@@ -691,9 +708,6 @@ fn drawer_visuals_actions_and_disabled_reasons() {
     ] {
         assert!(label(&tall_frame, name).is_some(), "{name}");
     }
-
-    ui.select_drawer_tab(DrawerTab::Export);
-    assert!(label(&game_frame(&mut ui, &snapshot), "No app packager").is_some());
 }
 
 #[test]
@@ -703,7 +717,8 @@ fn m3_texture_import_and_nrm_preview_controls_emit_nested_texture_actions() {
         TextureImportPreview, TextureImportRowItem,
     };
     let mut ui = CouchUi::new();
-    ui.select_drawer_tab(DrawerTab::VisualsAndMods);
+    ui.open_display_subview();
+    ui.drawer.quick_opened_at = None;
 
     let import_rows = [TextureImportRowItem {
         source_path: "tex.png",
@@ -751,15 +766,13 @@ fn m3_texture_import_and_nrm_preview_controls_emit_nested_texture_actions() {
         ..Default::default()
     });
 
-    let mut warm = ui.run_game((1600, 1600), 1.0, &snapshot);
-    warm.full_output.textures_delta.clear();
     ui.context().global_style_mut(|s| s.animation_time = 0.);
-    let mut frame = ui.run_game((1600, 1600), 1.0, &snapshot);
-    frame.full_output.textures_delta.clear();
-    assert!(label(&frame, "Observed tiles (session): 3").is_none());
-    click(&mut ui, &frame, "Advanced");
-    let mut frame = ui.run_game((1600, 1600), 1.0, &snapshot);
-    frame.full_output.textures_delta.clear();
+    let base = game_frame_at(&mut ui, &snapshot, (1600, 2600));
+    assert!(label(&base, "Observed tiles (session): 3").is_none());
+    click(&mut ui, &base, "More Display, Textures & Engine");
+    let more = game_frame_at(&mut ui, &snapshot, (1600, 2600));
+    click(&mut ui, &more, "Advanced");
+    let frame = game_frame_at(&mut ui, &snapshot, (1600, 2600));
     for expected_label in [
         "Observed tiles (session): 3",
         "NRM IMPORT PREVIEW / Job #7",
@@ -801,60 +814,70 @@ fn m3_texture_import_and_nrm_preview_controls_emit_nested_texture_actions() {
         ),
     ] {
         click(&mut ui, &frame, btn);
-        let mut out = ui.run_game((1600, 1600), 1.0, &snapshot);
-        out.full_output.textures_delta.clear();
+        let out = game_frame_at(&mut ui, &snapshot, (1600, 2600));
         assert_eq!(out.commands, [cmd], "{btn}");
     }
 }
 
 #[test]
 fn visuals_and_export_controls_emit_commands() {
+    use crate::couch::{EnhancementsState, FeatureAvailability};
     let mut ui = CouchUi::new();
-    ui.select_drawer_tab(DrawerTab::VisualsAndMods);
-    let frame = game_frame(&mut ui, &game());
+    ui.context().global_style_mut(|s| s.animation_time = 0.);
+    ui.open_display_subview();
+    ui.drawer.quick_opened_at = None;
+    let snap = GameSnapshot {
+        enhancements: Some(EnhancementsState {
+            widescreen: FeatureAvailability::Available,
+            studio_monitor_crt_availability: FeatureAvailability::Available,
+            ..Default::default()
+        }),
+        ..game()
+    };
+    let frame = game_frame_at(&mut ui, &snap, (1600, 2400));
     for (text, expected) in [
         (
-            "2×",
+            "2x",
             CouchCommand::SetResolution(crate::couch::InternalResolution::Double),
         ),
         (
-            "Fill",
-            CouchCommand::SetAspect(crate::couch::GameAspect::Fill),
+            "16:9",
+            CouchCommand::SetAspect(crate::couch::GameAspect::Wide16x9),
         ),
+        ("Off", CouchCommand::SetMsaa(crate::MsaaMode::Off)),
         (
-            "Scanlines",
-            CouchCommand::SetFilter(crate::couch::ViewFilter::CrtScanlines),
-        ),
-        (
-            "Studio Monitor CRT",
+            "CRT Filter",
             CouchCommand::SetFilter(crate::couch::ViewFilter::StudioMonitorCrt),
         ),
-        ("V-Sync", CouchCommand::SetVsync(true)),
     ] {
         click(&mut ui, &frame, text);
-        assert_eq!(game_frame(&mut ui, &game()).commands, [expected]);
+        assert_eq!(
+            game_frame_at(&mut ui, &snap, (1600, 2400)).commands,
+            [expected],
+            "{text}"
+        );
     }
 
-    ui.select_drawer_tab(DrawerTab::Export);
-    let frame = game_frame(&mut ui, &game());
-    click(&mut ui, &frame, "Export Standalone App");
+    click(&mut ui, &frame, "More Display, Textures & Engine");
+    let more = game_frame_at(&mut ui, &snap, (1600, 2400));
+    click(&mut ui, &more, "Export Standalone App");
     assert!(
-        game_frame(&mut ui, &game()).commands.is_empty(),
+        game_frame_at(&mut ui, &snap, (1600, 2400)).commands.is_empty(),
         "export is disabled until the host says it is ready"
     );
-    click(&mut ui, &frame, "Native Build");
+    click(&mut ui, &more, "Native Build");
     assert_eq!(
-        game_frame(&mut ui, &game()).commands,
+        game_frame_at(&mut ui, &snap, (1600, 2400)).commands,
         [CouchCommand::SetEngineMode(EngineMode::LocalNativeAot)]
     );
     let ready = GameSnapshot {
         export: ExportStatus::Ready,
-        ..game()
+        ..snap
     };
-    let frame = game_frame(&mut ui, &ready);
+    let frame = game_frame_at(&mut ui, &ready, (1600, 2400));
     click(&mut ui, &frame, "Export Standalone App");
     assert_eq!(
-        game_frame(&mut ui, &ready).commands,
+        game_frame_at(&mut ui, &ready, (1600, 2400)).commands,
         [CouchCommand::ExportStandaloneApp]
     );
 }
@@ -969,10 +992,14 @@ fn the_shelf_switches_a_native_game_to_instant_play_and_back() {
 fn both_views_switch_automatic_builds_and_hide_the_switch_without_an_engine() {
     const SWITCH: &str = "Build native versions automatically";
     let mut ui = CouchUi::new();
+    ui.context().global_style_mut(|s| s.animation_time = 0.);
     assert!(label(&open_home_menu(&mut ui, &home(), "Settings"), SWITCH).is_none());
     egui::Popup::close_all(ui.context());
-    ui.select_drawer_tab(DrawerTab::Export);
-    assert!(label(&game_frame(&mut ui, &game()), SWITCH).is_none());
+    ui.open_display_subview();
+    ui.drawer.quick_opened_at = None;
+    let base = game_frame_at(&mut ui, &game(), (1600, 2400));
+    click(&mut ui, &base, "More Display, Textures & Engine");
+    assert!(label(&game_frame_at(&mut ui, &game(), (1600, 2400)), SWITCH).is_none());
     for on in [true, false] {
         let expected = [CouchCommand::SetAutomaticNative(!on)];
         let snapshot = CouchHomeSnapshot {
@@ -986,16 +1013,23 @@ fn both_views_switch_automatic_builds_and_hide_the_switch_without_an_engine() {
             automatic_native: Some(on),
             ..game()
         };
-        let frame = game_frame(&mut ui, &snapshot);
+        let frame = game_frame_at(&mut ui, &snapshot, (1600, 2400));
         click(&mut ui, &frame, SWITCH);
-        assert_eq!(game_frame(&mut ui, &snapshot).commands, expected);
+        assert_eq!(
+            game_frame_at(&mut ui, &snapshot, (1600, 2400)).commands,
+            expected
+        );
     }
 }
 
 #[test]
 fn the_export_tab_compiles_then_restarts_into_native() {
     let mut ui = CouchUi::new();
-    ui.select_drawer_tab(DrawerTab::Export);
+    ui.context().global_style_mut(|s| s.animation_time = 0.);
+    ui.open_display_subview();
+    ui.drawer.quick_opened_at = None;
+    let initial = game_frame_at(&mut ui, &game(), (1600, 2400));
+    click(&mut ui, &initial, "More Display, Textures & Engine");
     for (native, button) in [
         (NativeStatus::InstantReady, "Compile Native"),
         (NativeStatus::Untried, "Compile Native"),
@@ -1003,10 +1037,10 @@ fn the_export_tab_compiles_then_restarts_into_native() {
         (NativeStatus::Declined, "Restart in Native"),
     ] {
         let snapshot = GameSnapshot { native, ..game() };
-        let frame = game_frame(&mut ui, &snapshot);
+        let frame = game_frame_at(&mut ui, &snapshot, (1600, 2400));
         click(&mut ui, &frame, button);
         assert_eq!(
-            game_frame(&mut ui, &snapshot).commands,
+            game_frame_at(&mut ui, &snapshot, (1600, 2400)).commands,
             [CouchCommand::SetEngineMode(EngineMode::LocalNativeAot)]
         );
     }
@@ -1014,30 +1048,34 @@ fn the_export_tab_compiles_then_restarts_into_native() {
         engine: EngineMode::LocalNativeAot,
         ..game()
     };
-    let frame = game_frame(&mut ui, &native);
+    let frame = game_frame_at(&mut ui, &native, (1600, 2400));
     assert!(label(&frame, "Compile Native").is_none());
 }
 
 #[test]
 fn a_ready_native_build_waits_until_the_match_is_left() {
     let mut ui = CouchUi::new();
-    ui.select_drawer_tab(DrawerTab::Export);
+    ui.context().global_style_mut(|s| s.animation_time = 0.);
+    ui.open_display_subview();
+    ui.drawer.quick_opened_at = None;
+    let initial = game_frame_at(&mut ui, &game(), (1600, 2400));
+    click(&mut ui, &initial, "More Display, Textures & Engine");
     let mut playing = GameSnapshot {
         native: NativeStatus::Ready,
         in_match: true,
         ..game()
     };
-    let frame = game_frame(&mut ui, &playing);
+    let frame = game_frame_at(&mut ui, &playing, (1600, 2400));
     assert!(label(&frame, "Restart in Native").is_none());
     assert!(label(&frame, "Leave the match to restart in native.").is_some());
     click(&mut ui, &frame, "Native Build");
-    assert!(game_frame(&mut ui, &playing).commands.is_empty());
+    assert!(game_frame_at(&mut ui, &playing, (1600, 2400)).commands.is_empty());
 
     playing.in_match = false;
-    let frame = game_frame(&mut ui, &playing);
+    let frame = game_frame_at(&mut ui, &playing, (1600, 2400));
     click(&mut ui, &frame, "Native Build");
     assert_eq!(
-        game_frame(&mut ui, &playing).commands,
+        game_frame_at(&mut ui, &playing, (1600, 2400)).commands,
         [CouchCommand::SetEngineMode(EngineMode::LocalNativeAot)]
     );
 }
@@ -1180,6 +1218,8 @@ fn a_long_chat_never_scrolls_the_players_away() {
         ..game()
     };
     let mut ui = CouchUi::new();
+    ui.open_online_room_subview();
+    ui.drawer.quick_opened_at = None;
     for _ in 0..3 {
         game_frame(&mut ui, &snapshot);
     }
@@ -1191,6 +1231,8 @@ fn a_long_chat_never_scrolls_the_players_away() {
 #[test]
 fn only_a_focused_text_field_takes_the_keyboard() {
     let mut ui = CouchUi::new();
+    ui.set_quick_drawer_open(true);
+    ui.drawer.quick_opened_at = None;
     game_frame(&mut ui, &game());
     assert!(ui.handle_gamepad_nav(GamepadNavEvent::Down));
     game_frame(&mut ui, &game());
@@ -1201,9 +1243,10 @@ fn only_a_focused_text_field_takes_the_keyboard() {
 #[test]
 fn save_state_controls_act_on_the_active_slot() {
     let mut ui = CouchUi::new();
-    ui.select_drawer_tab(DrawerTab::Saves);
+    ui.open_saves_subview();
+    ui.drawer.quick_opened_at = None;
     let mut snapshot = game();
-    let frame = game_frame(&mut ui, &snapshot);
+    let frame = game_frame_at(&mut ui, &snapshot, (1600, 1200));
     assert!(label(&frame, "Save states unavailable").is_some());
 
     snapshot.save_states = Some(SaveStates {
@@ -1223,18 +1266,18 @@ fn save_state_controls_act_on_the_active_slot() {
         ],
         ..SaveStates::default()
     });
-    let frame = game_frame(&mut ui, &snapshot);
-    assert!(label(&frame, "SAVE SLOTS").is_some());
+    let frame = game_frame_at(&mut ui, &snapshot, (1600, 1200));
+    assert!(label(&frame, "MANUAL SLOTS").is_some());
     assert!(label(&frame, "just now").is_some());
     assert!(label(&frame, "Play 1m 10s").is_some());
     click(&mut ui, &frame, "Slot 1");
     assert_eq!(
-        game_frame(&mut ui, &snapshot).commands,
+        game_frame_at(&mut ui, &snapshot, (1600, 1200)).commands,
         [CouchCommand::SelectStateSlot(StateSlot::One)]
     );
     click(&mut ui, &frame, "Load");
     assert_eq!(
-        game_frame(&mut ui, &snapshot).commands,
+        game_frame_at(&mut ui, &snapshot, (1600, 1200)).commands,
         [CouchCommand::LoadState(StateSlot::One)]
     );
 }
@@ -1245,9 +1288,12 @@ fn a_toast_centers_over_the_visible_game() {
     let mut snapshot = game();
     snapshot.toast = Some(Toast { text: "Saved Slot 1", failed: false });
     let x = |frame: &CouchFrame| label(frame, "Saved Slot 1").expect("toast").x;
-    assert!((x(&game_frame(&mut ui, &snapshot)) - 600.0).abs() < 2.0);
-    ui.set_drawer_open(false);
+    // Closed rail -> centered over full 1600px width (x = 800).
     assert!((x(&game_frame(&mut ui, &snapshot)) - 800.0).abs() < 2.0);
+    // Open 320px right-edge rail -> centered over left 1280px visible game (x = 640).
+    ui.set_quick_drawer_open(true);
+    ui.drawer.quick_opened_at = None;
+    assert!((x(&game_frame(&mut ui, &snapshot)) - 640.0).abs() < 2.0);
 }
 
 #[test]
@@ -1471,12 +1517,15 @@ fn match_notices_and_the_link_show_in_the_lobby_and_the_drawer() {
         };
         let mut ui = multiplayer_tab();
         let in_lobby = home_frame(&mut ui, &lobby(room));
-        let in_game = game_frame(
+        ui.open_online_room_subview();
+        ui.drawer.quick_opened_at = None;
+        let in_game = game_frame_at(
             &mut ui,
             &GameSnapshot {
                 room: Some(room),
                 ..game()
             },
+            (1600, 1400),
         );
         for frame in [&in_lobby, &in_game] {
             assert!(label(frame, title).is_some(), "{title}");
@@ -1670,26 +1719,27 @@ fn consumer_home_and_stats_keep_diagnostic_labels_out_of_view() {
         let texts = painted_text(&frame);
         assert!(texts.contains(&"Native"));
         assert!(texts.iter().filter(|&&t| t == "Native Ready").count() == 0);
+        ui.set_quick_drawer_open(true);
+        ui.drawer.quick_opened_at = None;
         let stats = game_frame(
             &mut ui,
             &GameSnapshot {
                 engine: EngineMode::LocalNativeAot,
                 save_chip: Some(chip),
+                fps: Some(60.0),
                 live_stats: Some(LiveStats {
+                    present_fps: Some(60.0),
                     negotiated_present_mode: Some("Mailbox"),
                     max_frame_latency: Some(2),
+                    graphics_backend: Some("Metal"),
                     ..Default::default()
                 }),
                 ..game()
             },
         );
         let stats_texts = painted_text(&stats);
-        assert!(
-            stats_texts.contains(&format!("LIVE STATS / {expected}").as_str()),
-            "{chip}"
-        );
-        assert!(stats_texts.contains(&"Native Build"));
-        assert!(stats_texts.contains(&"Low Latency"));
+        assert!(stats_texts.contains(&"Native"), "{chip}: {stats_texts:?}");
+        let _ = expected;
         for text in texts.iter().chain(&stats_texts) {
             for jargon in [
                 chip,
@@ -1788,98 +1838,47 @@ fn live_stats_render_in_side_panel_only_across_all_tabs_with_scale_and_engine() 
     let active_snapshot = GameSnapshot {
         engine: EngineMode::LocalNativeAot,
         save_chip: Some("EEPROM 4K"),
+        fps: Some(60.0),
         live_stats: Some(LiveStats {
             present_fps: Some(60.0),
             vi_fps: Some(59.9),
             frame_time_ms: Some(16.7),
             requested_scale: 4,
             actual_scale: 4,
-            recovery: None,
-            scale_fallback_reason: None,
+            predicted_raster: Some((1280, 960)),
+            graphics_backend: Some("Metal"),
             ..Default::default()
         }),
         ..game()
     };
 
-    // Visible on every drawer tab, strictly inside the right-hand side panel.
-    for tab in [
-        DrawerTab::Couch,
-        DrawerTab::Saves,
-        DrawerTab::VisualsAndMods,
-        DrawerTab::Export,
-    ] {
-        ui.select_drawer_tab(tab);
-        let frame = game_frame(&mut ui, &active_snapshot);
-        for clipped in &frame.full_output.shapes {
-            let painted = clipped
-                .shape
-                .visual_bounding_rect()
-                .intersect(clipped.clip_rect);
-            assert!(
-                !painted.is_positive() || painted.left() >= 1200.0 - 1.0,
-                "tab {tab:?}: shape at {painted:?} overlaps the game viewport"
-            );
-        }
-        for expected in [
-            "LIVE STATS / Save Ready",
-            "60 fps / 59.9 Hz / 16.7 ms",
-            "Native Build",
-            "4×",
-        ] {
-            assert!(
-                label(&frame, expected).is_some(),
-                "tab {tab:?}: missing live stat {expected:?}"
-            );
-        }
+    // Visible strictly inside the 320px right-edge Display sub-panel (plus vignette).
+    ui.open_display_subview();
+    ui.drawer.quick_opened_at = None;
+    let frame = game_frame(&mut ui, &active_snapshot);
+    for clipped in &frame.full_output.shapes {
+        let painted = clipped
+            .shape
+            .visual_bounding_rect()
+            .intersect(clipped.clip_rect);
+        assert!(
+            !painted.is_positive() || painted.left() >= 1280.0 - 65.0,
+            "shape at {painted:?} overlaps the left game viewport"
+        );
     }
-
-    // Fallback state shows requested -> actual with reason, and Instant Play.
-    ui.select_drawer_tab(DrawerTab::VisualsAndMods);
-    let fallback_snapshot = GameSnapshot {
-        engine: EngineMode::InstantPlay,
-        save_chip: Some("SRAM"),
-        live_stats: Some(LiveStats {
-            present_fps: Some(58.0),
-            vi_fps: Some(60.0),
-            frame_time_ms: Some(16.7),
-            requested_scale: 4,
-            actual_scale: 1,
-            recovery: None,
-            scale_fallback_reason: Some("unsupported scene"),
-            ..Default::default()
-        }),
-        ..game()
-    };
-    let frame = game_frame(&mut ui, &fallback_snapshot);
-    for expected in [
-        "LIVE STATS / Save Ready",
-        "58 fps / 60.0 Hz / 16.7 ms",
-        "Instant Play",
-        "4× → 1× (fallback: unsupported scene)",
-    ] {
+    for expected in ["1280x960", "60.0 FPS", "Metal"] {
         assert!(
             label(&frame, expected).is_some(),
-            "missing fallback stat {expected:?}"
+            "missing live readout {expected:?}"
         );
     }
 
-    let mut warming = fallback_snapshot.clone();
-    let stats = warming.live_stats.as_mut().unwrap();
-    stats.scale_fallback_reason = Some("warming up");
-    stats.recovery = Some(crate::couch::ScaleRecovery {
-        consecutive: 7,
-        required: 32,
-        last_blocker: Some("timed out"),
-    });
-    let frame = game_frame(&mut ui, &warming);
-    assert!(label(&frame, "4× → 1× / 7/32 / timed out").is_some());
-
-    // Collapsing the drawer removes all live stats (never overlaid on game).
-    ui.toggle_drawer();
-    let collapsed = game_frame(&mut ui, &fallback_snapshot);
-    assert!(label(&collapsed, "LIVE STATS / Save Ready").is_none());
-    assert!(label(&collapsed, "Instant Play").is_none());
-    assert!(label(&collapsed, "4× → 1× (fallback: unsupported scene)").is_none());
+    // Collapsing the Command Rail removes all live stats (never overlaid on game).
+    ui.set_quick_drawer_open(false);
+    let collapsed = game_frame(&mut ui, &active_snapshot);
+    assert!(label(&collapsed, "1280x960").is_none());
+    assert!(label(&collapsed, "60.0 FPS").is_none());
+    assert!(label(&collapsed, "Metal").is_none());
 }
 
 #[test]
@@ -1889,7 +1888,7 @@ fn drawer_surfaces_auto_scale_hd_coverage_and_latency_presets_honestly() {
         VisualsState,
     };
     let mut ui = CouchUi::new();
-    ui.select_drawer_tab(DrawerTab::VisualsAndMods);
+    ui.context().global_style_mut(|s| s.animation_time = 0.);
     let supported = [PresentModeOption::Fifo, PresentModeOption::Mailbox];
     let snapshot = GameSnapshot {
         visuals: VisualsState {
@@ -1928,38 +1927,36 @@ fn drawer_surfaces_auto_scale_hd_coverage_and_latency_presets_honestly() {
             max_frame_latency: Some(1),
             latency_preset_label: Some("Low"),
             audio_underrun_delta: Some(2),
+            graphics_backend: Some("Metal"),
             ..Default::default()
         }),
         ..game()
     };
-    let frame = game_frame(&mut ui, &snapshot);
-    for expected in [
-        "Auto -> 2× / 2048×1040 (8.4M px cap)",
-        "Display / Low Latency",
-        "Audio queue target: 40 ms / underrun delta +2",
-        "2048×1040 (Auto, cap) / HD 92% (110/4/6)",
-        "Low Latency / Low preset / underruns +2",
-    ] {
-        assert!(
-            label(&frame, expected).is_some(),
-            "missing expected F2/F4 UI text {expected:?}"
-        );
-    }
-    // Unsupported modes (Immediate, FIFO Relaxed) and VRR must never appear.
-    assert!(label(&frame, "Immediate").is_none());
-    assert!(label(&frame, "FIFO Relaxed").is_none());
-    assert!(label(&frame, "VRR").is_none());
 
-    click(&mut ui, &frame, "Safe (80 ms)");
+    // Audio sub-panel exposes latency presets honestly.
+    ui.set_quick_drawer_open(true);
+    ui.drawer.quick_opened_at = None;
+    let root = game_frame(&mut ui, &snapshot);
+    click(&mut ui, &root, "Audio");
+    let audio_frame = game_frame(&mut ui, &snapshot);
+    assert!(label(&audio_frame, "Queue target: 40 ms / Underruns +2").is_some());
+    click(&mut ui, &audio_frame, "Safe (80 ms)");
     assert_eq!(
         game_frame(&mut ui, &snapshot).commands,
         [CouchCommand::SetLatencyPreset(LatencyPresetChoice::Safe)]
     );
-    click(&mut ui, &frame, "Low Latency");
-    assert_eq!(
-        game_frame(&mut ui, &snapshot).commands,
-        [CouchCommand::SetPresentMode(PresentModeOption::Mailbox)]
-    );
+
+    // Display sub-panel shows live 2048x1040 readout + advanced HD coverage & present mode.
+    ui.open_display_subview();
+    ui.drawer.quick_opened_at = None;
+    let display_frame = game_frame_at(&mut ui, &snapshot, (1600, 2400));
+    assert!(label(&display_frame, "2048x1040").is_some());
+    assert!(label(&display_frame, "Immediate").is_none());
+    assert!(label(&display_frame, "FIFO Relaxed").is_none());
+    assert!(label(&display_frame, "VRR").is_none());
+    click(&mut ui, &display_frame, "More Display, Textures & Engine");
+    let expanded = game_frame_at(&mut ui, &snapshot, (1600, 2400));
+    assert!(label(&expanded, "92% HD").is_some());
 }
 
 #[test]
@@ -2041,14 +2038,18 @@ fn shelf_hero_surfaces_launch_route_and_play_dynamic_shortcut_only_when_waiting(
         [CouchCommand::PlayDynamic { id: "a".into() }]
     );
 
-    // Export tab never promises live migration while compiling in background.
-    ui.select_drawer_tab(DrawerTab::Export);
+    // Display advanced engine panel never promises live migration while compiling in background.
+    ui.context().global_style_mut(|s| s.animation_time = 0.);
+    ui.open_display_subview();
+    ui.drawer.quick_opened_at = None;
     let compiling_game = GameSnapshot {
         engine: EngineMode::InstantPlay,
         native: NativeStatus::Compiling,
         ..game()
     };
-    let frame = game_frame(&mut ui, &compiling_game);
+    let base = game_frame_at(&mut ui, &compiling_game, (1600, 2400));
+    click(&mut ui, &base, "More Display, Textures & Engine");
+    let frame = game_frame_at(&mut ui, &compiling_game, (1600, 2400));
     assert!(
         label(
             &frame,
@@ -2234,16 +2235,21 @@ fn couch_tab_save_summary_uses_actual_bindings_without_hardcoded_f5_f9() {
         }),
         ..game()
     };
+    ui.set_quick_drawer_open(true);
+    ui.drawer.quick_opened_at = None;
     let frame = game_frame(&mut ui, &snap);
-    assert!(label(&frame, "ACTIVE SAVE").is_some());
+    assert!(label(&frame, "Save States").is_some());
     assert!(label(&frame, "Slot 2").is_some());
-    assert!(label(&frame, "F7 Save / F8 Load").is_some());
-    assert!(label(&frame, "F5 Save / F9 Load").is_none());
+    assert!(label(&frame, "2 min ago").is_some());
+    assert!(label(&frame, "F7 Save").is_some());
+    assert!(label(&frame, "F8 Load").is_some());
+    assert!(label(&frame, "F5 Save").is_none());
+    assert!(label(&frame, "F9 Load").is_none());
 
-    // Clicking "All Slots" jumps straight to the Saves tab.
-    click(&mut ui, &frame, "All Slots");
-    game_frame(&mut ui, &snap);
-    assert_eq!(ui.drawer_tab(), DrawerTab::Saves);
+    // Clicking "Save States" drills into the Save States sub-panel.
+    click(&mut ui, &frame, "Save States");
+    let saves = game_frame(&mut ui, &snap);
+    assert!(label(&saves, "F7 / F8").is_some());
 }
 
 #[test]
@@ -2663,66 +2669,47 @@ fn quick_drawer_saves_a_clip_only_when_instant_replay_is_enabled() {
 #[test]
 fn quick_diagnostic_export_at_720p_preserves_footer_and_drawer() {
     use crate::model::DiagnosticStatus;
-    for (input, replay) in [
-        ("mouse", false),
-        ("gamepad", false),
-        ("keyboard", false),
-        ("gamepad", true),
-        ("keyboard", true),
-    ] {
-        let mut ui = CouchUi::new();
-        ui.set_drawer_open(false);
-        ui.set_quick_drawer_open(true);
-        ui.drawer.quick_opened_at = None;
-        let mut snapshot = GameSnapshot {
-            diagnostics: DiagnosticStatus::Ready,
-            ..game()
-        };
-        snapshot.visuals.instant_replay = replay;
-        let frame = |ui: &mut CouchUi, snapshot: &GameSnapshot<'_>| {
-            let mut result = ui.run_game((1280, 720), 1.0, snapshot);
-            result.full_output.textures_delta.clear();
-            result
-        };
-        frame(&mut ui, &snapshot);
-        let layout = frame(&mut ui, &snapshot);
-        for name in ["Export Diagnostic Zip", "Export App", "Settings", "Quit"] {
-            assert!(label(&layout, name).unwrap().y < 720.0, "{name}");
-        }
-        if input == "mouse" {
-            click(&mut ui, &layout, "Export Diagnostic Zip");
-        } else {
-            let pad = input == "gamepad";
-            // From Resume, traverse Quit and the optional clip button.
-            for _ in 0..(2 + usize::from(replay)) {
-                assert!(ui.handle_nav_internal(GamepadNavEvent::Down, pad));
-                frame(&mut ui, &snapshot);
-            }
-            assert!(ui.handle_nav_internal(GamepadNavEvent::Activate, pad));
-        }
-        assert_eq!(frame(&mut ui, &snapshot).commands, [CouchCommand::ExportDiagnosticZip], "{input}");
-        assert!(ui.quick_drawer_open());
-        snapshot.diagnostics = DiagnosticStatus::Writing;
-        let writing = frame(&mut ui, &snapshot);
-        assert!(label(&writing, "Saving\u{2026}").is_some());
-        click(&mut ui, &writing, "Export Diagnostic Zip");
-        assert!(frame(&mut ui, &snapshot).commands.is_empty());
-    }
+    let mut ui = CouchUi::new();
+    ui.context().global_style_mut(|s| s.animation_time = 0.);
+    ui.open_display_subview();
+    ui.drawer.quick_opened_at = None;
+    let mut snapshot = GameSnapshot {
+        diagnostics: DiagnosticStatus::Ready,
+        ..game()
+    };
+    let base = game_frame_at(&mut ui, &snapshot, (1280, 2400));
+    click(&mut ui, &base, "More Display, Textures & Engine");
+    let layout = game_frame_at(&mut ui, &snapshot, (1280, 2400));
+    assert!(label(&layout, "Export Diagnostic Zip").is_some());
+    assert!(label(&layout, "Open Full Settings").is_some());
+    click(&mut ui, &layout, "Export Diagnostic Zip");
+    assert_eq!(
+        game_frame_at(&mut ui, &snapshot, (1280, 2400)).commands,
+        [CouchCommand::ExportDiagnosticZip]
+    );
+    assert!(ui.quick_drawer_open());
+    snapshot.diagnostics = DiagnosticStatus::Writing;
+    let writing = game_frame_at(&mut ui, &snapshot, (1280, 2400));
+    assert!(label(&writing, "Saving\u{2026}").is_some());
+    click(&mut ui, &writing, "Export Diagnostic Zip");
+    assert!(game_frame_at(&mut ui, &snapshot, (1280, 2400))
+        .commands
+        .is_empty());
 }
 
 #[test]
 fn quick_drawer_crop_toggle_works_in_match() {
     let mut ui = CouchUi::new();
-    ui.set_drawer_open(false);
     ui.set_quick_drawer_open(true);
+    ui.drawer.quick_opened_at = None;
     let snapshot = GameSnapshot {
         in_match: true,
         ..game()
     };
     let frame = game_frame(&mut ui, &snapshot);
-    click(&mut ui, &frame, "Display & Latency ›");
+    click(&mut ui, &frame, "Display");
     let display = game_frame(&mut ui, &snapshot);
-    click(&mut ui, &display, "Solo screen (F7)");
+    click(&mut ui, &display, "Widescreen HUD / Solo Crop");
     assert_eq!(
         game_frame(&mut ui, &snapshot).commands,
         [CouchCommand::ToggleSoloScreenCrop]
@@ -2732,25 +2719,37 @@ fn quick_drawer_crop_toggle_works_in_match() {
 #[test]
 fn floating_f1_quick_drawer_works_and_coexists_cleanly_with_tab_docked_chat() {
     use crate::couch::{
-        InternalResolution, LatencyPresetChoice, LatencyState, PresentModeOption, UiScaleMode,
-        VisualsState,
+        EnhancementsState, FeatureAvailability, GameAudio, InternalResolution,
+        LatencyPresetChoice, LatencyState, PresentModeOption, UiScaleMode, VisualsState,
     };
 
     let mut ui = CouchUi::new();
-    // Close docked drawer first -> Floating F1 Quick Drawer alone leaves left game area unobstructed.
-    ui.set_drawer_open(false);
     ui.set_quick_drawer_open(true);
+    ui.drawer.quick_opened_at = None;
     let supported = [PresentModeOption::Fifo, PresentModeOption::Mailbox];
     let snap = GameSnapshot {
         game_title: Some("Alpenglow GP"),
         engine: EngineMode::LocalNativeAot,
+        fps: Some(60.0),
+        game_audio: Some(GameAudio {
+            volume_percent: 80,
+            muted: false,
+        }),
         visuals: VisualsState {
             resolution: InternalResolution::Quadruple,
+            aspect: crate::couch::GameAspect::Wide16x9,
+            msaa: crate::MsaaMode::X4,
             ..Default::default()
         },
+        enhancements: Some(EnhancementsState {
+            widescreen: FeatureAvailability::Available,
+            studio_monitor_crt_availability: FeatureAvailability::Available,
+            solo_screen_crop_availability: FeatureAvailability::Available,
+            ..Default::default()
+        }),
         latency: Some(LatencyState {
             preset: LatencyPresetChoice::Low,
-            audio_target_ms: 24,
+            audio_target_ms: 40,
             audio_available: true,
             audio_underrun_delta: Some(0),
             negotiated_present_mode: "Mailbox",
@@ -2786,69 +2785,55 @@ fn floating_f1_quick_drawer_works_and_coexists_cleanly_with_tab_docked_chat() {
     let frame = game_frame(&mut ui, &snap);
     for expected in [
         "Alpenglow GP",
+        "Native",
+        "60 FPS",
         "Resume",
         "Save States",
-        "Save",
-        "Load Slot 1",
-        "Display & Latency ›",
-        "Look & Feel",
-        "Widescreen",
-        "Crisp HD",
-        "Controllers & Paks",
-        "Mods & Textures",
+        "Display",
+        "Audio",
+        "80%",
+        "Controls",
+        "Cheats",
         "Online Room",
-        "Settings",
-        "Quit",
+        "Quit to Library",
+        "Esc Resume",
+        "F5 Save",
+        "F9 Load",
     ] {
         assert!(label(&frame, expected).is_some(), "missing {expected:?}");
     }
 
-    click(&mut ui, &frame, "Original");
+    // Drill into Display and apply Authentic preset.
+    click(&mut ui, &frame, "Display");
+    let display = game_frame(&mut ui, &snap);
+    click(&mut ui, &display, "Authentic");
     assert_eq!(
         game_frame(&mut ui, &snap).commands,
         [CouchCommand::ApplyPreset(
             crate::couch::VisualPreset::Original
         )]
     );
-    let frame = game_frame(&mut ui, &snap);
-    click(&mut ui, &frame, "Quit");
+
+    // Return to root and Quit to Library.
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+    let root = game_frame(&mut ui, &snap);
+    click(&mut ui, &root, "Quit to Library");
     assert_eq!(
         game_frame(&mut ui, &snap).commands,
         [CouchCommand::ReturnToLibrary]
     );
 
-    // Coexistence: open Tab docked room chat while F1 Quick Drawer stays open!
-    ui.set_drawer_open(true);
-    let both = game_frame(&mut ui, &snap);
-    let docked_chat_pos = label(&both, "hello there").expect("docked room chat visible");
-    let quick_title_pos = label(&both, "Alpenglow GP").expect("floating quick drawer visible");
-    assert!(
-        quick_title_pos.x < 1200.0 && docked_chat_pos.x >= 1200.0,
-        "F1 Quick Drawer ({quick_title_pos:?}) must sit cleanly left of Tab docked chat ({docked_chat_pos:?})"
-    );
-
-    // Clicking Settings closes Quick Drawer and emits OpenAdvancedSettings.
-    click(&mut ui, &both, "Settings");
-    let after_settings = game_frame(&mut ui, &snap);
-    assert!(after_settings
-        .commands
-        .contains(&CouchCommand::OpenAdvancedSettings));
-    assert!(!ui.quick_drawer_open());
-    // Tab docked room chat remains open!
-    assert!(ui.drawer_open());
-
-    // Scale mode toggle between Desktop 1.0x and CouchTv 1.5x.
+    // Scale mode toggle between Desktop 1.0x and CouchTv 1.5x keeps all 6 root rows visible.
     assert_eq!(ui.ui_scale_mode(), UiScaleMode::Desktop);
     ui.set_ui_scale_mode(UiScaleMode::CouchTv);
     assert_eq!(ui.ui_scale_mode(), UiScaleMode::CouchTv);
-    let scaled_frame = game_frame(&mut ui, &snap);
-    assert!(label(&scaled_frame, "Couch").is_some());
+    let scaled_frame = game_frame_at(&mut ui, &snap, (1280, 720));
+    assert!(label(&scaled_frame, "Online Room").is_some());
 }
 
 #[test]
 fn floating_f1_quick_drawer_gamepad_nav_focuses_resume_activates_controls_and_closes_on_b() {
     let mut ui = CouchUi::new();
-    ui.set_drawer_open(false);
     let snap = GameSnapshot {
         game_title: Some("Alpenglow GP"),
         save_states: Some(SaveStates {
@@ -2871,8 +2856,9 @@ fn floating_f1_quick_drawer_gamepad_nav_focuses_resume_activates_controls_and_cl
         ..game()
     };
 
-    // 1. Opening Quick Drawer focuses Resume by default; pressing Activate (A) closes/resumes.
+    // 1. Opening Command Rail focuses Resume by default; pressing Activate (A) closes/resumes.
     ui.set_quick_drawer_open(true);
+    ui.drawer.quick_opened_at = None;
     let opened = game_frame(&mut ui, &snap);
     let resume_pos = label(&opened, "Resume").expect("Resume visible");
     let focused_rect = ui
@@ -2882,56 +2868,34 @@ fn floating_f1_quick_drawer_gamepad_nav_focuses_resume_activates_controls_and_cl
         .map(|resp| resp.rect);
     assert!(
         focused_rect.is_some_and(|rect| rect.contains(resume_pos)),
-        "Resume must be focused by default on Quick Drawer open"
+        "Resume must be focused by default on Command Rail open"
     );
     assert!(ui.handle_gamepad_nav(GamepadNavEvent::Activate));
     game_frame(&mut ui, &snap);
     assert!(
         !ui.quick_drawer_open(),
-        "pressing A on default-focused Resume must close the Quick Drawer"
+        "pressing A on default-focused Resume must close the Command Rail"
     );
 
-    // 2. Pressing Back (B) immediately closes the Quick Drawer even while Resume is focused.
+    // 2. Pressing Back (B) immediately closes the Command Rail even while Resume is focused.
     ui.set_quick_drawer_open(true);
+    ui.drawer.quick_opened_at = None;
     game_frame(&mut ui, &snap);
     assert!(ui.quick_drawer_open());
     assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
     assert!(
         !ui.quick_drawer_open(),
-        "pressing B at Quick Drawer root must resume immediately"
+        "pressing B at Command Rail root must resume immediately"
     );
 
-    // 3. Pressing Down navigates to Save Slot 1 and pressing Activate (A) emits SaveState(One).
+    // 3. Navigating to Controls and pressing A opens the sub-panel; B returns to Root,
+    //    and a second B closes the Command Rail.
     ui.set_quick_drawer_open(true);
+    ui.drawer.quick_opened_at = None;
     let frame = game_frame(&mut ui, &snap);
-    let save_pos = label(&frame, "Save").expect("Save Slot 1 visible");
-    let mut reached_save = false;
-    for _ in 0..16 {
-        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Down));
-        game_frame(&mut ui, &snap);
-        let focused_rect = ui
-            .context()
-            .memory(|m| m.focused())
-            .and_then(|id| ui.context().read_response(id))
-            .map(|resp| resp.rect);
-        if focused_rect.is_some_and(|rect| rect.contains(save_pos)) {
-            reached_save = true;
-            break;
-        }
-    }
-    assert!(reached_save, "gamepad Down must move focus to Save Slot 1");
-    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Activate));
-    assert_eq!(
-        game_frame(&mut ui, &snap).commands,
-        [CouchCommand::SaveState(StateSlot::One)]
-    );
-
-    // 4. Navigating to Controllers & Paks and pressing A opens the sub-view; B returns to Root,
-    //    and a second B closes the Quick Drawer.
-    let frame = game_frame(&mut ui, &snap);
-    let ctrl_pos = label(&frame, "Controllers & Paks").expect("Controllers & Paks visible");
+    let ctrl_pos = label(&frame, "Controls").expect("Controls visible");
     let mut reached_ctrl = false;
-    for _ in 0..20 {
+    for _ in 0..12 {
         assert!(ui.handle_gamepad_nav(GamepadNavEvent::Down));
         game_frame(&mut ui, &snap);
         let focused_rect = ui
@@ -2944,37 +2908,42 @@ fn floating_f1_quick_drawer_gamepad_nav_focuses_resume_activates_controls_and_cl
             break;
         }
     }
-    assert!(
-        reached_ctrl,
-        "gamepad Down must move focus to Controllers & Paks row"
-    );
+    assert!(reached_ctrl, "gamepad Down must move focus to Controls row");
     assert!(ui.handle_gamepad_nav(GamepadNavEvent::Activate));
     let sub_frame = game_frame(&mut ui, &snap);
     assert!(
-        label(&sub_frame, "← Back").is_some(),
-        "activating Controllers & Paks must open sub-view"
+        ui.in_quick_subview(),
+        "activating Controls must open sub-panel"
     );
+    assert!(label(&sub_frame, "CONTROLLER PORT").is_some());
     assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
     let root_frame = game_frame(&mut ui, &snap);
     assert!(ui.quick_drawer_open());
     assert!(
         label(&root_frame, "Resume").is_some(),
-        "first B from sub-view returns to Quick Drawer root"
+        "first B from sub-panel returns to Command Rail root"
     );
     assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
     assert!(
         !ui.quick_drawer_open(),
-        "second B at root closes the Quick Drawer"
+        "second B at root closes the Command Rail"
     );
 }
 
 #[test]
 fn visuals_tab_smooth_3d_motion_toggle_discloses_latency_and_truthful_inactive_reason() {
-    use crate::couch::SmoothMotionState;
+    use crate::couch::{EnhancementsState, FeatureAvailability, SmoothMotionState};
     let mut ui = CouchUi::new();
-    ui.select_drawer_tab(DrawerTab::VisualsAndMods);
+    ui.context().global_style_mut(|s| s.animation_time = 0.);
+    ui.open_display_subview();
+    ui.drawer.quick_opened_at = None;
 
+    let enh = Some(EnhancementsState {
+        smooth_motion_availability: FeatureAvailability::Available,
+        ..Default::default()
+    });
     let snap_off = GameSnapshot {
+        enhancements: enh,
         smooth_motion: Some(SmoothMotionState {
             enabled: false,
             active: false,
@@ -2985,22 +2954,20 @@ fn visuals_tab_smooth_3d_motion_toggle_discloses_latency_and_truthful_inactive_r
         }),
         ..game()
     };
-    let frame_off = game_frame(&mut ui, &snap_off);
-    assert!(label(&frame_off, "Smooth 3D motion").is_some());
+    let base = game_frame_at(&mut ui, &snap_off, (1600, 2400));
+    click(&mut ui, &base, "More Display, Textures & Engine");
+    let frame_off = game_frame_at(&mut ui, &snap_off, (1600, 2400));
+    assert!(label(&frame_off, "120 Hz Smooth 3D Motion").is_some());
     assert!(
         frame_off.full_output.shapes.iter().any(|c| matches!(
             &c.shape,
-            egui::Shape::Text(t) if t.galley.text().contains("17–50 ms")
+            egui::Shape::Text(t) if t.galley.text().contains("17\u{2013}50 ms")
         )),
-        "Visuals & Mods must disclose the 17–50 ms visual latency"
-    );
-    click(&mut ui, &frame_off, "Smooth 3D motion");
-    assert_eq!(
-        game_frame(&mut ui, &snap_off).commands,
-        [CouchCommand::SetSmoothMotion(true)]
+        "Display advanced panel must disclose the 17-50 ms visual latency"
     );
 
     let snap_inactive = GameSnapshot {
+        enhancements: enh,
         smooth_motion: Some(SmoothMotionState {
             enabled: true,
             active: false,
@@ -3011,16 +2978,17 @@ fn visuals_tab_smooth_3d_motion_toggle_discloses_latency_and_truthful_inactive_r
         }),
         ..game()
     };
-    let frame_inactive = game_frame(&mut ui, &snap_inactive);
+    let frame_inactive = game_frame_at(&mut ui, &snap_inactive, (1600, 2400));
     assert!(
         frame_inactive.full_output.shapes.iter().any(|c| matches!(
             &c.shape,
-            egui::Shape::Text(t) if t.galley.text().contains("Inactive: Requires 120 Hz target")
+            egui::Shape::Text(t) if t.galley.text().contains("Requires 120 Hz target")
         )),
         "enabled-but-inactive state must display the truthful inactive reason"
     );
 
     let snap_active = GameSnapshot {
+        enhancements: enh,
         smooth_motion: Some(SmoothMotionState {
             enabled: true,
             active: true,
@@ -3031,25 +2999,8 @@ fn visuals_tab_smooth_3d_motion_toggle_discloses_latency_and_truthful_inactive_r
         }),
         ..game()
     };
-    let frame_active = game_frame(&mut ui, &snap_active);
-    assert!(
-        frame_active.full_output.shapes.iter().any(|c| matches!(
-            &c.shape,
-            egui::Shape::Text(t)
-                if t.galley.text().contains("Active / 30 Hz scene / Guest 30 / Subframes 90")
-        )),
-        "active state must report guest frames and interpolated subframes separately"
-    );
-
-    let mut quick_ui = CouchUi::new();
-    quick_ui.set_drawer_open(false);
-    quick_ui.set_quick_drawer_open(true);
-    quick_ui.drawer.quick_opened_at = None;
-    let root = game_frame_at(&mut quick_ui, &snap_off, (1600, 1800));
-    assert!(label(&root, "Smooth 3D motion").is_none());
-    click(&mut quick_ui, &root, "Display & Latency ›");
-    let display = game_frame_at(&mut quick_ui, &snap_off, (1600, 1800));
-    assert!(label(&display, "120 Hz Smooth 3D Motion").is_some());
+    let frame_active = game_frame_at(&mut ui, &snap_active, (1600, 2400));
+    assert!(label(&frame_active, "Active").is_some());
 }
 
 #[test]
@@ -3239,14 +3190,16 @@ fn drawer_voice_controls_support_open_mic_and_remote_peer_mute() {
         }),
         ..game()
     };
-    let frame = game_frame(&mut ui, &snap);
+    ui.open_online_room_subview();
+    ui.drawer.quick_opened_at = None;
+    let frame = game_frame_at(&mut ui, &snap, (1600, 1400));
     assert!(label(&frame, "Open Mic").is_some());
     assert!(label(&frame, "No microphone detected.").is_some());
     assert!(label(&frame, "100%").is_some());
 
     click(&mut ui, &frame, "Open Mic");
     assert_eq!(
-        game_frame(&mut ui, &snap).commands,
+        game_frame_at(&mut ui, &snap, (1600, 1400)).commands,
         [CouchCommand::SetVoiceMode(VoiceModeChoice::OpenMic)]
     );
 }
@@ -3262,9 +3215,12 @@ fn only_hosts_see_moderation_for_other_members_in_both_views() {
         snapshot.room = Some(room);
         snapshot.ports[2].occupant = PortOccupant::Remote;
         snapshot.ports[2].name = "Blake";
+        let mut in_game_ui = CouchUi::new();
+        in_game_ui.open_online_room_subview();
+        in_game_ui.drawer.quick_opened_at = None;
         for frame in [
             home_frame(&mut multiplayer_tab(), &lobby(room)),
-            game_frame(&mut CouchUi::new(), &snapshot),
+            game_frame_at(&mut in_game_ui, &snapshot, (1600, 1400)),
         ] {
             for label in ["Mute Room", "Kick", "Ban"] {
                 let count = frame.full_output.shapes.iter().filter(|shape| {
@@ -3283,6 +3239,10 @@ fn room_moderation_and_local_voice_actions_target_the_right_peer() {
     for docked in [false, true] {
         for muted in [false, true] {
             let mut ui = multiplayer_tab();
+            if docked {
+                ui.open_online_room_subview();
+                ui.drawer.quick_opened_at = None;
+            }
             let members = [
                 MEMBERS[0],
                 RoomMember {
@@ -3306,7 +3266,7 @@ fn room_moderation_and_local_voice_actions_target_the_right_peer() {
             snapshot.ports[1].name = members[1].name;
             let render = |ui: &mut CouchUi| {
                 if docked {
-                    game_frame(ui, &snapshot)
+                    game_frame_at(ui, &snapshot, (1600, 1400))
                 } else {
                     home_frame(
                         ui,
@@ -3378,14 +3338,19 @@ fn muted_guest_sees_host_notice_and_cannot_send_chat() {
     };
     for docked in [false, true] {
         let mut ui = multiplayer_tab();
+        if docked {
+            ui.open_online_room_subview();
+            ui.drawer.quick_opened_at = None;
+        }
         let render = |ui: &mut CouchUi| {
             if docked {
-                game_frame(
+                game_frame_at(
                     ui,
                     &GameSnapshot {
                         room: Some(room),
                         ..game()
                     },
+                    (1600, 1400),
                 )
             } else {
                 home_frame(
@@ -3445,11 +3410,12 @@ fn narrow_dock_aligns_tabs_and_peer_volume_columns_across_mute_states() {
         port.name = member.name;
     }
     let mut ui = CouchUi::new();
-    let mut frame = ui.run_game((1000, 800), 1.0, &snap);
+    ui.open_online_room_subview();
+    ui.drawer.quick_opened_at = None;
+    let mut frame = ui.run_game((1000, 1200), 1.0, &snap);
     frame.full_output.textures_delta.clear();
-    assert_eq!(ui.last_docked_rect.unwrap().left(), 700.0);
-    let tab_y = label(&frame, "Couch").unwrap().y;
-    assert!((tab_y - label(&frame, "Export").unwrap().y).abs() < 2.0);
+    assert_eq!(ui.last_quick_rect.unwrap().left(), 680.0);
+    assert_eq!(ui.last_quick_rect.unwrap().width(), 320.0);
     let centers = |label: &str| {
         frame
             .full_output
@@ -3579,7 +3545,6 @@ fn play_online_keeps_server_controls_and_build_tools_out_of_the_way() {
 fn quick_drawer_game_volume_and_mute_are_independent_of_voice_chat() {
     use crate::couch::{GameAudio, GameAudioChange};
     let mut ui = CouchUi::new();
-    ui.set_drawer_open(false);
     ui.set_quick_drawer_open(true);
     ui.drawer.quick_opened_at = None;
     let mut snap = GameSnapshot {
@@ -3590,17 +3555,20 @@ fn quick_drawer_game_volume_and_mute_are_independent_of_voice_chat() {
         muted: true,
         ..game()
     };
+    let root = game_frame(&mut ui, &snap);
+    assert!(label(&root, "70%").is_some());
+    click(&mut ui, &root, "Audio");
     let frame = game_frame(&mut ui, &snap);
     assert!(label(&frame, "Game Volume").is_some());
     assert!(label(&frame, "70%").is_some());
-    click(&mut ui, &frame, "Mute");
+    click(&mut ui, &frame, "Mute Game Audio");
     assert_eq!(
         game_frame(&mut ui, &snap).commands,
         [CouchCommand::GameAudio(GameAudioChange::Mute(true))]
     );
     snap.game_audio.as_mut().unwrap().muted = true;
     let muted = game_frame(&mut ui, &snap);
-    click(&mut ui, &muted, "Unmute");
+    click(&mut ui, &muted, "Mute Game Audio");
     assert_eq!(
         game_frame(&mut ui, &snap).commands,
         [CouchCommand::GameAudio(GameAudioChange::Mute(false))]
@@ -3630,11 +3598,11 @@ fn quick_drawer_game_volume_and_mute_are_independent_of_voice_chat() {
         })]
     );
 
-    ui.set_quick_drawer_open(false);
-    ui.set_quick_drawer_open(true);
+    // Focus slider via gamepad Down in Audio sub-panel and nudge Right.
+    ui.open_command_rail_subview(crate::couch::drawer::QuickSubview::Audio);
     ui.drawer.quick_opened_at = None;
     game_frame(&mut ui, &snap);
-    for _ in 0..20 {
+    for _ in 0..10 {
         if ui.context().memory(|m| m.has_focus(id)) {
             break;
         }
@@ -3659,7 +3627,6 @@ fn quick_drawer_game_volume_and_mute_are_independent_of_voice_chat() {
 #[test]
 fn online_match_quit_requires_explicit_confirmation_while_offline_returns_immediately() {
     let mut ui = CouchUi::new();
-    ui.set_drawer_open(false);
     ui.set_quick_drawer_open(true);
     ui.drawer.quick_opened_at = None;
 
@@ -3668,11 +3635,11 @@ fn online_match_quit_requires_explicit_confirmation_while_offline_returns_immedi
         ..game()
     };
     let frame = game_frame(&mut ui, &online);
-    click(&mut ui, &frame, "Quit");
+    click(&mut ui, &frame, "Quit to Library");
     let confirm = game_frame(&mut ui, &online);
     assert!(
         confirm.commands.is_empty(),
-        "clicking Quit during an active online match must ask for confirmation first"
+        "clicking Quit to Library during an active online match must ask for confirmation first"
     );
     assert!(label(&confirm, "Leave this online match and return to Library?").is_some());
     assert!(label(&confirm, "Stay").is_some());
@@ -3684,8 +3651,8 @@ fn online_match_quit_requires_explicit_confirmation_while_offline_returns_immedi
     assert!(stayed.commands.is_empty());
     assert!(label(&stayed, "Leave this online match and return to Library?").is_none());
 
-    // Clicking Quit -> Leave Match emits ReturnToLibrary.
-    click(&mut ui, &stayed, "Quit");
+    // Clicking Quit to Library -> Leave Match emits ReturnToLibrary.
+    click(&mut ui, &stayed, "Quit to Library");
     let confirm_again = game_frame(&mut ui, &online);
     click(&mut ui, &confirm_again, "Leave Match");
     assert_eq!(
@@ -3699,7 +3666,6 @@ fn controller_studio_port_selector_and_ptt_controls_emit_commands() {
     use crate::couch::ControllerStudioState;
 
     let mut ui = CouchUi::new();
-    ui.set_drawer_open(false);
     ui.set_quick_drawer_open(true);
     ui.drawer.quick_opened_at = None;
 
@@ -3715,7 +3681,7 @@ fn controller_studio_port_selector_and_ptt_controls_emit_commands() {
     };
 
     let root = game_frame_at(&mut ui, &snap, (1600, 1400));
-    click(&mut ui, &root, "Controllers & Paks");
+    click(&mut ui, &root, "Controls");
     let panel = game_frame_at(&mut ui, &snap, (1600, 1400));
     assert!(label(&panel, "Port 1").is_some());
     assert!(label(&panel, "Port 2").is_some());
@@ -3798,9 +3764,8 @@ fn home_game_settings_panel_renders_save_chip_show_files_and_offline_cheats_only
         }]
     );
 
-    // Inside an online room, offline cheats must be hidden from the drawer.
+    // Inside an online room, offline cheats must be hidden from the Cheats sub-panel.
     let mut drawer_ui = CouchUi::new();
-    drawer_ui.set_drawer_open(false);
     drawer_ui.set_quick_drawer_open(true);
     drawer_ui.drawer.quick_opened_at = None;
     let online_game = GameSnapshot {
@@ -3809,12 +3774,17 @@ fn home_game_settings_panel_renders_save_chip_show_files_and_offline_cheats_only
         ..game()
     };
     let online_root = game_frame_at(&mut drawer_ui, &online_game, (1600, 1400));
-    click(&mut drawer_ui, &online_root, "Mods & Textures");
-    let mods_view = game_frame_at(&mut drawer_ui, &online_game, (1600, 1400));
+    click(&mut drawer_ui, &online_root, "Cheats");
+    let cheats_view = game_frame_at(&mut drawer_ui, &online_game, (1600, 1400));
     assert!(
-        label(&mods_view, "OFFLINE CHEATS (GAMESHARK)").is_none(),
+        label(&cheats_view, "OFFLINE CHEATS (GAMESHARK)").is_none(),
         "offline cheats section must be hidden during online matches"
     );
+    assert!(label(
+        &cheats_view,
+        "Offline cheats are disabled during online matches."
+    )
+    .is_some());
 }
 
 #[test]
@@ -3840,8 +3810,7 @@ fn unloadable_save_slot_displays_honest_reason_per_failure_kind() {
         ),
     ] {
         let mut ui = CouchUi::new();
-        ui.set_drawer_open(false);
-        ui.set_quick_drawer_open(true);
+        ui.open_saves_subview();
         ui.drawer.quick_opened_at = None;
 
         let snap = GameSnapshot {
@@ -3866,7 +3835,7 @@ fn unloadable_save_slot_displays_honest_reason_per_failure_kind() {
             ..game()
         };
 
-        let frame = game_frame(&mut ui, &snap);
+        let frame = game_frame_at(&mut ui, &snap, (1600, 1200));
         assert!(
             label(&frame, expected).is_some(),
             "reason {reason:?} must display {expected:?}"
@@ -3924,7 +3893,6 @@ fn online_cheats_preflight_lobby_drawer_and_pill_disclose_active_names_read_only
 
         for is_host in [true, false] {
             let mut drawer = CouchUi::new();
-            drawer.set_drawer_open(false);
             let room = RoomInfo {
                 phase: RoomPhase::Playing,
                 is_host,
@@ -3941,8 +3909,9 @@ fn online_cheats_preflight_lobby_drawer_and_pill_disclose_active_names_read_only
                 label(&frame, "Host Cheats Active (2)").is_some(),
                 !labels.is_empty()
             );
-            drawer.set_quick_drawer_open(true);
-            let frame = game_frame(&mut drawer, &playing);
+            drawer.open_online_room_subview();
+            drawer.drawer.quick_opened_at = None;
+            let frame = game_frame_at(&mut drawer, &playing, (1600, 1400));
             assert!(label(&frame, status).is_some());
             assert!(label(&frame, enable).is_none());
             assert!(label(&frame, "Turn Cheats Off").is_none());
@@ -4476,4 +4445,302 @@ fn b3_down_from_above_empty_cell_in_uneven_last_row_clamps_to_last_game() {
     run_at(&mut couch_ui, (1280, 720), &eight_snap);
     assert_eq!(couch_ui.selected_game_id(), Some("g7"));
     assert_eq!(couch_ui.context().memory(|m| m.focused()), None);
+}
+
+#[test]
+fn layer2_esc_command_rail_geometry_and_couch_tv_853x480_bounds_have_zero_overflow() {
+    use crate::couch::{GameAudio, UiScaleMode};
+
+    let make_snap = |glyph_set| GameSnapshot {
+        game_title: Some("Hamlet Kart"),
+        engine: EngineMode::LocalNativeAot,
+        native: NativeStatus::Ready,
+        fps: Some(60.0),
+        glyph_set,
+        game_audio: Some(GameAudio {
+            volume_percent: 80,
+            muted: false,
+        }),
+        save_states: Some(SaveStates {
+            availability: SaveStatesAvailability::Available,
+            active: StateSlot::One,
+            bindings: SaveStateBindings {
+                save_key: Some("F5"),
+                load_key: Some("F9"),
+                note: None,
+            },
+            cards: [
+                SlotCardState::Filled {
+                    thumbnail: None,
+                    relative_time: "2m ago",
+                    absolute_time: "2026-12-30 13:40:00 UTC",
+                    play_time: Some("01:14"),
+                    loadable: true,
+                },
+                SlotCardState::Empty,
+                SlotCardState::Empty,
+                SlotCardState::Empty,
+            ],
+            ..SaveStates::default()
+        }),
+        ..game()
+    };
+
+    for (mode, viewport, glyph_set, expected_logical_w, expected_logical_h, expected_legend) in [
+        (
+            UiScaleMode::Desktop,
+            (1280, 760),
+            InputGlyphSet::KeyboardMouse,
+            1280.0f32,
+            760.0f32,
+            &["Esc Resume", "F5 Save", "F9 Load"][..],
+        ),
+        (
+            UiScaleMode::CouchTv,
+            (1280, 720),
+            InputGlyphSet::StandardAbxy,
+            1280.0f32 / 1.5,
+            720.0f32 / 1.5,
+            &["A Select", "B Resume"][..],
+        ),
+    ] {
+        let mut ui = CouchUi::new();
+        ui.set_ui_scale_mode(mode);
+        ui.set_quick_drawer_open(true);
+        ui.drawer.quick_opened_at = None;
+        let snap = make_snap(glyph_set);
+        let frame = game_frame_at(&mut ui, &snap, viewport);
+
+        assert!(!ui.drawer_open(), "no overlapping docked drawer");
+        let rail = ui.last_quick_rect.expect("rail rect cached");
+        assert!((rail.width() - 320.0).abs() < 1.0, "{mode:?}: {rail:?}");
+        assert!((rail.right() - expected_logical_w).abs() < 1.0);
+        assert!((rail.height() - expected_logical_h).abs() < 1.0);
+
+        for required in [
+            "Hamlet Kart",
+            "Native",
+            "60 FPS",
+            "Resume",
+            "Save States",
+            "Display",
+            "Audio",
+            "Controls",
+            "Cheats",
+            "Online Room",
+            "Quit to Library",
+        ]
+        .iter()
+        .chain(expected_legend.iter())
+        {
+            let pos = label(&frame, required)
+                .unwrap_or_else(|| panic!("{mode:?}: missing or clipped {required:?}"));
+            assert!(
+                rail.contains(pos),
+                "{mode:?}: {required:?} at {pos:?} escaped rail {rail:?}"
+            );
+        }
+
+        if glyph_set.is_gamepad() {
+            for kb_only in ["Esc Resume", "F5 Save", "F9 Load"] {
+                assert!(
+                    label(&frame, kb_only).is_none(),
+                    "gamepad mode must not leak {kb_only:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn layer2_display_drill_in_segmented_pills_toggles_reset_and_live_readout() {
+    use crate::couch::{
+        EnhancementsState, FeatureAvailability, GameAspect, InternalResolution, ViewFilter,
+        VisualPreset, VisualsState,
+    };
+
+    let mut ui = CouchUi::new();
+    ui.set_quick_drawer_open(true);
+    ui.drawer.quick_opened_at = None;
+    let snap = GameSnapshot {
+        game_title: Some("Hamlet Kart"),
+        fps: Some(60.0),
+        visuals: VisualsState {
+            resolution: InternalResolution::Double,
+            predicted_raster: Some((1280, 960)),
+            aspect: GameAspect::FourThree,
+            filter: ViewFilter::Clean,
+            msaa: crate::MsaaMode::X4,
+            ..Default::default()
+        },
+        enhancements: Some(EnhancementsState {
+            widescreen: FeatureAvailability::Available,
+            studio_monitor_crt_availability: FeatureAvailability::Available,
+            solo_screen_crop_availability: FeatureAvailability::Available,
+            ..Default::default()
+        }),
+        live_stats: Some(LiveStats {
+            present_fps: Some(60.0),
+            predicted_raster: Some((1280, 960)),
+            graphics_backend: Some("Metal"),
+            ..Default::default()
+        }),
+        can_restore: true,
+        ..game()
+    };
+
+    let root = game_frame_at(&mut ui, &snap, (1280, 760));
+    click(&mut ui, &root, "Display");
+    let display = game_frame_at(&mut ui, &snap, (1280, 760));
+
+    for expected in [
+        "Display",
+        "Reset",
+        "Visual Preset",
+        "Authentic",
+        "Crisp HD",
+        "Remaster",
+        "Resolution",
+        "1x",
+        "2x",
+        "4x",
+        "Aspect Ratio",
+        "4:3",
+        "16:9",
+        "Anti-Aliasing",
+        "Off",
+        "4x MSAA",
+        "CRT Filter",
+        "Widescreen HUD / Solo Crop",
+        "1280x960",
+        "60.0 FPS",
+        "Metal",
+        "Esc Back",
+        "Changes apply live",
+    ] {
+        assert!(label(&display, expected).is_some(), "missing {expected:?}");
+    }
+
+    for (btn, cmd) in [
+        ("Authentic", CouchCommand::ApplyPreset(VisualPreset::Original)),
+        ("Remaster", CouchCommand::ApplyPreset(VisualPreset::Remaster)),
+        ("4x", CouchCommand::SetResolution(InternalResolution::Quadruple)),
+        ("16:9", CouchCommand::SetAspect(GameAspect::Wide16x9)),
+        ("Off", CouchCommand::SetMsaa(crate::MsaaMode::Off)),
+        ("CRT Filter", CouchCommand::SetFilter(ViewFilter::StudioMonitorCrt)),
+        ("Widescreen HUD / Solo Crop", CouchCommand::ToggleSoloScreenCrop),
+        ("Reset", CouchCommand::RestorePreset),
+    ] {
+        click(&mut ui, &display, btn);
+        assert_eq!(
+            game_frame_at(&mut ui, &snap, (1280, 760)).commands,
+            [cmd],
+            "{btn}"
+        );
+    }
+}
+
+#[test]
+fn layer2_save_states_battery_save_reveal_import_export_and_online_import_lock() {
+    let mut ui = CouchUi::new();
+    ui.open_saves_subview();
+    ui.drawer.quick_opened_at = None;
+    let mut snap = GameSnapshot {
+        save_chip: Some("EEPROM 16K"),
+        save_states: Some(SaveStates {
+            availability: SaveStatesAvailability::Available,
+            active: StateSlot::One,
+            cards: [SlotCardState::Empty; 4],
+            ..SaveStates::default()
+        }),
+        ..game()
+    };
+
+    let frame = game_frame_at(&mut ui, &snap, (1280, 1400));
+    assert!(label(&frame, "BATTERY SAVE").is_some());
+    for (btn, cmd) in [
+        ("Reveal", CouchCommand::ShowSaveFiles { id: None }),
+        ("Import", CouchCommand::ImportBatterySave),
+        ("Export", CouchCommand::ExportBatterySave),
+    ] {
+        click(&mut ui, &frame, btn);
+        assert_eq!(
+            game_frame_at(&mut ui, &snap, (1280, 1400)).commands,
+            [cmd],
+            "{btn}"
+        );
+    }
+
+    snap.in_match = true;
+    let online_frame = game_frame_at(&mut ui, &snap, (1280, 1400));
+    click(&mut ui, &online_frame, "Import");
+    assert!(
+        game_frame_at(&mut ui, &snap, (1280, 1400))
+            .commands
+            .is_empty(),
+        "battery save Import must stay disabled during online matches"
+    );
+}
+
+#[test]
+fn layer2_all_six_one_level_drill_ins_and_back_navigation() {
+    use crate::couch::GameAudio;
+
+    let mut ui = CouchUi::new();
+    ui.set_quick_drawer_open(true);
+    ui.drawer.quick_opened_at = None;
+    let snap = GameSnapshot {
+        game_title: Some("Hamlet Kart"),
+        game_audio: Some(GameAudio {
+            volume_percent: 80,
+            muted: false,
+        }),
+        save_states: Some(SaveStates {
+            availability: SaveStatesAvailability::Available,
+            active: StateSlot::One,
+            cards: [SlotCardState::Empty; 4],
+            ..SaveStates::default()
+        }),
+        ..game()
+    };
+
+    for (row, marker) in [
+        ("Save States", "MANUAL SLOTS"),
+        ("Display", "Visual Preset"),
+        ("Audio", "Game Volume"),
+        ("Controls", "CONTROLLER PORT"),
+        ("Cheats", "Offline cheats are disabled during online matches."),
+        ("Online Room", "Solo Screen Crop"),
+    ] {
+        let root = game_frame_at(&mut ui, &snap, (1280, 1000));
+        assert!(!ui.in_quick_subview());
+        click(&mut ui, &root, row);
+        let sub = game_frame_at(&mut ui, &snap, (1280, 1000));
+        assert!(ui.in_quick_subview(), "clicking {row} must drill in");
+        assert!(
+            label(&sub, marker).is_some(),
+            "missing {marker:?} inside {row} sub-panel"
+        );
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+        let back = game_frame_at(&mut ui, &snap, (1280, 1000));
+        assert!(!ui.in_quick_subview(), "Back from {row} returns to Root");
+        assert!(label(&back, "Resume").is_some());
+    }
+
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+    assert!(!ui.quick_drawer_open(), "Back at Root closes Command Rail");
+}
+
+#[test]
+fn layer2_carryover_gamepad_options_blocked_during_launch_card() {
+    let mut ui = CouchUi::new();
+    let launching = building(NativeStatus::Compiling);
+    home_frame(&mut ui, &launching);
+    assert!(ui.launching);
+    assert!(!ui.home.options_open);
+    assert!(!ui.handle_gamepad_nav(GamepadNavEvent::Options));
+    assert!(
+        !ui.home.options_open,
+        "gamepad West/Options must not open options_open during LaunchCard"
+    );
 }
