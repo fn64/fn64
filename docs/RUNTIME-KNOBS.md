@@ -341,6 +341,7 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 | fn64-shell | `FN64_DEVICE_TIMING_TRACE` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Enables device-timing trace output. |
 | fn64-shell | `FN64_DEVICE_TIMING_TRACE_ID` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Filters the device-timing trace to one identifier. |
 | fn64-shell | `FN64_DEVICE_TRACE_SCOPE` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Scopes the device-timing trace to a named subsystem. |
+| fn64-shell | `FN64_FRAME_CAPTURE_DIR` | `crates/fn64-shell/src/cli.rs` | 8 | unknown | diagnostic | Capture linked ROM scripted match fields offscreen with in-memory saves. |
 | fn64-shell | `FN64_FRAME_DUMP` | `crates/fn64-shell/src/aot_manager.rs` | 4 | unknown | diagnostic | Dumps rendered frames to disk. |
 | fn64-shell | `FN64_FRAME_TRIP` | `crates/fn64-shell/src/cli.rs` | 4 | unknown | diagnostic | Named frame-trip capture toggle, paired with FN64_FRAME_TRIP_FRAMES. |
 | fn64-shell | `FN64_FRAME_TRIP_FRAMES` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | diagnostic | Frame count/range for the frame-trip capture. |
@@ -362,4 +363,3 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 | fn64-shell | `FN64_SHELL_BUILD_ROM` | `crates/fn64-shell/src/stack.rs` | 1 | build-time | build-time | option_env! pinning the ROM path baked into a shell binary at compile time; set by a packager building a fixed-ROM shell, never read at runtime. |
 | fn64-shell | `FN64_SHELL_GAME_SOURCE` | `crates/fn64-shell/src/stack.rs` | 1 | build-time | build-time | option_env! pinning the game-source label baked into a shell binary at compile time; set by a packager building a fixed-game shell, never read at runtime. |
 | fn64-shell | `FN64_UI_PROOF_DIR` | `crates/fn64-shell/src/couch_dock.rs` | 1 | runtime | test-only | Output directory for the shell’s ignored render_couch_ui_proof_pngs test. When unset, the test renders and validates the views without saving PNGs. |
-| fn64-shell | `FN64_WM2000_CAPTURE_DIR` | `crates/fn64-shell/src/cli.rs` | 8 | unknown | diagnostic | Capture the original NWXE ROM's scripted match fields offscreen with in-memory saves. scripts/capture-wm2000-widescreen.py drives and checks the paired runs. |

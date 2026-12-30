@@ -718,7 +718,7 @@ fn shell(args: &[&str]) -> Output {
         .arg("--profile-dir")
         .arg(profile.path())
         .args(args)
-        .env_remove("FN64_WM2000_CAPTURE_DIR")
+        .env_remove("FN64_FRAME_CAPTURE_DIR")
         .env_remove("FN64_INPUT_PROBE")
         .output()
         .unwrap()
@@ -808,7 +808,7 @@ fn netplay_cli_rejects_alternate_launch_modes() {
         &["--settings"],
         &["--input-probe", "Enter"],
         #[cfg(fn64_game_linked)]
-        &["--wm2000-capture-dir", "foo"],
+        &["--frame-capture-dir", "foo"],
         &["--export-app-identity", "foo"],
     ] {
         assert_cli_rejected(

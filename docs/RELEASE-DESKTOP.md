@@ -4,7 +4,7 @@
 on macOS while Apple Developer ID signing and notarization are pending.
 The portable packages below provide Instant Play only. The [source installer](../scripts/install-desktop-app.sh)
 also builds the local Native engine and installs a standalone executable at
-`~/.local/bin/fn64-preview`. It does not register a macOS URL handler.
+`~/.local/bin/fn64`. It does not register a macOS URL handler.
 Paste invites into **Multiplayer → Join**.
 
 ## Players and cover art

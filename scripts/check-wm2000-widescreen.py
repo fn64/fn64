@@ -62,7 +62,7 @@ def native_run(directory, mode, full):
             f"{directory}: native input check did not verify the booted ROM")
     require(file_hash(Path(route[1])) == route[2], f"{directory}: controller schedule digest changed")
     if full:
-        require(re.search(r"^\[fn64-exit-diagnostic\] path=wm2000-field-capture ", log, re.M),
+        require(re.search(r"^\[fn64-exit-diagnostic\] path=frame-capture ", log, re.M),
                 f"{mode}: missing ordinary shell capture completion")
         return path, native_inputs(directory, mode, path, route)
     return path, {"controller_replay": route[2]}

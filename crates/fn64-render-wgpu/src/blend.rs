@@ -51,7 +51,7 @@
 //! ## WGSL/Rust dual-source seam
 //!
 //! The already-accepted M2.2 Metal-execution evidence
-//! (`docs/rt64/RT64-PORT-DASHBOARD.md` `M2.2`, `probes/m2-wgpu-metal-headless`)
+//! (`docs/rt64/RT64-PORT-DASHBOARD.md` `M2.2`)
 //! proves both of the port card's two structural options actually execute on
 //! real wgpu/Metal: native dual-source blending via
 //! `@blend_src(0)`/`@blend_src(1)` fragment outputs bound to
@@ -1499,8 +1499,8 @@ where
 /// blend cycle: two fragment-shader outputs consumed by the fixed-function
 /// dual-source blend unit, matching `@blend_src(0)`/`@blend_src(1)` in WGSL
 /// and `wgpu::BlendFactor::Src1`/`Src1Alpha` in the pipeline's
-/// `wgpu::BlendState` (proved executable by M2.2's `execute_dual_source`,
-/// `probes/m2-wgpu-metal-headless/src/bin/metal_semantics.rs:616-`). `source`
+/// `wgpu::BlendState` (proved executable by the M2.2 `execute_dual_source`
+/// headless Metal probe). `source`
 /// is the non-framebuffer input's resolved color (this cycle's `M` when `P`
 /// selects `Framebuffer`, or `P` when `M` does); `source1` is that input's
 /// blend factor, broadcast across RGB and written to alpha, matching how
@@ -1567,9 +1567,8 @@ pub fn dual_source_blend_output(
     Some(DualSourceBlendOutput { source, source1 })
 }
 
-/// RT64's manual-blend fallback arithmetic, proved executable by M2.2's
-/// `execute_manual_blend`
-/// (`probes/m2-wgpu-metal-headless/src/bin/metal_semantics.rs:584-614`) for
+/// RT64's manual-blend fallback arithmetic, proved executable by the M2.2
+/// `execute_manual_blend` headless Metal probe for
 /// GPUs that do not advertise `wgpu::Features::DUAL_SOURCE_BLENDING`. Not a
 /// third blend model: this computes the *same* dual-source composite
 /// ([`DualSourceBlendOutput`]'s `source`/`source1`) against a supplied

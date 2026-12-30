@@ -51,15 +51,11 @@ loud `"N pin(s) with unresolvable regions:"` banner and the exit status is
 nonzero -- UNLESS the needle is checked directly on the `include_str!` root
 itself (`pin.is_root_check`; that whole-file check is deliberate and sound,
 not a fallback), or the test function is explicitly listed in
-`UNRESOLVABLE_PIN_ALLOWLIST` with a one-line reason. Today's only
-allowlisted cases are two CROSS-file pins (target a different file than the
-one they live in, so the whole-file-fallback vacuity this fix closes does
-not apply to them) in a frozen `evidence/` snapshot that predates the
-`method_source` helper this script models. A new same-file pin using a
-bounding shape the evaluator doesn't recognize is NOT silently accepted --
-it fails the gate, naming the exact unparsed expression, until either the
-evaluator is taught the shape or the pin is added to the allowlist by name
-with a reason.
+`UNRESOLVABLE_PIN_ALLOWLIST` with a one-line reason. The allowlist is
+currently empty; a new same-file pin using a bounding shape the evaluator
+doesn't recognize is NOT silently accepted -- it fails the gate, naming the
+exact unparsed expression, until either the evaluator is taught the shape or
+the pin is added to the allowlist by name with a reason.
 
 Usage: scripts/lint-source-pins.py           (exit 0 clean, 1 on any broken
                                                pin OR any unresolvable,
@@ -1022,44 +1018,11 @@ def tracked_rust_files() -> list[pathlib.Path]:
 # explicitly allowlisted by (repo-relative test FILE PATH, function name) --
 # NOT by function name alone, and not by expression pattern.
 #
-# Function-name-only was tried first and is WRONG: both names below exist
-# in TWO files -- the live `crates/fn64-render-rt64/src/tests.rs` (which
-# resolves cleanly today via `method_source`) and the frozen `evidence/`
-# snapshot these reasons describe (which predates that helper and does
-# not resolve). A name-only allowlist would silently exempt the LIVE
-# file's pins too if a future edit (a refactor-revert, or a copy-paste
-# from the very snapshot these reasons cite) ever reintroduced the same
-# unresolvable shape under the same function name in the live file --
-# exactly the "vacuity relocated one level further out" pattern this whole
-# fix exists to close. Keying by the exact file makes that impossible: a
-# same-named function in ANY other file is a different key and is not
-# exempted.
-#
-# Allowlisting by PATTERN (not by name+file) is also deliberately avoided:
-# it would silently exempt every future pin of that shape, anywhere,
-# rather than the two specific, read, justified sites named here.
-UNRESOLVABLE_PIN_ALLOWLIST: dict[tuple[str, str], str] = {
-    (
-        "evidence/rt64-port/artifacts/deferred-frame-history/source/crates/"
-        "fn64-render-rt64/src/tests.rs",
-        "rt64_process_task_has_no_reference_decoder_paths",
-    ): (
-        "frozen evidence/ snapshot of fn64-render-rt64/src/tests.rs predates the "
-        "method_source helper (inlines an earlier, unmodeled slicing shape); "
-        "cross-file pin (targets lib.rs, not this test's own file), so the "
-        "whole-file fallback this allowlist accepts is sound, not merely tolerated"
-    ),
-    (
-        "evidence/rt64-port/artifacts/deferred-frame-history/source/crates/"
-        "fn64-render-rt64/src/tests.rs",
-        "rt64_raw_rdp_submission_owns_context_and_invalidates_on_failure",
-    ): (
-        "frozen evidence/ snapshot of fn64-render-rt64/src/tests.rs predates the "
-        "method_source helper (inlines an earlier, unmodeled slicing shape); "
-        "cross-file pin (targets lib.rs, not this test's own file), so the "
-        "whole-file fallback this allowlist accepts is sound, not merely tolerated"
-    ),
-}
+# Keying by the exact file prevents an entry justified for one file from
+# silently exempting a same-named function in another file, and avoiding
+# expression-pattern allowlists prevents silently exempting future pins of
+# that shape elsewhere. Currently empty.
+UNRESOLVABLE_PIN_ALLOWLIST: dict[tuple[str, str], str] = {}
 
 
 def unresolvable_notice(pin: Pin) -> str | None:
@@ -1424,11 +1387,8 @@ def self_test() -> int:
         # Fix-round-3 finding: the allowlist is keyed by (file, function),
         # not function name alone -- a same-NAMED function in a DIFFERENT
         # file must still be refused, even when the allowlist has an entry
-        # for that exact function name (just under a different file key).
-        # This reproduces the real shape the re-review found: both
-        # allowlisted names exist in two files (a live one and a frozen
-        # evidence/ snapshot); an entry justified for one file must never
-        # silently cover the other.
+        # for that exact function name under a different file key.
+        # An entry justified for one file must never silently cover another.
         allowlisted_dir = tmp_path / "allowlisted"
         allowlisted_dir.mkdir()
         other_dir = tmp_path / "other"

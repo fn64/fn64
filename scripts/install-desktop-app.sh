@@ -2,7 +2,7 @@
 # Build and install the desktop app together with the native engine it compiles
 # games with, both from this clean checkout's HEAD.
 #
-#   scripts/install-desktop-app.sh [APP]   # APP defaults to ~/.local/bin/fn64-preview
+#   scripts/install-desktop-app.sh [APP]   # APP defaults to ~/.local/bin/fn64
 #
 # The app looks for exactly its own revision under <data dir>/fn64/aot-engine
 # (crates/fn64-shell/src/aot_manager.rs). FN64_DATA_DIR overrides the data dir's
@@ -13,7 +13,7 @@ set -euo pipefail
 unset CDPATH
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 [[ $# -le 1 ]] || { echo 'usage: scripts/install-desktop-app.sh [APP]' >&2; exit 2; }
-app=${1:-$HOME/.local/bin/fn64-preview}
+app=${1:-$HOME/.local/bin/fn64}
 if [[ -n $(git status --porcelain) ]]; then
   echo 'install-desktop-app: commit first; native games are bound to a clean revision' >&2
   exit 2

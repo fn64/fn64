@@ -91,7 +91,7 @@
 //! allocator, no `RefCell`, no TLS, and no lock. `SA_ONSTACK` is set.
 //!
 //! Delivery onto a coroutine stack is the obstacle that could have invalidated
-//! the design; `reference/mprotect-bench/coroutine-fault.rs` settles it with
+//! the design; an out-of-tree coroutine fault benchmark settled it with
 //! 2,000 faults across 20 suspend/resume cycles, asserting each store landed
 //! after the handler re-armed.
 

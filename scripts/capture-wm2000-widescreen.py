@@ -50,7 +50,7 @@ def require_capture_support(shell):
     with shell.open("rb") as stream:
         if os.fstat(stream.fileno()).st_size:
             with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
-                if image.find(b"FN64_WM2000_CAPTURE_DIR") >= 0:
+                if image.find(b"FN64_FRAME_CAPTURE_DIR") >= 0:
                     return
     raise ValueError(f"linked runtime predates offscreen match capture: {shell}")
 
@@ -170,7 +170,7 @@ def main():
             target = out / mode
             target.mkdir(mode=0o700)
             env = {k: v for k, v in os.environ.items() if not k.startswith("FN64_")}
-            env.update(FN64_ABSENT_N64DD="1", FN64_WM2000_CAPTURE_DIR=str(target))
+            env.update(FN64_ABSENT_N64DD="1", FN64_FRAME_CAPTURE_DIR=str(target))
             receipt = {"schema": "fn64.wm2000-capture-inputs.v1", "mode": mode, "inputs": inputs}
             if args.render_scale:
                 receipt["render_scale"] = args.render_scale

@@ -925,7 +925,7 @@ front. This holds on the CPU paths, in the fragment and triangle WGSL, and in
 between reproducing RT64's actual fixed-function dual-source blend mechanism
 and computing the full software composite in-shader. This module reuses the
 exact contract the already-accepted M2.2 Metal-execution evidence
-(`docs/rt64/RT64-PORT-DASHBOARD.md` `M2.2`, `probes/m2-wgpu-metal-headless`) proved
+(`docs/rt64/RT64-PORT-DASHBOARD.md` `M2.2`) proved
 executable on real wgpu/Metal, rather than inventing a third model:
 `DualSourceBlendOutput` carries the `source`/`source1` pair a real
 `@blend_src(0)`/`@blend_src(1)` fragment shader would emit for

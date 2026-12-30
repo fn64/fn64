@@ -1046,7 +1046,7 @@ mod game {
     #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
     pub(crate) use window::ActiveInputDeviceTracker;
     #[cfg(fn64_game_linked)]
-    mod wm2000_capture;
+    mod frame_capture;
     use crate::emulation_session::{
         merge_pad_and_mouse, quantize_mouse_input, run_paced, sync_pif_ports, AccessoryBridge,
         ControllerPortMask, EmulationEndpoint, FastForwardBlockReason, FastForwardLatch, Flow,
@@ -6640,10 +6640,10 @@ mod game {
                 ControllerPortMask::default(),
                 RumbleLatch::default(),
             );
-            let result = wm2000_capture::run(&mut shell, directory);
-            prepare_clean_exit(&mut shell, "wm2000-field-capture", &mut abi);
+            let result = frame_capture::run(&mut shell, directory);
+            prepare_clean_exit(&mut shell, "frame-capture", &mut abi);
             if let Err(error) = result {
-                eprintln!("[fn64-shell] WM2000 field capture failed: {error}");
+                eprintln!("[fn64-shell] frame capture failed: {error}");
                 std::process::exit(1);
             }
             return;

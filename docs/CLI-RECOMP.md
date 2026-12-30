@@ -251,8 +251,8 @@ the bundle has changed, move the existing bundle aside before trying again.
 Private bundles include the normalized ROM by default. `--romless` leaves it
 out. At first launch, supply the matching image to the linker or use
 `--rom /path/to/cart.z64`. `--audit-rom` checks a ROM-less bundle for copied
-ROM data before publishing it locally. Generated code can still contain
-game-derived material. Keep builds private.
+ROM data. Recompiled and `--romless` bundles contain recompiled game code and
+are for personal use only; do not redistribute them.
 
 Both `pack` and `scripts/fn64-pack.py` accept `--config` and `--preset`.
 The launcher loads the bundled `fn64.toml`. A player can still override its

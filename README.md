@@ -5,6 +5,7 @@ It supports static ahead-of-time (AOT) recompilation, four-player online rooms a
 The code is available under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE);
 see [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) for bundled data, font, and crate notices.
 fn64 ships no ROMs, BIOS files or game assets.
+Recompiled and `--romless` bundles contain recompiled game code and are for personal use only; do not redistribute them.
 
 ## Quickstart
 
@@ -27,7 +28,7 @@ On macOS or Linux, run the [native installer](scripts/install-desktop-app.sh) fr
 git clone https://github.com/fn64/fn64.git
 cd fn64
 ./scripts/install-desktop-app.sh
-~/.local/bin/fn64-preview
+~/.local/bin/fn64
 ```
 
 Drop a local `.z64`, `.n64`, or `.v64` file or a single-game ZIP onto the library window.

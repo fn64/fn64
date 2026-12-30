@@ -2,9 +2,10 @@
 """Cross-platform fn64 standalone packaging tool (fn64-pack v1).
 
 Assembles relocatable standalone bundles for macOS, Linux, and Windows from one
-linked fn64 executable and validated boot-context JSON, supporting both private
-ROM-bundled and distributable zero-ROM-byte (`--romless`) modes plus integrated
-clean-IP bundle auditing (`--audit-rom`).
+linked fn64 executable and validated boot-context JSON, supporting both
+ROM-bundled and zero-ROM-byte (`--romless`) modes plus integrated clean-IP
+bundle auditing (`--audit-rom`). Recompiled and `--romless` bundles contain
+recompiled game code and are for personal use only; do not redistribute them.
 """
 
 from __future__ import annotations
@@ -612,7 +613,11 @@ def main() -> None:
     parser.add_argument("--expect-shell-sha256", help="verify staged executable SHA-256")
     parser.add_argument("--boot-context", type=Path, help="fn64.boot-context.v1 JSON file")
     parser.add_argument("--rom", type=Path, default=None, help="ROM to embed (omit with --romless)")
-    parser.add_argument("--romless", action="store_true", help="produce a zero-ROM-byte bundle")
+    parser.add_argument(
+        "--romless",
+        action="store_true",
+        help="produce a zero-ROM-byte bundle (contains recompiled game code; personal use only, do not redistribute)",
+    )
     parser.add_argument(
         "--audit-rom",
         type=Path,

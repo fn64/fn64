@@ -24,6 +24,9 @@ pub(super) enum Command {
     /// Build one ROM or a directory of ROMs without opening a window.
     Recompile(Recompile),
     /// Assemble a standalone game.
+    #[command(
+        after_help = "Recompiled and --romless bundles contain recompiled game code and are for personal use only; do not redistribute them."
+    )]
     Pack(Pack),
     /// Show normalized identity, header and native build status.
     Inspect {
@@ -125,6 +128,7 @@ pub(super) struct Pack {
     input: PathBuf,
     #[arg(long)]
     target: Target,
+    /// Omit the ROM image (bundle still contains recompiled game code; personal use only, do not redistribute).
     #[arg(long)]
     romless: bool,
     /// Source ROM when packaging a binary.

@@ -17,8 +17,8 @@ loaded, by looking for the two ways that shows up:
 
 Not flagged: comparing a header or digest to a non-literal (`rom_sha256 !=
 expected`) is verification and receipt plumbing, and digest tables that are plain
-data. Test code (`tests/`, `tests.rs`, `#[cfg(test)]` items), examples, benches and
-`evidence/` are out of scope. The allowlist is .github/ci/per-rom-allowlist.json.
+data. Test code (`tests/`, `tests.rs`, `#[cfg(test)]` items), examples and
+benches are out of scope. The allowlist is .github/ci/per-rom-allowlist.json.
 
     lint-per-rom.py [--self-test] [--list-allowed]
 """
@@ -38,7 +38,7 @@ MESSAGE = (
     "(see docs/CLEAN-ROOM.md)"
 )
 
-SKIP_DIRS = {"tests", "benches", "examples", "evidence", "vendor", "target", "fixtures"}
+SKIP_DIRS = {"tests", "benches", "examples", "vendor", "target", "fixtures"}
 HEX64 = r"[0-9a-fA-F]{64}"
 FIELD = (
     r"(?:game_?code|cart(?:ridge)?_?id|crc_?[12]|rom_crc\w*|internal_name|rom_name|"

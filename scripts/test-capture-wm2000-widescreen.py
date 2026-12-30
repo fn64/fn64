@@ -126,7 +126,7 @@ class BundleResolution(unittest.TestCase):
                              {"shell": runtime.resolve(), "rom": rom.resolve(), "boot_context": boot.resolve()})
             with self.assertRaisesRegex(ValueError, "predates offscreen"):
                 capture.require_capture_support(runtime)
-            runtime.write_bytes(b"synthetic FN64_WM2000_CAPTURE_DIR runtime")
+            runtime.write_bytes(b"synthetic FN64_FRAME_CAPTURE_DIR runtime")
             capture.require_capture_support(runtime)
             for key, value, message in (
                 ("CFBundleIdentifier", "com.example.other", "expected an fn64 game bundle"),

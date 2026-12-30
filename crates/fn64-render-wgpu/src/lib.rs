@@ -124,7 +124,7 @@
 //! (paraLLEl-RDP `decode_memory_color`). [`blend::DualSourceBlendOutput`]/
 //! [`blend::manual_blend_composite`] reuse the exact native-dual-source and
 //! manual-fallback contract the accepted M2.2 Metal-execution evidence
-//! proved executable (`probes/m2-wgpu-metal-headless`), rather than
+//! proved executable (M2.2 headless Metal probe), rather than
 //! inventing a third blend model. It adds no combiner, coverage, alpha
 //! compare, depth, framebuffer resource binding/readback, raster primitive
 //! execution, target storage, presentation, native adapter qualification,

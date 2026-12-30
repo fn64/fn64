@@ -58,7 +58,7 @@ fn task_geometry(ram: &[u8], descriptor: usize) -> Option<serde_json::Value> {
 pub(super) fn run(shell: &mut Shell, directory: &Path) -> io::Result<()> {
     if crate::widescreen::profile_id() != Some(ROM_SHA256) || shell.controller_replay.is_none() {
         return Err(io::Error::other(
-            "requires a linked NWXE video profile, matching ROM and --controller-replay",
+            "requires a linked video profile, matching ROM and --controller-replay",
         ));
     }
     fs::create_dir_all(directory)?;

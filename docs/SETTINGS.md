@@ -1,7 +1,7 @@
 # Settings and command-line options
 
-The examples use `fn64` for the executable. Substitute `~/.local/bin/fn64-preview`
-after a [source install](../README.md#install-from-source), or use your Cargo build.
+The examples use `fn64` for the executable. Substitute `~/.local/bin/fn64`
+after a [source install](../README.md#install-from-source) if `~/.local/bin` is not on `PATH`, or use your Cargo build.
 
 [Launching](#launching) | [Configuration](#configuration) | [Saves](#cartridge-saves) |
 [Shortcuts](#shortcuts) | [Video](#video) | [Audio](#audio) |

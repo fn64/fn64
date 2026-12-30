@@ -110,7 +110,7 @@ class NativeCameraGate(unittest.TestCase):
                 "[fn64-stack] game       : linked\n[fn64-stack] renderer   : wgpu\n"
                 f"[fn64-shell] loading ROM from {rom}\n"
                 f"[fn64-route] schedule={route} sha256={digest(route.read_bytes())} phases=1\n"
-                "[fn64-exit-diagnostic] path=wm2000-field-capture threads=1 detached=0\n")
+                "[fn64-exit-diagnostic] path=frame-capture threads=1 detached=0\n")
             field_row = {k: v for k, v in row.items() if k != "mode"}
             field_row.update(rgba_sha256=digest(field), rgba16le_sha256=digest(raw),
                              requested_mode=row["mode"], match_active=True,

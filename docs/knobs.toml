@@ -865,9 +865,9 @@ note = "render-conformance parity runner: generator mode, emits the synthetic co
 class = "test-only"
 note = "render-conformance parity runner: filters the corpus to a named case/prefix."
 
-[FN64_WM2000_CAPTURE_DIR]
+[FN64_FRAME_CAPTURE_DIR]
 class = "diagnostic"
-note = "Capture the original NWXE ROM's scripted match fields offscreen with in-memory saves. scripts/capture-wm2000-widescreen.py drives and checks the paired runs."
+note = "Capture linked ROM scripted match fields offscreen with in-memory saves."
 
 [FN64_WM2000_PACKET_ENTRY]
 class = "test-only"

@@ -180,7 +180,7 @@ impl std::fmt::Display for LaunchConflict {
         #[cfg(any(fn64_game_linked, test))]
         write!(
             f,
-            "--wm2000-capture-dir (FN64_WM2000_CAPTURE_DIR / wm2000-capture-dir) cannot be \
+            "--frame-capture-dir (FN64_FRAME_CAPTURE_DIR / frame-capture-dir) cannot be \
              combined with {other}; each selects a different launch mode"
         )
     }
@@ -608,9 +608,9 @@ pub struct Cli {
     #[cfg(any(fn64_game_linked, test))]
     /// Capture the linked ROM's scripted match fields offscreen into this
     /// directory with in-memory saves, then exit (no window).
-    /// (`FN64_WM2000_CAPTURE_DIR`)
+    /// (`FN64_FRAME_CAPTURE_DIR`)
     #[arg(long, value_name = "DIR", conflicts_with_all = ["demo", "input_probe"])]
-    pub wm2000_capture_dir: Option<PathBuf>,
+    pub frame_capture_dir: Option<PathBuf>,
 
     /// Read settings from this `fn64.toml` instead of searching the shard root
     /// and the platform config directory.
@@ -1024,7 +1024,7 @@ pub struct FileDiagnostics {
     pub input_probe: Option<String>,
     #[cfg(any(fn64_game_linked, test))]
     #[serde(default)]
-    pub wm2000_capture_dir: Option<PathBuf>,
+    pub frame_capture_dir: Option<PathBuf>,
 }
 
 /// The `[wgpu]` table: `fn64-render-wgpu`'s seven launch-time probe knobs.
@@ -2205,10 +2205,10 @@ impl Knobs {
 
         #[cfg(any(fn64_game_linked, test))]
         let linked_capture_dir = cli
-            .wm2000_capture_dir
-            .or(file.diagnostics.wm2000_capture_dir)
+            .frame_capture_dir
+            .or(file.diagnostics.frame_capture_dir)
             .or_else(|| {
-                env_os("FN64_WM2000_CAPTURE_DIR")
+                env_os("FN64_FRAME_CAPTURE_DIR")
                     .filter(|value| !value.is_empty())
                     .map(PathBuf::from)
             })
@@ -3018,7 +3018,7 @@ impl Knobs {
         let capture = (
             self.diagnostics.linked_capture_requested(),
             #[cfg(any(fn64_game_linked, test))]
-            "--wm2000-capture-dir",
+            "--frame-capture-dir",
             #[cfg(not(any(fn64_game_linked, test)))]
             "linked field capture",
         );
@@ -3435,7 +3435,7 @@ impl Knobs {
         }
         #[cfg(any(fn64_game_linked, test))]
         out.push_str(&path_line(
-            "wm2000-capture-dir",
+            "frame-capture-dir",
             &self.diagnostics.linked_capture_dir,
         ));
         for (sha, game) in &self.games {
@@ -3991,17 +3991,17 @@ mod tests {
 
     #[test]
     fn field_capture_dir_resolves_flag_then_file_then_env() {
-        let env = |key: &str| (key == "FN64_WM2000_CAPTURE_DIR").then(|| "/env/dir".to_owned());
+        let env = |key: &str| (key == "FN64_FRAME_CAPTURE_DIR").then(|| "/env/dir".to_owned());
         let file = || {
             Some(FileConfig {
                 diagnostics: FileDiagnostics {
-                    wm2000_capture_dir: Some(PathBuf::from("/file/dir")),
+                    frame_capture_dir: Some(PathBuf::from("/file/dir")),
                     ..FileDiagnostics::default()
                 },
                 ..FileConfig::default()
             })
         };
-        let flag = || Cli::parse_from(["fn64", "--wm2000-capture-dir", "/flag/dir"]);
+        let flag = || Cli::parse_from(["fn64", "--frame-capture-dir", "/flag/dir"]);
         let bare = || Cli::parse_from(["fn64"]);
         let dir = |knobs: Knobs| knobs.diagnostics.linked_capture_dir;
         assert_eq!(dir(Knobs::resolve(flag(), file(), env)), Some("/flag/dir".into()));
@@ -4010,12 +4010,12 @@ mod tests {
         assert_eq!(dir(Knobs::resolve(bare(), None, |_| None)), None);
         assert_eq!(
             dir(Knobs::resolve(bare(), None, |key| {
-                (key == "FN64_WM2000_CAPTURE_DIR").then(String::new)
+                (key == "FN64_FRAME_CAPTURE_DIR").then(String::new)
             })),
             None,
             "an empty compatibility variable is unset"
         );
-        let file_text = "[diagnostics]\nwm2000-capture-dir = \"/toml/dir\"\n";
+        let file_text = "[diagnostics]\nframe-capture-dir = \"/toml/dir\"\n";
         let parsed: FileConfig = toml::from_str(file_text).expect("fn64.toml key parses");
         assert_eq!(
             dir(Knobs::resolve(bare(), Some(parsed), |_| None)),
@@ -4023,15 +4023,15 @@ mod tests {
         );
         assert!(Knobs::resolve(flag(), None, |_| None)
             .to_toml()
-            .contains("wm2000-capture-dir = \"/flag/dir\""));
+            .contains("frame-capture-dir = \"/flag/dir\""));
         // The capture drives the scripted route, so it composes with a replay.
         assert!(Cli::try_parse_from([
             "fn64",
-            "--wm2000-capture-dir=/x",
+            "--frame-capture-dir=/x",
             "--controller-replay=match.schedule"
         ])
         .is_ok());
-        assert!(Cli::try_parse_from(["fn64", "--wm2000-capture-dir=/x", "--input-probe=KeyA"]).is_err());
+        assert!(Cli::try_parse_from(["fn64", "--frame-capture-dir=/x", "--input-probe=KeyA"]).is_err());
     }
 
     #[test]
@@ -4039,14 +4039,14 @@ mod tests {
         let capture_file = || {
             Some(FileConfig {
                 diagnostics: FileDiagnostics {
-                    wm2000_capture_dir: Some(PathBuf::from("/file/dir")),
+                    frame_capture_dir: Some(PathBuf::from("/file/dir")),
                     ..FileDiagnostics::default()
                 },
                 ..FileConfig::default()
             })
         };
         let capture_env =
-            |key: &str| (key == "FN64_WM2000_CAPTURE_DIR").then(|| "/env/dir".to_owned());
+            |key: &str| (key == "FN64_FRAME_CAPTURE_DIR").then(|| "/env/dir".to_owned());
         let probe = || Cli::parse_from(["fn64", "--input-probe", "KeyA"]);
         let demo = || Cli::parse_from(["fn64", "--demo"]);
         let bare = || Cli::parse_from(["fn64"]);
@@ -4091,14 +4091,14 @@ mod tests {
             Cli::parse_from(["fn64"]),
             None,
             |_| None,
-            |key| (key == "FN64_WM2000_CAPTURE_DIR").then(|| raw.clone()),
+            |key| (key == "FN64_FRAME_CAPTURE_DIR").then(|| raw.clone()),
         );
         assert_eq!(knobs.diagnostics.linked_capture_dir, Some(expected));
         let empty = Knobs::resolve_with_os_env(
             Cli::parse_from(["fn64"]),
             None,
             |_| None,
-            |key| (key == "FN64_WM2000_CAPTURE_DIR").then(std::ffi::OsString::new),
+            |key| (key == "FN64_FRAME_CAPTURE_DIR").then(std::ffi::OsString::new),
         );
         assert_eq!(empty.diagnostics.linked_capture_dir, None);
     }
@@ -4206,7 +4206,7 @@ mod tests {
             &["--replay-flight=/x"],
             &["--record-flight=/x"],
             &["--input-probe=KeyA"],
-            &["--wm2000-capture-dir=/x"],
+            &["--frame-capture-dir=/x"],
             &["--frame-dump=/x"],
         ] {
             let args = [&["--players-game"], scripted].concat();

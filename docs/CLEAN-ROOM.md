@@ -41,13 +41,7 @@ source it came from.
 The [parity runner](rt64/RT64-PARITY.md) grades only its RT64-authoritative
 partition. The reference renderer supplies a diagnostic comparison. Generated
 streams report agreement and refusals without assigning hardware correctness.
-
-Two comments in the archived `native-renderer-rdram-sync` copy of
-`fn64-render-reference/src/raster/draw.rs` cite the excluded reference.
-Those citations are withdrawn. The [build receipt](rt64/RT64-PORT-PARITY.md)
-binds the original source bytes to the retained binary. Keep the snapshot
-intact until that evidence is rebuilt and registered. Use the live sources
-and the allowed references above for any new work.
+Use the live sources and the allowed references above for any new work.
 
 ## Dated project-owner exceptions
 
@@ -101,7 +95,7 @@ wrong or incomplete, and that is what gets fixed.
 The failure message is "per-ROM behavior is not allowed; fix the hardware/OS model generically (see
 docs/CLEAN-ROOM.md)". Verification, receipts and identity plumbing are fine, for example
 `rom_sha256 != expected` against a recorded value, and so are digest tables that are plain data.
-Tests, examples and `evidence/` are out of scope.
+Tests and examples are out of scope.
 
 The one allowlisted exception is the IPL3 boot-chip digest table. It identifies a hardware class
 (a handful of CIC variants), not a ROM. It is listed in `.github/ci/per-rom-allowlist.json` and

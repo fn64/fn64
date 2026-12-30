@@ -54,8 +54,8 @@ latest-wins frame mailbox whose wakeups are coalesced. `fn64-emu` prepares
 each field (ABI delivery, frame dump, frame trip, geometry selection). The
 window stages and renders it, then returns a present report that carries the
 field's record back for present-cache accounting and heartbeats. Headless
-capture and `--input-probe` stay single-threaded. `FN64_WM2000_CAPTURE_DIR`
-now resolves through the shell knobs: `--wm2000-capture-dir`, then
+capture and `--input-probe` stay single-threaded. `FN64_FRAME_CAPTURE_DIR`
+now resolves through the shell knobs: `--frame-capture-dir`, then
 `fn64.toml`, then the environment.
 
 `fn64-audio` now recovers from a lost cpal output device. The stream error
