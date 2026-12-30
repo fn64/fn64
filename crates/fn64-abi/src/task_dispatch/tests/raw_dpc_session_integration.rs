@@ -6884,8 +6884,7 @@ fn sp_dma_reclears_a_materialized_z_image_between_depth_draws() {
             )
             .unwrap();
     });
-    crate::pi::set_live_sp_pc(0);
-    assert!(crate::pi::write_live_device_mmio(0xFFFF_FFFF_A404_0010, 1));
+    unsafe { dispatch_lle_task(rdram.as_mut_ptr(), None, false, None, None, None, None) };
     dispatch_words(&mut rdram, &draw(0xf800_00ff, 0x5000_0000));
     assert_eq!(&read_fill_target_logical(&rdram)[..2], &[0xf8, 1]);
     teardown();
@@ -7093,6 +7092,258 @@ fn trailing_dp_start_and_freeze_after_submission_in_completed_slice_are_preserve
         snap.dpc_status & DPC_STATUS_FREEZE,
         0,
         "trailing DPC_STATUS.FREEZE must be preserved after settling the earlier submission"
+    );
+
+    teardown();
+    with_host(|host| {
+        host.runtime_rdram = std::ptr::null_mut();
+        host.runtime_rdram_len = 0;
+    });
+}
+
+#[test]
+fn threaded_trailing_dp_start_jump_after_in_slice_submission_survives_suspension_and_resume() {
+    use fn64_runtime::{InterruptSource, RspMemAddr, RspMemoryBank};
+
+    const PKT1_START: u32 = 0x3000;
+    const PKT2_START: u32 = 0x3200;
+    const CLR_SIG7: u32 = 1 << 23;
+    const SET_SIG7: u32 = 1 << 24;
+
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    freeze_release::register_threaded_session_backend_for_fills(rdram.len());
+
+    let fill_full_sync_packet = |rgba16: u16| -> Vec<u32> {
+        let packed = u32::from(rgba16) << 16 | u32::from(rgba16);
+        let mut words = Vec::new();
+        words.extend(fill_cycle_other_mode());
+        words.extend(set_color_image_rgba16());
+        words.extend(set_fill_color(packed));
+        words.extend(fill_rectangle(0, 0, 3, 1));
+        words.extend([word(FULL_SYNC, 0), 0]);
+        words
+    };
+    let pkt1 = fill_full_sync_packet(0xf801);
+    let pkt2 = fill_full_sync_packet(0x07c1);
+    let pkt1_end = PKT1_START + (pkt1.len() as u32) * 4;
+    let pkt2_end = PKT2_START + (pkt2.len() as u32) * 4;
+
+    rdram[PKT1_START as usize..pkt1_end as usize].copy_from_slice(&words_to_rdram_bytes(&pkt1));
+    let poison = [0xffe0_0000u32, 0x0000_0000u32];
+    for offset in (pkt1_end..PKT2_START).step_by(8) {
+        rdram[offset as usize..(offset + 8) as usize]
+            .copy_from_slice(&words_to_rdram_bytes(&poison));
+    }
+    rdram[PKT2_START as usize..pkt2_end as usize].copy_from_slice(&words_to_rdram_bytes(&pkt2));
+
+    // Exercises the threaded `Pending -> schedule -> join -> reapply` path on a
+    // suspended checkpointed slice (`dispatch_lle.rs`).
+    let program: [u32; 16] = [
+        addiu_zero(1, PKT1_START),
+        mtc0(1, 8),
+        addiu_zero(2, pkt1_end),
+        mtc0(2, 9),
+        addiu_zero(3, PKT2_START),
+        mtc0(3, 8),
+        mtc0(3, 9),
+        (0x0fu32 << 26) | (4 << 16) | (CLR_SIG7 >> 16),
+        mtc0(4, 4),
+        addiu_zero(5, pkt2_end),
+        mtc0(5, 9),
+        (0x10u32 << 26) | (8 << 16) | (4 << 11),
+        (0x0cu32 << 26) | (8 << 21) | (8 << 16) | 0x4000,
+        (0x05u32 << 26) | (8 << 21) | 0x0001,
+        0x0000_0000,
+        0x0000_000d,
+    ];
+
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+        let memory = host.device_fabric.rsp_memory_mut();
+        memory
+            .write_bytes(
+                RspMemAddr::from_parts(RspMemoryBank::Imem, 0),
+                &words_to_be_bytes(&program),
+            )
+            .unwrap();
+    });
+
+    crate::pi::set_live_sp_pc(0);
+    assert!(crate::pi::write_live_device_mmio(
+        0xFFFF_FFFF_A404_0010,
+        SET_SIG7 | 1,
+    ));
+    assert!(
+        lle_poll_pending(),
+        "threaded checkpointed raw RSP must suspend after trailing MTC0 SP_STATUS"
+    );
+    assert!(
+        !async_lle_render_pending(),
+        "trailing DPC mutation must join the Pending threaded batch before reapplying DPC pointers"
+    );
+    let suspended_snap = with_host(|host| host.device_fabric.snapshot());
+    assert!(
+        suspended_snap.pending_dpc.is_none(),
+        "pending_dpc must be None after joining the threaded batch"
+    );
+    assert_eq!(
+        (
+            suspended_snap.dpc_start,
+            suspended_snap.dpc_current,
+            suspended_snap.dpc_end
+        ),
+        (PKT2_START, PKT2_START, PKT2_START),
+        "trailing DP_START/DP_END jump must be preserved after joining the threaded batch"
+    );
+    assert_eq!(
+        &read_fill_target_logical(&rdram)[..2],
+        &[0xf8, 0x01],
+        "Packet 1 fill must have committed when the threaded batch joined"
+    );
+
+    // Advance through the FullSync retirement deadline and verify the DP
+    // interrupt arrives while resuming Packet 2 cleanly from PKT2_START.
+    let mut saw_dp_interrupt = false;
+    for _ in 0..8 {
+        if with_host(|host| host.device_fabric.interrupt_pending(InterruptSource::Dp)) {
+            saw_dp_interrupt = true;
+            with_host(|host| host.device_fabric.clear_interrupt(InterruptSource::Dp));
+        }
+        if !lle_poll_pending() && !async_lle_render_pending() {
+            let next_dev = with_host(|host| host.device_fabric.next_deadline());
+            if let Some(deadline) = next_dev {
+                crate::advance_virtual_time(deadline.get().saturating_add(1));
+                if with_host(|host| host.device_fabric.interrupt_pending(InterruptSource::Dp)) {
+                    saw_dp_interrupt = true;
+                }
+            }
+            break;
+        }
+        let next_rsp = crate::rsp_wait_deadline();
+        let next_dev = with_host(|host| host.device_fabric.next_deadline().map(|d| d.get()));
+        let target = next_rsp
+            .into_iter()
+            .chain(next_dev)
+            .min()
+            .unwrap_or_else(|| crate::sim_time() + 1);
+        crate::advance_virtual_time(target.saturating_add(1));
+        crate::task_dispatch::try_advance_lle_poll().expect("resumed RSP slice must not fault");
+    }
+    assert!(
+        !lle_poll_pending() && !async_lle_render_pending(),
+        "resumed threaded RSP slice and Packet 2 batch must settle cleanly"
+    );
+    assert!(
+        saw_dp_interrupt,
+        "FullSync DP interrupt must still arrive after joining a threaded batch for trailing DPC state"
+    );
+    assert_eq!(
+        &read_fill_target_logical(&rdram)[..2],
+        &[0x07, 0xc1],
+        "resumed DP_END must fetch Packet 2 from PKT2_START rather than the poisoned gap"
+    );
+    let final_snap = with_host(|host| host.device_fabric.snapshot());
+    assert!(final_snap.pending_dpc.is_none());
+    assert_eq!(
+        (final_snap.dpc_start, final_snap.dpc_current, final_snap.dpc_end),
+        (PKT2_START, pkt2_end, pkt2_end)
+    );
+
+    teardown();
+    with_host(|host| {
+        host.runtime_rdram = std::ptr::null_mut();
+        host.runtime_rdram_len = 0;
+    });
+}
+
+#[test]
+fn threaded_trailing_dp_start_and_mode_bits_after_submission_in_completed_slice_are_preserved() {
+    use fn64_runtime::{
+        DPC_STATUS_FLUSH, DPC_STATUS_FREEZE, DPC_STATUS_XBUS_DMEM_DMA, InterruptSource,
+        RspMemAddr, RspMemoryBank,
+    };
+
+    const PKT1_START: u32 = 0x3000;
+    const NEXT_START: u32 = 0x3400;
+    const SET_XBUS_FREEZE_FLUSH_CMD: u32 = (1 << 1) | (1 << 3) | (1 << 5);
+    const ALL_TRAILING_MODES: u32 =
+        DPC_STATUS_XBUS_DMEM_DMA | DPC_STATUS_FREEZE | DPC_STATUS_FLUSH;
+
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    freeze_release::register_threaded_session_backend_for_fills(rdram.len());
+
+    let mut pkt1 = Vec::new();
+    pkt1.extend(fill_cycle_other_mode());
+    pkt1.extend(set_color_image_rgba16());
+    pkt1.extend(set_fill_color(0xf801_f801));
+    pkt1.extend(fill_rectangle(0, 0, 3, 1));
+    pkt1.extend([word(FULL_SYNC, 0), 0]);
+    let pkt1_end = PKT1_START + (pkt1.len() as u32) * 4;
+    rdram[PKT1_START as usize..pkt1_end as usize].copy_from_slice(&words_to_rdram_bytes(&pkt1));
+
+    // Exercises the threaded `Pending -> schedule -> join -> reapply` path on a
+    // completed slice (`dispatch_lle.rs`), verifying XBUS/FREEZE/FLUSH mode bits
+    // and FullSync DP interrupt delivery.
+    let program: [u32; 10] = [
+        addiu_zero(1, PKT1_START),
+        mtc0(1, 8),
+        addiu_zero(2, pkt1_end),
+        mtc0(2, 9),
+        addiu_zero(3, NEXT_START),
+        mtc0(3, 8),
+        mtc0(3, 9),
+        addiu_zero(4, SET_XBUS_FREEZE_FLUSH_CMD),
+        mtc0(4, 11),
+        0x0000_000d,
+    ];
+
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+        let memory = host.device_fabric.rsp_memory_mut();
+        memory
+            .write_bytes(
+                RspMemAddr::from_parts(RspMemoryBank::Imem, 0),
+                &words_to_be_bytes(&program),
+            )
+            .unwrap();
+    });
+
+    crate::pi::set_live_sp_pc(0);
+    assert!(crate::pi::write_live_device_mmio(0xFFFF_FFFF_A404_0010, 1));
+    assert!(
+        !async_lle_render_pending(),
+        "trailing DPC mutation on a completed slice must join the Pending threaded batch"
+    );
+    assert_eq!(
+        &read_fill_target_logical(&rdram)[..2],
+        &[0xf8, 0x01],
+        "unfrozen Packet 1 must commit through the threaded worker before FREEZE/FLUSH reapply"
+    );
+    let snap = with_host(|host| host.device_fabric.snapshot());
+    assert!(
+        snap.pending_dpc.is_none(),
+        "pending_dpc must be None after joining the threaded batch"
+    );
+    assert_eq!(
+        (snap.dpc_start, snap.dpc_current, snap.dpc_end),
+        (NEXT_START, NEXT_START, NEXT_START)
+    );
+    assert_eq!(
+        snap.dpc_status & ALL_TRAILING_MODES,
+        ALL_TRAILING_MODES,
+        "trailing XBUS, FREEZE, and FLUSH mode bits must all be preserved"
+    );
+
+    let deadline = with_host(|host| host.device_fabric.next_deadline())
+        .expect("FullSync DP completion deadline must remain scheduled");
+    crate::advance_virtual_time(deadline.get().saturating_add(1));
+    assert!(
+        with_host(|host| host.device_fabric.interrupt_pending(InterruptSource::Dp)),
+        "FullSync DP interrupt must arrive after the joined threaded batch's deadline"
     );
 
     teardown();

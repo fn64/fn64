@@ -818,7 +818,7 @@ fn paced_rsp_cut_with_live_retirement_keeps_the_same_fetch_cursor() {
     crate::teardown_and_reset_session();
 }
 
-fn register_threaded_session_backend_for_fills(rdram_len: usize) {
+pub(super) fn register_threaded_session_backend_for_fills(rdram_len: usize) {
     let (mut backend, session) =
         fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
     let _ = backend.create(&fn64_render::RenderConfig {

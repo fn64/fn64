@@ -614,6 +614,13 @@ Protocol 40 suspends checkpointed raw RSP slices right after effective
 resumed paced slice rather than across the lifetime of a persistent queue.
 The save layout is unchanged. See [RSP polling](HARDWARE-AMBIGUITY.md#rsp-polling).
 
+Protocol 41 decodes reserved RSP COP0 sub-opcodes (`rs` other than `MFC0`/`MTC0`)
+as scalar NOPs, preserves trailing RSP DPC register writes (`DP_START`/`DP_END`/
+`DP_CURRENT` and `XBUS`/`FREEZE`/`FLUSH`) executed after in-slice submissions,
+and joins any pending async raw-DPC batch via `LaterGraphics` before reapplying
+those trailing DPC registers. The save layout is unchanged. See
+[RSP encodings](HARDWARE-AMBIGUITY.md#40-rsp-encodings-that-the-programmers-guide-leaves-out).
+
 ### Bridge
 
 `fn64-net-bridge` stands between two runners. Each runner still speaks the

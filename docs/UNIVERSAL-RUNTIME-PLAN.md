@@ -1039,8 +1039,9 @@ RSP END writes also
 leave CURRENT stationary under FREEZE (#412). An RSP clear fetches the
 latched range once. A stable RSP loop reading frozen CURRENT or STATUS can
 yield to the CPU with no queued submissions. On resumption the fabric
-supplies CURRENT and STATUS, including any CPU release and drain. A task
-with multiple runs already captured before a freeze still traps.
+supplies CURRENT and STATUS, including any CPU release and drain. Unfrozen
+runs captured before a trailing `FREEZE` in the same RSP slice settle cleanly
+and then restore `FREEZE` alongside any other trailing DPC register writes.
 FLUSH remains an independently commanded/readable mode latch across pending
 transaction commit or cancellation. This synchronous boundary has no partially executing renderer
 pipeline to discard. Raw byte and halfword RCP/PIF reads select the addressed

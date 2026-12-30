@@ -1712,20 +1712,25 @@ that path.
   ([op_vector_arithmetic.rs, op_lwu.rs, op_vector_loads.rs and
   op_cfc2_ctc2.rs](https://github.com/thelemmy/nemu64-test/tree/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/rsp)).
   ISC `ares` (`n64/rsp/decoder.cpp`, `interpreter.cpp` `interpreterSCC` /
-  `INVALID`, `interpreter-vpu.cpp`, read 2026-12-24 and 2026-12-30) does the
-  same. The *RSP Programmer's Guide* calls 1 reserved, defines only MFC0/MTC0
-  under COP0, and gives the RSP no exceptions or traps. Unlicense `libdragon`
-  (`include/emux.h` and `src/GL/rsp_gl_pipeline.S`) relies on COP0 CO=1 words
-  executing as no-ops on hardware: its 44-byte vertex-loader DMA rounds up to
-  48 bytes and places the trailing `0x4200_0CC2` command word in the alignment
-  pad slot directly in the instruction path.
+  `INVALID`, `interpreter-vpu.cpp`, read 2026-12-24 and 2026-12-30) treats
+  every non-MFC0/MTC0 COP0 `rs` sub-opcode as a no-op (and aliases `rd & 0xF`
+  for `MFC0`/`MTC0`, whereas fn64 conservatively leaves `rd > 15` as
+  `Instr::Unknown`). The *RSP Programmer's Guide* calls 1 reserved, defines
+  only MFC0/MTC0 under COP0, and gives the RSP no exceptions or traps.
+  Unlicense `libdragon` (`include/emux.h` and `src/GL/rsp_gl_pipeline.S`)
+  places emulator-only hooks in COP0 CO=1 because hardware executes them as
+  no-ops; live RDRAM/IMEM dumps of `2f72edb19ae6` cross-checked with
+  `rsp_gl_pipeline.S` show its 44-byte vertex-loader DMA rounding up to
+  48 bytes and placing the trailing `0x4200_0CC2` command word in the
+  alignment pad slot directly in the instruction path.
 - **Alternatives.** Stop, as fn64 did.
 - **Affected ROMs.** `2f72edb19ae6` (item 4); items 1 to 3 had no corpus hits
   searched when added.
 - **Not modelled.** Every other word that the guide leaves out still stops fn64:
-  MULT, the 64-bit operations, MFC0 and MTC0 above register 15. ares ignores
-  them. How long LWV and reserved COP0 words take is not known; fn64 times them
-  as a scalar NOP.
+  MULT, the 64-bit operations, and MFC0/MTC0 above register 15 (ares ignores
+  MULT/64-bit ops and masks MFC0/MTC0 register numbers with `rd & 0xF`). How
+  long LWV and reserved COP0 words take is not known; fn64 times them as a
+  scalar NOP.
 - **Capture.** Run the suite's RSP tests on a console.
 
 ## 41. A jump in the delay slot of a jump
