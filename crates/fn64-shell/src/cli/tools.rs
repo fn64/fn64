@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 mod build;
 mod cache;
+mod mod_author;
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 mod saves;
 
@@ -50,6 +51,12 @@ pub(super) enum Command {
     Saves {
         #[command(subcommand)]
         action: saves::Action,
+    },
+    /// Author or check an offline mod profile without launching.
+    #[command(name = "mod")]
+    Mod {
+        #[command(subcommand)]
+        action: mod_author::Action,
     },
     /// Print a shell completion script.
     Completions { shell: Shell },
@@ -400,6 +407,7 @@ fn execute(command: Command, paths: &ProfilePaths, json: bool) -> Result<Value> 
         Command::Cache { action } => cache::report(paths, action),
         #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
         Command::Saves { action } => saves::run(paths, action).map_err(|error| error.to_string()),
+        Command::Mod { action } => mod_author::run(action, paths),
         Command::Completions { shell } => Ok(Value::String(completions(shell))),
         Command::Play { .. } => Err("Use fn64 play <ROM> [options]".into()),
         #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]

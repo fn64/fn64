@@ -175,6 +175,8 @@ mod instant_replay;
 /// the hotkey hint. Pure string construction, pinned by unit tests.
 #[allow(dead_code)]
 mod intake;
+#[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
+mod isviewer;
 /// Stage 8b multi-title library orchestration: the compiled-in `TitlePlugin`
 /// registry, the standalone-vs-library launch policy, and the in-process
 /// Title A -> Library -> Title B switch proof.
@@ -2987,6 +2989,9 @@ mod game {
             }
             if let Some(used) = volatile_save {
                 cartridge_flush.is_volatile(used, &save_state_board);
+            }
+            if knobs.debug.isviewer {
+                crate::isviewer::attach(std::io::stdout());
             }
             println!("[fn64-shell] booting thread 0 (recomp_entrypoint)...");
             #[cfg(fn64_cpu_runtime)]

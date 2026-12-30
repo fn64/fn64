@@ -14,6 +14,31 @@ dynamic engine while a missing build is prepared. Use `--build-first` to wait
 or `--no-native` to disable native code for this launch. All the runtime options
 in `fn64 --help` work after the path.
 
+## Stream a homebrew debug console
+
+```sh
+fn64 play demo.z64 --isviewer
+```
+
+`--isviewer` attaches the [ISViewer debug port](../crates/fn64-abi/src/debug_port.rs)
+for offline play. Write text at physical `0x13FF0020` and its byte count at
+`0x13FF0014`. Guest flushes can split a line. The shell prints complete
+lines to stdout alongside normal runner messages, flushing at each newline
+or 64 KiB. It replaces invalid UTF-8 and removes control characters except
+tabs and newlines. Without the flag the cartridge window stays open bus.
+The device is visible to guest probes, so netplay rejects the flag.
+
+## Create and check an offline mod
+
+```sh
+fn64 mod init base.z64 --patch a.ips --patch b.bps --out my-mod --name "My Mod"
+fn64 mod validate my-mod/profile.toml --rom base.z64 --json
+```
+
+See [mod authoring](MOD-PROFILES.md#author-and-validate-a-profile) for
+VCDIFF, output layout and diagnostics. Both commands use the desktop
+runtime's resolver without booting or approving the profile.
+
 ## Check the installation and the image
 
 ```sh

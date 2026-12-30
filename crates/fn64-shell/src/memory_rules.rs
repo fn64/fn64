@@ -510,12 +510,12 @@ mod tests {
         assert!(group.active_simulation_rules_digest().is_some());
 
         let bad_path = dir.path().join("bad.gs");
-        std::fs::write(&bad_path, "80100000 0001\n88100004 0002\n").unwrap();
+        std::fs::write(&bad_path, "80100000 0001\nF0100004 0002\n").unwrap();
         let err = load_memory_rules_file(&bad_path).unwrap_err();
         assert!(matches!(
             err,
             MemoryRulesFileError::Validation {
-                source: MemoryRuleError::UnsupportedOpcode { opcode: 0x88, .. },
+                source: MemoryRuleError::UnsupportedOpcode { opcode: 0xF0, .. },
                 ..
             }
         ));

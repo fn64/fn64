@@ -117,12 +117,134 @@ fn gameshark_parses_80_81_a0_a1_and_chained_d0_d1_d2_d3() {
 }
 
 #[test]
+fn gameshark_repeaters_match_explicit_guarded_writes() {
+    let conditions = "D0100000 0001\nD1100002 0002\nD2100004 0003\nD3100006 0004";
+    for (op, initial, values) in [
+        ("80", "00FE", ["00FE", "0000", "0002"]),
+        ("A0", "00FE", ["00FE", "0000", "0002"]),
+        ("81", "FFFE", ["FFFE", "0100", "0202"]),
+        ("A1", "FFFE", ["FFFE", "0100", "0202"]),
+    ] {
+        let serial = format!("{conditions}\n50000302 0102\n{op}100010 {initial}\n80100020 0005");
+        let mut explicit = String::new();
+        for (i, value) in values.iter().enumerate() {
+            explicit.push_str(&format!("{conditions}\n{op}10001{} {value}\n", 2 * i));
+        }
+        explicit.push_str("80100020 0005");
+        let parse = |s: &str| parse_gameshark_rules("serial", "Serial", s).unwrap();
+        let group = parse(&serial);
+        assert_eq!(group.rules().len(), 4);
+        assert_eq!(
+            group.active_simulation_rules_digest(),
+            parse(&explicit).active_simulation_rules_digest()
+        );
+        for (i, rule) in group.rules().iter().enumerate() {
+            assert_eq!(rule.sequence_number, i as u64 + 1);
+            assert_eq!(rule.rule_id, format!("gs-{:04}", i + 1));
+        }
+    }
+}
+
+#[test]
+fn gameshark_repeaters_fail_closed_at_boundaries() {
+    let parse = |s: &str| parse_gameshark_rules("serial", "Serial", s);
+    for invalid in [
+        "50000002 0001\n80100000 0001",
+        "50010202 0001\n80100000 0001",
+        "50000202 0001",
+        "50000202 0001\n[new]\n80100000 0001",
+        "50000202 0001\n50000202 0001\n80100000 0001",
+        "50000202 0001\n88100000 0001",
+        "50000202 0001\nD0100000 0001\n80100000 0001",
+        "50000201 0001\n807FFFFF 0000",
+        "50000202 0001\nA17FFFFE 0000",
+        "50000201 0001\n81100000 0000",
+        "50000201 0001\nA0100000 0100",
+        "88100000 0100",
+        "89100001 0001",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+    let large_label = "x".repeat(20_000);
+    assert!(parse(&format!("[{large_label}]\n5000FF01 0001\n80100000 0001")).is_err());
+    let at_limit = "5000FF00 0001\n807FFFFF 0000\n".repeat(16) + "50001002 0000\n81100000 0001\n";
+    assert_eq!(parse(&at_limit).unwrap().rules().len(), MAX_RULES_PER_GROUP);
+    assert!(matches!(
+        parse(&(at_limit + "80100000 0000")),
+        Err(MemoryRuleError::TooManyRules { count: 4097 })
+    ));
+    assert!(matches!(
+        parse(&"5000FF01 0001\n80100000 0000\n".repeat(17)),
+        Err(MemoryRuleError::TooManyRules { .. })
+    ));
+}
+
+#[test]
+fn gameshark_button_writes_only_on_held_offline_boundaries() {
+    run_on_fresh_session(|| {
+        let mut rdram = vec![0u8; DEFAULT_RDRAM_SIZE];
+        unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+        register_reference_backend(rdram.len());
+        let storage = unsafe { RdramPtr::from_storage_ptr(rdram.as_mut_ptr()) };
+        let source = "88100000 00AB\nD0100000 00AB\n89100002 1234";
+        let group = parse_gameshark_rules("gs", "Button", source).unwrap();
+        let unconditional = parse_gameshark_rules(
+            "gs",
+            "Button",
+            "80100000 00AB\nD0100000 00AB\n81100002 1234",
+        )
+        .unwrap();
+        assert_ne!(
+            group.active_simulation_rules_digest(),
+            unconditional.active_simulation_rules_digest()
+        );
+        let digest = install_rule_group(group.clone()).unwrap();
+        assert_eq!(
+            set_netplay_session_active(true),
+            Err(MemoryRuleError::DisallowedInNetplay)
+        );
+        crate::vi::arm_vi_retrace(10);
+        let read = || unsafe {
+            (
+                storage.read_u8(RdramAddr::from_offset(0x100000)),
+                storage.read_u16(RdramAddr::from_offset(0x100002)),
+            )
+        };
+        for (at, held) in [(10, false), (20, true), (30, true), (40, false)] {
+            unsafe {
+                storage.write_u8(RdramAddr::from_offset(0x100000), 0);
+                storage.write_u16(RdramAddr::from_offset(0x100002), 0);
+            }
+            if at != 10 {
+                set_gameshark_button_pressed(held).unwrap();
+            }
+            assert_eq!(crate::advance_virtual_time(at - 1).vi_retrace_ticks(), 0);
+            assert_eq!(read(), (0, 0));
+            assert_eq!(crate::advance_virtual_time(at).vi_retrace_ticks(), 1);
+            assert_eq!(read(), if held { (0xab, 0x1234) } else { (0, 0) });
+            assert_eq!(
+                last_execution_report().unwrap().applied.len(),
+                if held { 2 } else { 0 }
+            );
+            assert_eq!(active_simulation_rules_digest(), digest);
+        }
+        clear_rule_group();
+        set_netplay_session_active(true).unwrap();
+        assert_eq!(
+            set_gameshark_button_pressed(true),
+            Err(MemoryRuleError::DisallowedInNetplay)
+        );
+        assert_eq!(
+            install_rule_group(group),
+            Err(MemoryRuleError::DisallowedInNetplay)
+        );
+    });
+}
+
+#[test]
 fn gameshark_rejects_unsupported_opcodes_misalignment_oob_and_malformed_lines() {
-    // Unsupported opcodes (button activators, patch/repeater, raw MMIO/ROM prefixes)
+    // Unsupported opcodes (patch codes, raw MMIO/ROM prefixes)
     for (line, opcode) in [
-        ("88100000 0001", 0x88),
-        ("89100000 0001", 0x89),
-        ("50000402 0000", 0x50),
         ("EE000000 0000", 0xEE),
         ("F0000000 0000", 0xF0),
         ("F1000000 0000", 0xF1),
@@ -130,6 +252,9 @@ fn gameshark_rejects_unsupported_opcodes_misalignment_oob_and_malformed_lines() 
         ("B0000000 0001", 0xB0),
     ] {
         let err = parse_gameshark_rules("bad-op", "Bad", line).unwrap_err();
+        if matches!(opcode, 0xEE | 0xF0 | 0xF1) {
+            assert!(err.to_string().contains(".bps or .ips"));
+        }
         assert!(
             matches!(err, MemoryRuleError::UnsupportedOpcode { opcode: got, .. } if got == opcode),
             "expected UnsupportedOpcode(0x{opcode:02X}) for `{line}`, got {err:?}"
@@ -216,10 +341,10 @@ fn gameshark_rejects_unsupported_opcodes_misalignment_oob_and_malformed_lines() 
     ));
 
     // A valid line followed by an invalid line rejects the ENTIRE group
-    let mixed = "80100000 0001\n88100004 0002";
+    let mixed = "80100000 0001\nF0100004 0002";
     assert!(matches!(
         parse_gameshark_rules("mixed", "Mixed", mixed),
-        Err(MemoryRuleError::UnsupportedOpcode { line: 2, opcode: 0x88, .. })
+        Err(MemoryRuleError::UnsupportedOpcode { line: 2, opcode: 0xF0, .. })
     ));
 }
 

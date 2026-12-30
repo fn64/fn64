@@ -646,6 +646,10 @@ pub struct Cli {
     #[arg(long)]
     pub debug_ui: bool,
 
+    /// Attach the offline ISViewer debug port and print guest lines to stdout.
+    #[arg(long)]
+    pub isviewer: bool,
+
     /// Debug-mode Presentation-only async texture dumper: write deduplicated
     /// decoded TMEM textures as PNGs under `<data_dir>/fn64/textures/<rom_sha>/dumps/`.
     #[arg(long)]
@@ -1228,6 +1232,7 @@ pub(crate) fn normalize_deep_link_argv(
 /// from CLI > `fn64.toml` > default; zero `FN64_*` environment variables).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DebugKnobs {
+    pub isviewer: bool,
     pub ui: bool,
     pub dump_textures: bool,
     pub hd_textures: bool,
@@ -1243,6 +1248,7 @@ pub struct DebugKnobs {
 impl Default for DebugKnobs {
     fn default() -> Self {
         Self {
+            isviewer: false,
             ui: false,
             dump_textures: false,
             hd_textures: true,
@@ -2462,6 +2468,7 @@ impl Knobs {
                 sinks,
             },
             debug: DebugKnobs {
+                isviewer: cli.isviewer,
                 ui: cli.debug_ui || file.debug.ui.unwrap_or(default.debug.ui),
                 dump_textures: cli.dump_textures
                     || file.debug.dump_textures.unwrap_or(default.debug.dump_textures),
@@ -3033,6 +3040,7 @@ impl Knobs {
                 (self.memory_rules.is_some(), "--memory-rules"),
                 (self.controller_replay.is_some(), "--controller-replay"),
                 (self.debug.ui, "--debug-ui"),
+                (self.debug.isviewer, "--isviewer"),
                 (self.debug.record_flight.is_some(), "--record-flight"),
                 (self.debug.replay_flight.is_some(), "--replay-flight"),
                 (self.debug.export_video.is_some(), "--export-video"),

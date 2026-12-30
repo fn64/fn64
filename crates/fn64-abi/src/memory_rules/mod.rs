@@ -119,7 +119,7 @@ pub enum MemoryRuleError {
         physical_end: u32,
     },
     #[error(
-        "line {line}: unsupported GameShark/Action Replay opcode 0x{opcode:02X} (raw word {raw_address:#010x})"
+        "line {line}: unsupported GameShark/Action Replay opcode 0x{opcode:02X} (raw word {raw_address:#010x}). For code patches use a .bps or .ips soft patch"
     )]
     UnsupportedOpcode {
         line: usize,
@@ -307,6 +307,8 @@ impl RdramRuleAddress {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryRulePredicate {
     Always,
+    /// Offline host input sampled once per VI boundary.
+    GsButton,
     Eq {
         address: RdramRuleAddress,
         width: MemoryRuleWidth,
@@ -365,8 +367,16 @@ impl MemoryRulePredicate {
                 rule_id: rule_id.to_owned(),
             });
         }
+        if !matches!(self, Self::Always | Self::All(_)) {
+            *leaves += 1;
+            if *leaves > MAX_PREDICATE_LEAVES {
+                return Err(MemoryRuleError::PredicateTooLarge {
+                    rule_id: rule_id.to_owned(),
+                });
+            }
+        }
         match self {
-            Self::Always => Ok(()),
+            Self::Always | Self::GsButton => Ok(()),
             Self::Eq {
                 address,
                 width,
@@ -377,12 +387,6 @@ impl MemoryRulePredicate {
                 width,
                 value,
             } => {
-                *leaves += 1;
-                if *leaves > MAX_PREDICATE_LEAVES {
-                    return Err(MemoryRuleError::PredicateTooLarge {
-                        rule_id: rule_id.to_owned(),
-                    });
-                }
                 address.validate_for(*width, rdram_len)?;
                 width.validate_value(*value)?;
                 Ok(())
@@ -407,9 +411,7 @@ impl MemoryRulePredicate {
                         flatten(item, out);
                     }
                 }
-                leaf @ (MemoryRulePredicate::Eq { .. } | MemoryRulePredicate::Ne { .. }) => {
-                    out.push(leaf);
-                }
+                leaf => out.push(leaf),
             }
         }
         let mut flat = Vec::new();
@@ -424,6 +426,7 @@ impl MemoryRulePredicate {
     fn encode_canonical(&self, hasher: &mut Sha256) {
         match self {
             Self::Always => hasher.update([0u8]),
+            Self::GsButton => hasher.update([4u8]),
             Self::Eq {
                 address,
                 width,
@@ -737,6 +740,7 @@ pub struct ViBoundaryExecutionReport {
 #[derive(Default)]
 struct MemoryRuleEngine {
     netplay_active: bool,
+    gs_button_pressed: bool,
     group: Option<MemoryRuleGroup>,
     globally_enabled: bool,
     fired_write_once: BTreeSet<u64>,
@@ -775,6 +779,17 @@ fn sync_armed_flag(engine: &MemoryRuleEngine) {
     MEMORY_RULES_ARMED.with(|flag| flag.set(engine.is_armed()));
 }
 
+/// Set the offline GameShark button level on the simulation thread.
+pub fn set_gameshark_button_pressed(pressed: bool) -> Result<(), MemoryRuleError> {
+    MEMORY_RULES_ENGINE.with_borrow_mut(|engine| {
+        if engine.netplay_active {
+            return Err(MemoryRuleError::DisallowedInNetplay);
+        }
+        engine.gs_button_pressed = pressed;
+        Ok(())
+    })
+}
+
 /// Mark whether this thread is running an online netplay session.
 ///
 /// Refuses to enter netplay if any memory rule group or WASM extension is
@@ -788,6 +803,9 @@ pub fn set_netplay_session_active(active: bool) -> Result<(), MemoryRuleError> {
         let mut engine = cell.borrow_mut();
         if active && engine.group.is_some() {
             return Err(MemoryRuleError::DisallowedInNetplay);
+        }
+        if active {
+            engine.gs_button_pressed = false;
         }
         engine.netplay_active = active;
         Ok(())
@@ -931,6 +949,7 @@ pub fn clear_rule_group() {
     MEMORY_RULES_ENGINE.with(|cell| {
         let mut engine = cell.borrow_mut();
         engine.group = None;
+        engine.gs_button_pressed = false;
         engine.globally_enabled = false;
         engine.fired_write_once.clear();
         engine.watches.clear();
@@ -1164,9 +1183,13 @@ fn write_coherent_rdram(
     }
 }
 
-fn evaluate_predicate(predicate: &MemoryRulePredicate) -> Result<bool, MemoryRuleError> {
+fn evaluate_predicate(
+    predicate: &MemoryRulePredicate,
+    gs_button_pressed: bool,
+) -> Result<bool, MemoryRuleError> {
     match predicate {
         MemoryRulePredicate::Always => Ok(true),
+        MemoryRulePredicate::GsButton => Ok(gs_button_pressed),
         MemoryRulePredicate::Eq {
             address,
             width,
@@ -1179,7 +1202,7 @@ fn evaluate_predicate(predicate: &MemoryRulePredicate) -> Result<bool, MemoryRul
         } => Ok(read_coherent_rdram(*address, *width)? != *value),
         MemoryRulePredicate::All(items) => {
             for item in items {
-                if !evaluate_predicate(item)? {
+                if !evaluate_predicate(item, gs_button_pressed)? {
                     return Ok(false);
                 }
             }
@@ -1208,16 +1231,21 @@ pub fn try_execute_on_vi_boundary(
     // Clone the immutable rule snapshot and fired set out before touching
     // `HOST` / `RENDER_BACKEND` / `recompiled` so `MEMORY_RULES_ENGINE` is
     // never borrowed across coherent memory I/O.
-    let (rules, mut fired_write_once, boundary_ordinal) = MEMORY_RULES_ENGINE.with(|cell| {
-        let mut engine = cell.borrow_mut();
-        engine.boundary_ordinal = engine.boundary_ordinal.saturating_add(1);
-        let rules = engine
-            .group
-            .as_ref()
-            .map(|group| group.rules().to_vec())
-            .unwrap_or_default();
-        (rules, engine.fired_write_once.clone(), engine.boundary_ordinal)
-    });
+    let (rules, mut fired_write_once, boundary_ordinal, gs_button_pressed) =
+        MEMORY_RULES_ENGINE.with_borrow_mut(|engine| {
+            engine.boundary_ordinal = engine.boundary_ordinal.saturating_add(1);
+            let rules = engine
+                .group
+                .as_ref()
+                .map(|group| group.rules().to_vec())
+                .unwrap_or_default();
+            (
+                rules,
+                engine.fired_write_once.clone(),
+                engine.boundary_ordinal,
+                engine.gs_button_pressed,
+            )
+        });
 
     let mut applied = Vec::new();
     let mut new_watches = Vec::new();
@@ -1234,7 +1262,7 @@ pub fn try_execute_on_vi_boundary(
         {
             continue;
         }
-        if !evaluate_predicate(&rule.predicate)? {
+        if !evaluate_predicate(&rule.predicate, gs_button_pressed)? {
             continue;
         }
         match rule.action {

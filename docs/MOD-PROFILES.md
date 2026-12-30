@@ -36,6 +36,34 @@ repository.
   - Empty stacks require `source == output`. Cumulative caps: at most 32 steps,
     256 MiB total patch bytes, and 512 MiB total intermediate/final outputs.
 
+## Author and validate a profile
+
+Use a desktop build with `runtime-rom` for both commands.
+
+```sh
+fn64 mod init base.v64 --patch first.ips --patch second.bps --patch last.vcdiff --out my-mod --name "My Mod"
+fn64 mod validate my-mod/profile.toml --rom base.v64 --json
+```
+
+Repeat `--patch` in application order. The output directory must be new or
+empty. `init` normalizes the source ROM, detects patch formats by magic,
+computes all input, patch and output hashes in memory, and checks the staged
+profile with the launch resolver. It publishes numbered copies such as
+`step-00.ips` alongside `profile.toml`. Neither ROM is written. Keep these
+files together when moving the profile. The default ID is `local-mod`.
+`--name` lowercases ASCII letters, replaces whitespace with hyphens and
+prefixes numeric starts with `mod-`. The resulting ID must begin with a
+letter and contain at most 64 lowercase letters, digits, dots, underscores
+or hyphens.
+
+`validate` uses the same confined reads, ordered patch checks, derived boot
+discovery, settings, memory rules, texture checks (wgpu) and permission
+checks as offline preview. It exits zero on success. With `--json`, stdout
+contains the profile ID, source, derived and receipt SHA-256 values, patch
+and rule counts, permissions and `"valid": true`. Failure returns a nonzero
+exit status and an `error` string. Patch steps are numbered from zero.
+Neither command launches the game, grants approval or creates child storage.
+
 ## Closed Manifest Schema (`fn64.mod-profile.v1`)
 
 A mod profile is a single UTF-8 TOML file (`<= 256 KiB`, nesting depth `<= 16`,

@@ -29,8 +29,8 @@ carries:
   group activates.
 - `width`: `U8` (1-byte aligned, value `0x0000..=0x00FF`) or `U16` (2-byte
   aligned, big-endian N64 byte order).
-- `predicate`: `Always`, `Eq`, `Ne`, or `All([...])` (conjunction over bounded
-  RDRAM reads).
+- `predicate` can be `Always`, a bounded RDRAM comparison (`Eq` or `Ne`),
+  the offline `GsButton` input, or a conjunction `All([...])` of predicates.
 - `action`:
   - `Watch`: read-only observation (does not mutate guest memory or simulation
     digests).
@@ -73,18 +73,45 @@ same typed `MemoryRuleGroup`:
 | `81xxxxxx yyyy` | `U16` | Freeze big-endian halfword at KSEG0 RDRAM (2-byte aligned) |
 | `A0xxxxxx 00yy` | `U8` | Freeze byte via KSEG1 alias mapped to physical RDRAM |
 | `A1xxxxxx yyyy` | `U16` | Freeze big-endian halfword via KSEG1 alias (2-byte aligned) |
+| `5000XXYY ZZZZ` | Next write | Repeat the following constant write XX times |
+| `88xxxxxx 00yy` | `U8` | Freeze a KSEG0 byte while the GS button is held |
+| `89xxxxxx yyyy` | `U16` | Freeze a KSEG0 halfword while the GS button is held |
 | `D0xxxxxx 00yy` | `U8` | Equal-to activator (`Eq`) guarding the next line |
 | `D1xxxxxx yyyy` | `U16` | Equal-to activator (`Eq`, 2-byte aligned) guarding the next line |
 | `D2xxxxxx 00yy` | `U8` | Not-equal activator (`Ne`) guarding the next line |
 | `D3xxxxxx yyyy` | `U16` | Not-equal activator (`Ne`, 2-byte aligned) guarding the next line |
 
-Consecutive `D0`/`D1`/`D2`/`D3` activators chain into a single `All(...)`
-predicate guarding the following write line. Comments (`#`, `//`, `;`, `--`)
-and optional `[label]` headers are supported. Unsupported opcodes (such as
-`88`/`89` button activators or `50`/`EE`/`F0`/`F1` patch/repeater codes), odd
-16-bit addresses, 8-bit values exceeding `0x00FF`, out-of-RDRAM targets,
-malformed lines, and dangling activators fail closed with a typed
-`MemoryRuleError` before activating any rule.
+A `50` repeater must precede an `80`, `81`, `A0` or `A1` write. All fields
+are hexadecimal. `XX` counts the original write (1 to 255 total), `YY` is an
+unsigned byte stride and `ZZZZ` increments the value after each write,
+wrapping at 8 or 16 bits. For example, these lines write `FE`, `00` and `02`
+two bytes apart when the comparison matches.
+
+```text
+D0100000 0001
+50000302 0002
+80100010 00FE
+```
+
+The importer assigns each expanded write a unique ID and sequence number.
+It checks every address for alignment and RDRAM bounds without address
+wrapping. Consecutive `D0` through `D3` comparisons guard each resulting
+write independently, in order. A group may contain up to 4,096 expanded
+rules and 4 MiB of expanded labels. Predicates allow up to 64 leaves.
+
+The GS button starts released. A host calls
+`fn64_abi::memory_rules::set_gameshark_button_pressed(bool)` on the simulation
+thread. There is no default keyboard or controller binding. The level is
+sampled once per VI boundary. Released button writes skip even the comparison
+reads and leave guest memory unchanged. The configured predicate stays in the
+manifest digest across presses so save and profile identity remain stable.
+Clearing the group resets the button. Netplay rejects both the setter and
+rule installation.
+
+Comments (`#`, `//`, `;`, `--`) and optional `[label]` headers are supported.
+Malformed codes, dangling activators, unsupported opcodes and out-of-width
+values reject the entire group. For code changes use a `.bps` or `.ips` soft
+patch. The importer rejects `EE`, `F0` and `F1`.
 
 ## CLI & `fn64.toml` Configuration
 
