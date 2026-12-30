@@ -56,7 +56,11 @@ impl fn64_audio::rsp::runtime::RspRdramCoherenceHook for GpuResidentRspCoherence
 
 mod checkpoints;
 mod polling;
-use fn64_audio::rsp::{interpreter::RspSliceWait, rsp_cycles_to_master};
+use fn64_audio::rsp::{
+    interpreter::RspSliceWait,
+    rsp_cycles_to_master,
+    runtime::{RspDpCommandSource, RspDpSubmission},
+};
 use polling::{CountedWait, PollingTask, RspWait};
 pub(crate) use polling::{
     abandon_lle_poll, cancel_lle_poll_on_cpu_halt, lle_poll_pending, rsp_wait_deadline,
@@ -136,6 +140,65 @@ pub(crate) unsafe fn start_pollable_lle(
         Err(report) => {
             let _ = crate::guest_crash::park_or_return_fault(report.clone());
             crate::guest_crash::panic_on_crash(Err(report))
+        }
+    }
+}
+
+/// A host pacing limit can fall between END writes of the same RDP command.
+/// Walk the captured bytes once, including across same-source ring wraps.
+/// The normal assembler still owns validation and all submission metadata.
+#[derive(Default)]
+struct DpcSliceBoundary {
+    inspected: usize,
+    /// Bytes to the next opcode, relative to the next fetch.
+    remaining: usize,
+    xbus: bool,
+}
+
+impl DpcSliceBoundary {
+    fn inside_command(&mut self, submissions: &[RspDpSubmission]) -> bool {
+        for fetch in &submissions[self.inspected..] {
+            if self.remaining != 0 && self.xbus != fetch.is_xbus() {
+                // The assembler must reject a switch within a command.
+                return false;
+            }
+            self.xbus = fetch.is_xbus();
+            let len = (fetch.end - fetch.start) as usize;
+            while self.remaining < len {
+                let opcode = match fetch.source() {
+                    RspDpCommandSource::RdramWords(words) => {
+                        (words[self.remaining / 4] >> 24) as u8
+                    }
+                    RspDpCommandSource::XbusBytes(bytes) => bytes[self.remaining],
+                };
+                self.remaining +=
+                    fn64_render::ir::DramCommandStream::command_width(opcode) as usize;
+            }
+            self.remaining -= len;
+        }
+        self.inspected = submissions.len();
+        self.remaining != 0
+    }
+}
+
+#[test]
+fn paced_rsp_cut_matches_the_structural_scan_at_every_fetch() {
+    for opcode in 0..=u8::MAX {
+        let width = fn64_render::raw_rdp_command_width(opcode).unwrap();
+        let mut words = vec![0x2400_0000; width as usize / 4];
+        words[0] = u32::from(opcode) << 24;
+        let mut boundary = DpcSliceBoundary::default();
+        let mut fetches = Vec::new();
+        for (index, pair) in words.chunks_exact(2).enumerate() {
+            let start = (index as u32 * 8) % 32;
+            fetches.push(RspDpSubmission::from_rdram_words(
+                start,
+                start + 8,
+                pair.to_vec(),
+            ));
+            let prefix = &words[..(index + 1) * 2];
+            let scan = fn64_render::inspect_raw_rdp_structural_workload(prefix).unwrap();
+            assert_eq!(boundary.inside_command(&fetches), scan.is_incomplete());
         }
     }
 }
@@ -362,8 +425,12 @@ unsafe fn run_segment(
     };
     let mut checkpoints = checkpoints_for(&cached_program, &imem);
     let mut stop = RspStop::Break;
+    let mut boundary = DpcSliceBoundary::default();
+    let mut extension_start = None;
     loop {
-        let chunk = if debug_dir.is_some() {
+        let chunk = if extension_start.is_some() {
+            1
+        } else if debug_dir.is_some() {
             let tail_start = MAX_TASK_STEPS - DEBUG_TAIL_STEPS;
             if total_steps >= tail_start {
                 1
@@ -378,6 +445,7 @@ unsafe fn run_segment(
         let rsp_started = time_pump_stages().then(std::time::Instant::now);
         let single_step =
             raw_kick && machine.sp_status() & fn64_runtime::SP_STATUS_SINGLE_STEP != 0;
+        let mut at_slice_limit = false;
         let (result, poll) = if single_step {
             (
                 fn64_audio::rsp::run_cached_imem(&cached_program, pc, &mut machine, 1),
@@ -396,6 +464,7 @@ unsafe fn run_segment(
             let ran = total_steps - prior_steps;
             let slice = chunk.min(POLL_RETRY_STEPS.saturating_sub(ran).max(1));
             let (result, poll) = points.run(&cached_program, pc, &mut machine, slice, ran);
+            at_slice_limit = result.steps == slice;
             (result, Some(poll.map_or(RspWait::Paced, RspWait::Poll)))
         } else if raw_kick {
             let ran = total_steps - prior_steps;
@@ -411,7 +480,9 @@ unsafe fn run_segment(
             // A live renderer can clear END_VALID or advance CURRENT only
             // after we give the device clock a turn. Keep the same SP owner
             // and cumulative step bound, even for an endless busy loop.
-            let wait = wait.or_else(|| rendering.then_some(RspWait::Paced));
+            at_slice_limit = result.steps == slice;
+            let wait =
+                wait.or_else(|| (rendering || extension_start.is_some()).then_some(RspWait::Paced));
             (result, wait)
         } else if pollable {
             let (result, poll) =
@@ -492,6 +563,17 @@ unsafe fn run_segment(
                 trace_rsp_dmem_words(&machine.dmem_logical(), overlays, pc);
             }
             fn64_audio::rsp::RspExitReason::StepLimit => {
+                // Only move a synthetic graphics slice limit. A live
+                // SP_STATUS checkpoint, a proven wait and BREAK still stop
+                // the interpreter. Bound the extension by one retry interval.
+                if poll == Some(RspWait::Paced)
+                    && at_slice_limit
+                    && boundary.inside_command(machine.pending_dp_submissions())
+                    && extension_start.is_none_or(|start| total_steps - start < POLL_RETRY_STEPS)
+                {
+                    extension_start.get_or_insert(total_steps);
+                    continue;
+                }
                 if poll.is_some() {
                     wait = poll;
                     break;

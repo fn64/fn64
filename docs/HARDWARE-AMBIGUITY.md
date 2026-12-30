@@ -73,6 +73,18 @@ next lane doesn't argue it again and a capture can settle it later.
   gate. A resumed task schedules SP completion and DPC retirement from
   that instant. This scheduling interval is a host policy. Instruction
   accounting continues across retries, including when no CPU write arrives.
+- **Graphics pacing (#1346).** A host budget expiry while a raw RSP
+  graphics command is incomplete advances one interpreter step at a time
+  to the first closed DPC stream, up to one further 65,536-step retry
+  interval. BREAK, HALT and live status checkpoints still take precedence.
+  The ordinary structural check rejects any tail left at that stop.
+  Two private replay traces showed a suspension after the first eight
+  bytes of a texture rectangle. Treating that suspension as task completion
+  rejected the command. The retry limit bounds host work. The RSP Programmer's
+  Guide, "RDP command buffer operation", describes fetch progress but
+  does not define a host slice. To measure the timing difference, vary
+  the delay between END writes and sample CURRENT and SP signals from
+  the CPU on hardware.
 - **Evidence** — [N64brew RSP Interface](https://n64brew.dev/wiki/Reality_Signal_Processor/Interface)
   defines software-controlled SP signals and the read DMA registers.
   The public RSP Programmer's Guide, “Task Yielding”, describes the CPU

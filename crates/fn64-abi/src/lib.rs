@@ -1996,6 +1996,19 @@ enum ExecutorSlot {
     PreparedForProcessExit,
 }
 
+impl Drop for ExecutorSlot {
+    fn drop(&mut self) {
+        // A host panic hook can call process::exit before the normal seal.
+        // On macOS that runs TLS destructors inside the hook, where forcing
+        // an unwind on a suspended coroutine aborts the process.
+        if std::thread::panicking() {
+            if let Self::Active(executor) = self {
+                executor.prepare_process_exit();
+            }
+        }
+    }
+}
+
 impl<T> ReentrantCell<T> {
     const fn new(value: T) -> Self {
         ReentrantCell {

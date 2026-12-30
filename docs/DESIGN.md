@@ -4836,6 +4836,16 @@ batch counting loops.
   the poll wakes in the cycle in which `SP_STATUS` changes, and its retry and
   each HLE chunk have deadlines instead of waiting for a host boundary.
 
+  A raw graphics slice can exhaust its instruction budget between two
+  `DPC_END` writes of one command. Before suspending, `run_segment` checks
+  the captured fetches against `DramCommandStream::command_width` (SGI RDP
+  Command Summary Table 11). If a command is open, the same interpreter
+  runs to the next complete fetch boundary within the limit described in
+  [RSP polling](HARDWARE-AMBIGUITY.md#rsp-polling). The renderer receives
+  the original words and END epochs together. A real BREAK with an
+  incomplete command still faults. Simulation protocol 39 changes pacing
+  without adding a partial command to suspended state or save files.
+
   For a raw kick that reaches BREAK without suspending, the interpreter
   records each `MTC0 SP_STATUS` signal command at the end of its modeled
   issue cycle. The ABI keeps the live SIG0–SIG7 bits when committing the
@@ -5617,10 +5627,14 @@ out, recorded here honestly per `AGENTS.md`'s "mark revisions honestly":
   begin Apple TLS destruction before control reaches the statement after
   `run_app`, and an executor still live there force-unwinds guest stacks across
   their non-unwind FFI frames. The bounded-census `process::exit` path seals
-  directly because it does not dispatch winit's exit callback. The child-process
-  ABI regressions block inside the real `osRecvMesg_recomp` and stop after a
-  resumable backend returns `Continue`; each seals the runtime, returns
-  through ordinary Rust teardown, and requires exit status zero. Provenance:
+  directly because it does not dispatch winit's exit callback. A panic hook
+  calling `process::exit` can also trigger macOS TLS destruction inside
+  the hook. In that case the active executor's TLS destructor detaches
+  unfinished stacks with the executor's terminal cleanup before Rust can
+  force an unwind. The process-exit test requires the hook's exit code 3.
+  The normal exit tests block inside the real `osRecvMesg_recomp` or
+  stop after a resumable backend returns `Continue`. Each seals the runtime,
+  returns through ordinary Rust teardown, and requires exit status zero. Provenance:
   the public corosensei `Coroutine::drop`/`force_unwind`
   contract and Rust's non-unwind `extern "C"` ABI rule; no reference-runtime
   implementation behavior is used.

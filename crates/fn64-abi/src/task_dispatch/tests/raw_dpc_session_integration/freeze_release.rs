@@ -49,8 +49,7 @@ fn settle() {
     let _ = crate::advance_virtual_time(crate::sim_time() + SETTLE_CYCLES);
 }
 
-/// Start `program` as the guest does and run it to its SP completion.
-fn run_task(task_type: u32, program: &[u32]) {
+fn start_task(task_type: u32, program: &[u32]) {
     with_host(|host| {
         let memory = host.device_fabric.rsp_memory_mut();
         write_imem_program(memory, program);
@@ -63,6 +62,11 @@ fn run_task(task_type: u32, program: &[u32]) {
     });
     crate::pi::set_live_sp_pc(0);
     assert!(crate::pi::write_live_device_mmio(SP_STATUS, START_RSP));
+}
+
+/// Start `program` as the guest does and run it to its SP completion.
+fn run_task(task_type: u32, program: &[u32]) {
+    start_task(task_type, program);
     settle();
     assert!(!lle_poll_pending(), "the task must have reached BREAK");
     assert_ne!(
@@ -677,4 +681,139 @@ fn a_bus_change_at_the_release_leaves_the_parked_command_on_its_own_bus() {
             teardown();
         }
     }
+}
+
+fn paced_program(cut: u32, end: u32, continuation: u32) -> [u32; 15] {
+    // Six straight-line steps and 32765 two-step passes. The first
+    // END lands on the slice limit, halfway through TextureRectangle.
+    [
+        addiu_zero(2, RING_BASE),
+        mtc0(2, 8),
+        addiu_zero(3, cut),
+        addiu_zero(4, end),
+        addiu_zero(1, 32765),
+        0x2421_ffff,
+        0x1420_fffe,
+        0,
+        mtc0(3, 9),
+        continuation,
+        0x4005_2000, // Sample SP_STATUS before a conditional BREAK.
+        0x14a0_0002,
+        0,
+        0,
+        0x0000_000d,
+    ]
+}
+
+#[test]
+fn paced_rsp_cut_inside_texrect_matches_uninterrupted_draw() {
+    let mut words = fill_load_and_copy_texrect_words();
+    let after_load = words.len() - 8;
+    words.splice(
+        after_load..after_load,
+        set_tile_size_words(7, 7 << 2, 7 << 2),
+    );
+    let whole = draw_in_parts(&words, &[words.len()]);
+    assert_ne!(whole, expected_whole_target_image(0x0842_1085));
+    crate::teardown_and_reset_session();
+    words.extend([word(FULL_SYNC, 0), 0]);
+    for bus in [Bus::Rdram, Bus::Xbus] {
+        crate::load_rom(Vec::new());
+        let mut rdram = rdram_with_texture_source();
+        register_session_backend_for_fills(rdram.len());
+        register_process_rdram(&mut rdram);
+        poison_fill_target(&mut rdram);
+        bus.write(&mut rdram, RING_BASE, &words);
+        bus.select();
+        let end = RING_BASE + 4 * words.len() as u32;
+        start_task(M_GFXTASK, &paced_program(end - 16, end, mtc0(4, 9)));
+        let steps = with_suspended_rsp(|_, wait, steps, state| {
+            assert!(matches!(wait, SuspendedRspWait::Paced));
+            assert!(state.dp_submissions().is_empty());
+            steps
+        });
+        assert_eq!(steps, Some(65537), "stop at the first complete END");
+        assert_eq!(parked(), None);
+        #[cfg(feature = "recomp-rs")]
+        {
+            use fn64_runtime::state_codec::{StateCodec, StateReader};
+            let mut bytes = Vec::new();
+            save_lle_poll().unwrap().encode(&mut bytes);
+            abandon_lle_poll();
+            let mut reader = StateReader::new(&bytes);
+            load_lle_poll(StateCodec::decode(&mut reader).unwrap());
+            reader.finish().unwrap();
+        }
+        settle();
+        assert!(!lle_poll_pending());
+        assert_eq!(dpc().current, end, "{bus:?}");
+        assert!(dp_pending(), "{bus:?}");
+        assert_eq!(read_fill_target_logical(&rdram), whole, "{bus:?}");
+        crate::teardown_and_reset_session();
+    }
+}
+
+#[test]
+fn paced_rsp_cut_cannot_join_a_truncated_task_to_the_next_kick() {
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    register_session_backend(rdram.len());
+    register_process_rdram(&mut rdram);
+    let end = write_ring(&mut rdram, &texrect_words_at(7, 0, 0, 3, 3)[..2]);
+    let program = paced_program(end, end + 8, 0x0000_000d);
+    let refused = std::panic::catch_unwind(|| start_task(M_GFXTASK, &program));
+    assert!(refused.is_err());
+    let report = crate::session_crash().unwrap();
+    assert!(report
+        .message
+        .contains("0x24 at 0x00000800 (8 of 16 bytes present)"));
+    assert_eq!(parked(), None);
+    crate::teardown_and_reset_session();
+
+    crate::load_rom(Vec::new());
+    register_session_backend(rdram.len());
+    register_process_rdram(&mut rdram);
+    assert!(!lle_poll_pending());
+    assert_eq!(parked(), None);
+    assert_eq!(dpc().current, 0);
+    let fresh_end = write_ring(&mut rdram, &[word(FULL_SYNC, 0), 0]);
+    run_task(M_GFXTASK, &ring_program(fresh_end));
+    assert!(dp_pending());
+    crate::teardown_and_reset_session();
+}
+
+#[test]
+fn paced_rsp_cut_with_live_retirement_keeps_the_same_fetch_cursor() {
+    use super::audio_priority_join::{
+        register_gated_threaded_backend, start_gated_batch, wait_for_batch_body,
+    };
+
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    register_process_rdram(&mut rdram);
+    let gate = register_gated_threaded_backend(rdram.len());
+    let previous = start_gated_batch(&mut rdram, &gate, 1);
+    crate::advance_virtual_time(previous.sp_done_at);
+    gate.release.send(()).unwrap();
+    wait_for_batch_body(&gate);
+    assert!(async_lle_render_pending());
+
+    let words = fill_load_and_copy_texrect_words();
+    Bus::Xbus.write(&mut rdram, RING_BASE, &words);
+    let end = RING_BASE + 4 * words.len() as u32;
+    let mut program = paced_program(end - 8, end, mtc0(4, 9));
+    // No conditional exit. Only the preceding batch can force pacing.
+    program[10..].fill(0x0000_000d);
+    start_task(M_GFXTASK, &program);
+    gate.entered
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    gate.release.send(()).unwrap();
+    wait_for_batch_body(&gate);
+    assert_eq!(with_suspended_rsp(|_, _, steps, _| steps), Some(65537));
+    settle();
+    assert_eq!(dpc().current, end);
+    assert!(!lle_poll_pending());
+    assert!(!async_lle_render_pending());
+    crate::teardown_and_reset_session();
 }

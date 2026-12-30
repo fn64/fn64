@@ -30,7 +30,7 @@ unsafe extern "C" fn block_inside_os_recv_mesg(
     panic!("blocked osRecvMesg unexpectedly returned without a message");
 }
 
-fn run_blocked_coroutine_child() {
+fn run_blocked_coroutine_child(exit_in_hook: bool) {
     fn64_abi::load_rom(Vec::new());
     let mut rdram = vec![0u8; 0x2000];
     unsafe {
@@ -46,6 +46,11 @@ fn run_blocked_coroutine_child() {
     assert!(fn64_abi::run_one_step()); // deterministic OS-call cycle charge
     assert!(fn64_abi::run_one_step()); // BlockOnRecv
     assert_eq!(fn64_abi::next_runnable_priority(), None);
+
+    if exit_in_hook {
+        std::panic::set_hook(Box::new(|_| std::process::exit(3)));
+        panic!("synthetic host fault with a suspended guest");
+    }
 
     let summary = fn64_abi::prepare_process_exit();
     assert_eq!(summary.threads, 1);
@@ -216,7 +221,7 @@ fn run_child(test_name: &str, child_mode: &str) {
 #[test]
 fn suspended_extern_c_coroutine_allows_normal_process_exit_after_terminal_seal() {
     if std::env::var_os(CHILD_ENV).as_deref() == Some(BLOCKED_CHILD.as_ref()) {
-        run_blocked_coroutine_child();
+        run_blocked_coroutine_child(false);
         return;
     }
 
@@ -236,5 +241,29 @@ fn retained_render_continuation_allows_normal_process_exit_without_resume() {
     run_child(
         "retained_render_continuation_allows_normal_process_exit_without_resume",
         RENDER_CHILD,
+    );
+}
+
+#[test]
+fn panic_hook_exit_preserves_status_with_a_suspended_guest() {
+    const MODE: &str = "panic-hook-exit";
+    if std::env::var_os(CHILD_ENV).as_deref() == Some(MODE.as_ref()) {
+        run_blocked_coroutine_child(true);
+        return;
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "panic_hook_exit_preserves_status_with_a_suspended_guest",
+        ])
+        .env(CHILD_ENV, MODE)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "child status {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
     );
 }

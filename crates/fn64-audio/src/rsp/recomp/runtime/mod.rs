@@ -1246,6 +1246,12 @@ impl<'a> RspMachine<'a> {
         }
     }
 
+    /// Command bytes already fetched by END. The last release cycle can
+    /// still change until the next instruction issues or the queue drains.
+    pub fn pending_dp_submissions(&self) -> &[RspDpSubmission] {
+        &self.dp_submissions
+    }
+
     /// Drain the DPC ranges produced since the last call.
     pub fn take_dp_submissions(&mut self) -> Vec<RspDpSubmission> {
         assert!(
