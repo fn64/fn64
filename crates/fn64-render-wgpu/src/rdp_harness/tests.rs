@@ -7396,3 +7396,366 @@ fn cross_backend_differential_copy_rgba5551_alpha_compare() {
         assert_eq!(wgpu_row, [0x0001, 0x07c1, 0xf801, 0xffff]);
     }
 }
+
+/// Cross-backend differential proving hardware-accurate `LOD_FRACTION` in
+/// `TextureRectangle` color and alpha C slots across `G_TL_LOD` (`Clamp`,
+/// `Sharpen`, `Detail`), `G_TL_TILE` two-cycle, flipped axes, fractional
+/// steps, and negative-control refusal of one-cycle reads without `G_TL_LOD`.
+#[test]
+fn cross_backend_differential_texrect_lod_fraction() {
+    use fn64_render::RenderConfig;
+
+    const W: u32 = 32;
+    const H: u32 = 16;
+    const CBUF_ADDR: u32 = TARGET_ADDRESS;
+    const TARGET_BYTES: usize = (W * H * 2) as usize;
+    const TEX0_ADDR: u32 = 0x0200;
+    const TEX1_ADDR: u32 = 0x0400;
+
+    fn set_color_image(addr: u32, width: u32) -> [u32; 2] {
+        [(0x3fu32 << 24) | (2 << 19) | (width - 1), addr]
+    }
+    fn set_fill_color(color: u32) -> [u32; 2] {
+        [0x37u32 << 24, color]
+    }
+    fn fill_rect(ulx: u16, uly: u16, lrx: u16, lry: u16) -> [u32; 2] {
+        [
+            (0x36u32 << 24) | (u32::from(lrx & 0xfff) << 12) | u32::from(lry & 0xfff),
+            (u32::from(ulx & 0xfff) << 12) | u32::from(uly & 0xfff),
+        ]
+    }
+    fn set_scissor(w: u32, h: u32) -> [u32; 2] {
+        [0x2du32 << 24, ((w * 4) << 12) | (h * 4)]
+    }
+    fn set_env_color(rgba8: u32) -> [u32; 2] {
+        [0x3bu32 << 24, rgba8]
+    }
+    fn set_prim_color(min_lod: u8, lod_frac: u8, rgba8: u32) -> [u32; 2] {
+        [
+            (0x3au32 << 24) | (u32::from(min_lod & 0x1f) << 8) | u32::from(lod_frac),
+            rgba8,
+        ]
+    }
+    fn set_blend_color(rgba8: u32) -> [u32; 2] {
+        [0x39u32 << 24, rgba8]
+    }
+    fn pack_combine(rgb0: [u32; 4], alpha0: [u32; 4], rgb1: [u32; 4], alpha1: [u32; 4]) -> [u32; 2] {
+        let w0 = (0x3cu32 << 24)
+            | ((rgb0[0] & 0x0f) << 20)
+            | ((rgb0[2] & 0x1f) << 15)
+            | ((alpha0[0] & 0x07) << 12)
+            | ((alpha0[2] & 0x07) << 9)
+            | ((rgb1[0] & 0x0f) << 5)
+            | (rgb1[2] & 0x1f);
+        let w1 = ((rgb0[1] & 0x0f) << 28)
+            | ((rgb1[1] & 0x0f) << 24)
+            | ((alpha1[0] & 0x07) << 21)
+            | ((alpha1[2] & 0x07) << 18)
+            | ((rgb0[3] & 0x07) << 15)
+            | ((alpha0[1] & 0x07) << 12)
+            | ((alpha0[3] & 0x07) << 9)
+            | ((rgb1[3] & 0x07) << 6)
+            | ((alpha1[1] & 0x07) << 3)
+            | (alpha1[3] & 0x07);
+        [w0, w1]
+    }
+    fn set_other_modes(cycle: u32, tex_lod: bool, detail: u32, low: u32) -> [u32; 2] {
+        let high = (cycle << 20)
+            | ((detail & 3) << 17)
+            | (u32::from(tex_lod) << 16)
+            | (6 << 9)
+            | (3 << 6)
+            | (3 << 4);
+        [(0x2fu32 << 24) | high, low]
+    }
+    fn load_rgba16_tile(tile: u32, tmem_word: u32, addr: u32) -> Vec<u32> {
+        vec![
+            (0x3du32 << 24) | (2 << 19) | 3,
+            addr,
+            (0x35u32 << 24) | (2 << 19) | (1 << 9) | (tmem_word & 0x1ff),
+            ((tile & 7) << 24) | (2 << 18) | (2 << 8),
+            0x26u32 << 24,
+            0,
+            0x34u32 << 24,
+            ((tile & 7) << 24) | ((3 * 4) << 12),
+        ]
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn texrect(
+        flip: bool,
+        tile: u32,
+        ulx: u16,
+        uly: u16,
+        lrx: u16,
+        lry: u16,
+        dsdx: i16,
+        dtdy: i16,
+    ) -> [u32; 4] {
+        let op = if flip { 0x25u32 } else { 0x24u32 };
+        [
+            (op << 24) | (u32::from(lrx & 0xfff) << 12) | u32::from(lry & 0xfff),
+            ((tile & 7) << 24) | (u32::from(ulx & 0xfff) << 12) | u32::from(uly & 0xfff),
+            0,
+            (u32::from(dsdx as u16) << 16) | u32::from(dtdy as u16),
+        ]
+    }
+
+    let tile0_tex = 0xf801u16.to_be_bytes().repeat(4); // red
+    let tile1_tex = 0x003fu16.to_be_bytes().repeat(4); // blue
+    let blobs = [
+        (TEX0_ADDR, tile0_tex.as_slice()),
+        (TEX1_ADDR, tile1_tex.as_slice()),
+    ];
+
+    let run_both = |name: &str, words: &[u32]| -> Vec<u8> {
+        let mut ref_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        for (i, &w) in words.iter().enumerate() {
+            let off = COMMAND_START as usize + i * 4;
+            ref_rdram[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+        }
+        for &(addr, data) in &blobs {
+            for (i, &b) in data.iter().enumerate() {
+                ref_rdram[(addr as usize + i) ^ 3] = b;
+            }
+        }
+        let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+        ref_backend
+            .create(&RenderConfig {
+                width: W,
+                height: H,
+                tv_type: fn64_runtime::TvType::default(),
+            })
+            .unwrap();
+        let end = COMMAND_START + (words.len() * 4) as u32;
+        ref_backend
+            .process_rdp_commands(&mut ref_rdram, COMMAND_START, end, CBUF_ADDR, true)
+            .unwrap_or_else(|e| panic!("[{name}] reference failed: {e}"));
+        let expected: Vec<u8> = (0..TARGET_BYTES)
+            .map(|i| ref_rdram[(CBUF_ADDR as usize + i) ^ 3])
+            .collect();
+
+        let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
+        configure_extent(&mut wgpu_backend, W, H);
+        let mut wgpu_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        for &(addr, data) in &blobs {
+            let start = addr as usize;
+            wgpu_rdram[start..start + data.len()].copy_from_slice(data);
+        }
+        let request = session.plan_request(capture(words.to_vec()));
+        let planned = wgpu_backend
+            .plan_raw_dpc(request)
+            .unwrap_or_else(|e| panic!("[{name}] wgpu plan failed: {e}"));
+        let read_capture = DeferredGuestReadCapture::new(
+            planned
+                .guest_read_plan()
+                .reads()
+                .iter()
+                .map(|read| {
+                    let s = read.range().start().get() as usize;
+                    let l = read.range().len() as usize;
+                    CapturedGuestRead::try_new(*read, wgpu_rdram[s..s + l].to_vec()).unwrap()
+                })
+                .collect(),
+        );
+        let bound = session.finalize_and_submit(planned, read_capture).unwrap();
+        let submission = bound.submission();
+        let prepared = wgpu_backend
+            .execute_raw_dpc(bound)
+            .unwrap_or_else(|e| panic!("[{name}] wgpu execute failed: {e}"));
+        let staged = wgpu_backend.staged_guest_render_target_writes(submission);
+        let staged_ranges: Vec<_> = staged
+            .iter()
+            .map(|write| {
+                let fn64_render_ir::ResourceRegion::Rdram { range, .. } = write.access().region()
+                else {
+                    panic!("[{name}] expected RDRAM staged write");
+                };
+                range
+            })
+            .collect();
+        let committed = session
+            .commit_guest_render_target_writes(prepared, staged)
+            .unwrap();
+        let copyback = wgpu_backend.committed_guest_render_target_bytes(submission);
+        for (range, bytes) in staged_ranges.iter().zip(copyback.iter()) {
+            let s = range.start().get() as usize;
+            let l = range.len() as usize;
+            wgpu_rdram[s..s + l].copy_from_slice(bytes);
+        }
+        let mut fabric = admitted_fabric();
+        let token = fabric.pending_dpc_submission().unwrap().token;
+        let ready = fabric.prepare_dpc_commit(token).unwrap();
+        let capsule = session.seal_publication(committed, ready).unwrap();
+        let _ = wgpu_backend.publish_raw_dpc(capsule);
+
+        let wgpu_resident = wgpu_backend
+            .color_targets()
+            .unwrap()
+            .residents()
+            .iter()
+            .find(|r| r.key().address().get() == CBUF_ADDR)
+            .unwrap()
+            .device_bytes()
+            .device_bytes();
+        assert_eq!(
+            wgpu_resident,
+            expected.as_slice(),
+            "[{name}] wgpu resident bytes diverged from reference"
+        );
+        assert_eq!(
+            &wgpu_rdram[CBUF_ADDR as usize..CBUF_ADDR as usize + TARGET_BYTES],
+            expected.as_slice(),
+            "[{name}] wgpu copyback bytes diverged from reference"
+        );
+        expected
+    };
+
+    let prologue = || -> Vec<u32> {
+        let mut words = Vec::new();
+        words.extend(set_scissor(W, H));
+        words.extend([0x2f30_0000, 0]);
+        words.extend(set_color_image(CBUF_ADDR, W));
+        words.extend(set_fill_color(0x0001_0001));
+        words.extend(fill_rect(0, 0, ((W - 1) * 4) as u16, ((H - 1) * 4) as u16));
+        words.extend(load_rgba16_tile(0, 0, TEX0_ADDR));
+        words.extend(load_rgba16_tile(1, 1, TEX1_ADDR));
+        words
+    };
+
+    // 1. TwoCycle + G_TL_LOD + Clamp: trilinear (TEXEL1 - TEXEL0) * LOD_FRACTION + TEXEL0
+    //    followed by cycle 1 (PRIMITIVE - ENV) * COMBINED + ENV (matches real-world OpenGL/LibDragon
+    //    trilinear texrect combiner with LodFraction in BOTH color C=13 and alpha C=0).
+    {
+        let mut words = prologue();
+        words.extend(set_prim_color(0, 0, 0xf8f8_f8ff));
+        words.extend(set_env_color(0x2040_60ff));
+        // c0: (TEXEL1 - TEXEL0) * LOD_FRACTION + TEXEL0 (RGB and Alpha)
+        // c1: (PRIM - ENV) * COMBINED + ENV, alpha = COMBINED
+        words.extend(pack_combine(
+            [2, 1, 13, 1],
+            [2, 1, 0, 1],
+            [3, 5, 0, 5],
+            [7, 7, 7, 0],
+        ));
+        words.extend(set_other_modes(1, true, 0, 0x0f0a_4000));
+        words.extend(texrect(false, 0, 2 * 4, 2 * 4, 14 * 4, 8 * 4, 1024, 1024));
+        let out = run_both("two-cycle-clamp-trilinear", &words);
+        assert_ne!(&out[(2 * W as usize + 2) * 2..(2 * W as usize + 2) * 2 + 2], &0x0001u16.to_be_bytes());
+    }
+
+    // 2. Observable Color C and Alpha C LOD_FRACTION across Clamp, Detail, and Sharpen,
+    //    covering OneCycle + G_TL_LOD, TwoCycle + G_TL_LOD, TwoCycle + G_TL_TILE,
+    //    integer and fractional steps, min_lod, and flipped axes.
+    let prim_env_lod_rgb = [3, 5, 13, 5]; // (PRIM - ENV) * LOD_FRACTION + ENV
+    let prim_env_lod_a = [3, 5, 0, 5]; // (PRIM_A - ENV_A) * LOD_FRACTION + ENV_A
+    let pass_combined_rgb = [15, 15, 31, 0];
+    let pass_combined_a = [7, 7, 7, 0];
+
+    for (name, cycle, tex_lod, detail, min_lod, flip, dsdx, dtdy, low) in [
+        ("one-cycle-lod-clamp", 0, true, 0, 0, false, 1024, 1024, 0x0f0a_4000),
+        ("two-cycle-tile-clamp", 1, false, 0, 0, false, 1024, 1024, 0x0f0a_4000),
+        ("two-cycle-lod-detail-mag", 1, true, 2, 0, false, 512, 0, 0x0f0a_4000),
+        ("two-cycle-lod-detail-minlod", 1, true, 2, 24, false, 256, 0, 0x0f0a_4000),
+        ("two-cycle-lod-detail-mid", 1, true, 2, 0, false, 1536, 0, 0x0f0a_4000),
+        ("two-cycle-lod-detail-frac-1023", 1, true, 2, 0, false, 1023, 0, 0x0f0a_4000),
+        ("two-cycle-lod-detail-frac-1000-flip", 1, true, 2, 0, true, 1000, 0, 0x0f0a_4000),
+        ("two-cycle-lod-sharpen-mag", 1, true, 1, 0, false, 512, 0, 0x0f0a_4000),
+        ("two-cycle-lod-sharpen-minlod", 1, true, 1, 20, false, 128, 0, 0x0f0a_4000),
+        ("two-cycle-lod-sharpen-frac-500", 1, true, 1, 10, false, 500, 0, 0x0f0a_4000),
+        ("two-cycle-lod-sharpen-frac-500-flip", 1, true, 1, 10, true, 500, 0, 0x0f0a_4000),
+        ("two-cycle-lod-sharpen-mid", 1, true, 1, 0, false, 1536, 0, 0x0f0a_4000),
+        ("two-cycle-tile-detail-frac", 1, false, 2, 4, false, 500, 0, 0x0f0a_4000),
+        // Alpha C LOD_FRACTION observed via threshold alpha compare (blend_alpha = 128):
+        ("one-cycle-lod-alpha-c-threshold", 0, true, 2, 0, false, 1023, 0, 0x0f0a_4001),
+    ] {
+        let mut words = prologue();
+        // Use PRIM = (80, 120, 200, 255), ENV = (200, 160, 80, 0) so even negative
+        // sharpen extrapolation stays inside [0, 1] and is clearly observable.
+        words.extend(set_prim_color(min_lod, 0, 0x5078_c8ff));
+        words.extend(set_env_color(0xc8a0_5000));
+        words.extend(set_blend_color(0x0000_0080));
+        if cycle == 0 {
+            words.extend(pack_combine(
+                prim_env_lod_rgb,
+                prim_env_lod_a,
+                prim_env_lod_rgb,
+                prim_env_lod_a,
+            ));
+        } else {
+            words.extend(pack_combine(
+                prim_env_lod_rgb,
+                prim_env_lod_a,
+                pass_combined_rgb,
+                pass_combined_a,
+            ));
+        }
+        words.extend(set_other_modes(cycle, tex_lod, detail, low));
+        words.extend(texrect(flip, 0, 0, 0, (W * 4) as u16, (H * 4) as u16, dsdx, dtdy));
+        run_both(name, &words);
+    }
+
+    // 3. TwoCycle + G_TL_LOD + Detail blending TEXEL0 (red) and TEXEL1 (blue)
+    //    via LOD_FRACTION across fractional step 1023 (straddling 32) so both
+    //    per-pixel tile switching and per-pixel lod_fraction execute together.
+    {
+        let mut words = prologue();
+        words.extend(set_prim_color(0, 0, 0xffff_ffff));
+        words.extend(pack_combine(
+            [2, 1, 13, 1],
+            [7, 7, 7, 6],
+            pass_combined_rgb,
+            pass_combined_a,
+        ));
+        words.extend(set_other_modes(1, true, 2, 0x0f0a_4000));
+        words.extend(texrect(false, 0, 0, 0, (W * 4) as u16, (H * 4) as u16, 1023, 0));
+        let out = run_both("two-cycle-detail-texel-blend-frac-1023", &words);
+        // Column 0 steps 31 (< 32 -> tile0=red, tile1=blue, frac=31/32 -> mostly blue);
+        // column 1 steps 32 (>= 32 -> tile0=blue, tile1=blue -> pure blue).
+        assert_ne!(&out[0..2], &out[2..4]);
+        assert_eq!(&out[2..4], &0x003fu16.to_be_bytes());
+    }
+
+    // 4. Negative control: OneCycle without G_TL_LOD reading observable LOD_FRACTION
+    //    remains refused by name on wgpu (matching raw_triangle's paraLLEl rule).
+    for (slot_name, rgb, alpha) in [
+        ("color", prim_env_lod_rgb, [7, 7, 7, 3]),
+        ("alpha", [15, 15, 31, 3], prim_env_lod_a),
+    ] {
+        let mut words = prologue();
+        words.extend(set_prim_color(0, 0, 0x5078_c8ff));
+        words.extend(set_env_color(0xc8a0_5000));
+        words.extend(pack_combine(rgb, alpha, rgb, alpha));
+        words.extend(set_other_modes(0, false, 0, 0x0f0a_4000));
+        words.extend(texrect(false, 0, 0, 0, 16 * 4, 8 * 4, 1024, 1024));
+        let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
+        configure_extent(&mut wgpu_backend, W, H);
+        let mut wgpu_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        for &(addr, data) in &blobs {
+            let start = addr as usize;
+            wgpu_rdram[start..start + data.len()].copy_from_slice(data);
+        }
+        let request = session.plan_request(capture(words));
+        let planned = wgpu_backend.plan_raw_dpc(request).unwrap();
+        let read_capture = DeferredGuestReadCapture::new(
+            planned
+                .guest_read_plan()
+                .reads()
+                .iter()
+                .map(|read| {
+                    let s = read.range().start().get() as usize;
+                    let l = read.range().len() as usize;
+                    CapturedGuestRead::try_new(*read, wgpu_rdram[s..s + l].to_vec()).unwrap()
+                })
+                .collect(),
+        );
+        let bound = session.finalize_and_submit(planned, read_capture).unwrap();
+        let err = wgpu_backend
+            .execute_raw_dpc(bound)
+            .expect_err("one-cycle LOD_FRACTION without G_TL_LOD must be refused")
+            .to_string();
+        assert!(
+            err.contains("texture rectangle combiner admission") && err.contains("LodFraction"),
+            "[{slot_name}] unexpected error: {err}"
+        );
+    }
+}

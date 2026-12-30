@@ -82,8 +82,8 @@ struct RdpTexRectOpUniform {
     prim_color: vec4<f32>,
     env_color: vec4<f32>,
     target_pixels: u32,
-    _pad0: u32,
-    _pad1: u32,
+    lod_fraction: f32,
+    lod_mode_min: u32,
     _pad2: u32,
 }
 
@@ -191,8 +191,8 @@ fn load_texrect_op(base: u32) -> RdpTexRectOpUniform {
             bitcast<f32>(rdp_ops[base + 27u]),
         ),
         rdp_ops[base + 28u],
-        0u,
-        0u,
+        bitcast<f32>(rdp_ops[base + 29u]),
+        rdp_ops[base + 30u],
         0u,
     );
 }
@@ -450,6 +450,43 @@ fn write_one_or_two_cycle_fragment(
     return true;
 }
 
+fn texrect_lod_fraction(
+    raw_s: i32,
+    raw_t: i32,
+    s_idx: i32,
+    t_idx: i32,
+    op: RdpTexRectOpUniform,
+) -> f32 {
+    if (op.lod_mode_min & 4u) == 0u {
+        return op.lod_fraction;
+    }
+    let next_s = wrap_s10_5_i16(op.s_start + div_euclid_i32(op.s_delta * (s_idx + 1), op.s_div));
+    let next_t = wrap_s10_5_i16(op.t_start + div_euclid_i32(op.t_delta * (t_idx + 1), op.t_div));
+    let ds = wrap_s10_5_i16(next_s - raw_s);
+    let dt = wrap_s10_5_i16(next_t - raw_t);
+    let abs_s = ds ^ (ds >> 31u);
+    let abs_t = dt ^ (dt >> 31u);
+    let max_d = max(abs_s, abs_t);
+    let detail = op.lod_mode_min & 3u;
+    let min_lod = i32((op.lod_mode_min >> 8u) & 31u);
+    var lod_frac: i32;
+    if max_d >= 0x4000 {
+        lod_frac = 255;
+    } else if max_d < 32 {
+        if detail == 0u {
+            lod_frac = 255;
+        } else {
+            lod_frac = (max(min_lod, max_d) << 3u) - select(0, 256, detail == 1u);
+        }
+    } else if detail == 0u {
+        lod_frac = 255;
+    } else {
+        let mip_base = 31u - countLeadingZeros(u32(max_d >> 5u));
+        lod_frac = ((max_d << 3u) >> mip_base) & 255;
+    }
+    return f32(lod_frac) / 256.0;
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn rdp_texrect_u32(@builtin(global_invocation_id) gid: vec3<u32>) {
     let op = load_texrect_op(rdp_dispatch.op_index);
@@ -490,7 +527,7 @@ fn rdp_texrect_u32(@builtin(global_invocation_id) gid: vec3<u32>) {
         inputs.env_color = op.env_color;
         inputs.key_center = vec3<f32>(0.0);
         inputs.key_scale = vec3<f32>(0.0);
-        inputs.lod_fraction = 0.0;
+        inputs.lod_fraction = texrect_lod_fraction(raw_s, raw_t, s_idx, t_idx, op);
         inputs.prim_lod_frac = op.prim_lod_frac;
         inputs.noise = 0.0;
         inputs.k4 = 0.0;

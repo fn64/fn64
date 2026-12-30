@@ -32,7 +32,7 @@ use crate::raw_dpc::triangle_span;
 use crate::shader_manifest::rdp_tile_raster_wgsl;
 use crate::state::{AlphaCompare, AlphaDither, CycleType, DepthMode as StateDepthMode};
 use crate::targets::raw_triangle::{DepthCell, DepthCellSource};
-use crate::targets::texrect::clip_texrect_extent_for_cycle;
+use crate::targets::texrect::{clip_texrect_extent_for_cycle, TexrectLodFraction};
 use crate::targets::{ColorCoverageState, ColorTargetFormat, ColorTargetKey};
 use crate::tmem::{
     TileBindingParams, TILE_BINDING_PARAMS_BYTES, TMEM_BYTE_WORDS, TMEM_VALIDITY_WORDS,
@@ -654,9 +654,12 @@ impl GpuRdpRasterBackend {
             }
             let max_col = clipped.column_limit().saturating_sub(1) + op.draw().origin_offset_x();
             let max_row = clipped.row_limit().saturating_sub(1) + op.draw().origin_offset_y();
-            let max_s_idx = if flipped { max_row } else { max_col } as i64;
-            let max_t_idx = if flipped { max_col } else { max_row } as i64;
-            if i32::try_from(i64::from(s_delta) * max_s_idx).is_err()
+            let extra = i64::from(matches!(op.lod_fraction(), TexrectLodFraction::PerPixel(_)));
+            let max_s_idx = if flipped { max_row } else { max_col } as i64 + extra;
+            let max_t_idx = if flipped { max_col } else { max_row } as i64 + extra;
+            if i32::try_from(max_s_idx).is_err()
+                || i32::try_from(max_t_idx).is_err()
+                || i32::try_from(i64::from(s_delta) * max_s_idx).is_err()
                 || i32::try_from(i64::from(t_delta) * max_t_idx).is_err()
             {
                 return Err(RdpRasterError::GpuUnsupported(
@@ -817,6 +820,14 @@ impl GpuRdpRasterBackend {
             f32::from(env_u8[3]) / 255.0,
         ];
 
+        let (lod_fraction, lod_mode_min) = match op.lod_fraction() {
+            TexrectLodFraction::Constant(fraction) => (fraction, 0u32),
+            TexrectLodFraction::PerPixel(lod) => (
+                0.0f32,
+                (lod.detail_code() & 3) | 4 | ((lod.min_lod() & 31) << 8),
+            ),
+        };
+
         let words: [u32; TEXRECT_OP_BYTES / 4] = [
             key.extent().width(),
             format_code as u32,
@@ -847,8 +858,8 @@ impl GpuRdpRasterBackend {
             env[2].to_bits(),
             env[3].to_bits(),
             key.extent().pixels(),
-            0u32,
-            0u32,
+            lod_fraction.to_bits(),
+            lod_mode_min,
             0u32,
         ];
         let mut out = [0u8; TEXRECT_OP_BYTES];

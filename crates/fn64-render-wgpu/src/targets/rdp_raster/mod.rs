@@ -35,7 +35,7 @@ use crate::targets::fragment::{
     TexrectTileBindings,
 };
 use crate::targets::raw_triangle::DepthCell;
-use crate::targets::texrect::{TexrectDraw, TexrectSampling};
+use crate::targets::texrect::{TexrectDraw, TexrectLodFraction, TexrectSampling};
 use crate::targets::{
     ColorCoverageState, ColorTargetExtent, ColorTargetKey, RdpScissorRect, TargetError,
 };
@@ -624,7 +624,7 @@ impl CombinerProgram {
             .map_err(RdpRasterError::TexrectValidation)?;
         if let Some(cycles) = evaluation.validated_cycles() {
             let _ = shading
-                .validate_combiner_program(cycles)
+                .validate_texrect_combiner_program(other_mode, cycles)
                 .map_err(RdpRasterError::TexrectValidation)?;
             if shading.reads_noise(cycles) {
                 return Err(RdpRasterError::UnsupportedCombinerNoise);
@@ -749,6 +749,7 @@ impl RdpFillRectOp {
 pub(crate) struct RdpTexRectOp {
     draw: TexrectDraw,
     sampling: TexrectSampling,
+    lod_fraction: TexrectLodFraction,
     tile: Option<TexrectTileBinding>,
     tile1: Option<TexrectTileBinding>,
     tmem: TmemSnapshot,
@@ -786,7 +787,8 @@ impl RdpTexRectOp {
             Some(cycles) => shading.tile_usage(cycles),
             None => CombinerTileUsage::Tile0Only,
         };
-        let (active, sampling) = draw.active_tiles(tiles, tile_usage, other_mode, shading)?;
+        let (active, sampling, lod_fraction) =
+            draw.active_tiles(tiles, tile_usage, other_mode, shading)?;
         let blend_state = blend_registers.mode_state(other_mode);
         require_blendable_mode_for(
             blend_state,
@@ -803,6 +805,7 @@ impl RdpTexRectOp {
         Ok(Self {
             draw,
             sampling,
+            lod_fraction,
             tile: active.tile0,
             tile1: active.tile1,
             tmem,
@@ -818,6 +821,10 @@ impl RdpTexRectOp {
 
     pub(crate) const fn draw(&self) -> TexrectDraw {
         self.draw
+    }
+
+    pub(in crate::targets) const fn lod_fraction(&self) -> TexrectLodFraction {
+        self.lod_fraction
     }
 
     pub(crate) const fn tile(&self) -> Option<TexrectTileBinding> {

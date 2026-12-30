@@ -16,7 +16,9 @@ use crate::targets::fragment::{
     TexrectCombinerEvaluation, TexrectExecutionError,
 };
 use crate::targets::raw_triangle::DepthCell;
-use crate::targets::texrect::clip_texrect_extent_for_cycle;
+use crate::targets::texrect::{
+    clip_texrect_extent_for_cycle, TexrectLodFraction, TexrectPerPixelLodCombiner,
+};
 use crate::targets::{ColorCoverageState, ColorTargetFormat, ColorTargetKey};
 use crate::tmem::{
     PhysicalTmemState, PhysicalTmemStateIdentity, PointSampleCoordinates, PointSampleRequest,
@@ -243,19 +245,44 @@ impl CpuRdpRasterBackend {
         .with_copy_source_format(format, op.other_mode().cycle_type(), tile0_format);
         let terminal = PreparedFragmentTerminal::new(format, blend_state, stages);
 
-        let prepared_combiner = match evaluation {
+        #[derive(Clone, Copy)]
+        enum CpuTexrectCombiner {
+            Prepared(PreparedCombiner),
+            PerPixelLod(TexrectPerPixelLodCombiner),
+        }
+
+        let combiner = match evaluation {
             TexrectCombinerEvaluation::BlitsTheTexel => None,
             TexrectCombinerEvaluation::OneCycle | TexrectCombinerEvaluation::TwoCycle => {
                 let cycles = evaluation.validated_cycles().expect("1/2-cycle has cycles");
-                let validated = op.combiner().shading().validate_combiner_program(cycles)?;
-                let base_inputs = validated.base_inputs();
-                Some(PreparedCombiner::new_with_texel1(
-                    op.combiner().params(),
-                    base_inputs,
-                    evaluation == TexrectCombinerEvaluation::TwoCycle,
-                    true,
-                    bound1.is_none(),
-                ))
+                let validated = op
+                    .combiner()
+                    .shading()
+                    .validate_texrect_combiner_program(op.other_mode(), cycles)?;
+                let mut base_inputs = validated.base_inputs();
+                match op.lod_fraction() {
+                    TexrectLodFraction::Constant(fraction) => {
+                        base_inputs.lod_fraction = fraction;
+                        Some(CpuTexrectCombiner::Prepared(
+                            PreparedCombiner::new_with_texel1(
+                                op.combiner().params(),
+                                base_inputs,
+                                evaluation == TexrectCombinerEvaluation::TwoCycle,
+                                true,
+                                bound1.is_none(),
+                            ),
+                        ))
+                    }
+                    TexrectLodFraction::PerPixel(lod) => {
+                        Some(CpuTexrectCombiner::PerPixelLod(TexrectPerPixelLodCombiner {
+                            combine: op.combiner().params(),
+                            base: base_inputs,
+                            evaluation,
+                            lod,
+                            needs_tile1: bound1.is_some(),
+                        }))
+                    }
+                }
             }
         };
 
@@ -267,21 +294,40 @@ impl CpuRdpRasterBackend {
             let row_base = dst_y as usize * width_usize;
             for src_col in clipped.first_column()..clipped.column_limit() {
                 let dst_x = draw.left() + src_col;
-                let (tex0, tex1) = if bound0.is_some() || bound1.is_some() {
-                    op.sampling.sample_pair(
-                        draw,
-                        src_col,
-                        src_row,
-                        [bound0.as_mut(), bound1.as_mut()],
-                        copy_index8,
-                        [None; 2],
-                    )?
-                } else {
-                    ([0u8; 4], [0u8; 4])
-                };
-                let rgba = match &prepared_combiner {
-                    Some(combiner) => combiner.combine_rgba8_pair(tex0, tex1, [0.0; 4]),
-                    None => tex0,
+                let rgba = match combiner {
+                    Some(CpuTexrectCombiner::PerPixelLod(per_pixel)) => {
+                        let (tex0, tex1, lod_frac) = op.sampling.sample_pair_with_lod(
+                            draw,
+                            src_col,
+                            src_row,
+                            [bound0.as_mut(), bound1.as_mut()],
+                            copy_index8,
+                            [None; 2],
+                            per_pixel.lod,
+                        )?;
+                        per_pixel.combine_rgba8(tex0, tex1, lod_frac, 0.0)
+                    }
+                    combiner => {
+                        let (tex0, tex1) = if bound0.is_some() || bound1.is_some() {
+                            op.sampling.sample_pair(
+                                draw,
+                                src_col,
+                                src_row,
+                                [bound0.as_mut(), bound1.as_mut()],
+                                copy_index8,
+                                [None; 2],
+                            )?
+                        } else {
+                            ([0u8; 4], [0u8; 4])
+                        };
+                        match combiner {
+                            Some(CpuTexrectCombiner::Prepared(prepared)) => {
+                                prepared.combine_rgba8_pair(tex0, tex1, [0.0; 4])
+                            }
+                            None => tex0,
+                            Some(CpuTexrectCombiner::PerPixelLod(_)) => unreachable!(),
+                        }
+                    }
                 };
                 let pixel_index = row_base + dst_x as usize;
                 let offset = pixel_index * bpp;

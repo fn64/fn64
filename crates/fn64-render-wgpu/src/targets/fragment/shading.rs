@@ -27,7 +27,8 @@ pub enum LodFractionSource {
     /// Non-textured primitive (`FillRectangle`) with no per-pixel LOD stage:
     /// hardware evaluates `LOD_FRACTION` as `0.0`.
     Zero,
-    /// The raw-triangle LOD stage supplies a per-pixel value.
+    /// The primitive's LOD stage (`targets::raw_triangle::lod`) supplies a
+    /// constant or per-pixel value.
     PerPixelLodStage,
 }
 
@@ -397,10 +398,11 @@ impl ConstantRegisterReads {
 /// zero, and every draw that reads it counts the Unmodeled diag
 /// `rdp.combiner_noise_policy`. `K4`, `K5`, `KeyCenter` and `KeyScale` are admitted, outside
 /// this list, only when the caller supplied the draw's `SetConvert`/`SetKey*`
-/// snapshot. `LodFraction` is admitted only where the caller passes
-/// [`LodFractionSource::PerPixelLodStage`]: a textured raw triangle the
-/// per-pixel LOD stage runs for (`targets::raw_triangle::lod`). Texture
-/// rectangles, fills, and one-cycle triangles without `G_TL_LOD` pass
+/// snapshot. `LodFraction` is admitted where the caller passes
+/// [`LodFractionSource::PerPixelLodStage`] (triangles and texture rectangles
+/// running `targets::raw_triangle::lod` under `G_TL_LOD` or a two-cycle
+/// combiner reading `LOD_FRACTION`) or [`LodFractionSource::Zero`] (combined
+/// fills). One-cycle draws without `G_TL_LOD` pass
 /// [`LodFractionSource::Unavailable`] and refuse it by name.
 pub(in crate::targets) const ADMITTED_COLOR_INPUTS: [ColorInput; 11] = [
     ColorInput::Texel0,
@@ -735,6 +737,7 @@ impl TexrectShading {
     /// (`fn64-render-reference/src/backend/validate.rs:476-478`: "selects
     /// COMBINED before a first-cycle result exists"), and it is why the
     /// admitted set is a function of the slice rather than a constant.
+    #[cfg(test)]
     pub fn validate_combiner_program(
         self,
         cycles: CombinerProgramCycles,
@@ -747,6 +750,28 @@ impl TexrectShading {
             true,
             true,
             LodFractionSource::Unavailable,
+        )
+    }
+
+    /// Validates a texture rectangle's combiner program with its latched
+    /// `OtherMode`, admitting `LOD_FRACTION` whenever the RDP LOD stage runs
+    /// (`G_TL_LOD`, or a two-cycle combiner reading `LOD_FRACTION`).
+    pub(crate) fn validate_texrect_combiner_program(
+        self,
+        other_mode: OtherMode,
+        cycles: CombinerProgramCycles,
+    ) -> Result<Self, TexrectExecutionError> {
+        let lod_source = if crate::targets::raw_triangle::lod::uses_lod(other_mode, self, cycles) {
+            LodFractionSource::PerPixelLodStage
+        } else {
+            LodFractionSource::Unavailable
+        };
+        self.validate_combiner_program_for_tiles(
+            CombinerPrimitive::TextureRectangle,
+            cycles,
+            true,
+            true,
+            lod_source,
         )
     }
 

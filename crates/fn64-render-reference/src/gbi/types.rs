@@ -341,6 +341,19 @@ impl CombinerMode {
         })
     }
 
+    pub(crate) fn uses_lod_fraction(self, cycle_type: CycleType) -> bool {
+        let cycle_count = match cycle_type {
+            CycleType::OneCycle => 1,
+            CycleType::TwoCycle => 2,
+            CycleType::Copy | CycleType::Fill => 0,
+        };
+        self.cycles.iter().take(cycle_count).any(|cycle| {
+            (cycle.rgb[0] != cycle.rgb[1] && cycle.rgb[2] == ColorSource::LodFraction)
+                || (cycle.alpha[0] != cycle.alpha[1]
+                    && cycle.alpha[2] == AlphaSource::LodFraction)
+        })
+    }
+
     pub(crate) fn uses_any_texel(self, cycle_type: CycleType) -> bool {
         let cycle_count = match cycle_type {
             CycleType::OneCycle => 1,
@@ -1358,6 +1371,10 @@ impl Texture {
         }
     }
 
+    pub(crate) fn has_lod_snapshot(&self) -> bool {
+        self.lod.is_some()
+    }
+
     /// G_TEXRECT has no maximum mip field. At level zero the pair is
     /// always distant (paraLLEl-RDP texture.h, compute_lod_2cycle).
     pub(crate) fn texrect_lod_selection(
@@ -1370,14 +1387,14 @@ impl Texture {
         let TextureSampleRequest { s, t, derivatives, other_mode, min_level, .. } = request;
         let base = snapshot.primitive_tile;
         // An explicitly constructed high-level snapshot can carry a mip chain.
-        if snapshot.max_level != 0 || other_mode.texture_detail() != 2 {
-            let mut selection = Self::lod_selection(snapshot, derivatives, other_mode, min_level);
-            if snapshot.max_level == 0 {
-                selection.tile0 = base;
-                selection.tile1 = base;
-            }
-            return selection;
+        if snapshot.max_level != 0 {
+            return Self::lod_selection(snapshot, derivatives, other_mode, min_level);
         }
+        let detail = other_mode.texture_detail();
+        assert_ne!(
+            detail, 3,
+            "reserved RDP texture-detail mode reached sampler"
+        );
 
         let distance = |current, neighbor| {
             let a = TextureCoordinateS10_5::from_texels_bounded(current).0;
@@ -1390,16 +1407,30 @@ impl Texture {
             .max(distance(s, st_dy.0))
             .max(distance(t, st_dy.1));
         let next = base.wrapping_add(1) & 7;
-        let fraction = if max_d < 32 {
-            max_d.max(i32::from(min_level & 31)) << 3
-        } else if max_d >= 0x4000 {
-            255
+        let fraction = match detail {
+            0 => 255,
+            1 | 2 => {
+                if max_d < 32 {
+                    (max_d.max(i32::from(min_level & 31)) << 3)
+                        - if detail == 1 { 256 } else { 0 }
+                } else if max_d >= 0x4000 {
+                    255
+                } else {
+                    ((max_d << 3) >> (max_d >> 5).ilog2()) & 255
+                }
+            }
+            _ => unreachable!("texture detail field is two bits"),
+        };
+        let (tile0, tile1) = if !other_mode.texture_lod() {
+            (base, next)
+        } else if detail == 2 {
+            (if max_d < 32 { base } else { next }, next)
         } else {
-            ((max_d << 3) >> (max_d >> 5).ilog2()) & 255
+            (base, base)
         };
         TextureLodSelection {
-            tile0: if max_d < 32 { base } else { next },
-            tile1: next,
+            tile0,
+            tile1,
             fraction: fraction as f32 / 256.0,
         }
     }

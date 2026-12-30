@@ -3,7 +3,49 @@ use super::rank_one::RankOneCi4Rgba16;
 use super::*;
 use crate::combiner::PreparedCombiner;
 use crate::coverage::Coverage;
-use crate::targets::fragment::{DitherSample, PreparedFragmentTerminal};
+use crate::targets::fragment::{combine_one_texel, DitherSample, PreparedFragmentTerminal};
+use crate::targets::raw_triangle::lod::TexrectLod;
+
+/// Per-pixel combiner state used when fractional S/T steps vary `LOD_FRACTION`
+/// across pixels of a `TextureRectangle`.
+#[derive(Clone, Copy)]
+pub(in crate::targets) struct TexrectPerPixelLodCombiner {
+    pub(in crate::targets) combine: CombineParams,
+    pub(in crate::targets) base: crate::CombinerInputs,
+    pub(in crate::targets) evaluation: TexrectCombinerEvaluation,
+    pub(in crate::targets) lod: TexrectLod,
+    pub(in crate::targets) needs_tile1: bool,
+}
+
+impl TexrectPerPixelLodCombiner {
+    #[inline]
+    pub(in crate::targets) fn combine_rgba8(
+        self,
+        texel0: [u8; 4],
+        texel1: [u8; 4],
+        lod_fraction: f32,
+        noise: f32,
+    ) -> [u8; 4] {
+        let mut inputs = self.base;
+        if self.needs_tile1 {
+            inputs.tex_val1 = [
+                f32::from(texel1[0]) / 255.0,
+                f32::from(texel1[1]) / 255.0,
+                f32::from(texel1[2]) / 255.0,
+                f32::from(texel1[3]) / 255.0,
+            ];
+        }
+        inputs.lod_fraction = lod_fraction;
+        inputs.noise = noise;
+        combine_one_texel(self.combine, inputs, texel0, self.evaluation)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TexrectCombiner {
+    Prepared(PreparedCombiner),
+    PerPixelLod(TexrectPerPixelLodCombiner),
+}
 
 /// Executes one admitted `TextureRectangle` against `candidate`, sampling
 /// every texel from `tmem` -- any [`TmemByteSource`], which in practice is
@@ -134,7 +176,7 @@ pub(crate) struct PreparedTexrectStrip<S: crate::TmemByteSource + Sync> {
     prepared_sampler: Option<(PreparedTextureSampler, TmemFirstRowParity)>,
     prepared_sampler1: Option<(PreparedTextureSampler, TmemFirstRowParity)>,
     tmem: S,
-    prepared_combiner: Option<PreparedCombiner>,
+    combiner: Option<TexrectCombiner>,
     copy_index8: bool,
     noise: Option<crate::targets::fragment::FragmentNoise>,
     prepared_terminal: PreparedFragmentTerminal,
@@ -232,7 +274,7 @@ impl<S: crate::TmemByteSource + Sync> PreparedTexrectStrip<S> {
             self.prepared_sampler,
             self.prepared_sampler1,
             &self.tmem,
-            self.prepared_combiner,
+            self.combiner,
             self.copy_index8,
             self.noise,
             self.prepared_terminal,
@@ -268,7 +310,7 @@ pub(crate) fn prepare_texrect_strip<S: crate::TmemByteSource + Sync>(
         .draw_noise();
     let (base_inputs, tile_usage, noise) = match evaluation.validated_cycles() {
         Some(cycles) => {
-            let validated = shading.validate_combiner_program(cycles)?;
+            let validated = shading.validate_texrect_combiner_program(other_mode, cycles)?;
             (
                 Some(validated.base_inputs()),
                 validated.tile_usage(cycles),
@@ -279,7 +321,7 @@ pub(crate) fn prepare_texrect_strip<S: crate::TmemByteSource + Sync>(
         }
         None => (None, CombinerTileUsage::Tile0Only, None),
     };
-    let (active, sampling) = draw.active_tiles(tiles, tile_usage, other_mode, shading)?;
+    let (active, sampling, lod_fraction) = draw.active_tiles(tiles, tile_usage, other_mode, shading)?;
     let [active_tile0, active_tile1] = [active.tile0, active.tile1];
     for tile in [active_tile0, active_tile1].into_iter().flatten() {
         tile.count_power_on("rdp.tile_unset");
@@ -403,14 +445,26 @@ pub(crate) fn prepare_texrect_strip<S: crate::TmemByteSource + Sync>(
     let row_bytes = row_pixels * bytes_per_pixel;
     let drawn_pixels =
         u64::from(drawn.width()) * u64::from(drawn.height().div_ceil(clipped.row_step));
-    let prepared_combiner = base_inputs.map(|base| {
-        PreparedCombiner::new_with_texel1(
-            shading.combine(),
-            base,
-            matches!(evaluation, TexrectCombinerEvaluation::TwoCycle),
-            true,
-            !tile_usage.needs_tile1(),
-        )
+    let combiner = base_inputs.map(|mut base| match lod_fraction {
+        TexrectLodFraction::Constant(fraction) => {
+            base.lod_fraction = fraction;
+            TexrectCombiner::Prepared(PreparedCombiner::new_with_texel1(
+                shading.combine(),
+                base,
+                matches!(evaluation, TexrectCombinerEvaluation::TwoCycle),
+                true,
+                !tile_usage.needs_tile1(),
+            ))
+        }
+        TexrectLodFraction::PerPixel(lod) => {
+            TexrectCombiner::PerPixelLod(TexrectPerPixelLodCombiner {
+                combine: shading.combine(),
+                base,
+                evaluation,
+                lod,
+                needs_tile1: tile_usage.needs_tile1(),
+            })
+        }
     });
     let prepared_terminal = PreparedFragmentTerminal::new(format, blend_state, stages);
     let y_min = draw.top() + clipped.first_row;
@@ -431,7 +485,7 @@ pub(crate) fn prepare_texrect_strip<S: crate::TmemByteSource + Sync>(
             prepared_sampler,
             prepared_sampler1,
             tmem,
-            prepared_combiner,
+            combiner,
             copy_index8,
             noise,
             prepared_terminal,
@@ -485,7 +539,7 @@ pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sy
         .draw_noise();
     let (base_inputs, tile_usage, noise) = match evaluation.validated_cycles() {
         Some(cycles) => {
-            let validated = shading.validate_combiner_program(cycles)?;
+            let validated = shading.validate_texrect_combiner_program(other_mode, cycles)?;
             (
                 Some(validated.base_inputs()),
                 validated.tile_usage(cycles),
@@ -496,7 +550,7 @@ pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sy
         }
         None => (None, CombinerTileUsage::Tile0Only, None),
     };
-    let (active, sampling) = draw.active_tiles(tiles, tile_usage, other_mode, shading)?;
+    let (active, sampling, lod_fraction) = draw.active_tiles(tiles, tile_usage, other_mode, shading)?;
     let [active_tile0, active_tile1] = [active.tile0, active.tile1];
     for tile in [active_tile0, active_tile1].into_iter().flatten() {
         tile.count_power_on("rdp.tile_unset");
@@ -677,14 +731,26 @@ pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sy
     let screen_coverage = &mut coverage_state.cells_mut()
         [first_screen_row * row_pixels..(first_screen_row + row_count) * row_pixels];
 
-    let prepared_combiner = base_inputs.map(|base| {
-        PreparedCombiner::new_with_texel1(
-            shading.combine(),
-            base,
-            matches!(evaluation, TexrectCombinerEvaluation::TwoCycle),
-            true,
-            !tile_usage.needs_tile1(),
-        )
+    let combiner = base_inputs.map(|mut base| match lod_fraction {
+        TexrectLodFraction::Constant(fraction) => {
+            base.lod_fraction = fraction;
+            TexrectCombiner::Prepared(PreparedCombiner::new_with_texel1(
+                shading.combine(),
+                base,
+                matches!(evaluation, TexrectCombinerEvaluation::TwoCycle),
+                true,
+                !tile_usage.needs_tile1(),
+            ))
+        }
+        TexrectLodFraction::PerPixel(lod) => {
+            TexrectCombiner::PerPixelLod(TexrectPerPixelLodCombiner {
+                combine: shading.combine(),
+                base,
+                evaluation,
+                lod,
+                needs_tile1: tile_usage.needs_tile1(),
+            })
+        }
     });
     let prepared_terminal = PreparedFragmentTerminal::new(format, blend_state, stages);
 
@@ -735,7 +801,7 @@ pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sy
                     prepared_sampler,
                     prepared_sampler1,
                     tmem,
-                    prepared_combiner,
+                    combiner,
                     copy_index8,
                     noise,
                     prepared_terminal,
@@ -763,7 +829,7 @@ pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sy
             prepared_sampler,
             prepared_sampler1,
             tmem,
-            prepared_combiner,
+            combiner,
             copy_index8,
             noise,
             prepared_terminal,
@@ -844,7 +910,7 @@ impl TexrectSampling {
             })
         };
         if let Self::VariableDetail { lod, usage } = self {
-            if draw.lod_offsets_at(lod, column, row, st)[0] == 1 {
+            if draw.lod_selection_at(lod, column, row, st).0[0] == 1 {
                 let texel = sample(next, 1)?;
                 return Ok((texel, texel));
             }
@@ -853,6 +919,55 @@ impl TexrectSampling {
             }
         }
         Ok((sample(base, 0)?, sample(next, 1)?))
+    }
+
+    #[inline]
+    pub(in crate::targets) fn sample_pair_with_lod<S: crate::TmemByteSource + ?Sized>(
+        self,
+        draw: TexrectDraw,
+        column: u32,
+        row: u32,
+        [base, next]: [Option<&mut BoundSampler<'_, S>>; 2],
+        copy_index8: bool,
+        convert: [Option<crate::state::CombinerConstantRegisters>; 2],
+        lod_for_fraction: TexrectLod,
+    ) -> Result<([u8; 4], [u8; 4], f32), TexrectExecutionError> {
+        let st = draw.coordinates_at(column, row);
+        let (offsets, frac) = draw.lod_selection_at(lod_for_fraction, column, row, st);
+        let lod_fraction = frac.combiner_input();
+        if base.is_none() && next.is_none() {
+            return Ok(([0; 4], [0; 4], lod_fraction));
+        }
+        let coordinates = PointSampleCoordinates::new(
+            TextureCoordinateS10_5::from_raw(st.0),
+            TextureCoordinateS10_5::from_raw(st.1),
+        );
+        let sample = |binding: Option<&mut BoundSampler<'_, S>>, index: usize| {
+            let Some((sampler, parity)) = binding else {
+                return Ok([0; 4]);
+            };
+            let request = PointSampleRequest::new(coordinates, *parity);
+            let texel = if copy_index8 {
+                sampler.sample_copy_index8(request)
+            } else {
+                sampler.sample(request)
+            }
+            .map_err(|source| TexrectExecutionError::Sample { column, row, source })?;
+            Ok::<_, TexrectExecutionError>(match convert[index] {
+                Some(registers) => registers.convert_texel(texel),
+                None => texel,
+            })
+        };
+        if let Self::VariableDetail { usage, .. } = self {
+            if offsets[0] == 1 {
+                let texel = sample(next, 1)?;
+                return Ok((texel, texel, lod_fraction));
+            }
+            if !usage.needs_tile1() {
+                return Ok((sample(base, 0)?, [0; 4], lod_fraction));
+            }
+        }
+        Ok((sample(base, 0)?, sample(next, 1)?, lod_fraction))
     }
 }
 
@@ -874,7 +989,7 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
     prepared_sampler: Option<(PreparedTextureSampler, TmemFirstRowParity)>,
     prepared_sampler1: Option<(PreparedTextureSampler, TmemFirstRowParity)>,
     tmem: &S,
-    prepared_combiner: Option<PreparedCombiner>,
+    combiner: Option<TexrectCombiner>,
     copy_index8: bool,
     noise: Option<crate::targets::fragment::FragmentNoise>,
     prepared_terminal: PreparedFragmentTerminal,
@@ -899,30 +1014,53 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
             .map(|cov| &mut cov[band_row_idx * row_pixels..(band_row_idx + 1) * row_pixels]);
         let screen_y = draw.top() + row;
         for column in clipped.first_column..clipped.column_limit {
-            let (sampled_rgba, sampled_rgba1) = if let Some(specialized) = rank_one {
-                let (s, t) = draw.coordinates_at(column, row);
-                (specialized.sample(tmem, s, t), [0; 4])
-            } else if samples_any_tile {
-                sampling.sample_pair(
-                    draw,
-                    column,
-                    row,
-                    [bound_sampler.as_mut(), bound_sampler1.as_mut()],
-                    copy_index8,
-                    texel_convert,
-                )?
-            } else {
-                ([0; 4], [0; 4])
-            };
             let screen_x = draw.left() + column;
-            let rgba = match prepared_combiner {
-                None => sampled_rgba,
-                Some(combiner) => combiner.combine_rgba8_pair_with_noise(
-                    sampled_rgba,
-                    sampled_rgba1,
-                    [0.0; 4],
-                    noise.map_or(0.0, |noise| noise.unit(screen_x, screen_y)),
-                ),
+            let rgba = match combiner {
+                Some(TexrectCombiner::PerPixelLod(per_pixel)) => {
+                    let (sampled_rgba, sampled_rgba1, lod_frac) = sampling.sample_pair_with_lod(
+                        draw,
+                        column,
+                        row,
+                        [bound_sampler.as_mut(), bound_sampler1.as_mut()],
+                        copy_index8,
+                        texel_convert,
+                        per_pixel.lod,
+                    )?;
+                    per_pixel.combine_rgba8(
+                        sampled_rgba,
+                        sampled_rgba1,
+                        lod_frac,
+                        noise.map_or(0.0, |noise| noise.unit(screen_x, screen_y)),
+                    )
+                }
+                combiner => {
+                    let (sampled_rgba, sampled_rgba1) = if let Some(specialized) = rank_one {
+                        let (s, t) = draw.coordinates_at(column, row);
+                        (specialized.sample(tmem, s, t), [0; 4])
+                    } else if samples_any_tile {
+                        sampling.sample_pair(
+                            draw,
+                            column,
+                            row,
+                            [bound_sampler.as_mut(), bound_sampler1.as_mut()],
+                            copy_index8,
+                            texel_convert,
+                        )?
+                    } else {
+                        ([0; 4], [0; 4])
+                    };
+                    match combiner {
+                        None => sampled_rgba,
+                        Some(TexrectCombiner::Prepared(prepared)) => prepared
+                            .combine_rgba8_pair_with_noise(
+                                sampled_rgba,
+                                sampled_rgba1,
+                                [0.0; 4],
+                                noise.map_or(0.0, |noise| noise.unit(screen_x, screen_y)),
+                            ),
+                        Some(TexrectCombiner::PerPixelLod(_)) => unreachable!(),
+                    }
+                }
             };
             let pixel_x = screen_x as usize;
             let offset = pixel_x * bytes_per_pixel;
@@ -930,7 +1068,7 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
             if let Some(cov_row) = row_cov.as_deref_mut() {
                 let mem_cov = Coverage::new(cov_row[pixel_x]);
                 let eff_cov = prepared_terminal.pixel_coverage(Coverage::FULL, rgba[3]);
-                if prepared_combiner.is_some() && aa_en && eff_cov.count() == 0 {
+                if combiner.is_some() && aa_en && eff_cov.count() == 0 {
                     continue;
                 }
                 if let Some(d) = depth.as_deref() {
@@ -955,7 +1093,7 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
                 }
             } else {
                 let eff_cov = prepared_terminal.pixel_coverage(Coverage::FULL, rgba[3]);
-                if prepared_combiner.is_some() && aa_en && eff_cov.count() == 0 {
+                if combiner.is_some() && aa_en && eff_cov.count() == 0 {
                     continue;
                 }
                 if let Some(d) = depth.as_deref() {

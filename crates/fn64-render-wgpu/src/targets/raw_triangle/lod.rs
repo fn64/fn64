@@ -512,15 +512,30 @@ impl TexrectLod {
         })
     }
 
+    pub(crate) const fn detail_code(self) -> u32 {
+        match self.mode.detail {
+            TextureDetail::Clamp => 0,
+            TextureDetail::Sharpen => 1,
+            TextureDetail::Detail => 2,
+            TextureDetail::SharpenAndDetail => 3,
+        }
+    }
+
+    pub(crate) const fn min_lod(self) -> u32 {
+        self.min_lod.0 as u32
+    }
+
     /// Adjacent floors of an affine ramp differ by either floor(step)
-    /// or ceil(step). A fixed sampler must cover every combination.
-    pub(crate) fn invariant_offsets(
+    /// or ceil(step). Reports whether tile offsets and (when observed)
+    /// `LOD_FRACTION` stay constant across every rounded step combination.
+    pub(crate) fn invariant_selection(
         self,
         ds: i32,
         dt: i32,
         s_div: u32,
         t_div: u32,
-    ) -> Option<[usize; 2]> {
+        reads_fraction: bool,
+    ) -> (Option<[usize; 2]>, Option<LodFraction>) {
         let steps = |delta: i32, div: u32| {
             let (delta, div) = (i64::from(delta), i64::from(div));
             let low = delta.div_euclid(div) as i32;
@@ -528,18 +543,23 @@ impl TexrectLod {
         };
         let [s0, s1] = steps(ds, s_div);
         let [t0, t1] = steps(dt, t_div);
-        let pair = self.offsets(s0, t0);
-        if self.mode.detail.detail()
-            && ((s1 != s0 && self.offsets(s1, t0) != pair)
-                || (t1 != t0 && self.offsets(s0, t1) != pair)
-                || (s1 != s0 && t1 != t0 && self.offsets(s1, t1) != pair))
-        {
-            return None;
+        let (pair0, frac0) = self.select(s0, t0);
+        let mut same_pair = true;
+        let mut same_frac = true;
+        for (s, t) in [(s1, t0), (s0, t1), (s1, t1)] {
+            if (s, t) != (s0, t0) {
+                let (pair, frac) = self.select(s, t);
+                same_pair &= pair == pair0;
+                same_frac &= frac == frac0;
+            }
         }
-        Some(pair)
+        (
+            same_pair.then_some(pair0),
+            (!reads_fraction || same_frac).then_some(frac0),
+        )
     }
 
-    pub(crate) fn offsets(self, ds: i32, dt: i32) -> [usize; 2] {
+    pub(crate) fn select(self, ds: i32, dt: i32) -> ([usize; 2], LodFraction) {
         // Translating the current pixel to zero and transposing the axes
         // leave compute_lod's maximum signed magnitude unchanged.
         let selection = compute_lod(
@@ -554,7 +574,15 @@ impl TexrectLod {
             },
             self.mode,
         );
-        [selection.tile0.array_index(), selection.tile1.array_index()]
+        (
+            [selection.tile0.array_index(), selection.tile1.array_index()],
+            selection.fraction,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn offsets(self, ds: i32, dt: i32) -> [usize; 2] {
+        self.select(ds, dt).0
     }
 }
 

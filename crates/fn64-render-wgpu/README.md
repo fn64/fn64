@@ -388,7 +388,12 @@ D30, D31).
 
 **Explicit nonclaims:**
 - Tile selection leaves the independent `PRIM_LOD_FRAC` register intact.
-  Rectangle combiners selecting computed `LOD_FRACTION` remain unsupported.
+  Rectangle combiners selecting computed `LOD_FRACTION` evaluate the same
+  level-zero integer LOD stage (constant when invariant across the rectangle,
+  per-pixel on both CPU and GPU compute when fractional steps vary it under
+  sharpen or detail) whenever `G_TL_LOD` is set or a two-cycle combiner reads
+  `LOD_FRACTION`; one-cycle `LOD_FRACTION` reads without `G_TL_LOD` remain
+  refused by name.
 - Neither `fn64-render-wgpu` (MIT RT64 `rt64_color_combiner.h`) nor
   `fn64-render-reference` models the silicon horizontal next-pixel `TEXEL1`
   pipeline prefetch; both sample `tile1` at the current pixel's `(s, t)`.

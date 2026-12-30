@@ -548,6 +548,10 @@ impl Framebuffer {
             }
         };
         let require_texel1 = rect.combiner.mode.uses_texel1(cycle_type);
+        let uses_lod = rect.other_mode.texture_lod()
+            || (cycle_type == CycleType::TwoCycle
+                && rect.combiner.mode.uses_lod_fraction(cycle_type)
+                && texture0.has_lod_snapshot());
         for y in min_y..=max_y {
             if !scissor.line_enabled(y) {
                 continue;
@@ -563,7 +567,7 @@ impl Framebuffer {
                     min_level: rect.combiner.min_lod_level,
                     require_texel1,
                 };
-                let (texel0, texel1, lod_fraction) = if rect.other_mode.texture_lod() {
+                let (texel0, texel1, lod_fraction) = if uses_lod {
                     let pair = texture0.texrect_lod_selection(
                         request,
                         coordinates_at(x + 1, y),

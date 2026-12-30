@@ -3325,3 +3325,168 @@ fn copy_rgba5551_alpha_compare_matches_cpu_and_gpu_compute() {
         gpu.release_surface(gpu_surf).unwrap();
     }
 }
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn gpu_and_cpu_texrect_lod_fraction_parity() {
+    use super::gpu::GpuRdpRasterBackend;
+
+    let (device, queue) = request_host_gpu_device();
+    let mut gpu = GpuRdpRasterBackend::new(device, queue);
+    let mut cpu = CpuRdpRasterBackend::new();
+    let key = test_key(32, 16, ColorTargetFormat::Rgba16);
+
+    let (tmem, tile0) = make_rgba16_tmem_snapshot(8, 8, 1);
+    let (_, tile1) = make_rgba16_tmem_snapshot(8, 8, 2);
+
+    let pack_combine = |rgb0: [u32; 4], alpha0: [u32; 4], rgb1: [u32; 4], alpha1: [u32; 4]| {
+        let w0 = (0x3cu32 << 24)
+            | ((rgb0[0] & 0x0f) << 20)
+            | ((rgb0[2] & 0x1f) << 15)
+            | ((alpha0[0] & 0x07) << 12)
+            | ((alpha0[2] & 0x07) << 9)
+            | ((rgb1[0] & 0x0f) << 5)
+            | (rgb1[2] & 0x1f);
+        let w1 = ((rgb0[1] & 0x0f) << 28)
+            | ((rgb1[1] & 0x0f) << 24)
+            | ((alpha1[0] & 0x07) << 21)
+            | ((alpha1[2] & 0x07) << 18)
+            | ((rgb0[3] & 0x07) << 15)
+            | ((alpha0[1] & 0x07) << 12)
+            | ((alpha0[3] & 0x07) << 9)
+            | ((rgb1[3] & 0x07) << 6)
+            | ((alpha1[1] & 0x07) << 3)
+            | (alpha1[3] & 0x07);
+        CombineParams::from_wire(w0, w1)
+    };
+
+    // 1. Constant LOD_FRACTION: TwoCycle + G_TL_LOD + Clamp trilinear combiner
+    //    (TEXEL1 - TEXEL0) * LOD_FRACTION + TEXEL0, then (PRIM - ENV) * COMBINED + ENV.
+    let trilinear_clamp = RdpTexRectOp::try_new(
+        OtherMode::from_wire((1 << 20) | (1 << 16) | (3 << 6) | (3 << 4), 2 << 8),
+        TexrectDraw::try_from_planned_wire(
+            RectViewportPixels { left: 0, top: 0, right: 16, bottom: 8 },
+            0, 0, 1024, 1024, false, false, 0, 0,
+        )
+        .unwrap(),
+        crate::targets::TexrectTileBindings::new(Some(tile0), Some(tile1)),
+        tmem.clone(),
+        TextureLutMode::Disabled,
+        TexrectShading::new(
+            pack_combine([2, 1, 13, 1], [2, 1, 0, 1], [3, 5, 0, 5], [7, 7, 7, 0]),
+            Color4::from_wire(0x2040_60ff),
+            PrimColor::from_wire(0, 0xe0d0_c0ff),
+        ),
+        TexrectBlendRegisters::default(),
+        Some(full_scissor(32, 16)),
+    )
+    .unwrap();
+
+    // 2. Per-pixel fractional Sharpen LOD_FRACTION on GPU compute:
+    //    (TEXEL0 - ENV) * LOD_FRACTION + PRIM, dsdx = 500, min_lod = 10, unflipped & flipped.
+    let sharpen_combine = pack_combine([1, 5, 13, 3], [7, 7, 7, 1], [15, 15, 31, 0], [7, 7, 7, 0]);
+    let sharpen_frac = RdpTexRectOp::try_new(
+        OtherMode::from_wire((1 << 20) | (1 << 16) | (1 << 17) | (3 << 6) | (3 << 4), 2 << 8),
+        TexrectDraw::try_from_planned_wire(
+            RectViewportPixels { left: 16, top: 0, right: 32, bottom: 8 },
+            0, 0, 500, 0, false, false, 0, 0,
+        )
+        .unwrap(),
+        crate::targets::TexrectTileBindings::single(tile0),
+        tmem.clone(),
+        TextureLutMode::Disabled,
+        TexrectShading::new(
+            sharpen_combine,
+            Color4::from_wire(0x6080_40ff),
+            PrimColor::from_wire(10 << 8, 0xc090_b0ff),
+        ),
+        TexrectBlendRegisters::default(),
+        Some(full_scissor(32, 16)),
+    )
+    .unwrap();
+
+    // 3. Per-pixel fractional Detail LOD_FRACTION on GPU compute with invariant
+    //    tile selection (dsdx = 1500 stays >= 32, so tile0 = tile1 = successor)
+    //    and flipped axes, plus Alpha C threshold compare.
+    let detail_frac_flipped = RdpTexRectOp::try_new(
+        OtherMode::from_wire((1 << 20) | (1 << 16) | (2 << 17) | (3 << 6) | (3 << 4), (2 << 8) | 1),
+        TexrectDraw::try_from_planned_wire(
+            RectViewportPixels { left: 0, top: 8, right: 16, bottom: 16 },
+            0, 0, 1500, 0, false, true, 0, 0,
+        )
+        .unwrap(),
+        crate::targets::TexrectTileBindings::new(Some(tile1), Some(tile0)),
+        tmem.clone(),
+        TextureLutMode::Disabled,
+        TexrectShading::new(
+            pack_combine([1, 5, 13, 5], [3, 5, 0, 5], [15, 15, 31, 0], [7, 7, 7, 0]),
+            Color4::from_wire(0x2040_6000),
+            PrimColor::from_wire(0, 0xf8f8_f8ff),
+        ),
+        TexrectBlendRegisters::new(Color4::from_wire(0x0000_0080), Color4::from_wire(0)),
+        Some(full_scissor(32, 16)),
+    )
+    .unwrap();
+
+    // 4. TwoCycle + G_TL_TILE single-tile reading LOD_FRACTION on GPU compute.
+    let two_cycle_tile_lod = RdpTexRectOp::try_new(
+        OtherMode::from_wire((1 << 20) | (3 << 6) | (3 << 4), 2 << 8),
+        TexrectDraw::try_from_planned_wire(
+            RectViewportPixels { left: 16, top: 8, right: 32, bottom: 16 },
+            0, 0, 1024, 1024, false, false, 0, 0,
+        )
+        .unwrap(),
+        crate::targets::TexrectTileBindings::single(tile0),
+        tmem,
+        TextureLutMode::Disabled,
+        TexrectShading::new(
+            pack_combine([1, 5, 13, 5], [7, 7, 7, 1], [15, 15, 31, 0], [7, 7, 7, 0]),
+            Color4::from_wire(0x1020_30ff),
+            PrimColor::from_wire(0, 0xffff_ffff),
+        ),
+        TexrectBlendRegisters::default(),
+        Some(full_scissor(32, 16)),
+    )
+    .unwrap();
+
+    let batch = RdpDrawBatch::try_new(
+        key,
+        vec![
+            RdpDrawCommand::TexRect(trilinear_clamp),
+            RdpDrawCommand::TexRect(sharpen_frac),
+            RdpDrawCommand::TexRect(detail_frac_flipped),
+            RdpDrawCommand::TexRect(two_cycle_tile_lod),
+        ],
+    )
+    .unwrap();
+
+    let mut cpu_surf = cpu
+        .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+        .unwrap();
+    let mut gpu_surf = gpu
+        .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+        .unwrap();
+
+    let cf = cpu
+        .submit_batch(&mut cpu_surf, RdpBatchDepthAttachment::None, &batch)
+        .unwrap()
+        .color_fence();
+    let gf = gpu
+        .submit_batch(&mut gpu_surf, RdpBatchDepthAttachment::None, &batch)
+        .unwrap()
+        .color_fence();
+    let cpu_rb = cpu.readback_surface(&cpu_surf, cf).unwrap();
+    let gpu_rb = gpu.readback_surface(&gpu_surf, gf).unwrap();
+    assert_eq!(gpu_rb.bytes, cpu_rb.bytes);
+    assert_eq!(gpu_rb.coverage.cells(), cpu_rb.coverage.cells());
+    // Confirm the sharpen fractional region actually varies across pixels.
+    let mut distinct = std::collections::BTreeSet::new();
+    for x in 16..32 {
+        let off = x * 2;
+        distinct.insert([gpu_rb.bytes[off], gpu_rb.bytes[off + 1]]);
+    }
+    assert!(distinct.len() >= 2, "expected fractional sharpen pixels to vary");
+
+    gpu.release_surface(gpu_surf).unwrap();
+    cpu.release_surface(cpu_surf).unwrap();
+}

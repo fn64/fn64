@@ -77,7 +77,7 @@ fn texrect_lod_tracks_fractional_detail_steps_across_wrap_and_origin_offsets() {
                 viewport, start, 0, step, 0, false, flip, 1, 1,
             )
             .unwrap();
-            let (_, sampling) = draw
+            let (_, sampling, _) = draw
                 .active_tiles(
                     TexrectTileBindings::default(),
                     CombinerTileUsage::BothTiles,

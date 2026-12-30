@@ -1,5 +1,6 @@
 use super::*;
-use crate::targets::raw_triangle::lod::TexrectLod;
+use crate::targets::fragment::CombinerProgramCycles;
+use crate::targets::raw_triangle::lod::{uses_lod, LodFraction, TexrectLod};
 use crate::CycleType;
 
 /// The already-decoded S10.5 texture-coordinate endpoints and pixel extent
@@ -35,6 +36,17 @@ pub(in crate::targets) enum TexrectSampling {
         lod: TexrectLod,
         usage: CombinerTileUsage,
     },
+}
+
+/// How a `TextureRectangle` supplies `LOD_FRACTION` to the color combiner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::targets) enum TexrectLodFraction {
+    /// Combiner does not read `LOD_FRACTION`, or the LOD stage produces one
+    /// constant fraction across every pixel of the rectangle.
+    Constant(f32),
+    /// Fractional S/T steps under sharpen or detail vary `LOD_FRACTION`
+    /// between adjacent pixels.
+    PerPixel(TexrectLod),
 }
 
 impl TexrectDraw {
@@ -257,13 +269,13 @@ impl TexrectDraw {
         }
     }
 
-    pub(super) fn lod_offsets_at(
+    pub(in crate::targets) fn lod_selection_at(
         self,
         lod: TexrectLod,
         column: u32,
         row: u32,
         (s, t): (i16, i16),
-    ) -> [usize; 2] {
+    ) -> ([usize; 2], LodFraction) {
         let dx = self.coordinates_at(column + 1, row);
         let dy = self.coordinates_at(column, row + 1);
         let (next_s, next_t) = if self.flipped_axes {
@@ -272,10 +284,21 @@ impl TexrectDraw {
             (dx.0, dy.1)
         };
         // Recover signed steps across the modular S10.5 register boundary.
-        lod.offsets(
+        lod.select(
             i32::from(next_s.wrapping_sub(s)),
             i32::from(next_t.wrapping_sub(t)),
         )
+    }
+
+    #[cfg(test)]
+    pub(super) fn lod_offsets_at(
+        self,
+        lod: TexrectLod,
+        column: u32,
+        row: u32,
+        st: (i16, i16),
+    ) -> [usize; 2] {
+        self.lod_selection_at(lod, column, row, st).0
     }
 
     pub(in crate::targets) fn active_tiles(
@@ -284,19 +307,36 @@ impl TexrectDraw {
         usage: CombinerTileUsage,
         mode: OtherMode,
         shading: TexrectShading,
-    ) -> Result<(TexrectTileBindings, TexrectSampling), TexrectExecutionError> {
-        let (offsets, sampling) = if mode.texture_lod()
-            && mode.cycle_type() != CycleType::Copy
-            && usage.needs_any()
-        {
-            let lod = TexrectLod::try_new(mode, shading.prim_lod())?;
-            let (_, _, ds, dt, s_div, t_div, _) = self.gpu_step_params();
-            match lod.invariant_offsets(ds, dt, s_div, t_div) {
-                Some(pair) => (pair, TexrectSampling::Fixed),
-                None => ([0, 1], TexrectSampling::VariableDetail { lod, usage }),
+    ) -> Result<(TexrectTileBindings, TexrectSampling, TexrectLodFraction), TexrectExecutionError> {
+        let (offsets, sampling, lod_fraction) = match CombinerProgramCycles::from_cycle_type(mode.cycle_type()) {
+            Some(cycles) => {
+                let reads_fraction = shading.reads_lod_fraction(cycles);
+                if uses_lod(mode, shading, cycles) && (usage.needs_any() || reads_fraction) {
+                    let lod = TexrectLod::try_new(mode, shading.prim_lod())?;
+                    let (_, _, ds, dt, s_div, t_div, _) = self.gpu_step_params();
+                    let (invariant_offsets, invariant_fraction) =
+                        lod.invariant_selection(ds, dt, s_div, t_div, reads_fraction);
+                    let (offsets, sampling) = if usage.needs_any() {
+                        match invariant_offsets {
+                            Some(pair) => (pair, TexrectSampling::Fixed),
+                            None => ([0, 1], TexrectSampling::VariableDetail { lod, usage }),
+                        }
+                    } else {
+                        ([0, 1], TexrectSampling::Fixed)
+                    };
+                    let lod_fraction = if !reads_fraction {
+                        TexrectLodFraction::Constant(0.0)
+                    } else if let Some(frac) = invariant_fraction {
+                        TexrectLodFraction::Constant(frac.combiner_input())
+                    } else {
+                        TexrectLodFraction::PerPixel(lod)
+                    };
+                    (offsets, sampling, lod_fraction)
+                } else {
+                    ([0, 1], TexrectSampling::Fixed, TexrectLodFraction::Constant(0.0))
+                }
             }
-        } else {
-            ([0, 1], TexrectSampling::Fixed)
+            None => ([0, 1], TexrectSampling::Fixed, TexrectLodFraction::Constant(0.0)),
         };
         let candidates = [tiles.tile0, tiles.tile1];
         let bind = |slot: usize| candidates[slot].unwrap_or_else(TexrectTileBinding::power_on);
@@ -304,7 +344,7 @@ impl TexrectDraw {
             usage.needs_tile0().then(|| bind(offsets[0])),
             (usage.needs_tile1() || sampling != TexrectSampling::Fixed).then(|| bind(offsets[1])),
         );
-        Ok((active, sampling))
+        Ok((active, sampling, lod_fraction))
     }
 
     /// Integer stepping parameters `(s_start, t_start, s_delta, t_delta, s_div, t_div, flipped_axes)`

@@ -65,8 +65,10 @@
 //! use the adjacent tile on `G_TL_TILE` draws. With `G_TL_LOD` the
 //! integer LOD stage in `raw_triangle::lod` selects the tile pair with
 //! maximum level zero. Detail can switch TEXEL0 between adjacent pixels.
-//! `PRIM_LOD_FRAC` remains a separate register input. Rectangle programs
-//! reading the computed `LOD_FRACTION` are still refused by name.
+//! `PRIM_LOD_FRAC` remains a separate register input. Computed
+//! `LOD_FRACTION` uses the same level-zero integer LOD stage whenever
+//! `G_TL_LOD` is set or a two-cycle combiner reads `LOD_FRACTION`; one-cycle
+//! reads without `G_TL_LOD` stay refused by name.
 //! `Combined` is admitted in exactly one place, a two-cycle program's
 //! second slice, where a first-cycle result exists for it to read.
 //!
@@ -233,8 +235,9 @@ pub(crate) use execute::{
     execute_texture_rectangle_with_depth, prepare_texrect_strip, texrect_timing_census_enabled,
     PreparedRectDepthConfig, PreparedTexrectStrip,
 };
+pub(in crate::targets) use execute::TexrectPerPixelLodCombiner;
 pub(crate) use geometry::clip_texrect_extent_for_cycle;
-pub(super) use geometry::TexrectSampling;
+pub(in crate::targets) use geometry::{TexrectLodFraction, TexrectSampling};
 #[cfg(test)]
 pub(crate) use geometry::clip_texrect_pixel_bounds;
 pub(crate) use geometry::{clip_texrect_pixel_bounds_for_cycle, ClippedPixelBounds};

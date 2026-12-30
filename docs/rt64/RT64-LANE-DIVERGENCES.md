@@ -504,8 +504,11 @@ and the tile's format/size/TLUT codes, so the shape is measured at the abort.
   compares resident bytes and guest copyback with the reference lane for
   both cycles, flipped axes, point and bilinear filtering, odd row parity,
   tile 7 to 0 wraparound and fractional detail LOD.
-- **Explicit nonclaims:** Rectangle `LOD_FRACTION` remains unsupported on
-  wgpu. Neither
+- **Explicit nonclaims:** Rectangle `LOD_FRACTION` is now supported on both
+  wgpu CPU and GPU compute whenever `G_TL_LOD` is set or a two-cycle combiner
+  reads `LOD_FRACTION`, matching `fn64-render-reference` at level zero
+  (paraLLEl-RDP `compute_lod_2cycle`); one-cycle `LOD_FRACTION` reads without
+  `G_TL_LOD` stay refused by name. Neither
   `fn64-render-wgpu` (MIT RT64 `rt64_color_combiner.h`) nor
   `fn64-render-reference` models the silicon horizontal next-pixel `TEXEL1`
   pipeline prefetch; both sample `tile1` at the current pixel's `(s, t)`. In
@@ -1006,8 +1009,14 @@ unreachable today or blocked behind another row.
   **Later: `Noise` admitted** for every primitive. It reads a per-fragment
   `FragmentNoise` byte (a position hash seeded per draw), not a zeroed
   field; the reference's sequential `NoiseState` gives different bytes, and
-  both are policies (docs/HARDWARE-AMBIGUITY.md entry 11). Only
-  `LodFraction` outside a per-pixel LOD stage stays refused.
+  both are policies (docs/HARDWARE-AMBIGUITY.md entry 11).
+
+  **Later: `LOD_FRACTION` admitted on texture rectangles** whenever the RDP
+  LOD stage runs (`G_TL_LOD`, or a two-cycle combiner reading `LOD_FRACTION`),
+  evaluating the level-zero integer LOD formula (MIT paraLLEl-RDP
+  `compute_lod_2cycle`) across CPU and GPU compute paths and matching
+  `fn64-render-reference`. One-cycle `LOD_FRACTION` reads without `G_TL_LOD`
+  stay refused by name on both triangles and texture rectangles.
 
   Note for future rows: the pre-existing exhaustive sweep derived its
   expectation from `ADMITTED_COLOR_INPUTS` itself, so it could not fail

@@ -352,3 +352,60 @@ fn the_x_neighbour_follows_the_span_walk_direction() {
     let coordinates = lod_texel_coordinates(stw, &planes, SpanStep::Rightward, TexelDivide::Affine);
     assert_eq!(coordinates.st_dy, [11, 0]);
 }
+
+#[test]
+fn texrect_lod_select_and_invariant_selection_match_compute_lod() {
+    let make = |tex_lod: bool, detail: u32, min_lod: u8| {
+        TexrectLod::try_new(
+            OtherMode::from_wire((u32::from(tex_lod) << 16) | (detail << 17), 0),
+            PrimLod::from_wire(u32::from(min_lod) << 8),
+        )
+        .unwrap()
+    };
+
+    // Clamp at level zero is always distant (0xff), even under fractional steps.
+    let clamp_lod = make(true, 0, 12);
+    assert_eq!(
+        clamp_lod.invariant_selection(1023, 500, 32, 32, true),
+        (Some([0, 0]), Some(LodFraction(0xff)))
+    );
+    let clamp_tile = make(false, 0, 0);
+    assert_eq!(
+        clamp_tile.invariant_selection(1023, 500, 32, 32, true),
+        (Some([0, 1]), Some(LodFraction(0xff)))
+    );
+
+    // Sharpen keeps tile offsets [0, 0] under G_TL_LOD, produces negative
+    // fraction under magnification, and varies fraction under fractional steps.
+    let sharpen = make(true, 1, 10);
+    assert_eq!(sharpen.select(16, 0), ([0, 0], LodFraction((16 << 3) - 256)));
+    assert_eq!(sharpen.select(4, 0), ([0, 0], LodFraction((10 << 3) - 256)));
+    assert_eq!(sharpen.select(48, 0), ([0, 0], LodFraction(0x80)));
+    assert_eq!(
+        sharpen.invariant_selection(512, 0, 32, 32, true),
+        (Some([0, 0]), Some(LodFraction(-128)))
+    );
+    assert_eq!(
+        sharpen.invariant_selection(500, 0, 32, 32, true),
+        (Some([0, 0]), None)
+    );
+    assert_eq!(
+        sharpen.invariant_selection(500, 0, 32, 32, false),
+        (Some([0, 0]), Some(LodFraction((15 << 3) - 256)))
+    );
+
+    // Detail switches tiles across the magnification boundary and varies
+    // fraction across fractional steps even when offsets stay fixed.
+    let detail = make(true, 2, 8);
+    assert_eq!(detail.select(16, 0), ([0, 1], LodFraction(16 << 3)));
+    assert_eq!(detail.select(4, 0), ([0, 1], LodFraction(8 << 3)));
+    assert_eq!(detail.select(48, 0), ([1, 1], LodFraction(0x80)));
+    assert_eq!(
+        detail.invariant_selection(1023, 0, 32, 32, true),
+        (None, None)
+    );
+    assert_eq!(
+        detail.invariant_selection(1500, 0, 32, 32, true),
+        (Some([1, 1]), None)
+    );
+}
