@@ -164,6 +164,16 @@ pub struct ArtManifest {
     source_sha256: Option<String>,
 }
 
+fn deserialize_optional_year<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u16>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|&y| y > 0))
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ArtManifestEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -177,7 +187,11 @@ pub struct ArtManifestEntry {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub genre: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_year",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub year: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub developer: Option<String>,
@@ -1255,5 +1269,20 @@ mod tests {
             rt_exact.summary.as_deref(),
             Some("High-speed alpine kart racing with four-player split-screen circuits.")
         );
+    }
+
+    #[test]
+    fn art_manifest_ignores_malformed_or_out_of_range_year_values() {
+        let data = json!({
+            "version": 1,
+            "entries": [
+                { "code": "AAA1", "title": "StrYear", "year": "1998", "boxart_url": "https://example.invalid/1.png" },
+                { "code": "AAA2", "title": "FltYear", "year": 1998.5, "boxart_url": "https://example.invalid/2.png" },
+                { "code": "AAA3", "title": "BigYear", "year": 99999, "boxart_url": "https://example.invalid/3.png" },
+                { "code": "AAA4", "title": "ZeroYear", "year": 0, "boxart_url": "https://example.invalid/4.png" }
+            ]
+        });
+        let manifest = ArtManifest::parse(data.to_string().as_bytes()).unwrap();
+        assert!(manifest.entries.iter().all(|e| e.year.is_none()));
     }
 }

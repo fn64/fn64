@@ -264,12 +264,12 @@ pub fn remove_added(paths: &ProfilePaths, target: &Path) -> std::io::Result<()> 
     save_list(&file, &added)
 }
 
-/// List user-chosen folders saved in `added-roms.json` (plus profile `roms/`).
-#[allow(dead_code)]
+/// List user-chosen folders saved in `added-roms.json`, including currently
+/// unmounted or missing folder entries so players can remove them cleanly.
 pub fn user_added_folders(paths: &ProfilePaths) -> Vec<PathBuf> {
     load_list(&added_file(paths))
         .into_iter()
-        .filter(|path| path.is_dir())
+        .filter(|path| path.is_dir() || (!path.is_file() && !is_rom(path)))
         .collect()
 }
 
@@ -1751,7 +1751,11 @@ mod tests {
         assert!(!snap.indexing);
         assert_eq!(snap.shelf.len(), 2);
 
-        // Removing a folder cleanly updates added-roms.json.
+        // Removing a folder cleanly updates added-roms.json, and unmounted folders stay removable.
+        let unmounted = folder.path().join("disconnected-drive");
+        add(&paths, std::slice::from_ref(&unmounted)).unwrap();
+        assert!(user_added_folders(&paths).contains(&unmounted));
+        remove_added(&paths, &unmounted).unwrap();
         remove_added(&paths, folder.path()).unwrap();
         assert!(user_added_folders(&paths).is_empty());
     }

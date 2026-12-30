@@ -2917,7 +2917,7 @@ mod tests {
 
         let players = [UserProfile {
             id: "default".into(),
-            name: "Jeremy".into(),
+            name: "Player".into(),
             avatar: ProfileAvatar::BuiltIn {
                 icon: BuiltInAvatar::ControllerPort,
             },

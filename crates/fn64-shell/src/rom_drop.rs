@@ -749,6 +749,7 @@ struct RomDropApp {
     couch: CouchUi,
     shelf: Vec<ShelfRom>,
     shelf_ids: Vec<String>,
+    user_added_folders: Vec<String>,
     continue_game_id: Option<String>,
     ftue_visible: bool,
     ftue_completed: bool,
@@ -1004,6 +1005,10 @@ impl RomDropApp {
     fn refresh_shelf(&mut self) {
         self.art_generation = self.art_generation.wrapping_add(1);
         self.last_index_signature = crate::rom_shelf::shallow_folder_signature(&self.paths);
+        self.user_added_folders = crate::rom_shelf::user_added_folders(&self.paths)
+            .into_iter()
+            .map(|p| p.display().to_string())
+            .collect();
         self.shelf = crate::rom_shelf::discover(&self.paths);
         self.shelf_ids = shelf_ids(&self.shelf);
         self.select_pending_installed_game();
@@ -2821,11 +2826,11 @@ impl RomDropApp {
             }
         });
         let default_roms_dir = self.paths.roms_dir().display().to_string();
-        let added_folder_strings: Vec<String> = crate::rom_shelf::user_added_folders(&self.paths)
-            .into_iter()
-            .map(|p| p.display().to_string())
+        let added_folder_refs: Vec<&str> = self
+            .user_added_folders
+            .iter()
+            .map(String::as_str)
             .collect();
-        let added_folder_refs: Vec<&str> = added_folder_strings.iter().map(String::as_str).collect();
         let home_settings_ui = Some(HomeSettingsUi {
             aspect: match self.video_config.effective_widescreen_mode() {
                 crate::video_config::WidescreenMode::Wide16x9 => GameAspect::Wide16x9,
@@ -4021,6 +4026,7 @@ pub fn run(
         couch,
         shelf: Vec::new(),
         shelf_ids: Vec::new(),
+        user_added_folders: Vec::new(),
         continue_game_id: None,
         ftue_visible: false,
         ftue_completed: onboarding.ftue_completed,
