@@ -174,6 +174,9 @@ pub fn draw(
                                 .color(TEXT_SECONDARY),
                             );
                             let load = primary_button(ui, "Load Catalog");
+                            if load.gained_focus() {
+                                load.scroll_to_me(None);
+                            }
                             zone.register(load.id);
                             if load.clicked() {
                                 commands.push(CouchCommand::RefreshFreeGames);
@@ -189,6 +192,9 @@ pub fn draw(
                                 );
                             });
                             let cancel = secondary_button(ui, "Cancel");
+                            if cancel.gained_focus() {
+                                cancel.scroll_to_me(None);
+                            }
                             zone.register(cancel.id);
                             if cancel.clicked() {
                                 commands.push(CouchCommand::CancelFreeGame);
@@ -201,6 +207,9 @@ pub fn draw(
                                     .color(ALERT),
                             );
                             let retry = primary_button(ui, "Retry");
+                            if retry.gained_focus() {
+                                retry.scroll_to_me(None);
+                            }
                             zone.register(retry.id);
                             if retry.clicked() {
                                 commands.push(CouchCommand::RefreshFreeGames);
@@ -256,6 +265,7 @@ fn draw_card(
 ) {
     let another_busy = busy_id.is_some_and(|busy| busy != item.id);
     let inner_w = (width - 28.0).max(160.0);
+    ui.push_id(item.id, |ui| {
     ui.vertical(|ui| {
         ui.set_width(width);
         egui::Frame::new()
@@ -311,6 +321,9 @@ fn draw_card(
                         let install = ui
                             .add_enabled_ui(!another_busy, |ui| primary_button(ui, "Install"))
                             .inner;
+                        if install.gained_focus() {
+                            install.scroll_to_me(None);
+                        }
                         zone.register_enabled(install.id, !another_busy);
                         if install.clicked() {
                             commands.push(CouchCommand::InstallFreeGame {
@@ -352,6 +365,9 @@ fn draw_card(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     let cancel = secondary_button(ui, "Cancel");
+                                    if cancel.gained_focus() {
+                                        cancel.scroll_to_me(None);
+                                    }
                                     zone.register(cancel.id);
                                     if cancel.clicked() {
                                         commands.push(CouchCommand::CancelFreeGame);
@@ -372,6 +388,9 @@ fn draw_card(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     let cancel = secondary_button(ui, "Cancel");
+                                    if cancel.gained_focus() {
+                                        cancel.scroll_to_me(None);
+                                    }
                                     zone.register(cancel.id);
                                     if cancel.clicked() {
                                         commands.push(CouchCommand::CancelFreeGame);
@@ -392,6 +411,9 @@ fn draw_card(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     let play = primary_button(ui, "Play");
+                                    if play.gained_focus() {
+                                        play.scroll_to_me(None);
+                                    }
                                     zone.register(play.id);
                                     if play.clicked() {
                                         commands.push(CouchCommand::CloseFreeGames);
@@ -415,6 +437,9 @@ fn draw_card(
                         let retry = ui
                             .add_enabled_ui(!another_busy, |ui| secondary_button(ui, "Retry"))
                             .inner;
+                        if retry.gained_focus() {
+                            retry.scroll_to_me(None);
+                        }
                         zone.register_enabled(retry.id, !another_busy);
                         if retry.clicked() {
                             commands.push(CouchCommand::InstallFreeGame {
@@ -424,6 +449,7 @@ fn draw_card(
                     }
                 }
             });
+    });
     });
 }
 
@@ -626,5 +652,119 @@ mod tests {
         let retry_pos = find_label(&out, "Retry").unwrap();
         let (_, cmds, _) = run_modal(&ctx, &snap, &hb_err, &mut state, click_events(retry_pos));
         assert_eq!(cmds, [CouchCommand::RefreshFreeGames]);
+    }
+
+    #[test]
+    fn sixteen_item_catalog_scrolls_focused_card_into_visible_modal_viewport() {
+        let ctx = egui::Context::default();
+        apply_couch_theme(&ctx);
+        let mut state = FreeGamesModalState::default();
+        let snap = CouchHomeSnapshot::default();
+
+        let owned: Vec<(String, String, String)> = (1..=16)
+            .map(|i| {
+                (
+                    format!("game-{i:02}"),
+                    format!("Showcase Game {i:02}"),
+                    format!("Curated open-source showcase entry number {i:02}."),
+                )
+            })
+            .collect();
+        let entries: Vec<HomebrewGameItem<'_>> = owned
+            .iter()
+            .map(|(id, title, summary)| HomebrewGameItem {
+                id: id.as_str(),
+                title: title.as_str(),
+                author: "author",
+                genre: "Action",
+                license: "MIT",
+                summary: Some(summary.as_str()),
+                size_bytes: 1024 * 1024,
+                format: "z64",
+                status: HomebrewInstallStatus::Available,
+            })
+            .collect();
+        let hb = HomebrewShelfUi {
+            open: true,
+            catalog: HomebrewCatalogState::Ready,
+            entries: &entries,
+            busy_id: None,
+            notice: None,
+        };
+
+        // Modal rect matches draw() at 1280x720: center=(640,360), size=(920, 672).
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let modal_rect = Rect::from_center_size(
+            screen.center(),
+            Vec2::new((screen.width() - 48.0).clamp(380.0, 920.0), (screen.height() - 48.0).clamp(360.0, 720.0)),
+        );
+
+        let tab_events = || {
+            vec![
+                egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        let mut sim_time = 0.0f64;
+        let mut step_frame = |events: Vec<egui::Event>| {
+            sim_time += 0.05;
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(sim_time),
+                events,
+                ..Default::default()
+            };
+            raw.viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(1.0);
+            let mut cmds = Vec::new();
+            let mut out = ctx.run_ui(raw, |ui| {
+                draw(ui, &snap, &hb, &mut state, &mut cmds);
+            });
+            out.textures_delta.clear();
+        };
+
+        // Initial settle frames.
+        step_frame(vec![]);
+        step_frame(vec![]);
+
+        // Header has 2 buttons (Close, Refresh) + 16 Install cards (8 rows).
+        let mut distinct_focused = std::collections::HashSet::new();
+        for step in 0..18 {
+            step_frame(tab_events());
+            // Allow `gained_focus() -> scroll_to_me(None)` and smooth ScrollArea
+            // animation (~0.25s) to settle cleanly.
+            for _ in 0..8 {
+                step_frame(vec![]);
+            }
+            let focused_id = ctx
+                .memory(|m| m.focused())
+                .unwrap_or_else(|| panic!("step {step}: expected a focused modal control"));
+            distinct_focused.insert(focused_id);
+            let rect = ctx
+                .read_response(focused_id)
+                .unwrap_or_else(|| panic!("step {step}: missing response rect for focused widget"))
+                .rect;
+            assert!(
+                rect.top() >= modal_rect.top() && rect.bottom() <= modal_rect.bottom(),
+                "step {step}: focused button rect {rect:?} escaped visible modal viewport {modal_rect:?}"
+            );
+        }
+        // All 18 controls (2 header + 16 Install buttons across all 8 rows) were visited.
+        assert_eq!(distinct_focused.len(), 18);
     }
 }

@@ -466,6 +466,41 @@ struct ActiveHomebrewDownload {
     total_bytes: u64,
     verifying: bool,
     cancel: Arc<AtomicBool>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+/// Signal completion on `Drop` so shutdown always unblocks even if a worker
+/// returns early or unwinds.
+struct SignalOnDrop(Option<std::sync::mpsc::Sender<()>>);
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// Bounded shutdown grace wait for cancelled free-game install threads so their
+/// staging files are cleanly unlinked before `process::exit(0)` or relaunch.
+const HOMEBREW_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+
+fn wait_for_draining_downloads(
+    draining: &mut Vec<std::sync::mpsc::Receiver<()>>,
+    grace: Duration,
+) -> usize {
+    let deadline = Instant::now() + grace;
+    let mut completed = 0usize;
+    for rx in draining.drain(..) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                completed += 1;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    completed
 }
 
 enum Wake {
@@ -708,6 +743,7 @@ struct RomDropApp {
     homebrew_catalog_cancel: Option<Arc<AtomicBool>>,
     homebrew_download: Option<ActiveHomebrewDownload>,
     homebrew_download_seq: u64,
+    homebrew_draining: Vec<std::sync::mpsc::Receiver<()>>,
     homebrew_errors: HashMap<String, String>,
     homebrew_notice: Option<String>,
     pending_select_sha: Option<String>,
@@ -1126,6 +1162,7 @@ impl RomDropApp {
         self.homebrew_download_seq = self.homebrew_download_seq.wrapping_add(1);
         let seq = self.homebrew_download_seq;
         let cancel = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
         let total_bytes = entry.bytes;
         self.homebrew_download = Some(ActiveHomebrewDownload {
             seq,
@@ -1134,6 +1171,7 @@ impl RomDropApp {
             total_bytes,
             verifying: false,
             cancel: Arc::clone(&cancel),
+            done: done_rx,
         });
         let roms_dir = self.paths.roms_dir().to_path_buf();
         let proxy_progress = self.proxy.clone();
@@ -1141,6 +1179,7 @@ impl RomDropApp {
         let id_progress = id.clone();
         let id_verify = id.clone();
         self.spawn("fn64-homebrew-install", move || {
+            let _done_guard = SignalOnDrop(Some(done_tx));
             let mut last_reported = 0u64;
             let result = homebrew::install_entry(
                 &entry,
@@ -1174,9 +1213,17 @@ impl RomDropApp {
         });
     }
 
+    fn prune_draining_downloads(&mut self) {
+        self.homebrew_draining.retain(|rx| {
+            matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+        });
+    }
+
     fn cancel_free_game(&mut self) {
+        self.prune_draining_downloads();
         if let Some(active) = self.homebrew_download.take() {
             active.cancel.store(true, Ordering::Relaxed);
+            self.homebrew_draining.push(active.done);
             self.homebrew_download_seq = self.homebrew_download_seq.wrapping_add(1);
             self.homebrew_notice = Some("Download cancelled.".to_owned());
             return;
@@ -1186,6 +1233,22 @@ impl RomDropApp {
             self.homebrew_catalog_seq = self.homebrew_catalog_seq.wrapping_add(1);
             self.homebrew_catalog = HomebrewCatalogStatus::Idle;
         }
+    }
+
+    /// Cancel any active free-game catalog/download and wait up to `grace` for
+    /// in-flight install workers to finish unlinking their staging files before
+    /// process exit or relaunch.
+    fn shutdown_free_game(&mut self, grace: Duration) {
+        if let Some(cancel) = self.homebrew_catalog_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+            self.homebrew_catalog_seq = self.homebrew_catalog_seq.wrapping_add(1);
+        }
+        if let Some(active) = self.homebrew_download.take() {
+            active.cancel.store(true, Ordering::Relaxed);
+            self.homebrew_draining.push(active.done);
+            self.homebrew_download_seq = self.homebrew_download_seq.wrapping_add(1);
+        }
+        let _ = wait_for_draining_downloads(&mut self.homebrew_draining, grace);
     }
 
     fn run_invite_preflight(&mut self, raw_code: String) {
@@ -3348,6 +3411,7 @@ pub fn run(
         homebrew_catalog_cancel: None,
         homebrew_download: None,
         homebrew_download_seq: 0,
+        homebrew_draining: Vec::new(),
         homebrew_errors: HashMap::new(),
         homebrew_notice: None,
         pending_select_sha: None,
@@ -3406,8 +3470,9 @@ pub fn run(
     if let Err(error) = event_loop.run_app(&mut app) {
         app.outcome = Some(Outcome::Failed(format!("event loop error: {error}")));
     }
-    // Cooperatively cancel any in-flight library scan or free-game transfer before closing.
-    app.cancel_free_game();
+    // Cooperatively cancel any in-flight free-game transfer and wait a bounded
+    // grace for its staging file unlink before exiting or relaunching.
+    app.shutdown_free_game(HOMEBREW_SHUTDOWN_GRACE);
     app.indexer.cancel();
     // Leaves the room and stops a running match; `process::exit` would not.
     app.room = None;
@@ -4031,5 +4096,28 @@ mod tests {
         assert_eq!(tracker.active_glyph_set(), InputGlyphSet::ClassicSixButton);
         tracker.sync_p1_family(None);
         assert_eq!(tracker.active_glyph_set(), InputGlyphSet::KeyboardMouse);
+    }
+
+    #[test]
+    fn shutdown_grace_waits_for_draining_homebrew_downloads() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _guard = SignalOnDrop(Some(tx));
+            std::thread::sleep(Duration::from_millis(20));
+        });
+        let mut draining = vec![rx];
+        let done = wait_for_draining_downloads(&mut draining, HOMEBREW_SHUTDOWN_GRACE);
+        worker.join().unwrap();
+        assert_eq!(done, 1);
+        assert!(draining.is_empty());
+
+        // Bounded grace never hangs if a worker does not finish in time.
+        let (_held_tx, stuck_rx) = std::sync::mpsc::channel();
+        let mut draining = vec![stuck_rx];
+        let started = Instant::now();
+        let done = wait_for_draining_downloads(&mut draining, Duration::from_millis(25));
+        assert_eq!(done, 0);
+        assert!(draining.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

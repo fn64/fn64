@@ -34,6 +34,7 @@ pub const MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_CATALOG_ENTRIES: usize = 32;
 pub const CATALOG_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(90);
+pub const STAGING_PREFIX: &str = ".fn64-homebrew-tmp-";
 
 pub const CATALOG_ALLOWED_HOSTS: &[&str] = &["fn64.app"];
 pub const DOWNLOAD_ALLOWED_HOSTS: &[&str] = &[
@@ -368,6 +369,96 @@ fn existing_matches(path: &Path, expected_rom_sha256: &str) -> bool {
         .is_some_and(|fp| fp.sha256 == expected_rom_sha256)
 }
 
+/// Remove any leftover `.fn64-homebrew-tmp-*` staging files left behind in
+/// `roms_dir` by an earlier hard kill or power loss. Never touches real ROMs.
+pub fn sweep_stale_staging_files(roms_dir: &Path) {
+    let Ok(entries) = fs::read_dir(roms_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(STAGING_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_file() {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+struct StreamSink<P> {
+    roms_dir: PathBuf,
+    temp: Option<NamedTempFile>,
+    closed: bool,
+    hasher: Sha256,
+    received: u64,
+    total_hint: u64,
+    on_progress: P,
+}
+
+impl<P: FnMut(u64, u64)> StreamSink<P> {
+    fn new(roms_dir: PathBuf, total_hint: u64, on_progress: P) -> Self {
+        Self {
+            roms_dir,
+            temp: None,
+            closed: false,
+            hasher: Sha256::new(),
+            received: 0,
+            total_hint,
+            on_progress,
+        }
+    }
+
+    fn write_chunk(&mut self, chunk: &[u8], content_len: Option<usize>) -> io::Result<()> {
+        // Close the race where the HTTP worker thread invokes `on_chunk` after
+        // `install_entry` tore down the sink on cancel, timeout, or error:
+        // checking `self.closed` before lazy temp-file creation guarantees no
+        // fresh staging file can ever be created after teardown.
+        if self.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "staging sink closed",
+            ));
+        }
+        if self.temp.is_none() {
+            let file = tempfile::Builder::new()
+                .prefix(STAGING_PREFIX)
+                .tempfile_in(&self.roms_dir)?;
+            self.temp = Some(file);
+        }
+        let file = self
+            .temp
+            .as_mut()
+            .ok_or_else(|| io::Error::other("staging file closed"))?;
+        file.write_all(chunk)?;
+        self.hasher.update(chunk);
+        self.received = self.received.saturating_add(chunk.len() as u64);
+        let total = content_len
+            .map(|len| len as u64)
+            .unwrap_or(self.total_hint)
+            .max(self.received);
+        let received = self.received;
+        (self.on_progress)(received, total);
+        Ok(())
+    }
+
+    fn close_and_drop_temp(&mut self) {
+        self.closed = true;
+        drop(self.temp.take());
+    }
+
+    fn finish(&mut self) -> (Option<NamedTempFile>, u64, String) {
+        self.closed = true;
+        let temp = self.temp.take();
+        let digest = fn64_net::hex(&self.hasher.clone().finalize());
+        (temp, self.received, digest)
+    }
+}
+
 /// Download `entry` over HTTPS, verify exact length and streaming SHA-256 into
 /// a temporary file in `roms_dir`, validate `.z64`/`.zip` ROM integrity, and
 /// atomically move it into `roms_dir` (zero partial files on any failure or cancel).
@@ -406,24 +497,13 @@ where
     }
 
     fs::create_dir_all(roms_dir)?;
+    sweep_stale_staging_files(roms_dir);
 
-    struct StreamSink<P> {
-        roms_dir: PathBuf,
-        temp: Option<NamedTempFile>,
-        hasher: Sha256,
-        received: u64,
-        total_hint: u64,
-        on_progress: P,
-    }
-
-    let sink = Arc::new(Mutex::new(StreamSink {
-        roms_dir: roms_dir.to_path_buf(),
-        temp: None,
-        hasher: Sha256::new(),
-        received: 0,
-        total_hint: entry.bytes,
+    let sink = Arc::new(Mutex::new(StreamSink::new(
+        roms_dir.to_path_buf(),
+        entry.bytes,
         on_progress,
-    }));
+    )));
     let sink_writer = Arc::clone(&sink);
     let max_bytes = (entry.bytes as usize).min(MAX_DOWNLOAD_BYTES);
 
@@ -435,32 +515,17 @@ where
         Arc::clone(&cancel),
         move |chunk, content_len| {
             let mut guard = sink_writer.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.temp.is_none() {
-                guard.temp = Some(NamedTempFile::new_in(&guard.roms_dir)?);
-            }
-            let file = guard
-                .temp
-                .as_mut()
-                .ok_or_else(|| io::Error::other("staging file closed"))?;
-            file.write_all(chunk)?;
-            guard.hasher.update(chunk);
-            guard.received = guard.received.saturating_add(chunk.len() as u64);
-            let total = content_len
-                .map(|len| len as u64)
-                .unwrap_or(guard.total_hint)
-                .max(guard.received);
-            let received = guard.received;
-            (guard.on_progress)(received, total);
-            Ok(())
+            guard.write_chunk(chunk, content_len)
         },
     );
 
     if let Err(err) = stream_res {
         // Close the race where the HTTP worker thread returns `Finished(Err)`
-        // before unwinding `on_chunk`: synchronously unlink any staging file
-        // before returning so callers immediately observe zero partial files.
+        // before unwinding `on_chunk`: mark closed and synchronously unlink
+        // any staging file so late chunks cannot recreate it and callers
+        // immediately observe zero partial files.
         let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
-        drop(guard.temp.take());
+        guard.close_and_drop_temp();
         return Err(match err {
             HttpGetError::Cancelled => HomebrewError::Cancelled,
             other => HomebrewError::Http(other),
@@ -468,20 +533,20 @@ where
     }
     if cancel.load(Ordering::Relaxed) {
         let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
-        drop(guard.temp.take());
+        guard.close_and_drop_temp();
         return Err(HomebrewError::Cancelled);
     }
 
     let (temp, received, wire_digest) = {
         let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(temp) = guard.temp.take() else {
+        let (temp, received, digest) = guard.finish();
+        let Some(temp) = temp else {
             return Err(HomebrewError::LengthMismatch {
                 expected: entry.bytes,
-                actual: guard.received,
+                actual: received,
             });
         };
-        let digest = fn64_net::hex(&guard.hasher.clone().finalize());
-        (temp, guard.received, digest)
+        (temp, received, digest)
     };
 
     if received != entry.bytes {
@@ -1066,5 +1131,69 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, HomebrewError::Http(HttpGetError::Io(_))));
+    }
+
+    #[test]
+    fn stream_sink_refuses_writes_after_close_without_recreating_staging_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let roms_dir = dir.path().join("roms");
+        fs::create_dir_all(&roms_dir).unwrap();
+
+        // 1. Write a chunk (creates staging file with STAGING_PREFIX), close & drop,
+        //    then simulate a late HTTP worker chunk arriving after teardown.
+        let mut sink = StreamSink::new(roms_dir.clone(), 4096, |_, _| {});
+        sink.write_chunk(b"first-chunk", Some(4096)).unwrap();
+        let staged: Vec<_> = fs::read_dir(&roms_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(staged.len(), 1);
+        assert!(staged[0]
+            .file_name()
+            .to_string_lossy()
+            .starts_with(STAGING_PREFIX));
+
+        sink.close_and_drop_temp();
+        assert!(
+            fs::read_dir(&roms_dir).unwrap().next().is_none(),
+            "close_and_drop_temp must immediately unlink staging file"
+        );
+
+        let late_err = sink.write_chunk(b"late-chunk", Some(4096)).unwrap_err();
+        assert_eq!(late_err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(
+            fs::read_dir(&roms_dir).unwrap().next().is_none(),
+            "late chunk after close must never recreate a staging file"
+        );
+
+        // 2. Also guard close-before-first-chunk (lazy creation never fires).
+        let mut empty_sink = StreamSink::new(roms_dir.clone(), 4096, |_, _| {});
+        empty_sink.close_and_drop_temp();
+        let late_err = empty_sink.write_chunk(b"late-chunk", Some(4096)).unwrap_err();
+        assert_eq!(late_err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(fs::read_dir(&roms_dir).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn stale_staging_prefix_files_are_swept_without_touching_roms() {
+        let dir = tempfile::tempdir().unwrap();
+        let roms_dir = dir.path().join("roms");
+        fs::create_dir_all(&roms_dir).unwrap();
+
+        let stale_a = roms_dir.join(format!("{STAGING_PREFIX}abc123"));
+        let stale_b = roms_dir.join(format!("{STAGING_PREFIX}xyz999"));
+        let keep_rom = roms_dir.join("Real Game.z64");
+        let keep_hidden = roms_dir.join(".unrelated-dotfile");
+        fs::write(&stale_a, b"partial-a").unwrap();
+        fs::write(&stale_b, b"partial-b").unwrap();
+        fs::write(&keep_rom, b"real-rom").unwrap();
+        fs::write(&keep_hidden, b"keep-me").unwrap();
+
+        sweep_stale_staging_files(&roms_dir);
+
+        assert!(!stale_a.exists());
+        assert!(!stale_b.exists());
+        assert!(keep_rom.is_file());
+        assert!(keep_hidden.is_file());
     }
 }
