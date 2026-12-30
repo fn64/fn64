@@ -451,8 +451,9 @@ pub use dynamic_store::{
 };
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 pub use fetch::{
-    DynamicMappedBlockRunV1, DynamicMappedBlockViewV1, DynamicMappedErrorV1, DynamicMappedFastRunV1,
-    DynamicMappedRunV1, DynamicMappedUnitCatalogV1, DynamicMappedUnitIdentityV1,
+    DirectChainOutcome, DynamicMappedBlockRunV1, DynamicMappedBlockViewV1, DynamicMappedErrorV1,
+    DynamicMappedFastRunV1, DynamicMappedRunV1, DynamicMappedUnitCatalogV1,
+    DynamicMappedUnitIdentityV1,
 };
 pub use generation::{
     set_backed_generation_activation_observer_v1, ActiveGenerationSegment, BackedExecutableSpanV1,
@@ -478,7 +479,8 @@ pub use rom_image::{
 pub use runtime::CodePageStamp;
 pub use runtime::{
     call_host_or_recompiled, discard_executable_write_boundary,
-    discard_interrupt_window_boundary, guest_write_epoch, request_interrupt_window_boundary,
+    discard_interrupt_window_boundary, external_rdram_writer_epoch, guest_write_epoch,
+    request_interrupt_window_boundary,
     set_held_thread_switch,
     set_exception_return_observer, set_rcp_interrupt_line, take_interrupt_window_boundary,
     ExceptionReturnObserver, HeldThreadSwitch, RcpInterruptLine,
@@ -489,7 +491,8 @@ pub use runtime::{
     notify_rsp_execution_or_hle_writeback, notify_si_dma_write, notify_sp_dma_write, pause_self,
     resolve_banked_function, resolve_host_function, round_ties_even_f32, round_ties_even_f64,
     set_function_entry_observer, set_guest_write_boundary_observer, set_host_lookup,
-    set_host_pause, set_host_section_resident, set_mmio_hooks, set_read_observer,
+    set_host_pause, set_host_section_resident, set_mmio_hooks, set_mmio_hooks_self_reporting,
+    set_read_observer,
     charge_cpu_stall_cycles, charge_mmio_stall_cycles, mmio_stall_cycles, take_mmio_stall_cycles,
     mmio_elapsed_cycles, with_mmio_turn, without_mmio_stall_charges,
     set_unsupported_observer, set_write_observer, storage_holds_words, take_executable_write_boundary, trap_unsupported,

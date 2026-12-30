@@ -191,6 +191,7 @@ struct HostHookCells {
     mmio_read: std::cell::Cell<Option<MmioRead>>,
     mi_repeat: std::cell::Cell<Option<MiRepeat>>,
     mmio_write: std::cell::Cell<Option<MmioWrite>>,
+    mmio_hooks_self_reporting: std::cell::Cell<bool>,
     rcp_interrupt_line: std::cell::Cell<Option<RcpInterruptLine>>,
     held_thread_switch: std::cell::Cell<Option<HeldThreadSwitch>>,
     unsupported_observer: std::cell::Cell<Option<UnsupportedObserver>>,
@@ -208,6 +209,7 @@ impl HostHookCells {
             mmio_read: std::cell::Cell::new(None),
             mi_repeat: std::cell::Cell::new(None),
             mmio_write: std::cell::Cell::new(None),
+            mmio_hooks_self_reporting: std::cell::Cell::new(false),
             rcp_interrupt_line: std::cell::Cell::new(None),
             held_thread_switch: std::cell::Cell::new(None),
             unsupported_observer: std::cell::Cell::new(None),
@@ -269,6 +271,8 @@ static HOST_SECTION_RESIDENT: HostHookCell<Option<HostSectionResident>> =
 static MMIO_READ: HostHookCell<Option<MmioRead>> = HostHookCell(|h| &h.mmio_read);
 static MI_REPEAT: HostHookCell<Option<MiRepeat>> = HostHookCell(|h| &h.mi_repeat);
 static MMIO_WRITE: HostHookCell<Option<MmioWrite>> = HostHookCell(|h| &h.mmio_write);
+static MMIO_HOOKS_SELF_REPORTING: HostHookCell<bool> =
+    HostHookCell(|h| &h.mmio_hooks_self_reporting);
 static RCP_INTERRUPT_LINE: HostHookCell<Option<RcpInterruptLine>> =
     HostHookCell(|h| &h.rcp_interrupt_line);
 static HELD_THREAD_SWITCH: HostHookCell<Option<HeldThreadSwitch>> =
@@ -583,8 +587,8 @@ pub(crate) struct ExecutionState {
     /// charges them once, at the checkpoint, together with MMIO stalls.
     retired_before_turn: std::cell::Cell<u32>,
     retired_in_turn: std::cell::Cell<u32>,
-    stall_cycles: std::cell::Cell<u32>,
-    cpu_stall_cycles: std::cell::Cell<u32>,
+    pub(crate) stall_cycles: std::cell::Cell<u32>,
+    pub(crate) cpu_stall_cycles: std::cell::Cell<u32>,
     /// Pending [`PostInstructionBoundaries`] bits.
     boundaries: std::cell::Cell<u8>,
     native_image_written: std::cell::Cell<bool>,
@@ -830,9 +834,23 @@ pub fn set_mmio_hooks(
         execution.cpu_stall_cycles.set(0);
     });
     crate::cpi::reset_caches();
+    MMIO_HOOKS_SELF_REPORTING.set(false);
     let previous_read = MMIO_READ.with(|slot| slot.replace(read));
     let previous_write = MMIO_WRITE.with(|slot| slot.replace(write));
     (previous_read, previous_write)
+}
+
+/// Like [`set_mmio_hooks`], for a host whose installed read/write callbacks
+/// themselves call [`note_external_rdram_writer`] whenever an MMIO access
+/// actually mutates RDRAM (rather than invalidating all cached dynamic code
+/// pages on every read-only status poll or SP DMEM access).
+pub fn set_mmio_hooks_self_reporting(
+    read: Option<MmioRead>,
+    write: Option<MmioWrite>,
+) -> (Option<MmioRead>, Option<MmioWrite>) {
+    let previous = set_mmio_hooks(read, write);
+    MMIO_HOOKS_SELF_REPORTING.set(true);
+    previous
 }
 
 /// Run one bank or mapped turn with the enclosing dispatch's retired
@@ -858,6 +876,13 @@ pub fn with_mmio_turn<R>(retired: u32, run: impl FnOnce() -> R) -> R {
 #[inline]
 pub(crate) fn mmio_turn_base() -> u32 {
     EXECUTION.with(|execution| execution.retired().0)
+}
+
+/// Update the enclosing turn base without tearing down [`with_mmio_turn`].
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+#[inline]
+pub(crate) fn set_mmio_turn_base(base: u32) {
+    EXECUTION.with(|execution| execution.set_retired((base, 0)));
 }
 
 /// Publish the turn-local offset before the next access. The block clock
@@ -1046,6 +1071,14 @@ pub fn note_external_rdram_writer() {
         let writers = &execution.guest_writes.external_writers;
         writers.set(writers.get() + 1);
     });
+}
+
+/// Monotonic counter bumped whenever an unattributed external writer may have
+/// modified RDRAM. Callers can sample it across a dynamic turn in O(1) to tell
+/// whether an MMIO callback or raw writer ran during the turn.
+#[inline]
+pub fn external_rdram_writer_epoch() -> u64 {
+    EXECUTION.with(|execution| execution.guest_writes.external_writers.get())
 }
 
 /// Global guest-write epoch across all of RDRAM. Advances on every guest write
@@ -1778,7 +1811,9 @@ impl<'a> Rdram<'a> {
         }
         let read = MMIO_READ.with(std::cell::Cell::get)?;
         let word = read(vaddr);
-        note_external_rdram_writer();
+        if !MMIO_HOOKS_SELF_REPORTING.get() {
+            note_external_rdram_writer();
+        }
         word
     }
 
@@ -1827,7 +1862,9 @@ impl<'a> Rdram<'a> {
             return false;
         };
         let consumed = mmio_store_with_rcp_edge(vaddr, || write(vaddr, value));
-        note_external_rdram_writer();
+        if !MMIO_HOOKS_SELF_REPORTING.get() {
+            note_external_rdram_writer();
+        }
         consumed
     }
 
@@ -2936,15 +2973,287 @@ impl<'a> Rdram<'a> {
         }
     }
 
+    #[inline(always)]
+    fn finish_direct_kseg_load(
+        ctx: &RecompContext,
+        vaddr: u64,
+        pa: u32,
+        len: u32,
+        elapsed: Option<u32>,
+    ) {
+        let cached = vaddr & (1 << 29) == 0 && (ctx.cop0_config.raw() & 0b111) != 2;
+        let observer = EXECUTION.with(|execution| {
+            if let Some(elapsed) = elapsed {
+                execution.retired_in_turn.set(elapsed);
+            }
+            if cached {
+                crate::primary_cache::access(
+                    &execution.clock.dcache,
+                    vaddr,
+                    pa,
+                    DataAccessKind::Load,
+                );
+            }
+            execution.read_observer.get()
+        });
+        if let Some(observer) = observer {
+            observer(GuestReadEvent {
+                physical_offset: pa,
+                len,
+            });
+        }
+    }
+
+    #[inline(always)]
+    fn finish_direct_kseg_store(
+        ctx: &RecompContext,
+        vaddr: u64,
+        pa: u32,
+        event: GuestWriteEvent,
+        elapsed: Option<u32>,
+    ) {
+        let cached = vaddr & (1 << 29) == 0 && (ctx.cop0_config.raw() & 0b111) != 2;
+        let (write_observer, boundary_observer) = EXECUTION.with(|execution| {
+            if let Some(elapsed) = elapsed {
+                execution.retired_in_turn.set(elapsed);
+            }
+            let state = &execution.guest_writes;
+            state.mark_single_page(pa);
+            if cached {
+                crate::primary_cache::access(
+                    &execution.clock.dcache,
+                    vaddr,
+                    pa,
+                    DataAccessKind::Store,
+                );
+            }
+            (state.write_observer.get(), state.boundary_observer.get())
+        });
+        if write_observer.is_some() || boundary_observer.is_some() {
+            dispatch_write_observers(write_observer, boundary_observer, event);
+        }
+    }
+
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    #[inline(always)]
+    pub(crate) fn direct_kseg_load_w(
+        &self,
+        ctx: &RecompContext,
+        vaddr: u64,
+        pa: u32,
+        elapsed: u32,
+    ) -> Option<i32> {
+        let p = pa as usize;
+        let bytes = self.mem.get(p..p + 4)?;
+        let word = i32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        Self::finish_direct_kseg_load(ctx, vaddr, pa, 4, Some(elapsed));
+        Some(word)
+    }
+
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    #[inline(always)]
+    pub(crate) fn direct_kseg_load_d(
+        &self,
+        ctx: &RecompContext,
+        vaddr: u64,
+        pa: u32,
+        elapsed: u32,
+    ) -> Option<u64> {
+        let p = pa as usize;
+        let bytes = self.mem.get(p..p + 8)?;
+        let hi = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
+        let lo = u32::from_ne_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as u64;
+        Self::finish_direct_kseg_load(ctx, vaddr, pa, 8, Some(elapsed));
+        Some((hi << 32) | lo)
+    }
+
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    #[inline(always)]
+    pub(crate) fn direct_kseg_load_h(
+        &self,
+        ctx: &RecompContext,
+        vaddr: u64,
+        pa: u32,
+        elapsed: u32,
+    ) -> Option<i16> {
+        let p = (pa as usize) ^ 2;
+        let bytes = self.mem.get(p..p + 2)?;
+        let val = i16::from_ne_bytes([bytes[0], bytes[1]]);
+        Self::finish_direct_kseg_load(ctx, vaddr, pa, 2, Some(elapsed));
+        Some(val)
+    }
+
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    #[inline(always)]
+    pub(crate) fn direct_kseg_load_b(
+        &self,
+        ctx: &RecompContext,
+        vaddr: u64,
+        pa: u32,
+        elapsed: u32,
+    ) -> Option<i8> {
+        let p = (pa as usize) ^ 3;
+        let byte = *self.mem.get(p)? as i8;
+        Self::finish_direct_kseg_load(ctx, vaddr, pa, 1, Some(elapsed));
+        Some(byte)
+    }
+
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    #[inline(always)]
+    pub(crate) fn direct_kseg_store_w(
+        &mut self,
+        ctx: &RecompContext,
+        vaddr: u64,
+        pa: u32,
+        val: u32,
+        elapsed: u32,
+    ) -> bool {
+        let p = pa as usize;
+        if p + 4 > self.mem.len() {
+            return false;
+        }
+        if vaddr & (1 << 29) != 0 {
+            set_mmio_turn_retired(elapsed);
+            if self.repeat_word(vaddr, val) {
+                return true;
+            }
+        }
+        self.mem[p..p + 4].copy_from_slice(&val.to_ne_bytes());
+        watch_guest_store(self.mem, pa, 4, u64::from(val), "store_backed_word");
+        Self::finish_direct_kseg_store(
+            ctx,
+            vaddr,
+            pa,
+            GuestWriteEvent::Range {
+                channel: WriterChannel::CpuInstructionStore,
+                physical_offset: pa,
+                len: 4,
+            },
+            Some(elapsed),
+        );
+        true
+    }
+
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    #[inline(always)]
+    pub(crate) fn direct_kseg_store_d(
+        &mut self,
+        ctx: &RecompContext,
+        vaddr: u64,
+        pa: u32,
+        val: u64,
+        elapsed: u32,
+    ) -> bool {
+        let p = pa as usize;
+        if p + 8 > self.mem.len() {
+            return false;
+        }
+        if vaddr & (1 << 29) != 0 {
+            set_mmio_turn_retired(elapsed);
+            if self.repeat_store(vaddr, val) {
+                return true;
+            }
+        }
+        self.mem[p + 4..p + 8].copy_from_slice(&(val as u32).to_ne_bytes());
+        self.mem[p..p + 4].copy_from_slice(&((val >> 32) as u32).to_ne_bytes());
+        watch_guest_store(self.mem, pa, 8, val, "store_d");
+        Self::finish_direct_kseg_store(
+            ctx,
+            vaddr,
+            pa,
+            GuestWriteEvent::Range {
+                channel: WriterChannel::CpuInstructionStore,
+                physical_offset: pa,
+                len: 8,
+            },
+            Some(elapsed),
+        );
+        true
+    }
+
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    #[inline(always)]
+    pub(crate) fn direct_kseg_store_h(
+        &mut self,
+        ctx: &RecompContext,
+        vaddr: u64,
+        pa: u32,
+        rt: u32,
+        elapsed: u32,
+    ) -> bool {
+        let val = rt as u16;
+        let p = (pa as usize) ^ 2;
+        if p + 2 > self.mem.len() {
+            return false;
+        }
+        if vaddr & (1 << 29) != 0 {
+            set_mmio_turn_retired(elapsed);
+            if self.repeat_word(vaddr, rt << Self::lane_shift(vaddr, 2)) {
+                return true;
+            }
+        }
+        self.mem[p..p + 2].copy_from_slice(&val.to_ne_bytes());
+        watch_guest_store(self.mem, pa, 2, u64::from(val), "store_h");
+        Self::finish_direct_kseg_store(
+            ctx,
+            vaddr,
+            pa,
+            GuestWriteEvent::NonRdpWrite16 {
+                channel: WriterChannel::CpuInstructionStore,
+                logical_offset: pa,
+                value: val,
+            },
+            Some(elapsed),
+        );
+        true
+    }
+
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    #[inline(always)]
+    pub(crate) fn direct_kseg_store_b(
+        &mut self,
+        ctx: &RecompContext,
+        vaddr: u64,
+        pa: u32,
+        rt: u32,
+        elapsed: u32,
+    ) -> bool {
+        let val = rt as u8;
+        let p = (pa as usize) ^ 3;
+        if p >= self.mem.len() {
+            return false;
+        }
+        if vaddr & (1 << 29) != 0 {
+            set_mmio_turn_retired(elapsed);
+            if self.repeat_word(vaddr, rt << Self::lane_shift(vaddr, 1)) {
+                return true;
+            }
+        }
+        self.mem[p] = val;
+        watch_guest_store(self.mem, pa, 1, u64::from(val), "store_b");
+        Self::finish_direct_kseg_store(
+            ctx,
+            vaddr,
+            pa,
+            GuestWriteEvent::Range {
+                channel: WriterChannel::CpuInstructionStore,
+                physical_offset: pa,
+                len: 1,
+            },
+            Some(elapsed),
+        );
+        true
+    }
+
     pub fn try_load_w_translated(
         &self,
         ctx: &RecompContext,
         vaddr: u64,
     ) -> Result<i32, DataAccessError> {
         if ctx.maps_kseg_directly(vaddr) {
-            if let Some(word) = self.try_load_physical_w(vaddr as u32 & 0x1fff_ffff) {
-                crate::cpi::data_access(ctx, vaddr, DataAccessKind::Load);
-                Self::notify_translated_rdram_read(vaddr, 4);
+            let pa = vaddr as u32 & 0x1fff_ffff;
+            if let Some(word) = self.try_load_physical_w(pa) {
+                Self::finish_direct_kseg_load(ctx, vaddr, pa, 4, None);
                 return Ok(word as i32);
             }
         }
@@ -2976,6 +3285,17 @@ impl<'a> Rdram<'a> {
         ctx: &RecompContext,
         vaddr: u64,
     ) -> Result<i16, DataAccessError> {
+        if ctx.maps_kseg_directly(vaddr) && (vaddr & 1) == 0 {
+            let pa = vaddr as u32 & 0x1fff_ffff;
+            if pa < RDRAM_LEN as u32 {
+                let p = (pa as usize) ^ 2;
+                if let Some(bytes) = self.mem.get(p..p + 2) {
+                    let value = i16::from_ne_bytes([bytes[0], bytes[1]]);
+                    Self::finish_direct_kseg_load(ctx, vaddr, pa, 2, None);
+                    return Ok(value);
+                }
+            }
+        }
         let translated = Self::translated_load_address(ctx, vaddr)? ^ ctx.re_xor(6);
         let value = self
             .try_load_h(translated)
@@ -2996,13 +3316,7 @@ impl<'a> Rdram<'a> {
         ctx: &RecompContext,
         vaddr: u64,
     ) -> Result<u16, DataAccessError> {
-        let translated = Self::translated_load_address(ctx, vaddr)? ^ ctx.re_xor(6);
-        let value = self
-            .try_load_hu(translated)
-            .map_err(|_| DataAccessError::Unbacked { vaddr })?;
-        crate::cpi::data_access(ctx, vaddr, DataAccessKind::Load);
-        Self::notify_translated_rdram_read(translated, 2);
-        Ok(value)
+        self.try_load_h_translated(ctx, vaddr).map(|v| v as u16)
     }
 
     /// Checked LB (sign-extended byte).
@@ -3023,6 +3337,16 @@ impl<'a> Rdram<'a> {
         ctx: &RecompContext,
         vaddr: u64,
     ) -> Result<i8, DataAccessError> {
+        if ctx.maps_kseg_directly(vaddr) {
+            let pa = vaddr as u32 & 0x1fff_ffff;
+            if pa < RDRAM_LEN as u32 {
+                let p = (pa as usize) ^ 3;
+                if let Some(&byte) = self.mem.get(p) {
+                    Self::finish_direct_kseg_load(ctx, vaddr, pa, 1, None);
+                    return Ok(byte as i8);
+                }
+            }
+        }
         let translated = Self::translated_load_address(ctx, vaddr)? ^ ctx.re_xor(7);
         let value = self
             .try_load_b(translated)
@@ -3050,13 +3374,7 @@ impl<'a> Rdram<'a> {
         ctx: &RecompContext,
         vaddr: u64,
     ) -> Result<u8, DataAccessError> {
-        let translated = Self::translated_load_address(ctx, vaddr)? ^ ctx.re_xor(7);
-        let value = self
-            .try_load_bu(translated)
-            .map_err(|_| DataAccessError::Unbacked { vaddr })?;
-        crate::cpi::data_access(ctx, vaddr, DataAccessKind::Load);
-        Self::notify_translated_rdram_read(translated, 1);
-        Ok(value)
+        self.try_load_b_translated(ctx, vaddr).map(|v| v as u8)
     }
 
     /// LWL and LWR issue one aligned bus read, then merge in the CPU (VR4300 ISA).
@@ -3120,6 +3438,18 @@ impl<'a> Rdram<'a> {
         ctx: &RecompContext,
         vaddr: u64,
     ) -> Result<u64, DataAccessError> {
+        if ctx.maps_kseg_directly(vaddr) && (vaddr & 7) == 0 {
+            let pa = vaddr as u32 & 0x1fff_ffff;
+            if pa < RDRAM_LEN as u32 {
+                let p = pa as usize;
+                if let Some(bytes) = self.mem.get(p..p + 8) {
+                    let hi = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
+                    let lo = u32::from_ne_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as u64;
+                    Self::finish_direct_kseg_load(ctx, vaddr, pa, 8, None);
+                    return Ok((hi << 32) | lo);
+                }
+            }
+        }
         let translated = Self::translated_load_address(ctx, vaddr)?;
         let value = self
             .try_load_d(translated)
@@ -3204,6 +3534,29 @@ impl<'a> Rdram<'a> {
         vaddr: u64,
         val: u32,
     ) -> Result<(), DataAccessError> {
+        if ctx.in_kernel_mode()
+            && vaddr.wrapping_sub(RDRAM_VBASE) < RDRAM_LEN as u64
+            && (vaddr & 3) == 0
+        {
+            let pa = vaddr as u32 & 0x1fff_ffff;
+            let p = pa as usize;
+            if let Some(dst) = self.mem.get_mut(p..p + 4) {
+                dst.copy_from_slice(&val.to_ne_bytes());
+                watch_guest_store(self.mem, pa, 4, u64::from(val), "store_backed_word");
+                Self::finish_direct_kseg_store(
+                    ctx,
+                    vaddr,
+                    pa,
+                    GuestWriteEvent::Range {
+                        channel: WriterChannel::CpuInstructionStore,
+                        physical_offset: pa,
+                        len: 4,
+                    },
+                    None,
+                );
+                return Ok(());
+            }
+        }
         let translated = Self::translated_store_address(ctx, vaddr)? ^ ctx.re_xor(4);
         self.try_store_w(translated, val)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;
@@ -3232,6 +3585,30 @@ impl<'a> Rdram<'a> {
         vaddr: u64,
         rt: u32,
     ) -> Result<(), DataAccessError> {
+        if ctx.in_kernel_mode()
+            && vaddr.wrapping_sub(RDRAM_VBASE) < RDRAM_LEN as u64
+            && (vaddr & 1) == 0
+        {
+            let pa = vaddr as u32 & 0x1fff_ffff;
+            let val = rt as u16;
+            let p = (pa as usize) ^ 2;
+            if let Some(dst) = self.mem.get_mut(p..p + 2) {
+                dst.copy_from_slice(&val.to_ne_bytes());
+                watch_guest_store(self.mem, pa, 2, u64::from(val), "store_h");
+                Self::finish_direct_kseg_store(
+                    ctx,
+                    vaddr,
+                    pa,
+                    GuestWriteEvent::NonRdpWrite16 {
+                        channel: WriterChannel::CpuInstructionStore,
+                        logical_offset: pa,
+                        value: val,
+                    },
+                    None,
+                );
+                return Ok(());
+            }
+        }
         let translated = Self::translated_store_address(ctx, vaddr)? ^ ctx.re_xor(6);
         self.try_store_h(translated, rt)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;
@@ -3259,6 +3636,27 @@ impl<'a> Rdram<'a> {
         vaddr: u64,
         rt: u32,
     ) -> Result<(), DataAccessError> {
+        if ctx.in_kernel_mode() && vaddr.wrapping_sub(RDRAM_VBASE) < RDRAM_LEN as u64 {
+            let pa = vaddr as u32 & 0x1fff_ffff;
+            let val = rt as u8;
+            let p = (pa as usize) ^ 3;
+            if let Some(dst) = self.mem.get_mut(p) {
+                *dst = val;
+                watch_guest_store(self.mem, pa, 1, u64::from(val), "store_b");
+                Self::finish_direct_kseg_store(
+                    ctx,
+                    vaddr,
+                    pa,
+                    GuestWriteEvent::Range {
+                        channel: WriterChannel::CpuInstructionStore,
+                        physical_offset: pa,
+                        len: 1,
+                    },
+                    None,
+                );
+                return Ok(());
+            }
+        }
         let translated = Self::translated_store_address(ctx, vaddr)? ^ ctx.re_xor(7);
         self.try_store_b(translated, rt)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;
@@ -3345,6 +3743,30 @@ impl<'a> Rdram<'a> {
         vaddr: u64,
         val: u64,
     ) -> Result<(), DataAccessError> {
+        if ctx.in_kernel_mode()
+            && vaddr.wrapping_sub(RDRAM_VBASE) < RDRAM_LEN as u64
+            && (vaddr & 7) == 0
+        {
+            let pa = vaddr as u32 & 0x1fff_ffff;
+            let p = pa as usize;
+            if let Some(dst) = self.mem.get_mut(p..p + 8) {
+                dst[4..8].copy_from_slice(&(val as u32).to_ne_bytes());
+                dst[0..4].copy_from_slice(&((val >> 32) as u32).to_ne_bytes());
+                watch_guest_store(self.mem, pa, 8, val, "store_d");
+                Self::finish_direct_kseg_store(
+                    ctx,
+                    vaddr,
+                    pa,
+                    GuestWriteEvent::Range {
+                        channel: WriterChannel::CpuInstructionStore,
+                        physical_offset: pa,
+                        len: 8,
+                    },
+                    None,
+                );
+                return Ok(());
+            }
+        }
         let translated = Self::translated_store_address(ctx, vaddr)?;
         self.try_store_d(translated, val)
             .map_err(|_| DataAccessError::Unbacked { vaddr })?;

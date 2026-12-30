@@ -156,14 +156,37 @@ pub(crate) fn unchanged(tags: &Tags, va: u64, pa: u32, access: DataAccessKind) -
     tag.holds(pa) && (access == DataAccessKind::Load || tag.dirty)
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn access(tags: &Tags, va: u64, pa: u32, access: DataAccessKind) {
     let slot = &tags[data_index(va)];
-    let mut tag = DataTag::unpack(slot.get());
+    let raw = slot.get();
+    let expected = (pa >> 12) | SAVED_VALID;
+    match access {
+        DataAccessKind::Load => {
+            if (raw & (PFN_MASK | SAVED_VALID)) == expected {
+                return;
+            }
+        }
+        DataAccessKind::Store => {
+            if raw == (expected | SAVED_DIRTY) {
+                return;
+            }
+        }
+    }
+    access_miss_or_clean_store(slot, raw, pa, access);
+}
+
+#[cold]
+#[inline(never)]
+fn access_miss_or_clean_store(
+    slot: &std::cell::Cell<u32>,
+    raw: u32,
+    pa: u32,
+    access: DataAccessKind,
+) {
+    let mut tag = DataTag::unpack(raw);
     if !tag.holds(pa) {
         tag.refill(pa, |_| {});
-    } else if access == DataAccessKind::Load || tag.dirty {
-        return;
     }
     tag.dirty = access == DataAccessKind::Store;
     slot.set(tag.packed());

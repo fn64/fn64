@@ -300,11 +300,23 @@ fn mmio_value_is_hardware_register(vaddr: u32) -> bool {
     )
 }
 
-#[inline]
+#[cfg(all(feature = "dynamic-mapped-runtime", not(feature = "turn-check")))]
+#[inline(always)]
+pub(crate) fn enabled() -> bool {
+    SPIN_TELEMETRY_ENABLED.with(Cell::get)
+}
+
+#[inline(always)]
 pub(crate) fn record_pc_turn(pc: u32, instructions: u32, dynamic: bool) {
     if !SPIN_TELEMETRY_ENABLED.with(Cell::get) {
         return;
     }
+    record_pc_turn_slow(pc, instructions, dynamic);
+}
+
+#[cold]
+#[inline(never)]
+fn record_pc_turn_slow(pc: u32, instructions: u32, dynamic: bool) {
     SPIN_TELEMETRY_STATE.with(|cell| {
         let mut st = cell.borrow_mut();
         st.total_pc_turns = st.total_pc_turns.saturating_add(1);

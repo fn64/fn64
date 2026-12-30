@@ -1491,7 +1491,10 @@ unsafe fn boot_thread0_config(
     unsafe { crate::register_process_rdram(rdram, rdram_len) };
     fn64_cpu_runtime::set_host_pause(Some(pause_active_recompiled_thread));
     // All writes in the shared bus table are posted (zero cycles).
-    fn64_cpu_runtime::set_mmio_hooks(Some(read_function_mmio), Some(crate::pi::write_raw_mmio_word));
+    fn64_cpu_runtime::set_mmio_hooks_self_reporting(
+        Some(read_function_mmio),
+        Some(crate::pi::write_raw_mmio_word),
+    );
     fn64_cpu_runtime::set_rcp_interrupt_line(super::runners::guest_rcp_interrupt_line());
     fn64_cpu_runtime::set_held_thread_switch(super::runners::host_held_thread_switch());
 
@@ -1941,7 +1944,7 @@ pub(super) unsafe fn boot_thread0_catalog_live_v1(
 ) {
     unsafe { crate::register_process_rdram(rdram, rdram_len) };
     fn64_cpu_runtime::set_host_pause(Some(pause_active_recompiled_thread));
-    fn64_cpu_runtime::set_mmio_hooks(Some(read_raw_mmio), Some(write_raw_mmio));
+    fn64_cpu_runtime::set_mmio_hooks_self_reporting(Some(read_raw_mmio), Some(write_raw_mmio));
     fn64_cpu_runtime::set_rcp_interrupt_line(super::runners::guest_rcp_interrupt_line());
     fn64_cpu_runtime::set_held_thread_switch(super::runners::host_held_thread_switch());
 
@@ -2060,7 +2063,7 @@ unsafe fn boot_thread0_block_program_config(
     set_block_program(live.clone(), rdram_len);
     unsafe { crate::register_process_rdram(rdram, rdram_len) };
     fn64_cpu_runtime::set_host_pause(Some(pause_active_recompiled_thread));
-    fn64_cpu_runtime::set_mmio_hooks(Some(read_raw_mmio), Some(write_raw_mmio));
+    fn64_cpu_runtime::set_mmio_hooks_self_reporting(Some(read_raw_mmio), Some(write_raw_mmio));
     fn64_cpu_runtime::set_rcp_interrupt_line(super::runners::guest_rcp_interrupt_line());
     fn64_cpu_runtime::set_held_thread_switch(super::runners::host_held_thread_switch());
     fn64_cpu_runtime::set_write_observer(Some(record_executable_and_renderer_write));

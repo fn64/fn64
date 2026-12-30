@@ -451,7 +451,12 @@ pub fn take_observed_code() -> ObservedCodeSnapshot {
 /// Hook 1: Dynamic block/span execution (`runners.rs`), called strictly after
 /// `activate_and_run_*` finishes. Read-only borrows guarantee zero guest-state
 /// or clock perturbation.
-#[inline]
+#[cfg(all(feature = "dynamic-mapped-runtime", not(feature = "turn-check")))]
+#[inline(always)]
+pub(super) fn enabled() -> bool {
+    OBSERVED_CODE_SLOT.with(|slot| !slot.active_ptr.get().is_null())
+}
+
 pub(super) fn record_dynamic_block(
     va_pc: GuestPc,
     dynamic: &DynamicMappedBlockViewV1<'_>,

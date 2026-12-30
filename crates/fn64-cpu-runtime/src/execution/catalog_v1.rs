@@ -414,6 +414,13 @@ impl CatalogBlockProgramV1 {
             })
     }
 
+    /// Bounding `[min_start, max_end)` of all virtual PCs owned by this static
+    /// program, or `None` when empty.
+    #[inline]
+    pub fn virtual_pc_bounds(&self) -> Option<(u32, u32)> {
+        self.program.code.virtual_pc_bounds()
+    }
+
     /// Probe a guest transfer for dynamic dispatch. Only an aligned target
     /// without a generation owner or admitting static bank returns `None`.
     /// An inactive generation still requires activation by the caller.

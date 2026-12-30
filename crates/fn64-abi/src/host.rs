@@ -516,6 +516,18 @@ pub(crate) fn registered_process_rdram() -> (*mut u8, usize) {
     with_host(|host| (host.runtime_rdram, host.runtime_rdram_len))
 }
 
+/// Fast atomic gate so dynamic block turns skip locking `HOST` when no
+/// TLB-mapped running-thread global is waiting to be installed.
+#[cfg(feature = "dynamic-mapped-runtime")]
+static MAPPED_RUNNING_THREAD_GLOBAL_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "dynamic-mapped-runtime")]
+#[inline]
+pub(crate) fn note_mapped_running_thread_global_pending(pending: bool) {
+    MAPPED_RUNNING_THREAD_GLOBAL_PENDING.store(pending, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Install the structurally discovered guest global that libultra's exception
 /// handler reads to find the current `OSThread`.
 pub fn set_guest_running_thread_global(vram: u32) {
@@ -527,6 +539,10 @@ pub fn set_guest_running_thread_global(vram: u32) {
                 "guest running-thread global cannot change after installation"
             );
             host.guest_running_thread_global_mapped = Some(vram);
+            #[cfg(feature = "dynamic-mapped-runtime")]
+            if host.guest_running_thread_global.is_none() {
+                note_mapped_running_thread_global_pending(true);
+            }
         });
         return;
     }
@@ -538,6 +554,8 @@ pub fn set_guest_running_thread_global(vram: u32) {
             "guest running-thread global cannot change after installation"
         );
         host.guest_running_thread_global = Some(address);
+        #[cfg(feature = "dynamic-mapped-runtime")]
+        note_mapped_running_thread_global_pending(false);
     });
 }
 
@@ -547,23 +565,34 @@ pub fn set_guest_running_thread_global(vram: u32) {
 #[cfg(feature = "dynamic-mapped-runtime")]
 pub(crate) fn retarget_guest_running_thread_global(address: RdramAddr) {
     with_host(|host| host.guest_running_thread_global = Some(address));
+    note_mapped_running_thread_global_pending(false);
 }
 
 /// Take a TLB-mapped running-thread global that has not been installed yet,
 /// if `translate` now maps it to RDRAM; it becomes the installed global.
 #[cfg(feature = "dynamic-mapped-runtime")]
+#[inline]
 pub(crate) fn install_mapped_running_thread_global(
     translate: impl FnOnce(u32) -> Option<u32>,
 ) -> Option<(u32, u32)> {
+    if !MAPPED_RUNNING_THREAD_GLOBAL_PENDING.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     let vaddr = with_host(|host| {
-        host.guest_running_thread_global_mapped
-            .filter(|_| host.guest_running_thread_global.is_none())
+        let pending = host
+            .guest_running_thread_global_mapped
+            .filter(|_| host.guest_running_thread_global.is_none());
+        if pending.is_none() {
+            note_mapped_running_thread_global_pending(false);
+        }
+        pending
     })?;
     let physical = translate(vaddr)?;
     with_host(|host| {
         host.guest_running_thread_global_mapped = None;
         host.guest_running_thread_global = Some(RdramAddr::from_offset(physical));
     });
+    note_mapped_running_thread_global_pending(false);
     Some((vaddr, physical))
 }
 

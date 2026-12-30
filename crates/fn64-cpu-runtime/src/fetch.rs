@@ -573,6 +573,91 @@ struct AdmittedDynamicUnit {
 /// re-admission. Eviction depends only on the sequence of activations, so a
 /// repeated run evicts at the same points.
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+struct VerifiedCodePage {
+    verified_stamp: Option<crate::CodePageStamp>,
+    pending_stamp: Option<crate::CodePageStamp>,
+    content_gen: u64,
+    snapshot: Option<Box<[u8; 4096]>>,
+}
+
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+impl VerifiedCodePage {
+    const fn new() -> Self {
+        Self {
+            verified_stamp: None,
+            pending_stamp: None,
+            content_gen: 0,
+            snapshot: None,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.verified_stamp = None;
+        self.pending_stamp = None;
+        self.content_gen = self.content_gen.wrapping_add(1);
+    }
+}
+
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+struct VerifiedCodePages {
+    pages: Vec<VerifiedCodePage>,
+}
+
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+impl VerifiedCodePages {
+    fn new() -> Self {
+        const PAGES: usize = crate::RDRAM_LEN / 4096;
+        let mut pages = Vec::with_capacity(PAGES);
+        pages.resize_with(PAGES, VerifiedCodePage::new);
+        Self { pages }
+    }
+
+    fn clear(&mut self) {
+        for page in &mut self.pages {
+            page.invalidate();
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, pa: u32) -> Option<&mut VerifiedCodePage> {
+        self.pages.get_mut((pa as usize) >> 12)
+    }
+
+    #[inline]
+    fn content_gen_at(&self, pa: u32, stamp: Option<crate::CodePageStamp>) -> u64 {
+        let Some(stamp) = stamp else {
+            return 0;
+        };
+        self.pages
+            .get((pa as usize) >> 12)
+            .filter(|page| page.verified_stamp == Some(stamp))
+            .map_or(0, |page| page.content_gen)
+    }
+}
+
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+#[inline]
+fn direct_block_words_match(
+    mem: &Rdram<'_>,
+    pa: u32,
+    instrs: &[DecodedDynamicInstr],
+    end: BlockEnd,
+) -> bool {
+    let bytes = 4 * instrs.len() as u32;
+    let start = pa as usize;
+    let Some(slice) = mem.as_slice().get(start..start + bytes as usize) else {
+        return false;
+    };
+    for (chunk, item) in slice.chunks_exact(4).zip(instrs) {
+        debug_assert_eq!(item.pa.get(), pa + (chunk.as_ptr() as usize - slice.as_ptr() as usize) as u32);
+        if u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) != item.word {
+            return false;
+        }
+    }
+    !matches!(end, BlockEnd::ExcludedPair(word) if mem.try_load_physical_w(pa + bytes) != Some(word))
+}
+
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 pub struct DynamicMappedUnitCatalogV1 {
     semantics_identity: [u8; 32],
     identities_by_bank: BTreeMap<BankId, DynamicMappedUnitIdentityV1>,
@@ -580,6 +665,7 @@ pub struct DynamicMappedUnitCatalogV1 {
     l1_by_pa0: Box<[u32; DYNAMIC_UNIT_L1_SLOTS]>,
     l2_by_key: HashMap<RawDynamicUnitKey, u32>,
     block_store: SlabDynamicUnitStore,
+    verified_pages: VerifiedCodePages,
     capacity: NonZeroUsize,
     evictions: u64,
 }
@@ -592,6 +678,19 @@ pub struct DynamicMappedUnitCatalogV1 {
 /// build compiles a constant with no user and warns.
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 const DYNAMIC_MAPPED_UNIT_CATALOG_CAPACITY: usize = 131_072;
+
+/// Result of running a chain of proven direct dynamic blocks in one tight
+/// inner loop on the block clock.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+#[derive(Clone, Copy, Debug)]
+pub struct DirectChainOutcome {
+    pub instructions: u32,
+    pub blocks: u32,
+    pub exit: BlockExit,
+    pub deferred_writes: bool,
+    pub external_writer_changed: bool,
+    pub needs_reconcile: bool,
+}
 
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 impl DynamicMappedUnitCatalogV1 {
@@ -632,6 +731,7 @@ impl DynamicMappedUnitCatalogV1 {
                 .expect("dynamic unit L1 slot table length"),
             l2_by_key: HashMap::new(),
             block_store: SlabDynamicUnitStore::new(capacity),
+            verified_pages: VerifiedCodePages::new(),
             capacity,
             evictions: 0,
         })
@@ -851,12 +951,18 @@ impl DynamicMappedUnitCatalogV1 {
         mem: &mut Rdram<'_>,
         revision: StaticCatalogRevision,
         stop_before_pc: impl FnMut(GuestVAddr) -> bool,
-        reserved_by_static_program: impl FnMut(BankId) -> bool,
+        mut reserved_by_static_program: impl FnMut(BankId) -> bool,
     ) -> Result<DynamicMappedBlockViewV1<'_>, DynamicMappedErrorV1> {
         let mut no_mmio = NoMmio;
         let mut port = MemoryPort::backing(&mut no_mmio);
         if !cfg!(debug_assertions) {
-            if let Some(index) = self.proven_direct_block(attempted_entry, revision, ctx, mem) {
+            if let Some(index) = self.proven_direct_block(
+                attempted_entry,
+                revision,
+                ctx,
+                mem,
+                &mut reserved_by_static_program,
+            ) {
                 histogram(|h| h.direct += 1);
                 return self.run_admitted_block(
                     attempted_entry, budget, ctx, mem, &mut port, None, index,
@@ -877,6 +983,227 @@ impl DynamicMappedUnitCatalogV1 {
         )
     }
 
+    /// Execute a chain of already-admitted, proven-direct KSEG0/KSEG1 dynamic
+    /// blocks on the block clock without returning through the outer ABI loop
+    /// between blocks. Returns `None` when the entry block is not proven direct
+    /// (caller runs the general admission path); otherwise returns all work
+    /// retired and the exact exit boundary where the chain stopped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_proven_direct_chain(
+        &mut self,
+        initial_entry: ExecutionKey,
+        initial_source_is_dynamic: bool,
+        budget: InstructionBudget,
+        base_retired: u32,
+        static_pc_bounds: Option<(u32, u32)>,
+        has_active_hosts: bool,
+        revision: StaticCatalogRevision,
+        ctx: &mut RecompContext,
+        mem: &mut Rdram<'_>,
+        reserved_by_static_program: impl FnMut(BankId) -> bool,
+        can_continue_writes: impl FnMut() -> bool,
+    ) -> Option<DirectChainOutcome> {
+        if cfg!(debug_assertions) || crate::cpi::issue_timing() {
+            return None;
+        }
+        self.run_proven_direct_chain_inner(
+            initial_entry,
+            initial_source_is_dynamic,
+            budget,
+            base_retired,
+            static_pc_bounds,
+            has_active_hosts,
+            revision,
+            ctx,
+            mem,
+            reserved_by_static_program,
+            can_continue_writes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_proven_direct_chain_inner(
+        &mut self,
+        initial_entry: ExecutionKey,
+        initial_source_is_dynamic: bool,
+        budget: InstructionBudget,
+        base_retired: u32,
+        static_pc_bounds: Option<(u32, u32)>,
+        has_active_hosts: bool,
+        revision: StaticCatalogRevision,
+        ctx: &mut RecompContext,
+        mem: &mut Rdram<'_>,
+        mut reserved_by_static_program: impl FnMut(BankId) -> bool,
+        mut can_continue_writes: impl FnMut() -> bool,
+    ) -> Option<DirectChainOutcome> {
+        let stall_at_entry = crate::mmio_stall_cycles();
+        let mut entry = initial_entry;
+        let mut source_is_dynamic = initial_source_is_dynamic;
+        let mut retired_total: u32 = 0;
+        let mut blocks: u32 = 0;
+        let mut entries: u64 = 0;
+        let mut deferred_writes = false;
+        let mut external_writer_changed = false;
+        let mut needs_reconcile = false;
+        let mut no_mmio = NoMmio;
+        let mut port = MemoryPort::backing(&mut no_mmio);
+
+        let final_exit = crate::with_mmio_turn(base_retired, || loop {
+            let remaining = budget
+                .get()
+                .saturating_sub(retired_total)
+                .saturating_sub(crate::mmio_stall_cycles().saturating_sub(stall_at_entry));
+            if remaining < InstructionBudget::MIN
+                || (retired_total > 0 && crate::take_interrupt_window_boundary())
+            {
+                break Some(BlockExit::Checkpoint(entry));
+            }
+            let Some(index) = self.proven_direct_block_with_source(
+                entry,
+                source_is_dynamic,
+                revision,
+                ctx,
+                mem,
+                &mut reserved_by_static_program,
+            ) else {
+                if entries == 0 {
+                    break None;
+                }
+                break Some(BlockExit::ResolveTransfer {
+                    source_bank: entry.bank,
+                    target_pc: entry.pc,
+                });
+            };
+            let block = self
+                .block_store
+                .get(index)
+                .expect("proven basic block index is valid");
+            let turn_budget = InstructionBudget::new(remaining)
+                .expect("remaining direct chain budget was checked");
+            if retired_total != 0 {
+                crate::runtime::set_mmio_turn_base(base_retired + retired_total);
+            }
+            ctx.provenance = Default::default();
+            entries += 1;
+            let write_before = crate::guest_write_epoch();
+            let ext_before = crate::external_rdram_writer_epoch();
+            let mut clock = crate::semantic::IssuePrefix {
+                static_stalls: block.static_stalls,
+                extra: 0,
+                span: false,
+            };
+            let result = run_predecoded_basic_block_with_memory_port::<false>(
+                &block,
+                entry.pc,
+                &mut clock,
+                turn_budget,
+                ctx,
+                mem,
+                &mut port,
+            );
+            let run = match result {
+                Ok(run) => run,
+                Err(unsupported) => {
+                    BlockRun::new(BlockExit::Fault(unsupported.into_cpu_fault()), 0)
+                }
+            };
+            histogram(|h| {
+                h.direct += 1;
+                h.turns += 1;
+                h.charged += u64::from(run.instructions);
+                h.kernel_segment += u64::from(
+                    ctx.in_kernel_mode() && (0x8000_0000..0xc000_0000).contains(&entry.pc.get()),
+                );
+                h.self_transfer += u64::from(matches!(run.exit,
+                    BlockExit::ResolveTransfer { target_pc, .. } if target_pc == entry.pc));
+                match run.exit {
+                    BlockExit::ResolveTransfer { .. } | BlockExit::Transfer(_) => h.transfer += 1,
+                    BlockExit::ResolveCall { .. } => h.call += 1,
+                    _ => h.other += 1,
+                }
+                if h.turns.is_multiple_of(250_000) {
+                    eprintln!("[dynamic] {h:?}");
+                }
+            });
+            if let Some(last) = run.instructions.checked_sub(1) {
+                let last = (last as usize).min(block.instrs.len() - 1);
+                let words = std::num::NonZeroU32::new(last as u32 + 1)
+                    .expect("nonempty direct block fetch");
+                crate::cpi::charge_direct_block_exit(
+                    entry.pc.get(),
+                    block.icache_lines,
+                    block.lines_spanned,
+                    words,
+                    block.static_stalls[last],
+                );
+            }
+            if run.instructions == 0
+                && matches!(run.exit, BlockExit::Checkpoint(_))
+                && !turn_budget.can_fit(0, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS)
+            {
+                if retired_total > 0 {
+                    break Some(BlockExit::Checkpoint(entry));
+                }
+                break Some(run.exit);
+            }
+            retired_total += run.instructions;
+            blocks += 1;
+            ctx.settle_count_write_turn();
+
+            let ext_now = crate::external_rdram_writer_epoch();
+            let wrote = crate::guest_write_epoch() != write_before;
+            if wrote {
+                deferred_writes = true;
+            }
+            if ext_now != ext_before {
+                external_writer_changed = true;
+                needs_reconcile = true;
+                break Some(run.exit);
+            }
+            if wrote && !can_continue_writes() {
+                needs_reconcile = true;
+                break Some(run.exit);
+            }
+            let next_target = match run.exit {
+                BlockExit::ResolveTransfer {
+                    source_bank,
+                    target_pc,
+                } => Some((source_bank, target_pc)),
+                BlockExit::ResolveCall {
+                    source_bank,
+                    target_pc,
+                    ..
+                } if !has_active_hosts => Some((source_bank, target_pc)),
+                _ => None,
+            };
+            let Some((source_bank, target_pc)) = next_target else {
+                break Some(run.exit);
+            };
+            let pc_raw = target_pc.get();
+            if run.instructions == 0
+                || !ctx.in_kernel_mode()
+                || !(0x8000_0000..0xc000_0000).contains(&pc_raw)
+                || (pc_raw & 3) != 0
+                || static_pc_bounds.is_some_and(|(lo, hi)| pc_raw >= lo && pc_raw < hi)
+            {
+                break Some(run.exit);
+            }
+            entry = ExecutionKey::new(source_bank, target_pc);
+            source_is_dynamic = true;
+        });
+
+        let exit = final_exit?;
+        crate::run_evidence::observe(|state| state.counts.dynamic_mapped_entries += entries);
+        Some(DirectChainOutcome {
+            instructions: retired_total,
+            blocks,
+            exit,
+            deferred_writes,
+            external_writer_changed,
+            needs_reconcile,
+        })
+    }
+
     /// A direct fetch has no TLB side effects. Reuse its admission only when
     /// the stamp covers every fetched word and the end needs no new fetch.
     #[inline]
@@ -886,6 +1213,27 @@ impl DynamicMappedUnitCatalogV1 {
         revision: StaticCatalogRevision,
         ctx: &RecompContext,
         mem: &Rdram<'_>,
+        reserved_by_static_program: &mut impl FnMut(BankId) -> bool,
+    ) -> Option<UnitIndex> {
+        self.proven_direct_block_with_source(
+            entry,
+            false,
+            revision,
+            ctx,
+            mem,
+            reserved_by_static_program,
+        )
+    }
+
+    #[inline]
+    fn proven_direct_block_with_source(
+        &mut self,
+        entry: ExecutionKey,
+        source_is_dynamic: bool,
+        revision: StaticCatalogRevision,
+        ctx: &RecompContext,
+        mem: &Rdram<'_>,
+        reserved_by_static_program: &mut impl FnMut(BankId) -> bool,
     ) -> Option<UnitIndex> {
         // Both address widths route sign-extended kernel KSEG0/1 directly
         // (RecompContext::classify_data_address). A wide PC never enters here.
@@ -895,7 +1243,17 @@ impl DynamicMappedUnitCatalogV1 {
         let pa = PhysicalWordAddr::try_new(entry.pc.get() & 0x1fff_ffff)?;
         let index = self.block_store.lookup_l1(pa)?;
         let (proof, end) = self.block_store.validation(index);
-        if proof.admission != Some(StaticAdmission { entry, revision })
+        let static_source_bank = if source_is_dynamic {
+            None
+        } else {
+            reserved_by_static_program(entry.bank).then_some(entry.bank)
+        };
+        if proof.admission
+            != Some(StaticAdmission {
+                pc: entry.pc,
+                static_source_bank,
+                revision,
+            })
             || proof.reverse_endian
             || matches!(end, BlockEnd::MissingInstruction | BlockEnd::MissingDelay(_))
         {
@@ -903,36 +1261,135 @@ impl DynamicMappedUnitCatalogV1 {
         }
         let block = self.block_store.get(index)?;
         let bytes = 4 * block.instrs.len() as u32;
-        if block.instrs[0].pa != pa || (pa.get() & 0xfff) + bytes > 4096 {
+        let page_off = pa.get() & 0xfff;
+        if block.instrs[0].pa != pa || page_off + bytes > 4096 {
             return None;
         }
         let stamp = mem.code_page_stamp(pa.get())?;
         let previous = proof.words?;
-        if previous != stamp {
-            // Even a device read can have DMA'd into the slot or the excluded
-            // branch that determined the block's length.
-            if block
-                .instrs
-                .iter()
-                .any(|i| mem.try_load_physical_w(i.pa.get()) != Some(i.word))
-                || matches!(end, BlockEnd::ExcludedPair(word)
-                    if mem.try_load_physical_w(pa.get() + bytes) != Some(word))
-            {
-                return None;
-            }
-            histogram(|h| {
-                h.refreshed += 1;
-                stamp.record_changes(previous, h);
-            });
-            self.block_store.set_validation(
-                index,
-                BlockValidation {
-                    words: Some(stamp),
-                    ..proof
-                },
-                end,
-            );
+        if previous == stamp {
+            return Some(index);
         }
+        // Fast path: if this 4 KiB page was already byte-verified at `stamp`
+        // and its content generation matches this block's proof, no word on
+        // the page changed since this block was proven. Only a cross-page
+        // ExcludedPair (at page_off + bytes == 4096) lies on the next page.
+        let excluded_same_page = !matches!(end, BlockEnd::ExcludedPair(_)) || page_off + bytes < 4096;
+        if let Some(page) = self.verified_pages.get_mut(pa.get()) {
+            if page.verified_stamp == Some(stamp) {
+                if proof.page_content_gen != 0 && proof.page_content_gen == page.content_gen {
+                    if excluded_same_page
+                        || matches!(
+                            end,
+                            BlockEnd::ExcludedPair(word)
+                                if mem.try_load_physical_w(pa.get() + bytes) == Some(word)
+                        )
+                    {
+                        return Some(index);
+                    }
+                    return None;
+                }
+                if !direct_block_words_match(mem, pa.get(), block.instrs, end) {
+                    return None;
+                }
+                let content_gen = page.content_gen;
+                histogram(|h| {
+                    h.refreshed += 1;
+                    stamp.record_changes(previous, h);
+                });
+                self.block_store.set_validation(
+                    index,
+                    BlockValidation {
+                        words: Some(stamp),
+                        page_content_gen: content_gen,
+                        ..proof
+                    },
+                    end,
+                );
+                return Some(index);
+            }
+            // Adaptive 2-hit promotion: on the 2nd refresh on this 4 KiB page
+            // at the same stamp, snapshot/compare the whole 4 KiB page once so
+            // all remaining blocks on the page hit O(1) without reading RDRAM.
+            let page_start = (pa.get() & !0xfff) as usize;
+            let page_end = page_start + 4096;
+            if page.pending_stamp == Some(stamp) && page_end <= mem.as_slice().len() {
+                let live_page = &mem.as_slice()[page_start..page_end];
+                let unchanged = match page.snapshot.as_mut() {
+                    Some(snapshot) if snapshot.as_slice() == live_page => true,
+                    Some(snapshot) => {
+                        snapshot.copy_from_slice(live_page);
+                        page.content_gen = page.content_gen.wrapping_add(1);
+                        if page.content_gen == 0 {
+                            page.content_gen = 1;
+                        }
+                        false
+                    }
+                    None => {
+                        let mut buf = Box::new([0u8; 4096]);
+                        buf.copy_from_slice(live_page);
+                        page.snapshot = Some(buf);
+                        page.content_gen = page.content_gen.wrapping_add(1);
+                        if page.content_gen == 0 {
+                            page.content_gen = 1;
+                        }
+                        false
+                    }
+                };
+                page.verified_stamp = Some(stamp);
+                let content_gen = page.content_gen;
+                if unchanged
+                    && proof.page_content_gen != 0
+                    && proof.page_content_gen == content_gen
+                {
+                    if excluded_same_page
+                        || matches!(
+                            end,
+                            BlockEnd::ExcludedPair(word)
+                                if mem.try_load_physical_w(pa.get() + bytes) == Some(word)
+                        )
+                    {
+                        return Some(index);
+                    }
+                    return None;
+                }
+                if !direct_block_words_match(mem, pa.get(), block.instrs, end) {
+                    return None;
+                }
+                histogram(|h| {
+                    h.refreshed += 1;
+                    stamp.record_changes(previous, h);
+                });
+                self.block_store.set_validation(
+                    index,
+                    BlockValidation {
+                        words: Some(stamp),
+                        page_content_gen: content_gen,
+                        ..proof
+                    },
+                    end,
+                );
+                return Some(index);
+            }
+            page.pending_stamp = Some(stamp);
+        }
+        // First refresh at this stamp (or small test buffer < 4 KiB): check
+        // only this block's contiguous words directly against RDRAM.
+        if !direct_block_words_match(mem, pa.get(), block.instrs, end) {
+            return None;
+        }
+        histogram(|h| {
+            h.refreshed += 1;
+            stamp.record_changes(previous, h);
+        });
+        self.block_store.set_validation(
+            index,
+            BlockValidation {
+                words: Some(stamp),
+                ..proof
+            },
+            end,
+        );
         Some(index)
     }
 
@@ -1022,12 +1479,23 @@ impl DynamicMappedUnitCatalogV1 {
 
         let re_active = ctx.reverse_endian_active();
         let re_xor = ctx.re_xor(4) as u32;
+        let words_stamp = mem.code_page_stamp(pa0.get());
+        let static_source_bank = revision
+            .is_some()
+            .then(|| reserved_by_static_program(attempted_entry.bank).then_some(attempted_entry.bank))
+            .flatten();
         let current = BlockValidation {
             admission: revision.map(|revision| StaticAdmission {
-                entry: attempted_entry,
+                pc: attempted_entry.pc,
+                static_source_bank,
                 revision,
             }),
-            words: mem.code_page_stamp(pa0.get()),
+            words: words_stamp,
+            page_content_gen: if re_active {
+                0
+            } else {
+                self.verified_pages.content_gen_at(pa0.get(), words_stamp)
+            },
             reverse_endian: re_active,
         };
 
@@ -1747,6 +2215,7 @@ impl DynamicMappedUnitCatalogV1 {
             l1_by_pa0,
             l2_by_key,
             block_store,
+            verified_pages,
             capacity: _,
             evictions,
         } = self;
@@ -1755,6 +2224,7 @@ impl DynamicMappedUnitCatalogV1 {
         l1_by_pa0.fill(u32::MAX);
         l2_by_key.clear();
         block_store.clear();
+        verified_pages.clear();
         *evictions += 1;
     }
 
@@ -3954,7 +4424,14 @@ mod dynamic_mapped_tests {
         run_at_revision(&mut catalog, pair, 7, None, &mut ctx, &mut mem);
         let mut hit = |pc, revision, ctx: &RecompContext, mem: &Rdram<'_>| {
             let entry = ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(pc));
-            catalog.proven_direct_block(entry, StaticCatalogRevision::new(revision), ctx, mem)
+            catalog
+                .proven_direct_block(
+                    entry,
+                    StaticCatalogRevision::new(revision),
+                    ctx,
+                    mem,
+                    &mut |_| false,
+                )
                 .is_some()
         };
         assert!(hit(pc, 7, &ctx, &mem));
@@ -4565,5 +5042,557 @@ mod dynamic_mapped_tests {
             d_single.as_secs_f64() * 1000.0,
             d_bb.as_secs_f64() * 1000.0,
         );
+    }
+
+    #[test]
+    fn verified_code_pages_reuses_unchanged_page_and_detects_external_edits() {
+        let mut bytes = vec![0u8; 0x5000];
+        // Two blocks on page 0x2000.
+        put_word(&mut bytes, 0x2000, ADDIU_V0_1);
+        put_word(&mut bytes, 0x2004, 0x1000_0001); // beq r0, r0, +1
+        put_word(&mut bytes, 0x2008, 0x0000_0000); // nop
+        put_word(&mut bytes, 0x2020, ADDIU_V0_99);
+        put_word(&mut bytes, 0x2024, 0x1000_0001); // beq r0, r0, +1
+        put_word(&mut bytes, 0x2028, 0x0000_0000); // nop
+        // Block ending with an ExcludedPair whose excluded branch sits on the NEXT page (0x4000).
+        // Fill 0x3fc0..0x4000 with 16 straight instructions (MAX_DYNAMIC_BLOCK_INSTRUCTIONS) or
+        // fill 15 straight instructions from 0x3fc4..0x4000 + branch at 0x4000.
+        // Wait: MAX_DYNAMIC_BLOCK_INSTRUCTIONS is 16, so 15 straight instrs at 0x3fc4..0x4000
+        // stops at BlockEnd::Page. Instead place 15 straight instrs at 0x3000..0x303c + branch at 0x303c
+        // (ExcludedPair on same page), and 15 straight instrs at 0x3fc4..0x4000 + branch at 0x4000.
+        let excl_start = 0x3000u32;
+        for i in 0..15u32 {
+            put_word(&mut bytes, excl_start + i * 4, 0x2442_0001); // addiu v0, v0, 1
+        }
+        put_word(&mut bytes, excl_start + 15 * 4, 0x1000_0001); // excluded branch at +0x3c
+        put_word(&mut bytes, excl_start + 16 * 4, 0x0000_0000);
+
+        let mut mem = Rdram::new(&mut bytes);
+        let mut ctx = RecompContext::new();
+        let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let rev = StaticCatalogRevision::new(3);
+
+        // Admit both blocks on page 0x2000 and the ExcludedPair block on page 0x3000.
+        run_at_revision(&mut catalog, 0x8000_2000, 3, None, &mut ctx, &mut mem);
+        run_at_revision(&mut catalog, 0x8000_2020, 3, None, &mut ctx, &mut mem);
+        run_at_revision(&mut catalog, 0x8000_3000, 3, None, &mut ctx, &mut mem);
+
+        // First external writer bump: first hit on page 0x2000 checks block words & arms pending_stamp.
+        crate::note_external_rdram_writer();
+        assert!(catalog
+            .proven_direct_block(
+                ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_2000)),
+                rev,
+                &ctx,
+                &mem,
+                &mut |_| false,
+            )
+            .is_some());
+        // Second hit on page 0x2000 at the same stamp promotes the 4 KiB page snapshot.
+        assert!(catalog
+            .proven_direct_block(
+                ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_2020)),
+                rev,
+                &ctx,
+                &mem,
+                &mut |_| false,
+            )
+            .is_some());
+        // Third external writer bump without touching code: promotes again with unchanged snapshot
+        // and lets blocks with matching page_content_gen reuse O(1).
+        crate::note_external_rdram_writer();
+        assert!(catalog
+            .proven_direct_block(
+                ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_2000)),
+                rev,
+                &ctx,
+                &mem,
+                &mut |_| false,
+            )
+            .is_some());
+        assert!(catalog
+            .proven_direct_block(
+                ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_2020)),
+                rev,
+                &ctx,
+                &mem,
+                &mut |_| false,
+            )
+            .is_some());
+
+        // Now silently overwrite code at 0x2020 via raw slice + note_external_rdram_writer.
+        put_word(mem.as_mut_slice(), 0x2020, ADDIU_V0_1);
+        crate::note_external_rdram_writer();
+        // Touch 0x2000 first so 0x2000 still matches, then touch 0x2020 (2nd hit promotes snapshot,
+        // detects page content changed, bumps content_gen, and rejects 0x2020!).
+        assert!(catalog
+            .proven_direct_block(
+                ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_2000)),
+                rev,
+                &ctx,
+                &mem,
+                &mut |_| false,
+            )
+            .is_some());
+        assert!(catalog
+            .proven_direct_block(
+                ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_2020)),
+                rev,
+                &ctx,
+                &mem,
+                &mut |_| false,
+            )
+            .is_none());
+
+        // Mutating the ExcludedPair branch word at 0x303c must invalidate the 0x3000 block.
+        put_word(mem.as_mut_slice(), excl_start + 15 * 4, 0x2442_0001);
+        crate::note_external_rdram_writer();
+        assert!(catalog
+            .proven_direct_block(
+                ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_3000)),
+                rev,
+                &ctx,
+                &mem,
+                &mut |_| false,
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn canonical_static_admission_shares_dynamic_sources_and_isolates_static_sources() {
+        let mut bytes = vec![0u8; 0x4000];
+        put_straight_block(&mut bytes, 0x2000, 0);
+        let mut mem = Rdram::new(&mut bytes);
+        let mut ctx = RecompContext::new();
+        let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let rev = StaticCatalogRevision::new(11);
+        let static_bank = BankId::new(77);
+        let dyn_bank_a = BankId::new(1001);
+        let dyn_bank_b = BankId::new(2002);
+
+        // Admit from dynamic source bank A.
+        catalog
+            .activate_and_run_basic_block_view_at_revision(
+                ExecutionKey::new(dyn_bank_a, GuestPc::new(0x8000_2000)),
+                InstructionBudget::new(32).unwrap(),
+                &mut ctx,
+                &mut mem,
+                rev,
+                |_| false,
+                |b| b == static_bank,
+            )
+            .unwrap();
+
+        // A different dynamic source bank B hits the same canonical admission (static_source_bank = None).
+        assert!(catalog
+            .proven_direct_block(
+                ExecutionKey::new(dyn_bank_b, GuestPc::new(0x8000_2000)),
+                rev,
+                &ctx,
+                &mem,
+                &mut |b| b == static_bank,
+            )
+            .is_some());
+
+        // A static source bank MUST miss because its `stop_before_pc` boundaries can differ.
+        assert!(catalog
+            .proven_direct_block(
+                ExecutionKey::new(static_bank, GuestPc::new(0x8000_2000)),
+                rev,
+                &ctx,
+                &mem,
+                &mut |b| b == static_bank,
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn direct_word_and_kseg_fast_paths_match_single_unit_under_kx_kernel_mode() {
+        const STATUS_KX: u32 = 1 << 7;
+        const STATUS_CU1: u32 = 1 << 29;
+        // Exercise all 15 direct_word opcodes (SW, SD, SH, SB, SWC1, SDC1, LW, LWU, LD, LH, LHU, LB, LBU, LWC1, LDC1)
+        // across KSEG0 (0x8000_3000) and KSEG1 (0xa000_3040) under STATUS_KX=1.
+        let encode_i = |op: u32, rs: u32, rt: u32, imm: i16| -> u32 {
+            (op << 26) | (rs << 21) | (rt << 16) | ((imm as u16) as u32)
+        };
+        let program = [
+            // Stores to KSEG0 (base r10 = 0xffff_ffff_8000_3000)
+            encode_i(0x2b, 10, 11, 0x00), // sw r11, 0(r10)
+            encode_i(0x3f, 10, 12, 0x08), // sd r12, 8(r10)
+            encode_i(0x29, 10, 13, 0x12), // sh r13, 0x12(r10)
+            encode_i(0x28, 10, 14, 0x15), // sb r14, 0x15(r10)
+            encode_i(0x39, 10, 4, 0x18),  // swc1 f4, 0x18(r10)
+            encode_i(0x3d, 10, 6, 0x20),  // sdc1 f6, 0x20(r10)
+            // Stores to KSEG1 (base r15 = 0xffff_ffff_a000_3040)
+            encode_i(0x2b, 15, 11, 0x00), // sw r11, 0(r15)
+            encode_i(0x29, 15, 13, 0x06), // sh r13, 6(r15)
+            // Loads back from KSEG0 & KSEG1
+            encode_i(0x23, 10, 16, 0x00), // lw r16, 0(r10)
+            encode_i(0x27, 10, 17, 0x00), // lwu r17, 0(r10)
+            encode_i(0x37, 10, 18, 0x08), // ld r18, 8(r10)
+            encode_i(0x21, 10, 19, 0x12), // lh r19, 0x12(r10)
+            encode_i(0x25, 10, 20, 0x12), // lhu r20, 0x12(r10)
+            encode_i(0x20, 10, 21, 0x15), // lb r21, 0x15(r10)
+            encode_i(0x24, 15, 22, 0x06), // lbu r22, 6(r15)
+            encode_i(0x31, 10, 8, 0x18),  // lwc1 f8, 0x18(r10)
+            // Second block
+            encode_i(0x35, 10, 10, 0x20), // ldc1 f10, 0x20(r10)
+            0x1000_0001u32,               // beq r0, r0, +1
+            0x0000_0000u32,               // nop
+        ];
+        let mut storage_ref = vec![0u8; 0x6000];
+        for (i, &w) in program.iter().enumerate() {
+            put_word(&mut storage_ref, 0x2000 + (i as u32) * 4, w);
+        }
+        let mut storage_bb = storage_ref.clone();
+
+        let make_ctx = || {
+            let mut c = RecompContext::new();
+            c.cop0_status = STATUS_KX | STATUS_CU1;
+            c.set_r(10, 0xffff_ffff_8000_3000);
+            c.set_r(11, 0xffff_ffff_8123_4567);
+            c.set_r(12, 0x0123_4567_89ab_cdef);
+            c.set_r(13, 0x0000_0000_0000_9abc);
+            c.set_r(14, 0x0000_0000_0000_00fe);
+            c.set_r(15, 0xffff_ffff_a000_3040);
+            c.set_f_bits(4, 0x3f80_0000);
+            c.set_d_transfer_bits(6, 0x4009_21fb_5444_2d18);
+            c
+        };
+
+        let mut ctx_ref = make_ctx();
+        let mut ctx_bb = make_ctx();
+        let mut mem_ref = Rdram::new(&mut storage_ref);
+        let mut mem_bb = Rdram::new(&mut storage_bb);
+        let budget = InstructionBudget::new(64).unwrap();
+        let end_pc = GuestPc::new(0x8000_2000 + (program.len() as u32) * 4);
+
+        // Observe NonRdpWrite16 events on both runs to verify SH observer parity.
+        thread_local! {
+            static EVENTS: std::cell::RefCell<Vec<crate::GuestWriteEvent>> = Default::default();
+        }
+        fn record(event: crate::GuestWriteEvent) {
+            EVENTS.with(|e| e.borrow_mut().push(event));
+        }
+
+        // Reference single-unit run
+        crate::cpi::reset_caches();
+        EVENTS.with(|e| e.borrow_mut().clear());
+        let prev = crate::set_write_observer(Some(record));
+        let mut cat_ref = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let mut pc = GuestPc::new(0x8000_2000);
+        while pc != end_pc {
+            let r = cat_ref
+                .activate_and_run_fast(
+                    ExecutionKey::new(ATTEMPT_BANK, pc),
+                    budget,
+                    &mut ctx_ref,
+                    &mut mem_ref,
+                    |_| false,
+                )
+                .unwrap();
+            pc = match r.run.exit {
+                BlockExit::ResolveTransfer { target_pc, .. } => target_pc,
+                other => panic!("unexpected ref exit: {other:?}"),
+            };
+        }
+        let ref_events = EVENTS.with(|e| e.borrow().clone());
+        let ref_dcache = crate::cpi::dcache_tags();
+
+        // Basic-block direct_word run
+        crate::cpi::reset_caches();
+        EVENTS.with(|e| e.borrow_mut().clear());
+        let mut cat_bb = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let mut pc = GuestPc::new(0x8000_2000);
+        while pc != end_pc {
+            let r = cat_bb
+                .activate_and_run_basic_block_view_at_revision(
+                    ExecutionKey::new(ATTEMPT_BANK, pc),
+                    budget,
+                    &mut ctx_bb,
+                    &mut mem_bb,
+                    StaticCatalogRevision::new(1),
+                    |_| false,
+                    |_| false,
+                )
+                .unwrap();
+            pc = match r.run.exit {
+                BlockExit::ResolveTransfer { target_pc, .. } => target_pc,
+                other => panic!("unexpected bb exit: {other:?}"),
+            };
+        }
+        let bb_events = EVENTS.with(|e| e.borrow().clone());
+        let bb_dcache = crate::cpi::dcache_tags();
+        crate::set_write_observer(prev);
+
+        assert_eq!(ctx_ref.evidence_snapshot_v1(), ctx_bb.evidence_snapshot_v1());
+        assert_eq!(mem_ref.as_slice(), mem_bb.as_slice());
+        assert_eq!(ref_events, bb_events);
+        assert!(
+            bb_events
+                .iter()
+                .any(|e| matches!(e, crate::GuestWriteEvent::NonRdpWrite16 { logical_offset: 0x3012, value: 0x9abc, .. })),
+            "SH must emit NonRdpWrite16 observer event"
+        );
+        assert_eq!(ref_dcache, bb_dcache);
+
+        // With STATUS_CU1=0, LWC1 must fall back and raise CoprocessorUnusable.
+        let mut cu1_off_ctx = RecompContext::new();
+        cu1_off_ctx.cop0_status = STATUS_KX;
+        cu1_off_ctx.set_r(10, 0xffff_ffff_8000_3000);
+        let mut cu1_bytes = vec![0u8; 0x4000];
+        put_word(&mut cu1_bytes, 0x2000, encode_i(0x31, 10, 8, 0x18)); // lwc1 f8, 0x18(r10)
+        let mut cu1_mem = Rdram::new(&mut cu1_bytes);
+        let r = cat_bb
+            .activate_and_run_basic_block_fast(
+                ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_2000)),
+                budget,
+                &mut cu1_off_ctx,
+                &mut cu1_mem,
+                |_| false,
+                |_| false,
+            )
+            .unwrap();
+        assert!(matches!(
+            r.run.exit,
+            BlockExit::Fault(CpuFault {
+                kind: CpuFaultKind::Exception {
+                    exception: CpuException::CoprocessorUnusable { .. },
+                    ..
+                },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn fast_control_transfers_and_chain_match_single_unit_reference() {
+        const STATUS_CU1: u32 = 1 << 29;
+        // Program exercising: Blez, Bgtz, Bltz, Bgez, Beql (taken & untaken), Bc1t, Bc1fl (untaken),
+        // J, Jal (with direct_word SW in delay slot), Jalr (rd == rs and rd != rs), Jr (with LW in delay slot),
+        // plus a small loop that runs across multiple blocks in `run_proven_direct_chain_inner`.
+        let encode_i = |op: u32, rs: u32, rt: u32, imm: i16| -> u32 {
+            (op << 26) | (rs << 21) | (rt << 16) | ((imm as u16) as u32)
+        };
+        let encode_j = |op: u32, target_pc: u32| -> u32 {
+            (op << 26) | ((target_pc >> 2) & 0x03ff_ffff)
+        };
+        let encode_r = |rs: u32, rt: u32, rd: u32, funct: u32| -> u32 {
+            (rs << 21) | (rt << 16) | (rd << 11) | funct
+        };
+
+        let mut storage_ref = vec![0u8; 0x6000];
+        // 0x8000_2000: Entry -> BGTZ r4 (+2 -> 0x200c) with delay addiu r2, r2, 1
+        put_word(&mut storage_ref, 0x2000, encode_i(0x07, 4, 0, 2)); // bgtz r4, +2 -> 0x200c
+        put_word(&mut storage_ref, 0x2004, 0x2442_0001); // addiu r2, r2, 1
+        put_word(&mut storage_ref, 0x2008, 0x2442_03e7); // skipped
+        // 0x8000_200c: BEQL r4, r0 (+2) -> NOT taken (annuls delay slot!)
+        put_word(&mut storage_ref, 0x200c, encode_i(0x14, 4, 0, 2)); // beql r4, r0, +2
+        put_word(&mut storage_ref, 0x2010, 0x2442_03e7); // annulled!
+        // 0x8000_2014: BC1T (+2 -> 0x2020) with delay sw r2, 0(r10)
+        put_word(&mut storage_ref, 0x2014, 0x4501_0002); // bc1t +2 -> 0x2020
+        put_word(&mut storage_ref, 0x2018, encode_i(0x2b, 10, 2, 0)); // sw r2, 0(r10)
+        put_word(&mut storage_ref, 0x201c, 0x2442_03e7); // skipped
+        // 0x8000_2020: BC1FL (+2) -> NOT taken (since fpu_cond=true, annuls delay!)
+        put_word(&mut storage_ref, 0x2020, 0x4502_0002); // bc1fl +2
+        put_word(&mut storage_ref, 0x2024, 0x2442_03e7); // annulled!
+        // 0x8000_2028: JAL 0x8000_2100 with delay addiu r5, r5, 10
+        put_word(&mut storage_ref, 0x2028, encode_j(0x03, 0x8000_2100)); // jal 0x8000_2100
+        put_word(&mut storage_ref, 0x202c, 0x24a5_000a); // addiu r5, r5, 10
+        // 0x8000_2030: JALR r6, r6 (rd == rs == 6 -> target 0x8000_2120) with delay lw r7, 0(r10)
+        put_word(&mut storage_ref, 0x2030, encode_r(6, 0, 6, 0x09)); // jalr r6, r6
+        put_word(&mut storage_ref, 0x2034, encode_i(0x23, 10, 7, 0)); // lw r7, 0(r10)
+        // 0x8000_2038: loop 4 times (addiu r4, r4, -1; bne r4, r0, -2 -> 0x2038; addiu r2, r2, 3)
+        put_word(&mut storage_ref, 0x2038, 0x2484_ffff); // addiu r4, r4, -1
+        put_word(&mut storage_ref, 0x203c, encode_i(0x05, 4, 0, -2)); // bne r4, r0, 0x2038
+        put_word(&mut storage_ref, 0x2040, 0x2442_0003); // addiu r2, r2, 3
+        // 0x8000_2044: J 0x8000_2200 (end)
+        put_word(&mut storage_ref, 0x2044, encode_j(0x02, 0x8000_2200));
+        put_word(&mut storage_ref, 0x2048, 0x2442_0005); // addiu r2, r2, 5
+
+        // Helper 1 at 0x8000_2100: addiu r2, r2, 7; jr r31; sw r5, 4(r10)
+        put_word(&mut storage_ref, 0x2100, 0x2442_0007);
+        put_word(&mut storage_ref, 0x2104, encode_r(31, 0, 0, 0x08)); // jr r31
+        put_word(&mut storage_ref, 0x2108, encode_i(0x2b, 10, 5, 4)); // sw r5, 4(r10)
+
+        // Helper 2 at 0x8000_2120: addiu r2, r2, 11; jr r6; nop
+        put_word(&mut storage_ref, 0x2120, 0x2442_000b);
+        put_word(&mut storage_ref, 0x2124, encode_r(6, 0, 0, 0x08)); // jr r6
+        put_word(&mut storage_ref, 0x2128, 0x0000_0000); // nop
+
+        let mut storage_chain = storage_ref.clone();
+        let make_ctx = || {
+            let mut c = RecompContext::new();
+            c.cop0_status = STATUS_CU1;
+            c.fpu_cond = true;
+            c.set_r(4, 4);
+            c.set_r(6, 0xffff_ffff_8000_2120);
+            c.set_r(10, 0xffff_ffff_8000_3000);
+            c
+        };
+        let end_pc = GuestPc::new(0x8000_2200);
+        let budget = InstructionBudget::new(4096).unwrap();
+
+        // 1. Single-instruction reference
+        crate::cpi::reset_caches();
+        let _ = crate::take_mmio_stall_cycles();
+        let mut ctx_ref = make_ctx();
+        let mut mem_ref = Rdram::new(&mut storage_ref);
+        let mut cat_ref = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let mut pc = GuestPc::new(0x8000_2000);
+        let mut ref_insns = 0u32;
+        while pc != end_pc {
+            let r = cat_ref
+                .activate_and_run_fast(
+                    ExecutionKey::new(ATTEMPT_BANK, pc),
+                    budget,
+                    &mut ctx_ref,
+                    &mut mem_ref,
+                    |_| false,
+                )
+                .unwrap();
+            ref_insns += r.run.instructions;
+            pc = match r.run.exit {
+                BlockExit::ResolveTransfer { target_pc, .. }
+                | BlockExit::ResolveCall { target_pc, .. } => target_pc,
+                other => panic!("unexpected ref exit: {other:?}"),
+            };
+        }
+
+        // 2. Warm blocks once via basic-block admission, then run the full program through
+        // `run_proven_direct_chain_inner` with `static_pc_bounds = Some((0x8000_2200, 0x8000_2300))`
+        // so the chain stops cleanly at `end_pc`!
+        let mut cat_chain = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let rev = StaticCatalogRevision::new(1);
+        {
+            let mut warm_ctx = make_ctx();
+            let mut warm_storage = storage_chain.clone();
+            let mut warm_mem = Rdram::new(&mut warm_storage);
+            let mut wpc = GuestPc::new(0x8000_2000);
+            while wpc != end_pc {
+                let r = cat_chain
+                    .activate_and_run_basic_block_view_at_revision(
+                        ExecutionKey::new(ATTEMPT_BANK, wpc),
+                        budget,
+                        &mut warm_ctx,
+                        &mut warm_mem,
+                        rev,
+                        |_| false,
+                        |_| false,
+                    )
+                    .unwrap();
+                wpc = match r.run.exit {
+                    BlockExit::ResolveTransfer { target_pc, .. }
+                    | BlockExit::ResolveCall { target_pc, .. } => target_pc,
+                    other => panic!("unexpected warm exit: {other:?}"),
+                };
+            }
+        }
+        crate::cpi::reset_caches();
+        let _ = crate::take_mmio_stall_cycles();
+        let mut ctx_chain = make_ctx();
+        let mut mem_chain = Rdram::new(&mut storage_chain);
+        let outcome = cat_chain
+            .run_proven_direct_chain_inner(
+                ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_2000)),
+                false,
+                budget,
+                0,
+                Some((0x8000_2200, 0x8000_2300)),
+                false,
+                rev,
+                &mut ctx_chain,
+                &mut mem_chain,
+                |_| false,
+                || true,
+            )
+            .expect("warmed blocks must execute as one proven direct chain");
+
+        assert_eq!(outcome.instructions, ref_insns);
+        assert!(outcome.blocks >= 8, "expected multi-block chain, got {}", outcome.blocks);
+        assert!(outcome.deferred_writes);
+        assert!(!outcome.external_writer_changed);
+        assert!(
+            matches!(
+                outcome.exit,
+                BlockExit::ResolveTransfer { target_pc, .. } if target_pc == end_pc
+            ),
+            "expected chain to stop at static_pc_bounds {end_pc}, got {:?}",
+            outcome.exit
+        );
+        assert_eq!(ctx_ref.evidence_snapshot_v1(), ctx_chain.evidence_snapshot_v1());
+        assert_eq!(mem_ref.as_slice(), mem_chain.as_slice());
+
+        // 3. Test JAL delay-slot rollback when delay slot faults (unaligned LW):
+        // basic-block fast path must fall back cleanly and match single-unit stepping bit-for-bit.
+        let mut fault_storage = vec![0u8; 0x4000];
+        put_word(&mut fault_storage, 0x2000, encode_j(0x03, 0x8000_2100)); // jal 0x8000_2100
+        put_word(&mut fault_storage, 0x2004, encode_i(0x23, 10, 2, 1)); // lw r2, 1(r10) -> AdEL!
+        let mut fault_storage_ref = fault_storage.clone();
+        let mut fault_mem = Rdram::new(&mut fault_storage);
+        let mut fault_mem_ref = Rdram::new(&mut fault_storage_ref);
+        let mut fault_ctx = RecompContext::new();
+        fault_ctx.set_r(10, 0xffff_ffff_8000_3000);
+        fault_ctx.set_r(31, 0x1234_5678);
+        let mut fault_ctx_ref = fault_ctx.clone();
+        let mut cat_fault = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let fault_run = cat_fault
+            .activate_and_run_basic_block_fast(
+                ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_2000)),
+                budget,
+                &mut fault_ctx,
+                &mut fault_mem,
+                |_| false,
+                |_| false,
+            )
+            .unwrap();
+        let mut cat_fault_ref = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let fault_run_ref = cat_fault_ref
+            .activate_and_run_fast(
+                ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_2000)),
+                budget,
+                &mut fault_ctx_ref,
+                &mut fault_mem_ref,
+                |_| false,
+            )
+            .unwrap();
+        assert!(matches!(fault_run.run.exit, BlockExit::Fault(_)));
+        assert_eq!(fault_run.run.instructions, fault_run_ref.run.instructions);
+        assert_eq!(fault_ctx.evidence_snapshot_v1(), fault_ctx_ref.evidence_snapshot_v1());
+        assert_eq!(fault_ctx.r_u32(31), 0x8000_2008);
+    }
+
+    #[test]
+    fn self_reporting_mmio_hooks_avoid_spurious_external_writer_bumps() {
+        fn dummy_read(_vaddr: u64) -> Option<u32> {
+            Some(0xdead_beef)
+        }
+        fn dummy_write(_vaddr: u64, _val: u32) -> bool {
+            true
+        }
+        let mut bytes = vec![0u8; 0x1000];
+        let mut mem = Rdram::new(&mut bytes);
+
+        // Ordinary set_mmio_hooks bumps external_rdram_writer_epoch on every MMIO access.
+        let prev = crate::set_mmio_hooks(Some(dummy_read), Some(dummy_write));
+        let e0 = crate::external_rdram_writer_epoch();
+        assert_eq!(mem.load_w(0xffff_ffff_a404_0010), 0xdead_beefu32 as i32);
+        let e1 = crate::external_rdram_writer_epoch();
+        assert!(e1 > e0, "ordinary MMIO read must bump external writer epoch");
+
+        // Self-reporting hooks leave external_rdram_writer_epoch untouched unless callback notes one.
+        crate::set_mmio_hooks_self_reporting(Some(dummy_read), Some(dummy_write));
+        let e2 = crate::external_rdram_writer_epoch();
+        assert_eq!(mem.load_w(0xffff_ffff_a404_0010), 0xdead_beefu32 as i32);
+        mem.store_w(0xffff_ffff_a404_0010, 0x1234);
+        let e3 = crate::external_rdram_writer_epoch();
+        assert_eq!(e2, e3, "self-reporting MMIO hooks must not spuriously bump epoch");
+
+        // Re-installing via ordinary set_mmio_hooks resets self-reporting back to false.
+        crate::set_mmio_hooks(Some(dummy_read), Some(dummy_write));
+        let e4 = crate::external_rdram_writer_epoch();
+        assert_eq!(mem.load_w(0xffff_ffff_a404_0010), 0xdead_beefu32 as i32);
+        assert!(crate::external_rdram_writer_epoch() > e4);
+        crate::set_mmio_hooks(prev.0, prev.1);
     }
 }

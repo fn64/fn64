@@ -1519,6 +1519,12 @@ pub(crate) fn read_live_device_mmio(vaddr: u64) -> Option<u32> {
     }
 }
 
+#[inline]
+fn note_external_rdram_writer() {
+    #[cfg(feature = "recomp-rs")]
+    fn64_cpu_runtime::note_external_rdram_writer();
+}
+
 pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
     let Some(addr) = live_device_mmio_addr(vaddr, true) else {
         return false;
@@ -1636,6 +1642,7 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
         Err(message) => crate::guest_crash::raise_guest_fault("raw_mmio_write", message),
     };
     if let Some((direction, range)) = raw_pi_sync {
+        note_external_rdram_writer();
         match direction {
             DmaDirection::FromRdram => {
                 let _ = crate::sync_gpu_resident_rdram_range(range);
@@ -1646,6 +1653,7 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
         }
     }
     if addr.get() == 0xA404_0010 && fn64_runtime::device::sp_status_command_sets_halt(value) {
+        note_external_rdram_writer();
         crate::task_dispatch::cancel_in_flight_sp_work_on_cpu_halt();
     }
     match effect {
@@ -1653,12 +1661,14 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
         effect @ (fn64_runtime::DeviceMmioWriteEffect::AiFrequencyChanged { .. }
         | fn64_runtime::DeviceMmioWriteEffect::AiDmaAccepted(_)
         | fn64_runtime::DeviceMmioWriteEffect::AiDmaStarted(_)) => {
+            note_external_rdram_writer();
             apply_live_ai_write_effect(rdram, effect);
         }
         fn64_runtime::DeviceMmioWriteEffect::DpcSubmissionRequested {
             submission,
             retained_tail,
         } => {
+            note_external_rdram_writer();
             assert!(
                 !rdram.is_null(),
                 "raw DPC submission has no registered RDRAM"
@@ -1679,6 +1689,7 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
             }
         }
         fn64_runtime::DeviceMmioWriteEffect::RspStartRequested { pc } => {
+            note_external_rdram_writer();
             // A guest kicked the RSP through raw MMIO rather than through the
             // libultra task shim. Run it on the same LLE interpreter the task
             // lane uses; ownership is a raw kick rather than a task lineage.

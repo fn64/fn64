@@ -988,8 +988,9 @@ fn is_plain_pair(
     !on_link && !crate::span::never_runs_in_slot(slot.instr) && is_plain(slot, ctx, mem)
 }
 
-/// Direct, aligned RAM with no injected port. The translated accessors still
-/// publish cache costs and observers at the same offset as the general path.
+/// Direct, aligned RAM with no injected port. Uses single-TLS-lookup direct
+/// KSEG0/KSEG1 accessors that publish cache costs and observers at the same
+/// offset as the general path.
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 #[inline]
 fn direct_word(
@@ -998,46 +999,276 @@ fn direct_word(
     mem: &mut Rdram<'_>,
     elapsed: u32,
 ) -> bool {
-    let (rt, base, off, width) = match instr {
-        Instruction::Lw { rt, base, off } | Instruction::Sw { rt, base, off } => (rt, base, off, 4),
-        Instruction::Ld { rt, base, off } | Instruction::Sd { rt, base, off } => (rt, base, off, 8),
-        _ => return false,
-    };
-    let va = Rdram::eff_addr(ctx.r(base), off);
-    let pa = (va & 0x1fff_ffff) as usize;
-    if va & (width - 1) != 0
-        || !ctx.in_kernel_mode()
-        || va.wrapping_sub(crate::RDRAM_VBASE) >= 0x4000_0000
-        || pa >= crate::RDRAM_LEN
-        || pa + width as usize > mem.as_slice().len()
-    {
+    const STATUS_CU1: u32 = 1 << 29;
+    if !ctx.in_kernel_mode() {
         return false;
     }
-    crate::runtime::set_mmio_turn_retired(elapsed);
-    if matches!(instr, Instruction::Lw { .. }) {
-        crate::fetch::histogram(|h| h.loads[2] += 1);
-        ctx.set_r32(
-            rt,
-            mem.try_load_w_translated(ctx, va)
-                .expect("backed direct LW"),
-        );
-    } else if matches!(instr, Instruction::Ld { .. }) {
-        crate::fetch::histogram(|h| h.loads[3] += 1);
-        ctx.set_r(
-            rt,
-            mem.try_load_d_translated(ctx, va)
-                .expect("backed direct LD"),
-        );
-    } else if matches!(instr, Instruction::Sd { .. }) {
-        crate::fetch::histogram(|h| h.stores[3] += 1);
-        mem.try_store_d_translated(ctx, va, ctx.r(rt))
-            .expect("backed direct SD");
-    } else {
-        crate::fetch::histogram(|h| h.stores[2] += 1);
-        mem.try_store_w_translated(ctx, va, ctx.r_u32(rt))
-            .expect("backed direct SW");
+    match instr {
+        Instruction::Lw { rt, base, off } => {
+            let va = Rdram::eff_addr(ctx.r(base), off);
+            let pa = va as u32 & 0x1fff_ffff;
+            if (va & 3) != 0
+                || va.wrapping_sub(crate::RDRAM_VBASE) >= 0x4000_0000
+                || pa >= crate::RDRAM_LEN as u32
+            {
+                return false;
+            }
+            let Some(word) = mem.direct_kseg_load_w(ctx, va, pa, elapsed) else {
+                return false;
+            };
+            crate::fetch::histogram(|h| h.loads[2] += 1);
+            ctx.set_r32(rt, word);
+            true
+        }
+        Instruction::Lwu { rt, base, off } => {
+            let va = Rdram::eff_addr(ctx.r(base), off);
+            let pa = va as u32 & 0x1fff_ffff;
+            if (va & 3) != 0
+                || va.wrapping_sub(crate::RDRAM_VBASE) >= 0x4000_0000
+                || pa >= crate::RDRAM_LEN as u32
+            {
+                return false;
+            }
+            let Some(word) = mem.direct_kseg_load_w(ctx, va, pa, elapsed) else {
+                return false;
+            };
+            crate::fetch::histogram(|h| h.loads[2] += 1);
+            ctx.set_r(rt, word as u32 as u64);
+            true
+        }
+        Instruction::Ld { rt, base, off } => {
+            let va = Rdram::eff_addr(ctx.r(base), off);
+            let pa = va as u32 & 0x1fff_ffff;
+            if (va & 7) != 0
+                || va.wrapping_sub(crate::RDRAM_VBASE) >= 0x4000_0000
+                || pa >= crate::RDRAM_LEN as u32
+            {
+                return false;
+            }
+            let Some(dword) = mem.direct_kseg_load_d(ctx, va, pa, elapsed) else {
+                return false;
+            };
+            crate::fetch::histogram(|h| h.loads[3] += 1);
+            ctx.set_r(rt, dword);
+            true
+        }
+        Instruction::Lbu { rt, base, off } => {
+            let va = Rdram::eff_addr(ctx.r(base), off);
+            let pa = va as u32 & 0x1fff_ffff;
+            if va.wrapping_sub(crate::RDRAM_VBASE) >= 0x4000_0000
+                || pa >= crate::RDRAM_LEN as u32
+            {
+                return false;
+            }
+            let Some(byte) = mem.direct_kseg_load_b(ctx, va, pa, elapsed) else {
+                return false;
+            };
+            crate::fetch::histogram(|h| h.loads[0] += 1);
+            ctx.set_r(rt, byte as u8 as u64);
+            true
+        }
+        Instruction::Lb { rt, base, off } => {
+            let va = Rdram::eff_addr(ctx.r(base), off);
+            let pa = va as u32 & 0x1fff_ffff;
+            if va.wrapping_sub(crate::RDRAM_VBASE) >= 0x4000_0000
+                || pa >= crate::RDRAM_LEN as u32
+            {
+                return false;
+            }
+            let Some(byte) = mem.direct_kseg_load_b(ctx, va, pa, elapsed) else {
+                return false;
+            };
+            crate::fetch::histogram(|h| h.loads[0] += 1);
+            ctx.set_r32(rt, byte as i32);
+            true
+        }
+        Instruction::Lhu { rt, base, off } => {
+            let va = Rdram::eff_addr(ctx.r(base), off);
+            let pa = va as u32 & 0x1fff_ffff;
+            if (va & 1) != 0
+                || va.wrapping_sub(crate::RDRAM_VBASE) >= 0x4000_0000
+                || pa >= crate::RDRAM_LEN as u32
+            {
+                return false;
+            }
+            let Some(half) = mem.direct_kseg_load_h(ctx, va, pa, elapsed) else {
+                return false;
+            };
+            crate::fetch::histogram(|h| h.loads[1] += 1);
+            ctx.set_r(rt, half as u16 as u64);
+            true
+        }
+        Instruction::Lh { rt, base, off } => {
+            let va = Rdram::eff_addr(ctx.r(base), off);
+            let pa = va as u32 & 0x1fff_ffff;
+            if (va & 1) != 0
+                || va.wrapping_sub(crate::RDRAM_VBASE) >= 0x4000_0000
+                || pa >= crate::RDRAM_LEN as u32
+            {
+                return false;
+            }
+            let Some(half) = mem.direct_kseg_load_h(ctx, va, pa, elapsed) else {
+                return false;
+            };
+            crate::fetch::histogram(|h| h.loads[1] += 1);
+            ctx.set_r32(rt, half as i32);
+            true
+        }
+        Instruction::Lwc1 { ft, base, off } => {
+            if ctx.cop0_status & STATUS_CU1 == 0 {
+                return false;
+            }
+            let va = Rdram::eff_addr(ctx.r(base), off);
+            let pa = va as u32 & 0x1fff_ffff;
+            if (va & 3) != 0
+                || va.wrapping_sub(crate::RDRAM_VBASE) >= 0x4000_0000
+                || pa >= crate::RDRAM_LEN as u32
+            {
+                return false;
+            }
+            let Some(word) = mem.direct_kseg_load_w(ctx, va, pa, elapsed) else {
+                return false;
+            };
+            crate::fetch::histogram(|h| h.loads[2] += 1);
+            ctx.set_f_bits(ft, word as u32);
+            true
+        }
+        Instruction::Ldc1 { ft, base, off } => {
+            if ctx.cop0_status & STATUS_CU1 == 0 {
+                return false;
+            }
+            let va = Rdram::eff_addr(ctx.r(base), off);
+            let pa = va as u32 & 0x1fff_ffff;
+            if (va & 7) != 0
+                || va.wrapping_sub(crate::RDRAM_VBASE) >= 0x4000_0000
+                || pa >= crate::RDRAM_LEN as u32
+            {
+                return false;
+            }
+            let Some(dword) = mem.direct_kseg_load_d(ctx, va, pa, elapsed) else {
+                return false;
+            };
+            crate::fetch::histogram(|h| h.loads[3] += 1);
+            ctx.set_d_transfer_bits(ft, dword);
+            true
+        }
+        Instruction::Sw { rt, base, off } => {
+            let va = Rdram::eff_addr(ctx.r(base), off);
+            let pa = va as u32 & 0x1fff_ffff;
+            if (va & 3) != 0
+                || va.wrapping_sub(crate::RDRAM_VBASE) >= 0x4000_0000
+                || pa >= crate::RDRAM_LEN as u32
+            {
+                return false;
+            }
+            if !mem.direct_kseg_store_w(ctx, va, pa, ctx.r_u32(rt), elapsed) {
+                return false;
+            }
+            crate::fetch::histogram(|h| h.stores[2] += 1);
+            true
+        }
+        Instruction::Sd { rt, base, off } => {
+            let va = Rdram::eff_addr(ctx.r(base), off);
+            let pa = va as u32 & 0x1fff_ffff;
+            if (va & 7) != 0
+                || va.wrapping_sub(crate::RDRAM_VBASE) >= 0x4000_0000
+                || pa >= crate::RDRAM_LEN as u32
+            {
+                return false;
+            }
+            if !mem.direct_kseg_store_d(ctx, va, pa, ctx.r(rt), elapsed) {
+                return false;
+            }
+            crate::fetch::histogram(|h| h.stores[3] += 1);
+            true
+        }
+        Instruction::Sb { rt, base, off } => {
+            let va = Rdram::eff_addr(ctx.r(base), off);
+            let pa = va as u32 & 0x1fff_ffff;
+            if va.wrapping_sub(crate::RDRAM_VBASE) >= 0x4000_0000
+                || pa >= crate::RDRAM_LEN as u32
+            {
+                return false;
+            }
+            if !mem.direct_kseg_store_b(ctx, va, pa, ctx.r_u32(rt), elapsed) {
+                return false;
+            }
+            crate::fetch::histogram(|h| h.stores[0] += 1);
+            true
+        }
+        Instruction::Sh { rt, base, off } => {
+            let va = Rdram::eff_addr(ctx.r(base), off);
+            let pa = va as u32 & 0x1fff_ffff;
+            if (va & 1) != 0
+                || va.wrapping_sub(crate::RDRAM_VBASE) >= 0x4000_0000
+                || pa >= crate::RDRAM_LEN as u32
+            {
+                return false;
+            }
+            if !mem.direct_kseg_store_h(ctx, va, pa, ctx.r_u32(rt), elapsed) {
+                return false;
+            }
+            crate::fetch::histogram(|h| h.stores[1] += 1);
+            true
+        }
+        Instruction::Swc1 { ft, base, off } => {
+            if ctx.cop0_status & STATUS_CU1 == 0 {
+                return false;
+            }
+            let va = Rdram::eff_addr(ctx.r(base), off);
+            let pa = va as u32 & 0x1fff_ffff;
+            if (va & 3) != 0
+                || va.wrapping_sub(crate::RDRAM_VBASE) >= 0x4000_0000
+                || pa >= crate::RDRAM_LEN as u32
+            {
+                return false;
+            }
+            if !mem.direct_kseg_store_w(ctx, va, pa, ctx.f_bits(ft), elapsed) {
+                return false;
+            }
+            crate::fetch::histogram(|h| h.stores[2] += 1);
+            true
+        }
+        Instruction::Sdc1 { ft, base, off } => {
+            if ctx.cop0_status & STATUS_CU1 == 0 {
+                return false;
+            }
+            let va = Rdram::eff_addr(ctx.r(base), off);
+            let pa = va as u32 & 0x1fff_ffff;
+            if (va & 7) != 0
+                || va.wrapping_sub(crate::RDRAM_VBASE) >= 0x4000_0000
+                || pa >= crate::RDRAM_LEN as u32
+            {
+                return false;
+            }
+            if !mem.direct_kseg_store_d(ctx, va, pa, ctx.d_transfer_bits(ft), elapsed) {
+                return false;
+            }
+            crate::fetch::histogram(|h| h.stores[3] += 1);
+            true
+        }
+        _ => false,
     }
-    true
+}
+
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+#[inline(always)]
+fn exec_fast_delay(
+    delay: &crate::dynamic_store::DecodedDynamicInstr,
+    injected_port: bool,
+    ctx: &mut RecompContext,
+    mem: &mut Rdram<'_>,
+    slot_offset: u32,
+) -> bool {
+    if delay.register_only {
+        crate::runtime::set_mmio_turn_retired(slot_offset);
+        exec_register_only(delay.instr, ctx);
+        true
+    } else if !injected_port {
+        direct_word(delay.instr, ctx, mem, slot_offset)
+    } else {
+        false
+    }
 }
 
 /// Execute one pre-decoded dynamic basic block (straight-line instructions plus
@@ -1264,32 +1495,186 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
         let annulled = timing.is_some()
             && branch.instr.is_branch_likely()
             && branch_condition(&branch.instr, ctx) == Some(false);
-        // Neither half can trap. Resolve before the slot mutates the operands,
-        // keeping the cooperative self-branch on the ordinary Yield path.
-        if !ISSUE
-            && delay.register_only
-            && matches!(branch.instr, Instruction::Beq { .. } | Instruction::Bne { .. })
-            && !crate::idle_spin::is_self_pause(&branch.instr, pc)
-        {
-            let taken = branch_condition(&branch.instr, ctx).expect("integer condition");
-            let target = if taken {
-                branch_target(&branch.instr, pc).expect("relative target")
-            } else {
-                delay_pc.wrapping_add(4)
+        // Fast path for common non-trapping control transfers with register-only
+        // or direct-RDRAM delay slots on the block clock. Resolves conditions
+        // and targets BEFORE the slot mutates operands, keeping self-pause and
+        // prohibited delay slots on the general path.
+        if !ISSUE && !delay.instr.is_prohibited_in_delay_slot() {
+            const STATUS_CU1: u32 = 1 << 29;
+            let fallthrough = delay_pc.wrapping_add(4);
+            let injected = port.injected;
+            let fast_exit: Option<BlockExit> = match branch.instr {
+                Instruction::Beq { .. }
+                | Instruction::Bne { .. }
+                | Instruction::Blez { .. }
+                | Instruction::Bgtz { .. }
+                | Instruction::Bltz { .. }
+                | Instruction::Bgez { .. }
+                    if !crate::idle_spin::is_self_pause(&branch.instr, pc) =>
+                {
+                    let taken = branch_condition(&branch.instr, ctx).expect("integer condition");
+                    let target = if taken {
+                        branch_target(&branch.instr, pc).expect("relative target")
+                    } else {
+                        fallthrough
+                    };
+                    if exec_fast_delay(&delay, injected, ctx, mem, slot_offset) {
+                        Some(BlockExit::ResolveTransfer {
+                            source_bank: bank,
+                            target_pc: GuestPc::new(target),
+                        })
+                    } else {
+                        None
+                    }
+                }
+                Instruction::Beql { .. }
+                | Instruction::Bnel { .. }
+                | Instruction::Blezl { .. }
+                | Instruction::Bgtzl { .. }
+                | Instruction::Bltzl { .. }
+                | Instruction::Bgezl { .. }
+                    if !crate::idle_spin::is_self_pause(&branch.instr, pc) =>
+                {
+                    let taken = branch_condition(&branch.instr, ctx).expect("likely condition");
+                    if !taken {
+                        Some(BlockExit::ResolveTransfer {
+                            source_bank: bank,
+                            target_pc: GuestPc::new(fallthrough),
+                        })
+                    } else {
+                        let target = branch_target(&branch.instr, pc).expect("relative target");
+                        if exec_fast_delay(&delay, injected, ctx, mem, slot_offset) {
+                            Some(BlockExit::ResolveTransfer {
+                                source_bank: bank,
+                                target_pc: GuestPc::new(target),
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                }
+                Instruction::Bc1t { .. } | Instruction::Bc1f { .. }
+                    if ctx.cop0_status & STATUS_CU1 != 0
+                        && !crate::idle_spin::is_self_pause(&branch.instr, pc) =>
+                {
+                    let taken = branch_condition(&branch.instr, ctx).expect("fpu condition");
+                    let target = if taken {
+                        branch_target(&branch.instr, pc).expect("relative target")
+                    } else {
+                        fallthrough
+                    };
+                    if exec_fast_delay(&delay, injected, ctx, mem, slot_offset) {
+                        Some(BlockExit::ResolveTransfer {
+                            source_bank: bank,
+                            target_pc: GuestPc::new(target),
+                        })
+                    } else {
+                        None
+                    }
+                }
+                Instruction::Bc1tl { .. } | Instruction::Bc1fl { .. }
+                    if ctx.cop0_status & STATUS_CU1 != 0
+                        && !crate::idle_spin::is_self_pause(&branch.instr, pc) =>
+                {
+                    let taken = branch_condition(&branch.instr, ctx).expect("fpu condition");
+                    if !taken {
+                        Some(BlockExit::ResolveTransfer {
+                            source_bank: bank,
+                            target_pc: GuestPc::new(fallthrough),
+                        })
+                    } else {
+                        let target = branch_target(&branch.instr, pc).expect("relative target");
+                        if exec_fast_delay(&delay, injected, ctx, mem, slot_offset) {
+                            Some(BlockExit::ResolveTransfer {
+                                source_bank: bank,
+                                target_pc: GuestPc::new(target),
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                }
+                Instruction::J { target }
+                    if !crate::idle_spin::is_self_pause(&branch.instr, pc) =>
+                {
+                    let dest = (delay_pc & 0xF000_0000) | (target << 2);
+                    if exec_fast_delay(&delay, injected, ctx, mem, slot_offset) {
+                        Some(BlockExit::ResolveTransfer {
+                            source_bank: bank,
+                            target_pc: GuestPc::new(dest),
+                        })
+                    } else {
+                        None
+                    }
+                }
+                Instruction::Jal { target } => {
+                    let dest = (delay_pc & 0xF000_0000) | (target << 2);
+                    let old_ra = ctx.r(31);
+                    ctx.set_r32(31, fallthrough as i32);
+                    if exec_fast_delay(&delay, injected, ctx, mem, slot_offset) {
+                        Some(BlockExit::ResolveCall {
+                            source_bank: bank,
+                            target_pc: GuestPc::new(dest),
+                            resume: ExecutionKey::new(bank, GuestPc::new(fallthrough)),
+                        })
+                    } else {
+                        ctx.set_r(31, old_ra);
+                        None
+                    }
+                }
+                Instruction::Jr { rs } => {
+                    let dest = ctx.r_u32(rs);
+                    if WidePc::new(ctx.r(rs)).is_none()
+                        && (dest & 3) == 0
+                        && !ctx.is_thread_return(dest)
+                        && exec_fast_delay(&delay, injected, ctx, mem, slot_offset)
+                    {
+                        ctx.record_indirect_transfer(bank.get(), pc, rs, dest, None);
+                        Some(BlockExit::ResolveTransfer {
+                            source_bank: bank,
+                            target_pc: GuestPc::new(dest),
+                        })
+                    } else {
+                        None
+                    }
+                }
+                Instruction::Jalr { rd, rs } => {
+                    let dest = ctx.r_u32(rs);
+                    if WidePc::new(ctx.r(rs)).is_none() && (dest & 3) == 0 {
+                        let old_rd = ctx.r(rd);
+                        ctx.set_r32(rd, fallthrough as i32);
+                        if exec_fast_delay(&delay, injected, ctx, mem, slot_offset) {
+                            ctx.record_indirect_transfer(
+                                bank.get(),
+                                pc,
+                                rs,
+                                dest,
+                                Some(fallthrough),
+                            );
+                            Some(BlockExit::ResolveCall {
+                                source_bank: bank,
+                                target_pc: GuestPc::new(dest),
+                                resume: ExecutionKey::new(bank, GuestPc::new(fallthrough)),
+                            })
+                        } else {
+                            ctx.set_r(rd, old_rd);
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
             };
-            crate::runtime::set_mmio_turn_retired(slot_offset);
-            exec_register_only(delay.instr, ctx);
-            ctx.advance_cop0_random(2);
-            let exit = BlockExit::ResolveTransfer {
-                source_bank: bank,
-                target_pc: GuestPc::new(target),
-            };
-            return Ok(BlockRun::new(
-                crate::execution::finalize_executable_write_exit_after(bank, exit, || {
-                    crate::StoreSite::Exact(GuestPc::new(delay_pc))
-                }),
-                retired + 2,
-            ));
+            if let Some(exit) = fast_exit {
+                ctx.advance_cop0_random(2);
+                return Ok(BlockRun::new(
+                    crate::execution::finalize_executable_write_exit_after(bank, exit, || {
+                        crate::StoreSite::Exact(GuestPc::new(delay_pc))
+                    }),
+                    retired + 2,
+                ));
+            }
         }
         return match interp.control_transfer(
             pc,
@@ -2523,7 +2908,7 @@ pub(crate) fn coprocessor_unusable(bank: BankId, site: FaultSite, unit: u8) -> C
 
 /// The static (in-bank) branch/jump target, if one exists. Byte-identical to
 /// the AOT emitter's `branch_target`: `jr`/`jalr` return `None` (computed).
-#[inline]
+#[inline(always)]
 pub(crate) fn branch_target(instr: &Instruction, vram: u32) -> Option<u32> {
     use Instruction::*;
     let rel = |off: i16| vram.wrapping_add(4).wrapping_add((off as i32 as u32) << 2);
@@ -2550,7 +2935,7 @@ pub(crate) fn branch_target(instr: &Instruction, vram: u32) -> Option<u32> {
 /// 64-bit register (`r_s64`), and the equality branches compare full registers.
 /// Returns `None` for instructions that carry no condition (the unconditional
 /// jumps handled separately by the caller).
-#[inline]
+#[inline(always)]
 pub(crate) fn branch_condition(instr: &Instruction, ctx: &RecompContext) -> Option<bool> {
     use Instruction::*;
     Some(match *instr {

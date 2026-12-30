@@ -902,6 +902,16 @@ impl CodeCatalog {
             .ok_or_else(|| self.missing_virtual_mapping(source_bank, target_pc))
     }
 
+    /// Bounding `[min_start, max_end)` of all virtual code spans in this
+    /// catalog, or `None` when empty. Any aligned PC outside this interval is
+    /// guaranteed to resolve to `Ok(None)` in `probe_transfer_where`.
+    #[inline]
+    pub fn virtual_pc_bounds(&self) -> Option<(u32, u32)> {
+        let first = self.virtual_spans.first()?;
+        let last = self.virtual_spans.last()?;
+        Some((first.start.get(), last.prefix_max_end.get()))
+    }
+
     pub(super) fn probe_transfer_where(
         &self,
         source_bank: BankId,

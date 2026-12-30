@@ -2685,6 +2685,32 @@ impl CanonicalLiveBlockProgramV1 {
         )
     }
 
+    #[cfg(all(feature = "dynamic-mapped-runtime", not(feature = "turn-check")))]
+    pub(super) fn static_pc_bounds(&self) -> Option<(u32, u32)> {
+        let prog = self.install.program.virtual_pc_bounds();
+        let gens = self
+            .generations
+            .as_ref()
+            .and_then(|g| g.borrow().virtual_pc_bounds());
+        match (prog, gens) {
+            (Some((a0, a1)), Some((b0, b1))) => Some((a0.min(b0), a1.max(b1))),
+            (Some(bounds), None) | (None, Some(bounds)) => Some(bounds),
+            (None, None) => None,
+        }
+    }
+
+    #[cfg(all(feature = "dynamic-mapped-runtime", not(feature = "turn-check")))]
+    #[inline]
+    pub(super) fn has_active_host_bindings(&self) -> bool {
+        !self.install.host_functions.is_empty() || self.dynamic_host_bindings_installed()
+    }
+
+    #[cfg(all(feature = "dynamic-mapped-runtime", not(feature = "turn-check")))]
+    #[inline]
+    pub(super) fn dynamic_execution_telemetry_enabled() -> bool {
+        DYNAMIC_EXECUTION_TELEMETRY_ENABLED.with(Cell::get)
+    }
+
     #[cfg(feature = "dynamic-mapped-runtime")]
     pub(super) fn probe_transfer(
         &self,
@@ -3331,11 +3357,23 @@ impl CanonicalLiveBlockProgramV1 {
         self.invalidate_pending_physical_writes_inner(read_physical_byte, None, None)
     }
 
-    #[cfg(feature = "dynamic-mapped-runtime")]
+    #[cfg(all(test, feature = "dynamic-mapped-runtime"))]
     #[inline]
     pub(super) fn has_pending_executable_writes(&self) -> bool {
         PENDING_EXECUTABLE_WRITES.with(|pending| !pending.borrow().is_empty())
             || PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|pending| !pending.borrow().is_empty())
+    }
+
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    #[inline]
+    pub(super) fn has_pending_attributed_executable_writes(&self) -> bool {
+        PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|pending| !pending.borrow().is_empty())
+    }
+
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    #[inline]
+    pub(super) fn pending_executable_writes_len(&self) -> usize {
+        PENDING_EXECUTABLE_WRITES.with(|pending| pending.borrow().len())
     }
 
     #[cfg(feature = "dynamic-mapped-runtime")]

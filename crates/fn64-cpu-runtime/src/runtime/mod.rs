@@ -1879,14 +1879,13 @@ impl RecompContext {
         self.translate_classified_data_address(vaddr, access)
     }
 
-    /// 32-bit kernel mode through sign-extended KSEG0/KSEG1, where nearly
-    /// every access goes. `classify_data_address` gives the same route.
+    /// Kernel mode (32-bit or 64-bit `KX=1`, including `EXL`/`ERL`) through
+    /// sign-extended KSEG0/KSEG1, where nearly every access goes. Both
+    /// `classify_data_address` and `classify_32_bit_address` give the same
+    /// `DirectVirtual` route with zero reverse-endian XOR.
     #[inline(always)]
     pub(crate) fn maps_kseg_directly(&self, vaddr: u64) -> bool {
-        const STATUS_KSU_MASK: u32 = 0b11 << 3;
-        const STATUS_KX: u32 = 1 << 7;
-        self.cop0_status & (STATUS_KSU_MASK | STATUS_KX) == 0
-            && vaddr.wrapping_sub(RDRAM_VBASE) < 0x4000_0000
+        self.in_kernel_mode() && vaddr.wrapping_sub(RDRAM_VBASE) < 0x4000_0000
     }
 
     #[inline(never)]

@@ -956,14 +956,30 @@ pub(super) fn dispatch_unified_catalog_slice_within(
     let mut instructions = 0u32;
     let mut blocks = 0u32;
     let mut zero_progress_image_changed_pending = false;
+    let mut deferred_dynamic_writes = false;
     let mut successor = None;
     let census = dispatch_census::enabled();
+    #[cfg(not(feature = "turn-check"))]
+    let static_pc_bounds = live.static_pc_bounds();
+    #[cfg(not(feature = "turn-check"))]
+    let fast_chain_eligible = !cfg!(debug_assertions)
+        && room.is_none()
+        && !fn64_cpu_runtime::cpi::issue_timing()
+        && !CanonicalLiveBlockProgramV1::dynamic_execution_telemetry_enabled()
+        && !observed_code::enabled()
+        && !spin_telemetry::enabled()
+        && !crate::memory_rules::has_installed_rules()
+        && !crate::extension::has_installed_extension();
     // While this thread was suspended or in a host call, writers holding a raw
     // RDRAM pointer could run without declaring anything.
     fn64_cpu_runtime::note_external_rdram_writer();
     macro_rules! finish_slice {
         ($run:expr) => {{
             let run = $run;
+            drop(successor);
+            if deferred_dynamic_writes {
+                live.invalidate_pending_physical_writes(mem);
+            }
             if census {
                 dispatch_census::record_slice(&run);
             }
@@ -1012,10 +1028,17 @@ pub(super) fn dispatch_unified_catalog_slice_within(
         let turn_budget = InstructionBudget::new(remaining)
             .expect("unified catalog remaining budget was checked");
         let was_dynamic = matches!(target, UnifiedCatalogTargetV1::Dynamic { .. });
-        let write_epoch_before = if was_dynamic {
-            fn64_cpu_runtime::guest_write_epoch()
+        let (write_epoch_before, ext_epoch_before) = if was_dynamic {
+            (
+                fn64_cpu_runtime::guest_write_epoch(),
+                fn64_cpu_runtime::external_rdram_writer_epoch(),
+            )
         } else {
-            0
+            if deferred_dynamic_writes {
+                live.invalidate_pending_physical_writes(mem);
+                deferred_dynamic_writes = false;
+            }
+            (0, 0)
         };
         let run = match target {
             UnifiedCatalogTargetV1::Wide(entry) => {
@@ -1055,6 +1078,185 @@ pub(super) fn dispatch_unified_catalog_slice_within(
                 let catalog = units
                     .as_mut()
                     .expect("unified dynamic target exists without an installed dynamic catalog");
+                #[cfg(not(feature = "turn-check"))]
+                if fast_chain_eligible
+                    && live.local_bindings_quiet()
+                    && !live.mutation_state_needs_seal()
+                    && live.dynamic_withheld_static_key.get().is_none()
+                {
+                    let revision = live.static_catalog_revision();
+                    let has_active_hosts = live.has_active_host_bindings();
+                    let _dispatch_guard = super::execution::TranslatedDispatchGuard::enter();
+                    if let Some(chain) = catalog.run_proven_direct_chain(
+                        attempted,
+                        depth > 0,
+                        turn_budget,
+                        instructions,
+                        static_pc_bounds,
+                        has_active_hosts,
+                        revision,
+                        ctx,
+                        mem,
+                        |bank| live.reserves_bank(bank),
+                        || {
+                            !live.has_pending_attributed_executable_writes()
+                                && live.pending_executable_writes_len() < 256
+                        },
+                    ) {
+                        drop(_dispatch_guard);
+                        if chain.instructions > remaining {
+                            return Err(RunnersDispatchError::DynamicMappedUnitOverBudget {
+                                attempted,
+                                instructions: chain.instructions,
+                                budget: remaining,
+                            });
+                        }
+                        if chain.instructions == 0
+                            && matches!(chain.exit, BlockExit::Checkpoint(_))
+                            && !turn_budget
+                                .can_fit(0, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS)
+                        {
+                            if instructions > 0 {
+                                finish_slice!(fn64_cpu_runtime::DispatchRun {
+                                    exit: BlockExit::Checkpoint(attempted),
+                                    instructions,
+                                    blocks,
+                                });
+                            }
+                            return Err(RunnersDispatchError::IndivisibleUnitExceedsBudget(
+                                fn64_cpu_runtime::DispatchError::IndivisibleUnitExceedsBudget {
+                                    at: attempted,
+                                    budget: turn_budget,
+                                    required: InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS,
+                                }
+                                .to_string(),
+                            ));
+                        }
+                        checked_add_unified_work(
+                            &mut instructions,
+                            &mut blocks,
+                            chain.instructions,
+                            chain.blocks,
+                        )?;
+                        if chain.deferred_writes {
+                            deferred_dynamic_writes = true;
+                        }
+                        if chain.instructions > 0 {
+                            zero_progress_image_changed_pending = false;
+                        }
+                        if chain.needs_reconcile || chain.external_writer_changed {
+                            live.invalidate_pending_physical_writes(mem);
+                            deferred_dynamic_writes = false;
+                        } else {
+                            live.assert_mutation_state_not_poisoned();
+                        }
+                        if chain.instructions == 0
+                            && matches!(
+                                chain.exit,
+                                BlockExit::Transfer(_)
+                                    | BlockExit::ResolveTransfer { .. }
+                                    | BlockExit::WideTransfer { .. }
+                                    | BlockExit::ResolveCall { .. }
+                                    | BlockExit::ExecutableWrite { .. }
+                                    | BlockExit::ExecutableWriteResolveCall { .. }
+                                    | BlockExit::ExecutableWriteFault(_)
+                            )
+                        {
+                            return Err(RunnersDispatchError::UnifiedCatalogNoProgress {
+                                key: attempted,
+                                exit: chain.exit,
+                            });
+                        }
+                        match chain.exit {
+                            BlockExit::ImageChanged { at, .. } => {
+                                return Err(RunnersDispatchError::UnifiedCatalogNoProgress {
+                                    key: at,
+                                    exit: chain.exit,
+                                });
+                            }
+                            BlockExit::Fault(CpuFault {
+                                at,
+                                kind: CpuFaultKind::NoActiveGeneration,
+                            }) => {
+                                let next = resolve_unified_catalog_target(
+                                    live, at.bank, at.pc, ctx, mem,
+                                )?;
+                                if chain.instructions == 0
+                                    && next == UnifiedCatalogTargetV1::Static(at)
+                                {
+                                    return Err(RunnersDispatchError::UnifiedCatalogNoProgress {
+                                        key: at,
+                                        exit: chain.exit,
+                                    });
+                                }
+                                target = next;
+                                continue;
+                            }
+                            BlockExit::Checkpoint(_)
+                            | BlockExit::Yield(_)
+                            | BlockExit::ThreadReturn
+                            | BlockExit::WideTransfer { .. }
+                            | BlockExit::ExecutableWrite { .. }
+                            | BlockExit::ExecutableWriteResolveCall { .. }
+                            | BlockExit::ExecutableWriteFault(_)
+                            | BlockExit::Fault(_)
+                            | BlockExit::HostCall { .. } => {
+                                finish_slice!(fn64_cpu_runtime::DispatchRun {
+                                    exit: chain.exit,
+                                    instructions,
+                                    blocks,
+                                });
+                            }
+                            BlockExit::ResolveTransfer {
+                                source_bank,
+                                target_pc,
+                            } => {
+                                target = resolve_unified_catalog_target(
+                                    live,
+                                    source_bank,
+                                    target_pc,
+                                    ctx,
+                                    mem,
+                                )?;
+                                continue;
+                            }
+                            BlockExit::Transfer(next) => {
+                                target = resolve_unified_catalog_target(
+                                    live, next.bank, next.pc, ctx, mem,
+                                )?;
+                                continue;
+                            }
+                            BlockExit::ResolveCall {
+                                source_bank,
+                                target_pc,
+                                resume,
+                            } => {
+                                match resolve_unified_catalog_call(
+                                    live,
+                                    source_bank,
+                                    target_pc,
+                                    ctx,
+                                    mem,
+                                )? {
+                                    UnifiedCatalogCallV1::Host => {
+                                        finish_slice!(fn64_cpu_runtime::DispatchRun {
+                                            exit: BlockExit::HostCall {
+                                                vram: target_pc,
+                                                resume,
+                                            },
+                                            instructions,
+                                            blocks,
+                                        });
+                                    }
+                                    UnifiedCatalogCallV1::Guest(next) => {
+                                        target = next;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 #[cfg(feature = "turn-check")]
                 turn_tap::enter(
                     DynamicTurnStart {
@@ -1185,22 +1387,38 @@ pub(super) fn dispatch_unified_catalog_slice_within(
                             true,
                         );
                         let run = dynamic.run;
-                        if let BlockExit::ResolveTransfer {
-                            source_bank,
-                            target_pc,
-                        } = run.exit
-                        {
+                        let ext_unchanged =
+                            fn64_cpu_runtime::external_rdram_writer_epoch() == ext_epoch_before;
+                        let writes_deferrable = ext_unchanged
+                            && !live.has_pending_attributed_executable_writes()
+                            && !live.mutation_state_needs_seal()
+                            && live.pending_executable_writes_len() < 256;
+                        if fn64_cpu_runtime::guest_write_epoch() != write_epoch_before {
+                            deferred_dynamic_writes = true;
+                        }
+                        let chain_target = match run.exit {
+                            BlockExit::ResolveTransfer {
+                                source_bank,
+                                target_pc,
+                            } => Some((source_bank, target_pc, false)),
+                            BlockExit::ResolveCall {
+                                source_bank,
+                                target_pc,
+                                ..
+                            } => Some((source_bank, target_pc, true)),
+                            _ => None,
+                        };
+                        if let Some((source_bank, target_pc, is_call)) = chain_target {
                             #[cfg(all(test, feature = "turn-check"))]
-                            let depth = if REFERENCE_TURNS.get() { 7 } else { depth };
-                            if depth < 7
+                            let depth = if REFERENCE_TURNS.get() { 64 } else { depth };
+                            if depth < 64
                                 && room.is_none()
                                 && run.instructions != 0
                                 && (0x8000_0000..0xc000_0000).contains(&target_pc.get())
-                                && fn64_cpu_runtime::guest_write_epoch() == write_epoch_before
-                                && !live.has_pending_executable_writes()
-                                && !live.mutation_state_needs_seal()
-                                && matches!(live.probe_transfer(source_bank, target_pc), Ok(None))
+                                && writes_deferrable
                                 && live.dynamic_host_bindings_settled_at(target_pc, ctx, mem)
+                                && (!is_call || live.resolve_active_host(target_pc.get(), ctx).is_none())
+                                && matches!(live.probe_transfer(source_bank, target_pc), Ok(None))
                             {
                                 ctx.settle_count_write_turn();
                                 live.assert_mutation_state_not_poisoned();
@@ -1254,21 +1472,23 @@ pub(super) fn dispatch_unified_catalog_slice_within(
 
         // A device callback can copy into RDRAM without advancing the declared
         // write epoch or queuing a write. Such copies commit their own changes
-        // and retire affected images. A dynamic turn can skip reconciliation
-        // here if no declared or pending write or unsealed mutation remains.
-        // Static turns and the outer slice exit always reconcile.
-        // Also omit the redundant back-to-back `reconcile_before_dispatch`:
-        // `invalidate_pending_physical_writes` already leaves baseline == live
-        // RDRAM and re-arms the barrier.
+        // and retire affected images. A dynamic turn that wrote only unwatched
+        // data pages (no attributed executable write and no external writer)
+        // defers reconciliation until slice exit or a non-dynamic transition;
+        // dynamic code pages already observe `page_epochs` immediately via
+        // `Rdram::code_page_stamp`. Static turns and the outer slice exit
+        // always reconcile.
         let need_invalidate = !was_dynamic
-            || fn64_cpu_runtime::guest_write_epoch() != write_epoch_before
-            || live.has_pending_executable_writes()
-            || live.mutation_state_needs_seal();
+            || fn64_cpu_runtime::external_rdram_writer_epoch() != ext_epoch_before
+            || live.has_pending_attributed_executable_writes()
+            || live.mutation_state_needs_seal()
+            || live.pending_executable_writes_len() >= 256;
         if need_invalidate {
             live.invalidate_pending_physical_writes(mem);
+            deferred_dynamic_writes = false;
         } else {
-            // Preserve the poison trap on write-free dynamic turns now that
-            // the redundant back-to-back `reconcile_before_dispatch` is gone.
+            // Preserve the poison trap on deferred/write-free dynamic turns now
+            // that the redundant back-to-back `reconcile_before_dispatch` is gone.
             live.assert_mutation_state_not_poisoned();
         }
 

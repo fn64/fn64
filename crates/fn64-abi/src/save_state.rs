@@ -456,6 +456,11 @@ impl SavedHost {
         host.rdram_regs = self.rdram_regs;
         host.guest_running_thread_global = self.guest_running_thread_global;
         host.guest_running_thread_global_mapped = self.guest_running_thread_global_mapped;
+        #[cfg(feature = "dynamic-mapped-runtime")]
+        crate::host::note_mapped_running_thread_global_pending(
+            host.guest_running_thread_global_mapped.is_some()
+                && host.guest_running_thread_global.is_none(),
+        );
     }
 }
 

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
 use crate::decoder::Instruction;
-use crate::execution::{BankId, ExecutionKey, GuestPc};
+use crate::execution::{BankId, GuestPc};
 use crate::fetch::DynamicMappedUnitIdentityV1;
 use crate::runtime::CodePageStamp;
 use crate::MAX_DYNAMIC_BLOCK_INSTRUCTIONS;
@@ -261,11 +261,16 @@ impl StaticCatalogRevision {
     }
 }
 
-/// The static catalog answers a block was admitted under. The entry address is
-/// part of it because KSEG0, KSEG1 and TLB aliases share one block.
+/// The static catalog answers a block was admitted under. The entry PC is part
+/// of it because KSEG0, KSEG1 and TLB aliases share one block. `static_source_bank`
+/// is `Some(bank)` only when the caller's source bank belongs to the static
+/// catalog (which could prefer that bank on overlapping virtual spans); any
+/// dynamic source bank canonicalizes to `None` so callers from different dynamic
+/// blocks share the same admission proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StaticAdmission {
-    pub(crate) entry: ExecutionKey,
+    pub(crate) pc: GuestPc,
+    pub(crate) static_source_bank: Option<BankId>,
     pub(crate) revision: StaticCatalogRevision,
 }
 
@@ -332,6 +337,7 @@ impl BlockEnd {
 pub(crate) struct BlockValidation {
     pub(crate) admission: Option<StaticAdmission>,
     pub(crate) words: Option<CodePageStamp>,
+    pub(crate) page_content_gen: u64,
     pub(crate) reverse_endian: bool,
 }
 

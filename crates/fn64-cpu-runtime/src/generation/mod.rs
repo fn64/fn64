@@ -765,6 +765,21 @@ impl PrecompiledGenerationCatalog {
     /// bytes. Generated runners preflight their own immutable bytes; an
     /// `ImageChanged` exit is the fetch boundary that calls
     /// [`Self::activate_for_fetch`].
+    /// Bounding `[min_start, max_end)` of all precompiled generations in this
+    /// catalog, or `None` when empty. Any PC outside this interval is guaranteed
+    /// to return `UnmappedPc` from `resolve_active`.
+    pub fn virtual_pc_bounds(&self) -> Option<(u32, u32)> {
+        let mut iter = self.generations.iter();
+        let first = iter.next()?;
+        let mut min_start = first.invalidation_start.get();
+        let mut max_end = first.invalidation_end.get();
+        for g in iter {
+            min_start = min_start.min(g.invalidation_start.get());
+            max_end = max_end.max(g.invalidation_end.get());
+        }
+        Some((min_start, max_end))
+    }
+
     pub fn resolve_active(&self, pc: GuestPc) -> Result<ExecutionKey, GenerationLookupError> {
         // Active segments are sorted and disjoint.
         let after = self.active.partition_point(|segment| segment.start <= pc);
@@ -1502,6 +1517,21 @@ impl BackedPrecompiledGenerationCatalogV1 {
             });
         }
         Ok(invalidated)
+    }
+
+    /// Bounding `[min_start, max_end)` of all precompiled generations in this
+    /// catalog, or `None` when empty. Any PC outside this interval is guaranteed
+    /// to return `UnmappedPc` from `resolve_active`.
+    pub fn virtual_pc_bounds(&self) -> Option<(u32, u32)> {
+        let mut iter = self.catalog.generations.iter();
+        let first = iter.next()?;
+        let mut min_start = first.invalidation_start.get();
+        let mut max_end = first.invalidation_end.get();
+        for g in iter {
+            min_start = min_start.min(g.invalidation_start.get());
+            max_end = max_end.max(g.invalidation_end.get());
+        }
+        Some((min_start, max_end))
     }
 
     pub fn resolve_active(&self, pc: GuestPc) -> Result<ExecutionKey, GenerationLookupError> {
