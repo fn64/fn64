@@ -522,6 +522,10 @@ fn decode_regimm(word: u32, pc: u32) -> Instr {
 
 fn decode_cop0(word: u32) -> Instr {
     // COP0 sub-op is in the rs field: 0x00 mfc0, 0x04 mtc0 (rsp_cop0.inc).
+    // The RSP implements only MFC0/MTC0 under COP0 and has no exceptions or
+    // TLB; all other COP0 sub-opcodes (rs != 0x00 and rs != 0x04, including
+    // CO=1 words 0x4200_0000..=0x43FF_FFFF) execute as no-ops on hardware
+    // (docs/HARDWARE-AMBIGUITY.md, 40).
     match rs(word) {
         0x00 if rd(word) <= 15 => Instr::Mfc0 {
             rt: rt(word),
@@ -531,7 +535,8 @@ fn decode_cop0(word: u32) -> Instr {
             rt: rt(word),
             cop0: rd(word),
         },
-        _ => Instr::Unknown { word },
+        0x00 | 0x04 => Instr::Unknown { word },
+        _ => Instr::Nop,
     }
 }
 
@@ -1115,7 +1120,30 @@ mod tests {
     #[test]
     fn reserved_cop0_register_numbers_are_unknown() {
         let mfc0_c16 = (0x10u32 << 26) | (2 << 16) | (16 << 11);
+        let mtc0_c16 = (0x10u32 << 26) | (4 << 21) | (2 << 16) | (16 << 11);
         assert_eq!(decode(mfc0_c16, 0), Instr::Unknown { word: mfc0_c16 });
+        assert_eq!(decode(mtc0_c16, 0), Instr::Unknown { word: mtc0_c16 });
+    }
+
+    #[test]
+    fn reserved_cop0_subopcodes_decode_as_nop() {
+        // CO=1 word observed in a 48-byte rounded IMEM DMA pad slot.
+        assert_eq!(decode(0x4200_0CC2, 0x1344), Instr::Nop);
+        // Every COP0 rs other than MFC0 (0x00) and MTC0 (0x04) is a hardware
+        // no-op on RSP (DMFC0, CFC0, DMTC0, CTC0, BC0, CO=1, and reserved).
+        for rs_field in 0..32u32 {
+            if rs_field == 0x00 || rs_field == 0x04 {
+                continue;
+            }
+            for low in [0x0000_0000u32, 0x0000_0CC2, 0x001F_FFFF] {
+                let word = (0x10u32 << 26) | (rs_field << 21) | low;
+                assert_eq!(
+                    decode(word, 0x1000),
+                    Instr::Nop,
+                    "COP0 rs={rs_field:#04x} word={word:#010x}"
+                );
+            }
+        }
     }
 
     /// nemu64-test's "RSP CFC2 (index higher than three)" and its CTC2 sibling.

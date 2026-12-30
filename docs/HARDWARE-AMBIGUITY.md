@@ -1704,16 +1704,28 @@ that path.
   2. LWU loads as LW does. LWC2 function 0x0A (LWV) does nothing.
   3. CFC2 and CTC2 look at the lower two bits of the register number. Numbers 2
      and 3 both name VCE.
-- **Sources.** MIT nemu64-test 3.0.0 tests all of it, CTC2 to number 3 included
+  4. Under primary opcode `0x10` (COP0), every `rs` sub-opcode other than MFC0
+     (`0x00`) and MTC0 (`0x04`) -- including DMFC0/CFC0/DMTC0/CTC0/BC0 and all
+     CO=1 words (`rs` in `0x10..=0x1F`, `0x4200_0000..=0x43FF_FFFF`) -- decodes
+     as a no-op (`Instr::Nop`). MFC0 and MTC0 above register 15 remain unknown.
+- **Sources.** MIT nemu64-test 3.0.0 tests 1 to 3, CTC2 to number 3 included
   ([op_vector_arithmetic.rs, op_lwu.rs, op_vector_loads.rs and
   op_cfc2_ctc2.rs](https://github.com/thelemmy/nemu64-test/tree/747bf57cd015a78e08d7e28f6f01dc7808f1fa56/src/tests/rsp)).
-  ISC `ares` (`n64/rsp/decoder.cpp`, `interpreter-vpu.cpp`, read 2026-12-24)
-  does the same. The *RSP Programmer's Guide* calls 1 reserved.
+  ISC `ares` (`n64/rsp/decoder.cpp`, `interpreter.cpp` `interpreterSCC` /
+  `INVALID`, `interpreter-vpu.cpp`, read 2026-12-24 and 2026-12-30) does the
+  same. The *RSP Programmer's Guide* calls 1 reserved, defines only MFC0/MTC0
+  under COP0, and gives the RSP no exceptions or traps. Unlicense `libdragon`
+  (`include/emux.h` and `src/GL/rsp_gl_pipeline.S`) relies on COP0 CO=1 words
+  executing as no-ops on hardware: its 44-byte vertex-loader DMA rounds up to
+  48 bytes and places the trailing `0x4200_0CC2` command word in the alignment
+  pad slot directly in the instruction path.
 - **Alternatives.** Stop, as fn64 did.
-- **Affected ROMs.** None known; the corpus was not searched.
+- **Affected ROMs.** `2f72edb19ae6` (item 4); items 1 to 3 had no corpus hits
+  searched when added.
 - **Not modelled.** Every other word that the guide leaves out still stops fn64:
   MULT, the 64-bit operations, MFC0 and MTC0 above register 15. ares ignores
-  them. How long LWV takes is not known; fn64 times it as a NOP.
+  them. How long LWV and reserved COP0 words take is not known; fn64 times them
+  as a scalar NOP.
 - **Capture.** Run the suite's RSP tests on a console.
 
 ## 41. A jump in the delay slot of a jump

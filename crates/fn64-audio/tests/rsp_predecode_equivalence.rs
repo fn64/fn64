@@ -304,3 +304,43 @@ fn behavioral_mtc0_swap_in_delay_slot_then_resume_mid_imem() {
     assert_eq!(machine.reg(9), 42);
     assert_eq!(machine.ctx.resume_address, 0);
 }
+
+#[test]
+fn behavioral_reserved_cop0_subopcodes_execute_as_nops_across_predecode() {
+    // Representative COP0 CO=1 word (0x4200_0CC2) plus every other non-MFC0/
+    // non-MTC0 COP0 rs sub-opcode must execute identically to scalar NOPs
+    // without disturbing GPRs, DMEM, or PC progression.
+    let mut words = Vec::new();
+    words.push(addiu(4, 0, 0x1234));
+    words.push(0x4200_0CC2);
+    for rs_field in 0..32u32 {
+        if rs_field == 0x00 || rs_field == 0x04 {
+            continue;
+        }
+        words.push((0x10u32 << 26) | (rs_field << 21) | 0x0000_0CC2);
+    }
+    words.push(addiu(5, 4, 0x0056));
+    words.push(BREAK);
+    assert_table_matches_per_step_decode(&words);
+
+    let mut rdram_reserved = vec![0u8; 0x100];
+    let mut machine_reserved = RspMachine::new(&mut rdram_reserved);
+    let res_reserved = run_imem(&words, 0, &mut machine_reserved, 200);
+
+    let mut nop_words = vec![0u32; words.len()];
+    nop_words[0] = words[0];
+    nop_words[words.len() - 2] = words[words.len() - 2];
+    nop_words[words.len() - 1] = BREAK;
+    let mut rdram_nop = vec![0u8; 0x100];
+    let mut machine_nop = RspMachine::new(&mut rdram_nop);
+    let res_nop = run_imem(&nop_words, 0, &mut machine_nop, 200);
+
+    assert_eq!(res_reserved.reason, RspExitReason::Broke);
+    assert_eq!(res_reserved, res_nop);
+    assert_eq!(machine_reserved.reg(4), 0x1234);
+    assert_eq!(machine_reserved.reg(5), 0x128A);
+    assert_eq!(
+        machine_reserved.snapshot_architectural_state(),
+        machine_nop.snapshot_architectural_state()
+    );
+}
