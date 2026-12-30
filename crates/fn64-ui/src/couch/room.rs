@@ -596,8 +596,7 @@ pub(super) fn draw_rail_voice_strip(
     let ptt_key = snapshot
         .controls
         .map(|c| c.ptt_key_label)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("V");
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off"));
 
     let mut ptt_held = false;
     egui::Frame::new()
@@ -609,8 +608,9 @@ pub(super) fn draw_rail_voice_strip(
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let parts = ["Voice".to_owned(), mode_label.to_owned()];
+                let right_reserve = if ptt_key.is_some() { 34.0 } else { 0.0 };
                 let (trect, _) = ui.allocate_exact_size(
-                    Vec2::new((ui.available_width() - 34.0).max(80.0), 16.0),
+                    Vec2::new((ui.available_width() - right_reserve).max(80.0), 16.0),
                     Sense::hover(),
                 );
                 paint_dot_sep_inline(
@@ -621,25 +621,27 @@ pub(super) fn draw_rail_voice_strip(
                     ui_medium(11.0),
                     TEXT_MUTED,
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let cap_w = (ptt_key.len() as f32 * 6.5 + 10.0).max(20.0);
-                    let (cap_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(cap_w, 18.0), Sense::hover());
-                    ui.painter().rect(
-                        cap_rect,
-                        CornerRadius::same(4),
-                        SURFACE_ELEVATED,
-                        Stroke::new(1.0, HAIRLINE_STRONG),
-                        StrokeKind::Inside,
-                    );
-                    ui.painter().text(
-                        cap_rect.center(),
-                        Align2::CENTER_CENTER,
-                        ptt_key,
-                        mono_medium(10.0),
-                        TEXT_SECONDARY,
-                    );
-                });
+                if let Some(ptt_key) = ptt_key {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let cap_w = (ptt_key.len() as f32 * 6.5 + 10.0).max(20.0);
+                        let (cap_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(cap_w, 18.0), Sense::hover());
+                        ui.painter().rect(
+                            cap_rect,
+                            CornerRadius::same(4),
+                            SURFACE_ELEVATED,
+                            Stroke::new(1.0, HAIRLINE_STRONG),
+                            StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            cap_rect.center(),
+                            Align2::CENTER_CENTER,
+                            ptt_key,
+                            mono_medium(10.0),
+                            TEXT_SECONDARY,
+                        );
+                    });
+                }
             });
             ui.add_space(if compact { 5.0 } else { 7.0 });
             let avail = ui.available_width();
@@ -872,6 +874,7 @@ pub(super) fn draw_lobby(
     staging: &mut RoomStagingState,
     cover_cache: &mut CoverTextureCache,
     glyph_set: InputGlyphSet,
+    ptt_key_label: Option<&str>,
     focus: &mut FocusGraph,
     commands: &mut Vec<CouchCommand>,
 ) -> LobbyFrameOutcome {
@@ -1032,6 +1035,7 @@ pub(super) fn draw_lobby(
                 staging,
                 compact,
                 glyph_set,
+                ptt_key_label,
                 &mut zone,
                 commands,
             );
@@ -1040,7 +1044,7 @@ pub(super) fn draw_lobby(
 
     if compact {
         ui.add_space(10.0);
-        draw_couch_staging_footer_hints(ui, room, glyph_set);
+        draw_couch_staging_footer_hints(ui, room, glyph_set, ptt_key_label);
     }
 
     if staging.request_library_tab {
@@ -2096,6 +2100,7 @@ fn draw_staging_chat_and_voice_card(
     staging: &mut RoomStagingState,
     compact: bool,
     glyph_set: InputGlyphSet,
+    ptt_key_label: Option<&str>,
     zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
 ) -> bool {
@@ -2297,7 +2302,15 @@ fn draw_staging_chat_and_voice_card(
             if let Some(voice) = room.voice {
                 ui.add_space(if compact { 10.0 } else { 12.0 });
                 ptt_held = draw_staging_voice_strip(
-                    ui, inner_w, room, voice, compact, glyph_set, zone, commands,
+                    ui,
+                    inner_w,
+                    room,
+                    voice,
+                    compact,
+                    glyph_set,
+                    ptt_key_label,
+                    zone,
+                    commands,
                 );
             }
         });
@@ -2313,10 +2326,12 @@ fn draw_staging_voice_strip(
     voice: VoiceState<'_>,
     compact: bool,
     glyph_set: InputGlyphSet,
+    ptt_key_label: Option<&str>,
     zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
 ) -> bool {
     let host_muted = room.muted_by_host();
+    let ptt_key = ptt_key_label.filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off"));
     let current_mode = if voice.muted {
         VoiceModeChoice::Muted
     } else {
@@ -2325,23 +2340,25 @@ fn draw_staging_voice_strip(
     let mut ptt_held = false;
 
     if compact {
-        // Couch TV 1.5x compact voice bar: dot + [L3] Push-to-Talk + 6-seg meter | Deafen.
+        // Couch TV 1.5x compact voice bar: dot + [L3 / key] Push-to-Talk + 6-seg meter | Deafen.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 7.0;
             paint_speaking_dot(ui, voice.local_speaking || voice.ptt_active);
-            let ptt_cap = if glyph_set.is_gamepad() { "L3" } else { "V" };
-            egui::Frame::new()
-                .fill(Color32::from_rgb(0x1B, 0x20, 0x2C))
-                .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
-                .corner_radius(CornerRadius::same(5))
-                .inner_margin(egui::Margin::symmetric(6, 2))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(ptt_cap)
-                            .font(mono_semibold(10.0))
-                            .color(TEXT),
-                    );
-                });
+            let ptt_cap = if glyph_set.is_gamepad() {
+                Some("L3")
+            } else {
+                ptt_key
+            };
+            if let Some(cap) = ptt_cap {
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(0x1B, 0x20, 0x2C))
+                    .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(egui::Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(cap).font(mono_semibold(10.0)).color(TEXT));
+                    });
+            }
             let mode_text = match current_mode {
                 VoiceModeChoice::Muted => "Muted",
                 VoiceModeChoice::PushToTalk => "Push-to-Talk",
@@ -2403,9 +2420,13 @@ fn draw_staging_voice_strip(
                     let w_muted = (inner * 0.27).floor();
                     let w_ptt = (inner * 0.43).floor();
                     let w_open = (inner - w_muted - w_ptt - 6.0).max(60.0);
+                    let ptt_label = match ptt_key {
+                        Some(key) => format!("Push-to-Talk  {key}"),
+                        None => "Push-to-Talk".to_owned(),
+                    };
                     let segs = [
                         (VoiceModeChoice::Muted, "Muted", w_muted),
-                        (VoiceModeChoice::PushToTalk, "Push-to-Talk  V", w_ptt),
+                        (VoiceModeChoice::PushToTalk, ptt_label.as_str(), w_ptt),
                         (VoiceModeChoice::OpenMic, "Open Mic", w_open),
                     ];
                     for (mode, label, w) in segs {
@@ -2552,33 +2573,40 @@ fn draw_staging_voice_strip(
 }
 
 /// Pure-gamepad footer legend for Couch TV `1.5x` staging (zero N64 `Z`/`LT` collision).
-fn draw_couch_staging_footer_hints(ui: &mut Ui, room: &RoomInfo<'_>, glyph_set: InputGlyphSet) {
-    let hints: [(&str, &str); 6] = if glyph_set.is_gamepad() {
-        [
+fn draw_couch_staging_footer_hints(
+    ui: &mut Ui,
+    room: &RoomInfo<'_>,
+    glyph_set: InputGlyphSet,
+    ptt_key_label: Option<&str>,
+) {
+    let ptt_key = ptt_key_label.filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off"));
+    let mut hints: Vec<(&str, &str)> = Vec::with_capacity(6);
+    if glyph_set.is_gamepad() {
+        hints.extend_from_slice(&[
             ("A", if room.is_host { "Start Match" } else { "Ready" }),
             ("X", "Peer Options"),
             ("Y", "Copy Link"),
             ("L3", "Push-to-Talk"),
             ("RB", "Quick Chat"),
             ("B", "Leave"),
-        ]
+        ]);
     } else {
-        [
-            ("Enter", if room.is_host { "Start Match" } else { "Ready" }),
-            ("X", "Peer Options"),
-            ("Y", "Copy Link"),
-            ("V", "Push-to-Talk"),
-            ("Q", "Quick Chat"),
-            ("Esc", "Leave"),
-        ]
-    };
+        hints.push(("Enter", if room.is_host { "Start Match" } else { "Ready" }));
+        hints.push(("X", "Peer Options"));
+        hints.push(("Y", "Copy Link"));
+        if let Some(key) = ptt_key {
+            hints.push((key, "Push-to-Talk"));
+        }
+        hints.push(("Q", "Quick Chat"));
+        hints.push(("Esc", "Leave"));
+    }
 
     let (row_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
     let painter = ui.painter();
     let cap_font = mono_semibold(9.5);
     let lbl_font = ui_regular(11.0);
     let mut item_widths = Vec::with_capacity(hints.len());
-    for (cap, label) in hints {
+    for &(cap, label) in &hints {
         let cap_w = (painter
             .layout_no_wrap(cap.to_owned(), cap_font.clone(), TEXT)
             .size()
@@ -2592,8 +2620,9 @@ fn draw_couch_staging_footer_hints(ui: &mut Ui, room: &RoomInfo<'_>, glyph_set: 
         item_widths.push((cap_w, lbl_w));
     }
     let gap = 14.0;
+    let hint_count = hints.len();
     let total_w: f32 = item_widths.iter().map(|(cw, lw)| cw + 5.0 + lw).sum::<f32>()
-        + gap * (hints.len().saturating_sub(1) as f32);
+        + gap * (hint_count.saturating_sub(1) as f32);
     let mut x = row_rect.center().x - total_w * 0.5;
     let cy = row_rect.center().y;
     for (idx, ((cap, label), (cap_w, lbl_w))) in hints.into_iter().zip(item_widths).enumerate() {
@@ -2621,7 +2650,7 @@ fn draw_couch_staging_footer_hints(ui: &mut Ui, room: &RoomInfo<'_>, glyph_set: 
             TEXT_MUTED,
         );
         x += cap_w + 5.0 + lbl_w;
-        if idx + 1 < hints.len() {
+        if idx + 1 < hint_count {
             painter.circle_filled(Pos2::new(x + gap * 0.5, cy), 1.2, TEXT_MUTED);
             x += gap;
         }
@@ -2819,18 +2848,20 @@ pub(super) fn draw_playing_hud(
     }
 }
 
-/// Ephemeral press-`T` inline Quick-Chat composer overlay during active play.
-/// Returns `true` if the composer should close (after sending or pressing `Esc`).
+/// Ephemeral inline Quick-Chat composer overlay during active play.
+/// Returns `(should_close, panel_rect)` so the caller can close the composer
+/// after sending/cancelling and consume pointer clicks over the panel before
+/// game mouse capture sees them.
 pub(super) fn draw_quick_chat_overlay(
     ctx: &egui::Context,
     room: &RoomInfo<'_>,
     input: &mut String,
     request_focus: bool,
     commands: &mut Vec<CouchCommand>,
-) -> bool {
+) -> (bool, Rect) {
     let mut close = false;
     let muted = room.muted_by_host();
-    egui::Area::new(Id::new("fn64-ingame-quick-chat"))
+    let area = egui::Area::new(Id::new("fn64-ingame-quick-chat"))
         .order(egui::Order::Foreground)
         .interactable(true)
         .fade_in(false)
@@ -2869,10 +2900,58 @@ pub(super) fn draw_quick_chat_overlay(
                         }
                     });
 
+                    // Intercept unmodified digit 1-4 shortcuts BEFORE TextEdit
+                    // consumes the character into `input` when the buffer is empty.
+                    let quick_digit = (!muted && !close && input.is_empty()).then(|| {
+                        ui.input(|i| {
+                            let no_mods = !i.modifiers.ctrl
+                                && !i.modifiers.command
+                                && !i.modifiers.alt
+                                && !i.modifiers.shift;
+                            if no_mods {
+                                if i.key_pressed(egui::Key::Num1) {
+                                    return Some(0);
+                                } else if i.key_pressed(egui::Key::Num2) {
+                                    return Some(1);
+                                } else if i.key_pressed(egui::Key::Num3) {
+                                    return Some(2);
+                                } else if i.key_pressed(egui::Key::Num4) {
+                                    return Some(3);
+                                }
+                            }
+                            for ev in &i.events {
+                                if let egui::Event::Text(text) = ev {
+                                    match text.as_str() {
+                                        "1" => return Some(0),
+                                        "2" => return Some(1),
+                                        "3" => return Some(2),
+                                        "4" => return Some(3),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            None
+                        })
+                    })
+                    .flatten();
+                    if let Some(idx) = quick_digit {
+                        commands.push(CouchCommand::SendChat(
+                            QUICK_CHAT_PHRASES[idx].to_owned(),
+                        ));
+                        input.clear();
+                        close = true;
+                    }
+
                     // Singleline TextEdit: Enter sends & closes, Esc cancels & closes.
+                    let mut closing_scratch = String::new();
+                    let buf: &mut String = if close {
+                        &mut closing_scratch
+                    } else {
+                        &mut *input
+                    };
                     let field = ui.add_enabled(
                         !muted,
-                        egui::TextEdit::singleline(input)
+                        egui::TextEdit::singleline(buf)
                             .id_source("fn64-ingame-quick-chat-input")
                             .hint_text(if muted {
                                 "Chat muted by host"
@@ -2883,35 +2962,13 @@ pub(super) fn draw_quick_chat_overlay(
                             .desired_width(f32::INFINITY)
                             .char_limit(CHAT_CHAR_LIMIT),
                     );
-                    if request_focus && !muted {
+                    if request_focus && !muted && !close {
                         field.request_focus();
                     }
-                    // Digit 1-4 shortcut when input is empty.
-                    if !muted && input.is_empty() {
-                        let digit = ui.input(|i| {
-                            if i.key_pressed(egui::Key::Num1) {
-                                Some(0)
-                            } else if i.key_pressed(egui::Key::Num2) {
-                                Some(1)
-                            } else if i.key_pressed(egui::Key::Num3) {
-                                Some(2)
-                            } else if i.key_pressed(egui::Key::Num4) {
-                                Some(3)
-                            } else {
-                                None
-                            }
-                        });
-                        if let Some(idx) = digit {
-                            commands.push(CouchCommand::SendChat(
-                                QUICK_CHAT_PHRASES[idx].to_owned(),
-                            ));
-                            close = true;
-                        }
-                    }
-                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    if !close && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         input.clear();
                         close = true;
-                    } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    } else if !close && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         let text = input.trim();
                         if !text.is_empty() && !muted {
                             commands.push(CouchCommand::SendChat(text.to_owned()));
@@ -2921,5 +2978,5 @@ pub(super) fn draw_quick_chat_overlay(
                     }
                 });
         });
-    close
+    (close, area.response.rect)
 }

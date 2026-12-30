@@ -116,10 +116,16 @@ pub struct CouchUi {
     in_room_lobby: bool,
     /// Last in-game frame had an active online room.
     in_game_room: bool,
-    /// Ephemeral press-`T` inline Quick-Chat composer state during active play.
+    /// Ephemeral inline Quick-Chat composer state during active play.
     quick_chat_open: bool,
     quick_chat_input: String,
     quick_chat_focus_next: bool,
+    #[allow(dead_code)]
+    last_quick_chat_rect: Option<Rect>,
+    /// Effective unbound keyboard shortcut that opens in-game Quick Chat (`None`
+    /// when suppressed because the key is bound to an N64 control).
+    #[cfg(feature = "winit")]
+    quick_chat_key: Option<winit::keyboard::KeyCode>,
     events: Vec<egui::Event>,
     pending: Vec<CouchCommand>,
     hovering_file: bool,
@@ -175,6 +181,9 @@ impl CouchUi {
             quick_chat_open: false,
             quick_chat_input: String::new(),
             quick_chat_focus_next: false,
+            last_quick_chat_rect: None,
+            #[cfg(feature = "winit")]
+            quick_chat_key: Some(winit::keyboard::KeyCode::Slash),
             events: Vec::new(),
             pending: Vec::new(),
             hovering_file: false,
@@ -245,11 +254,65 @@ impl CouchUi {
         self.quick_drawer_open && self.drawer.quick_subview != QuickSubview::Root
     }
 
+    /// Set the effective unbound keyboard shortcut that opens in-game Quick Chat.
+    /// Pass `None` when the shortcut is bound to an N64 control and must not fire.
+    #[cfg(feature = "winit")]
+    pub fn set_quick_chat_key(&mut self, key: Option<winit::keyboard::KeyCode>) {
+        self.quick_chat_key = key;
+    }
+
+    #[cfg(feature = "winit")]
+    pub(crate) fn try_open_quick_chat_key(
+        &mut self,
+        code: winit::keyboard::KeyCode,
+        pressed: bool,
+        repeat: bool,
+        mods: egui::Modifiers,
+    ) -> bool {
+        let no_mods = !mods.command && !mods.ctrl && !mods.alt && !mods.shift;
+        if self.view == View::Game
+            && !self.quick_chat_open
+            && !self.wants_keyboard_input()
+            && pressed
+            && !repeat
+            && no_mods
+            && self.in_game_room
+            && self.quick_chat_key == Some(code)
+        {
+            self.quick_chat_open = true;
+            self.quick_chat_focus_next = true;
+            return true;
+        }
+        false
+    }
+
+    #[cfg(any(test, feature = "winit"))]
+    pub(crate) fn pointer_press_consumed_by_overlay(&self, pos: Option<Pos2>) -> bool {
+        let over_docked = self.view == View::Game
+            && self.drawer_open
+            && pos
+                .zip(self.last_docked_rect)
+                .is_some_and(|(cursor, rect)| rect.contains(cursor));
+        let over_quick = self.view == View::Game
+            && self.quick_drawer_open
+            && pos
+                .zip(self.last_quick_rect)
+                .is_some_and(|(cursor, rect)| rect.contains(cursor));
+        let over_quick_chat = self.view == View::Game
+            && self.quick_chat_open
+            && (pos
+                .zip(self.last_quick_chat_rect)
+                .is_some_and(|(cursor, rect)| rect.contains(cursor))
+                || self.context().egui_wants_pointer_input());
+        over_docked || over_quick || over_quick_chat
+    }
+
     /// True whenever an interactive Couch screen, modal, Quick Drawer, or
     /// focused text field owns user input and must block gameplay passthrough.
     pub fn ui_owns_input(&self) -> bool {
         self.view == View::Home
             || self.quick_drawer_open
+            || self.quick_chat_open
             || self.ftue_active
             || self.join_modal_open
             || self.free_games_modal_open
@@ -963,16 +1026,30 @@ impl CouchUi {
         //    and Tab Docked Drawer.
         match event {
             GamepadNavEvent::PrevTab | GamepadNavEvent::NextTab => {
-                if self.view == View::Home
+                let in_staging = self.view == View::Home
                     && self.home.tab == HomeTab::Multiplayer
-                    && self.in_room_lobby
-                {
-                    if event == GamepadNavEvent::NextTab {
-                        self.home.pending_send_quick_chat = true;
-                    } else {
-                        self.home.pending_cycle_quick_chat = true;
+                    && self.in_room_lobby;
+                if in_staging {
+                    let staging_quick_chat_ok = from_gamepad
+                        && !self.wants_keyboard_input()
+                        && self.profile.is_none()
+                        && !self.ftue_active
+                        && !self.join_modal_open
+                        && !self.free_games_modal_open
+                        && !self.launching
+                        && !self.mod_preview_open
+                        && !self.game_settings_open;
+                    if staging_quick_chat_ok {
+                        if event == GamepadNavEvent::NextTab {
+                            self.home.pending_send_quick_chat = true;
+                        } else {
+                            self.home.pending_cycle_quick_chat = true;
+                        }
+                        return true;
                     }
-                    return true;
+                    // Ignore keyboard PageUp/PageDown (and gamepad LB/RB while typing
+                    // or in a modal) so they never send chat or switch tabs away.
+                    return false;
                 }
                 self.release_focus();
                 match self.view {
@@ -1233,31 +1310,26 @@ impl CouchUi {
                     }
                     return false;
                 }
-                if self.view == View::Game && !typing {
-                    let mods = self.winit_input.modifiers();
-                    let no_mods = !mods.command && !mods.ctrl && !mods.alt;
-                    if pressed
-                        && !key.repeat
-                        && no_mods
-                        && self.in_game_room
-                        && matches!(&key.logical_key, Key::Character(ch) if ch.eq_ignore_ascii_case("t"))
-                    {
-                        self.quick_chat_open = true;
-                        self.quick_chat_focus_next = true;
-                        return true;
-                    }
-                    return false;
-                }
                 if self.view == View::Game && self.quick_chat_open {
                     if pressed && key.logical_key == Key::Named(NamedKey::Escape) {
                         self.quick_chat_open = false;
                         self.quick_chat_input.clear();
+                        self.last_quick_chat_rect = None;
                         self.release_focus();
                         return true;
                     }
                     self.winit_input
                         .translate(event, effective_scale, true, &mut self.events);
                     return pressed;
+                }
+                if self.view == View::Game && !typing {
+                    if let winit::keyboard::PhysicalKey::Code(code) = key.physical_key {
+                        let mods = self.winit_input.modifiers();
+                        if self.try_open_quick_chat_key(code, pressed, key.repeat, mods) {
+                            return true;
+                        }
+                    }
+                    return false;
                 }
                 if pressed && key.logical_key == Key::Named(NamedKey::Escape) && typing {
                     self.release_focus();
@@ -1374,19 +1446,7 @@ impl CouchUi {
                 ) {
                     self.active_glyph_set = InputGlyphSet::KeyboardMouse;
                 }
-                let over_docked = self.view == View::Game
-                    && self.drawer_open
-                    && self
-                        .cursor
-                        .zip(self.last_docked_rect)
-                        .is_some_and(|(cursor, rect)| rect.contains(cursor));
-                let over_quick = self.view == View::Game
-                    && self.quick_drawer_open
-                    && self
-                        .cursor
-                        .zip(self.last_quick_rect)
-                        .is_some_and(|(cursor, rect)| rect.contains(cursor));
-                return (over_docked || over_quick)
+                return self.pointer_press_consumed_by_overlay(self.cursor)
                     && matches!(
                         event,
                         WindowEvent::MouseInput {
@@ -1792,11 +1852,14 @@ impl CouchUi {
         self.in_game_room = snapshot.room.is_some();
         if quick_open || !self.in_game_room {
             self.quick_chat_open = false;
+            self.quick_chat_input.clear();
+            self.last_quick_chat_rect = None;
         }
-        let quick_chat_open = self.quick_chat_open;
+        let quick_chat_open = self.quick_chat_open && !quick_open && self.in_game_room;
         let quick_chat_focus = std::mem::take(&mut self.quick_chat_focus_next);
         let quick_chat_input = &mut self.quick_chat_input;
         let mut close_quick_chat = false;
+        let mut quick_chat_rect: Option<Rect> = None;
         let full_output = ctx.run_ui(raw, |ui| {
             let screen = ui.max_rect();
             if let Some(room) = snapshot.room.filter(|room| !room.cheat_labels.is_empty()) {
@@ -1834,13 +1897,15 @@ impl CouchUi {
                 super::room::draw_playing_hud(ui.ctx(), screen, snapshot, quick_chat_open);
                 if quick_chat_open {
                     if let Some(room) = &snapshot.room {
-                        close_quick_chat = super::room::draw_quick_chat_overlay(
+                        let (closed, rect) = super::room::draw_quick_chat_overlay(
                             ui.ctx(),
                             room,
                             quick_chat_input,
                             quick_chat_focus,
                             &mut commands,
                         );
+                        close_quick_chat = closed;
+                        quick_chat_rect = Some(rect);
                     }
                 }
             }
@@ -1860,7 +1925,10 @@ impl CouchUi {
         });
         if close_quick_chat {
             self.quick_chat_open = false;
+            self.last_quick_chat_rect = None;
             self.release_focus();
+        } else {
+            self.last_quick_chat_rect = quick_chat_open.then_some(quick_chat_rect).flatten();
         }
         self.last_docked_rect = None;
         self.last_quick_rect = quick_open.then_some(rail_rect);

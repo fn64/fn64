@@ -83,6 +83,7 @@ pub struct DockHost<'a> {
     pub glyph_set: InputGlyphSet,
     pub graphics_backend: Option<&'a str>,
     pub standalone_mode: bool,
+    pub quick_chat_key_label: Option<&'a str>,
 }
 
 /// Owning host subsystem for additional [`CouchCommand`] variants so
@@ -471,6 +472,16 @@ impl CouchDock {
         false
     }
 
+    /// Sync the effective unbound keyboard Quick-Chat shortcut into the UI.
+    pub fn set_quick_chat_key(&mut self, key: Option<winit::keyboard::KeyCode>) {
+        self.ui.set_quick_chat_key(key);
+    }
+
+    /// True when the ephemeral in-game Quick-Chat composer is open.
+    pub fn quick_chat_open(&self) -> bool {
+        !self.suspended && self.ui.quick_chat_open()
+    }
+
     /// True when the overlaid right-edge `Esc` Command Rail is visible.
     pub fn quick_visible(&self) -> bool {
         !self.suspended && self.ui.quick_drawer_open()
@@ -784,6 +795,7 @@ impl CouchDock {
             offline_cheats: host.offline_cheats,
             glyph_set: host.glyph_set,
             standalone_mode: host.standalone_mode,
+            quick_chat_key_label: host.quick_chat_key_label,
             now_unix_secs: SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
@@ -1564,6 +1576,7 @@ mod tests {
             glyph_set: InputGlyphSet::default(),
             graphics_backend: Some("Metal"),
             standalone_mode: false,
+            quick_chat_key_label: Some("/"),
             diagnostics: Default::default(),
         };
 
@@ -3734,6 +3747,7 @@ mod tests {
             room: Some(staging_room),
             chat: &staging_chat,
             glyph_set: InputGlyphSet::KeyboardMouse,
+            ptt_key_label: Some("V"),
             ..CouchHomeSnapshot::default()
         };
         render_home_shot(

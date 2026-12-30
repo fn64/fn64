@@ -1390,11 +1390,16 @@ impl WindowApp {
             .as_ref()
             .and_then(Presenter::dock)
             .is_some_and(CouchDock::docked_visible);
+        let quick_chat_open = self
+            .presenter
+            .as_ref()
+            .and_then(Presenter::dock)
+            .is_some_and(CouchDock::quick_chat_open);
         GameInputIsolationState {
             overlay_open: self.overlay.open,
             quick_drawer_open: self.quick_drawer_visible(),
             modal_or_ftue_open: self.overlay.before_game,
-            chat_text_focused: docked_open && self.dock_chat_keyboard_active,
+            chat_text_focused: quick_chat_open || (docked_open && self.dock_chat_keyboard_active),
             remap_listening: self.remap_capture.is_listening() || self.ptt.remap_mode.is_some(),
         }
     }
@@ -2302,6 +2307,7 @@ impl WindowApp {
             SlotCardState::Empty
         };
         let backend_label = presenter.backend_label();
+        let quick_chat_key_label = self.config.quick_chat_key_label();
         let (commands, repaint) = presenter.run_dock(
             (size.width.max(1), size.height.max(1)),
             scale,
@@ -2359,6 +2365,7 @@ impl WindowApp {
                 glyph_set: active_glyph_set,
                 graphics_backend: Some(backend_label),
                 standalone_mode: self.standalone,
+                quick_chat_key_label: quick_chat_key_label.as_deref(),
             },
         );
         if repaint {
@@ -3734,9 +3741,11 @@ impl WindowApp {
                     _ => {}
                 }
             }
+            dock.set_quick_chat_key(self.config.effective_quick_chat_key());
             let consumed = dock.on_window_event(&event, window.scale_factor() as f32);
             let quick_now = dock.quick_visible();
             let docked_now = dock.docked_visible();
+            let quick_chat_now = dock.quick_chat_open();
             match &event {
                 WindowEvent::KeyboardInput { event: key_ev, .. } => {
                     use winit::keyboard::{Key, NamedKey};
@@ -3747,7 +3756,11 @@ impl WindowApp {
                     );
                     if consumed && key_ev.state == ElementState::Pressed && !is_tab {
                         self.pad.clear();
-                        if !quick_now && docked_now {
+                        if quick_chat_now {
+                            if let Some(cmd) = self.ptt.clear_held() {
+                                let _ = dock.send_to_room(&cmd);
+                            }
+                        } else if !quick_now && docked_now {
                             self.dock_chat_keyboard_active = !ends_chat;
                             if self.dock_chat_keyboard_active {
                                 if let Some(cmd) = self.ptt.clear_held() {
@@ -3770,7 +3783,7 @@ impl WindowApp {
                 }
                 _ => {}
             }
-            if (dock.visible() || consumed)
+            if (dock.visible() || quick_chat_now || consumed)
                 && matches!(
                     event,
                     WindowEvent::CursorMoved { .. }
@@ -3783,6 +3796,9 @@ impl WindowApp {
                 )
             {
                 window.request_redraw();
+            }
+            if quick_chat_now {
+                self.reconcile_mouse_capture();
             }
             // With a drawer, drops arrive as its `RomDropped` command.
             if consumed || matches!(event, WindowEvent::DroppedFile(_)) {

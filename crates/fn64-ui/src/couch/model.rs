@@ -1223,6 +1223,9 @@ pub struct CouchHomeSnapshot<'a> {
     pub custom_relay_confirmation: Option<&'a str>,
     /// Single active input glyph family for home-view hints.
     pub glyph_set: InputGlyphSet,
+    /// Effective keyboard Push-to-Talk keycap label for Room Staging, or `None`
+    /// when PTT is disabled or bound to an N64 control.
+    pub ptt_key_label: Option<&'a str>,
     /// Whether games are compiled without being asked for; `None` when this
     /// build cannot compile games.
     pub automatic_native: Option<bool>,
@@ -1916,6 +1919,9 @@ pub struct GameSnapshot<'a> {
     /// True when launched via `--standalone`: shows an honest 1-line note in
     /// `Online Room` instead of dead hosting/joining buttons.
     pub standalone_mode: bool,
+    /// Effective unbound keyboard Quick-Chat keycap label during play, or `None`
+    /// when suppressed because the key is bound to an N64 control.
+    pub quick_chat_key_label: Option<&'a str>,
     /// Current UTC Unix timestamp in seconds for deterministic chat-toast fading.
     /// `0` lets the UI fall back to wall-clock / unaged display.
     pub now_unix_secs: u64,

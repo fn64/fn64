@@ -3908,6 +3908,7 @@ fn draw_multiplayer(
             &mut state.staging,
             &mut state.cover_cache,
             snapshot.glyph_set,
+            snapshot.ptt_key_label,
             &mut state.focus,
             commands,
         );
@@ -4499,7 +4500,7 @@ fn draw_lobby_room_card(
                                 });
                             }
                         }
-                        OpenRoomStatus::WrongVersion | OpenRoomStatus::RomRequired => {
+                        OpenRoomStatus::RomRequired => {
                             let locate = ui.add(
                                 egui::Button::new(
                                     RichText::new("Locate ROM")
@@ -4521,11 +4522,13 @@ fn draw_lobby_room_card(
                                 });
                             }
                         }
-                        OpenRoomStatus::InMatch | OpenRoomStatus::Full => {
-                            let label = if effective_status == OpenRoomStatus::InMatch {
-                                "In Match"
-                            } else {
-                                "Full"
+                        OpenRoomStatus::WrongVersion
+                        | OpenRoomStatus::InMatch
+                        | OpenRoomStatus::Full => {
+                            let label = match effective_status {
+                                OpenRoomStatus::WrongVersion => "Wrong Version",
+                                OpenRoomStatus::InMatch => "In Match",
+                                _ => "Full",
                             };
                             let disabled = ui.add_enabled(
                                 false,

@@ -763,6 +763,10 @@ pub(crate) fn default_ptt_key() -> Option<KeyCode> {
     Some(KeyCode::KeyV)
 }
 
+/// Default in-game Quick Chat shortcut (`/`), unbound in every default keyboard
+/// preset (unlike `T`, which is bound to N64 D-Pad Up).
+pub const DEFAULT_QUICK_CHAT_KEY: KeyCode = KeyCode::Slash;
+
 /// Custom serde for `Option<gilrs::Button>` so `None` persists as `"off"` in TOML.
 pub(crate) mod option_pad_button_serde {
     use gilrs::Button;
@@ -1496,6 +1500,18 @@ impl InputConfig {
         self.ptt_key.filter(|&code| shortcut_unbound(self, code))
     }
 
+    /// Effective in-game Quick Chat keyboard key (`/` by default), suppressed
+    /// when bound to an N64 control or reserved shell hotkey.
+    pub fn effective_quick_chat_key(&self) -> Option<KeyCode> {
+        shortcut_unbound(self, DEFAULT_QUICK_CHAT_KEY).then_some(DEFAULT_QUICK_CHAT_KEY)
+    }
+
+    /// Display label for [`Self::effective_quick_chat_key`], or `None` when
+    /// suppressed by an N64 binding.
+    pub fn quick_chat_key_label(&self) -> Option<String> {
+        self.effective_quick_chat_key().map(format_key_code_label)
+    }
+
     pub fn ptt_key_label(&self) -> String {
         self.effective_ptt_key()
             .map(format_key_code_label)
@@ -1672,6 +1688,7 @@ pub fn format_key_code_label(code: KeyCode) -> String {
         KeyCode::Space => "Space".to_owned(),
         KeyCode::Tab => "Tab".to_owned(),
         KeyCode::Backspace => "Bksp".to_owned(),
+        KeyCode::Slash => "/".to_owned(),
         KeyCode::ArrowUp => "Up".to_owned(),
         KeyCode::ArrowDown => "Down".to_owned(),
         KeyCode::ArrowLeft => "Left".to_owned(),
@@ -2481,6 +2498,22 @@ mod tests {
         cfg.unbind_key(BindTarget::Button(N64Button::A));
         assert!(shortcut_unbound(&cfg, KeyCode::F12));
         assert_eq!(cfg.effective_screenshot_key(), Some(KeyCode::F12));
+
+        // Default Quick Chat key (`/`) is unbound in default keyboard presets,
+        // whereas `T` is bound to N64 D-Up and must never be treated as unbound.
+        assert!(!shortcut_unbound(&InputConfig::default(), KeyCode::KeyT));
+        assert_eq!(
+            InputConfig::default().effective_quick_chat_key(),
+            Some(KeyCode::Slash)
+        );
+        assert_eq!(
+            InputConfig::default().quick_chat_key_label().as_deref(),
+            Some("/")
+        );
+        let mut bound_chat = InputConfig::default();
+        bound_chat.bind_key(BindTarget::Button(N64Button::DUp), KeyCode::Slash);
+        assert_eq!(bound_chat.effective_quick_chat_key(), None);
+        assert_eq!(bound_chat.quick_chat_key_label(), None);
 
         // Built-in shell keys cannot be hijacked via screenshot_key either.
         cfg.screenshot_key = Some(KeyCode::F1);

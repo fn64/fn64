@@ -3143,7 +3143,7 @@ fn lobby_voice_bar_and_per_peer_controls_emit_typed_voice_commands() {
 
     // Holding Push-to-Talk in the lobby emits press and release cleanly.
     let frame = home_frame(&mut ui, &snap);
-    let pos = label(&frame, "Push-to-Talk  V").unwrap();
+    let pos = label(&frame, "Push-to-Talk").unwrap();
     ui.push_event(egui::Event::PointerMoved(pos));
     ui.push_event(button(pos, true));
     assert_eq!(
@@ -5429,13 +5429,21 @@ fn multiplayer_1380_lobby_exception_pills_paste_auto_join_and_locate_rom() {
         );
     }
 
-    // Locate ROM emits LocateRomForRoom for the mismatched row.
+    // Locate ROM is offered ONLY on RomRequired (NOT on WrongVersion), and emits LocateRomForRoom.
+    assert_eq!(
+        painted_text(&frame)
+            .iter()
+            .filter(|&&t| t == "Locate ROM")
+            .count(),
+        1,
+        "WrongVersion must not offer Locate ROM"
+    );
     click(&mut ui, &frame, "Locate ROM");
     assert_eq!(
         home_frame(&mut ui, &snap).commands,
         [CouchCommand::LocateRomForRoom {
-            code: "N5V6W7".into(),
-            rom_sha256: "3333".into(),
+            code: "B7L8M9".into(),
+            rom_sha256: "4444".into(),
         }]
     );
 
@@ -5552,6 +5560,7 @@ fn multiplayer_1380_staging_v5_ready_toggle_voice_and_couch_853x480_bounds() {
         room: Some(room),
         chat: &chat,
         glyph_set: InputGlyphSet::KeyboardMouse,
+        ptt_key_label: Some("V"),
         ..home()
     };
     let mut first = ui.run_home((1280, 760), 1.0, &snap);
@@ -5764,4 +5773,228 @@ fn multiplayer_1380_ingame_playing_hud_click_through_paused_rail_and_standalone_
         label(&standalone_frame, "Open fn64 to host or join online rooms.").is_some()
     );
     assert!(label(&standalone_frame, "Copy Room Link").is_none());
+}
+
+#[test]
+fn multiplayer_1380_quick_chat_unbound_key_digit_shortcuts_and_pointer_consume() {
+    use crate::couch::{ControlsState, VoiceModeChoice, VoiceState};
+
+    let members = [RoomMember {
+        id: 0,
+        name: "Jeremy",
+        seat: Some(1),
+        game: MemberGame::Ready,
+        ping_ms: Some(12),
+        me: true,
+        host: true,
+        chat_muted: false,
+        ready: true,
+        region: None,
+    }];
+    let room = RoomInfo {
+        code: "K7M9P2",
+        is_host: true,
+        game: Some("Hamlet Kart"),
+        members: &members,
+        phase: RoomPhase::Playing,
+        voice: Some(VoiceState {
+            mode: VoiceModeChoice::PushToTalk,
+            ..Default::default()
+        }),
+        ..RoomInfo::default()
+    };
+    let snap_with_key = GameSnapshot {
+        game_title: Some("Hamlet Kart"),
+        in_match: true,
+        room: Some(room),
+        controls: Some(ControlsState {
+            ptt_key_label: "V",
+            ..Default::default()
+        }),
+        quick_chat_key_label: Some("/"),
+        ..game()
+    };
+    let snap_suppressed = GameSnapshot {
+        controls: Some(ControlsState {
+            ptt_key_label: "Off",
+            ..Default::default()
+        }),
+        quick_chat_key_label: None,
+        ..snap_with_key.clone()
+    };
+
+    // Legend shows real unbound key labels when present and omits them when suppressed.
+    let mut legend_ui = CouchUi::new();
+    legend_ui.set_quick_drawer_open(true);
+    legend_ui.drawer.quick_opened_at = None;
+    let with_labels = game_frame_at(&mut legend_ui, &snap_with_key, (1280, 760));
+    assert!(label(&with_labels, "/ Quick Chat").is_some());
+    assert!(label(&with_labels, "V Push-to-Talk").is_some());
+    assert!(label(&with_labels, "T Quick Chat").is_none());
+
+    let suppressed_labels = game_frame_at(&mut legend_ui, &snap_suppressed, (1280, 760));
+    assert!(label(&suppressed_labels, "/ Quick Chat").is_none());
+    assert!(label(&suppressed_labels, "T Quick Chat").is_none());
+    assert!(label(&suppressed_labels, "V Push-to-Talk").is_none());
+    assert!(label(&suppressed_labels, "Off Push-to-Talk").is_none());
+
+    // B1 key gating: default KeyT (N64 D-Up), Shift+Slash, and suppressed (None) never open Quick Chat.
+    let mut ui = CouchUi::new();
+    let _ = game_frame_at(&mut ui, &snap_with_key, (1280, 760));
+    #[cfg(feature = "winit")]
+    {
+        use winit::keyboard::KeyCode;
+        assert!(!ui.try_open_quick_chat_key(KeyCode::KeyT, true, false, egui::Modifiers::NONE));
+        assert!(!ui.quick_chat_open());
+
+        assert!(!ui.try_open_quick_chat_key(
+            KeyCode::Slash,
+            true,
+            false,
+            egui::Modifiers::SHIFT
+        ));
+        assert!(!ui.quick_chat_open());
+
+        // Bound/suppressed key (None) never opens Quick Chat.
+        ui.set_quick_chat_key(None);
+        assert!(!ui.try_open_quick_chat_key(KeyCode::Slash, true, false, egui::Modifiers::NONE));
+        assert!(!ui.quick_chat_open());
+
+        // Unbound Slash opens Quick Chat and marks ui_owns_input().
+        ui.set_quick_chat_key(Some(KeyCode::Slash));
+        assert!(ui.try_open_quick_chat_key(KeyCode::Slash, true, false, egui::Modifiers::NONE));
+        assert!(ui.quick_chat_open());
+        assert!(ui.ui_owns_input());
+    }
+    #[cfg(not(feature = "winit"))]
+    {
+        ui.quick_chat_open = true;
+        ui.quick_chat_focus_next = true;
+    }
+
+    // Render Quick Chat composer, verify pointer clicks over the panel are consumed (no mouse-capture leak).
+    let open_frame = game_frame_at(&mut ui, &snap_with_key, (1280, 760));
+    let chip_pos = label(&open_frame, "2 One sec").expect("quick chat chip visible");
+    assert!(
+        ui.pointer_press_consumed_by_overlay(Some(chip_pos)),
+        "clicking a Quick Chat chip must be consumed before game mouse capture"
+    );
+    assert!(
+        !ui.pointer_press_consumed_by_overlay(Some(egui::pos2(900.0, 200.0))),
+        "clicks outside the Quick Chat panel must not be falsely consumed"
+    );
+
+    // Cleanup #3: unmodified digit `2` with empty input sends phrase #2 cleanly (without typing `2`).
+    ui.push_event(egui::Event::Key {
+        key: egui::Key::Num2,
+        physical_key: Some(egui::Key::Num2),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    ui.push_event(egui::Event::Text("2".to_owned()));
+    let digit_out = game_frame_at(&mut ui, &snap_with_key, (1280, 760));
+    assert_eq!(digit_out.commands, [CouchCommand::SendChat("One sec".into())]);
+    assert!(!ui.quick_chat_open());
+    assert!(ui.quick_chat_input.is_empty());
+
+    // When input is non-empty, pressing `2` types into the message instead of firing quick phrase.
+    ui.quick_chat_open = true;
+    ui.quick_chat_focus_next = true;
+    let _ = game_frame_at(&mut ui, &snap_with_key, (1280, 760));
+    ui.push_event(egui::Event::Text("lap ".to_owned()));
+    let _ = game_frame_at(&mut ui, &snap_with_key, (1280, 760));
+    ui.push_event(egui::Event::Text("2".to_owned()));
+    let typing_out = game_frame_at(&mut ui, &snap_with_key, (1280, 760));
+    assert!(typing_out.commands.is_empty());
+    assert!(ui.quick_chat_open());
+    assert_eq!(ui.quick_chat_input, "lap 2");
+
+    // Clicking a Quick Chat chip sends the phrase and closes cleanly.
+    let chip_pos2 = label(&typing_out, "1 Ready!").expect("chip 1 visible");
+    assert!(ui.pointer_press_consumed_by_overlay(Some(chip_pos2)));
+    ui.push_event(egui::Event::PointerMoved(chip_pos2));
+    ui.push_event(button(chip_pos2, true));
+    ui.push_event(button(chip_pos2, false));
+    let chip_out = game_frame_at(&mut ui, &snap_with_key, (1280, 760));
+    assert_eq!(chip_out.commands, [CouchCommand::SendChat("Ready!".into())]);
+    assert!(!ui.quick_chat_open());
+}
+
+#[test]
+fn multiplayer_1380_staging_ptt_label_and_lb_rb_gating() {
+    use crate::couch::{VoiceModeChoice, VoiceState};
+
+    let members = [RoomMember {
+        id: 0,
+        name: "Jeremy",
+        seat: Some(1),
+        game: MemberGame::Ready,
+        ping_ms: Some(14),
+        me: true,
+        host: true,
+        chat_muted: false,
+        ready: true,
+        region: None,
+    }];
+    let room = RoomInfo {
+        code: "K7M9P2",
+        is_host: true,
+        game: Some("Hamlet Kart"),
+        members: &members,
+        phase: RoomPhase::Lobby,
+        voice: Some(VoiceState {
+            mode: VoiceModeChoice::PushToTalk,
+            ..Default::default()
+        }),
+        ..RoomInfo::default()
+    };
+
+    // Custom PTT label renders honestly; None omits keycap instead of hard-coding "V".
+    let mut ui = multiplayer_tab();
+    let snap_f9 = CouchHomeSnapshot {
+        room: Some(room),
+        glyph_set: InputGlyphSet::KeyboardMouse,
+        ptt_key_label: Some("F9"),
+        ..home()
+    };
+    let f9_frame = home_frame(&mut ui, &snap_f9);
+    assert!(label(&f9_frame, "Push-to-Talk  F9").is_some());
+    assert!(label(&f9_frame, "Push-to-Talk  V").is_none());
+
+    let snap_none = CouchHomeSnapshot {
+        room: Some(room),
+        glyph_set: InputGlyphSet::KeyboardMouse,
+        ptt_key_label: None,
+        ..home()
+    };
+    let none_frame = home_frame(&mut ui, &snap_none);
+    assert!(label(&none_frame, "Push-to-Talk").is_some());
+    assert!(label(&none_frame, "Push-to-Talk  V").is_none());
+
+    // Cleanup #6: keyboard PageDown (from_gamepad=false) does NOT fire Quick Chat or leave tab.
+    assert!(!ui.handle_nav_internal(GamepadNavEvent::NextTab, false));
+    assert!(home_frame(&mut ui, &snap_none).commands.is_empty());
+    assert_eq!(ui.home_tab(), HomeTab::Multiplayer);
+
+    // Gamepad RB while typing in Room Chat does NOT fire Quick Chat.
+    let chat_pos = label(&none_frame, "Message room...").expect("chat input visible");
+    ui.push_event(egui::Event::PointerMoved(chat_pos));
+    ui.push_event(button(chat_pos, true));
+    ui.push_event(button(chat_pos, false));
+    let _ = home_frame(&mut ui, &snap_none);
+    assert!(ui.wants_keyboard_input());
+    assert!(!ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
+    assert!(home_frame(&mut ui, &snap_none).commands.is_empty());
+
+    // Gamepad RB while a modal is open is trapped by the modal and NEVER fires Quick Chat.
+    ui.release_focus();
+    let modal_snap = CouchHomeSnapshot {
+        join_modal_open: true,
+        ..snap_none
+    };
+    let _ = home_frame(&mut ui, &modal_snap);
+    let _ = ui.handle_gamepad_nav(GamepadNavEvent::NextTab);
+    assert!(!ui.home.pending_send_quick_chat);
+    assert!(home_frame(&mut ui, &modal_snap).commands.is_empty());
 }

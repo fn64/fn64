@@ -1092,13 +1092,19 @@ fn root_input_legend_parts(snapshot: &GameSnapshot<'_>, glyph_set: InputGlyphSet
         .as_ref()
         .is_some_and(|s| matches!(s.availability, SaveStatesAvailability::Available));
     if snapshot.room.is_some() && (snapshot.in_match || !save_states_available) {
-        parts.push("T Quick Chat".to_owned());
-        let ptt = snapshot
+        if let Some(chat_key) = snapshot
+            .quick_chat_key_label
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off"))
+        {
+            parts.push(format!("{chat_key} Quick Chat"));
+        }
+        if let Some(ptt) = snapshot
             .controls
             .map(|c| c.ptt_key_label)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("V");
-        parts.push(format!("{ptt} Push-to-Talk"));
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off"))
+        {
+            parts.push(format!("{ptt} Push-to-Talk"));
+        }
         return parts;
     }
     if let Some(states) = snapshot

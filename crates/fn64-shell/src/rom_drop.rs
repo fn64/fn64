@@ -748,6 +748,72 @@ struct Vetting {
     build_first: bool,
 }
 
+/// Combined keyboard + gamepad (`L3`) Push-to-Talk state while in Room Staging.
+/// Keeps keyboard and gamepad holds orthogonal so releasing one does not cut off
+/// the other, and guarantees a clean `SetPushToTalk(false)` on focus loss,
+/// leaving staging, or typing in a text field.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct StagingPttState {
+    key_held: bool,
+    pad_held: bool,
+    sent_active: bool,
+}
+
+impl StagingPttState {
+    fn sync(&mut self) -> Option<bool> {
+        let active = self.key_held || self.pad_held;
+        if active == self.sent_active {
+            None
+        } else {
+            self.sent_active = active;
+            Some(active)
+        }
+    }
+
+    fn clear(&mut self) -> Option<bool> {
+        self.key_held = false;
+        self.pad_held = false;
+        self.sync()
+    }
+
+    fn sync_gamepad(&mut self, in_staging: bool, l3_held: bool) -> Option<bool> {
+        if !in_staging {
+            return self.clear();
+        }
+        self.pad_held = l3_held;
+        self.sync()
+    }
+
+    fn on_key_event(
+        &mut self,
+        config: &InputConfig,
+        code: KeyCode,
+        pressed: bool,
+        in_staging: bool,
+        typing: bool,
+        modifiers_active: bool,
+    ) -> (bool, Option<bool>) {
+        if !pressed {
+            if self.key_held
+                && (config.effective_ptt_key() == Some(code) || config.ptt_key == Some(code))
+            {
+                self.key_held = false;
+                return (true, self.sync());
+            }
+            return (false, None);
+        }
+        if in_staging
+            && !typing
+            && !modifiers_active
+            && config.effective_ptt_key() == Some(code)
+        {
+            self.key_held = true;
+            return (true, self.sync());
+        }
+        (false, None)
+    }
+}
+
 struct RomDropApp {
     paths: ProfilePaths,
     profile_state: ProfileState,
@@ -779,8 +845,9 @@ struct RomDropApp {
     open_rooms_status: Option<String>,
     relay_rtt_ms: Option<u32>,
     last_home_tab: HomeTab,
-    room_l3_ptt_held: bool,
+    staging_ptt: StagingPttState,
     room_y_copy_held: bool,
+    any_modifier_held: bool,
     confirmed_custom_relays: HashSet<String>,
     pending_custom_relay_confirmation: Option<String>,
     pad_preview_config: InputConfig,
@@ -2408,6 +2475,26 @@ impl RomDropApp {
         }
     }
 
+    fn is_in_room_staging(&self, window_focused: bool) -> bool {
+        window_focused
+            && self.room.is_some()
+            && self.couch.home_tab() == HomeTab::Multiplayer
+            && !self.join_modal_open
+            && !self.homebrew_open
+            && !self.ftue_visible
+            && self.game_settings.is_none()
+            && self.mod_profile_preview.is_none()
+            && self.invite_preflight.is_none()
+    }
+
+    fn send_staging_ptt(&self, active: bool) {
+        if let Some(room) = &self.room {
+            room.client.command(RoomCommand::Voice(
+                fn64_net::room::VoiceCommand::SetPushToTalk(active),
+            ));
+        }
+    }
+
     /// Catch up with the room: its closing, its game, and its matches.
     fn follow_room(&mut self) {
         let Some(room) = &mut self.room else {
@@ -2417,6 +2504,7 @@ impl RomDropApp {
         if let RoomStatus::Closed(reason) = &view.status {
             self.error = Some(reason.clone());
             self.room = None;
+            let _ = self.staging_ptt.clear();
             self.set_match_running(false);
             return;
         }
@@ -2902,6 +2990,10 @@ impl RomDropApp {
                 "Instant Play"
             },
         });
+        let ptt_key_label = self
+            .pad_preview_config
+            .effective_ptt_key()
+            .map(crate::input_map::format_key_code_label);
         let snapshot = CouchHomeSnapshot {
             profiles: self.players.profiles(),
             active_player: Some(&self.players.active_profile().id),
@@ -2921,6 +3013,7 @@ impl RomDropApp {
             homebrew: homebrew_ui,
             custom_relay_confirmation: self.pending_custom_relay_confirmation.as_deref(),
             glyph_set,
+            ptt_key_label: ptt_key_label.as_deref(),
             automatic_native: automatic,
             play_while_building,
             build_center,
@@ -3381,7 +3474,13 @@ impl ApplicationHandler<Wake> for RomDropApp {
                     }
                 }
             }
-            WindowEvent::Focused(false) => self.preview_keys.clear(),
+            WindowEvent::Focused(false) => {
+                self.preview_keys.clear();
+                self.any_modifier_held = false;
+                if let Some(active) = self.staging_ptt.clear() {
+                    self.send_staging_ptt(active);
+                }
+            }
             WindowEvent::ModifiersChanged(m) if !m.state().shift_key() => {
                 self.preview_keys.remove(&KeyCode::ShiftLeft);
                 self.preview_keys.remove(&KeyCode::ShiftRight);
@@ -3414,6 +3513,8 @@ impl ApplicationHandler<Wake> for RomDropApp {
                 } else {
                     state.control_key()
                 };
+                self.any_modifier_held =
+                    state.shift_key() || state.control_key() || state.alt_key() || state.super_key();
                 if let Some(window) = &self.window {
                     if self.ftue_visible {
                         window.request_redraw();
@@ -3442,6 +3543,30 @@ impl ApplicationHandler<Wake> for RomDropApp {
                 self.request_redraw();
             }
             other => {
+                if let WindowEvent::KeyboardInput { event: ref key, .. } = other {
+                    if let PhysicalKey::Code(code) = key.physical_key {
+                        let window_focused = self
+                            .window
+                            .as_ref()
+                            .is_some_and(|window| window.has_focus());
+                        let in_staging = self.is_in_room_staging(window_focused);
+                        let (consumed, ptt_change) = self.staging_ptt.on_key_event(
+                            &self.pad_preview_config,
+                            code,
+                            key.state == ElementState::Pressed,
+                            in_staging,
+                            self.couch.wants_keyboard_input(),
+                            self.any_modifier_held,
+                        );
+                        if let Some(active) = ptt_change {
+                            self.send_staging_ptt(active);
+                        }
+                        if consumed {
+                            self.request_redraw();
+                            return;
+                        }
+                    }
+                }
                 if other == WindowEvent::Focused(true) {
                     // Check for updated builds without cancelling an unchanged
                     // in-progress library folder index pass.
@@ -3514,19 +3639,11 @@ impl ApplicationHandler<Wake> for RomDropApp {
                 self.refresh_open_rooms();
             }
         }
-        // Pure-gamepad Couch TV staging bindings: L3 Push-to-Talk (avoiding N64 Z/LT) and Y Copy Link.
-        let in_staging = window_focused
-            && self.room.is_some()
-            && current_tab == HomeTab::Multiplayer;
+        // Pure-gamepad Couch TV + keyboard staging bindings: L3 / effective PTT key and Y Copy Link.
+        let in_staging = self.is_in_room_staging(window_focused);
         let l3_now = in_staging && self.gamepads.is_pressed(gilrs::Button::LeftThumb);
-        if l3_now != self.room_l3_ptt_held {
-            self.room_l3_ptt_held = l3_now;
-            if let Some(room) = &self.room {
-                room.client
-                    .command(RoomCommand::Voice(fn64_net::room::VoiceCommand::SetPushToTalk(
-                        l3_now,
-                    )));
-            }
+        if let Some(active) = self.staging_ptt.sync_gamepad(in_staging, l3_now) {
+            self.send_staging_ptt(active);
         }
         let y_now = in_staging && self.gamepads.is_pressed(gilrs::Button::North);
         if y_now && !self.room_y_copy_held {
@@ -4155,8 +4272,9 @@ pub fn run(
         open_rooms_status: None,
         relay_rtt_ms: None,
         last_home_tab: HomeTab::Library,
-        room_l3_ptt_held: false,
+        staging_ptt: StagingPttState::default(),
         room_y_copy_held: false,
+        any_modifier_held: false,
         confirmed_custom_relays: HashSet::new(),
         pending_custom_relay_confirmation: None,
         pad_preview_config,
@@ -4869,5 +4987,80 @@ mod tests {
         assert_eq!(done, 0);
         assert!(draining.is_empty());
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn staging_keyboard_ptt_handles_press_release_focus_loss_typing_and_l3_overlap() {
+        let mut cfg = InputConfig::default();
+        assert_eq!(cfg.effective_ptt_key(), Some(KeyCode::KeyV));
+        let mut ptt = StagingPttState::default();
+
+        // Suppressed when not in staging or when typing in Room Chat.
+        assert_eq!(
+            ptt.on_key_event(&cfg, KeyCode::KeyV, true, false, false, false),
+            (false, None)
+        );
+        assert_eq!(
+            ptt.on_key_event(&cfg, KeyCode::KeyV, true, true, true, false),
+            (false, None)
+        );
+        // Suppressed when a modifier (e.g. Ctrl/Cmd+V paste) is held.
+        assert_eq!(
+            ptt.on_key_event(&cfg, KeyCode::KeyV, true, true, false, true),
+            (false, None)
+        );
+
+        // Press & release in Room Staging emits true -> false cleanly.
+        assert_eq!(
+            ptt.on_key_event(&cfg, KeyCode::KeyV, true, true, false, false),
+            (true, Some(true))
+        );
+        // Key repeat stays consumed without re-emitting.
+        assert_eq!(
+            ptt.on_key_event(&cfg, KeyCode::KeyV, true, true, false, false),
+            (true, None)
+        );
+        assert_eq!(
+            ptt.on_key_event(&cfg, KeyCode::KeyV, false, true, false, false),
+            (true, Some(false))
+        );
+
+        // Window focus loss releases held keyboard PTT immediately.
+        assert_eq!(
+            ptt.on_key_event(&cfg, KeyCode::KeyV, true, true, false, false),
+            (true, Some(true))
+        );
+        assert_eq!(ptt.clear(), Some(false));
+        assert_eq!(ptt.clear(), None);
+
+        // Leaving staging releases held keyboard PTT via sync_gamepad(false, _).
+        assert_eq!(
+            ptt.on_key_event(&cfg, KeyCode::KeyV, true, true, false, false),
+            (true, Some(true))
+        );
+        assert_eq!(ptt.sync_gamepad(false, false), Some(false));
+
+        // Simultaneous keyboard + L3 hold does not cut off until BOTH release.
+        assert_eq!(
+            ptt.on_key_event(&cfg, KeyCode::KeyV, true, true, false, false),
+            (true, Some(true))
+        );
+        assert_eq!(ptt.sync_gamepad(true, true), None);
+        assert_eq!(
+            ptt.on_key_event(&cfg, KeyCode::KeyV, false, true, false, false),
+            (true, None)
+        );
+        assert_eq!(ptt.sync_gamepad(true, false), Some(false));
+
+        // Binding PTT key to an N64 control suppresses staging keyboard PTT.
+        cfg.bind_key(
+            crate::input_map::BindTarget::Button(crate::input_map::N64Button::A),
+            KeyCode::KeyV,
+        );
+        assert_eq!(cfg.effective_ptt_key(), None);
+        assert_eq!(
+            ptt.on_key_event(&cfg, KeyCode::KeyV, true, true, false, false),
+            (false, None)
+        );
     }
 }
