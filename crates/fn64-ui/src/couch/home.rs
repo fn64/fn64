@@ -1982,9 +1982,20 @@ fn draw_focused_game_options_popover(
 ) {
     state.sync_options_buffers(game);
     let screen = ui.ctx().content_rect();
+    let top_bar_h = if screen.width() < COMPACT_WIDTH_THRESHOLD {
+        TOP_BAR_COMPACT
+    } else {
+        TOP_BAR_DESKTOP
+    };
     let card_w = 300.0_f32.min(screen.width() - 32.0);
+    let top_limit = screen.top() + top_bar_h + 8.0;
+    let max_scroll_h = (screen.height() - top_bar_h - 48.0)
+        .min((screen.height() - 52.0).max(160.0))
+        .clamp(160.0, 560.0);
+    let est_popover_h = max_scroll_h + 28.0;
     let pos_x = (anchor.right() - card_w).clamp(16.0, (screen.right() - card_w - 16.0).max(16.0));
-    let pos_y = (anchor.top() - 340.0).max(TOP_BAR_DESKTOP + 8.0);
+    let pos_y = (anchor.top() - est_popover_h - 8.0)
+        .clamp(top_limit, (screen.bottom() - est_popover_h - 8.0).max(top_limit));
     let id = game.id.to_owned();
 
     let mut close_popover = false;
@@ -1999,7 +2010,13 @@ fn draw_focused_game_options_popover(
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_width(card_w - 28.0);
-                    ui.spacing_mut().item_spacing.y = 7.0;
+                    egui::ScrollArea::vertical()
+                        .id_salt("fn64-game-options-scroll")
+                        .min_scrolled_height(max_scroll_h)
+                        .max_height(max_scroll_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 7.0;
 
                     ui.horizontal(|ui| {
                         ui.add(
@@ -2233,6 +2250,7 @@ fn draw_focused_game_options_popover(
                             },
                         );
                     }
+                        });
                 });
         });
 

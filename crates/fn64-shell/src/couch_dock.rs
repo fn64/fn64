@@ -2400,10 +2400,9 @@ mod tests {
                 .expect("host graphics device");
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
 
-        let out_dir = std::env::var("LAYER1_SCREENSHOT_DIR").unwrap_or_else(|_| {
-            "/Users/jer/.local/state/pm/fn64-corpus-audit/reports/1363-ux-layer1-screenshots"
-                .to_owned()
-        });
+        let out_dir = std::env::var_os("LAYER1_SCREENSHOT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("fn64-ux-layer1-screenshots"));
         std::fs::create_dir_all(&out_dir).expect("create layer1 screenshot dir");
 
         let covers_dir = std::env::var("LAYER1_COVERS_DIR").ok();

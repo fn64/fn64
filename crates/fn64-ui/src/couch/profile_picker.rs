@@ -266,7 +266,7 @@ impl ProfilePickerState {
     pub fn handle_gamepad_nav(&mut self, event: GamepadNavEvent) -> bool {
         use GamepadNavEvent::*;
         let direction = match event {
-            ToggleOverlay => return false,
+            ToggleOverlay | Options => return false,
             Up => FocusDirection::Up,
             Down => FocusDirection::Down,
             Left => FocusDirection::Left,

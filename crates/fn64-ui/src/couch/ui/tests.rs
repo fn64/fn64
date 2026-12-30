@@ -4255,3 +4255,225 @@ fn layer1_dynamic_genre_pills_rename_options_and_adaptive_hints_work_end_to_end(
     home_frame(&mut ui, &gp_snap);
     assert_eq!(ui.selected_game_id(), Some("b"));
 }
+
+#[test]
+fn b1_options_popover_fits_couch_tv_720p_and_exposes_native_controls() {
+    use crate::couch::UiScaleMode;
+
+    let couch_vp = (1280, 720);
+    let run_couch = |ui: &mut CouchUi, snap: &CouchHomeSnapshot<'_>| -> CouchFrame {
+        let mut first = ui.run_home(couch_vp, 1.0, snap);
+        first.full_output.textures_delta.clear();
+        let mut frame = ui.run_home(couch_vp, 1.0, snap);
+        frame.full_output.textures_delta.clear();
+        frame.commands.splice(0..0, first.commands);
+        frame
+    };
+
+    for (native, expected_control, expected_cmd) in [
+        (
+            NativeStatus::InstantReady,
+            "Build Native",
+            CouchCommand::CompileNative {
+                id: "a".to_owned(),
+            },
+        ),
+        (
+            NativeStatus::Ready,
+            "Switch to Instant Play",
+            CouchCommand::ChooseEngine {
+                id: "a".to_owned(),
+                mode: EngineMode::InstantPlay,
+            },
+        ),
+        (
+            NativeStatus::Compiling,
+            "Stop Building",
+            CouchCommand::StopNative {
+                id: "a".to_owned(),
+            },
+        ),
+    ] {
+        let games = [CouchGame {
+            native,
+            ..GAMES[0]
+        }];
+        let snap = CouchHomeSnapshot {
+            games: &games,
+            glyph_set: InputGlyphSet::StandardAbxy,
+            ..home()
+        };
+        let mut ui = CouchUi::new();
+        ui.context().global_style_mut(|s| {
+            s.animation_time = 0.0;
+            s.scroll_animation = egui::style::ScrollAnimation::none();
+        });
+        ui.set_ui_scale_mode(UiScaleMode::CouchTv);
+        let frame = run_couch(&mut ui, &snap);
+        click(&mut ui, &frame, "Options");
+        let _open = run_couch(&mut ui, &snap);
+        assert!(ui.home.options_open, "{native:?}: popover should be open");
+
+        // Verify the popover area stays strictly inside 853.33x480 logical bounds.
+        let popover_rect = ui
+            .context()
+            .memory(|m| m.area_rect(egui::Id::new("fn64-game-options-popover")))
+            .expect("options popover area rect");
+        assert!(
+            popover_rect.top() >= 0.0 && popover_rect.bottom() <= 480.0 + 0.5,
+            "{native:?}: options popover overflows 480pt height: {popover_rect:?}"
+        );
+        assert!(
+            popover_rect.left() >= 0.0 && popover_rect.right() <= 854.0,
+            "{native:?}: options popover overflows 853pt width: {popover_rect:?}"
+        );
+
+        // Hover inside the popover, then scroll so bottom native controls are visible and clickable.
+        let scroll_pos = popover_rect.center();
+        ui.push_event(egui::Event::PointerMoved(scroll_pos));
+        let _hovered = run_couch(&mut ui, &snap);
+        ui.push_event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::Vec2::ZERO,
+            phase: egui::TouchPhase::Start,
+            modifiers: egui::Modifiers::NONE,
+        });
+        ui.push_event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -500.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let scrolled = run_couch(&mut ui, &snap);
+        let ctrl_pos = label(&scrolled, expected_control)
+            .unwrap_or_else(|| panic!("{native:?}: missing {expected_control:?} after scroll"));
+        assert!(
+            popover_rect.contains(ctrl_pos),
+            "{native:?}: {expected_control:?} at {ctrl_pos:?} outside popover {popover_rect:?}"
+        );
+        click(&mut ui, &scrolled, expected_control);
+        let clicked = run_couch(&mut ui, &snap);
+        assert!(
+            clicked.commands.contains(&expected_cmd),
+            "{native:?}: clicking {expected_control:?} did not emit {expected_cmd:?}; got {:?}",
+            clicked.commands
+        );
+    }
+}
+
+#[test]
+fn b2_gamepad_options_toggles_home_popover_and_is_ignored_in_text_edit_or_in_game() {
+    let mut ui = CouchUi::new();
+    let snap = CouchHomeSnapshot {
+        glyph_set: InputGlyphSet::StandardAbxy,
+        ..home()
+    };
+    home_frame(&mut ui, &snap);
+    assert!(!ui.home.options_open);
+
+    // 1. West button toggles focused game Options open and closed on Home Library.
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Options));
+    assert!(ui.home.options_open);
+    let open_frame = home_frame(&mut ui, &snap);
+    assert!(label(&open_frame, "Display title").is_some());
+
+    // 2. While a TextEdit inside Options has focus, GamepadNavEvent::Options is ignored.
+    let edit_pos = label(&open_frame, "Alpha Racer").unwrap();
+    let _ = edit_pos;
+    let text_id = ui
+        .context()
+        .memory(|m| m.area_rect(egui::Id::new("fn64-game-options-popover")));
+    assert!(text_id.is_some());
+    // Focus the search field via search_open + focus_search_next_frame to test text editing guard.
+    ui.home.options_open = false;
+    ui.home.search_open = true;
+    ui.home.focus_search_next_frame = true;
+    home_frame(&mut ui, &snap);
+    assert!(ui.wants_keyboard_input(), "search TextEdit should hold focus");
+    assert!(!ui.handle_gamepad_nav(GamepadNavEvent::Options));
+    assert!(!ui.home.options_open);
+
+    // Clear text focus, open Options via gamepad, then toggle it back closed.
+    ui.release_focus();
+    ui.home.search_open = false;
+    home_frame(&mut ui, &snap);
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Options));
+    assert!(ui.home.options_open);
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Options));
+    assert!(!ui.home.options_open);
+
+    // 3. Entering gameplay clears any open Home Options popover and ignores GamepadNavEvent::Options.
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Options));
+    assert!(ui.home.options_open);
+    game_frame(&mut ui, &game());
+    assert!(
+        !ui.home.options_open,
+        "transitioning to gameplay must clear Home options_open"
+    );
+    assert!(!ui.handle_gamepad_nav(GamepadNavEvent::Options));
+    assert!(!ui.home.options_open);
+}
+
+#[test]
+fn b3_down_from_above_empty_cell_in_uneven_last_row_clamps_to_last_game() {
+    use crate::couch::UiScaleMode;
+
+    let make_game = |id: &'static str, title: &'static str| CouchGame {
+        id,
+        title,
+        ..GAMES[0]
+    };
+    let eight_games = [
+        make_game("g0", "Game 0"),
+        make_game("g1", "Game 1"),
+        make_game("g2", "Game 2"),
+        make_game("g3", "Game 3"),
+        make_game("g4", "Game 4"),
+        make_game("g5", "Game 5"),
+        make_game("g6", "Game 6"),
+        make_game("g7", "Game 7"),
+    ];
+
+    // Case 1: 6 games in 4 columns (Desktop 1280x760 @ 1.0x).
+    // Row 0: [g0, g1, g2, g3], Row 1: [g4, g5, _, _].
+    // Down from g2 (index 2) must clamp to g5 (index 5), not eject from the grid.
+    let mut desktop_ui = CouchUi::new();
+    let six_snap = CouchHomeSnapshot {
+        games: &eight_games[..6],
+        ..home()
+    };
+    let run_at = |ui: &mut CouchUi, vp: (u32, u32), snap: &CouchHomeSnapshot<'_>| {
+        for _ in 0..2 {
+            ui.run_home(vp, 1.0, snap)
+                .full_output
+                .textures_delta
+                .clear();
+        }
+    };
+    run_at(&mut desktop_ui, (1280, 760), &six_snap);
+    assert_eq!(desktop_ui.home.grid_columns(), 4);
+    assert!(desktop_ui.select_game("g2"));
+    run_at(&mut desktop_ui, (1280, 760), &six_snap);
+    assert!(desktop_ui.handle_gamepad_nav(GamepadNavEvent::Down));
+    run_at(&mut desktop_ui, (1280, 760), &six_snap);
+    assert_eq!(desktop_ui.selected_game_id(), Some("g5"));
+    assert_eq!(desktop_ui.context().memory(|m| m.focused()), None);
+
+    // Case 2: 8 games in 3 columns (Couch TV 1280x720 @ 1.5x = 853x480 logical).
+    // Row 0: [g0, g1, g2], Row 1: [g3, g4, g5], Row 2: [g6, g7, _].
+    // Down from g5 (index 5) must clamp to g7 (index 7), not eject from the grid.
+    let mut couch_ui = CouchUi::new();
+    couch_ui.set_ui_scale_mode(UiScaleMode::CouchTv);
+    let eight_snap = CouchHomeSnapshot {
+        games: &eight_games,
+        ..home()
+    };
+    run_at(&mut couch_ui, (1280, 720), &eight_snap);
+    assert_eq!(couch_ui.home.grid_columns(), 3);
+    assert!(couch_ui.select_game("g5"));
+    run_at(&mut couch_ui, (1280, 720), &eight_snap);
+    assert!(couch_ui.handle_gamepad_nav(GamepadNavEvent::Down));
+    run_at(&mut couch_ui, (1280, 720), &eight_snap);
+    assert_eq!(couch_ui.selected_game_id(), Some("g7"));
+    assert_eq!(couch_ui.context().memory(|m| m.focused()), None);
+}

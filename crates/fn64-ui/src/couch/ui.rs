@@ -710,7 +710,8 @@ impl CouchUi {
                 }
                 GamepadNavEvent::PrevTab
                 | GamepadNavEvent::NextTab
-                | GamepadNavEvent::ToggleOverlay => {}
+                | GamepadNavEvent::ToggleOverlay
+                | GamepadNavEvent::Options => {}
             }
         }
 
@@ -748,6 +749,7 @@ impl CouchUi {
                 }
                 GamepadNavEvent::PrevTab => self.cycle_quick_subview(false),
                 GamepadNavEvent::NextTab => self.cycle_quick_subview(true),
+                GamepadNavEvent::Options => return false,
             }
             return true;
         }
@@ -758,6 +760,7 @@ impl CouchUi {
         if self.view == View::Home && self.free_games_modal_open {
             match event {
                 GamepadNavEvent::PrevTab | GamepadNavEvent::NextTab => return true,
+                GamepadNavEvent::Options => return false,
                 GamepadNavEvent::Up | GamepadNavEvent::Left => {
                     self.push_key(egui::Key::Tab, egui::Modifiers::SHIFT);
                 }
@@ -782,6 +785,7 @@ impl CouchUi {
         if self.view == View::Home && self.join_modal_open {
             match event {
                 GamepadNavEvent::PrevTab | GamepadNavEvent::NextTab => return true,
+                GamepadNavEvent::Options => return false,
                 GamepadNavEvent::Up | GamepadNavEvent::Left => {
                     self.push_key(egui::Key::Tab, egui::Modifiers::SHIFT);
                 }
@@ -808,6 +812,7 @@ impl CouchUi {
         // 3. FTUE onboarding screen (never leaks to Home tabs behind it).
         if self.view == View::Home && self.ftue_active {
             match event {
+                GamepadNavEvent::Options => return false,
                 GamepadNavEvent::Up | GamepadNavEvent::Left | GamepadNavEvent::PrevTab => {
                     self.push_key(egui::Key::Tab, egui::Modifiers::SHIFT);
                 }
@@ -878,7 +883,7 @@ impl CouchUi {
                     self.release_focus();
                     self.pending.push(CouchCommand::DismissModProfilePreview);
                 }
-                GamepadNavEvent::ToggleOverlay => return false,
+                GamepadNavEvent::ToggleOverlay | GamepadNavEvent::Options => return false,
             }
             return true;
         }
@@ -938,7 +943,13 @@ impl CouchUi {
                 if on_multi_row_grid {
                     let target = if down {
                         let next = self.home.selected + cols;
-                        (next < count).then_some(next)
+                        if next < count {
+                            Some(next)
+                        } else if self.home.selected / cols < (count - 1) / cols {
+                            Some(count - 1)
+                        } else {
+                            None
+                        }
                     } else {
                         self.home.selected.checked_sub(cols)
                     };
@@ -1000,7 +1011,7 @@ impl CouchUi {
                 }
             }
             GamepadNavEvent::Back => {
-                if self.home.options_open {
+                if self.view == View::Home && self.home.options_open {
                     self.home.options_open = false;
                     self.release_focus();
                 } else if self.wants_keyboard_input() || focused {
@@ -1019,6 +1030,21 @@ impl CouchUi {
                 } else {
                     return false;
                 }
+            }
+            GamepadNavEvent::Options => {
+                let can_toggle = self.view == View::Home
+                    && self.home.tab == HomeTab::Library
+                    && !self.game_settings_open
+                    && !self.wants_keyboard_input()
+                    && !self.visible_games.is_empty();
+                if can_toggle {
+                    self.home.options_open = !self.home.options_open;
+                    if !self.home.options_open {
+                        self.release_focus();
+                    }
+                    return true;
+                }
+                return false;
             }
             GamepadNavEvent::ToggleOverlay => return false,
         }
@@ -1124,6 +1150,8 @@ impl CouchUi {
                     return true;
                 }
                 if self.view == View::Home && !typing && pressed {
+                    let mods = self.winit_input.modifiers();
+                    let no_shortcut_mods = !mods.command && !mods.ctrl && !mods.alt;
                     let library_shortcuts_ok = self.home.tab == HomeTab::Library
                         && !self.ftue_active
                         && !self.join_modal_open
@@ -1131,7 +1159,7 @@ impl CouchUi {
                         && !self.launching
                         && !self.mod_preview_open
                         && !self.game_settings_open;
-                    if library_shortcuts_ok && !key.repeat {
+                    if library_shortcuts_ok && !key.repeat && no_shortcut_mods {
                         if let Key::Character(ch) = &key.logical_key {
                             if ch.eq_ignore_ascii_case("s") {
                                 if let Some((id, _)) = self.visible_games.get(self.home.selected) {
@@ -1584,6 +1612,7 @@ impl CouchUi {
     ) -> CouchFrame {
         if self.view == View::Home {
             self.release_focus();
+            self.home.options_open = false;
             self.ftue_active = false;
             self.join_modal_open = false;
             self.free_games_modal_open = false;

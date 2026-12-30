@@ -729,6 +729,8 @@ pub enum GamepadNavEvent {
     PrevTab,
     /// Switch to the next settings tab (`R1` / `RB`).
     NextTab,
+    /// Toggle focused game options popover (`West`: `X` / `Square` / `C`).
+    Options,
 }
 
 /// Immutable host audio presentation state shown in the Audio settings tab.

@@ -1461,6 +1461,7 @@ fn button_to_ui_nav(button: Button) -> Option<GamepadNavEvent> {
         Button::DPadRight => Some(GamepadNavEvent::Right),
         Button::South => Some(GamepadNavEvent::Activate),
         Button::East => Some(GamepadNavEvent::Back),
+        Button::West => Some(GamepadNavEvent::Options),
         Button::LeftTrigger => Some(GamepadNavEvent::PrevTab),
         Button::RightTrigger => Some(GamepadNavEvent::NextTab),
         _ => None,
@@ -1986,5 +1987,18 @@ mod tests {
             detect_controller_family(abxy_guid, None, |_| true),
             ControllerFamily::StandardAbxy
         );
+    }
+
+    #[test]
+    fn button_to_ui_nav_maps_west_to_options() {
+        assert_eq!(
+            button_to_ui_nav(Button::West),
+            Some(GamepadNavEvent::Options)
+        );
+        assert_eq!(
+            button_to_ui_nav(Button::South),
+            Some(GamepadNavEvent::Activate)
+        );
+        assert_eq!(button_to_ui_nav(Button::East), Some(GamepadNavEvent::Back));
     }
 }
