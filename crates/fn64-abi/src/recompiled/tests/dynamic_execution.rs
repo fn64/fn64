@@ -311,3 +311,258 @@ fn renderer_write_outside_watched_ranges_reverifies_dynamic_code() {
     );
     assert_eq!(run(&mut mem), 99);
 }
+
+#[cfg(feature = "turn-check")]
+mod successor {
+    use super::*;
+    use fn64_cpu_runtime::{self as cpu, cpi};
+    use std::cell::RefCell;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Event {
+        Enter(ExecutionKey, u32, u32),
+        Leave(
+            ExecutionKey,
+            BlockRun,
+            bool,
+            u32,
+            Box<cpu::RecompContextEvidenceSnapshotV1>,
+            Vec<u8>,
+        ),
+        Write(GuestWriteEvent, u64),
+        Read(cpu::GuestReadEvent, u64),
+    }
+
+    thread_local! {
+        static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+        static INTERRUPT_ON_STORE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn record(event: Event) {
+        EVENTS.with_borrow_mut(|events| events.push(event));
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Barrier {
+        Budget,
+        StoreSlot,
+        StoreEntry,
+        Interrupt,
+        Dma,
+        Remap,
+    }
+
+    const A: u32 = 0x8000_2000;
+    const B: u32 = 0x8000_2080;
+    const INC: u32 = 0x2442_0001;
+    const REPLACE: u32 = 0x2442_0010;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Trace {
+        events: Vec<Event>,
+        slices: Vec<cpu::DispatchRun>,
+        tags: (Vec<u32>, Vec<u32>),
+        pending: bool,
+    }
+
+    fn trace(barrier: Barrier, budget: u32, cold: bool) -> Trace {
+        with_host(|host| *host = crate::HostState::default());
+        let live = collector();
+        if cold {
+            // Alternating entries evict each other before every successor.
+            *live.dynamic_units.borrow_mut() = Some(
+                DynamicMappedUnitCatalogV1::new_with_capacity(
+                    cpu::dynamic_mapped_execution_build_receipt_v1().source_sha256(),
+                    1.try_into().unwrap(),
+                )
+                .unwrap(),
+            );
+        }
+        runners::REFERENCE_TURNS.set(cold);
+        runners::CHAINED_TURNS.set(0);
+        let mut bytes = vec![0; 0x8000];
+        let mut ctx = RsContext::new();
+        // KX selects 64-bit addressing. Sign-extended kernel segments remain direct.
+        ctx.cop0_status |= 1 << 7;
+        let remap = matches!(barrier, Barrier::Remap);
+        let dest = if remap { 0x4080 } else { B };
+        ctx.set_r(9, GuestPc::new(dest).sign_extended());
+        ctx.set_r(10, GuestPc::new(A).sign_extended());
+        ctx.set_r(3, u64::from(REPLACE));
+        ctx.set_r(
+            4,
+            0xffff_ffff_8000_2080 + u64::from(matches!(barrier, Barrier::StoreSlot)) * 8,
+        );
+        // The second trip writes the already admitted successor or its slot.
+        let writer = matches!(barrier, Barrier::StoreEntry | Barrier::StoreSlot);
+        let first = if writer { 0x3884_3000 } else { 0x8c88_0000 };
+        let slot = if writer || matches!(barrier, Barrier::Interrupt) {
+            0xac83_0000
+        } else {
+            INC
+        };
+        for (i, word) in [first, 0x0120_0008, slot].into_iter().enumerate() {
+            put_physical_word(&mut bytes, 0x2000 + i as u32 * 4, word);
+        }
+        for (i, word) in [INC, 0x0140_0008, INC].into_iter().enumerate() {
+            put_physical_word(&mut bytes, 0x2080 + i as u32 * 4, word);
+            put_physical_word(
+                &mut bytes,
+                0x3080 + i as u32 * 4,
+                if i == 2 { REPLACE } else { word },
+            );
+        }
+        if remap {
+            ctx.initialize_invalid_tlb_entries();
+            ctx.cop0_entry_hi = 0x4000;
+            ctx.cop0_entry_lo0 = (2 << 6) | 7;
+            ctx.cop0_entry_lo1 = (5 << 6) | 7;
+            ctx.tlbwi_record();
+        }
+        let mut mem = Rdram::new(&mut bytes);
+        live.reconcile_before_dispatch(&mem);
+        cpi::reset_caches();
+        cpu::take_mmio_stall_cycles();
+        cpu::discard_interrupt_window_boundary();
+        EVENTS.with_borrow_mut(Vec::clear);
+        INTERRUPT_ON_STORE.set(matches!(barrier, Barrier::Interrupt));
+        let write = cpu::set_write_observer(Some(|event| {
+            record(Event::Write(event, cpu::mmio_elapsed_cycles()));
+            if INTERRUPT_ON_STORE.get() {
+                cpu::request_interrupt_window_boundary();
+            }
+        }));
+        let read = cpu::set_read_observer(Some(|event| {
+            record(Event::Read(event, cpu::mmio_elapsed_cycles()));
+        }));
+        turn_tap::set_dynamic_turn_observer(Some(turn_tap::DynamicTurnObserver {
+            enter: |start, _, _| {
+                record(Event::Enter(
+                    start.attempted,
+                    start.budget.get(),
+                    start.retired,
+                ))
+            },
+            leave: |result, ctx, mem| {
+                let end = result.unwrap();
+                record(Event::Leave(
+                    end.entry,
+                    end.run,
+                    end.admitted,
+                    cpu::mmio_stall_cycles(),
+                    Box::new(ctx.evidence_snapshot_v1()),
+                    mem.as_slice().to_vec(),
+                ));
+            },
+        }));
+        let dispatch = |ctx: &mut RsContext, mem: &mut Rdram<'_>, budget| {
+            let start =
+                resolve_unified_catalog_target(&live, INSTALL_BANK, GuestPc::new(A), ctx, mem)
+                    .unwrap();
+            dispatch_unified_catalog_slice(
+                &live,
+                start,
+                InstructionBudget::new(budget).unwrap(),
+                ctx,
+                mem,
+            )
+            .unwrap()
+        };
+        let mut slices = Vec::new();
+        if matches!(barrier, Barrier::Dma | Barrier::Remap) {
+            slices.push(dispatch(&mut ctx, &mut mem, 150));
+            cpu::take_mmio_stall_cycles();
+            if remap {
+                ctx.cop0_entry_lo0 = (3 << 6) | 7;
+                ctx.tlbwi_record();
+            } else {
+                put_physical_word(mem.as_mut_slice(), 0x2088, REPLACE);
+                cpu::notify_pi_dma_write(0x2088, 4);
+            }
+        }
+        slices.push(dispatch(&mut ctx, &mut mem, budget));
+        turn_tap::set_dynamic_turn_observer(None);
+        runners::REFERENCE_TURNS.set(false);
+        let chains = runners::CHAINED_TURNS.take();
+        if cold {
+            assert_eq!(chains, 0);
+        } else if matches!(barrier, Barrier::Budget) && budget == 200 {
+            assert!(chains > 7);
+        }
+        cpu::set_read_observer(read);
+        cpu::set_write_observer(write);
+        INTERRUPT_ON_STORE.set(false);
+        cpu::take_mmio_stall_cycles();
+        Trace {
+            events: EVENTS.take(),
+            slices,
+            tags: (cpi::icache_tags().to_vec(), cpi::dcache_tags().to_vec()),
+            pending: cpu::take_interrupt_window_boundary(),
+        }
+    }
+
+    fn compare(barrier: Barrier, budget: u32) -> Trace {
+        let expected = trace(barrier, budget, true);
+        let got = trace(barrier, budget, false);
+        assert_eq!(
+            got.events.len(),
+            expected.events.len(),
+            "{barrier:?} budget {budget}"
+        );
+        for (i, (a, b)) in got.events.iter().zip(&expected.events).enumerate() {
+            assert!(a == b, "{barrier:?} budget {budget} event {i}");
+        }
+        assert_eq!(got.slices, expected.slices);
+        assert_eq!(got.tags, expected.tags);
+        assert_eq!(got.pending, expected.pending);
+        got
+    }
+
+    #[test]
+    fn every_budget_cut_preserves_the_turn_and_observer_sequence() {
+        for budget in (1..=6).chain(88..=165) {
+            compare(Barrier::Budget, budget);
+        }
+        let full = compare(Barrier::Budget, 200);
+        assert!(full.slices[0].blocks > 8);
+        assert!(full.events.iter().any(|e| matches!(e, Event::Read(..))));
+    }
+
+    #[test]
+    fn revalidate_successor_words_and_delay_slots_after_writes_and_remaps() {
+        for barrier in [
+            Barrier::StoreEntry,
+            Barrier::StoreSlot,
+            Barrier::Dma,
+            Barrier::Remap,
+        ] {
+            let trace = compare(barrier, 320);
+            let mut before = 0;
+            assert!(
+                trace.events.iter().any(|event| {
+                    let Event::Leave(_, _, _, _, ctx, _) = event else {
+                        return false;
+                    };
+                    let delta = ctx.gprs[2].wrapping_sub(before);
+                    before = ctx.gprs[2];
+                    delta == 17
+                }),
+                "successor never executed the replacement in {barrier:?}"
+            );
+            if matches!(
+                barrier,
+                Barrier::StoreEntry | Barrier::StoreSlot | Barrier::Dma
+            ) {
+                assert!(trace.events.iter().any(|e| matches!(e, Event::Write(..))));
+            }
+        }
+    }
+
+    #[test]
+    fn interrupt_requested_by_a_slot_store_precedes_the_next_entry() {
+        let trace = compare(Barrier::Interrupt, 320);
+        assert_eq!(trace.slices[0].blocks, 1);
+        assert!(matches!(trace.slices[0].exit, BlockExit::Checkpoint(at) if at.pc.get() == B));
+        assert!(!trace.pending);
+    }
+}

@@ -934,6 +934,12 @@ pub(super) fn dispatch_unified_catalog_slice(
     dispatch_unified_catalog_slice_within(live, target, budget, None, ctx, mem)
 }
 
+#[cfg(all(test, feature = "turn-check"))]
+thread_local! {
+    pub(super) static REFERENCE_TURNS: Cell<bool> = const { Cell::new(false) };
+    pub(super) static CHAINED_TURNS: Cell<u32> = const { Cell::new(0) };
+}
+
 /// [`dispatch_unified_catalog_slice`], or with `room` one span of the issue
 /// clock: plain words that all end within so many cycles from now. A span may
 /// run nothing, and it never raises an exception.
@@ -950,6 +956,7 @@ pub(super) fn dispatch_unified_catalog_slice_within(
     let mut instructions = 0u32;
     let mut blocks = 0u32;
     let mut zero_progress_image_changed_pending = false;
+    let mut successor = None;
     let census = dispatch_census::enabled();
     // While this thread was suspended or in a host call, writers holding a raw
     // RDRAM pointer could run without declaring anything.
@@ -968,7 +975,10 @@ pub(super) fn dispatch_unified_catalog_slice_within(
         // A scan or TLB write inside this slice may have moved or mapped the
         // running-thread global.
         live.install_mapped_running_thread_global(ctx, mem.as_slice().len());
-        live.publish_retargeted_running_thread(mem);
+        if live.running_thread_publish_pending() {
+            successor = None;
+            live.publish_retargeted_running_thread(mem);
+        }
         if let UnifiedCatalogTargetV1::Static(entry) = target {
             if live.dynamic_withheld_static_key.get() == Some(entry) {
                 target = UnifiedCatalogTargetV1::Dynamic {
@@ -1037,10 +1047,11 @@ pub(super) fn dispatch_unified_catalog_slice_within(
                 target_pc,
             } => {
                 let attempted = ExecutionKey::new(source_bank, target_pc);
-                // Guest-write/MMIO observers cannot re-enter dispatch. The slab
-                // borrow spans execution and evidence collection and ends
-                // before reconciliation, host calls or coroutine suspension.
-                let mut units = live.dynamic_units.borrow_mut();
+                // A write-free transfer can keep the borrow. The next activation
+                // still proves the direct mapping, catalog revision and page stamp.
+                let (mut units, depth) = successor
+                    .take()
+                    .unwrap_or_else(|| (live.dynamic_units.borrow_mut(), 0u8));
                 let catalog = units
                     .as_mut()
                     .expect("unified dynamic target exists without an installed dynamic catalog");
@@ -1065,6 +1076,15 @@ pub(super) fn dispatch_unified_catalog_slice_within(
                     };
                     let reserved = |bank| live.reserves_bank(bank);
                     match room {
+                        #[cfg(all(test, feature = "turn-check"))]
+                        None if REFERENCE_TURNS.get() => catalog.activate_and_run_basic_block_view(
+                            attempted,
+                            turn_budget,
+                            ctx,
+                            mem,
+                            ends_block,
+                            reserved,
+                        ),
                         None => catalog.activate_and_run_basic_block_view_at_revision(
                             attempted,
                             turn_budget,
@@ -1164,7 +1184,38 @@ pub(super) fn dispatch_unified_catalog_slice_within(
                             dynamic.run.instructions,
                             true,
                         );
-                        dynamic.run
+                        let run = dynamic.run;
+                        if let BlockExit::ResolveTransfer {
+                            source_bank,
+                            target_pc,
+                        } = run.exit
+                        {
+                            #[cfg(all(test, feature = "turn-check"))]
+                            let depth = if REFERENCE_TURNS.get() { 7 } else { depth };
+                            if depth < 7
+                                && room.is_none()
+                                && run.instructions != 0
+                                && (0x8000_0000..0xc000_0000).contains(&target_pc.get())
+                                && fn64_cpu_runtime::guest_write_epoch() == write_epoch_before
+                                && !live.has_pending_executable_writes()
+                                && !live.mutation_state_needs_seal()
+                                && matches!(live.probe_transfer(source_bank, target_pc), Ok(None))
+                                && live.dynamic_host_bindings_settled_at(target_pc, ctx, mem)
+                            {
+                                ctx.settle_count_write_turn();
+                                live.assert_mutation_state_not_poisoned();
+                                zero_progress_image_changed_pending = false;
+                                target = UnifiedCatalogTargetV1::Dynamic {
+                                    source_bank,
+                                    target_pc,
+                                };
+                                #[cfg(all(test, feature = "turn-check"))]
+                                CHAINED_TURNS.set(CHAINED_TURNS.get() + 1);
+                                successor = Some((units, depth + 1));
+                                continue;
+                            }
+                        }
+                        run
                     }
                     Err(fn64_cpu_runtime::DynamicMappedErrorV1::Fetch {
                         fault,

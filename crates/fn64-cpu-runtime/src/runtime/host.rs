@@ -908,6 +908,7 @@ pub fn charge_mmio_stall_cycles(cycles: u32) {
 
 /// Record CPU pipeline and instruction-fetch stalls ([`crate::cpi`]) in the
 /// same account as device-access stalls.
+#[inline]
 pub fn charge_cpu_stall_cycles(cycles: u32) {
     EXECUTION.with(|execution| {
         execution.charge_stall_cycles(cycles);
@@ -924,6 +925,7 @@ pub fn cpu_stall_cycles() -> u32 {
 }
 
 /// Device-access stall cycles not yet charged to the executor.
+#[inline]
 pub fn mmio_stall_cycles() -> u32 {
     EXECUTION.with(|execution| execution.stall_cycles.get())
 }
@@ -1016,6 +1018,19 @@ pub struct CodePageStamp {
     view: RdramViewId,
     page_epoch: u64,
     external_writers: u64,
+}
+
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+impl CodePageStamp {
+    pub(crate) fn record_changes(
+        self,
+        previous: Self,
+        counts: &mut crate::fetch::DynamicHistogram,
+    ) {
+        counts.page_written += u64::from(self.page_epoch != previous.page_epoch);
+        counts.external_writer += u64::from(self.external_writers != previous.external_writers);
+        counts.new_view += u64::from(self.view != previous.view);
+    }
 }
 
 /// Record that code outside the attributed [`Rdram`] stores may have written

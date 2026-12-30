@@ -45,6 +45,50 @@ use crate::runtime::{DataAccessError, Rdram, RecompContext, TlbFaultKind};
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 use crate::semantic::{MemoryPort, NoMmio};
 
+// Build the runtime with --cfg fn64_dynamic_histogram for cumulative per-thread
+// samples every 250k admitted turns. Guard failures can overlap. Load/store
+// bins count checked attempts of 1, 2, 4 and 8 bytes, including delay slots.
+// No TLS access, logging or runtime switch in an ordinary build.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+#[allow(unexpected_cfgs)]
+pub(crate) const HISTOGRAM: bool = cfg!(fn64_dynamic_histogram);
+
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+#[derive(Debug, Default)]
+pub(crate) struct DynamicHistogram {
+    turns: u64,
+    charged: u64,
+    direct: u64,
+    kernel_segment: u64,
+    refreshed: u64,
+    self_transfer: u64,
+    l1: u64,
+    l2: u64,
+    new: u64,
+    admission_changed: u64,
+    pub(crate) page_written: u64,
+    pub(crate) external_writer: u64,
+    pub(crate) new_view: u64,
+    missing_fetch: u64,
+    cross_page_slot: u64,
+    transfer: u64,
+    call: u64,
+    other: u64,
+    pub(crate) loads: [u64; 4],
+    pub(crate) stores: [u64; 4],
+}
+
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+#[inline(always)]
+pub(crate) fn histogram(record: impl FnOnce(&mut DynamicHistogram)) {
+    if HISTOGRAM {
+        thread_local! {
+            static COUNTS: std::cell::RefCell<DynamicHistogram> = Default::default();
+        }
+        COUNTS.with_borrow_mut(record);
+    }
+}
+
 thread_local! {
     static ADMISSIONS: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
 }
@@ -798,6 +842,7 @@ impl DynamicMappedUnitCatalogV1 {
     /// its code page unwritten since, runs without repeating the per-instruction
     /// checks; debug builds repeat them and assert the same answer.
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub fn activate_and_run_basic_block_view_at_revision(
         &mut self,
         attempted_entry: ExecutionKey,
@@ -809,9 +854,10 @@ impl DynamicMappedUnitCatalogV1 {
         reserved_by_static_program: impl FnMut(BankId) -> bool,
     ) -> Result<DynamicMappedBlockViewV1<'_>, DynamicMappedErrorV1> {
         let mut no_mmio = NoMmio;
-        let mut port = MemoryPort::mmio_only(&mut no_mmio);
+        let mut port = MemoryPort::backing(&mut no_mmio);
         if !cfg!(debug_assertions) {
             if let Some(index) = self.proven_direct_block(attempted_entry, revision, ctx, mem) {
+                histogram(|h| h.direct += 1);
                 return self.run_admitted_block(
                     attempted_entry, budget, ctx, mem, &mut port, None, index,
                     AdmissionDisposition::Reused,
@@ -835,13 +881,15 @@ impl DynamicMappedUnitCatalogV1 {
     /// the stamp covers every fetched word and the end needs no new fetch.
     #[inline]
     fn proven_direct_block(
-        &self,
+        &mut self,
         entry: ExecutionKey,
         revision: StaticCatalogRevision,
         ctx: &RecompContext,
         mem: &Rdram<'_>,
     ) -> Option<UnitIndex> {
-        if !ctx.maps_kseg_directly(entry.pc.sign_extended()) {
+        // Both address widths route sign-extended kernel KSEG0/1 directly
+        // (RecompContext::classify_data_address). A wide PC never enters here.
+        if !ctx.in_kernel_mode() || !(0x8000_0000..0xc000_0000).contains(&entry.pc.get()) {
             return None;
         }
         let pa = PhysicalWordAddr::try_new(entry.pc.get() & 0x1fff_ffff)?;
@@ -850,13 +898,42 @@ impl DynamicMappedUnitCatalogV1 {
         if proof.admission != Some(StaticAdmission { entry, revision })
             || proof.reverse_endian
             || matches!(end, BlockEnd::MissingInstruction | BlockEnd::MissingDelay(_))
-            || proof.words? != mem.code_page_stamp(pa.get())?
         {
             return None;
         }
         let block = self.block_store.get(index)?;
-        (block.instrs[0].pa == pa && (pa.get() & 0xfff) + 4 * block.instrs.len() as u32 <= 4096)
-            .then_some(index)
+        let bytes = 4 * block.instrs.len() as u32;
+        if block.instrs[0].pa != pa || (pa.get() & 0xfff) + bytes > 4096 {
+            return None;
+        }
+        let stamp = mem.code_page_stamp(pa.get())?;
+        let previous = proof.words?;
+        if previous != stamp {
+            // Even a device read can have DMA'd into the slot or the excluded
+            // branch that determined the block's length.
+            if block
+                .instrs
+                .iter()
+                .any(|i| mem.try_load_physical_w(i.pa.get()) != Some(i.word))
+                || matches!(end, BlockEnd::ExcludedPair(word)
+                    if mem.try_load_physical_w(pa.get() + bytes) != Some(word))
+            {
+                return None;
+            }
+            histogram(|h| {
+                h.refreshed += 1;
+                stamp.record_changes(previous, h);
+            });
+            self.block_store.set_validation(
+                index,
+                BlockValidation {
+                    words: Some(stamp),
+                    ..proof
+                },
+                end,
+            );
+        }
+        Some(index)
     }
 
     /// The plain words of one block that end within `room` cycles, for the issue
@@ -967,6 +1044,22 @@ impl DynamicMappedUnitCatalogV1 {
             let words_proven = current.words.is_some()
                 && proven.words == current.words
                 && proven.reverse_endian == current.reverse_endian;
+            histogram(|h| {
+                if self
+                    .block_store
+                    .get(cached_idx)
+                    .is_some_and(|b| b.instrs[0].pa == pa0)
+                {
+                    h.admission_changed += u64::from(!admission_proven);
+                    if let (Some(old), Some(now)) = (proven.words, current.words) {
+                        now.record_changes(old, h);
+                    }
+                    h.missing_fetch += u64::from(matches!(
+                        end,
+                        BlockEnd::MissingInstruction | BlockEnd::MissingDelay(_)
+                    ));
+                }
+            });
             let candidate = self.block_store.get(cached_idx).and_then(|block| {
                 if proven.reverse_endian != current.reverse_endian
                     || block.instrs[0].pa != pa0
@@ -1085,6 +1178,7 @@ impl DynamicMappedUnitCatalogV1 {
                 let delay_ok = if let Some((branch_va, expected_pa, expected_word)) =
                     maybe_tlb_delay
                 {
+                    histogram(|h| h.cross_page_slot += 1);
                     // Cross-page delay slot: re-translate through live TLB!
                     match snapshot_live_instruction(
                         ctx,
@@ -1126,7 +1220,10 @@ impl DynamicMappedUnitCatalogV1 {
         }
 
         let (unit_index, disposition) = match l1_hit {
-            Some(hit) => hit,
+            Some(hit) => {
+                histogram(|h| h.l1 += 1);
+                hit
+            }
             None => {
                 let primary_instr = decode(primary.word);
                 match self.resolve_or_admit_basic_block_slow(
@@ -1140,6 +1237,13 @@ impl DynamicMappedUnitCatalogV1 {
                     &mut reserved_by_static_program,
                 ) {
                     Ok((index, disposition, end)) => {
+                        histogram(|h| {
+                            if disposition.is_newly_admitted() {
+                                h.new += 1;
+                            } else {
+                                h.l2 += 1;
+                            }
+                        });
                         self.block_store.set_validation(index, current, end);
                         (index, disposition)
                     }
@@ -1212,6 +1316,7 @@ impl DynamicMappedUnitCatalogV1 {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn run_admitted_block(
         &self,
         attempted_entry: ExecutionKey,
@@ -1280,6 +1385,23 @@ impl DynamicMappedUnitCatalogV1 {
             Ok(run) => run,
             Err(unsupported) => BlockRun::new(BlockExit::Fault(unsupported.into_cpu_fault()), 0),
         };
+        histogram(|h| {
+            h.turns += 1;
+            h.charged += u64::from(run.instructions);
+            h.kernel_segment += u64::from(
+                ctx.in_kernel_mode() && (0x8000_0000..0xc000_0000).contains(&entry.pc.get()),
+            );
+            h.self_transfer += u64::from(matches!(run.exit,
+                BlockExit::ResolveTransfer { target_pc, .. } if target_pc == entry.pc));
+            match run.exit {
+                BlockExit::ResolveTransfer { .. } | BlockExit::Transfer(_) => h.transfer += 1,
+                BlockExit::ResolveCall { .. } => h.call += 1,
+                _ => h.other += 1,
+            }
+            if h.turns.is_multiple_of(250_000) {
+                eprintln!("[dynamic] {h:?}");
+            }
+        });
         if let Some(last) = run.instructions.checked_sub(1) {
             // The extra attempted unit of a misaligned JR target has no fetch.
             let last = (last as usize).min(block.instrs.len() - 1);
@@ -3736,6 +3858,89 @@ mod dynamic_mapped_tests {
     }
 
     #[test]
+    fn checked_kernel_access_matches_the_injected_port_path() {
+        use crate::cpi;
+        let words = [
+            0xdc88_0000, // ld t0,0(a0)
+            0xfc88_0010, // sd t0,16(a0)
+            0x8c89_0004, // lw t1,4(a0)
+            0xac89_0018, // sw t1,24(a0)
+            0x1000_0001,
+            0,
+        ];
+        let run = |direct: bool, base: u64, status: u32, budget: u32| {
+            let mut storage = vec![0; 0x5000];
+            for (i, word) in words.into_iter().enumerate() {
+                put_word(&mut storage, 0x2000 + i as u32 * 4, word);
+            }
+            put_word(&mut storage, 0x3000, 0x1234_5678);
+            put_word(&mut storage, 0x3004, 0x8765_4321);
+            let mut mem = Rdram::new(&mut storage);
+            let mut ctx = RecompContext::new();
+            ctx.set_r(4, base);
+            ctx.cop0_status = status;
+            let entry = ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_2000));
+            let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+            let budget = InstructionBudget::new(budget).unwrap();
+            let mut turns = Vec::new();
+            crate::take_mmio_stall_cycles();
+            cpi::reset_caches();
+            for _ in 0..2 {
+                let run = if direct {
+                    catalog
+                        .activate_and_run_basic_block_view_at_revision(
+                            entry,
+                            budget,
+                            &mut ctx,
+                            &mut mem,
+                            StaticCatalogRevision::new(1),
+                            |_| false,
+                            |_| false,
+                        )
+                        .unwrap()
+                        .run
+                } else {
+                    catalog
+                        .activate_and_run_basic_block_fast_with_memory_port(
+                            entry,
+                            budget,
+                            &mut ctx,
+                            &mut mem,
+                            &mut MemoryPort::mmio_only(&mut NoMmio),
+                            |_| false,
+                            |_| false,
+                        )
+                        .unwrap()
+                        .run
+                };
+                turns.push((
+                    run,
+                    ctx.evidence_snapshot_v1(),
+                    mem.as_slice().to_vec(),
+                    cpi::icache_tags(),
+                    cpi::dcache_tags(),
+                    crate::take_mmio_stall_cycles(),
+                ));
+            }
+            turns
+        };
+        for status in [0, 1 << 7] {
+            for base in [
+                0xffff_ffff_8000_3000,
+                0xffff_ffff_a000_3000,
+                0xffff_ffff_8000_3004,
+            ] {
+                for budget in 1..=6 {
+                    assert!(
+                        run(true, base, status, budget) == run(false, base, status, budget),
+                        "base={base:#x} status={status:#x} budget={budget}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn direct_reuse_requires_a_current_single_page_kernel_fetch() {
         let mut bytes = vec![0; 0x4000];
         put_straight_block(&mut bytes, 0x2000, 0);
@@ -3747,7 +3952,7 @@ mod dynamic_mapped_tests {
         let pair = 0x8000_0ffc;
         run_at_revision(&mut catalog, pc, 7, None, &mut ctx, &mut mem);
         run_at_revision(&mut catalog, pair, 7, None, &mut ctx, &mut mem);
-        let hit = |pc, revision, ctx: &RecompContext, mem: &Rdram<'_>| {
+        let mut hit = |pc, revision, ctx: &RecompContext, mem: &Rdram<'_>| {
             let entry = ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(pc));
             catalog.proven_direct_block(entry, StaticCatalogRevision::new(revision), ctx, mem)
                 .is_some()
@@ -3756,6 +3961,17 @@ mod dynamic_mapped_tests {
         assert!(!hit(pair, 7, &ctx, &mem));
         assert!(!hit(pc, 8, &ctx, &mem));
         assert!(!hit(0xa000_2000, 7, &ctx, &mem));
+        for status in [1 << 7, (2 << 3) | 2, (1 << 3) | 4] {
+            ctx.cop0_status = status;
+            assert_eq!(
+                ctx.translate_instruction_address(GuestPc::new(pc).sign_extended())
+                    .unwrap()
+                    .get(),
+                0x2000
+            );
+            crate::note_external_rdram_writer();
+            assert!(hit(pc, 7, &ctx, &mem));
+        }
         ctx.cop0_status = 2 << 3;
         assert!(!hit(pc, 7, &ctx, &mem));
         ctx.cop0_status = 0;

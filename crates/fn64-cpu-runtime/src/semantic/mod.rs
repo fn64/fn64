@@ -195,13 +195,26 @@ pub trait CartridgeWordPort {
 /// RDRAM/fault fallback behavior.
 pub struct MemoryPort<'a> {
     mmio: &'a mut dyn MmioPort,
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    injected: bool,
     cartridge: Option<&'a mut dyn CartridgeWordPort>,
 }
 
 impl<'a> MemoryPort<'a> {
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    pub(crate) fn backing(mmio: &'a mut NoMmio) -> Self {
+        Self {
+            mmio,
+            injected: false,
+            cartridge: None,
+        }
+    }
+
     pub fn new(mmio: &'a mut dyn MmioPort, cartridge: &'a mut dyn CartridgeWordPort) -> Self {
         Self {
             mmio,
+            #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+            injected: true,
             cartridge: Some(cartridge),
         }
     }
@@ -209,6 +222,8 @@ impl<'a> MemoryPort<'a> {
     pub fn mmio_only(mmio: &'a mut dyn MmioPort) -> Self {
         Self {
             mmio,
+            #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+            injected: true,
             cartridge: None,
         }
     }
@@ -973,6 +988,58 @@ fn is_plain_pair(
     !on_link && !crate::span::never_runs_in_slot(slot.instr) && is_plain(slot, ctx, mem)
 }
 
+/// Direct, aligned RAM with no injected port. The translated accessors still
+/// publish cache costs and observers at the same offset as the general path.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+#[inline]
+fn direct_word(
+    instr: Instruction,
+    ctx: &mut RecompContext,
+    mem: &mut Rdram<'_>,
+    elapsed: u32,
+) -> bool {
+    let (rt, base, off, width) = match instr {
+        Instruction::Lw { rt, base, off } | Instruction::Sw { rt, base, off } => (rt, base, off, 4),
+        Instruction::Ld { rt, base, off } | Instruction::Sd { rt, base, off } => (rt, base, off, 8),
+        _ => return false,
+    };
+    let va = Rdram::eff_addr(ctx.r(base), off);
+    let pa = (va & 0x1fff_ffff) as usize;
+    if va & (width - 1) != 0
+        || !ctx.in_kernel_mode()
+        || va.wrapping_sub(crate::RDRAM_VBASE) >= 0x4000_0000
+        || pa >= crate::RDRAM_LEN
+        || pa + width as usize > mem.as_slice().len()
+    {
+        return false;
+    }
+    crate::runtime::set_mmio_turn_retired(elapsed);
+    if matches!(instr, Instruction::Lw { .. }) {
+        crate::fetch::histogram(|h| h.loads[2] += 1);
+        ctx.set_r32(
+            rt,
+            mem.try_load_w_translated(ctx, va)
+                .expect("backed direct LW"),
+        );
+    } else if matches!(instr, Instruction::Ld { .. }) {
+        crate::fetch::histogram(|h| h.loads[3] += 1);
+        ctx.set_r(
+            rt,
+            mem.try_load_d_translated(ctx, va)
+                .expect("backed direct LD"),
+        );
+    } else if matches!(instr, Instruction::Sd { .. }) {
+        crate::fetch::histogram(|h| h.stores[3] += 1);
+        mem.try_store_d_translated(ctx, va, ctx.r(rt))
+            .expect("backed direct SD");
+    } else {
+        crate::fetch::histogram(|h| h.stores[2] += 1);
+        mem.try_store_w_translated(ctx, va, ctx.r_u32(rt))
+            .expect("backed direct SW");
+    }
+    true
+}
+
 /// Execute one pre-decoded dynamic basic block (straight-line instructions plus
 /// an optional terminating branch+delay-slot pair) directly from flat slab
 /// storage, with zero heap allocation and full SMC/budget/fault parity with
@@ -1076,19 +1143,27 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
         }
         let writes = crate::runtime::GuestWriteMark::now();
         let before = span.then(|| ctx.before_attempt(0));
-        match interp.straight(
-            FaultSite {
-                pc,
-                epc: pc,
-                branch_delay: false,
-            },
-            item.word,
-            item.instr,
-            ctx,
-            mem,
-            port,
-            timing.as_deref().map_or(retired, |clock| offset(clock, retired, i)),
-        ) {
+        let elapsed = timing
+            .as_deref()
+            .map_or(retired, |clock| offset(clock, retired, i));
+        let step = if !ISSUE && !port.injected && direct_word(item.instr, ctx, mem, elapsed) {
+            ctx.advance_cop0_random(1);
+            Ok(Step::Fallthrough {
+                next: pc.wrapping_add(4),
+                retired: 1,
+            })
+        } else {
+            interp.straight(
+                FaultSite::straight(pc),
+                item.word,
+                item.instr,
+                ctx,
+                mem,
+                port,
+                elapsed,
+            )
+        };
+        match step {
             Ok(Step::Fallthrough {
                 next,
                 retired: step_retired,
@@ -2217,6 +2292,16 @@ impl Interp<'_> {
         }
 
         crate::runtime::set_mmio_turn_retired(retired_before);
+        #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+        crate::fetch::histogram(|h| {
+            if let Some((kind, width)) = data_access(instr) {
+                let bins = match kind {
+                    DataAccessKind::Load => &mut h.loads,
+                    DataAccessKind::Store => &mut h.stores,
+                };
+                bins[width.ilog2() as usize] += 1;
+            }
+        });
         'aligned: {
             let Some((base, off, alignment, access)) = aligned_memory_access(instr) else {
                 break 'aligned;
