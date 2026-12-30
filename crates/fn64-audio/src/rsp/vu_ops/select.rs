@@ -25,11 +25,9 @@
 //! These are the subtlest ops in the ISA (§7); each branch is pinned by a
 //! dedicated test below.
 
+use super::{fast_lane_flags, fast_pack_lane_flags, select_vt_fast};
 use crate::rsp::ops::{OpInvocation, OpStatus, VuOp};
-use super::sources;
-use crate::rsp::vu::{
-    blend, lane_flags, lanes, mask, pack_lane_flags, Flags, LaneMask, Vec8, VuState, LANES,
-};
+use crate::rsp::vu::{blend, lanes, mask, Flags, LaneMask, Vec8, VuState, LANES};
 
 // ---------------------------------------------------------------------------
 // §6.8 — VCC/VCO/VCE register-slice named accessors
@@ -104,26 +102,26 @@ pub fn write_vce(flags: &mut Flags, value: u8) {
 #[inline(always)]
 fn unpack(field: u16) -> (LaneMask, LaneMask) {
     let [low, high] = field.to_le_bytes();
-    (lane_flags(low), lane_flags(high))
+    (fast_lane_flags(low), fast_lane_flags(high))
 }
 
 #[inline(always)]
 fn pack(low: &LaneMask, high: &LaneMask) -> u16 {
-    u16::from_le_bytes([pack_lane_flags(low), pack_lane_flags(high)])
+    u16::from_le_bytes([fast_pack_lane_flags(low), fast_pack_lane_flags(high)])
 }
 
 /// Write `selected ? on : off` to `vd` and `acc_lo`.
 #[inline(always)]
-fn write_selected(
+fn write_selected_idx(
     state: &mut VuState,
-    inv: &OpInvocation,
+    vd: usize,
     selected: &LaneMask,
     on: &Vec8,
     off: &Vec8,
 ) {
     let result = blend(selected, on, off);
     state.acc.write_lo_lanes(&result);
-    state.regs.r[inv.vd] = result;
+    state.regs.r[vd & 31] = result;
 }
 
 /// Shared body for the four compares: compute `cond` per lane, set `VCC.low`,
@@ -131,53 +129,103 @@ fn write_selected(
 /// both VCO bytes. `equal_case` receives `(ne, carry)` and decides the lanes
 /// where the operands are equal; `unequal_case` decides the others.
 #[inline(always)]
-fn compare(
+fn compare_vecs(
     state: &mut VuState,
-    inv: &OpInvocation,
+    vd: usize,
+    vs_v: &Vec8,
+    vt_e: &Vec8,
     unequal_case: impl Fn(i16, i16) -> bool,
     equal_case: impl Fn(i16, i16) -> i16,
 ) {
-    let (vs, vt_e) = sources(state, inv);
     let (carry, ne) = unpack(state.flags.vco);
-    let equal = mask(|i| vs[i] == vt_e[i]);
-    let unequal_case = mask(|i| unequal_case(vs[i], vt_e[i]));
+    let equal = mask(|i| vs_v[i] == vt_e[i]);
+    let unequal_case = mask(|i| unequal_case(vs_v[i], vt_e[i]));
     let equal_case = lanes(|i| equal_case(ne[i], carry[i]));
     let cond = blend(&equal, &equal_case, &unequal_case);
-    write_selected(state, inv, &cond, &vs, &vt_e);
-    state.flags.vcc = u16::from(pack_lane_flags(&cond));
+    write_selected_idx(state, vd, &cond, vs_v, vt_e);
+    state.flags.vcc = u16::from(fast_pack_lane_flags(&cond));
     state.flags.vco = 0;
 }
 
 /// `VLT` — set-if-less-than (signed). §6.6.
 /// `cond = (vs < vt) || (eq && ne && carry)` — the equal-but-flagged case
 /// reproduces the RSP's exact behavior after a preceding `VSUBC`.
+#[inline(always)]
+pub(crate) fn vlt_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
+    compare_vecs(state, vd, vs_v, vt_e, |a, b| a < b, |ne, carry| ne & carry);
+}
+
 pub fn vlt(state: &mut VuState, inv: &OpInvocation) {
-    compare(state, inv, |a, b| a < b, |ne, carry| ne & carry);
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vlt_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 /// `VEQ` — set-if-equal. §6.6. `cond = eq && !ne`.
+#[inline(always)]
+pub(crate) fn veq_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
+    let ne = fast_lane_flags((state.flags.vco >> 8) as u8);
+    let equal = mask(|i| vs_v[i] == vt_e[i]);
+    let cond = lanes(|i| equal[i] & !ne[i]);
+    write_selected_idx(state, vd, &cond, vs_v, vt_e);
+    state.flags.vcc = u16::from(fast_pack_lane_flags(&cond));
+    state.flags.vco = 0;
+}
+
 pub fn veq(state: &mut VuState, inv: &OpInvocation) {
-    compare(state, inv, |_, _| false, |ne, _| !ne);
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    veq_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 /// `VNE` — set-if-not-equal. §6.6. `cond = !eq || ne`.
+#[inline(always)]
+pub(crate) fn vne_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
+    let ne = fast_lane_flags((state.flags.vco >> 8) as u8);
+    let not_equal = mask(|i| vs_v[i] != vt_e[i]);
+    let cond = lanes(|i| not_equal[i] | ne[i]);
+    write_selected_idx(state, vd, &cond, vs_v, vt_e);
+    state.flags.vcc = u16::from(fast_pack_lane_flags(&cond));
+    state.flags.vco = 0;
+}
+
 pub fn vne(state: &mut VuState, inv: &OpInvocation) {
-    compare(state, inv, |_, _| true, |ne, _| ne);
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vne_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 /// `VGE` — set-if-greater-or-equal (signed). §6.6.
 /// `cond = (vs > vt) || (eq && !(ne && carry))`.
+#[inline(always)]
+pub(crate) fn vge_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
+    compare_vecs(state, vd, vs_v, vt_e, |a, b| a > b, |ne, carry| !(ne & carry));
+}
+
 pub fn vge(state: &mut VuState, inv: &OpInvocation) {
-    compare(state, inv, |a, b| a > b, |ne, carry| !(ne & carry));
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vge_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 /// `VMRG` — merge/select by `VCC.low`. §6.6.
 /// `vd[i] = acc_lo[i] = VCC.low[i] ? vs[i] : vt_e[i]`. Clears VCO.
-pub fn vmrg(state: &mut VuState, inv: &OpInvocation) {
-    let (vs, vt_e) = sources(state, inv);
-    let selected = lane_flags(read_vccl(&state.flags));
-    write_selected(state, inv, &selected, &vs, &vt_e);
+#[inline(always)]
+pub(crate) fn vmrg_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
+    let selected = fast_lane_flags(read_vccl(&state.flags));
+    write_selected_idx(state, vd, &selected, vs_v, vt_e);
     state.flags.vco = 0;
+}
+
+pub fn vmrg(state: &mut VuState, inv: &OpInvocation) {
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vmrg_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 // ---------------------------------------------------------------------------
@@ -239,9 +287,9 @@ impl ClipCompares {
 }
 
 /// `VCH` — clip, high half. Sets VCO(carry+ne), both VCC bytes, and VCE. §6.7.
-pub fn vch(state: &mut VuState, inv: &OpInvocation) {
-    let (vs, vt_e) = sources(state, inv);
-    let c = ClipCompares::new(&vs, &vt_e);
+#[inline]
+pub(crate) fn vch_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
+    let c = ClipCompares::new(vs_v, vt_e);
     let opposite = c.opposite;
     // `s == -t - 1`, the boundary VCL extends the comparison across.
     let vce = lanes(|i| opposite[i] & c.sum_minus_one[i]);
@@ -252,22 +300,29 @@ pub fn vch(state: &mut VuState, inv: &OpInvocation) {
     let clip_low = blend(&opposite, &sum_not_positive, &c.vt_negative);
     let clip_high = blend(&opposite, &c.vt_negative, &c.signed_ge);
     let clip = blend(&opposite, &clip_low, &clip_high);
-    let bound = blend(&opposite, &lanes(|i| vt_e[i].wrapping_neg()), &vt_e);
-    write_selected(state, inv, &clip, &bound, &vs);
+    let bound = blend(&opposite, &lanes(|i| vt_e[i].wrapping_neg()), vt_e);
+    write_selected_idx(state, vd, &clip, &bound, vs_v);
     state.flags.vco = pack(&opposite, &ne);
     state.flags.vcc = pack(&clip_low, &clip_high);
-    state.flags.vce = pack_lane_flags(&vce);
+    state.flags.vce = fast_pack_lane_flags(&vce);
+}
+
+pub fn vch(state: &mut VuState, inv: &OpInvocation) {
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vch_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 /// `VCL` — clip, low half. Consumes the VCO/VCC/VCE state a prior `VCH` left,
 /// refines VCC via an unsigned 16-bit compare + the VCE extension, then clears
 /// VCO and VCE. §6.7 / §7.
-pub fn vcl(state: &mut VuState, inv: &OpInvocation) {
-    let (vs, vt_e) = sources(state, inv);
+#[inline]
+pub(crate) fn vcl_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
     let (carry, ne) = unpack(state.flags.vco);
     let (old_low, old_high) = unpack(state.flags.vcc);
-    let vce = lane_flags(state.flags.vce);
-    let c = ClipCompares::new(&vs, &vt_e);
+    let vce = fast_lane_flags(state.flags.vce);
+    let c = ClipCompares::new(vs_v, vt_e);
     // The hardware compares the wrapping sum with unsigned-saturating `s + t`,
     // which agree without a carry out and for the special 0x1ffff sum. VCE
     // selects OR versus AND with the zero test (Programmer's Guide pp. 72-73;
@@ -282,29 +337,43 @@ pub fn vcl(state: &mut VuState, inv: &OpInvocation) {
     let clip_low = blend(&lanes(|i| carry[i] & !ne[i]), &refined_low, &old_low);
     let clip_high = blend(&lanes(|i| !carry[i] & !ne[i]), &c.unsigned_ge, &old_high);
     let clip = blend(&carry, &clip_low, &clip_high);
-    let bound = blend(&carry, &lanes(|i| vt_e[i].wrapping_neg()), &vt_e);
-    write_selected(state, inv, &clip, &bound, &vs);
+    let bound = blend(&carry, &lanes(|i| vt_e[i].wrapping_neg()), vt_e);
+    write_selected_idx(state, vd, &clip, &bound, vs_v);
     state.flags.vcc = pack(&clip_low, &clip_high);
     state.flags.vco = 0;
     state.flags.vce = 0;
 }
 
+pub fn vcl(state: &mut VuState, inv: &OpInvocation) {
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vcl_fast(state, inv.vd, &vs_v, &vt_e);
+}
+
 /// `VCR` — clip range (one-shot signed; no VCE, no VCO). §6.7.
 /// Note the `~t` (`-t-1`, ones-complement) selection — distinct from VCH's
 /// `-t`. Sets both VCC bytes; clears VCO and VCE.
-pub fn vcr(state: &mut VuState, inv: &OpInvocation) {
-    let (vs, vt_e) = sources(state, inv);
-    let c = ClipCompares::new(&vs, &vt_e);
+#[inline]
+pub(crate) fn vcr_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
+    let c = ClipCompares::new(vs_v, vt_e);
     let opposite = c.opposite;
     // Opposite signs: `s <= -t - 1`, i.e. a negative sum.
     let clip_low = blend(&opposite, &c.sum_negative, &c.vt_negative);
     let clip_high = blend(&opposite, &c.vt_negative, &c.signed_ge);
     let clip = blend(&opposite, &clip_low, &clip_high);
-    let bound = blend(&opposite, &lanes(|i| !vt_e[i]), &vt_e);
-    write_selected(state, inv, &clip, &bound, &vs);
+    let bound = blend(&opposite, &lanes(|i| !vt_e[i]), vt_e);
+    write_selected_idx(state, vd, &clip, &bound, vs_v);
     state.flags.vcc = pack(&clip_low, &clip_high);
     state.flags.vco = 0;
     state.flags.vce = 0;
+}
+
+pub fn vcr(state: &mut VuState, inv: &OpInvocation) {
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vcr_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 /// Dispatch the "select" op family. Returns `Some(Executed)` for the ops this

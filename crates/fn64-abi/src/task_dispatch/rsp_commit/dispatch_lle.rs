@@ -12,9 +12,12 @@ thread_local! {
 
 fn cached_imem_program(
     imem: &[u8; fn64_runtime::RSP_MEMORY_BANK_SIZE],
+    imem_generation: u64,
 ) -> (std::sync::Arc<fn64_audio::rsp::CachedImemProgram>, u64) {
     IMEM_PROGRAM_CACHE.with(|cache| {
-        let (program, status) = cache.borrow_mut().get_or_compile_with_status(imem);
+        let (program, status) = cache
+            .borrow_mut()
+            .get_or_compile_with_generation(imem, imem_generation);
         let rebuilt_words = match status {
             fn64_audio::rsp::ImemCacheLookup::Hit => 0,
             fn64_audio::rsp::ImemCacheLookup::Miss => program.word_count() as u64,
@@ -54,6 +57,7 @@ impl fn64_audio::rsp::runtime::RspRdramCoherenceHook for GpuResidentRspCoherence
     }
 }
 
+#[allow(dead_code)]
 mod checkpoints;
 mod polling;
 use fn64_audio::rsp::{
@@ -251,18 +255,31 @@ unsafe fn run_segment(
 
     #[cfg(feature = "field-costs")]
     fn64_runtime::field_costs::begin_segment();
-    let (mut dmem, mut imem, mut pc, imem_generation, rdram_len, static_aliases) =
-        with_host(|host| {
-            let fabric = &host.device_fabric;
-            (
-                *fabric.rsp_memory().bank(fn64_runtime::RspMemoryBank::Dmem),
-                *fabric.rsp_memory().bank(fn64_runtime::RspMemoryBank::Imem),
-                fabric.sp_pc(),
-                fabric.rsp_memory().imem_generation(),
-                host.runtime_rdram_len,
-                host.sections.loaded_static_storage_ranges(),
-            )
-        });
+    let (
+        mut dmem,
+        mut cached_program,
+        mut pending_rebuilt_words,
+        mut pc,
+        imem_generation,
+        rdram_len,
+        static_aliases,
+    ) = with_host(|host| {
+        let fabric = &host.device_fabric;
+        let gen = fabric.rsp_memory().imem_generation();
+        let (program, rebuilt) = cached_imem_program(
+            fabric.rsp_memory().bank(fn64_runtime::RspMemoryBank::Imem),
+            gen,
+        );
+        (
+            *fabric.rsp_memory().bank(fn64_runtime::RspMemoryBank::Dmem),
+            program,
+            rebuilt,
+            fabric.sp_pc(),
+            gen,
+            host.runtime_rdram_len,
+            host.sections.loaded_static_storage_ranges(),
+        )
+    });
     assert!(
         !rdram.is_null() && rdram_len != 0,
         "RSP LLE task has no registered process RDRAM allocation"
@@ -346,11 +363,12 @@ unsafe fn run_segment(
             origin: slice_origin,
         });
     }
-    let mut initial_imem = imem;
+    let mut initial_imem: Option<[u8; fn64_runtime::RSP_MEMORY_BANK_SIZE]> = None;
     let mut initial_generation = imem_generation;
     let mut initial_recognized_family = None;
     let mut prior_steps = 0;
     let mut replacements = Vec::new();
+    let mut imem_override: Option<[u8; fn64_runtime::RSP_MEMORY_BANK_SIZE]> = None;
     unsafe { trace_rsp_rdram_words(rdram, rdram_len) };
     let (dma_ranges, _) = rsp_dma_storage_layout(rdram_len, static_aliases);
     #[cfg(feature = "recomp-rs")]
@@ -370,7 +388,7 @@ unsafe fn run_segment(
     }
     machine.load_dmem_logical(&dmem);
     if let Segment::Resume(pending) = segment {
-        initial_imem = pending.initial_imem;
+        initial_imem = Some(pending.initial_imem);
         initial_generation = pending.initial_generation;
         initial_recognized_family = pending.initial_recognized_family;
         prior_steps = pending.steps;
@@ -413,17 +431,13 @@ unsafe fn run_segment(
         crate::diag_env::diag_env("FN64_RSP_LLE_DEBUG_DIR").map(std::path::PathBuf::from);
     const DEBUG_TAIL_STEPS: u64 = 1 << 16;
     const DEBUG_PC_RING: usize = 4096;
-    let debug_initial = debug_dir.as_ref().map(|_| (dmem, imem, pc));
+    let debug_initial = debug_dir
+        .as_ref()
+        .map(|_| (dmem, *cached_program.raw_bytes(), pc));
     let mut debug_pc_ring = std::collections::VecDeque::with_capacity(DEBUG_PC_RING);
     trace_rsp_dmem_words(&machine.dmem_logical(), overlays, pc);
-    let (mut cached_program, mut pending_rebuilt_words) = cached_imem_program(&imem);
     let mut wait = None;
-    let checkpoints_for = |program: &_, imem: &_| {
-        (raw_kick && !paced)
-            .then(|| checkpoints::Checkpoints::cached(program, imem))
-            .flatten()
-    };
-    let mut checkpoints = checkpoints_for(&cached_program, &imem);
+    let mut use_checkpoints = raw_kick && !paced && cached_program.has_status_checkpoints();
     let mut stop = RspStop::Break;
     let mut boundary = DpcSliceBoundary::default();
     let mut extension_start = None;
@@ -460,10 +474,11 @@ unsafe fn run_segment(
             );
             let spent = total_steps - prior_steps + result.steps >= PACED_SLICE_STEPS;
             (result, spent.then_some(RspWait::Paced))
-        } else if let Some(points) = &checkpoints {
+        } else if use_checkpoints {
             let ran = total_steps - prior_steps;
             let slice = chunk.min(POLL_RETRY_STEPS.saturating_sub(ran).max(1));
-            let (result, poll) = points.run(&cached_program, pc, &mut machine, slice, ran);
+            let (result, poll) =
+                cached_program.run_checkpointed_slice(pc, &mut machine, slice, ran);
             at_slice_limit = result.steps == slice;
             (result, Some(poll.map_or(RspWait::Paced, RspWait::Poll)))
         } else if raw_kick {
@@ -518,12 +533,15 @@ unsafe fn run_segment(
             if let (Some(dir), Some((initial_dmem, initial_imem, initial_pc))) =
                 (debug_dir.as_ref(), debug_initial.as_ref())
             {
+                let live_imem = imem_override
+                    .as_ref()
+                    .unwrap_or_else(|| cached_program.raw_bytes());
                 dump_lle_debug_state(
                     dir,
                     initial_dmem,
                     initial_imem,
                     *initial_pc,
-                    &imem,
+                    live_imem,
                     &machine,
                     result.pc,
                     total_steps,
@@ -543,21 +561,31 @@ unsafe fn run_segment(
                 stop = RspStop::SelfHalt;
                 break;
             }
-            fn64_audio::rsp::RspExitReason::ImemDmaWrite => machine.complete_imem_dma_write(&imem),
+            fn64_audio::rsp::RspExitReason::ImemDmaWrite => {
+                let live_imem = imem_override
+                    .as_ref()
+                    .unwrap_or_else(|| cached_program.raw_bytes());
+                machine.complete_imem_dma_write(live_imem);
+            }
             fn64_audio::rsp::RspExitReason::SwapOverlay => {
-                machine.complete_imem_dma(&mut imem);
-                let (next_program, rebuilt_words) = cached_imem_program(&imem);
-                cached_program = next_program;
-                checkpoints = checkpoints_for(&cached_program, &imem);
-                pending_rebuilt_words = pending_rebuilt_words.saturating_add(rebuilt_words);
+                if initial_imem.is_none() {
+                    initial_imem = Some(*cached_program.raw_bytes());
+                }
+                let imem_buf = imem_override.get_or_insert_with(|| *cached_program.raw_bytes());
+                machine.complete_imem_dma(imem_buf);
                 overlays = overlays
                     .checked_add(1)
                     .expect("RSP IMEM overlay generation counter overflow");
+                let next_gen = imem_generation
+                    .checked_add(overlays)
+                    .expect("RSP IMEM generation evidence overflow");
+                let (next_program, rebuilt_words) = cached_imem_program(imem_buf, next_gen);
+                cached_program = next_program;
+                use_checkpoints = raw_kick && !paced && cached_program.has_status_checkpoints();
+                pending_rebuilt_words = pending_rebuilt_words.saturating_add(rebuilt_words);
                 replacements.push(PendingImemReplacement {
-                    generation: imem_generation
-                        .checked_add(overlays)
-                        .expect("RSP IMEM generation evidence overflow"),
-                    image: imem,
+                    generation: next_gen,
+                    image: *imem_buf,
                     recognized_family: None,
                 });
                 trace_rsp_dmem_words(&machine.dmem_logical(), overlays, pc);
@@ -583,12 +611,15 @@ unsafe fn run_segment(
                 if let (Some(dir), Some((initial_dmem, initial_imem, initial_pc))) =
                     (debug_dir.as_ref(), debug_initial.as_ref())
                 {
+                    let live_imem = imem_override
+                        .as_ref()
+                        .unwrap_or_else(|| cached_program.raw_bytes());
                     dump_lle_debug_state(
                         dir,
                         initial_dmem,
                         initial_imem,
                         *initial_pc,
-                        &imem,
+                        live_imem,
                         &machine,
                         result.pc,
                         total_steps,
@@ -696,7 +727,10 @@ unsafe fn run_segment(
         registers.sp_status = (registers.sp_status & !SP_STATUS_SIGNALS)
             | (crate::pi::live_sp_status() & SP_STATUS_SIGNALS);
     }
-    commit_rsp_memory_state(&dmem, &imem, overlays, registers, dp_start_written);
+    let live_imem = imem_override
+        .as_ref()
+        .unwrap_or_else(|| cached_program.raw_bytes());
+    commit_rsp_memory_state(&dmem, live_imem, overlays, registers, dp_start_written);
     if !signals_queued {
         apply_rsp_sp_interrupt_effect(sp_interrupt_effect);
     }
@@ -715,12 +749,15 @@ unsafe fn run_segment(
             // settling DPC work can hand the backend off to the worker thread,
             // so a resumed poll hitting BREAK without touching DPC never
             // borrows a worker-owned backend or pulls its retirement early.
+            let initial_imem_ref = initial_imem
+                .as_ref()
+                .unwrap_or_else(|| cached_program.raw_bytes());
             resolve_graphics_microcode_recognitions(
                 task_addr,
                 recognize_graphics_microcode,
                 microcode_data,
                 authoritative_family,
-                &initial_imem,
+                initial_imem_ref,
                 &mut initial_recognized_family,
                 &mut replacements,
             );
@@ -784,7 +821,7 @@ unsafe fn run_segment(
             family: authoritative_family,
             observation: guest_task_observation,
             steps: total_steps,
-            initial_imem,
+            initial_imem: initial_imem.unwrap_or_else(|| *cached_program.raw_bytes()),
             initial_generation,
             replacements,
             next_poll,
@@ -812,12 +849,15 @@ unsafe fn run_segment(
     // needs a v3 wire and a schema bump. DPC observations carry no task address
     // and are emitted for both owners.
     if let Some(task_addr) = task_addr {
+        let initial_imem_ref = initial_imem
+            .as_ref()
+            .unwrap_or_else(|| cached_program.raw_bytes());
         resolve_graphics_microcode_recognitions(
             Some(task_addr),
             recognize_graphics_microcode,
             microcode_data,
             authoritative_family,
-            &initial_imem,
+            initial_imem_ref,
             &mut initial_recognized_family,
             &mut replacements,
         );
@@ -833,7 +873,7 @@ unsafe fn run_segment(
             observations.push(RspRdpObservationKind::MicrocodeRecognition {
                 task_addr,
                 imem_generation: initial_generation,
-                text_sha256: imem_sha256(&initial_imem),
+                text_sha256: imem_sha256(initial_imem_ref),
                 data_addr: data.addr,
                 data_size: data.size,
                 data_sha256: data.sha256,

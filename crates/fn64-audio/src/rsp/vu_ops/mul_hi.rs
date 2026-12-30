@@ -12,9 +12,9 @@
 //! bit-exact; each op has a dedicated fail-against-reference test that would
 //! turn red if the clamp mode or the shift were swapped.
 
+use super::{product_terms_vecs, select_vt_fast, terms};
 use crate::rsp::ops::OpInvocation;
-use super::{product_terms, terms};
-use crate::rsp::vu::{clamp_signed, element_select, VuState, LANES};
+use crate::rsp::vu::{clamp_signed, Vec8, VuState, LANES};
 
 /// `VMULF` — signed fractional multiply, round, signed-clamp (§6.1).
 ///
@@ -24,36 +24,58 @@ use crate::rsp::vu::{clamp_signed, element_select, VuState, LANES};
 ///
 /// The `-1.0 × -1.0` case (`vs = vt = 0x8000`) naturally rounds-and-clamps to
 /// `0x7FFF` rather than wrapping.
-pub fn vmulf(state: &mut VuState, inv: &OpInvocation) {
-    let products = product_terms(state, inv, terms::rounded_fraction);
+#[inline(always)]
+pub(crate) fn vmulf_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
+    let products = product_terms_vecs(vs_v, vt_e, terms::rounded_fraction);
     state.acc.set_products(&products);
-    state.regs.r[inv.vd] = state.acc.clamped_signed();
+    state.regs.r[vd & 31] = state.acc.clamped_signed();
+}
+
+pub fn vmulf(state: &mut VuState, inv: &OpInvocation) {
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vmulf_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 /// `VMULU` — the same signed fractional product and rounding as `VMULF`,
 /// extracted with the RSP's unsigned clamp (Programmer's Guide, Table 3-4).
-pub fn vmulu(state: &mut VuState, inv: &OpInvocation) {
-    let products = product_terms(state, inv, terms::rounded_fraction);
+#[inline(always)]
+pub(crate) fn vmulu_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
+    let products = product_terms_vecs(vs_v, vt_e, terms::rounded_fraction);
     state.acc.set_products(&products);
-    state.regs.r[inv.vd] = state.acc.clamped_unsigned();
+    state.regs.r[vd & 31] = state.acc.clamped_unsigned();
+}
+
+pub fn vmulu(state: &mut VuState, inv: &OpInvocation) {
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vmulu_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 /// `VMULQ` — MPEG inverse-quantization multiply. The signed product is placed
 /// at accumulator bit 16 and receives the manual's `(31 << 16)` negative
 /// rounding bias. The result field is accumulator bits 32..17, signed-clamped,
 /// with its low nibble cleared (Programmer's Guide, pp. 61-62 / Table 3-4).
-pub fn vmulq(state: &mut VuState, inv: &OpInvocation) {
-    let vs = state.regs.r[inv.vs];
-    let vt_e = element_select(&state.regs.r[inv.vt], inv.e);
-    let mut vd = [0i16; LANES];
+#[inline]
+pub(crate) fn vmulq_fast(state: &mut VuState, vd: usize, vs: &Vec8, vt_e: &Vec8) {
+    let mut out = [0i16; LANES];
     for i in 0..LANES {
         let p = vs[i] as i32 as i64 * vt_e[i] as i32 as i64;
         let acc_val = (p << 16) + if p < 0 { 31i64 << 16 } else { 0 };
         state.acc.set(i, acc_val);
         let extracted = clamp_signed(state.acc.signed(i) >> 17);
-        vd[i] = (extracted as i32 & !0xF) as i16;
+        out[i] = (extracted as i32 & !0xF) as i16;
     }
-    state.regs.r[inv.vd] = vd;
+    state.regs.r[vd & 31] = out;
+}
+
+pub fn vmulq(state: &mut VuState, inv: &OpInvocation) {
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vmulq_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 /// `VMUDH` — signed × signed, high (integer) part (§6.1).
@@ -61,10 +83,18 @@ pub fn vmulq(state: &mut VuState, inv: &OpInvocation) {
 /// `p = vs[i] * vt_e[i]` (signed 32-bit). `ACC = p << 16` (product occupies
 /// acc_mid:acc_hi, acc_lo = 0). `vd[i] = clamp_signed(ACC >> 16)`, i.e. the
 /// signed-clamp of the raw 32-bit product.
-pub fn vmudh(state: &mut VuState, inv: &OpInvocation) {
-    let products = product_terms(state, inv, terms::high);
+#[inline(always)]
+pub(crate) fn vmudh_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
+    let products = product_terms_vecs(vs_v, vt_e, terms::high);
     state.acc.set_products(&products);
-    state.regs.r[inv.vd] = state.acc.clamped_signed();
+    state.regs.r[vd & 31] = state.acc.clamped_signed();
+}
+
+pub fn vmudh(state: &mut VuState, inv: &OpInvocation) {
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vmudh_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 /// `VMUDM` — signed(vs) × unsigned(vt), middle (§6.1).
@@ -72,10 +102,18 @@ pub fn vmudh(state: &mut VuState, inv: &OpInvocation) {
 /// `p = (vs[i] as i16) * (vt_e[i] as u16)`. `ACC = sign_extend(p)` (product in
 /// bits 31..0, sign-extended above). `vd[i] = clamp_signed(ACC >> 16)` (the
 /// high half of the signed×unsigned product).
-pub fn vmudm(state: &mut VuState, inv: &OpInvocation) {
-    let products = product_terms(state, inv, terms::mid_signed_unsigned);
+#[inline(always)]
+pub(crate) fn vmudm_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
+    let products = product_terms_vecs(vs_v, vt_e, terms::mid_signed_unsigned);
     state.acc.set_products(&products);
-    state.regs.r[inv.vd] = state.acc.clamped_signed();
+    state.regs.r[vd & 31] = state.acc.clamped_signed();
+}
+
+pub fn vmudm(state: &mut VuState, inv: &OpInvocation) {
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vmudm_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 /// `VMUDN` — unsigned(vs) × signed(vt), low, NO clamp (§6.1).
@@ -85,10 +123,18 @@ pub fn vmudm(state: &mut VuState, inv: &OpInvocation) {
 ///
 /// Contrast `VMADN`, which applies the unsigned-low clamp — the §7 trap. This
 /// op truncates.
-pub fn vmudn(state: &mut VuState, inv: &OpInvocation) {
-    let products = product_terms(state, inv, terms::mid_unsigned_signed);
+#[inline(always)]
+pub(crate) fn vmudn_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
+    let products = product_terms_vecs(vs_v, vt_e, terms::mid_unsigned_signed);
     state.acc.set_products(&products);
-    state.regs.r[inv.vd] = state.acc.low_lanes();
+    state.regs.r[vd & 31] = state.acc.low_lanes();
+}
+
+pub fn vmudn(state: &mut VuState, inv: &OpInvocation) {
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vmudn_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 /// `VMUDL` — unsigned × unsigned, low fractional, NO clamp (§6.1).
@@ -96,10 +142,18 @@ pub fn vmudn(state: &mut VuState, inv: &OpInvocation) {
 /// `p = (vs[i] as u16) * (vt_e[i] as u16)` (unsigned 32-bit). `ACC = p >> 16`
 /// (only the high 16 bits of the unsigned product survive, into acc_lo;
 /// acc_mid/acc_hi = 0). `vd[i] = acc_lo` (**truncated, no clamp**).
-pub fn vmudl(state: &mut VuState, inv: &OpInvocation) {
-    let products = product_terms(state, inv, terms::low);
+#[inline(always)]
+pub(crate) fn vmudl_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
+    let products = product_terms_vecs(vs_v, vt_e, terms::low);
     state.acc.set_products(&products);
-    state.regs.r[inv.vd] = state.acc.low_lanes();
+    state.regs.r[vd & 31] = state.acc.low_lanes();
+}
+
+pub fn vmudl(state: &mut VuState, inv: &OpInvocation) {
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vmudl_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 #[cfg(test)]

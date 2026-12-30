@@ -21,27 +21,70 @@ pub mod mul_hi;
 pub mod recip;
 pub mod select;
 
-use super::ops::OpInvocation;
-use super::vu::{element_select, Products, Vec8, VuState};
+use super::vu::{LaneMask, Products, Vec8};
 
-/// `vs` and the element-selected `vt`.
+/// 4 KiB constant lookup table mapping any 8-bit VCO/VCC/VCE flag byte directly
+/// to an 8-lane `-1`/`0` `i16` mask in one 128-bit load, avoiding outlined
+/// bit-expansion calls on every compare/clip/carry op.
+static LANE_FLAGS_LUT: [LaneMask; 256] = {
+    let mut table = [[0i16; 8]; 256];
+    let mut byte = 0usize;
+    while byte < 256 {
+        let mut lane = 0usize;
+        while lane < 8 {
+            table[byte][lane] = if (byte & (1 << lane)) != 0 { -1 } else { 0 };
+            lane += 1;
+        }
+        byte += 1;
+    }
+    table
+};
+
+/// Single-load expansion of an 8-bit flag byte into an 8-lane `-1`/`0` mask.
 #[inline(always)]
-fn sources(state: &VuState, inv: &OpInvocation) -> (Vec8, Vec8) {
-    (
-        state.regs.r[inv.vs],
-        element_select(&state.regs.r[inv.vt], inv.e),
-    )
+pub(crate) fn fast_lane_flags(byte: u8) -> LaneMask {
+    LANE_FLAGS_LUT[usize::from(byte)]
 }
 
-/// This op's product term for every lane of `vs` and the element-selected `vt`.
+/// Inline branch-free reduction of an 8-lane `-1`/`0` mask back into a flag byte.
 #[inline(always)]
-fn product_terms(
-    state: &VuState,
-    inv: &OpInvocation,
+pub(crate) fn fast_pack_lane_flags(mask: &LaneMask) -> u8 {
+    let mut byte = 0i16;
+    for (i, &lane) in mask.iter().enumerate() {
+        byte |= lane & (1 << i);
+    }
+    byte as u8
+}
+
+/// Fast value-returning element selector with zero outlined calls and zero
+/// stack spills across all 16 element modifiers (`e = 0..=15`).
+#[inline(always)]
+pub(crate) fn select_vt_fast(vt: &Vec8, e: usize) -> Vec8 {
+    let e = e & 0xF;
+    if e <= 1 {
+        *vt
+    } else if e >= 8 {
+        [vt[e - 8]; 8]
+    } else if e >= 4 {
+        let d = e & 3;
+        let lo = vt[d];
+        let hi = vt[d + 4];
+        [lo, lo, lo, lo, hi, hi, hi, hi]
+    } else if e == 2 {
+        [vt[0], vt[0], vt[2], vt[2], vt[4], vt[4], vt[6], vt[6]]
+    } else {
+        [vt[1], vt[1], vt[3], vt[3], vt[5], vt[5], vt[7], vt[7]]
+    }
+}
+
+/// Product term helper over already-loaded `vs` and element-selected `vt_e`.
+#[inline(always)]
+fn product_terms_vecs(
+    vs_v: &Vec8,
+    vt_e: &Vec8,
     term: impl Fn(i16, i16) -> (i32, u16),
 ) -> Products {
-    let (vs, vt_e) = sources(state, inv);
-    Products::from_lanes(&vs, &vt_e, term)
+    Products::from_lanes(vs_v, vt_e, term)
 }
 
 /// Per-lane product terms shared by the set and accumulate families, as

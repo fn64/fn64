@@ -31,8 +31,8 @@
 //!   `vd[i] = 0`; no flags.
 
 use super::super::ops::{OpInvocation, OpStatus, VuOp};
-use super::sources;
-use super::super::vu::{lane_flags, lanes, mask, pack_lane_flags, VuState, LANES};
+use super::super::vu::{lane_flags, lanes, mask, pack_lane_flags, Vec8, VuState, LANES};
+use super::{fast_lane_flags, fast_pack_lane_flags, select_vt_fast};
 
 /// Attempt to execute one of the add/sub-family ops. Returns `Some(Executed)`
 /// if `op` belongs to this family, or `None` if it does not (so the top-level
@@ -61,32 +61,50 @@ fn wide_lanes(value: impl Fn(usize) -> i32) -> [i32; LANES] {
 
 /// `vd` receives each signed-clamped value, `acc_lo` its raw low 16 bits.
 #[inline(always)]
-fn write_clamped_and_wrapped(state: &mut VuState, inv: &OpInvocation, values: [i32; LANES]) {
+fn write_clamped_and_wrapped_idx(state: &mut VuState, vd: usize, values: [i32; LANES]) {
     state.acc.write_lo_lanes(&values.map(|value| value as i16));
-    state.regs.r[inv.vd] =
+    state.regs.r[vd & 31] =
         values.map(|value| value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16);
 }
 
 /// `VADD` — signed add with carry-in, signed-clamp result, wrapped acc_lo.
 /// Clears both VCO bytes (RSP-VU-ISA.md §6.3).
-pub fn vadd(state: &mut VuState, inv: &OpInvocation) {
-    let (vs, vt_e) = sources(state, inv);
+#[inline(always)]
+pub(crate) fn vadd_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
     // A set flag lane is -1, so subtracting it carries in.
+    let carry = fast_lane_flags(state.flags.vco as u8);
+    let sum = wide_lanes(|i| i32::from(vs_v[i]) + i32::from(vt_e[i]) - i32::from(carry[i]));
+    write_clamped_and_wrapped_idx(state, vd, sum);
+    state.flags.vco = 0;
+}
+
+pub fn vadd(state: &mut VuState, inv: &OpInvocation) {
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
     let carry = lane_flags(state.flags.vco as u8);
-    let sum = wide_lanes(|i| {
-        i32::from(vs[i]) + i32::from(vt_e[i]) - i32::from(carry[i])
-    });
-    write_clamped_and_wrapped(state, inv, sum);
+    let sum = wide_lanes(|i| i32::from(vs_v[i]) + i32::from(vt_e[i]) - i32::from(carry[i]));
+    let _ = state.regs.r[inv.vd];
+    write_clamped_and_wrapped_idx(state, inv.vd, sum);
     state.flags.vco = 0;
 }
 
 /// `VADDC` — unsigned add producing carry-out, truncated (no clamp) result.
 /// Sets VCO.carry to the 17th bit, clears VCO.ne (RSP-VU-ISA.md §6.3).
-pub fn vaddc(state: &mut VuState, inv: &OpInvocation) {
-    let (vs, vt_e) = sources(state, inv);
-    let low = lanes(|i| vs[i].wrapping_add(vt_e[i]));
+#[inline(always)]
+pub(crate) fn vaddc_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
+    let low = lanes(|i| vs_v[i].wrapping_add(vt_e[i]));
     // An unsigned sum wrapped exactly when it is below either addend.
-    let carry = mask(|i| (low[i] as u16) < vs[i] as u16);
+    let carry = mask(|i| (low[i] as u16) < vs_v[i] as u16);
+    state.flags.vco = u16::from(fast_pack_lane_flags(&carry));
+    state.acc.write_lo_lanes(&low);
+    state.regs.r[vd & 31] = low;
+}
+
+pub fn vaddc(state: &mut VuState, inv: &OpInvocation) {
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let low = lanes(|i| vs_v[i].wrapping_add(vt_e[i]));
+    let carry = mask(|i| (low[i] as u16) < vs_v[i] as u16);
     state.flags.vco = u16::from(pack_lane_flags(&carry));
     state.acc.write_lo_lanes(&low);
     state.regs.r[inv.vd] = low;
@@ -94,50 +112,77 @@ pub fn vaddc(state: &mut VuState, inv: &OpInvocation) {
 
 /// `VSUB` — signed subtract with borrow-in, signed-clamp result, wrapped
 /// acc_lo. Clears both VCO bytes (RSP-VU-ISA.md §6.3).
-pub fn vsub(state: &mut VuState, inv: &OpInvocation) {
-    let (vs, vt_e) = sources(state, inv);
+#[inline(always)]
+pub(crate) fn vsub_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
     // A set flag lane is -1, so adding it borrows.
-    let borrow = lane_flags(state.flags.vco as u8);
-    let diff = wide_lanes(|i| {
-        i32::from(vs[i]) - i32::from(vt_e[i]) + i32::from(borrow[i])
-    });
-    write_clamped_and_wrapped(state, inv, diff);
+    let borrow = fast_lane_flags(state.flags.vco as u8);
+    let diff = wide_lanes(|i| i32::from(vs_v[i]) - i32::from(vt_e[i]) + i32::from(borrow[i]));
+    write_clamped_and_wrapped_idx(state, vd, diff);
     state.flags.vco = 0;
+}
+
+pub fn vsub(state: &mut VuState, inv: &OpInvocation) {
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vsub_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 /// `VSUBC` — unsigned subtract producing borrow + not-equal, truncated (no
 /// clamp) result (RSP-VU-ISA.md §6.3).
-pub fn vsubc(state: &mut VuState, inv: &OpInvocation) {
-    let (vs, vt_e) = sources(state, inv);
-    let low = lanes(|i| vs[i].wrapping_sub(vt_e[i]));
-    let borrow = mask(|i| (vs[i] as u16) < vt_e[i] as u16);
-    let ne = mask(|i| vs[i] != vt_e[i]);
-    state.flags.vco = u16::from_le_bytes([pack_lane_flags(&borrow), pack_lane_flags(&ne)]);
+#[inline(always)]
+pub(crate) fn vsubc_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
+    let low = lanes(|i| vs_v[i].wrapping_sub(vt_e[i]));
+    let borrow = mask(|i| (vs_v[i] as u16) < vt_e[i] as u16);
+    let ne = mask(|i| vs_v[i] != vt_e[i]);
+    state.flags.vco =
+        u16::from_le_bytes([fast_pack_lane_flags(&borrow), fast_pack_lane_flags(&ne)]);
     state.acc.write_lo_lanes(&low);
-    state.regs.r[inv.vd] = low;
+    state.regs.r[vd & 31] = low;
+}
+
+pub fn vsubc(state: &mut VuState, inv: &OpInvocation) {
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vsubc_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 /// `VABS` — apply the sign of `vs[i]` to `vt_e[i]` (RSP-VU-ISA.md §6.4).
 /// The `-0x8000` negate overflows: `vd` gets the signed-clamped `0x7FFF`, but
 /// `acc_lo` gets the raw wrapped `0x8000`. No flags.
-pub fn vabs(state: &mut VuState, inv: &OpInvocation) {
-    let (vs, vt_e) = sources(state, inv);
+#[inline(always)]
+pub(crate) fn vabs_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
     let signed = wide_lanes(|i| {
         let t = i32::from(vt_e[i]);
-        let negated = if vs[i] < 0 { -t } else { t };
-        if vs[i] == 0 { 0 } else { negated }
+        let negated = if vs_v[i] < 0 { -t } else { t };
+        if vs_v[i] == 0 { 0 } else { negated }
     });
-    write_clamped_and_wrapped(state, inv, signed);
+    write_clamped_and_wrapped_idx(state, vd, signed);
+}
+
+pub fn vabs(state: &mut VuState, inv: &OpInvocation) {
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vabs_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 /// The reserved encodings: `acc_lo[i] = vs[i] + vt_e[i]` wrapped, `vd[i] = 0`,
 /// no flags (docs/HARDWARE-AMBIGUITY.md, 40).
-pub fn vzero(state: &mut VuState, inv: &OpInvocation) {
-    let (vs, vt_e) = sources(state, inv);
+#[inline(always)]
+pub(crate) fn vzero_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
     state
         .acc
-        .write_lo_lanes(&lanes(|i| vs[i].wrapping_add(vt_e[i])));
-    state.regs.r[inv.vd] = [0; LANES];
+        .write_lo_lanes(&lanes(|i| vs_v[i].wrapping_add(vt_e[i])));
+    state.regs.r[vd & 31] = [0; LANES];
+}
+
+pub fn vzero(state: &mut VuState, inv: &OpInvocation) {
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vzero_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 #[cfg(test)]

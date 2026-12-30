@@ -120,6 +120,250 @@ pub struct OpTiming {
     pub branch: bool,
 }
 
+/// Compact 24-byte equivalent of [`OpTiming`] for hot interpreter tables.
+/// Keeps `reads.regs` and `writes.regs` unboxed alongside a 16-bit metadata
+/// bitfield so 1,024 entries occupy 24 KiB instead of 40 KiB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FastOpTiming {
+    reads_regs: u64,
+    writes_regs: u64,
+    /// Bit layout:
+    /// - bit 0: unit (0 = Scalar, 1 = Vector)
+    /// - bits 1..3: result class (0 = Alu, 1 = Load, 2 = Vector)
+    /// - bit 3: load
+    /// - bit 4: store
+    /// - bit 5: branch
+    /// - bits 6..9: reads_ctl (3 bits)
+    /// - bits 9..12: writes_ctl (3 bits)
+    meta: u16,
+}
+
+impl FastOpTiming {
+    const UNIT_VECTOR: u16 = 1 << 0;
+    /// Set for `ResultClass::Load` and `ResultClass::Vector` (non-ALU writes
+    /// that keep `busy[1]` and `busy[2]` occupied).
+    const RESULT_NON_ALU: u16 = 1 << 1;
+    /// Set only for `ResultClass::Vector` (writes that also occupy `busy[3]`).
+    const RESULT_VECTOR: u16 = 1 << 2;
+    const LOAD: u16 = 1 << 3;
+    const STORE: u16 = 1 << 4;
+    const BRANCH: u16 = 1 << 5;
+    /// Precomputed `reads.ctl | writes.ctl` (3 bits) for pairing checks.
+    const TOUCHED_CTL_SHIFT: u16 = 6;
+    const WRITES_CTL_SHIFT: u16 = 9;
+
+    #[inline]
+    pub(crate) const fn from_timing(op: &OpTiming) -> Self {
+        let unit = match op.unit {
+            Unit::Scalar => 0,
+            Unit::Vector => Self::UNIT_VECTOR,
+        };
+        let result = match op.result {
+            ResultClass::Alu => 0u16,
+            ResultClass::Load => Self::RESULT_NON_ALU,
+            ResultClass::Vector => Self::RESULT_NON_ALU | Self::RESULT_VECTOR,
+        };
+        let load = if op.load { Self::LOAD } else { 0 };
+        let store = if op.store { Self::STORE } else { 0 };
+        let branch = if op.branch { Self::BRANCH } else { 0 };
+        let touched_ctl = (((op.reads.ctl | op.writes.ctl) & 0b111) as u16) << Self::TOUCHED_CTL_SHIFT;
+        let writes_ctl = ((op.writes.ctl & 0b111) as u16) << Self::WRITES_CTL_SHIFT;
+        Self {
+            reads_regs: op.reads.regs,
+            writes_regs: op.writes.regs,
+            meta: unit | result | load | store | branch | touched_ctl | writes_ctl,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn unit(&self) -> Unit {
+        if self.meta & Self::UNIT_VECTOR != 0 {
+            Unit::Vector
+        } else {
+            Unit::Scalar
+        }
+    }
+
+    #[inline(always)]
+    const fn is_load(&self) -> bool {
+        self.meta & Self::LOAD != 0
+    }
+
+    #[inline(always)]
+    const fn is_store(&self) -> bool {
+        self.meta & Self::STORE != 0
+    }
+
+    #[inline(always)]
+    const fn is_branch(&self) -> bool {
+        self.meta & Self::BRANCH != 0
+    }
+
+    #[inline(always)]
+    const fn touched_ctl(&self) -> u8 {
+        ((self.meta >> Self::TOUCHED_CTL_SHIFT) & 0b111) as u8
+    }
+
+    #[inline(always)]
+    const fn writes_ctl(&self) -> u8 {
+        ((self.meta >> Self::WRITES_CTL_SHIFT) & 0b111) as u8
+    }
+
+    #[inline(always)]
+    const fn writes(&self) -> RegSet {
+        RegSet {
+            regs: self.writes_regs,
+            ctl: self.writes_ctl(),
+        }
+    }
+
+    #[inline(always)]
+    const fn touched(&self) -> RegSet {
+        RegSet {
+            regs: self.reads_regs | self.writes_regs,
+            ctl: self.touched_ctl(),
+        }
+    }
+}
+
+/// Translation-invariant snapshot of the pipeline scoreboard state (everything
+/// except the absolute `next_issue` cycle origin). Because `RspPipeline`
+/// transitions depend only on this relative state and `(op, pc & 4, slot)`,
+/// any instruction sequence whose entry state equals `expected` can advance
+/// directly to `end` in O(1) with bit-exact cycle and hazard parity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RelativePipelineState {
+    busy: [u64; MAX_LATENCY],
+    open_writes_regs: u64,
+    /// Packed bytes: `[open_writes_ctl, load_hazard_rel, pairs_with_code, at_branch_target]`.
+    packed: u32,
+}
+
+impl RelativePipelineState {
+    const ZERO: Self = Self {
+        busy: [0; MAX_LATENCY],
+        open_writes_regs: 0,
+        packed: 0,
+    };
+
+    #[inline(always)]
+    fn pack(
+        open_writes_ctl: u8,
+        load_hazard_rel: u8,
+        pairs_with: Option<Unit>,
+        at_branch_target: bool,
+    ) -> u32 {
+        let pw = match pairs_with {
+            None => 0u8,
+            Some(Unit::Scalar) => 1u8,
+            Some(Unit::Vector) => 2u8,
+        };
+        u32::from_le_bytes([
+            open_writes_ctl,
+            load_hazard_rel,
+            pw,
+            u8::from(at_branch_target),
+        ])
+    }
+
+    #[inline(always)]
+    fn unpack_fields(self) -> (u8, u8, Option<Unit>, bool) {
+        let [ctl, lh, pw, abt] = self.packed.to_le_bytes();
+        let pairs_with = match pw {
+            1 => Some(Unit::Scalar),
+            2 => Some(Unit::Vector),
+            _ => None,
+        };
+        (ctl, lh, pairs_with, abt != 0)
+    }
+}
+
+/// Small 2-way set-associative per-slice memo table mapping
+/// `(block_key, entry RelativePipelineState) -> (delta_cycles, end RelativePipelineState)`.
+/// Every entry is populated from executing the exact [`RspPipeline`] transition
+/// on a miss, guaranteeing 100% bit-exact cycle and hazard parity while turning
+/// repeated basic blocks into a single O(1) scoreboard update.
+const MEMO_SETS: usize = 128;
+
+#[derive(Clone, Copy)]
+struct PipeMemoEntry {
+    key: u32,
+    delta_cycles: u32,
+    expected: RelativePipelineState,
+    end: RelativePipelineState,
+}
+
+impl PipeMemoEntry {
+    const EMPTY: Self = Self {
+        key: u32::MAX,
+        delta_cycles: 0,
+        expected: RelativePipelineState::ZERO,
+        end: RelativePipelineState::ZERO,
+    };
+}
+
+pub(crate) struct PipeBlockMemo {
+    sets: [[PipeMemoEntry; 2]; MEMO_SETS],
+}
+
+impl PipeBlockMemo {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            sets: [[PipeMemoEntry::EMPTY; 2]; MEMO_SETS],
+        }
+    }
+
+    #[inline(always)]
+    fn set_index(key: u32) -> usize {
+        ((key as usize) ^ ((key as usize) >> 7)) & (MEMO_SETS - 1)
+    }
+
+    /// Look up `(key, cur)` in the 2-way set; on hit, advance `pipe` directly
+    /// to the recorded end state and return `true`.
+    #[inline(always)]
+    pub(crate) fn lookup_and_apply(&mut self, key: u32, pipe: &mut RspPipeline) -> bool {
+        let cur = pipe.snapshot_relative();
+        let set = &mut self.sets[Self::set_index(key)];
+        let w0 = &set[0];
+        if w0.key == key && w0.expected == cur {
+            pipe.apply_relative(u64::from(w0.delta_cycles), w0.end);
+            return true;
+        }
+        let w1 = set[1];
+        if w1.key == key && w1.expected == cur {
+            pipe.apply_relative(u64::from(w1.delta_cycles), w1.end);
+            // Promote to MRU way 0 so tight loop back-edges hit on the first check.
+            set[1] = set[0];
+            set[0] = w1;
+            return true;
+        }
+        false
+    }
+
+    /// Record an observed exact transition into MRU way 0 (demoting way 0 to way 1).
+    #[inline(never)]
+    pub(crate) fn record(
+        &mut self,
+        key: u32,
+        expected: RelativePipelineState,
+        delta_cycles: u64,
+        end: RelativePipelineState,
+    ) {
+        let Ok(delta_cycles) = u32::try_from(delta_cycles) else {
+            return;
+        };
+        let set = &mut self.sets[Self::set_index(key)];
+        set[1] = set[0];
+        set[0] = PipeMemoEntry {
+            key,
+            delta_cycles,
+            expected,
+            end,
+        };
+    }
+}
+
 const ALL_CTL: RegSet = RegSet { regs: 0, ctl: 0b111 };
 
 impl OpTiming {
@@ -340,6 +584,172 @@ impl RspPipeline {
             self.at_branch_target = true;
         }
         if paired { cycle + 1 } else { previous }
+    }
+
+    /// Branchless barrel-shift of `busy[0..4]` by `wait` cycles (`0..=4`), then
+    /// apply register writes according to `FastOpTiming`'s latency class bits.
+    /// Uses bitmasks rather than `if` so LLVM emits zero branches on arm64/x86_64.
+    #[inline(always)]
+    fn advance_busy_branchless(busy: [u64; MAX_LATENCY], wait: u64, op: &FastOpTiming) -> [u64; MAX_LATENCY] {
+        let m1 = 0u64.wrapping_sub(wait & 1);
+        let a0 = (busy[0] & !m1) | (busy[1] & m1);
+        let a1 = (busy[1] & !m1) | (busy[2] & m1);
+        let a2 = (busy[2] & !m1) | (busy[3] & m1);
+        let a3 = busy[3] & !m1;
+
+        let m2 = 0u64.wrapping_sub((wait >> 1) & 1);
+        let b0 = (a0 & !m2) | (a2 & m2);
+        let b1 = (a1 & !m2) | (a3 & m2);
+        let b2 = a2 & !m2;
+        let b3 = a3 & !m2;
+
+        let nz = 0u64.wrapping_sub(u64::from(wait < 4));
+        let c0 = b0 & nz;
+        let c1 = b1 & nz;
+        let c2 = b2 & nz;
+        let c3 = b3 & nz;
+
+        let w = op.writes_regs;
+        let nw = !w;
+        let non_alu = 0u64.wrapping_sub(u64::from((op.meta & FastOpTiming::RESULT_NON_ALU) != 0));
+        let is_vec = 0u64.wrapping_sub(u64::from((op.meta & FastOpTiming::RESULT_VECTOR) != 0));
+        let w12 = w & non_alu;
+        let w3 = w & is_vec;
+        [
+            c0 | w,
+            (c1 & nw) | w12,
+            (c2 & nw) | w12,
+            (c3 & nw) | w3,
+        ]
+    }
+
+    /// Account a contiguous slice of sequential, non-branch instructions while
+    /// keeping the entire scoreboard in CPU registers (zero per-op stores to
+    /// `self` and zero aliasing with instruction execution).
+    #[inline(always)]
+    pub(crate) fn issue_fast_slice(&mut self, timings: &[FastOpTiming], mut pc: u32) {
+        let mut next_issue = self.next_issue;
+        let mut busy = self.busy;
+        let mut load_hazard = self.load_hazard;
+        let mut pairs_with = self.pairs_with;
+        let mut open_writes = self.open_writes;
+        let mut at_branch_target = self.at_branch_target;
+
+        for op in timings {
+            debug_assert!(!op.is_branch());
+            let unit = op.unit();
+            let paired = (pairs_with == Some(unit)) & !open_writes.intersects(op.touched());
+            let reads = op.reads_regs;
+            let operands = u64::from(busy[0] & reads != 0)
+                + u64::from(busy[1] & reads != 0)
+                + u64::from(busy[2] & reads != 0)
+                + u64::from(busy[3] & reads != 0);
+            let mut wait = operands.max(u64::from(!paired));
+            wait += u64::from(op.is_store() & (load_hazard == next_issue + wait - 1));
+            let cycle = next_issue + wait - 1;
+            next_issue = cycle + 1;
+            load_hazard = if op.is_load() { cycle + 2 } else { load_hazard };
+            busy = Self::advance_busy_branchless(busy, wait, op);
+            let pairable = !paired & !(at_branch_target & (pc & 4 != 0));
+            pairs_with = if pairable { Some(unit.other()) } else { None };
+            open_writes = op.writes();
+            at_branch_target = false;
+            pc = pc.wrapping_add(4);
+        }
+
+        self.next_issue = next_issue;
+        self.busy = busy;
+        self.load_hazard = load_hazard;
+        self.pairs_with = pairs_with;
+        self.open_writes = open_writes;
+        self.at_branch_target = at_branch_target;
+    }
+
+    /// Branchless equivalent to [`Self::issue_resolving_previous`] over [`FastOpTiming`].
+    #[inline(always)]
+    pub(crate) fn issue_fast_resolving_previous(
+        &mut self,
+        op: &FastOpTiming,
+        pc: u32,
+        slot: Slot,
+    ) -> u64 {
+        let previous = self.last_issue_end();
+        let unpairable = matches!(slot, Slot::Delay { .. }) | op.is_branch();
+        let unit = op.unit();
+        let paired = (self.pairs_with == Some(unit))
+            & !unpairable
+            & !self.open_writes.intersects(op.touched());
+        let reads = op.reads_regs;
+        let operands = u64::from(self.busy[0] & reads != 0)
+            + u64::from(self.busy[1] & reads != 0)
+            + u64::from(self.busy[2] & reads != 0)
+            + u64::from(self.busy[3] & reads != 0);
+        let mut wait = operands.max(u64::from(!paired));
+        wait += u64::from(op.is_store() & (self.load_hazard == self.next_issue + wait - 1));
+        let cycle = self.next_issue + wait - 1;
+        self.next_issue = cycle + 1;
+        self.load_hazard = if op.is_load() { cycle + 2 } else { self.load_hazard };
+        self.busy = Self::advance_busy_branchless(self.busy, wait, op);
+        let pairable = !paired & !unpairable & !(self.at_branch_target & (pc & 4 != 0));
+        self.pairs_with = if pairable { Some(unit.other()) } else { None };
+        self.open_writes = op.writes();
+        self.at_branch_target = false;
+        if let Slot::Delay { taken: true } = slot {
+            self.next_issue += 1;
+            self.busy = [self.busy[1], self.busy[2], self.busy[3], 0];
+            self.at_branch_target = true;
+        }
+        if paired { cycle + 1 } else { previous }
+    }
+
+    #[inline(always)]
+    fn relative_load_hazard(&self) -> u8 {
+        if self.next_issue == 0 {
+            return 0;
+        }
+        let diff = self
+            .load_hazard
+            .wrapping_sub(self.next_issue)
+            .wrapping_add(1);
+        if diff <= 2 {
+            (diff as u8) + 1
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn snapshot_relative(&self) -> RelativePipelineState {
+        RelativePipelineState {
+            busy: self.busy,
+            open_writes_regs: self.open_writes.regs,
+            packed: RelativePipelineState::pack(
+                self.open_writes.ctl,
+                self.relative_load_hazard(),
+                self.pairs_with,
+                self.at_branch_target,
+            ),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn apply_relative(&mut self, delta_cycles: u64, end: RelativePipelineState) {
+        let (ctl, lh, pairs_with, at_branch_target) = end.unpack_fields();
+        self.next_issue += delta_cycles;
+        self.busy = end.busy;
+        self.load_hazard = if lh != 0 {
+            self.next_issue
+                .wrapping_add(u64::from(lh))
+                .wrapping_sub(2)
+        } else {
+            u64::MAX
+        };
+        self.pairs_with = pairs_with;
+        self.open_writes = RegSet {
+            regs: end.open_writes_regs,
+            ctl,
+        };
+        self.at_branch_target = at_branch_target;
     }
 }
 
@@ -730,5 +1140,191 @@ mod tests {
         assert_eq!(rsp_cycles_to_master(1), 2);
         assert_eq!(rsp_cycles_to_master(2), 3);
         assert_eq!(rsp_cycles_to_master(1_000), 1_500);
+    }
+
+    #[test]
+    fn fast_timing_and_branchless_issue_match_reference_pipeline() {
+        let mut seed = 0x517C_C1B7_2722_0A95u64;
+        let mut next_u32 = move |bound: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as u32 % bound
+        };
+        let mut ref_pipe = RspPipeline::default();
+        let mut fast_pipe = RspPipeline::default();
+        let mut seq_fast: Vec<FastOpTiming> = Vec::with_capacity(16);
+        let mut seq_ref: Vec<(OpTiming, u32)> = Vec::with_capacity(16);
+
+        let mut pc = 0x1000u32;
+        for block in 0..400usize {
+            seq_fast.clear();
+            seq_ref.clear();
+            let block_len = 1 + (next_u32(12) as usize);
+            let start_pc = pc;
+            for _ in 0..block_len {
+                let (rd, rs, rt) = (next_u32(4), next_u32(4), next_u32(4));
+                let sub = next_u32(64);
+                let word = match next_u32(7) {
+                    0 | 1 => (0x12 << 26) | (1 << 25) | (rt << 16) | (rs << 11) | (rd << 6) | sub,
+                    2 => (0x32 << 26) | (rs << 21) | (rt << 16) | (next_u32(12) << 11),
+                    3 => (0x3a << 26) | (rs << 21) | (rt << 16) | (next_u32(12) << 11),
+                    4 => ([0x23, 0x24, 0x2b, 0x28][next_u32(4) as usize] << 26)
+                        | (rs << 21)
+                        | (rt << 16),
+                    5 => ([0x10, 0x12][next_u32(2) as usize] << 26)
+                        | ([0, 2, 4, 6][next_u32(4) as usize] << 21)
+                        | (rt << 16)
+                        | (rd << 11),
+                    _ => (rs << 21) | (rt << 16) | (rd << 11) | 0x21,
+                };
+                let op = OpTiming::of(&decode(word, pc));
+                let fast = FastOpTiming::from_timing(&op);
+                assert_eq!(fast.unit(), op.unit);
+                assert_eq!(fast.is_load(), op.load);
+                assert_eq!(fast.is_store(), op.store);
+                assert_eq!(fast.is_branch(), op.branch);
+                assert_eq!(fast.writes(), op.writes);
+                assert_eq!(fast.touched(), op.reads.union(op.writes));
+                seq_fast.push(fast);
+                seq_ref.push((op, pc));
+                pc = 0x1000 | ((pc + 4) & 0x0ffc);
+            }
+            for (op, op_pc) in &seq_ref {
+                ref_pipe.issue(op, *op_pc, S);
+            }
+            fast_pipe.issue_fast_slice(&seq_fast, start_pc);
+            assert_eq!(
+                fast_pipe.cycles(),
+                ref_pipe.cycles(),
+                "slice cycles mismatch at block {block}"
+            );
+            assert_eq!(
+                fast_pipe.snapshot_relative(),
+                ref_pipe.snapshot_relative(),
+                "slice relative state mismatch at block {block}"
+            );
+
+            // Follow with a branch + delay slot (taken or not-taken).
+            let rs = next_u32(4);
+            let rt = next_u32(4);
+            let branch_word = (0x05 << 26) | (rs << 21) | (rt << 16) | 2;
+            let branch_op = OpTiming::of(&decode(branch_word, pc));
+            let branch_fast = FastOpTiming::from_timing(&branch_op);
+            let ref_prev = ref_pipe.issue_resolving_previous(&branch_op, pc, S);
+            let fast_prev = fast_pipe.issue_fast_resolving_previous(&branch_fast, pc, S);
+            assert_eq!(fast_prev, ref_prev, "branch previous end at block {block}");
+            pc = 0x1000 | ((pc + 4) & 0x0ffc);
+
+            let delay_word = match next_u32(4) {
+                0 => 0,
+                1 => (0x23 << 26) | (rs << 21) | (rt << 16),
+                2 => (0x2b << 26) | (rs << 21) | (rt << 16),
+                _ => (0x12 << 26) | (1 << 25) | (rt << 16) | (rs << 11) | (rs << 6) | 0x0f,
+            };
+            let delay_op = OpTiming::of(&decode(delay_word, pc));
+            let delay_fast = FastOpTiming::from_timing(&delay_op);
+            let taken = next_u32(2) != 0;
+            let ref_d = ref_pipe.issue_resolving_previous(&delay_op, pc, Slot::Delay { taken });
+            let fast_d =
+                fast_pipe.issue_fast_resolving_previous(&delay_fast, pc, Slot::Delay { taken });
+            assert_eq!(fast_d, ref_d, "delay previous end at block {block}");
+            assert_eq!(fast_pipe.cycles(), ref_pipe.cycles());
+            assert_eq!(fast_pipe.snapshot_relative(), ref_pipe.snapshot_relative());
+            pc = 0x1000 | ((pc + if taken { 8 } else { 4 }) & 0x0ffc);
+        }
+    }
+
+    #[test]
+    fn pipe_block_memo_matches_step_by_step_across_hazard_states_and_evictions() {
+        // Construct blocks with loads, stores, vector ops, and branches to cover
+        // relative_load_hazard in {0, 1, 2, 3}, both pairing units, and set evictions.
+        let blocks: &[&[u32]] = &[
+            &[
+                (0x23 << 26) | (1 << 21) | (2 << 16), // lw r2, 0(r1) -> load hazard
+                (0x12 << 26) | (1 << 25) | (2 << 16) | (1 << 11) | (3 << 6) | 0x0f, // vmadh
+                (0x2b << 26) | (1 << 21) | (2 << 16), // sw r2, 0(r1)
+            ],
+            &[
+                (0x2b << 26) | (1 << 21) | (3 << 16), // sw (probes entry load_hazard)
+                (0x09 << 26) | (2 << 21) | (2 << 16) | 1, // addiu r2, r2, 1
+            ],
+            &[
+                (0x32 << 26) | (1 << 21) | (4 << 16) | (4 << 11), // lqv v4, 0(r1)
+                (0x3a << 26) | (1 << 21) | (4 << 16) | (4 << 11), // sqv v4, 0(r1)
+                (0x23 << 26) | (2 << 21) | (1 << 16), // lw r1, 0(r2) (leaves load_hazard=+1)
+            ],
+            &[
+                (0x12 << 26) | (1 << 25) | (3 << 16) | (3 << 11) | (4 << 6) | 0x10, // vadd
+                (0x23 << 26) | (1 << 21) | (2 << 16), // lw
+            ],
+        ];
+        let mut ref_pipe = RspPipeline::default();
+        let mut memo_pipe = RspPipeline::default();
+        let mut memo = PipeBlockMemo::new();
+
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        for iter in 0..1_000u32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let b_idx = (seed as usize) % blocks.len();
+            let taken = ((seed >> 8) & 1) != 0;
+            // Force collisions on the same memo set by using keys with identical low 7 bits.
+            let pc_idx = (b_idx * 128) & 0x3ff;
+            let start_pc = 0x1000 + (pc_idx as u32) * 4;
+            let words = blocks[b_idx];
+            let branch_pc = 0x1000 | ((start_pc + (words.len() as u32) * 4) & 0x0ffc);
+            let delay_pc = 0x1000 | ((branch_pc + 4) & 0x0ffc);
+            let branch_op = OpTiming::of(&decode((0x05 << 26) | (2 << 21) | 1, branch_pc));
+            let delay_op = OpTiming::of(&decode((0x2b << 26) | (1 << 21) | (2 << 16), delay_pc));
+
+            let ops: Vec<OpTiming> = words
+                .iter()
+                .enumerate()
+                .map(|(k, &w)| OpTiming::of(&decode(w, start_pc + 4 * k as u32)))
+                .collect();
+            let fast_ops: Vec<FastOpTiming> = ops.iter().map(FastOpTiming::from_timing).collect();
+
+            for (k, op) in ops.iter().enumerate() {
+                ref_pipe.issue(op, start_pc + 4 * k as u32, S);
+            }
+            ref_pipe.issue(&branch_op, branch_pc, S);
+            ref_pipe.issue(&delay_op, delay_pc, Slot::Delay { taken });
+
+            let key = ((pc_idx as u32) << 1) | u32::from(taken);
+            if !memo.lookup_and_apply(key, &mut memo_pipe) {
+                let entry = memo_pipe.snapshot_relative();
+                let before = memo_pipe.cycles();
+                memo_pipe.issue_fast_slice(&fast_ops, start_pc);
+                memo_pipe.issue_fast_resolving_previous(
+                    &FastOpTiming::from_timing(&branch_op),
+                    branch_pc,
+                    S,
+                );
+                memo_pipe.issue_fast_resolving_previous(
+                    &FastOpTiming::from_timing(&delay_op),
+                    delay_pc,
+                    Slot::Delay { taken },
+                );
+                memo.record(
+                    key,
+                    entry,
+                    memo_pipe.cycles() - before,
+                    memo_pipe.snapshot_relative(),
+                );
+            }
+
+            assert_eq!(
+                memo_pipe.cycles(),
+                ref_pipe.cycles(),
+                "memo cycles mismatch at iter {iter} block {b_idx} taken={taken}"
+            );
+            assert_eq!(
+                memo_pipe.snapshot_relative(),
+                ref_pipe.snapshot_relative(),
+                "memo relative state mismatch at iter {iter} block {b_idx} taken={taken}"
+            );
+        }
     }
 }

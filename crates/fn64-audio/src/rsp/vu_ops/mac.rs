@@ -23,8 +23,8 @@
 //! - `VMADH`/`VMADM` extract with the **signed clamp** of `acc[47..16]`.
 
 use super::super::ops::{OpInvocation, OpStatus, VuOp};
-use super::super::vu::{clamp_signed, VuState};
-use super::{product_terms, terms};
+use super::super::vu::{clamp_signed, Vec8, VuState};
+use super::{product_terms_vecs, select_vt_fast, terms};
 
 /// Attempt to execute one of the "mac" family ops. Returns `Some(status)` if
 /// `op` belongs to this family (and it was executed), or `None` if it does not
@@ -48,19 +48,35 @@ pub fn dispatch_mac(state: &mut VuState, op: VuOp, inv: &OpInvocation) -> Option
 /// `VMACU` — signed fractional multiply-accumulate with unsigned result
 /// clamping (Programmer's Guide, Table 3-4). Unlike `VMULU`, the accumulate
 /// step adds no new rounding constant.
-fn vmacu(state: &mut VuState, inv: &OpInvocation) {
-    let products = product_terms(state, inv, terms::fraction);
+#[inline(always)]
+pub(crate) fn vmacu_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
+    let products = product_terms_vecs(vs_v, vt_e, terms::fraction);
     state.acc.add_products(&products);
-    state.regs.r[inv.vd] = state.acc.clamped_unsigned();
+    state.regs.r[vd & 31] = state.acc.clamped_unsigned();
+}
+
+fn vmacu(state: &mut VuState, inv: &OpInvocation) {
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vmacu_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 /// `VMACF` — like `VMULF` but ACCUMULATE: `ACC += (p << 1)` with the signed
 /// 32-bit product `p = vs[i] * vt_e[i]`, then `vd[i] = clamp_signed(ACC >> 16)`.
 /// No `+0x8000` round bias on the accumulate step (that is VMULF-only). §6.2.
-fn vmacf(state: &mut VuState, inv: &OpInvocation) {
-    let products = product_terms(state, inv, terms::fraction);
+#[inline(always)]
+pub(crate) fn vmacf_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
+    let products = product_terms_vecs(vs_v, vt_e, terms::fraction);
     state.acc.add_products(&products);
-    state.regs.r[inv.vd] = state.acc.clamped_signed();
+    state.regs.r[vd & 31] = state.acc.clamped_signed();
+}
+
+fn vmacf(state: &mut VuState, inv: &OpInvocation) {
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vmacf_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 /// `VMACQ` — the accumulate step of `VMULQ`. Takes no `vs`/`vt`; it nudges the
@@ -68,7 +84,9 @@ fn vmacf(state: &mut VuState, inv: &OpInvocation) {
 /// clear: add for a negative accumulator and subtract for a positive one.
 /// Result extraction matches `VMULQ`: signed-clamp ACC bits 32..17, then clear
 /// the low nibble (Programmer's Guide, p. 62).
-fn vmacq(state: &mut VuState, inv: &OpInvocation) {
+#[inline]
+pub(crate) fn vmacq_fast(state: &mut VuState, vd: usize) {
+    let vd = vd & 31;
     for i in 0..8 {
         let acc = state.acc.signed(i);
         let upper_nonzero = (acc >> 21) != 0;
@@ -79,60 +97,101 @@ fn vmacq(state: &mut VuState, inv: &OpInvocation) {
                 .add(i, if acc < 0 { 32i64 << 16 } else { -(32i64 << 16) });
         }
         let clamped = clamp_signed(state.acc.signed(i) >> 17);
-        state.regs.r[inv.vd][i] = (clamped as u16 & !0xF) as i16;
+        state.regs.r[vd][i] = (clamped as u16 & !0xF) as i16;
     }
+}
+
+fn vmacq(state: &mut VuState, inv: &OpInvocation) {
+    let _ = state.regs.r[inv.vd];
+    vmacq_fast(state, inv.vd);
 }
 
 /// `VMADH` — like `VMUDH` but ACCUMULATE: `ACC += (p << 16)` with signed
 /// product `p = vs[i] * vt_e[i]` (product into acc_mid:acc_hi), then
 /// `vd[i] = clamp_signed(ACC >> 16)`. §6.2.
-fn vmadh(state: &mut VuState, inv: &OpInvocation) {
-    let products = product_terms(state, inv, terms::high);
+#[inline(always)]
+pub(crate) fn vmadh_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
+    let products = product_terms_vecs(vs_v, vt_e, terms::high);
     state.acc.add_products(&products);
-    state.regs.r[inv.vd] = state.acc.clamped_signed();
+    state.regs.r[vd & 31] = state.acc.clamped_signed();
+}
+
+fn vmadh(state: &mut VuState, inv: &OpInvocation) {
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vmadh_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 /// `VMADM` — like `VMUDM` (signed vs × unsigned vt) but ACCUMULATE:
 /// `ACC += sign_extend(p)`, `p = (vs[i] as i16) * (vt_e[i] as u16)`, then
 /// `vd[i] = clamp_signed(ACC >> 16)`. §6.2.
-fn vmadm(state: &mut VuState, inv: &OpInvocation) {
-    let products = product_terms(state, inv, terms::mid_signed_unsigned);
+#[inline(always)]
+pub(crate) fn vmadm_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
+    let products = product_terms_vecs(vs_v, vt_e, terms::mid_signed_unsigned);
     state.acc.add_products(&products);
-    state.regs.r[inv.vd] = state.acc.clamped_signed();
+    state.regs.r[vd & 31] = state.acc.clamped_signed();
+}
+
+fn vmadm(state: &mut VuState, inv: &OpInvocation) {
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vmadm_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 /// `VMADN` — like `VMUDN` (unsigned vs × signed vt) but ACCUMULATE:
 /// `ACC += sign_extend(p)`, `p = (vs[i] as u16) * (vt_e[i] as i16)`, then
 /// `vd[i] = clamp_unsigned_low(ACC)`. **The low-part clamp — NOT truncate.**
 /// §6.2, §7.
-fn vmadn(state: &mut VuState, inv: &OpInvocation) {
-    let products = product_terms(state, inv, terms::mid_unsigned_signed);
+#[inline(always)]
+pub(crate) fn vmadn_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
+    let products = product_terms_vecs(vs_v, vt_e, terms::mid_unsigned_signed);
     state.acc.add_products(&products);
-    state.regs.r[inv.vd] = state.acc.clamped_low();
+    state.regs.r[vd & 31] = state.acc.clamped_low();
+}
+
+fn vmadn(state: &mut VuState, inv: &OpInvocation) {
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vmadn_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 /// `VMADL` — like `VMUDL` (unsigned × unsigned, `>>16`) but ACCUMULATE:
 /// `ACC += (p >> 16)`, `p = (vs[i] as u16) * (vt_e[i] as u16)`, then
 /// `vd[i] = clamp_unsigned_low(ACC)` (same unsigned-low clamp as VMADN). §6.2.
-fn vmadl(state: &mut VuState, inv: &OpInvocation) {
-    let products = product_terms(state, inv, terms::low);
+#[inline(always)]
+pub(crate) fn vmadl_fast(state: &mut VuState, vd: usize, vs_v: &Vec8, vt_e: &Vec8) {
+    let products = product_terms_vecs(vs_v, vt_e, terms::low);
     state.acc.add_products(&products);
-    state.regs.r[inv.vd] = state.acc.clamped_low();
+    state.regs.r[vd & 31] = state.acc.clamped_low();
+}
+
+fn vmadl(state: &mut VuState, inv: &OpInvocation) {
+    let vs_v = state.regs.r[inv.vs];
+    let vt_e = select_vt_fast(&state.regs.r[inv.vt], inv.e);
+    let _ = state.regs.r[inv.vd];
+    vmadl_fast(state, inv.vd, &vs_v, &vt_e);
 }
 
 /// `VSAR` — read one accumulator slice into `vd`. `e` selects: `8` → HI
 /// (bits 47..32), `9` → MD (bits 31..16), `10` → LO (bits 15..0), any other
 /// `e` → 0. Does not modify ACC or any flag; `vs`/`vt` ignored. §6.9.
+#[inline]
+pub(crate) fn vsar_fast(state: &mut VuState, vd: usize, e: usize) {
+    let out = match e {
+        8 => core::array::from_fn(|i| state.acc.read_hi(i) as i16),
+        9 => core::array::from_fn(|i| state.acc.read_mid(i) as i16),
+        10 => state.acc.low_lanes(),
+        _ => [0i16; 8],
+    };
+    state.regs.r[vd & 31] = out;
+}
+
 fn vsar(state: &mut VuState, inv: &OpInvocation) {
-    for i in 0..8 {
-        let slice = match inv.e {
-            8 => state.acc.read_hi(i),
-            9 => state.acc.read_mid(i),
-            10 => state.acc.read_lo(i),
-            _ => 0,
-        };
-        state.regs.r[inv.vd][i] = slice as i16;
-    }
+    let _ = state.regs.r[inv.vd];
+    vsar_fast(state, inv.vd, inv.e);
 }
 
 #[cfg(test)]

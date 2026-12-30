@@ -14,10 +14,11 @@ pub use poll::{RspPoll, RspSliceWait};
 
 use super::context::RspExitReason;
 use super::decode::{
-    decode, AluImmOp, AluRegOp, BranchOp, BranchZOp, Instr, LoadOp, ShiftOp, StoreOp,
+    decode, AluImmOp, AluRegOp, BranchOp, BranchZOp, Instr, LoadOp, ShiftOp, StoreOp, VLoadOp,
+    VStoreOp,
 };
-use super::ops::{dispatch, OpInvocation, OpStatus};
-use super::pipeline::{OpTiming, Slot};
+use super::ops::{dispatch, OpInvocation, OpStatus, VuOp};
+use super::pipeline::{FastOpTiming, OpTiming, PipeBlockMemo, RspPipeline, Slot};
 use super::recomp::runtime::{RspDpEndStep, RspMachine};
 use super::recomp::{trap_delay_slot_control, trap_imem_overrun, trap_unknown, trap_unknown_vu};
 use std::sync::{
@@ -102,6 +103,399 @@ pub const IMEM_BYTES: usize = 4096;
 /// Word count of one complete RSP IMEM bank (1,024 32-bit instructions).
 pub const IMEM_WORDS: usize = 1024;
 
+/// Static SP_STATUS checkpoint classification for a single IMEM word.
+/// Matches the raw-kick checkpoint rules (N64brew SP_STATUS): an `MFC0 rt, c4`
+/// feeding a conditional branch to/past `BREAK` either yields to the host
+/// (`Exit`) or delegates to the poll-stability loop (`Poll`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusCheckpoint {
+    None,
+    Poll,
+    Exit,
+}
+
+/// Compact pre-decoded instruction for the hot interpreter loop.
+/// Flattens the common immediate/branch/CP0 sub-variants and embeds static
+/// status-checkpoint markers directly on `MFC0 c4` so non-checkpoint
+/// instructions pay zero checkpoint overhead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastInstr {
+    Nop,
+    AluReg {
+        op: AluRegOp,
+        rd: u8,
+        rs: u8,
+        rt: u8,
+    },
+    Shift {
+        op: ShiftOp,
+        rd: u8,
+        rt: u8,
+        sa: u8,
+    },
+    ShiftVar {
+        op: ShiftOp,
+        rd: u8,
+        rt: u8,
+        rs: u8,
+    },
+    Addiu {
+        rt: u8,
+        rs: u8,
+        imm: i16,
+    },
+    Andi {
+        rt: u8,
+        rs: u8,
+        imm: u16,
+    },
+    Ori {
+        rt: u8,
+        rs: u8,
+        imm: u16,
+    },
+    Xori {
+        rt: u8,
+        rs: u8,
+        imm: u16,
+    },
+    Slti {
+        rt: u8,
+        rs: u8,
+        imm: i16,
+    },
+    Sltiu {
+        rt: u8,
+        rs: u8,
+        imm: i16,
+    },
+    Lui {
+        rt: u8,
+        imm: u16,
+    },
+    Load {
+        op: LoadOp,
+        rt: u8,
+        base: u8,
+        off: i16,
+    },
+    Store {
+        op: StoreOp,
+        rt: u8,
+        base: u8,
+        off: i16,
+    },
+    Beq {
+        rs: u8,
+        rt: u8,
+        target: u16,
+    },
+    Bne {
+        rs: u8,
+        rt: u8,
+        target: u16,
+    },
+    BranchZ {
+        op: BranchZOp,
+        rs: u8,
+        target: u16,
+        link: Option<u16>,
+    },
+    Jump {
+        target: u16,
+    },
+    Jal {
+        target: u16,
+        ret: u16,
+    },
+    Jr {
+        rs: u8,
+    },
+    Jalr {
+        rd: u8,
+        rs: u8,
+        ret: u16,
+    },
+    Break,
+    Mfc0Zero {
+        rt: u8,
+    },
+    Mfc0 {
+        rt: u8,
+        cop0: u8,
+    },
+    Mfc0CheckpointExit {
+        rt: u8,
+    },
+    Mfc0CheckpointPoll {
+        rt: u8,
+    },
+    Mtc0 {
+        rt: u8,
+        cop0: u8,
+    },
+    Mfc2 {
+        rt: u8,
+        vs: u8,
+        elem: u8,
+    },
+    Mtc2 {
+        rt: u8,
+        vs: u8,
+        elem: u8,
+    },
+    Cfc2 {
+        rt: u8,
+        cd: u8,
+    },
+    Ctc2 {
+        rt: u8,
+        cd: u8,
+    },
+    VLoad {
+        op: VLoadOp,
+        vt: u8,
+        elem: u8,
+        base: u8,
+        off: i16,
+    },
+    VStore {
+        op: VStoreOp,
+        vt: u8,
+        elem: u8,
+        base: u8,
+        off: i16,
+    },
+    Vu {
+        op: VuOp,
+        vd: u8,
+        vs: u8,
+        vt: u8,
+        e: u8,
+        de: u8,
+    },
+    Unknown {
+        word: u32,
+    },
+}
+
+impl FastInstr {
+    fn from_instr(instr: Instr, checkpoint: StatusCheckpoint) -> Self {
+        match instr {
+            Instr::Nop => Self::Nop,
+            Instr::AluReg { op, rd, rs, rt } => Self::AluReg { op, rd, rs, rt },
+            Instr::Shift { op, rd, rt, sa } => Self::Shift { op, rd, rt, sa },
+            Instr::ShiftVar { op, rd, rt, rs } => Self::ShiftVar { op, rd, rt, rs },
+            Instr::AluImm { op, rt, rs, imm } => match op {
+                AluImmOp::Addi | AluImmOp::Addiu => Self::Addiu {
+                    rt,
+                    rs,
+                    imm: imm as i16,
+                },
+                AluImmOp::Andi => Self::Andi { rt, rs, imm },
+                AluImmOp::Ori => Self::Ori { rt, rs, imm },
+                AluImmOp::Xori => Self::Xori { rt, rs, imm },
+                AluImmOp::Slti => Self::Slti {
+                    rt,
+                    rs,
+                    imm: imm as i16,
+                },
+                AluImmOp::Sltiu => Self::Sltiu {
+                    rt,
+                    rs,
+                    imm: imm as i16,
+                },
+            },
+            Instr::Lui { rt, imm } => Self::Lui { rt, imm },
+            Instr::Load { op, rt, base, off } => Self::Load { op, rt, base, off },
+            Instr::Store { op, rt, base, off } => Self::Store { op, rt, base, off },
+            Instr::Branch { op, rs, rt, target } => match op {
+                BranchOp::Beq => Self::Beq { rs, rt, target },
+                BranchOp::Bne => Self::Bne { rs, rt, target },
+            },
+            Instr::BranchZ {
+                op,
+                rs,
+                target,
+                link,
+            } => Self::BranchZ {
+                op,
+                rs,
+                target,
+                link,
+            },
+            Instr::Jump { target } => Self::Jump { target },
+            Instr::Jal { target, ret } => Self::Jal { target, ret },
+            Instr::Jr { rs } => Self::Jr { rs },
+            Instr::Jalr { rd, rs, ret } => Self::Jalr { rd, rs, ret },
+            Instr::Break => Self::Break,
+            Instr::Mfc0 { rt, cop0: 4 } => match checkpoint {
+                StatusCheckpoint::Exit => Self::Mfc0CheckpointExit { rt },
+                StatusCheckpoint::Poll => Self::Mfc0CheckpointPoll { rt },
+                StatusCheckpoint::None => Self::Mfc0 { rt, cop0: 4 },
+            },
+            Instr::Mfc0 { rt, cop0: 5 | 6 } => Self::Mfc0Zero { rt },
+            Instr::Mfc0 { rt, cop0 } => Self::Mfc0 { rt, cop0 },
+            Instr::Mtc0 { rt, cop0 } => Self::Mtc0 { rt, cop0 },
+            Instr::Mfc2 { rt, vs, elem } => Self::Mfc2 { rt, vs, elem },
+            Instr::Mtc2 { rt, vs, elem } => Self::Mtc2 { rt, vs, elem },
+            Instr::Cfc2 { rt, cd } => Self::Cfc2 { rt, cd },
+            Instr::Ctc2 { rt, cd } => Self::Ctc2 { rt, cd },
+            Instr::VLoad {
+                op,
+                vt,
+                elem,
+                base,
+                off,
+            } => Self::VLoad {
+                op,
+                vt,
+                elem,
+                base,
+                off,
+            },
+            Instr::VStore {
+                op,
+                vt,
+                elem,
+                base,
+                off,
+            } => Self::VStore {
+                op,
+                vt,
+                elem,
+                base,
+                off,
+            },
+            Instr::Vu {
+                op,
+                vd,
+                vs,
+                vt,
+                e,
+                de,
+            } => Self::Vu {
+                op,
+                vd,
+                vs,
+                vt,
+                e,
+                de,
+            },
+            Instr::Unknown { word } => Self::Unknown { word },
+        }
+    }
+
+    #[inline(always)]
+    const fn is_control_transfer(self) -> bool {
+        matches!(
+            self,
+            Self::Beq { .. }
+                | Self::Bne { .. }
+                | Self::BranchZ { .. }
+                | Self::Jump { .. }
+                | Self::Jal { .. }
+                | Self::Jr { .. }
+                | Self::Jalr { .. }
+        )
+    }
+
+    #[inline(always)]
+    const fn is_straight_line_plain(self) -> bool {
+        !matches!(
+            self,
+            Self::Beq { .. }
+                | Self::Bne { .. }
+                | Self::BranchZ { .. }
+                | Self::Jump { .. }
+                | Self::Jal { .. }
+                | Self::Jr { .. }
+                | Self::Jalr { .. }
+                | Self::Break
+                | Self::Mtc0 { .. }
+                | Self::Unknown { .. }
+        )
+    }
+
+    #[inline(always)]
+    const fn is_straight_line_ckpt(self) -> bool {
+        self.is_straight_line_plain()
+            && !matches!(
+                self,
+                Self::Mfc0CheckpointExit { .. } | Self::Mfc0CheckpointPoll { .. }
+            )
+    }
+}
+
+fn poll_setup_instr(op: Instr) -> bool {
+    matches!(
+        op,
+        Instr::Nop
+            | Instr::AluImm { .. }
+            | Instr::AluReg { .. }
+            | Instr::Shift { .. }
+            | Instr::ShiftVar { .. }
+            | Instr::Lui { .. }
+            | Instr::Load { .. }
+            | Instr::Mtc0 { cop0: 0..=2, .. }
+            | Instr::Mfc0 { cop0: 0..=6, .. }
+    )
+}
+
+fn analyze_status_checkpoints(decoded: &[Instr; IMEM_WORDS]) -> ([StatusCheckpoint; IMEM_WORDS], bool) {
+    const POLL_TAIL_STEPS: usize = 64;
+    let mut sample = [StatusCheckpoint::None; IMEM_WORDS];
+    let mut has_exit = false;
+    for (i, point) in sample.iter_mut().enumerate() {
+        let Instr::Mfc0 { rt, cop0: 4 } = decoded[i] else {
+            continue;
+        };
+        let mut status = [false; 32];
+        status[usize::from(rt)] = true;
+        for j in i + 1..i + IMEM_WORDS {
+            status[0] = false;
+            let uses = |r: u8| status[usize::from(r)];
+            let target = match decoded[j & (IMEM_WORDS - 1)] {
+                Instr::Nop => continue,
+                Instr::AluImm {
+                    rt: dst, rs: src, ..
+                }
+                | Instr::Shift {
+                    rd: dst, rt: src, ..
+                } => {
+                    status[usize::from(dst)] = uses(src);
+                    continue;
+                }
+                Instr::AluReg { rd, rs, rt, .. } | Instr::ShiftVar { rd, rs, rt, .. } => {
+                    status[usize::from(rd)] = uses(rs) || uses(rt);
+                    continue;
+                }
+                Instr::Branch { target, rs, rt, .. } if rs != rt && (uses(rs) || uses(rt)) => {
+                    target
+                }
+                Instr::BranchZ { target, rs, .. } if uses(rs) => target,
+                _ => break,
+            };
+            let dest = ((usize::from(target)) & 0xfff) >> 2;
+            let fallthrough_break = decoded[(j + 2) & (IMEM_WORDS - 1)] == Instr::Break;
+            let prefix = (i + IMEM_WORDS - dest) % IMEM_WORDS;
+            let loop_steps = prefix + (j - i) + 1;
+            if fallthrough_break
+                && loop_steps <= POLL_TAIL_STEPS
+                && poll_setup_instr(decoded[(j + 1) & (IMEM_WORDS - 1)])
+                && (dest..dest + prefix).all(|k| poll_setup_instr(decoded[k & (IMEM_WORDS - 1)]))
+            {
+                *point = StatusCheckpoint::Poll;
+            } else if fallthrough_break || decoded[dest] == Instr::Break {
+                *point = StatusCheckpoint::Exit;
+                has_exit = true;
+            }
+            break;
+        }
+    }
+    (sample, has_exit)
+}
+
 /// Strongly-typed pre-decoded 4 KiB RSP IMEM image ready for repeated
 /// zero-allocation execution via [`run_cached_imem`].
 #[derive(Clone, Debug)]
@@ -109,9 +503,20 @@ pub struct CachedImemProgram {
     raw_bytes: Box<[u8; IMEM_BYTES]>,
     words: Box<[u32; IMEM_WORDS]>,
     decoded: Box<[Instr; IMEM_WORDS]>,
-    /// Interleaved `(Instr, OpTiming)` table for single-cache-line fetch in the
-    /// hot interpreter loop.
+    /// Interleaved `(Instr, OpTiming)` table for the trace fallback path.
     ops: Box<[(Instr, OpTiming); IMEM_WORDS]>,
+    fast_instrs: Box<[FastInstr; IMEM_WORDS]>,
+    fast_timings: Box<[FastOpTiming; IMEM_WORDS]>,
+    status_checkpoints: Box<[StatusCheckpoint; IMEM_WORDS]>,
+    has_exit_checkpoints: bool,
+    straight_plain: Box<[u16; IMEM_WORDS]>,
+    straight_ckpt: Box<[u16; IMEM_WORDS]>,
+    /// Number of interpreter steps (`straight_len + 1` for the terminating
+    /// branch+delay) in a fusable basic block starting at `idx`, or `0` if the
+    /// block does not end in a control transfer with a pure straight-line delay
+    /// slot.
+    fused_plain: Box<[u16; IMEM_WORDS]>,
+    fused_ckpt: Box<[u16; IMEM_WORDS]>,
     fast_hash: u64,
 }
 
@@ -124,22 +529,81 @@ impl CachedImemProgram {
             *dst = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
         let mut decoded = Box::new([Instr::Nop; IMEM_WORDS]);
-        let mut ops = Box::new([(Instr::Nop, OpTiming::of(&Instr::Nop)); IMEM_WORDS]);
-        for (i, ((&word, dst), op_slot)) in words
+        let nop_timing = OpTiming::of(&Instr::Nop);
+        let mut ops = Box::new([(Instr::Nop, nop_timing); IMEM_WORDS]);
+        let mut fast_timings = Box::new([FastOpTiming::from_timing(&nop_timing); IMEM_WORDS]);
+        for (i, (((&word, dst), op_slot), fast_t)) in words
             .iter()
             .zip(decoded.iter_mut())
             .zip(ops.iter_mut())
+            .zip(fast_timings.iter_mut())
             .enumerate()
         {
             let instr = decode(word, 0x1000 + (i as u32) * 4);
+            let timing = OpTiming::of(&instr);
             *dst = instr;
-            *op_slot = (instr, OpTiming::of(&instr));
+            *op_slot = (instr, timing);
+            *fast_t = FastOpTiming::from_timing(&timing);
         }
+        let (checkpoints, has_exit_checkpoints) = analyze_status_checkpoints(&decoded);
+        let mut fast_instrs = Box::new([FastInstr::Nop; IMEM_WORDS]);
+        for i in 0..IMEM_WORDS {
+            fast_instrs[i] = FastInstr::from_instr(decoded[i], checkpoints[i]);
+        }
+
+        let mut straight_plain = Box::new([0u16; IMEM_WORDS]);
+        let mut straight_ckpt = Box::new([0u16; IMEM_WORDS]);
+        for i in (0..IMEM_WORDS).rev() {
+            if fast_instrs[i].is_straight_line_plain() {
+                straight_plain[i] = 1 + if i + 1 < IMEM_WORDS {
+                    straight_plain[i + 1]
+                } else {
+                    0
+                };
+            }
+            if fast_instrs[i].is_straight_line_ckpt() {
+                straight_ckpt[i] = 1 + if i + 1 < IMEM_WORDS {
+                    straight_ckpt[i + 1]
+                } else {
+                    0
+                };
+            }
+        }
+
+        let mut fused_plain = Box::new([0u16; IMEM_WORDS]);
+        let mut fused_ckpt = Box::new([0u16; IMEM_WORDS]);
+        for i in 0..IMEM_WORDS {
+            let lp = usize::from(straight_plain[i]);
+            let b_plain = i + lp;
+            if b_plain < IMEM_WORDS
+                && fast_instrs[b_plain].is_control_transfer()
+                && fast_instrs[(b_plain + 1) & (IMEM_WORDS - 1)].is_straight_line_plain()
+            {
+                fused_plain[i] = (lp + 1) as u16;
+            }
+            let lc = usize::from(straight_ckpt[i]);
+            let b_ckpt = i + lc;
+            if b_ckpt < IMEM_WORDS
+                && fast_instrs[b_ckpt].is_control_transfer()
+                && fast_instrs[(b_ckpt + 1) & (IMEM_WORDS - 1)].is_straight_line_plain()
+            {
+                fused_ckpt[i] = (lc + 1) as u16;
+            }
+        }
+
         Self {
             raw_bytes: Box::new(*imem),
             words,
             decoded,
             ops,
+            fast_instrs,
+            fast_timings,
+            status_checkpoints: Box::new(checkpoints),
+            has_exit_checkpoints,
+            straight_plain,
+            straight_ckpt,
+            fused_plain,
+            fused_ckpt,
             fast_hash,
         }
     }
@@ -147,6 +611,17 @@ impl CachedImemProgram {
     /// Number of 32-bit instructions in this IMEM image (`1024`).
     pub const fn word_count(&self) -> usize {
         IMEM_WORDS
+    }
+
+    /// Exact raw 4 KiB big-endian IMEM bytes this program was compiled from.
+    pub fn raw_bytes(&self) -> &[u8; IMEM_BYTES] {
+        &self.raw_bytes
+    }
+
+    /// Whether this IMEM image contains any `SP_STATUS` exit checkpoints that
+    /// require yielding on a raw kick before observing `BREAK`.
+    pub const fn has_status_checkpoints(&self) -> bool {
+        self.has_exit_checkpoints
     }
 
     fn matches(&self, imem: &[u8; IMEM_BYTES], fast_hash: u64) -> bool {
@@ -166,6 +641,9 @@ pub enum ImemCacheLookup {
 #[derive(Debug, Default)]
 pub struct ImemProgramCache {
     entries: Vec<std::sync::Arc<CachedImemProgram>>,
+    /// Generation hint `(imem_generation, entry_index)` used only to pick which
+    /// slot to verify first via exact 4 KiB byte equality.
+    last_gen_hint: Option<(u64, usize)>,
     hits: u64,
     misses: u64,
 }
@@ -184,10 +662,47 @@ impl ImemProgramCache {
         self.get_or_compile_with_status(imem).0
     }
 
+    /// Look up `imem` using `imem_generation` as a slot hint before falling
+    /// back to hashing, while still proving exact 4 KiB byte equality on every
+    /// hit so save-state restores or session resets can never alias stale code.
+    pub fn get_or_compile_with_generation(
+        &mut self,
+        imem: &[u8; IMEM_BYTES],
+        imem_generation: u64,
+    ) -> (std::sync::Arc<CachedImemProgram>, ImemCacheLookup) {
+        if let Some(first) = self.entries.first() {
+            if *first.raw_bytes == *imem {
+                self.hits = self.hits.saturating_add(1);
+                self.last_gen_hint = Some((imem_generation, 0));
+                return (std::sync::Arc::clone(first), ImemCacheLookup::Hit);
+            }
+        }
+        if let Some((hint_gen, pos)) = self.last_gen_hint {
+            if hint_gen == imem_generation && pos > 0 && pos < self.entries.len() {
+                if *self.entries[pos].raw_bytes == *imem {
+                    self.hits = self.hits.saturating_add(1);
+                    let entry = self.entries.remove(pos);
+                    self.entries.insert(0, entry);
+                    self.last_gen_hint = Some((imem_generation, 0));
+                    return (std::sync::Arc::clone(&self.entries[0]), ImemCacheLookup::Hit);
+                }
+            }
+        }
+        let result = self.get_or_compile_with_status(imem);
+        self.last_gen_hint = Some((imem_generation, 0));
+        result
+    }
+
     pub fn get_or_compile_with_status(
         &mut self,
         imem: &[u8; IMEM_BYTES],
     ) -> (std::sync::Arc<CachedImemProgram>, ImemCacheLookup) {
+        if let Some(first) = self.entries.first() {
+            if *first.raw_bytes == *imem {
+                self.hits = self.hits.saturating_add(1);
+                return (std::sync::Arc::clone(first), ImemCacheLookup::Hit);
+            }
+        }
         let hash = hash_imem_words_fnv64(imem);
         if let Some(pos) = self.entries.iter().position(|p| p.matches(imem, hash)) {
             self.hits = self.hits.saturating_add(1);
@@ -244,6 +759,117 @@ fn hash_imem_words_fnv64(bytes: &[u8; IMEM_BYTES]) -> u64 {
     ((h0 ^ h1.rotate_left(17)).wrapping_mul(PRIME)) ^ (h2 ^ h3.rotate_left(31))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckpointStop {
+    None,
+    Exit,
+    Poll,
+}
+
+impl CachedImemProgram {
+    /// Execute a raw-kick slice up to `budget` steps while stopping cleanly at
+    /// `SP_STATUS` exit checkpoints (`ran + steps != 0`) and delegating poll
+    /// checkpoints to [`Self::run_pollable_slice`], without bouncing out of
+    /// the hot interpreter loop on ordinary branches.
+    pub fn run_checkpointed_slice(
+        &self,
+        mut pc: u32,
+        machine: &mut RspMachine<'_>,
+        budget: u64,
+        ran: u64,
+    ) -> (InterpreterResult, Option<RspPoll>) {
+        if machine.ctx.resume_address != 0 {
+            pc = machine.ctx.resume_address;
+        }
+        let pos = ((pc as usize) & 0xfff) >> 2;
+        let entry_sample = if machine.ctx.resume_delay {
+            StatusCheckpoint::None
+        } else {
+            self.status_checkpoints[pos]
+        };
+        if budget == 0 || (ran != 0 && entry_sample == StatusCheckpoint::Exit) {
+            return (
+                InterpreterResult {
+                    reason: RspExitReason::StepLimit,
+                    pc,
+                    steps: 0,
+                    rsp_cycles: 0,
+                },
+                None,
+            );
+        }
+        if entry_sample == StatusCheckpoint::Poll {
+            return self.run_pollable_slice(pc, machine, budget);
+        }
+
+        let trace_active = !crate::rsp::recomp::content_safe_diagnostics()
+            && matches!(rsp_execution_trace(), RspExecutionTrace::Enabled { .. });
+        if trace_active {
+            return self.run_checkpointed_slice_traced(pc, machine, budget, ran);
+        }
+
+        let (result, stop) = run_cached_imem_fast_inner::<true>(self, pc, machine, budget, ran);
+        match stop {
+            CheckpointStop::Poll => {
+                let remaining = budget.saturating_sub(result.steps);
+                if remaining == 0 {
+                    return (result, None);
+                }
+                let (mut tail, poll) = self.run_pollable_slice(result.pc, machine, remaining);
+                tail.steps += result.steps;
+                tail.rsp_cycles += result.rsp_cycles;
+                (tail, poll)
+            }
+            CheckpointStop::Exit | CheckpointStop::None => (result, None),
+        }
+    }
+
+    fn run_checkpointed_slice_traced(
+        &self,
+        mut pc: u32,
+        machine: &mut RspMachine<'_>,
+        budget: u64,
+        ran: u64,
+    ) -> (InterpreterResult, Option<RspPoll>) {
+        let mut steps = 0u64;
+        let mut cycles = 0u64;
+        loop {
+            let pos = ((pc as usize) & 0xfff) >> 2;
+            let sample = if machine.ctx.resume_delay {
+                StatusCheckpoint::None
+            } else {
+                self.status_checkpoints[pos]
+            };
+            if steps == budget || (ran + steps != 0 && sample == StatusCheckpoint::Exit) {
+                return (
+                    InterpreterResult {
+                        reason: RspExitReason::StepLimit,
+                        pc,
+                        steps,
+                        rsp_cycles: cycles,
+                    },
+                    None,
+                );
+            }
+            if sample == StatusCheckpoint::Poll {
+                let (mut result, poll) = self.run_pollable_slice(pc, machine, budget - steps);
+                result.steps += steps;
+                result.rsp_cycles += cycles;
+                return (result, poll);
+            }
+            let mut result = run_cached_imem(self, pc, machine, 1);
+            steps += result.steps;
+            cycles += result.rsp_cycles;
+            if result.reason != RspExitReason::StepLimit {
+                result.steps = steps;
+                result.rsp_cycles = cycles;
+                return (result, None);
+            }
+            pc = result.pc;
+        }
+    }
+}
+
 /// Execute one pre-decoded [`CachedImemProgram`] from `pc` until an
 /// architectural exit or `step_budget` is exhausted, with zero IMEM allocations
 /// and zero per-call instruction decoding.
@@ -256,7 +882,7 @@ pub fn run_cached_imem(
     let trace_active = !crate::rsp::recomp::content_safe_diagnostics()
         && matches!(rsp_execution_trace(), RspExecutionTrace::Enabled { .. });
     if !trace_active {
-        return run_cached_imem_fast(program.ops.as_ref(), pc, machine, step_budget);
+        return run_cached_imem_fast_inner::<false>(program, pc, machine, step_budget, 0).0;
     }
     run_predecoded_imem(
         program.words.as_slice(),
@@ -268,16 +894,286 @@ pub fn run_cached_imem(
     )
 }
 
-/// Fast path for [`run_cached_imem`] over a full 4 KiB IMEM bank when execution
-/// tracing is inactive: eliminates per-step trace/bounds checks and hoists the
-/// one-shot `resume_delay` check out of the instruction loop.
-fn run_cached_imem_fast(
-    ops: &[(Instr, OpTiming); IMEM_WORDS],
+/// Outlined non-zero MFC0 helper so `read_cp0`'s `rcp_trace` TLS check is never
+/// hoisted into the hot straight-line interpreter prologue.
+#[cold]
+#[inline(never)]
+fn exec_mfc0_cold(machine: &mut RspMachine<'_>, rt: u8, cop0: u8) {
+    let value = machine.read_cp0(cop0);
+    machine.set_reg(rt & 31, value);
+}
+
+#[inline(always)]
+fn exec_fast_straight_op(machine: &mut RspMachine<'_>, instr: FastInstr) {
+    match instr {
+        FastInstr::Nop => {}
+        FastInstr::Lui { rt, imm } => {
+            machine.set_reg(rt & 31, u32::from(imm) << 16);
+        }
+        FastInstr::Addiu { rt, rs, imm } => {
+            machine.set_reg(rt & 31, machine.reg(rs & 31).wrapping_add(i32::from(imm) as u32));
+        }
+        FastInstr::Andi { rt, rs, imm } => {
+            machine.set_reg(rt & 31, machine.reg(rs & 31) & u32::from(imm));
+        }
+        FastInstr::Ori { rt, rs, imm } => {
+            machine.set_reg(rt & 31, machine.reg(rs & 31) | u32::from(imm));
+        }
+        FastInstr::Xori { rt, rs, imm } => {
+            machine.set_reg(rt & 31, machine.reg(rs & 31) ^ u32::from(imm));
+        }
+        FastInstr::Slti { rt, rs, imm } => {
+            machine.set_reg(rt & 31, u32::from((machine.reg(rs & 31) as i32) < i32::from(imm)));
+        }
+        FastInstr::Sltiu { rt, rs, imm } => {
+            machine.set_reg(
+                rt & 31,
+                u32::from(machine.reg(rs & 31) < (i32::from(imm) as u32)),
+            );
+        }
+        FastInstr::AluReg { op, rd, rs, rt } => {
+            exec_alu_reg(machine, op, rd, rs, rt);
+        }
+        FastInstr::Shift { op, rd, rt, sa } => {
+            exec_shift(machine, op, rd, rt, u32::from(sa), None);
+        }
+        FastInstr::ShiftVar { op, rd, rt, rs } => {
+            exec_shift(machine, op, rd, rt, 0, Some(rs));
+        }
+        FastInstr::Load { op, rt, base, off } => {
+            exec_load(machine, op, rt, base, off);
+        }
+        FastInstr::Store { op, rt, base, off } => {
+            exec_store(machine, op, rt, base, off);
+        }
+        FastInstr::Mfc0Zero { rt } => {
+            machine.set_reg(rt & 31, 0);
+        }
+        FastInstr::Mfc0 { rt, cop0 } => {
+            exec_mfc0_cold(machine, rt, cop0);
+        }
+        FastInstr::Mfc0CheckpointExit { rt } | FastInstr::Mfc0CheckpointPoll { rt } => {
+            exec_mfc0_cold(machine, rt, 4);
+        }
+        FastInstr::Mfc2 { rt, vs, elem } => {
+            let value = machine.mfc2(vs, elem);
+            machine.set_reg(rt & 31, value);
+        }
+        FastInstr::Mtc2 { rt, vs, elem } => {
+            let value = machine.reg(rt & 31);
+            machine.mtc2(vs, elem, value);
+        }
+        FastInstr::Cfc2 { rt, cd } => {
+            let value = machine.cfc2(cd);
+            machine.set_reg(rt & 31, value);
+        }
+        FastInstr::Ctc2 { rt, cd } => {
+            let value = machine.reg(rt & 31);
+            machine.ctc2(cd, value);
+        }
+        FastInstr::VLoad {
+            op,
+            vt,
+            elem,
+            base,
+            off,
+        } => {
+            let value = machine.reg(base & 31);
+            machine.vload(op, vt, elem, value, off);
+        }
+        FastInstr::VStore {
+            op,
+            vt,
+            elem,
+            base,
+            off,
+        } => {
+            let value = machine.reg(base & 31);
+            machine.vstore(op, vt, elem, value, off);
+        }
+        FastInstr::Vu {
+            op,
+            vd,
+            vs,
+            vt,
+            e,
+            de,
+        } => {
+            super::ops::dispatch_fast(machine.vu(), op, vd, vs, vt, e, de);
+        }
+        _ => unreachable!("non-straight-line op in straight-line block"),
+    }
+}
+
+#[inline(always)]
+fn run_fast_delay(
+    machine: &mut RspMachine<'_>,
+    delay_instr: FastInstr,
+    delay_timing: &FastOpTiming,
+    delay_pc: u32,
+    resume_pc: u32,
+    step: RspDpEndStep,
+    maybe_pending_event: &mut bool,
+) -> Option<RspExitReason> {
+    let taken = resume_pc != next_pc(delay_pc);
+    machine
+        .pipeline
+        .issue_fast_resolving_previous(delay_timing, delay_pc, Slot::Delay { taken });
+    match delay_instr {
+        FastInstr::Nop => None,
+        FastInstr::Mtc0 { rt, cop0 } => {
+            let value = machine.reg(rt & 31);
+            if cop0 == 4 {
+                machine.record_signal_write(value);
+            }
+            let reason = machine.write_cp0_at_step(cop0, value, step);
+            *maybe_pending_event = true;
+            if waits_for_host(reason) {
+                machine.ctx.resume_address = resume_pc;
+            }
+            reason
+        }
+        FastInstr::Break => {
+            machine.break_rsp();
+            Some(RspExitReason::Broke)
+        }
+        FastInstr::Unknown { word } => Some(trap_unknown(delay_pc, word)),
+        FastInstr::Beq { .. }
+        | FastInstr::Bne { .. }
+        | FastInstr::BranchZ { .. }
+        | FastInstr::Jump { .. }
+        | FastInstr::Jal { .. }
+        | FastInstr::Jr { .. }
+        | FastInstr::Jalr { .. } => {
+            // Reconstruct the exact `Instr` only on the fatal trap path.
+            let illegal = match delay_instr {
+                FastInstr::Beq { rs, rt, target } => Instr::Branch {
+                    op: BranchOp::Beq,
+                    rs,
+                    rt,
+                    target,
+                },
+                FastInstr::Bne { rs, rt, target } => Instr::Branch {
+                    op: BranchOp::Bne,
+                    rs,
+                    rt,
+                    target,
+                },
+                FastInstr::BranchZ {
+                    op,
+                    rs,
+                    target,
+                    link,
+                } => Instr::BranchZ {
+                    op,
+                    rs,
+                    target,
+                    link,
+                },
+                FastInstr::Jump { target } => Instr::Jump { target },
+                FastInstr::Jal { target, ret } => Instr::Jal { target, ret },
+                FastInstr::Jr { rs } => Instr::Jr { rs },
+                FastInstr::Jalr { rd, rs, ret } => Instr::Jalr { rd, rs, ret },
+                _ => unreachable!(),
+            };
+            trap_delay_slot_control(delay_pc, illegal)
+        }
+        other => {
+            exec_fast_straight_op(machine, other);
+            None
+        }
+    }
+}
+
+/// Cold miss path for a memoized fused basic block (`straight_len` sequential
+/// ops + terminating control transfer + pure straight-line delay slot).
+#[cold]
+#[inline(never)]
+fn advance_fused_pipeline_miss(
+    pipe: &mut RspPipeline,
+    memo: &mut PipeBlockMemo,
+    fast_timings: &[FastOpTiming; IMEM_WORDS],
+    idx: usize,
+    run_len: usize,
+    pc: u32,
+    taken: bool,
+    key: u32,
+) {
+    let entry = pipe.snapshot_relative();
+    let start_cycles = pipe.cycles();
+    if run_len > 0 {
+        pipe.issue_fast_slice(&fast_timings[idx..idx + run_len], pc);
+    }
+    let branch_idx = idx + run_len;
+    let branch_pc = canonical_rsp_pc(pc.wrapping_add((run_len as u32) * 4));
+    let delay_idx = (branch_idx + 1) & (IMEM_WORDS - 1);
+    let delay_pc = next_pc(branch_pc);
+    pipe.issue_fast_resolving_previous(&fast_timings[branch_idx], branch_pc, Slot::Sequential);
+    pipe.issue_fast_resolving_previous(&fast_timings[delay_idx], delay_pc, Slot::Delay { taken });
+    let delta = pipe.cycles() - start_cycles;
+    let end = pipe.snapshot_relative();
+    memo.record(key, entry, delta, end);
+}
+
+/// Cold miss path for a memoized non-fused straight-line run.
+#[cold]
+#[inline(never)]
+fn advance_straight_pipeline_miss(
+    pipe: &mut RspPipeline,
+    memo: &mut PipeBlockMemo,
+    fast_timings: &[FastOpTiming; IMEM_WORDS],
+    idx: usize,
+    run_len: usize,
+    pc: u32,
+    key: u32,
+) {
+    let entry = pipe.snapshot_relative();
+    let start_cycles = pipe.cycles();
+    pipe.issue_fast_slice(&fast_timings[idx..idx + run_len], pc);
+    let delta = pipe.cycles() - start_cycles;
+    let end = pipe.snapshot_relative();
+    memo.record(key, entry, delta, end);
+}
+
+/// Execute a contiguous slice of straight-line instructions whose pipeline
+/// accounting has already been applied (either via `PipeBlockMemo`,
+/// `issue_fast_slice`, or `try_apply_suffix`). Kept as a single outlined helper
+/// so `run_cached_imem_fast_inner` stays compact in L1I and never hoists cold
+/// TLS lookups into the hot path.
+#[inline(never)]
+fn run_straight_no_pipeline(machine: &mut RspMachine<'_>, instrs: &[FastInstr]) {
+    for &instr in instrs {
+        exec_fast_straight_op(machine, instr);
+    }
+}
+
+/// Fast path for [`run_cached_imem`] and [`CachedImemProgram::run_checkpointed_slice`]
+/// over a full 4 KiB IMEM bank when execution tracing is inactive: fuses
+/// straight-line runs and basic blocks with O(1) exact memoized pipeline
+/// transitions, eliminates per-branch checkpoint exits, and hoists one-shot
+/// resume/trace checks.
+fn run_cached_imem_fast_inner<const CHECKPOINTS: bool>(
+    program: &CachedImemProgram,
     pc: u32,
     machine: &mut RspMachine<'_>,
     step_budget: u64,
-) -> InterpreterResult {
+    ran: u64,
+) -> (InterpreterResult, CheckpointStop) {
     assert!(step_budget > 0, "RSP interpreter budget must be nonzero");
+
+    let fast_instrs = program.fast_instrs.as_ref();
+    let fast_timings = program.fast_timings.as_ref();
+    let ops = program.ops.as_ref();
+    let straight_lens = if CHECKPOINTS {
+        program.straight_ckpt.as_ref()
+    } else {
+        program.straight_plain.as_ref()
+    };
+    let fused_blocks = if CHECKPOINTS {
+        program.fused_ckpt.as_ref()
+    } else {
+        program.fused_plain.as_ref()
+    };
 
     let mut pc = if machine.ctx.resume_address != 0 {
         let resume = canonical_rsp_pc(machine.ctx.resume_address);
@@ -289,6 +1185,10 @@ fn run_cached_imem_fast(
     let step_base = machine.ctx.steps;
     let cycle_base = machine.pipeline.cycles();
     let mut steps = 0u64;
+    // Conservatively assume a prior slice could have left a pending CP0
+    // signal/release event; cleared after the first instruction issues and
+    // only re-armed by MTC0.
+    let mut maybe_pending_event = true;
 
     if std::mem::take(&mut machine.ctx.resume_delay) {
         let idx = ((pc as usize) >> 2) & (IMEM_WORDS - 1);
@@ -297,85 +1197,303 @@ fn run_cached_imem_fast(
         let step = RspDpEndStep::new(step_base.saturating_add(1));
         let (delay_instr, ref delay_timing) = ops[idx];
         let reason = run_delay(machine, Some((delay_instr, delay_timing)), pc, target, step);
-        machine.ctx.steps = machine.ctx.steps.saturating_add(steps);
-        return InterpreterResult {
-            reason: reason.unwrap_or(RspExitReason::StepLimit),
-            pc: target,
-            steps,
-            rsp_cycles: machine.pipeline.cycles() - cycle_base,
-        };
+        if !CHECKPOINTS || reason.is_some() {
+            machine.ctx.steps = machine.ctx.steps.saturating_add(steps);
+            return (
+                InterpreterResult {
+                    reason: reason.unwrap_or(RspExitReason::StepLimit),
+                    pc: target,
+                    steps,
+                    rsp_cycles: machine.pipeline.cycles() - cycle_base,
+                },
+                CheckpointStop::None,
+            );
+        }
+        pc = target;
+        // Delay slot may have been an MTC0 that re-armed a pending event.
+        maybe_pending_event = matches!(delay_instr, Instr::Mtc0 { .. });
     }
 
     let rcp_trace = fn64_runtime::rcp_trace::active();
     let single_step_budget = step_budget == 1;
+    let mut pipe_memo = PipeBlockMemo::new();
 
     loop {
         if steps == step_budget {
             machine.ctx.steps = machine.ctx.steps.saturating_add(steps);
-            return InterpreterResult {
-                reason: RspExitReason::StepLimit,
-                pc,
-                steps,
-                rsp_cycles: machine.pipeline.cycles() - cycle_base,
-            };
+            return (
+                InterpreterResult {
+                    reason: RspExitReason::StepLimit,
+                    pc,
+                    steps,
+                    rsp_cycles: machine.pipeline.cycles() - cycle_base,
+                },
+                CheckpointStop::None,
+            );
         }
         let idx = ((pc as usize) >> 2) & (IMEM_WORDS - 1);
+        let remaining = step_budget - steps;
+
+        // Fused basic-block fast path: executes `run_len` straight-line ops,
+        // evaluates the terminating branch/jump, runs its pure straight-line
+        // delay slot, and advances `RspPipeline` in O(1) via `PipeBlockMemo`.
+        let fused = usize::from(fused_blocks[idx]);
+        if fused != 0
+            && !maybe_pending_event
+            && !rcp_trace
+            && !single_step_budget
+            && remaining >= fused as u64
+        {
+            let run_len = fused - 1;
+            if run_len > 0 {
+                run_straight_no_pipeline(machine, &fast_instrs[idx..idx + run_len]);
+            }
+            let branch_idx = idx + run_len;
+            let branch_pc = canonical_rsp_pc(pc.wrapping_add((run_len as u32) * 4));
+            let fallthrough = canonical_rsp_pc(branch_pc.wrapping_add(8));
+            let resume = match fast_instrs[branch_idx] {
+                FastInstr::Beq { rs, rt, target } => {
+                    if machine.reg(rs & 31) == machine.reg(rt & 31) {
+                        u32::from(target)
+                    } else {
+                        fallthrough
+                    }
+                }
+                FastInstr::Bne { rs, rt, target } => {
+                    if machine.reg(rs & 31) != machine.reg(rt & 31) {
+                        u32::from(target)
+                    } else {
+                        fallthrough
+                    }
+                }
+                FastInstr::BranchZ {
+                    op,
+                    rs,
+                    target,
+                    link,
+                } => {
+                    let value = machine.reg(rs & 31) as i32;
+                    let cond = match op {
+                        BranchZOp::Blez => value <= 0,
+                        BranchZOp::Bgtz => value > 0,
+                        BranchZOp::Bltz => value < 0,
+                        BranchZOp::Bgez => value >= 0,
+                    };
+                    if let Some(ret) = link {
+                        machine.set_reg(31, u32::from(ret));
+                    }
+                    if cond {
+                        u32::from(target)
+                    } else {
+                        fallthrough
+                    }
+                }
+                FastInstr::Jump { target } => u32::from(target),
+                FastInstr::Jal { target, ret } => {
+                    machine.set_reg(31, u32::from(ret));
+                    u32::from(target)
+                }
+                FastInstr::Jr { rs } => canonical_rsp_pc(machine.reg(rs & 31)),
+                FastInstr::Jalr { rd, rs, ret } => {
+                    let target = canonical_rsp_pc(machine.reg(rs & 31));
+                    machine.set_reg(rd & 31, u32::from(ret));
+                    target
+                }
+                _ => unreachable!("fused block must end in a control transfer"),
+            };
+            let delay_idx = (branch_idx + 1) & (IMEM_WORDS - 1);
+            let delay_instr = fast_instrs[delay_idx];
+            if !matches!(delay_instr, FastInstr::Nop) {
+                exec_fast_straight_op(machine, delay_instr);
+            }
+            let taken = resume != fallthrough;
+            let key = ((idx as u32) << 1) | u32::from(taken);
+            if !pipe_memo.lookup_and_apply(key, &mut machine.pipeline) {
+                advance_fused_pipeline_miss(
+                    &mut machine.pipeline,
+                    &mut pipe_memo,
+                    fast_timings,
+                    idx,
+                    run_len,
+                    pc,
+                    taken,
+                    key,
+                );
+            }
+            steps += fused as u64;
+            pc = resume;
+            continue;
+        }
+
+        // Non-fused straight-line run (e.g. budget tail, or ending in MTC0 /
+        // BREAK / SP_STATUS checkpoint): memoize full runs in O(1), or issue
+        // the exact remaining slice on a budget cut.
+        let straight_full = usize::from(straight_lens[idx]);
+        if straight_full >= 2 && !maybe_pending_event && !rcp_trace {
+            let run_len = (straight_full as u64).min(remaining) as usize;
+            if run_len == straight_full {
+                let key = 0x10000 | (idx as u32);
+                if !pipe_memo.lookup_and_apply(key, &mut machine.pipeline) {
+                    advance_straight_pipeline_miss(
+                        &mut machine.pipeline,
+                        &mut pipe_memo,
+                        fast_timings,
+                        idx,
+                        run_len,
+                        pc,
+                        key,
+                    );
+                }
+            } else {
+                machine
+                    .pipeline
+                    .issue_fast_slice(&fast_timings[idx..idx + run_len], pc);
+            }
+            run_straight_no_pipeline(machine, &fast_instrs[idx..idx + run_len]);
+            steps += run_len as u64;
+            pc = canonical_rsp_pc(pc.wrapping_add((run_len as u32) * 4));
+            continue;
+        }
+
+        let instr = fast_instrs[idx];
+        if CHECKPOINTS {
+            match instr {
+                FastInstr::Mfc0CheckpointExit { .. } if ran + steps != 0 => {
+                    machine.ctx.steps = machine.ctx.steps.saturating_add(steps);
+                    return (
+                        InterpreterResult {
+                            reason: RspExitReason::StepLimit,
+                            pc,
+                            steps,
+                            rsp_cycles: machine.pipeline.cycles() - cycle_base,
+                        },
+                        CheckpointStop::Exit,
+                    );
+                }
+                FastInstr::Mfc0CheckpointPoll { .. } => {
+                    machine.ctx.steps = machine.ctx.steps.saturating_add(steps);
+                    return (
+                        InterpreterResult {
+                            reason: RspExitReason::StepLimit,
+                            pc,
+                            steps,
+                            rsp_cycles: machine.pipeline.cycles() - cycle_base,
+                        },
+                        CheckpointStop::Poll,
+                    );
+                }
+                _ => {}
+            }
+        }
+
         steps += 1;
-        let (instr, ref timing) = ops[idx];
-        machine.issue_instruction(timing, pc, Slot::Sequential);
+        if maybe_pending_event {
+            machine.issue_instruction(&ops[idx].1, pc, Slot::Sequential);
+            maybe_pending_event = false;
+        } else {
+            machine
+                .pipeline
+                .issue_fast_resolving_previous(&fast_timings[idx], pc, Slot::Sequential);
+        }
+
+        // Compute control-transfer target in one place so `run_fast_delay`
+        // (and its straight-line dispatch table) is only emitted once.
+        let mut control_resume: Option<u32> = None;
         let reason = match instr {
-            Instr::Break => {
+            FastInstr::Beq { rs, rt, target } => {
+                let taken = machine.reg(rs & 31) == machine.reg(rt & 31);
+                let resume = if taken {
+                    u32::from(target)
+                } else {
+                    canonical_rsp_pc(pc.wrapping_add(8))
+                };
+                if rcp_trace {
+                    fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::Branch {
+                        pc,
+                        taken,
+                        resume,
+                        cycle: machine.pipeline.cycles(),
+                    });
+                }
+                control_resume = Some(resume);
+                None
+            }
+            FastInstr::Bne { rs, rt, target } => {
+                let taken = machine.reg(rs & 31) != machine.reg(rt & 31);
+                let resume = if taken {
+                    u32::from(target)
+                } else {
+                    canonical_rsp_pc(pc.wrapping_add(8))
+                };
+                if rcp_trace {
+                    fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::Branch {
+                        pc,
+                        taken,
+                        resume,
+                        cycle: machine.pipeline.cycles(),
+                    });
+                }
+                control_resume = Some(resume);
+                None
+            }
+            FastInstr::BranchZ {
+                op,
+                rs,
+                target,
+                link,
+            } => {
+                let value = machine.reg(rs & 31) as i32;
+                let taken = match op {
+                    BranchZOp::Blez => value <= 0,
+                    BranchZOp::Bgtz => value > 0,
+                    BranchZOp::Bltz => value < 0,
+                    BranchZOp::Bgez => value >= 0,
+                };
+                if let Some(ret) = link {
+                    machine.set_reg(31, u32::from(ret));
+                }
+                let resume = if taken {
+                    u32::from(target)
+                } else {
+                    canonical_rsp_pc(pc.wrapping_add(8))
+                };
+                if rcp_trace {
+                    fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::Branch {
+                        pc,
+                        taken,
+                        resume,
+                        cycle: machine.pipeline.cycles(),
+                    });
+                }
+                control_resume = Some(resume);
+                None
+            }
+            FastInstr::Jump { target } => {
+                control_resume = Some(u32::from(target));
+                None
+            }
+            FastInstr::Jal { target, ret } => {
+                machine.set_reg(31, u32::from(ret));
+                control_resume = Some(u32::from(target));
+                None
+            }
+            FastInstr::Jr { rs } => {
+                control_resume = Some(canonical_rsp_pc(machine.reg(rs & 31)));
+                None
+            }
+            FastInstr::Jalr { rd, rs, ret } => {
+                let resume = canonical_rsp_pc(machine.reg(rs & 31));
+                machine.set_reg(rd & 31, u32::from(ret));
+                control_resume = Some(resume);
+                None
+            }
+            FastInstr::Break => {
                 machine.break_rsp();
                 pc = next_pc(pc);
                 Some(RspExitReason::Broke)
             }
-            Instr::Nop => {
-                pc = next_pc(pc);
-                None
-            }
-            Instr::Lui { rt, imm } => {
-                machine.set_reg(rt, (imm as u32) << 16);
-                pc = next_pc(pc);
-                None
-            }
-            Instr::AluImm { op, rt, rs, imm } => {
-                exec_alu_imm(machine, op, rt, rs, imm);
-                pc = next_pc(pc);
-                None
-            }
-            Instr::AluReg { op, rd, rs, rt } => {
-                exec_alu_reg(machine, op, rd, rs, rt);
-                pc = next_pc(pc);
-                None
-            }
-            Instr::Shift { op, rd, rt, sa } => {
-                exec_shift(machine, op, rd, rt, sa as u32, None);
-                pc = next_pc(pc);
-                None
-            }
-            Instr::ShiftVar { op, rd, rt, rs } => {
-                exec_shift(machine, op, rd, rt, 0, Some(rs));
-                pc = next_pc(pc);
-                None
-            }
-            Instr::Load { op, rt, base, off } => {
-                exec_load(machine, op, rt, base, off);
-                pc = next_pc(pc);
-                None
-            }
-            Instr::Store { op, rt, base, off } => {
-                exec_store(machine, op, rt, base, off);
-                pc = next_pc(pc);
-                None
-            }
-            Instr::Mfc0 { rt, cop0 } => {
-                let value = machine.read_cp0(cop0);
-                machine.set_reg(rt, value);
-                pc = next_pc(pc);
-                None
-            }
-            Instr::Mtc0 { rt, cop0 } => {
-                let value = machine.reg(rt);
+            FastInstr::Mtc0 { rt, cop0 } => {
+                let value = machine.reg(rt & 31);
                 if cop0 == 4 {
                     machine.record_signal_write(value);
                 }
@@ -384,6 +1502,7 @@ fn run_cached_imem_fast(
                     value,
                     RspDpEndStep::new(step_base.saturating_add(steps)),
                 );
+                maybe_pending_event = true;
                 if waits_for_host(reason) {
                     machine.ctx.resume_address = next_pc(pc);
                 } else {
@@ -391,272 +1510,51 @@ fn run_cached_imem_fast(
                 }
                 reason
             }
-            Instr::Mfc2 { rt, vs, elem } => {
-                let value = machine.mfc2(vs, elem);
-                machine.set_reg(rt, value);
+            FastInstr::Unknown { word } => Some(trap_unknown(pc, word)),
+            other => {
+                exec_fast_straight_op(machine, other);
                 pc = next_pc(pc);
                 None
             }
-            Instr::Mtc2 { rt, vs, elem } => {
-                let value = machine.reg(rt);
-                machine.mtc2(vs, elem, value);
-                pc = next_pc(pc);
+        };
+
+        let reason = if let Some(resume) = control_resume {
+            let delay_pc = next_pc(pc);
+            if single_step_budget
+                && machine.sp_status() & fn64_runtime::SP_STATUS_SINGLE_STEP != 0
+            {
+                machine.ctx.jump_target = resume;
+                machine.ctx.resume_delay = true;
+                pc = delay_pc;
                 None
+            } else {
+                let delay_idx = (idx + 1) & (IMEM_WORDS - 1);
+                pc = resume;
+                run_fast_delay(
+                    machine,
+                    fast_instrs[delay_idx],
+                    &fast_timings[delay_idx],
+                    delay_pc,
+                    resume,
+                    RspDpEndStep::new(step_base.saturating_add(steps)),
+                    &mut maybe_pending_event,
+                )
             }
-            Instr::Cfc2 { rt, cd } => {
-                let value = machine.cfc2(cd);
-                machine.set_reg(rt, value);
-                pc = next_pc(pc);
-                None
-            }
-            Instr::Ctc2 { rt, cd } => {
-                let value = machine.reg(rt);
-                machine.ctc2(cd, value);
-                pc = next_pc(pc);
-                None
-            }
-            Instr::VLoad {
-                op,
-                vt,
-                elem,
-                base,
-                off,
-            } => {
-                let value = machine.reg(base);
-                machine.vload(op, vt, elem, value, off);
-                pc = next_pc(pc);
-                None
-            }
-            Instr::VStore {
-                op,
-                vt,
-                elem,
-                base,
-                off,
-            } => {
-                let value = machine.reg(base);
-                machine.vstore(op, vt, elem, value, off);
-                pc = next_pc(pc);
-                None
-            }
-            Instr::Vu {
-                op,
-                vd,
-                vs,
-                vt,
-                e,
-                de,
-            } => {
-                let invocation = OpInvocation {
-                    vd: vd as usize,
-                    vs: vs as usize,
-                    vt: vt as usize,
-                    e: e as usize,
-                    de: de as usize,
-                    vs_index: vs as usize,
-                };
-                match dispatch(machine.vu(), op, invocation) {
-                    OpStatus::Executed => {
-                        pc = next_pc(pc);
-                        None
-                    }
-                    OpStatus::Unimplemented(op) => Some(trap_unknown_vu(pc, op)),
-                }
-            }
-            Instr::Branch { op, rs, rt, target } => {
-                let taken = match op {
-                    BranchOp::Beq => machine.reg(rs) == machine.reg(rt),
-                    BranchOp::Bne => machine.reg(rs) != machine.reg(rt),
-                };
-                let resume = if taken {
-                    target as u32
-                } else {
-                    canonical_rsp_pc(pc.wrapping_add(8))
-                };
-                if rcp_trace {
-                    fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::Branch {
-                        pc,
-                        taken,
-                        resume,
-                        cycle: machine.pipeline.cycles(),
-                    });
-                }
-                let delay_pc = next_pc(pc);
-                if single_step_budget
-                    && machine.sp_status() & fn64_runtime::SP_STATUS_SINGLE_STEP != 0
-                {
-                    machine.ctx.jump_target = resume;
-                    machine.ctx.resume_delay = true;
-                    pc = delay_pc;
-                    None
-                } else {
-                    let delay_idx = (idx + 1) & (IMEM_WORDS - 1);
-                    let (delay_instr, ref delay_timing) = ops[delay_idx];
-                    pc = resume;
-                    run_delay(
-                        machine,
-                        Some((delay_instr, delay_timing)),
-                        delay_pc,
-                        resume,
-                        RspDpEndStep::new(step_base.saturating_add(steps)),
-                    )
-                }
-            }
-            Instr::BranchZ {
-                op,
-                rs,
-                target,
-                link,
-            } => {
-                let value = machine.reg(rs) as i32;
-                let taken = match op {
-                    BranchZOp::Blez => value <= 0,
-                    BranchZOp::Bgtz => value > 0,
-                    BranchZOp::Bltz => value < 0,
-                    BranchZOp::Bgez => value >= 0,
-                };
-                if let Some(ret) = link {
-                    machine.set_reg(31, ret as u32);
-                }
-                let resume = if taken {
-                    target as u32
-                } else {
-                    canonical_rsp_pc(pc.wrapping_add(8))
-                };
-                if rcp_trace {
-                    fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::Branch {
-                        pc,
-                        taken,
-                        resume,
-                        cycle: machine.pipeline.cycles(),
-                    });
-                }
-                let delay_pc = next_pc(pc);
-                if single_step_budget
-                    && machine.sp_status() & fn64_runtime::SP_STATUS_SINGLE_STEP != 0
-                {
-                    machine.ctx.jump_target = resume;
-                    machine.ctx.resume_delay = true;
-                    pc = delay_pc;
-                    None
-                } else {
-                    let delay_idx = (idx + 1) & (IMEM_WORDS - 1);
-                    let (delay_instr, ref delay_timing) = ops[delay_idx];
-                    pc = resume;
-                    run_delay(
-                        machine,
-                        Some((delay_instr, delay_timing)),
-                        delay_pc,
-                        resume,
-                        RspDpEndStep::new(step_base.saturating_add(steps)),
-                    )
-                }
-            }
-            Instr::Jump { target } => {
-                let resume = target as u32;
-                let delay_pc = next_pc(pc);
-                if single_step_budget
-                    && machine.sp_status() & fn64_runtime::SP_STATUS_SINGLE_STEP != 0
-                {
-                    machine.ctx.jump_target = resume;
-                    machine.ctx.resume_delay = true;
-                    pc = delay_pc;
-                    None
-                } else {
-                    let delay_idx = (idx + 1) & (IMEM_WORDS - 1);
-                    let (delay_instr, ref delay_timing) = ops[delay_idx];
-                    pc = resume;
-                    run_delay(
-                        machine,
-                        Some((delay_instr, delay_timing)),
-                        delay_pc,
-                        resume,
-                        RspDpEndStep::new(step_base.saturating_add(steps)),
-                    )
-                }
-            }
-            Instr::Jal { target, ret } => {
-                machine.set_reg(31, ret as u32);
-                let resume = target as u32;
-                let delay_pc = next_pc(pc);
-                if single_step_budget
-                    && machine.sp_status() & fn64_runtime::SP_STATUS_SINGLE_STEP != 0
-                {
-                    machine.ctx.jump_target = resume;
-                    machine.ctx.resume_delay = true;
-                    pc = delay_pc;
-                    None
-                } else {
-                    let delay_idx = (idx + 1) & (IMEM_WORDS - 1);
-                    let (delay_instr, ref delay_timing) = ops[delay_idx];
-                    pc = resume;
-                    run_delay(
-                        machine,
-                        Some((delay_instr, delay_timing)),
-                        delay_pc,
-                        resume,
-                        RspDpEndStep::new(step_base.saturating_add(steps)),
-                    )
-                }
-            }
-            Instr::Jr { rs } => {
-                let resume = canonical_rsp_pc(machine.reg(rs));
-                let delay_pc = next_pc(pc);
-                if single_step_budget
-                    && machine.sp_status() & fn64_runtime::SP_STATUS_SINGLE_STEP != 0
-                {
-                    machine.ctx.jump_target = resume;
-                    machine.ctx.resume_delay = true;
-                    pc = delay_pc;
-                    None
-                } else {
-                    let delay_idx = (idx + 1) & (IMEM_WORDS - 1);
-                    let (delay_instr, ref delay_timing) = ops[delay_idx];
-                    pc = resume;
-                    run_delay(
-                        machine,
-                        Some((delay_instr, delay_timing)),
-                        delay_pc,
-                        resume,
-                        RspDpEndStep::new(step_base.saturating_add(steps)),
-                    )
-                }
-            }
-            Instr::Jalr { rd, rs, ret } => {
-                let resume = canonical_rsp_pc(machine.reg(rs));
-                machine.set_reg(rd, ret as u32);
-                let delay_pc = next_pc(pc);
-                if single_step_budget
-                    && machine.sp_status() & fn64_runtime::SP_STATUS_SINGLE_STEP != 0
-                {
-                    machine.ctx.jump_target = resume;
-                    machine.ctx.resume_delay = true;
-                    pc = delay_pc;
-                    None
-                } else {
-                    let delay_idx = (idx + 1) & (IMEM_WORDS - 1);
-                    let (delay_instr, ref delay_timing) = ops[delay_idx];
-                    pc = resume;
-                    run_delay(
-                        machine,
-                        Some((delay_instr, delay_timing)),
-                        delay_pc,
-                        resume,
-                        RspDpEndStep::new(step_base.saturating_add(steps)),
-                    )
-                }
-            }
-            Instr::Unknown { word } => Some(trap_unknown(pc, word)),
+        } else {
+            reason
         };
 
         if let Some(reason) = reason {
             machine.ctx.steps = machine.ctx.steps.saturating_add(steps);
-            return InterpreterResult {
-                reason,
-                pc,
-                steps,
-                rsp_cycles: machine.pipeline.cycles() - cycle_base,
-            };
+            return (
+                InterpreterResult {
+                    reason,
+                    pc,
+                    steps,
+                    rsp_cycles: machine.pipeline.cycles() - cycle_base,
+                },
+                CheckpointStop::None,
+            );
         }
     }
 }
@@ -1214,33 +2112,39 @@ fn run_delay(
     }
 }
 
+#[inline(always)]
 fn exec_alu_imm(machine: &mut RspMachine<'_>, op: AluImmOp, rt: u8, rs: u8, imm: u16) {
     let signed = imm as i16 as i32 as u32;
+    let lhs = machine.reg(rs & 31);
     let value = match op {
-        AluImmOp::Addi | AluImmOp::Addiu => machine.reg(rs).wrapping_add(signed),
-        AluImmOp::Andi => machine.reg(rs) & imm as u32,
-        AluImmOp::Ori => machine.reg(rs) | imm as u32,
-        AluImmOp::Xori => machine.reg(rs) ^ imm as u32,
-        AluImmOp::Slti => ((machine.reg(rs) as i32) < imm as i16 as i32) as u32,
-        AluImmOp::Sltiu => (machine.reg(rs) < signed) as u32,
+        AluImmOp::Addi | AluImmOp::Addiu => lhs.wrapping_add(signed),
+        AluImmOp::Andi => lhs & imm as u32,
+        AluImmOp::Ori => lhs | imm as u32,
+        AluImmOp::Xori => lhs ^ imm as u32,
+        AluImmOp::Slti => ((lhs as i32) < imm as i16 as i32) as u32,
+        AluImmOp::Sltiu => (lhs < signed) as u32,
     };
-    machine.set_reg(rt, value);
+    machine.set_reg(rt & 31, value);
 }
 
+#[inline(always)]
 fn exec_alu_reg(machine: &mut RspMachine<'_>, op: AluRegOp, rd: u8, rs: u8, rt: u8) {
+    let lhs = machine.reg(rs & 31);
+    let rhs = machine.reg(rt & 31);
     let value = match op {
-        AluRegOp::Add | AluRegOp::Addu => machine.reg(rs).wrapping_add(machine.reg(rt)),
-        AluRegOp::Sub | AluRegOp::Subu => machine.reg(rs).wrapping_sub(machine.reg(rt)),
-        AluRegOp::And => machine.reg(rs) & machine.reg(rt),
-        AluRegOp::Or => machine.reg(rs) | machine.reg(rt),
-        AluRegOp::Xor => machine.reg(rs) ^ machine.reg(rt),
-        AluRegOp::Nor => !(machine.reg(rs) | machine.reg(rt)),
-        AluRegOp::Slt => ((machine.reg(rs) as i32) < (machine.reg(rt) as i32)) as u32,
-        AluRegOp::Sltu => (machine.reg(rs) < machine.reg(rt)) as u32,
+        AluRegOp::Add | AluRegOp::Addu => lhs.wrapping_add(rhs),
+        AluRegOp::Sub | AluRegOp::Subu => lhs.wrapping_sub(rhs),
+        AluRegOp::And => lhs & rhs,
+        AluRegOp::Or => lhs | rhs,
+        AluRegOp::Xor => lhs ^ rhs,
+        AluRegOp::Nor => !(lhs | rhs),
+        AluRegOp::Slt => ((lhs as i32) < (rhs as i32)) as u32,
+        AluRegOp::Sltu => (lhs < rhs) as u32,
     };
-    machine.set_reg(rd, value);
+    machine.set_reg(rd & 31, value);
 }
 
+#[inline(always)]
 fn exec_shift(
     machine: &mut RspMachine<'_>,
     op: ShiftOp,
@@ -1249,17 +2153,19 @@ fn exec_shift(
     immediate: u32,
     variable: Option<u8>,
 ) {
-    let amount = variable.map_or(immediate, |reg| machine.reg(reg) & 31);
+    let amount = variable.map_or(immediate, |reg| machine.reg(reg & 31) & 31);
+    let rhs = machine.reg(rt & 31);
     let value = match op {
-        ShiftOp::Sll => machine.reg(rt) << amount,
-        ShiftOp::Srl => machine.reg(rt) >> amount,
-        ShiftOp::Sra => ((machine.reg(rt) as i32) >> amount) as u32,
+        ShiftOp::Sll => rhs << amount,
+        ShiftOp::Srl => rhs >> amount,
+        ShiftOp::Sra => ((rhs as i32) >> amount) as u32,
     };
-    machine.set_reg(rd, value);
+    machine.set_reg(rd & 31, value);
 }
 
+#[inline(always)]
 fn exec_load(machine: &mut RspMachine<'_>, op: LoadOp, rt: u8, base: u8, off: i16) {
-    let addr = machine.reg(base).wrapping_add(off as i32 as u32);
+    let addr = machine.reg(base & 31).wrapping_add(off as i32 as u32);
     let value = match op {
         LoadOp::Lb => machine.load_b(addr),
         LoadOp::Lbu => machine.load_bu(addr),
@@ -1267,12 +2173,13 @@ fn exec_load(machine: &mut RspMachine<'_>, op: LoadOp, rt: u8, base: u8, off: i1
         LoadOp::Lhu => machine.load_hu(addr),
         LoadOp::Lw => machine.load_w(addr),
     };
-    machine.set_reg(rt, value);
+    machine.set_reg(rt & 31, value);
 }
 
+#[inline(always)]
 fn exec_store(machine: &mut RspMachine<'_>, op: StoreOp, rt: u8, base: u8, off: i16) {
-    let addr = machine.reg(base).wrapping_add(off as i32 as u32);
-    let value = machine.reg(rt);
+    let addr = machine.reg(base & 31).wrapping_add(off as i32 as u32);
+    let value = machine.reg(rt & 31);
     match op {
         StoreOp::Sb => machine.store_b(addr, value),
         StoreOp::Sh => machine.store_h(addr, value),
@@ -1670,5 +2577,318 @@ mod tests {
             cache.hits(),
             cache.misses(),
         );
+    }
+
+    fn assert_machines_bit_exact(a: &mut RspMachine<'_>, b: &mut RspMachine<'_>, ctx: &str) {
+        assert_eq!(a.ctx.r, b.ctx.r, "GPR mismatch: {ctx}");
+        assert_eq!(a.ctx.steps, b.ctx.steps, "ctx.steps mismatch: {ctx}");
+        assert_eq!(
+            a.ctx.resume_address, b.ctx.resume_address,
+            "resume_address mismatch: {ctx}"
+        );
+        assert_eq!(
+            a.ctx.resume_delay, b.ctx.resume_delay,
+            "resume_delay mismatch: {ctx}"
+        );
+        assert_eq!(
+            a.ctx.jump_target, b.ctx.jump_target,
+            "jump_target mismatch: {ctx}"
+        );
+        assert_eq!(
+            a.pipeline.cycles(),
+            b.pipeline.cycles(),
+            "pipeline cycles mismatch: {ctx}"
+        );
+        assert_eq!(
+            a.pipeline.snapshot_relative(),
+            b.pipeline.snapshot_relative(),
+            "pipeline relative state mismatch: {ctx}"
+        );
+        assert_eq!(a.vu().regs.r, b.vu().regs.r, "VU regs mismatch: {ctx}");
+        for lane in 0..8 {
+            assert_eq!(
+                (
+                    a.vu().acc.read_hi(lane),
+                    a.vu().acc.read_mid(lane),
+                    a.vu().acc.read_lo(lane),
+                ),
+                (
+                    b.vu().acc.read_hi(lane),
+                    b.vu().acc.read_mid(lane),
+                    b.vu().acc.read_lo(lane),
+                ),
+                "VU acc lane {lane} mismatch: {ctx}"
+            );
+        }
+        assert_eq!(
+            (
+                a.vu().flags.vco,
+                a.vu().flags.vcc,
+                a.vu().flags.vce,
+                a.vu().div_in,
+                a.vu().div_out,
+                a.vu().div_in_loaded,
+            ),
+            (
+                b.vu().flags.vco,
+                b.vu().flags.vcc,
+                b.vu().flags.vce,
+                b.vu().div_in,
+                b.vu().div_out,
+                b.vu().div_in_loaded,
+            ),
+            "VU flags/div mismatch: {ctx}"
+        );
+        assert_eq!(a.dmem.as_bytes(), b.dmem.as_bytes(), "DMEM mismatch: {ctx}");
+    }
+
+    fn seed_test_dmem(machine: &mut RspMachine<'_>) {
+        let mut bytes = [0u8; 4096];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37)) ^ (i >> 3) ^ 0x5A) as u8;
+        }
+        machine.dmem.as_bytes_mut().copy_from_slice(&bytes);
+    }
+
+    #[test]
+    fn cached_imem_matches_run_imem_across_wrapped_dmem_and_every_budget_cut() {
+        let mut words = vec![0u32; IMEM_WORDS];
+        let enc_vu = |op: u32, vd: u32, vs: u32, vt: u32, e: u32| {
+            (0x12 << 26) | (1 << 25) | ((e & 0xF) << 21) | (vt << 16) | (vs << 11) | (vd << 6) | op
+        };
+        let mut code: Vec<u32> = Vec::new();
+
+        // 0..: wrapped DMEM scalar + vector loads/stores around 0x0ffe..0x1002.
+        code.push((0x09 << 26) | (1 << 16) | 0x0ffe); // addiu r1, r0, 0x0ffe
+        code.push((0x09 << 26) | (2 << 16) | 6); // addiu r2, r0, 6 (loop count)
+        code.push((0x09 << 26) | (3 << 16) | 0x1234); // addiu r3, r0, 0x1234
+        code.push((0x2b << 26) | (1 << 21) | (3 << 16) | 0); // sw r3, 0(r1) -> wraps DMEM!
+        code.push((0x23 << 26) | (1 << 21) | (4 << 16) | 0); // lw r4, 0(r1) -> wraps DMEM!
+        code.push((0x32 << 26) | (1 << 21) | (1 << 16) | (4 << 11)); // lqv v1, 0(r1) -> wraps DMEM!
+        code.push((0x32 << 26) | (1 << 21) | (2 << 16) | (4 << 11) | 1); // lqv v2, 16(r1)
+        code.push((0x10 << 26) | (5 << 16) | (5 << 11)); // mfc0 r5, c5 (Mfc0Zero)
+        code.push((0x10 << 26) | (6 << 16) | (6 << 11)); // mfc0 r6, c6 (Mfc0Zero)
+        // Loop header (straight-line VU + scalar + non-NOP delay slot).
+        let loop_idx = code.len();
+        code.push(enc_vu(0x0f, 3, 1, 2, 0)); // vmadh v3, v1, v2
+        code.push(enc_vu(0x0d, 4, 3, 2, 9)); // vmadm v4, v3, v2[1]
+        code.push(enc_vu(0x15, 5, 4, 1, 5)); // vsubc v5, v4, v1[h1]
+        code.push(enc_vu(0x20, 6, 5, 3, 15)); // vlt v6, v5, v3[7]
+        code.push(enc_vu(0x26, 7, 6, 4, 2)); // vmrg v7, v6, v4[q0]
+        code.push(enc_vu(0x1d, 8, 0, 0, 8)); // vsar v8, hi
+        code.push((0x3a << 26) | (1 << 21) | (7 << 16) | (4 << 11)); // sqv v7, 0(r1) (wrapped!)
+        code.push((0x09 << 26) | (2 << 21) | (2 << 16) | u32::from((-1i16) as u16)); // addiu r2, r2, -1
+        let back_off = ((loop_idx as i32) - (code.len() as i32) - 1) as i16 as u16;
+        code.push((0x05 << 26) | (2 << 21) | u32::from(back_off)); // bne r2, r0, loop
+        code.push((0x09 << 26) | (1 << 21) | (1 << 16) | 3); // delay: addiu r1, r1, 3
+
+        // Degenerate jump whose target is pc + 8 (taken == false edge case).
+        let jump_pc = code.len();
+        code.push((0x02 << 26) | ((0x1000 + ((jump_pc + 2) * 4) as u32) >> 2)); // j pc+8
+        code.push((0x09 << 26) | (7 << 21) | (7 << 16) | 1); // delay: addiu r7, r7, 1
+
+        // MTC0 re-arming pending-event path + JAL/JR subroutine call.
+        code.push((0x10 << 26) | (0x04 << 21) | (0 << 16) | (4 << 11)); // mtc0 r0, c4 (SP_STATUS)
+        let sub_idx = code.len() + 6;
+        code.push((0x03 << 26) | ((0x1000 + (sub_idx * 4) as u32) >> 2)); // jal sub
+        code.push((0x09 << 26) | (8 << 21) | (8 << 16) | 5); // delay: addiu r8, r8, 5
+        // Jump to 0x1ff8 so branch at 0x1ffc wraps its delay slot to 0x1000.
+        code.push((0x02 << 26) | ((0x1000 + ((IMEM_WORDS - 2) * 4) as u32) >> 2)); // j 0x1ff8
+        code.push(0); // delay nop
+        code.push(0x0000_000d); // unreachable padding
+        code.push(0x0000_000d);
+        assert_eq!(code.len(), sub_idx);
+        code.push(enc_vu(0x30, 9, 0, 1, 8)); // vrcp v9[0], v1[0]
+        code.push(enc_vu(0x32, 9, 0, 1, 9)); // vrcph v9[0], v1[1]
+        code.push(enc_vu(0x31, 9, 0, 1, 10)); // vrcpl v9[0], v1[2]
+        code.push((31 << 21) | 0x08); // jr r31
+        code.push((0x09 << 26) | (9 << 21) | (9 << 16) | 11); // delay: addiu r9, r9, 11
+
+        // Tail at 0x1ff8..0x1ffc: branch at 0x1ffc wraps its delay slot to 0x1000,
+        // branching to `done_idx` where BREAK sits.
+        let done_idx = code.len();
+        code.push(0x0000_000d); // break
+        words[..code.len()].copy_from_slice(&code);
+        words[IMEM_WORDS - 2] = (0x09 << 26) | (10 << 16) | 42; // addiu r10, r0, 42
+        words[IMEM_WORDS - 1] = (0x02 << 26) | ((0x1000 + (done_idx * 4) as u32) >> 2); // j done
+
+        let imem = encode_imem_bytes(&words);
+        let program = CachedImemProgram::from_be_bytes(&imem);
+
+        // Reference full run via `run_imem`.
+        let mut rdram_ref = vec![0u8; 0x100];
+        let mut ref_machine = RspMachine::new(&mut rdram_ref);
+        seed_test_dmem(&mut ref_machine);
+        let ref_res = run_imem(&words, 0x1000, &mut ref_machine, 10_000);
+        assert_eq!(ref_res.reason, RspExitReason::Broke);
+
+        // Full-budget `run_cached_imem` must match bit-for-bit.
+        let mut rdram_fast = vec![0u8; 0x100];
+        let mut fast_machine = RspMachine::new(&mut rdram_fast);
+        seed_test_dmem(&mut fast_machine);
+        let fast_res = run_cached_imem(&program, 0x1000, &mut fast_machine, 10_000);
+        assert_eq!(fast_res, ref_res, "full-budget run_cached_imem result mismatch");
+        assert_machines_bit_exact(&mut fast_machine, &mut ref_machine, "full-budget");
+
+        // Exact suspend/resume parity at EVERY budget cut in 1..=25 (plus primes),
+        // comparing after every single chunk against `run_imem` at the exact same cut.
+        for budget in (1u64..=25).chain([31, 47, 64]) {
+            let mut rdram_a = vec![0u8; 0x100];
+            let mut rdram_b = vec![0u8; 0x100];
+            let mut m_ref = RspMachine::new(&mut rdram_a);
+            let mut m_fast = RspMachine::new(&mut rdram_b);
+            seed_test_dmem(&mut m_ref);
+            seed_test_dmem(&mut m_fast);
+            let mut pc_ref = 0x1000u32;
+            let mut pc_fast = 0x1000u32;
+            let mut total_steps = 0u64;
+            let mut total_cycles = 0u64;
+
+            for chunk in 0..500usize {
+                let r_ref = run_imem(&words, pc_ref, &mut m_ref, budget);
+                let r_fast = run_cached_imem(&program, pc_fast, &mut m_fast, budget);
+                assert_eq!(
+                    r_fast, r_ref,
+                    "budget={budget} chunk={chunk} result mismatch"
+                );
+                assert_machines_bit_exact(
+                    &mut m_fast,
+                    &mut m_ref,
+                    &format!("budget={budget} chunk={chunk}"),
+                );
+                total_steps += r_fast.steps;
+                total_cycles += r_fast.rsp_cycles;
+                pc_ref = r_ref.pc;
+                pc_fast = r_fast.pc;
+                if r_fast.reason != RspExitReason::StepLimit {
+                    assert_eq!(r_fast.reason, RspExitReason::Broke);
+                    assert_eq!(total_steps, ref_res.steps, "budget={budget} total steps");
+                    assert_eq!(total_cycles, ref_res.rsp_cycles, "budget={budget} total cycles");
+                    break;
+                }
+            }
+            assert_machines_bit_exact(
+                &mut m_fast,
+                &mut ref_machine,
+                &format!("budget={budget} final state"),
+            );
+        }
+
+        // Single-step mode (`SP_STATUS_SINGLE_STEP`) forces `resume_delay` across cuts.
+        let mut rdram_ss_ref = vec![0u8; 0x100];
+        let mut rdram_ss_fast = vec![0u8; 0x100];
+        let mut ss_ref = RspMachine::new(&mut rdram_ss_ref);
+        let mut ss_fast = RspMachine::new(&mut rdram_ss_fast);
+        seed_test_dmem(&mut ss_ref);
+        seed_test_dmem(&mut ss_fast);
+        ss_ref.set_sp_status_raw(fn64_runtime::SP_STATUS_SINGLE_STEP);
+        ss_fast.set_sp_status_raw(fn64_runtime::SP_STATUS_SINGLE_STEP);
+        let mut pc_a = 0x1000u32;
+        let mut pc_b = 0x1000u32;
+        for step in 0..500usize {
+            let ra = run_imem(&words, pc_a, &mut ss_ref, 1);
+            let rb = run_cached_imem(&program, pc_b, &mut ss_fast, 1);
+            assert_eq!(rb, ra, "single-step step={step} result mismatch");
+            assert_machines_bit_exact(
+                &mut ss_fast,
+                &mut ss_ref,
+                &format!("single-step step={step}"),
+            );
+            pc_a = ra.pc;
+            pc_b = rb.pc;
+            if rb.reason != RspExitReason::StepLimit {
+                assert_eq!(rb.reason, RspExitReason::Broke);
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn checkpointed_slice_stops_at_exit_and_poll_checkpoints_bit_exactly() {
+        // Program:
+        //   0: addiu r1, r0, 3
+        //   1: mfc0 r2, c4 (SP_STATUS)   <- Exit checkpoint (branches to BREAK on SIG0)
+        //   2: andi r2, r2, 0x80
+        //   3: bne  r2, r0, +3           -> word 7 (BREAK)
+        //   4: nop
+        //   5: j    8                    -> poll loop
+        //   6: nop                       (delay slot for j 8)
+        //   7: break
+        //   8: mfc0 r3, c4 (SP_STATUS)   <- Poll checkpoint (spins waiting for SIG1)
+        //   9: andi r3, r3, 0x100
+        //  10: beq  r3, r0, -3           -> word 8
+        //  11: nop
+        //  12: break
+        let mut words = vec![0u32; IMEM_WORDS];
+        words[0] = (0x09 << 26) | (1 << 16) | 3;
+        words[1] = (0x10 << 26) | (2 << 16) | (4 << 11);
+        words[2] = (0x0c << 26) | (2 << 21) | (2 << 16) | 0x80;
+        words[3] = (0x05 << 26) | (2 << 21) | 3;
+        words[4] = 0;
+        words[5] = (0x02 << 26) | ((0x1000 + 8 * 4) >> 2);
+        words[6] = 0;
+        words[7] = 0x0000_000d;
+        words[8] = (0x10 << 26) | (3 << 16) | (4 << 11);
+        words[9] = (0x0c << 26) | (3 << 21) | (3 << 16) | 0x100;
+        words[10] = (0x04 << 26) | (3 << 21) | u32::from((-3i16) as u16);
+        words[11] = 0;
+        words[12] = 0x0000_000d;
+
+        let imem = encode_imem_bytes(&words);
+        let program = CachedImemProgram::from_be_bytes(&imem);
+        assert!(program.has_status_checkpoints());
+
+        let mut rdram = vec![0u8; 0x100];
+        let mut machine = RspMachine::new(&mut rdram);
+
+        // First slice stops cleanly at Exit checkpoint (word 1, PC 0x1004) after 1 step.
+        let (r1, poll1) = program.run_checkpointed_slice(0x1000, &mut machine, 100, 0);
+        assert_eq!(r1.reason, RspExitReason::StepLimit);
+        assert_eq!(r1.pc, 0x1004);
+        assert_eq!(r1.steps, 1);
+        assert!(poll1.is_none());
+
+        // Re-entering at word 1 (ran == 0) advances past Exit checkpoint and detects Poll at word 8.
+        let (r2, poll2) = program.run_checkpointed_slice(r1.pc, &mut machine, 100, 0);
+        assert_eq!(r2.reason, RspExitReason::StepLimit);
+        assert!(poll2.is_some(), "expected Poll spin detection at word 8");
+
+        // Setting SIG1 releases the poll loop cleanly to BREAK.
+        machine.set_sp_status_raw(0x100);
+        let (r3, poll3) = program.run_checkpointed_slice(r2.pc, &mut machine, 100, 0);
+        assert_eq!(r3.reason, RspExitReason::Broke);
+        assert!(poll3.is_none());
+    }
+
+    #[test]
+    fn imem_cache_generation_hint_recompiles_on_same_generation_mutation() {
+        let mut words = vec![0u32; IMEM_WORDS];
+        words[0] = (0x09 << 26) | (1 << 16) | 7;
+        words[1] = 0x0000_000d;
+        let imem_a = encode_imem_bytes(&words);
+
+        let mut cache = ImemProgramCache::new();
+        let (p1, _) = cache.get_or_compile_with_generation(&imem_a, 42);
+        let (p2, _) = cache.get_or_compile_with_generation(&imem_a, 42);
+        assert!(std::sync::Arc::ptr_eq(&p1, &p2), "same bytes + gen must hit");
+        assert_eq!(cache.hits(), 1);
+        assert_eq!(cache.misses(), 1);
+
+        // Same bytes with bumped generation still hits and updates hint.
+        let (p3, _) = cache.get_or_compile_with_generation(&imem_a, 43);
+        assert!(std::sync::Arc::ptr_eq(&p1, &p3), "same bytes + new gen must hit");
+        assert_eq!(cache.hits(), 2);
+
+        // 1-byte mutation at the EXACT SAME generation 43 (save-state restore edge case)
+        // MUST NOT alias the stale program.
+        let mut imem_b = imem_a;
+        imem_b[3] ^= 0x01;
+        let (p4, _) = cache.get_or_compile_with_generation(&imem_b, 43);
+        assert!(
+            !std::sync::Arc::ptr_eq(&p1, &p4),
+            "same-generation byte mutation must recompile"
+        );
+        assert_eq!(cache.misses(), 2);
+        assert_eq!(p4.raw_bytes(), &imem_b);
     }
 }
