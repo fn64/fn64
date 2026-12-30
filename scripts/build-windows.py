@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the unlinked Windows preview with remapped Rust and native source paths."""
 
+from collections.abc import Callable
 import os
 from pathlib import Path
 import shlex
@@ -14,6 +15,23 @@ def short_path(path: str) -> str:
     """Use the same 8.3 spelling as aws-lc-sys's Windows manifest and output directories."""
     if os.name != "nt":
         return path
+    return _windows_short_path(path, _get_short_path)
+
+
+def _windows_short_path(path: str, resolve: Callable[[str], str]) -> str:
+    # Cargo may not have created target or its cache directories yet.
+    source = Path(path)
+    for ancestor in (source, *source.parents):
+        try:
+            ancestor.stat()
+            alias = resolve(path if ancestor == source else str(ancestor))
+        except FileNotFoundError:
+            continue
+        return os.path.join(alias, *source.relative_to(ancestor).parts)
+    return path
+
+
+def _get_short_path(path: str) -> str:
     import ctypes
     from ctypes import wintypes
 
@@ -25,7 +43,9 @@ def short_path(path: str) -> str:
         raise ctypes.WinError(ctypes.get_last_error())
     buffer = ctypes.create_unicode_buffer(size)
     written = get_short(path, buffer, size)
-    if not 0 < written < size:
+    if not written:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if written >= size:
         raise RuntimeError("GetShortPathNameW failed to fill the release path buffer")
     return buffer.value
 

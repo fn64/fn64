@@ -11,7 +11,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 spec = importlib.util.spec_from_file_location("package_windows", Path(__file__).with_name("package-windows.py"))
@@ -42,6 +42,59 @@ def synthetic_pe(dll: bytes = b"KERNEL32.dll", *, delayed: bool = False) -> byte
 
 
 class WindowsWorkflowTests(unittest.TestCase):
+    def test_short_path_keeps_missing_suffix(self):
+        build = pack.load_script("build-windows")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve() / "fixture directory"
+            root.mkdir()
+            alias = root.with_name("FIXTUR~1")
+            for suffix in ((), ("target",), ("a", "b")):
+                with self.subTest(suffix=suffix):
+                    path = str(root.joinpath(*suffix))
+                    resolve = Mock(return_value=str(alias))
+                    result = build._windows_short_path(path, resolve)
+                    resolve.assert_called_once_with(str(root))
+                    self.assertEqual(result, str(alias.joinpath(*suffix)))
+                    if os.name == "nt":
+                        actual = Path(build._get_short_path(str(root)))
+                        self.assertEqual(build.short_path(path), str(actual.joinpath(*suffix)))
+
+    def test_short_path_handles_missing_ancestor_but_reports_other_errors(self):
+        build = pack.load_script("build-windows")
+        path = str(pack.ROOT)
+        missing = Mock(side_effect=FileNotFoundError)
+        self.assertEqual(build._windows_short_path(path, missing), path)
+        with self.assertRaises(PermissionError):
+            build._windows_short_path(path, Mock(side_effect=PermissionError))
+
+    def test_release_maps_missing_build_directories(self):
+        build = pack.load_script("build-windows")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve() / "fixture checkout"
+            root.mkdir()
+            alias = root.with_name("FIXTUR~1")
+
+            def resolve(path: str) -> str:
+                Path(path).stat()
+                return str(alias) if path == str(root) else path
+
+            build.ROOT = root
+            build.short_path = lambda path: build._windows_short_path(path, resolve)
+            with patch.dict(os.environ, {
+                "CARGO_HOME": str(root / "cache" / "cargo"),
+                "RUSTUP_HOME": str(root / "cache" / "rustup"),
+            }):
+                env = build.release_environment()
+            rust = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
+            native = shlex.split(env["CFLAGS_x86_64_pc_windows_msvc"])
+            for suffix, dest in (
+                ("target", "/target"), ("cache/cargo", "/cargo"), ("cache/rustup", "/rustup"),
+            ):
+                self.assertFalse((root / suffix).exists())
+                for prefix in (root / suffix, alias / suffix):
+                    self.assertTrue(f"--remap-path-prefix={prefix}={dest}" in rust, "missing Rust map")
+                    self.assertTrue(f"/clang:-ffile-prefix-map={prefix}={dest}" in native, "missing native map")
+
     def test_release_maps_native_and_rust_sources_and_pdb(self):
         workflow = (pack.ROOT / ".github/workflows/release-windows.yml").read_text(encoding="utf-8")
         self.assertIn("run: python scripts/build-windows.py", workflow)
