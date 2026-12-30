@@ -3881,13 +3881,16 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
 
             // Reverse the run order too. A narrow final draw must survive
             // publication of the wider depth image staged by the first run.
+            // The narrow draw declares a DepthFramebuffer seed (8-wide view
+            // differs from the earlier 16-wide clear key) and a ColorFramebuffer
+            // seed for the new narrow color target.
             let (mut backend, mut session) = deferred_backend();
             let packet = split[..2].concat();
             publish_packet(
                 &mut backend,
                 &mut session,
                 packet,
-                &[vec![0; TARGET_BYTES / 2]],
+                &[vec![0; TARGET_BYTES / 2], vec![0; TARGET_BYTES / 2]],
             )
             .unwrap();
             let registry = backend.color_targets().unwrap();

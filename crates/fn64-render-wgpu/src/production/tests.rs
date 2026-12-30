@@ -436,9 +436,10 @@ fn plan_with_deterministic_reads(
 /// seed and is recorded in `docs/rt64/RT64-FILL-PARTIAL-SEED.md`.
 ///
 /// What it asserts instead is the fact the callers actually depend on:
-/// no read of a TEXTURE buffer. A seed read names
-/// `RdramResource::ColorFramebuffer`, so the two remain separable by
-/// resource even though the purpose no longer separates them.
+/// no read of a TEXTURE buffer. Framebuffer seed reads name
+/// `RdramResource::ColorFramebuffer` or `RdramResource::DepthFramebuffer`,
+/// so texture loads remain separable by resource even though the purpose
+/// no longer separates them.
 fn plan_with_no_reads(
     backend: &mut WgpuBackend,
     session: &RawDpcAbiSession,
@@ -449,12 +450,12 @@ fn plan_with_no_reads(
         .plan_raw_dpc(request)
         .expect("fixture plans cleanly");
     assert!(
-        planned
-            .guest_read_plan()
-            .reads()
-            .iter()
-            .all(|read| read.resource() == fn64_render_ir::RdramResource::ColorFramebuffer),
-        "this fixture must declare no TMEM-load source reads; only colour-image seeds"
+        planned.guest_read_plan().reads().iter().all(|read| matches!(
+            read.resource(),
+            fn64_render_ir::RdramResource::ColorFramebuffer
+                | fn64_render_ir::RdramResource::DepthFramebuffer
+        )),
+        "this fixture must declare no TMEM-load source reads; only framebuffer seeds"
     );
     planned
 }
