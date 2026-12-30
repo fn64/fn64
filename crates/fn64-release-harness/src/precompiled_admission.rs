@@ -5,10 +5,10 @@ use sha2::{Digest, Sha256};
 /// hot path.
 ///
 /// The expected digest remains the admitted image identity reported by an
-/// [`AotMiss`]. Direct word comparison is equivalent for the normal case;
-/// only a mismatch pays to materialize and hash the live bytes. This is
-/// intended for tiny, frequently entered vector images where SHA-256 setup
-/// dominates the actual comparison.
+/// [`AotMiss`]. Only a mismatch materializes and hashes the live bytes.
+/// The miss also identifies the first differing byte in guest address order.
+/// This is intended for tiny, frequently entered vector images where SHA-256
+/// setup dominates the actual comparison.
 pub fn verify_precompiled_words(
     expected_bank: BankId,
     va_start: GuestPc,
@@ -34,7 +34,8 @@ pub fn verify_precompiled_words(
             .checked_add(offset)
             .expect("precompiled word image range overflow");
         let address = 0xffff_ffff_0000_0000u64 | u64::from(pc);
-        if mem.load_w(address) as u32 != expected_word {
+        let difference = mem.load_w(address) as u32 ^ expected_word;
+        if difference != 0 {
             let bytes = (0..byte_len)
                 .map(|byte_offset| {
                     mem.load_bu(
@@ -54,10 +55,8 @@ pub fn verify_precompiled_words(
                 byte_len,
                 expected_sha256,
                 actual_sha256: Sha256::digest(bytes).into(),
-                // This seam walks the EXPECTED words, so unlike the digest-only
-                // callers it knows exactly which word first diverged. `offset`
-                // is that word's byte offset from `va_start`.
-                first_diff_offset: Some(offset),
+                // Guest words are big-endian, so the first byte is the high byte.
+                first_diff_offset: Some(offset + difference.leading_zeros() / 8),
             });
         }
     }
@@ -81,21 +80,35 @@ mod tests {
         .into();
         let mut storage = vec![0u8; 0x200];
         let mut mem = Rdram::new(&mut storage);
-        for (index, word) in words.iter().copied().enumerate() {
-            mem.store_w(0xffff_ffff_8000_0180 + index as u64 * 4, word);
-        }
         let bank = BankId::new(0x4321);
         let start = GuestPc::new(0x8000_0180);
+        let base = 0xffff_ffff_0000_0000 | u64::from(start.get());
+        for (index, word) in words.iter().copied().enumerate() {
+            mem.store_w(base + index as u64 * 4, word);
+        }
         assert_eq!(
             verify_precompiled_words(bank, start, &words, expected, &mem),
             Ok(())
         );
 
-        mem.store_w(0xffff_ffff_8000_0188, 0x0340_0009);
-        let word_miss = verify_precompiled_words(bank, start, &words, expected, &mem)
-            .expect_err("changed vector word must fail closed");
-        let image_miss = verify_precompiled_image(bank, start, 16, expected, &mem)
-            .expect_err("the full-image gate must see the same changed bytes");
-        assert_eq!(word_miss, image_miss);
+        let byte_len = size_of_val(&words) as u32;
+        for offset in 0..byte_len {
+            let address = base + u64::from(offset);
+            let original = u32::from(mem.load_bu(address));
+            mem.store_b(address, original ^ 1);
+            let word_miss = verify_precompiled_words(bank, start, &words, expected, &mem)
+                .expect_err("changed vector word must fail closed");
+            let image_miss = verify_precompiled_image(bank, start, byte_len, expected, &mem)
+                .expect_err("the full-image gate must see the same changed bytes");
+            assert_eq!(image_miss.first_diff_offset, None);
+            assert_eq!(
+                word_miss,
+                AotMiss {
+                    first_diff_offset: Some(offset),
+                    ..image_miss
+                }
+            );
+            mem.store_b(address, original);
+        }
     }
 }

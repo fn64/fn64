@@ -409,16 +409,6 @@
                 "windows-latest"
               ],
               "issue": 282
-            },
-            {
-              "os": [
-                "ubuntu-latest",
-                "local"
-              ],
-              "issue": 290,
-              "tests": [
-                "precompiled_admission::tests::word_admission_matches_full_image_miss_evidence"
-              ]
             }
           ]
         },
@@ -440,16 +430,6 @@
                 "windows-latest"
               ],
               "issue": 282
-            },
-            {
-              "os": [
-                "ubuntu-latest",
-                "local"
-              ],
-              "issue": 290,
-              "tests": [
-                "precompiled_admission::tests::word_admission_matches_full_image_miss_evidence"
-              ]
             }
           ]
         },
@@ -509,17 +489,6 @@
                 "windows-latest"
               ],
               "issue": 282
-            },
-            {
-              "os": [
-                "ubuntu-latest",
-                "local"
-              ],
-              "issue": 288,
-              "tests": [
-                "transform_invocation::tests::exact_stored_deflate_payload_copy_binds_receipt_and_transcript",
-                "transform_invocation::tests::ordered_sequence_binds_shared_pointer_evolution_and_aggregate_output"
-              ]
             }
           ]
         }

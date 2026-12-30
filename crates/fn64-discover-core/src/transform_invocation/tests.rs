@@ -2,6 +2,7 @@
     use crate::facts::{MaterializationEvaluatorV1, MaterializedImageSourceV1, RomAddressSpace};
     use crate::materialized_image::evaluate_materialized_image_v1;
     use crate::normalize;
+    use fn64_cpu_runtime::{BlockKey64, PhysicalWordAddr};
 
     const CODE_PA: u32 = 0x1000;
     const CODE_VA: u32 = 0x8000_1000;
@@ -10,6 +11,42 @@
     const OUTPUT_PA: u32 = 0x3000;
     const OUTPUT_VA: u32 = 0x8000_3000;
     const RETURN_PC: u32 = 0xffff_fffc;
+
+    // The linked source digest covers the entire runtime and seeds every unit.
+    // Check those bindings before rekeying a copy for the stable transcript digest.
+    fn bind_fixture_runtime<'a>(
+        source: &mut String,
+        dev_interpreter: &mut bool,
+        units: impl Iterator<Item = &'a mut TransformUnitTranscriptV1>,
+    ) {
+        const FIXTURE_SOURCE: [u8; 32] = [0x5a; 32];
+        let linked = dynamic_mapped_execution_build_receipt_v1();
+        assert_eq!(*source, hex(&linked.source_sha256()));
+        assert_eq!(*dev_interpreter, linked.general_dev_interpreter());
+        *source = hex(&FIXTURE_SOURCE);
+        *dev_interpreter = false;
+        for unit in units {
+            assert_eq!(unit.instruction_physical_addresses.len(), unit.words.len());
+            let words: Vec<_> = unit
+                .instruction_physical_addresses
+                .iter()
+                .zip(&unit.words)
+                .map(|(&pa, &word)| (PhysicalWordAddr::try_new(pa).unwrap(), word))
+                .collect();
+            let identity = |source: &[u8; 32]| {
+                let key = BlockKey64::from_words(source, &words);
+                hex(&key.into_unit_identity().bytes())
+            };
+            assert_eq!(unit.identity_sha256, identity(&linked.source_sha256()));
+            unit.identity_sha256 = identity(&FIXTURE_SOURCE);
+        }
+    }
+
+    fn certificate_digest(domain: &[u8], certificate: &impl Serialize) -> String {
+        let mut bytes = domain.to_vec();
+        serde_json::to_writer(&mut bytes, certificate).unwrap();
+        sha256(&bytes)
+    }
 
     fn i(op: u32, rs: u8, rt: u8, imm: i16) -> u32 {
         (op << 26) | (u32::from(rs) << 21) | (u32::from(rt) << 16) | u32::from(imm as u16)
@@ -159,7 +196,20 @@
             .any(|event| matches!(event, TransformMemoryEventV1::Write { .. })));
         assert_eq!(
             transform_invocation_certificate_sha256_v1(result.certificate()),
-            "826e55db18f6a3f8f9f6bdaee8aa4b275efea75429e58009521c379485847cad"
+            certificate_digest(
+                b"fn64.transform-invocation-certificate.identity.v1\0",
+                result.certificate(),
+            )
+        );
+        let mut golden = result.certificate().clone();
+        bind_fixture_runtime(
+            &mut golden.dynamic_semantics_sha256,
+            &mut golden.dynamic_semantics_general_dev_interpreter,
+            golden.units.iter_mut(),
+        );
+        assert_eq!(
+            transform_invocation_certificate_sha256_v1(&golden),
+            "48cd783a2801f1bd6e0dc9404a97c067ceb365fd44d57789b4a381f039c3c65a"
         );
         let repeated = certify_transform_wrapper_invocation_v1(
             &rom,
@@ -430,7 +480,20 @@
         );
         assert_eq!(
             transform_invocation_sequence_certificate_sha256_v1(result.certificate()),
-            "3171969d740169ce789ec740b75d6dddb60eb47ace6fc6a1fbfc711f5e6679a1"
+            certificate_digest(
+                b"fn64.transform-invocation-sequence-certificate.identity.v1\0",
+                result.certificate(),
+            )
+        );
+        let mut golden = result.certificate().clone();
+        bind_fixture_runtime(
+            &mut golden.dynamic_semantics_sha256,
+            &mut golden.dynamic_semantics_general_dev_interpreter,
+            golden.steps.iter_mut().flat_map(|step| &mut step.units),
+        );
+        assert_eq!(
+            transform_invocation_sequence_certificate_sha256_v1(&golden),
+            "27d061ff146575db76f8de5c70d7ac27c985b51a0cf1331a02a01dc4fd36c6b7"
         );
         let repeated = certify_transform_invocation_sequence_v1(
             &rom,
