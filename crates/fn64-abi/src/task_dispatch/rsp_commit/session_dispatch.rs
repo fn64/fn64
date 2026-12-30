@@ -779,6 +779,22 @@ pub(crate) fn sync_and_always_invalidate_gpu_rdram_range(
             let _ = sync_gpu_resident_range_if_overlapping(real, range);
         }
     }
+    invalidate_cached_rdram_range(range);
+}
+
+/// SP DMA also overwrites materialized targets, which have no deferred GPU
+/// range. Its pre-DMA hook already handled readback. Syncing again here
+/// would risk copying old pixels over the completed DMA.
+pub(super) fn invalidate_rsp_writes(writes: &[(usize, usize)]) {
+    for &(start, end) in writes {
+        // host-invariant: take_rdram_writes returns only nonempty spans clipped to installed RDRAM.
+        let range = fn64_render::ir::PhysicalRange::try_new(start as u32, end as u32)
+            .expect("SP DMA reports populated physical RDRAM ranges");
+        invalidate_cached_rdram_range(range);
+    }
+}
+
+fn invalidate_cached_rdram_range(range: fn64_render::ir::PhysicalRange) {
     if super::super::async_lle_render_pending() {
         // Defer GPU target invalidation until after `join_async_lle_render_task`
         // publishes the parked batch; evicting predecessor targets beforehand

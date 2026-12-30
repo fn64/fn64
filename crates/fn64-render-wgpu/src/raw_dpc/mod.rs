@@ -316,6 +316,7 @@ pub struct RawDpcResourcePlan {
 /// instead of trusting bytes that are stale over the overlap.
 #[derive(Debug, Default)]
 pub(crate) struct PacketTargetLedger {
+    depth_reads: std::collections::BTreeMap<u32, u32>,
     touched: Vec<crate::targets::ColorTargetKey>,
 }
 
@@ -330,6 +331,52 @@ impl PacketTargetLedger {
             Some(latest) => *latest == key,
             None => state.is_known_resident_target(&key),
         }
+    }
+
+    fn plan_depth_seed(
+        &mut self,
+        location: RawDpcCommandLocation,
+        state: &RdpState,
+        key: crate::targets::ColorTargetKey,
+        planned: &mut Vec<ResourceAccess>,
+    ) -> Result<Option<u32>, RawDpcDecodeError> {
+        let mode = state.other_mode();
+        let Some(z) = state.z_image() else {
+            return Ok(None);
+        };
+        if !matches!(mode.cycle_type(), CycleType::OneCycle | CycleType::TwoCycle)
+            || !(mode.depth_compare_enabled() || mode.depth_update_enabled())
+        {
+            return Ok(None);
+        }
+        let address = z.address().get();
+        let layout = key.address().layout();
+        let extent = crate::targets::resident_depth_extent(address, key.extent(), layout)
+            .expect("validated depth image has a resident halfword");
+        let end = address + extent.pixels() * 2;
+        let start = self.depth_reads.get(&address).copied().unwrap_or(address);
+        if start >= end {
+            return Ok(None);
+        }
+        // An RGBA16 view already carries both fills and preserved guest bytes.
+        let image = crate::targets::ColorTargetKey::try_new(
+            layout.address(address)?,
+            extent,
+            crate::targets::ColorTargetFormat::Rgba16,
+        )
+        .expect("resident depth extent fits its installed RDRAM layout");
+        if self.holds_current_bytes(state, image) {
+            return Ok(None);
+        }
+        self.depth_reads.insert(address, end);
+        push_target_seed_access(
+            location,
+            RdramResource::DepthFramebuffer,
+            layout.range(start, end)?,
+            "depth image exceeds the bounded resource-plan access count",
+            planned,
+        )
+        .map(Some)
     }
 
     fn record(&mut self, key: crate::targets::ColorTargetKey) {
@@ -519,12 +566,16 @@ impl RawDpcResourcePlan {
     /// `Err(FillNotDeclared)` means no seed record exists for the command at
     /// all, which is a decoder bug rather than a seed-free draw, and is kept
     /// distinguishable for exactly that reason.
+    #[cfg(any(test, feature = "host-gpu-tests"))]
     pub fn bind_fill_seed(&self, command_index: u32) -> Result<Option<u32>, FillAccessSpanError> {
+        self.draw_seeds(command_index).map(|seed| seed.access_index)
+    }
+
+    fn draw_seeds(&self, command_index: u32) -> Result<FillSeedRead, FillAccessSpanError> {
         self.fill_seeds
-            .iter()
-            .copied()
-            .find(|seed| seed.command_index == command_index)
-            .map(|seed| seed.access_index)
+            .binary_search_by_key(&command_index, |seed| seed.command_index)
+            .ok()
+            .map(|index| self.fill_seeds[index])
             .ok_or(FillAccessSpanError::FillNotDeclared { command_index })
     }
 
@@ -1974,6 +2025,10 @@ fn plan_fill(
     // compare, coverage, and blending, so alpha-rejected or blended pixels must
     // still observe pre-existing guest RDRAM bytes instead of fabricated zeros.
     let guaranteed_full_overwrite = covers_target && other_mode.cycle_type() == CycleType::Fill;
+    let depth_access = match key {
+        Some(key) => seeded_targets.plan_depth_seed(location, state, key, planned)?,
+        None => None,
+    };
     let seed = if let Some(key) = key {
         let already_resident = seeded_targets.holds_current_bytes(state, key);
         seeded_targets.record(key);
@@ -1985,8 +2040,9 @@ fn plan_fill(
         {
             None
         } else {
-            Some(push_color_target_seed_access(
+            Some(push_target_seed_access(
                 location,
+                RdramResource::ColorFramebuffer,
                 key.range(),
                 "destination rectangle exceeds the bounded resource-plan access count",
                 planned,
@@ -1999,8 +2055,9 @@ fn plan_fill(
         // size the seed against the rectangle's last covered row.
         let height = rectangle.bottom();
         let key = derive_color_target_key(location, image, height, layout)?;
-        Some(push_color_target_seed_access(
+        Some(push_target_seed_access(
             location,
+            RdramResource::ColorFramebuffer,
             key.range(),
             "destination rectangle exceeds the bounded resource-plan access count",
             planned,
@@ -2008,6 +2065,7 @@ fn plan_fill(
     };
     fill_seeds.push(FillSeedRead {
         command_index,
+        depth_access,
         access_index: seed,
     });
     plan_render_target_rows(
@@ -2079,8 +2137,9 @@ fn derive_color_target_key(
     })
 }
 
-fn push_color_target_seed_access(
+fn push_target_seed_access(
     location: RawDpcCommandLocation,
+    resource: RdramResource,
     range: fn64_render_ir::PhysicalRange,
     overflow_reason: &'static str,
     planned: &mut Vec<ResourceAccess>,
@@ -2105,7 +2164,7 @@ fn push_color_target_seed_access(
         AccessMode::Read,
         AccessPurpose::TmemLoadSource,
         ResourceRegion::Rdram {
-            resource: RdramResource::ColorFramebuffer,
+            resource,
             range,
         },
     )?;
@@ -2122,6 +2181,7 @@ fn push_color_target_seed_access(
 /// and only the decoder knows which.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FillSeedRead {
+    depth_access: Option<u32>,
     command_index: u32,
     access_index: Option<u32>,
 }
@@ -2272,9 +2332,11 @@ fn plan_texture_rectangle(
         return Ok(());
     };
     validate_depth_binding(location, state.other_mode(), state, layout)?;
+    let mut depth_access = None;
     let seed = if let Some(target_height) = state.color_target_height().filter(|&h| h > 0) {
         let key = derive_color_target_key(location, image, target_height, layout)?;
         let already_resident = seeded_targets.holds_current_bytes(state, key);
+        depth_access = seeded_targets.plan_depth_seed(location, state, key, planned)?;
         let planned_rows = rectangle.write_count(image.width());
         if planned
             .len()
@@ -2290,8 +2352,9 @@ fn plan_texture_rectangle(
         if already_resident {
             None
         } else {
-            Some(push_color_target_seed_access(
+            Some(push_target_seed_access(
                 location,
+                RdramResource::ColorFramebuffer,
                 key.range(),
                 "destination rectangle exceeds the bounded resource-plan access count",
                 planned,
@@ -2302,6 +2365,7 @@ fn plan_texture_rectangle(
     };
     fill_seeds.push(FillSeedRead {
         command_index,
+        depth_access,
         access_index: seed,
     });
     plan_render_target_rows(
@@ -2563,6 +2627,7 @@ fn plan_raw_triangle(
         ranges.push(range);
     }
     let already_resident = seeded_targets.holds_current_bytes(state, key);
+    let depth_access = seeded_targets.plan_depth_seed(location, state, key, planned)?;
     let needs_seed = !already_resident;
     if planned
         .len()
@@ -2576,8 +2641,9 @@ fn plan_raw_triangle(
     }
     seeded_targets.record(key);
     let seed = if needs_seed {
-        Some(push_color_target_seed_access(
+        Some(push_target_seed_access(
             location,
+            RdramResource::ColorFramebuffer,
             key.range(),
             "raw triangle exceeds the bounded resource-plan access count",
             planned,
@@ -2587,6 +2653,7 @@ fn plan_raw_triangle(
     };
     fill_seeds.push(FillSeedRead {
         command_index,
+        depth_access,
         access_index: seed,
     });
     let first_access_index =

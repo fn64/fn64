@@ -6825,3 +6825,71 @@ mod cost_shadow;
 mod freeze_release;
 mod netplay_shared_deadline;
 mod xbus_fetch_fence;
+
+#[test]
+fn sp_dma_reclears_a_materialized_z_image_between_depth_draws() {
+    use fn64_runtime::{RspMemAddr, RspMemoryBank};
+
+    const Z: u32 = 0x6000;
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    register_session_backend_for_fills(rdram.len());
+    let clear = [0xff, 0xfc].repeat(FILL_TARGET_BYTES / 2);
+    fn64_runtime::RdramViewMut::from_storage(&mut rdram)
+        .write_logical_bytes(RdramAddr::from_offset(Z), &clear);
+    let draw = |color, depth| {
+        let mut words = vec![word(0x3e, 0), Z];
+        words.extend(set_color_image_rgba16());
+        words.extend([word(SET_OTHER_MODE, 0), 0x0f0a_0030]);
+        words.extend([word(SET_COMBINE, 0x00ff_ffff), 0xfffd_f6db]);
+        words.extend([word(0x3a, 0), color]);
+        words.extend([
+            word(0x09, (1 << 23) | 4),
+            4 << 16,
+            8 << 16,
+            0,
+            0,
+            0,
+            8 << 16,
+            0,
+            depth,
+            0,
+            0,
+            0,
+        ]);
+        words
+    };
+    dispatch_words(&mut rdram, &draw(0x00f8_00ff, 0x2000_0000));
+    assert_eq!(&read_fill_target_logical(&rdram)[..2], &[0x07, 0xc1]);
+
+    let program = [
+        mtc0(0, 0),
+        addiu_zero(2, Z),
+        mtc0(2, 1),
+        addiu_zero(3, FILL_TARGET_BYTES as u32 - 1),
+        mtc0(3, 3),
+        0x0000_000d,
+    ];
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+        let memory = host.device_fabric.rsp_memory_mut();
+        memory
+            .write_bytes(RspMemAddr::from_parts(RspMemoryBank::Dmem, 0), &clear)
+            .unwrap();
+        memory
+            .write_bytes(
+                RspMemAddr::from_parts(RspMemoryBank::Imem, 0),
+                &words_to_be_bytes(&program),
+            )
+            .unwrap();
+    });
+    unsafe { dispatch_lle_task(rdram.as_mut_ptr(), None, false, None, None, None, None) };
+    dispatch_words(&mut rdram, &draw(0xf800_00ff, 0x5000_0000));
+    assert_eq!(&read_fill_target_logical(&rdram)[..2], &[0xf8, 1]);
+    teardown();
+    with_host(|host| {
+        host.runtime_rdram = std::ptr::null_mut();
+        host.runtime_rdram_len = 0;
+    });
+}

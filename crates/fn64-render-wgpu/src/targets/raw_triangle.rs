@@ -140,9 +140,8 @@ pub(crate) use prepared::{
 /// One RDP depth-memory cell of the CPU raster path's depth accumulator: the
 /// 18-bit working Z and the stored four-bit DeltaZ exponent, exactly the pair
 /// [`crate::depth_mode::relations`] compares against. Seeded from durable
-/// [`crate::targets::RdramDepthBuffers`] or resident/in-packet color fills
-/// targeting the bound `SetZImage` address (defaulting to `(0, 0)` only when
-/// no RDP target has written that address yet).
+/// [`crate::targets::RdramDepthBuffers`], resident or in-packet color writes,
+/// and captured guest halfwords at the bound `SetZImage` address.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DepthCell {
     pub z: u32,
@@ -155,8 +154,7 @@ pub struct DepthCell {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum DepthCellSource {
-    /// Unpacked from colour-image bytes, or the zero stand-in for memory no RDP
-    /// write has touched. The colour path owns the guest bytes.
+    /// Unpacked from guest or color-image bytes. No Z writeback is pending.
     Image = 0,
     /// Drawn, and newer than guest RDRAM.
     DrawnPending = 1,

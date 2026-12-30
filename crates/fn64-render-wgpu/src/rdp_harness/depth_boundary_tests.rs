@@ -750,3 +750,25 @@ fn rdram_edge_stride_ignores_image_metadata_on_color_and_z() {
 pub(super) fn compare_edge_rectangles(words: Vec<u32>) {
     assert_guest_matches_reference("rectangle with short Z", &[Step::Dpc(words)]);
 }
+
+#[test]
+fn external_z_clear_replaces_only_the_written_depth_cells() {
+    for z in [Z, BACKED_Z] {
+        let far = [0xff, 0xfc].repeat((W * RESIDENT_ROWS) as usize);
+        let near_draw = draw(z, DepthUse::Update, GREEN, (0, RESIDENT_ROWS), NEAR);
+        let far_draw = draw(z, DepthUse::Update, RED, (0, RESIDENT_ROWS), FAR);
+        for rows in [1..3, 0..RESIDENT_ROWS] {
+            let start = z + rows.start * ROW_BYTES;
+            let len = (rows.end - rows.start) * ROW_BYTES;
+            assert_guest_matches_reference(
+                "external Z clear between draws",
+                &[
+                    Step::ExternalWrite(z, far.clone()),
+                    Step::Dpc(near_draw.words()),
+                    Step::ExternalWrite(start, far[..len as usize].to_vec()),
+                    Step::Dpc(far_draw.words()),
+                ],
+            );
+        }
+    }
+}

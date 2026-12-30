@@ -532,7 +532,10 @@ pub(super) fn stage_color_commands(
     let mut prior_targets: Vec<InitializedCandidateColorTarget> = Vec::new();
     let mut prior_target_write_counts: Vec<usize> = Vec::new();
     let mut prior_guest_writes = Vec::new();
-    let mut depth_workspace = PacketDepthWorkspace::default();
+    let mut depth_workspace = PacketDepthWorkspace {
+        seeds: collector.reads.depth_seeds(),
+        ..Default::default()
+    };
     let mut packet_prior_batch = (!runs.is_empty()).then(ColorTargetExecutionBatch::new);
     for ((run_image, _), run_schedule) in runs {
         let run_key = color_target_key_for_image(collector, packet, run_image)?;
@@ -2561,6 +2564,7 @@ impl PacketDepthEntry {
 
 #[derive(Default)]
 struct PacketDepthWorkspace {
+    seeds: Vec<(PhysicalRange, Arc<[u8]>)>,
     entries: Vec<PacketDepthEntry>,
     /// The entry updated since the entries last agreed on shared memory.
     ahead: Option<u32>,
@@ -2594,7 +2598,7 @@ impl PacketDepthWorkspace {
         extent: crate::targets::ColorTargetExtent,
         sources: DepthSources<'_>,
     ) -> Vec<crate::targets::DepthCell> {
-        let mut cells = seed_depth_cells(address, extent, sources);
+        let mut cells = seed_depth_cells(address, extent, sources, &self.seeds);
         for entry in self.entries.iter().filter(|entry| entry.updated.is_some()) {
             let drawn = &entry.cells[..entry.durable_pixels() as usize];
             crate::targets::copy_shared_depth((address, &mut cells), (entry.address, drawn));
@@ -2805,15 +2809,13 @@ impl PacketDepthWorkspace {
     }
 }
 
-/// Seeds a packet-local depth surface from the durable `RdramDepthBuffers`,
-/// colour residents and in-packet `prior` writes that share its memory. Cells
-/// no RDP write has touched start from zero (matching uninitialized/zeroed RDRAM
-/// and `fn64-render-reference`'s zero depth default; CPU/DMA-initialized
-/// non-zero Z buffers without an RDP fill remain an explicit nonclaim).
+/// Guest halfwords supply the baseline. Resident RDP writes can be newer
+/// than the capture, as can earlier color runs in this packet.
 fn seed_depth_cells(
     addr: u32,
     extent: crate::targets::ColorTargetExtent,
     sources: DepthSources<'_>,
+    seeds: &[(PhysicalRange, Arc<[u8]>)],
 ) -> Vec<crate::targets::DepthCell> {
     let DepthSources { registry, prior } = sources;
     let pixels = extent.pixels() as usize;
@@ -2821,6 +2823,14 @@ fn seed_depth_cells(
         Some((_, durable)) if durable.len() >= pixels => durable.to_vec(),
         _ => {
             let mut cells = vec![crate::targets::DepthCell::ZERO; pixels];
+            for (range, bytes) in seeds {
+                crate::targets::overlay_color_on_depth(
+                    &mut cells,
+                    addr,
+                    range.start().get(),
+                    bytes,
+                );
+            }
             registry.seed_shared_depth(addr, &mut cells);
             cells
         }

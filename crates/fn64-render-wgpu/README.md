@@ -332,9 +332,15 @@ propagates across multi-run `execute_raw_dpc_task_batch` segments as well as
   linearly, as RDRAM does and as `fn64-render-reference` does: each indexes
   them with its own width. The backing image keeps the widest linear range
   across packet boundaries, including cells beyond a narrower draw or
-  a color target shortened by the end of RDRAM (#403). The Z image must
-  still fit at the configured height (#380). A
-  change of view materializes pending GPU depth writes before CPU raster
+  a color target shortened by the end of RDRAM (#403). The first depth
+  draw without a matching RGBA16 target captures the resident Z halfwords
+  at command completion. Wider views capture the additional cells. RDP
+  writes take precedence over this guest baseline. SP DMA overwrites
+  invalidate the affected cells even when no GPU readback is pending, so
+  a subsequent draw observes a DMA clear (#1361). As in the reference
+  renderer, non-RDP halfword writes replicate bit zero into the two
+  hidden bits (Programming Manual 15.5.6).
+  A change of view materializes pending GPU depth writes before CPU raster
   so that a cached GPU attachment at another width cannot supply stale Z.
   A task batch can consume a deferred clear or Z draw before its producer
   publishes. Publication applies those readbacks in packet order, before

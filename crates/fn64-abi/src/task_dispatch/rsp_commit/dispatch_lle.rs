@@ -692,6 +692,7 @@ unsafe fn run_segment(
     census_unpopulated_sp_dma(&mut machine);
     drop(machine);
 
+    invalidate_rsp_writes(&rdram_writes);
     crate::ai_stages::note_rsp_writes(rdram_slice, &rdram_writes, audio_task);
     commit_rsp_rdram_writes(
         RspWriterCommitSourceV1::Interpreter { owner },
@@ -1458,6 +1459,7 @@ pub(crate) unsafe fn dispatch_hle_rspboot(rdram: *mut u8, task_addr: RdramAddr) 
     census_unpopulated_sp_dma(&mut machine);
     drop(machine);
 
+    invalidate_rsp_writes(&rdram_writes);
     crate::ai_stages::note_rsp_writes(rdram_slice, &rdram_writes, audio_task);
     commit_rsp_rdram_writes(
         RspWriterCommitSourceV1::Interpreter {

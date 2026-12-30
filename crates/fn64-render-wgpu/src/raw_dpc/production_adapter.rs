@@ -621,6 +621,29 @@ pub fn push_decoded_raw_dpc(
     push_decoded_body(writer, decoded, capture_words, layout)
 }
 
+fn push_draw_seeds(
+    writer: &mut ExactRawDpcPlanWriter,
+    plan: &RawDpcResourcePlan,
+    location: NeutralRawDpcCommandLocation,
+    command_index: u32,
+) -> Result<Option<u32>, PushDecodedRawDpcError> {
+    let seeds = plan
+        .draw_seeds(command_index)
+        .map_err(PushDecodedRawDpcError::FillAccessSpan)?;
+    for index in [seeds.depth_access, seeds.access_index]
+        .into_iter()
+        .flatten()
+    {
+        let access = plan.accesses().get(index as usize).copied().ok_or(
+            PushDecodedRawDpcError::FillAccessSpan(FillAccessSpanError::AccessSliceOutOfBounds {
+                command_index,
+            }),
+        )?;
+        writer.push_command_access_at(access, location);
+    }
+    Ok(seeds.access_index)
+}
+
 fn push_decoded_body<D: DecodedPlanningView>(
     writer: &mut ExactRawDpcPlanWriter,
     decoded: &D,
@@ -998,19 +1021,8 @@ fn push_decoded_body<D: DecodedPlanningView>(
                 let triangle_span = if triangle_accesses.is_empty() {
                     None
                 } else {
-                    let seed_access_index = resource_plan
-                        .bind_fill_seed(command_index)
-                        .map_err(PushDecodedRawDpcError::FillAccessSpan)?;
-                    if let Some(seed_index) = seed_access_index {
-                        let access = resource_plan
-                            .accesses()
-                            .get(seed_index as usize)
-                            .copied()
-                            .ok_or(PushDecodedRawDpcError::FillAccessSpan(
-                                FillAccessSpanError::AccessSliceOutOfBounds { command_index },
-                            ))?;
-                        writer.push_command_access_at(access, location);
-                    }
+                    let seed_access_index =
+                        push_draw_seeds(writer, resource_plan, location, command_index)?;
                     let first_access_index = writer.access_count();
                     writer.push_texture_rectangle_accesses(triangle_accesses, location);
                     Some(fn64_render::TriangleAccessSpan {
@@ -1116,19 +1128,8 @@ fn push_decoded_body<D: DecodedPlanningView>(
                 // A zero-count span lets execution retire a load-free empty draw.
                 let texrect_span = match texrect_accesses {
                     Some(accesses) if !accesses.is_empty() => {
-                        let seed_access_index = resource_plan
-                            .bind_fill_seed(command_index)
-                            .map_err(PushDecodedRawDpcError::FillAccessSpan)?;
-                        if let Some(seed_index) = seed_access_index {
-                            let access = resource_plan
-                                .accesses()
-                                .get(seed_index as usize)
-                                .copied()
-                                .ok_or(PushDecodedRawDpcError::FillAccessSpan(
-                                    FillAccessSpanError::AccessSliceOutOfBounds { command_index },
-                                ))?;
-                            writer.push_command_access_at(access, location);
-                        }
+                        let seed_access_index =
+                            push_draw_seeds(writer, resource_plan, location, command_index)?;
                         let first_access_index = writer.access_count();
                         writer.push_texture_rectangle_accesses(accesses, location);
                         Some(fn64_render::TriangleAccessSpan {
@@ -1232,19 +1233,8 @@ fn push_decoded_body<D: DecodedPlanningView>(
                         // Pushed BEFORE `push_fill_rectangle`, because `plan_fill`
                         // pushes the seed before `plan_render_target_rows` pushes the
                         // write span, and the two orders have to agree.
-                        let seed_access_index = resource_plan
-                            .bind_fill_seed(command_index)
-                            .map_err(PushDecodedRawDpcError::FillAccessSpan)?;
-                        if let Some(seed_index) = seed_access_index {
-                            let access = resource_plan
-                                .accesses()
-                                .get(seed_index as usize)
-                                .copied()
-                                .ok_or(PushDecodedRawDpcError::FillAccessSpan(
-                                    FillAccessSpanError::AccessSliceOutOfBounds { command_index },
-                                ))?;
-                            writer.push_command_access_at(access, location);
-                        }
+                        let seed_access_index =
+                            push_draw_seeds(writer, resource_plan, location, command_index)?;
                         (
                             span.first_access_index(),
                             span.count(),

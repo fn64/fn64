@@ -123,6 +123,20 @@ impl CapturedGuestReadAuthority {
         Ok(())
     }
 
+    pub(super) fn depth_seeds(&self) -> Vec<(PhysicalRange, Arc<[u8]>)> {
+        self.by_access
+            .iter()
+            .flatten()
+            .filter_map(|binding| match binding.access.region() {
+                ResourceRegion::Rdram {
+                    resource: fn64_render_ir::RdramResource::DepthFramebuffer,
+                    range,
+                } => Some((range, Arc::clone(&binding.bytes.0))),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(super) fn bytes(&self, access_index: u32, expected: ResourceAccess) -> Option<&[u8]> {
         let indexed = self
             .by_access

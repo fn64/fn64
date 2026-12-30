@@ -3191,15 +3191,39 @@ impl ColorTargetRegistry {
         if !self.depth_buffers.surfaces.iter().any(|(&addr, surface)| overlaps(addr, surface)) {
             return;
         }
-        for (&addr, surface) in &mut Arc::make_mut(&mut self.depth_buffers).surfaces {
-            if !overlaps(addr, surface) {
-                continue;
+        // Keep only the untouched runs. Merely relabeling a drawn cell as
+        // image data lets its stale Z mask the next guest read.
+        let surfaces = &mut Arc::make_mut(&mut self.depth_buffers).surfaces;
+        let mut tails = Vec::new();
+        surfaces.retain(|&addr, surface| {
+            let cells = &mut surface.cells;
+            let span = depth_cell_span(addr, cells.len(), range.start().get(), range.end());
+            if span.is_empty() {
+                return true;
             }
-            for (index, cell) in Arc::make_mut(&mut surface.cells).iter_mut().enumerate() {
-                let at = addr + index as u32 * 2;
-                if at < range.end() && range.start().get() < at + 2 {
-                    cell.source = DepthCellSource::Image;
-                }
+            if span.end < cells.len() {
+                let tail = cells[span.end..].to_vec();
+                tails.push((
+                    addr + span.end as u32 * 2,
+                    DepthSurface {
+                        extent: surface.extent.linear_prefix(tail.len() as u32),
+                        cells: Arc::new(tail),
+                    },
+                ));
+            }
+            if span.start == 0 {
+                return false;
+            }
+            Arc::make_mut(cells).truncate(span.start);
+            surface.extent = surface.extent.linear_prefix(span.start as u32);
+            true
+        });
+        for (addr, tail) in tails {
+            if surfaces
+                .get(&addr)
+                .is_none_or(|held| held.cells.len() < tail.cells.len())
+            {
+                surfaces.insert(addr, tail);
             }
         }
     }

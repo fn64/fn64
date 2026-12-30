@@ -803,3 +803,33 @@ fn deferred_compute_refuses_multi_target_aliased_packet_and_preserves_prior_writ
     differential.assert_rdram_matches_reference("after compute-refused multi-target aliased packet");
     differential.assert_residents_match_reference();
 }
+
+#[test]
+fn guest_initialized_z_image_controls_depth_without_a_color_clear_of_z() {
+    const Z: u32 = BASE + 0x400;
+    let mut differential = Differential::new();
+    let depth = [0xff, 0xfc, 0, 0].repeat((W * H / 2) as usize);
+    for storage in [&mut differential.rdram, &mut differential.reference_rdram] {
+        RdramViewMut::from_storage(storage).write_logical_bytes(RdramAddr::from_offset(Z), &depth);
+    }
+    let mut clear = vec![word(0x3e, 0), Z];
+    clear.extend(fill_words(2, BASE, 0x0001_0001, (0, 0, W - 1, H - 1)));
+    differential.packet(clear);
+
+    let mut draw = Vec::new();
+    draw.extend(set_other_mode(0, 0x0f0a_0030));
+    draw.extend(set_combine(0x00ff_ffff, 0xfffd_f6db));
+    let mut edges = flat_triangle_in_target_words();
+    edges[0] |= 1 << 24;
+    for (color, z) in [(0x00f8_00ff, 0x2000_0000), (0xf800_00ff, 0x5000_0000)] {
+        draw.extend(set_prim_color(0, 0, color));
+        draw.extend(edges);
+        draw.extend([z, 0, 0, 0]);
+    }
+    differential.packet(draw);
+    differential.assert_rdram_matches_reference("guest Z alternates far and near");
+    let mut pixels = [0; 4];
+    RdramView::from_storage(&differential.rdram)
+        .copy_logical_bytes(RdramAddr::from_offset(BASE + 4), &mut pixels);
+    assert_eq!(pixels, [0x07, 0xc1, 0, 1]);
+}
