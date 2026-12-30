@@ -1239,28 +1239,11 @@ pub(crate) fn encode_report_evidence(report: &ReleaseGateReport) -> Result<Vec<u
     push_u64(&mut out, framebuffer.payload_bytes);
     push_u32(&mut out, report.observations.memory.physical_address);
     push_u64(&mut out, report.observations.memory.payload_bytes);
-    out.push(match report.environment.platform {
-        ReleaseHostPlatform::MacosArm64 => 0,
-        ReleaseHostPlatform::LinuxX86_64 => 1,
-        ReleaseHostPlatform::WindowsX86_64 => 2,
-    });
-    match report.environment.windows_version {
-        None => out.push(0),
-        Some(version) => {
-            out.push(1);
-            out.push(match version.family {
-                ReleaseWindowsFamily::Windows10 => 0,
-                ReleaseWindowsFamily::Windows11 => 1,
-            });
-            push_u32(&mut out, version.major);
-            push_u32(&mut out, version.minor);
-            push_u32(&mut out, version.build);
-            push_u32(&mut out, version.update_build_revision);
-            out.push(match version.product_type {
-                ReleaseWindowsProductType::Workstation => 0,
-            });
-        }
-    }
+    crate::push_host(
+        &mut out,
+        report.environment.platform,
+        report.environment.windows_version,
+    );
     for port in report.environment.controller_ports {
         out.push(match port {
             ReleaseControllerPort::StandardControllerNoPak => 0,

@@ -249,8 +249,9 @@ satisfy any public-microcode requirement. Schema v37 binds RT64's resolved
 graphics API independently of the requested settings and derives
 `macos-metal` or `linux-vulkan` target credit only from an authoritative
 matching RT64 post-VI report. Windows D3D12 and Vulkan are distinguished, and
-an exact native workstation build/UBR derives Windows 10 versus 11; no positive
-Windows report has been retained. A readiness
+the native workstation build distinguishes Windows 10 from 11. Windows Server
+has a separate identity and earns no desktop credit. No positive Windows
+report has been retained. A readiness
 receipt, scenario label, reference renderer, or coarse host platform cannot
 satisfy ROM-class, TV-region, public-microcode, platform-case, or blocker
 requirements by itself. TV-region credit is derived from normalized header,
@@ -260,6 +261,14 @@ retained output files, and exact runner image; report-only matrix verification
 cannot promote a host-authored class.
 
 ## Filesystem and identity rules
+
+Private inputs, release series and report paths use the same component rules
+on every host. Both slash and backslash separate components. A colon is legal
+only in a rooted drive prefix such as `C:\` or `\\?\C:\`. This excludes NTFS
+alternate data streams. Components ending in an ASCII space or dot (except
+`.`) and reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1` through
+`COM9` and `LPT1` through `LPT9`) are rejected, including mixed case and
+extensions.
 
 Admission rejects:
 

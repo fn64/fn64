@@ -478,16 +478,7 @@ pub(super) fn sha256_file(path: &Path, field: &str) -> Result<(u64, String), Pri
 }
 
 pub(super) fn validate_absolute_no_parent(path: &Path, field: &str) -> Result<(), PrivateReleaseSeriesError> {
-    if !path.is_absolute()
-        || path.as_os_str().is_empty()
-        || crate::private_fs::has_parent_segment(path)
-    {
-        return Err(error(format!(
-            "{field} {} must be absolute and contain no '..' component",
-            path.display()
-        )));
-    }
-    Ok(())
+    crate::private_fs::validate_absolute_no_parent(path, field).map_err(error)
 }
 
 pub(super) fn reject_symlink_components(
@@ -495,6 +486,7 @@ pub(super) fn reject_symlink_components(
     include_leaf: bool,
     field: &str,
 ) -> Result<(), PrivateReleaseSeriesError> {
+    validate_absolute_no_parent(path, field)?;
     let components: Vec<_> = path.components().collect();
     let limit = if include_leaf {
         components.len()
@@ -533,7 +525,6 @@ pub(super) fn validate_regular_no_symlink_file(
     path: &Path,
     field: &str,
 ) -> Result<(), PrivateReleaseSeriesError> {
-    validate_absolute_no_parent(path, field)?;
     reject_symlink_components(path, true, field)?;
     let metadata = fs::symlink_metadata(path)
         .map_err(|source| error(format!("inspect {field} {}: {source}", path.display())))?;
@@ -621,7 +612,6 @@ pub(super) fn validate_absolute_no_symlink_directory(
     path: &Path,
     field: &str,
 ) -> Result<(), PrivateReleaseSeriesError> {
-    validate_absolute_no_parent(path, field)?;
     reject_symlink_components(path, true, field)?;
     let metadata = fs::symlink_metadata(path)
         .map_err(|source| error(format!("inspect {field} {}: {source}", path.display())))?;
@@ -643,7 +633,6 @@ pub(super) fn validate_private_existing_directory(
 }
 
 pub(super) fn validate_new_private_directory(path: &Path) -> Result<(), PrivateReleaseSeriesError> {
-    validate_absolute_no_parent(path, "output directory")?;
     reject_symlink_components(path, false, "output directory")?;
     if path.exists() || fs::symlink_metadata(path).is_ok() {
         return Err(error(format!(

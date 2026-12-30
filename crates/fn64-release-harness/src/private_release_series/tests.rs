@@ -7,6 +7,63 @@ const FIXTURE_ENV: &str = "FN64_TEST_RELEASE_CHILD";
 const TEMPLATE_ENV: &str = "FN64_TEST_RELEASE_TEMPLATE";
 
 #[test]
+fn windows_path_aliases_fail_before_private_filesystem_access() {
+    let base = TestDirectory::new();
+    for name in [
+        "foo.txt:stream",
+        "dir:ads/file",
+        "file::$DATA",
+        "foo.",
+        "dir./bar",
+        "foo ",
+        "dir /bar",
+        "NUL",
+        "con.txt",
+        "PrN.tar.gz",
+        "aUx /bar",
+        "aux .txt",
+        "cOm1",
+        "COM9.tmp",
+        "Lpt1/file",
+        "lpt9.dat",
+        r"sub\con.txt",
+        r"dir.\file",
+        r"dir\..\file",
+        "inner/C:/file",
+    ] {
+        let path = base.0.join(name);
+        assert!(
+            crate::private_fs::validate_absolute_no_parent(&path, "input").is_err(),
+            "{name}"
+        );
+        assert!(
+            validate_absolute_no_parent(&path, "contract").is_err(),
+            "{name}"
+        );
+        for include_leaf in [false, true] {
+            assert!(
+                reject_symlink_components(&path, include_leaf, "output").is_err(),
+                "{name}"
+            );
+        }
+    }
+    for name in [
+        "file.txt",
+        ".hidden",
+        "a.b/normal name",
+        "com0",
+        "COM10",
+        "lpt10.txt",
+        "console",
+    ] {
+        let path = base.0.join(name);
+        crate::private_fs::validate_absolute_no_parent(&path, "input").unwrap();
+        validate_absolute_no_parent(&path, "contract").unwrap();
+        reject_symlink_components(&path, false, "output").unwrap();
+    }
+}
+
+#[test]
 fn private_series_tracks_the_current_release_report_schema() {
     assert_eq!(RELEASE_REPORT_SCHEMA, "fn64.release-gate.v37");
 }

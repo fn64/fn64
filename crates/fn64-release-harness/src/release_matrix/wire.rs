@@ -465,26 +465,7 @@ pub(super) fn push_observations(wire: &mut Vec<u8>, observations: &ReleaseObserv
 }
 
 pub(super) fn push_environment(wire: &mut Vec<u8>, environment: &ReleaseEnvironmentEvidence) {
-    wire.push(match environment.platform {
-        ReleaseHostPlatform::MacosArm64 => 0,
-        ReleaseHostPlatform::LinuxX86_64 => 1,
-        ReleaseHostPlatform::WindowsX86_64 => 2,
-    });
-    match environment.windows_version {
-        None => wire.push(0),
-        Some(version) => {
-            wire.push(1);
-            wire.push(match version.family {
-                ReleaseWindowsFamily::Windows10 => 0,
-                ReleaseWindowsFamily::Windows11 => 1,
-            });
-            wire.extend_from_slice(&version.major.to_be_bytes());
-            wire.extend_from_slice(&version.minor.to_be_bytes());
-            wire.extend_from_slice(&version.build.to_be_bytes());
-            wire.extend_from_slice(&version.update_build_revision.to_be_bytes());
-            wire.push(0);
-        }
-    }
+    crate::push_host(wire, environment.platform, environment.windows_version);
     for port in environment.controller_ports {
         wire.push(match port {
             ReleaseControllerPort::StandardControllerNoPak => 0,

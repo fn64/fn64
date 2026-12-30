@@ -11,8 +11,7 @@ use crate::{
     FramebufferObservationSource, ObservationEvidenceError, ReleaseAudioTaskExecutionPolicy,
     ReleaseCartridgeSave, ReleaseControllerPort, ReleaseEnvironmentEvidence, ReleaseGraphicsApi,
     ReleaseGraphicsExecutionPolicy, ReleaseHostPlatform, ReleaseObservationGeometry,
-    ReleaseRendererEvidence, ReleaseWindowsFamily, ReleaseWindowsProductType,
-    ReleaseWindowsVersionEvidence,
+    ReleaseRendererEvidence, ReleaseWindowsVersionEvidence,
 };
 use fn64_runtime::{
     ControllerOperationDevice, ControllerOperationEvent, DeviceEvidenceSnapshot, DeviceSnapshot,

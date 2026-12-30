@@ -10,7 +10,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::Read,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -75,31 +75,52 @@ struct PathEntry {
 }
 
 pub(crate) fn validate_absolute_no_parent(path: &Path, field: &str) -> Result<(), String> {
-    if path.as_os_str().is_empty() || !path.is_absolute() || has_parent_segment(path) {
+    if path.as_os_str().is_empty() || !path.is_absolute() {
         return Err(format!(
-            "{field} {} must be absolute, nonempty, and contain no '..' component",
+            "{field} {} must be absolute and nonempty",
             path.display()
         ));
     }
     #[cfg(windows)]
     validate_windows_prefix(path, field)?;
+    validate_windows_components(&path.to_string_lossy())
+        .map_err(|reason| format!("{field} {} {reason}", path.display()))
+}
+
+// Check both separators on every host. Even on Windows, Path::components
+// leaves embedded slashes intact in verbatim paths returned by canonicalize.
+fn validate_windows_components(path: &str) -> Result<(), &'static str> {
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let path = match path.as_bytes() {
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &path[3..],
+        _ => path,
+    };
+    for name in path.split(['/', '\\']) {
+        match name {
+            "" | "." => continue,
+            ".." => return Err("must contain no '..' component"),
+            _ => {}
+        }
+        if name.contains(':') || name.ends_with(['.', ' ']) || is_windows_device(name) {
+            return Err("contains an unsafe Windows path component");
+        }
+    }
     Ok(())
 }
 
-/// `Path::components` splits only on backslash for verbatim (`\\?\`) paths, which
-/// is what `canonicalize` returns on Windows, so `\\?\C:\x\a/../b` parses as one
-/// `Normal` component. Windows therefore also checks every `/`- and
-/// backslash-separated segment inside each component.
-pub(crate) fn has_parent_segment(path: &Path) -> bool {
-    path.components().any(|component| match component {
-        Component::ParentDir => true,
-        #[cfg(windows)]
-        Component::Normal(name) => name
-            .to_string_lossy()
-            .split(['/', '\\'])
-            .any(|segment| segment == ".."),
-        _ => false,
-    })
+fn is_windows_device(name: &str) -> bool {
+    let stem = name
+        .split_once('.')
+        .map_or(name, |(stem, _)| stem)
+        .trim_end_matches(' ');
+    if ["CON", "PRN", "AUX", "NUL"]
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device))
+    {
+        return true;
+    }
+    matches!(stem.as_bytes().split_last(), Some((b'1'..=b'9', base))
+        if base.eq_ignore_ascii_case(b"COM") || base.eq_ignore_ascii_case(b"LPT"))
 }
 
 pub(crate) fn same_lexical_path(left: &Path, right: &Path) -> bool {
@@ -695,7 +716,7 @@ mod platform {
 
 #[cfg(windows)]
 fn validate_windows_prefix(path: &Path, field: &str) -> Result<(), String> {
-    use std::path::Prefix;
+    use std::path::{Component, Prefix};
 
     match path.components().next() {
         Some(Component::Prefix(prefix))
@@ -1136,6 +1157,35 @@ mod tests {
         assert_eq!(streamed, retained.measurement);
         assert_eq!(streamed_length, Some(3));
         assert_eq!(observed, b"abc");
+    }
+
+    #[test]
+    fn windows_path_aliases_allow_only_rooted_drive_colons() {
+        for path in [
+            r"C:\evidence\report.json",
+            "d:/evidence/./report.json",
+            r"\\?\C:\evidence\report.json",
+            r"\\host\share\report.json",
+            r"\\?\UNC\host\share\report.json",
+        ] {
+            assert_eq!(validate_windows_components(path), Ok(()), "{path}");
+            #[cfg(windows)]
+            validate_absolute_no_parent(Path::new(path), "report").unwrap();
+        }
+        for path in [
+            "C:relative",
+            r"1:\report",
+            r"C:\foo.txt:stream",
+            r"\\?\C:\safe/../file",
+            r"\\?\C:\safe/dir./file",
+            r"\\?\C:\safe/dir:ads/file",
+            r"\\?\C:\safe/nul.txt",
+            r"\\host\share.\file",
+            r"\\host\share:ads\file",
+            r"/tmp/C:\file",
+        ] {
+            assert!(validate_windows_components(path).is_err(), "{path}");
+        }
     }
 
     #[test]

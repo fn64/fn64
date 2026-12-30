@@ -121,15 +121,8 @@ fn parse_release_run_environment(
         "report",
     )?;
     let report_path = PathBuf::from(&report);
-    if !report_path.is_absolute() || report_path.as_os_str().is_empty() {
-        return Err(ReleaseRunEnvironmentError::InvalidReportPath(report));
-    }
-    if report_path
-        .components()
-        .any(|component| matches!(component, std::path::Component::ParentDir))
-    {
-        return Err(ReleaseRunEnvironmentError::InvalidReportPath(report));
-    }
+    crate::private_fs::validate_absolute_no_parent(&report_path, "release report")
+        .map_err(|_| ReleaseRunEnvironmentError::InvalidReportPath(report))?;
     let run_event_sha256 = unicode(
         raw.run_event_sha256.expect("complete release tuple"),
         namespace,
@@ -190,7 +183,7 @@ pub enum ReleaseRunEnvironmentError {
     },
     #[error("release guest cycle {0:?} is not an unsigned integer")]
     InvalidGuestCycle(String),
-    #[error("release report path {0:?} must be absolute and contain no '..' component")]
+    #[error("release report path {0:?} must be absolute with safe private path components")]
     InvalidReportPath(String),
     #[error(
         "release ROM class {0:?} must be unclassified, retail_cartridge, or public_homebrew"
@@ -252,6 +245,26 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(legacy, generic);
+    }
+
+    #[test]
+    fn windows_path_aliases_cannot_select_a_report() {
+        for path in [
+            "/tmp/file:stream",
+            "/tmp./report",
+            "/tmp/prn.json",
+            "/tmp/report ",
+        ] {
+            assert!(matches!(
+                parse_release_run_environment(
+                    raw(Some("42"), Some(&absolute(path)), Some(&"ab".repeat(32))),
+                    RawReleaseEnvironment::default(),
+                    Some(OsString::from("public_homebrew")),
+                    false,
+                ),
+                Err(ReleaseRunEnvironmentError::InvalidReportPath(_))
+            ));
+        }
     }
 
     #[test]

@@ -329,7 +329,10 @@ fn schema_v29_report_wire_binds_every_release_environment_field() {
         |version: &mut ReleaseWindowsVersionEvidence| version.build += 1,
         |version: &mut ReleaseWindowsVersionEvidence| version.update_build_revision += 1,
         |version: &mut ReleaseWindowsVersionEvidence| {
-            version.family = ReleaseWindowsFamily::Windows10
+            version.family = crate::ReleaseWindowsFamily::Windows10
+        },
+        |version: &mut ReleaseWindowsVersionEvidence| {
+            version.product_type = crate::ReleaseWindowsProductType::Server
         },
     ] {
         let mut changed = windows.clone();

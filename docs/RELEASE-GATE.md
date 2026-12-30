@@ -67,15 +67,15 @@ mismatches fail loudly. Region-free codes retain the concrete host choice but
 satisfy no fixed TV-region requirement. ROM class is never inferred from
 bytes. A generic declaration remains audit data, not certification authority;
 only the private admission/contract path described below can authorize class
-credit. On Windows, v29 also requires an exact native workstation identity:
-kernel major/minor/build, update build revision (UBR), and the Windows 10 or 11
-family derived from that build. Server products, detected Wine hosts, missing
-UBR, and caller-relabeled families fail closed. Non-Windows reports cannot
-carry Windows-version evidence.
+credit. Windows evidence requires kernel 10.0, build 10240 or newer and the
+update build revision (UBR). Workstation (1) derives Windows 10 or 11 from
+the build. Server (3) has its own family and earns no desktop credit. Other
+product types, detected Wine hosts and relabeled families fail closed.
+Non-Windows reports cannot carry Windows-version evidence.
 
 This host classification uses Microsoft's public `RTL_OSVERSIONINFOEXW`
-layout and `RtlGetVersion` contract, including `VER_NT_WORKSTATION` product
-classification; Microsoft's release-health tables identify Windows 10 RTM as
+layout and `RtlGetVersion` contract, including `VER_NT_WORKSTATION` and
+`VER_NT_SERVER`. Microsoft's release-health tables identify Windows 10 RTM as
 build 10240 and Windows 11 21H2 as build 22000. Microsoft's OEM deployment
 guide identifies
 `HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\UBR` as the
@@ -1000,9 +1000,9 @@ can satisfy program/renderer-lane, save, controller, and RSP/RDP mechanism
 requirements. It also credits `macos-metal` or `linux-vulkan` only when a
 validated RT64 report binds the matching concrete active API, authoritative
 post-VI identity, and host platform. Scenario labels, reference rendering, and
-coarse platform coverage cannot manufacture that credit. A Windows v37 report
-derives exactly one of the four versioned Windows targets only when its native
-build-derived family and observed D3D12/Vulkan API agree. No positive Windows
+coarse platform coverage cannot manufacture that credit. A workstation report
+derives one of the four Windows targets only when its build-derived family
+and observed D3D12/Vulkan API agree. No positive Windows
 report is retained or claimed by this mechanism work.
 
 Derived EEPROM, SRAM, and FlashRAM coverage still requires the corresponding

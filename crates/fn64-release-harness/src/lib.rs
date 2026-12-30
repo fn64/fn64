@@ -337,8 +337,7 @@ pub enum ReleaseHostPlatform {
     WindowsX86_64,
 }
 
-/// Marketing-family classification derived from the native Windows kernel
-/// build, never from a caller-supplied product label.
+/// Family derived from the native Windows product type and kernel build.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
@@ -346,24 +345,37 @@ pub enum ReleaseHostPlatform {
 pub enum ReleaseWindowsFamily {
     Windows10,
     Windows11,
+    WindowsServer,
 }
 
 /// Product class returned by the native Windows version query.
-///
-/// Server builds intentionally have no representable release-evidence value.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseWindowsProductType {
     Workstation,
+    Server,
+}
+
+impl TryFrom<u8> for ReleaseWindowsProductType {
+    type Error = u8;
+
+    fn try_from(product_type: u8) -> Result<Self, Self::Error> {
+        // OSVERSIONINFOEXW.wProductType (Microsoft Learn).
+        match product_type {
+            1 => Ok(Self::Workstation),
+            3 => Ok(Self::Server),
+            other => Err(other),
+        }
+    }
 }
 
 /// Exact native Windows version bound to one committed release boundary.
 ///
 /// Host-source provenance: Microsoft Learn's public `OSVERSIONINFOEXW` and
-/// `RtlGetVersion` documentation define the native layout/query and workstation
-/// product type; the Windows release-health tables identify Windows 10 RTM as
+/// `RtlGetVersion` documentation define the native layout/query and
+/// product types; the Windows release-health tables identify Windows 10 RTM as
 /// build 10240 and Windows 11 21H2 as build 22000; the OEM deployment guide
 /// identifies `HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\UBR` as
 /// the Windows build revision.
@@ -384,9 +396,24 @@ impl ReleaseWindowsVersionEvidence {
     pub const WINDOWS_11_FIRST_BUILD: u32 = 22_000;
     pub const WINDOWS_10_FIRST_BUILD: u32 = 10_240;
 
-    /// Classify native workstation version components. Windows Server and
-    /// compatibility-layer product labels are rejected before this boundary.
+    /// Classify native workstation version components.
     pub fn from_native_workstation(
+        major: u32,
+        minor: u32,
+        build: u32,
+        update_build_revision: u32,
+    ) -> Result<Self, &'static str> {
+        Self::from_native(
+            ReleaseWindowsProductType::Workstation,
+            major,
+            minor,
+            build,
+            update_build_revision,
+        )
+    }
+
+    fn from_native(
+        product_type: ReleaseWindowsProductType,
         major: u32,
         minor: u32,
         build: u32,
@@ -398,10 +425,12 @@ impl ReleaseWindowsVersionEvidence {
         if build < Self::WINDOWS_10_FIRST_BUILD {
             return Err("Windows release evidence predates Windows 10 build 10240");
         }
-        let family = if build >= Self::WINDOWS_11_FIRST_BUILD {
-            ReleaseWindowsFamily::Windows11
-        } else {
-            ReleaseWindowsFamily::Windows10
+        let family = match product_type {
+            ReleaseWindowsProductType::Server => ReleaseWindowsFamily::WindowsServer,
+            ReleaseWindowsProductType::Workstation if build >= Self::WINDOWS_11_FIRST_BUILD => {
+                ReleaseWindowsFamily::Windows11
+            }
+            ReleaseWindowsProductType::Workstation => ReleaseWindowsFamily::Windows10,
         };
         Ok(Self {
             family,
@@ -409,12 +438,13 @@ impl ReleaseWindowsVersionEvidence {
             minor,
             build,
             update_build_revision,
-            product_type: ReleaseWindowsProductType::Workstation,
+            product_type,
         })
     }
 
     pub fn verify(self) -> Result<(), &'static str> {
-        if Self::from_native_workstation(
+        if Self::from_native(
+            self.product_type,
             self.major,
             self.minor,
             self.build,
@@ -423,7 +453,38 @@ impl ReleaseWindowsVersionEvidence {
         {
             Ok(())
         } else {
-            Err("Windows family does not match its native version/build evidence")
+            Err("Windows family does not match its native product type and version/build evidence")
+        }
+    }
+}
+
+fn push_host(
+    wire: &mut Vec<u8>,
+    platform: ReleaseHostPlatform,
+    windows_version: Option<ReleaseWindowsVersionEvidence>,
+) {
+    wire.push(match platform {
+        ReleaseHostPlatform::MacosArm64 => 0,
+        ReleaseHostPlatform::LinuxX86_64 => 1,
+        ReleaseHostPlatform::WindowsX86_64 => 2,
+    });
+    match windows_version {
+        None => wire.push(0),
+        Some(version) => {
+            wire.push(1);
+            wire.push(match version.family {
+                ReleaseWindowsFamily::Windows10 => 0,
+                ReleaseWindowsFamily::Windows11 => 1,
+                ReleaseWindowsFamily::WindowsServer => 2,
+            });
+            wire.extend_from_slice(&version.major.to_be_bytes());
+            wire.extend_from_slice(&version.minor.to_be_bytes());
+            wire.extend_from_slice(&version.build.to_be_bytes());
+            wire.extend_from_slice(&version.update_build_revision.to_be_bytes());
+            wire.push(match version.product_type {
+                ReleaseWindowsProductType::Workstation => 0,
+                ReleaseWindowsProductType::Server => 1,
+            });
         }
     }
 }
@@ -581,8 +642,8 @@ enum WindowsNativeVersionError {
     WineDetected,
     #[error("RtlGetVersion failed with NTSTATUS {status:#010x}")]
     RtlGetVersionFailed { status: i32 },
-    #[error("Windows product type {product_type} is not a workstation")]
-    NotWorkstation { product_type: u8 },
+    #[error("unsupported Windows product type {product_type}")]
+    UnsupportedProductType { product_type: u8 },
     #[error("Windows CurrentVersion UBR query failed: status={status}, type={value_type}, bytes={bytes}")]
     UbrQueryFailed {
         status: i32,
@@ -595,7 +656,6 @@ enum WindowsNativeVersionError {
 
 #[cfg(target_os = "windows")]
 fn windows_native_version() -> Result<ReleaseWindowsVersionEvidence, WindowsNativeVersionError> {
-    const VER_NT_WORKSTATION: u8 = 1;
     const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
     const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
     const ERROR_SUCCESS: i32 = 0;
@@ -677,11 +737,10 @@ fn windows_native_version() -> Result<ReleaseWindowsVersionEvidence, WindowsNati
     if status < 0 {
         return Err(WindowsNativeVersionError::RtlGetVersionFailed { status });
     }
-    if version.product_type != VER_NT_WORKSTATION {
-        return Err(WindowsNativeVersionError::NotWorkstation {
-            product_type: version.product_type,
-        });
-    }
+    let product_type =
+        ReleaseWindowsProductType::try_from(version.product_type).map_err(|product_type| {
+            WindowsNativeVersionError::UnsupportedProductType { product_type }
+        })?;
     let current_version_key = wide("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
     let ubr_name = wide("UBR");
     let mut ubr = 0u32;
@@ -708,7 +767,8 @@ fn windows_native_version() -> Result<ReleaseWindowsVersionEvidence, WindowsNati
             bytes: ubr_size,
         });
     }
-    ReleaseWindowsVersionEvidence::from_native_workstation(
+    ReleaseWindowsVersionEvidence::from_native(
+        product_type,
         version.major,
         version.minor,
         version.build,

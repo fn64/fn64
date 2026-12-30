@@ -33,6 +33,60 @@ fn bound_report(seed: u8) -> String {
 }
 
 #[test]
+fn windows_native_product_types_preserve_identity_and_version_checks() {
+    use crate::ReleaseWindowsProductType::{self, Server, Workstation};
+
+    for (raw, product, family, family_tag, product_tag) in [
+        (1, Workstation, ReleaseWindowsFamily::Windows11, 1, 0),
+        (3, Server, ReleaseWindowsFamily::WindowsServer, 2, 1),
+    ] {
+        let parsed = ReleaseWindowsProductType::try_from(raw).unwrap();
+        assert_eq!(parsed, product);
+        let version =
+            ReleaseWindowsVersionEvidence::from_native(parsed, 10, 0, 26_100, 123).unwrap();
+        assert_eq!(version.family, family);
+        assert_eq!(version.product_type, product);
+        version.verify().unwrap();
+        let mut wire = Vec::new();
+        crate::push_host(&mut wire, ReleaseHostPlatform::WindowsX86_64, Some(version));
+        assert_eq!(wire[2], family_tag);
+        assert_eq!(wire.last(), Some(&product_tag));
+        for (major, minor, build) in [(6, 3, 26_100), (10, 1, 26_100), (10, 0, 10_239)] {
+            assert!(
+                ReleaseWindowsVersionEvidence::from_native(parsed, major, minor, build, 123)
+                    .is_err()
+            );
+        }
+    }
+    for raw in [0, 2, 4, 255] {
+        assert_eq!(ReleaseWindowsProductType::try_from(raw), Err(raw));
+    }
+}
+
+#[test]
+fn windows_server_evidence_round_trips_without_desktop_credit() {
+    let json = serde_json::json!({
+        "family": "windows_server",
+        "major": 10,
+        "minor": 0,
+        "build": 26100,
+        "update_build_revision": 123,
+        "product_type": "server"
+    });
+    let version: ReleaseWindowsVersionEvidence = serde_json::from_value(json.clone()).unwrap();
+    version.verify().unwrap();
+    assert_eq!(serde_json::to_value(version).unwrap(), json);
+    for target in [
+        Rt64PlatformTarget::Windows10D3d12,
+        Rt64PlatformTarget::Windows11D3d12,
+        Rt64PlatformTarget::Windows10Vulkan,
+        Rt64PlatformTarget::Windows11Vulkan,
+    ] {
+        assert!(!target.matches_host(ReleaseHostPlatform::WindowsX86_64, Some(version)));
+    }
+}
+
+#[test]
 fn windows_family_is_derived_from_build_and_relabel_fails() {
     let ten = windows(21_999);
     let eleven = windows(22_000);
@@ -53,7 +107,8 @@ fn windows_family_is_derived_from_build_and_relabel_fails() {
         "update_build_revision": 6456,
         "product_type": "server"
     });
-    assert!(serde_json::from_value::<ReleaseWindowsVersionEvidence>(server).is_err());
+    let relabeled = serde_json::from_value::<ReleaseWindowsVersionEvidence>(server).unwrap();
+    assert!(relabeled.verify().is_err());
 }
 
 #[test]

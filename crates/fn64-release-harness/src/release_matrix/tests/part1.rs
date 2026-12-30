@@ -1264,6 +1264,38 @@ fn exact_windows_build_and_observed_api_receive_only_their_target_credit() {
 }
 
 #[test]
+fn windows_server_reports_verify_without_desktop_matrix_credit() {
+    for api in [ReleaseGraphicsApi::D3d12, ReleaseGraphicsApi::Vulkan] {
+        let name = "windows-server-rt64";
+        let mut report = rt64_report_for_platform_api(
+            name,
+            name.as_bytes(),
+            ReleaseHostPlatform::WindowsX86_64,
+            api,
+        );
+        report.environment.windows_version = Some(
+            crate::ReleaseWindowsVersionEvidence::from_native(
+                crate::ReleaseWindowsProductType::Server,
+                10,
+                0,
+                26_100,
+                123,
+            )
+            .unwrap(),
+        );
+        report.report_sha256 = hex(&Sha256::digest(
+            crate::release_gate::encode_report_evidence(&report).unwrap(),
+        ));
+        let incomplete = incomplete_for_report(name, report);
+        assert!(assigned_requirement_ids(
+            &incomplete,
+            CertificationRequirementClass::PlatformApiTarget,
+        )
+        .is_empty());
+    }
+}
+
+#[test]
 fn windows_family_relabel_cannot_manufacture_platform_credit() {
     let mut report = rt64_report_for_platform_api(
         "relabeled-windows11-d3d12-rt64",

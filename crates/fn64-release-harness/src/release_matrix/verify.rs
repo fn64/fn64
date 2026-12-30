@@ -563,6 +563,7 @@ pub(super) fn platform_api_target(environment: &ReleaseEnvironmentEvidence) -> O
         {
             ReleaseWindowsFamily::Windows10 => Some("windows10-d3d12"),
             ReleaseWindowsFamily::Windows11 => Some("windows11-d3d12"),
+            ReleaseWindowsFamily::WindowsServer => None,
         },
         (
             ReleaseHostPlatform::WindowsX86_64,
@@ -577,6 +578,7 @@ pub(super) fn platform_api_target(environment: &ReleaseEnvironmentEvidence) -> O
         {
             ReleaseWindowsFamily::Windows10 => Some("windows10-vulkan"),
             ReleaseWindowsFamily::Windows11 => Some("windows11-vulkan"),
+            ReleaseWindowsFamily::WindowsServer => None,
         },
         _ => None,
     }

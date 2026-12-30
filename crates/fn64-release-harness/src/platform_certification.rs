@@ -460,7 +460,7 @@ impl VerifiedRt64PlatformCaseAuthority {
         push_bytes(&mut wire, self.schema.as_bytes());
         push_bytes(&mut wire, self.target.id().as_bytes());
         push_bytes(&mut wire, self.case.id().as_bytes());
-        push_host(&mut wire, self.platform, self.windows_version);
+        crate::push_host(&mut wire, self.platform, self.windows_version);
         wire.push(graphics_api_tag(self.graphics_api));
         push_bytes(&mut wire, self.capture_api.as_bytes());
         push_bytes(&mut wire, self.rt64_source_id.as_bytes());
@@ -1622,33 +1622,6 @@ pub enum PlatformCertificationError {
     AuthorityDigestMismatch { stored: String, recomputed: String },
     #[error("RT64 platform runner failed: {0}")]
     Runner(String),
-}
-
-fn push_host(
-    wire: &mut Vec<u8>,
-    platform: ReleaseHostPlatform,
-    windows_version: Option<ReleaseWindowsVersionEvidence>,
-) {
-    wire.push(match platform {
-        ReleaseHostPlatform::MacosArm64 => 0,
-        ReleaseHostPlatform::LinuxX86_64 => 1,
-        ReleaseHostPlatform::WindowsX86_64 => 2,
-    });
-    match windows_version {
-        None => wire.push(0),
-        Some(version) => {
-            wire.push(1);
-            wire.push(match version.family {
-                ReleaseWindowsFamily::Windows10 => 0,
-                ReleaseWindowsFamily::Windows11 => 1,
-            });
-            wire.extend_from_slice(&version.major.to_be_bytes());
-            wire.extend_from_slice(&version.minor.to_be_bytes());
-            wire.extend_from_slice(&version.build.to_be_bytes());
-            wire.extend_from_slice(&version.update_build_revision.to_be_bytes());
-            wire.push(0);
-        }
-    }
 }
 
 const fn graphics_api_tag(api: ReleaseGraphicsApi) -> u8 {
