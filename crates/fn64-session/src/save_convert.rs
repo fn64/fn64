@@ -60,7 +60,62 @@ fn exact(found: usize, expected: usize) -> Result<(), ConversionError> {
     Ok(())
 }
 
+fn blank_fill_byte(bytes: &[u8]) -> Option<u8> {
+    if bytes.iter().all(|&b| b == 0x00) {
+        Some(0x00)
+    } else if bytes.iter().all(|&b| b == 0xff) {
+        Some(0xff)
+    } else {
+        None
+    }
+}
+
 impl Profile {
+    /// Return non-blocking diagnostic warnings for an importable container.
+    ///
+    /// Detects RetroArch `.srm` files where a requested non-EEPROM cartridge
+    /// slot (SRAM or FlashRAM) is completely blank (all `0x00` or all `0xFF`)
+    /// while another cartridge slot (EEPROM, SRAM, or FlashRAM) contains
+    /// non-blank data.
+    pub fn import_warnings(self, slot: Slot, source: &[u8]) -> Vec<String> {
+        if self != Self::RetroArchMupen64PlusNextSrm || source.len() < SRM_BYTES {
+            return Vec::new();
+        }
+        let (selected_label, other_slots): (&str, [(&str, usize, usize); 2]) = match slot.chip {
+            SaveType::SramBanked => (
+                "SRAM (0x20800..0x28800)",
+                [
+                    ("EEPROM (0x00000..0x00800)", 0x00000, 0x00800),
+                    ("FlashRAM (0x28800..0x48800)", 0x28800, 0x48800),
+                ],
+            ),
+            SaveType::FlashRam => (
+                "FlashRAM (0x28800..0x48800)",
+                [
+                    ("EEPROM (0x00000..0x00800)", 0x00000, 0x00800),
+                    ("SRAM (0x20800..0x28800)", 0x20800, 0x28800),
+                ],
+            ),
+            _ => return Vec::new(),
+        };
+        let start = slot.start();
+        let Some(fill) = blank_fill_byte(&source[start..start + slot.chip.byte_len()]) else {
+            return Vec::new();
+        };
+        let populated: Vec<&str> = other_slots
+            .into_iter()
+            .filter_map(|(label, begin, end)| {
+                blank_fill_byte(&source[begin..end]).is_none().then_some(label)
+            })
+            .collect();
+        if populated.is_empty() {
+            return Vec::new();
+        }
+        vec![format!(
+            "RetroArch .srm {selected_label} slot is blank (all 0x{fill:02x}), but non-blank data was found in {}; this .srm file may be mispacked",
+            populated.join(", ")
+        )]
+    }
     fn separate_swapped(self) -> bool {
         matches!(self, Self::Project64 | Self::Mupen64Plus)
     }
@@ -268,5 +323,58 @@ mod tests {
         assert!(Slot::new(ControllerPak, Some(0)).is_err());
         assert!(Slot::new(ControllerPak, Some(5)).is_err());
         assert!(Slot::new(FlashRam, Some(1)).is_err());
+    }
+
+    #[test]
+    fn retroarch_srm_mispacked_slot_warnings() {
+        let sram_slot = Slot::new(SramBanked, None).unwrap();
+        let flash_slot = Slot::new(FlashRam, None).unwrap();
+        let eep_slot = Slot::new(Eeprom16k, None).unwrap();
+
+        // 1. Mispacked .srm: SRAM slot all-0x00 while EEPROM (0x00000..0x00800) has data.
+        let mut mispacked_zero = vec![0x00; SRM_BYTES];
+        mispacked_zero[0x00000..0x00010].copy_from_slice(&[1, 2, 3, 4].repeat(4));
+        let warnings = RetroArchMupen64PlusNextSrm.import_warnings(sram_slot, &mispacked_zero);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("SRAM (0x20800..0x28800)"));
+        assert!(warnings[0].contains("all 0x00"));
+        assert!(warnings[0].contains("EEPROM (0x00000..0x00800)"));
+
+        // 2. Mispacked .srm: FlashRAM slot all-0xFF while EEPROM and SRAM have data.
+        let mut mispacked_ff = vec![0xff; SRM_BYTES];
+        mispacked_ff[0x00000] = 0x42;
+        mispacked_ff[0x20800] = 0x99;
+        let warnings = RetroArchMupen64PlusNextSrm.import_warnings(flash_slot, &mispacked_ff);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("FlashRAM (0x28800..0x48800)"));
+        assert!(warnings[0].contains("all 0xff"));
+        assert!(warnings[0].contains("EEPROM (0x00000..0x00800)"));
+        assert!(warnings[0].contains("SRAM (0x20800..0x28800)"));
+
+        // 3. Normal populated .srm: selected SRAM slot has non-blank data -> zero warnings.
+        let mut normal = vec![0xff; SRM_BYTES];
+        normal[0x00000] = 0x42;
+        normal[0x20800..0x20804].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        assert!(RetroArchMupen64PlusNextSrm
+            .import_warnings(sram_slot, &normal)
+            .is_empty());
+
+        // 4. Empty .srm with formatted Controller Pak headers only -> zero warnings.
+        let mut empty_with_paks = vec![0xff; SRM_BYTES];
+        empty_with_paks[0x00800..0x00810].copy_from_slice(&[0x81, 0x01, 0x02, 0x03].repeat(4));
+        assert!(RetroArchMupen64PlusNextSrm
+            .import_warnings(sram_slot, &empty_with_paks)
+            .is_empty());
+        assert!(RetroArchMupen64PlusNextSrm
+            .import_warnings(flash_slot, &empty_with_paks)
+            .is_empty());
+
+        // 5. EEPROM slot and non-SRM profiles emit zero warnings.
+        assert!(RetroArchMupen64PlusNextSrm
+            .import_warnings(eep_slot, &mispacked_ff)
+            .is_empty());
+        assert!(Fn64Raw
+            .import_warnings(sram_slot, &mispacked_zero)
+            .is_empty());
     }
 }

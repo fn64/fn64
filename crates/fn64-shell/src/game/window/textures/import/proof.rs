@@ -10,9 +10,10 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use fn64_render_wgpu::texture_pack::{
-    encode_rgba8_png, rom_textures_dir, ForeignHashAlgorithm, ObservedOriginalTile, RomSha256,
-    StagedTexturePack, TextureHash, TexturePackError, TexturePackScanReport,
-    TileObservationSnapshot, MAX_OVERRIDE_FILE_BYTES, RT64_V5_HASH_VERSION,
+    decode_ktx2, encode_rgba8_png, expanded_rgba8_with_mips_bytes, rom_textures_dir,
+    ForeignHashAlgorithm, ObservedOriginalTile, RomSha256, StagedTexturePack, TextureHash,
+    TexturePackError, TexturePackScanReport, TileObservationSnapshot, MAX_OVERRIDE_FILE_BYTES,
+    RT64_V5_HASH_VERSION,
 };
 use fn64_render_wgpu::PresentationGeometryControl;
 use fn64_rom_intake::{validate_m3_relative_path, BoundedZipArchive, ZipInspectionLimits};
@@ -1401,7 +1402,11 @@ pub(crate) fn evaluate_rt64_database(
             entry.clone()
         } else {
             let entry = match read_asset(&resolved_path) {
-                Ok((member_index, bytes)) => match validate_replacement_png(&bytes, total_expanded_bytes) {
+                Ok((member_index, bytes)) => match validate_replacement_asset(
+                    &resolved_path,
+                    &bytes,
+                    total_expanded_bytes,
+                ) {
                     Ok((sha256, width, height)) => MemoizedAsset::Valid {
                         member_index,
                         sha256,
@@ -1581,6 +1586,39 @@ fn classify_standalone_png(
     // NEVER hash replacement pixels or guess from filenames!
     ImportRowStatus::Unmatched {
         reason: "no source proof (never hashes replacement pixels or guesses from filenames)".into(),
+    }
+}
+
+fn is_ktx2_path(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("ktx2"))
+}
+
+fn validate_replacement_asset(
+    path: &str,
+    bytes: &[u8],
+    total_expanded_bytes: &mut u64,
+) -> Result<([u8; 32], u32, u32), ImportRowStatus> {
+    if is_ktx2_path(path) {
+        let decoded = decode_ktx2(bytes).map_err(|reason| ImportRowStatus::SyntacticInvalid {
+            reason: format!("invalid KTX2: {reason}"),
+        })?;
+        let expanded = expanded_rgba8_with_mips_bytes(decoded.width(), decoded.height())
+            .ok_or_else(|| ImportRowStatus::SyntacticInvalid {
+                reason: "KTX2 dimensions overflow pixel budget".into(),
+            })?;
+        let next_total = total_expanded_bytes.saturating_add(expanded);
+        if next_total > MAX_AGGREGATE_EXPANDED_PIXEL_BYTES {
+            return Err(ImportRowStatus::Unsafe {
+                reason: format!(
+                    "aggregate expanded pixel bytes with mipmaps exceed {MAX_AGGREGATE_EXPANDED_PIXEL_BYTES}-byte cap"
+                ),
+            });
+        }
+        *total_expanded_bytes = next_total;
+        Ok((sha256_bytes(bytes), decoded.width(), decoded.height()))
+    } else {
+        validate_replacement_png(bytes, total_expanded_bytes)
     }
 }
 
@@ -1832,7 +1870,8 @@ pub fn stage_import_preview(
                         row.source_path
                     )));
                 }
-                let fresh_png = reencode_fresh_rgba8_png(&bytes, &mut total_expanded)?;
+                let fresh_png =
+                    reencode_fresh_rgba8_png(&row.source_path, &bytes, &mut total_expanded)?;
                 let out_sha = sha256_bytes(&fresh_png);
                 expected_keys.insert(target_key);
                 fresh_outputs.push((target_key, format!("{target_key}.png"), fresh_png, out_sha));
@@ -1873,7 +1912,8 @@ pub fn stage_import_preview(
                         row.source_path
                     )));
                 }
-                let fresh_png = reencode_fresh_rgba8_png(&bytes, &mut total_expanded)?;
+                let fresh_png =
+                    reencode_fresh_rgba8_png(&row.source_path, &bytes, &mut total_expanded)?;
                 let out_sha = sha256_bytes(&fresh_png);
                 expected_keys.insert(target_key);
                 fresh_outputs.push((target_key, format!("{target_key}.png"), fresh_png, out_sha));
@@ -1901,7 +1941,7 @@ pub fn stage_import_preview(
             }
             let row = selected_rows[0];
             let target_key = row.status.target_key().unwrap();
-            let fresh_png = reencode_fresh_rgba8_png(&repl_bytes, &mut total_expanded)?;
+            let fresh_png = reencode_fresh_rgba8_png("manual.png", &repl_bytes, &mut total_expanded)?;
             let out_sha = sha256_bytes(&fresh_png);
             expected_keys.insert(target_key);
             fresh_outputs.push((target_key, format!("{target_key}.png"), fresh_png, out_sha));
@@ -2046,10 +2086,31 @@ pub fn confirm_import_preview(
 }
 
 fn reencode_fresh_rgba8_png(
-    raw_png: &[u8],
+    source_path: &str,
+    raw_bytes: &[u8],
     total_expanded: &mut u64,
 ) -> Result<Vec<u8>, TextureImportError> {
-    let (_w, _h, expanded) = preflight_png_strict(raw_png)
+    if is_ktx2_path(source_path) {
+        let decoded = decode_ktx2(raw_bytes).map_err(|reason| {
+            TextureImportError::Blocked(format!("KTX2 decode failed: {reason}"))
+        })?;
+        let expanded = expanded_rgba8_with_mips_bytes(decoded.width(), decoded.height())
+            .ok_or_else(|| {
+                TextureImportError::Blocked("KTX2 dimensions overflow pixel budget".into())
+            })?;
+        *total_expanded = total_expanded.saturating_add(expanded);
+        if *total_expanded > MAX_AGGREGATE_EXPANDED_PIXEL_BYTES {
+            return Err(TextureImportError::Blocked(
+                "aggregate expanded pixel bytes exceeded 512 MiB cap".into(),
+            ));
+        }
+        let mip0 = decoded.mip_levels().first().ok_or_else(|| {
+            TextureImportError::Blocked("KTX2 image has no mip level 0".into())
+        })?;
+        return encode_rgba8_png(decoded.width(), decoded.height(), mip0)
+            .map_err(TextureImportError::Pack);
+    }
+    let (_w, _h, expanded) = preflight_png_strict(raw_bytes)
         .map_err(|reason| TextureImportError::Blocked(format!("PNG preflight failed: {reason}")))?;
     *total_expanded = total_expanded.saturating_add(expanded);
     if *total_expanded > MAX_AGGREGATE_EXPANDED_PIXEL_BYTES {
@@ -2057,7 +2118,7 @@ fn reencode_fresh_rgba8_png(
             "aggregate expanded pixel bytes exceeded 512 MiB cap".into(),
         ));
     }
-    let decoded = decode_png_strict(raw_png)
+    let decoded = decode_png_strict(raw_bytes)
         .map_err(|reason| TextureImportError::Blocked(format!("PNG decode failed: {reason}")))?;
     encode_rgba8_png(decoded.width(), decoded.height(), decoded.rgba8())
         .map_err(TextureImportError::Pack)

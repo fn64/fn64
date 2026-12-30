@@ -110,6 +110,10 @@ and uses 2 KiB, with 4 Kbit devices using only the first 512 bytes. Four
 Paks start at `0x00800`, SRAM at `0x20800` and FlashRAM at `0x28800`.
 New images start erased. Updating an existing image preserves all bytes
 outside the selected device, including EEPROM padding and any trailing data.
+When importing SRAM or FlashRAM from a `.srm` whose selected slot is all
+`0x00` or all `0xff` while another cartridge slot contains non-blank data,
+import still succeeds byte-exact and emits a non-blocking warning on stderr
+(and in the optional `warnings` array under `--json`).
 
 ## Build one game or a collection
 
@@ -209,7 +213,7 @@ Use the wgpu renderer and an enhanced render scale to see overrides. Both
 workshop options are off by default, launch-only and unavailable in netplay.
 Without a directory, `--dump-textures` retains the profile's native-key dump
 behavior. With a directory, it exports RT64 v5 PNGs and `rt64-associations.json`.
-Use a dedicated output path without symlinks or parent traversal.
+Use a dedicated output path without user symlinks or parent traversal.
 
 For a resolved row, open `<rt64_v5>.png` from originals and save the edited
 copy as `<fn64>.png` in overrides. Keep the 32 lowercase hex digits from

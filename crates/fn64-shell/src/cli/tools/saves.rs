@@ -274,21 +274,29 @@ pub(super) fn run(primary: &ProfilePaths, action: Action) -> io::Result<Value> {
             ));
         }
     }
-    let (output, backup) = if import {
+    let (output, backup, warnings) = if import {
         let bytes = read_prefix(&mut File::open(&args.file)?)?;
         let raw = format.import(slot, &bytes).map_err(io::Error::other)?;
+        let warnings = format.import_warnings(slot, &bytes);
         if chip == SaveType::ControllerPak {
             fn64_runtime::ControllerPak::from_raw_image(raw.clone().into_boxed_slice())
                 .map_err(|_| io::Error::other("invalid Controller Pak geometry"))?;
         }
-        (path, import_save(path, &raw)?)
+        (path, import_save(path, &raw)?, warnings)
     } else {
         let raw = crate::save_file::mounted_image(File::open(path), chip)?
             .ok_or_else(|| io::Error::other(format!("no save at {}", path.display())))?;
         export_save(&args.file, format, slot, &raw)?;
-        (args.file.as_path(), None)
+        (args.file.as_path(), None, Vec::new())
     };
-    Ok(json!({"path":output,"backup":backup,"save_chip":chip_name(Some(chip))}))
+    let mut report = json!({"path":output,"backup":backup,"save_chip":chip_name(Some(chip))});
+    if !warnings.is_empty() {
+        for warning in &warnings {
+            eprintln!("fn64: warning: {warning}");
+        }
+        report["warnings"] = json!(warnings);
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -412,5 +420,59 @@ mod tests {
         let raw = fs::read(result["path"].as_str().unwrap()).unwrap();
         assert_eq!(raw[32..], [0xff; 480]);
         assert_eq!(fs::read(file).unwrap(), [7; 32]);
+    }
+
+    #[test]
+    fn cli_save_import_warns_on_mispacked_srm_and_stays_quiet_when_populated() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(root.path()));
+        let rom = root.path().join("fixture.z64");
+        let mut image = vec![0; 4096];
+        image[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        fs::write(&rom, image).unwrap();
+        let sha = fn64_rom_intake::ingest_rom_file(&rom).unwrap().sha256;
+        paths.create_saves_dir().unwrap();
+        fs::create_dir_all(paths.config_dir().unwrap()).unwrap();
+        fs::write(
+            paths.fn64_toml_path().unwrap(),
+            format!("[game.\"{sha}\".settings]\nsave-type = \"sram\"\n"),
+        )
+        .unwrap();
+        let saves = SavePaths::new(paths.saves_dir(), &sha);
+
+        // Mispacked .srm: SRAM slot all-0x00 while data sits at EEPROM 0x00000.
+        let mispacked_path = root.path().join("mispacked.srm");
+        let mut mispacked = vec![0x00; SRM_BYTES];
+        mispacked[0x00000..0x00010].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef].repeat(4));
+        fs::write(&mispacked_path, &mispacked).unwrap();
+        let report = command(
+            &paths,
+            "import",
+            &rom,
+            &[mispacked_path.to_str().unwrap()],
+        )
+        .unwrap();
+        let warnings = report["warnings"]
+            .as_array()
+            .expect("mispacked .srm should surface warnings array");
+        assert_eq!(warnings.len(), 1);
+        let msg = warnings[0].as_str().unwrap();
+        assert!(msg.contains("SRAM (0x20800..0x28800)"), "{msg}");
+        assert!(msg.contains("EEPROM (0x00000..0x00800)"), "{msg}");
+        // Import still succeeds and writes byte-exact SRAM slot bytes.
+        assert_eq!(fs::read(&saves.cartridge).unwrap(), vec![0x00; 32768]);
+
+        // Normal populated .srm: SRAM slot has real data -> zero warnings, key omitted.
+        let normal_path = root.path().join("normal.srm");
+        let mut normal = vec![0xff; SRM_BYTES];
+        let payload = [1u8, 2, 3, 4].repeat(8192);
+        normal[0x20800..0x28800].copy_from_slice(&payload);
+        fs::write(&normal_path, &normal).unwrap();
+        let report = command(&paths, "import", &rom, &[normal_path.to_str().unwrap()]).unwrap();
+        assert!(report.get("warnings").is_none());
+        assert_eq!(
+            fs::read(&saves.cartridge).unwrap(),
+            [4u8, 3, 2, 1].repeat(8192)
+        );
     }
 }

@@ -1295,6 +1295,41 @@ fn staged_index_validates_keys_dimensions_bounds_malformed_symlinks_archives_and
 }
 
 #[test]
+fn staging_rejects_rtz_as_unsupported_archive() {
+    let dir = TempDir::new("staged-rtz");
+    let control = TexturePackControl::new();
+    assert_eq!(
+        unsupported_archive_extension(Path::new("pack.rtz")).as_deref(),
+        Some("rtz")
+    );
+    assert_eq!(
+        unsupported_archive_extension(Path::new("PACK.RTZ")).as_deref(),
+        Some("rtz")
+    );
+
+    let rtz_file = dir.path().join("community.rtz");
+    fs::write(&rtz_file, b"PK\x03\x04").unwrap();
+    assert!(matches!(
+        control.stage_override_dir(&rtz_file, None, false),
+        Err(TexturePackError::UnsupportedArchive { ref extension, .. }) if extension == "rtz"
+    ));
+
+    let pack_dir = dir.path().join("folder");
+    fs::create_dir(&pack_dir).unwrap();
+    fs::write(pack_dir.join("nested.rtz"), b"PK\x03\x04").unwrap();
+    let staged = control
+        .stage_override_dir(&pack_dir, None, false)
+        .unwrap();
+    assert!(staged.report().invalid.iter().any(|item| {
+        item.file_name == "nested.rtz"
+            && matches!(
+                item.reason,
+                InvalidTextureFileReason::UnsupportedArchive { ref extension } if extension == "rtz"
+            )
+    }));
+}
+
+#[test]
 fn staged_reindex_cancellation_barrier_preserves_previous_generation() {
     use std::sync::{Arc, Barrier};
 
@@ -2389,6 +2424,76 @@ fn workshop_dump_rejects_traversal_symlinks_and_redirects() {
     pack.enqueue_raw_tile_for_dump(&tmem, tile);
     assert!(pack.flush_dumps(Duration::from_secs(5)));
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn workshop_dump_allows_os_temp_prefix_symlinks_and_rejects_user_symlinks_and_traversal() {
+    use std::os::unix::fs::symlink;
+
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let unique = |tag: &str| {
+        format!(
+            "fn64-dump-prefix-{tag}-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )
+    };
+
+    // (a) Paths under std::env::temp_dir() (/var/folders/... on macOS) and
+    // /tmp/<unique> (/tmp -> /private/tmp on macOS) must work cleanly.
+    let env_dir = CleanupDir(std::env::temp_dir().join(unique("env-temp")));
+    let pack = TexturePackControl::new();
+    pack.set_rt64_dump_dir(env_dir.0.clone()).unwrap();
+    let mut tmem = empty_tmem();
+    write_tmem_byte(&mut tmem, 0, 0x55);
+    let tile = make_tile_binding(0, 1, 1, 1, 4, 1, 0, 0);
+    pack.enqueue_raw_tile_for_dump(&tmem, tile);
+    assert!(pack.flush_dumps(Duration::from_secs(5)));
+    assert!(env_dir.0.join("rt64-associations.json").is_file());
+
+    let tmp_dir = CleanupDir(Path::new("/tmp").join(unique("slash-tmp")));
+    let pack2 = TexturePackControl::new();
+    pack2.set_rt64_dump_dir(tmp_dir.0.clone()).unwrap();
+    pack2.enqueue_raw_tile_for_dump(&tmem, tile);
+    assert!(pack2.flush_dumps(Duration::from_secs(5)));
+    assert!(tmp_dir.0.join("rt64-associations.json").is_file());
+
+    // Final dump target itself being a symlink (including /tmp on macOS) is
+    // strictly rejected.
+    #[cfg(target_os = "macos")]
+    {
+        let pack_root = TexturePackControl::new();
+        assert!(pack_root.set_rt64_dump_dir(PathBuf::from("/tmp")).is_err());
+        assert!(pack_root.set_rt64_dump_dir(PathBuf::from("/tmp/.")).is_err());
+    }
+
+    // (b) User-created symlinked leaf directory and symlinked intermediate
+    // subdirectory under /tmp/<unique> are strictly rejected.
+    let outside = CleanupDir(Path::new("/tmp").join(unique("outside")));
+    fs::create_dir_all(&outside.0).unwrap();
+    let leaf_link = tmp_dir.0.join("leaf-link");
+    symlink(&outside.0, &leaf_link).unwrap();
+    let pack3 = TexturePackControl::new();
+    assert!(pack3.set_rt64_dump_dir(leaf_link.clone()).is_err());
+    assert!(pack3.set_rt64_dump_dir(leaf_link.join("nested")).is_err());
+
+    // (c) Parent traversal (..) is strictly rejected.
+    assert!(pack3.set_rt64_dump_dir(tmp_dir.0.join("../escape")).is_err());
+    assert!(pack3
+        .set_rt64_dump_dir(env_dir.0.join("../escape"))
+        .is_err());
 }
 
 #[test]

@@ -577,9 +577,37 @@ pub enum ResolvedAssetPath {
     Unsafe(String),
 }
 
-/// Resolve one `rt64.json` row's asset path strictly without globs, rejecting
-/// backslashes, confinement violations, DDS precedence conflicts, and non-PNG
-/// explicit assets.
+/// Normalize benign relative Windows `\` path separators to `/` and enforce M3
+/// relative-path confinement (rejecting absolute/UNC paths, drive letters /
+/// NTFS ADS colons, NUL bytes, traversal, trailing dots/spaces, and invalid
+/// components).
+fn normalize_rt64_explicit_path(raw: &str) -> Result<String, String> {
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(format!(
+            "explicit path {raw:?} must be relative, not absolute or UNC"
+        ));
+    }
+    if raw.as_bytes().contains(&0) {
+        return Err(format!("explicit path {raw:?} contains NUL byte"));
+    }
+    if raw.contains(':') {
+        return Err(format!(
+            "explicit path {raw:?} contains forbidden colon (drive letter or stream)"
+        ));
+    }
+    let normalized = raw.replace('\\', "/");
+    if let Err(err) = validate_m3_relative_path(&normalized, false) {
+        return Err(format!(
+            "explicit path {raw:?} violates confinement: {err}"
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Resolve one `rt64.json` row's asset path strictly without globs, normalizing
+/// benign relative `\` separators to `/`, probing `<path>.png` then
+/// `<path>.ktx2` for extensionless stems, and rejecting confinement violations,
+/// DDS precedence conflicts, and unsupported explicit assets.
 pub fn resolve_rt64_row_path(
     db: &Rt64Database,
     row: &Rt64TextureRow,
@@ -587,56 +615,60 @@ pub fn resolve_rt64_row_path(
 ) -> ResolvedAssetPath {
     let explicit = row.raw_path.as_deref().unwrap_or("");
     if !explicit.is_empty() {
-        if explicit.contains('\\') {
-            return ResolvedAssetPath::Unsafe(format!(
-                "explicit path {explicit:?} contains forbidden backslash"
-            ));
-        }
-        if let Err(err) = validate_m3_relative_path(explicit, false) {
-            return ResolvedAssetPath::Unsafe(format!(
-                "explicit path {explicit:?} violates confinement: {err}"
-            ));
-        }
+        let normalized = match normalize_rt64_explicit_path(explicit) {
+            Ok(path) => path,
+            Err(reason) => return ResolvedAssetPath::Unsafe(reason),
+        };
 
-        let file_name = explicit.rsplit('/').next().unwrap_or(explicit);
+        let file_name = normalized.rsplit('/').next().unwrap_or(&normalized);
         if let Some((_stem, ext)) = file_name.rsplit_once('.') {
             let ext_lower = ext.to_ascii_lowercase();
             if UNSUPPORTED_TEXTURE_EXTENSIONS.contains(&ext_lower.as_str()) {
                 return ResolvedAssetPath::Unsupported(format!(
-                    "explicit asset {explicit:?} uses unsupported format .{ext_lower}"
+                    "explicit asset {normalized:?} uses unsupported format .{ext_lower}"
                 ));
             }
-            if ext_lower != "png" {
+            if ext_lower != "png" && ext_lower != "ktx2" {
                 return ResolvedAssetPath::Unsupported(format!(
-                    "explicit asset {explicit:?} is not a PNG file"
+                    "explicit asset {normalized:?} is not a PNG or KTX2 file"
                 ));
             }
-            let dds_sibling = format!("{}.dds", &explicit[..explicit.len() - ext.len() - 1]);
+            let dds_sibling = format!("{}.dds", &normalized[..normalized.len() - ext.len() - 1]);
             if index.contains(&dds_sibling) {
                 return ResolvedAssetPath::Unsupported(format!(
-                    "DDS precedence conflict: sibling {dds_sibling:?} shadows {explicit:?}"
+                    "DDS precedence conflict: sibling {dds_sibling:?} shadows {normalized:?}"
                 ));
             }
-            if index.contains(explicit) {
-                return ResolvedAssetPath::Matched(explicit.to_owned());
+            if index.contains(&normalized) {
+                return ResolvedAssetPath::Matched(normalized);
             }
             return ResolvedAssetPath::Unmatched(format!(
-                "explicit PNG asset {explicit:?} not found in pack"
+                "explicit asset {normalized:?} not found in pack"
             ));
         } else {
-            // No extension: exact fixed-stem lookup (<path>.png), checking DDS conflict.
-            let dds_path = format!("{explicit}.dds");
+            // No extension: deterministic stem probe (<path>.png, then <path>.ktx2),
+            // failing closed on DDS precedence conflicts or missing files.
+            let dds_path = format!("{normalized}.dds");
             if index.contains(&dds_path) {
                 return ResolvedAssetPath::Unsupported(format!(
                     "DDS precedence conflict: {dds_path:?} takes precedence in RT64 and DDS is unsupported"
                 ));
             }
-            let png_path = format!("{explicit}.png");
+            let png_path = format!("{normalized}.png");
             if index.contains(&png_path) {
                 return ResolvedAssetPath::Matched(png_path);
             }
+            let ktx2_path = format!("{normalized}.ktx2");
+            if index.contains(&ktx2_path) {
+                return ResolvedAssetPath::Matched(ktx2_path);
+            }
+            if index.contains(&normalized) {
+                return ResolvedAssetPath::Unsupported(format!(
+                    "explicit asset {normalized:?} has no supported image extension"
+                ));
+            }
             return ResolvedAssetPath::Unmatched(format!(
-                "explicit stem {explicit:?} did not match {png_path:?}"
+                "explicit stem {normalized:?} did not match {png_path:?} or {ktx2_path:?}"
             ));
         }
     }

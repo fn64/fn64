@@ -12,17 +12,52 @@ const MAX_ROWS: usize = 4096;
 const MAX_PNG_BYTES: usize = 256 * 1024 * 1024;
 const MANIFEST: &str = "rt64-associations.json";
 
+#[cfg(target_os = "macos")]
+fn is_os_managed_prefix_symlink(path: &Path, meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if meta.uid() != 0 {
+        return false;
+    }
+    let expected_canonical = if path == Path::new("/tmp") {
+        Path::new("/private/tmp")
+    } else if path == Path::new("/var") {
+        Path::new("/private/var")
+    } else if path == Path::new("/etc") {
+        Path::new("/private/etc")
+    } else {
+        return false;
+    };
+    matches!(fs::canonicalize(path), Ok(canon) if canon == expected_canonical)
+        && fs::metadata(path).is_ok_and(|target| target.is_dir())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_os_managed_prefix_symlink(_path: &Path, _meta: &fs::Metadata) -> bool {
+    false
+}
+
 fn ensure_directory(dir: &Path) -> io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Err(io::Error::other("empty dump path"));
+    }
     if dir.components().any(|part| part == Component::ParentDir) {
         return Err(io::Error::other(
             "parent traversal in texture dump directory",
         ));
     }
+    let components: Vec<Component<'_>> = dir.components().collect();
     let mut path = PathBuf::new();
-    for part in dir.components() {
+    for (index, part) in components.iter().enumerate() {
         path.push(part);
+        let has_descendant = components[index + 1..]
+            .iter()
+            .any(|next| matches!(next, Component::Normal(_)));
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_dir() => {}
+            Ok(meta)
+                if has_descendant
+                    && meta.file_type().is_symlink()
+                    && is_os_managed_prefix_symlink(&path, &meta) => {}
             Ok(_) => {
                 return Err(io::Error::other(format!(
                     "unsafe dump directory component {}",
@@ -32,9 +67,6 @@ fn ensure_directory(dir: &Path) -> io::Result<()> {
             Err(err) if err.kind() == io::ErrorKind::NotFound => fs::create_dir(&path)?,
             Err(err) => return Err(err),
         }
-    }
-    if dir.as_os_str().is_empty() {
-        return Err(io::Error::other("empty dump path"));
     }
     Ok(())
 }

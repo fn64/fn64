@@ -474,6 +474,9 @@ pub(super) fn run(command: Command, profile: Option<&Path>, json: bool) -> ! {
                 println!("{} bytes in cache", value["bytes"]);
             } else {
                 for (key, item) in value.as_object().unwrap() {
+                    if key == "warnings" && item.is_array() {
+                        continue;
+                    }
                     println!(
                         "{}: {}",
                         key.replace('_', " "),

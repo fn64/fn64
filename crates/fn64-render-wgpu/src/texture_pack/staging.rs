@@ -18,7 +18,7 @@ use super::{
 /// Archive extensions explicitly recognized as out-of-scope for F1 local folder
 /// packs (no archive extraction).
 pub const UNSUPPORTED_ARCHIVE_EXTENSIONS: &[&str] =
-    &["zip", "htc", "hts", "nrm", "7z", "rar", "tar", "gz"];
+    &["zip", "htc", "hts", "nrm", "rtz", "7z", "rar", "tar", "gz"];
 
 /// Return the lowercase archive extension if `path` looks like an unsupported
 /// archive container rather than a local directory or PNG/KTX2 override.

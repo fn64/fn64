@@ -81,11 +81,13 @@ presentation-only hooks are `TexturePackControl::set_rt64_dump_dir` and
 
 The async dumper writes RGBA8 originals as `<16 lowercase hex digits>.png`.
 Use a dedicated directory per session. The worker replaces its session
-report atomically, refuses symlink components and parent traversal, and
-publishes PNGs without overwriting existing files. If pixels differ from
-an existing file, the row is ambiguous. The export is bounded to 4,096
-associations and 256 MiB of new PNGs. Queue pressure can skip a tile until
-it is drawn again. The observation store still records it synchronously.
+report atomically, refuses parent traversal and symlink components (except
+OS-managed macOS `/tmp`, `/var`, and `/etc` root prefixes when a descendant
+path is given), and publishes PNGs without overwriting existing files. If
+pixels differ from an existing file, the row is ambiguous. The export is
+bounded to 4,096 associations and 256 MiB of new PNGs. Queue pressure can
+skip a tile until it is drawn again. The observation store still records it
+synchronously.
 
 `rt64-associations.json` has an `associations` array. Each row records
 `rt64_v5`, native key `fn64`, numeric tile `format`, `bit_depth` in bits
@@ -116,12 +118,14 @@ Implemented in `crates/fn64-shell/src/game/window/textures/import/`:
 
 - **`rt64.rs`:** strict duplicate-key-rejecting JSON parser (`<= 2 MiB`,
   depth `<= 16`, `<= 16,384` rows) accepting `configurationVersion: 3`,
-  `hashVersion: 5`, and `autoPath: "rice" | "rt64"`. Explicit paths use M3
-  relative-path confinement (allowing `#`, rejecting backslashes, traversal,
-  symlinks, and non-PNG assets) and reject `.dds`/`.rtz`/`.htc`/`.hts`/`.htp`
-  and DDS precedence conflicts explicitly. Operation hints are reported as
-  ignored; non-`"none"` shift semantics (such as `"half"`) reject conversion of
-  affected rows as unsupported.
+  `hashVersion: 5`, and `autoPath: "rice" | "rt64"`. Explicit paths normalize
+  benign relative Windows `\` separators to `/` before M3 relative-path
+  confinement (allowing `#`, rejecting absolute/UNC paths, colons, traversal,
+  NUL bytes, trailing dots/spaces, symlinks, and unsupported formats), probe
+  `<path>.png` then `<path>.ktx2` for extensionless stems, and reject
+  `.dds`/`.rtz`/`.htc`/`.hts`/`.htp` and DDS precedence conflicts explicitly.
+  Operation hints are reported as ignored; non-`"none"` shift semantics (such
+  as `"half"`) reject conversion of affected rows as unsupported.
 - **`rice.rs`:** narrow suffix grammar
   `<label>#<8hex>#<fmt>#<siz>[#<8hex>]_all.png` (and database form without
   label or suffix). Label is never a game selector. Separate alpha planes and

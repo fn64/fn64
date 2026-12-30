@@ -18,7 +18,9 @@ use super::proof::{
     preview_nrm_file_import, ImportRowStatus, ProofKind, TextureImportError,
 };
 use super::rice::{parse_rice_database_id, parse_rice_png_filename, RiceParseError};
-use super::rt64::{parse_rt64_json, PackFileIndex, Rt64ParseError};
+use super::rt64::{
+    parse_rt64_json, resolve_rt64_row_path, PackFileIndex, ResolvedAssetPath, Rt64ParseError,
+};
 use super::{decode_png_strict, preflight_png_strict};
 
 fn rom_sha(ch: char) -> RomSha256 {
@@ -875,4 +877,182 @@ fn canceled_preview_aborts_promptly() {
         1,
         "canceled preview loop must stop before reading remaining assets"
     );
+}
+
+#[test]
+fn rt64_relative_backslash_normalization_and_hostile_path_rejections() {
+    let files = vec![
+        "sub/tex.png".to_owned(),
+        "sub/nested/tile.png".to_owned(),
+        "sub/tile_01.png".to_owned(),
+        "sub/tile_ktx.ktx2".to_owned(),
+    ];
+    let index = PackFileIndex::build(&files);
+
+    // (a) Relative Windows backslash paths normalize cleanly to '/'.
+    let valid_json = br#"{
+        "configuration": {"configurationVersion": 3, "hashVersion": 5, "autoPath": "rt64"},
+        "textures": [
+            {"hashes": {"rt64": "0000000000000001"}, "path": "sub\\tex.png"},
+            {"hashes": {"rt64": "0000000000000002"}, "path": "sub\\nested\\tile.png"},
+            {"hashes": {"rt64": "0000000000000003"}, "path": "sub\\tile_01"},
+            {"hashes": {"rt64": "0000000000000004"}, "path": "sub\\tile_ktx"}
+        ]
+    }"#;
+    let db = parse_rt64_json(valid_json).unwrap();
+    assert_eq!(
+        resolve_rt64_row_path(&db, &db.textures[0], &index),
+        ResolvedAssetPath::Matched("sub/tex.png".to_owned())
+    );
+    assert_eq!(
+        resolve_rt64_row_path(&db, &db.textures[1], &index),
+        ResolvedAssetPath::Matched("sub/nested/tile.png".to_owned())
+    );
+    assert_eq!(
+        resolve_rt64_row_path(&db, &db.textures[2], &index),
+        ResolvedAssetPath::Matched("sub/tile_01.png".to_owned())
+    );
+    assert_eq!(
+        resolve_rt64_row_path(&db, &db.textures[3], &index),
+        ResolvedAssetPath::Matched("sub/tile_ktx.ktx2".to_owned())
+    );
+
+    // (b) Hostile paths (UNC, leading slash/backslash, drive letter, traversal,
+    // NTFS ADS colon, NUL byte, empty component, trailing dot/space) are ALL
+    // strictly rejected as Unsafe.
+    let hostile = [
+        r"\\server\share\x.png",
+        r"\abs.png",
+        "/abs.png",
+        r"C:\x.png",
+        r"..\escape.png",
+        r"sub\..\escape.png",
+        "foo:bar.png",
+        "sub/bad\0.png",
+        r"sub\\double.png",
+        r"sub\trailing.",
+        r"sub\trailing ",
+    ];
+    for (idx, bad) in hostile.iter().enumerate() {
+        let escaped = serde_json::to_string(bad).unwrap();
+        let json = format!(
+            r#"{{"configuration":{{"configurationVersion":3,"hashVersion":5,"autoPath":"rt64"}},"textures":[{{"hashes":{{"rt64":"{idx:016x}"}},"path":{escaped}}}]}}"#
+        );
+        let bad_db = parse_rt64_json(json.as_bytes()).unwrap();
+        let resolved = resolve_rt64_row_path(&bad_db, &bad_db.textures[0], &index);
+        assert!(
+            matches!(resolved, ResolvedAssetPath::Unsafe(_)),
+            "hostile path {bad:?} must be rejected as Unsafe, got {resolved:?}"
+        );
+    }
+}
+
+#[test]
+fn rt64_extensionless_stem_probing_png_ktx2_and_symlink_fail_closed() {
+    use fn64_render_wgpu::texture_pack::encode_ktx2_rgba8;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let textures_root = tmp.path().join("textures");
+    let d = rom_sha('8');
+    let control = PresentationGeometryControl::default();
+    control
+        .configure_texture_pack(TexturePackConfig::for_rom(&textures_root, &d))
+        .unwrap();
+
+    // Observe two distinct admitted RT64 v5 tiles.
+    let raw_a: [u8; 8] = [0xF8, 0x01, 0x07, 0xC1, 0x00, 0x3F, 0xFF, 0xFF];
+    let raw_b: [u8; 8] = [0x00, 0x3F, 0xFF, 0xFF, 0xF8, 0x01, 0x07, 0xC1];
+    let proj_a = make_rgba16_tmem(0, &raw_a);
+    let proj_b = make_rgba16_tmem(0, &raw_b);
+    let tile = rgba16_tile(0, 1, 4, 1);
+    let v5_a = compute_admitted_rt64_v5_hash(&proj_a, tile).unwrap();
+    let v5_b = compute_admitted_rt64_v5_hash(&proj_b, tile).unwrap();
+    control.texture_pack().record_observed_tmem_tile(&proj_a, tile);
+    control.texture_pack().record_observed_tmem_tile(&proj_b, tile);
+
+    // Build a directory pack with Windows backslash PNG + extensionless PNG + extensionless KTX2.
+    let pack_dir = tmp.path().join("community_pack");
+    fs::create_dir_all(pack_dir.join("sub")).unwrap();
+    let png_bytes = solid_png(4, 4, [11, 22, 33, 255]);
+    let ktx2_bytes = encode_ktx2_rgba8(4, 4, &[&[44, 55, 66, 255].repeat(16)], true).unwrap();
+    fs::write(pack_dir.join("sub/tile_01.png"), &png_bytes).unwrap();
+    fs::write(pack_dir.join("sub/tile_02.ktx2"), &ktx2_bytes).unwrap();
+
+    let rt64_json = format!(
+        r#"{{
+            "configuration": {{"configurationVersion": 3, "hashVersion": 5, "autoPath": "rt64"}},
+            "textures": [
+                {{"hashes": {{"rt64": "{}"}}, "path": "sub/tile_01"}},
+                {{"hashes": {{"rt64": "{}"}}, "path": "sub\\tile_02"}}
+            ]
+        }}"#,
+        v5_a.to_hex(),
+        v5_b.to_hex(),
+    );
+    fs::write(pack_dir.join("rt64.json"), rt64_json).unwrap();
+
+    let preview = preview_directory_import(&pack_dir, &d, &control, None).unwrap();
+    assert_eq!(preview.counts.unsafe_count, 0);
+    assert_eq!(preview.counts.proven, 2);
+    assert_eq!(preview.rows[0].source_path, "sub/tile_01.png");
+    assert_eq!(preview.rows[1].source_path, "sub/tile_02.ktx2");
+
+    let committed =
+        confirm_import_preview(&preview, false, &textures_root, &control, None, None).unwrap();
+    assert_eq!(committed.report.matched.len(), 2);
+
+    // Deterministic order: when both .png and .ktx2 exist for an extensionless
+    // stem, .png is chosen first; missing stems remain Unmatched.
+    let index = PackFileIndex::build(&[
+        "sub/both.ktx2".to_owned(),
+        "sub/both.png".to_owned(),
+        "sub/only_ktx.ktx2".to_owned(),
+    ]);
+    let probe_db = parse_rt64_json(
+        br#"{
+            "configuration": {"configurationVersion": 3, "hashVersion": 5, "autoPath": "rt64"},
+            "textures": [
+                {"hashes": {"rt64": "0000000000000001"}, "path": "sub/both"},
+                {"hashes": {"rt64": "0000000000000002"}, "path": "sub/only_ktx"},
+                {"hashes": {"rt64": "0000000000000003"}, "path": "sub/missing"}
+            ]
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_rt64_row_path(&probe_db, &probe_db.textures[0], &index),
+        ResolvedAssetPath::Matched("sub/both.png".to_owned())
+    );
+    assert_eq!(
+        resolve_rt64_row_path(&probe_db, &probe_db.textures[1], &index),
+        ResolvedAssetPath::Matched("sub/only_ktx.ktx2".to_owned())
+    );
+    assert!(matches!(
+        resolve_rt64_row_path(&probe_db, &probe_db.textures[2], &index),
+        ResolvedAssetPath::Unmatched(_)
+    ));
+
+    // Symlink target behind an extensionless stem fails closed (flagged Unsafe,
+    // never matched or imported).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_pack = tmp.path().join("sym_pack");
+        fs::create_dir_all(sym_pack.join("sub")).unwrap();
+        let outside = tmp.path().join("outside.png");
+        fs::write(&outside, &png_bytes).unwrap();
+        symlink(&outside, sym_pack.join("sub/tile_01.png")).unwrap();
+        fs::write(
+            sym_pack.join("rt64.json"),
+            format!(
+                r#"{{"configuration":{{"configurationVersion":3,"hashVersion":5,"autoPath":"rt64"}},"textures":[{{"hashes":{{"rt64":"{}"}},"path":"sub/tile_01"}}]}}"#,
+                v5_a.to_hex()
+            ),
+        )
+        .unwrap();
+        let sym_preview = preview_directory_import(&sym_pack, &d, &control, None).unwrap();
+        assert_eq!(sym_preview.counts.proven, 0);
+        assert!(sym_preview.counts.unsafe_count >= 1);
+        assert!(sym_preview.has_blocking_unsafe_or_malformed);
+    }
 }
