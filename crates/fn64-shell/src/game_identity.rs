@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use egui::epaint::text::{Fonts, TextOptions};
-use egui::{Color32, FontId};
+use egui::{Color32, FontDefinitions, FontId};
 use sha2::{Digest, Sha256};
 
 /// Maximum local custom cover PNG file size (8 MiB) accepted off-disk.
@@ -248,10 +248,15 @@ impl GameIdentity {
             .collect()
     }
 
-    /// Square, top-left-origin straight-alpha RGBA8888. Rasterize the shared
-    /// `fn64-ui` typography (bundled Latin weights plus OS Japanese/CJK
-    /// fallback) at every size, independent of display DPI.
+    /// Square, top-left-origin straight-alpha RGBA8888. Rasterize `egui`'s
+    /// default bundled font for Latin titles with OS Japanese/CJK fallback
+    /// appended last, independent of display DPI.
     pub fn icon_rgba(&self, size: u32) -> Vec<u8> {
+        let font_defs = fn64_ui::couch::default_font_definitions_with_cjk_fallback();
+        self.icon_rgba_with_fonts(size, &font_defs)
+    }
+
+    fn icon_rgba_with_fonts(&self, size: u32, font_defs: &FontDefinitions) -> Vec<u8> {
         assert!(size > 0, "an app icon must have a nonzero size");
         let short = self.monogram();
         // Annual titles retain their edition on the cartridge label at Dock sizes.
@@ -265,8 +270,22 @@ impl GameIdentity {
             .flat_map(char::to_uppercase)
             .take(32)
             .collect();
-        let caption = Lettering::new(&caption, FontId::proportional(72.0), 766, 90, 277);
-        let letters = Lettering::new(mark, FontId::proportional(180.0), 750, 314, 535);
+        let caption = Lettering::new(
+            &caption,
+            FontId::proportional(72.0),
+            766,
+            90,
+            277,
+            font_defs,
+        );
+        let letters = Lettering::new(
+            mark,
+            FontId::proportional(180.0),
+            750,
+            314,
+            535,
+            font_defs,
+        );
         let mut rgba = Vec::with_capacity(size as usize * size as usize * 4);
         for y in 0..size {
             for x in 0..size {
@@ -354,12 +373,19 @@ struct Lettering {
 }
 
 impl Lettering {
-    fn new(text: &str, font: FontId, max_width: i32, max_height: i32, center_y: i32) -> Self {
+    fn new(
+        text: &str,
+        font: FontId,
+        max_width: i32,
+        max_height: i32,
+        center_y: i32,
+        font_defs: &FontDefinitions,
+    ) -> Self {
         let options = TextOptions {
             font_hinting: false,
             ..Default::default()
         };
-        let mut fonts = Fonts::new(options, fn64_ui::couch::build_font_definitions());
+        let mut fonts = Fonts::new(options, font_defs.clone());
         let line =
             fonts
                 .with_pixels_per_point(1.0)
@@ -580,5 +606,19 @@ mod tests {
         assert_ne!(h_px, r_px);
         assert_ne!(k_px, r_px);
         assert_ne!(c_px, r_px);
+    }
+
+    #[test]
+    fn latin_icon_rgba_matches_default_font_definitions_byte_for_byte() {
+        let rom = synthetic_rom(b"CLOUD CIRCUIT");
+        let game = GameIdentity::from_rom(&rom).unwrap();
+        let bare_default = FontDefinitions::default();
+        for size in [16, 64, 128] {
+            assert_eq!(
+                game.icon_rgba(size),
+                game.icon_rgba_with_fonts(size, &bare_default),
+                "Latin icon_rgba({size}) must remain byte-identical to FontDefinitions::default()"
+            );
+        }
     }
 }

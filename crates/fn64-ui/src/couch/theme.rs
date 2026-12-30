@@ -8,6 +8,8 @@ use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Vec2,
 };
 
+use super::cjk_fonts::{append_cjk_fallback, system_cjk_fallback_font};
+
 // ── Color Tokens ──────────────────────────────────────────
 
 pub const CANVAS: Color32 = Color32::from_rgb(0x06, 0x07, 0x0A);
@@ -111,7 +113,17 @@ pub(crate) fn mono_semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(FAMILY_MONO_SB.into()))
 }
 
-use super::cjk_fonts::{append_cjk_fallback, system_cjk_fallback_font};
+/// Build `egui`'s default [`FontDefinitions`] with the verified OS
+/// Japanese/CJK fallback appended last in every [`FontFamily`].
+///
+/// Preserves `egui`'s default Latin typeface (`Ubuntu-Light` / `Hack`)
+/// byte-identically for callers such as generated cartridge icons while
+/// enabling Japanese/CJK glyph fallback.
+pub fn default_font_definitions_with_cjk_fallback() -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+    append_cjk_fallback(&mut fonts, system_cjk_fallback_font());
+    fonts
+}
 
 /// Build the shared `fn64-ui` font definitions with bundled SIL OFL-1.1 Latin
 /// weights first and the verified OS Japanese/CJK fallback appended last in

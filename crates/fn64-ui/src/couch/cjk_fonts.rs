@@ -5,6 +5,7 @@
 //! verifies Hiragana, Katakana, and Joyo Kanji coverage, and appends the font
 //! to the end of every [`FontFamily`] so bundled Latin weights stay primary.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -35,13 +36,29 @@ const HEAD_MIN_LEN: usize = 54;
 static SYSTEM_CJK_FALLBACK: OnceLock<Option<Arc<FontData>>> = OnceLock::new();
 
 /// Return the cached OS Japanese/CJK fallback font, probing once per process.
+///
+/// Pins only the single winning font buffer as `&'static [u8]` (`Cow::Borrowed`)
+/// so `epaint::Fonts::new` never deep-copies multi-megabyte font data on reuse
+/// while rejected candidates are freed normally.
 pub(crate) fn system_cjk_fallback_font() -> Option<Arc<FontData>> {
     SYSTEM_CJK_FALLBACK
         .get_or_init(|| {
             load_first_valid_cjk_font(&platform_cjk_font_candidates(), MAX_SYSTEM_FONT_BYTES)
-                .map(|(_, data)| data)
+                .map(|(_, data)| pin_for_process(data))
         })
         .clone()
+}
+
+fn pin_for_process(data: FontData) -> Arc<FontData> {
+    let font = match data.font {
+        Cow::Borrowed(bytes) => Cow::Borrowed(bytes),
+        Cow::Owned(bytes) => Cow::Borrowed(Box::leak(bytes.into_boxed_slice())),
+    };
+    Arc::new(FontData {
+        font,
+        index: data.index,
+        tweak: data.tweak,
+    })
 }
 
 /// Append `fallback` to the end of every [`FontFamily`] in `fonts` so bundled
@@ -63,7 +80,7 @@ pub(crate) fn append_cjk_fallback(fonts: &mut FontDefinitions, fallback: Option<
 fn load_first_valid_cjk_font(
     candidates: &[PathBuf],
     max_bytes: u64,
-) -> Option<(PathBuf, Arc<FontData>)> {
+) -> Option<(PathBuf, FontData)> {
     for path in candidates {
         if let Some(data) = load_verified_cjk_font_from_path(path, max_bytes) {
             return Some((path.clone(), data));
@@ -72,7 +89,7 @@ fn load_first_valid_cjk_font(
     None
 }
 
-fn load_verified_cjk_font_from_path(path: &Path, max_bytes: u64) -> Option<Arc<FontData>> {
+fn load_verified_cjk_font_from_path(path: &Path, max_bytes: u64) -> Option<FontData> {
     if max_bytes == 0 {
         return None;
     }
@@ -93,7 +110,7 @@ fn load_verified_cjk_font_from_path(path: &Path, max_bytes: u64) -> Option<Arc<F
     validate_and_wrap_cjk_font(bytes)
 }
 
-fn validate_and_wrap_cjk_font(bytes: Vec<u8>) -> Option<Arc<FontData>> {
+fn validate_and_wrap_cjk_font(bytes: Vec<u8>) -> Option<FontData> {
     // Reject truncated/malformed files before calling `epaint::Fonts::new`,
     // which panics on unparseable font blobs.
     if !validate_sfnt_or_ttc(&bytes, 0) {
@@ -103,7 +120,7 @@ fn validate_and_wrap_cjk_font(bytes: Vec<u8>) -> Option<Arc<FontData>> {
     if !probe_japanese_glyph_support(&font_data) {
         return None;
     }
-    Some(font_data)
+    Arc::try_unwrap(font_data).ok()
 }
 
 fn probe_japanese_glyph_support(font_data: &Arc<FontData>) -> bool {
@@ -368,12 +385,11 @@ fn linux_candidate_paths() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use crate::couch::theme::{
-        build_font_definitions, build_font_definitions_with_fallback, FAMILY_DISPLAY_SB,
-        FAMILY_MONO_SB, FAMILY_UI_MED, FAMILY_UI_SB,
+        build_font_definitions_with_fallback, FAMILY_DISPLAY_SB, FAMILY_MONO_SB, FAMILY_UI_MED,
+        FAMILY_UI_SB,
     };
 
     struct TempTestDir {
@@ -544,9 +560,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cached_winning_font_is_pinned_as_cow_borrowed() {
+        let already_borrowed = pin_for_process(FontData::from_static(b"static-font"));
+        assert!(matches!(already_borrowed.font, Cow::Borrowed(_)));
+
+        let cached = system_cjk_fallback_font();
+        #[cfg(target_os = "macos")]
+        let cached = Some(cached.expect("macOS must cache a verified CJK fallback font"));
+        if let Some(font) = cached {
+            assert!(
+                matches!(font.font, Cow::Borrowed(_)),
+                "cached OS CJK fallback must use Cow::Borrowed so epaint::Fonts::new avoids deep copies"
+            );
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_system_cjk_fallback_rasterizes_distinct_non_tofu_japanese_glyphs() {
+        use std::collections::HashSet;
+
+        use crate::couch::theme::build_font_definitions;
         let (loaded_path, _) =
             load_first_valid_cjk_font(&macos_candidate_paths(), MAX_SYSTEM_FONT_BYTES)
                 .expect("macOS must provide a verified Japanese/CJK system fallback font");
