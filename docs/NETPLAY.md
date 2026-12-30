@@ -666,7 +666,12 @@ from `PeerJoined` to review and confirm the live roster. Other peers have 10 sec
 Only roster members can contribute chat or receive `Pong` replies. Each link allows four replies
 in a sliding second, enough for the three initial latency samples at 200 ms intervals.
 
-Room protocol version is `ROOM_PROTOCOL_VERSION = 4`. Hosts also enforce room moderation:
+Room protocol version is `ROOM_PROTOCOL_VERSION = 5`. Seated peers with a matching ROM toggle
+explicit readiness via `ControlMessage::SetReady { ready: bool }` (`RoomCommand::SetReady`),
+surfaced on `MemberView.ready` and reset cleanly on seat changes/swaps, ROM or cheats policy
+changes, and match end. `ChatEntry` enriches messages locally on receipt with the sender's seat
+(`Option<Seat>`) and local receipt timestamp (`received_at_unix_secs`) without changing the wire
+chat frame. Hosts also enforce room moderation:
 
 - **Mute chat and voice (`RoomCommand::SetPeerChatMuted`):** Host toggles `MemberView.chat_muted` (also
   exported as `PeerView`) in the authoritative `Roster`. Muted guests are blocked from sending chat
@@ -884,7 +889,8 @@ mirrored by `fn64-relay-local`):
 - **Hash-only privacy guarantee:** public directory records carry ONLY `room_code`, `rom_sha256`
   (64 lowercase hex characters), `protocol_version` (`SIMULATION_PROTOCOL_VERSION`),
   `room_protocol_version` (`ROOM_PROTOCOL_VERSION`), sanitized `region` (<= 16 printable ASCII
-  chars), `seats_filled`, `seats_max`, `cold_aot_ready`, `voice_enabled`, sanitized `host_name`
+  chars), `seats_filled`, `seats_max`, `cold_aot_ready`, `voice_enabled`, optional
+  `cheats_enabled` and `in_match` booleans (defaulting to `false`), sanitized `host_name`
   (<= 24 printable chars with control chars and Unicode `\p{Cf}` format/bidi characters stripped;
   unpaired UTF-16 surrogates rejected with `400`), `created_at_ms`, and `updated_at_ms`. Unknown
   JSON fields on `PUT /lobby/<CODE>` are rejected fail-closed (`400`). **Zero game titles, box
@@ -893,10 +899,12 @@ mirrored by `fn64-relay-local`):
 - **Local library hash matching:** guests query `GET /lobby` (with optional `?rom_sha256=`,
   `?protocol_version=`, `?room_protocol_version=`, and `?region=` filters) via
   `fn64_net::room::fetch_public_rooms()` (which parses rows resiliently so one malformed row never
-  breaks the directory) and match entries strictly locally against their own indexed ROM hashes
-  using `fn64_net::room::match_rooms_to_library()` (and `room_ui::resolve_public_lobby_entries()`
-  for local title display). Mismatched ROM hashes, mismatched simulation/room protocol versions,
-  and full rooms are excluded locally.
+  breaks the directory) and classify entries strictly locally against their own indexed ROM hashes
+  using `fn64_net::room::classify_lobby_rooms()` / `match_rooms_to_library()` (and
+  `room_ui::resolve_all_public_lobby_entries()` for the direct Online lobby browser with local
+  title display and `Unknown ROM (SHA ...xxxx)` fallback for missing ROMs). Mismatched ROM hashes,
+  mismatched simulation/room protocol versions, full rooms, and `in_match` rooms are classified
+  locally (`LibraryMatchStatus::InMatch` / `WrongVersion` / `MissingRom` / `Full`).
 - **Host authority & automatic lifecycle:** `PUT /lobby/<CODE>` and `DELETE /lobby/<CODE>` are
   rate-limited per IP bucket before waking `RelayRoom` (`30` mutations per `60 s` -> `429`), then
   verified in constant time against the live `RelayRoom`'s `host_secret` (guests and wrong secrets

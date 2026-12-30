@@ -754,7 +754,7 @@ impl Supervisor {
         let Some(lobby) = self.public_lobby.as_mut() else {
             return;
         };
-        let desired = if self.service.is_closed() || self.service.phase() != MatchPhase::Lobby {
+        let desired = if self.service.is_closed() {
             None
         } else {
             lobby.meta.as_ref().and_then(|meta| {
@@ -788,6 +788,8 @@ impl Supervisor {
                     seats_max,
                     cold_aot_ready,
                     voice_enabled: meta.voice_enabled,
+                    cheats_enabled: roster.cheats.synced().is_some(),
+                    in_match: self.service.phase() != MatchPhase::Lobby,
                     host_name,
                 })
             })

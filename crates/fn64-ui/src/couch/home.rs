@@ -9,18 +9,18 @@ use super::cover::{paint_game_cover_rounded, CoverTextureCache};
 use super::focus::{FocusGraph, FocusZone, FocusZoneId};
 use super::free_games_modal::FreeGamesModalState;
 use super::ftue::{self, FtueViewState};
-use super::glyphs::{draw_footer_hint_bar, UiAction, UiActionHint};
+use super::glyphs::UiAction;
 use super::icons::{paint_icon, Icon};
 use super::join_modal::{invite_layout, JoinModalState};
 use super::model::{
     BuildCenterUi, BuildTrialUi, ControllerPreset, CouchCommand, CouchGame, CouchHomeSnapshot,
     EngineMode, EnginePillTone, EngineStatusPill, GameAspect, GameAudioChange,
     GameSettingsModalState, HomeSettingsUi, HomeTab, InputGlyphSet, LatencyPresetChoice,
-    LaunchCard, LaunchStage, ModProfilePreviewUi, NativeStatus, PortOccupant, SaveChipChoice,
-    ViewFilter, LOCAL_RELAY_URL, PRODUCTION_RELAY_URL,
+    LaunchCard, LaunchStage, ModProfilePreviewUi, NativeStatus, OpenRoomItem, OpenRoomStatus,
+    SaveChipChoice, ViewFilter, LOCAL_RELAY_URL, PRODUCTION_RELAY_URL,
 };
 use super::profile_picker::{draw_compact_avatar_chip, UserProfile};
-use super::room::draw_lobby;
+use super::room::{draw_lobby, RoomStagingState};
 use super::theme::{
     display_font, mono_medium, mono_semibold, ui_medium, ui_regular, ui_semibold, UiScaleMode,
     ALERT, BUILDING, CANVAS, CTA_BG, CTA_FG, DOCK_BG, FOCUS_RING, HAIRLINE, HAIRLINE_STRONG,
@@ -28,9 +28,8 @@ use super::theme::{
     SURFACE_ELEVATED, TEXT, TEXT_MUTED, TEXT_SECONDARY, TOPBAR_BG,
 };
 use super::widgets::{
-    card_frame, child_at, drop_zone, elevated_card_frame, hline, native_status, paint_focus_ring,
-    port_badge, port_status, primary_button, secondary_button, status_dot, BUILD_NATIVE,
-    STOP_NATIVE,
+    card_frame, child_at, drop_zone, elevated_card_frame, native_status, paint_focus_ring,
+    primary_button, secondary_button, status_dot, BUILD_NATIVE, STOP_NATIVE,
 };
 
 const TOP_BAR_DESKTOP: f32 = 56.0;
@@ -39,7 +38,6 @@ const FILTER_ROW_DESKTOP: f32 = 40.0;
 const FILTER_ROW_COMPACT: f32 = 32.0;
 const DOCK_ZONE_DESKTOP: f32 = 112.0;
 const DOCK_ZONE_COMPACT: f32 = 84.0;
-const COUCH_BAR: f32 = 58.0;
 const COMPACT_WIDTH_THRESHOLD: f32 = 960.0;
 const FOCUS_GLIDE_SECS: f32 = 0.14;
 
@@ -56,6 +54,26 @@ enum RoomPrivacy {
     #[default]
     Unlisted,
     Public,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OnlineLobbyFilter {
+    #[default]
+    AllRooms,
+    MatchingRoms,
+    OpenSlots,
+}
+
+impl OnlineLobbyFilter {
+    const ALL: [Self; 3] = [Self::AllRooms, Self::MatchingRoms, Self::OpenSlots];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::AllRooms => "All Rooms",
+            Self::MatchingRoms => "Matching ROMs",
+            Self::OpenSlots => "Open Slots",
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -141,6 +159,18 @@ pub(super) struct HomeState {
     pub player_name: String,
     pub relay_url: String,
     privacy: RoomPrivacy,
+    /// Online Lobby browser filter (`All Rooms`, `Matching ROMs`, `Open Slots`).
+    pub lobby_filter: OnlineLobbyFilter,
+    /// Highlighted room row index inside the filtered Online Lobby browser.
+    pub lobby_selected: usize,
+    /// Whether the inline Create Room panel is expanded on the Online tab.
+    pub create_room_open: bool,
+    /// Pre-game room staging state (selected seat, Peer Options tray, Quick Chat).
+    pub staging: RoomStagingState,
+    /// Deferred shortcut flags triggered from `CouchUi` keyboard/gamepad events.
+    pub pending_toggle_peer_options: bool,
+    pub pending_send_quick_chat: bool,
+    pub pending_cycle_quick_chat: bool,
     pub chat_input: String,
     /// Multiline `.gs` cheat paste buffer for the Home per-game settings panel.
     pub cheat_input: String,
@@ -668,45 +698,22 @@ pub(super) fn draw_home(
             state.focus.register_zone(filter_zone);
         }
         HomeTab::Multiplayer => {
-            let footer = snapshot.room.is_some();
-            let bottom = Rect::from_min_max(
-                Pos2::new(
-                    screen.left(),
-                    (screen.bottom() - if footer { COUCH_BAR } else { 0.0 }).max(top.bottom()),
-                ),
-                screen.max,
-            );
             let mut body = Rect::from_min_max(
                 Pos2::new(screen.left(), top.bottom()),
-                Pos2::new(screen.right(), bottom.top()),
+                screen.max,
             )
-            .shrink2(Vec2::new(pad_x, 12.0));
-            if snapshot.room.is_none() {
-                let inset = ((body.width() - 760.0) * 0.5).max(0.0);
-                body = body.shrink2(Vec2::new(inset, 0.0));
-            }
+            .shrink2(Vec2::new(pad_x, if compact { 8.0 } else { 14.0 }));
+            let max_w = 1216.0;
+            let inset = ((body.width() - max_w) * 0.5).max(0.0);
+            body = body.shrink2(Vec2::new(inset, 0.0));
             let mut body_ui = child_at(ui, body);
             egui::ScrollArea::vertical()
                 .id_salt("fn64-couch-online")
                 .auto_shrink([false, false])
                 .show(&mut body_ui, |ui| {
                     draw_notices(ui, snapshot.error.or(notice), snapshot.status);
-                    outcome.ptt_held = draw_multiplayer(ui, snapshot, state, commands);
+                    outcome.ptt_held = draw_multiplayer(ui, snapshot, state, compact, commands);
                 });
-            if footer {
-                ui.painter().rect_filled(
-                    bottom,
-                    CornerRadius::ZERO,
-                    Color32::from_rgba_unmultiplied(6, 7, 10, 235),
-                );
-                hline(ui, screen, bottom.top());
-                draw_couch_bar(
-                    ui,
-                    bottom.shrink2(Vec2::new(pad_x, 8.0)),
-                    snapshot,
-                    commands,
-                );
-            }
         }
         HomeTab::Settings => {
             let mut body = Rect::from_min_max(
@@ -867,10 +874,10 @@ fn draw_top_bar(
         ui.painter()
             .text(tab_rect.center(), Align2::CENTER_CENTER, label, font, text_color);
 
-        if label == "Online" && (!snapshot.open_rooms.is_empty() || snapshot.room.is_some()) {
+        if label == "Online" && snapshot.room.is_some() {
             ui.painter().circle_filled(
-                Pos2::new(tab_rect.right() + 6.0, tab_rect.center().y),
-                3.0,
+                Pos2::new(tab_rect.left() - 9.0, tab_rect.center().y),
+                3.2,
                 READY,
             );
         }
@@ -3776,320 +3783,977 @@ fn draw_drop_prompt(
     });
 }
 
+/// Recognize a bare 6-char room code or explicit fn64 invite URL pasted
+/// anywhere on the Online tab (`Ctrl/Cmd+V` auto-submit).
+pub(super) fn recognized_invite_paste(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > JOIN_CHAR_LIMIT {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://fn64.app/join/")
+        || lower.starts_with("fn64://join/")
+        || lower.starts_with("fn64://room/")
+    {
+        return Some(trimmed.to_owned());
+    }
+    if trimmed.len() == 6
+        && trimmed.bytes().all(|b| {
+            let up = b.to_ascii_uppercase();
+            matches!(up, b'2'..=b'9' | b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z')
+        })
+    {
+        return Some(trimmed.to_ascii_uppercase());
+    }
+    None
+}
+
+fn relay_display_host(relay_url: &str) -> &str {
+    let raw = if relay_url.trim().is_empty() {
+        PRODUCTION_RELAY_URL
+    } else {
+        relay_url.trim()
+    };
+    let rest = raw
+        .strip_prefix("wss://")
+        .or_else(|| raw.strip_prefix("ws://"))
+        .or_else(|| raw.strip_prefix("https://"))
+        .or_else(|| raw.strip_prefix("http://"))
+        .unwrap_or(raw);
+    rest.split('/').next().unwrap_or(rest)
+}
+
+fn matches_lobby_filter(room: &OpenRoomItem<'_>, filter: OnlineLobbyFilter) -> bool {
+    match filter {
+        OnlineLobbyFilter::AllRooms => true,
+        OnlineLobbyFilter::MatchingRoms => {
+            room.library_match || room.status == OpenRoomStatus::Joinable
+        }
+        OnlineLobbyFilter::OpenSlots => {
+            !room.in_match
+                && room.status != OpenRoomStatus::InMatch
+                && room.status != OpenRoomStatus::Full
+                && room.seated_count < room.max_seats
+        }
+    }
+}
+
+fn paint_dot_sep_lobby(
+    painter: &egui::Painter,
+    anchor: Pos2,
+    align: Align2,
+    parts: &[String],
+    font: egui::FontId,
+    color: Color32,
+) -> f32 {
+    if parts.is_empty() {
+        return 0.0;
+    }
+    let galleys: Vec<_> = parts
+        .iter()
+        .map(|p| painter.layout_no_wrap(p.clone(), font.clone(), color))
+        .collect();
+    let gap = 12.0;
+    let total_w: f32 = galleys.iter().map(|g| g.size().x).sum::<f32>()
+        + gap * (galleys.len().saturating_sub(1) as f32);
+    let max_h = galleys.iter().map(|g| g.size().y).fold(0.0f32, f32::max);
+    let start_x = match align.x() {
+        egui::Align::Min => anchor.x,
+        egui::Align::Center => anchor.x - total_w * 0.5,
+        egui::Align::Max => anchor.x - total_w,
+    };
+    let cy = match align.y() {
+        egui::Align::Min => anchor.y + max_h * 0.5,
+        egui::Align::Center => anchor.y,
+        egui::Align::Max => anchor.y - max_h * 0.5,
+    };
+    let mut x = start_x;
+    for (idx, g) in galleys.into_iter().enumerate() {
+        let w = g.size().x;
+        let h = g.size().y;
+        painter.galley(Pos2::new(x, cy - h * 0.5), g, color);
+        x += w;
+        if idx + 1 < parts.len() {
+            painter.circle_filled(Pos2::new(x + gap * 0.5, cy), 1.3, color);
+            x += gap;
+        }
+    }
+    total_w
+}
+
 fn draw_multiplayer(
     ui: &mut Ui,
     snapshot: &CouchHomeSnapshot<'_>,
     state: &mut HomeState,
+    compact: bool,
     commands: &mut Vec<CouchCommand>,
 ) -> bool {
-    ui.add_space(10.0);
-    ui.label(
-        RichText::new("Play Online")
-            .font(display_font(30.0))
-            .color(TEXT),
-    );
-    ui.add_space(16.0);
     if let Some(room) = &snapshot.room {
-        return draw_lobby(
+        if std::mem::take(&mut state.pending_toggle_peer_options) {
+            state.staging.toggle_selected_peer_options(room);
+        }
+        if std::mem::take(&mut state.pending_cycle_quick_chat) {
+            state.staging.cycle_quick_phrase();
+        }
+        if std::mem::take(&mut state.pending_send_quick_chat) && !room.muted_by_host() {
+            commands.push(CouchCommand::SendChat(
+                state.staging.selected_quick_phrase().to_owned(),
+            ));
+        }
+        let lobby = draw_lobby(
             ui,
             room,
             snapshot.chat,
             &mut state.chat_input,
+            &mut state.staging,
+            &mut state.cover_cache,
             snapshot.glyph_set,
             &mut state.focus,
             commands,
         );
+        if lobby.switch_to_library {
+            state.tab = HomeTab::Library;
+        }
+        return lobby.ptt_held;
     }
 
     let mut mp_zone = FocusZone::new(FocusZoneId::HOME_MULTIPLAYER);
-
     if state.relay_url.is_empty() && !snapshot.relay_url.is_empty() {
         state.relay_url = snapshot.relay_url.to_owned();
     }
 
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        ui.label(
-            RichText::new("Your name")
-                .font(ui_medium(12.5))
-                .color(TEXT_MUTED),
-        );
-        let field = ui.add(
-            egui::TextEdit::singleline(&mut state.player_name)
-                .hint_text("Player")
-                .margin(egui::Margin::symmetric(10, 6))
-                .desired_width(170.0)
-                .char_limit(NAME_CHAR_LIMIT),
-        );
-        mp_zone.register_text_edit(field.id, true);
-        if field.changed() {
-            commands.push(CouchCommand::SetPlayerName(state.player_name.clone()));
+    // Paste-anywhere auto-submit on the Online tab when no text field owns focus.
+    if !ui.ctx().text_edit_focused() {
+        let pasted = ui.input(|i| {
+            i.events.iter().find_map(|ev| match ev {
+                egui::Event::Paste(text) => Some(text.clone()),
+                _ => None,
+            })
+        });
+        if let Some(raw) = pasted {
+            if let Some(recognized) = recognized_invite_paste(&raw) {
+                state.join_code = recognized.clone();
+                commands.push(CouchCommand::JoinRoom { code: recognized });
+            }
         }
+    }
+
+    // 1. Top Action Row: Filter pills left | Inline code/invite bar + prominent Create Room right.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        for filter in OnlineLobbyFilter::ALL {
+            let active = state.lobby_filter == filter;
+            let pill = library_filter_pill(ui, filter.label(), active, compact);
+            mp_zone.register(pill.id);
+            if pill.clicked() {
+                state.lobby_filter = filter;
+                state.lobby_selected = 0;
+            }
+        }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+
+            let create_h = if compact { 30.0 } else { 36.0 };
+            let create_btn = ui.add(
+                egui::Button::new(
+                    RichText::new("+  Create Room")
+                        .font(ui_semibold(if compact { 12.0 } else { 13.0 }))
+                        .color(CTA_FG),
+                )
+                .fill(CTA_BG)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(9))
+                .min_size(Vec2::new(if compact { 112.0 } else { 132.0 }, create_h)),
+            );
+            paint_focus_ring(ui, &create_btn);
+            mp_zone.register(create_btn.id);
+            if create_btn.clicked() {
+                state.create_room_open = !state.create_room_open;
+            }
+
+            // Inline invite code/link input + Join button inside one sleek container.
+            let code_trimmed = state.join_code.trim().to_owned();
+            let can_join = !code_trimmed.is_empty();
+            let mut submit_inline = false;
+            egui::Frame::new()
+                .fill(Color32::from_rgb(0x11, 0x15, 0x1E))
+                .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(egui::Margin::symmetric(5, 3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let join_btn = ui.add_enabled(
+                            can_join,
+                            egui::Button::new(
+                                RichText::new("Join")
+                                    .font(ui_medium(if compact { 11.5 } else { 12.5 }))
+                                    .color(if can_join { TEXT } else { TEXT_MUTED }),
+                            )
+                            .fill(Color32::from_rgb(0x1A, 0x20, 0x2C))
+                            .stroke(Stroke::new(1.0, HAIRLINE))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::new(50.0, create_h - 8.0)),
+                        );
+                        paint_focus_ring(ui, &join_btn);
+                        mp_zone.register_enabled(join_btn.id, can_join);
+                        if join_btn.clicked() {
+                            submit_inline = true;
+                        }
+
+                        let field_w = if compact { 170.0 } else { 244.0 };
+                        let field = ui.add(
+                            egui::TextEdit::singleline(&mut state.join_code)
+                                .layouter(&mut invite_layout)
+                                .hint_text("Enter code or paste invite link...")
+                                .frame(egui::Frame::NONE)
+                                .margin(egui::Margin::symmetric(8, 5))
+                                .desired_width(field_w)
+                                .char_limit(JOIN_CHAR_LIMIT),
+                        );
+                        mp_zone.register_text_edit(field.id, true);
+                        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit_inline = true;
+                        }
+                    });
+                });
+            if submit_inline && !code_trimmed.is_empty() {
+                commands.push(CouchCommand::JoinRoom { code: code_trimmed });
+            }
+        });
     });
 
-    ui.add_space(10.0);
+    // Optional inline Create Room panel (toggled by + Create Room or C hotkey).
+    if state.create_room_open {
+        ui.add_space(12.0);
+        draw_create_room_panel(ui, snapshot, state, &mut mp_zone, commands);
+    }
 
-    // Host card
-    elevated_card_frame().inner_margin(22).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        let selected_game = state
-            .active_id
-            .as_deref()
-            .and_then(|id| snapshot.games.iter().find(|game| game.id == id))
-            .filter(|game| game.available);
-        let Some(game) = selected_game else {
-            ui.label(RichText::new("Host").font(display_font(20.0)).color(TEXT));
-            let message = if snapshot.games.is_empty() {
-                "Add a game to host a room."
-            } else {
-                "Choose a game in your Library to host a room."
-            };
-            ui.label(RichText::new(message).color(TEXT_MUTED));
-            return;
+    ui.add_space(if compact { 8.0 } else { 12.0 });
+
+    // 2. Quiet status strip: public room count + relay host left | Relay RTT + Refresh right.
+    let filtered_rooms: Vec<&OpenRoomItem<'_>> = snapshot
+        .open_rooms
+        .iter()
+        .filter(|room| matches_lobby_filter(room, state.lobby_filter))
+        .collect();
+    if !filtered_rooms.is_empty() {
+        state.lobby_selected = state.lobby_selected.min(filtered_rooms.len() - 1);
+    } else {
+        state.lobby_selected = 0;
+    }
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let count = snapshot.open_rooms.len();
+        let noun = if count == 1 {
+            "public room"
+        } else {
+            "public rooms"
         };
-        ui.horizontal(|ui| {
-            let (art, _) = ui.allocate_exact_size(Vec2::new(84.0, 58.0), Sense::hover());
-            paint_game_cover_rounded(
-                ui.ctx(),
-                ui.painter(),
-                art,
-                &mut state.cover_cache,
-                game.id,
-                game.custom_cover,
-                game.content_hash,
-                "",
-                8,
-                Stroke::new(1.0, HAIRLINE_STRONG),
+        let host = relay_display_host(snapshot.relay_url);
+        let left_parts = [
+            format!("{count} {noun} on {host}"),
+            "Matched locally by ROM hash".to_owned(),
+        ];
+        let (lrect, _) = ui.allocate_exact_size(
+            Vec2::new((ui.available_width() - 250.0).max(200.0), 22.0),
+            Sense::hover(),
+        );
+        paint_dot_sep_lobby(
+            ui.painter(),
+            Pos2::new(lrect.left(), lrect.center().y),
+            Align2::LEFT_CENTER,
+            &left_parts,
+            ui_regular(if compact { 11.5 } else { 12.0 }),
+            TEXT_MUTED,
+        );
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let refresh = ui.add(
+                egui::Button::new(
+                    RichText::new("Refresh")
+                        .font(ui_medium(11.5))
+                        .color(TEXT_SECONDARY),
+                )
+                .fill(RAIL_CARD_BG)
+                .stroke(Stroke::new(1.0, HAIRLINE))
+                .corner_radius(CornerRadius::same(7))
+                .min_size(Vec2::new(66.0, 26.0)),
             );
-            ui.add_space(6.0);
-            ui.vertical(|ui| {
+            paint_focus_ring(ui, &refresh);
+            mp_zone.register(refresh.id);
+            if refresh.clicked() {
+                commands.push(CouchCommand::RefreshOpenRooms);
+            }
+
+            if let Some(rtt) = snapshot.relay_rtt_ms {
+                let mut relay_parts = vec![format!("Relay {rtt} ms")];
+                if let Some(region) = snapshot.relay_region.filter(|s| !s.is_empty()) {
+                    relay_parts.push(region.to_owned());
+                }
+                let font = mono_medium(11.5);
+                let text_w: f32 = relay_parts
+                    .iter()
+                    .map(|p| {
+                        ui.painter()
+                            .layout_no_wrap(p.clone(), font.clone(), TEXT_MUTED)
+                            .size()
+                            .x
+                    })
+                    .sum::<f32>()
+                    + 12.0 * (relay_parts.len().saturating_sub(1) as f32);
+                let (rrect, _) =
+                    ui.allocate_exact_size(Vec2::new(text_w.ceil() + 14.0, 22.0), Sense::hover());
+                ui.painter()
+                    .circle_filled(Pos2::new(rrect.left() + 4.0, rrect.center().y), 3.0, READY);
+                paint_dot_sep_lobby(
+                    ui.painter(),
+                    Pos2::new(rrect.left() + 12.0, rrect.center().y),
+                    Align2::LEFT_CENTER,
+                    &relay_parts,
+                    font,
+                    TEXT_MUTED,
+                );
+            }
+        });
+    });
+
+    ui.add_space(8.0);
+
+    // 3. Public Room Cards (clean Obsidian Cinema rows, zero room-code / Watch / Ready-to-Join clutter).
+    if filtered_rooms.is_empty() {
+        egui::Frame::new()
+            .fill(RAIL_CARD_BG)
+            .stroke(Stroke::new(1.0, HAIRLINE))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(24, 28))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let headline = snapshot
+                    .open_rooms_status
+                    .unwrap_or("No public rooms match this filter right now.");
                 ui.label(
-                    RichText::new("Host")
-                        .font(ui_medium(13.0))
+                    RichText::new(headline)
+                        .font(ui_semibold(14.0))
                         .color(TEXT_SECONDARY),
                 );
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(game.title)
-                            .font(display_font(20.0))
-                            .color(TEXT),
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Create a room above, paste an invite link with Ctrl/Cmd+V, or refresh.",
                     )
-                    .truncate(),
+                    .font(ui_regular(12.5))
+                    .color(TEXT_MUTED),
                 );
             });
-        });
-        ui.add_space(12.0);
-        ui.horizontal_wrapped(|ui| {
-            for (privacy, name) in [
-                (RoomPrivacy::InviteOnly, "Invite Only"),
-                (RoomPrivacy::Unlisted, "Unlisted"),
-                (RoomPrivacy::Public, "Public"),
-            ] {
-                let choice = library_filter_pill(ui, name, state.privacy == privacy, false);
-                mp_zone.register(choice.id);
-                if choice.clicked() {
-                    state.privacy = privacy;
-                }
+    } else {
+        let card_gap = if compact { 6.0 } else { 8.0 };
+        for (idx, room) in filtered_rooms.iter().enumerate() {
+            let selected = idx == state.lobby_selected;
+            draw_lobby_room_card(
+                ui,
+                room,
+                selected,
+                compact,
+                &mut state.cover_cache,
+                &mut mp_zone,
+                commands,
+                &mut state.lobby_selected,
+                idx,
+            );
+            if idx + 1 < filtered_rooms.len() {
+                ui.add_space(card_gap);
             }
-            ui.add_space((ui.available_rect_before_wrap().width() - 118.0).max(0.0));
-            let host = primary_button(ui, "Host Room");
-            mp_zone.register(host.id);
-            if host.clicked() {
-                let id = game.id.to_owned();
-                commands.push(match state.privacy {
-                    RoomPrivacy::Public => CouchCommand::HostPublicRoom { id },
-                    privacy => CouchCommand::HostOnline {
-                        id,
-                        private: privacy == RoomPrivacy::InviteOnly,
-                    },
-                });
-            }
-        });
-        let description = match state.privacy {
-            RoomPrivacy::InviteOnly => "Only people with the full invite link can join.",
-            RoomPrivacy::Unlisted => {
-                "Anyone with the code can join. Your room stays off the public list."
-            }
-            RoomPrivacy::Public => "Players with this game can find your room in Open Rooms.",
-        };
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(description)
-                .font(ui_regular(13.0))
-                .color(TEXT_SECONDARY),
-        );
-    });
-    ui.add_space(14.0);
+        }
+    }
 
-    // Join card
-    elevated_card_frame().inner_margin(22).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Join").font(display_font(20.0)).color(TEXT));
-            ui.add_space((ui.available_rect_before_wrap().width() - 118.0).max(0.0));
-            let browse_label = match snapshot.open_rooms.len() {
-                0 => "Open Rooms".to_owned(),
-                1 => "1 Open Room Live".to_owned(),
-                n => format!("{n} Open Rooms Live"),
-            };
-            let browse = secondary_button(ui, &browse_label);
-            mp_zone.register(browse.id);
-            if browse.clicked() {
-                commands.push(CouchCommand::OpenJoinModal);
-            }
-        });
-        ui.label(
-            RichText::new("Everyone needs their own copy of the game.")
-                .font(ui_regular(13.0))
-                .color(TEXT_SECONDARY),
-        );
-        ui.add_space(10.0);
-        ui.horizontal_wrapped(|ui| {
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut state.join_code)
-                    .layouter(&mut invite_layout)
-                    .hint_text("Room code or link")
-                    .margin(egui::Margin::symmetric(10, 7))
-                    .desired_width((ui.available_rect_before_wrap().width() - 150.0).max(190.0))
-                    .char_limit(JOIN_CHAR_LIMIT),
-            );
-            mp_zone.register_text_edit(field.id, true);
-            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let code = state.join_code.trim();
-            let join = ui
-                .add_enabled_ui(!code.is_empty(), |ui| primary_button(ui, "Join Room"))
-                .inner;
-            mp_zone.register_enabled(join.id, !code.is_empty());
-            if (join.clicked() || enter) && !code.is_empty() {
-                state.join_modal.input = code.to_owned();
-                state.join_modal.last_preflight_input = code.to_owned();
-                commands.push(CouchCommand::OpenJoinModal);
-                commands.push(CouchCommand::RunInvitePreflight {
-                    code: code.to_owned(),
-                });
-            }
-        });
-    });
-    ui.add_space(14.0);
-    let relay = ui.collapsing("Custom Relay (Advanced)", |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new("Relay")
-                    .font(ui_medium(12.5))
-                    .color(TEXT_MUTED),
-            );
-            let relay_field = ui.add(
-                egui::TextEdit::singleline(&mut state.relay_url)
-                    .hint_text(PRODUCTION_RELAY_URL)
-                    .margin(egui::Margin::symmetric(10, 6))
-                    .desired_width(230.0)
-                    .char_limit(256),
-            );
-            mp_zone.register_text_edit(relay_field.id, true);
-            if relay_field.changed() {
-                let trimmed = state.relay_url.trim();
-                if !trimmed.is_empty() {
-                    commands.push(CouchCommand::SetRelayUrl(trimmed.to_owned()));
-                }
-            }
-            let is_prod = state.relay_url.trim() == PRODUCTION_RELAY_URL;
-            let is_local = state.relay_url.trim() == LOCAL_RELAY_URL;
-            let prod_resp = library_filter_pill(ui, "Production", is_prod, false);
-            mp_zone.register(prod_resp.id);
-            if prod_resp.clicked() && !is_prod {
-                state.relay_url = PRODUCTION_RELAY_URL.to_owned();
-                commands.push(CouchCommand::SetRelayUrl(PRODUCTION_RELAY_URL.to_owned()));
-            }
-            let local_resp = library_filter_pill(ui, "Local", is_local, false);
-            mp_zone.register(local_resp.id);
-            if local_resp.clicked() && !is_local {
-                state.relay_url = LOCAL_RELAY_URL.to_owned();
-                commands.push(CouchCommand::SetRelayUrl(LOCAL_RELAY_URL.to_owned()));
-            }
-            let current = state.relay_url.trim();
-            if !current.is_empty()
-                && !current.starts_with("wss://")
-                && !current.starts_with("ws://")
-            {
-                ui.label(
-                    RichText::new("Use ws:// or wss://")
-                        .font(ui_regular(12.0))
-                        .color(ALERT),
-                );
-            }
-        });
-    });
-    mp_zone.register(relay.header_response.id);
+    ui.add_space(if compact { 8.0 } else { 14.0 });
+
+    // 4. Bottom shortcut legend bar (`Enter Join Room | C Create Room | Ctrl/Cmd+V Paste Link | R Refresh`).
+    draw_lobby_footer_legend(ui, snapshot.glyph_set);
+
     state.focus.register_zone(mp_zone);
     false
 }
 
-fn draw_couch_bar(
+fn draw_create_room_panel(
     ui: &mut Ui,
-    rect: Rect,
     snapshot: &CouchHomeSnapshot<'_>,
+    state: &mut HomeState,
+    mp_zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
 ) {
-    let show_hints = rect.width() >= 1060.0;
-    let ports_width = if show_hints {
-        (rect.width() - 310.0).max(460.0)
-    } else {
-        rect.width()
-    };
-    let gap = 10.0;
-    let slot_w = (ports_width - 3.0 * gap) / 4.0;
-    for (index, port) in snapshot.ports.iter().enumerate() {
-        let slot = Rect::from_min_size(
-            Pos2::new(rect.left() + index as f32 * (slot_w + gap), rect.top()),
-            Vec2::new(slot_w, rect.height()),
-        );
-        let mut content = child_at(ui, slot);
-        content.horizontal_centered(|ui| {
-            port_badge(ui, index, port);
-            if port.occupant == PortOccupant::Empty {
-                if secondary_button(ui, "Invite").clicked() {
-                    commands.push(CouchCommand::InvitePort {
-                        port: index as u8 + 1,
-                    });
+    elevated_card_frame().inner_margin(18).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.label(
+                RichText::new("Create Online Room")
+                    .font(display_font(17.0))
+                    .color(TEXT),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let close = secondary_button(ui, "Close");
+                mp_zone.register(close.id);
+                if close.clicked() {
+                    state.create_room_open = false;
                 }
-            } else {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.add_space(5.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(port.name).font(ui_medium(12.5)).color(TEXT),
-                        )
-                        .truncate(),
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(port_status(port))
-                                .font(ui_regular(11.0))
-                                .color(TEXT_MUTED),
-                        )
-                        .truncate(),
-                    );
-                });
+            });
+        });
+        ui.add_space(10.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.label(
+                RichText::new("Your name")
+                    .font(ui_medium(12.5))
+                    .color(TEXT_MUTED),
+            );
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut state.player_name)
+                    .hint_text("Player")
+                    .margin(egui::Margin::symmetric(10, 6))
+                    .desired_width(170.0)
+                    .char_limit(NAME_CHAR_LIMIT),
+            );
+            mp_zone.register_text_edit(field.id, true);
+            if field.changed() {
+                commands.push(CouchCommand::SetPlayerName(state.player_name.clone()));
             }
         });
-    }
+        ui.add_space(10.0);
 
-    if show_hints {
-        let hints_rect = Rect::from_min_max(
-            Pos2::new(rect.left() + ports_width + 12.0, rect.top()),
-            rect.max,
-        );
-        let mut hints = child_at(ui, hints_rect);
-        hints.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let items = [
-                UiActionHint::new(UiAction::Navigate, "Browse"),
-                UiActionHint::new(UiAction::Select, "Play"),
-                UiActionHint::new(UiAction::QuickMenu, "Quick Menu"),
-            ];
-            draw_footer_hint_bar(ui, snapshot.glyph_set, &items);
+        let selected_game = state
+            .active_id
+            .as_deref()
+            .and_then(|id| snapshot.games.iter().find(|game| game.id == id))
+            .filter(|game| game.available)
+            .or_else(|| snapshot.games.iter().find(|game| game.available));
+
+        if let Some(game) = selected_game {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let (art, _) = ui.allocate_exact_size(Vec2::new(68.0, 46.0), Sense::hover());
+                paint_game_cover_rounded(
+                    ui.ctx(),
+                    ui.painter(),
+                    art,
+                    &mut state.cover_cache,
+                    game.id,
+                    game.custom_cover,
+                    game.content_hash,
+                    "",
+                    6,
+                    Stroke::new(1.0, HAIRLINE_STRONG),
+                );
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Selected Game")
+                            .font(ui_regular(11.5))
+                            .color(TEXT_MUTED),
+                    );
+                    ui.label(
+                        RichText::new(game.title)
+                            .font(display_font(16.5))
+                            .color(TEXT),
+                    );
+                });
+            });
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for (privacy, name) in [
+                    (RoomPrivacy::InviteOnly, "Invite Only"),
+                    (RoomPrivacy::Unlisted, "Unlisted"),
+                    (RoomPrivacy::Public, "Public"),
+                ] {
+                    let choice = library_filter_pill(ui, name, state.privacy == privacy, false);
+                    mp_zone.register(choice.id);
+                    if choice.clicked() {
+                        state.privacy = privacy;
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let host = primary_button(ui, "Host Room");
+                    mp_zone.register(host.id);
+                    if host.clicked() {
+                        let id = game.id.to_owned();
+                        state.create_room_open = false;
+                        commands.push(match state.privacy {
+                            RoomPrivacy::Public => CouchCommand::HostPublicRoom { id },
+                            privacy => CouchCommand::HostOnline {
+                                id,
+                                private: privacy == RoomPrivacy::InviteOnly,
+                            },
+                        });
+                    }
+                });
+            });
+            let description = match state.privacy {
+                RoomPrivacy::InviteOnly => "Only players with your private invite link can join.",
+                RoomPrivacy::Unlisted => {
+                    "Anyone with the 6-character code can join. Stays off the public directory."
+                }
+                RoomPrivacy::Public => {
+                    "Listed in the hash-only public lobby so players with this ROM can join."
+                }
+            };
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(description)
+                    .font(ui_regular(12.0))
+                    .color(TEXT_MUTED),
+            );
+        } else {
+            ui.label(
+                RichText::new("Add a game to your Library to host an online room.")
+                    .font(ui_regular(12.5))
+                    .color(TEXT_MUTED),
+            );
+        }
+
+        ui.add_space(10.0);
+        let relay = ui.collapsing("Custom Relay (Advanced)", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let relay_field = ui.add(
+                    egui::TextEdit::singleline(&mut state.relay_url)
+                        .hint_text(PRODUCTION_RELAY_URL)
+                        .margin(egui::Margin::symmetric(10, 6))
+                        .desired_width(230.0)
+                        .char_limit(256),
+                );
+                mp_zone.register_text_edit(relay_field.id, true);
+                if relay_field.changed() {
+                    let trimmed = state.relay_url.trim();
+                    if !trimmed.is_empty() {
+                        commands.push(CouchCommand::SetRelayUrl(trimmed.to_owned()));
+                    }
+                }
+                let is_prod = state.relay_url.trim() == PRODUCTION_RELAY_URL;
+                let is_local = state.relay_url.trim() == LOCAL_RELAY_URL;
+                let prod_resp = library_filter_pill(ui, "Production", is_prod, false);
+                mp_zone.register(prod_resp.id);
+                if prod_resp.clicked() && !is_prod {
+                    state.relay_url = PRODUCTION_RELAY_URL.to_owned();
+                    commands.push(CouchCommand::SetRelayUrl(PRODUCTION_RELAY_URL.to_owned()));
+                }
+                let local_resp = library_filter_pill(ui, "Local", is_local, false);
+                mp_zone.register(local_resp.id);
+                if local_resp.clicked() && !is_local {
+                    state.relay_url = LOCAL_RELAY_URL.to_owned();
+                    commands.push(CouchCommand::SetRelayUrl(LOCAL_RELAY_URL.to_owned()));
+                }
+                let current = state.relay_url.trim();
+                if !current.is_empty()
+                    && !current.starts_with("wss://")
+                    && !current.starts_with("ws://")
+                {
+                    ui.label(
+                        RichText::new("Use ws:// or wss://")
+                            .font(ui_regular(12.0))
+                            .color(ALERT),
+                    );
+                }
+            });
         });
+        mp_zone.register(relay.header_response.id);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_lobby_room_card(
+    ui: &mut Ui,
+    room: &OpenRoomItem<'_>,
+    selected: bool,
+    compact: bool,
+    cover_cache: &mut CoverTextureCache,
+    mp_zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+    lobby_selected: &mut usize,
+    idx: usize,
+) {
+    let effective_status = if room.in_match {
+        OpenRoomStatus::InMatch
+    } else {
+        room.status
+    };
+    let dimmed_row = matches!(
+        effective_status,
+        OpenRoomStatus::InMatch | OpenRoomStatus::Full
+    );
+    let fill = if dimmed_row {
+        Color32::from_rgb(0x10, 0x13, 0x1B)
+    } else {
+        RAIL_CARD_BG
+    };
+    let stroke = if selected {
+        Stroke::new(1.5, HOME_FOCUS_RING)
+    } else {
+        Stroke::new(1.0, HAIRLINE)
+    };
+    let pad_x = if compact { 12 } else { 14 };
+    let pad_y = if compact { 7 } else { 9 };
+
+    let resp = egui::Frame::new()
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width()).max(0.0));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = if compact { 10.0 } else { 14.0 };
+
+                // 10:7 box art thumbnail.
+                let art_size = if compact {
+                    Vec2::new(62.0, 42.0)
+                } else {
+                    Vec2::new(76.0, 52.0)
+                };
+                let (art_rect, _) = ui.allocate_exact_size(art_size, Sense::hover());
+                let seed = if room.rom_sha256.is_empty() {
+                    room.game_title
+                } else {
+                    room.rom_sha256
+                };
+                paint_game_cover_rounded(
+                    ui.ctx(),
+                    ui.painter(),
+                    art_rect,
+                    cover_cache,
+                    seed,
+                    room.custom_cover,
+                    seed,
+                    "",
+                    7,
+                    Stroke::new(1.0, HAIRLINE_STRONG),
+                );
+
+                // Title + metadata subtitle (zero room code!).
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(room.game_title)
+                            .font(ui_semibold(if compact { 14.0 } else { 15.0 }))
+                            .color(if dimmed_row { TEXT_SECONDARY } else { TEXT }),
+                    );
+                    let mut meta_parts = vec![format!("Host: {}", room.host_name)];
+                    if let Some(region) = room.region.filter(|s| !s.is_empty()) {
+                        meta_parts.push(region.to_owned());
+                    }
+                    if room.voice_enabled {
+                        meta_parts.push("Voice on".to_owned());
+                    }
+                    let (mrect, _) = ui.allocate_exact_size(Vec2::new(280.0, 16.0), Sense::hover());
+                    paint_dot_sep_lobby(
+                        ui.painter(),
+                        Pos2::new(mrect.left(), mrect.center().y),
+                        Align2::LEFT_CENTER,
+                        &meta_parts,
+                        ui_regular(if compact { 11.0 } else { 12.0 }),
+                        TEXT_MUTED,
+                    );
+                });
+
+                // Right cluster: Action CTA | Neutral gray RTT pill | Slot counter + bars | Exception-only pill.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = if compact { 10.0 } else { 14.0 };
+
+                    // Action button (`Join`, `Locate ROM`, or disabled `In Match` / `Full` -- never `Watch`).
+                    let btn_w = if compact { 88.0 } else { 104.0 };
+                    let btn_h = if compact { 28.0 } else { 34.0 };
+                    match effective_status {
+                        OpenRoomStatus::Joinable => {
+                            let fill = if selected {
+                                CTA_BG
+                            } else {
+                                Color32::from_rgb(0x1B, 0x20, 0x2C)
+                            };
+                            let fg = if selected { CTA_FG } else { TEXT };
+                            let join = ui.add(
+                                egui::Button::new(
+                                    RichText::new("Join")
+                                        .font(ui_semibold(if compact { 12.0 } else { 13.0 }))
+                                        .color(fg),
+                                )
+                                .fill(fill)
+                                .stroke(if selected {
+                                    Stroke::NONE
+                                } else {
+                                    Stroke::new(1.0, HAIRLINE_STRONG)
+                                })
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(btn_w, btn_h)),
+                            );
+                            paint_focus_ring(ui, &join);
+                            mp_zone.register(join.id);
+                            if join.clicked() {
+                                *lobby_selected = idx;
+                                commands.push(CouchCommand::JoinRoom {
+                                    code: room.code.to_owned(),
+                                });
+                            }
+                        }
+                        OpenRoomStatus::WrongVersion | OpenRoomStatus::RomRequired => {
+                            let locate = ui.add(
+                                egui::Button::new(
+                                    RichText::new("Locate ROM")
+                                        .font(ui_medium(if compact { 11.5 } else { 12.5 }))
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .fill(Color32::from_rgb(0x17, 0x1B, 0x25))
+                                .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(btn_w, btn_h)),
+                            );
+                            paint_focus_ring(ui, &locate);
+                            mp_zone.register(locate.id);
+                            if locate.clicked() {
+                                *lobby_selected = idx;
+                                commands.push(CouchCommand::LocateRomForRoom {
+                                    code: room.code.to_owned(),
+                                    rom_sha256: room.rom_sha256.to_owned(),
+                                });
+                            }
+                        }
+                        OpenRoomStatus::InMatch | OpenRoomStatus::Full => {
+                            let label = if effective_status == OpenRoomStatus::InMatch {
+                                "In Match"
+                            } else {
+                                "Full"
+                            };
+                            let disabled = ui.add_enabled(
+                                false,
+                                egui::Button::new(
+                                    RichText::new(label)
+                                        .font(ui_medium(if compact { 11.5 } else { 12.5 }))
+                                        .color(TEXT_MUTED),
+                                )
+                                .fill(Color32::from_rgb(0x14, 0x18, 0x21))
+                                .stroke(Stroke::new(1.0, HAIRLINE))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(btn_w, btn_h)),
+                            );
+                            mp_zone.register_enabled(disabled.id, false);
+                        }
+                    }
+
+                    // Neutral gray RTT pill (strictly neutral gray so amber is reserved for warnings).
+                    if let Some(ping) = room.ping_ms {
+                        let (pill_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(56.0, 26.0), Sense::hover());
+                        ui.painter().rect(
+                            pill_rect,
+                            CornerRadius::same(7),
+                            Color32::from_rgb(0x19, 0x1E, 0x29),
+                            Stroke::new(1.0, HAIRLINE),
+                            StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            pill_rect.center(),
+                            Align2::CENTER_CENTER,
+                            format!("{ping} ms"),
+                            mono_medium(11.5),
+                            TEXT_SECONDARY,
+                        );
+                    }
+
+                    // Slot count `2 / 4` + 4 mini horizontal slot bars (fixed-size widget so right_to_left stays compact).
+                    let max_seats = room.max_seats.clamp(2, 4);
+                    let filled = room.seated_count.min(max_seats);
+                    let (slot_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(54.0, 28.0), Sense::hover());
+                    ui.painter().text(
+                        Pos2::new(slot_rect.center().x, slot_rect.top() + 8.0),
+                        Align2::CENTER_CENTER,
+                        format!("{filled} / {max_seats}"),
+                        mono_semibold(12.0),
+                        if dimmed_row { TEXT_SECONDARY } else { TEXT },
+                    );
+                    let seg_w = 9.0;
+                    let seg_h = 3.0;
+                    let seg_gap = 3.0;
+                    let total_seg_w = f32::from(max_seats) * seg_w
+                        + f32::from(max_seats.saturating_sub(1)) * seg_gap;
+                    let sx = slot_rect.center().x - total_seg_w * 0.5;
+                    let sy = slot_rect.bottom() - 5.0;
+                    for s in 0..max_seats {
+                        let bar = Rect::from_min_size(
+                            Pos2::new(sx + f32::from(s) * (seg_w + seg_gap), sy),
+                            Vec2::new(seg_w, seg_h),
+                        );
+                        let col = if s < filled {
+                            TEXT_SECONDARY
+                        } else {
+                            Color32::from_rgb(0x28, 0x2F, 0x3F)
+                        };
+                        ui.painter().rect_filled(bar, CornerRadius::same(1), col);
+                    }
+
+                    // Exception-only pills (ZERO badge on normal joinable rows!).
+                    enum ExceptionBadge {
+                        Amber(&'static str),
+                        InMatch,
+                    }
+                    let badge = match effective_status {
+                        OpenRoomStatus::InMatch => Some(ExceptionBadge::InMatch),
+                        OpenRoomStatus::WrongVersion => {
+                            Some(ExceptionBadge::Amber("Wrong Version"))
+                        }
+                        OpenRoomStatus::RomRequired => {
+                            Some(ExceptionBadge::Amber("ROM Required"))
+                        }
+                        OpenRoomStatus::Joinable if room.cheats_enabled => {
+                            Some(ExceptionBadge::Amber("Host Cheats"))
+                        }
+                        _ => None,
+                    };
+                    if let Some(badge) = badge {
+                        let font = ui_medium(11.5);
+                        match badge {
+                            ExceptionBadge::Amber(label) => {
+                                let fg = Color32::from_rgb(0xF0, 0xBE, 0x62);
+                                let text_w = ui
+                                    .painter()
+                                    .layout_no_wrap(label.to_owned(), font.clone(), fg)
+                                    .size()
+                                    .x;
+                                let (brect, _) = ui.allocate_exact_size(
+                                    Vec2::new((text_w + 22.0).ceil(), 24.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter().rect(
+                                    brect,
+                                    CornerRadius::same(12),
+                                    Color32::from_rgba_unmultiplied(229, 169, 60, 22),
+                                    Stroke::new(
+                                        1.0,
+                                        Color32::from_rgba_unmultiplied(229, 169, 60, 92),
+                                    ),
+                                    StrokeKind::Inside,
+                                );
+                                ui.painter().text(
+                                    brect.center(),
+                                    Align2::CENTER_CENTER,
+                                    label,
+                                    font,
+                                    fg,
+                                );
+                            }
+                            ExceptionBadge::InMatch => {
+                                let label = "In Match";
+                                let text_w = ui
+                                    .painter()
+                                    .layout_no_wrap(label.to_owned(), font.clone(), TEXT_MUTED)
+                                    .size()
+                                    .x;
+                                let (brect, _) = ui.allocate_exact_size(
+                                    Vec2::new((text_w + 30.0).ceil(), 24.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter().rect(
+                                    brect,
+                                    CornerRadius::same(12),
+                                    Color32::from_rgb(0x16, 0x1B, 0x24),
+                                    Stroke::new(1.0, HAIRLINE),
+                                    StrokeKind::Inside,
+                                );
+                                ui.painter().circle_filled(
+                                    Pos2::new(brect.left() + 12.0, brect.center().y),
+                                    3.2,
+                                    READY,
+                                );
+                                ui.painter().text(
+                                    Pos2::new(brect.left() + 20.0, brect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    label,
+                                    font,
+                                    TEXT_MUTED,
+                                );
+                            }
+                        }
+                    }
+                });
+            });
+        })
+        .response;
+    if resp.clicked() {
+        *lobby_selected = idx;
+    }
+}
+
+fn draw_lobby_footer_legend(ui: &mut Ui, glyph_set: InputGlyphSet) {
+    let hints: [(&str, &str); 4] = if glyph_set.is_gamepad() {
+        [
+            ("A", "Join Room"),
+            ("Y", "Create Room"),
+            ("X", "Filter"),
+            ("RB", "Refresh"),
+        ]
+    } else {
+        [
+            ("Enter", "Join Room"),
+            ("C", "Create Room"),
+            ("Ctrl/Cmd+V", "Paste Link"),
+            ("R", "Refresh"),
+        ]
+    };
+    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+    let painter = ui.painter();
+    let cap_font = mono_medium(10.0);
+    let lbl_font = ui_regular(11.5);
+    let mut widths = Vec::with_capacity(hints.len());
+    for (cap, lbl) in hints {
+        let cw = (painter
+            .layout_no_wrap(cap.to_owned(), cap_font.clone(), TEXT_SECONDARY)
+            .size()
+            .x
+            + 12.0)
+            .max(22.0);
+        let lw = painter
+            .layout_no_wrap(lbl.to_owned(), lbl_font.clone(), TEXT_MUTED)
+            .size()
+            .x;
+        widths.push((cw, lw));
+    }
+    let gap = 16.0;
+    let total_w: f32 = widths.iter().map(|(cw, lw)| cw + 6.0 + lw).sum::<f32>()
+        + gap * (hints.len().saturating_sub(1) as f32);
+    let mut x = row_rect.center().x - total_w * 0.5;
+    let cy = row_rect.center().y;
+    for (idx, ((cap, lbl), (cw, lw))) in hints.into_iter().zip(widths).enumerate() {
+        let cap_rect = Rect::from_center_size(Pos2::new(x + cw * 0.5, cy), Vec2::new(cw, 19.0));
+        painter.rect(
+            cap_rect,
+            CornerRadius::same(5),
+            Color32::from_rgb(0x16, 0x1A, 0x24),
+            Stroke::new(1.0, HAIRLINE_STRONG),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            cap_rect.center(),
+            Align2::CENTER_CENTER,
+            cap,
+            cap_font.clone(),
+            TEXT_SECONDARY,
+        );
+        painter.text(
+            Pos2::new(cap_rect.right() + 6.0, cy),
+            Align2::LEFT_CENTER,
+            lbl,
+            lbl_font.clone(),
+            TEXT_MUTED,
+        );
+        x += cw + 6.0 + lw;
+        if idx + 1 < hints.len() {
+            painter.circle_filled(Pos2::new(x + gap * 0.5, cy), 1.2, TEXT_MUTED);
+            x += gap;
+        }
     }
 }
 

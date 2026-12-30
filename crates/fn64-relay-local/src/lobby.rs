@@ -96,6 +96,10 @@ pub struct LobbyUpsertPayload {
     pub cold_aot_ready: bool,
     pub voice_enabled: bool,
     #[serde(default)]
+    pub cheats_enabled: bool,
+    #[serde(default)]
+    pub in_match: bool,
+    #[serde(default)]
     pub host_name: String,
 }
 
@@ -126,6 +130,8 @@ impl LobbyUpsertPayload {
             seats_max: self.seats_max,
             cold_aot_ready: self.cold_aot_ready,
             voice_enabled: self.voice_enabled,
+            cheats_enabled: self.cheats_enabled,
+            in_match: self.in_match,
             host_name: sanitize_host_name(&self.host_name),
         })
     }
@@ -144,6 +150,10 @@ pub struct LobbyListingRecord {
     pub seats_max: u8,
     pub cold_aot_ready: bool,
     pub voice_enabled: bool,
+    #[serde(default)]
+    pub cheats_enabled: bool,
+    #[serde(default)]
+    pub in_match: bool,
     pub host_name: String,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -286,8 +296,19 @@ mod tests {
             seats_max: 4,
             cold_aot_ready: false,
             voice_enabled: false,
+            cheats_enabled: false,
+            in_match: false,
             host_name: "Host".to_owned(),
         };
         assert!(bad_hash.validate_and_normalize().is_err());
+
+        // Optional booleans default to false when omitted from JSON.
+        let minimal = format!(
+            r#"{{"rom_sha256":"{}","protocol_version":32,"room_protocol_version":5,"region":"US","seats_filled":1,"seats_max":4,"cold_aot_ready":false,"voice_enabled":true,"host_name":"Host"}}"#,
+            "b".repeat(64)
+        );
+        let parsed: LobbyUpsertPayload = serde_json::from_str(&minimal).unwrap();
+        assert!(!parsed.cheats_enabled);
+        assert!(!parsed.in_match);
     }
 }

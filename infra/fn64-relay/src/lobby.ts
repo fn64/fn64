@@ -22,6 +22,8 @@ const ALLOWED_UPSERT_KEYS = new Set([
   "seats_max",
   "cold_aot_ready",
   "voice_enabled",
+  "cheats_enabled",
+  "in_match",
   "host_name",
 ]);
 
@@ -39,6 +41,8 @@ export interface PublicLobbyListing {
   seats_max: number;
   cold_aot_ready: boolean;
   voice_enabled: boolean;
+  cheats_enabled: boolean;
+  in_match: boolean;
   host_name: string;
   created_at_ms: number;
   updated_at_ms: number;
@@ -53,6 +57,8 @@ export interface ValidatedLobbyInput {
   seats_max: number;
   cold_aot_ready: boolean;
   voice_enabled: boolean;
+  cheats_enabled: boolean;
+  in_match: boolean;
   host_name: string;
 }
 
@@ -170,6 +176,12 @@ export function validateLobbyUpsertBody(
   if (typeof obj.voice_enabled !== "boolean") {
     return { ok: false, error: "voice_enabled must be a boolean" };
   }
+  if (obj.cheats_enabled !== undefined && typeof obj.cheats_enabled !== "boolean") {
+    return { ok: false, error: "cheats_enabled must be a boolean" };
+  }
+  if (obj.in_match !== undefined && typeof obj.in_match !== "boolean") {
+    return { ok: false, error: "in_match must be a boolean" };
+  }
   if (obj.region !== undefined) {
     if (typeof obj.region !== "string") {
       return { ok: false, error: "region must be a string" };
@@ -198,6 +210,8 @@ export function validateLobbyUpsertBody(
       seats_max: obj.seats_max,
       cold_aot_ready: obj.cold_aot_ready,
       voice_enabled: obj.voice_enabled,
+      cheats_enabled: obj.cheats_enabled ?? false,
+      in_match: obj.in_match ?? false,
       host_name: sanitizeHostName(obj.host_name ?? ""),
     },
   };
@@ -215,6 +229,8 @@ function toPublicListing(entry: PublicLobbyListing): PublicLobbyListing {
     seats_max: entry.seats_max,
     cold_aot_ready: entry.cold_aot_ready,
     voice_enabled: entry.voice_enabled,
+    cheats_enabled: Boolean(entry.cheats_enabled),
+    in_match: Boolean(entry.in_match),
     host_name: entry.host_name,
     created_at_ms: entry.created_at_ms,
     updated_at_ms: entry.updated_at_ms,
@@ -231,6 +247,8 @@ function samePublicFields(existing: PublicLobbyListing, input: ValidatedLobbyInp
     existing.seats_max === input.seats_max &&
     existing.cold_aot_ready === input.cold_aot_ready &&
     existing.voice_enabled === input.voice_enabled &&
+    Boolean(existing.cheats_enabled) === input.cheats_enabled &&
+    Boolean(existing.in_match) === input.in_match &&
     existing.host_name === input.host_name
   );
 }
@@ -282,7 +300,10 @@ export class PublicLobby extends DurableObject<Env> {
     const ttl = this.ttlMs();
     for (const item of stored) {
       if (item && item.listing && now - item.listing.updated_at_ms < ttl) {
-        this.entries.set(item.listing.room_code, item);
+        this.entries.set(item.listing.room_code, {
+          ipBucket: item.ipBucket,
+          listing: toPublicListing(item.listing),
+        });
       }
     }
   }
@@ -387,6 +408,8 @@ export class PublicLobby extends DurableObject<Env> {
       seats_max: input.seats_max,
       cold_aot_ready: input.cold_aot_ready,
       voice_enabled: input.voice_enabled,
+      cheats_enabled: input.cheats_enabled,
+      in_match: input.in_match,
       host_name: input.host_name,
       created_at_ms: existing ? existing.listing.created_at_ms : now,
       updated_at_ms: now,

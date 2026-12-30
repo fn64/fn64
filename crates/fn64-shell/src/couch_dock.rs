@@ -82,6 +82,7 @@ pub struct DockHost<'a> {
     pub offline_cheats: Option<OfflineCheatsState<'a>>,
     pub glyph_set: InputGlyphSet,
     pub graphics_backend: Option<&'a str>,
+    pub standalone_mode: bool,
 }
 
 /// Owning host subsystem for additional [`CouchCommand`] variants so
@@ -600,7 +601,12 @@ impl CouchDock {
             .map(RoomScreen::input_devices)
             .unwrap_or_default();
         let mut chat = screen.as_ref().map(RoomScreen::chat).unwrap_or_default();
-        chat.extend(self.notes.iter().map(|text| ChatLine { author: "", text }));
+        chat.extend(self.notes.iter().map(|text| ChatLine {
+            author: "",
+            text,
+            seat: None,
+            received_at_unix_secs: 0,
+        }));
         let names = ["You", "Player 2", "Player 3", "Player 4"];
         let local = std::array::from_fn(|port| {
             if host.port_mask & (1 << port) == 0 {
@@ -777,6 +783,10 @@ impl CouchDock {
             save_chip_restart_required: host.save_chip_restart_required,
             offline_cheats: host.offline_cheats,
             glyph_set: host.glyph_set,
+            standalone_mode: host.standalone_mode,
+            now_unix_secs: SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
             ..GameSnapshot::default()
         };
         let frame = self.ui.run_game(size, scale, &snapshot);
@@ -1553,6 +1563,7 @@ mod tests {
             offline_cheats: None,
             glyph_set: InputGlyphSet::default(),
             graphics_backend: Some("Metal"),
+            standalone_mode: false,
             diagnostics: Default::default(),
         };
 
@@ -2121,6 +2132,8 @@ mod tests {
                 me: true,
                 chat_muted: false,
                 host: true,
+                ready: true,
+                region: None,
             },
             RoomMember {
                 id: 1,
@@ -2131,6 +2144,8 @@ mod tests {
                 me: false,
                 chat_muted: false,
                 host: false,
+                ready: true,
+                region: Some("US-East"),
             },
             RoomMember {
                 id: 2,
@@ -2141,6 +2156,8 @@ mod tests {
                 me: false,
                 chat_muted: false,
                 host: false,
+                ready: false,
+                region: None,
             },
             RoomMember {
                 id: 3,
@@ -2151,24 +2168,34 @@ mod tests {
                 me: false,
                 chat_muted: false,
                 host: false,
+                ready: false,
+                region: None,
             },
         ];
         let room_chat = [
             ChatLine {
                 author: "Elena",
-                text: "All set — let's start on Alpine Pass first.",
+                text: "All set - let's start on Alpine Pass first.",
+                seat: Some(2),
+                received_at_unix_secs: 1_700_000_000,
             },
             ChatLine {
                 author: "Marcus",
                 text: "Sounds good, ready whenever you launch.",
+                seat: Some(3),
+                received_at_unix_secs: 1_700_000_060,
             },
             ChatLine {
                 author: "Nadia",
                 text: "Watching round one while I grab my controller, then hopping in P4!",
+                seat: None,
+                received_at_unix_secs: 1_700_000_120,
             },
             ChatLine {
                 author: "Jeremy",
-                text: "Launching 3-player Grand Prix now — see you on the grid.",
+                text: "Launching 3-player Grand Prix now - see you on the grid.",
+                seat: Some(1),
+                received_at_unix_secs: 1_700_000_180,
             },
         ];
         let room_info = RoomInfo {
@@ -3344,5 +3371,521 @@ mod tests {
             true,
             &home_options_snap,
         );
+    }
+
+    /// Headless wgpu screenshot proof for Multiplayer Phase 2 (#1380):
+    /// - `lobby-desktop-1280x760.png` (1280x760 @ 1.0x)
+    /// - `staging-desktop-1280x760.png` (1280x760 @ 1.0x)
+    /// - `ingame-playing-1280x760.png` (1280x760 @ 1.0x)
+    /// - `staging-couch-720p.png` (1280x720 @ 1.5x -> 853x480 logical)
+    #[test]
+    #[ignore = "requires a host graphics adapter"]
+    fn render_multiplayer_1380_screenshots() {
+        use fn64_ui::couch::{
+            CouchHomeSnapshot, HomeTab, InputGlyphSet, LinkQuality, MemberGame, OpenRoomItem,
+            OpenRoomStatus, RoomInfo, RoomMember, RoomPhase, UiScaleMode, VoiceModeChoice,
+            VoicePeerUi, VoiceState,
+        };
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            crate::present::pollster_block_on(instance.request_adapter(&Default::default()))
+                .expect("host graphics adapter");
+        let (device, queue) =
+            crate::present::pollster_block_on(adapter.request_device(&Default::default()))
+                .expect("host graphics device");
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+        let out_dir = std::env::var_os("MULTIPLAYER_1380_SCREENSHOT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("fn64-multiplayer-1380-screenshots"));
+        std::fs::create_dir_all(&out_dir).expect("create multiplayer 1380 screenshot dir");
+
+        let make_game_backdrop = |width: u32, height: u32| -> Vec<u8> {
+            let mut buf = vec![0u8; (width * height * 4) as usize];
+            let wf = width as f32;
+            let hf = height as f32;
+            for y in 0..height {
+                let fy = y as f32 / hf;
+                for x in 0..width {
+                    let fx = x as f32 / wf;
+                    let idx = ((y * width + x) * 4) as usize;
+                    let in_4x3 = fx >= 0.125 && fx <= 0.875;
+                    let (r, g, b) = if !in_4x3 {
+                        (6, 7, 10)
+                    } else if fy < 0.44 {
+                        let t = fy / 0.44;
+                        let r = (18.0 + 30.0 * t) as u8;
+                        let g = (24.0 + 34.0 * t) as u8;
+                        let b = (48.0 + 46.0 * t) as u8;
+                        (r, g, b)
+                    } else {
+                        let road_t = (fy - 0.44) / 0.56;
+                        let dist = (fx - 0.50).abs();
+                        let half_w = 0.05 + road_t * 0.24;
+                        if dist < half_w {
+                            let stripe = (dist < 0.008) && (((road_t * 14.0) as i32) % 2 == 0);
+                            if stripe {
+                                (206, 174, 62)
+                            } else {
+                                (42, 46, 58)
+                            }
+                        } else if dist < half_w + 0.016 {
+                            let curb = ((road_t * 16.0) as i32) % 2 == 0;
+                            if curb { (194, 46, 52) } else { (226, 228, 234) }
+                        } else {
+                            let band = ((road_t * 12.0) as i32) % 2 == 0;
+                            if band { (28, 86, 62) } else { (22, 72, 52) }
+                        }
+                    };
+                    buf[idx] = r;
+                    buf[idx + 1] = g;
+                    buf[idx + 2] = b;
+                    buf[idx + 3] = 255;
+                }
+            }
+            buf
+        };
+
+        let render_home_shot = |file_name: &str,
+                                extent: (u32, u32),
+                                scale_mode: UiScaleMode,
+                                snap: &CouchHomeSnapshot<'_>| {
+            let (width, height) = extent;
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(file_name),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut ui = CouchUi::new();
+            ui.set_ui_scale_mode(scale_mode);
+            ui.select_home_tab(HomeTab::Multiplayer);
+            for _ in 0..4 {
+                let frame = ui.run_home(extent, 1.0, snap);
+                let prepared =
+                    ui.prepare_gpu_frame(&device, &queue, format, frame.full_output, extent);
+                let mut encoder = device.create_command_encoder(&Default::default());
+                ui.encode_gpu_frame(&device, &queue, &mut encoder, &view, &prepared);
+                queue.submit(std::iter::once(encoder.finish()));
+                ui.finish_gpu_frame(prepared);
+            }
+            let rgba = crate::present::read_texture_rgba8(&device, &queue, &tex, width, height)
+                .expect("readback multiplayer home screenshot");
+            let path = std::path::Path::new(&out_dir).join(file_name);
+            fn64_render_reference::png_dump::write_png(&path, width, height, &rgba)
+                .expect("write multiplayer screenshot PNG");
+        };
+
+        let profiles = [fn64_ui::couch::profile_picker::UserProfile {
+            id: "jer".into(),
+            name: "Jeremy".into(),
+            avatar: fn64_ui::couch::profile_picker::ProfileAvatar::BuiltIn {
+                icon: fn64_ui::couch::profile_picker::BuiltInAvatar::ControllerPort,
+            },
+            accent: fn64_ui::couch::profile_picker::Accent::Gold,
+            created_at_epoch_s: 0,
+        }];
+
+        // 1. Lobby Desktop (1280x760)
+        let lobby_rooms = [
+            OpenRoomItem {
+                code: "K7M9P2",
+                game_title: "Hamlet Kart",
+                host_name: "Maya",
+                seated_count: 2,
+                max_seats: 4,
+                ping_ms: Some(18),
+                region: Some("US-East"),
+                library_match: true,
+                rom_sha256: "1111222233334444",
+                voice_enabled: true,
+                cheats_enabled: false,
+                in_match: false,
+                status: OpenRoomStatus::Joinable,
+                custom_cover: None,
+            },
+            OpenRoomItem {
+                code: "D4S5T6",
+                game_title: "Driving Strikers 64",
+                host_name: "Devon",
+                seated_count: 3,
+                max_seats: 4,
+                ping_ms: Some(24),
+                region: Some("US-East"),
+                library_match: true,
+                rom_sha256: "2222333344445555",
+                voice_enabled: true,
+                cheats_enabled: false,
+                in_match: false,
+                status: OpenRoomStatus::Joinable,
+                custom_cover: None,
+            },
+            OpenRoomItem {
+                code: "C3F4G5",
+                game_title: "Capture the Flag",
+                host_name: "Riku",
+                seated_count: 2,
+                max_seats: 4,
+                ping_ms: Some(42),
+                region: Some("US-West"),
+                library_match: true,
+                rom_sha256: "3333444455556666",
+                voice_enabled: true,
+                cheats_enabled: true,
+                in_match: false,
+                status: OpenRoomStatus::Joinable,
+                custom_cover: None,
+            },
+            OpenRoomItem {
+                code: "N5V6W7",
+                game_title: "Naval Combat Operations",
+                host_name: "Kenji",
+                seated_count: 2,
+                max_seats: 4,
+                ping_ms: Some(48),
+                region: Some("US-West"),
+                library_match: false,
+                rom_sha256: "4444555566667777",
+                voice_enabled: false,
+                cheats_enabled: false,
+                in_match: false,
+                status: OpenRoomStatus::WrongVersion,
+                custom_cover: None,
+            },
+            OpenRoomItem {
+                code: "B7L8M9",
+                game_title: "Blobby64",
+                host_name: "Sora",
+                seated_count: 1,
+                max_seats: 4,
+                ping_ms: Some(76),
+                region: Some("EU-West"),
+                library_match: false,
+                rom_sha256: "5555666677778888",
+                voice_enabled: false,
+                cheats_enabled: false,
+                in_match: false,
+                status: OpenRoomStatus::RomRequired,
+                custom_cover: None,
+            },
+            OpenRoomItem {
+                code: "M2N3P4",
+                game_title: "Baja Challenge",
+                host_name: "Tessa",
+                seated_count: 4,
+                max_seats: 4,
+                ping_ms: Some(21),
+                region: Some("US-East"),
+                library_match: true,
+                rom_sha256: "6666777788889999",
+                voice_enabled: true,
+                cheats_enabled: false,
+                in_match: true,
+                status: OpenRoomStatus::InMatch,
+                custom_cover: None,
+            },
+        ];
+        let lobby_snap = CouchHomeSnapshot {
+            profiles: &profiles,
+            active_player: Some("jer"),
+            open_rooms: &lobby_rooms,
+            relay_url: "wss://relay.fn64.app",
+            relay_rtt_ms: Some(18),
+            relay_region: Some("US-East"),
+            glyph_set: InputGlyphSet::KeyboardMouse,
+            ..CouchHomeSnapshot::default()
+        };
+        render_home_shot(
+            "lobby-desktop-1280x760.png",
+            (1280, 760),
+            UiScaleMode::Desktop,
+            &lobby_snap,
+        );
+
+        // 2 & 4. Room Staging Desktop (1280x760) + Couch TV 720p (1280x720 @ 1.5x -> 853x480 logical)
+        let staging_members = [
+            RoomMember {
+                id: 0,
+                name: "Jeremy",
+                seat: Some(1),
+                game: MemberGame::Ready,
+                ping_ms: None,
+                me: true,
+                host: true,
+                chat_muted: false,
+                ready: true,
+                region: None,
+            },
+            RoomMember {
+                id: 1,
+                name: "Maya",
+                seat: Some(2),
+                game: MemberGame::Ready,
+                ping_ms: Some(18),
+                me: false,
+                host: false,
+                chat_muted: false,
+                ready: true,
+                region: Some("US-East"),
+            },
+            RoomMember {
+                id: 2,
+                name: "Devon",
+                seat: Some(3),
+                game: MemberGame::Ready,
+                ping_ms: Some(24),
+                me: false,
+                host: false,
+                chat_muted: false,
+                ready: false,
+                region: None,
+            },
+        ];
+        let voice_peers = [
+            VoicePeerUi {
+                member_id: 1,
+                speaking: true,
+                level_pct: 76,
+                muted: false,
+                volume_pct: 100,
+            },
+            VoicePeerUi {
+                member_id: 2,
+                speaking: false,
+                level_pct: 0,
+                muted: true,
+                volume_pct: 80,
+            },
+        ];
+        let voice_state = VoiceState {
+            mode: VoiceModeChoice::PushToTalk,
+            muted: false,
+            deafened: false,
+            ptt_active: false,
+            local_speaking: false,
+            local_level_pct: 58,
+            input_device: Some("MacBook Pro Mic"),
+            input_devices: &["MacBook Pro Mic"],
+            status: None,
+            peers: &voice_peers,
+        };
+        let staging_room = RoomInfo {
+            code: "K7M9P2",
+            is_host: true,
+            game: Some("Hamlet Kart"),
+            members: &staging_members,
+            phase: RoomPhase::Lobby,
+            start_block: None,
+            voice: Some(voice_state),
+            game_cover_hash: "1111222233334444",
+            ..RoomInfo::default()
+        };
+        let staging_chat = [
+            ChatLine {
+                author: "",
+                text: "Maya joined as P2 - Devon joined as P3",
+                seat: None,
+                received_at_unix_secs: 41_520,
+            },
+            ChatLine {
+                author: "Maya",
+                text: "All set on Hamlet Kart. Ready whenever you are.",
+                seat: Some(2),
+                received_at_unix_secs: 41_520,
+            },
+            ChatLine {
+                author: "Devon",
+                text: "Controller picked up right away. Keeping mic muted for a second.",
+                seat: Some(3),
+                received_at_unix_secs: 41_520,
+            },
+            ChatLine {
+                author: "Jeremy",
+                text: "Sounds good, launching Elsinore GP with 3 players.",
+                seat: Some(1),
+                received_at_unix_secs: 41_580,
+            },
+            ChatLine {
+                author: "Maya",
+                text: "Ready!",
+                seat: Some(2),
+                received_at_unix_secs: 41_580,
+            },
+            ChatLine {
+                author: "Devon",
+                text: "Ready as well. Let's run it.",
+                seat: Some(3),
+                received_at_unix_secs: 41_640,
+            },
+        ];
+        let staging_desktop_snap = CouchHomeSnapshot {
+            profiles: &profiles,
+            active_player: Some("jer"),
+            room: Some(staging_room),
+            chat: &staging_chat,
+            glyph_set: InputGlyphSet::KeyboardMouse,
+            ..CouchHomeSnapshot::default()
+        };
+        render_home_shot(
+            "staging-desktop-1280x760.png",
+            (1280, 760),
+            UiScaleMode::Desktop,
+            &staging_desktop_snap,
+        );
+
+        let couch_chat = [
+            ChatLine {
+                author: "",
+                text: "Maya joined as P2 - Devon joined as P3",
+                seat: None,
+                received_at_unix_secs: 41_520,
+            },
+            ChatLine {
+                author: "Maya",
+                text: "Ready whenever you are.",
+                seat: Some(2),
+                received_at_unix_secs: 41_520,
+            },
+            ChatLine {
+                author: "Devon",
+                text: "Pad is synced.",
+                seat: Some(3),
+                received_at_unix_secs: 41_580,
+            },
+            ChatLine {
+                author: "Jeremy",
+                text: "Starting Elsinore GP!",
+                seat: Some(1),
+                received_at_unix_secs: 41_640,
+            },
+            ChatLine {
+                author: "Maya",
+                text: "Ready!",
+                seat: Some(2),
+                received_at_unix_secs: 41_640,
+            },
+        ];
+        let staging_couch_snap = CouchHomeSnapshot {
+            profiles: &profiles,
+            active_player: Some("jer"),
+            room: Some(staging_room),
+            chat: &couch_chat,
+            glyph_set: InputGlyphSet::StandardAbxy,
+            ..CouchHomeSnapshot::default()
+        };
+        render_home_shot(
+            "staging-couch-720p.png",
+            (1280, 720),
+            UiScaleMode::CouchTv,
+            &staging_couch_snap,
+        );
+
+        // 3. In-Game Playing HUD (1280x760 @ 1.0x): full-bleed game + speaker pill + 3-line click-through toasts
+        {
+            let (width, height) = (1280u32, 760u32);
+            let backdrop = make_game_backdrop(width, height);
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("ingame-playing-1280x760.png"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut ui = CouchUi::new();
+            let playing_chat = [
+                ChatLine {
+                    author: "Devon",
+                    text: "Watch the ice turn on lap 2",
+                    seat: Some(3),
+                    received_at_unix_secs: 997,
+                },
+                ChatLine {
+                    author: "Maya",
+                    text: "Nice save!",
+                    seat: Some(2),
+                    received_at_unix_secs: 999,
+                },
+                ChatLine {
+                    author: "Jeremy",
+                    text: "One more race after this?",
+                    seat: Some(1),
+                    received_at_unix_secs: 1000,
+                },
+            ];
+            let playing_room = RoomInfo {
+                phase: RoomPhase::Playing,
+                link: Some(LinkQuality {
+                    delay_ms: 33,
+                    ping_ms: 18,
+                }),
+                ..staging_room
+            };
+            let playing_snap = GameSnapshot {
+                game_title: Some("Hamlet Kart"),
+                in_match: true,
+                room: Some(playing_room),
+                chat: &playing_chat,
+                now_unix_secs: 1000,
+                ..GameSnapshot::default()
+            };
+            for _ in 0..4 {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &backdrop,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width * 4),
+                        rows_per_image: Some(height),
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let frame = ui.run_game((width, height), 1.0, &playing_snap);
+                let prepared = ui.prepare_gpu_frame(
+                    &device,
+                    &queue,
+                    format,
+                    frame.full_output,
+                    (width, height),
+                );
+                let mut encoder = device.create_command_encoder(&Default::default());
+                ui.encode_gpu_frame(&device, &queue, &mut encoder, &view, &prepared);
+                queue.submit(std::iter::once(encoder.finish()));
+                ui.finish_gpu_frame(prepared);
+            }
+            let rgba = crate::present::read_texture_rgba8(&device, &queue, &tex, width, height)
+                .expect("readback ingame playing HUD");
+            let path = std::path::Path::new(&out_dir).join("ingame-playing-1280x760.png");
+            fn64_render_reference::png_dump::write_png(&path, width, height, &rgba)
+                .expect("write ingame playing PNG");
+        }
     }
 }

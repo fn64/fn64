@@ -17,8 +17,8 @@ use fn64_net::room::{
 };
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
 use fn64_net::room::{
-    fetch_public_rooms, match_rooms_to_library, GameRef, Invite, LibraryMatchStatus, LobbyError,
-    LobbyFilter, LobbyListing, PublicListingMeta, RoomTarget,
+    classify_lobby_rooms, fetch_public_rooms, match_rooms_to_library, GameRef, Invite,
+    LibraryMatchStatus, LobbyError, LobbyFilter, LobbyListing, PublicListingMeta, RoomTarget,
 };
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
 use fn64_runtime::multiplayer::wire::{SimulationPolicyDigest, NETPLAY_PROTOCOL_VERSION};
@@ -843,6 +843,15 @@ pub struct PublicLobbyEntry {
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
 impl PublicLobbyEntry {
     pub fn item(&self) -> fn64_ui::couch::OpenRoomItem<'_> {
+        let status = match self.status {
+            LibraryMatchStatus::ReadyToJoin => fn64_ui::couch::OpenRoomStatus::Joinable,
+            LibraryMatchStatus::ProtocolMismatch { .. } => {
+                fn64_ui::couch::OpenRoomStatus::WrongVersion
+            }
+            LibraryMatchStatus::MissingRom => fn64_ui::couch::OpenRoomStatus::RomRequired,
+            LibraryMatchStatus::InMatch => fn64_ui::couch::OpenRoomStatus::InMatch,
+            LibraryMatchStatus::RoomFull => fn64_ui::couch::OpenRoomStatus::Full,
+        };
         fn64_ui::couch::OpenRoomItem {
             code: &self.invite.code,
             game_title: &self.local_title,
@@ -852,6 +861,12 @@ impl PublicLobbyEntry {
             ping_ms: None,
             region: (!self.listing.region.is_empty()).then_some(&self.listing.region),
             library_match: self.status == LibraryMatchStatus::ReadyToJoin,
+            rom_sha256: &self.listing.rom_sha256,
+            voice_enabled: self.listing.voice_enabled,
+            cheats_enabled: self.listing.cheats_enabled,
+            in_match: self.listing.in_match,
+            status,
+            custom_cover: None,
         }
     }
 }
@@ -938,6 +953,70 @@ pub fn resolve_public_lobby_entries(
         .collect()
 }
 
+/// Classify ALL public lobby listings against the player's local library
+/// without discarding unmatched/in-match rooms, resolving local titles strictly
+/// on-device (falling back to `Unknown ROM (SHA ...xxxx)` when missing).
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+#[allow(dead_code)]
+pub fn resolve_all_public_lobby_entries(
+    listings: &[LobbyListing],
+    local_games: &[LocalLibraryGame],
+    relay_url: &str,
+    protocol_version: u16,
+) -> Vec<PublicLobbyEntry> {
+    let hashes: Vec<[u8; 32]> = local_games.iter().map(|g| g.rom_sha256).collect();
+    classify_lobby_rooms(listings, hashes, protocol_version)
+        .into_iter()
+        .filter_map(|(listing, status)| {
+            let invite = listing.invite(Some(relay_url.to_owned()))?;
+            let local_title = listing
+                .rom_sha256_bytes()
+                .and_then(|sha| local_games.iter().find(|g| g.rom_sha256 == sha))
+                .map(|g| g.title.clone())
+                .unwrap_or_else(|| {
+                    let suffix = listing
+                        .rom_sha256
+                        .get(listing.rom_sha256.len().saturating_sub(4)..)
+                        .unwrap_or("????");
+                    format!("Unknown ROM (SHA ...{suffix})")
+                });
+            let seats_label = format!("{}/{}", listing.seats_filled, listing.seats_max);
+            Some(PublicLobbyEntry {
+                local_title,
+                invite,
+                seats_label,
+                status,
+                listing,
+            })
+        })
+        .collect()
+}
+
+/// Fetch all public rooms from `relay_url`, classify them locally by ROM hash
+/// and protocol version, and measure the single-hop relay RTT in milliseconds.
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+#[allow(dead_code)]
+pub fn fetch_all_public_rooms_with_rtt(
+    relay_url: &str,
+    local_games: &[LocalLibraryGame],
+    region: Option<String>,
+) -> Result<(Vec<PublicLobbyEntry>, u32), LobbyError> {
+    let filter = LobbyFilter {
+        region,
+        ..LobbyFilter::default()
+    };
+    let start = std::time::Instant::now();
+    let listings = fetch_public_rooms(relay_url, &filter)?;
+    let rtt_ms = start.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+    let entries = resolve_all_public_lobby_entries(
+        &listings,
+        local_games,
+        relay_url,
+        SIMULATION_PROTOCOL_VERSION,
+    );
+    Ok((entries, rtt_ms.max(1)))
+}
+
 /// Fetch open rooms from `relay_url` filtered to this build's simulation
 /// protocol and resolve only rooms matching the player's local ROM library.
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
@@ -965,6 +1044,8 @@ pub fn fetch_matching_public_rooms(
 pub struct RoomScreen {
     view: Arc<RoomView>,
     start_block: Option<String>,
+    stall_text: Option<String>,
+    game_cover_hash: String,
     notice: Option<Notice>,
     voice_peers: Vec<VoicePeerUi>,
     policy_error: Option<String>,
@@ -1001,6 +1082,12 @@ impl RoomScreen {
                 .start_block
                 .as_ref()
                 .map(|block| explain_start_block(&view, block)),
+            stall_text: view.explain_stall(),
+            game_cover_hash: view
+                .game
+                .as_ref()
+                .map(|g| fn64_net::hex(&g.rom_sha256.0))
+                .unwrap_or_default(),
             notice: view.outcome.as_ref().map(|outcome| notice(&view, outcome)),
             policy_error: view
                 .review_policy
@@ -1046,6 +1133,8 @@ impl RoomScreen {
                 me: member.id == self.view.me,
                 host: member.id == fn64_net::room::MemberId::HOST,
                 chat_muted: member.chat_muted,
+                ready: member.ready,
+                region: None,
             })
             .collect()
     }
@@ -1099,6 +1188,9 @@ impl RoomScreen {
                 Notice::Refused(detail) => RoomNotice::Refused { detail },
             }),
             voice: Some(voice),
+            stall_text: self.stall_text.as_deref(),
+            game_cover_hash: &self.game_cover_hash,
+            game_custom_cover: None,
         }
     }
 
@@ -1109,6 +1201,8 @@ impl RoomScreen {
             .map(|line| ChatLine {
                 author: line.author.as_deref().unwrap_or(""),
                 text: &line.text,
+                seat: line.seat.map(u8::from),
+                received_at_unix_secs: line.received_at_unix_secs,
             })
             .collect()
     }
@@ -1187,6 +1281,7 @@ pub fn room_command(command: &CouchCommand) -> Option<RoomCommand> {
         CouchCommand::SendChat(text) => RoomCommand::Chat(ChatText::new(text)?),
         CouchCommand::SetPlayerName(name) => RoomCommand::SetName(MemberName::new(name)?),
         CouchCommand::RequestSeat { seat: port } => RoomCommand::RequestSeat(seat(port)),
+        CouchCommand::SetReady(ready) => RoomCommand::SetReady(*ready),
         CouchCommand::AssignSeat { member, seat: port } => RoomCommand::AssignSeat {
             member: fn64_net::room::MemberId(*member),
             seat: seat(port),
@@ -1253,6 +1348,7 @@ pub mod tests {
             playing: true,
             chat_muted: false,
             stalled: false,
+            ready: false,
         };
         RoomView {
             status: RoomStatus::Open,
@@ -1266,10 +1362,14 @@ pub mod tests {
                 ChatEntry {
                     author: Some("Blake".into()),
                     text: "hi".into(),
+                    seat: Seat::from_number(2),
+                    received_at_unix_secs: 1_700_000_000,
                 },
                 ChatEntry {
                     author: None,
                     text: "Blake joined.".into(),
+                    seat: None,
+                    received_at_unix_secs: 1_700_000_000,
                 },
             ],
             start_block: Some(StartBlock::MissingGame {
@@ -1812,12 +1912,14 @@ pub mod tests {
                 seats_max: 4,
                 cold_aot_ready: true,
                 voice_enabled: false,
+                cheats_enabled: false,
+                in_match: false,
                 host_name: "Host".to_owned(),
                 created_at_ms: 1_700_000_000_000,
                 updated_at_ms: 1_700_000_001_000,
             },
             LobbyListing {
-                room_code: "MIS234".to_owned(),
+                room_code: "MNT234".to_owned(),
                 rom_sha256: fn64_net::hex(&missing_sha),
                 protocol_version: SIMULATION_PROTOCOL_VERSION,
                 room_protocol_version: fn64_net::room::ROOM_PROTOCOL_VERSION,
@@ -1826,12 +1928,14 @@ pub mod tests {
                 seats_max: 4,
                 cold_aot_ready: false,
                 voice_enabled: false,
+                cheats_enabled: false,
+                in_match: false,
                 host_name: "Other".to_owned(),
                 created_at_ms: 1_700_000_000_000,
                 updated_at_ms: 1_700_000_001_000,
             },
             LobbyListing {
-                room_code: "OLD234".to_owned(),
+                room_code: "VER234".to_owned(),
                 rom_sha256: fn64_net::hex(&owned_sha),
                 protocol_version: SIMULATION_PROTOCOL_VERSION - 1,
                 room_protocol_version: fn64_net::room::ROOM_PROTOCOL_VERSION,
@@ -1840,7 +1944,25 @@ pub mod tests {
                 seats_max: 4,
                 cold_aot_ready: false,
                 voice_enabled: false,
+                cheats_enabled: false,
+                in_match: false,
                 host_name: "OldBuild".to_owned(),
+                created_at_ms: 1_700_000_000_000,
+                updated_at_ms: 1_700_000_001_000,
+            },
+            LobbyListing {
+                room_code: "MAT234".to_owned(),
+                rom_sha256: fn64_net::hex(&owned_sha),
+                protocol_version: SIMULATION_PROTOCOL_VERSION,
+                room_protocol_version: fn64_net::room::ROOM_PROTOCOL_VERSION,
+                region: "US-EAST".to_owned(),
+                seats_filled: 2,
+                seats_max: 4,
+                cold_aot_ready: true,
+                voice_enabled: true,
+                cheats_enabled: true,
+                in_match: true,
+                host_name: "InMatchHost".to_owned(),
                 created_at_ms: 1_700_000_000_000,
                 updated_at_ms: 1_700_000_001_000,
             },
@@ -1858,6 +1980,32 @@ pub mod tests {
         assert_eq!(resolved[0].seats_label, "1/4");
         assert_eq!(resolved[0].invite.code, "PUB234");
         let item = resolved[0].item();
+        assert_eq!(item.status, fn64_ui::couch::OpenRoomStatus::Joinable);
+
+        // resolve_all_public_lobby_entries keeps unmatched/wrong-version/in-match rooms for the direct lobby browser.
+        let all = resolve_all_public_lobby_entries(
+            &listings,
+            &local_games,
+            "wss://relay.fn64.app",
+            SIMULATION_PROTOCOL_VERSION,
+        );
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0].item().status, fn64_ui::couch::OpenRoomStatus::Joinable);
+        assert_eq!(all[1].item().status, fn64_ui::couch::OpenRoomStatus::RomRequired);
+        assert!(all[1].local_title.starts_with("Unknown ROM (SHA ..."));
+        assert_eq!(all[2].item().status, fn64_ui::couch::OpenRoomStatus::WrongVersion);
+        assert_eq!(all[3].item().status, fn64_ui::couch::OpenRoomStatus::InMatch);
+        assert!(all[3].item().cheats_enabled);
+
+        // Room Protocol v5 SetReady maps cleanly to RoomCommand::SetReady.
+        assert_eq!(
+            room_command(&CouchCommand::SetReady(true)),
+            Some(RoomCommand::SetReady(true))
+        );
+        assert_eq!(
+            room_command(&CouchCommand::SetReady(false)),
+            Some(RoomCommand::SetReady(false))
+        );
         assert_eq!(item.code, "PUB234");
         assert_eq!(item.game_title, resolved[0].local_title);
         assert!(item.library_match);

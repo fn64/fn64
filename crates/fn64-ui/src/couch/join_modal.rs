@@ -1309,6 +1309,7 @@ mod tests {
             ping_ms: Some(31),
             region: Some("US-East"),
             library_match: true,
+            ..Default::default()
         }];
         let checks = [PreflightCheckRow {
             kind: PreflightCheckKind::LocalRom,

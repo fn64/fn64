@@ -15,6 +15,10 @@ pub(crate) enum Icon {
     ChevronDown,
     ArrowLeft,
     Search,
+    Lock,
+    Volume,
+    VolumeMuted,
+    Check,
 }
 
 /// Paint `icon` centered inside `rect` using `color`.
@@ -108,6 +112,70 @@ pub(crate) fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color
         Icon::Search => {
             painter.circle_stroke(at(0.44, 0.44), size * 0.25, stroke);
             painter.line_segment([at(0.63, 0.63), at(0.84, 0.84)], stroke);
+        }
+        Icon::Lock => {
+            let body = Rect::from_min_max(at(0.20, 0.46), at(0.80, 0.86));
+            painter.rect_stroke(
+                body,
+                CornerRadius::same((size * 0.14) as u8),
+                stroke,
+                StrokeKind::Middle,
+            );
+            painter.add(Shape::line(
+                vec![
+                    at(0.34, 0.46),
+                    at(0.34, 0.30),
+                    at(0.42, 0.18),
+                    at(0.58, 0.18),
+                    at(0.66, 0.30),
+                    at(0.66, 0.46),
+                ],
+                stroke,
+            ));
+        }
+        Icon::Volume => {
+            painter.add(Shape::convex_polygon(
+                vec![
+                    at(0.16, 0.38),
+                    at(0.34, 0.38),
+                    at(0.56, 0.20),
+                    at(0.56, 0.80),
+                    at(0.34, 0.62),
+                    at(0.16, 0.62),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+            painter.add(Shape::line(
+                vec![at(0.68, 0.34), at(0.76, 0.50), at(0.68, 0.66)],
+                stroke,
+            ));
+            painter.add(Shape::line(
+                vec![at(0.79, 0.24), at(0.89, 0.50), at(0.79, 0.76)],
+                stroke,
+            ));
+        }
+        Icon::VolumeMuted => {
+            painter.add(Shape::convex_polygon(
+                vec![
+                    at(0.16, 0.38),
+                    at(0.34, 0.38),
+                    at(0.54, 0.20),
+                    at(0.54, 0.80),
+                    at(0.34, 0.62),
+                    at(0.16, 0.62),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+            painter.line_segment([at(0.66, 0.34), at(0.88, 0.66)], stroke);
+            painter.line_segment([at(0.88, 0.34), at(0.66, 0.66)], stroke);
+        }
+        Icon::Check => {
+            painter.add(Shape::line(
+                vec![at(0.20, 0.54), at(0.42, 0.76), at(0.82, 0.26)],
+                stroke,
+            ));
         }
     }
 }

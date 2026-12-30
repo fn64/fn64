@@ -1338,3 +1338,103 @@ fn online_cheats_reject_stale_approval_and_mismatched_ready_binding() {
         assert!(!room.taken(id).contains(&Output::StartRunner));
     }
 }
+
+#[test]
+fn v5_set_ready_toggles_and_resets_on_seat_change_rom_change_and_match_end() {
+    assert_eq!(ROOM_PROTOCOL_VERSION, 5);
+    let mut room = Room::new(3);
+    room.pick_game(&[RomStatus::HasGame, RomStatus::HasGame, RomStatus::MissingGame]);
+
+    // Seated members with the ROM can toggle ready; missing-ROM member cannot.
+    room.command(0, RoomCommand::SetReady(true));
+    room.command(1, RoomCommand::SetReady(true));
+    room.command(2, RoomCommand::SetReady(true));
+    assert!(room.at(0).view().member(MemberId(0)).unwrap().ready);
+    assert!(room.at(0).view().member(MemberId(1)).unwrap().ready);
+    assert!(!room.at(0).view().member(MemberId(2)).unwrap().ready);
+    assert!(room.at(1).view().member(MemberId(1)).unwrap().ready);
+
+    // Untoggling ready clears it cleanly.
+    room.command(1, RoomCommand::SetReady(false));
+    assert!(!room.at(0).view().member(MemberId(1)).unwrap().ready);
+    room.command(1, RoomCommand::SetReady(true));
+    assert!(room.at(0).view().member(MemberId(1)).unwrap().ready);
+
+    // Seat swap resets ready for both affected members.
+    room.command(
+        0,
+        RoomCommand::AssignSeat {
+            member: MemberId(0),
+            seat: Seat::from_number(2),
+        },
+    );
+    assert!(!room.at(0).view().member(MemberId(0)).unwrap().ready);
+    assert!(!room.at(0).view().member(MemberId(1)).unwrap().ready);
+
+    // Spectator (seat: None) cannot toggle ready.
+    room.command(1, RoomCommand::RequestSeat(None));
+    room.command(1, RoomCommand::SetReady(true));
+    assert!(!room.at(0).view().member(MemberId(1)).unwrap().ready);
+
+    // Put everyone back in seats with ROM and ready up, then verify SelectGame resets ready.
+    room.command(1, RoomCommand::RequestSeat(Seat::from_number(1)));
+    room.command(0, RoomCommand::SetReady(true));
+    room.command(1, RoomCommand::SetReady(true));
+    assert!(room.at(0).view().member(MemberId(0)).unwrap().ready);
+    assert!(room.at(0).view().member(MemberId(1)).unwrap().ready);
+
+    room.pick_game(&[RomStatus::HasGame; 3]);
+    assert!(!room.at(0).view().member(MemberId(0)).unwrap().ready);
+    assert!(!room.at(0).view().member(MemberId(1)).unwrap().ready);
+
+    // Ready up again, run a match, and verify MatchEnd resets ready for everyone.
+    room.command(0, RoomCommand::SetReady(true));
+    room.command(1, RoomCommand::SetReady(true));
+    room.command(2, RoomCommand::SetReady(true));
+    room.propose(vec![]);
+    for id in 0..3 {
+        room.ready(id, identity());
+    }
+    assert_eq!(room.at(0).view().phase, MatchPhase::Playing);
+    room.command(0, RoomCommand::EndMatch);
+    assert_eq!(room.at(0).view().phase, MatchPhase::Lobby);
+    for id in 0..3 {
+        assert!(
+            !room.at(0).view().member(MemberId(id)).unwrap().ready,
+            "member {id} ready must reset on match end"
+        );
+        assert!(
+            !room.at(1).view().member(MemberId(id)).unwrap().ready,
+            "guest view member {id} ready must reset on match end"
+        );
+    }
+}
+
+#[test]
+fn chat_entry_enriches_sender_seat_and_receipt_timestamp_locally() {
+    let mut room = Room::new(2);
+    room.command(1, RoomCommand::Chat(ChatText::new("Ready!").unwrap()));
+    room.command(0, RoomCommand::Chat(ChatText::new("Let's race").unwrap()));
+
+    let host_chat = &room.at(0).view().chat;
+    let guest_msg = host_chat
+        .iter()
+        .find(|entry| entry.text == "Ready!")
+        .expect("guest chat received");
+    assert_eq!(guest_msg.seat, Seat::from_number(2));
+    assert!(guest_msg.received_at_unix_secs > 0);
+
+    let host_msg = host_chat
+        .iter()
+        .find(|entry| entry.text == "Let's race")
+        .expect("host chat recorded");
+    assert_eq!(host_msg.seat, Seat::from_number(1));
+    assert!(host_msg.received_at_unix_secs > 0);
+
+    let notice = host_chat
+        .iter()
+        .find(|entry| entry.author.is_none())
+        .expect("system join notice");
+    assert_eq!(notice.seat, None);
+    assert!(notice.received_at_unix_secs > 0);
+}

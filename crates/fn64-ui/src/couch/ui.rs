@@ -114,6 +114,12 @@ pub struct CouchUi {
     game_settings_open: bool,
     /// Last home frame had an active online room lobby.
     in_room_lobby: bool,
+    /// Last in-game frame had an active online room.
+    in_game_room: bool,
+    /// Ephemeral press-`T` inline Quick-Chat composer state during active play.
+    quick_chat_open: bool,
+    quick_chat_input: String,
+    quick_chat_focus_next: bool,
     events: Vec<egui::Event>,
     pending: Vec<CouchCommand>,
     hovering_file: bool,
@@ -165,6 +171,10 @@ impl CouchUi {
             mod_preview_open: false,
             game_settings_open: false,
             in_room_lobby: false,
+            in_game_room: false,
+            quick_chat_open: false,
+            quick_chat_input: String::new(),
+            quick_chat_focus_next: false,
             events: Vec::new(),
             pending: Vec::new(),
             hovering_file: false,
@@ -460,9 +470,18 @@ impl CouchUi {
         self.set_drawer_open(!self.quick_drawer_open);
     }
 
-    /// True while a text field has focus; keystrokes must not reach the game.
+    /// Whether the ephemeral press-`T` in-game Quick-Chat composer is open.
+    pub fn quick_chat_open(&self) -> bool {
+        self.quick_chat_open
+    }
+
+    /// True while a text field or ephemeral press-`T` Quick-Chat composer has
+    /// focus; keyboard key-presses must not reach the game (while key-releases
+    /// still pass so held N64 buttons never stick).
     pub fn wants_keyboard_input(&self) -> bool {
-        self.context().text_edit_focused() || self.focus.trap_guard().is_editing()
+        self.quick_chat_open
+            || self.context().text_edit_focused()
+            || self.focus.trap_guard().is_editing()
     }
 
     /// Queue a raw `egui::Event` (non-winit hosts, paste support, tests).
@@ -944,6 +963,17 @@ impl CouchUi {
         //    and Tab Docked Drawer.
         match event {
             GamepadNavEvent::PrevTab | GamepadNavEvent::NextTab => {
+                if self.view == View::Home
+                    && self.home.tab == HomeTab::Multiplayer
+                    && self.in_room_lobby
+                {
+                    if event == GamepadNavEvent::NextTab {
+                        self.home.pending_send_quick_chat = true;
+                    } else {
+                        self.home.pending_cycle_quick_chat = true;
+                    }
+                    return true;
+                }
                 self.release_focus();
                 match self.view {
                     View::Home if self.home.tab == HomeTab::Library => {
@@ -1084,6 +1114,14 @@ impl CouchUi {
                 }
             }
             GamepadNavEvent::Options => {
+                if self.view == View::Home
+                    && self.home.tab == HomeTab::Multiplayer
+                    && self.in_room_lobby
+                    && !self.wants_keyboard_input()
+                {
+                    self.home.pending_toggle_peer_options = true;
+                    return true;
+                }
                 let can_toggle = self.view == View::Home
                     && self.home.tab == HomeTab::Library
                     && !self.launching
@@ -1196,7 +1234,30 @@ impl CouchUi {
                     return false;
                 }
                 if self.view == View::Game && !typing {
+                    let mods = self.winit_input.modifiers();
+                    let no_mods = !mods.command && !mods.ctrl && !mods.alt;
+                    if pressed
+                        && !key.repeat
+                        && no_mods
+                        && self.in_game_room
+                        && matches!(&key.logical_key, Key::Character(ch) if ch.eq_ignore_ascii_case("t"))
+                    {
+                        self.quick_chat_open = true;
+                        self.quick_chat_focus_next = true;
+                        return true;
+                    }
                     return false;
+                }
+                if self.view == View::Game && self.quick_chat_open {
+                    if pressed && key.logical_key == Key::Named(NamedKey::Escape) {
+                        self.quick_chat_open = false;
+                        self.quick_chat_input.clear();
+                        self.release_focus();
+                        return true;
+                    }
+                    self.winit_input
+                        .translate(event, effective_scale, true, &mut self.events);
+                    return pressed;
                 }
                 if pressed && key.logical_key == Key::Named(NamedKey::Escape) && typing {
                     self.release_focus();
@@ -1205,6 +1266,35 @@ impl CouchUi {
                 if self.view == View::Home && !typing && pressed {
                     let mods = self.winit_input.modifiers();
                     let no_shortcut_mods = !mods.command && !mods.ctrl && !mods.alt;
+                    let online_shortcuts_ok = self.home.tab == HomeTab::Multiplayer
+                        && !self.ftue_active
+                        && !self.join_modal_open
+                        && !self.free_games_modal_open
+                        && !self.launching
+                        && !self.mod_preview_open
+                        && !self.game_settings_open;
+                    if online_shortcuts_ok && !key.repeat && no_shortcut_mods {
+                        if let Key::Character(ch) = &key.logical_key {
+                            if !self.in_room_lobby {
+                                if ch.eq_ignore_ascii_case("c") {
+                                    self.home.create_room_open = !self.home.create_room_open;
+                                    return true;
+                                } else if ch.eq_ignore_ascii_case("r") {
+                                    self.pending.push(CouchCommand::RefreshOpenRooms);
+                                    return true;
+                                }
+                            } else if ch.eq_ignore_ascii_case("y") {
+                                self.pending.push(CouchCommand::CopyRoomLink);
+                                return true;
+                            } else if ch.eq_ignore_ascii_case("x") {
+                                self.home.pending_toggle_peer_options = true;
+                                return true;
+                            } else if ch.eq_ignore_ascii_case("q") {
+                                self.home.pending_send_quick_chat = true;
+                                return true;
+                            }
+                        }
+                    }
                     let library_shortcuts_ok = self.home.tab == HomeTab::Library
                         && !self.ftue_active
                         && !self.join_modal_open
@@ -1699,7 +1789,16 @@ impl CouchUi {
         let (drawer, focus) = (&mut self.drawer, &mut self.focus);
         let mut ptt = false;
         let mut close_quick = false;
+        self.in_game_room = snapshot.room.is_some();
+        if quick_open || !self.in_game_room {
+            self.quick_chat_open = false;
+        }
+        let quick_chat_open = self.quick_chat_open;
+        let quick_chat_focus = std::mem::take(&mut self.quick_chat_focus_next);
+        let quick_chat_input = &mut self.quick_chat_input;
+        let mut close_quick_chat = false;
         let full_output = ctx.run_ui(raw, |ui| {
+            let screen = ui.max_rect();
             if let Some(room) = snapshot.room.filter(|room| !room.cheat_labels.is_empty()) {
                 let painter = ui.painter();
                 let text = format!("Host Cheats Active ({})", room.cheat_labels.len());
@@ -1731,8 +1830,20 @@ impl CouchUi {
                 let _ = focus.apply_scroll_into_view(ui, SCROLL_INTO_VIEW_MARGIN_PT);
                 close_quick = outcome.close_quick;
                 ptt |= outcome.ptt_held;
+            } else if snapshot.room.is_some() {
+                super::room::draw_playing_hud(ui.ctx(), screen, snapshot, quick_chat_open);
+                if quick_chat_open {
+                    if let Some(room) = &snapshot.room {
+                        close_quick_chat = super::room::draw_quick_chat_overlay(
+                            ui.ctx(),
+                            room,
+                            quick_chat_input,
+                            quick_chat_focus,
+                            &mut commands,
+                        );
+                    }
+                }
             }
-            let screen = ui.max_rect();
             let right = if quick_open {
                 rail_rect.left()
             } else {
@@ -1747,6 +1858,10 @@ impl CouchUi {
                 draw_toast(ui, game, toast);
             }
         });
+        if close_quick_chat {
+            self.quick_chat_open = false;
+            self.release_focus();
+        }
         self.last_docked_rect = None;
         self.last_quick_rect = quick_open.then_some(rail_rect);
 
@@ -2068,6 +2183,8 @@ mod dual_input_nav_tests {
             chat: &[ChatLine {
                 author: "Host",
                 text: "ready up",
+                seat: Some(1),
+                received_at_unix_secs: 0,
             }],
             ..GameSnapshot::default()
         }
@@ -2179,9 +2296,20 @@ mod dual_input_nav_tests {
         assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
         assert_eq!(ui.home.filter, crate::couch::home::LibraryFilter::All);
 
+        // In an active room lobby, RB sends Quick Chat instead of switching tabs away.
         ui.select_home_tab(HomeTab::Multiplayer);
         assert_eq!(ui.home_tab(), HomeTab::Multiplayer);
         step_home(&mut ui, &room_snap);
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
+        assert_eq!(ui.home_tab(), HomeTab::Multiplayer);
+        assert_eq!(
+            step_home(&mut ui, &room_snap).commands,
+            [CouchCommand::SendChat("Ready!".into())]
+        );
+
+        // Outside a room (Online Lobby browser), RB switches to Settings -> AddRom, Back returns to Library.
+        let lobby_snap = sample_home(InputGlyphSet::StandardAbxy);
+        step_home(&mut ui, &lobby_snap);
         assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
         assert_eq!(ui.home_tab(), HomeTab::Settings);
         assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));

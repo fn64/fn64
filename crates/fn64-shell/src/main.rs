@@ -6801,6 +6801,7 @@ mod game {
         );
         app.fullscreen = effective_knobs.fullscreen;
         app.manage_saves = effective_knobs.home_action == crate::cli::HomeAction::ManageSaves;
+        app.standalone = effective_knobs.standalone;
         #[cfg(not(fn64_game_linked))]
         if effective_knobs.memory_rules.is_none()
             && (!cfg!(feature = "play-recording") || effective_knobs.debug.record_flight.is_none())

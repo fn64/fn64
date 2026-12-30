@@ -60,12 +60,12 @@ use crate::relaunch::StartedBy;
 use crate::rom_shelf::{LibraryIndexer, ShelfRom};
 use crate::room_games::{KnownGames, ShellGames};
 use crate::room_ui::{
-    evaluate_invite_preflight, parse_cli_or_deep_link_invite, preflight_from_room_view,
-    room_command, BuildCompatInput, HostSavePolicyPreflight, InvitePreflightInput,
-    InvitePreflightReport, LocalRomPreflight, ParsedInviteHandoff, PortAvailabilityPreflight,
-    PreflightStatus, PublicLobbyEntry, RoomScreen, SimulationSettingsPreflight,
-    fetch_matching_public_rooms, local_library_games_from_shelf, private_room_target,
-    public_room_target,
+    evaluate_invite_preflight, fetch_all_public_rooms_with_rtt, local_library_games_from_shelf,
+    parse_cli_or_deep_link_invite, preflight_from_room_view, private_room_target,
+    public_room_target, room_command, BuildCompatInput, HostSavePolicyPreflight,
+    InvitePreflightInput, InvitePreflightReport, LocalRomPreflight, ParsedInviteHandoff,
+    PortAvailabilityPreflight, PreflightStatus, PublicLobbyEntry, RoomScreen,
+    SimulationSettingsPreflight,
 };
 use crate::save_file::save_path_for_sha;
 use crate::save_lock::{in_use, IN_USE};
@@ -361,6 +361,7 @@ enum PickerPurpose {
     ChoosePhoto(u64),
     RepairMissing { id: String },
     ChooseModProfile { rom: PathBuf },
+    LocateRomForRoom { code: String, rom_sha256: String },
 }
 
 struct PendingModProfile {
@@ -517,7 +518,14 @@ enum Wake {
     Photo(u64, std::io::Result<(Vec<u8>, egui::ColorImage)>),
     OpenRooms {
         seq: u64,
-        result: Result<Vec<PublicLobbyEntry>, String>,
+        result: Result<(Vec<PublicLobbyEntry>, u32), String>,
+    },
+    /// Off-thread SHA-256 check after `Locate ROM` on a public lobby room card.
+    RoomRomLocated {
+        code: String,
+        expected_sha256: String,
+        path: PathBuf,
+        result: Result<String, String>,
     },
     /// Off-thread local custom cover PNG validation/decode completed.
     CoverUpdated {
@@ -769,6 +777,10 @@ struct RomDropApp {
     lobby_seq: u64,
     open_rooms: Vec<PublicLobbyEntry>,
     open_rooms_status: Option<String>,
+    relay_rtt_ms: Option<u32>,
+    last_home_tab: HomeTab,
+    room_l3_ptt_held: bool,
+    room_y_copy_held: bool,
     confirmed_custom_relays: HashSet<String>,
     pending_custom_relay_confirmation: Option<String>,
     pad_preview_config: InputConfig,
@@ -1160,17 +1172,12 @@ impl RomDropApp {
     fn refresh_open_rooms(&mut self) {
         self.lobby_seq = self.lobby_seq.wrapping_add(1);
         let seq = self.lobby_seq;
-        self.open_rooms.clear();
         let games = local_library_games_from_shelf(&self.shelf);
-        if games.is_empty() {
-            self.open_rooms_status = Some("Add a game to find matching public rooms.".into());
-            return;
-        }
         let relay = self.relay_url.clone();
-        self.open_rooms_status = Some("Finding rooms for your library…".into());
+        self.open_rooms_status = Some("Loading public rooms...".into());
         self.spawn("fn64-public-rooms", move || Wake::OpenRooms {
             seq,
-            result: fetch_matching_public_rooms(&relay, &games, None)
+            result: fetch_all_public_rooms_with_rtt(&relay, &games, None)
                 .map_err(|error| format!("Cannot load open rooms: {error}")),
         });
     }
@@ -1456,7 +1463,9 @@ impl RomDropApp {
             .name("fn64-rom-pick".into())
             .spawn(move || {
                 let result = match &purpose {
-                    PickerPurpose::OpenRom | PickerPurpose::RepairMissing { .. } => pick_rom(),
+                    PickerPurpose::OpenRom
+                    | PickerPurpose::RepairMissing { .. }
+                    | PickerPurpose::LocateRomForRoom { .. } => pick_rom(),
                     PickerPurpose::AddFolder => pick_folder(),
                     PickerPurpose::ChooseCover { .. } | PickerPurpose::ChoosePhoto(_) => {
                         pick_image()
@@ -2137,6 +2146,10 @@ impl RomDropApp {
                     self.identify(path, public_room_target(None, "", 4, false));
                 }
             }
+            CouchCommand::RefreshOpenRooms => self.refresh_open_rooms(),
+            CouchCommand::LocateRomForRoom { code, rom_sha256 } => {
+                self.open_picker(PickerPurpose::LocateRomForRoom { code, rom_sha256 });
+            }
             CouchCommand::RunInvitePreflight { code } | CouchCommand::JoinRoom { code } => {
                 let raw = match &self.invite_preflight {
                     Some(PreflightUiState::Ready { raw_code, report })
@@ -2701,7 +2714,22 @@ impl RomDropApp {
             auto_save_on_exit: self.auto_save_on_exit,
             glyph_set,
         });
-        let open_rooms: Vec<_> = self.open_rooms.iter().map(PublicLobbyEntry::item).collect();
+        let open_rooms: Vec<_> = self
+            .open_rooms
+            .iter()
+            .map(|entry| {
+                let mut item = entry.item();
+                item.custom_cover = self.covers.get(&entry.listing.rom_sha256).map(|img| {
+                    fn64_ui::couch::ThumbnailImage {
+                        id: img.id,
+                        width: img.width,
+                        height: img.height,
+                        rgba: &img.rgba,
+                    }
+                });
+                item
+            })
+            .collect();
         let homebrew_items: Vec<HomebrewGameItem<'_>> = match &self.homebrew_catalog {
             HomebrewCatalogStatus::Ready(entries) => entries
                 .iter()
@@ -2881,6 +2909,8 @@ impl RomDropApp {
             auto_fetch_art: self.art_settings.auto_fetch,
             open_rooms: &open_rooms,
             open_rooms_status: self.open_rooms_status.as_deref(),
+            relay_rtt_ms: self.relay_rtt_ms,
+            relay_region: None,
             launch: launching
                 .as_ref()
                 .map(|(game, phase)| game.card(phase.as_ref(), Instant::now())),
@@ -3122,14 +3152,44 @@ impl ApplicationHandler<Wake> for RomDropApp {
             Wake::OpenRooms { seq, result } => {
                 if seq == self.lobby_seq {
                     match result {
-                        Ok(rooms) => {
+                        Ok((rooms, rtt_ms)) => {
                             self.open_rooms = rooms;
+                            self.relay_rtt_ms = Some(rtt_ms);
                             self.open_rooms_status = None;
                         }
                         Err(error) => self.open_rooms_status = Some(error),
                     }
                     self.request_redraw();
                 }
+            }
+            Wake::RoomRomLocated {
+                code,
+                expected_sha256,
+                path,
+                result,
+            } => {
+                match result {
+                    Ok(actual_sha) => {
+                        let _ = crate::rom_shelf::remember(&self.paths, &path);
+                        self.refresh_shelf();
+                        if expected_sha256.is_empty()
+                            || actual_sha.eq_ignore_ascii_case(&expected_sha256)
+                        {
+                            self.error = None;
+                            self.status = Some("ROM matched. Joining room...".to_owned());
+                            self.run_invite_preflight(code);
+                        } else {
+                            self.error = Some(
+                                "That ROM is a different version than the room host's copy."
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        self.error = Some(format!("Cannot inspect selected ROM: {error}"));
+                    }
+                }
+                self.request_redraw();
             }
             Wake::Photo(generation, result) => {
                 if self.photo_generation == generation {
@@ -3223,6 +3283,21 @@ impl ApplicationHandler<Wake> for RomDropApp {
                         let paths = self.paths.clone();
                         self.spawn("fn64-player-photo", move || {
                             Wake::Photo(generation, UserProfileStore::prepare_photo(&paths, &path))
+                        });
+                    }
+                    (PickerPurpose::LocateRomForRoom { code, rom_sha256 }, Ok(Some(path))) => {
+                        self.status = Some("Checking selected ROM against room...".to_owned());
+                        let check_path = path.clone();
+                        self.spawn("fn64-room-rom-locate", move || Wake::RoomRomLocated {
+                            code,
+                            expected_sha256: rom_sha256,
+                            path,
+                            result: fn64_rom_intake::fingerprint_rom_file(&check_path, || false)
+                                .map_err(|err| err.to_string())
+                                .and_then(|opt| {
+                                    opt.map(|fp| fp.sha256)
+                                        .ok_or_else(|| "cancelled".to_owned())
+                                }),
                         });
                     }
                     (PickerPurpose::OpenRom, Ok(Some(path))) => self.take_drops(vec![path]),
@@ -3356,7 +3431,10 @@ impl ApplicationHandler<Wake> for RomDropApp {
                         ..
                     },
                 ..
-            } if self.shortcut_held && self.couch.wants_keyboard_input() => {
+            } if self.shortcut_held
+                && (self.couch.wants_keyboard_input()
+                    || (self.couch.home_tab() == HomeTab::Multiplayer && self.room.is_none())) =>
+            {
                 match crate::clipboard::paste() {
                     Ok(text) => self.couch.push_event(egui::Event::Paste(text)),
                     Err(error) => eprintln!("[fn64-shell] cannot paste: {error}"),
@@ -3424,11 +3502,40 @@ impl ApplicationHandler<Wake> for RomDropApp {
                 .sticks
                 .command(&fn64_ui::UiCommand::SaveStick, &mut self.pad_preview_config);
         }
+        let window_focused = self
+            .window
+            .as_ref()
+            .is_some_and(|window| window.has_focus());
+        // Auto-refresh public rooms when switching onto the Online tab.
+        let current_tab = self.couch.home_tab();
+        if current_tab != self.last_home_tab {
+            self.last_home_tab = current_tab;
+            if current_tab == HomeTab::Multiplayer && self.room.is_none() {
+                self.refresh_open_rooms();
+            }
+        }
+        // Pure-gamepad Couch TV staging bindings: L3 Push-to-Talk (avoiding N64 Z/LT) and Y Copy Link.
+        let in_staging = window_focused
+            && self.room.is_some()
+            && current_tab == HomeTab::Multiplayer;
+        let l3_now = in_staging && self.gamepads.is_pressed(gilrs::Button::LeftThumb);
+        if l3_now != self.room_l3_ptt_held {
+            self.room_l3_ptt_held = l3_now;
+            if let Some(room) = &self.room {
+                room.client
+                    .command(RoomCommand::Voice(fn64_net::room::VoiceCommand::SetPushToTalk(
+                        l3_now,
+                    )));
+            }
+        }
+        let y_now = in_staging && self.gamepads.is_pressed(gilrs::Button::North);
+        if y_now && !self.room_y_copy_held {
+            self.copy_invite();
+        }
+        self.room_y_copy_held = y_now;
+
         let mut consumed = self.couch.sync_gamepad_ptt(
-            self.window
-                .as_ref()
-                .is_some_and(|window| window.has_focus())
-                && self.gamepads.is_pressed(gilrs::Button::South),
+            window_focused && self.gamepads.is_pressed(gilrs::Button::South),
         );
         for event in self.gamepads.poll_ui_nav(Instant::now(), true) {
             self.input_device.on_gamepad_activity(p1_family);
@@ -4046,6 +4153,10 @@ pub fn run(
         lobby_seq: 0,
         open_rooms: Vec::new(),
         open_rooms_status: None,
+        relay_rtt_ms: None,
+        last_home_tab: HomeTab::Library,
+        room_l3_ptt_held: false,
+        room_y_copy_held: false,
         confirmed_custom_relays: HashSet::new(),
         pending_custom_relay_confirmation: None,
         pad_preview_config,

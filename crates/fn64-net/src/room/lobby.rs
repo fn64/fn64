@@ -111,6 +111,10 @@ pub struct LobbyListing {
     pub seats_max: u8,
     pub cold_aot_ready: bool,
     pub voice_enabled: bool,
+    #[serde(default)]
+    pub cheats_enabled: bool,
+    #[serde(default)]
+    pub in_match: bool,
     pub host_name: String,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -128,6 +132,8 @@ impl From<LobbyListingRecord> for LobbyListing {
             seats_max: r.seats_max,
             cold_aot_ready: r.cold_aot_ready,
             voice_enabled: r.voice_enabled,
+            cheats_enabled: r.cheats_enabled,
+            in_match: r.in_match,
             host_name: r.host_name,
             created_at_ms: r.created_at_ms,
             updated_at_ms: r.updated_at_ms,
@@ -272,6 +278,8 @@ pub fn upsert_public_room(
         seats_max: payload.seats_max,
         cold_aot_ready: payload.cold_aot_ready,
         voice_enabled: payload.voice_enabled,
+        cheats_enabled: payload.cheats_enabled,
+        in_match: payload.in_match,
         host_name: sanitize_host_name(&payload.host_name),
     };
     let json =
@@ -319,8 +327,10 @@ pub fn unlist_public_room(
 /// library and protocol version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LibraryMatchStatus {
-    /// Exact normalized `rom_sha256` found locally, protocol versions match, and at least one seat is open.
+    /// Exact `rom_sha256` and protocol match, and at least one seat is open.
     ReadyToJoin,
+    /// Room is currently running an active match.
+    InMatch,
     /// Exact `rom_sha256` and protocol match, but all player seats are filled.
     RoomFull,
     /// Simulation or room protocol version differs from this build.
@@ -367,6 +377,8 @@ where
                 .is_none_or(|sha| !local_set.contains(&sha))
             {
                 LibraryMatchStatus::MissingRom
+            } else if listing.in_match {
+                LibraryMatchStatus::InMatch
             } else if listing.is_full() {
                 LibraryMatchStatus::RoomFull
             } else {
@@ -413,6 +425,8 @@ mod tests {
             seats_max: 4,
             cold_aot_ready: true,
             voice_enabled: false,
+            cheats_enabled: false,
+            in_match: false,
             host_name: "Host".to_owned(),
             created_at_ms: 1_700_000_000_000,
             updated_at_ms: 1_700_000_005_000,
@@ -514,5 +528,25 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].room_code, "G2D234");
         assert_eq!(parsed[0].host_name, "HostA");
+        assert!(!parsed[0].cheats_enabled);
+        assert!(!parsed[0].in_match);
+    }
+
+    #[test]
+    fn lobby_listing_defaults_and_classifies_in_match_and_cheats() {
+        let sha = [0x33; 32];
+        let mut live = sample_listing(
+            "GGG234",
+            sha,
+            SIMULATION_PROTOCOL_VERSION,
+            ROOM_PROTOCOL_VERSION,
+            4,
+        );
+        live.cheats_enabled = true;
+        live.in_match = true;
+        let classified = classify_lobby_rooms(&[live.clone()], [sha], SIMULATION_PROTOCOL_VERSION);
+        assert_eq!(classified[0].1, LibraryMatchStatus::InMatch);
+        assert!(classified[0].0.cheats_enabled);
+        assert!(match_rooms_to_library(&[live], [sha], SIMULATION_PROTOCOL_VERSION).is_empty());
     }
 }

@@ -1460,6 +1460,24 @@ describe("PublicLobby hash-only directory, auth, sanitization, and DoS caps", ()
     assert.equal(validateLobbyUpsertBody(samplePayload({ seats_filled: 5, seats_max: 4 })).ok, false);
     assert.equal(validateLobbyUpsertBody(samplePayload({ seats_max: 1 })).ok, false);
     assert.equal(validateLobbyUpsertBody(samplePayload({ rom_sha256: "A".repeat(64) })).ok, true);
+
+    // Optional cheats_enabled and in_match default to false and reject non-booleans.
+    const omitted = validateLobbyUpsertBody(samplePayload());
+    assert.equal(omitted.ok, true);
+    if (omitted.ok) {
+      assert.equal(omitted.value.cheats_enabled, false);
+      assert.equal(omitted.value.in_match, false);
+    }
+    const explicit = validateLobbyUpsertBody(
+      samplePayload({ cheats_enabled: true, in_match: true }),
+    );
+    assert.equal(explicit.ok, true);
+    if (explicit.ok) {
+      assert.equal(explicit.value.cheats_enabled, true);
+      assert.equal(explicit.value.in_match, true);
+    }
+    assert.equal(validateLobbyUpsertBody(samplePayload({ cheats_enabled: "yes" })).ok, false);
+    assert.equal(validateLobbyUpsertBody(samplePayload({ in_match: 1 })).ok, false);
   });
 
   it("supports public CRUD, enforces constant-time host auth, blocks private rooms, and leaks zero IPs", async () => {
@@ -1553,10 +1571,12 @@ describe("PublicLobby hash-only directory, auth, sanitization, and DoS caps", ()
     assert.equal(listed1.rom_sha256, ROM_A);
     assert.equal(listed1.host_name, "HostName1234567890123456");
     assert.equal(listed1.region, "US-EAST");
+    assert.equal(listed1.cheats_enabled, false);
+    assert.equal(listed1.in_match, false);
     assert.equal(listed1.created_at_ms, createdAt);
     assert.equal(listed1.updated_at_ms, createdAt);
 
-    // Heartbeat / update preserves created_at_ms and updates seats + updated_at_ms.
+    // Heartbeat / update preserves created_at_ms and updates seats, cheats_enabled, in_match, and updated_at_ms.
     mockNowMs += 30_000;
     const put2 = await worker.fetch(
       new Request(`https://relay.fn64.app/lobby/${pub.code}`, {
@@ -1566,7 +1586,14 @@ describe("PublicLobby hash-only directory, auth, sanitization, and DoS caps", ()
           authorization: `Bearer ${pub.hostSecret}`,
           "content-type": "application/json",
         },
-        body: JSON.stringify(samplePayload({ seats_filled: 2, voice_enabled: true })),
+        body: JSON.stringify(
+          samplePayload({
+            seats_filled: 2,
+            voice_enabled: true,
+            cheats_enabled: true,
+            in_match: true,
+          }),
+        ),
       }),
       env as never,
     );
@@ -1576,6 +1603,8 @@ describe("PublicLobby hash-only directory, auth, sanitization, and DoS caps", ()
     assert.equal(listed2.updated_at_ms, createdAt + 30_000);
     assert.equal(listed2.seats_filled, 2);
     assert.equal(listed2.voice_enabled, true);
+    assert.equal(listed2.cheats_enabled, true);
+    assert.equal(listed2.in_match, true);
 
     // GET /lobby filters by rom_sha256 and protocol_version and leaks ZERO IP addresses.
     const getAll = await worker.fetch(

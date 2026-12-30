@@ -13,7 +13,7 @@ use std::fmt;
 
 /// Bump on any change to these messages. Members with another version are
 /// turned away with an explanation.
-pub const ROOM_PROTOCOL_VERSION: u16 = 4;
+pub const ROOM_PROTOCOL_VERSION: u16 = 5;
 pub const CHAT_CHAR_LIMIT: usize = 280;
 pub const MAX_CONTROL_BYTES: usize = 16 * 1024;
 
@@ -222,6 +222,9 @@ pub struct Member {
     /// Host-controlled per-peer chat mute flag.
     #[serde(default)]
     pub chat_muted: bool,
+    /// Per-player lobby readiness toggle (Room Protocol v5).
+    #[serde(default)]
+    pub ready: bool,
 }
 
 /// The host's complete, authoritative state of the room.
@@ -416,6 +419,10 @@ pub enum ControlMessage {
     },
     RequestSeat {
         seat: Option<Seat>,
+    },
+    /// Toggle this seated player's lobby readiness (Room Protocol v5).
+    SetReady {
+        ready: bool,
     },
     RomStatus {
         rom_sha256: Hex<32>,
@@ -753,6 +760,7 @@ mod tests {
             cold_aot: Some(Hex([0xCC; 32])),
         };
         for message in [
+            RoomMessage::Control(ControlMessage::SetReady { ready: true }),
             RoomMessage::Control(ControlMessage::Chat {
                 text: ChatText::new("gg \u{1F3AE}").unwrap(),
             }),

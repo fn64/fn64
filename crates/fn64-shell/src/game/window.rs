@@ -610,6 +610,7 @@ pub(super) struct WindowApp {
     save_states: SaveStateBoard,
     pub(super) fullscreen: bool,
     pub(super) manage_saves: bool,
+    pub(super) standalone: bool,
     input_seen: bool,
     overwrite: OverwriteConfirmation,
     /// The slot F5, F9 and the drawer act on.
@@ -893,6 +894,7 @@ impl WindowApp {
             save_states: ready.save_states,
             fullscreen: false,
             manage_saves: false,
+            standalone: false,
             input_seen: false,
             overwrite: OverwriteConfirmation::default(),
             state_slot: StateSlot::default(),
@@ -2356,6 +2358,7 @@ impl WindowApp {
                 offline_cheats: offline_cheats_state,
                 glyph_set: active_glyph_set,
                 graphics_backend: Some(backend_label),
+                standalone_mode: self.standalone,
             },
         );
         if repaint {
@@ -3394,6 +3397,9 @@ impl WindowApp {
             | CouchCommand::SetHostCheats(_)
             | CouchCommand::ConfirmRoomPolicy(_)
             | CouchCommand::JoinRoom { .. }
+            | CouchCommand::RefreshOpenRooms
+            | CouchCommand::LocateRomForRoom { .. }
+            | CouchCommand::SetReady(_)
             | CouchCommand::LeaveRoom
             | CouchCommand::SetPlayerName(_)
             | CouchCommand::SetRelayUrl(_)

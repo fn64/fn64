@@ -717,6 +717,8 @@ impl RelayState {
                 && existing.listing.seats_max == payload.seats_max
                 && existing.listing.cold_aot_ready == payload.cold_aot_ready
                 && existing.listing.voice_enabled == payload.voice_enabled
+                && existing.listing.cheats_enabled == payload.cheats_enabled
+                && existing.listing.in_match == payload.in_match
                 && existing.listing.host_name == payload.host_name
                 && now_instant.saturating_duration_since(existing.updated_at)
                     < MIN_UNCHANGED_HEARTBEAT_REWRITE
@@ -759,6 +761,8 @@ impl RelayState {
             seats_max: payload.seats_max,
             cold_aot_ready: payload.cold_aot_ready,
             voice_enabled: payload.voice_enabled,
+            cheats_enabled: payload.cheats_enabled,
+            in_match: payload.in_match,
             host_name: payload.host_name,
             created_at_ms,
             updated_at_ms: now_ms,

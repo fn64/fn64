@@ -21,7 +21,13 @@ use crate::admission::{compare, validate_offer};
 use fn64_runtime::multiplayer::wire::{HandshakeConfig, NetplayPeer, WireDatagram};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 const CHAT_HISTORY: usize = 100;
 const PING_INTERVAL: Duration = Duration::from_secs(1);
@@ -50,6 +56,8 @@ pub enum RoomCommand {
     Chat(ChatText),
     /// Take a free seat, or watch.
     RequestSeat(Option<Seat>),
+    /// Toggle this seated player's lobby readiness (Room Protocol v5).
+    SetReady(bool),
     /// Host: put a member in a seat, swapping with whoever holds it.
     AssignSeat {
         member: MemberId,
@@ -368,14 +376,19 @@ impl RoomService {
     }
 
     pub fn note(&mut self, text: impl Into<String>) {
-        self.push_chat(None, text.into());
+        self.push_chat(None, None, text.into());
     }
 
-    fn push_chat(&mut self, author: Option<String>, text: String) {
+    fn push_chat(&mut self, author: Option<String>, seat: Option<Seat>, text: String) {
         if self.chat.len() == CHAT_HISTORY {
             self.chat.pop_front();
         }
-        self.chat.push_back(ChatEntry { author, text });
+        self.chat.push_back(ChatEntry {
+            author,
+            text,
+            seat,
+            received_at_unix_secs: now_unix_secs(),
+        });
     }
 
     fn name_of(&self, id: MemberId) -> String {
@@ -439,6 +452,7 @@ impl RoomService {
             rom: RomStatus::Checking,
             cold_aot: None,
             chat_muted: false,
+            ready: false,
         });
         self.roster.members.sort_by_key(|member| member.id);
     }
@@ -456,10 +470,17 @@ impl RoomService {
         let Some(from) = self.roster.member(id).map(|member| member.seat) else {
             return;
         };
-        if let Some(holder) = seat.and_then(|seat| self.roster.seated(seat)).map(|m| m.id) {
-            self.roster.member_mut(holder).expect("just found").seat = from;
+        if from == seat {
+            return;
         }
-        self.roster.member_mut(id).expect("just found").seat = seat;
+        if let Some(holder) = seat.and_then(|seat| self.roster.seated(seat)).map(|m| m.id) {
+            let holder_member = self.roster.member_mut(holder).expect("just found");
+            holder_member.seat = from;
+            holder_member.ready = false;
+        }
+        let member = self.roster.member_mut(id).expect("just found");
+        member.seat = seat;
+        member.ready = false;
         self.publish_roster();
     }
 
@@ -486,8 +507,10 @@ impl RoomService {
                     self.note("Your chat is muted by the host.");
                     return;
                 }
+                let seat = self.roster.member(self.me).and_then(|member| member.seat);
                 self.push_chat(
                     Some(self.name.as_str().to_owned()),
+                    seat,
                     text.as_str().to_owned(),
                 );
                 self.out
@@ -495,6 +518,9 @@ impl RoomService {
             }
             RoomCommand::RequestSeat(seat) => {
                 self.send_to_host(ControlMessage::RequestSeat { seat });
+            }
+            RoomCommand::SetReady(ready) => {
+                self.send_to_host(ControlMessage::SetReady { ready });
             }
             RoomCommand::AssignSeat { member, seat } if self.is_host() => {
                 self.assign_seat(member, seat);
@@ -529,6 +555,7 @@ impl RoomService {
                 for member in &mut self.roster.members {
                     member.rom = RomStatus::Checking;
                     member.cold_aot = None;
+                    member.ready = false;
                 }
                 self.publish_roster();
             }
@@ -544,6 +571,9 @@ impl RoomService {
             {
                 self.roster.cheats = policy;
                 self.roster.policy_revision += 1;
+                for member in &mut self.roster.members {
+                    member.ready = false;
+                }
                 self.outcome = None;
                 self.publish_roster();
             }
@@ -789,6 +819,9 @@ impl RoomService {
     fn finish_match(&mut self, outcome: Option<MatchOutcome>) {
         if self.active.take().is_some() {
             self.out.push(Output::StopRunner);
+            for member in &mut self.roster.members {
+                member.ready = false;
+            }
         }
         if outcome.is_some() {
             self.outcome = outcome;
@@ -984,15 +1017,15 @@ impl RoomService {
         };
         match message {
             ControlMessage::Chat { text } => {
-                if self
-                    .roster
-                    .member(from)
-                    .is_none_or(|member| member.chat_muted)
-                {
+                let Some(member) = self.roster.member(from) else {
+                    return;
+                };
+                if member.chat_muted {
                     return;
                 }
+                let seat = member.seat;
                 let author = self.name_of(from);
-                self.push_chat(Some(author), text.into());
+                self.push_chat(Some(author), seat, text.into());
             }
             ControlMessage::Ping { sent_ms } => {
                 if self.roster.member(from).is_some()
@@ -1087,6 +1120,21 @@ impl RoomService {
                     self.assign_seat(from, seat);
                 }
             }
+            ControlMessage::SetReady { ready } => {
+                if self.active.is_some() {
+                    return;
+                }
+                let has_game_selected = self.roster.game.is_some();
+                if let Some(member) = self.roster.member_mut(from) {
+                    let effective = ready
+                        && member.seat.is_some()
+                        && (!has_game_selected || member.rom == RomStatus::HasGame);
+                    if member.ready != effective {
+                        member.ready = effective;
+                        self.publish_roster();
+                    }
+                }
+            }
             ControlMessage::RomStatus {
                 rom_sha256,
                 status,
@@ -1095,6 +1143,9 @@ impl RoomService {
                 let current = self.roster.game.as_ref().map(|game| game.rom_sha256);
                 if current == Some(rom_sha256) {
                     if let Some(member) = self.roster.member_mut(from) {
+                        if member.rom != status || status != RomStatus::HasGame {
+                            member.ready = false;
+                        }
                         member.rom = status;
                         member.cold_aot = (status == RomStatus::HasGame)
                             .then_some(cold_aot)
@@ -1463,6 +1514,7 @@ impl RoomService {
                 stalled: stall
                     .as_ref()
                     .is_some_and(|s| s.members.contains(&member.id)),
+                ready: member.ready,
             })
             .collect();
         let mine = self

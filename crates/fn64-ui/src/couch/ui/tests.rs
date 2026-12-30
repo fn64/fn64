@@ -84,6 +84,8 @@ fn game() -> GameSnapshot<'static> {
         chat: &[ChatLine {
             author: "Guest",
             text: "hello there",
+            seat: Some(2),
+            received_at_unix_secs: 0,
         }],
         fps: Some(60.0),
         ..GameSnapshot::default()
@@ -183,7 +185,7 @@ fn home_invite_hint_fits_the_couch_field() {
     let mut frame = ui.run_home((1920, 1080), 1.5, &home());
     frame.full_output.textures_delta.clear();
     assert!(frame.full_output.shapes.iter().any(|s| matches!(&s.shape,
-        egui::Shape::Text(t) if t.galley.text() == "Room code or link" && !t.galley.elided
+        egui::Shape::Text(t) if t.galley.text() == "Enter code or paste invite link..." && !t.galley.elided
     )));
 }
 
@@ -1219,6 +1221,8 @@ fn a_long_chat_never_scrolls_the_players_away() {
         .map(|_| ChatLine {
             author: "Guest",
             text: "a line of chat",
+            seat: Some(2),
+            received_at_unix_secs: 0,
         })
         .collect();
     let snapshot = GameSnapshot {
@@ -1329,6 +1333,8 @@ const MEMBERS: [RoomMember<'static>; 3] = [
         me: true,
         host: true,
         chat_muted: false,
+        ready: false,
+        region: None,
     },
     RoomMember {
         id: 1,
@@ -1339,6 +1345,8 @@ const MEMBERS: [RoomMember<'static>; 3] = [
         me: false,
         host: false,
         chat_muted: false,
+        ready: false,
+        region: None,
     },
     RoomMember {
         id: 2,
@@ -1349,6 +1357,8 @@ const MEMBERS: [RoomMember<'static>; 3] = [
         me: false,
         host: false,
         chat_muted: false,
+        ready: false,
+        region: None,
     },
 ];
 
@@ -1370,10 +1380,14 @@ fn lobby(room: RoomInfo<'_>) -> CouchHomeSnapshot<'_> {
             ChatLine {
                 author: "Blake",
                 text: "one sec",
+                seat: Some(3),
+                received_at_unix_secs: 0,
             },
             ChatLine {
                 author: "",
                 text: "Casey joined.",
+                seat: None,
+                received_at_unix_secs: 0,
             },
         ],
         ..home()
@@ -1395,47 +1409,60 @@ fn the_host_sees_every_seat_and_can_arrange_them() {
         "ABC234",
         "Alpha Racer",
         "Avery",
-        "You (Host)",
-        "Has game",
-        "Missing game",
-        "Different version",
-        "Watching",
+        "Host",
+        "You",
+        "E2EE",
+        "Needs ROM",
         "34 ms",
         "Open seat",
         "Blake does not have this game.",
         "one sec",
         "Casey joined.",
+        "Watching: Casey",
     ] {
         assert!(label(&frame, text).is_some(), "missing {text:?}");
     }
+    // Zero redundant "Has game" / "ROM matched" clutter on ready seats.
+    assert!(label(&frame, "Has game").is_none());
+
+    // Open Blake's Peer Options tray (`100%`) to access host seat reassignment.
+    click(&mut ui, &frame, "100%");
+    let expanded = home_frame(&mut ui, &snapshot);
     for (text, expected) in [
         (
-            "Sit in P2",
-            Some(CouchCommand::RequestSeat { seat: Some(2) }),
-        ),
-        ("Watch", Some(CouchCommand::RequestSeat { seat: None })),
-        (
-            "→ P1",
+            "P1",
             Some(CouchCommand::AssignSeat {
                 member: 1,
                 seat: Some(1),
             }),
         ),
-        ("Copy Room Link", Some(CouchCommand::CopyRoomLink)),
-        ("Leave Room", Some(CouchCommand::LeaveRoom)),
+        ("Copy Invite Link", Some(CouchCommand::CopyRoomLink)),
+        ("Leave", Some(CouchCommand::LeaveRoom)),
         // Blocked while a seated member lacks the game.
-        ("Start Match", None),
+        ("Start Match (2 Players)", None),
     ] {
-        click(&mut ui, &frame, text);
+        if text == "P1" {
+            // Click the P1 button inside the Peer Options "Move:" row (last P1 label).
+            click_last(&mut ui, &expanded, text);
+        } else {
+            click(&mut ui, &expanded, text);
+        }
         let commands = home_frame(&mut ui, &snapshot).commands;
         assert_eq!(commands, Vec::from_iter(expected), "{text}");
     }
+    // Host can toggle own Ready state in lobby (Room Protocol v5).
+    click(&mut ui, &expanded, "Ready Up");
+    assert_eq!(
+        home_frame(&mut ui, &snapshot).commands,
+        [CouchCommand::SetReady(true)]
+    );
+
     let ready = lobby(RoomInfo {
         start_block: None,
         ..hosted()
     });
     let frame = home_frame(&mut ui, &ready);
-    click(&mut ui, &frame, "Start Match");
+    click(&mut ui, &frame, "Start Match (2 Players)");
     assert_eq!(
         home_frame(&mut ui, &ready).commands,
         [CouchCommand::StartMatch]
@@ -1451,8 +1478,8 @@ fn a_guest_waits_for_the_host_and_seats_are_fixed_during_a_match() {
         ..hosted()
     };
     let frame = home_frame(&mut ui, &lobby(guest));
-    assert!(label(&frame, "Waiting for the host to start.").is_some());
-    for text in ["Start Match", "→ P1"] {
+    assert!(label(&frame, "Waiting for host to start").is_some());
+    for text in ["Start Match (2 Players)", "Change Game"] {
         assert!(label(&frame, text).is_none(), "{text:?} is the host's");
     }
     let playing = RoomInfo {
@@ -1460,7 +1487,7 @@ fn a_guest_waits_for_the_host_and_seats_are_fixed_during_a_match() {
         ..guest
     };
     let frame = home_frame(&mut ui, &lobby(playing));
-    for text in ["Sit in P2", "Watch"] {
+    for text in ["Invite", "Ready Up"] {
         assert!(label(&frame, text).is_none(), "{text:?} during a match");
     }
     click(&mut ui, &frame, "Leave Match");
@@ -1535,11 +1562,12 @@ fn match_notices_and_the_link_show_in_the_lobby_and_the_drawer() {
             },
             (1600, 1400),
         );
-        for frame in [&in_lobby, &in_game] {
-            assert!(label(frame, title).is_some(), "{title}");
-            assert!(label(frame, "Delay 50 ms / Ping 34 ms").is_some());
-            assert!(label(frame, "End Match").is_some());
-        }
+        assert!(label(&in_lobby, title).is_some(), "{title}");
+        assert!(label(&in_lobby, "Input delay 3 frames (50 ms)").is_some());
+        assert!(label(&in_lobby, "End Match").is_some());
+        assert!(label(&in_game, title).is_some(), "{title}");
+        assert!(label(&in_game, "Delay 50 ms / Ping 34 ms").is_some());
+        assert!(label(&in_game, "End Match").is_some());
     }
 }
 
@@ -1547,7 +1575,10 @@ fn match_notices_and_the_link_show_in_the_lobby_and_the_drawer() {
 fn multiplayer_opens_public_directory_and_requires_explicit_listing() {
     let mut ui = multiplayer_tab();
     let frame = home_frame(&mut ui, &home());
-    click(&mut ui, &frame, "Invite Only");
+    // Expand inline Create Room panel.
+    click(&mut ui, &frame, "+  Create Room");
+    let create = home_frame(&mut ui, &home());
+    click(&mut ui, &create, "Invite Only");
     let private = home_frame(&mut ui, &home());
     click(&mut ui, &private, "Host Room");
     assert_eq!(
@@ -1557,7 +1588,10 @@ fn multiplayer_opens_public_directory_and_requires_explicit_listing() {
             private: true
         }]
     );
-    click(&mut ui, &frame, "Public");
+    let reopened = home_frame(&mut ui, &home());
+    click(&mut ui, &reopened, "+  Create Room");
+    let create2 = home_frame(&mut ui, &home());
+    click(&mut ui, &create2, "Public");
     let listing = home_frame(&mut ui, &home());
     assert!(listing.commands.is_empty());
     click(&mut ui, &listing, "Host Room");
@@ -1565,21 +1599,38 @@ fn multiplayer_opens_public_directory_and_requires_explicit_listing() {
         home_frame(&mut ui, &home()).commands,
         [CouchCommand::HostPublicRoom { id: "a".into() }]
     );
-    let frame = home_frame(&mut ui, &home());
-    click(&mut ui, &frame, "Open Rooms");
-    assert_eq!(
-        home_frame(&mut ui, &home()).commands,
-        [CouchCommand::OpenJoinModal]
-    );
+
+    // Public rooms render directly on the Online tab with Join button and zero room code clutter.
     let rooms = [crate::couch::OpenRoomItem {
         code: "ABC234",
         game_title: "Alpha Racer",
         host_name: "Guest",
         seated_count: 1,
         max_seats: 4,
+        ping_ms: Some(24),
+        region: Some("US-East"),
         library_match: true,
+        voice_enabled: true,
+        status: crate::couch::OpenRoomStatus::Joinable,
         ..Default::default()
     }];
+    let direct_snap = CouchHomeSnapshot {
+        open_rooms: &rooms,
+        ..home()
+    };
+    let direct_frame = home_frame(&mut ui, &direct_snap);
+    assert!(label(&direct_frame, "Alpha Racer").is_some());
+    assert!(label(&direct_frame, "ABC234").is_none());
+    assert!(label(&direct_frame, "Ready to Join").is_none());
+    click_last(&mut ui, &direct_frame, "Join");
+    assert_eq!(
+        home_frame(&mut ui, &direct_snap).commands,
+        [CouchCommand::JoinRoom {
+            code: "ABC234".into()
+        }]
+    );
+
+    // Legacy Join Modal also remains functional when opened directly (e.g. from FTUE).
     let snapshot = CouchHomeSnapshot {
         join_modal_open: true,
         open_rooms: &rooms,
@@ -1631,7 +1682,12 @@ fn private_invites_stay_masked_during_edits_and_submit_intact() {
     // Neither digit occurs elsewhere in these frames, so even a single exposed glyph fails.
     let link = format!("{prefix}#key={}&psk={}", "9".repeat(64), "8".repeat(64));
     for (mut ui, hint, submit, modal) in [
-        (multiplayer_tab(), "Room code or link", "Join Room", false),
+        (
+            multiplayer_tab(),
+            "Enter code or paste invite link...",
+            "Join",
+            false,
+        ),
         (
             CouchUi::new(),
             "Room code or invite link",
@@ -1676,21 +1732,10 @@ fn private_invites_stay_masked_during_edits_and_submit_intact() {
         click(&mut ui, &frame, submit);
         let joined = home_frame(&mut ui, &snap);
         assert_masked(&joined, 64);
-        if !modal {
-            assert_eq!(ui.home.join_modal.input, link);
-            assert_eq!(
-                joined.commands,
-                [
-                    CouchCommand::OpenJoinModal,
-                    CouchCommand::RunInvitePreflight { code: link.clone() },
-                ]
-            );
-        } else {
-            assert_eq!(
-                joined.commands,
-                [CouchCommand::JoinRoom { code: link.clone() }]
-            );
-        }
+        assert_eq!(
+            joined.commands,
+            [CouchCommand::JoinRoom { code: link.clone() }]
+        );
     }
 }
 
@@ -1817,7 +1862,7 @@ fn reopening_the_join_dialog_rechecks_the_invite_once() {
 fn joining_takes_a_code_or_a_whole_room_link() {
     let mut ui = multiplayer_tab();
     let frame = home_frame(&mut ui, &home());
-    click(&mut ui, &frame, "Room code or link");
+    click(&mut ui, &frame, "Enter code or paste invite link...");
     home_frame(&mut ui, &home());
     let link = format!(
         "fn64://room/ABC234?key={}&relay=wss://relay.example.com",
@@ -1833,10 +1878,7 @@ fn joining_takes_a_code_or_a_whole_room_link() {
     ui.push_key(egui::Key::Enter, egui::Modifiers::NONE);
     assert_eq!(
         home_frame(&mut ui, &home()).commands,
-        [
-            CouchCommand::OpenJoinModal,
-            CouchCommand::RunInvitePreflight { code: link }
-        ]
+        [CouchCommand::JoinRoom { code: link }]
     );
 }
 
@@ -2371,12 +2413,14 @@ fn filtered_selection_stays_stable_across_reorders_and_drives_multiplayer_host()
         "visible fallback selection must follow game identity across reorders"
     );
 
-    // Switching to Multiplayer must host the visible active game B, never the hidden A.
+    // Switching to Multiplayer and opening Create Room must host the visible active game B, never the hidden A.
     ui.select_home_tab(HomeTab::Multiplayer);
     let mp_frame = home_frame(&mut ui, &reordered_snap);
-    assert!(label(&mp_frame, "Beta Quest").is_some());
-    assert!(label(&mp_frame, "Alpha Racer").is_none());
-    click(&mut ui, &mp_frame, "Host Room");
+    click(&mut ui, &mp_frame, "+  Create Room");
+    let create_frame = home_frame(&mut ui, &reordered_snap);
+    assert!(label(&create_frame, "Beta Quest").is_some());
+    assert!(label(&create_frame, "Alpha Racer").is_none());
+    click(&mut ui, &create_frame, "Host Room");
     assert_eq!(
         home_frame(&mut ui, &reordered_snap).commands,
         [CouchCommand::HostOnline {
@@ -2620,7 +2664,9 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
         .context()
         .global_style_mut(|s| s.animation_time = 0.);
     let closed = home_frame(&mut relay_ui, &relay_snap);
-    click(&mut relay_ui, &closed, "Custom Relay (Advanced)");
+    click(&mut relay_ui, &closed, "+  Create Room");
+    let create = home_frame(&mut relay_ui, &relay_snap);
+    click(&mut relay_ui, &create, "Custom Relay (Advanced)");
     let f1 = home_frame(&mut relay_ui, &relay_snap);
     click(&mut relay_ui, &f1, "Local");
     let f2 = home_frame(&mut relay_ui, &relay_snap);
@@ -3082,8 +3128,11 @@ fn lobby_voice_bar_and_per_peer_controls_emit_typed_voice_commands() {
         [CouchCommand::SetVoiceMode(VoiceModeChoice::OpenMic)]
     );
 
+    // Open Blake's Peer Options tray (`100%`) to adjust per-peer volume.
     let frame = home_frame(&mut ui, &snap);
-    click(&mut ui, &frame, "+");
+    click(&mut ui, &frame, "100%");
+    let tray = home_frame(&mut ui, &snap);
+    click(&mut ui, &tray, "+");
     assert_eq!(
         home_frame(&mut ui, &snap).commands,
         [CouchCommand::SetPeerVoiceVolumePercent {
@@ -3092,9 +3141,9 @@ fn lobby_voice_bar_and_per_peer_controls_emit_typed_voice_commands() {
         }]
     );
 
-    // Holding PTT in the lobby emits press and release cleanly.
+    // Holding Push-to-Talk in the lobby emits press and release cleanly.
     let frame = home_frame(&mut ui, &snap);
-    let pos = label(&frame, "PTT").unwrap();
+    let pos = label(&frame, "Push-to-Talk  V").unwrap();
     ui.push_event(egui::Event::PointerMoved(pos));
     ui.push_event(button(pos, true));
     assert_eq!(
@@ -3172,6 +3221,8 @@ fn drawer_voice_controls_support_open_mic_and_remote_peer_mute() {
             me: true,
             host: true,
             chat_muted: false,
+            ready: false,
+            region: None,
         },
         RoomMember {
             id: 1,
@@ -3182,6 +3233,8 @@ fn drawer_voice_controls_support_open_mic_and_remote_peer_mute() {
             me: false,
             host: false,
             chat_muted: false,
+            ready: false,
+            region: None,
         },
     ];
     let peers = [VoicePeerUi {
@@ -3258,15 +3311,23 @@ fn only_hosts_see_moderation_for_other_members_in_both_views() {
         let mut in_game_ui = CouchUi::new();
         in_game_ui.open_online_room_subview();
         in_game_ui.drawer.quick_opened_at = None;
-        for frame in [
-            home_frame(&mut multiplayer_tab(), &lobby(room)),
-            game_frame_at(&mut in_game_ui, &snapshot, (1600, 1400)),
-        ] {
+        let mut lobby_ui = multiplayer_tab();
+        let lobby_initial = home_frame(&mut lobby_ui, &lobby(room));
+        // Expand Blake's Peer Options tray in staging.
+        click(&mut lobby_ui, &lobby_initial, "100%");
+        let lobby_expanded = home_frame(&mut lobby_ui, &lobby(room));
+        let in_game = game_frame_at(&mut in_game_ui, &snapshot, (1600, 1400));
+        // Staging opens one peer tray at a time (Blake = 1); in-game rail shows Blake + Casey (= 2).
+        for (frame, expected_if_host) in [(&lobby_expanded, 1), (&in_game, 2)] {
             for label in ["Mute Room", "Kick", "Ban"] {
                 let count = frame.full_output.shapes.iter().filter(|shape| {
                     matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == label)
                 }).count();
-                assert_eq!(count, if is_host { 2 } else { 0 }, "{label}");
+                assert_eq!(
+                    count,
+                    if is_host { expected_if_host } else { 0 },
+                    "{label}"
+                );
             }
         }
     }
@@ -3318,41 +3379,41 @@ fn room_moderation_and_local_voice_actions_target_the_right_peer() {
                 }
             };
             let mut frame = render(&mut ui);
-            let pos = label(&frame, "PTT").unwrap();
-            ui.push_event(egui::Event::PointerMoved(pos));
-            ui.push_event(button(pos, true));
-            assert!(render(&mut ui).commands.is_empty(), "Open Mic disables PTT");
-            ui.push_event(button(pos, false));
-            frame = render(&mut ui);
-            assert!(frame.commands.is_empty());
+            if !docked {
+                // Expand Peer Options tray in staging.
+                click(&mut ui, &frame, "100%");
+                frame = render(&mut ui);
+            }
             for (text, expected) in [
-                ("Mute Mic", Some(CouchCommand::SetMuted(true))),
-                ("Deafen", Some(CouchCommand::SetDeafened(true))),
+                (
+                    "Muted",
+                    vec![
+                        CouchCommand::SetVoiceMode(VoiceModeChoice::Muted),
+                        CouchCommand::SetMuted(true),
+                    ],
+                ),
+                ("Deafen", vec![CouchCommand::SetDeafened(true)]),
                 (
                     "Mute Peer",
-                    Some(CouchCommand::SetPeerVoiceMuted {
+                    vec![CouchCommand::SetPeerVoiceMuted {
                         member: 17,
                         muted: true,
-                    }),
+                    }],
                 ),
                 (
                     if muted { "Unmute Room" } else { "Mute Room" },
-                    Some(CouchCommand::SetPeerChatMuted {
+                    vec![CouchCommand::SetPeerChatMuted {
                         member: 17,
                         muted: !muted,
-                    }),
+                    }],
                 ),
-                ("Kick", Some(CouchCommand::KickPeer { member: 17 })),
-                ("Ban", None),
-                ("Confirm Ban", Some(CouchCommand::BanPeer { member: 17 })),
+                ("Kick", vec![CouchCommand::KickPeer { member: 17 }]),
+                ("Ban", vec![]),
+                ("Confirm Ban", vec![CouchCommand::BanPeer { member: 17 }]),
             ] {
                 click(&mut ui, &frame, text);
                 frame = render(&mut ui);
-                assert_eq!(
-                    frame.commands,
-                    Vec::from_iter(expected),
-                    "{text}, docked={docked}"
-                );
+                assert_eq!(frame.commands, expected, "{text}, docked={docked}");
             }
         }
     }
@@ -3557,12 +3618,7 @@ fn play_online_keeps_server_controls_and_build_tools_out_of_the_way() {
             }
         }
     }
-    for text in [
-        "Play Online",
-        "Join Room",
-        "Custom Relay (Advanced)",
-        "Host Room",
-    ] {
+    for text in ["All Rooms", "Matching ROMs", "Open Slots", "+  Create Room", "Refresh"] {
         assert!(label(&frame, text).is_some(), "missing {text}");
     }
     for text in [
@@ -3574,7 +3630,10 @@ fn play_online_keeps_server_controls_and_build_tools_out_of_the_way() {
     ] {
         assert!(label(&frame, text).is_none(), "unexpected {text}");
     }
-    click(&mut ui, &frame, "Custom Relay (Advanced)");
+    click(&mut ui, &frame, "+  Create Room");
+    let create = home_frame(&mut ui, &snap);
+    assert!(label(&create, "Host Room").is_some());
+    click(&mut ui, &create, "Custom Relay (Advanced)");
     let expanded = home_frame(&mut ui, &snap);
     for text in ["Production", "Local"] {
         assert!(label(&expanded, text).is_some(), "missing {text}");
@@ -3675,11 +3734,11 @@ fn online_match_quit_requires_explicit_confirmation_while_offline_returns_immedi
         ..game()
     };
     let frame = game_frame(&mut ui, &online);
-    click(&mut ui, &frame, "Quit to Library");
+    click(&mut ui, &frame, "Leave Match");
     let confirm = game_frame(&mut ui, &online);
     assert!(
         confirm.commands.is_empty(),
-        "clicking Quit to Library during an active online match must ask for confirmation first"
+        "clicking Leave Match during an active online match must ask for confirmation first"
     );
     assert!(label(&confirm, "Leave this online match and return to Library?").is_some());
     assert!(label(&confirm, "Stay").is_some());
@@ -3691,8 +3750,8 @@ fn online_match_quit_requires_explicit_confirmation_while_offline_returns_immedi
     assert!(stayed.commands.is_empty());
     assert!(label(&stayed, "Leave this online match and return to Library?").is_none());
 
-    // Clicking Quit to Library -> Leave Match emits ReturnToLibrary.
-    click(&mut ui, &stayed, "Quit to Library");
+    // Clicking Leave Match -> confirm Leave Match emits ReturnToLibrary.
+    click(&mut ui, &stayed, "Leave Match");
     let confirm_again = game_frame(&mut ui, &online);
     click(&mut ui, &confirm_again, "Leave Match");
     assert_eq!(
@@ -3895,15 +3954,14 @@ fn online_cheats_preflight_lobby_drawer_and_pill_disclose_active_names_read_only
     let mut ui = multiplayer_tab();
     let off = "Cheats: Off (host disallowed)";
     let active = "Host Cheats Active (2): Boost, Extra time";
-    let enable = "Enable Host-Synced Cheats";
+    let enable = "Host Cheats: Off";
     let host = RoomInfo {
         host_cheats: Some(Ok(&names)),
         ..hosted()
     };
     let snap = lobby(host);
     let frame = home_frame(&mut ui, &snap);
-    assert!(label(&frame, off).is_some());
-    assert!(label(&frame, "Share with everyone: Boost, Extra time").is_some());
+    assert!(label(&frame, enable).is_some());
     click(&mut ui, &frame, enable);
     assert_eq!(
         home_frame(&mut ui, &snap).commands,
@@ -5249,4 +5307,461 @@ fn layer3_enriched_catalog_metadata_displays_in_options_and_dock_not_poster_grid
             }
         }
     }
+}
+
+#[test]
+fn multiplayer_1380_lobby_exception_pills_paste_auto_join_and_locate_rom() {
+    use crate::couch::{OpenRoomItem, OpenRoomStatus};
+
+    let rooms = [
+        OpenRoomItem {
+            code: "K7M9P2",
+            game_title: "Hamlet Kart",
+            host_name: "Maya",
+            seated_count: 2,
+            max_seats: 4,
+            ping_ms: Some(18),
+            region: Some("US-East"),
+            library_match: true,
+            rom_sha256: "1111",
+            voice_enabled: true,
+            cheats_enabled: false,
+            in_match: false,
+            status: OpenRoomStatus::Joinable,
+            custom_cover: None,
+        },
+        OpenRoomItem {
+            code: "C3D4E5",
+            game_title: "Capture the Flag",
+            host_name: "Riku",
+            seated_count: 2,
+            max_seats: 4,
+            ping_ms: Some(42),
+            region: Some("US-West"),
+            library_match: true,
+            rom_sha256: "2222",
+            voice_enabled: true,
+            cheats_enabled: true,
+            in_match: false,
+            status: OpenRoomStatus::Joinable,
+            custom_cover: None,
+        },
+        OpenRoomItem {
+            code: "N5V6W7",
+            game_title: "Naval Combat Operations",
+            host_name: "Kenji",
+            seated_count: 2,
+            max_seats: 4,
+            ping_ms: Some(48),
+            region: Some("US-West"),
+            library_match: false,
+            rom_sha256: "3333",
+            voice_enabled: false,
+            cheats_enabled: false,
+            in_match: false,
+            status: OpenRoomStatus::WrongVersion,
+            custom_cover: None,
+        },
+        OpenRoomItem {
+            code: "B7L8M9",
+            game_title: "Blobby64",
+            host_name: "Sora",
+            seated_count: 1,
+            max_seats: 4,
+            ping_ms: Some(76),
+            region: Some("EU-West"),
+            library_match: false,
+            rom_sha256: "4444",
+            voice_enabled: false,
+            cheats_enabled: false,
+            in_match: false,
+            status: OpenRoomStatus::RomRequired,
+            custom_cover: None,
+        },
+        OpenRoomItem {
+            code: "M2N3P4",
+            game_title: "Baja Challenge",
+            host_name: "Tessa",
+            seated_count: 4,
+            max_seats: 4,
+            ping_ms: Some(21),
+            region: Some("US-East"),
+            library_match: true,
+            rom_sha256: "5555",
+            voice_enabled: true,
+            cheats_enabled: false,
+            in_match: true,
+            status: OpenRoomStatus::InMatch,
+            custom_cover: None,
+        },
+    ];
+
+    let mut ui = multiplayer_tab();
+    let snap = CouchHomeSnapshot {
+        open_rooms: &rooms,
+        relay_url: "wss://relay.fn64.app",
+        relay_rtt_ms: Some(18),
+        relay_region: Some("US-East"),
+        ..home()
+    };
+    let frame = home_frame(&mut ui, &snap);
+
+    // Exception-only pills present; zero room-code / Watch / Ready to Join clutter.
+    for expected in [
+        "All Rooms",
+        "Matching ROMs",
+        "Open Slots",
+        "+  Create Room",
+        "Hamlet Kart",
+        "Host Cheats",
+        "Wrong Version",
+        "ROM Required",
+        "In Match",
+        "Locate ROM",
+        "Relay 18 ms",
+    ] {
+        assert!(label(&frame, expected).is_some(), "missing {expected:?}");
+    }
+    for forbidden in ["K7M9P2", "M2N3P4", "Watch", "Ready to Join"] {
+        assert!(
+            label(&frame, forbidden).is_none(),
+            "forbidden clutter {forbidden:?}"
+        );
+    }
+
+    // Locate ROM emits LocateRomForRoom for the mismatched row.
+    click(&mut ui, &frame, "Locate ROM");
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::LocateRomForRoom {
+            code: "N5V6W7".into(),
+            rom_sha256: "3333".into(),
+        }]
+    );
+
+    // Ctrl/Cmd+V paste-anywhere auto-submits recognized invite links.
+    let pasted_link = "https://fn64.app/join/K7M9P2#key=abc123";
+    ui.push_event(egui::Event::Paste(pasted_link.to_owned()));
+    let pasted_frame = home_frame(&mut ui, &snap);
+    assert_eq!(
+        pasted_frame.commands,
+        [CouchCommand::JoinRoom {
+            code: pasted_link.to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn multiplayer_1380_staging_v5_ready_toggle_voice_and_couch_853x480_bounds() {
+    use crate::couch::{UiScaleMode, VoiceModeChoice, VoicePeerUi, VoiceState};
+
+    let members = [
+        RoomMember {
+            id: 0,
+            name: "Jeremy",
+            seat: Some(1),
+            game: MemberGame::Ready,
+            ping_ms: None,
+            me: true,
+            host: true,
+            chat_muted: false,
+            ready: false,
+            region: None,
+        },
+        RoomMember {
+            id: 1,
+            name: "Maya",
+            seat: Some(2),
+            game: MemberGame::Ready,
+            ping_ms: Some(18),
+            me: false,
+            host: false,
+            chat_muted: false,
+            ready: true,
+            region: Some("US-East"),
+        },
+        RoomMember {
+            id: 2,
+            name: "Devon",
+            seat: Some(3),
+            game: MemberGame::Ready,
+            ping_ms: Some(24),
+            me: false,
+            host: false,
+            chat_muted: false,
+            ready: false,
+            region: None,
+        },
+    ];
+    let peers = [
+        VoicePeerUi {
+            member_id: 1,
+            speaking: true,
+            level_pct: 74,
+            muted: false,
+            volume_pct: 100,
+        },
+        VoicePeerUi {
+            member_id: 2,
+            speaking: false,
+            level_pct: 0,
+            muted: true,
+            volume_pct: 80,
+        },
+    ];
+    let voice = VoiceState {
+        mode: VoiceModeChoice::PushToTalk,
+        muted: false,
+        deafened: false,
+        ptt_active: false,
+        local_speaking: false,
+        local_level_pct: 62,
+        input_device: Some("MacBook Pro Mic"),
+        input_devices: &["MacBook Pro Mic"],
+        status: None,
+        peers: &peers,
+    };
+    let room = RoomInfo {
+        code: "K7M9P2",
+        is_host: true,
+        game: Some("Hamlet Kart"),
+        members: &members,
+        phase: RoomPhase::Lobby,
+        start_block: None,
+        voice: Some(voice),
+        ..RoomInfo::default()
+    };
+    let chat = [
+        ChatLine {
+            author: "",
+            text: "Maya joined as P2",
+            seat: None,
+            received_at_unix_secs: 1_700_000_000,
+        },
+        ChatLine {
+            author: "Maya",
+            text: "Ready!",
+            seat: Some(2),
+            received_at_unix_secs: 1_700_000_060,
+        },
+    ];
+
+    // 1. Desktop 1280x760: single E2EE pill, Ready toggle, unified voice strip without Mute Self.
+    let mut ui = multiplayer_tab();
+    let snap = CouchHomeSnapshot {
+        room: Some(room),
+        chat: &chat,
+        glyph_set: InputGlyphSet::KeyboardMouse,
+        ..home()
+    };
+    let mut first = ui.run_home((1280, 760), 1.0, &snap);
+    first.full_output.textures_delta.clear();
+    let mut desktop = ui.run_home((1280, 760), 1.0, &snap);
+    desktop.full_output.textures_delta.clear();
+    assert_eq!(
+        painted_text(&desktop).iter().filter(|&&t| t == "E2EE").count(),
+        1
+    );
+    assert!(label(&desktop, "Host Cheats: Off").is_some());
+    assert!(label(&desktop, "Mute Self").is_none());
+    assert!(label(&desktop, "Mute Mic").is_none());
+    assert!(label(&desktop, "Muted").is_some());
+    assert!(label(&desktop, "Push-to-Talk  V").is_some());
+    assert!(label(&desktop, "Open Mic").is_some());
+    assert!(label(&desktop, "Deafen").is_some());
+
+    // Explicit Ready toggle emits SetReady(true).
+    click(&mut ui, &desktop, "Ready Up");
+    let mut ready_out = ui.run_home((1280, 760), 1.0, &snap);
+    ready_out.full_output.textures_delta.clear();
+    assert_eq!(ready_out.commands, [CouchCommand::SetReady(true)]);
+
+    // 2. Couch TV 1280x720 @ 1.5x (853x480 logical): zero overflow + pure gamepad hints (L3 PTT, no LT/Z).
+    let mut tv = multiplayer_tab();
+    tv.set_ui_scale_mode(UiScaleMode::CouchTv);
+    let tv_snap = CouchHomeSnapshot {
+        room: Some(room),
+        chat: &chat,
+        glyph_set: InputGlyphSet::StandardAbxy,
+        ..home()
+    };
+    let mut tv_first = tv.run_home((1280, 720), 1.0, &tv_snap);
+    tv_first.full_output.textures_delta.clear();
+    let mut tv_frame = tv.run_home((1280, 720), 1.0, &tv_snap);
+    tv_frame.full_output.textures_delta.clear();
+    for expected in [
+        "Hamlet Kart",
+        "E2EE",
+        "K7M9P2",
+        "L3",
+        "Push-to-Talk",
+        "Peer Options",
+        "Copy Link",
+        "Quick Chat",
+        "Deafen",
+    ] {
+        let pos = label(&tv_frame, expected)
+            .unwrap_or_else(|| panic!("Couch TV 853x480 missing {expected:?}"));
+        assert!(
+            pos.x >= 0.0 && pos.x <= 854.0 && pos.y >= 0.0 && pos.y <= 481.0,
+            "Couch TV 853x480: {expected:?} at {pos:?} escaped logical viewport"
+        );
+    }
+    // Pure gamepad Couch TV staging: X opens Peer Options, RB sends Quick Chat without switching tabs.
+    assert!(tv.handle_gamepad_nav(GamepadNavEvent::Options));
+    let mut opt_frame = tv.run_home((1280, 720), 1.0, &tv_snap);
+    opt_frame.full_output.textures_delta.clear();
+    assert!(label(&opt_frame, "Mute Peer").is_some());
+    assert!(tv.handle_gamepad_nav(GamepadNavEvent::NextTab));
+    let mut qc_frame = tv.run_home((1280, 720), 1.0, &tv_snap);
+    qc_frame.full_output.textures_delta.clear();
+    assert_eq!(qc_frame.commands, [CouchCommand::SendChat("Ready!".into())]);
+    assert_eq!(tv.home_tab(), HomeTab::Multiplayer);
+}
+
+#[test]
+fn multiplayer_1380_ingame_playing_hud_click_through_paused_rail_and_standalone_note() {
+    use crate::couch::{VoiceModeChoice, VoicePeerUi, VoiceState};
+
+    let members = [
+        RoomMember {
+            id: 0,
+            name: "Jeremy",
+            seat: Some(1),
+            game: MemberGame::Ready,
+            ping_ms: None,
+            me: true,
+            host: true,
+            chat_muted: false,
+            ready: false,
+            region: None,
+        },
+        RoomMember {
+            id: 1,
+            name: "Maya",
+            seat: Some(2),
+            game: MemberGame::Ready,
+            ping_ms: Some(18),
+            me: false,
+            host: false,
+            chat_muted: false,
+            ready: false,
+            region: None,
+        },
+    ];
+    let peers = [VoicePeerUi {
+        member_id: 1,
+        speaking: true,
+        level_pct: 80,
+        muted: false,
+        volume_pct: 100,
+    }];
+    let chat = [
+        ChatLine {
+            author: "Old",
+            text: "expired message",
+            seat: Some(3),
+            received_at_unix_secs: 980,
+        },
+        ChatLine {
+            author: "Devon",
+            text: "Watch the ice turn on lap 2",
+            seat: Some(3),
+            received_at_unix_secs: 996,
+        },
+        ChatLine {
+            author: "Maya",
+            text: "Nice save!",
+            seat: Some(2),
+            received_at_unix_secs: 998,
+        },
+        ChatLine {
+            author: "Jeremy",
+            text: "One more race after this?",
+            seat: Some(1),
+            received_at_unix_secs: 1000,
+        },
+    ];
+    let room = RoomInfo {
+        code: "K7M9P2",
+        is_host: true,
+        game: Some("Hamlet Kart"),
+        members: &members,
+        phase: RoomPhase::Playing,
+        link: Some(LinkQuality {
+            delay_ms: 33,
+            ping_ms: 18,
+        }),
+        stall_text: Some("Waiting for Devon (paused, timeout in 6.5s)"),
+        voice: Some(VoiceState {
+            mode: VoiceModeChoice::PushToTalk,
+            peers: &peers,
+            ..Default::default()
+        }),
+        ..RoomInfo::default()
+    };
+    let snap = GameSnapshot {
+        game_title: Some("Hamlet Kart"),
+        in_match: true,
+        room: Some(room),
+        chat: &chat,
+        now_unix_secs: 1000,
+        ..game()
+    };
+
+    // 1. Playing HUD (quick_drawer_open == false): shows speaker pill, stall pill, and 3 recent toasts;
+    //    drops expired > 8s toast; zero focus stealing.
+    let mut ui = CouchUi::new();
+    let playing = game_frame_at(&mut ui, &snap, (1280, 760));
+    assert!(label(&playing, "Maya").is_some());
+    assert!(label(&playing, "18 ms").is_some());
+    assert!(label(&playing, "Watch the ice turn on lap 2").is_some());
+    assert!(label(&playing, "Nice save!").is_some());
+    assert!(label(&playing, "One more race after this?").is_some());
+    assert!(label(&playing, "expired message").is_none());
+    assert!(label(&playing, "Waiting for Devon (paused, timeout in 6.5s)").is_some());
+    assert!(!ui.wants_keyboard_input());
+    assert!(!ui.ui_owns_input());
+
+    // Clicking on a bottom-left chat toast does NOT claim focus (strictly interactable(false)).
+    let toast_pos = label(&playing, "Nice save!").unwrap();
+    ui.push_event(egui::Event::PointerMoved(toast_pos));
+    ui.push_event(button(toast_pos, true));
+    ui.push_event(button(toast_pos, false));
+    let after_click = game_frame_at(&mut ui, &snap, (1280, 760));
+    assert!(after_click.commands.is_empty());
+    assert!(!ui.wants_keyboard_input());
+
+    // 2. Paused Esc Rail: zero competing toasts, shows Online Room row + voice strip.
+    ui.set_quick_drawer_open(true);
+    ui.drawer.quick_opened_at = None;
+    let paused = game_frame_at(&mut ui, &snap, (1280, 760));
+    assert!(label(&paused, "Watch the ice turn on lap 2").is_none());
+    assert!(label(&paused, "Online Room").is_some());
+    assert!(label(&paused, "K7M9P2").is_some());
+    assert!(label(&paused, "Delay 33 ms").is_some());
+    assert!(label(&paused, "Muted").is_some());
+    assert!(label(&paused, "PTT").is_some());
+    assert!(label(&paused, "Open").is_some());
+    assert!(label(&paused, "Deafen").is_some());
+    click(&mut ui, &paused, "Deafen");
+    assert_eq!(
+        game_frame_at(&mut ui, &snap, (1280, 760)).commands,
+        [CouchCommand::SetDeafened(true)]
+    );
+
+    // 3. --standalone mode: calm 1-line note in Online Room instead of dead buttons.
+    let mut standalone_ui = CouchUi::new();
+    standalone_ui.open_online_room_subview();
+    standalone_ui.drawer.quick_opened_at = None;
+    let standalone_snap = GameSnapshot {
+        room: None,
+        standalone_mode: true,
+        ..game()
+    };
+    let standalone_frame = game_frame_at(&mut standalone_ui, &standalone_snap, (1280, 760));
+    assert!(
+        label(&standalone_frame, "Open fn64 to host or join online rooms.").is_some()
+    );
+    assert!(label(&standalone_frame, "Copy Room Link").is_none());
 }

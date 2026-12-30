@@ -491,6 +491,10 @@ pub struct RoomMember<'a> {
     pub host: bool,
     /// Host-enforced room chat and voice mute, independent of local playback.
     pub chat_muted: bool,
+    /// Per-player explicit lobby readiness toggle (Room Protocol v5).
+    pub ready: bool,
+    /// Optional region label (e.g. `US-East`) shown in staging seat metadata.
+    pub region: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -608,6 +612,12 @@ pub struct RoomInfo<'a> {
     pub link: Option<LinkQuality>,
     pub notice: Option<RoomNotice<'a>>,
     pub voice: Option<VoiceState<'a>>,
+    /// One-line lockstep stall attribution shown during gameplay when paused on a peer.
+    pub stall_text: Option<&'a str>,
+    /// Optional ROM hash seed for the staging header box-art thumbnail.
+    pub game_cover_hash: &'a str,
+    /// Optional custom box-art cover for the room's active game.
+    pub game_custom_cover: Option<ThumbnailImage<'a>>,
 }
 
 impl RoomInfo<'_> {
@@ -780,7 +790,23 @@ pub struct FtueState<'a> {
     pub glyph_set: InputGlyphSet,
 }
 
-/// One public room entry displayed in the Frictionless Join Room modal.
+/// Exception-only status classification for one public lobby room card.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OpenRoomStatus {
+    /// Exact local ROM & protocol match with an open seat (zero badge clutter).
+    #[default]
+    Joinable,
+    /// Room uses another build/protocol or another edition of the same game.
+    WrongVersion,
+    /// Player does not have a matching local ROM yet.
+    RomRequired,
+    /// Room is currently playing a match (disabled `In Match` action, never `Watch`).
+    InMatch,
+    /// All player seats are currently filled.
+    Full,
+}
+
+/// One public room entry displayed in the Online Lobby browser and Join Room modal.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OpenRoomItem<'a> {
     pub code: &'a str,
@@ -791,6 +817,14 @@ pub struct OpenRoomItem<'a> {
     pub ping_ms: Option<u32>,
     pub region: Option<&'a str>,
     pub library_match: bool,
+    /// Hex SHA-256 of the room's ROM (for procedural art seed and `Locate ROM` auto-join).
+    pub rom_sha256: &'a str,
+    pub voice_enabled: bool,
+    pub cheats_enabled: bool,
+    pub in_match: bool,
+    pub status: OpenRoomStatus,
+    /// Opt-in local custom cover raster when the ROM is in the player's library.
+    pub custom_cover: Option<ThumbnailImage<'a>>,
 }
 
 /// Per-feature honest availability gating for Video Enhancements so the UI
@@ -1178,9 +1212,13 @@ pub struct CouchHomeSnapshot<'a> {
     pub join_modal_open: bool,
     /// Opt-in Free Open-Source Games shelf modal (`#1280`).
     pub homebrew: Option<HomebrewShelfUi<'a>>,
-    /// Public open rooms filtered for the Join Room modal quick list.
+    /// Public open rooms shown in the Online Lobby browser and Join Room modal.
     pub open_rooms: &'a [OpenRoomItem<'a>],
     pub open_rooms_status: Option<&'a str>,
+    /// Measured single-hop RTT to the active relay (shown in the Online status strip).
+    pub relay_rtt_ms: Option<u32>,
+    /// Optional region label for the active relay strip (e.g. `US-East`).
+    pub relay_region: Option<&'a str>,
     /// Non-default relay host awaiting explicit user confirmation before join.
     pub custom_relay_confirmation: Option<&'a str>,
     /// Single active input glyph family for home-view hints.
@@ -1587,11 +1625,15 @@ impl Default for ExportStatus<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ChatLine<'a> {
     /// Empty for a notice from the app.
     pub author: &'a str,
     pub text: &'a str,
+    /// Sender controller port `1..=4` for color-coded `P1`-`P4` chat tags.
+    pub seat: Option<u8>,
+    /// Local receipt UTC Unix timestamp in seconds (`0` if unavailable).
+    pub received_at_unix_secs: u64,
 }
 
 /// One of the running game's four save-state slots.
@@ -1871,6 +1913,12 @@ pub struct GameSnapshot<'a> {
     pub offline_cheats: Option<OfflineCheatsState<'a>>,
     /// Single active input glyph family for in-game drawer hints.
     pub glyph_set: InputGlyphSet,
+    /// True when launched via `--standalone`: shows an honest 1-line note in
+    /// `Online Room` instead of dead hosting/joining buttons.
+    pub standalone_mode: bool,
+    /// Current UTC Unix timestamp in seconds for deterministic chat-toast fading.
+    /// `0` lets the UI fall back to wall-clock / unaged display.
+    pub now_unix_secs: u64,
 }
 
 /// Typed user actions from either Couch view.
@@ -1981,6 +2029,16 @@ pub enum CouchCommand {
     JoinRoom {
         code: String,
     },
+    /// Refresh the public Online Lobby directory from the active relay.
+    RefreshOpenRooms,
+    /// Open the ROM picker for a public room whose ROM is missing or a wrong version;
+    /// auto-joins once the chosen file's SHA-256 matches `rom_sha256`.
+    LocateRomForRoom {
+        code: String,
+        rom_sha256: String,
+    },
+    /// Toggle this seated player's Room Protocol v5 lobby readiness.
+    SetReady(bool),
     LeaveRoom,
     SetPlayerName(String),
     /// Switch the active WebSocket relay URL (production or custom/local) without restarting.

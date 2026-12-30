@@ -39,6 +39,9 @@ pub struct MemberView {
     /// True when this peer is currently stalling lockstep past the grace window.
     #[serde(default)]
     pub stalled: bool,
+    /// True when this seated player explicitly toggled Ready in the lobby (v5).
+    #[serde(default)]
+    pub ready: bool,
 }
 
 /// Alias for [`MemberView`] used by moderation UI hooks.
@@ -60,6 +63,12 @@ pub struct ChatEntry {
     /// `None` for a notice from the app itself.
     pub author: Option<String>,
     pub text: String,
+    /// Local receipt enrichment: sender's seat (`P1`-`P4`) when received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<Seat>,
+    /// Local receipt enrichment: UTC Unix timestamp in seconds when received.
+    #[serde(default)]
+    pub received_at_unix_secs: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

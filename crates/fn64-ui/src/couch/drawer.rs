@@ -23,7 +23,8 @@ use super::model::{
 #[cfg(test)]
 use super::model::PresentModeOption;
 use super::room::{
-    chat_composer, chat_lines, link_indicator, member_controls, notice_card, voice_controls,
+    chat_composer, chat_lines, draw_rail_voice_strip, link_indicator, member_controls, notice_card,
+    voice_controls,
 };
 use super::save_cards::{draw_saves_manager_from_snapshot, SaveCardsState};
 use super::theme::{
@@ -233,6 +234,22 @@ pub(super) fn draw_quick_drawer(
         let mut zone = FocusZone::new(FocusZoneId::QUICK_ROOT);
         let row_gap = if compact { 5.0 } else { 8.0 };
 
+        if snapshot.room.is_some() {
+            let (room_preview, room_dot) = root_room_preview_parts(snapshot);
+            if draw_rail_menu_row_accent(
+                ui,
+                "Online Room",
+                &room_preview,
+                room_dot,
+                true,
+                compact,
+                &mut zone,
+            ) {
+                state.quick_subview = QuickSubview::OnlineRoom;
+            }
+            ui.add_space(row_gap);
+        }
+
         let save_preview = root_save_preview_parts(snapshot);
         if draw_rail_menu_row(ui, "Save States", &save_preview, None, compact, &mut zone) {
             state.quick_subview = QuickSubview::SaveStates;
@@ -261,11 +278,15 @@ pub(super) fn draw_quick_drawer(
         if draw_rail_menu_row(ui, "Cheats", &cheats_preview, None, compact, &mut zone) {
             state.quick_subview = QuickSubview::Cheats;
         }
-        ui.add_space(row_gap);
-
-        let (room_preview, room_dot) = root_room_preview_parts(snapshot);
-        if draw_rail_menu_row(ui, "Online Room", &room_preview, room_dot, compact, &mut zone) {
-            state.quick_subview = QuickSubview::OnlineRoom;
+        if snapshot.room.is_none() {
+            ui.add_space(row_gap);
+            let (room_preview, room_dot) = root_room_preview_parts(snapshot);
+            if draw_rail_menu_row(ui, "Online Room", &room_preview, room_dot, compact, &mut zone) {
+                state.quick_subview = QuickSubview::OnlineRoom;
+            }
+        } else {
+            ui.add_space(if compact { 7.0 } else { 10.0 });
+            outcome.ptt_held |= draw_rail_voice_strip(ui, snapshot, compact, &mut zone, commands);
         }
 
         if snapshot.visuals.instant_replay {
@@ -281,12 +302,21 @@ pub(super) fn draw_quick_drawer(
         focus.register_zone(zone);
     });
 
-    // Pinned bottom footer: Quit to Library + adaptive input legend.
+    // Pinned bottom footer: End Match / Quit to Library + adaptive input legend.
     let mut footer = child_at(ui, footer_rect);
     footer.spacing_mut().item_spacing.y = 0.0;
     hline(&footer, rect, footer.cursor().top());
     footer.add_space(if compact { 8.0 } else { 12.0 });
-    let quit = draw_rail_action_button(&mut footer, "Quit to Library", compact);
+    let footer_label = if snapshot.in_match {
+        if snapshot.room.is_some_and(|r| r.is_host) {
+            "End Match"
+        } else {
+            "Leave Match"
+        }
+    } else {
+        "Quit to Library"
+    };
+    let quit = draw_rail_action_button(&mut footer, footer_label, compact);
     if quit.clicked() {
         if snapshot.in_match {
             state.confirm_leave_match = true;
@@ -593,6 +623,20 @@ fn draw_rail_engine_strip(
         if let Some(detail) = pill.detail.as_deref() {
             let _ = resp.on_hover_text(detail);
         }
+        if let Some(link) = snapshot.room.and_then(|room| room.link) {
+            egui::Frame::new()
+                .fill(RAIL_CARD_BG)
+                .stroke(Stroke::new(1.0, HAIRLINE))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::symmetric(9, 3))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("Delay {} ms", link.delay_ms))
+                            .font(mono_medium(11.0))
+                            .color(TEXT_SECONDARY),
+                    );
+                });
+        }
         if snapshot.engine == EngineMode::InstantPlay {
             if snapshot.native.is_ready() && !snapshot.in_match {
                 if compact_action_button(ui, RESTART_IN_NATIVE).clicked() {
@@ -781,6 +825,18 @@ fn draw_rail_menu_row(
     compact: bool,
     zone: &mut FocusZone,
 ) -> bool {
+    draw_rail_menu_row_accent(ui, title, preview_parts, dot, false, compact, zone)
+}
+
+fn draw_rail_menu_row_accent(
+    ui: &mut Ui,
+    title: &str,
+    preview_parts: &[String],
+    dot: Option<Color32>,
+    emerald_accent: bool,
+    compact: bool,
+    zone: &mut FocusZone,
+) -> bool {
     let height = if compact { 34.0 } else { 44.0 };
     let (outer, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
     let rect = outer.shrink2(Vec2::new(2.0, 0.0));
@@ -790,13 +846,21 @@ fn draw_rail_menu_row(
         Sense::CLICK | Sense::FOCUSABLE,
     );
     zone.register_enabled_with_rect(response.id, true, rect);
-    let fill = if response.hovered() || response.has_focus() {
+    let fill = if emerald_accent {
+        if response.hovered() || response.has_focus() {
+            Color32::from_rgba_unmultiplied(24, 52, 42, 238)
+        } else {
+            Color32::from_rgba_unmultiplied(17, 38, 31, 230)
+        }
+    } else if response.hovered() || response.has_focus() {
         RAIL_CARD_HOVER
     } else {
         RAIL_CARD_BG
     };
     let stroke = if response.has_focus() {
         Stroke::new(1.5, FOCUS_RING)
+    } else if emerald_accent {
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(52, 199, 123, 96))
     } else if response.hovered() {
         Stroke::new(1.0, HAIRLINE_STRONG)
     } else {
@@ -810,7 +874,16 @@ fn draw_rail_menu_row(
         StrokeKind::Inside,
     );
 
-    let title_x = rect.left() + 14.0;
+    let title_x = if emerald_accent && dot.is_some() {
+        ui.painter().circle_filled(
+            Pos2::new(rect.left() + 14.0, rect.center().y),
+            3.2,
+            dot.unwrap_or(READY),
+        );
+        rect.left() + 25.0
+    } else {
+        rect.left() + 14.0
+    };
     ui.painter().text(
         Pos2::new(title_x, rect.center().y),
         Align2::LEFT_CENTER,
@@ -831,15 +904,25 @@ fn draw_rail_menu_row(
         Pos2::new(preview_right, rect.center().y),
         Align2::RIGHT_CENTER,
         preview_parts,
-        ui_regular(if compact { 11.5 } else { 12.0 }),
-        TEXT_MUTED,
+        if emerald_accent {
+            mono_medium(if compact { 10.5 } else { 11.0 })
+        } else {
+            ui_regular(if compact { 11.5 } else { 12.0 })
+        },
+        if emerald_accent {
+            Color32::from_rgb(0x88, 0xE6, 0xB3)
+        } else {
+            TEXT_MUTED
+        },
     );
-    if let Some(dot_color) = dot {
-        ui.painter().circle_filled(
-            Pos2::new(preview_right - preview_w - 8.0, rect.center().y),
-            3.0,
-            dot_color,
-        );
+    if !emerald_accent {
+        if let Some(dot_color) = dot {
+            ui.painter().circle_filled(
+                Pos2::new(preview_right - preview_w - 8.0, rect.center().y),
+                3.0,
+                dot_color,
+            );
+        }
     }
 
     activated_by_click_or_gamepad(ui, &response)
@@ -982,11 +1065,17 @@ fn root_room_preview_parts(snapshot: &GameSnapshot<'_>) -> (Vec<String>, Option<
     match &snapshot.room {
         Some(room) => {
             let seated = room.members.iter().filter(|m| m.seat.is_some()).count();
-            (
-                vec![room.code.to_owned(), format!("{seated}/4")],
-                Some(READY),
-            )
+            let mut parts = vec![room.code.to_owned(), format!("{seated}/4")];
+            let ping = room
+                .link
+                .map(|l| l.ping_ms)
+                .or_else(|| room.members.iter().filter_map(|m| m.ping_ms).max());
+            if let Some(ms) = ping.filter(|&ms| ms > 0) {
+                parts.push(format!("{ms} ms"));
+            }
+            (parts, Some(READY))
         }
+        None if snapshot.standalone_mode => (vec!["Offline".to_owned()], None),
         None => (vec!["Solo".to_owned()], None),
     }
 }
@@ -998,6 +1087,20 @@ fn root_input_legend_parts(snapshot: &GameSnapshot<'_>, glyph_set: InputGlyphSet
         return vec![format!("{select} Select"), format!("{back} Resume")];
     }
     let mut parts = vec!["Esc Resume".to_owned()];
+    let save_states_available = snapshot
+        .save_states
+        .as_ref()
+        .is_some_and(|s| matches!(s.availability, SaveStatesAvailability::Available));
+    if snapshot.room.is_some() && (snapshot.in_match || !save_states_available) {
+        parts.push("T Quick Chat".to_owned());
+        let ptt = snapshot
+            .controls
+            .map(|c| c.ptt_key_label)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("V");
+        parts.push(format!("{ptt} Push-to-Talk"));
+        return parts;
+    }
     if let Some(states) = snapshot
         .save_states
         .as_ref()
@@ -1792,6 +1895,15 @@ fn draw_online_room_subview(
         }
         ui.add_space(6.0);
         chat_composer(ui, !room.muted_by_host(), &mut state.chat_input, commands);
+    } else if snapshot.standalone_mode {
+        card_frame().fill(RAIL_CARD_BG).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Open fn64 to host or join online rooms.")
+                    .font(ui_regular(12.5))
+                    .color(TEXT_MUTED),
+            );
+        });
     } else {
         card_frame().fill(RAIL_CARD_BG).show(ui, |ui| {
             ui.set_width(ui.available_width());

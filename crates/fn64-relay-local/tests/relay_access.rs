@@ -814,6 +814,8 @@ fn local_relay_public_lobby_auth_caps_ttl_and_zero_ip_leakage() {
             seats_max: 4,
             cold_aot_ready: true,
             voice_enabled: false,
+            cheats_enabled: false,
+            in_match: false,
             host_name: name.to_owned(),
         })
         .unwrap()
@@ -1003,6 +1005,8 @@ fn local_relay_public_lobby_mutation_rate_limit_and_unchanged_heartbeat_dedup() 
             seats_max: 4,
             cold_aot_ready: true,
             voice_enabled: false,
+            cheats_enabled: false,
+            in_match: false,
             host_name: "Host".to_owned(),
         })
         .unwrap()

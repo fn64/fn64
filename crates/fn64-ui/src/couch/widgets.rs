@@ -138,22 +138,6 @@ pub(super) fn status_dot(ui: &mut Ui, color: Color32) {
     ui.painter().circle_filled(rect.center(), 3.5, color);
 }
 
-/// Small monochrome keycap pill (`F1`, `A`, `P1`, etc.).
-pub(super) fn keycap(ui: &mut Ui, text: &str) {
-    egui::Frame::new()
-        .fill(RAISED)
-        .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(egui::Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(text)
-                    .font(mono_medium(11.0))
-                    .color(TEXT_SECONDARY),
-            );
-        });
-}
-
 /// One line saying where a game's native build stands: semantic accent on the
 /// 7 px status dot only (body text stays neutral, except red on failures).
 pub(super) fn native_status(ui: &mut Ui, status: NativeStatus<'_>, verbose: bool) {
