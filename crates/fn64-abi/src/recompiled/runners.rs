@@ -965,6 +965,7 @@ pub(super) fn dispatch_unified_catalog_slice_within(
     let fast_chain_eligible = !cfg!(debug_assertions)
         && room.is_none()
         && !fn64_cpu_runtime::cpi::issue_timing()
+        && !crate::host::mapped_running_thread_global_pending()
         && !CanonicalLiveBlockProgramV1::dynamic_execution_telemetry_enabled()
         && !observed_code::enabled()
         && !spin_telemetry::enabled()

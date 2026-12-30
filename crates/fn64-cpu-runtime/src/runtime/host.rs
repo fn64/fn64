@@ -1061,10 +1061,12 @@ impl CodePageStamp {
 /// Record that code outside the attributed [`Rdram`] stores may have written
 /// RDRAM, so cached instruction verification must be redone.
 ///
-/// Reached on every MMIO hook call (a device access can commit DMA, RSP or RDP
-/// work), on every mutable backing borrow and new [`Rdram`] view, and from the
-/// host at the boundaries where it holds a raw RDRAM pointer. It fires no
-/// observer and leaves [`guest_write_token`] and [`guest_write_epoch`] alone.
+/// Reached on every ordinary [`set_mmio_hooks`] call (a device access can
+/// commit DMA, RSP or RDP work; [`set_mmio_hooks_self_reporting`] callbacks
+/// invoke this directly on their RDRAM-mutating paths), on every mutable
+/// backing borrow and new [`Rdram`] view, and from the host at the boundaries
+/// where it holds a raw RDRAM pointer. It fires no observer and leaves
+/// [`guest_write_token`] and [`guest_write_epoch`] alone.
 #[inline]
 pub fn note_external_rdram_writer() {
     EXECUTION.with(|execution| {
@@ -3117,6 +3119,8 @@ impl<'a> Rdram<'a> {
             if self.repeat_word(vaddr, val) {
                 return true;
             }
+        } else if (ctx.cop0_config.raw() & 0b111) == 2 {
+            return false;
         }
         self.mem[p..p + 4].copy_from_slice(&val.to_ne_bytes());
         watch_guest_store(self.mem, pa, 4, u64::from(val), "store_backed_word");
@@ -3153,6 +3157,8 @@ impl<'a> Rdram<'a> {
             if self.repeat_store(vaddr, val) {
                 return true;
             }
+        } else if (ctx.cop0_config.raw() & 0b111) == 2 {
+            return false;
         }
         self.mem[p + 4..p + 8].copy_from_slice(&(val as u32).to_ne_bytes());
         self.mem[p..p + 4].copy_from_slice(&((val >> 32) as u32).to_ne_bytes());
@@ -3191,6 +3197,8 @@ impl<'a> Rdram<'a> {
             if self.repeat_word(vaddr, rt << Self::lane_shift(vaddr, 2)) {
                 return true;
             }
+        } else if (ctx.cop0_config.raw() & 0b111) == 2 {
+            return false;
         }
         self.mem[p..p + 2].copy_from_slice(&val.to_ne_bytes());
         watch_guest_store(self.mem, pa, 2, u64::from(val), "store_h");
@@ -3228,6 +3236,8 @@ impl<'a> Rdram<'a> {
             if self.repeat_word(vaddr, rt << Self::lane_shift(vaddr, 1)) {
                 return true;
             }
+        } else if (ctx.cop0_config.raw() & 0b111) == 2 {
+            return false;
         }
         self.mem[p] = val;
         watch_guest_store(self.mem, pa, 1, u64::from(val), "store_b");
@@ -3535,6 +3545,7 @@ impl<'a> Rdram<'a> {
         val: u32,
     ) -> Result<(), DataAccessError> {
         if ctx.in_kernel_mode()
+            && (ctx.cop0_config.raw() & 0b111) != 2
             && vaddr.wrapping_sub(RDRAM_VBASE) < RDRAM_LEN as u64
             && (vaddr & 3) == 0
         {
@@ -3586,6 +3597,7 @@ impl<'a> Rdram<'a> {
         rt: u32,
     ) -> Result<(), DataAccessError> {
         if ctx.in_kernel_mode()
+            && (ctx.cop0_config.raw() & 0b111) != 2
             && vaddr.wrapping_sub(RDRAM_VBASE) < RDRAM_LEN as u64
             && (vaddr & 1) == 0
         {
@@ -3636,7 +3648,10 @@ impl<'a> Rdram<'a> {
         vaddr: u64,
         rt: u32,
     ) -> Result<(), DataAccessError> {
-        if ctx.in_kernel_mode() && vaddr.wrapping_sub(RDRAM_VBASE) < RDRAM_LEN as u64 {
+        if ctx.in_kernel_mode()
+            && (ctx.cop0_config.raw() & 0b111) != 2
+            && vaddr.wrapping_sub(RDRAM_VBASE) < RDRAM_LEN as u64
+        {
             let pa = vaddr as u32 & 0x1fff_ffff;
             let val = rt as u8;
             let p = (pa as usize) ^ 3;
@@ -3744,6 +3759,7 @@ impl<'a> Rdram<'a> {
         val: u64,
     ) -> Result<(), DataAccessError> {
         if ctx.in_kernel_mode()
+            && (ctx.cop0_config.raw() & 0b111) != 2
             && vaddr.wrapping_sub(RDRAM_VBASE) < RDRAM_LEN as u64
             && (vaddr & 7) == 0
         {

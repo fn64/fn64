@@ -516,16 +516,24 @@ pub(crate) fn registered_process_rdram() -> (*mut u8, usize) {
     with_host(|host| (host.runtime_rdram, host.runtime_rdram_len))
 }
 
-/// Fast atomic gate so dynamic block turns skip locking `HOST` when no
-/// TLB-mapped running-thread global is waiting to be installed.
 #[cfg(feature = "dynamic-mapped-runtime")]
-static MAPPED_RUNNING_THREAD_GLOBAL_PENDING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// Fast thread-local gate so dynamic block turns skip borrowing the TLS `HOST`
+    /// `RefCell` when no TLB-mapped running-thread global is waiting to be installed.
+    static MAPPED_RUNNING_THREAD_GLOBAL_PENDING: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
 
 #[cfg(feature = "dynamic-mapped-runtime")]
 #[inline]
 pub(crate) fn note_mapped_running_thread_global_pending(pending: bool) {
-    MAPPED_RUNNING_THREAD_GLOBAL_PENDING.store(pending, std::sync::atomic::Ordering::Relaxed);
+    MAPPED_RUNNING_THREAD_GLOBAL_PENDING.with(|flag| flag.set(pending));
+}
+
+#[cfg(all(feature = "dynamic-mapped-runtime", any(test, not(feature = "turn-check"))))]
+#[inline]
+pub(crate) fn mapped_running_thread_global_pending() -> bool {
+    MAPPED_RUNNING_THREAD_GLOBAL_PENDING.with(std::cell::Cell::get)
 }
 
 /// Install the structurally discovered guest global that libultra's exception
@@ -575,7 +583,7 @@ pub(crate) fn retarget_guest_running_thread_global(address: RdramAddr) {
 pub(crate) fn install_mapped_running_thread_global(
     translate: impl FnOnce(u32) -> Option<u32>,
 ) -> Option<(u32, u32)> {
-    if !MAPPED_RUNNING_THREAD_GLOBAL_PENDING.load(std::sync::atomic::Ordering::Relaxed) {
+    if !MAPPED_RUNNING_THREAD_GLOBAL_PENDING.with(std::cell::Cell::get) {
         return None;
     }
     let vaddr = with_host(|host| {
@@ -3426,5 +3434,29 @@ mod simulation_digest {
         fn encode(&self, out: &mut Encoding) {
             T::encode_slice(self, out);
         }
+    }
+}
+
+#[cfg(all(test, feature = "dynamic-mapped-runtime"))]
+mod mapped_global_pending_tests {
+    use super::*;
+
+    #[test]
+    fn mapped_running_thread_global_pending_is_thread_local() {
+        note_mapped_running_thread_global_pending(false);
+        assert!(!mapped_running_thread_global_pending());
+        note_mapped_running_thread_global_pending(true);
+        assert!(mapped_running_thread_global_pending());
+
+        let other_thread_saw = std::thread::spawn(mapped_running_thread_global_pending)
+            .join()
+            .expect("spawned thread");
+        assert!(
+            !other_thread_saw,
+            "pending flag must be thread-local and must not leak across threads"
+        );
+
+        note_mapped_running_thread_global_pending(false);
+        assert!(!mapped_running_thread_global_pending());
     }
 }

@@ -1696,8 +1696,10 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
             unsafe { crate::task_dispatch::dispatch_raw_rsp_start(rdram, pc) };
         }
     }
-    // SP_MEM_ADDR to SP_SEMAPHORE: a DMA start sets the busy bit in SP_STATUS.
+    // SP_MEM_ADDR to SP_SEMAPHORE: a DMA start sets the busy bit in SP_STATUS
+    // and can resume an RSP LLE segment or GPU-resident RDRAM sync.
     if (0xA404_0000..0xA404_0020).contains(&addr.get()) {
+        note_external_rdram_writer();
         crate::task_dispatch::wake_rsp_poll_on_cpu_write();
     }
     true

@@ -5595,4 +5595,71 @@ mod dynamic_mapped_tests {
         assert!(crate::external_rdram_writer_epoch() > e4);
         crate::set_mmio_hooks(prev.0, prev.1);
     }
+
+    #[test]
+    fn uncached_k0_kseg0_stores_honor_mi_repeat() {
+        thread_local! {
+            static REPEAT_LEN: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+        }
+        fn take_repeat() -> Option<u8> {
+            REPEAT_LEN.with(std::cell::Cell::take)
+        }
+        fn noop_mmio_write(_vaddr: u64, _val: u32) -> bool {
+            false
+        }
+
+        let prev_mmio = crate::set_mmio_hooks(None, Some(noop_mmio_write));
+        crate::runtime::set_mi_repeat_hook(take_repeat);
+
+        // Config.K0 = 2 makes KSEG0 uncached so stores must honor MI Repeat.
+        let mut ctx = RecompContext::new();
+        let mut snap = ctx.evidence_snapshot_v1();
+        snap.cop0_config = 0x0000_8002;
+        ctx.restore_evidence_snapshot_v1(&snap);
+
+        // 1. Direct translated KSEG0 store (`try_store_w_translated`) with MI Repeat = 16 bytes.
+        let mut bytes = vec![0u8; 0x4000];
+        let mut mem = Rdram::new(&mut bytes);
+        REPEAT_LEN.with(|r| r.set(Some(16)));
+        mem.try_store_w_translated(&ctx, 0xffff_ffff_8000_3000, 0x1122_3344)
+            .unwrap();
+        assert_eq!(REPEAT_LEN.with(std::cell::Cell::get), None);
+        for off in [0x3000u64, 0x3004, 0x3008, 0x300c] {
+            assert_eq!(
+                mem.load_w(0xffff_ffff_8000_0000 + off) as u32,
+                0x1122_3344,
+                "MI Repeat must fill word at {off:#x}"
+            );
+        }
+
+        // 2. Dynamic basic block `direct_word` SW to KSEG0 under K0 == 2 must fall back and honor MI Repeat.
+        put_word(mem.as_mut_slice(), 0x2000, (0x2bu32 << 26) | (10 << 21) | (11 << 16)); // sw r11, 0(r10)
+        put_word(mem.as_mut_slice(), 0x2004, 0x1000_0001); // beq r0, r0, +1
+        put_word(mem.as_mut_slice(), 0x2008, 0x0000_0000); // nop
+        ctx.set_r(10, 0xffff_ffff_8000_3100);
+        ctx.set_r(11, 0x5566_7788);
+        let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        REPEAT_LEN.with(|r| r.set(Some(16)));
+        catalog
+            .activate_and_run_basic_block_view_at_revision(
+                ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_2000)),
+                InstructionBudget::new(32).unwrap(),
+                &mut ctx,
+                &mut mem,
+                StaticCatalogRevision::new(1),
+                |_| false,
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(REPEAT_LEN.with(std::cell::Cell::get), None);
+        for off in [0x3100u64, 0x3104, 0x3108, 0x310c] {
+            assert_eq!(
+                mem.load_w(0xffff_ffff_8000_0000 + off) as u32,
+                0x5566_7788,
+                "dynamic SW under K0 == 2 must honor MI Repeat at {off:#x}"
+            );
+        }
+
+        crate::set_mmio_hooks(prev_mmio.0, prev_mmio.1);
+    }
 }
