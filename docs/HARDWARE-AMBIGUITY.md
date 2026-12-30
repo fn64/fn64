@@ -85,6 +85,20 @@ next lane doesn't argue it again and a capture can settle it later.
   does not define a host slice. To measure the timing difference, vary
   the delay between END writes and sample CURRENT and SP signals from
   the CPU on hardware.
+- **Signal-write checkpoints and persistent queues (#1374).** Checkpointed
+  raw RSP code (IMEM with a conditional `SP_STATUS` exit) suspends right
+  after any effective `MTC0 SP_STATUS` signal or interrupt write (including
+  in a branch delay slot) so the deferred write publishes and CPU RDRAM
+  updates land before subsequent RSP read DMAs or status reads. Running
+  past a signal-clearing `MTC0 SP_STATUS` and a later `DMAIn` in one slice
+  read pre-update RDRAM while deferring the signal clear past a later CPU
+  signal set, orphaning high-priority command queues in `4b621cccc2f6`.
+  Resumed paced slices also enforce `MAX_TASK_STEPS` per slice so a
+  continuously fed command queue that runs across frames without `BREAK`
+  does not trip the single-slice admission bound. Sources: N64brew RSP
+  Interface (`SP_STATUS` signals) and Unlicense libdragon `rspq.c` /
+  `rsp_queue.inc`. To settle exact sub-slice interleaving, measure CPU
+  epilog-overwrite vs RSP signal-clear and DMA timing on hardware.
 - **Evidence** — [N64brew RSP Interface](https://n64brew.dev/wiki/Reality_Signal_Processor/Interface)
   defines software-controlled SP signals and the read DMA registers.
   The public RSP Programmer's Guide, “Task Yielding”, describes the CPU

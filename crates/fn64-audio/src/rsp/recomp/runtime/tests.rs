@@ -1298,8 +1298,23 @@ fn mtc0_sp_status_conflicting_halt_and_intr_pairs_are_noops_and_sequence_tracks_
 
     // Deferred signal capture also ignores conflicting SP_CLR_INTR | SP_SET_INTR.
     m.capture_signal_writes();
+    assert!(!m.has_signal_writes());
     m.record_signal_write(SP_CLR_INTR | SP_SET_INTR);
+    assert!(!m.has_signal_writes());
     assert!(m.take_signal_writes().is_empty());
+
+    // Effective signal writes report true while open, after flush, and clear on take.
+    m.capture_signal_writes();
+    m.record_signal_write(0);
+    assert!(!m.has_signal_writes());
+    m.record_signal_write(1 << 17); // SP_CLR_SIG4
+    assert!(m.has_signal_writes());
+    m.finish_pending_events(4);
+    assert!(m.has_signal_writes());
+    let writes = m.take_signal_writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].command, 1 << 17);
+    assert!(!m.has_signal_writes());
 
     // SET_INTR -> CLR_INTR -> SET_INTR sequence records the final Set effect.
     m.write_cp0(4, SP_SET_INTR);

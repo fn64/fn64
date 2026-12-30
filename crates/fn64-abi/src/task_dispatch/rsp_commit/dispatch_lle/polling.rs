@@ -270,6 +270,15 @@ pub(crate) fn advance_lle_poll() {
     crate::guest_crash::panic_on_crash(try_advance_lle_poll());
 }
 
+#[cfg(test)]
+pub(crate) fn set_lle_poll_steps(steps: u64) {
+    POLLING.with(|pending| {
+        if let Some(task) = pending.borrow_mut().as_mut() {
+            task.steps = steps;
+        }
+    });
+}
+
 pub(crate) fn try_advance_lle_poll() -> Result<(), crate::GuestCrashReport> {
     // Returning to the CPU lets it set SIG0 or patch the buffer that
     // the next read DMA will fetch. Only the microcode can acknowledge

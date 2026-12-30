@@ -609,6 +609,11 @@ Protocol 39 extends a raw RSP graphics slice when its budget expires inside
 an RDP command. The interpreter can finish the command before suspending.
 The save layout is unchanged. See [RSP polling](HARDWARE-AMBIGUITY.md#rsp-polling).
 
+Protocol 40 suspends checkpointed raw RSP slices right after effective
+`MTC0 SP_STATUS` signal or interrupt writes and bounds `MAX_TASK_STEPS` per
+resumed paced slice rather than across the lifetime of a persistent queue.
+The save layout is unchanged. See [RSP polling](HARDWARE-AMBIGUITY.md#rsp-polling).
+
 ### Bridge
 
 `fn64-net-bridge` stands between two runners. Each runner still speaks the

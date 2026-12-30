@@ -1617,6 +1617,16 @@ impl<'a> RspMachine<'a> {
         self.signal_writes.take().unwrap_or_default()
     }
 
+    /// Whether this capture has recorded at least one deferred `SP_STATUS`
+    /// signal or interrupt command, including an open pair awaiting resolution.
+    pub fn has_signal_writes(&self) -> bool {
+        self.pending_signal.is_some()
+            || self
+                .signal_writes
+                .as_ref()
+                .is_some_and(|writes| !writes.is_empty())
+    }
+
     #[inline(always)]
     pub(crate) fn issue_instruction(
         &mut self,

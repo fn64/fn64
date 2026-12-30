@@ -61,7 +61,7 @@ impl fn64_audio::rsp::runtime::RspRdramCoherenceHook for GpuResidentRspCoherence
 mod checkpoints;
 mod polling;
 use fn64_audio::rsp::{
-    interpreter::RspSliceWait,
+    interpreter::{RspCheckpointStop, RspSliceWait},
     rsp_cycles_to_master,
     runtime::{RspDpCommandSource, RspDpSubmission},
 };
@@ -72,7 +72,7 @@ pub(crate) use polling::{
     wake_rsp_poll_on_cpu_write, with_suspended_rsp, SuspendedRspWait,
 };
 #[cfg(test)]
-pub(crate) use polling::advance_lle_poll;
+pub(crate) use polling::{advance_lle_poll, set_lle_poll_steps};
 #[cfg(feature = "recomp-rs")]
 pub(crate) use polling::{load_lle_poll, save_lle_poll, SavedPollingTask};
 
@@ -442,14 +442,19 @@ unsafe fn run_segment(
     let mut boundary = DpcSliceBoundary::default();
     let mut extension_start = None;
     loop {
+        let bound_steps = if resumed_paced {
+            total_steps - prior_steps
+        } else {
+            total_steps
+        };
         let chunk = if extension_start.is_some() {
             1
         } else if debug_dir.is_some() {
             let tail_start = MAX_TASK_STEPS - DEBUG_TAIL_STEPS;
-            if total_steps >= tail_start {
+            if bound_steps >= tail_start {
                 1
             } else {
-                CHUNK_STEPS.min(tail_start - total_steps)
+                CHUNK_STEPS.min(tail_start - bound_steps)
             }
         } else {
             CHUNK_STEPS
@@ -477,10 +482,14 @@ unsafe fn run_segment(
         } else if use_checkpoints {
             let ran = total_steps - prior_steps;
             let slice = chunk.min(POLL_RETRY_STEPS.saturating_sub(ran).max(1));
-            let (result, poll) =
+            let (result, stop_kind) =
                 cached_program.run_checkpointed_slice(pc, &mut machine, slice, ran);
-            at_slice_limit = result.steps == slice;
-            (result, Some(poll.map_or(RspWait::Paced, RspWait::Poll)))
+            at_slice_limit = matches!(stop_kind, RspCheckpointStop::Budget);
+            let wait = match stop_kind {
+                RspCheckpointStop::Poll(poll) => RspWait::Poll(poll),
+                RspCheckpointStop::Checkpoint | RspCheckpointStop::Budget => RspWait::Paced,
+            };
+            (result, Some(wait))
         } else if raw_kick {
             let ran = total_steps - prior_steps;
             let slice = chunk.min(POLL_RETRY_STEPS);
@@ -529,7 +538,12 @@ unsafe fn run_segment(
             }
             debug_pc_ring.push_back(result.pc);
         }
-        if total_steps > MAX_TASK_STEPS {
+        let bound_steps = if resumed_paced {
+            total_steps - prior_steps
+        } else {
+            total_steps
+        };
+        if bound_steps > MAX_TASK_STEPS {
             if let (Some(dir), Some((initial_dmem, initial_imem, initial_pc))) =
                 (debug_dir.as_ref(), debug_initial.as_ref())
             {

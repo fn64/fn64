@@ -4846,6 +4846,16 @@ batch counting loops.
   incomplete command still faults. Simulation protocol 39 changes pacing
   without adding a partial command to suspended state or save files.
 
+  In checkpointed raw RSP microcode (IMEM with a conditional `SP_STATUS`
+  exit), `CachedImemProgram::run_checkpointed_slice` also suspends right after
+  an effective `MTC0 SP_STATUS` signal or interrupt write (including in a branch
+  delay slot) so the deferred signal command publishes and any intervening CPU
+  RDRAM or status updates land before subsequent RSP DMAs or status reads.
+  Resumed paced slices enforce `MAX_TASK_STEPS` per slice rather than
+  across the lifetime of a persistent queue that runs without `BREAK`, while
+  atomic, initial, and polling slices retain the cumulative bound.
+  Simulation protocol 40 changes pacing without altering saved state.
+
   For a raw kick that reaches BREAK without suspending, the interpreter
   records each `MTC0 SP_STATUS` signal command at the end of its modeled
   issue cycle. The ABI keeps the live SIG0–SIG7 bits when committing the

@@ -759,6 +759,15 @@ fn hash_imem_words_fnv64(bytes: &[u8; IMEM_BYTES]) -> u64 {
     ((h0 ^ h1.rotate_left(17)).wrapping_mul(PRIME)) ^ (h2 ^ h3.rotate_left(31))
 }
 
+/// Why [`CachedImemProgram::run_checkpointed_slice`] returned early on
+/// `RspExitReason::StepLimit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RspCheckpointStop {
+    Poll(RspPoll),
+    Checkpoint,
+    Budget,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CheckpointStop {
     None,
@@ -768,16 +777,18 @@ enum CheckpointStop {
 
 impl CachedImemProgram {
     /// Execute a raw-kick slice up to `budget` steps while stopping cleanly at
-    /// `SP_STATUS` exit checkpoints (`ran + steps != 0`) and delegating poll
-    /// checkpoints to [`Self::run_pollable_slice`], without bouncing out of
-    /// the hot interpreter loop on ordinary branches.
+    /// `SP_STATUS` exit checkpoints (`ran + steps != 0`), right after effective
+    /// `MTC0 SP_STATUS` signal/interrupt writes (standalone or in a branch
+    /// delay slot), and delegating poll checkpoints to
+    /// [`Self::run_pollable_slice`], without bouncing out of the hot
+    /// interpreter loop on ordinary branches.
     pub fn run_checkpointed_slice(
         &self,
         mut pc: u32,
         machine: &mut RspMachine<'_>,
         budget: u64,
         ran: u64,
-    ) -> (InterpreterResult, Option<RspPoll>) {
+    ) -> (InterpreterResult, RspCheckpointStop) {
         if machine.ctx.resume_address != 0 {
             pc = machine.ctx.resume_address;
         }
@@ -787,7 +798,7 @@ impl CachedImemProgram {
         } else {
             self.status_checkpoints[pos]
         };
-        if budget == 0 || (ran != 0 && entry_sample == StatusCheckpoint::Exit) {
+        if ran != 0 && entry_sample == StatusCheckpoint::Exit {
             return (
                 InterpreterResult {
                     reason: RspExitReason::StepLimit,
@@ -795,11 +806,24 @@ impl CachedImemProgram {
                     steps: 0,
                     rsp_cycles: 0,
                 },
-                None,
+                RspCheckpointStop::Checkpoint,
+            );
+        }
+        if budget == 0 {
+            return (
+                InterpreterResult {
+                    reason: RspExitReason::StepLimit,
+                    pc,
+                    steps: 0,
+                    rsp_cycles: 0,
+                },
+                RspCheckpointStop::Budget,
             );
         }
         if entry_sample == StatusCheckpoint::Poll {
-            return self.run_pollable_slice(pc, machine, budget);
+            let (result, poll) = self.run_pollable_slice(pc, machine, budget);
+            let stop = poll.map_or(RspCheckpointStop::Budget, RspCheckpointStop::Poll);
+            return (result, stop);
         }
 
         let trace_active = !crate::rsp::recomp::content_safe_diagnostics()
@@ -813,14 +837,16 @@ impl CachedImemProgram {
             CheckpointStop::Poll => {
                 let remaining = budget.saturating_sub(result.steps);
                 if remaining == 0 {
-                    return (result, None);
+                    return (result, RspCheckpointStop::Budget);
                 }
                 let (mut tail, poll) = self.run_pollable_slice(result.pc, machine, remaining);
                 tail.steps += result.steps;
                 tail.rsp_cycles += result.rsp_cycles;
-                (tail, poll)
+                let stop = poll.map_or(RspCheckpointStop::Budget, RspCheckpointStop::Poll);
+                (tail, stop)
             }
-            CheckpointStop::Exit | CheckpointStop::None => (result, None),
+            CheckpointStop::Exit => (result, RspCheckpointStop::Checkpoint),
+            CheckpointStop::None => (result, RspCheckpointStop::Budget),
         }
     }
 
@@ -830,7 +856,7 @@ impl CachedImemProgram {
         machine: &mut RspMachine<'_>,
         budget: u64,
         ran: u64,
-    ) -> (InterpreterResult, Option<RspPoll>) {
+    ) -> (InterpreterResult, RspCheckpointStop) {
         let mut steps = 0u64;
         let mut cycles = 0u64;
         loop {
@@ -840,7 +866,7 @@ impl CachedImemProgram {
             } else {
                 self.status_checkpoints[pos]
             };
-            if steps == budget || (ran + steps != 0 && sample == StatusCheckpoint::Exit) {
+            if ran + steps != 0 && sample == StatusCheckpoint::Exit {
                 return (
                     InterpreterResult {
                         reason: RspExitReason::StepLimit,
@@ -848,14 +874,26 @@ impl CachedImemProgram {
                         steps,
                         rsp_cycles: cycles,
                     },
-                    None,
+                    RspCheckpointStop::Checkpoint,
+                );
+            }
+            if steps == budget {
+                return (
+                    InterpreterResult {
+                        reason: RspExitReason::StepLimit,
+                        pc,
+                        steps,
+                        rsp_cycles: cycles,
+                    },
+                    RspCheckpointStop::Budget,
                 );
             }
             if sample == StatusCheckpoint::Poll {
                 let (mut result, poll) = self.run_pollable_slice(pc, machine, budget - steps);
                 result.steps += steps;
                 result.rsp_cycles += cycles;
-                return (result, poll);
+                let stop = poll.map_or(RspCheckpointStop::Budget, RspCheckpointStop::Poll);
+                return (result, stop);
             }
             let mut result = run_cached_imem(self, pc, machine, 1);
             steps += result.steps;
@@ -863,9 +901,20 @@ impl CachedImemProgram {
             if result.reason != RspExitReason::StepLimit {
                 result.steps = steps;
                 result.rsp_cycles = cycles;
-                return (result, None);
+                return (result, RspCheckpointStop::Checkpoint);
             }
             pc = result.pc;
+            if machine.has_signal_writes() {
+                return (
+                    InterpreterResult {
+                        reason: RspExitReason::StepLimit,
+                        pc,
+                        steps,
+                        rsp_cycles: cycles,
+                    },
+                    RspCheckpointStop::Checkpoint,
+                );
+            }
         }
     }
 }
@@ -1212,6 +1261,18 @@ fn run_cached_imem_fast_inner<const CHECKPOINTS: bool>(
         pc = target;
         // Delay slot may have been an MTC0 that re-armed a pending event.
         maybe_pending_event = matches!(delay_instr, Instr::Mtc0 { .. });
+        if maybe_pending_event && machine.has_signal_writes() {
+            machine.ctx.steps = machine.ctx.steps.saturating_add(steps);
+            return (
+                InterpreterResult {
+                    reason: RspExitReason::StepLimit,
+                    pc,
+                    steps,
+                    rsp_cycles: machine.pipeline.cycles() - cycle_base,
+                },
+                CheckpointStop::Exit,
+            );
+        }
     }
 
     let rcp_trace = fn64_runtime::rcp_trace::active();
@@ -1554,6 +1615,23 @@ fn run_cached_imem_fast_inner<const CHECKPOINTS: bool>(
                     rsp_cycles: machine.pipeline.cycles() - cycle_base,
                 },
                 CheckpointStop::None,
+            );
+        }
+
+        // Suspend checkpointed raw-kick slices right after an effective
+        // MTC0 SP_STATUS signal/interrupt write (standalone or delay slot) so
+        // the deferred write publishes and CPU RDRAM/status updates land before
+        // subsequent RSP DMAs or status reads.
+        if CHECKPOINTS && maybe_pending_event && machine.has_signal_writes() {
+            machine.ctx.steps = machine.ctx.steps.saturating_add(steps);
+            return (
+                InterpreterResult {
+                    reason: RspExitReason::StepLimit,
+                    pc,
+                    steps,
+                    rsp_cycles: machine.pipeline.cycles() - cycle_base,
+                },
+                CheckpointStop::Exit,
             );
         }
     }
@@ -2842,22 +2920,77 @@ mod tests {
         let mut machine = RspMachine::new(&mut rdram);
 
         // First slice stops cleanly at Exit checkpoint (word 1, PC 0x1004) after 1 step.
-        let (r1, poll1) = program.run_checkpointed_slice(0x1000, &mut machine, 100, 0);
+        let (r1, stop1) = program.run_checkpointed_slice(0x1000, &mut machine, 100, 0);
         assert_eq!(r1.reason, RspExitReason::StepLimit);
         assert_eq!(r1.pc, 0x1004);
         assert_eq!(r1.steps, 1);
-        assert!(poll1.is_none());
+        assert_eq!(stop1, RspCheckpointStop::Checkpoint);
 
         // Re-entering at word 1 (ran == 0) advances past Exit checkpoint and detects Poll at word 8.
-        let (r2, poll2) = program.run_checkpointed_slice(r1.pc, &mut machine, 100, 0);
+        let (r2, stop2) = program.run_checkpointed_slice(r1.pc, &mut machine, 100, 0);
         assert_eq!(r2.reason, RspExitReason::StepLimit);
-        assert!(poll2.is_some(), "expected Poll spin detection at word 8");
+        assert!(
+            matches!(stop2, RspCheckpointStop::Poll(_)),
+            "expected Poll spin detection at word 8, got {stop2:?}"
+        );
 
         // Setting SIG1 releases the poll loop cleanly to BREAK.
         machine.set_sp_status_raw(0x100);
-        let (r3, poll3) = program.run_checkpointed_slice(r2.pc, &mut machine, 100, 0);
+        let (r3, stop3) = program.run_checkpointed_slice(r2.pc, &mut machine, 100, 0);
         assert_eq!(r3.reason, RspExitReason::Broke);
-        assert!(poll3.is_none());
+        assert!(!matches!(stop3, RspCheckpointStop::Poll(_)));
+    }
+
+    #[test]
+    fn checkpointed_slice_suspends_after_signal_write_standalone_and_delay_slot() {
+        // Program with an Exit checkpoint at word 0..4, a no-op MTC0 zero, SP_STATUS
+        // (must not suspend), a standalone MTC0 SP_STATUS (CLR_SIG7 = 0x0080_0000),
+        // and a branch delay-slot MTC0 SP_STATUS (CLR_SIG4 | SET_SIG3 = 0x0003_0000).
+        let mut words = vec![0u32; IMEM_WORDS];
+        words[0] = 0x4008_2000; // mfc0 r8, SP_STATUS (Exit checkpoint)
+        words[1] = 0x3108_4000; // andi r8, r8, 0x4000
+        words[2] = 0x1500_0002; // bne r8, zero, +2 (-> word 5)
+        words[3] = 0x3c04_0080; // lui r4, 0x0080 (CLR_SIG7)
+        words[4] = 0x0000_000d; // break
+        words[5] = 0x4080_2000; // mtc0 zero, SP_STATUS (no-op: must NOT stop)
+        words[6] = 0x4084_2000; // mtc0 r4, SP_STATUS (standalone signal write)
+        words[7] = 0x3c05_0003; // lui r5, 0x0003 (CLR_SIG4 | SET_SIG3)
+        words[8] = 0x0800_040a; // j 0x1028 (word 10)
+        words[9] = 0x4085_2000; // mtc0 r5, SP_STATUS (delay-slot signal write)
+        words[10] = 0x0000_000d; // break
+
+        let imem = encode_imem_bytes(&words);
+        let program = CachedImemProgram::from_be_bytes(&imem);
+        assert!(program.has_status_checkpoints());
+
+        let mut rdram = vec![0u8; 0x100];
+        let mut machine = RspMachine::new(&mut rdram);
+        machine.set_sp_status_raw(0x4000);
+        machine.capture_signal_writes();
+
+        // Runs words 0..6 (skipping no-op mtc0 at word 5) and stops right after word 6.
+        let (r1, stop1) = program.run_checkpointed_slice(0x1000, &mut machine, 100, 0);
+        assert_eq!(r1.reason, RspExitReason::StepLimit);
+        assert_eq!(r1.pc, 0x101c);
+        assert_eq!(stop1, RspCheckpointStop::Checkpoint);
+        let writes1 = machine.take_signal_writes();
+        assert_eq!(writes1.len(), 1);
+        assert_eq!(writes1[0].command, 0x0080_0000);
+
+        // Next slice runs word 7 + j/delay-slot mtc0 at words 8..9 and stops at word 10.
+        machine.capture_signal_writes();
+        let (r2, stop2) = program.run_checkpointed_slice(r1.pc, &mut machine, 100, 0);
+        assert_eq!(r2.reason, RspExitReason::StepLimit);
+        assert_eq!(r2.pc, 0x1028);
+        assert_eq!(stop2, RspCheckpointStop::Checkpoint);
+        let writes2 = machine.take_signal_writes();
+        assert_eq!(writes2.len(), 1);
+        assert_eq!(writes2[0].command, 0x0003_0000);
+
+        // Final slice executes BREAK cleanly.
+        machine.capture_signal_writes();
+        let (r3, _) = program.run_checkpointed_slice(r2.pc, &mut machine, 100, 0);
+        assert_eq!(r3.reason, RspExitReason::Broke);
     }
 
     #[test]

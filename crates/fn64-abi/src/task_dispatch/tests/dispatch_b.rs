@@ -3016,3 +3016,195 @@ fn raw_rsp_queue_tests_live_signals_before_break() {
         });
     }
 }
+
+fn s1374_dmem_word(offset: u16) -> u32 {
+    with_host(|host| {
+        host.device_fabric
+            .rsp_memory()
+            .read_word(fn64_runtime::RspMemAddr::from_parts(
+                fn64_runtime::RspMemoryBank::Dmem,
+                offset,
+            ))
+            .unwrap()
+    })
+}
+
+fn s1374_run_until_halted() {
+    for _ in 0..2000 {
+        if crate::pi::live_sp_halt_wait() == fn64_runtime::SpHaltWait::Halted {
+            return;
+        }
+        crate::advance_virtual_time(crate::sim_time() + 50);
+    }
+    panic!(
+        "RSP never halted; halt_wait={:?}",
+        crate::pi::live_sp_halt_wait()
+    );
+}
+
+/// Lock-free CPU/RSP signal-clear handshake (e.g., highpri request clear in a
+/// branch delay slot followed by an RDRAM epilog reload). Suspending right
+/// after the RSP's `MTC0 SP_STATUS` ensures a CPU epilog overwrite + signal
+/// set before the clear is observed by the later RDRAM DMA, while one after
+/// the clear survives in `SP_STATUS` and is observed at the conditional exit.
+#[test]
+fn s1374_signal_clear_checkpoint_preserves_cpu_epilog_and_request_handshake() {
+    const STATUS: u64 = 0xffff_ffff_a404_0010;
+    const SET_SIG3: u32 = 1 << 16;
+    const SET_SIG4: u32 = 1 << 18;
+    // [0..3] delay loop; [4..6] j [7] + delay-slot mtc0 (CLR_SIG4 | SET_SIG3);
+    // [7..10] delay loop; [11..16] DMAIn RDRAM 0x200 -> DMEM 0x00 and load;
+    // [17..18] if nonzero -> [27] (marker 1);
+    // [19..20] mtc0 CLR_SIG3;
+    // [21..25] mfc0 SP_STATUS, test SIG4 (0x0800), if set -> [30] (marker 2), else BREAK.
+    const PROGRAM: [u32; 33] = [
+        0x2401_0040, //  0: addiu r1, zero, 64
+        0x2421_ffff, //  1: addiu r1, r1, -1
+        0x1420_fffe, //  2: bne r1, zero, -2 (-> 1)
+        0x0000_0000, //  3: nop
+        0x3c04_0003, //  4: lui r4, 0x0003 (CLR_SIG4 | SET_SIG3)
+        0x0800_0407, //  5: j 0x101c (word 7)
+        0x4084_2000, //  6: mtc0 r4, SP_STATUS (delay slot)
+        0x2401_0040, //  7: addiu r1, zero, 64
+        0x2421_ffff, //  8: addiu r1, r1, -1
+        0x1420_fffe, //  9: bne r1, zero, -2 (-> 8)
+        0x0000_0000, // 10: nop
+        0x2402_0200, // 11: addiu r2, zero, 0x0200
+        0x4080_0000, // 12: mtc0 zero, SP_MEM_ADDR
+        0x4082_0800, // 13: mtc0 r2, SP_DRAM_ADDR
+        0x2403_0007, // 14: addiu r3, zero, 7 (8 bytes)
+        0x4083_1000, // 15: mtc0 r3, SP_RD_LEN
+        0x8c06_0000, // 16: lw r6, 0(zero)
+        0x14c0_0009, // 17: bne r6, zero, +9 (-> 27)
+        0x0000_0000, // 18: nop
+        0x3405_8000, // 19: ori r5, zero, 0x8000 (CLR_SIG3)
+        0x4085_2000, // 20: mtc0 r5, SP_STATUS
+        0x4008_2000, // 21: mfc0 r8, SP_STATUS
+        0x3108_0800, // 22: andi r8, r8, 0x0800 (SIG4)
+        0x1500_0006, // 23: bne r8, zero, +6 (-> 30)
+        0x0000_0000, // 24: nop
+        0x0000_000d, // 25: break (orphaned work -> marker stays 0)
+        0x0000_0000, // 26: nop
+        0x2407_0001, // 27: addiu r7, zero, 1 (seen via RDRAM epilog)
+        0xac07_0010, // 28: sw r7, 0x10(zero)
+        0x0000_000d, // 29: break
+        0x2407_0002, // 30: addiu r7, zero, 2 (seen via SIG4)
+        0xac07_0010, // 31: sw r7, 0x10(zero)
+        0x0000_000d, // 32: break
+    ];
+
+    let run_case = |label: &str| {
+        for cpu_at in [10u64, 50, 150, 220, 350, 500, 700] {
+            let mut rdram = vec![0u8; 0x1000];
+            with_executor(|executor| *executor = fn64_runtime::Executor::new());
+            kick_with_status(&mut rdram, &PROGRAM, SET_SIG3 | SET_SIG4 | 5);
+            assert!(
+                lle_poll_pending(),
+                "{label} cpu_at={cpu_at}: must suspend at MTC0 SP_STATUS"
+            );
+            crate::advance_virtual_time(cpu_at);
+            rdram[0x200..0x204].copy_from_slice(&1u32.to_ne_bytes());
+            assert!(crate::pi::write_live_device_mmio(STATUS, SET_SIG4));
+            s1374_run_until_halted();
+            let marker = s1374_dmem_word(0x10);
+            assert!(
+                marker == 1 || marker == 2,
+                "{label} cpu_at={cpu_at}: CPU work was orphaned (marker={marker})"
+            );
+            if cpu_at <= 150 {
+                assert_eq!(
+                    marker, 1,
+                    "{label} cpu_at={cpu_at}: RDRAM write before CLR_SIG4 must be seen by DMAIn"
+                );
+            }
+        }
+    };
+
+    run_case("block");
+    #[cfg(feature = "recomp-rs")]
+    {
+        fn64_cpu_runtime::cpi::set_issue_timing(Some(
+            fn64_cpu_runtime::cpi::TransferPolicy::Carry,
+        ));
+        run_case("issue");
+        fn64_cpu_runtime::cpi::set_issue_timing(None);
+    }
+}
+
+/// Standalone (non-delay-slot) `MTC0 SP_STATUS` clearing a wake signal before
+/// `DMAIn` (as in `RSPQCmd_WaitNewInput`) must also suspend so an intervening
+/// CPU write + re-signal is never lost.
+#[test]
+fn s1374_standalone_signal_clear_checkpoint_observes_intervening_rdram_write() {
+    const STATUS: u64 = 0xffff_ffff_a404_0010;
+    const SET_SIG7: u32 = 1 << 24;
+    const PROGRAM: [u32; 18] = [
+        0x4008_2000, //  0: mfc0 r8, SP_STATUS
+        0x3108_4000, //  1: andi r8, r8, 0x4000 (SIG7)
+        0x1500_0002, //  2: bne r8, zero, +2 (-> 5)
+        0x3c04_0080, //  3: lui r4, 0x0080 (CLR_SIG7 = 0x0080_0000)
+        0x0000_000d, //  4: break
+        0x4084_2000, //  5: mtc0 r4, SP_STATUS (standalone)
+        0x2402_0200, //  6: addiu r2, zero, 0x0200
+        0x4080_0000, //  7: mtc0 zero, SP_MEM_ADDR
+        0x4082_0800, //  8: mtc0 r2, SP_DRAM_ADDR
+        0x2403_0007, //  9: addiu r3, zero, 7 (8 bytes)
+        0x4083_1000, // 10: mtc0 r3, SP_RD_LEN
+        0x8c06_0000, // 11: lw r6, 0(zero)
+        0x14c0_0003, // 12: bne r6, zero, +3 (-> 16)
+        0x0000_0000, // 13: nop
+        0x0800_0400, // 14: j 0x1000 (word 0)
+        0x0000_0000, // 15: nop
+        0xac06_0010, // 16: sw r6, 0x10(zero)
+        0x0000_000d, // 17: break
+    ];
+
+    let run_case = |label: &str| {
+        let mut rdram = vec![0u8; 0x1000];
+        with_executor(|executor| *executor = fn64_runtime::Executor::new());
+        kick_with_status(&mut rdram, &PROGRAM, SET_SIG7 | 5);
+        assert!(lle_poll_pending(), "{label}: must suspend after CLR_SIG7");
+        crate::advance_virtual_time(4);
+        rdram[0x200..0x204].copy_from_slice(&0x1234_5678u32.to_ne_bytes());
+        assert!(crate::pi::write_live_device_mmio(STATUS, SET_SIG7));
+        s1374_run_until_halted();
+        assert_eq!(s1374_dmem_word(0x10), 0x1234_5678, "{label}");
+    };
+
+    run_case("block");
+    #[cfg(feature = "recomp-rs")]
+    {
+        fn64_cpu_runtime::cpi::set_issue_timing(Some(
+            fn64_cpu_runtime::cpi::TransferPolicy::Carry,
+        ));
+        run_case("issue");
+        fn64_cpu_runtime::cpi::set_issue_timing(None);
+    }
+}
+
+/// A persistent paced RSP task (such as a continuous command queue) may run
+/// indefinitely across resumed slices without hitting BREAK, so cumulative
+/// steps across slices must not trip the single-slice admission bound.
+#[test]
+fn s1374_resumed_paced_rsp_continues_past_single_slice_step_bound() {
+    const SET_SIG7: u32 = 1 << 24;
+    const PROGRAM: [u32; 8] = [
+        0x4008_2000, // 0: mfc0 r8, SP_STATUS
+        0x3108_4000, // 1: andi r8, r8, 0x4000 (SIG7)
+        0x1500_0002, // 2: bne r8, zero, +2 (-> 5)
+        0x3c04_0080, // 3: lui r4, 0x0080 (CLR_SIG7)
+        0x0000_000d, // 4: break
+        0x4084_2000, // 5: mtc0 r4, SP_STATUS
+        0xac04_0010, // 6: sw r4, 0x10(zero)
+        0x0000_000d, // 7: break
+    ];
+
+    let mut rdram = vec![0u8; 0x1000];
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    kick_with_status(&mut rdram, &PROGRAM, SET_SIG7 | 5);
+    assert!(lle_poll_pending());
+    set_lle_poll_steps(1 << 26);
+    s1374_run_until_halted();
+    assert!(!lle_poll_pending());
+    assert_eq!(s1374_dmem_word(0x10), 0x0080_0000);
+}
