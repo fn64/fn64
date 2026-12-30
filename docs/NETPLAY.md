@@ -807,9 +807,34 @@ Creating a room is capped at 30 per ten minutes per IP bucket (`429`), and relay
 fetches a single-use `GET /challenge` nonce and retries with `X-Fn64-Pow` (~20–50 ms, no CAPTCHA
 UI). A second connection as host without the host secret gets `403`, banned peers get `403`
 (`banned_from_room`) for the lifetime of the room, and 20 failed joins from one IP address within
-ten minutes get `429`. `infra/fn64-relay/README.md` lists the relay's requests, limits, and the
-Cloudflare WAF rate-limiting (`relay.fn64.app/room*`) + billing usage-alert operations runbook.
-`wss://` connections use rustls and the system's root certificates.
+ten minutes get `429`. `wss://` connections use rustls and the system's root certificates.
+
+### Hosted relay abuse controls
+
+The Worker validates paths, methods, codes, query keys and values, WebSocket upgrades,
+token syntax, PoW difficulty and lobby JSON before any Durable Object lookup.
+Only lobby PUT accepts a body (2048 bytes, checked while streaming).
+`GET /health` stays local. Optional Workers rate limits use the same IPv4 or
+IPv6 /64 bucket as `JoinLimiter`. A burst refusal returns `429` without waking
+an object. The stored windows, single-use challenges, room authority and
+four-peer, 140 KiB message and 1 MiB/s per-peer limits still apply.
+
+The [relay runbook](../infra/fn64-relay/README.md#zone-waf-rules) gives the
+dashboard steps. Configure these zone WAF rules by IP over 10 seconds, all
+methods, with Block (HTTP `429`) for 10 seconds. The Worker thresholds apply
+separately per location. These are configuration targets, not live measurements.
+
+| WAF expression | WAF requests / 10 s | Worker requests / 10 s |
+|---|---:|---:|
+| `(http.host eq "relay.fn64.app" and http.request.uri.path eq "/challenge")` | 12 | 8 |
+| `(http.host eq "relay.fn64.app" and (http.request.uri.path eq "/lobby" or starts_with(http.request.uri.path, "/lobby/")))` | 40 | 30 |
+| `(http.host eq "relay.fn64.app" and (http.request.uri.path eq "/room" or starts_with(http.request.uri.path, "/room/")))` | 30 | 20 |
+
+Set billing-cycle warning / urgent alerts at 500,000 / 800,000 Durable Objects
+requests, 200,000 / 320,000 GB-s of duration and 25,000,000 / 40,000,000 SQLite
+rows written. Compare sampled `relay_edge` sums of `edge_reject` and `do_wakes`
+by route and status. The latter counts Worker stub lookups, not billed requests.
+Neither counter includes IPs, room codes or credentials.
 
 ### Hash-matched public room directory (`LOBBY`)
 

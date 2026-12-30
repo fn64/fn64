@@ -56,13 +56,46 @@ hold them. Clients may also send an optional room-scoped identity token in `X-Fn
 
 | Refusal | Meaning |
 |---|---|
+| `400` | Invalid code, query, token, length, UTF-8 or JSON, or unexpected room headers |
 | `403` | Missing or wrong host secret or join key, `banned_from_room`, `private_room_cannot_be_listed`, or invalid/expired/replayed `X-Fn64-Pow` |
-| `404` | No such room, or its host is away |
+| `404` | Unknown path, no such room, or its host is away |
+| `405` | Wrong method for this path (see `Allow`) |
 | `409` | The room is full, or already has its host |
-| `413` | `PUT /lobby/<CODE>` JSON body exceeds 2048 bytes |
+| `413` | More than 2048 bytes on a lobby PUT or any body bytes on other routes |
+| `426` | Missing or incorrect `Upgrade: websocket` on a room GET |
 | `428` | Room creation requires proof-of-work (`X-Fn64-Pow-Bits` gives the required bit count; fetch `GET /challenge`) |
-| `429` | Too many room creations, too many failed joins, too many connections, too many public lobby listings (`per_ip_lobby_cap_exceeded`), or too many `GET /lobby` queries from this IP bucket |
+| `429` | Edge burst limit, too many room creations, too many failed joins, too many connections, too many public lobby listings (`per_ip_lobby_cap_exceeded`), or too many `GET /lobby` queries from this IP bucket |
 | `503` | No room available or public lobby capacity reached (`lobby_capacity_reached`) |
+
+## Worker admission
+
+Only the paths and methods above are accepted. A room code is case-insensitive.
+On a coded room the default role is `join`. Only creation accepts `private` (`0` or
+`1`) and `X-Fn64-Pow`. Send one copy of each applicable query parameter. Omit
+unused filters. A region filter must already be trimmed printable ASCII of
+length 1 to 16. Bearer secrets and optional client IDs use 1 to 64 characters
+from `[A-Za-z0-9_-]`. Public reads take no authorization. Only room GETs upgrade.
+
+The Worker checks the method, declared size and upgrade before the optional
+[Workers Rate Limiting bindings](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/).
+The binding key is the same client bucket as `JOIN_LIMITS` (IPv4 or IPv6 /64).
+A denial returns `429` before body reads or hashing. The limits are approximate
+and local to each Cloudflare location. An omitted binding skips only that burst
+check. Verify the namespace IDs are unused elsewhere in the account before rollout.
+
+| Binding | Namespace | Requests per bucket per 10 s |
+|---|---|---:|
+| `RATE_LIMIT_CHALLENGE` | `64001` | 8 |
+| `RATE_LIMIT_LOBBY` (reads and mutations combined) | `64002` | 30 |
+| `RATE_LIMIT_ROOM` (including initial PoW probes and retries) | `64003` | 20 |
+
+Before any Durable Object lookup the Worker also checks the code, query,
+credentials, PoW format and difficulty, and lobby JSON schema. It bounds actual
+stream bytes even without a declared length and rejects length mismatches.
+`GET /health` stays entirely local. Only admitted requests reach `JoinLimiter`,
+which enforces the stored windows and consumes IP-bound challenges once.
+The room checks live credentials, bans and capacity. Established WebSocket
+frames stay under the room's own message and bandwidth limits.
 
 ## Scaling, Cost Protection & Abuse Caps
 
@@ -84,6 +117,7 @@ minute idle teardown and full storage cleanup when rooms go idle or empty.
 | Room idle TTL | `10 min` (`600000 ms`) | Enforced by Durable Object alarm (throttled to `60 s` refresh, 9–10 minute idle teardown) |
 | Max concurrent conns / IP bucket | `16` | IPv6 addresses normalized to `/64` prefix |
 | Max messages / second / peer | `240` | Fixed 1-second window |
+| Max bytes / second / peer | `1 MiB` (`1048576 B`) | `MAX_BYTES_PER_SEC`, fixed 1-second window |
 | Failed joins / IP bucket | `20` in 10 min | `MAX_FAILED_JOINS`. Wrong codes and wrong secrets count. Then every join from the bucket gets `429`, right or wrong |
 | Room creations / IP bucket | `30` in 10 min | `MAX_CREATES_PER_WINDOW`. Tracked separately from failed joins in `JoinLimiter` and evicted by alarm |
 | PoW challenges / IP bucket | `60` in 10 min | `MAX_CHALLENGES_PER_WINDOW`. Meters `GET /challenge` per IP bucket (`429` when exceeded) so challenge issuance cannot spam storage or flush a neighbor's pending nonce |
@@ -121,41 +155,46 @@ CLOUDFLARE_ACCOUNT_ID=<account-id> npx wrangler deploy
 
 ## Operations Runbook (WAF Rate Limiting & Billing Alerts)
 
-Keep `wrangler.toml` free of account IDs and configure edge protection + spend alerts in the
-Cloudflare dashboard for the `relay.fn64.app` zone:
+These are operator settings for the zone serving `relay.fn64.app`. They are
+separate from the Worker configuration and have not been applied by this change.
 
-### 1. Cloudflare WAF Rate-Limiting Rule (`relay.fn64.app/room*`)
+### Zone WAF rules
 
-Configure a zone-level WAF Rate Limiting rule (Security -> WAF -> Rate limiting rules) so flood
-traffic is blocked at the edge before invoking Workers or waking Durable Objects:
+In [WAF rate limiting](https://developers.cloudflare.com/waf/rate-limiting-rules/),
+create one rule per row. Count all matching requests by IP (`ip.src`) over
+10 seconds with no method or response filter. Block with HTTP `429` for 10
+seconds when the threshold is exceeded. The host filter needs a plan supporting
+Host and enough rule slots. Avoid applying path-only rules to a shared zone.
 
-- **Rule name:** `fn64-relay room upgrade rate limit`
-- **Filter expression:**
-  ```text
-  (http.host eq "relay.fn64.app" and starts_with(http.request.uri.path, "/room"))
-  ```
-- **Characteristics:** IP (`ip.src` / `/64` prefix on Enterprise; standard IP on Free/Pro)
-- **Threshold:** `60` requests per `10 seconds` (covers legitimate 4-player joins + reconnects
-  while halting room-create/join floods ahead of `JoinLimiter`)
-- **Action:** `Block` (HTTP `429`) for `60 seconds` mitigation timeout (adjust to `10s` on Free
-  plan where the period and timeout are fixed at 10 s)
-- **Companion rule for `/challenge`:** optional second rule on
-  `(http.host eq "relay.fn64.app" and http.request.uri.path eq "/challenge")` capped at `30`
-  requests per `10 seconds` -> `Block` (`429`) so PoW challenge probes cannot churn `JoinLimiter`.
+| Rule | Filter expression | Requests per 10 s |
+|---|---|---:|
+| fn64 challenge | `(http.host eq "relay.fn64.app" and http.request.uri.path eq "/challenge")` | 12 |
+| fn64 lobby | `(http.host eq "relay.fn64.app" and (http.request.uri.path eq "/lobby" or starts_with(http.request.uri.path, "/lobby/")))` | 40 |
+| fn64 room | `(http.host eq "relay.fn64.app" and (http.request.uri.path eq "/room" or starts_with(http.request.uri.path, "/room/")))` | 30 |
 
-### 2. Billing & Usage-Based Alerts
+### Usage alerts and triage
 
-Configure Cloudflare Notifications (Notifications -> Add -> **Usage Based Billing** / **Workers**):
+Set warning and urgent thresholds on billing-cycle totals. Use
+[Billable Usage notifications](https://developers.cloudflare.com/billing/understand/usage-based-billing/)
+where available and monitor missing metrics through account analytics.
+These are recommended alerts, not spending caps. Check the account's
+[Durable Objects billing units](https://developers.cloudflare.com/durable-objects/platform/pricing/)
+when changing plans.
 
-1. **Workers Requests alert:** notify when monthly Workers requests cross `50%` and `80%` of the
-   target budget (e.g., `5M` and `8M` requests on Workers Paid) so an unblocked spike triggers an
-   alert well before bill shock.
-2. **Durable Objects Requests & Duration alerts:** set usage thresholds on **Durable Objects
-   Requests** (e.g., `1M` / `5M` per month) and **Durable Objects Duration (GB-s)** (e.g., `200k`
-   GB-s); because `RelayRoom` hibernates idle sockets and throttles alarms to 60 s, rising GB-s
-   duration is an early indicator of a hibernation regression or runaway active traffic.
-3. **Durable Objects Storage writes alert:** notify on unexpected spikes in DO storage writes (normal
-   gameplay emits at most ~1 metadata write per room per 60 s plus ban mutations).
-4. **Incident triage:** if an alert fires, inspect Workers Analytics by status code (`428`/`429`/`403`
-   vs `101`), tighten the WAF rule threshold on `relay.fn64.app/room*`, or raise `CREATE_POW_BITS`
-   (up to `24`) via `wrangler secret`/env var without code changes.
+| Metric | Warning | Urgent |
+|---|---:|---:|
+| Workers requests | 5,000,000 | 8,000,000 |
+| Durable Objects requests | 500,000 | 800,000 |
+| Durable Objects duration (GB-s) | 200,000 | 320,000 |
+| Durable Objects SQLite rows written | 25,000,000 | 40,000,000 |
+
+In [Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/),
+filter on `event = relay_edge` and sum `edge_reject` and `do_wakes` by
+`route` and `status` in five-minute intervals. Logs sample 10% of invocations
+with invocation logs off and query strings redacted. The event excludes raw
+IPs, URLs, codes, headers and payloads. Successful health checks emit no event.
+`do_wakes` counts Worker stub acquisitions including collision retries, not
+physical cold starts or billed requests. A `429` with `edge_reject = 1` was
+shed by the binding. Rising wake counts warrant checking the corresponding
+WAF rule and durable limits. For rising duration or writes, check active rooms,
+hibernation and alarm activity before changing admission thresholds.

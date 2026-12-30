@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
-import { afterEach, describe, it } from "node:test";
+import { afterEach, beforeEach, describe, it } from "node:test";
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -205,6 +205,12 @@ function installMocks(): void {
   (globalThis as Record<string, unknown>).Response = WorkerResponse;
 }
 
+const edgeEvents: unknown[][] = [];
+beforeEach((t) => {
+  edgeEvents.length = 0;
+  t.mock.method(console, "log", (...args: unknown[]) => { edgeEvents.push(args); });
+});
+
 afterEach(() => {
   Date.now = originalDateNow;
   if (originalWebSocketPair === undefined) {
@@ -266,9 +272,16 @@ function makeHarnessEnv(overrides: Record<string, string> = {}) {
     ...overrides,
   };
 
+  const calls: string[] = [];
+  const idSpy = (namespace: string) => (name: string) => {
+    calls.push(namespace + ".idFromName");
+    return { name };
+  };
+
   env.ROOMS = {
-    idFromName: (name: string) => ({ name }),
+    idFromName: idSpy("ROOMS"),
     get: (id: { name: string }) => {
+      calls.push("ROOMS.get");
       let entry = rooms.get(id.name);
       if (!entry) {
         const ctx = new MockDurableObjectState();
@@ -278,6 +291,7 @@ function makeHarnessEnv(overrides: Record<string, string> = {}) {
       }
       return {
         fetch: async (req: Request) => {
+          calls.push("ROOMS.fetch");
           await entry.ctx.ready();
           return entry.obj.fetch(req);
         },
@@ -294,8 +308,9 @@ function makeHarnessEnv(overrides: Record<string, string> = {}) {
   };
 
   env.JOIN_LIMITS = {
-    idFromName: (name: string) => ({ name }),
+    idFromName: idSpy("JOIN_LIMITS"),
     get: (id: { name: string }) => {
+      calls.push("JOIN_LIMITS.get");
       let entry = limiters.get(id.name);
       if (!entry) {
         const ctx = new MockDurableObjectState();
@@ -308,8 +323,9 @@ function makeHarnessEnv(overrides: Record<string, string> = {}) {
   };
 
   env.LOBBY = {
-    idFromName: (name: string) => ({ name }),
+    idFromName: idSpy("LOBBY"),
     get: (id: { name: string }) => {
+      calls.push("LOBBY.get");
       let entry = lobbies.get(id.name);
       if (!entry) {
         const ctx = new MockDurableObjectState();
@@ -334,7 +350,7 @@ function makeHarnessEnv(overrides: Record<string, string> = {}) {
     },
   };
 
-  return { env, rooms, limiters, lobbies };
+  return { env, rooms, limiters, lobbies, calls };
 }
 
 describe("pow helpers", () => {
@@ -376,6 +392,22 @@ describe("RelayRoom per-socket bandwidth", () => {
     frame.set([0xf7, destination]);
     return frame.buffer;
   }
+
+  it("refuses a fifth peer and enforces 140 KiB and 240 messages per second", async () => {
+    const { room, peers: [host, sender, other] } = await fourPeers();
+    const full = await room.fetch(makeRoomRequest({ "x-fn64-action": "join" }));
+    assert.equal(full.status, 409);
+    await room.webSocketMessage(sender as never, dataFrame(143360));
+    assert.equal(host.sent[0].byteLength, 143360);
+    await room.webSocketMessage(sender as never, dataFrame(143361));
+    assert.deepEqual(sender.closed, { code: 1009, reason: "frame payload size out of bounds" });
+    const frame = dataFrame(3);
+    for (let i = 0; i < 240; i++) await room.webSocketMessage(other as never, frame);
+    assert.equal(other.closed, null);
+    await room.webSocketMessage(other as never, frame);
+    assert.deepEqual(other.closed, { code: 1008, reason: "message rate limit exceeded" });
+    assert.equal(host.closed, null);
+  });
 
   it("forwards four-player match-start saves and 50 voice frames in one window", async () => {
     const { room, peers: [host, ...guests] } = await fourPeers();
@@ -1871,5 +1903,211 @@ describe("PublicLobby hash-only directory, auth, sanitization, and DoS caps", ()
     mockNowMs += LOBBY_MUTATION_WINDOW_MS;
     const afterWindow = await validPut();
     assert.equal(afterWindow.status, 200);
+  });
+});
+
+describe("Worker edge admission", () => {
+  const ws = { upgrade: "websocket" };
+  const auth = { authorization: "Bearer host-token" };
+  const put = { method: "PUT", headers: auth };
+  const create = "/room?role=host";
+  const room = "/room/ABC234";
+  const listing = "/lobby/ABC234";
+  const body = JSON.stringify({
+    rom_sha256: "a".repeat(64), protocol_version: 32, room_protocol_version: 3,
+    seats_filled: 1, seats_max: 4, cold_aot_ready: true, voice_enabled: false,
+  });
+
+  function edgeHarness() {
+    installMocks();
+    const { env, rooms, calls } = makeHarnessEnv();
+    const send = (path: string, init?: RequestInit) =>
+      worker.fetch(new Request("https://relay.fn64.app" + path, init), env as never);
+    return { calls, env, rooms, send };
+  }
+
+  const denied: [string, RequestInit, number][] = [
+    ["/health", { method: "POST" }, 405],
+    ["/challenge", { method: "HEAD" }, 405],
+    ["/lobby", { method: "PUT" }, 405],
+    [listing, {}, 405],
+    [create, { method: "POST", headers: ws }, 405],
+    [room, { method: "DELETE", headers: ws }, 405],
+    ["/challenge/", {}, 404],
+    ["/room/", { headers: ws }, 404],
+    [room + "/extra", { headers: ws }, 404],
+    [listing + "/extra", put, 404],
+    ["/rooms", { headers: ws }, 404],
+    ["/room/AB23", { headers: ws }, 400],
+    ["/room/ABC2345", { headers: ws }, 400],
+    ["/room/ABC10I", { headers: ws }, 400],
+    ["/room/ABC%2F4", { headers: ws }, 400],
+    ["/lobby/ABC23O", { method: "DELETE", headers: auth }, 400],
+    ["/health?key=abc", {}, 400],
+    ["/challenge?bits=0", {}, 400],
+    ["/challenge", { headers: ws }, 400],
+    ["/challenge", { headers: auth }, 400],
+    ["/challenge", { headers: { "x-fn64-pow": "bad" } }, 400],
+    ["/lobby", { headers: { "x-fn64-client-id": "bad!" } }, 400],
+    ["/lobby", { headers: ws }, 400],
+    ["/lobby?rom_sha256=short", {}, 400],
+    ["/lobby?protocol_version=65536", {}, 400],
+    ["/lobby?room_protocol_version=-1", {}, 400],
+    ["/lobby?region=US%00", {}, 400],
+    ["/lobby?region=US&region=EU", {}, 400],
+    ["/lobby?region=" + "a".repeat(17), {}, 400],
+    ["/lobby?unknown=1", {}, 400],
+    [listing + "?key=abc", { ...put, body }, 400],
+    ["/room", { headers: ws }, 400],
+    [create + "&private=true", { headers: ws }, 400],
+    [room + "?role=guest", { headers: ws }, 400],
+    [room + "?role=join&role=host", { headers: ws }, 400],
+    [room + "?private=0", { headers: ws }, 400],
+    [room + "?psk=abc", { headers: ws }, 400],
+    [room, {}, 426],
+    [create, { headers: { upgrade: "h2c" } }, 426],
+    [room, { headers: { upgrade: "websocket, h2c" } }, 426],
+    [room, { headers: { ...ws, "x-fn64-client-id": "a".repeat(65) } }, 400],
+    [room, { headers: { ...ws, "x-fn64-pow": "bad" } }, 400],
+    [room, { headers: { ...ws, authorization: "Basic abc" } }, 400],
+    [room, { headers: { ...ws, authorization: "Bearer a/b" } }, 400],
+    [room + "?role=host", { headers: ws }, 403],
+    [listing, { method: "DELETE" }, 403],
+    [listing, { method: "DELETE", headers: { authorization: "Bearer bad!" } }, 400],
+    [create, { headers: ws }, 428],
+    [create, { headers: { ...ws, "x-fn64-pow": "bad" } }, 403],
+    [create, { headers: { ...ws, "x-fn64-pow": "0".repeat(32) + ":0" } }, 403],
+    [room, { headers: { ...ws, "content-length": "1" } }, 413],
+    ["/challenge", { headers: { "content-length": "1" } }, 413],
+    [listing, { method: "DELETE", headers: auth, body: "x" }, 413],
+    [listing, { ...put, body, headers: { ...auth, "content-length": "-1" } }, 400],
+    [listing, { ...put, body, headers: { ...auth, "content-length": "2049" } }, 413],
+    [listing, { ...put, body, headers: { ...auth, "content-length": "1" } }, 400],
+    [listing, { ...put, body: "x".repeat(2049) }, 413],
+    [listing, { ...put, body: new Uint8Array([255]) }, 400],
+    [listing, { ...put, body: "{" }, 400],
+    [listing, { ...put, body: "{}" }, 400],
+    [listing, { ...put, body: JSON.stringify({ ...JSON.parse(body), extra: true }) }, 400],
+  ];
+
+  for (const [i, [path, init, status]] of denied.entries()) {
+    it(`rejects case ${i} (${init.method ?? "GET"} ${path}) before any DO lookup`, async () => {
+      const { send, calls } = edgeHarness();
+      const res = await send(path, init);
+      assert.deepEqual({ status: res.status, calls }, { status, calls: [] });
+    });
+  }
+
+  it("cancels an oversized streamed PUT even if the declared length is small", async () => {
+    const { send, calls } = edgeHarness();
+    let cancelled = false;
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(2048));
+        controller.enqueue(new Uint8Array(1));
+        controller.enqueue(new Uint8Array(1));
+      },
+      pull(controller) {
+        controller.close();
+      },
+      cancel() { cancelled = true; },
+    });
+    const res = await send(listing, {
+      ...put, body: stream, duplex: "half", headers: { ...auth, "content-length": "10" },
+    });
+    assert.equal(res.status, 413);
+    assert.equal(cancelled, true);
+    assert.deepEqual(calls, []);
+  });
+
+  it("accepts a zero-byte DELETE stream from the Workers runtime", async () => {
+    const { send, calls } = edgeHarness();
+    const response = await send(listing, { method: "DELETE", headers: auth, body: "" });
+    assert.equal(response.status, 404);
+    assert.deepEqual(calls, [
+      "JOIN_LIMITS.idFromName", "JOIN_LIMITS.get", "ROOMS.idFromName", "ROOMS.get",
+    ]);
+  });
+
+  it("passes valid private room upgrades through the binding and checks the key in the room", async () => {
+    const { env, send, calls, rooms } = edgeHarness();
+    env.CREATE_POW_BITS = "0";
+    let checks = 0;
+    env.RATE_LIMIT_ROOM = { async limit() { checks++; return { success: true }; } };
+    const host = await createRoomViaWorker(env, rooms, "192.0.2.12", true);
+    const path = "/room/" + host.code.toLowerCase();
+    const missing = await send(path, { headers: ws });
+    assert.equal(missing.status, 403);
+    const joined = await send(path + "?role=join", {
+      headers: {
+        upgrade: "WebSocket",
+        authorization: "Bearer " + host.joinKey,
+        "x-fn64-client-id": "guest-1",
+      },
+    });
+    assert.equal(joined.status, 101);
+    assert.equal(checks, 3);
+    assert.equal(calls.filter(c => c === "ROOMS.fetch").length, 3);
+    assert.equal(rooms.size, 1);
+    assert.equal(host.roomEntry.ctx.openWebSockets().length, 2);
+  });
+
+  it("sheds each route group by normalized bucket with zero DO calls", async () => {
+    const { env, calls, send } = edgeHarness();
+    const checked: string[] = [];
+    for (const group of ["CHALLENGE", "LOBBY", "ROOM"]) {
+      env["RATE_LIMIT_" + group] = {
+        async limit({ key }: { key: string }) {
+          checked.push(group + "/" + key);
+          return { success: false };
+        },
+      };
+    }
+    env.CREATE_POW_BITS = "0";
+    const health = await send("/health");
+    assert.equal(health.status, 200);
+    assert.deepEqual(await health.json(), { status: "ok", service: "fn64-relay" });
+    assert.deepEqual(checked, []);
+    const routes: [string, RequestInit, string][] = [
+      ["/challenge", {}, "CHALLENGE"],
+      ["/lobby", {}, "LOBBY"],
+      [listing, { ...put, body }, "LOBBY"],
+      [listing, { method: "DELETE", headers: auth }, "LOBBY"],
+      [create, { headers: ws }, "ROOM"],
+      [room, { headers: ws }, "ROOM"],
+    ];
+    for (const [path, init, group] of routes) {
+      const headers = new Headers(init.headers);
+      headers.set("cf-connecting-ip", "2001:db8:abcd:12::123");
+      const res = await send(path, { ...init, headers });
+      assert.equal(res.status, 429);
+      assert.deepEqual(checked.splice(0), [group + "/2001:0db8:abcd:0012::/64"]);
+      assert.deepEqual(calls, []);
+    }
+  });
+
+  it("allows bounded requests and logs only aggregate fields across both gates", async () => {
+    const { env, calls, send } = edgeHarness();
+    const ip = "192.0.2.88";
+    const headers = { ...auth, "cf-connecting-ip": ip };
+    env.MAX_LOBBY_MUTATIONS_PER_WINDOW = "1";
+    env.RATE_LIMIT_LOBBY = {
+      async limit({ key }: { key: string }) {
+        assert.equal(key, ip);
+        return { success: true };
+      },
+    };
+    assert.equal((await send(listing + "?key=value#psk=secret", { ...put, headers, body })).status, 400);
+    assert.equal((await send(listing, { ...put, headers, body: body.padEnd(2048) })).status, 404);
+    assert.equal((await send(listing, { ...put, headers, body })).status, 429);
+    assert.deepEqual(calls, [
+      "JOIN_LIMITS.idFromName", "JOIN_LIMITS.get", "ROOMS.idFromName", "ROOMS.get",
+      "JOIN_LIMITS.idFromName", "JOIN_LIMITS.get",
+    ]);
+    assert.deepEqual(edgeEvents, [
+      [{ event: "relay_edge", route: "lobby", status: 400, edge_reject: 1, do_wakes: 0 }],
+      [{ event: "relay_edge", route: "lobby", status: 404, edge_reject: 0, do_wakes: 2 }],
+      [{ event: "relay_edge", route: "lobby", status: 429, edge_reject: 0, do_wakes: 1 }],
+    ]);
   });
 });
