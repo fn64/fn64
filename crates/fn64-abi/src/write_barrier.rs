@@ -272,6 +272,7 @@ impl Drop for PageAlignedRdram {
         // SAFETY: our own mapping, whole length.
         unsafe {
             mprotect(self.base, self.mapped, PROT_READ | PROT_WRITE);
+            detach_mapping(self.base as usize, self.mapped);
             munmap(self.base, self.mapped);
         }
     }
@@ -878,15 +879,52 @@ pub(crate) const MAX_DIRTY_PAGES: usize = 512;
 /// faults, never a missed write).
 const MAX_PROTECTED_SPANS: usize = 16;
 
-/// The armed barrier's state, reachable from a signal handler.
+/// Largest number of concurrent mprotect barriers active in one process.
+///
+/// Each live executor or test thread with its own `PageAlignedRdram` claims one
+/// slot for the lifetime of its [`Barrier`]. Slots live in `.bss`, so untouched
+/// slots fault no physical pages, and [`ACTIVE_SLOT_HIGH_WATER`] caps the fault
+/// handler's scan at the highest slot index ever claimed (1 slot in
+/// single-executor play mode).
+const MAX_BARRIER_SLOTS: usize = 128;
+
+/// One armed barrier's signal-handler-visible state.
 ///
 /// Every field is an atomic, and the dirty set is a fixed-size preallocated
 /// array. Nothing here allocates, locks, or borrows, because the handler runs
 /// with the runtime's `RefCell`s potentially borrowed and its locks
 /// potentially held.
-struct BarrierState {
-    /// Whether a fault should be handled rather than forwarded.
+///
+/// # Concurrency protocol
+///
+/// Slot claim, overlap rejection, detach, and release are serialized by
+/// `SLOT_REGISTRY_LOCK`, which `fault_handler` never acquires. `handle_fault`
+/// inspects slots lock-free using the `seq` even/odd epoch:
+///
+/// - `seq` is odd while `rdram_base`, `span_count`, `span_starts`, and
+///   `span_ends` are being written (claim) or cleared (release/detach).
+/// - `seq` is even while the slot is quiescent, and those metadata fields are
+///   immutable for the entire even epoch.
+/// - `handle_fault` loads `seq1` (Acquire), skips if odd or `!armed`, matches
+///   spans and loads `rdram_base`, issues an `Acquire` fence, and re-reads
+///   `seq2`. A match is trusted only when `seq1 == seq2`. This closes the
+///   torn-span / slot-reuse interleaving where thread B tears down and thread C
+///   reclaims slot J while thread A's signal handler is scanning slot J.
+/// - Arm/disarm ordering keeps `armed == true` whenever any span page is
+///   `PROT_READ`: `arm` sets `armed = true` before `mprotect(PROT_READ)`, and
+///   `force_disarm`, overflow, `poison_self`, `release_slot`, and `poison`
+///   restore `PROT_READ | PROT_WRITE` before setting `armed = false`.
+struct BarrierSlot {
+    /// Even = quiescent metadata; odd = metadata mutation in progress.
+    seq: AtomicU64,
+    /// Claimed by a live `Barrier`. Only modified under `SLOT_REGISTRY_LOCK`.
+    in_use: AtomicBool,
+    /// Whether a fault in this slot's spans should be handled rather than forwarded.
     armed: AtomicBool,
+    /// Set if the underlying `PageAlignedRdram` was dropped before this `Barrier`.
+    detached: AtomicBool,
+    /// Set if `mprotect` failed on this slot.
+    poisoned: AtomicBool,
     /// Base of the RDRAM allocation. Dirty page indices are relative to this,
     /// so one index space covers every protected span.
     rdram_base: AtomicUsize,
@@ -898,32 +936,191 @@ struct BarrierState {
     /// protected.
     span_starts: [AtomicUsize; MAX_PROTECTED_SPANS],
     span_ends: [AtomicUsize; MAX_PROTECTED_SPANS],
-    /// Page index (relative to `rdram_base`) per dirty slot.
+    /// Encoded page index (`page_index + 1`, 0 = empty) per dirty slot.
     dirty: [AtomicU64; MAX_DIRTY_PAGES],
     /// Number of slots used. Saturates at `MAX_DIRTY_PAGES`, and a value of
     /// `MAX_DIRTY_PAGES` means "overflowed, assume everything dirty".
     dirty_len: AtomicUsize,
-    /// A fault arrived that the barrier could not account for. Latched, never
-    /// cleared: it means the barrier's picture of the region is incomplete for
-    /// the rest of the process, so every subsequent boundary must scan.
-    poisoned: AtomicBool,
 }
 
 #[allow(clippy::declare_interior_mutable_const)]
 const DIRTY_INIT: AtomicU64 = AtomicU64::new(0);
 #[allow(clippy::declare_interior_mutable_const)]
 const SPAN_INIT: AtomicUsize = AtomicUsize::new(0);
-
-static STATE: BarrierState = BarrierState {
+#[allow(clippy::declare_interior_mutable_const)]
+const SLOT_INIT: BarrierSlot = BarrierSlot {
+    seq: AtomicU64::new(0),
+    in_use: AtomicBool::new(false),
     armed: AtomicBool::new(false),
+    detached: AtomicBool::new(false),
+    poisoned: AtomicBool::new(false),
     rdram_base: AtomicUsize::new(0),
     span_count: AtomicUsize::new(0),
     span_starts: [SPAN_INIT; MAX_PROTECTED_SPANS],
     span_ends: [SPAN_INIT; MAX_PROTECTED_SPANS],
     dirty: [DIRTY_INIT; MAX_DIRTY_PAGES],
     dirty_len: AtomicUsize::new(0),
-    poisoned: AtomicBool::new(false),
 };
+
+static SLOTS: [BarrierSlot; MAX_BARRIER_SLOTS] = [SLOT_INIT; MAX_BARRIER_SLOTS];
+static ACTIVE_SLOT_HIGH_WATER: AtomicUsize = AtomicUsize::new(0);
+static SLOT_REGISTRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// A fault or `mprotect` failure occurred that the barrier could not account
+/// for. Latched, never cleared: every subsequent boundary must scan.
+static POISONED: AtomicBool = AtomicBool::new(false);
+
+fn claim_slot(base: usize, spans: &[(usize, usize)]) -> Option<usize> {
+    let _guard = SLOT_REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let high = ACTIVE_SLOT_HIGH_WATER
+        .load(Ordering::Relaxed)
+        .min(MAX_BARRIER_SLOTS);
+    // Reject overlapping live spans so two concurrent Barriers cannot shadow
+    // one another in `handle_fault`'s address lookup.
+    for idx in 0..high {
+        let slot = &SLOTS[idx];
+        if !slot.in_use.load(Ordering::Relaxed) || slot.detached.load(Ordering::Relaxed) {
+            continue;
+        }
+        let count = slot.span_count.load(Ordering::Relaxed).min(MAX_PROTECTED_SPANS);
+        for i in 0..count {
+            let existing_start = slot.span_starts[i].load(Ordering::Relaxed);
+            let existing_end = slot.span_ends[i].load(Ordering::Relaxed);
+            for &(new_start, new_end) in spans {
+                if new_start < existing_end && existing_start < new_end {
+                    return None;
+                }
+            }
+        }
+    }
+    // Always reuse the lowest free slot so single-executor reboots stay on slot
+    // 0 and keep `ACTIVE_SLOT_HIGH_WATER == 1`.
+    let free_idx = (0..MAX_BARRIER_SLOTS).find(|&idx| !SLOTS[idx].in_use.load(Ordering::Relaxed))?;
+    let slot = &SLOTS[free_idx];
+    let seq = slot.seq.load(Ordering::Relaxed);
+    debug_assert_eq!(seq & 1, 0, "free barrier slot must have an even epoch");
+    slot.armed.store(false, Ordering::SeqCst);
+    slot.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+    std::sync::atomic::fence(Ordering::SeqCst);
+
+    slot.detached.store(false, Ordering::Relaxed);
+    slot.poisoned.store(false, Ordering::Relaxed);
+    slot.dirty_len.store(0, Ordering::Relaxed);
+    slot.rdram_base.store(base, Ordering::Relaxed);
+    for (i, &(start, end)) in spans.iter().enumerate() {
+        slot.span_starts[i].store(start, Ordering::Relaxed);
+        slot.span_ends[i].store(end, Ordering::Relaxed);
+    }
+    for i in spans.len()..MAX_PROTECTED_SPANS {
+        slot.span_starts[i].store(0, Ordering::Relaxed);
+        slot.span_ends[i].store(0, Ordering::Relaxed);
+    }
+    slot.span_count.store(spans.len(), Ordering::Relaxed);
+
+    slot.seq.store(seq.wrapping_add(2), Ordering::Release);
+    slot.in_use.store(true, Ordering::Release);
+    ACTIVE_SLOT_HIGH_WATER.fetch_max(free_idx + 1, Ordering::Release);
+    Some(free_idx)
+}
+
+fn release_slot(slot_index: usize, spans: &[(usize, usize)]) {
+    let _guard = SLOT_REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = &SLOTS[slot_index];
+    // If dropped while armed and still mapped, restore write permission before
+    // clearing `armed` so no page is left `PROT_READ` without a handler.
+    // Holding `SLOT_REGISTRY_LOCK` prevents `PageAlignedRdram::drop` from
+    // unmapping concurrently.
+    if !slot.detached.load(Ordering::Acquire) && slot.armed.load(Ordering::Acquire) {
+        for &(start, end) in spans {
+            // SAFETY: our own page-aligned mapping, still live while
+            // `!slot.detached` under `SLOT_REGISTRY_LOCK`.
+            let res = unsafe {
+                timed_mprotect(
+                    &syscalls::DISARM,
+                    start as *mut u8,
+                    end - start,
+                    PROT_READ | PROT_WRITE,
+                )
+            };
+            if res != 0 {
+                POISONED.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    slot.armed.store(false, Ordering::SeqCst);
+    let seq = slot.seq.load(Ordering::Relaxed);
+    debug_assert_eq!(seq & 1, 0, "live barrier slot must have an even epoch");
+    slot.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+    std::sync::atomic::fence(Ordering::SeqCst);
+
+    let prev_used = slot.dirty_len.load(Ordering::Relaxed).min(MAX_DIRTY_PAGES);
+    for i in 0..prev_used {
+        slot.dirty[i].store(0, Ordering::Relaxed);
+    }
+    slot.dirty_len.store(0, Ordering::Relaxed);
+    slot.rdram_base.store(0, Ordering::Relaxed);
+    slot.span_count.store(0, Ordering::Relaxed);
+    for i in 0..MAX_PROTECTED_SPANS {
+        slot.span_starts[i].store(0, Ordering::Relaxed);
+        slot.span_ends[i].store(0, Ordering::Relaxed);
+    }
+    slot.detached.store(false, Ordering::Relaxed);
+    slot.poisoned.store(false, Ordering::Relaxed);
+
+    slot.seq.store(seq.wrapping_add(2), Ordering::Release);
+    slot.in_use.store(false, Ordering::Release);
+}
+
+#[cfg(target_os = "macos")]
+fn detach_mapping(base: usize, mapped: usize) {
+    if ACTIVE_SLOT_HIGH_WATER.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let map_end = base.saturating_add(mapped);
+    let _guard = SLOT_REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let high = ACTIVE_SLOT_HIGH_WATER
+        .load(Ordering::Relaxed)
+        .min(MAX_BARRIER_SLOTS);
+    for idx in 0..high {
+        let slot = &SLOTS[idx];
+        if !slot.in_use.load(Ordering::Relaxed) || slot.detached.load(Ordering::Relaxed) {
+            continue;
+        }
+        let count = slot.span_count.load(Ordering::Relaxed).min(MAX_PROTECTED_SPANS);
+        let mut intersects = slot.rdram_base.load(Ordering::Relaxed) == base;
+        if !intersects {
+            for i in 0..count {
+                let start = slot.span_starts[i].load(Ordering::Relaxed);
+                let end = slot.span_ends[i].load(Ordering::Relaxed);
+                if start < map_end && base < end {
+                    intersects = true;
+                    break;
+                }
+            }
+        }
+        if !intersects {
+            continue;
+        }
+        // `PageAlignedRdram::drop` already restored `PROT_READ | PROT_WRITE`
+        // over `[base, map_end)`; disarm and clear spans under the seqlock
+        // before `munmap` so neither `handle_fault` nor a later `Barrier::drop`
+        // can touch a recycled virtual address.
+        slot.armed.store(false, Ordering::SeqCst);
+        let seq = slot.seq.load(Ordering::Relaxed);
+        debug_assert_eq!(seq & 1, 0, "live barrier slot must have an even epoch");
+        slot.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::SeqCst);
+
+        slot.detached.store(true, Ordering::Relaxed);
+        slot.rdram_base.store(0, Ordering::Relaxed);
+        slot.span_count.store(0, Ordering::Relaxed);
+        for i in 0..MAX_PROTECTED_SPANS {
+            slot.span_starts[i].store(0, Ordering::Relaxed);
+            slot.span_ends[i].store(0, Ordering::Relaxed);
+        }
+
+        slot.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+}
 
 /// The previously installed handlers, so a fault we do not own is forwarded to
 /// whatever would have received it -- ordinarily the Rust runtime's, which
@@ -970,15 +1167,14 @@ extern "C" fn fault_handler(signal: i32, info: *mut SigInfo, context: *mut u8) {
     forward(signal, info, context);
 }
 
-/// Record and re-arm, or report that this fault is not the barrier's.
+/// Record and re-arm, or report that this fault is not any active barrier's.
 ///
-/// Split out so the "is it ours" decision reads as one expression and the
-/// forwarding path stays out of the fast path.
+/// Split out so the "is it ours" decision reads cleanly and the forwarding
+/// path stays out of the fast path. Scans `SLOTS[0..high_water]` lock-free
+/// using each slot's `seq` even/odd epoch, so concurrent executors keep
+/// independent dirty sets and never clobber one another's spans.
 #[cfg(target_os = "macos")]
 fn handle_fault(info: *mut SigInfo) -> bool {
-    if !STATE.armed.load(Ordering::Relaxed) {
-        return false;
-    }
     if info.is_null() {
         return false;
     }
@@ -986,68 +1182,109 @@ fn handle_fault(info: *mut SigInfo) -> bool {
     // the `si_addr` prefix is read.
     let addr = unsafe { (*info).addr } as usize;
     let page = page_size();
-    // The fault is owned by the span containing it. A fault in a gap between
-    // spans is not owned -- gaps are deliberately unprotected -- and is
-    // forwarded like any foreign fault.
-    // bounded-n: at most MAX_PROTECTED_SPANS (16) disjoint spans.
-    let span_count = STATE.span_count.load(Ordering::Acquire).min(MAX_PROTECTED_SPANS);
-    let mut owned = false;
-    for i in 0..span_count {
-        let start = STATE.span_starts[i].load(Ordering::Relaxed);
-        let end = STATE.span_ends[i].load(Ordering::Relaxed);
-        if addr >= start && addr < end {
-            owned = true;
-            break;
-        }
-    }
-    if !owned {
-        return false;
-    }
-    let page_base = addr & !(page - 1);
-    let base = STATE.rdram_base.load(Ordering::Relaxed);
-    let index = ((page_base - base) / page) as u64;
+    let limit = ACTIVE_SLOT_HIGH_WATER
+        .load(Ordering::Acquire)
+        .min(MAX_BARRIER_SLOTS);
 
-    // Record the page. A linear scan over the used slots: the measured
-    // distribution is 0.68 pages per boundary and 98.7% of boundaries are at
-    // four or fewer, so this loop essentially never runs past a handful.
-    let used = STATE.dirty_len.load(Ordering::Relaxed);
-    if used < MAX_DIRTY_PAGES {
-        let mut seen = false;
-        for slot in 0..used {
-            if STATE.dirty[slot].load(Ordering::Relaxed) == index {
-                seen = true;
+    for slot_idx in 0..limit {
+        let slot = &SLOTS[slot_idx];
+        let seq1 = slot.seq.load(Ordering::Acquire);
+        if (seq1 & 1) != 0 {
+            continue;
+        }
+        if !slot.armed.load(Ordering::Acquire) || slot.poisoned.load(Ordering::Relaxed) {
+            continue;
+        }
+        // The fault is owned by the span containing it. A fault in a gap
+        // between spans is not owned -- gaps are deliberately unprotected --
+        // and is forwarded like any foreign fault.
+        // bounded-n: at most MAX_PROTECTED_SPANS (16) disjoint spans.
+        let span_count = slot.span_count.load(Ordering::Relaxed).min(MAX_PROTECTED_SPANS);
+        let mut owned = false;
+        for i in 0..span_count {
+            let start = slot.span_starts[i].load(Ordering::Relaxed);
+            let end = slot.span_ends[i].load(Ordering::Relaxed);
+            if addr >= start && addr < end {
+                owned = true;
                 break;
             }
         }
-        if !seen {
-            STATE.dirty[used].store(index, Ordering::Relaxed);
-            STATE.dirty_len.store(used + 1, Ordering::Relaxed);
+        if !owned {
+            continue;
         }
-    } else {
-        // Overflow. The count stays pinned at capacity, which the boundary
-        // reads as "assume everything dirty" and answers with a full scan.
-        STATE.dirty_len.store(MAX_DIRTY_PAGES, Ordering::Relaxed);
+        let base = slot.rdram_base.load(Ordering::Relaxed);
+        let page_base = addr & !(page - 1);
+        // Validate that `slot` stayed in the same even epoch throughout the
+        // metadata read so a peer tearing down and another thread reclaiming
+        // `slot_idx` cannot produce a torn span match or mismatched `base`.
+        std::sync::atomic::fence(Ordering::Acquire);
+        if slot.seq.load(Ordering::Relaxed) != seq1 {
+            continue;
+        }
+        if page_base < base {
+            continue;
+        }
+        let index = ((page_base - base) / page) as u64;
+        let encoded = index + 1;
+
+        // Record the page. A linear scan over the used slots: the measured
+        // distribution is 0.68 pages per boundary and 98.7% of boundaries are
+        // at four or fewer, so this loop essentially never runs past a handful.
+        let used = slot.dirty_len.load(Ordering::Acquire);
+        if used < MAX_DIRTY_PAGES {
+            let mut seen = false;
+            for i in 0..used {
+                if slot.dirty[i].load(Ordering::Acquire) == encoded {
+                    seen = true;
+                    break;
+                }
+            }
+            if !seen {
+                let mut cur = used;
+                loop {
+                    if cur >= MAX_DIRTY_PAGES {
+                        break;
+                    }
+                    match slot.dirty_len.compare_exchange_weak(
+                        cur,
+                        cur + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(pos) => {
+                            slot.dirty[pos].store(encoded, Ordering::Release);
+                            break;
+                        }
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+        }
+
+        // Re-arm this page writable so the faulting store can retire. This is
+        // the whole mechanism: the page is now unprotected and further writes
+        // to it cost nothing until the next boundary re-protects.
+        // SAFETY: a page inside our own mapping.
+        let ok = unsafe {
+            timed_mprotect(
+                &syscalls::FAULT,
+                page_base as *mut u8,
+                page,
+                PROT_READ | PROT_WRITE,
+            )
+        } == 0;
+        if !ok {
+            // Cannot clear the fault. Latch and let the default handler run
+            // rather than returning into an instruction that will fault again
+            // forever.
+            slot.poisoned.store(true, Ordering::Relaxed);
+            POISONED.store(true, Ordering::Relaxed);
+            return false;
+        }
+        return true;
     }
 
-    // Re-arm this page writable so the faulting store can retire. This is the
-    // whole mechanism: the page is now unprotected and further writes to it
-    // cost nothing until the next boundary re-protects.
-    // SAFETY: a page inside our own mapping.
-    let ok = unsafe {
-        timed_mprotect(
-            &syscalls::FAULT,
-            page_base as *mut u8,
-            page,
-            PROT_READ | PROT_WRITE,
-        )
-    } == 0;
-    if !ok {
-        // Cannot clear the fault. Latch and let the default handler run rather
-        // than returning into an instruction that will fault again forever.
-        STATE.poisoned.store(true, Ordering::Relaxed);
-        return false;
-    }
-    true
+    false
 }
 
 /// Restore the pre-barrier handler for `signal` and re-raise into it.
@@ -1318,6 +1555,8 @@ fn normalize_watched_ranges(allocation_len: usize, watched: &[(u32, u32)]) -> Op
 pub struct Barrier {
     #[cfg(all(windows, target_arch = "x86_64"))]
     watch: Option<std::cell::RefCell<write_watch::Watch>>,
+    /// Index into `SLOTS` owned exclusively by this `Barrier` until drop.
+    slot_index: Option<usize>,
     /// Page-aligned host-address bounds `[start, end)` of each protected span,
     /// ascending and disjoint.
     spans: Vec<(usize, usize)>,
@@ -1337,6 +1576,14 @@ pub struct Barrier {
     usable: bool,
     /// Hot-page promotion state, entirely outside the signal handler.
     hot: std::cell::RefCell<HotPageTracker>,
+}
+
+impl Drop for Barrier {
+    fn drop(&mut self) {
+        if let Some(slot_index) = self.slot_index.take() {
+            release_slot(slot_index, &self.spans);
+        }
+    }
 }
 
 /// Internal outcome of [`Barrier::take_dirty_into`].
@@ -1455,6 +1702,7 @@ impl Barrier {
         let unusable = Self {
             #[cfg(all(windows, target_arch = "x86_64"))]
             watch: None,
+            slot_index: None,
             spans: Vec::new(),
             watched: std::sync::Arc::from([]),
             base: 0,
@@ -1490,30 +1738,20 @@ impl Barrier {
         else {
             return unusable;
         };
-        if !install_handler() {
+        if !install_handler() || POISONED.load(Ordering::Relaxed) {
             return unusable;
         }
-        // A new barrier instance has never had `mprotect(PROT_READ)` applied
-        // to its spans, so clear `STATE.armed` and `STATE.dirty_len` before
-        // publishing the new base/spans; otherwise `arm()`'s already-armed
-        // fast path would skip protecting the new allocation if a prior
-        // barrier in the same process left `STATE.armed == true`.
-        STATE.armed.store(false, Ordering::SeqCst);
-        STATE.dirty_len.store(0, Ordering::Relaxed);
-        STATE.rdram_base.store(base as usize, Ordering::Relaxed);
-        let mut spans = Vec::with_capacity(offset_spans.len());
-        for (index, &(lo, hi)) in offset_spans.iter().enumerate() {
-            let start = base as usize + lo;
-            let end = base as usize + hi;
-            STATE.span_starts[index].store(start, Ordering::Relaxed);
-            STATE.span_ends[index].store(end, Ordering::Relaxed);
-            spans.push((start, end));
-        }
-        // Publish span bounds before exposing `span_count` to the handler.
-        STATE.span_count.store(offset_spans.len(), Ordering::Release);
+        let spans: Vec<(usize, usize)> = offset_spans
+            .iter()
+            .map(|&(lo, hi)| (base as usize + lo, base as usize + hi))
+            .collect();
+        let Some(slot_index) = claim_slot(base as usize, &spans) else {
+            return unusable;
+        };
         Self {
             #[cfg(all(windows, target_arch = "x86_64"))]
             watch: None,
+            slot_index: Some(slot_index),
             spans,
             watched: watched_ranges.into(),
             base: base as usize,
@@ -1523,8 +1761,20 @@ impl Barrier {
         }
     }
 
+    #[inline]
+    fn slot(&self) -> Option<&'static BarrierSlot> {
+        self.slot_index.map(|idx| &SLOTS[idx])
+    }
+
+    #[inline]
+    fn is_detached(&self) -> bool {
+        self.slot()
+            .is_some_and(|slot| slot.detached.load(Ordering::Acquire))
+    }
+
     fn matches_binding(&self, base: *mut u8, allocation_len: usize, watched: &[(u32, u32)]) -> bool {
-        self.base == base as usize
+        !self.is_detached()
+            && self.base == base as usize
             && self.allocation_len == allocation_len
             && self.watched.as_ref() == watched
     }
@@ -1534,7 +1784,65 @@ impl Barrier {
         if self.watch.as_ref().is_some_and(|w| w.borrow().failed()) {
             return false;
         }
-        self.usable && !STATE.poisoned.load(Ordering::Relaxed)
+        if !self.usable || POISONED.load(Ordering::Relaxed) {
+            return false;
+        }
+        if let Some(slot) = self.slot() {
+            if slot.poisoned.load(Ordering::Relaxed) || slot.detached.load(Ordering::Acquire) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn poison_self(&self) {
+        POISONED.store(true, Ordering::SeqCst);
+        let Some(slot) = self.slot() else {
+            return;
+        };
+        if !slot.detached.load(Ordering::Acquire) {
+            for &(start, end) in &self.spans {
+                // SAFETY: our own page-aligned mapping, still live.
+                unsafe { mprotect(start as *mut u8, end - start, PROT_READ | PROT_WRITE) };
+            }
+        }
+        slot.poisoned.store(true, Ordering::Release);
+        slot.armed.store(false, Ordering::SeqCst);
+    }
+
+    fn disarm_if_armed(&self) {
+        let Some(slot) = self.slot() else {
+            return;
+        };
+        if slot.detached.load(Ordering::Acquire) || !slot.armed.load(Ordering::Acquire) {
+            return;
+        }
+        self.hot.borrow_mut().reset();
+        let mut ok = true;
+        for &(start, end) in &self.spans {
+            // SAFETY: our own page-aligned mapping, still live.
+            let res = unsafe {
+                timed_mprotect(
+                    &syscalls::DISARM,
+                    start as *mut u8,
+                    end - start,
+                    PROT_READ | PROT_WRITE,
+                )
+            };
+            if res != 0 {
+                ok = false;
+            }
+        }
+        slot.armed.store(false, Ordering::SeqCst);
+        let prev_used = slot.dirty_len.load(Ordering::Acquire).min(MAX_DIRTY_PAGES);
+        for i in 0..prev_used {
+            slot.dirty[i].store(0, Ordering::Relaxed);
+        }
+        slot.dirty_len.store(0, Ordering::Release);
+        if !ok {
+            POISONED.store(true, Ordering::Relaxed);
+            slot.poisoned.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Write-protect the region and begin recording.
@@ -1553,6 +1861,7 @@ impl Barrier {
     /// why staying protected across a boundary is sound.
     pub fn arm(&self) {
         if !self.usable() {
+            self.disarm_if_armed();
             return;
         }
         #[cfg(all(windows, target_arch = "x86_64"))]
@@ -1560,8 +1869,11 @@ impl Barrier {
             watch.borrow_mut().arm();
             return;
         }
+        let Some(slot) = self.slot() else {
+            return;
+        };
         syscalls::arm_report();
-        if STATE.armed.load(Ordering::SeqCst) && STATE.dirty_len.load(Ordering::Relaxed) == 0 {
+        if slot.armed.load(Ordering::SeqCst) && slot.dirty_len.load(Ordering::Acquire) == 0 {
             // Already armed with an empty dirty set -- the state this call
             // would establish. The region is protected, so nothing has been
             // written unobserved since; re-issuing `mprotect(PROT_READ)` over
@@ -1585,7 +1897,14 @@ impl Barrier {
         // so every page goes back to `PROT_READ` and promotion restarts from
         // zero -- then protect each span.
         self.hot.borrow_mut().reset();
-        STATE.dirty_len.store(0, Ordering::Relaxed);
+        let prev_used = slot.dirty_len.load(Ordering::Acquire).min(MAX_DIRTY_PAGES);
+        for i in 0..prev_used {
+            slot.dirty[i].store(0, Ordering::Relaxed);
+        }
+        slot.dirty_len.store(0, Ordering::Release);
+        // Set `armed = true` before `mprotect(PROT_READ)` so any write that
+        // observes the protected page also observes an armed slot.
+        slot.armed.store(true, Ordering::SeqCst);
         let mut ok = true;
         for &(start, end) in &self.spans {
             // SAFETY: our own page-aligned mapping.
@@ -1600,10 +1919,12 @@ impl Barrier {
         if !ok {
             // Partial arm may have already protected earlier spans; restore
             // write permission over every span so nothing is left stranded.
-            poison();
+            self.poison_self();
             return;
         }
-        STATE.armed.store(true, Ordering::SeqCst);
+        if POISONED.load(Ordering::Acquire) {
+            self.disarm_if_armed();
+        }
     }
 
     /// Stop recording, restore write permission, and report the dirty pages.
@@ -1692,13 +2013,17 @@ impl Barrier {
     /// fresh heap allocation when the caller reuses a buffer.
     fn take_dirty_into(&self, out: &mut Vec<(u32, u32)>) -> DirtyOutcome {
         if !self.usable() {
+            self.disarm_if_armed();
             return DirtyOutcome::Unknown;
         }
         #[cfg(all(windows, target_arch = "x86_64"))]
         if let Some(watch) = &self.watch {
             return watch.borrow_mut().capture(&self.watched, out);
         }
-        if !STATE.armed.load(Ordering::SeqCst) {
+        let Some(slot) = self.slot() else {
+            return DirtyOutcome::Unknown;
+        };
+        if !slot.armed.load(Ordering::SeqCst) {
             // Already disarmed. Distinct from `Unknown`: there is nothing NEW
             // to report, but the set captured by the disarm that already
             // happened is still valid and must not be discarded. Collapsing
@@ -1706,15 +2031,15 @@ impl Barrier {
             // wipe the first read's pages.
             return DirtyOutcome::AlreadyDisarmed;
         }
-        let used = STATE.dirty_len.load(Ordering::Relaxed);
+        let used = slot.dirty_len.load(Ordering::Acquire);
         let mut hot = self.hot.borrow_mut();
         if used >= MAX_DIRTY_PAGES {
             // Overflowed: the barrier does not know which pages are writable,
             // so it cannot re-protect selectively. Drop the hot set, restore
-            // write permission over every span, and hand the caller the scan.
+            // write permission over every span before clearing `armed`, and
+            // hand the caller the scan.
             hot.reset();
             drop(hot);
-            STATE.armed.store(false, Ordering::SeqCst);
             let mut ok = true;
             for &(start, end) in &self.spans {
                 // SAFETY: our own page-aligned mapping.
@@ -1730,8 +2055,14 @@ impl Barrier {
                     ok = false;
                 }
             }
+            slot.armed.store(false, Ordering::SeqCst);
+            for i in 0..MAX_DIRTY_PAGES {
+                slot.dirty[i].store(0, Ordering::Relaxed);
+            }
+            slot.dirty_len.store(0, Ordering::Release);
             if !ok {
-                STATE.poisoned.store(true, Ordering::Relaxed);
+                POISONED.store(true, Ordering::Relaxed);
+                slot.poisoned.store(true, Ordering::Relaxed);
             }
             return DirtyOutcome::Unknown;
         }
@@ -1770,11 +2101,18 @@ impl Barrier {
                     } == 0;
                     if !ok {
                         hot.reset();
-                        poison();
+                        drop(hot);
+                        self.poison_self();
                         return DirtyOutcome::Unknown;
                     }
                 }
                 hot.reset();
+            }
+            if POISONED.load(Ordering::Acquire) {
+                hot.reset();
+                drop(hot);
+                self.disarm_if_armed();
+                return DirtyOutcome::Unknown;
             }
             return DirtyOutcome::Captured;
         }
@@ -1782,8 +2120,18 @@ impl Barrier {
         let mut pages = std::mem::take(&mut hot.scratch_pages);
         pages.clear();
         pages.reserve(used);
-        for slot in 0..used {
-            pages.push(STATE.dirty[slot].load(Ordering::Relaxed));
+        for i in 0..used {
+            let encoded = slot.dirty[i].load(Ordering::Acquire);
+            if encoded == 0 {
+                // A concurrent fault reserved `dirty_len` slot `i` but has not
+                // finished storing its page index yet; disarm and full-scan.
+                hot.scratch_pages = pages;
+                hot.reset();
+                drop(hot);
+                self.disarm_if_armed();
+                return DirtyOutcome::Unknown;
+            }
+            pages.push(encoded - 1);
         }
         pages.sort_unstable();
         pages.dedup();
@@ -1846,11 +2194,27 @@ impl Barrier {
             if !ok {
                 hot.scratch_pages = pages;
                 hot.reset();
-                poison();
+                drop(hot);
+                self.poison_self();
                 return DirtyOutcome::Unknown;
             }
         }
-        STATE.dirty_len.store(0, Ordering::Relaxed);
+        for i in 0..used {
+            slot.dirty[i].store(0, Ordering::Relaxed);
+        }
+        if slot
+            .dirty_len
+            .compare_exchange(used, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            // A concurrent fault landed while we were consuming this window;
+            // disarm and fall back to a full scan rather than dropping it.
+            hot.scratch_pages = pages;
+            hot.reset();
+            drop(hot);
+            self.disarm_if_armed();
+            return DirtyOutcome::Unknown;
+        }
 
         // The reported set is the union of the faulted pages and the hot pages,
         // intersected with the exact watched sub-ranges. EVERY hot page is in
@@ -1877,11 +2241,20 @@ impl Barrier {
                 if !ok {
                     hot.scratch_pages = pages;
                     hot.reset();
-                    poison();
+                    drop(hot);
+                    self.poison_self();
                     return DirtyOutcome::Unknown;
                 }
             }
             hot.reset();
+        }
+
+        if POISONED.load(Ordering::Acquire) {
+            hot.scratch_pages = pages;
+            hot.reset();
+            drop(hot);
+            self.disarm_if_armed();
+            return DirtyOutcome::Unknown;
         }
 
         let mut page_spans = std::mem::take(&mut hot.scratch_page_spans);
@@ -1905,20 +2278,23 @@ impl Barrier {
     /// caller is asserting it will scan, and a discarded set means the next
     /// boundary finds `None` and does exactly that.
     pub fn force_disarm(&self) {
-        if !self.usable() {
-            return;
-        }
         #[cfg(all(windows, target_arch = "x86_64"))]
         if let Some(watch) = &self.watch {
-            watch.borrow_mut().disarm();
+            if self.usable() {
+                watch.borrow_mut().disarm();
+            }
+            return;
+        }
+        let Some(slot) = self.slot() else {
+            return;
+        };
+        if slot.detached.load(Ordering::Acquire) {
             return;
         }
         // Drop the hot set before the region becomes ordinary memory: a promoted
         // page is writable, and after this call every page is, so the promotion
         // state no longer describes anything.
         self.hot.borrow_mut().reset();
-        STATE.armed.store(false, Ordering::SeqCst);
-        STATE.dirty_len.store(0, Ordering::Relaxed);
         let mut ok = true;
         for &(start, end) in &self.spans {
             // SAFETY: our own page-aligned mapping.
@@ -1934,8 +2310,15 @@ impl Barrier {
                 ok = false;
             }
         }
+        slot.armed.store(false, Ordering::SeqCst);
+        let prev_used = slot.dirty_len.load(Ordering::Acquire).min(MAX_DIRTY_PAGES);
+        for i in 0..prev_used {
+            slot.dirty[i].store(0, Ordering::Relaxed);
+        }
+        slot.dirty_len.store(0, Ordering::Release);
         if !ok {
-            STATE.poisoned.store(true, Ordering::Relaxed);
+            POISONED.store(true, Ordering::Relaxed);
+            slot.poisoned.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -1946,36 +2329,52 @@ impl Barrier {
 /// protection state. Latching rather than toggling: a barrier that has been
 /// wrong once has no claim on the next boundary either.
 ///
-/// Restores write permission over the recorded span on the way out. A poisoned
-/// barrier answers nothing and every boundary scans, but the region must still
-/// be WRITABLE for the process to keep running -- and since the clean-boundary
-/// skip leaves it protected across boundaries, "poisoned" and "unprotected" no
-/// longer coincide by accident. Clearing the flags without clearing the
-/// protection would leave every subsequent guest store faulting into a handler
-/// that has just declared it will not handle anything.
+/// Restores write permission over every live non-detached barrier slot on the
+/// way out. A poisoned barrier answers nothing and every boundary scans, but
+/// the regions must still be WRITABLE for the process to keep running -- and
+/// since the clean-boundary skip leaves them protected across boundaries,
+/// "poisoned" and "unprotected" no longer coincide by accident. Clearing the
+/// flags without clearing the protection would leave every subsequent guest
+/// store faulting into a handler that has just declared it will not handle
+/// anything.
 ///
 /// Best-effort by construction: if the `mprotect` fails there is nothing left
 /// to escalate to, and the flags are already latched.
 pub fn poison() {
-    STATE.poisoned.store(true, Ordering::Relaxed);
-    STATE.armed.store(false, Ordering::SeqCst);
-    // bounded-n: at most MAX_PROTECTED_SPANS (16) disjoint spans.
-    let span_count = STATE.span_count.load(Ordering::Acquire).min(MAX_PROTECTED_SPANS);
-    for i in 0..span_count {
-        let start = STATE.span_starts[i].load(Ordering::Relaxed);
-        let end = STATE.span_ends[i].load(Ordering::Relaxed);
-        if start != 0 && end > start {
-            // SAFETY: the span the barrier recorded, inside our own mapping.
-            unsafe { mprotect(start as *mut u8, end - start, PROT_READ | PROT_WRITE) };
+    POISONED.store(true, Ordering::SeqCst);
+    guard::force_disarm();
+    let _guard = SLOT_REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let high = ACTIVE_SLOT_HIGH_WATER
+        .load(Ordering::Relaxed)
+        .min(MAX_BARRIER_SLOTS);
+    for idx in 0..high {
+        let slot = &SLOTS[idx];
+        if !slot.in_use.load(Ordering::Relaxed) || slot.detached.load(Ordering::Relaxed) {
+            continue;
         }
+        // bounded-n: at most MAX_PROTECTED_SPANS (16) disjoint spans.
+        let span_count = slot.span_count.load(Ordering::Relaxed).min(MAX_PROTECTED_SPANS);
+        for i in 0..span_count {
+            let start = slot.span_starts[i].load(Ordering::Relaxed);
+            let end = slot.span_ends[i].load(Ordering::Relaxed);
+            if start != 0 && end > start {
+                // SAFETY: live non-detached mapping held under `SLOT_REGISTRY_LOCK`.
+                unsafe { mprotect(start as *mut u8, end - start, PROT_READ | PROT_WRITE) };
+            }
+        }
+        slot.poisoned.store(true, Ordering::Relaxed);
+        slot.armed.store(false, Ordering::SeqCst);
     }
 }
 
-/// The process's single barrier, and the guard's view of it.
+/// The current thread's barrier, and the guard's view of it.
 ///
-/// RDRAM is a process singleton and so is the watched region, so the barrier is
-/// too. This module is the seam the mutation guard talks to; it owns the
-/// arm/disarm lifecycle so no call site has to reason about protection state.
+/// Each executor thread owns its own thread-local [`Barrier`] backed by an
+/// independent slot in the process-wide signal-handler table (`SLOTS`), so
+/// parallel executors or test threads keep disjoint spans and dirty sets while
+/// sharing one installed signal handler. This module is the seam the mutation
+/// guard talks to; it owns the arm/disarm lifecycle so no call site has to
+/// reason about protection state.
 ///
 /// # The lifecycle invariant
 ///
@@ -1993,10 +2392,10 @@ pub mod guard {
     use std::cell::RefCell;
 
     thread_local! {
-        /// The armed barrier, if any. Thread-local because the executor and
-        /// everything that touches RDRAM is; the SIGNAL state behind it is
-        /// process-global, which is correct because a signal handler cannot
-        /// read a `thread_local!`.
+        /// This thread's armed barrier, if any. Thread-local because the
+        /// executor and everything that touches RDRAM is; each `Barrier` owns
+        /// an independent slot in the process-global `SLOTS` table so the
+        /// signal handler can dispatch faults lock-free without reading TLS.
         static BARRIER: RefCell<Option<Barrier>> = const { RefCell::new(None) };
         /// The dirty set the last disarm produced, waiting to be consumed by
         /// the boundary that disarmed.
@@ -2038,7 +2437,8 @@ pub mod guard {
         }
         let unchanged = BARRIER.with(|slot| {
             slot.borrow().as_ref().is_some_and(|existing| {
-                existing.base == base as usize
+                !existing.is_detached()
+                    && existing.base == base as usize
                     && existing.allocation_len == allocation_len
                     && std::sync::Arc::ptr_eq(&existing.watched, watched)
             })
@@ -2143,8 +2543,9 @@ pub mod guard {
             // fault -- covering them only added spurious faults (the World Tour
             // storm this replaced), which cost a re-arm and never a missed
             // write either way.
-            // Release the previous allocation's exclusive watch before rebinding.
-            #[cfg(all(windows, target_arch = "x86_64"))]
+            // Release the previous barrier's slot / exclusive watch before
+            // claiming the replacement so rebinding the same allocation never
+            // collides with its own outgoing slot or grows the slot high-water.
             drop(slot.take());
             *slot = Some(Barrier::new_ranges(base, allocation_len, &normalized));
         });
@@ -2237,21 +2638,15 @@ pub mod guard {
         force_disarm();
     }
 
-    /// Take the barrier completely down for session or process teardown:
-    /// unprotect every span, clear process-global `STATE` pointers/spans while
-    /// disarmed (retaining any latched `poisoned` flag), drop the `Barrier`,
-    /// and clear all thread-local dirty-span state.
+    /// Take this thread's barrier completely down for session or process
+    /// teardown: unprotect every span, release its signal-handler slot
+    /// (retaining any latched global `POISONED` flag without disturbing peer
+    /// executors' slots), drop the `Barrier`, and clear all thread-local
+    /// dirty-span state.
     pub fn teardown() {
         BARRIER.with(|slot| {
             if let Some(barrier) = slot.borrow_mut().take() {
                 barrier.force_disarm();
-                super::STATE.rdram_base.store(0, std::sync::atomic::Ordering::Relaxed);
-                super::STATE.span_count.store(0, std::sync::atomic::Ordering::Release);
-                super::STATE.dirty_len.store(0, std::sync::atomic::Ordering::Relaxed);
-                for i in 0..super::MAX_PROTECTED_SPANS {
-                    super::STATE.span_starts[i].store(0, std::sync::atomic::Ordering::Relaxed);
-                    super::STATE.span_ends[i].store(0, std::sync::atomic::Ordering::Relaxed);
-                }
                 drop(barrier);
             }
         });
@@ -2274,12 +2669,15 @@ pub mod guard {
     #[cfg(all(test, not(all(windows, target_arch = "x86_64"))))]
     pub(crate) fn state_snapshot_for_test() -> (bool, usize, usize, usize) {
         use std::sync::atomic::Ordering;
-        (
-            super::STATE.armed.load(Ordering::Acquire),
-            super::STATE.rdram_base.load(Ordering::Relaxed),
-            super::STATE.span_count.load(Ordering::Acquire),
-            super::STATE.dirty_len.load(Ordering::Relaxed),
-        )
+        BARRIER.with(|slot| match slot.borrow().as_ref().and_then(Barrier::slot) {
+            Some(state) => (
+                state.armed.load(Ordering::Acquire),
+                state.rdram_base.load(Ordering::Relaxed),
+                state.span_count.load(Ordering::Acquire),
+                state.dirty_len.load(Ordering::Relaxed),
+            ),
+            None => (false, 0, 0, 0),
+        })
     }
 
     /// The dirty spans as of NOW, or `None` meaning "scan everything".
@@ -3402,5 +3800,120 @@ mod tests {
             "promoted mixed hot page must not fault"
         );
         barrier.force_disarm();
+    }
+
+    /// Four concurrent threads keep isolated dirty sets while faulting at the
+    /// same time, survive peers tearing down and churning slots, and never
+    /// observe another thread's pages or SIGBUS (#364).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parallel_barriers_keep_isolated_dirty_sets_and_survive_slot_churn() {
+        if !requested() {
+            return;
+        }
+
+        let page = page_size();
+        let all_armed = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let half_torn_down = std::sync::Arc::new(std::sync::Barrier::new(4));
+
+        std::thread::scope(|scope| {
+            for worker in 0..4usize {
+                let all_armed = std::sync::Arc::clone(&all_armed);
+                let half_torn_down = std::sync::Arc::clone(&half_torn_down);
+                scope.spawn(move || {
+                    let mut rdram = PageAlignedRdram::new(page * 6).expect("mmap");
+                    let barrier = Barrier::new(rdram.as_ptr(), rdram.len(), 0, rdram.len() as u32);
+                    assert!(barrier.usable(), "worker {worker} barrier must be usable");
+                    barrier.arm();
+                    all_armed.wait();
+
+                    // Every worker faults on a worker-specific page while all
+                    // four barriers are simultaneously armed.
+                    let target_page = worker + 1;
+                    let expected = vec![
+                        ((page * target_page) as u32, (page * (target_page + 1)) as u32),
+                    ];
+                    rdram[page * target_page + 3] = (worker as u8) ^ 0x5a;
+                    let Dirty::Pages(ranges) = barrier.take_dirty() else {
+                        panic!("worker {worker} returned non-Pages on concurrent fault");
+                    };
+                    assert_eq!(ranges, expected, "worker {worker} saw wrong dirty set");
+
+                    if worker < 2 {
+                        // Drop armed barrier directly (proving Drop restores
+                        // write permissions and releases the slot without
+                        // disturbing surviving peers), then churn slots while
+                        // peers keep faulting.
+                        drop(barrier);
+                        rdram[page * target_page + 4] = 0x33;
+                        half_torn_down.wait();
+                        for iter in 0..8usize {
+                            let churn =
+                                Barrier::new(rdram.as_ptr(), rdram.len(), 0, rdram.len() as u32);
+                            assert!(churn.usable(), "churn barrier must reclaim a free slot");
+                            churn.arm();
+                            rdram[page * (iter % 4) + 1] ^= 0x11;
+                            let Dirty::Pages(dirty) = churn.take_dirty() else {
+                                panic!("churn barrier failed to capture dirty page");
+                            };
+                            assert_eq!(
+                                dirty,
+                                vec![((page * (iter % 4)) as u32, (page * ((iter % 4) + 1)) as u32)]
+                            );
+                        }
+                    } else {
+                        half_torn_down.wait();
+                        for iter in 0..16u8 {
+                            rdram[page * target_page + 7] = iter;
+                            let Dirty::Pages(dirty) = barrier.take_dirty() else {
+                                panic!("surviving worker {worker} failed after peer teardown");
+                            };
+                            assert_eq!(dirty, expected);
+                            barrier.arm();
+                        }
+                        barrier.force_disarm();
+                    }
+                });
+            }
+        });
+    }
+
+    /// Overlapping live spans are refused rather than silently shadowing one
+    /// another, dropping an armed barrier restores write permission, and
+    /// dropping `PageAlignedRdram` before its `Barrier` detaches the slot
+    /// safely.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn barrier_rejects_overlapping_spans_and_detaches_on_early_rdram_drop() {
+        if !requested() {
+            return;
+        }
+
+        let page = page_size();
+        let mut rdram = PageAlignedRdram::new(page * 4).expect("mmap");
+        let first = Barrier::new(rdram.as_ptr(), rdram.len(), 0, (page * 2) as u32);
+        assert!(first.usable());
+        let overlap = Barrier::new(rdram.as_ptr(), rdram.len(), page as u32, (page * 3) as u32);
+        assert!(!overlap.usable(), "overlapping live barrier must be refused");
+        drop(overlap);
+
+        first.arm();
+        // Dropping `first` while armed must restore write permissions and free
+        // its slot so subsequent writes do not SIGBUS and rebinding succeeds.
+        drop(first);
+        rdram[page] = 0xaa;
+        assert_eq!(rdram[page], 0xaa);
+
+        let second = Barrier::new(rdram.as_ptr(), rdram.len(), 0, (page * 2) as u32);
+        assert!(second.usable(), "slot must be reusable after prior barrier drops");
+        second.arm();
+        // Drop the mapping before the barrier: `PageAlignedRdram::drop` must
+        // detach the slot before `munmap` so `second` becomes unusable and
+        // drops cleanly without calling `mprotect` on unmapped memory.
+        drop(rdram);
+        assert!(!second.usable());
+        assert!(matches!(second.take_dirty(), Dirty::Unknown));
+        second.force_disarm();
+        drop(second);
     }
 }

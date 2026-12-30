@@ -765,6 +765,68 @@ fn seed_recomp_teardown_rdram(rdram: &mut [u8]) {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn parallel_executors_keep_independent_write_barriers() {
+    use crate::write_barrier::{guard, PageAlignedRdram};
+
+    if !crate::write_barrier::requested() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("recompiled::tests::live_program_b::parallel_executors_keep_independent_write_barriers")
+            .env("FN64_MPROTECT_BARRIER", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "barrier child failed: {output:?}"
+        );
+        return;
+    }
+
+    fn boot() -> PageAlignedRdram {
+        let mut rdram = PageAlignedRdram::new(0x10000).unwrap();
+        seed_recomp_teardown_rdram(&mut rdram);
+        unsafe {
+            boot_thread0_catalog_generation_program_v1(
+                rdram.as_mut_ptr(),
+                rdram.len(),
+                build_recomp_teardown_install(),
+                test_boot_context(RECOMP_TEARDOWN_STATIC_ENTRY),
+                0x8a10,
+                10,
+            );
+        }
+        assert!(crate::run_one_step());
+        assert!(crate::run_one_step());
+        assert!(guard::state_snapshot_for_test().0);
+        rdram
+    }
+
+    fn write_and_capture(rdram: &mut [u8]) {
+        rdram[0x4000] ^= 0xff;
+        assert_eq!(guard::dirty_spans(), Some(vec![(0x4000, 0x4004)]));
+        assert_eq!(guard::dirty_spans(), Some(vec![]));
+    }
+
+    let mut first = boot();
+    let (ready, start) = std::sync::mpsc::sync_channel(0);
+    let (done, finish) = std::sync::mpsc::sync_channel(0);
+    let peer = std::thread::spawn(move || {
+        let mut second = boot();
+        ready.send(()).unwrap();
+        write_and_capture(&mut second);
+        finish.recv().unwrap();
+        crate::teardown_and_reset_session();
+    });
+    start.recv().unwrap();
+    write_and_capture(&mut first);
+    done.send(()).unwrap();
+    peer.join().unwrap();
+    write_and_capture(&mut first);
+    crate::teardown_and_reset_session();
+}
+
 #[test]
 #[cfg_attr(
     not(target_os = "macos"),

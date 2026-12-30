@@ -14,6 +14,48 @@ fn macos_play_mode_defaults_to_the_mprotect_barrier() {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_play_mode_parallel_barriers_keep_isolated_dirty_sets() {
+    use fn64_abi::write_barrier::{page_size, requested, Barrier, Dirty, PageAlignedRdram};
+
+    if !requested() {
+        return;
+    }
+    let page = page_size();
+    let armed = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let torn_down = std::sync::Arc::new(std::sync::Barrier::new(3));
+    std::thread::scope(|scope| {
+        for worker in 0..3usize {
+            let armed = std::sync::Arc::clone(&armed);
+            let torn_down = std::sync::Arc::clone(&torn_down);
+            scope.spawn(move || {
+                let mut rdram = PageAlignedRdram::new(page * 5).expect("mmap");
+                let barrier = Barrier::new(rdram.as_ptr(), rdram.len(), 0, rdram.len() as u32);
+                assert!(barrier.usable());
+                barrier.arm();
+                armed.wait();
+
+                let target = worker + 1;
+                let expected = vec![((page * target) as u32, (page * (target + 1)) as u32)];
+                rdram[page * target + 5] = (worker as u8) + 1;
+                assert!(matches!(barrier.take_dirty(), Dirty::Pages(ref p) if *p == expected));
+
+                if worker == 0 {
+                    drop(barrier);
+                    rdram[page * target + 6] = 0x99;
+                    torn_down.wait();
+                } else {
+                    torn_down.wait();
+                    rdram[page * target + 7] = 0x42;
+                    assert!(matches!(barrier.take_dirty(), Dirty::Pages(ref p) if *p == expected));
+                    barrier.force_disarm();
+                }
+            });
+        }
+    });
+}
+
 #[cfg(not(any(target_os = "macos", all(windows, target_arch = "x86_64"))))]
 #[test]
 fn a_host_without_an_mmu_barrier_runs_the_memcmp_scan_over_heap_rdram() {
