@@ -2121,8 +2121,6 @@ pub enum CouchCommand {
     ShowSaveFiles {
         id: Option<String>,
     },
-    /// Import a battery save file for the active game (backs up any existing save first).
-    ImportBatterySave,
     /// Export the active game's battery save file to a user-chosen path.
     ExportBatterySave,
     /// Close the per-game Saves, Save Chip, and Cheats panel in Home.

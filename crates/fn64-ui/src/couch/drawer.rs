@@ -42,7 +42,7 @@ use super::widgets::{
 const QUICK_SLIDE_SECS: f32 = 0.14;
 const RAIL_VIGNETTE_WIDTH_PT: f32 = 64.0;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(super) enum QuickSubview {
     #[default]
     Root,
@@ -370,7 +370,10 @@ fn draw_subview(
         (available.bottom() - footer_height).max(available.top()),
     );
     let mut body = child_at(ui, body_rect);
-    scroll(&mut body, "fn64-esc-rail-subview", |ui| match state.quick_subview {
+    scroll(
+        &mut body,
+        ("fn64-esc-rail-subview", state.quick_subview),
+        |ui| match state.quick_subview {
         QuickSubview::Root => {}
         QuickSubview::SaveStates => {
             let mut zone = FocusZone::new(FocusZoneId::SAVES);
@@ -1829,7 +1832,7 @@ fn drawer_voice(
     .inner
 }
 
-fn scroll(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
+fn scroll(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, add: impl FnOnce(&mut Ui)) {
     egui::ScrollArea::vertical()
         .id_salt(id)
         .auto_shrink([false, false])

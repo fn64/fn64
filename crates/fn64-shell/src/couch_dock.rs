@@ -117,7 +117,6 @@ pub const fn classify_additive_command(command: &CouchCommand) -> Option<Command
 
         CouchCommand::SetAutoSaveEnabled(_)
         | CouchCommand::LoadAutoSave
-        | CouchCommand::ImportBatterySave
         | CouchCommand::ExportBatterySave => Some(CommandRoute::SaveStates),
 
         CouchCommand::CaptureScreenshot => Some(CommandRoute::Screenshot),

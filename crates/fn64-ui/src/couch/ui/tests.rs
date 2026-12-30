@@ -4641,7 +4641,7 @@ fn layer2_display_drill_in_segmented_pills_toggles_reset_and_live_readout() {
 }
 
 #[test]
-fn layer2_save_states_battery_save_reveal_import_export_and_online_import_lock() {
+fn layer2_save_states_battery_save_reveal_and_export_without_live_import() {
     let mut ui = CouchUi::new();
     ui.open_saves_subview();
     ui.drawer.quick_opened_at = None;
@@ -4656,35 +4656,35 @@ fn layer2_save_states_battery_save_reveal_import_export_and_online_import_lock()
         ..game()
     };
 
-    let frame = game_frame_at(&mut ui, &snap, (1280, 1400));
-    assert!(label(&frame, "BATTERY SAVE").is_some());
-    for (btn, cmd) in [
-        ("Reveal", CouchCommand::ShowSaveFiles { id: None }),
-        ("Import", CouchCommand::ImportBatterySave),
-        ("Export", CouchCommand::ExportBatterySave),
-    ] {
-        click(&mut ui, &frame, btn);
-        assert_eq!(
-            game_frame_at(&mut ui, &snap, (1280, 1400)).commands,
-            [cmd],
-            "{btn}"
+    for in_match in [false, true] {
+        snap.in_match = in_match;
+        let frame = game_frame_at(&mut ui, &snap, (1280, 1400));
+        assert!(label(&frame, "BATTERY SAVE").is_some());
+        assert!(
+            label(&frame, "Import").is_none(),
+            "in-game Battery Save card must not expose live-mount Import (in_match={in_match})"
         );
+        assert!(
+            label(&frame, "Quit to Library or use fn64 saves import to import.").is_some(),
+            "missing offline import guidance note (in_match={in_match})"
+        );
+        for (btn, cmd) in [
+            ("Reveal", CouchCommand::ShowSaveFiles { id: None }),
+            ("Export", CouchCommand::ExportBatterySave),
+        ] {
+            click(&mut ui, &frame, btn);
+            assert_eq!(
+                game_frame_at(&mut ui, &snap, (1280, 1400)).commands,
+                [cmd],
+                "{btn} (in_match={in_match})"
+            );
+        }
     }
-
-    snap.in_match = true;
-    let online_frame = game_frame_at(&mut ui, &snap, (1280, 1400));
-    click(&mut ui, &online_frame, "Import");
-    assert!(
-        game_frame_at(&mut ui, &snap, (1280, 1400))
-            .commands
-            .is_empty(),
-        "battery save Import must stay disabled during online matches"
-    );
 }
 
 #[test]
 fn layer2_all_six_one_level_drill_ins_and_back_navigation() {
-    use crate::couch::GameAudio;
+    use crate::couch::{GameAudio, UiScaleMode};
 
     let mut ui = CouchUi::new();
     ui.set_quick_drawer_open(true);
@@ -4704,14 +4704,16 @@ fn layer2_all_six_one_level_drill_ins_and_back_navigation() {
         ..game()
     };
 
-    for (row, marker) in [
+    let subviews = [
         ("Save States", "MANUAL SLOTS"),
         ("Display", "Visual Preset"),
         ("Audio", "Game Volume"),
         ("Controls", "CONTROLLER PORT"),
         ("Cheats", "Offline cheats are disabled during online matches."),
         ("Online Room", "Solo Screen Crop"),
-    ] {
+    ];
+
+    for (row, marker) in subviews {
         let root = game_frame_at(&mut ui, &snap, (1280, 1000));
         assert!(!ui.in_quick_subview());
         click(&mut ui, &root, row);
@@ -4729,6 +4731,66 @@ fn layer2_all_six_one_level_drill_ins_and_back_navigation() {
 
     assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
     assert!(!ui.quick_drawer_open(), "Back at Root closes Command Rail");
+
+    // Couch TV 720p (1280x720 at 1.5x -> 853.33x480 logical): verify all 6
+    // drill-in subviews render cleanly inside the 320px rail bounds with zero
+    // horizontal/vertical escape.
+    let mut tv_ui = CouchUi::new();
+    tv_ui.set_ui_scale_mode(UiScaleMode::CouchTv);
+    tv_ui.set_quick_drawer_open(true);
+    tv_ui.drawer.quick_opened_at = None;
+    let tv_snap = GameSnapshot {
+        glyph_set: InputGlyphSet::StandardAbxy,
+        ..snap
+    };
+    let expected_w = 1280.0f32 / 1.5;
+    let expected_h = 720.0f32 / 1.5;
+    for (row, marker) in subviews {
+        let root = game_frame_at(&mut tv_ui, &tv_snap, (1280, 720));
+        click(&mut tv_ui, &root, row);
+        let sub = game_frame_at(&mut tv_ui, &tv_snap, (1280, 720));
+        assert!(tv_ui.in_quick_subview(), "Couch TV: {row} must drill in");
+        let rail = tv_ui.last_quick_rect.expect("Couch TV rail rect cached");
+        assert!((rail.width() - 320.0).abs() < 1.0, "{row}: {rail:?}");
+        assert!((rail.right() - expected_w).abs() < 1.0, "{row}: {rail:?}");
+        assert!((rail.height() - expected_h).abs() < 1.0, "{row}: {rail:?}");
+        let header_pos = label(&sub, row)
+            .unwrap_or_else(|| panic!("Couch TV 853x480: missing header {row:?}"));
+        assert!(
+            rail.contains(header_pos),
+            "Couch TV 853x480: header {row:?} at {header_pos:?} escaped {rail:?}"
+        );
+        let marker_pos = label(&sub, marker)
+            .unwrap_or_else(|| panic!("Couch TV 853x480: missing {marker:?} in {row:?}"));
+        assert!(
+            rail.contains(marker_pos),
+            "Couch TV 853x480: {marker:?} at {marker_pos:?} escaped {rail:?}"
+        );
+        let back_hint = label(&sub, "Esc Back")
+            .or_else(|| label(&sub, "B Back"))
+            .unwrap_or_else(|| panic!("Couch TV 853x480: missing Back footer in {row:?}"));
+        assert!(
+            rail.contains(back_hint),
+            "Couch TV 853x480: Back footer at {back_hint:?} escaped {rail:?}"
+        );
+        for clipped in &sub.full_output.shapes {
+            if let egui::Shape::Text(shape) = &clipped.shape {
+                let visible = shape.visual_bounding_rect().intersect(clipped.clip_rect);
+                if visible.is_positive() {
+                    assert!(
+                        visible.left() >= rail.left() - 1.0
+                            && visible.right() <= rail.right() + 1.0
+                            && visible.top() >= rail.top() - 1.0
+                            && visible.bottom() <= rail.bottom() + 1.0,
+                        "Couch TV 853x480 ({row}): text {:?} visible rect {visible:?} escaped rail {rail:?}",
+                        shape.galley.text()
+                    );
+                }
+            }
+        }
+        assert!(tv_ui.handle_gamepad_nav(GamepadNavEvent::Back));
+        let _ = game_frame_at(&mut tv_ui, &tv_snap, (1280, 720));
+    }
 }
 
 #[test]

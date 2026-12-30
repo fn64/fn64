@@ -688,14 +688,13 @@ fn draw_battery_save_card(
             ui.add_space(6.0);
         }
         let spacing = 6.0;
-        let btn_w = ((ui.available_width() - spacing * 2.0) / 3.0).max(62.0);
-        let action_btn = |ui: &mut Ui, label: &str, enabled: bool| {
-            let resp = ui.add_enabled(
-                enabled,
+        let btn_w = ((ui.available_width() - spacing) / 2.0).max(80.0);
+        let action_btn = |ui: &mut Ui, label: &str| {
+            let resp = ui.add(
                 egui::Button::new(
                     RichText::new(label)
                         .font(ui_medium(12.0))
-                        .color(if enabled { TEXT } else { TEXT_MUTED }),
+                        .color(TEXT),
                 )
                 .min_size(Vec2::new(btn_w, 30.0))
                 .fill(SURFACE_ELEVATED)
@@ -707,33 +706,26 @@ fn draw_battery_save_card(
         };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = spacing;
-            let reveal = action_btn(ui, "Reveal", true)
+            let reveal = action_btn(ui, "Reveal")
                 .on_hover_text("Open save files folder");
             zone.register_enabled(reveal.id, reveal.enabled());
             if reveal.clicked() {
                 commands.push(CouchCommand::ShowSaveFiles { id: None });
             }
 
-            let import_enabled = !snapshot.in_match;
-            let import = action_btn(ui, "Import", import_enabled).on_hover_text(
-                if import_enabled {
-                    "Import a battery save file (backs up existing save first)"
-                } else {
-                    "Locked during online matches"
-                },
-            );
-            zone.register_enabled(import.id, import.enabled());
-            if import.clicked() {
-                commands.push(CouchCommand::ImportBatterySave);
-            }
-
-            let export = action_btn(ui, "Export", true)
+            let export = action_btn(ui, "Export")
                 .on_hover_text("Export this game's battery save file");
             zone.register_enabled(export.id, export.enabled());
             if export.clicked() {
                 commands.push(CouchCommand::ExportBatterySave);
             }
         });
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Quit to Library or use fn64 saves import to import.")
+                .font(ui_regular(11.0))
+                .color(TEXT_MUTED),
+        );
     });
 }
 
