@@ -1002,6 +1002,29 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
     let mut bound_sampler1 =
         prepared_sampler1.map(|(sampler, parity)| (sampler.bind(tmem), parity));
     let samples_any_tile = bound_sampler.is_some() || bound_sampler1.is_some();
+    let fast_combiner = match combiner {
+        None => Some(None),
+        Some(TexrectCombiner::Prepared(prepared)) => Some(Some(prepared)),
+        Some(TexrectCombiner::PerPixelLod(_)) => None,
+    };
+    let fast_single_tile = samples_any_tile
+        && !draw.flipped_axes
+        && sampling == TexrectSampling::Fixed
+        && !copy_index8
+        && rank_one.is_none()
+        && bound_sampler.is_some()
+        && bound_sampler1.is_none()
+        && texel_convert[0].is_none()
+        && fast_combiner.is_some();
+    let wire_s_step = draw.wire_gradients.map(|(dsdx, _, copy_mode)| {
+        let shift = if copy_mode { 7u32 } else { 5u32 };
+        (
+            i64::from(draw.s_start),
+            i64::from(dsdx),
+            i64::from(dsdx) * i64::from(clipped.first_column + draw.origin_offset_x),
+            shift,
+        )
+    });
     // Each band starts at an arbitrary physical row. Align it to the
     // clipped field without rebasing the texture's T ramp or the byte slice.
     debug_assert!(matches!(clipped.row_step, 1 | 2));
@@ -1013,6 +1036,93 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
             .as_deref_mut()
             .map(|cov| &mut cov[band_row_idx * row_pixels..(band_row_idx + 1) * row_pixels]);
         let screen_y = draw.top() + row;
+        if let Some(prepared_combiner) = fast_combiner.filter(|_| fast_single_tile) {
+            let (sampler, parity) = bound_sampler
+                .as_mut()
+                .expect("fast_single_tile guarantees bound_sampler is Some");
+            let row_t = sampler.resolve_row_t(TextureCoordinateS10_5::from_raw(draw.t_at(row)));
+            let mut s_acc = wire_s_step.map_or(0, |(_, _, init, _)| init);
+            for column in clipped.first_column..clipped.column_limit {
+                let s_raw = match wire_s_step {
+                    Some((s_start, dsdx, _, shift)) => {
+                        let s = (s_start + (s_acc >> shift)) as i16;
+                        s_acc += dsdx;
+                        s
+                    }
+                    None => draw.s_at(column),
+                };
+                let sampled_rgba = sampler
+                    .sample_with_resolved_t(TextureCoordinateS10_5::from_raw(s_raw), row_t, *parity)
+                    .map_err(|source| TexrectExecutionError::Sample {
+                        column,
+                        row,
+                        source,
+                    })?;
+                let screen_x = draw.left() + column;
+                let rgba = match prepared_combiner {
+                    None => sampled_rgba,
+                    Some(combiner) => combiner.combine_rgba8_pair_with_noise(
+                        sampled_rgba,
+                        [0; 4],
+                        [0.0; 4],
+                        noise.map_or(0.0, |noise| noise.unit(screen_x, screen_y)),
+                    ),
+                };
+                let pixel_x = screen_x as usize;
+                let offset = pixel_x * bytes_per_pixel;
+                let global_pixel = (screen_y - depth_base_y) as usize * row_pixels + pixel_x;
+                if let Some(cov_row) = row_cov.as_deref_mut() {
+                    let mem_cov = Coverage::new(cov_row[pixel_x]);
+                    let eff_cov = prepared_terminal.pixel_coverage(Coverage::FULL, rgba[3]);
+                    if prepared_combiner.is_some() && aa_en && eff_cov.count() == 0 {
+                        continue;
+                    }
+                    if let Some(d) = depth.as_deref() {
+                        if !d.passes(global_pixel, eff_cov, mem_cov, im_rd) {
+                            continue;
+                        }
+                    }
+                    let outcome = prepared_terminal.execute_with_pixel_coverage(
+                        &mut row_slice[offset..offset + bytes_per_pixel],
+                        rgba,
+                        screen_x,
+                        screen_y,
+                        eff_cov,
+                        mem_cov,
+                        0,
+                    )?;
+                    cov_row[pixel_x] = outcome.destination.count();
+                    if outcome.commit_depth {
+                        if let Some(d) = depth.as_deref_mut() {
+                            d.commit(global_pixel);
+                        }
+                    }
+                } else {
+                    let eff_cov = prepared_terminal.pixel_coverage(Coverage::FULL, rgba[3]);
+                    if prepared_combiner.is_some() && aa_en && eff_cov.count() == 0 {
+                        continue;
+                    }
+                    if let Some(d) = depth.as_deref() {
+                        if !d.passes(global_pixel, eff_cov, Coverage::FULL, im_rd) {
+                            continue;
+                        }
+                    }
+                    let committed = prepared_terminal.execute_without_coverage_with_shade_alpha(
+                        &mut row_slice[offset..offset + bytes_per_pixel],
+                        rgba,
+                        screen_x,
+                        screen_y,
+                        0,
+                    )?;
+                    if committed {
+                        if let Some(d) = depth.as_deref_mut() {
+                            d.commit(global_pixel);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         for column in clipped.first_column..clipped.column_limit {
             let screen_x = draw.left() + column;
             let rgba = match combiner {

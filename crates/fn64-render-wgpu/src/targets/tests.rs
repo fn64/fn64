@@ -500,8 +500,8 @@ fn forged_completed_byte_format_binding_and_lengths_are_rejected() {
             0 => completion.device_bytes.key = other,
             1 => completion.device_bytes.generation = TargetGeneration(2),
             2 => completion.device_bytes.format = ColorTargetFormat::Rgba32,
-            3 => completion.device_bytes.bytes = vec![0; 15].into_boxed_slice(),
-            4 => completion.device_bytes.bytes = vec![0; 17].into_boxed_slice(),
+            3 => completion.device_bytes.bytes = Arc::new(vec![0; 15]),
+            4 => completion.device_bytes.bytes = Arc::new(vec![0; 17]),
             _ => unreachable!(),
         }
         let result = candidate.admit_completed_initialization(completion);
@@ -676,11 +676,12 @@ fn exhausted_generation_rejects_a_successor_candidate() {
                     key,
                     generation: TargetGeneration(u64::MAX),
                     format: ColorTargetFormat::Rgba16,
-                    bytes: vec![0; key.range().len() as usize].into_boxed_slice(),
+                    bytes: Arc::new(vec![0; key.range().len() as usize]),
                 },
                 coverage: ColorCoverageState::unknown(key.extent()),
             },
             rdram: ResidentRdram::Committed,
+            hidden_fully_published: false,
         }],
         retired_watermark: 0,
         transaction_pins: Vec::new(),
@@ -1113,4 +1114,138 @@ fn a_covered_depth_surface_is_dropped_without_its_pending_cells() {
     let at: Vec<_> = pending.iter().map(|(at, bytes)| (*at, bytes.len())).collect();
     assert_eq!(at, [(FIXTURE_START + 6, 2), (FIXTURE_START + 14, 2)]);
     assert!(registry.take_pending_depth(all).is_empty());
+}
+
+#[test]
+fn slice05b_prepare_publication_for_writes_handles_repeated_overlapping_empty_and_cow_registry_clones()
+{
+    let key_a = key_at(FIXTURE_START, 16, 8, ColorTargetFormat::Rgba16);
+    let make_write = |op: u32, start: u32, slice: &[u8]| {
+        let range = layout().range(start, start + slice.len() as u32).unwrap();
+        let access = fn64_render_ir::ResourceAccess::try_new(
+            fn64_render_ir::OperationId::new(op),
+            fn64_render_ir::AccessMode::Write,
+            fn64_render_ir::AccessPurpose::RenderTarget,
+            fn64_render_ir::ResourceRegion::Rdram {
+                resource: fn64_render_ir::RdramResource::ColorFramebuffer,
+                range,
+            },
+        )
+        .unwrap();
+        CompletedWrite::try_from_bytes(access, slice).unwrap()
+    };
+
+    let mut reg_opt = ColorTargetRegistry::try_new(layout(), 4).unwrap();
+    let mut reg_oracle = ColorTargetRegistry::try_new(layout(), 4).unwrap();
+
+    // Gen 1: full initial target.
+    let gen1_pixels = vec![Rgba8::new(0x10, 0x20, 0x30, 0xff); 16 * 8];
+    let cand1_opt = reg_opt.begin_candidate(key_a).unwrap();
+    let plan1 = cand1_opt.plan_rows(full_rectangle(key_a)).unwrap();
+    let comp1 = completed(&cand1_opt, plan1, &gen1_pixels);
+    let mut init1_opt = cand1_opt.admit_completed_initialization(comp1).unwrap();
+    let full_write = make_write(0, FIXTURE_START, init1_opt.device_bytes().device_bytes());
+    init1_opt.prevalidate_hidden_for_writes(&[full_write]).unwrap();
+    reg_opt
+        .prepare_publication_for_writes(init1_opt, &[full_write])
+        .unwrap()
+        .publish(Some(&[full_write]));
+
+    let cand1_oracle = reg_oracle.begin_candidate(key_a).unwrap();
+    let plan1_o = cand1_oracle.plan_rows(full_rectangle(key_a)).unwrap();
+    let comp1_o = completed(&cand1_oracle, plan1_o, &gen1_pixels);
+    let init1_oracle = cand1_oracle.admit_completed_initialization(comp1_o).unwrap();
+    reg_oracle
+        .prepare_publication(init1_oracle)
+        .unwrap()
+        .publish(Some(&[full_write]));
+    assert_eq!(reg_opt.hidden_coverage_ref(), reg_oracle.hidden_coverage_ref());
+
+    // CoW registry clone shares DeviceColorBytes and ColorCoverageState buffers.
+    let cloned = reg_opt.clone();
+    assert!(Arc::ptr_eq(
+        &reg_opt.residents()[0].try_device_bytes().unwrap().bytes,
+        &cloned.residents()[0].try_device_bytes().unwrap().bytes
+    ));
+    assert!(Arc::ptr_eq(
+        &reg_opt.residents()[0].try_coverage().unwrap().cells,
+        &cloned.residents()[0].try_coverage().unwrap().cells
+    ));
+    drop(cloned);
+
+    // Gen 2: successor with out-of-order and overlapping partial writes.
+    let mut gen2_pixels = gen1_pixels.clone();
+    for x in 2..10 {
+        gen2_pixels[16 + x] = Rgba8::new(0xf8, 0x00, 0x00, 0xff);
+    }
+    for x in 6..14 {
+        gen2_pixels[16 + x] = Rgba8::new(0x00, 0xf8, 0x00, 0xff);
+    }
+    gen2_pixels[5 * 16 + 3] = Rgba8::new(0x00, 0x00, 0xf8, 0xff);
+
+    let cand2_opt = reg_opt.begin_candidate(key_a).unwrap();
+    let plan2 = cand2_opt.plan_rows(full_rectangle(key_a)).unwrap();
+    let comp2 = completed(&cand2_opt, plan2, &gen2_pixels);
+    let mut init2_opt = cand2_opt.admit_completed_initialization(comp2).unwrap();
+    let buf2 = init2_opt.device_bytes().device_bytes().to_vec();
+    let writes2 = [
+        // Deliberately out-of-order + overlapping to exercise coalescing sort.
+        make_write(0, FIXTURE_START + (5 * 16 + 3) * 2, &buf2[(5 * 16 + 3) * 2..(5 * 16 + 4) * 2]),
+        make_write(1, FIXTURE_START + (16 + 6) * 2, &buf2[(16 + 6) * 2..(16 + 14) * 2]),
+        make_write(2, FIXTURE_START + (16 + 2) * 2, &buf2[(16 + 2) * 2..(16 + 10) * 2]),
+    ];
+    init2_opt.prevalidate_hidden_for_writes(&writes2).unwrap();
+    reg_opt
+        .prepare_publication_for_writes(init2_opt, &writes2)
+        .unwrap()
+        .publish(Some(&writes2));
+
+    let cand2_oracle = reg_oracle.begin_candidate(key_a).unwrap();
+    let plan2_o = cand2_oracle.plan_rows(full_rectangle(key_a)).unwrap();
+    let comp2_o = completed(&cand2_oracle, plan2_o, &gen2_pixels);
+    let init2_oracle = cand2_oracle.admit_completed_initialization(comp2_o).unwrap();
+    reg_oracle
+        .prepare_publication(init2_oracle)
+        .unwrap()
+        .publish(Some(&writes2));
+    assert_eq!(reg_opt.hidden_coverage_ref(), reg_oracle.hidden_coverage_ref());
+
+    // Gen 3: successor with empty writes preserves hidden_coverage Arc pointer.
+    let hidden_before_empty = reg_opt.hidden_coverage();
+    let cand3_opt = reg_opt.begin_candidate(key_a).unwrap();
+    let plan3 = cand3_opt.plan_rows(full_rectangle(key_a)).unwrap();
+    let comp3 = completed(&cand3_opt, plan3, &gen2_pixels);
+    let mut init3_opt = cand3_opt.admit_completed_initialization(comp3).unwrap();
+    init3_opt.prevalidate_hidden_for_writes(&[]).unwrap();
+    reg_opt
+        .prepare_publication_for_writes(init3_opt, &[])
+        .unwrap()
+        .publish(Some(&[]));
+    assert!(Arc::ptr_eq(&hidden_before_empty, &reg_opt.hidden_coverage()));
+
+    // Overlapping target B supersedes target A and publishes its full footprint.
+    let key_b = key_at(FIXTURE_START + 32, 8, 8, ColorTargetFormat::Rgba16);
+    let b_pixels = vec![Rgba8::new(0x80, 0x80, 0x80, 0xff); 8 * 8];
+    let cand_b_opt = reg_opt.begin_candidate(key_b).unwrap();
+    let plan_b = cand_b_opt.plan_rows(full_rectangle(key_b)).unwrap();
+    let comp_b = completed(&cand_b_opt, plan_b, &b_pixels);
+    let mut init_b_opt = cand_b_opt.admit_completed_initialization(comp_b).unwrap();
+    let write_b = make_write(0, FIXTURE_START + 32, init_b_opt.device_bytes().device_bytes());
+    init_b_opt.prevalidate_hidden_for_writes(&[write_b]).unwrap();
+    reg_opt
+        .prepare_publication_for_writes(init_b_opt, &[write_b])
+        .unwrap()
+        .publish(Some(&[write_b]));
+
+    let cand_b_oracle = reg_oracle.begin_candidate(key_b).unwrap();
+    let plan_b_o = cand_b_oracle.plan_rows(full_rectangle(key_b)).unwrap();
+    let comp_b_o = completed(&cand_b_oracle, plan_b_o, &b_pixels);
+    let init_b_oracle = cand_b_oracle.admit_completed_initialization(comp_b_o).unwrap();
+    reg_oracle
+        .prepare_publication(init_b_oracle)
+        .unwrap()
+        .publish(Some(&[write_b]));
+    assert_eq!(reg_opt.residents().len(), 1);
+    assert_eq!(reg_opt.residents()[0].key(), key_b);
+    assert_eq!(reg_opt.hidden_coverage_ref(), reg_oracle.hidden_coverage_ref());
 }

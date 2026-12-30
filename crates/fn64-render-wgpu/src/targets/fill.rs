@@ -573,12 +573,65 @@ pub(crate) fn execute_combined_fill_rectangle_with_depth(
     let prepared_terminal = PreparedFragmentTerminal::new(format, blend_state, stages);
     let aa_en = other_mode.antialias_enabled();
     let im_rd = other_mode.image_read_enabled();
+    let cells = coverage_state.cells_mut();
+    let stride_pixels = extent.width() as usize;
     // Color publication stops at the resident prefix. A separately backed
     // Z image can still receive fragments in the padded end of the row.
-    for y in (clipped.y0()..=clipped.y1()).step_by(clipped.row_step() as usize) {
-        for x in clipped.x0()..=clipped.x1() {
-            let rgba = match noise {
-                Some(noise) => combine_one_texel(
+    if noise.is_none() {
+        let eff_cov = prepared_terminal.pixel_coverage(crate::Coverage::FULL, constant_rgba[3]);
+        if aa_en && eff_cov.count() == 0 {
+            // Every pixel in the rectangle has zero effective coverage.
+        } else if depth.is_none()
+            && prepared_terminal.try_fill_rgba16_constant_rect(
+                &mut bytes,
+                cells,
+                stride_pixels,
+                clipped.x0(),
+                clipped.x1(),
+                clipped.y0(),
+                clipped.y1(),
+                clipped.row_step(),
+                constant_rgba,
+                eff_cov,
+            )
+        {
+            // Fast bit-exact constant RGBA16 fill handled the full rectangle.
+        } else {
+            for y in (clipped.y0()..=clipped.y1()).step_by(clipped.row_step() as usize) {
+                let row_base = y as usize * stride_pixels;
+                for x in clipped.x0()..=clipped.x1() {
+                    let pixel_index = row_base + x as usize;
+                    let offset = pixel_index * bytes_per_pixel;
+                    let mem_cov = crate::Coverage::new(cells[pixel_index]);
+                    if let Some(d) = depth.as_ref() {
+                        if !d.passes(pixel_index, eff_cov, mem_cov, im_rd) {
+                            continue;
+                        }
+                    }
+                    let outcome = prepared_terminal.execute_with_pixel_coverage(
+                        &mut bytes[offset..offset + bytes_per_pixel],
+                        constant_rgba,
+                        x,
+                        y,
+                        eff_cov,
+                        mem_cov,
+                        0,
+                    )?;
+                    cells[pixel_index] = outcome.destination.count();
+                    if outcome.commit_depth {
+                        if let Some(d) = depth.as_mut() {
+                            d.commit(pixel_index);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let noise = noise.expect("noise.is_some() in else branch");
+        for y in (clipped.y0()..=clipped.y1()).step_by(clipped.row_step() as usize) {
+            let row_base = y as usize * stride_pixels;
+            for x in clipped.x0()..=clipped.x1() {
+                let rgba = combine_one_texel(
                     shading.combine(),
                     crate::CombinerInputs {
                         noise: noise.unit(x, y),
@@ -586,35 +639,33 @@ pub(crate) fn execute_combined_fill_rectangle_with_depth(
                     },
                     [0; 4],
                     evaluation,
-                ),
-                None => constant_rgba,
-            };
-            let pixel_index = (y * extent.width() + x) as usize;
-            let offset = pixel_index * bytes_per_pixel;
-            let cells = coverage_state.cells_mut();
-            let mem_cov = crate::Coverage::new(cells[pixel_index]);
-            let eff_cov = prepared_terminal.pixel_coverage(crate::Coverage::FULL, rgba[3]);
-            if aa_en && eff_cov.count() == 0 {
-                continue;
-            }
-            if let Some(d) = depth.as_ref() {
-                if !d.passes(pixel_index, eff_cov, mem_cov, im_rd) {
+                );
+                let pixel_index = row_base + x as usize;
+                let offset = pixel_index * bytes_per_pixel;
+                let mem_cov = crate::Coverage::new(cells[pixel_index]);
+                let eff_cov = prepared_terminal.pixel_coverage(crate::Coverage::FULL, rgba[3]);
+                if aa_en && eff_cov.count() == 0 {
                     continue;
                 }
-            }
-            let outcome = prepared_terminal.execute_with_pixel_coverage(
-                &mut bytes[offset..offset + bytes_per_pixel],
-                rgba,
-                x,
-                y,
-                eff_cov,
-                mem_cov,
-                0,
-            )?;
-            cells[pixel_index] = outcome.destination.count();
-            if outcome.commit_depth {
-                if let Some(d) = depth.as_mut() {
-                    d.commit(pixel_index);
+                if let Some(d) = depth.as_ref() {
+                    if !d.passes(pixel_index, eff_cov, mem_cov, im_rd) {
+                        continue;
+                    }
+                }
+                let outcome = prepared_terminal.execute_with_pixel_coverage(
+                    &mut bytes[offset..offset + bytes_per_pixel],
+                    rgba,
+                    x,
+                    y,
+                    eff_cov,
+                    mem_cov,
+                    0,
+                )?;
+                cells[pixel_index] = outcome.destination.count();
+                if outcome.commit_depth {
+                    if let Some(d) = depth.as_mut() {
+                        d.commit(pixel_index);
+                    }
                 }
             }
         }

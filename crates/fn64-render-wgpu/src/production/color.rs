@@ -1527,7 +1527,7 @@ pub(super) fn stage_color_commands(
             let completed = completed.with_claimed_rectangle(
                 claimed.expect("a non-empty schedule claimed at least one rectangle"),
             );
-            let initialized = candidate.admit_completed_initialization(completed)?;
+            let mut initialized = candidate.admit_completed_initialization(completed)?;
             let (final_guest_writes, prepared_sparse_checkpoint) = if fused_sparse_checkpoint_enabled()
                 && collector
                     .ordered_cpu_color_batch
@@ -1538,10 +1538,9 @@ pub(super) fn stage_color_commands(
                     initialized.sparse_checkpoint_from_accesses(&declared)?;
                 (writes, Some(checkpoint))
             } else {
-                (
-                    fill_completed_writes(key, initialized.device_bytes(), &declared)?,
-                    None,
-                )
+                let writes = fill_completed_writes(key, initialized.device_bytes(), &declared)?;
+                initialized.prevalidate_hidden_for_writes(&writes)?;
+                (writes, None)
             };
             depth_workspace.sync_color_write(
                 key,
@@ -2448,13 +2447,11 @@ fn resolve_transaction_hidden_coverage<'a>(
         earlier.apply_hidden_coverage(&mut hidden);
     }
     for prior in prior_runs.targets {
-        if let Ok(publication) = crate::targets::HiddenCoveragePublication::try_new(
+        let _ = hidden.try_apply_direct(
             prior.key(),
             prior.device_bytes().device_bytes(),
             prior.coverage(),
-        ) {
-            publication.apply_ref(&mut hidden);
-        }
+        );
     }
     std::borrow::Cow::Owned(hidden)
 }
@@ -3176,8 +3173,9 @@ fn stage_prior_target_run(
     let completed = completed.with_claimed_rectangle(
         claimed.expect("a drawn prior run claimed at least one rectangle"),
     );
-    let initialized = candidate.admit_completed_initialization(completed)?;
+    let mut initialized = candidate.admit_completed_initialization(completed)?;
     let guest_writes = fill_completed_writes(key, initialized.device_bytes(), &declared)?;
+    initialized.prevalidate_hidden_for_writes(&guest_writes)?;
     *prior_batch = trial_batch;
     Ok(Some((initialized, guest_writes)))
 }
@@ -3892,9 +3890,10 @@ fn finish_gpu_rdp_schedule_outcome(
             declared,
             commit_token,
         } => {
-            let initialized = candidate.admit_completed_initialization(completed)?;
+            let mut initialized = candidate.admit_completed_initialization(completed)?;
             let final_guest_writes =
                 fill_completed_writes(key, initialized.device_bytes(), &declared)?;
+            initialized.prevalidate_hidden_for_writes(&final_guest_writes)?;
             depth_workspace.sync_color_write(
                 key,
                 initialized.device_bytes().device_bytes(),

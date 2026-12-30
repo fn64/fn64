@@ -1221,6 +1221,151 @@ impl PreparedFragmentTerminal {
         }
     }
 
+    /// Fast bit-exact constant-color RGBA16 rectangle fill when there is no
+    /// per-pixel noise or depth stage. Returns `true` when handled, `false`
+    /// to fall through to the general per-pixel path.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::targets) fn try_fill_rgba16_constant_rect(
+        &self,
+        bytes: &mut [u8],
+        cells: &mut [u8],
+        stride_pixels: usize,
+        x0: u32,
+        x1: u32,
+        y0: u32,
+        y1: u32,
+        row_step: u32,
+        combined: [u8; 4],
+        pixel_coverage: Coverage,
+    ) -> bool {
+        let FastRgba16ExactPath::OpaqueNoRead {
+            force_blend,
+            aa_en,
+            coverage_dest,
+            alpha_cvg_sel,
+            threshold,
+            rgb_dither,
+        } = self.fast_rgba16
+        else {
+            return false;
+        };
+        let p = pixel_coverage.count();
+        if aa_en && p == 0 {
+            return true;
+        }
+        if let Some(t) = threshold {
+            let cmp_alpha = if alpha_cvg_sel {
+                pixel_coverage.alpha()
+            } else {
+                combined[3]
+            };
+            if cmp_alpha < t {
+                return true;
+            }
+        }
+        let destination = match coverage_dest {
+            crate::state::CoverageDestination::Clamp if force_blend => Coverage::FULL,
+            crate::state::CoverageDestination::Clamp | crate::state::CoverageDestination::Wrap => {
+                if p == 0 {
+                    Coverage::FULL
+                } else {
+                    pixel_coverage
+                }
+            }
+            crate::state::CoverageDestination::Full | crate::state::CoverageDestination::Save => {
+                Coverage::FULL
+            }
+        };
+        let cov_bit = (destination.stored() >> 2) & 1;
+        let dst_cov = destination.count();
+        let x0_u = x0 as usize;
+        let x1_u = x1 as usize;
+        let row_pixels = x1_u - x0_u + 1;
+        let is_dither_invariant = matches!(
+            rgb_dither,
+            PreparedRgbDither::Disabled | PreparedRgbDither::NoiseFloor
+        ) || ((combined[0] & 7 == 0 || combined[0] >= 248)
+            && (combined[1] & 7 == 0 || combined[1] >= 248)
+            && (combined[2] & 7 == 0 || combined[2] >= 248));
+
+        if is_dither_invariant {
+            let packed = (u16::from(combined[0] >> 3) << 11)
+                | (u16::from(combined[1] >> 3) << 6)
+                | (u16::from(combined[2] >> 3) << 1)
+                | u16::from(cov_bit);
+            let pair = packed.to_be_bytes();
+            let quad = [
+                pair[0], pair[1], pair[0], pair[1], pair[0], pair[1], pair[0], pair[1],
+            ];
+            for y in (y0..=y1).step_by(row_step as usize) {
+                let row_start = y as usize * stride_pixels + x0_u;
+                #[cfg(debug_assertions)]
+                for px in 0..row_pixels {
+                    let idx = row_start + px;
+                    let mem_cov = Coverage::new(cells[idx]);
+                    let visible = if bytes[idx * 2 + 1] & 1 == 0 {
+                        Coverage::new(1)
+                    } else {
+                        Coverage::FULL
+                    };
+                    debug_assert_eq!(
+                        (visible.stored() >> 2) & 1,
+                        (mem_cov.stored() >> 2) & 1
+                    );
+                }
+                cells[row_start..row_start + row_pixels].fill(dst_cov);
+                let byte_row = &mut bytes[row_start * 2..(row_start + row_pixels) * 2];
+                let mut chunks = byte_row.chunks_exact_mut(8);
+                for chunk in &mut chunks {
+                    chunk.copy_from_slice(&quad);
+                }
+                for rem in chunks.into_remainder().chunks_exact_mut(2) {
+                    rem.copy_from_slice(&pair);
+                }
+            }
+        } else {
+            for y in (y0..=y1).step_by(row_step as usize) {
+                let row_start = y as usize * stride_pixels + x0_u;
+                #[cfg(debug_assertions)]
+                for px in 0..row_pixels {
+                    let idx = row_start + px;
+                    let mem_cov = Coverage::new(cells[idx]);
+                    let visible = if bytes[idx * 2 + 1] & 1 == 0 {
+                        Coverage::new(1)
+                    } else {
+                        Coverage::FULL
+                    };
+                    debug_assert_eq!(
+                        (visible.stored() >> 2) & 1,
+                        (mem_cov.stored() >> 2) & 1
+                    );
+                }
+                cells[row_start..row_start + row_pixels].fill(dst_cov);
+                // Ordered 4x4 RGB dither repeats every 4 columns along a row.
+                let mut pat = [0u8; 8];
+                for phase in 0..4u32 {
+                    let (r, g, b) =
+                        rgb_dither.apply_rgb(combined[0], combined[1], combined[2], x0 + phase, y);
+                    let packed = (u16::from(r >> 3) << 11)
+                        | (u16::from(g >> 3) << 6)
+                        | (u16::from(b >> 3) << 1)
+                        | u16::from(cov_bit);
+                    let pair = packed.to_be_bytes();
+                    pat[phase as usize * 2] = pair[0];
+                    pat[phase as usize * 2 + 1] = pair[1];
+                }
+                let byte_row = &mut bytes[row_start * 2..(row_start + row_pixels) * 2];
+                let mut chunks = byte_row.chunks_exact_mut(8);
+                for chunk in &mut chunks {
+                    chunk.copy_from_slice(&pat);
+                }
+                let rem = chunks.into_remainder();
+                rem.copy_from_slice(&pat[..rem.len()]);
+            }
+        }
+        true
+    }
+
     /// Accepts coverage after CVG_X_ALPHA, shared with the triangle depth test.
     #[inline]
     #[allow(clippy::too_many_arguments)]

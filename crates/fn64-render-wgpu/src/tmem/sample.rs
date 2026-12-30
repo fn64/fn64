@@ -33,8 +33,13 @@ const TILE_TO_TEXEL_FRACTION_SCALE: i64 = TEXEL_FRACTION_SCALE / 4;
 // 1024 -- so one u32 packs `column | row << 15 | parity << 30`, plus one so
 // the all-zero packing stays reserved as the empty sentinel. A texel above
 // the limit bypasses the cache instead of risking a tag collision.
-const PREPARED_TEXEL_CACHE_ROW_BITS: usize = 3;
-const PREPARED_TEXEL_CACHE_COLUMN_BITS: usize = 4;
+// Bilinear filtering touches two adjacent rows (`t0`, `t1`) across up to 64
+// columns of a TMEM tile. Using 2 row bits (4 rows) x 6 column bits (64
+// columns) = 256 entries (2 KiB) keeps the full previous `t1` row resident
+// across scanlines for 32- and 64-wide N64 textures instead of thrashing on
+// every 16th column.
+const PREPARED_TEXEL_CACHE_ROW_BITS: usize = 2;
+const PREPARED_TEXEL_CACHE_COLUMN_BITS: usize = 6;
 const PREPARED_TEXEL_CACHE_LEN: usize =
     1 << (PREPARED_TEXEL_CACHE_ROW_BITS + PREPARED_TEXEL_CACHE_COLUMN_BITS);
 const PREPARED_TEXEL_CACHE_ROW_MASK: u16 = (1 << PREPARED_TEXEL_CACHE_ROW_BITS) - 1;
@@ -59,7 +64,7 @@ fn prepared_texel_cache_tag(addressed: AddressedTmemTexel) -> Option<u32> {
     Some(packed + 1)
 }
 
-/// Cache slot for one addressed texel: 3 row bits x 4 column bits.
+/// Cache slot for one addressed texel: 2 row bits x 6 column bits.
 #[inline(always)]
 fn prepared_texel_cache_index(addressed: AddressedTmemTexel) -> usize {
     let row = usize::from(addressed.row() & PREPARED_TEXEL_CACHE_ROW_MASK);
@@ -718,6 +723,12 @@ impl PreparedTextureSampler {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ResolvedRowT {
+    Point(u16),
+    Filtered { t0: u16, t1: u16, tf: i32 },
+}
+
 pub(crate) struct BoundPreparedTextureSampler<'a, S: TmemByteSource + ?Sized> {
     s_axis: PreparedAxisAddress,
     t_axis: PreparedAxisAddress,
@@ -804,6 +815,164 @@ impl<S: TmemByteSource + ?Sized> BoundPreparedTextureSampler<'_, S> {
                 AddressedTmemTexel::new(s1, t0, parity),
                 AddressedTmemTexel::new(s1, t1, parity),
             ],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn resolve_row_t(&self, t: TextureCoordinateS10_5) -> ResolvedRowT {
+        if self.filter == TextureFilter::Point {
+            ResolvedRowT::Point(self.t_axis.resolve_point(t))
+        } else {
+            let resolved = self.t_axis.resolve(t);
+            ResolvedRowT::Filtered {
+                t0: resolved.taps[0],
+                t1: resolved.taps[1],
+                tf: i32::from(resolved.fraction),
+            }
+        }
+    }
+
+    /// Samples one texel along a constant-`T` scanline whose `T` axis was
+    /// already resolved once for the row via [`Self::resolve_row_t`].
+    /// Bit-identical to [`Self::sample`].
+    #[inline]
+    pub(crate) fn sample_with_resolved_t(
+        &mut self,
+        s_coord: TextureCoordinateS10_5,
+        row_t: ResolvedRowT,
+        parity: TmemFirstRowParity,
+    ) -> Result<[u8; 4], TextureSampleError> {
+        let parity_bit = match parity {
+            TmemFirstRowParity::Even => 0u32,
+            TmemFirstRowParity::Odd => 1u32 << 30,
+        };
+        match row_t {
+            ResolvedRowT::Point(t0) => {
+                let s0 = self.s_axis.resolve_point(s_coord);
+                self.read_coord(s0, t0, parity, parity_bit)
+                    .map_err(PointSampleError::from)
+                    .map_err(Into::into)
+            }
+            ResolvedRowT::Filtered { t0, t1, tf } => {
+                let s = self.s_axis.resolve(s_coord);
+                let [s0, s1] = s.taps;
+                let sf = i32::from(s.fraction);
+                if sf == 0 && tf == 0 {
+                    return self
+                        .read_coord(s0, t0, parity, parity_bit)
+                        .map_err(|source| TextureCellSampleError::Read {
+                            corner: TextureCellCorner::UpperLeft,
+                            source,
+                        })
+                        .map_err(Into::into);
+                }
+                if tf == 0 {
+                    const SCALE: i32 = TEXEL_FRACTION_SCALE as i32;
+                    let c00 = if SCALE - sf == 0 {
+                        [0; 4]
+                    } else {
+                        self.read_coord(s0, t0, parity, parity_bit)
+                            .map_err(|source| TextureCellSampleError::Read {
+                                corner: TextureCellCorner::UpperLeft,
+                                source,
+                            })?
+                    };
+                    let c10 = self
+                        .read_coord(s1, t0, parity, parity_bit)
+                        .map_err(|source| TextureCellSampleError::Read {
+                            corner: TextureCellCorner::UpperRight,
+                            source,
+                        })?;
+                    return Ok(filter_three_nearest_lower(c00, c10, [0; 4], sf, 0));
+                }
+                if self.filter == TextureFilter::Average
+                    && sf == TEXEL_FRACTION_HALF_SCALE as i32
+                    && tf == TEXEL_FRACTION_HALF_SCALE as i32
+                {
+                    let c00 = self
+                        .read_coord(s0, t0, parity, parity_bit)
+                        .map_err(|source| TextureCellSampleError::Read {
+                            corner: TextureCellCorner::UpperLeft,
+                            source,
+                        })?;
+                    let c01 = self
+                        .read_coord(s0, t1, parity, parity_bit)
+                        .map_err(|source| TextureCellSampleError::Read {
+                            corner: TextureCellCorner::LowerLeft,
+                            source,
+                        })?;
+                    let c10 = self
+                        .read_coord(s1, t0, parity, parity_bit)
+                        .map_err(|source| TextureCellSampleError::Read {
+                            corner: TextureCellCorner::UpperRight,
+                            source,
+                        })?;
+                    let c11 = self
+                        .read_coord(s1, t1, parity, parity_bit)
+                        .map_err(|source| TextureCellSampleError::Read {
+                            corner: TextureCellCorner::LowerRight,
+                            source,
+                        })?;
+                    return Ok(average_rgba_texture_cell([c00, c01, c10, c11]));
+                }
+                const SCALE: i32 = TEXEL_FRACTION_SCALE as i32;
+                if sf + tf <= SCALE {
+                    let c00 = if SCALE - sf - tf == 0 {
+                        [0; 4]
+                    } else {
+                        self.read_coord(s0, t0, parity, parity_bit)
+                            .map_err(|source| TextureCellSampleError::Read {
+                                corner: TextureCellCorner::UpperLeft,
+                                source,
+                            })?
+                    };
+                    let c10 = if sf == 0 {
+                        [0; 4]
+                    } else {
+                        self.read_coord(s1, t0, parity, parity_bit)
+                            .map_err(|source| TextureCellSampleError::Read {
+                                corner: TextureCellCorner::UpperRight,
+                                source,
+                            })?
+                    };
+                    let c01 = self
+                        .read_coord(s0, t1, parity, parity_bit)
+                        .map_err(|source| TextureCellSampleError::Read {
+                            corner: TextureCellCorner::LowerLeft,
+                            source,
+                        })?;
+                    Ok(filter_three_nearest_lower(c00, c10, c01, sf, tf))
+                } else {
+                    let c11 = if sf + tf - SCALE == 0 {
+                        [0; 4]
+                    } else {
+                        self.read_coord(s1, t1, parity, parity_bit)
+                            .map_err(|source| TextureCellSampleError::Read {
+                                corner: TextureCellCorner::LowerRight,
+                                source,
+                            })?
+                    };
+                    let c01 = if SCALE - sf == 0 {
+                        [0; 4]
+                    } else {
+                        self.read_coord(s0, t1, parity, parity_bit)
+                            .map_err(|source| TextureCellSampleError::Read {
+                                corner: TextureCellCorner::LowerLeft,
+                                source,
+                            })?
+                    };
+                    let c10 = if SCALE - tf == 0 {
+                        [0; 4]
+                    } else {
+                        self.read_coord(s1, t0, parity, parity_bit)
+                            .map_err(|source| TextureCellSampleError::Read {
+                                corner: TextureCellCorner::UpperRight,
+                                source,
+                            })?
+                    };
+                    Ok(filter_three_nearest_upper(c11, c01, c10, sf, tf))
+                }
+            }
         }
     }
 
@@ -1606,9 +1775,13 @@ mod tests {
             prepared_texel_cache_tag(parity).expect("in-range texel")
         );
 
-        // A genuine slot collision (column 16 folds onto the base slot) must
-        // carry a different tag: collision can only reread, never alias.
-        let colliding = AddressedTmemTexel::new(16, 0, TmemFirstRowParity::Even);
+        // A genuine slot collision (column 1 << COLUMN_BITS folds onto the base
+        // slot) must carry a different tag: collision can only reread, never alias.
+        let colliding = AddressedTmemTexel::new(
+            1 << PREPARED_TEXEL_CACHE_COLUMN_BITS,
+            0,
+            TmemFirstRowParity::Even,
+        );
         assert_eq!(
             prepared_texel_cache_index(base),
             prepared_texel_cache_index(colliding)
@@ -2524,6 +2697,86 @@ mod tests {
                     fast_avg, expected,
                     "prepared MID_TEXEL mismatch at ({sf}/32, {tf}/32)"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn slice05b_sample_with_resolved_t_matches_sample_across_filters_and_row_fractions() {
+        struct PatternSource {
+            base: PhysicalTmemState,
+            raw: [u8; 4096],
+        }
+        impl TmemByteSource for PatternSource {
+            fn snapshot(&self) -> TmemSnapshotIdentity {
+                self.base.snapshot()
+            }
+            fn valid_byte(&self, address: u16) -> Option<u8> {
+                Some(self.raw[usize::from(address)])
+            }
+        }
+        let mut raw = [0u8; 4096];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = ((i * 37 + 13) & 0xff) as u8;
+        }
+        let source = PatternSource {
+            base: PhysicalTmemState::try_new().unwrap(),
+            raw,
+        };
+        // 64-wide RGBA16 tile (16 words/row = 128 bytes/row, 32 rows = 4096 bytes)
+        // exercises the 4x64 (256-entry) texel cache across full scanlines.
+        let tile = TileDescriptor::from_wire(
+            ImageFormat::Rgba,
+            PixelSize::Bits16,
+            16,
+            TmemWordAddress::try_new(0).unwrap(),
+            0,
+            TileAddressMode::from_mirror_clamp(false, false),
+            6,
+            0,
+            TileAddressMode::from_mirror_clamp(false, false),
+            5,
+            0,
+        );
+        let size = TileSize::from_coordinates(
+            TileCoordinate::try_new(0).unwrap(),
+            TileCoordinate::try_new(0).unwrap(),
+            TileCoordinate::try_new(63 * 4).unwrap(),
+            TileCoordinate::try_new(31 * 4).unwrap(),
+        );
+        for filter in [
+            TextureFilter::Point,
+            TextureFilter::Bilinear,
+            TextureFilter::Average,
+        ] {
+            let prepared =
+                PreparedTextureSampler::try_new(tile, size, TextureLutMode::Disabled, filter)
+                    .unwrap();
+            let mut oracle = prepared.bind(&source);
+            let mut fast = prepared.bind(&source);
+            for parity in [TmemFirstRowParity::Even, TmemFirstRowParity::Odd] {
+                for t_raw in [0i16, 16, 24, 32, 48, 64, 95, 128] {
+                    let t_coord = TextureCoordinateS10_5::from_raw(t_raw);
+                    let row_t = fast.resolve_row_t(t_coord);
+                    for col in 0..64i16 {
+                        for frac in [0i16, 7, 16, 25] {
+                            let s_coord = TextureCoordinateS10_5::from_raw(col * 32 + frac);
+                            let req = PointSampleRequest::new(
+                                PointSampleCoordinates::new(s_coord, t_coord),
+                                parity,
+                            );
+                            let expected = oracle.sample(req).unwrap();
+                            let actual = fast
+                                .sample_with_resolved_t(s_coord, row_t, parity)
+                                .unwrap();
+                            assert_eq!(
+                                actual, expected,
+                                "mismatch filter={filter:?} parity={parity:?} s={} t={t_raw}",
+                                col * 32 + frac
+                            );
+                        }
+                    }
+                }
             }
         }
     }

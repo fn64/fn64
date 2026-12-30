@@ -13,9 +13,7 @@ use super::PresentedFieldDelivery;
 use crate::production::presentation_geometry::CommittedGeometry;
 use crate::targets::rdp_raster::gpu::GpuRdpRasterBackend;
 use crate::targets::rdp_raster::SurfaceGeneration;
-use crate::targets::{
-    ColorCoverageState, ColorTargetKey, HiddenCoveragePublication, RdramHiddenCoverage,
-};
+use crate::targets::{ColorCoverageState, ColorTargetKey, RdramHiddenCoverage};
 use crate::vi_scanout::gpu::GpuViScanoutPass;
 use crate::vi_scanout::pass::{
     CpuFramebufferSlice, GpuFramebufferHandle, PresentTarget, ViDeblurMode, ViFilterConfig,
@@ -255,11 +253,7 @@ impl CommittedViState {
                             &bytes,
                         );
                         if let Some(hidden) = hidden_opt.as_mut() {
-                            if let Ok(pub_cov) =
-                                HiddenCoveragePublication::try_new(key, &bytes, &coverage)
-                            {
-                                pub_cov.apply(hidden);
-                            }
+                            let _ = hidden.try_apply_direct(key, &bytes, &coverage);
                         }
                     }
                     CommittedDeferredSurface::HostPendingRdramSync {
@@ -271,13 +265,7 @@ impl CommittedViState {
                             logical_bytes,
                         );
                         if let Some(hidden) = hidden_opt.as_mut() {
-                            if let Ok(pub_cov) = HiddenCoveragePublication::try_new(
-                                key,
-                                logical_bytes,
-                                coverage,
-                            ) {
-                                pub_cov.apply(hidden);
-                            }
+                            let _ = hidden.try_apply_direct(key, logical_bytes, coverage);
                         }
                     }
                 }

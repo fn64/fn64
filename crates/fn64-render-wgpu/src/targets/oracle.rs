@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 #[cfg(test)]
 use super::CandidateColorTarget;
 use super::{ColorTargetFormat, ColorTargetKey, TargetError, TargetGeneration};
@@ -26,7 +28,7 @@ pub struct DeviceColorBytes {
     pub(super) key: ColorTargetKey,
     pub(super) generation: TargetGeneration,
     pub(super) format: ColorTargetFormat,
-    pub(super) bytes: Box<[u8]>,
+    pub(super) bytes: Arc<Vec<u8>>,
 }
 
 impl DeviceColorBytes {
@@ -47,7 +49,34 @@ impl DeviceColorBytes {
     }
 
     pub fn into_device_bytes(self) -> Box<[u8]> {
-        self.bytes
+        self.into_vec().into_boxed_slice()
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<u8> {
+        Arc::try_unwrap(self.bytes).unwrap_or_else(|arc| (*arc).clone())
+    }
+
+    pub(crate) fn take_vec(&mut self) -> Vec<u8> {
+        let arc = core::mem::replace(&mut self.bytes, Arc::new(Vec::new()));
+        Arc::try_unwrap(arc).unwrap_or_else(|arc| (*arc).clone())
+    }
+
+    pub(crate) fn clone_shared_bytes(&self) -> Arc<Vec<u8>> {
+        Arc::clone(&self.bytes)
+    }
+
+    pub(crate) fn from_vec_unchecked(
+        key: ColorTargetKey,
+        generation: TargetGeneration,
+        format: ColorTargetFormat,
+        bytes: Vec<u8>,
+    ) -> Self {
+        Self {
+            key,
+            generation,
+            format,
+            bytes: Arc::new(bytes),
+        }
     }
 
     /// Checks that the fill's patched device bytes cover the complete target.
@@ -75,7 +104,7 @@ impl DeviceColorBytes {
             key,
             generation,
             format,
-            bytes: bytes.into_boxed_slice(),
+            bytes: Arc::new(bytes),
         })
     }
 }
@@ -129,7 +158,7 @@ pub(crate) fn pack_device_pixels(
         key,
         generation: candidate.generation(),
         format,
-        bytes: bytes.into_boxed_slice(),
+        bytes: Arc::new(bytes),
     })
 }
 

@@ -792,6 +792,7 @@ impl CandidateColorTarget {
             rectangle: completed.rectangle,
             device_bytes: completed.device_bytes,
             coverage: completed.coverage,
+            prevalidated_hidden: PrevalidatedHiddenCoverage::Unchecked,
         })
     }
 }
@@ -859,10 +860,7 @@ impl CompletedColorTargetWrite {
     }
 
     pub(crate) fn into_task_accumulator(self) -> (Vec<u8>, ColorCoverageState) {
-        (
-            self.device_bytes.into_device_bytes().into_vec(),
-            self.coverage,
-        )
+        (self.device_bytes.into_vec(), self.coverage)
     }
 
     /// Widens this completion's claimed rectangle to `rectangle`, leaving
@@ -932,6 +930,16 @@ impl InitializedRegionProof {
     }
 }
 
+/// Hidden-coverage validation and written-span coalescing performed off the
+/// emulation-thread join timer (on the `fn64-rdp` worker) once an
+/// [`InitializedCandidateColorTarget`]'s bytes and coverage are immutable.
+#[derive(Debug, PartialEq, Eq)]
+enum PrevalidatedHiddenCoverage {
+    Unchecked,
+    FullValidated,
+    WrittenRangesValidated(Vec<(usize, usize)>),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct InitializedCandidateColorTarget {
     candidate: CandidateColorTarget,
@@ -946,6 +954,7 @@ pub struct InitializedCandidateColorTarget {
     rectangle: TargetRectangle,
     device_bytes: DeviceColorBytes,
     coverage: ColorCoverageState,
+    prevalidated_hidden: PrevalidatedHiddenCoverage,
 }
 
 /// A prevalidated, move-only resident publication which exclusively borrows
@@ -959,12 +968,35 @@ pub struct InitializedCandidateColorTarget {
 pub(crate) struct ResidentPublication<'registry> {
     registry: &'registry mut ColorTargetRegistry,
     initialized: InitializedCandidateColorTarget,
-    hidden: HiddenCoveragePublication,
+    /// `None` publishes the entire resident target into `RdramHiddenCoverage`;
+    /// `Some(ranges)` publishes only the coalesced target-relative byte spans
+    /// written by this successor generation (all untouched pixels were already
+    /// published by the resident predecessor).
+    hidden_ranges: Option<Vec<(usize, usize)>>,
 }
 
 impl<'registry> ResidentPublication<'registry> {
     pub(crate) fn publish(self, writes: Option<&[CompletedWrite]>) -> &'registry ResidentColorTarget {
         let key = self.initialized.candidate.key;
+        let rect = self.initialized.rectangle;
+        match self.hidden_ranges.as_deref() {
+            Some([]) => {}
+            Some(ranges) => {
+                Arc::make_mut(&mut self.registry.hidden_coverage).apply_validated_ranges(
+                    key,
+                    self.initialized.device_bytes.device_bytes(),
+                    &self.initialized.coverage,
+                    ranges,
+                );
+            }
+            None => {
+                Arc::make_mut(&mut self.registry.hidden_coverage).apply_validated_full(
+                    key,
+                    self.initialized.device_bytes.device_bytes(),
+                    &self.initialized.coverage,
+                );
+            }
+        }
         let next = ResidentColorTarget {
             key,
             generation: self.initialized.candidate.generation,
@@ -974,10 +1006,8 @@ impl<'registry> ResidentPublication<'registry> {
                 coverage: self.initialized.coverage,
             },
             rdram: ResidentRdram::Committed,
+            hidden_fully_published: true,
         };
-        let rect = self.initialized.rectangle;
-        self.hidden
-            .apply(Arc::make_mut(&mut self.registry.hidden_coverage));
         let index = self.registry.install_resident_index(next);
         if !self.registry.depth_buffers.surfaces.is_empty() {
             if let Some(device_bytes) = self.registry.residents[index].try_device_bytes() {
@@ -1039,6 +1069,7 @@ impl<'registry> DeferredGpuResidentPublication<'registry> {
                 surface_generation: self.deferred.surface_generation,
             },
             rdram: ResidentRdram::AheadOfRdram,
+            hidden_fully_published: false,
         };
         let index = self.registry.install_resident_index(next);
         self.registry.supersede_depth_with_deferred_color(key, writes);
@@ -1071,6 +1102,35 @@ impl InitializedCandidateColorTarget {
 
     pub(crate) const fn coverage(&self) -> &ColorCoverageState {
         &self.coverage
+    }
+
+    /// Prevalidates hidden coverage and (for successor candidates) coalesces
+    /// `writes` into disjoint target-relative byte spans on the worker thread
+    /// so `publish_raw_dpc` performs zero sorting or re-validation inside the
+    /// emulation-thread join timer.
+    pub(crate) fn prevalidate_hidden_for_writes(
+        &mut self,
+        writes: &[CompletedWrite],
+    ) -> Result<(), TargetError> {
+        let key = self.candidate.key;
+        if self.candidate.predecessor.is_some() {
+            let ranges = coalesce_target_write_ranges(key, writes)?;
+            RdramHiddenCoverage::validate_ranges(
+                key,
+                self.device_bytes.device_bytes(),
+                &self.coverage,
+                &ranges,
+            )?;
+            self.prevalidated_hidden = PrevalidatedHiddenCoverage::WrittenRangesValidated(ranges);
+        } else {
+            RdramHiddenCoverage::validate_full(
+                key,
+                self.device_bytes.device_bytes(),
+                &self.coverage,
+            )?;
+            self.prevalidated_hidden = PrevalidatedHiddenCoverage::FullValidated;
+        }
+        Ok(())
     }
 
     /// Captures exactly the journal-declared byte payloads of this completed
@@ -1153,7 +1213,7 @@ impl InitializedCandidateColorTarget {
             hidden,
             first_generation_base: self.candidate.predecessor.is_none().then(|| {
                 (
-                    Box::<[u8]>::from(self.device_bytes.device_bytes()),
+                    self.device_bytes.clone_shared_bytes(),
                     self.coverage.clone(),
                 )
             }),
@@ -1161,10 +1221,7 @@ impl InitializedCandidateColorTarget {
     }
 
     pub(crate) fn into_task_accumulator(self) -> (Vec<u8>, ColorCoverageState) {
-        (
-            self.device_bytes.into_device_bytes().into_vec(),
-            self.coverage,
-        )
+        (self.device_bytes.into_vec(), self.coverage)
     }
 }
 
@@ -1185,6 +1242,81 @@ fn sparse_byte_offset(write: CompletedWrite, base: u32) -> usize {
     (color_range(&write).start().get() - base) as usize
 }
 
+/// Coalesces journal-declared RDRAM write ranges for `key` into sorted,
+/// disjoint, non-empty target-relative byte spans `(start, end)`.
+///
+/// Adjacent and overlapping writes (such as contiguous rectangle rows or
+/// overlapping triangle scanlines) merge on the fly when already ordered,
+/// avoiding redundant validation and page writes in `RdramHiddenCoverage`.
+fn coalesce_target_write_ranges(
+    key: ColorTargetKey,
+    writes: &[CompletedWrite],
+) -> Result<Vec<(usize, usize)>, TargetError> {
+    if writes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let base = key.address().get();
+    let target_end = key.range().end();
+    let bpp = key.format().bytes_per_pixel() as usize;
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(writes.len().min(64));
+    let mut sorted = true;
+    for write in writes {
+        let ResourceRegion::Rdram { range, .. } = write.access().region() else {
+            return Err(TargetError::HiddenCoverageFragmentOutsideTarget {
+                key,
+                start: 0,
+                len: 0,
+            });
+        };
+        if range.start().get() < base || range.end() > target_end {
+            return Err(TargetError::HiddenCoverageFragmentOutsideTarget {
+                key,
+                start: range.start().get().saturating_sub(base) as usize,
+                len: range.len() as usize,
+            });
+        }
+        let start = (range.start().get() - base) as usize;
+        let len = range.len() as usize;
+        if len == 0 {
+            continue;
+        }
+        if !start.is_multiple_of(bpp) || !len.is_multiple_of(bpp) {
+            return Err(TargetError::HiddenCoverageFragmentOutsideTarget { key, start, len });
+        }
+        let end = start + len;
+        if let Some(last) = ranges.last_mut() {
+            if start >= last.0 {
+                if start <= last.1 {
+                    if end > last.1 {
+                        last.1 = end;
+                    }
+                    continue;
+                }
+            } else {
+                sorted = false;
+            }
+        }
+        ranges.push((start, end));
+    }
+    if !sorted && ranges.len() > 1 {
+        ranges.sort_unstable_by_key(|&(start, _)| start);
+        let mut write_idx = 0;
+        for read_idx in 1..ranges.len() {
+            let (start, end) = ranges[read_idx];
+            if start <= ranges[write_idx].1 {
+                if end > ranges[write_idx].1 {
+                    ranges[write_idx].1 = end;
+                }
+            } else {
+                write_idx += 1;
+                ranges[write_idx] = (start, end);
+            }
+        }
+        ranges.truncate(write_idx + 1);
+    }
+    Ok(ranges)
+}
+
 /// Journal-bound publication authority for one task-private color
 /// generation. It owns only the byte runs the packet declared, never the
 /// full target image used to execute the next packet.
@@ -1200,7 +1332,7 @@ pub(crate) struct SparseInitializedColorCheckpoint {
     /// The complete executed image of a generation with no resident
     /// predecessor. Without it the registry would have to invent every byte
     /// outside the patches.
-    first_generation_base: Option<(Box<[u8]>, ColorCoverageState)>,
+    first_generation_base: Option<(Arc<Vec<u8>>, ColorCoverageState)>,
 }
 
 impl SparseInitializedColorCheckpoint {
@@ -1395,6 +1527,7 @@ pub struct ResidentColorTarget {
     initialized: InitializedRegionProof,
     storage: ResidentColorStorage,
     rdram: ResidentRdram,
+    hidden_fully_published: bool,
 }
 
 impl ResidentColorTarget {
@@ -2892,6 +3025,7 @@ impl ColorTargetRegistry {
                 coverage: initialized.coverage.clone(),
             },
             rdram: ResidentRdram::Committed,
+            hidden_fully_published: false,
         };
         let index = self.install_resident_index(next);
         if !self.depth_buffers.surfaces.is_empty() {
@@ -2929,6 +3063,7 @@ impl ColorTargetRegistry {
                 surface_generation: deferred.surface_generation,
             },
             rdram: ResidentRdram::AheadOfRdram,
+            hidden_fully_published: false,
         };
         let index = self.install_resident_index(next);
         self.supersede_depth_with_deferred_color(key, writes);
@@ -2967,6 +3102,7 @@ impl ColorTargetRegistry {
                 coverage: initialized.coverage,
             },
             rdram: ResidentRdram::Committed,
+            hidden_fully_published: false,
         };
         Ok(PreparedOwnedTaskShadowInstall {
             expected_resident: actual,
@@ -3014,15 +3150,13 @@ impl ColorTargetRegistry {
             .iter()
             .position(|resident| resident.key == key);
 
+        let prior_hidden_full = index.is_some_and(|i| self.residents[i].hidden_fully_published);
         let (mut bytes, mut coverage) = match index {
             Some(index) => match &mut self.residents[index].storage {
                 ResidentColorStorage::HostMaterialized {
                     device_bytes,
                     coverage,
-                } => (
-                    core::mem::take(&mut device_bytes.bytes).into_vec(),
-                    coverage.take_plane(),
-                ),
+                } => (device_bytes.take_vec(), coverage.take_plane()),
                 ResidentColorStorage::GpuResidentDeferred { .. } => panic!(
                     "commit_sparse_checkpoint requires a host-materialized predecessor for {key:?}"
                 ),
@@ -3036,7 +3170,12 @@ impl ColorTargetRegistry {
                         ColorCoverageState::unknown(key.extent()),
                     )
                 },
-                |(bytes, coverage)| (bytes.into_vec(), coverage),
+                |(bytes, coverage)| {
+                    (
+                        Arc::try_unwrap(bytes).unwrap_or_else(|arc| (*arc).clone()),
+                        coverage,
+                    )
+                },
             ),
         };
         let base = key.address().get();
@@ -3059,15 +3198,16 @@ impl ColorTargetRegistry {
             generation: checkpoint.generation,
             initialized: checkpoint.proof,
             storage: ResidentColorStorage::HostMaterialized {
-                device_bytes: DeviceColorBytes {
+                device_bytes: DeviceColorBytes::from_vec_unchecked(
                     key,
-                    generation: checkpoint.generation,
-                    format: key.format(),
-                    bytes: bytes.into_boxed_slice(),
-                },
+                    checkpoint.generation,
+                    key.format(),
+                    bytes,
+                ),
                 coverage,
             },
             rdram: ResidentRdram::Committed,
+            hidden_fully_published: prior_hidden_full,
         };
         let installed = self.install_resident_index(next);
         if !self.depth_buffers.surfaces.is_empty() {
@@ -3088,7 +3228,7 @@ impl ColorTargetRegistry {
         &mut self,
         initialized: InitializedCandidateColorTarget,
     ) -> Result<ResidentPublication<'_>, TargetError> {
-        let hidden = HiddenCoveragePublication::try_new(
+        RdramHiddenCoverage::validate_full(
             initialized.key(),
             initialized.device_bytes().device_bytes(),
             &initialized.coverage,
@@ -3101,7 +3241,71 @@ impl ColorTargetRegistry {
         Ok(ResidentPublication {
             registry: self,
             initialized,
-            hidden,
+            hidden_ranges: None,
+        })
+    }
+
+    /// Prevalidates publication for a member whose exact journal-declared
+    /// `writes` are known. When this generation chains directly from a
+    /// host-materialized predecessor whose full footprint is already published
+    /// in `RdramHiddenCoverage`, only the coalesced written byte spans are
+    /// validated and updated on commit (untouched pixels are bit-identical to
+    /// the resident predecessor). First generations or successors of
+    /// sparse-only residents validate and publish the full target.
+    pub(crate) fn prepare_publication_for_writes(
+        &mut self,
+        mut initialized: InitializedCandidateColorTarget,
+        writes: &[CompletedWrite],
+    ) -> Result<ResidentPublication<'_>, TargetError> {
+        let key = initialized.candidate.key;
+        self.validate_install(
+            key,
+            initialized.candidate.generation,
+            initialized.candidate.predecessor,
+        )?;
+        let can_use_written_spans = initialized.candidate.predecessor.is_some()
+            && self.residents.iter().any(|resident| {
+                resident.key == key
+                    && resident.hidden_fully_published
+                    && resident.try_device_bytes().is_some()
+            });
+        let prevalidated = core::mem::replace(
+            &mut initialized.prevalidated_hidden,
+            PrevalidatedHiddenCoverage::Unchecked,
+        );
+        let hidden_ranges = if can_use_written_spans {
+            match prevalidated {
+                PrevalidatedHiddenCoverage::WrittenRangesValidated(ranges) => Some(ranges),
+                PrevalidatedHiddenCoverage::FullValidated
+                | PrevalidatedHiddenCoverage::Unchecked => {
+                    let ranges = coalesce_target_write_ranges(key, writes)?;
+                    RdramHiddenCoverage::validate_ranges(
+                        key,
+                        initialized.device_bytes().device_bytes(),
+                        &initialized.coverage,
+                        &ranges,
+                    )?;
+                    Some(ranges)
+                }
+            }
+        } else {
+            match prevalidated {
+                PrevalidatedHiddenCoverage::FullValidated => {}
+                PrevalidatedHiddenCoverage::WrittenRangesValidated(_)
+                | PrevalidatedHiddenCoverage::Unchecked => {
+                    RdramHiddenCoverage::validate_full(
+                        key,
+                        initialized.device_bytes().device_bytes(),
+                        &initialized.coverage,
+                    )?;
+                }
+            }
+            None
+        };
+        Ok(ResidentPublication {
+            registry: self,
+            initialized,
+            hidden_ranges,
         })
     }
 
@@ -3158,9 +3362,12 @@ impl ColorTargetRegistry {
         }
         let generation = self.residents[index].generation;
         let device_bytes = DeviceColorBytes::new_for_fill(key, generation, key.format(), bytes)?;
-        let hidden =
-            HiddenCoveragePublication::try_new(key, device_bytes.device_bytes(), &coverage)?;
-        hidden.apply(Arc::make_mut(&mut self.hidden_coverage));
+        RdramHiddenCoverage::validate_full(key, device_bytes.device_bytes(), &coverage)?;
+        Arc::make_mut(&mut self.hidden_coverage).apply_validated_full(
+            key,
+            device_bytes.device_bytes(),
+            &coverage,
+        );
         if !self.depth_buffers.surfaces.is_empty() {
             Arc::make_mut(&mut self.depth_buffers)
                 .resolve_deferred_color(key, device_bytes.device_bytes());
@@ -3169,6 +3376,7 @@ impl ColorTargetRegistry {
             device_bytes,
             coverage,
         };
+        self.residents[index].hidden_fully_published = true;
         Ok(DeferredMaterializeOutcome::Materialized)
     }
 

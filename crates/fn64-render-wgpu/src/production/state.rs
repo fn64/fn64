@@ -826,10 +826,10 @@ pub(super) fn validate_compute_probe_output(
 /// the least recently installed resident that is committed to RDRAM and not
 /// pinned by the current transaction (`ColorTargetRegistry`). A transaction
 /// whose own targets hold every resident installs past this count instead:
-/// its targets never overlap, so installed RDRAM bounds them. Every task
-/// batch deep-clones the registry (`task_compute_census`
-/// `registry_clone_bytes`), so a larger count costs a larger copy per batch;
-/// 20 control ROMs never held more than 4 residents.
+/// its targets never overlap, so installed RDRAM bounds them. Resident color
+/// and coverage buffers are `Arc`-backed copy-on-write, so cloning the
+/// registry per task copies only metadata handles; 20 control ROMs never held
+/// more than 4 residents.
 pub(super) const COLOR_TARGET_REGISTRY_CAPACITY: usize = 6;
 
 /// A later member may consume GPU writes while only the task's private
@@ -956,22 +956,18 @@ impl PendingFillPublication {
             return;
         }
         for prior in &self.prior_targets {
-            if let Ok(publication) = crate::targets::HiddenCoveragePublication::try_new(
+            let _ = hidden.try_apply_direct(
                 prior.key(),
                 prior.device_bytes().device_bytes(),
                 prior.coverage(),
-            ) {
-                publication.apply_ref(hidden);
-            }
+            );
         }
         if let PendingColorPublication::Full(full) = &self.color {
-            if let Ok(publication) = crate::targets::HiddenCoveragePublication::try_new(
+            let _ = hidden.try_apply_direct(
                 full.key(),
                 full.device_bytes().device_bytes(),
                 full.coverage(),
-            ) {
-                publication.apply_ref(hidden);
-            }
+            );
         }
     }
 }
@@ -3621,21 +3617,10 @@ impl RawDpcBackend for WgpuBackend {
             "task-batch execution requires no unpublished color completion"
         );
 
-        let registry_clone_bytes = self
-            .color_targets
-            .as_ref()
-            .map(|registry| {
-                registry
-                    .residents()
-                    .iter()
-                    .map(|resident| {
-                        resident
-                            .try_device_bytes()
-                            .map_or(0, |bytes| bytes.device_bytes().len())
-                    })
-                    .sum()
-            })
-            .unwrap_or(0);
+        // Resident bytes and coverage are `Arc`-backed copy-on-write, so
+        // cloning the registry for task-private execution copies 0 framebuffer
+        // payload bytes.
+        let registry_clone_bytes = 0;
         let mut private_color_targets =
             task_compute_census::timed_registry_clone(registry_clone_bytes, || {
                 self.color_targets.clone()
@@ -3819,16 +3804,7 @@ impl RawDpcBackend for WgpuBackend {
                     // checkpoint images through `ExactCheckpointImages`; the
                     // private shadow has no remaining reader.
                     if retry_as_cpu.is_some() || members.peek().is_some() {
-                        let shadow_byte_count = completed_segment
-                            .last()
-                            .expect("a completed compute segment is nonempty")
-                            .pending
-                            .color
-                            .full()
-                            .device_bytes()
-                            .device_bytes()
-                            .len();
-                        task_compute_census::timed_shadow_clone(shadow_byte_count, || {
+                        task_compute_census::timed_shadow_clone(0, || {
                             private_color_targets
                                 .as_mut()
                                 .expect("a staged color completion built the private registry")
@@ -3993,8 +3969,7 @@ impl RawDpcBackend for WgpuBackend {
                             for (index, prior) in pending.prior_targets.iter().enumerate() {
                                 let (own, rest) = writes.split_at(pending.prior_target_write_counts[index]);
                                 writes = rest;
-                                let prior_bytes = prior.device_bytes().device_bytes().len();
-                                task_compute_census::timed_shadow_clone(prior_bytes, || {
+                                task_compute_census::timed_shadow_clone(0, || {
                                     shadow_registry.commit_task_shadow_segment(
                                         CompletedTaskColorSegment::new(prior),
                                         own.iter().copied(),
@@ -4008,8 +3983,7 @@ impl RawDpcBackend for WgpuBackend {
                             }
                             match &pending.color {
                                 PendingColorPublication::Full(full) => {
-                                    let byte_count = full.device_bytes().device_bytes().len();
-                                    task_compute_census::timed_shadow_clone(byte_count, || {
+                                    task_compute_census::timed_shadow_clone(0, || {
                                         shadow_registry.commit_task_shadow_segment(
                                             CompletedTaskColorSegment::new(full),
                                             writes.iter().copied(),
@@ -4622,7 +4596,7 @@ impl RawDpcBackend for WgpuBackend {
                 let (own, rest) = writes.split_at(pending.prior_target_write_counts[index]);
                 writes = rest;
                 registry
-                    .prepare_publication(prior)
+                    .prepare_publication_for_writes(prior, own)
                     .unwrap_or_else(|error| {
                         panic!("prior color-target publication rejected after guest commit: {error}")
                     })
@@ -4632,7 +4606,7 @@ impl RawDpcBackend for WgpuBackend {
                 PendingColorPublication::Full(initialized) => {
                     let gen = initialized.generation();
                     registry
-                        .prepare_publication(initialized)
+                        .prepare_publication_for_writes(initialized, writes)
                         .unwrap_or_else(|error| {
                             panic!("color-target publication rejected after guest commit: {error}")
                         })

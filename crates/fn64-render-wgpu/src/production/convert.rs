@@ -1148,34 +1148,36 @@ pub(super) fn fill_completed_writes(
 ) -> Result<Vec<CompletedWrite>, WgpuRawDpcExecutionError> {
     let base = key.address().get();
     let buffer = device_bytes.device_bytes();
-    accesses
-        .iter()
-        .map(|access| {
-            let range = match access.region() {
-                fn64_render_ir::ResourceRegion::Rdram { range, .. } => range,
-                _ => {
-                    return Err(WgpuRawDpcExecutionError::FillAccessRegionKind {
-                        access_index: access.operation().get(),
-                    })
-                }
-            };
-            // Physical -> buffer-relative. The access range is a subrange of
-            // the target's own range by construction (both derive from the
-            // same `SetColorImage` address/width), but that is re-checked
-            // here rather than assumed.
-            let start = range.start().get().checked_sub(base).ok_or(
-                WgpuRawDpcExecutionError::FillAccessOutsideTarget {
+    let mut out = Vec::with_capacity(accesses.len());
+    for access in accesses {
+        let range = match access.region() {
+            fn64_render_ir::ResourceRegion::Rdram { range, .. } => range,
+            _ => {
+                return Err(WgpuRawDpcExecutionError::FillAccessRegionKind {
                     access_index: access.operation().get(),
-                },
-            )? as usize;
-            let len = range.len() as usize;
-            let slice = start
-                .checked_add(len)
-                .and_then(|end| buffer.get(start..end))
-                .ok_or(WgpuRawDpcExecutionError::FillAccessOutsideTarget {
-                    access_index: access.operation().get(),
-                })?;
-            CompletedWrite::try_from_bytes(*access, slice).map_err(WgpuRawDpcExecutionError::Effect)
-        })
-        .collect()
+                })
+            }
+        };
+        // Physical -> buffer-relative. The access range is a subrange of
+        // the target's own range by construction (both derive from the
+        // same `SetColorImage` address/width), but that is re-checked
+        // here rather than assumed.
+        let start = range.start().get().checked_sub(base).ok_or(
+            WgpuRawDpcExecutionError::FillAccessOutsideTarget {
+                access_index: access.operation().get(),
+            },
+        )? as usize;
+        let len = range.len() as usize;
+        let slice = start
+            .checked_add(len)
+            .and_then(|end| buffer.get(start..end))
+            .ok_or(WgpuRawDpcExecutionError::FillAccessOutsideTarget {
+                access_index: access.operation().get(),
+            })?;
+        out.push(
+            CompletedWrite::try_from_bytes(*access, slice)
+                .map_err(WgpuRawDpcExecutionError::Effect)?,
+        );
+    }
+    Ok(out)
 }

@@ -56,7 +56,7 @@ mod tests {
             key,
             bytes,
             ColorCoverageState {
-                cells: cells.into_boxed_slice(),
+                cells: Arc::new(cells),
                 unknown_cells: 0,
             },
         )
@@ -92,7 +92,7 @@ mod tests {
         let target_key = key(0x1ffe, 3, 1, ColorTargetFormat::Rgba16);
         let initial_bytes = [0x12, 0x35, 0x22, 0x22, 0x32, 0x30];
         let initial = ColorCoverageState {
-            cells: vec![8, 4, 2].into_boxed_slice(),
+            cells: Arc::new(vec![8, 4, 2]),
             unknown_cells: 0,
         };
         let mut hidden = RdramHiddenCoverage::new(layout());
@@ -283,7 +283,7 @@ mod tests {
         let key = key(0x4000, 1, 1, ColorTargetFormat::Rgba32);
         let bytes = [0xab, 0xcd, 0xef, 0x01];
         let coverage = ColorCoverageState {
-            cells: vec![8].into_boxed_slice(),
+            cells: Arc::new(vec![8]),
             unknown_cells: 0,
         };
         HiddenCoveragePublication::try_new(key, &bytes, &coverage)
@@ -306,6 +306,124 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn slice05b_direct_full_and_ranges_match_publication_oracle_across_formats_and_partial_coverage()
+    {
+        // RGBA16 multi-page target with mixed known and unknown cells.
+        let (rgba16_key, bytes, mut partial) = rgba16_fixture(0x1000, 128, 64);
+        // Mark alternating spans unknown so partial-unknown paths execute.
+        {
+            let cells = Arc::make_mut(&mut partial.cells);
+            for idx in (0..cells.len()).step_by(7) {
+                cells[idx] = 0;
+                partial.unknown_cells += 1;
+            }
+        }
+        let mut oracle_full = RdramHiddenCoverage::new(layout());
+        HiddenCoveragePublication::try_new(rgba16_key, &bytes, &partial)
+            .unwrap()
+            .apply(&mut oracle_full);
+        let mut direct_full = RdramHiddenCoverage::new(layout());
+        direct_full
+            .try_apply_direct(rgba16_key, &bytes, &partial)
+            .unwrap();
+        assert_eq!(direct_full, oracle_full);
+
+        // Partial ranges matching try_from_fragments across page boundaries.
+        let spans = [(0usize, 120usize), (4090 * 2, 4120 * 2), (8000 * 2, 8192 * 2)];
+        let mut oracle_ranges = RdramHiddenCoverage::new(layout());
+        HiddenCoveragePublication::try_from_fragments(
+            rgba16_key,
+            spans.iter().map(|&(s, e)| (s, &bytes[s..e], &partial.cells()[s / 2..e / 2])),
+        )
+        .unwrap()
+        .apply(&mut oracle_ranges);
+        let mut direct_ranges = RdramHiddenCoverage::new(layout());
+        RdramHiddenCoverage::validate_ranges(rgba16_key, &bytes, &partial, &spans).unwrap();
+        direct_ranges.apply_validated_ranges(rgba16_key, &bytes, &partial, &spans);
+        assert_eq!(direct_ranges, oracle_ranges);
+
+        // Loud rejection on invalid coverage count (> 8) and visible bit mismatch.
+        let mut bad_count = partial.clone();
+        Arc::make_mut(&mut bad_count.cells)[5] = 9;
+        assert!(matches!(
+            RdramHiddenCoverage::validate_ranges(rgba16_key, &bytes, &bad_count, &[(0, 20)]),
+            Err(TargetError::HiddenCoverageCountInvalid { index: 5, count: 9, .. })
+        ));
+        let mut bad_bytes = bytes.clone();
+        bad_bytes[3] ^= 1; // Flip visible bit 0 on pixel 1 (known count != 0)
+        assert!(matches!(
+            RdramHiddenCoverage::validate_ranges(rgba16_key, &bad_bytes, &partial, &[(0, 20)]),
+            Err(TargetError::HiddenCoverageVisibleBitMismatch { index: 1, .. })
+        ));
+
+        // RGBA32 visible refresh preserves hidden bits and ignores absent slots.
+        let rgba32_key = key(0x1000, 4, 1, ColorTargetFormat::Rgba32);
+        let rgba32_bytes = [0xaa, 0xbb, 0xcc, 0xdd].repeat(4);
+        let rgba32_cov = ColorCoverageState::unknown(rgba32_key.extent());
+        let mut oracle_32 = oracle_full.clone();
+        HiddenCoveragePublication::try_new(rgba32_key, &rgba32_bytes, &rgba32_cov)
+            .unwrap()
+            .apply(&mut oracle_32);
+        let mut direct_32 = direct_full.clone();
+        direct_32
+            .try_apply_direct(rgba32_key, &rgba32_bytes, &rgba32_cov)
+            .unwrap();
+        assert_eq!(direct_32, oracle_32);
+
+        // Index8 odd base + partial range preserves hidden bits and untouched lanes.
+        let idx_key = key(0x1001, 6, 1, ColorTargetFormat::Index8);
+        let idx_bytes = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+        let idx_cov = ColorCoverageState::unknown(idx_key.extent());
+        let mut oracle_idx = oracle_full.clone();
+        HiddenCoveragePublication::try_from_fragments(idx_key, [(1, &idx_bytes[1..5], &idx_cov.cells()[1..5])])
+            .unwrap()
+            .apply(&mut oracle_idx);
+        let mut direct_idx = direct_full.clone();
+        RdramHiddenCoverage::validate_ranges(idx_key, &idx_bytes, &idx_cov, &[(1, 5)]).unwrap();
+        direct_idx.apply_validated_ranges(idx_key, &idx_bytes, &idx_cov, &[(1, 5)]);
+        assert_eq!(direct_idx, oracle_idx);
+    }
+
+    #[test]
+    fn slice05b_unchanged_large_span_preserves_cow_page_arc_pointer_and_empty_skips_alloc() {
+        let (target_key, bytes, coverage) = rgba16_fixture(0x2000, 64, 64);
+        let mut hidden = RdramHiddenCoverage::new(layout());
+        hidden.try_apply_direct(target_key, &bytes, &coverage).unwrap();
+        let snapshot = hidden.clone();
+        let page_before = Arc::clone(hidden.pages[1].as_ref().unwrap());
+
+        // Re-applying identical full target preserves Arc page identity (0 CoW copy).
+        hidden.try_apply_direct(target_key, &bytes, &coverage).unwrap();
+        assert!(Arc::ptr_eq(&page_before, hidden.pages[1].as_ref().unwrap()));
+
+        // Applying an empty range list is a pure no-op.
+        hidden.apply_validated_ranges(target_key, &bytes, &coverage, &[]);
+        assert!(Arc::ptr_eq(&page_before, hidden.pages[1].as_ref().unwrap()));
+
+        // All-unknown target allocates zero pages.
+        let mut empty = RdramHiddenCoverage::new(layout());
+        let unknown = ColorCoverageState::unknown(target_key.extent());
+        empty.try_apply_direct(target_key, &bytes, &unknown).unwrap();
+        assert!(empty.pages.is_empty());
+
+        // Mutating one pixel forks only that page and leaves snapshot intact.
+        let mut mutated_bytes = bytes.clone();
+        let mut mutated_cov = coverage.clone();
+        mutated_bytes[0] = 0xfe;
+        mutated_bytes[1] = 0x01; // visible bit 0 = 1 -> stored bit 2 = 1 -> count 5..=8
+        mutated_cov.set_exact(0, Coverage::new(8));
+        RdramHiddenCoverage::validate_ranges(target_key, &mutated_bytes, &mutated_cov, &[(0, 2)])
+            .unwrap();
+        hidden.apply_validated_ranges(target_key, &mutated_bytes, &mutated_cov, &[(0, 2)]);
+        assert!(!Arc::ptr_eq(&page_before, hidden.pages[1].as_ref().unwrap()));
+        assert_eq!(hidden.rgba16_coverage(0x2000, 0xfe01).count(), 8);
+        assert_eq!(
+            snapshot.rgba16_coverage(0x2000, u16::from_be_bytes([bytes[0], bytes[1]])).count(),
+            coverage.cells()[0]
+        );
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,6 +438,8 @@ struct HiddenCoverageRun {
     payload_start: usize,
     payload_len: usize,
     kind: HiddenCoverageRunKind,
+    all_empty: bool,
+    has_empty: bool,
 }
 
 /// A fully checked, sealed physical hidden-memory update. Construction
@@ -446,10 +566,9 @@ impl HiddenCoveragePublication {
                                 count,
                             });
                         }
-                        let visible = u16::from_be_bytes([pixel[0], pixel[1]]);
-                        let stored = Coverage::new(count).stored();
+                        let stored = count - 1;
                         let expected_visible = (stored >> 2) & 1;
-                        let actual_visible = (visible & 1) as u8;
+                        let actual_visible = pixel[1] & 1;
                         if actual_visible != expected_visible {
                             return Err(TargetError::HiddenCoverageVisibleBitMismatch {
                                 key,
@@ -459,10 +578,8 @@ impl HiddenCoveragePublication {
                                 actual: actual_visible,
                             });
                         }
-                        payload.push(RdramHiddenCoverage::encode(HiddenSample {
-                            visible,
-                            bits: stored & 3,
-                        }));
+                        let visible = u16::from_be_bytes([pixel[0], pixel[1]]);
+                        payload.push(u32::from(visible) | (u32::from(stored & 3) << 16));
                     }
                 }
                 ColorTargetFormat::Rgba32 => {
@@ -484,11 +601,31 @@ impl HiddenCoveragePublication {
                 let page_remaining =
                     RdramHiddenCoverage::PAGE_SLOTS - slot % RdramHiddenCoverage::PAGE_SLOTS;
                 let len = page_remaining.min(fragment_payload_len - offset);
+                let run_start = fragment_payload_start + offset;
+                let (all_empty, has_empty) = if kind == HiddenCoverageRunKind::Rgba16 {
+                    let mut saw_empty = false;
+                    let mut saw_non_empty = false;
+                    for &packed in &payload[run_start..run_start + len] {
+                        if packed == RdramHiddenCoverage::EMPTY {
+                            saw_empty = true;
+                        } else {
+                            saw_non_empty = true;
+                        }
+                        if saw_empty && saw_non_empty {
+                            break;
+                        }
+                    }
+                    (!saw_non_empty, saw_empty)
+                } else {
+                    (false, false)
+                };
                 runs.push(HiddenCoverageRun {
                     first_slot: slot,
-                    payload_start: fragment_payload_start + offset,
+                    payload_start: run_start,
                     payload_len: len,
                     kind,
+                    all_empty,
+                    has_empty,
                 });
                 offset += len;
             }
@@ -501,14 +638,20 @@ impl HiddenCoveragePublication {
 
     pub(crate) fn apply_ref(&self, hidden: &mut RdramHiddenCoverage) {
         for run in self.runs.iter() {
+            if run.all_empty {
+                continue;
+            }
             let source = &self.payload[run.payload_start..run.payload_start + run.payload_len];
             match run.kind {
-                HiddenCoverageRunKind::Rgba16 => hidden.apply_rgba16_run(run.first_slot, source),
+                HiddenCoverageRunKind::Rgba16 => {
+                    hidden.apply_rgba16_run(run.first_slot, source, run.has_empty)
+                }
                 HiddenCoverageRunKind::Visible => hidden.apply_visible_run(run.first_slot, source),
             }
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn apply(self, hidden: &mut RdramHiddenCoverage) {
         self.apply_ref(hidden);
     }
@@ -590,6 +733,7 @@ impl RdramHiddenCoverage {
         })
     }
 
+    #[cfg(test)]
     fn encode(sample: HiddenSample) -> u32 {
         u32::from(sample.visible) | (u32::from(sample.bits & 3) << 16)
     }
@@ -642,27 +786,411 @@ impl RdramHiddenCoverage {
         Arc::make_mut(page)[slot % Self::PAGE_SLOTS] = Self::encode(sample);
     }
 
-    fn apply_rgba16_run(&mut self, first_slot: usize, source: &[u32]) {
+    fn apply_rgba16_run(&mut self, first_slot: usize, source: &[u32], has_empty: bool) {
         debug_assert!(!source.is_empty());
         debug_assert_eq!(
             first_slot / Self::PAGE_SLOTS,
             (first_slot + source.len() - 1) / Self::PAGE_SLOTS
         );
-        if source.iter().all(|packed| *packed == Self::EMPTY) {
-            return;
-        }
-        self.ensure_storage();
         let page_index = first_slot / Self::PAGE_SLOTS;
         let page_offset = first_slot % Self::PAGE_SLOTS;
+        if let Some(Some(existing)) = self.pages.get(page_index) {
+            if Arc::strong_count(existing) > 1 {
+                let slice = &existing[page_offset..page_offset + source.len()];
+                let unchanged = if !has_empty {
+                    slice == source
+                } else {
+                    slice
+                        .iter()
+                        .zip(source.iter().copied())
+                        .all(|(&dst, packed)| packed == Self::EMPTY || dst == packed)
+                };
+                if unchanged {
+                    return;
+                }
+            }
+        }
+        self.ensure_storage();
         let page =
             self.pages[page_index].get_or_insert_with(|| Arc::new([Self::EMPTY; Self::PAGE_SLOTS]));
         let destination = &mut Arc::make_mut(page)[page_offset..page_offset + source.len()];
-        if source.iter().all(|packed| *packed != Self::EMPTY) {
+        if !has_empty {
             destination.copy_from_slice(source);
         } else {
             for (destination, packed) in destination.iter_mut().zip(source.iter().copied()) {
                 if packed != Self::EMPTY {
                     *destination = packed;
+                }
+            }
+        }
+    }
+
+    /// Validates that `bytes` and `coverage` match `key` and that every known
+    /// RGBA16 coverage cell agrees with its visible bit 0, with zero heap
+    /// allocation.
+    pub(crate) fn validate_full(
+        key: ColorTargetKey,
+        bytes: &[u8],
+        coverage: &ColorCoverageState,
+    ) -> Result<(), TargetError> {
+        let expected_bytes = key.raster_bytes();
+        if bytes.len() != expected_bytes {
+            return Err(TargetError::HiddenCoverageByteLengthMismatch {
+                key,
+                expected: expected_bytes,
+                actual: bytes.len(),
+            });
+        }
+        let expected_cells = key.extent().pixels() as usize;
+        if coverage.cells.len() != expected_cells {
+            return Err(TargetError::HiddenCoverageCellCountMismatch {
+                key,
+                expected: expected_cells,
+                actual: coverage.cells.len(),
+            });
+        }
+        let resident = key.range().len() as usize;
+        Self::validate_byte_span(key, bytes, coverage, 0, resident)
+    }
+
+    /// Validates only the caller-supplied target-relative byte spans
+    /// `(start, end)` against `key`, `bytes`, and `coverage`, with zero heap
+    /// allocation.
+    pub(crate) fn validate_ranges(
+        key: ColorTargetKey,
+        bytes: &[u8],
+        coverage: &ColorCoverageState,
+        byte_ranges: &[(usize, usize)],
+    ) -> Result<(), TargetError> {
+        let expected_bytes = key.raster_bytes();
+        if bytes.len() != expected_bytes {
+            return Err(TargetError::HiddenCoverageByteLengthMismatch {
+                key,
+                expected: expected_bytes,
+                actual: bytes.len(),
+            });
+        }
+        let expected_cells = key.extent().pixels() as usize;
+        if coverage.cells.len() != expected_cells {
+            return Err(TargetError::HiddenCoverageCellCountMismatch {
+                key,
+                expected: expected_cells,
+                actual: coverage.cells.len(),
+            });
+        }
+        for &(start, end) in byte_ranges {
+            Self::validate_byte_span(key, bytes, coverage, start, end)?;
+        }
+        Ok(())
+    }
+
+    fn validate_byte_span(
+        key: ColorTargetKey,
+        bytes: &[u8],
+        coverage: &ColorCoverageState,
+        byte_start: usize,
+        byte_end: usize,
+    ) -> Result<(), TargetError> {
+        let target_bytes = key.range().len() as usize;
+        let bpp = key.format().bytes_per_pixel() as usize;
+        if byte_start > byte_end
+            || byte_end > target_bytes
+            || !byte_start.is_multiple_of(bpp)
+            || !byte_end.is_multiple_of(bpp)
+        {
+            return Err(TargetError::HiddenCoverageFragmentOutsideTarget {
+                key,
+                start: byte_start,
+                len: byte_end.saturating_sub(byte_start),
+            });
+        }
+        if key.format() != ColorTargetFormat::Rgba16 || byte_start == byte_end {
+            return Ok(());
+        }
+        let first_pixel = byte_start / 2;
+        let pixel_count = (byte_end - byte_start) / 2;
+        let span_bytes = &bytes[byte_start..byte_end];
+        let span_cells = &coverage.cells[first_pixel..first_pixel + pixel_count];
+        if coverage.unknown_cells == 0 {
+            for (index, (pixel, &count)) in
+                span_bytes.chunks_exact(2).zip(span_cells.iter()).enumerate()
+            {
+                if count == 0 || count > 8 {
+                    if count == 0 {
+                        continue;
+                    }
+                    return Err(TargetError::HiddenCoverageCountInvalid {
+                        key,
+                        index: first_pixel + index,
+                        count,
+                    });
+                }
+                let expected_visible = ((count - 1) >> 2) & 1;
+                let actual_visible = pixel[1] & 1;
+                if actual_visible != expected_visible {
+                    return Err(TargetError::HiddenCoverageVisibleBitMismatch {
+                        key,
+                        index: first_pixel + index,
+                        count,
+                        expected: expected_visible,
+                        actual: actual_visible,
+                    });
+                }
+            }
+        } else {
+            for (index, (pixel, &count)) in
+                span_bytes.chunks_exact(2).zip(span_cells.iter()).enumerate()
+            {
+                if count == 0 {
+                    continue;
+                }
+                if count > 8 {
+                    return Err(TargetError::HiddenCoverageCountInvalid {
+                        key,
+                        index: first_pixel + index,
+                        count,
+                    });
+                }
+                let expected_visible = ((count - 1) >> 2) & 1;
+                let actual_visible = pixel[1] & 1;
+                if actual_visible != expected_visible {
+                    return Err(TargetError::HiddenCoverageVisibleBitMismatch {
+                        key,
+                        index: first_pixel + index,
+                        count,
+                        expected: expected_visible,
+                        actual: actual_visible,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Directly applies a previously validated full target into physical
+    /// hidden memory without allocating an intermediate `HiddenCoveragePublication`.
+    pub(crate) fn apply_validated_full(
+        &mut self,
+        key: ColorTargetKey,
+        bytes: &[u8],
+        coverage: &ColorCoverageState,
+    ) {
+        let resident = key.range().len() as usize;
+        self.apply_validated_byte_span(key, bytes, coverage, 0, resident);
+    }
+
+    /// Directly applies previously validated target-relative byte spans
+    /// `(start, end)` into physical hidden memory without intermediate
+    /// allocations.
+    pub(crate) fn apply_validated_ranges(
+        &mut self,
+        key: ColorTargetKey,
+        bytes: &[u8],
+        coverage: &ColorCoverageState,
+        byte_ranges: &[(usize, usize)],
+    ) {
+        for &(start, end) in byte_ranges {
+            self.apply_validated_byte_span(key, bytes, coverage, start, end);
+        }
+    }
+
+    /// Validates and directly applies a full target into physical hidden
+    /// memory without intermediate heap allocations.
+    pub(crate) fn try_apply_direct(
+        &mut self,
+        key: ColorTargetKey,
+        bytes: &[u8],
+        coverage: &ColorCoverageState,
+    ) -> Result<(), TargetError> {
+        Self::validate_full(key, bytes, coverage)?;
+        self.apply_validated_full(key, bytes, coverage);
+        Ok(())
+    }
+
+    fn apply_validated_byte_span(
+        &mut self,
+        key: ColorTargetKey,
+        bytes: &[u8],
+        coverage: &ColorCoverageState,
+        byte_start: usize,
+        byte_end: usize,
+    ) {
+        if byte_start >= byte_end {
+            return;
+        }
+        let physical_start = key.address().get() as usize + byte_start;
+        let physical_end = key.address().get() as usize + byte_end;
+        let first_slot = physical_start / 2;
+        match key.format() {
+            ColorTargetFormat::Rgba16 => {
+                let first_pixel = byte_start / 2;
+                let total_slots = (byte_end - byte_start) / 2;
+                let all_known = coverage.unknown_cells == 0;
+                let mut offset = 0;
+                while offset < total_slots {
+                    let slot = first_slot + offset;
+                    let page_index = slot / Self::PAGE_SLOTS;
+                    let page_offset = slot % Self::PAGE_SLOTS;
+                    let len = (Self::PAGE_SLOTS - page_offset).min(total_slots - offset);
+                    let px_start = first_pixel + offset;
+                    let cov_slice = &coverage.cells[px_start..px_start + len];
+                    let byte_slice = &bytes[px_start * 2..(px_start + len) * 2];
+                    if !all_known && cov_slice.iter().all(|&c| c == 0) {
+                        offset += len;
+                        continue;
+                    }
+                    // For large spans (>= 1024 slots, e.g. full-screen clears),
+                    // check whether a CoW-shared page is already identical
+                    // before cloning 16 KiB; tiny triangle spans almost always
+                    // modify the page and would pay double work.
+                    if len >= 1024 {
+                        if let Some(Some(existing)) = self.pages.get(page_index) {
+                            if Arc::strong_count(existing) > 1 {
+                                let existing_slice = &existing[page_offset..page_offset + len];
+                                let unchanged = if all_known {
+                                    existing_slice
+                                        .iter()
+                                        .zip(
+                                            byte_slice
+                                                .chunks_exact(2)
+                                                .zip(cov_slice.iter().copied()),
+                                        )
+                                        .all(|(&dst, (px, count))| {
+                                            let visible = u16::from_be_bytes([px[0], px[1]]);
+                                            let packed = u32::from(visible)
+                                                | (u32::from((count - 1) & 3) << 16);
+                                            dst == packed
+                                        })
+                                } else {
+                                    existing_slice
+                                        .iter()
+                                        .zip(
+                                            byte_slice
+                                                .chunks_exact(2)
+                                                .zip(cov_slice.iter().copied()),
+                                        )
+                                        .all(|(&dst, (px, count))| {
+                                            if count == 0 {
+                                                true
+                                            } else {
+                                                let visible = u16::from_be_bytes([px[0], px[1]]);
+                                                let packed = u32::from(visible)
+                                                    | (u32::from((count - 1) & 3) << 16);
+                                                dst == packed
+                                            }
+                                        })
+                                };
+                                if unchanged {
+                                    offset += len;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    self.ensure_storage();
+                    let page = self.pages[page_index]
+                        .get_or_insert_with(|| Arc::new([Self::EMPTY; Self::PAGE_SLOTS]));
+                    let dest = &mut Arc::make_mut(page)[page_offset..page_offset + len];
+                    if all_known {
+                        for (dst, (px, &count)) in
+                            dest.iter_mut().zip(byte_slice.chunks_exact(2).zip(cov_slice))
+                        {
+                            let visible = u16::from_be_bytes([px[0], px[1]]);
+                            *dst = u32::from(visible) | (u32::from((count - 1) & 3) << 16);
+                        }
+                    } else {
+                        for (dst, (px, &count)) in
+                            dest.iter_mut().zip(byte_slice.chunks_exact(2).zip(cov_slice))
+                        {
+                            if count != 0 {
+                                let visible = u16::from_be_bytes([px[0], px[1]]);
+                                *dst = u32::from(visible) | (u32::from((count - 1) & 3) << 16);
+                            }
+                        }
+                    }
+                    offset += len;
+                }
+            }
+            ColorTargetFormat::Rgba32 => {
+                let total_slots = (byte_end - byte_start) / 2;
+                let mut offset = 0;
+                while offset < total_slots {
+                    let slot = first_slot + offset;
+                    let page_index = slot / Self::PAGE_SLOTS;
+                    let page_offset = slot % Self::PAGE_SLOTS;
+                    let len = (Self::PAGE_SLOTS - page_offset).min(total_slots - offset);
+                    let Some(page) = self.pages.get(page_index).and_then(Option::as_ref) else {
+                        offset += len;
+                        continue;
+                    };
+                    let range = page_offset..page_offset + len;
+                    let byte_slice = &bytes[byte_start + offset * 2..byte_start + (offset + len) * 2];
+                    let needs_write = page[range.clone()]
+                        .iter()
+                        .zip(byte_slice.chunks_exact(2))
+                        .any(|(&dst, px)| {
+                            dst != Self::EMPTY
+                                && (dst as u16) != u16::from_be_bytes([px[0], px[1]])
+                        });
+                    if !needs_write {
+                        offset += len;
+                        continue;
+                    }
+                    let page = self.pages[page_index]
+                        .as_mut()
+                        .expect("the immutable preflight observed this hidden page");
+                    for (dst, px) in Arc::make_mut(page)[range]
+                        .iter_mut()
+                        .zip(byte_slice.chunks_exact(2))
+                    {
+                        if *dst != Self::EMPTY {
+                            let visible = u16::from_be_bytes([px[0], px[1]]);
+                            *dst = (*dst & 0x0003_0000) | u32::from(visible);
+                        }
+                    }
+                    offset += len;
+                }
+            }
+            ColorTargetFormat::Index8 => {
+                let end_slot = physical_end.div_ceil(2);
+                let total_slots = end_slot - first_slot;
+                let span_bytes = &bytes[byte_start..byte_end];
+                let mut offset = 0;
+                while offset < total_slots {
+                    let slot_base = first_slot + offset;
+                    let page_index = slot_base / Self::PAGE_SLOTS;
+                    let page_offset = slot_base % Self::PAGE_SLOTS;
+                    let len = (Self::PAGE_SLOTS - page_offset).min(total_slots - offset);
+                    let Some(page) = self.pages.get(page_index).and_then(Option::as_ref) else {
+                        offset += len;
+                        continue;
+                    };
+                    let range = page_offset..page_offset + len;
+                    if page[range.clone()].iter().all(|&p| p == Self::EMPTY) {
+                        offset += len;
+                        continue;
+                    }
+                    let page = self.pages[page_index]
+                        .as_mut()
+                        .expect("the immutable preflight observed this hidden page");
+                    for (rel, dst) in Arc::make_mut(page)[range].iter_mut().enumerate() {
+                        if *dst == Self::EMPTY {
+                            continue;
+                        }
+                        let slot = slot_base + rel;
+                        let mut preserve = 0x0003_ffffu32;
+                        let mut insert = 0u32;
+                        for lane in 0..2 {
+                            let phys = slot * 2 + lane;
+                            if (physical_start..physical_end).contains(&phys) {
+                                let shift = 8 * (1 - lane);
+                                preserve &= !(0xffu32 << shift);
+                                insert |= u32::from(span_bytes[phys - physical_start]) << shift;
+                            }
+                        }
+                        *dst = (*dst & preserve) | insert;
+                    }
+                    offset += len;
                 }
             }
         }
@@ -733,7 +1261,7 @@ impl RdramHiddenCoverage {
                 .collect(),
         };
         ColorCoverageState {
-            cells: cells.into_boxed_slice(),
+            cells: Arc::new(cells),
             unknown_cells: 0,
         }
     }
@@ -757,7 +1285,7 @@ impl RdramHiddenCoverage {
 /// Zero is the explicit unknown sentinel; exact sample populations are 1..=8.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ColorCoverageState {
-    pub(super) cells: Box<[u8]>,
+    pub(super) cells: Arc<Vec<u8>>,
     unknown_cells: usize,
 }
 
@@ -773,7 +1301,7 @@ impl ColorCoverageState {
     pub(crate) fn unknown(extent: ColorTargetExtent) -> Self {
         let unknown_cells = extent.pixels() as usize;
         Self {
-            cells: vec![0; unknown_cells].into_boxed_slice(),
+            cells: Arc::new(vec![0; unknown_cells]),
             unknown_cells,
         }
     }
@@ -784,7 +1312,7 @@ impl ColorCoverageState {
         core::mem::replace(
             self,
             Self {
-                cells: Box::default(),
+                cells: Arc::new(Vec::new()),
                 unknown_cells: 0,
             },
         )
@@ -806,16 +1334,17 @@ impl ColorCoverageState {
             coverage.count() != 0,
             "zero fragment coverage is never stored"
         );
-        if self.cells[pixel] == 0 {
+        let cells = Arc::make_mut(&mut self.cells);
+        if cells[pixel] == 0 {
             self.unknown_cells -= 1;
         }
-        self.cells[pixel] = coverage.count();
+        cells[pixel] = coverage.count();
     }
 
     pub(crate) fn fill_exact_range(&mut self, start: usize, len: usize, coverage: Coverage) {
         let count = coverage.count();
         assert!(count != 0, "zero fragment coverage is never stored");
-        let slice = &mut self.cells[start..start + len];
+        let slice = &mut Arc::make_mut(&mut self.cells)[start..start + len];
         if self.unknown_cells != 0 {
             let newly_known = slice.iter().filter(|&&c| c == 0).count();
             self.unknown_cells -= newly_known;
@@ -833,7 +1362,7 @@ impl ColorCoverageState {
         let c0 = first.count();
         let c1 = second.count();
         assert!(c0 != 0 && c1 != 0, "zero fragment coverage is never stored");
-        let slice = &mut self.cells[start..start + len];
+        let slice = &mut Arc::make_mut(&mut self.cells)[start..start + len];
         if self.unknown_cells != 0 {
             let newly_known = slice.iter().filter(|&&c| c == 0).count();
             self.unknown_cells -= newly_known;
@@ -853,7 +1382,7 @@ impl ColorCoverageState {
             self.unknown_cells, 0,
             "raster mutation requires a fully reconciled coverage plane"
         );
-        &mut self.cells
+        Arc::make_mut(&mut self.cells).as_mut_slice()
     }
 
     /// Reconciles any unknown cells against physical hidden coverage memory,
@@ -873,7 +1402,7 @@ impl ColorCoverageState {
         // At a packet or target switch reference load_color_image imports
         // Index8 as fully covered, even when the bytes stayed resident.
         if key.format() == ColorTargetFormat::Index8 {
-            self.cells.fill(Coverage::FULL.count());
+            Arc::make_mut(&mut self.cells).fill(Coverage::FULL.count());
             self.unknown_cells = 0;
             return;
         }
@@ -885,7 +1414,7 @@ impl ColorCoverageState {
             ColorTargetFormat::Index8 | ColorTargetFormat::Rgba32 => None,
         };
         let base = key.address().get();
-        for (index, cell) in self.cells.iter_mut().enumerate() {
+        for (index, cell) in Arc::make_mut(&mut self.cells).iter_mut().enumerate() {
             if *cell != 0 {
                 continue;
             }
@@ -932,7 +1461,10 @@ impl ColorCoverageState {
             return;
         }
         let stride = key.format().bytes_per_pixel() as usize;
-        for (cell, pixel) in self.cells.iter_mut().zip(bytes.chunks_exact(stride)) {
+        for (cell, pixel) in Arc::make_mut(&mut self.cells)
+            .iter_mut()
+            .zip(bytes.chunks_exact(stride))
+        {
             if *cell == 0 {
                 *cell = Self::seed_pixel(key.format(), pixel).count();
             }
@@ -942,7 +1474,7 @@ impl ColorCoverageState {
 
     pub(super) fn copy_patch(&mut self, pixel_start: usize, patch: &[u8]) {
         let pixel_end = pixel_start + patch.len();
-        let destination = &mut self.cells[pixel_start..pixel_end];
+        let destination = &mut Arc::make_mut(&mut self.cells)[pixel_start..pixel_end];
         for (cell, exact) in destination.iter_mut().zip(patch.iter().copied()) {
             match (*cell == 0, exact == 0) {
                 (true, false) => self.unknown_cells -= 1,

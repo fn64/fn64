@@ -994,3 +994,87 @@ fn standalone_seed_carries_partial_coverage_into_memory_alpha_and_save() {
         &0x1992u16.to_be_bytes()
     );
 }
+
+#[test]
+fn slice05b_combined_fill_constant_rgba16_fast_path_matches_scalar_with_and_without_ordered_dither()
+{
+    let key = key_at(FIXTURE_START, 17, 9, ColorTargetFormat::Rgba16);
+    let registry = ColorTargetRegistry::try_new(layout(), 1).unwrap();
+    let candidate = registry.begin_candidate(key).unwrap();
+    let combine = crate::CombineParams::from_wire(0x00FF_FFFF, 0xFFFD_F6FB); // PRIMITIVE
+    let scissor = RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 17 * 4, 9 * 4);
+    let fill_rect = rect(1 * 4, 1 * 4, 16 * 4, 8 * 4);
+
+    // RGB dither bits live in other_mode.high bits 7:6 (0=MagicSquare, 1=Bayer, 2=Noise, 3=Disabled).
+    for (rgb_dither_bits, prim_rgba) in [
+        (3u32, 0x4080_c0ffu32), // Disabled, 5-bit aligned
+        (2u32, 0x4385_c7ffu32), // NoiseFloor, non-aligned
+        (0u32, 0x4385_c7ffu32), // MagicSquare, non-aligned (4x4 periodic)
+        (1u32, 0x4385_c7ffu32), // Bayer, non-aligned (4x4 periodic)
+        (0u32, 0x00f8_ffffu32), // MagicSquare, dither-invariant channels
+    ] {
+        // 1-cycle OpaqueNoRead (IM_RD=0, FORCE_BL=0, opaque pass-through).
+        let other_mode = OtherMode::from_wire(rgb_dither_bits << 6, 0x0c08_4000);
+        let prim = crate::PrimColor::from_wire(0, prim_rgba);
+        let seed_bytes = [0x12, 0x35].repeat(17 * 9);
+        let mut fast_bytes = Some(seed_bytes.clone());
+        let mut fast_cov = None;
+        let fast = execute_combined_fill_rectangle_owned(
+            &candidate,
+            other_mode,
+            combine,
+            crate::Color4::from_wire(0),
+            prim,
+            crate::Color4::from_wire(0),
+            crate::Color4::from_wire(0),
+            fill_rect,
+            scissor,
+            0,
+            &mut fast_bytes,
+            &mut fast_cov,
+        )
+        .unwrap()
+        .expect_visible("visible rect");
+
+        // Compare against per-pixel PreparedFragmentTerminal::execute_with_pixel_coverage oracle.
+        let mut oracle_bytes = seed_bytes;
+        let mut oracle_cov = super::super::ColorCoverageState::for_draw(None, key, &oracle_bytes);
+        let blend_state = TexrectBlendRegisters::new(
+            crate::Color4::from_wire(0),
+            crate::Color4::from_wire(0),
+        )
+        .mode_state(other_mode);
+        let stages = TexrectFragmentStages::try_new(other_mode, crate::Color4::from_wire(0)).unwrap();
+        let terminal = PreparedFragmentTerminal::new(ColorTargetFormat::Rgba16, blend_state, stages);
+        let rgba = prim.color().rgba8();
+        let eff_cov = terminal.pixel_coverage(crate::Coverage::FULL, rgba[3]);
+        for y in 1..8u32 {
+            for x in 1..16u32 {
+                let idx = (y * 17 + x) as usize;
+                let mem_cov = crate::Coverage::new(oracle_cov.cells()[idx]);
+                let out = terminal
+                    .execute_with_pixel_coverage(
+                        &mut oracle_bytes[idx * 2..idx * 2 + 2],
+                        rgba,
+                        x,
+                        y,
+                        eff_cov,
+                        mem_cov,
+                        0,
+                    )
+                    .unwrap();
+                oracle_cov.cells_mut()[idx] = out.destination.count();
+            }
+        }
+        assert_eq!(
+            fast.device_bytes().device_bytes(),
+            oracle_bytes.as_slice(),
+            "byte mismatch for rgb_dither={rgb_dither_bits} prim={prim_rgba:#010x}"
+        );
+        assert_eq!(
+            fast.coverage().cells(),
+            oracle_cov.cells(),
+            "coverage mismatch for rgb_dither={rgb_dither_bits} prim={prim_rgba:#010x}"
+        );
+    }
+}
