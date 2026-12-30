@@ -681,6 +681,7 @@ unsafe fn run_segment(
     };
     let sp_interrupt_effect = machine.take_sp_interrupt_effect();
     let dp_start_written = machine.take_dp_start_written();
+    let dp_start_written_after_last_fetch = machine.take_dp_start_written_after_last_fetch();
     let mut deferred_dpc_history = machine.take_deferred_dpc_history();
     let raw_dp_submission_count = deferred_dpc_history.submissions().len();
     let dp_submissions = deferred_dpc_history.take_submissions();
@@ -742,10 +743,40 @@ unsafe fn run_segment(
         registers.sp_status = (registers.sp_status & !SP_STATUS_SIGNALS)
             | (crate::pi::live_sp_status() & SP_STATUS_SIGNALS);
     }
+    let trailing_dpc_mutated = dp_submissions.last().is_some_and(|last| {
+        const TRAILING_MODE_BITS: u32 = fn64_runtime::DPC_STATUS_XBUS_DMEM_DMA
+            | fn64_runtime::DPC_STATUS_FREEZE
+            | fn64_runtime::DPC_STATUS_FLUSH;
+        let expected_mode = if last.is_xbus() {
+            fn64_runtime::DPC_STATUS_XBUS_DMEM_DMA
+        } else {
+            0
+        };
+        registers.dpc_current != last.end
+            || registers.dpc_end != last.end
+            || (registers.dpc_status & TRAILING_MODE_BITS) != expected_mode
+            || (dp_start_written_after_last_fetch && registers.dpc_start != last.start)
+    });
+    // Every captured submission in `dp_submissions` was fetched while FREEZE
+    // and FLUSH were clear. Keep those trailing bits out of the pre-settle
+    // fabric commit so settling the earlier in-slice submissions cannot drop
+    // them; `reapply_trailing_rsp_dpc_state` restores the final trailing DPC
+    // registers immediately after settlement.
+    let mut pre_settle_registers = registers;
+    if raw_dp_submission_count != 0 && trailing_dpc_mutated {
+        pre_settle_registers.dpc_status &=
+            !(fn64_runtime::DPC_STATUS_FREEZE | fn64_runtime::DPC_STATUS_FLUSH);
+    }
     let live_imem = imem_override
         .as_ref()
         .unwrap_or_else(|| cached_program.raw_bytes());
-    commit_rsp_memory_state(&dmem, live_imem, overlays, registers, dp_start_written);
+    commit_rsp_memory_state(
+        &dmem,
+        live_imem,
+        overlays,
+        pre_settle_registers,
+        dp_start_written,
+    );
     if !signals_queued {
         apply_rsp_sp_interrupt_effect(sp_interrupt_effect);
     }
@@ -798,6 +829,15 @@ unsafe fn run_segment(
                 dpc.append(&mut pending.observations);
                 pending.observations = dpc;
                 schedule_raw_dpc_task_batch(pending, total_rsp_cycles.max(1));
+                if trailing_dpc_mutated {
+                    // Interleaving closed: a trailing DPC register mutation
+                    // (such as `DP_START = next; DP_END = next` after an
+                    // earlier submission in the same slice) cannot coexist with
+                    // an active `pending_dpc` transaction whose commit asserts
+                    // `live.current/end == submission.end`. Join and retire the
+                    // earlier batch before restoring the trailing DPC pointers.
+                    join_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
+                }
             } else {
                 record_rsp_rdp_observations(settled.dpc_observations);
                 if settled.dp_full_sync == fn64_render::DpFullSyncStatus::Reached {
@@ -808,6 +848,9 @@ unsafe fn run_segment(
                         ));
                     }
                 }
+            }
+            if trailing_dpc_mutated {
+                reapply_trailing_rsp_dpc_state(registers, dp_start_written_after_last_fetch);
             }
             let live_dpc_status = with_host(|host| host.device_fabric.snapshot().dpc_status);
             state.sync_dpc_transaction_status(live_dpc_status);
@@ -953,6 +996,13 @@ unsafe fn run_segment(
         pending.observations = observations;
     } else {
         record_rsp_rdp_observations(observations);
+    }
+    if trailing_dpc_mutated {
+        if let Some(pending) = pending_raw_dpc_task_batch.take() {
+            schedule_raw_dpc_task_batch(pending, total_rsp_cycles.max(1));
+            join_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
+        }
+        reapply_trailing_rsp_dpc_state(registers, dp_start_written_after_last_fetch);
     }
     commit_rsp_interpreter_phase(owner, final_architectural_state);
 

@@ -952,6 +952,10 @@ pub struct RspMachine<'a> {
     /// Whether the program wrote DPC_START since the last drain. Excluded
     /// from the architectural state: it records an access, not a register.
     dp_start_written: bool,
+    /// Whether the program wrote DPC_START after the most recent DPC command
+    /// fetch in this drain window. Distinguishes a trailing `DP_START` write
+    /// (even to the previous `DP_END`) from an earlier stream base.
+    dp_start_written_after_last_fetch: bool,
     /// Whether the program read `SP_STATUS` since the last drain. Excluded from
     /// the architectural state for the same reason.
     sampled_sp_status: bool,
@@ -1010,6 +1014,7 @@ impl<'a> RspMachine<'a> {
             pending_release: false,
             loader_cycles: 0,
             dp_start_written: false,
+            dp_start_written_after_last_fetch: false,
             sampled_sp_status: false,
             sp_interrupt_effect: None,
             dmem: Dmem::new(),
@@ -1466,6 +1471,7 @@ impl<'a> RspMachine<'a> {
             8 => {
                 self.dp_start = value & 0x00FF_FFF8;
                 self.dp_start_written = true;
+                self.dp_start_written_after_last_fetch = true;
                 // The synchronous model is idle at every instruction
                 // boundary, so a newly accepted START also becomes CURRENT.
                 self.dp_current = self.dp_start;
@@ -1575,6 +1581,7 @@ impl<'a> RspMachine<'a> {
         });
         self.finish_release(self.pipeline.last_issue_end());
         self.dp_submissions.push(submission);
+        self.dp_start_written_after_last_fetch = false;
         self.pending_release = true;
         // No RDP execution engine lives in fn64-audio. Model the
         // command DMA as instant so polling loops observe idle.
@@ -1596,6 +1603,12 @@ impl<'a> RspMachine<'a> {
     /// call. The device drops a half command parked from the old stream.
     pub fn take_dp_start_written(&mut self) -> bool {
         std::mem::take(&mut self.dp_start_written)
+    }
+
+    /// Whether the program wrote `DP_START` after its last captured DPC range
+    /// in this slice.
+    pub fn take_dp_start_written_after_last_fetch(&mut self) -> bool {
+        std::mem::take(&mut self.dp_start_written_after_last_fetch)
     }
 
     /// Whether the program read `SP_STATUS` since the last call. One that never

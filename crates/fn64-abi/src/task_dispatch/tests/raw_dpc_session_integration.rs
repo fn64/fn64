@@ -6884,9 +6884,217 @@ fn sp_dma_reclears_a_materialized_z_image_between_depth_draws() {
             )
             .unwrap();
     });
-    unsafe { dispatch_lle_task(rdram.as_mut_ptr(), None, false, None, None, None, None) };
+    crate::pi::set_live_sp_pc(0);
+    assert!(crate::pi::write_live_device_mmio(0xFFFF_FFFF_A404_0010, 1));
     dispatch_words(&mut rdram, &draw(0xf800_00ff, 0x5000_0000));
     assert_eq!(&read_fill_target_logical(&rdram)[..2], &[0xf8, 1]);
+    teardown();
+    with_host(|host| {
+        host.runtime_rdram = std::ptr::null_mut();
+        host.runtime_rdram_len = 0;
+    });
+}
+
+#[test]
+fn trailing_dp_start_jump_after_in_slice_submission_survives_suspension_and_resume() {
+    use fn64_runtime::{RspMemAddr, RspMemoryBank};
+
+    const PKT1_START: u32 = 0x3000;
+    const PKT2_START: u32 = 0x3200;
+    const CLR_SIG7: u32 = 1 << 23;
+    const SET_SIG7: u32 = 1 << 24;
+
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    register_session_backend_for_fills(rdram.len());
+
+    let fill_packet = |rgba16: u16| -> Vec<u32> {
+        let packed = u32::from(rgba16) << 16 | u32::from(rgba16);
+        let mut words = Vec::new();
+        words.extend(fill_cycle_other_mode());
+        words.extend(set_color_image_rgba16());
+        words.extend(set_fill_color(packed));
+        words.extend(fill_rectangle(0, 0, 3, 1));
+        words
+    };
+    let pkt1 = fill_packet(0xf801);
+    let pkt2 = fill_packet(0x07c1);
+    let pkt1_end = PKT1_START + (pkt1.len() as u32) * 4;
+    let pkt2_end = PKT2_START + (pkt2.len() as u32) * 4;
+
+    // Stage Packet 1 at PKT1_START, poison the skipped gap [pkt1_end, PKT2_START)
+    // with a reserved-format SetColorImage (0xffe0_0000), and stage Packet 2 at
+    // PKT2_START. If the host clobbers DPC_CURRENT back to pkt1_end across the
+    // slice-1 suspension, resuming to write DP_END = pkt2_end fetches the
+    // poisoned gap and fails decode with "SetColorImage format is reserved".
+    rdram[PKT1_START as usize..pkt1_end as usize].copy_from_slice(&words_to_rdram_bytes(&pkt1));
+    let poison = [0xffe0_0000u32, 0x0000_0000u32];
+    for offset in (pkt1_end..PKT2_START).step_by(8) {
+        rdram[offset as usize..(offset + 8) as usize]
+            .copy_from_slice(&words_to_rdram_bytes(&poison));
+    }
+    rdram[PKT2_START as usize..pkt2_end as usize].copy_from_slice(&words_to_rdram_bytes(&pkt2));
+
+    // Checkpointed raw RSP microcode (includes the MFC0 SP_STATUS -> conditional
+    // BREAK pattern so MTC0 SP_STATUS suspends as a paced slice):
+    //   0..3: submit Packet 1 ([PKT1_START, pkt1_end))
+    //   4..6: jump RDP buffer via DP_START = PKT2_START; DP_END = PKT2_START
+    //   7..8: MTC0 SP_STATUS (CLR_SIG7) -> suspends right here
+    //   9..10: on resume, write DP_END = pkt2_end (must fetch [PKT2_START, pkt2_end))
+    //  11..15: MFC0 SP_STATUS checkpoint -> BREAK
+    let program: [u32; 16] = [
+        addiu_zero(1, PKT1_START),
+        mtc0(1, 8),               // DP_START = PKT1_START
+        addiu_zero(2, pkt1_end),
+        mtc0(2, 9),               // DP_END = pkt1_end -> captures Packet 1
+        addiu_zero(3, PKT2_START),
+        mtc0(3, 8),               // DP_START = PKT2_START (trailing buffer jump)
+        mtc0(3, 9),               // DP_END = PKT2_START (empty range)
+        (0x0fu32 << 26) | (4 << 16) | (CLR_SIG7 >> 16), // lui r4, CLR_SIG7 >> 16
+        mtc0(4, 4),               // MTC0 SP_STATUS -> checkpointed suspension
+        addiu_zero(5, pkt2_end),
+        mtc0(5, 9),               // DP_END = pkt2_end -> must fetch from PKT2_START
+        (0x10u32 << 26) | (8 << 16) | (4 << 11), // mfc0 r8, SP_STATUS
+        (0x0cu32 << 26) | (8 << 21) | (8 << 16) | 0x4000, // andi r8, r8, SIG7
+        (0x05u32 << 26) | (8 << 21) | 0x0001, // bne r8, zero, +1
+        0x0000_0000,              // nop
+        0x0000_000d,              // break
+    ];
+
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+        let memory = host.device_fabric.rsp_memory_mut();
+        memory
+            .write_bytes(
+                RspMemAddr::from_parts(RspMemoryBank::Imem, 0),
+                &words_to_be_bytes(&program),
+            )
+            .unwrap();
+    });
+
+    crate::pi::set_live_sp_pc(0);
+    assert!(crate::pi::write_live_device_mmio(
+        0xFFFF_FFFF_A404_0010,
+        SET_SIG7 | 1,
+    ));
+    assert!(
+        lle_poll_pending(),
+        "checkpointed raw RSP must suspend after trailing MTC0 SP_STATUS"
+    );
+    let suspended_snap = with_host(|host| host.device_fabric.snapshot());
+    assert_eq!(
+        (
+            suspended_snap.dpc_start,
+            suspended_snap.dpc_current,
+            suspended_snap.dpc_end
+        ),
+        (PKT2_START, PKT2_START, PKT2_START),
+        "trailing DP_START/DP_END jump must survive settling the earlier in-slice submission"
+    );
+    assert_eq!(
+        &read_fill_target_logical(&rdram)[..2],
+        &[0xf8, 0x01],
+        "Packet 1 fill must have committed before trailing DPC state was restored"
+    );
+
+    for _ in 0..8 {
+        if !lle_poll_pending() {
+            break;
+        }
+        let deadline = crate::rsp_wait_deadline().unwrap_or_else(|| crate::sim_time() + 1);
+        crate::advance_virtual_time(deadline.saturating_add(1));
+        crate::task_dispatch::try_advance_lle_poll().expect("resumed RSP slice must not fault");
+    }
+    assert!(
+        !lle_poll_pending(),
+        "resumed RSP slice must complete cleanly through BREAK"
+    );
+    assert_eq!(
+        &read_fill_target_logical(&rdram)[..2],
+        &[0x07, 0xc1],
+        "resumed DP_END must fetch Packet 2 from PKT2_START rather than the poisoned gap"
+    );
+    let final_snap = with_host(|host| host.device_fabric.snapshot());
+    assert_eq!(
+        (final_snap.dpc_start, final_snap.dpc_current, final_snap.dpc_end),
+        (PKT2_START, pkt2_end, pkt2_end)
+    );
+
+    teardown();
+    with_host(|host| {
+        host.runtime_rdram = std::ptr::null_mut();
+        host.runtime_rdram_len = 0;
+    });
+}
+
+#[test]
+fn trailing_dp_start_and_freeze_after_submission_in_completed_slice_are_preserved() {
+    use fn64_runtime::{DPC_STATUS_FREEZE, RspMemAddr, RspMemoryBank};
+
+    const PKT1_START: u32 = 0x3000;
+    const NEXT_START: u32 = 0x3400;
+    const SET_FREEZE_CMD: u32 = 1 << 3;
+
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    register_session_backend_for_fills(rdram.len());
+
+    let mut pkt1 = Vec::new();
+    pkt1.extend(fill_cycle_other_mode());
+    pkt1.extend(set_color_image_rgba16());
+    pkt1.extend(set_fill_color(0xf801_f801));
+    pkt1.extend(fill_rectangle(0, 0, 3, 1));
+    let pkt1_end = PKT1_START + (pkt1.len() as u32) * 4;
+    rdram[PKT1_START as usize..pkt1_end as usize].copy_from_slice(&words_to_rdram_bytes(&pkt1));
+
+    // Completed slice: submit unfrozen Packet 1, then jump DP_START/DP_END to
+    // NEXT_START and set DPC_STATUS.FREEZE before BREAK. Packet 1 must still
+    // execute (not be dropped by the trailing FREEZE), and the fabric must
+    // retain NEXT_START + FREEZE after settlement.
+    let program: [u32; 10] = [
+        addiu_zero(1, PKT1_START),
+        mtc0(1, 8),
+        addiu_zero(2, pkt1_end),
+        mtc0(2, 9),
+        addiu_zero(3, NEXT_START),
+        mtc0(3, 8),
+        mtc0(3, 9),
+        addiu_zero(4, SET_FREEZE_CMD),
+        mtc0(4, 11),
+        0x0000_000d,
+    ];
+
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+        let memory = host.device_fabric.rsp_memory_mut();
+        memory
+            .write_bytes(
+                RspMemAddr::from_parts(RspMemoryBank::Imem, 0),
+                &words_to_be_bytes(&program),
+            )
+            .unwrap();
+    });
+
+    crate::pi::set_live_sp_pc(0);
+    assert!(crate::pi::write_live_device_mmio(0xFFFF_FFFF_A404_0010, 1));
+    assert_eq!(
+        &read_fill_target_logical(&rdram)[..2],
+        &[0xf8, 0x01],
+        "unfrozen Packet 1 must commit even when the same slice later sets FREEZE"
+    );
+    let snap = with_host(|host| host.device_fabric.snapshot());
+    assert_eq!(
+        (snap.dpc_start, snap.dpc_current, snap.dpc_end),
+        (NEXT_START, NEXT_START, NEXT_START)
+    );
+    assert_ne!(
+        snap.dpc_status & DPC_STATUS_FREEZE,
+        0,
+        "trailing DPC_STATUS.FREEZE must be preserved after settling the earlier submission"
+    );
+
     teardown();
     with_host(|host| {
         host.runtime_rdram = std::ptr::null_mut();

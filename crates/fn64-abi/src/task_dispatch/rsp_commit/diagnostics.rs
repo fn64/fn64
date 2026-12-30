@@ -259,6 +259,40 @@ pub(crate) fn commit_rsp_memory_state(
     });
 }
 
+/// Restore DPC register writes that an RSP slice executed after its last
+/// submitted DPC command range.
+///
+/// Settling the slice's submitted ranges through `DeviceFabric` updates
+/// `dpc_start`/`dpc_end`/`dpc_current` and `XBUS` to match the final submitted
+/// range. When the same RSP slice subsequently jumped `DP_START` (e.g., an
+/// empty `DP_START = next; DP_END = next` buffer switch), lowered `DP_END`, or
+/// changed `XBUS`/`FREEZE`/`FLUSH`, those trailing writes must replace the
+/// settled range's pointers while preserving the fabric's live post-commit
+/// status bits (`RUNNING`, transaction flags) and counters.
+pub(super) fn reapply_trailing_rsp_dpc_state(
+    trailing: fn64_runtime::RspExecutionState,
+    dp_start_written: bool,
+) {
+    const TRAILING_MODE_BITS: u32 = fn64_runtime::DPC_STATUS_XBUS_DMEM_DMA
+        | fn64_runtime::DPC_STATUS_FREEZE
+        | fn64_runtime::DPC_STATUS_FLUSH;
+    with_host(|host| {
+        let mut merged = host.device_fabric.rsp_execution_state();
+        merged.dpc_start = trailing.dpc_start;
+        merged.dpc_end = trailing.dpc_end;
+        merged.dpc_current = trailing.dpc_current;
+        merged.dpc_status =
+            (merged.dpc_status & !TRAILING_MODE_BITS) | (trailing.dpc_status & TRAILING_MODE_BITS);
+        host.device_fabric
+            .commit_complete_rsp_execution_state_preserving_live_dpc(merged)
+            // host-invariant: prior DPC batch is settled (`pending_dpc` is `None`) and `merged` preserves valid live SP/DPC fields.
+            .unwrap_or_else(|error| panic!("RSP trailing DPC state commit rejected: {error}"));
+        if dp_start_written {
+            host.device_fabric.abandon_stalled_dpc();
+        }
+    });
+}
+
 /// Returns true when an RSP execution image modified any DPC register relative
 /// to the fabric's live state (e.g. a raw `DP_END <= CURRENT` or `DP_STATUS`
 /// write that produced zero DPC submissions).
