@@ -93,6 +93,7 @@ mod task_batch_phase_census {
         Setup,
         PlanBind,
         GuestReads,
+        WorkerWait,
         StagedWrites,
         Copyback,
         Publication,
@@ -104,18 +105,20 @@ mod task_batch_phase_census {
                 Self::Setup => 0,
                 Self::PlanBind => 1,
                 Self::GuestReads => 2,
-                Self::StagedWrites => 3,
-                Self::Copyback => 4,
-                Self::Publication => 5,
+                Self::WorkerWait => 3,
+                Self::StagedWrites => 4,
+                Self::Copyback => 5,
+                Self::Publication => 6,
             }
         }
     }
 
-    const PHASE_COUNT: usize = 6;
+    const PHASE_COUNT: usize = 7;
     const LABELS: [&str; PHASE_COUNT] = [
         "setup",
         "plan-bind",
         "guest-reads",
+        "worker-wait",
         "staged-writes",
         "copyback",
         "publication",
@@ -484,19 +487,21 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
         read_epoch_boundaries.push(core::mem::take(&mut stream.read_epoch_boundaries));
         let (capture, member_observations, sites) =
             build_task_batch_capture(real, stream, reserved.token);
-        if let Some(words) = census_command_words.as_mut() {
-            words.extend(capture.submission().command_words());
-        }
-        if let Some(work) = work.as_mut() {
+        if census_command_words.is_some() || work.is_some() {
             let words = capture.submission().command_words();
-            let boundaries = &read_epoch_boundaries[member_index];
-            let mut index = 0;
-            work.count_with_planner(&words, run_planner.as_mut(), |end| {
-                while (boundaries[index].command_end_byte_offset as usize) < end {
-                    index += 1;
-                }
-                boundaries[index].release_cycle
-            });
+            if let Some(census_words) = census_command_words.as_mut() {
+                census_words.extend_from_slice(&words);
+            }
+            if let Some(work) = work.as_mut() {
+                let boundaries = &read_epoch_boundaries[member_index];
+                let mut index = 0;
+                work.count_with_planner(&words, run_planner.as_mut(), |end| {
+                    while (boundaries[index].command_end_byte_offset as usize) < end {
+                        index += 1;
+                    }
+                    boundaries[index].release_cycle
+                });
+            }
         }
         full_sync_count = full_sync_count
             .checked_add(sites)
@@ -798,6 +803,10 @@ fn finish_raw_dpc_task_batch_via_session(
     } = &mut pending;
     assert_eq!(prepared.len(), reserved.len());
 
+    let batch_copyback = visual_evidence.is_none() && prepared.len() > 1;
+    let mut committed_members = batch_copyback.then(|| Vec::with_capacity(prepared.len()));
+    let mut coalesced = batch_copyback.then(BatchGuestWriteCoalescer::new);
+
     for (member_index, (member, expected_fabric)) in prepared
         .into_iter()
         .zip(reserved.iter().copied())
@@ -822,7 +831,7 @@ fn finish_raw_dpc_task_batch_via_session(
         {
             observation.finish_staged_writes(started);
         }
-        let copy_writes = staged_writes.clone();
+        let copy_writes = (!staged_writes.is_empty()).then(|| staged_writes.clone());
         let observation_started = render_observation
             .as_ref()
             .map(crate::render_observation::PendingRenderBatchObservation::phase_started);
@@ -846,12 +855,22 @@ fn finish_raw_dpc_task_batch_via_session(
         {
             observation.finish_commit(started);
         }
-        if !copy_writes.is_empty() {
+        if let Some(copy_writes) = copy_writes {
             let observation_started = render_observation
                 .as_ref()
                 .map(crate::render_observation::PendingRenderBatchObservation::phase_started);
             task_batch_phase_census::timed(task_batch_phase_census::Phase::Copyback, || {
-                copy_committed_guest_writes(real, submission, &copy_writes);
+                if let Some(coalesced) = coalesced.as_mut() {
+                    let staged = super::session_dispatch::extract_and_validate_member_guest_writes(
+                        real.len(),
+                        submission,
+                        &copy_writes,
+                        false,
+                    );
+                    coalesced.push_staged(staged);
+                } else {
+                    copy_committed_guest_writes(real, submission, &copy_writes);
+                }
             });
             if let (Some(observation), Some(started)) =
                 (render_observation.as_mut(), observation_started)
@@ -860,17 +879,62 @@ fn finish_raw_dpc_task_batch_via_session(
             }
         }
 
-        publish_committed_task_batch_member(
-            real,
-            member_index,
-            expected_fabric,
-            submission,
-            committed,
-            reservation,
-            active,
-            render_observation,
-            visual_evidence,
-        );
+        if let Some(committed_members) = committed_members.as_mut() {
+            committed_members.push(CommittedMemberForPublication {
+                member_index,
+                expected_fabric,
+                submission,
+                committed,
+            });
+        } else {
+            publish_committed_task_batch_member(
+                real,
+                member_index,
+                expected_fabric,
+                submission,
+                committed,
+                reservation,
+                active,
+                render_observation,
+                visual_evidence,
+            );
+        }
+    }
+    if let Some(coalesced) = coalesced {
+        let (materialized, deferred_ranges) =
+            coalesced.finish(!super::session_dispatch::has_gpu_resident_ranges());
+        if !materialized.is_empty() || !deferred_ranges.is_empty() {
+            let observation_started = render_observation
+                .as_ref()
+                .map(crate::render_observation::PendingRenderBatchObservation::phase_started);
+            task_batch_phase_census::timed(task_batch_phase_census::Phase::Copyback, || {
+                super::session_dispatch::apply_owned_validated_guest_writes(
+                    real,
+                    &materialized,
+                    &deferred_ranges,
+                );
+            });
+            if let (Some(observation), Some(started)) =
+                (render_observation.as_mut(), observation_started)
+            {
+                observation.finish_copyback(started);
+            }
+        }
+    }
+    if let Some(committed_members) = committed_members {
+        for member in committed_members {
+            publish_committed_task_batch_member(
+                real,
+                member.member_index,
+                member.expected_fabric,
+                member.submission,
+                member.committed,
+                reservation,
+                active,
+                render_observation,
+                visual_evidence,
+            );
+        }
     }
     assert_eq!(reservation.remaining(), 0);
     task_batch_phase_census::finish(*task_census_started, *member_count);
@@ -1155,45 +1219,65 @@ impl JoinedRawDpcTaskBatch {
         let mut stale_early_ranges = Vec::new();
         if !self.published_early_writes.is_empty() {
             let view = fn64_runtime::RdramView::from_storage(real);
-            let mut scratch = Vec::new();
             for write in &self.published_early_writes {
-                scratch.resize(write.bytes.len(), 0);
-                view.copy_logical_bytes(
-                    fn64_runtime::RdramAddr::from_offset(write.range.start().get()),
-                    &mut scratch,
-                );
-                if scratch.as_slice() != write.bytes.as_ref() {
+                if !rdram_range_matches_logical_bytes(
+                    &view,
+                    write.range.start().get(),
+                    write.bytes.as_ref(),
+                ) {
                     stale_early_ranges.push(write.range);
                 }
             }
         }
-        // On a `LaterGraphics` pull-in, apply any still-pending early groups
-        // in wire order before the final run.
-        while let Some(group) = self.remaining_early_groups.pop_front() {
-            if !group.writes.is_empty() || !group.deferred_ranges.is_empty() {
-                super::session_dispatch::apply_owned_validated_guest_writes(
-                    real,
-                    &group.writes,
-                    &group.deferred_ranges,
-                );
+        // On a `LaterGraphics` pull-in, coalesce any still-pending early groups
+        // and final retirement writes in wire order into one copyback pass.
+        if self.remaining_early_groups.is_empty() {
+            if !self.final_writes.is_empty() || !self.final_deferred_ranges.is_empty() {
+                let observation_started = self
+                    .render_observation
+                    .as_ref()
+                    .map(crate::render_observation::PendingRenderBatchObservation::phase_started);
+                task_batch_phase_census::timed(task_batch_phase_census::Phase::Copyback, || {
+                    super::session_dispatch::apply_owned_validated_guest_writes(
+                        real,
+                        &self.final_writes,
+                        &self.final_deferred_ranges,
+                    );
+                });
+                if let (Some(observation), Some(started)) =
+                    (self.render_observation.as_mut(), observation_started)
+                {
+                    observation.finish_copyback(started);
+                }
             }
-        }
-        if !self.final_writes.is_empty() || !self.final_deferred_ranges.is_empty() {
-            let observation_started = self
-                .render_observation
-                .as_ref()
-                .map(crate::render_observation::PendingRenderBatchObservation::phase_started);
-            task_batch_phase_census::timed(task_batch_phase_census::Phase::Copyback, || {
-                super::session_dispatch::apply_owned_validated_guest_writes(
-                    real,
-                    &self.final_writes,
-                    &self.final_deferred_ranges,
-                );
-            });
-            if let (Some(observation), Some(started)) =
-                (self.render_observation.as_mut(), observation_started)
-            {
-                observation.finish_copyback(started);
+        } else {
+            let mut coalesced = BatchGuestWriteCoalescer::new();
+            while let Some(group) = self.remaining_early_groups.pop_front() {
+                coalesced.push_group(group.writes, group.deferred_ranges);
+            }
+            coalesced.push_group(
+                core::mem::take(&mut self.final_writes),
+                core::mem::take(&mut self.final_deferred_ranges),
+            );
+            let (materialized, deferred_ranges) =
+                coalesced.finish(!super::session_dispatch::has_gpu_resident_ranges());
+            if !materialized.is_empty() || !deferred_ranges.is_empty() {
+                let observation_started = self
+                    .render_observation
+                    .as_ref()
+                    .map(crate::render_observation::PendingRenderBatchObservation::phase_started);
+                task_batch_phase_census::timed(task_batch_phase_census::Phase::Copyback, || {
+                    super::session_dispatch::apply_owned_validated_guest_writes(
+                        real,
+                        &materialized,
+                        &deferred_ranges,
+                    );
+                });
+                if let (Some(observation), Some(started)) =
+                    (self.render_observation.as_mut(), observation_started)
+                {
+                    observation.finish_copyback(started);
+                }
             }
         }
         for member in self.committed_members {
@@ -1340,7 +1424,7 @@ pub(crate) fn prepare_joined_raw_dpc_task_batch(
         {
             observation.finish_staged_writes(started);
         }
-        let copy_writes = staged_writes.clone();
+        let copy_writes = (!staged_writes.is_empty()).then(|| staged_writes.clone());
         let observation_started = pending
             .render_observation
             .as_ref()
@@ -1365,21 +1449,21 @@ pub(crate) fn prepare_joined_raw_dpc_task_batch(
         {
             observation.finish_commit(started);
         }
-        let validated = if copy_writes.is_empty() {
-            Vec::new()
-        } else {
-            super::session_dispatch::extract_and_validate_member_guest_writes(
+        let queue = if let Some(copy_writes) = copy_writes {
+            let validated = super::session_dispatch::extract_and_validate_member_guest_writes(
                 real_len,
                 submission,
                 &copy_writes,
                 member_has_early_run[member_index],
-            )
+            );
+            copy_writes
+                .into_iter()
+                .zip(validated)
+                .map(|(write, staged)| (write.access(), staged))
+                .collect()
+        } else {
+            std::collections::VecDeque::new()
         };
-        let queue = copy_writes
-            .into_iter()
-            .zip(validated)
-            .map(|(write, staged)| (write.access(), staged))
-            .collect();
         member_staged.push(queue);
         committed_members.push(CommittedMemberForPublication {
             member_index,
@@ -1487,12 +1571,15 @@ pub(crate) fn poll_pending_raw_dpc_task_batch(
 /// Ask the registered backend for the worker's finished execution. `wait`
 /// blocks until it completes; `false` returns `None` while it still runs.
 pub(crate) fn poll_raw_dpc_worker(wait: bool) -> Option<ThreadedRawDpcBatchExecution> {
-    RENDER_BACKEND.with(|cell| {
+    let started = wait.then(task_batch_phase_census::started).flatten();
+    let result = RENDER_BACKEND.with(|cell| {
         cell.borrow_mut()
             .as_mut()
             .expect("pending raw-DPC worker lost its registered backend")
             .poll_raw_dpc_task_batch(wait)
-    })
+    });
+    task_batch_phase_census::finish_phase(task_batch_phase_census::Phase::WorkerWait, started);
+    result
 }
 
 /// Completion half of [`poll_pending_raw_dpc_task_batch`], separated so a
@@ -1533,6 +1620,263 @@ pub(crate) fn finish_prepared_raw_dpc_task_batch(
         }
         RawDpcTaskBatchDispatch::Pending(_) => {
             unreachable!("a joined raw-DPC worker cannot remain pending")
+        }
+    }
+}
+
+/// Coalesces already-committed, digest-validated guest writes across members of
+/// one atomic task batch in wire order.
+///
+/// Preserves exact `GPU_RESIDENT_RANGES` eviction/recording order across
+/// member boundaries: any earlier deferred range fully covered by a later
+/// materialized write is dropped, and when `prune_superseded` is true (no
+/// pre-existing GPU-resident range requires individual-write eviction), earlier
+/// materialized writes completely covered by later materialized writes in the
+/// same atomic batch are pruned as dead stores.
+struct BatchGuestWriteCoalescer {
+    materialized: Vec<super::session_dispatch::OwnedValidatedGuestWrite>,
+    deferred: Vec<fn64_render::ir::PhysicalRange>,
+}
+
+impl BatchGuestWriteCoalescer {
+    fn new() -> Self {
+        Self {
+            materialized: Vec::new(),
+            deferred: Vec::new(),
+        }
+    }
+
+    fn push_staged(&mut self, staged: Vec<super::session_dispatch::StagedMemberGuestWrite>) {
+        for entry in staged {
+            match entry {
+                super::session_dispatch::StagedMemberGuestWrite::Materialized(write) => {
+                    self.evict_covered_deferred(write.range.start().get(), write.range.end());
+                    self.materialized.push(write);
+                }
+                super::session_dispatch::StagedMemberGuestWrite::Deferred(range) => {
+                    if !self.deferred.contains(&range) {
+                        self.deferred.push(range);
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_group(
+        &mut self,
+        writes: Vec<super::session_dispatch::OwnedValidatedGuestWrite>,
+        deferred_ranges: Vec<fn64_render::ir::PhysicalRange>,
+    ) {
+        for write in writes {
+            self.evict_covered_deferred(write.range.start().get(), write.range.end());
+            self.materialized.push(write);
+        }
+        for range in deferred_ranges {
+            if !self.deferred.contains(&range) {
+                self.deferred.push(range);
+            }
+        }
+    }
+
+    fn evict_covered_deferred(&mut self, start: u32, end: u32) {
+        if !self.deferred.is_empty() {
+            self.deferred
+                .retain(|existing| !(start <= existing.start().get() && existing.end() <= end));
+        }
+    }
+
+    fn finish(
+        mut self,
+        prune_superseded: bool,
+    ) -> (
+        Vec<super::session_dispatch::OwnedValidatedGuestWrite>,
+        Vec<fn64_render::ir::PhysicalRange>,
+    ) {
+        if prune_superseded && self.materialized.len() > 1 {
+            prune_superseded_materialized_writes(&mut self.materialized);
+        }
+        (self.materialized, self.deferred)
+    }
+}
+
+/// Remove earlier writes whose entire physical range `[start, end)` is
+/// overwritten by the union of later materialized writes in the same atomic
+/// batch, preserving wire order for every surviving write.
+fn prune_superseded_materialized_writes(
+    writes: &mut Vec<super::session_dispatch::OwnedValidatedGuestWrite>,
+) {
+    // Sorted, non-overlapping, non-adjacent half-open intervals `[start, end)`.
+    let mut covered: Vec<(u32, u32)> = Vec::new();
+    let mut keep = vec![false; writes.len()];
+    for index in (0..writes.len()).rev() {
+        let start = writes[index].range.start().get();
+        let end = writes[index].range.end();
+        if interval_fully_covered(&covered, start, end) {
+            continue;
+        }
+        keep[index] = true;
+        insert_covered_interval(&mut covered, start, end);
+    }
+    let mut cursor = 0usize;
+    writes.retain(|_| {
+        let kept = keep[cursor];
+        cursor += 1;
+        kept
+    });
+}
+
+fn interval_fully_covered(covered: &[(u32, u32)], start: u32, end: u32) -> bool {
+    // Find the first interval whose start > `start`; the only interval that
+    // could cover `[start, end)` is the one immediately preceding it.
+    let idx = covered.partition_point(|&(interval_start, _)| interval_start <= start);
+    idx > 0 && covered[idx - 1].1 >= end
+}
+
+fn insert_covered_interval(covered: &mut Vec<(u32, u32)>, mut start: u32, mut end: u32) {
+    // Merge with any existing interval that overlaps or touches `[start, end)`.
+    let first = covered.partition_point(|&(_, interval_end)| interval_end < start);
+    let mut last = first;
+    while last < covered.len() && covered[last].0 <= end {
+        start = start.min(covered[last].0);
+        end = end.max(covered[last].1);
+        last += 1;
+    }
+    if first == last {
+        covered.insert(first, (start, end));
+    } else {
+        covered[first] = (start, end);
+        if last > first + 1 {
+            covered.drain(first + 1..last);
+        }
+    }
+}
+
+/// Zero-allocation byte comparison between logical RDRAM bytes at `start` and
+/// `expected`, using aligned 32-bit word reads for the body with early exit.
+fn rdram_range_matches_logical_bytes(
+    view: &fn64_runtime::RdramView<'_>,
+    start: u32,
+    expected: &[u8],
+) -> bool {
+    let mut offset = start;
+    let mut bytes = expected;
+    while !bytes.is_empty() && (offset & 3) != 0 {
+        if view.read_u8(fn64_runtime::RdramAddr::from_offset(offset)) != bytes[0] {
+            return false;
+        }
+        offset += 1;
+        bytes = &bytes[1..];
+    }
+    while bytes.len() >= 4 {
+        let word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if view.read_u32(fn64_runtime::RdramAddr::from_offset(offset)) != word {
+            return false;
+        }
+        offset += 4;
+        bytes = &bytes[4..];
+    }
+    for &byte in bytes {
+        if view.read_u8(fn64_runtime::RdramAddr::from_offset(offset)) != byte {
+            return false;
+        }
+        offset += 1;
+    }
+    true
+}
+
+#[cfg(test)]
+mod batch_coalesce_tests {
+    use super::super::session_dispatch::{OwnedValidatedGuestWrite, StagedMemberGuestWrite};
+    use super::*;
+
+    fn range(start: u32, end: u32) -> fn64_render::ir::PhysicalRange {
+        fn64_render::ir::PhysicalRange::try_new(start, end).expect("valid physical range")
+    }
+
+    fn mat(start: u32, end: u32, fill: u8) -> StagedMemberGuestWrite {
+        StagedMemberGuestWrite::Materialized(OwnedValidatedGuestWrite {
+            range: range(start, end),
+            bytes: std::sync::Arc::from(vec![fill; (end - start) as usize]),
+        })
+    }
+
+    #[test]
+    fn coalescer_prunes_superseded_writes_but_keeps_partial_overlaps_and_adjacent() {
+        let mut coalescer = BatchGuestWriteCoalescer::new();
+        coalescer.push_staged(vec![
+            // Completely covered by the two contiguous row writes below.
+            mat(0x1000, 0x1020, 0x11),
+            // Partially overlapping with [0x2010, 0x2030) -- must survive!
+            mat(0x2000, 0x2020, 0x22),
+            // Adjacent to [0x3010, 0x3020) -- must survive!
+            mat(0x3000, 0x3010, 0x33),
+        ]);
+        coalescer.push_staged(vec![
+            mat(0x1000, 0x1010, 0x44),
+            mat(0x1010, 0x1020, 0x55),
+            mat(0x2010, 0x2030, 0x66),
+            mat(0x3010, 0x3020, 0x77),
+        ]);
+        let (materialized, deferred) = coalescer.finish(true);
+        assert!(deferred.is_empty());
+        let summary: Vec<(u32, u32, u8)> = materialized
+            .iter()
+            .map(|w| (w.range.start().get(), w.range.end(), w.bytes[0]))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (0x2000, 0x2020, 0x22),
+                (0x3000, 0x3010, 0x33),
+                (0x1000, 0x1010, 0x44),
+                (0x1010, 0x1020, 0x55),
+                (0x2010, 0x2030, 0x66),
+                (0x3010, 0x3020, 0x77),
+            ]
+        );
+    }
+
+    #[test]
+    fn coalescer_preserves_wire_order_eviction_of_deferred_ranges() {
+        let mut coalescer = BatchGuestWriteCoalescer::new();
+        coalescer.push_staged(vec![
+            StagedMemberGuestWrite::Deferred(range(0x1000, 0x1100)),
+            StagedMemberGuestWrite::Deferred(range(0x2000, 0x2200)),
+        ]);
+        coalescer.push_staged(vec![
+            // Fully covers 0x1000..0x1100 -> drops it from deferred.
+            mat(0x1000, 0x1200, 0xaa),
+            // Only partially covers 0x2000..0x2200 -> deferred stays.
+            mat(0x2000, 0x2100, 0xbb),
+            // New deferred after materialized stays.
+            StagedMemberGuestWrite::Deferred(range(0x1000, 0x1100)),
+        ]);
+        let (materialized, deferred) = coalescer.finish(false);
+        assert_eq!(materialized.len(), 2);
+        assert_eq!(deferred, vec![range(0x2000, 0x2200), range(0x1000, 0x1100)]);
+    }
+
+    #[test]
+    fn zero_alloc_rdram_range_matcher_handles_unaligned_and_aligned_spans() {
+        let mut storage = vec![0u8; 0x100];
+        let expected: Vec<u8> = (0u8..23).map(|i| i.wrapping_mul(17).wrapping_add(3)).collect();
+        for start in 0u32..8 {
+            storage.fill(0);
+            fn64_runtime::RdramViewMut::from_storage(&mut storage).write_logical_bytes(
+                fn64_runtime::RdramAddr::from_offset(start),
+                &expected,
+            );
+            let view = fn64_runtime::RdramView::from_storage(&storage);
+            assert!(rdram_range_matches_logical_bytes(&view, start, &expected));
+            let mut mutated = expected.clone();
+            mutated[0] ^= 1;
+            assert!(!rdram_range_matches_logical_bytes(&view, start, &mutated));
+            let mut mutated_mid = expected.clone();
+            mutated_mid[11] ^= 0x80;
+            assert!(!rdram_range_matches_logical_bytes(&view, start, &mutated_mid));
+            let mut mutated_tail = expected.clone();
+            *mutated_tail.last_mut().unwrap() ^= 1;
+            assert!(!rdram_range_matches_logical_bytes(&view, start, &mutated_tail));
         }
     }
 }

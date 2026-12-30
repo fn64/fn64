@@ -274,13 +274,29 @@ pub struct Presenter {
 
 /// Where the staged field's bytes live.
 enum Staged {
-    /// `frame`, uploaded by every submitted render.
-    Host,
+    /// `frame`, uploaded only while `dirty` is true so repeated redraws
+    /// (`Stage::Keep` or OS repaints) reuse the already-uploaded texture
+    /// without redundant staging allocations or `queue.write_texture` traffic.
+    Host { dirty: bool },
     /// A device image not yet copied into `texture`. Holding it keeps the
     /// composer from reusing the texture before the copy is submitted.
     PendingCopy(field::WindowField),
     /// Already in `texture`; `frame` is stale.
     Device,
+}
+
+impl Staged {
+    fn needs_host_upload(&self) -> bool {
+        matches!(self, Self::Host { dirty: true })
+    }
+
+    fn mark_presented(&mut self) {
+        match self {
+            Self::Host { dirty } => *dirty = false,
+            Self::PendingCopy(_) => *self = Self::Device,
+            Self::Device => {}
+        }
+    }
 }
 
 /// Choose the swapchain format, preferring an sRGB one.
@@ -382,6 +398,19 @@ mod tests {
                 assert_eq!(result.unwrap(), super::PresentOutcome::Skipped);
             }
         }
+    }
+
+    #[test]
+    fn host_staged_frames_upload_once_until_dirtied_again() {
+        let mut staged = super::Staged::Host { dirty: true };
+        assert!(staged.needs_host_upload());
+        staged.mark_presented();
+        assert!(!staged.needs_host_upload());
+        assert!(matches!(staged, super::Staged::Host { dirty: false }));
+        staged.mark_presented();
+        assert!(!staged.needs_host_upload());
+        staged = super::Staged::Host { dirty: true };
+        assert!(staged.needs_host_upload());
     }
 
     #[test]
@@ -596,7 +625,7 @@ impl Presenter {
             adapter_downlevel: adapter.get_downlevel_capabilities(),
             geometry_device,
             dock: None,
-            staged: Staged::Host,
+            staged: Staged::Host { dirty: true },
             weave_buffer: None,
             device,
             queue,
@@ -768,7 +797,7 @@ impl Presenter {
         let texture = &self.texture;
         dock.sample_preview(std::time::Instant::now(), frame_seq, || {
             let bytes = match staged {
-                Staged::Host => std::borrow::Cow::Borrowed(frame.as_slice()),
+                Staged::Host { .. } => std::borrow::Cow::Borrowed(frame.as_slice()),
                 Staged::PendingCopy(_) => unreachable!("flushed pending copy"),
                 Staged::Device => read_texture_rgba8(device, queue, texture, width, height)
                     .ok()
@@ -938,17 +967,35 @@ impl Presenter {
     /// The CPU-side RGBA8888 staging buffer for the next presented field;
     /// writing it makes the host bytes the staged field again.
     pub fn frame_mut(&mut self) -> &mut [u8] {
-        self.staged = Staged::Host;
+        let expected_len = (self.texture_size.0 as usize) * (self.texture_size.1 as usize) * 4;
+        if self.frame.len() != expected_len {
+            self.frame.resize(expected_len, 0);
+        }
+        self.staged = Staged::Host { dirty: true };
         &mut self.frame
     }
 
     pub(crate) fn stage_geometry(&mut self, picture: field::WindowField) {
-        self.resize_buffer(picture.width, picture.height());
+        let height = picture.height();
         if picture.textures(&self.device).is_some() {
+            self.resize_texture_for_device(picture.width, height);
             self.staged = Staged::PendingCopy(picture);
         } else {
+            self.resize_buffer(picture.width, height);
             picture.copy_host(self.frame_mut());
         }
+    }
+
+    fn resize_texture_for_device(&mut self, width: u32, height: u32) {
+        let (width, height) = (width.max(1), height.max(1));
+        if (width, height) == self.texture_size {
+            return;
+        }
+        self.texture = Self::make_texture(&self.device, width, height);
+        self.texture_size = (width, height);
+        // Leave `self.frame` unallocated/untouched while device-staged; `frame_mut`
+        // resizes it lazily if a later frame falls back to host bytes.
+        self.staged = Staged::Device;
     }
 
     fn encode_pending_copy(&mut self, encoder: &mut wgpu::CommandEncoder) {
@@ -982,7 +1029,7 @@ impl Presenter {
     }
 
     pub(crate) fn staged_host_bytes(&self) -> Option<&[u8]> {
-        matches!(self.staged, Staged::Host).then_some(&self.frame)
+        matches!(self.staged, Staged::Host { .. }).then_some(&self.frame)
     }
 
     /// Diagnostic paths only. Reading a device field waits for the GPU.
@@ -1007,7 +1054,7 @@ impl Presenter {
         self.texture = Self::make_texture(&self.device, width, height);
         self.texture_size = (width, height);
         self.frame = vec![0u8; (width as usize) * (height as usize) * 4];
-        self.staged = Staged::Host;
+        self.staged = Staged::Host { dirty: true };
     }
 
     /// Resize the window surface. Reconfigures the swapchain.
@@ -1064,34 +1111,36 @@ impl Presenter {
                         });
                 #[cfg(feature = "field-costs")]
                 let transfer = match self.staged {
-                    Staged::Host => fn64_runtime::field_costs::upload(self.frame.len()),
+                    Staged::Host { dirty: true } => {
+                        fn64_runtime::field_costs::upload(self.frame.len())
+                    }
+                    Staged::Host { dirty: false } | Staged::Device => None,
                     Staged::PendingCopy(_) => fn64_runtime::field_costs::picture(
                         fn64_runtime::field_costs::Picture::Stage,
                     ),
-                    Staged::Device => None,
                 };
                 match self.staged {
-                    Staged::Host => self.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &self.frame,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(width * 4),
-                        rows_per_image: Some(height),
-                    },
-                    wgpu::Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: 1,
-                    },
+                    Staged::Host { dirty: true } => self.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &self.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &self.frame,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(width * 4),
+                            rows_per_image: Some(height),
+                        },
+                        wgpu::Extent3d {
+                            width,
+                            height,
+                            depth_or_array_layers: 1,
+                        },
                     ),
                     Staged::PendingCopy(_) => self.encode_pending_copy(&mut encoder),
-                    Staged::Device => {}
+                    Staged::Host { dirty: false } | Staged::Device => {}
                 }
                 #[cfg(feature = "field-costs")]
                 drop(transfer);
@@ -1104,9 +1153,7 @@ impl Presenter {
                 }
                 self.queue.submit(std::iter::once(encoder.finish()));
                 self.queue.present(surface_texture);
-                if matches!(self.staged, Staged::PendingCopy(_)) {
-                    self.staged = Staged::Device;
-                }
+                self.staged.mark_presented();
             },
         )?;
         if let Some(dock) = self.dock.as_mut() {

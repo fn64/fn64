@@ -817,3 +817,154 @@ fn paced_rsp_cut_with_live_retirement_keeps_the_same_fetch_cursor() {
     assert!(!async_lle_render_pending());
     crate::teardown_and_reset_session();
 }
+
+fn register_threaded_session_backend_for_fills(rdram_len: usize) {
+    let (mut backend, session) =
+        fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
+    let _ = backend.create(&fn64_render::RenderConfig {
+        width: FILL_TARGET_WIDTH,
+        height: FILL_TARGET_HEIGHT,
+        tv_type: fn64_runtime::TvType::default(),
+    });
+    set_threaded_render_backend(Box::new(backend), rdram_len);
+    set_raw_dpc_session(session);
+}
+
+/// RSP program that publishes multiple disjoint RDRAM DPC runs `(start, end)` in
+/// one graphics task so `dispatch_raw_dpc_task_batch_via_session` executes a
+/// multi-member batch through the threaded worker and coalesced copyback path.
+fn multi_run_rdram_program(runs: &[(u32, u32)]) -> Vec<u32> {
+    let mut program = vec![addiu_zero(1, 1), mtc0(1, 11)];
+    for &(start, end) in runs {
+        program.extend([
+            addiu_zero(2, start),
+            mtc0(2, 8),
+            addiu_zero(3, end),
+            mtc0(3, 9),
+        ]);
+    }
+    program.push(0x0000_000d);
+    program
+}
+
+/// A multi-member threaded batch with a superseded full-target fill, a
+/// textured rectangle, a partial-width aliased overwrite, and a final FullSync
+/// must match the uninterrupted single-list picture bit-for-bit and raise DP
+/// exactly once at retirement.
+#[test]
+fn multi_member_coalesced_batch_preserves_overwrite_alias_and_full_sync_order() {
+    let member0 = whole_target_fill_words();
+    let mut member1 = fill_load_and_copy_texrect_words();
+    let after_load = member1.len() - 8;
+    member1.splice(
+        after_load..after_load,
+        set_tile_size_words(7, 7 << 2, 7 << 2),
+    );
+    let mut member2 = partial_width_fill_words();
+    member2.extend([word(FULL_SYNC, 0), 0]);
+
+    let mut combined = Vec::new();
+    combined.extend_from_slice(&member0);
+    combined.extend_from_slice(&member1);
+    combined.extend_from_slice(&member2);
+    let expected = draw_in_parts(&combined, &[combined.len()]);
+    assert_ne!(expected, expected_whole_target_image(0x0842_1085));
+    crate::teardown_and_reset_session();
+
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    register_threaded_session_backend_for_fills(rdram.len());
+    register_process_rdram(&mut rdram);
+    poison_fill_target(&mut rdram);
+
+    let r0_start = 0x0800u32;
+    let r0_end = r0_start + (member0.len() * 4) as u32;
+    let r1_start = (r0_end + 0x40) & !7;
+    let r1_end = r1_start + (member1.len() * 4) as u32;
+    let r2_start = (r1_end + 0x40) & !7;
+    let r2_end = r2_start + (member2.len() * 4) as u32;
+    Bus::Rdram.write(&mut rdram, r0_start, &member0);
+    Bus::Rdram.write(&mut rdram, r1_start, &member1);
+    Bus::Rdram.write(&mut rdram, r2_start, &member2);
+
+    let program = multi_run_rdram_program(&[(r0_start, r0_end), (r1_start, r1_end), (r2_start, r2_end)]);
+    run_task(M_GFXTASK, &program);
+    assert!(
+        dp_pending(),
+        "FullSync in the final batch member must raise DP"
+    );
+    let done = dpc();
+    assert_eq!((done.current, done.end, done.status), (r2_end, r2_end, 0));
+    assert_eq!(
+        read_fill_target_logical(&rdram),
+        expected,
+        "coalesced multi-member copyback must match the uninterrupted draw bit-for-bit"
+    );
+    teardown();
+}
+
+/// A multi-member coalesced batch followed by FREEZE/release and a split
+/// TextureRectangle keeps exact framebuffer contents and DP interrupt ordering.
+#[test]
+fn multi_member_batch_followed_by_freeze_release_and_split_texrect_stays_coherent() {
+    let mut setup_and_texrect = fill_load_and_copy_texrect_words();
+    let after_load = setup_and_texrect.len() - 8;
+    setup_and_texrect.splice(
+        after_load..after_load,
+        set_tile_size_words(7, 7 << 2, 7 << 2),
+    );
+    let texrect_start_word = setup_and_texrect.len() - 4;
+    let setup_prefix = setup_and_texrect[..texrect_start_word].to_vec();
+    let mut texrect_with_sync = setup_and_texrect[texrect_start_word..].to_vec();
+    texrect_with_sync.extend([word(FULL_SYNC, 0), 0]);
+
+    let mut whole_words = whole_target_fill_words();
+    whole_words.extend_from_slice(&setup_and_texrect);
+    whole_words.extend([word(FULL_SYNC, 0), 0]);
+    let expected = draw_in_parts(&whole_words, &[whole_words.len()]);
+    crate::teardown_and_reset_session();
+
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    register_threaded_session_backend_for_fills(rdram.len());
+    register_process_rdram(&mut rdram);
+    poison_fill_target(&mut rdram);
+
+    let r0_start = 0x0800u32;
+    let r0_end = r0_start + (whole_target_fill_words().len() * 4) as u32;
+    let r1_start = (r0_end + 0x40) & !7;
+    let r1_end = r1_start + (setup_prefix.len() * 4) as u32;
+    Bus::Rdram.write(&mut rdram, r0_start, &whole_target_fill_words());
+    Bus::Rdram.write(&mut rdram, r1_start, &setup_prefix);
+
+    run_task(
+        M_GFXTASK,
+        &multi_run_rdram_program(&[(r0_start, r0_end), (r1_start, r1_end)]),
+    );
+    assert!(!dp_pending(), "setup batch has no FullSync");
+
+    let split_base = 0x0c00u32;
+    let split_end = split_base + (texrect_with_sync.len() * 4) as u32;
+    Bus::Rdram.write(&mut rdram, split_base, &texrect_with_sync);
+    dpc_write(DPC_START, split_base);
+    dpc_write(DPC_END, split_base + 8);
+    settle();
+    assert_eq!(parked(), Some(split_base), "first half of TexRect must park");
+    assert!(!dp_pending());
+
+    dpc_write(DPC_STATUS, SET_FREEZE);
+    dpc_write(DPC_END, split_end);
+    assert_eq!(parked(), Some(split_base), "FREEZE holds the remaining half");
+    assert!(!dp_pending());
+
+    dpc_write(DPC_STATUS, CLR_FREEZE);
+    settle();
+    assert_eq!(parked(), None);
+    assert!(dp_pending(), "released FullSync after split TexRect must raise DP");
+    assert_eq!(
+        read_fill_target_logical(&rdram),
+        expected,
+        "multi-member batch plus freeze/release split TexRect must match uninterrupted draw"
+    );
+    teardown();
+}

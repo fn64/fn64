@@ -166,25 +166,30 @@ pub(crate) enum JoinClass {
 /// Pure: the entire decision the census reports lives here, so a test can
 /// drive it directly instead of parsing a printed number.
 pub(crate) fn classify(next_task_inputs: &[PhysRange], batch_ranges: &[PhysRange]) -> JoinClass {
-    let next: Vec<PhysRange> = next_task_inputs
-        .iter()
-        .copied()
-        .filter(|range| !range.is_empty())
-        .collect();
-    let batch: Vec<PhysRange> = batch_ranges
-        .iter()
-        .copied()
-        .filter(|range| !range.is_empty())
-        .collect();
-    if next.is_empty() || batch.is_empty() {
+    let mut has_next = false;
+    let mut has_batch = false;
+    for b in batch_ranges {
+        if !b.is_empty() {
+            has_batch = true;
+            break;
+        }
+    }
+    if !has_batch {
         return JoinClass::Indeterminate;
     }
-    for a in &next {
-        for b in &batch {
-            if a.overlaps(*b) {
+    for a in next_task_inputs {
+        if a.is_empty() {
+            continue;
+        }
+        has_next = true;
+        for b in batch_ranges {
+            if !b.is_empty() && a.overlaps(*b) {
                 return JoinClass::Overlap;
             }
         }
+    }
+    if !has_next {
+        return JoinClass::Indeterminate;
     }
     JoinClass::Disjoint
 }

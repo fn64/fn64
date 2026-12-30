@@ -199,7 +199,7 @@ pub(crate) fn begin_rsp_interpreter_phase(
     machine: &mut fn64_audio::rsp::runtime::RspMachine<'_>,
 ) {
     let prior = with_host(|host| {
-        match &host.rsp_interpreter_state {
+        if let Some(state) = match &host.rsp_interpreter_state {
             RspInterpreterStateEvidenceSnapshot::InFlight { owner: prior } => panic!(
                 "RSP {} cannot start: {} left a pending interpreter continuation",
                 owner.describe(),
@@ -207,9 +207,7 @@ pub(crate) fn begin_rsp_interpreter_phase(
             ),
             RspInterpreterStateEvidenceSnapshot::Reset => None,
             RspInterpreterStateEvidenceSnapshot::Exact(state)
-            | RspInterpreterStateEvidenceSnapshot::HleCompatibility(state) => {
-                Some(state.clone())
-            }
+            | RspInterpreterStateEvidenceSnapshot::HleCompatibility(state) => Some(state),
             RspInterpreterStateEvidenceSnapshot::HleCompatibilityUnavailable { owner: prior } => {
                 panic!(
                     "RSP {} cannot start after direct-IMEM HLE {}: terminal scalar/VU state is unavailable",
@@ -217,8 +215,7 @@ pub(crate) fn begin_rsp_interpreter_phase(
                     prior.describe()
                 )
             }
-        }
-        .inspect(|state| {
+        } {
             assert_eq!(
                 state.resume_address(),
                 0,
@@ -237,7 +234,7 @@ pub(crate) fn begin_rsp_interpreter_phase(
                 owner.describe(),
                 state.dp_submissions().len()
             );
-        });
+        }
         let prior = std::mem::replace(
             &mut host.rsp_interpreter_state,
             RspInterpreterStateEvidenceSnapshot::InFlight { owner },
