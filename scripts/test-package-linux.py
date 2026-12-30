@@ -338,13 +338,17 @@ class PreviewWorkflowContractTests(unittest.TestCase):
         update_branch = update_match.group(1)
         draft_idx = update_branch.find('gh release edit "$RELEASE_TAG" --draft=true')
         upload_idx = update_branch.find('gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber')
+        probe_idx = update_branch.find('gh api "repos/${GH_REPO}/git/ref/tags/${RELEASE_TAG}"')
         patch_idx = update_branch.find(
             'gh api --method PATCH "repos/${GH_REPO}/git/refs/tags/${RELEASE_TAG}"'
         )
         final_edit_idx = update_branch.rfind('gh release edit "$RELEASE_TAG" \\')
+        self.assertIn('if [[ "$RELEASE_DRAFT" == "true" ]]; then', update_branch)
+        self.assertIn("-F force=true", update_branch)
         self.assertGreaterEqual(draft_idx, 0, "missing pre-upload --draft=true step")
         self.assertGreater(upload_idx, draft_idx, "--draft=true must precede gh release upload")
-        self.assertGreater(patch_idx, upload_idx, "missing tag-ref PATCH in update branch")
+        self.assertGreater(probe_idx, upload_idx, "missing singular git/ref/tags/ exact-match probe")
+        self.assertGreater(patch_idx, probe_idx, "missing tag-ref PATCH after singular probe")
         self.assertGreater(final_edit_idx, patch_idx, "tag-ref PATCH must precede final gh release edit")
 
 
