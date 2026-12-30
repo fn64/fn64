@@ -7287,4 +7287,112 @@ fn cross_backend_differential_copy_rgba5551_alpha_compare() {
         &build_stream(1 << 20, 1, Some(0x0000_0000)),
     );
     assert_eq!(two_cycle_threshold_zero, [0x0001, 0x07c1, 0xf801, 0xffff]);
+
+    // 7. CI8 + RGBA16 TLUT + Copy + AlphaCompare::Threshold + blend_color.a == 0:
+    //    Matches fn64-render-reference (`blend.rs:131-149`): the 1-bit alpha-key
+    //    shortcut applies only to direct RGBA16 tiles, so CI8+TLUT retains the
+    //    8-bit comparator (`0 >= 0 == true`) and writes alpha=0 texels.
+    {
+        use fn64_render_reference::{gbi, raster::Framebuffer};
+
+        const CI_TEX: u32 = 0x0400;
+        const CI_TLUT: u32 = 0x0600;
+        let ci_indices: [u8; 4] = [0, 1, 2, 3];
+        // TLUT entries mirror `texels`: [0x0000, 0x07c1, 0xf800, 0xffff].
+        let tlut_bytes: Vec<u8> = texels.iter().flat_map(|px| px.to_be_bytes()).collect();
+
+        // Build raw DPC stream for WgpuBackend.
+        let mut wgpu_words = Vec::new();
+        wgpu_words.extend([(0x2du32 << 24), ((W * 4) << 12) | (H * 4)]);
+        wgpu_words.extend([0x2f30_0000, 0]);
+        wgpu_words.extend([(0x3fu32 << 24) | (2 << 19) | (W - 1), CBUF]);
+        wgpu_words.extend([0x37u32 << 24, (u32::from(BG) << 16) | u32::from(BG)]);
+        wgpu_words.extend([(0x36u32 << 24) | (((W - 1) * 4) << 12) | ((H - 1) * 4), 0]);
+        // Load 4-entry RGBA16 TLUT into TMEM word 256 via tile 7.
+        wgpu_words.extend([(0x3du32 << 24) | (2 << 19), CI_TLUT]);
+        wgpu_words.extend([(0x35u32 << 24) | 256, 7 << 24]);
+        wgpu_words.extend([0x26u32 << 24, 0]);
+        wgpu_words.extend([0x30u32 << 24, (7 << 24) | (3 << 14)]);
+        // Load 4x1 CI8 texels into TMEM word 0 via tile 0.
+        wgpu_words.extend([(0x3du32 << 24) | (2 << 21) | (1 << 19) | 3, CI_TEX]);
+        wgpu_words.extend([(0x35u32 << 24) | (2 << 21) | (1 << 19) | (1 << 9), 0]);
+        wgpu_words.extend([0x26u32 << 24, 0]);
+        wgpu_words.extend([0x34u32 << 24, (3 * 4) << 12]);
+        wgpu_words.extend([0x32u32 << 24, (3 * 4) << 12]);
+        // Copy (2 << 20) + G_TT_RGBA16 (2 << 14) + G_TC_FILT (6 << 9) + dither disabled,
+        // AlphaCompare::Threshold (1), unset SetBlendColor (blend_color.a == 0).
+        let high = (2 << 20) | (2 << 14) | (6 << 9) | (3 << 6) | (3 << 4);
+        wgpu_words.extend([(0x2fu32 << 24) | high, 1]);
+        wgpu_words.extend([(0x24u32 << 24) | ((3 * 4) << 12), 0, 0, (4u32 << 26) | (1 << 10)]);
+
+        let wgpu_actual = run_raw_dpc_wgpu(
+            W,
+            H,
+            CBUF,
+            TARGET_BYTES,
+            &wgpu_words,
+            &[(CI_TEX, &ci_indices), (CI_TLUT, &tlut_bytes)],
+        );
+        let wgpu_row: [u16; 4] = [
+            u16::from_be_bytes([wgpu_actual[0], wgpu_actual[1]]),
+            u16::from_be_bytes([wgpu_actual[2], wgpu_actual[3]]),
+            u16::from_be_bytes([wgpu_actual[4], wgpu_actual[5]]),
+            u16::from_be_bytes([wgpu_actual[6], wgpu_actual[7]]),
+        ];
+
+        // Decode the same CI8 + RGBA16 TLUT + Copy texrect through fn64-render-reference's
+        // GBI decoder and rasterize directly via `Framebuffer::draw_copy_texture_rectangle`
+        // (`validate_copy_texture_rectangle` rejects TLUT Copy at the backend validator, while
+        // `copy_alpha_compare_value` in `blend.rs:131-149` defines the rasterizer contract).
+        let mut ref_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        for (i, &b) in ci_indices.iter().enumerate() {
+            ref_rdram[(CI_TEX as usize + i) ^ 3] = b;
+        }
+        for (i, &b) in tlut_bytes.iter().enumerate() {
+            ref_rdram[(CI_TLUT as usize + i) ^ 3] = b;
+        }
+        // Convert raw RDP opcodes (0x20..=0x3f) to GBI opcodes (0xe0..=0xff), keeping the
+        // trailing 4-word TextureRectangle's S/T word untouched, and terminate with 0xdf.
+        let texrect_start = wgpu_words.len() - 4;
+        let mut gbi_words: Vec<u32> = wgpu_words[..texrect_start]
+            .chunks_exact(2)
+            .flat_map(|pair| [pair[0] | 0xc000_0000, pair[1]])
+            .collect();
+        gbi_words.extend([
+            wgpu_words[texrect_start] | 0xc000_0000,
+            wgpu_words[texrect_start + 1],
+            wgpu_words[texrect_start + 2],
+            wgpu_words[texrect_start + 3],
+            0xdf00_0000,
+            0,
+        ]);
+        for (i, &w) in gbi_words.iter().enumerate() {
+            let off = COMMAND_START as usize + i * 4;
+            ref_rdram[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+        }
+        let rect = gbi::decode_raw_rdp_ops(&ref_rdram, COMMAND_START)
+            .expect("reference decoder decodes CI8+TLUT Copy stream")
+            .into_iter()
+            .find_map(|op| match op {
+                gbi::RenderOp::TextureRectangle(r) => Some(r),
+                _ => None,
+            })
+            .expect("decoded stream contains TextureRectangle");
+        let mut ref_fb = Framebuffer::new(W, H);
+        ref_fb.clear(0, 0, 255, 255);
+        ref_fb.draw_copy_texture_rectangle(&rect);
+        let ref_row: [u16; 4] = core::array::from_fn(|x| {
+            let p = &ref_fb.pixels[x * 4..x * 4 + 4];
+            (u16::from(p[0] >> 3) << 11)
+                | (u16::from(p[1] >> 3) << 6)
+                | (u16::from(p[2] >> 3) << 1)
+                | 1
+        });
+
+        assert_eq!(
+            wgpu_row, ref_row,
+            "[copy_ci8_rgba16_tlut_threshold_blend_alpha_zero] fn64-render-wgpu diverged from fn64-render-reference"
+        );
+        assert_eq!(wgpu_row, [0x0001, 0x07c1, 0xf801, 0xffff]);
+    }
 }

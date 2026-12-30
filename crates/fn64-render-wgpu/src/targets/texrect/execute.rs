@@ -298,7 +298,7 @@ pub(crate) fn prepare_texrect_strip<S: crate::TmemByteSource + Sync>(
         blend_registers.blend_color,
         Some(DitherSample::new(draw_noise, 0, 0)),
     )?
-    .with_copy_source_format(format, other_mode.cycle_type(), tile0_format, lut_mode);
+    .with_copy_source_format(format, other_mode.cycle_type(), tile0_format);
     let yuv_tile = |tile: Option<TexrectTileBinding>| {
         tile.is_some_and(|tile| tile.descriptor().format() == ImageFormat::Yuv)
     };
@@ -523,7 +523,7 @@ pub(crate) fn execute_texture_rectangle_with_depth<S: crate::TmemByteSource + Sy
         blend_registers.blend_color,
         Some(DitherSample::new(draw_noise, 0, 0)),
     )?
-    .with_copy_source_format(format, other_mode.cycle_type(), tile0_format, lut_mode);
+    .with_copy_source_format(format, other_mode.cycle_type(), tile0_format);
     // The texture filter converts YUV to RGB under `G_TC_CONV` (point sample,
     // then convert) and `G_TC_FILTCONV` (filter, then convert); `G_TC_FILT`
     // only filters (n64brew *Reality Display Processor/Commands*, Set Other

@@ -240,12 +240,7 @@ impl CpuRdpRasterBackend {
             op.other_mode(),
             op.blend_registers().blend_color,
         )?
-        .with_copy_source_format(
-            format,
-            op.other_mode().cycle_type(),
-            tile0_format,
-            op.lut_mode(),
-        );
+        .with_copy_source_format(format, op.other_mode().cycle_type(), tile0_format);
         let terminal = PreparedFragmentTerminal::new(format, blend_state, stages);
 
         let prepared_combiner = match evaluation {

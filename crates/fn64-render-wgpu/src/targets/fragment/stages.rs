@@ -57,29 +57,20 @@ impl core::fmt::Display for TexrectNoiseStage {
 }
 
 /// Programming Manual section 15.5.4: in `CycleType::Copy` targeting a
-/// non-8-bit color buffer, an RGBA5551 source (direct `RGBA16` or an
-/// `Rgba16` TLUT lookup) bypasses the 8-bit `blend_color.a` comparator; its
-/// single alpha bit (`alpha != 0`) is the write enable for both
-/// `AlphaCompare::Threshold` and `AlphaCompare::Dither`. 8-bit targets copy
-/// raw/high bytes and retain the 8-bit comparator.
+/// non-8-bit color buffer, an RGBA16 tile (`(ImageFormat::Rgba, PixelSize::Bits16)`)
+/// bypasses the 8-bit `blend_color.a` comparator; its single alpha bit
+/// (`alpha != 0`) is the write enable for both `AlphaCompare::Threshold` and
+/// `AlphaCompare::Dither`, matching `fn64-render-reference/src/raster/blend.rs:131-149`.
+/// 8-bit targets and non-RGBA16 tile formats retain the 8-bit comparator.
 #[inline]
 pub(in crate::targets) const fn is_copy_rgba16_source(
     target_format: ColorTargetFormat,
     cycle_type: CycleType,
     tile_format: Option<(ImageFormat, PixelSize)>,
-    lut_mode: crate::TextureLutMode,
 ) -> bool {
-    if !matches!(cycle_type, CycleType::Copy) || matches!(target_format, ColorTargetFormat::Index8)
-    {
-        return false;
-    }
-    match lut_mode {
-        crate::TextureLutMode::Rgba16 => true,
-        crate::TextureLutMode::Ia16 => false,
-        crate::TextureLutMode::Disabled => {
-            matches!(tile_format, Some((ImageFormat::Rgba, PixelSize::Bits16)))
-        }
-    }
+    matches!(cycle_type, CycleType::Copy)
+        && !matches!(target_format, ColorTargetFormat::Index8)
+        && matches!(tile_format, Some((ImageFormat::Rgba, PixelSize::Bits16)))
 }
 
 /// The four pipeline stages between the combiner and the framebuffer write,
@@ -234,20 +225,17 @@ impl TexrectFragmentStages {
         })
     }
 
-    /// Configures Copy-cycle RGBA5551 1-bit alpha keying from the target
-    /// format, cycle type, source tile format/size, and TLUT mode.
+    /// Configures Copy-cycle RGBA16 1-bit alpha keying from the target format,
+    /// cycle type, and source tile format/size.
     pub(in crate::targets) const fn with_copy_source_format(
         mut self,
         target_format: ColorTargetFormat,
         cycle_type: CycleType,
         tile_format: Option<(ImageFormat, PixelSize)>,
-        lut_mode: crate::TextureLutMode,
     ) -> Self {
-        self.copy_rgba16_alpha_bit =
-            is_copy_rgba16_source(target_format, cycle_type, tile_format, lut_mode);
+        self.copy_rgba16_alpha_bit = is_copy_rgba16_source(target_format, cycle_type, tile_format);
         self
     }
-
 }
 
 const fn coverage_mode_bits(other_mode: crate::OtherMode) -> CoverageModeBits {

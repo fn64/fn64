@@ -3246,4 +3246,82 @@ fn copy_rgba5551_alpha_compare_matches_cpu_and_gpu_compute() {
         cpu.release_surface(cpu_surf).unwrap();
         gpu.release_surface(gpu_surf).unwrap();
     }
+
+    // CI8 + RGBA16 TLUT + Copy + Threshold + blend_color.a == 0:
+    // matches fn64-render-reference (`blend.rs:131-149`), where only direct
+    // RGBA16 tiles use the 1-bit alpha-key shortcut; CI8+TLUT retains 8-bit
+    // threshold (`0 >= 0 == true`) on both CPU and GPU compute.
+    {
+        let (mut ci_proj, ci_tile) = {
+            let (snap, binding) = make_ci8_tlut_snapshot(8, 4);
+            (*snap.projection(), binding)
+        };
+        // Set index 0 to transparent black (0x0000) and index 1 to opaque green (0x07c1).
+        for (idx, word) in [(0usize, 0x0000u16), (1usize, 0x07c1u16)] {
+            let [hi, lo] = word.to_be_bytes();
+            let base = 0x0800 + idx * 8;
+            for copy in 0..4 {
+                ci_proj.bytes[base + copy * 2] = hi;
+                ci_proj.bytes[base + copy * 2 + 1] = lo;
+            }
+        }
+        // Row 0 texels: x=0 -> index 1 (opaque green), x=1 -> index 0 (transparent black).
+        ci_proj.bytes[0] = 1;
+        ci_proj.bytes[1] = 0;
+        let ci_tmem = TmemSnapshot::new(ci_proj);
+
+        let ci_mode = OtherMode::from_wire((2 << 20) | (2 << 14) | (3 << 6) | (3 << 4), 1);
+        let op = RdpTexRectOp::try_new(
+            ci_mode,
+            draw,
+            crate::targets::TexrectTileBindings::single(ci_tile),
+            ci_tmem,
+            TextureLutMode::Rgba16,
+            TexrectShading::new(
+                tex0_passthrough,
+                Color4::from_wire(0),
+                PrimColor::from_wire(0, 0),
+            ),
+            TexrectBlendRegisters::default(),
+            Some(full_scissor(8, 4)),
+        )
+        .unwrap();
+        let batch = RdpDrawBatch::try_new(
+            key,
+            vec![
+                RdpDrawCommand::FillRect(bg_fill),
+                RdpDrawCommand::TexRect(op),
+            ],
+        )
+        .unwrap();
+        let mut cpu_surf = cpu
+            .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+            .unwrap();
+        let mut gpu_surf = gpu
+            .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+            .unwrap();
+        let cf = cpu
+            .submit_batch(&mut cpu_surf, RdpBatchDepthAttachment::None, &batch)
+            .unwrap();
+        let gf = gpu
+            .submit_batch(&mut gpu_surf, RdpBatchDepthAttachment::None, &batch)
+            .unwrap();
+        let cpu_rb = cpu.readback_surface(&cpu_surf, cf.color_fence()).unwrap();
+        let gpu_rb = gpu.readback_surface(&gpu_surf, gf.color_fence()).unwrap();
+        assert_eq!(gpu_rb.bytes, cpu_rb.bytes, "CI8+TLUT Copy GPU/CPU byte mismatch");
+        assert_eq!(
+            gpu_rb.coverage.cells(),
+            cpu_rb.coverage.cells(),
+            "CI8+TLUT Copy GPU/CPU coverage mismatch"
+        );
+        let p00 = u16::from_be_bytes([gpu_rb.bytes[0], gpu_rb.bytes[1]]);
+        let p10 = u16::from_be_bytes([gpu_rb.bytes[2], gpu_rb.bytes[3]]);
+        assert_eq!(p00, 0x07c1, "CI8+TLUT Copy opaque texel (0,0)");
+        assert_eq!(
+            p10, 0x0001,
+            "CI8+TLUT Copy alpha=0 texel (1,0) passes 0 >= 0 matching reference"
+        );
+        cpu.release_surface(cpu_surf).unwrap();
+        gpu.release_surface(gpu_surf).unwrap();
+    }
 }

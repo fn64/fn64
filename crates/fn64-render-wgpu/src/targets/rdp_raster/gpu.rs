@@ -758,7 +758,6 @@ impl GpuRdpRasterBackend {
             key.format(),
             op.combiner().cycle_type(),
             tile0_format,
-            op.lut_mode(),
         ) {
             flags |= TEXRECT_FLAG_COPY_RGBA16_ALPHA_BIT;
         }
