@@ -155,12 +155,31 @@ class ProductionControlTests(unittest.TestCase):
         self.assertGreater(calls, 50)
 
     def test_qualification_report_retains_fresh_process_evidence(self) -> None:
-        root = CHECKER_PATH.parent.parent
-        manifest = CHECKER.load_json(root / "docs/rt64/rt64-port-parity.json")
-        row = next(
-            row
-            for row in manifest["rows"]
-            if row["id"] == "feature::deferred-frame-history"
+        synthetic_execution = {
+            "runner_id": "synthetic-rt64-runner-v1",
+            "runner_artifact": CHECKER.artifact_reference("artifacts/runner", "a" * 64),
+            "verifier_artifact": CHECKER.artifact_reference("artifacts/verifier", "b" * 64),
+            "build_receipt": CHECKER.artifact_reference("artifacts/build-receipt.json", "c" * 64),
+            "replay_artifact": CHECKER.artifact_reference("artifacts/replay.json", "d" * 64),
+            "authority_artifact": CHECKER.artifact_reference("artifacts/authority.json", "e" * 64),
+        }
+        row = {
+            "id": "feature::deferred-frame-history",
+            "rt64_evidence": {"availability": "qualified", "execution": synthetic_execution},
+        }
+        policy = CHECKER.RunnerPolicy(
+            delegate_kind="rt64",
+            runner_path="artifacts/runner",
+            runner_sha256="a" * 64,
+            build_receipt_path="artifacts/build-receipt.json",
+            build_receipt_sha256="c" * 64,
+            verifier_path="artifacts/verifier",
+            verifier_sha256="b" * 64,
+            authority_path="artifacts/authority.json",
+            authority_sha256="e" * 64,
+            runner_args=("run",),
+            enabled_features=("fn64-render-conformance/rt64-deferred-history-runner",),
+            cooldown_milliseconds=1_000,
         )
         series = CHECKER.ExecutedSeries(
             semantic_identity="1" * 64,
@@ -170,7 +189,8 @@ class ProductionControlTests(unittest.TestCase):
             child_pids=tuple(range(100, 110)),
             challenges=tuple(f"{value + 20:064x}" for value in range(10)),
         )
-        report = CHECKER.qualification_report([(row, "RT64_PASS", series)])
+        with mock.patch.dict(CHECKER.REGISTERED_RUNNERS, {"synthetic-rt64-runner-v1": policy}, clear=True):
+            report = CHECKER.qualification_report([(row, "RT64_PASS", series)])
         retained = report["rows"][0]
         self.assertEqual(report["schema"], "fn64.render-conformance.qualification-report.v1")
         self.assertEqual(retained["required_run_count"], 10)
@@ -587,7 +607,7 @@ class ClosedEvidenceTests(unittest.TestCase):
 
     def test_mutated_source_and_decorative_build_receipt_fail(self) -> None:
         row, evidence, policies, _, _ = self.execution()
-        (self.root / "evidence/rt64-port/artifacts/wire.rs").write_bytes(b"mutated")
+        (self.artifacts / "wire.rs").write_bytes(b"mutated")
         with self.assertRaisesRegex(CHECKER.ParityError, "SHA-256 mismatch"):
             CHECKER.execute_qualified(self.root, evidence, row, "rust_port", "RUST_PASS", runner_registry=policies)
         row, evidence, policies, _, _ = self.execution()

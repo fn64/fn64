@@ -55,7 +55,7 @@ RUST_STATES = {"RUST_PENDING", "RUST_PASS", "RUST_BOUNDED_QUALIFICATION"}
 AUTHORITIES = {"hardware_reference", "admitted_full_rom", "base_renderer_matrix", "pinned_rt64"}
 AVAILABILITY = {"qualified", "unexercised", "build_not_enabled", "platform_unavailable"}
 CONTRACT_DIGEST = "7556031949f3093d616f75724e5be091beda5152140c489127213917ef382da0"
-STATE_DIGEST = "8763281ca7929b5cffab7a46288eff77dfd938e6315fa525eeb34e21976aab64"
+STATE_DIGEST = "361f5e59e61f85ead5620b9aeb695db6bdc0f986c72d91f9fe0c5fcc7da6671d"
 
 
 class ParityError(Exception):
@@ -241,46 +241,8 @@ class RunnerPolicy:
 
 # Fail closed. Every production entry binds a separately reviewed executable,
 # verifier, private authority, build closure, feature set, and process policy.
-REGISTERED_RUNNERS: dict[str, RunnerPolicy] = {
-    "rt64-deferred-history-macos-metal-v1": RunnerPolicy(
-        delegate_kind="rt64",
-        runner_path="evidence/rt64-port/artifacts/deferred-frame-history/bin/runner",
-        runner_sha256="6d0f3a84b7487fe478566b7c20b319f6628d31d1f19d2392733a61379a65c690",
-        build_receipt_path="evidence/rt64-port/artifacts/deferred-frame-history/build-receipt.json",
-        build_receipt_sha256="034f1ab2007dd1728dfe7cfca652639c21b35fc4e7a1f0d8d9f16c420db686b3",
-        verifier_path="evidence/rt64-port/artifacts/deferred-frame-history/bin/verifier",
-        verifier_sha256="0ad7cb57c5fa45056f111e6ef695ecff737de65c384847e5e7fe9497a49917ae",
-        authority_path="evidence/rt64-port/artifacts/deferred-frame-history/private-authority.json",
-        authority_sha256="96c7fd42c05867b26809bd7a646397f53b48f9550f4dce96d9af71afb1b0abbd",
-        runner_args=("run",),
-        enabled_features=(
-            "fn64-render-conformance/rt64-deferred-history-runner",
-            "fn64-render-rt64/rt64",
-        ),
-        cooldown_milliseconds=1_000,
-    ),
-    # The second engine adapter, and the first non-RT64 one. `fn64-render-
-    # reference` is a pure-Rust CPU rasterizer: no GPU, no FFI, no platform
-    # gate, so this entry pins no RT64 source and its runner reports
-    # `delegate_identity: None` (required of every non-RT64 delegate below).
-    # Its verifier-private authority is derived arithmetically from the
-    # replay's display list rather than captured from a backend run; see the
-    # runner source's module documentation.
-    "reference-native-rdram-sync-v1": RunnerPolicy(
-        delegate_kind="rust_port",
-        runner_path="evidence/rt64-port/artifacts/native-renderer-rdram-sync/bin/runner",
-        runner_sha256="64b075f66e17c0af1abb659c9b3d01fd00702d12953a32663500fea0bc9fc796",
-        build_receipt_path="evidence/rt64-port/artifacts/native-renderer-rdram-sync/build-receipt.json",
-        build_receipt_sha256="6d2d12dce0d9b3fcd9c5259d87c2a77883e475531e314dabef76e2d9443c0270",
-        verifier_path="evidence/rt64-port/artifacts/native-renderer-rdram-sync/bin/verifier",
-        verifier_sha256="0ae646571803484983ff9ac12049a37f33c12f0821db70275c8b9400c8b6833f",
-        authority_path="evidence/rt64-port/artifacts/native-renderer-rdram-sync/private-authority.json",
-        authority_sha256="21880b77486b246d64fc76021c19b2f21527ad38dd7630b07ebf27f187ab270e",
-        runner_args=("run",),
-        enabled_features=("fn64-render-conformance/reference-runner",),
-        cooldown_milliseconds=0,
-    ),
-}
+# Empty in the public repository (retained runner binaries were pruned).
+REGISTERED_RUNNERS: dict[str, RunnerPolicy] = {}
 
 
 @dataclass(frozen=True)
@@ -784,9 +746,9 @@ def rejection_guards(manifest: dict, root: Path) -> None:
         "availability": "qualified",
         "execution": {
             "runner_id": "hand-authored",
-            "runner_artifact": artifact_reference("evidence/rt64-port/artifacts/runner", "1" * 64),
-            "build_artifact": artifact_reference("evidence/rt64-port/artifacts/build", "2" * 64),
-            "fixture_artifact": artifact_reference("evidence/rt64-port/artifacts/fixture", "3" * 64),
+            "runner_artifact": artifact_reference("artifacts/runner", "1" * 64),
+            "build_artifact": artifact_reference("artifacts/build", "2" * 64),
+            "fixture_artifact": artifact_reference("artifacts/fixture", "3" * 64),
             "runs": [{"process_token": "4" * 64, "semantic": "5" * 64}] * REQUIRED_RUNS,
         },
     }
@@ -842,12 +804,8 @@ def render_doc(rows: list[dict], metadata: dict[tuple[str, str], dict]) -> str:
         "likewise failed before qualification because RT64 SDL found no display; only its",
         "structural/generated-doc mode was clean. These fail-closed results supersede no",
         "committed baseline and prove no parity; rerun after the concurrent tree settles.", "",
-        "Two retained ledger runners remain registered: the RT64 deferred-frame-history",
-        "runner and the pure-Rust reference delegate qualifying",
-        "`feature::native-renderer-rdram-sync`. That single `RUST_PASS` records only that",
-        "fn64's reference CPU rasterizer reproduces an independently derived RDRAM answer",
-        "on one fixture at one observable layer. Its RT64 evidence remains `unexercised`,",
-        "so it is neither RT64-to-Rust parity nor evidence about the shipping wgpu backend.",
+        "No retained binary ledger runners are registered in the public repository;",
+        "all 50 denominator rows remain open until qualified out-of-tree.",
         "Closed evidence remains fail-closed: the checker launches every fresh process and owns each random",
         "challenge. A public replay artifact contains only the Rust-decoded record, exact raw",
         "payload streams, and capture control; a separately registered verifier-private authority",
@@ -866,20 +824,18 @@ def render_doc(rows: list[dict], metadata: dict[tuple[str, str], dict]) -> str:
     for row in rows:
         source = row["source"]
         title = metadata[(source["kind"], source["id"])]["title"]
-        layers = " → ".join(f"`{layer}`" for layer in row["observable_layers"])
+        layers = " -> ".join(f"`{layer}`" for layer in row["observable_layers"])
         states = ", ".join(f"`{state}`" for state in row["states"])
-        lines.append(f"| `{row['id']}` | {source_link(source)} — {title} | `{row['authority']}` | {layers} | {states} | `{row['rt64_evidence']['availability']}` |")
+        lines.append(f"| `{row['id']}` | {source_link(source)} -- {title} | `{row['authority']}` | {layers} | {states} | `{row['rt64_evidence']['availability']}` |")
     lines.extend([
         "", "## Commands", "", "Ordinary structural/evidence gate:", "", "```sh",
         "python3 tools/check_rt64_port_parity.py", "cargo test -p fn64-render-conformance", "```", "",
         "Deliberately-red completion gate:", "", "```sh",
         "python3 tools/check_rt64_port_parity.py --progress", "```", "",
         "## Open concrete-runner frontier", "",
-        "The registered macOS RT64 deferred-history runner obtains both complete Workload snapshots",
-        "from the FullSync/advanceWorkload queue slot, emits the reviewed 104-byte pre-submission",
-        "projection, and verifies its two actual guest framebuffer effects without presenting.",
-        "Its checker-owned ten-fresh-process Metal series qualifies only",
-        "`feature::deferred-frame-history`; every other RT64 observation remains pending.", "",
+        "No retained binary runners are shipped in the public repository; every RT64",
+        "observation and Rust parity row remains pending until re-issued through an",
+        "out-of-tree qualification series.", "",
         "Registration binds the exact retained runner, Rust verifier, private authority,",
         "and build-receipt identities. The build receipt binds the executed artifact to",
         "its source inputs, build inputs, active Rust toolchain, and (for RT64) the gated source pin.",

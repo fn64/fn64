@@ -167,7 +167,7 @@
     "maximum_compiled_source_manifest_bytes": 33554432
   },
   "validator": {
-    "source": "probes/m2-dxc-artifacts",
+    "source": "out-of-tree/wgpu-shader-validator",
     "package": "fn64-m2-dxc-artifact-validator",
     "binary": "fn64-wgpu-shader-validator",
     "wgpu_version": "30.0.0",

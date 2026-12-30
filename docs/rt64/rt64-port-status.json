@@ -227,7 +227,7 @@
       "branch": "port/m2-metal-caps",
       "base_branch": "main",
       "writable_paths": [
-        "probes/m2-wgpu-metal-headless"
+        "out-of-tree/wgpu-metal-headless-probe"
       ],
       "dependencies": [],
       "state": "INTEGRATED",
@@ -452,7 +452,7 @@
       "branch": "port/m2-metal-semantics",
       "base_branch": "main",
       "writable_paths": [
-        "probes/m2-wgpu-metal-headless"
+        "out-of-tree/wgpu-metal-headless-probe"
       ],
       "dependencies": [
         "M2.1"
@@ -507,7 +507,7 @@
       "branch": "port/m2-metal-submission",
       "base_branch": "main",
       "writable_paths": [
-        "probes/m2-wgpu-metal-headless"
+        "out-of-tree/wgpu-metal-headless-probe"
       ],
       "dependencies": [
         "M2.2"
@@ -568,7 +568,6 @@
         "docs/rt64/rt64-shader-artifact-schema.json",
         "docs/rt64/RT64-SHADER-ARTIFACTS.md",
         "docs/rt64/rt64-shader-source-denominator.json",
-        "probes/m2-dxc-artifacts",
         "scripts/lint-docs.py"
       ],
       "dependencies": [
@@ -592,12 +591,6 @@
       "verification_runs": [
         {
           "command": "python3 -m unittest tools/test_rt64_shader_artifacts.py",
-          "clean_run_count": 10,
-          "required_run_count": 10,
-          "kind": "deterministic"
-        },
-        {
-          "command": "cargo test --locked --manifest-path probes/m2-dxc-artifacts/Cargo.toml",
           "clean_run_count": 10,
           "required_run_count": 10,
           "kind": "deterministic"
@@ -1673,7 +1666,7 @@
           "kind": "single"
         },
         {
-          "command": "python3 tools/check_rt64_port_parity.py --qualification-output evidence/rt64-port/artifacts/deferred-frame-history/qualification-report.json (approved WindowServer access)",
+          "command": "python3 tools/check_rt64_port_parity.py --qualification-output <out-of-tree>/qualification-report.json (approved WindowServer access)",
           "clean_run_count": 10,
           "required_run_count": 10,
           "kind": "deterministic"

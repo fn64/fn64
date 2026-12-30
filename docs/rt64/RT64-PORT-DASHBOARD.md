@@ -254,7 +254,7 @@ Each milestone's exit gate (from `docs/RENDER-WGPU-PORT-PLAN.md`):
 | owner | GPU/render audit lane |
 | branch | `port/m2-metal-caps` -> `main` |
 | dependencies | none |
-| writable paths | `probes/m2-wgpu-metal-headless` |
+| writable paths | `out-of-tree/wgpu-metal-headless-probe` |
 | reliability | **MET (cargo test --locked --all-targets: 1/1 single, ./target/debug/metal_caps --require --iterations 1: 10/10 deterministic)** |
 
 **Findings:**
@@ -393,7 +393,7 @@ Each milestone's exit gate (from `docs/RENDER-WGPU-PORT-PLAN.md`):
 | owner | Metal semantics writer |
 | branch | `port/m2-metal-semantics` -> `main` |
 | dependencies | M2.1=INTEGRATED |
-| writable paths | `probes/m2-wgpu-metal-headless` |
+| writable paths | `out-of-tree/wgpu-metal-headless-probe` |
 | reliability | **MET (cargo test --locked --all-targets: 1/1 single, metal_semantics final-source host process: 10/10 deterministic, metal_formats_io final-source host process: 10/10 deterministic)** |
 
 **Findings:**
@@ -431,7 +431,7 @@ Each milestone's exit gate (from `docs/RENDER-WGPU-PORT-PLAN.md`):
 | owner | Metal submission and coverage writer |
 | branch | `port/m2-metal-submission` -> `main` |
 | dependencies | M2.2=INTEGRATED |
-| writable paths | `probes/m2-wgpu-metal-headless` |
+| writable paths | `out-of-tree/wgpu-metal-headless-probe` |
 | reliability | **MET (metal_submission final-source host process: 20/20 concurrency, metal_coverage_fallback final-source host process: 10/10 deterministic, cargo test --locked --all-targets: 10/10 deterministic)** |
 
 **Findings:**
@@ -470,8 +470,8 @@ Each milestone's exit gate (from `docs/RENDER-WGPU-PORT-PLAN.md`):
 | owner | shader artifact provenance writer |
 | branch | `port/rt64-shader-artifacts` -> `main` |
 | dependencies | M2.1=INTEGRATED |
-| writable paths | `tools/rt64_shader_artifacts.py`, `tools/test_rt64_shader_artifacts.py`, `docs/rt64/rt64-shader-artifact-schema.json`, `docs/rt64/RT64-SHADER-ARTIFACTS.md`, `docs/rt64/rt64-shader-source-denominator.json`, `probes/m2-dxc-artifacts`, `scripts/lint-docs.py` |
-| reliability | **MET (python3 -m unittest tools/test_rt64_shader_artifacts.py: 10/10 deterministic, cargo test --locked --manifest-path probes/m2-dxc-artifacts/Cargo.toml: 10/10 deterministic, python3 tools/rt64_shader_artifacts.py selftest: 10/10 deterministic, python3 tools/rt64_shader_artifacts.py check --port-dir <clean port pin> --oracle-dir <clean oracle pin>: 10/10 deterministic, python3 tools/rt64_shader_artifacts.py verify-validator-build --build-dir <isolated validator build>: 10/10 deterministic)** |
+| writable paths | `tools/rt64_shader_artifacts.py`, `tools/test_rt64_shader_artifacts.py`, `docs/rt64/rt64-shader-artifact-schema.json`, `docs/rt64/RT64-SHADER-ARTIFACTS.md`, `docs/rt64/rt64-shader-source-denominator.json`, `scripts/lint-docs.py` |
+| reliability | **MET (python3 -m unittest tools/test_rt64_shader_artifacts.py: 10/10 deterministic, python3 tools/rt64_shader_artifacts.py selftest: 10/10 deterministic, python3 tools/rt64_shader_artifacts.py check --port-dir <clean port pin> --oracle-dir <clean oracle pin>: 10/10 deterministic, python3 tools/rt64_shader_artifacts.py verify-validator-build --build-dir <isolated validator build>: 10/10 deterministic)** |
 
 **Findings:**
 
@@ -493,7 +493,6 @@ Each milestone's exit gate (from `docs/RENDER-WGPU-PORT-PLAN.md`):
 | command | clean runs | required | kind |
 |---|---|---|---|
 | `python3 -m unittest tools/test_rt64_shader_artifacts.py` | 10 | 10 | deterministic |
-| `cargo test --locked --manifest-path probes/m2-dxc-artifacts/Cargo.toml` | 10 | 10 | deterministic |
 | `python3 tools/rt64_shader_artifacts.py selftest` | 10 | 10 | deterministic |
 | `python3 tools/rt64_shader_artifacts.py check --port-dir <clean port pin> --oracle-dir <clean oracle pin>` | 10 | 10 | deterministic |
 | `python3 tools/rt64_shader_artifacts.py verify-validator-build --build-dir <isolated validator build>` | 10 | 10 | deterministic |
@@ -1255,7 +1254,7 @@ Each milestone's exit gate (from `docs/RENDER-WGPU-PORT-PLAN.md`):
 | branch | `port/rt64-deferred-history-runner` -> `main` |
 | dependencies | A0.3=INTEGRATED |
 | writable paths | `crates/fn64-render-conformance`, `crates/fn64-certification/examples/rt64_deferred_debugger_behavior.rs`, `tools/check_rt64_port_parity.py`, `tools/test_check_rt64_port_parity.py`, `docs/rt64/rt64-port-parity.json`, `docs/rt64/RT64-PORT-PARITY.md`, `docs/rt64/rt64-port-status.json` |
-| reliability | **MET (cargo test -p fn64-render-conformance --features conformance-test-runner --all-targets && python3 -m unittest tools/test_check_rt64_port_parity.py: 1/1 single, cargo test -p fn64-render-conformance --features rt64-deferred-history-runner --bin fn64-render-conformance-rt64-deferred-history-runner (FN64_RT64_DIR set to the clean pinned RT64 checkout): 1/1 single, env -i target/debug/fn64-render-conformance-rt64-deferred-history-runner run with retained request/result/stderr artifacts (approved WindowServer access; pre-registration diagnostic): 1/1 single, python3 tools/check_rt64_port_parity.py --qualification-output evidence/rt64-port/artifacts/deferred-frame-history/qualification-report.json (approved WindowServer access): 10/10 deterministic)** |
+| reliability | **MET (cargo test -p fn64-render-conformance --features conformance-test-runner --all-targets && python3 -m unittest tools/test_check_rt64_port_parity.py: 1/1 single, cargo test -p fn64-render-conformance --features rt64-deferred-history-runner --bin fn64-render-conformance-rt64-deferred-history-runner (FN64_RT64_DIR set to the clean pinned RT64 checkout): 1/1 single, env -i target/debug/fn64-render-conformance-rt64-deferred-history-runner run with retained request/result/stderr artifacts (approved WindowServer access; pre-registration diagnostic): 1/1 single, python3 tools/check_rt64_port_parity.py --qualification-output <out-of-tree>/qualification-report.json (approved WindowServer access): 10/10 deterministic)** |
 
 **Findings:**
 
@@ -1280,7 +1279,7 @@ Each milestone's exit gate (from `docs/RENDER-WGPU-PORT-PLAN.md`):
 | `cargo test -p fn64-render-conformance --features conformance-test-runner --all-targets && python3 -m unittest tools/test_check_rt64_port_parity.py` | 1 | 1 | single |
 | `cargo test -p fn64-render-conformance --features rt64-deferred-history-runner --bin fn64-render-conformance-rt64-deferred-history-runner (FN64_RT64_DIR set to the clean pinned RT64 checkout)` | 1 | 1 | single |
 | `env -i target/debug/fn64-render-conformance-rt64-deferred-history-runner run with retained request/result/stderr artifacts (approved WindowServer access; pre-registration diagnostic)` | 1 | 1 | single |
-| `python3 tools/check_rt64_port_parity.py --qualification-output evidence/rt64-port/artifacts/deferred-frame-history/qualification-report.json (approved WindowServer access)` | 10 | 10 | deterministic |
+| `python3 tools/check_rt64_port_parity.py --qualification-output <out-of-tree>/qualification-report.json (approved WindowServer access)` | 10 | 10 | deterministic |
 
 **Next action:** Use the retained deferred-history oracle to close its Rust-port counterpart, then add subsequent RT64 rows only through separately reviewed runner/build/effect authority without promoting unrelated pending rows.
 
