@@ -295,6 +295,58 @@ class PreviewWorkflowContractTests(unittest.TestCase):
             elif re.match(r"^(?:-\s+)?run:\s+", stripped):
                 self.assertNotIn("${{ inputs.", line, "shell injection via inputs in inline run")
 
+    def test_release_preview_artifact_handoff_and_publish_update_order(self) -> None:
+        workflow_path = pack.ROOT / ".github/workflows/release-preview.yml"
+        workflow = workflow_path.read_text(encoding="ascii")
+
+        self.assertIn(
+            "concurrency:\n"
+            "  group: release-preview-${{ inputs.tag || 'preview' }}\n"
+            "  cancel-in-progress: false\n",
+            workflow,
+        )
+        self.assertIn(
+            'if any(key not in info or info[key] is not None for key in ("linked_title", "engine_revision")):',
+            workflow,
+        )
+
+        # B1: build-job handoff uploads must keep default zip wrapping so name: is honored
+        # and download-artifact@v7 unpacks each platform archive cleanly.
+        self.assertNotIn("archive: false", workflow)
+        uploaded = re.findall(
+            r"uses: actions/upload-artifact@\S+\n\s+with:\n\s+name:\s*(\S+)",
+            workflow,
+        )
+        downloaded = re.findall(
+            r"uses: actions/download-artifact@\S+\n\s+with:\n\s+name:\s*(\S+)",
+            workflow,
+        )
+        self.assertEqual(
+            uploaded,
+            ["fn64-macos-arm64", "fn64-windows-x64", "fn64-linux-x64"],
+        )
+        self.assertEqual(uploaded, downloaded)
+
+        # B2: when updating an existing release, switch to draft before clobbering assets
+        # and force-update any existing tag ref to RELEASE_COMMIT before the final edit.
+        update_match = re.search(
+            r'if gh release view "\$RELEASE_TAG" >/dev/null 2>&1; then\n(.*?)\n\s+else\n',
+            workflow,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(update_match, "missing existing-release update branch")
+        update_branch = update_match.group(1)
+        draft_idx = update_branch.find('gh release edit "$RELEASE_TAG" --draft=true')
+        upload_idx = update_branch.find('gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber')
+        patch_idx = update_branch.find(
+            'gh api --method PATCH "repos/${GH_REPO}/git/refs/tags/${RELEASE_TAG}"'
+        )
+        final_edit_idx = update_branch.rfind('gh release edit "$RELEASE_TAG" \\')
+        self.assertGreaterEqual(draft_idx, 0, "missing pre-upload --draft=true step")
+        self.assertGreater(upload_idx, draft_idx, "--draft=true must precede gh release upload")
+        self.assertGreater(patch_idx, upload_idx, "missing tag-ref PATCH in update branch")
+        self.assertGreater(final_edit_idx, patch_idx, "tag-ref PATCH must precede final gh release edit")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,6 +20,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-preview-${{ inputs.tag || 'preview' }}
+  cancel-in-progress: false
+
 jobs:
   macos-arm64:
     name: macOS arm64 preview
@@ -133,7 +137,7 @@ jobs:
               timeout=30,
           )
           info = desktop.validate_build_info_payload(build_info)
-          if info.get("linked_title") is not None or info.get("engine_revision") is not None:
+          if any(key not in info or info[key] is not None for key in ("linked_title", "engine_revision")):
               raise SystemExit("expected unlinked build with null linked_title and engine_revision")
 
           violations = desktop.scan_bundle_for_host_paths(
@@ -174,7 +178,6 @@ jobs:
         with:
           name: fn64-macos-arm64
           path: dist/fn64-macos-arm64.dmg
-          archive: false
           if-no-files-found: error
           retention-days: 7
 
@@ -215,7 +218,6 @@ jobs:
         with:
           name: fn64-windows-x64
           path: dist/fn64-windows-x64.zip
-          archive: false
           if-no-files-found: error
           retention-days: 7
 
@@ -302,7 +304,6 @@ jobs:
         with:
           name: fn64-linux-x64
           path: dist/fn64-linux-x64.tar.gz
-          archive: false
           if-no-files-found: error
           retention-days: 7
 
@@ -422,7 +423,15 @@ jobs:
 
           title="fn64 preview (${RELEASE_TAG})"
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            if [[ "$RELEASE_DRAFT" == "true" ]]; then
+              gh release edit "$RELEASE_TAG" --draft=true
+            fi
             gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+            if gh api "repos/${GH_REPO}/git/refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+              gh api --method PATCH "repos/${GH_REPO}/git/refs/tags/${RELEASE_TAG}" \
+                -f sha="$RELEASE_COMMIT" \
+                -F force=true >/dev/null
+            fi
             gh release edit "$RELEASE_TAG" \
               --target "$RELEASE_COMMIT" \
               --title "$title" \

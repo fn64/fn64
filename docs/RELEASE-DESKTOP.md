@@ -85,7 +85,9 @@ staged payload before archiving, and uploads its archive for the final
 `SHA256SUMS.txt`, appends sizes and SHA-256 digests to the workflow summary,
 and creates or updates the target release with `--clobber`. Because this
 repository is public, any signed-in GitHub user can download workflow run
-artifacts while retained.
+artifacts while retained. GitHub-hosted runners do not carry the private title
+denylist, so hosted `release-preview.yml` builds emit a preview warning and
+should be rechecked with the private denylist before public distribution.
 
 ### Linux x64 preview
 
