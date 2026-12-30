@@ -38,6 +38,7 @@ use crate::facts::{
     evaluated_image_receipt_sha256_v1, function_entry_subject, BankBackingV1,
     EvaluatedImageReceiptV1, Fact, FactDb, ProofState, ProvenBankImageV1, RomAddressSpace,
 };
+use crate::hardware_address::direct_mapped_physical_span;
 use crate::materialized_image::{evaluate_materialized_image_v1, MaterializedImageLimitsV1};
 use crate::resolve::{build_cfg_value_set_closed, IndirectResolution};
 use crate::NormalizedRom;
@@ -127,7 +128,7 @@ pub(super) fn plan_captured_bank_reconciliation(
         .iter()
         .map(|img| img.bank.clone())
         .collect();
-    let mut banks_to_publish = Vec::new();
+    let mut banks_to_publish: Vec<BootCaptureBankV1> = Vec::new();
     let mut reconciled_proven_banks = BTreeSet::new();
     let mut requires_guarded_catalog = initially_guarded_catalog;
 
@@ -146,6 +147,25 @@ pub(super) fn plan_captured_bank_reconciliation(
             .collect();
 
         if overlapping.is_empty() {
+            check_cross_va_physical_overlaps(
+                rom,
+                facts,
+                &existing_images,
+                bank,
+                &mut requires_guarded_catalog,
+            )?;
+            if let Some(existing) = banks_to_publish.iter_mut().find(|published| {
+                published.va_start == bank.va_start
+                    && published.va_end == bank.va_end
+                    && published.physical_start == bank.physical_start
+                    && published.bytes_sha256 == bank.bytes_sha256
+                    && published.bytes == bank.bytes
+            }) {
+                existing.seed_roots.extend(bank.seed_roots.iter().copied());
+                existing.seed_roots.sort_unstable();
+                existing.seed_roots.dedup();
+                continue;
+            }
             if !planned_names.insert(bank.bank.clone()) {
                 return Err(BootCaptureError::BankAlreadyExists {
                     bank: bank.bank.clone(),
@@ -196,27 +216,31 @@ pub(super) fn plan_captured_bank_reconciliation(
             }
         }
 
-        // Invariant 1: every captured code word inside ANY overlapping proven
-        // bank must be covered by a proven bank that reconciled it — except
-        // that a capture may introduce competing code into a swappable overlay
-        // slot (when every overlapping proven bank covering that word is
-        // swappable), which promotes the admission to guarded catalog
-        // composition (`GenerationTopologyV1` +
-        // `BackedPrecompiledGenerationCatalogV1`).
+        // Invariant 1: every captured protected word (code, CFG block, delay
+        // slot, or resolved jump-table/indirect memory source) inside ANY
+        // overlapping proven bank must be covered by a proven bank that
+        // reconciled it - except that a capture may introduce competing code
+        // or protected tables into a swappable overlay slot (when every
+        // overlapping proven bank covering that word is swappable), which
+        // promotes the admission to guarded catalog composition
+        // (`GenerationTopologyV1` + `BackedPrecompiledGenerationCatalogV1`).
         let mut unreconciled_swappable_indices = BTreeSet::new();
-        for &code_va in &captured_analysis.code_words {
+        for &protected_va in &captured_analysis.protected_words {
             let mut first_covering: Option<(usize, &ProvenBankImageV1)> = None;
             let mut matched_idx: Option<usize> = None;
             let mut covering_swappable_indices = Vec::new();
             for (idx, proven) in overlapping.iter().enumerate() {
-                if proven.va_start <= code_va && code_va < proven.va_end {
+                if proven.va_start <= protected_va && protected_va < proven.va_end {
                     first_covering.get_or_insert((idx, *proven));
                     if swappable_flags[idx] {
                         covering_swappable_indices.push(idx);
                     }
-                    if reconciled_flags[idx] {
+                    if reconciled_flags[idx]
+                        && (matched_idx.is_none()
+                            || (exact_match_flags[idx]
+                                && !exact_match_flags[matched_idx.unwrap()]))
+                    {
                         matched_idx = Some(idx);
-                        break;
                     }
                 }
             }
@@ -227,7 +251,9 @@ pub(super) fn plan_captured_bank_reconciliation(
                     && overlapping
                         .iter()
                         .enumerate()
-                        .filter(|(_, proven)| proven.va_start <= code_va && code_va < proven.va_end)
+                        .filter(|(_, proven)| {
+                            proven.va_start <= protected_va && protected_va < proven.va_end
+                        })
                         .all(|(idx, _)| swappable_flags[idx])
                 {
                     unreconciled_swappable_indices.extend(covering_swappable_indices);
@@ -244,13 +270,44 @@ pub(super) fn plan_captured_bank_reconciliation(
             reconciled_proven_banks.insert(overlapping[*idx].bank.clone());
         }
 
+        // Any unreconciled swappable overlay that transitively overlaps a kept
+        // competing swappable slot belongs to that same competing slot and must
+        // not be subtracted (which would otherwise punch holes in the competing
+        // BootCapture generation's SHA-256 image). Reconciled overlays are still
+        // subtracted cleanly.
+        let mut kept_competing_swappable = unreconciled_swappable_indices.clone();
+        if !kept_competing_swappable.is_empty() {
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for (idx, proven) in overlapping.iter().enumerate() {
+                    if !swappable_flags[idx]
+                        || reconciled_indices.contains(&idx)
+                        || kept_competing_swappable.contains(&idx)
+                    {
+                        continue;
+                    }
+                    let touches_kept = kept_competing_swappable.iter().any(|&kept_idx| {
+                        let kept = overlapping[kept_idx];
+                        proven.va_start < kept.va_end && kept.va_start < proven.va_end
+                    });
+                    if touches_kept {
+                        kept_competing_swappable.insert(idx);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
         // Subtract every reconciled or non-swappable overlapping proven VA
-        // interval from the captured span, keeping any competing swappable-slot
-        // span intact so it publishes as a distinct catalog-guarded generation.
+        // interval (plus reconciled-slot sibling intervals holding only
+        // non-code tail writes) from the captured span, keeping any competing
+        // swappable-slot span intact so it publishes as a distinct
+        // catalog-guarded generation.
         let intervals_to_subtract = overlapping
             .iter()
             .enumerate()
-            .filter(|(idx, _)| !unreconciled_swappable_indices.contains(idx))
+            .filter(|(idx, _)| !kept_competing_swappable.contains(idx))
             .map(|(_, img)| (img.va_start, img.va_end));
         let uncovered = subtract_intervals(bank.va_start, bank.va_end, intervals_to_subtract);
         for (seg_start, seg_end) in uncovered {
@@ -258,25 +315,17 @@ pub(super) fn plan_captured_bank_reconciliation(
             if seg_roots.is_empty() {
                 continue;
             }
-            let seg_bank_name = if seg_start == bank.va_start {
-                bank.bank.clone()
-            } else {
-                captured_bank_name(seg_start, bank.generation)
-            };
-            if facts.conclusion(&format!("bank:{seg_bank_name}")).is_some()
-                || !planned_names.insert(seg_bank_name.clone())
-            {
-                return Err(BootCaptureError::BankAlreadyExists {
-                    bank: seg_bank_name,
-                });
-            }
             let start_off = (seg_start - bank.va_start) as usize;
             let end_off = (seg_end - bank.va_start) as usize;
             let seg_bytes = bank.bytes[start_off..end_off].to_vec();
             let seg_sha256 = sha256_hex(&seg_bytes);
             let seg_phys_start = bank.physical_start + (seg_start - bank.va_start);
-            banks_to_publish.push(BootCaptureBankV1 {
-                bank: seg_bank_name,
+            let candidate = BootCaptureBankV1 {
+                bank: if seg_start == bank.va_start {
+                    bank.bank.clone()
+                } else {
+                    captured_bank_name(seg_start, bank.generation)
+                },
                 va_start: seg_start,
                 va_end: seg_end,
                 physical_start: seg_phys_start,
@@ -284,7 +333,37 @@ pub(super) fn plan_captured_bank_reconciliation(
                 bytes: seg_bytes,
                 seed_roots: seg_roots,
                 generation: bank.generation,
-            });
+            };
+            check_cross_va_physical_overlaps(
+                rom,
+                facts,
+                &existing_images,
+                &candidate,
+                &mut requires_guarded_catalog,
+            )?;
+            // If an earlier generation trimmed down to the exact same VA,
+            // physical span, and bytes, merge seed roots instead of emitting a
+            // duplicate image that would trip `AmbiguousImageIdentity`.
+            if let Some(existing) = banks_to_publish.iter_mut().find(|published| {
+                published.va_start == candidate.va_start
+                    && published.va_end == candidate.va_end
+                    && published.physical_start == candidate.physical_start
+                    && published.bytes_sha256 == candidate.bytes_sha256
+                    && published.bytes == candidate.bytes
+            }) {
+                existing.seed_roots.extend(candidate.seed_roots);
+                existing.seed_roots.sort_unstable();
+                existing.seed_roots.dedup();
+                continue;
+            }
+            if facts.conclusion(&format!("bank:{}", candidate.bank)).is_some()
+                || !planned_names.insert(candidate.bank.clone())
+            {
+                return Err(BootCaptureError::BankAlreadyExists {
+                    bank: candidate.bank,
+                });
+            }
+            banks_to_publish.push(candidate);
         }
     }
 
@@ -304,6 +383,66 @@ fn overlap_error(bank: &BootCaptureBankV1, existing: &ProvenBankImageV1) -> Boot
         existing_va_start: existing.va_start,
         existing_va_end: existing.va_end,
     }
+}
+
+/// Enforce physical-address soundness for a published captured bank against
+/// proven banks at distinct virtual addresses (for example KSEG1 or KUSEG TLB
+/// views aliasing a KSEG0 proven bank). Physical overlap with a swappable
+/// overlay promotes guarded catalog admission; physical overlap with a
+/// non-swappable non-`boot` bank requires exact byte identity.
+fn check_cross_va_physical_overlaps(
+    rom: &NormalizedRom,
+    facts: &FactDb,
+    existing_images: &[ProvenBankImageV1],
+    published: &BootCaptureBankV1,
+    requires_guarded_catalog: &mut bool,
+) -> Result<(), BootCaptureError> {
+    let byte_len = published.va_end - published.va_start;
+    let Some(pub_phys_end) = published.physical_start.checked_add(byte_len) else {
+        return Err(BootCaptureError::OutOfRdramPhysicalSpan {
+            bank: published.bank.clone(),
+            physical_start: published.physical_start,
+            byte_len,
+        });
+    };
+    for img in existing_images {
+        if img.bank == BOOT_BANK
+            || (published.va_start < img.va_end && img.va_start < published.va_end)
+        {
+            continue;
+        }
+        let Some(img_phys) = direct_mapped_physical_span(img.va_start, img.va_end) else {
+            continue;
+        };
+        let phys_ov_start = published.physical_start.max(img_phys.start);
+        let phys_ov_end = pub_phys_end.min(img_phys.end);
+        if phys_ov_start >= phys_ov_end {
+            continue;
+        }
+        if is_swappable_proven_bank(facts, existing_images, img) {
+            *requires_guarded_catalog = true;
+            continue;
+        }
+        let Some(proven_bytes) = materialize_proven_bank_bytes(rom, facts, img) else {
+            return Err(overlap_error(published, img));
+        };
+        let Ok(proven_len) = u32::try_from(proven_bytes.len()) else {
+            return Err(overlap_error(published, img));
+        };
+        let Some(img_backed_phys_end) = img_phys.start.checked_add(proven_len) else {
+            return Err(overlap_error(published, img));
+        };
+        if phys_ov_end > img_backed_phys_end {
+            return Err(overlap_error(published, img));
+        }
+        let c_off = (phys_ov_start - published.physical_start) as usize;
+        let p_off = (phys_ov_start - img_phys.start) as usize;
+        let len = (phys_ov_end - phys_ov_start) as usize;
+        if published.bytes[c_off..c_off + len] != proven_bytes[p_off..p_off + len] {
+            return Err(overlap_error(published, img));
+        }
+    }
+    Ok(())
 }
 
 fn is_swappable_proven_bank(
@@ -461,10 +600,11 @@ fn check_proven_bank_reconciliation(
     let Some(proven_backed_end) = proven.va_start.checked_add(proven_bytes_len_u32) else {
         return fail;
     };
-    // If captured code lands inside an unbacked BSS suffix of `proven`, refuse.
+    // If captured code or protected CFG/jump-table words land inside an
+    // unbacked BSS suffix of `proven`, refuse.
     if ov_end > proven_backed_end
         && captured_analysis
-            .code_words
+            .protected_words
             .range(proven_backed_end..ov_end)
             .next()
             .is_some()
@@ -512,7 +652,7 @@ fn check_proven_bank_reconciliation(
     while off < c_slice.len() {
         if c_slice[off..off + 4] != p_slice[off..off + 4] {
             let va = ov_start + off as u32;
-            if captured_analysis.code_words.contains(&va) || proven_code_words.contains(&va) {
+            if captured_analysis.protected_words.contains(&va) || proven_code_words.contains(&va) {
                 return fail;
             }
             let pa = captured.physical_start + (va - captured.va_start);
@@ -1955,6 +2095,802 @@ mod tests {
             &empty_facts,
             &[boot_img, overlapping_ov.clone()],
             &overlapping_ov,
+        ));
+    }
+
+    #[test]
+    fn oam_shape_a_captured_contains_competing_overlay_models_distinct_catalog_generations() {
+        use crate::dense_aot_pack::{build_dense_aot_pack_v1, DenseAotGenerationInput};
+        use crate::generation_topology::{
+            build_generation_topology_with_boot_captures_v1, CatalogGenerationRoleV1,
+        };
+        use crate::overlay_recipe::{OverlayLoadRecipeV1, OVERLAY_RECIPE_SCHEMA_V1};
+        use crate::runtime_generation_catalog::build_backed_dense_generation_catalog_with_boot_captures_v1;
+        use fn64_cpu_runtime::{CodeOrigin, GenerationLookupError, GuestPc, Rdram, RDRAM_LEN};
+
+        // Shape A: captured [0x8020_0000, 0x8020_0050) strictly contains
+        // swappable `recovered_overlay_0` [0x8020_0020, 0x8020_0040) with
+        // competing code bytes in both the overlay slot and surrounding span.
+        let payload = three_section_payload();
+        let mut rom = synthetic_pi_dma_rom(&payload, PAYLOAD_VA, &[]);
+        // Place distinct competing overlay code at ROM 0x3000..0x3020.
+        let ov_rom: u32 = 0x3000;
+        let ov_words: [u32; 8] = [
+            0x2402_0077,
+            0x03e0_0008,
+            0x0000_0000,
+            0x0000_0000,
+            0x2402_0088,
+            0x03e0_0008,
+            0x0000_0000,
+            0x0000_0000,
+        ];
+        {
+            let mut raw = rom.bytes.clone();
+            for (i, &w) in ov_words.iter().enumerate() {
+                put_u32(&mut raw, ov_rom as usize + i * 4, w);
+            }
+            rom = normalize(&raw).unwrap();
+        }
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(10_000),
+        )
+        .unwrap();
+        assert_eq!(receipt.banks.len(), 1);
+        assert_eq!(receipt.banks[0].va_start, PAYLOAD_VA);
+        assert_eq!(receipt.banks[0].va_end, PAYLOAD_VA + 0x50);
+
+        let mut facts = FactDb::new();
+        insert_proven_rom_bank(
+            &mut facts,
+            "recovered_overlay_0",
+            ov_rom,
+            ov_rom + 0x20,
+            PAYLOAD_VA + 0x20,
+            PAYLOAD_VA + 0x40,
+            true,
+        );
+
+        let admission = admit_boot_capture_receipt_reconciled(&rom, &mut facts, &receipt).unwrap();
+        assert!(admission.requires_guarded_catalog);
+        assert!(admission.reconciled_proven_banks.is_empty());
+        assert_eq!(admission.admitted_banks.len(), 1);
+        let cap_bank = &admission.admitted_banks[0].bank;
+        assert_eq!(cap_bank.va_start, PAYLOAD_VA);
+        assert_eq!(cap_bank.va_end, PAYLOAD_VA + 0x50);
+
+        // Compose both generations into `GenerationTopologyV1` and
+        // `BackedPrecompiledGenerationCatalogV1` and verify live SHA-256
+        // switching + write-watch invalidation.
+        let ov_sha = sha256_hex(&rom.bytes[ov_rom as usize..(ov_rom + 0x20) as usize]);
+        let ov_recipe = OverlayLoadRecipeV1 {
+            schema: OVERLAY_RECIPE_SCHEMA_V1.to_owned(),
+            descriptor_rom_offset: 0x1800,
+            rom_start: ov_rom,
+            rom_end: ov_rom + 0x20,
+            load_start: PAYLOAD_VA + 0x20,
+            text_start: PAYLOAD_VA + 0x20,
+            text_end: PAYLOAD_VA + 0x40,
+            data_start: PAYLOAD_VA + 0x40,
+            data_end: PAYLOAD_VA + 0x40,
+            bss_start: PAYLOAD_VA + 0x40,
+            bss_end: PAYLOAD_VA + 0x40,
+            loaded_sha256: ov_sha.clone(),
+            text_sha256: ov_sha,
+        };
+        let dense_pack = build_dense_aot_pack_v1(
+            &rom,
+            &[
+                DenseAotGenerationInput {
+                    name: BOOT_BANK,
+                    source_rom_start: 0x1000,
+                    source_rom_end: 0x2000,
+                    load_start: ENTRY_VA,
+                    text_start: ENTRY_VA,
+                    text_end: ENTRY_VA + 0x1000,
+                    data_start: ENTRY_VA + 0x1000,
+                    data_end: ENTRY_VA + 0x1000,
+                    bss_start: ENTRY_VA + 0x1000,
+                    bss_end: ENTRY_VA + 0x1000,
+                },
+                DenseAotGenerationInput::from(("recovered_overlay_0", &ov_recipe)),
+            ],
+        )
+        .unwrap();
+        let captured = vec![cap_bank.clone()];
+        let topology = build_generation_topology_with_boot_captures_v1(
+            &rom,
+            &dense_pack,
+            BOOT_BANK,
+            b"fn64:test-oam-shape-a:v1:",
+            &[ov_recipe],
+            &captured,
+        )
+        .unwrap();
+        assert_eq!(topology.generations.len(), 2);
+        assert!(topology
+            .generations
+            .iter()
+            .any(|g| g.role == CatalogGenerationRoleV1::Overlay));
+        assert!(topology
+            .generations
+            .iter()
+            .any(|g| g.role == CatalogGenerationRoleV1::BootCapture));
+
+        let mut catalog = build_backed_dense_generation_catalog_with_boot_captures_v1(
+            &rom,
+            &dense_pack,
+            &topology,
+            &captured,
+        )
+        .unwrap();
+        let ov_gen_id = catalog
+            .generations()
+            .iter()
+            .find(|g| g.origin() == CodeOrigin::ProvenOverlay)
+            .unwrap()
+            .id();
+        let cap_gen_id = catalog
+            .generations()
+            .iter()
+            .find(|g| g.origin() == CodeOrigin::BootCapture)
+            .unwrap()
+            .id();
+
+        let mut storage = vec![0u8; RDRAM_LEN];
+        {
+            let mut mem = Rdram::new(&mut storage);
+            for (i, &w) in ov_words.iter().enumerate() {
+                mem.store_w(u64::from(PAYLOAD_VA + 0x20) + (i as u64) * 4, w);
+            }
+            let act = catalog
+                .activate_for_fetch(GuestPc::new(PAYLOAD_VA + 0x20), &mem)
+                .expect("overlay bytes activate ProvenOverlay generation");
+            assert_eq!(act.generation, ov_gen_id);
+        }
+        let retired = catalog
+            .invalidate_physical_write(
+                (PAYLOAD_VA + 0x20) & 0x1fff_ffff,
+                (PAYLOAD_VA + 0x40) & 0x1fff_ffff,
+            )
+            .unwrap();
+        assert_eq!(retired, vec![ov_gen_id]);
+        {
+            let mut mem = Rdram::new(&mut storage);
+            for (i, &w) in payload.iter().enumerate() {
+                mem.store_w(u64::from(PAYLOAD_VA) + (i as u64) * 4, w);
+            }
+            let act = catalog
+                .activate_for_fetch(GuestPc::new(PAYLOAD_VA + 0x20), &mem)
+                .expect("captured bytes activate BootCapture generation");
+            assert_eq!(act.generation, cap_gen_id);
+        }
+        catalog
+            .invalidate_physical_write(PAYLOAD_VA & 0x1fff_ffff, (PAYLOAD_VA & 0x1fff_ffff) + 4)
+            .unwrap();
+        {
+            let mut mem = Rdram::new(&mut storage);
+            mem.store_w(u64::from(PAYLOAD_VA), payload[0] ^ 1);
+            assert!(matches!(
+                catalog.activate_for_fetch(GuestPc::new(PAYLOAD_VA + 0x20), &mem),
+                Err(GenerationLookupError::NoGenerationMatched { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn oam_shape_b_large_capture_reconciles_one_of_many_overlays_and_cuts_slot() {
+        // Shape B: captured [0x8020_0000, 0x8020_0078) contains a shared slot
+        // held by 3 proven swappable overlays at 0x8020_0020 (matching exactly
+        // `recovered_overlay_1`), with resident code before (0x00..0x20) and
+        // after (0x60..0x70) plus non-code heap writes in the longer slot
+        // (0x40..0x50) and trailing zero-root writes (0x70..0x78).
+        let mut payload = three_section_payload();
+        // Extend to 0x70 bytes: 0x50..0x60 data, 0x60..0x70 resident tail fn.
+        payload.extend_from_slice(&[
+            0x0000_0000, // 0x50
+            0x0000_0000, // 0x54
+            0x0000_0000, // 0x58
+            0x0000_0000, // 0x5c
+            0x2402_0099, // 0x60: resident tail fn
+            0x03e0_0008, // 0x64
+            0x0000_0000, // 0x68
+            0x0000_0000, // 0x6c
+        ]);
+        // Make section C (0x40..0x50) call 0x60 before returning, while active
+        // overlay_1 is section B (0x20..0x40).
+        let rom = synthetic_pi_dma_rom(
+            &payload,
+            PAYLOAD_VA,
+            &[(PAYLOAD_VA + 0x70, 0x1122_3344), (PAYLOAD_VA + 0x74, 0x5566_7788)],
+        );
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(10_000),
+        )
+        .unwrap();
+        assert_eq!(receipt.banks[0].va_start, PAYLOAD_VA);
+        assert_eq!(receipt.banks[0].va_end, PAYLOAD_VA + 0x78);
+
+        let mut facts = FactDb::new();
+        // Overlay 0 (shorter, mismatched)
+        insert_proven_rom_bank(
+            &mut facts,
+            "recovered_overlay_0",
+            CODE_ROM_OFFSET + 0x1000,
+            CODE_ROM_OFFSET + 0x1010,
+            PAYLOAD_VA + 0x20,
+            PAYLOAD_VA + 0x30,
+            true,
+        );
+        // Overlay 1 (EXACT match on [0x20..0x40))
+        insert_proven_rom_bank(
+            &mut facts,
+            "recovered_overlay_1",
+            CODE_ROM_OFFSET + 0x20,
+            CODE_ROM_OFFSET + 0x40,
+            PAYLOAD_VA + 0x20,
+            PAYLOAD_VA + 0x40,
+            true,
+        );
+        // Overlay 2 (longer mismatched covering [0x20..0x40) only; code at 0x40..0x50 stays outside)
+        insert_proven_rom_bank(
+            &mut facts,
+            "recovered_overlay_2",
+            CODE_ROM_OFFSET + 0x2000,
+            CODE_ROM_OFFSET + 0x2020,
+            PAYLOAD_VA + 0x20,
+            PAYLOAD_VA + 0x40,
+            true,
+        );
+
+        let admission = admit_boot_capture_receipt_reconciled(&rom, &mut facts, &receipt).unwrap();
+        assert_eq!(admission.reconciled_proven_banks, vec!["recovered_overlay_1"]);
+        assert!(!admission.requires_guarded_catalog);
+        assert_eq!(admission.admitted_banks.len(), 2);
+        assert_eq!(admission.admitted_banks[0].bank.va_start, PAYLOAD_VA);
+        assert_eq!(admission.admitted_banks[0].bank.va_end, PAYLOAD_VA + 0x20);
+        assert_eq!(admission.admitted_banks[1].bank.va_start, PAYLOAD_VA + 0x40);
+        assert_eq!(admission.admitted_banks[1].bank.va_end, PAYLOAD_VA + 0x78);
+    }
+
+    #[test]
+    fn oam_shape_c_capture_starts_at_overlay_start_absorbs_matching_or_promotes_competing() {
+        // Shape C: captured span starts at overlay start [C, D + tail).
+        // Payload has code at 0x00..0x10 and mutable .data at 0x10..0x20, plus
+        // trailing non-code write at 0x20..0x24.
+        let payload = vec![
+            0x2402_002a,
+            0x03e0_0008,
+            0x0000_0000,
+            0x0000_0000,
+            0x1111_1111,
+            0x2222_2222,
+            0x3333_3333,
+            0x4444_4444,
+        ];
+        let rom = synthetic_pi_dma_rom(
+            &payload,
+            PAYLOAD_VA,
+            &[(PAYLOAD_VA + 0x10, 0xdead_beef), (PAYLOAD_VA + 0x20, 0xabcd_1234)],
+        );
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(10_000),
+        )
+        .unwrap();
+        assert_eq!(receipt.banks[0].va_start, PAYLOAD_VA);
+        assert_eq!(receipt.banks[0].va_end, PAYLOAD_VA + 0x24);
+
+        // C1: matching swappable overlay (with guest-mutated .data) absorbs cleanly.
+        let mut facts_match = FactDb::new();
+        insert_proven_rom_bank(
+            &mut facts_match,
+            "recovered_overlay_10",
+            CODE_ROM_OFFSET,
+            CODE_ROM_OFFSET + 0x20,
+            PAYLOAD_VA,
+            PAYLOAD_VA + 0x20,
+            true,
+        );
+        insert_supported_entry(&mut facts_match, "recovered_overlay_10", PAYLOAD_VA);
+        let adm_match =
+            admit_boot_capture_receipt_reconciled(&rom, &mut facts_match, &receipt).unwrap();
+        assert_eq!(
+            adm_match.reconciled_proven_banks,
+            vec!["recovered_overlay_10"]
+        );
+        assert!(adm_match.admitted_banks.is_empty());
+        assert!(!adm_match.requires_guarded_catalog);
+
+        // C2: competing swappable overlay (different code at [C, D)) promotes
+        // to guarded catalog and preserves the captured span as a distinct generation.
+        let mut facts_compete = FactDb::new();
+        insert_proven_rom_bank(
+            &mut facts_compete,
+            "recovered_overlay_10",
+            CODE_ROM_OFFSET + 0x1000,
+            CODE_ROM_OFFSET + 0x1020,
+            PAYLOAD_VA,
+            PAYLOAD_VA + 0x20,
+            true,
+        );
+        let adm_compete =
+            admit_boot_capture_receipt_reconciled(&rom, &mut facts_compete, &receipt).unwrap();
+        assert!(adm_compete.requires_guarded_catalog);
+        assert!(adm_compete.reconciled_proven_banks.is_empty());
+        assert_eq!(adm_compete.admitted_banks.len(), 1);
+        assert_eq!(adm_compete.admitted_banks[0].bank.va_start, PAYLOAD_VA);
+        assert_eq!(
+            adm_compete.admitted_banks[0].bank.va_end,
+            PAYLOAD_VA + 0x24
+        );
+    }
+
+    #[test]
+    fn oam_shape_d_partial_and_multigen_preserves_competing_slot_and_dedups_trimmed_prefixes() {
+        use crate::dense_aot_pack::{build_dense_aot_pack_v1, DenseAotGenerationInput};
+        use crate::generation_topology::build_generation_topology_with_boot_captures_v1;
+        use crate::overlay_recipe::{OverlayLoadRecipeV1, OVERLAY_RECIPE_SCHEMA_V1};
+        use crate::runtime_generation_catalog::build_backed_dense_generation_catalog_with_boot_captures_v1;
+
+        // D1: Captured [0x8020_0000, 0x8020_0050) overlaps:
+        //   - reconciled prefix overlay `recovered_overlay_4` [0x8020_0000, 0x8020_0020)
+        //   - unreconciled sibling overlay `recovered_overlay_61` [0x8020_0020, 0x8020_0030)
+        //     (overlapping non-code data inside the competing slot)
+        //   - competing partial overlay `recovered_overlay_8` [0x8020_0028, 0x8020_0080)
+        //     (covering code at 0x8020_0040)
+        // `recovered_overlay_4` must be subtracted, while `recovered_overlay_61`
+        // (touching kept `recovered_overlay_8`) must NOT punch a hole at [0x20..0x30).
+        let payload = vec![
+            // 0x00..0x20: matches recovered_overlay_4; calls 0x40
+            0x27bd_fff0,
+            0xafbf_000c,
+            jal(PAYLOAD_VA + 0x40),
+            0x0000_0000,
+            0x8fbf_000c,
+            0x27bd_0010,
+            0x03e0_0008,
+            0x0000_0000,
+            // 0x20..0x40: rodata/constants inside competing slot
+            0x1111_2222,
+            0x3333_4444,
+            0x5555_6666,
+            0x7777_8888,
+            0x9999_aaaa,
+            0xbbbb_cccc,
+            0xdddd_eeee,
+            0xffff_0001,
+            // 0x40..0x50: competing code inside recovered_overlay_8
+            0x2402_002a,
+            0x03e0_0008,
+            0x0000_0000,
+            0x0000_0000,
+        ];
+        let rom = synthetic_pi_dma_rom(&payload, PAYLOAD_VA, &[]);
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(10_000),
+        )
+        .unwrap();
+
+        let mut facts = FactDb::new();
+        insert_proven_rom_bank(
+            &mut facts,
+            "recovered_overlay_4",
+            CODE_ROM_OFFSET,
+            CODE_ROM_OFFSET + 0x20,
+            PAYLOAD_VA,
+            PAYLOAD_VA + 0x20,
+            true,
+        );
+        insert_proven_rom_bank(
+            &mut facts,
+            "recovered_overlay_61",
+            CODE_ROM_OFFSET + 0x1000,
+            CODE_ROM_OFFSET + 0x1010,
+            PAYLOAD_VA + 0x20,
+            PAYLOAD_VA + 0x30,
+            true,
+        );
+        insert_proven_rom_bank(
+            &mut facts,
+            "recovered_overlay_8",
+            CODE_ROM_OFFSET + 0x2000,
+            CODE_ROM_OFFSET + 0x2058,
+            PAYLOAD_VA + 0x28,
+            PAYLOAD_VA + 0x80,
+            true,
+        );
+
+        let adm = admit_boot_capture_receipt_reconciled(&rom, &mut facts, &receipt).unwrap();
+        assert!(adm.requires_guarded_catalog);
+        assert_eq!(adm.reconciled_proven_banks, vec!["recovered_overlay_4"]);
+        assert_eq!(adm.admitted_banks.len(), 1);
+        // Starts at 0x8020_0020 (only reconciled overlay_4 subtracted; sibling
+        // unreconciled overlay_61 did NOT punch a hole at [0x20..0x30)).
+        assert_eq!(adm.admitted_banks[0].bank.va_start, PAYLOAD_VA + 0x20);
+        assert_eq!(adm.admitted_banks[0].bank.va_end, PAYLOAD_VA + 0x50);
+
+        // D2: Multi-generation capture where gen 0 and gen 1 share identical
+        // resident prefix [0x8020_0000, 0x8020_0010) and differ on swappable
+        // suffix [0x8020_0010, 0x8020_001c) matching overlay_a and overlay_b.
+        // Deduplicating the trimmed identical prefix prevents spurious
+        // `AmbiguousImageIdentity` when building `BackedPrecompiledGenerationCatalogV1`.
+        let mut raw = vec![0u8; 0x3000];
+        put_u32(&mut raw, 0x00, 0x8037_1240);
+        put_u32(&mut raw, 0x08, ENTRY_VA);
+        let load_and_call = |rom_off: u32| -> Vec<u32> {
+            vec![
+                0x3c08_a460,
+                0x3c09_0020,
+                0xad09_0000,
+                0x3c09_1000,
+                0x3529_0000 | (rom_off & 0xffff),
+                0xad09_0004,
+                0x2409_001b,
+                0xad09_000c,
+                jal(PAYLOAD_VA),
+                0x0000_0000,
+                jal(PAYLOAD_VA + 0x10),
+                0x0000_0000,
+            ]
+        };
+        let mut boot_words = vec![
+            0x27bd_fff0, // addiu $sp, $sp, -16
+            0xafbf_000c, // sw $ra, 12($sp)
+        ];
+        boot_words.extend(load_and_call(0x2000));
+        boot_words.extend(load_and_call(0x2100));
+        boot_words.extend_from_slice(&[
+            0x8fbf_000c, // lw $ra, 12($sp)
+            0x27bd_0010, // addiu $sp, $sp, 16
+            0x03e0_0008, // jr $ra
+            0x0000_0000, // nop
+        ]);
+        for (i, &w) in boot_words.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, w);
+        }
+        let img_a: [u32; 7] = [
+            0x2402_0007, 0x03e0_0008, 0x0000_0000, 0x0000_0000,
+            0x2402_0001, 0x03e0_0008, 0x0000_0000,
+        ];
+        let img_b: [u32; 7] = [
+            0x2402_0007, 0x03e0_0008, 0x0000_0000, 0x0000_0000,
+            0x2402_0002, 0x03e0_0008, 0x0000_0000,
+        ];
+        for (i, &w) in img_a.iter().enumerate() {
+            put_u32(&mut raw, 0x2000 + i * 4, w);
+        }
+        for (i, &w) in img_b.iter().enumerate() {
+            put_u32(&mut raw, 0x2100 + i * 4, w);
+        }
+        let multi_rom = normalize(&raw).unwrap();
+        let multi_receipt = run_deterministic_boot_capture(
+            &multi_rom,
+            BootCaptureConfigV1::stop_at_first_launch(10_000),
+        )
+        .unwrap();
+        assert!(multi_receipt.is_generational());
+        assert_eq!(multi_receipt.banks.len(), 2);
+
+        let mut multi_facts = FactDb::new();
+        insert_proven_rom_bank(
+            &mut multi_facts,
+            "recovered_overlay_a",
+            0x2010,
+            0x201c,
+            PAYLOAD_VA + 0x10,
+            PAYLOAD_VA + 0x1c,
+            true,
+        );
+        insert_proven_rom_bank(
+            &mut multi_facts,
+            "recovered_overlay_b",
+            0x2110,
+            0x211c,
+            PAYLOAD_VA + 0x10,
+            PAYLOAD_VA + 0x1c,
+            true,
+        );
+        let multi_adm =
+            admit_boot_capture_receipt_reconciled(&multi_rom, &mut multi_facts, &multi_receipt)
+                .unwrap();
+        assert_eq!(multi_adm.admitted_banks.len(), 1);
+        assert_eq!(multi_adm.admitted_banks[0].bank.va_start, PAYLOAD_VA);
+        assert_eq!(multi_adm.admitted_banks[0].bank.va_end, PAYLOAD_VA + 0x10);
+        assert_eq!(
+            multi_adm.reconciled_proven_banks,
+            vec!["recovered_overlay_a", "recovered_overlay_b"]
+        );
+
+        let make_recipe = |rom_start: u32, rom_end: u32| {
+            let sha = sha256_hex(&multi_rom.bytes[rom_start as usize..rom_end as usize]);
+            OverlayLoadRecipeV1 {
+                schema: OVERLAY_RECIPE_SCHEMA_V1.to_owned(),
+                descriptor_rom_offset: 0x1800,
+                rom_start,
+                rom_end,
+                load_start: PAYLOAD_VA + 0x10,
+                text_start: PAYLOAD_VA + 0x10,
+                text_end: PAYLOAD_VA + 0x1c,
+                data_start: PAYLOAD_VA + 0x1c,
+                data_end: PAYLOAD_VA + 0x1c,
+                bss_start: PAYLOAD_VA + 0x1c,
+                bss_end: PAYLOAD_VA + 0x1c,
+                loaded_sha256: sha.clone(),
+                text_sha256: sha,
+            }
+        };
+        let rec_a = make_recipe(0x2010, 0x201c);
+        let rec_b = make_recipe(0x2110, 0x211c);
+        let dense_pack = build_dense_aot_pack_v1(
+            &multi_rom,
+            &[
+                DenseAotGenerationInput {
+                    name: BOOT_BANK,
+                    source_rom_start: 0x1000,
+                    source_rom_end: 0x1800,
+                    load_start: ENTRY_VA,
+                    text_start: ENTRY_VA,
+                    text_end: ENTRY_VA + 0x800,
+                    data_start: ENTRY_VA + 0x800,
+                    data_end: ENTRY_VA + 0x800,
+                    bss_start: ENTRY_VA + 0x800,
+                    bss_end: ENTRY_VA + 0x800,
+                },
+                DenseAotGenerationInput::from(("recovered_overlay_a", &rec_a)),
+                DenseAotGenerationInput::from(("recovered_overlay_b", &rec_b)),
+            ],
+        )
+        .unwrap();
+        let captured = vec![multi_adm.admitted_banks[0].bank.clone()];
+        let topology = build_generation_topology_with_boot_captures_v1(
+            &multi_rom,
+            &dense_pack,
+            BOOT_BANK,
+            b"fn64:test-oam-shape-d2:v1:",
+            &[rec_a, rec_b],
+            &captured,
+        )
+        .unwrap();
+        let catalog = build_backed_dense_generation_catalog_with_boot_captures_v1(
+            &multi_rom,
+            &dense_pack,
+            &topology,
+            &captured,
+        )
+        .expect("deduplicated trimmed prefix must not trip AmbiguousImageIdentity");
+        assert_eq!(catalog.generations().len(), 3);
+    }
+
+    #[test]
+    fn negative_soundness_tampered_receipt_cross_va_physical_alias_and_protected_jump_table() {
+        // 1. Tampered receipt bytes or digest overlapping a swappable overlay
+        //    must fail closed before any FactDb mutation.
+        let payload = vec![0x2402_002a, 0x03e0_0008, 0x0000_0000, 0x0000_0000];
+        let rom = synthetic_pi_dma_rom(&payload, PAYLOAD_VA, &[]);
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1::stop_at_first_launch(10_000),
+        )
+        .unwrap();
+        let mut tampered_bytes = receipt.clone();
+        tampered_bytes.banks[0].bytes[0] ^= 0xff;
+        let mut facts = FactDb::new();
+        insert_proven_rom_bank(
+            &mut facts,
+            "recovered_overlay_0",
+            CODE_ROM_OFFSET + 0x1000,
+            CODE_ROM_OFFSET + 0x1010,
+            PAYLOAD_VA,
+            PAYLOAD_VA + 0x10,
+            true,
+        );
+        let before = facts.proven_bank_images();
+        assert!(matches!(
+            admit_boot_capture_receipt_reconciled(&rom, &mut facts, &tampered_bytes),
+            Err(BootCaptureError::BankDigestMismatch { .. })
+        ));
+        assert_eq!(facts.proven_bank_images(), before);
+
+        let mut tampered_rederive = tampered_bytes;
+        tampered_rederive.banks[0].bytes_sha256 = sha256_hex(&tampered_rederive.banks[0].bytes);
+        assert!(matches!(
+            admit_boot_capture_receipt_reconciled(&rom, &mut facts, &tampered_rederive),
+            Err(BootCaptureError::RederivationMismatch { .. })
+        ));
+        assert_eq!(facts.proven_bank_images(), before);
+
+        // 2. Cross-VA KSEG1 physical alias of a KSEG0 proven bank:
+        //    Boot PI-DMAs payload to PA 0x0020_0000 and calls KSEG1 0xa020_0000.
+        let mut kseg1_raw = vec![0u8; 0x10_000];
+        put_u32(&mut kseg1_raw, 0x00, 0x8037_1240);
+        put_u32(&mut kseg1_raw, 0x08, ENTRY_VA);
+        for (i, &w) in payload.iter().enumerate() {
+            put_u32(&mut kseg1_raw, CODE_ROM_OFFSET as usize + i * 4, w);
+        }
+        let kseg1_boot: [u32; 17] = [
+            0x27bd_fff0,
+            0xafbf_000c,
+            0x3c08_a460,
+            0x3c09_0020,
+            0xad09_0000,
+            0x3c09_1000,
+            0x3529_2000,
+            0xad09_0004,
+            0x2409_000f,
+            0xad09_000c,
+            0x3c0a_a020, // lui $t2, 0xa020 (KSEG1 alias of PA 0x0020_0000)
+            0x0140_f809, // jalr $ra, $t2
+            0x0000_0000,
+            0x8fbf_000c,
+            0x27bd_0010,
+            0x03e0_0008,
+            0x0000_0000,
+        ];
+        for (i, &w) in kseg1_boot.iter().enumerate() {
+            put_u32(&mut kseg1_raw, 0x1000 + i * 4, w);
+        }
+        let kseg1_rom = normalize(&kseg1_raw).unwrap();
+        let kseg1_receipt = run_deterministic_boot_capture(
+            &kseg1_rom,
+            BootCaptureConfigV1::stop_at_first_launch(10_000),
+        )
+        .unwrap();
+        assert_eq!(kseg1_receipt.banks.len(), 1);
+        assert_eq!(kseg1_receipt.banks[0].va_start, 0xa020_0000);
+        assert_eq!(kseg1_receipt.banks[0].physical_start, 0x0020_0000);
+
+        // 2a. Against a swappable KSEG0 overlay at the same physical RDRAM:
+        //     must promote `requires_guarded_catalog = true` (never resident).
+        let mut swappable_facts = FactDb::new();
+        insert_proven_rom_bank(
+            &mut swappable_facts,
+            "recovered_overlay_0",
+            CODE_ROM_OFFSET + 0x1000,
+            CODE_ROM_OFFSET + 0x1010,
+            PAYLOAD_VA,
+            PAYLOAD_VA + 0x10,
+            true,
+        );
+        let kseg1_adm = admit_boot_capture_receipt_reconciled(
+            &kseg1_rom,
+            &mut swappable_facts,
+            &kseg1_receipt,
+        )
+        .unwrap();
+        assert!(
+            kseg1_adm.requires_guarded_catalog,
+            "KSEG1 physical alias of swappable KSEG0 overlay must require guarded catalog"
+        );
+
+        // 2b. Against a non-swappable KSEG0 proven bank with conflicting bytes:
+        //     must fail closed with OverlapsProvenBank.
+        let mut conflict_facts = FactDb::new();
+        insert_proven_rom_bank(
+            &mut conflict_facts,
+            "resident_proven_0",
+            CODE_ROM_OFFSET + 0x1000,
+            CODE_ROM_OFFSET + 0x1010,
+            PAYLOAD_VA,
+            PAYLOAD_VA + 0x10,
+            false,
+        );
+        let conflict_before = conflict_facts.proven_bank_images();
+        assert!(matches!(
+            admit_boot_capture_receipt_reconciled(&kseg1_rom, &mut conflict_facts, &kseg1_receipt),
+            Err(BootCaptureError::OverlapsProvenBank { existing_bank, .. })
+                if existing_bank == "resident_proven_0"
+        ));
+        assert_eq!(conflict_facts.proven_bank_images(), conflict_before);
+
+        // 2c. Against a non-swappable KSEG0 proven bank with identical bytes:
+        //     read-only physical alias succeeds without forcing guarded catalog.
+        let mut exact_facts = FactDb::new();
+        insert_proven_rom_bank(
+            &mut exact_facts,
+            "resident_exact_0",
+            CODE_ROM_OFFSET,
+            CODE_ROM_OFFSET + 0x10,
+            PAYLOAD_VA,
+            PAYLOAD_VA + 0x10,
+            false,
+        );
+        let exact_adm = admit_boot_capture_receipt_reconciled(
+            &kseg1_rom,
+            &mut exact_facts,
+            &kseg1_receipt,
+        )
+        .unwrap();
+        assert!(!exact_adm.requires_guarded_catalog);
+
+        // 3. Protected jump table inside an unreconciled swappable overlay:
+        //    code at [0x8020_0000, 0x8020_0034) dispatches through a 2-entry
+        //    jump table at [0x8020_0040, 0x8020_0048). Overlapping swappable
+        //    `recovered_overlay_0` [0x8020_0040, 0x8020_0050) has different bytes.
+        //    Reconciliation must NOT slice away the jump table and must promote
+        //    `requires_guarded_catalog = true`.
+        let jt_payload: Vec<u32> = vec![
+            // 0x00: sltiu $t0, $a0, 2
+            0x2c88_0002,
+            // 0x04: beq $t0, $zero, 0x30 (offset +10 words from 0x08 -> 0x30)
+            0x1100_000a,
+            // 0x08: sll $t0, $a0, 2
+            0x0004_4080,
+            // 0x0c: lui $t1, 0x8020
+            0x3c09_8020,
+            // 0x10: addiu $t1, $t1, 0x0040
+            0x2529_0040,
+            // 0x14: addu $t1, $t1, $t0
+            0x0128_4821,
+            // 0x18: lw $t1, 0($t1)
+            0x8d29_0000,
+            // 0x1c: jr $t1
+            0x0120_0008,
+            // 0x20: nop
+            0x0000_0000,
+            // 0x24: arm 0 -> return 1
+            0x2402_0001,
+            0x03e0_0008,
+            0x0000_0000,
+            // 0x30: arm 1 / default -> return 2
+            0x2402_0002,
+            0x03e0_0008,
+            0x0000_0000,
+            0x0000_0000,
+            // 0x40: jump table [arm 0 = 0x8020_0024, arm 1 = 0x8020_0030]
+            PAYLOAD_VA + 0x24,
+            PAYLOAD_VA + 0x30,
+            0x0000_0000,
+            0x0000_0000,
+        ];
+        let jt_rom = synthetic_pi_dma_rom(&jt_payload, PAYLOAD_VA, &[]);
+        let jt_receipt = run_deterministic_boot_capture(
+            &jt_rom,
+            BootCaptureConfigV1::stop_at_first_launch(10_000),
+        )
+        .unwrap();
+        assert_eq!(jt_receipt.banks[0].va_start, PAYLOAD_VA);
+        assert_eq!(jt_receipt.banks[0].va_end, PAYLOAD_VA + 0x50);
+
+        let mut jt_facts = FactDb::new();
+        insert_proven_rom_bank(
+            &mut jt_facts,
+            "recovered_overlay_jt",
+            CODE_ROM_OFFSET + 0x1000,
+            CODE_ROM_OFFSET + 0x1010,
+            PAYLOAD_VA + 0x40,
+            PAYLOAD_VA + 0x50,
+            true,
+        );
+        let jt_adm =
+            admit_boot_capture_receipt_reconciled(&jt_rom, &mut jt_facts, &jt_receipt).unwrap();
+        assert!(
+            jt_adm.requires_guarded_catalog,
+            "jump table overlapping unreconciled swappable overlay must promote guarded catalog"
+        );
+        assert_eq!(jt_adm.admitted_banks.len(), 1);
+        assert_eq!(jt_adm.admitted_banks[0].bank.va_start, PAYLOAD_VA);
+        assert_eq!(jt_adm.admitted_banks[0].bank.va_end, PAYLOAD_VA + 0x50);
+
+        // Negative control: same jump table overlapping a NON-swappable proven
+        // bank with mismatched bytes must fail closed with OverlapsProvenBank.
+        let mut jt_non_swappable = FactDb::new();
+        insert_proven_rom_bank(
+            &mut jt_non_swappable,
+            "resident_jt",
+            CODE_ROM_OFFSET + 0x1000,
+            CODE_ROM_OFFSET + 0x1010,
+            PAYLOAD_VA + 0x40,
+            PAYLOAD_VA + 0x50,
+            false,
+        );
+        assert!(matches!(
+            admit_boot_capture_receipt_reconciled(&jt_rom, &mut jt_non_swappable, &jt_receipt),
+            Err(BootCaptureError::OverlapsProvenBank { existing_bank, .. })
+                if existing_bank == "resident_jt"
         ));
     }
 }
