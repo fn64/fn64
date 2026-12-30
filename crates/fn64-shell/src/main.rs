@@ -1454,6 +1454,56 @@ mod game {
     /// VI frame is well under this; the cap only bounds a pathological spin.
     const STEPS_PER_PUMP: u64 = 200_000;
 
+    #[cfg(not(fn64_game_linked))]
+    struct PreloadedSourceRom {
+        ingested: fn64_rom_intake::NormalizedRomImage,
+        #[cfg(feature = "play-recording")]
+        recorded_file: Option<String>,
+    }
+
+    #[cfg(not(fn64_game_linked))]
+    fn load_source_rom_or_exit(
+        knobs: &crate::cli::Knobs,
+        rom_path: &std::path::Path,
+    ) -> PreloadedSourceRom {
+        #[cfg(feature = "play-recording")]
+        let mut recorded_file = None;
+        let ingested = fn64_rom_intake::read_rom_file(rom_path)
+            .and_then(|raw| {
+                #[cfg(feature = "play-recording")]
+                if knobs.debug.record_flight.is_some() {
+                    use sha2::Digest as _;
+                    recorded_file = Some(format!("{:x}", sha2::Sha256::digest(&raw)));
+                }
+                fn64_rom_intake::ingest_rom_payload(raw)
+            })
+            .unwrap_or_else(|e| {
+                if crate::stack::RUNTIME_ROM {
+                    #[cfg(windows)]
+                    crate::windows_startup::rom_rejected();
+                    eprintln!("[fn64-shell] cannot load {}: {e}", rom_path.display());
+                    std::process::exit(1);
+                }
+                panic!(
+                    "fn64-shell: failed to ingest ROM {}: {e}",
+                    rom_path.display()
+                )
+            });
+        if knobs
+            .expected_rom_sha256
+            .as_ref()
+            .is_some_and(|expected| expected != &ingested.sha256)
+        {
+            eprintln!("[fn64-shell] {}", crate::rom_drop::SOURCE_CHANGED);
+            std::process::exit(1);
+        }
+        PreloadedSourceRom {
+            ingested,
+            #[cfg(feature = "play-recording")]
+            recorded_file,
+        }
+    }
+
     impl Shell {
         fn boot(
             knobs: &crate::cli::Knobs,
@@ -1471,6 +1521,8 @@ mod game {
                 rumble_latch,
                 FastForwardLatch::default(),
                 AccessoryBridge::default(),
+                #[cfg(not(fn64_game_linked))]
+                None,
             )
         }
 
@@ -1483,6 +1535,7 @@ mod game {
             rumble_latch: RumbleLatch,
             fast_forward_latch: FastForwardLatch,
             accessories: AccessoryBridge,
+            #[cfg(not(fn64_game_linked))] preloaded_rom: Option<PreloadedSourceRom>,
         ) -> (BootedShell, AbiTeardown) {
             let (shell, abi, _) = Self::boot_inner(
                 knobs,
@@ -1493,6 +1546,8 @@ mod game {
                 rumble_latch,
                 fast_forward_latch,
                 accessories,
+                #[cfg(not(fn64_game_linked))]
+                preloaded_rom,
                 None,
             )
             .expect("interactive Shell::boot cannot return an offline-video error");
@@ -1538,6 +1593,7 @@ mod game {
             rumble_latch: RumbleLatch,
             fast_forward_latch: FastForwardLatch,
             accessories: AccessoryBridge,
+            #[cfg(not(fn64_game_linked))] preloaded_rom: Option<PreloadedSourceRom>,
             mut offline_flight: Option<(
                 &crate::flight_recorder::FlightRecorderBundle,
                 crate::flight_recorder::video::OfflineAudioCaptureBackend,
@@ -1697,35 +1753,13 @@ mod game {
                 let derived = resolved.derived_image.clone();
                 (Some(resolved), staged_pack, child_paths, derived, None)
             } else {
-                let source_ingested = fn64_rom_intake::read_rom_file(&rom_path)
-                    .and_then(|raw| {
-                        #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
-                        if knobs.debug.record_flight.is_some() {
-                            use sha2::Digest as _;
-                            recorded_file = Some(format!("{:x}", sha2::Sha256::digest(&raw)));
-                        }
-                        fn64_rom_intake::ingest_rom_payload(raw)
-                    })
-                    .unwrap_or_else(|e| {
-                        if crate::stack::RUNTIME_ROM {
-                            #[cfg(windows)]
-                            crate::windows_startup::rom_rejected();
-                            eprintln!("[fn64-shell] cannot load {}: {e}", rom_path.display());
-                            std::process::exit(1);
-                        }
-                        panic!(
-                            "fn64-shell: failed to ingest ROM {}: {e}",
-                            rom_path.display()
-                        )
-                    });
-                if knobs
-                    .expected_rom_sha256
-                    .as_ref()
-                    .is_some_and(|expected| expected != &source_ingested.sha256)
+                let preloaded =
+                    preloaded_rom.unwrap_or_else(|| load_source_rom_or_exit(knobs, &rom_path));
+                #[cfg(feature = "play-recording")]
                 {
-                    eprintln!("[fn64-shell] {}", crate::rom_drop::SOURCE_CHANGED);
-                    std::process::exit(1);
+                    recorded_file = preloaded.recorded_file;
                 }
+                let source_ingested = preloaded.ingested;
                 let (ingested, patch_provenance) = if let Some(patch_path) = &knobs.patch {
                     let patched = fn64_rom_intake::read_patch_file(patch_path)
                         .and_then(|patch_bytes| {
@@ -6214,7 +6248,11 @@ mod game {
     /// the window what it needs, pace the guest, and tear the ABI down on this
     /// same thread before its TLS drops -- by the guard when anything after
     /// boot panics.
-    fn emulation_thread(knobs: crate::cli::Knobs, mut endpoint: Endpoint) -> ExitReport {
+    fn emulation_thread(
+        knobs: crate::cli::Knobs,
+        #[cfg(not(fn64_game_linked))] preloaded_rom: Option<PreloadedSourceRom>,
+        mut endpoint: Endpoint,
+    ) -> ExitReport {
         let (mut shell, mut abi) = Shell::boot_with_session(
             &knobs,
             false,
@@ -6224,6 +6262,8 @@ mod game {
             endpoint.rumble(),
             endpoint.fast_forward(),
             endpoint.accessories(),
+            #[cfg(not(fn64_game_linked))]
+            preloaded_rom,
         );
         let ready = shell.ready_info(&knobs);
         // The only place the chords are announced to a player who never opens
@@ -6468,6 +6508,18 @@ mod game {
             }
         }
 
+        // Validate and ingest direct CLI ROM/ZIP inputs before creating the
+        // GUI EventLoop so invalid archives exit cleanly on headless hosts.
+        #[cfg(not(fn64_game_linked))]
+        let preloaded_rom = if effective_knobs.mod_profile.is_none() {
+            effective_knobs
+                .rom
+                .as_deref()
+                .map(|rom_path| load_source_rom_or_exit(&effective_knobs, rom_path))
+        } else {
+            None
+        };
+
         #[cfg(not(fn64_game_linked))]
         let playing = crate::profile_state::play_begins(&effective_knobs);
         let event_loop = EventLoop::<SessionEvent>::with_user_event()
@@ -6493,11 +6545,15 @@ mod game {
             pads
         });
         let emu_knobs = effective_knobs.clone();
-        let session =
-            EmuSession::spawn(waker, move |endpoint| emulation_thread(emu_knobs, endpoint))
-                .unwrap_or_else(|error| {
-                    panic!("fn64-shell: cannot spawn the fn64-emu thread: {error}")
-                });
+        let session = EmuSession::spawn(waker, move |endpoint| {
+            emulation_thread(
+                emu_knobs,
+                #[cfg(not(fn64_game_linked))]
+                preloaded_rom,
+                endpoint,
+            )
+        })
+        .unwrap_or_else(|error| panic!("fn64-shell: cannot spawn the fn64-emu thread: {error}"));
         let Some(ready) = session.wait_ready() else {
             // Boot ended before the window could open; surface its panic.
             match session.join() {

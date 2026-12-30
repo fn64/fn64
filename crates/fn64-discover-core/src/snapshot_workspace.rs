@@ -1182,6 +1182,12 @@ fn read_private_regular_bounded(
             "{label} changed while it was read"
         )));
     }
+    #[cfg(not(unix))]
+    if after.len() != opened.len() || after.modified().ok() != opened.modified().ok() {
+        return Err(SnapshotWorkspaceError(format!(
+            "{label} changed while it was read"
+        )));
+    }
     Ok(bytes)
 }
 

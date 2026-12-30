@@ -36,6 +36,8 @@ fn zip_direct_launch_reports_invalid_archives_without_modifying_them() {
             .arg("--profile-dir")
             .arg(profile.path())
             .arg("--no-native")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
             .output()
             .unwrap();
         let message = String::from_utf8_lossy(&output.stderr);
