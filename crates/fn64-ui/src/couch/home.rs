@@ -1,5 +1,6 @@
 //! The Home view: Cinema Gallery Library Shell, Online Lobby, Settings, and Add ROM.
 
+use std::path::PathBuf;
 use std::time::Instant;
 
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
@@ -12,22 +13,24 @@ use super::glyphs::{draw_footer_hint_bar, UiAction, UiActionHint};
 use super::icons::{paint_icon, Icon};
 use super::join_modal::{invite_layout, JoinModalState};
 use super::model::{
-    BuildCenterUi, BuildTrialUi, CouchCommand, CouchGame, CouchHomeSnapshot, EngineMode,
-    EnginePillTone, EngineStatusPill, GameSettingsModalState, HomeTab, InputGlyphSet, LaunchCard,
-    LaunchStage, ModProfilePreviewUi, NativeStatus, PortOccupant, SaveChipChoice, LOCAL_RELAY_URL,
-    PRODUCTION_RELAY_URL,
+    BuildCenterUi, BuildTrialUi, ControllerPreset, CouchCommand, CouchGame, CouchHomeSnapshot,
+    EngineMode, EnginePillTone, EngineStatusPill, GameAspect, GameAudioChange,
+    GameSettingsModalState, HomeSettingsUi, HomeTab, InputGlyphSet, LatencyPresetChoice,
+    LaunchCard, LaunchStage, ModProfilePreviewUi, NativeStatus, PortOccupant, SaveChipChoice,
+    ViewFilter, LOCAL_RELAY_URL, PRODUCTION_RELAY_URL,
 };
 use super::profile_picker::{draw_compact_avatar_chip, UserProfile};
 use super::room::draw_lobby;
 use super::theme::{
     display_font, mono_medium, mono_semibold, ui_medium, ui_regular, ui_semibold, UiScaleMode,
-    ALERT, BUILDING, CTA_BG, CTA_FG, DOCK_BG, HAIRLINE, HAIRLINE_STRONG, HOME_BG, HOME_FOCUS_RING,
-    RAISED, READY, TEXT, TEXT_MUTED, TEXT_SECONDARY, TOPBAR_BG,
+    ALERT, BUILDING, CANVAS, CTA_BG, CTA_FG, DOCK_BG, FOCUS_RING, HAIRLINE, HAIRLINE_STRONG,
+    HOME_BG, HOME_FOCUS_RING, RAIL_CARD_BG, RAIL_CARD_HOVER, RAISED, READY, SURFACE,
+    SURFACE_ELEVATED, TEXT, TEXT_MUTED, TEXT_SECONDARY, TOPBAR_BG,
 };
 use super::widgets::{
-    automatic_native_switch, card_frame, child_at, drop_zone, elevated_card_frame, hline,
-    native_status, paint_focus_ring, port_badge, port_status, primary_button, secondary_button,
-    segmented, status_dot, BUILD_NATIVE, STOP_NATIVE,
+    card_frame, child_at, drop_zone, elevated_card_frame, hline, native_status, paint_focus_ring,
+    port_badge, port_status, primary_button, secondary_button, status_dot, BUILD_NATIVE,
+    STOP_NATIVE,
 };
 
 const TOP_BAR_DESKTOP: f32 = 56.0;
@@ -541,6 +544,22 @@ pub(super) fn draw_home(
         return outcome;
     }
 
+    if let Some(homebrew) = snapshot.homebrew.as_ref().filter(|hb| hb.open) {
+        let shelf_area = Rect::from_min_max(Pos2::new(screen.left(), top.bottom()), screen.max);
+        super::free_games_modal::draw_shelf(
+            ui,
+            shelf_area,
+            compact,
+            pad_x,
+            snapshot,
+            homebrew,
+            &mut state.free_games_modal,
+            commands,
+        );
+        state.focus.ensure_valid_focus();
+        return outcome;
+    }
+
     match state.tab {
         HomeTab::Library => {
             let filter_top_gap = if compact { 7.0 } else { 10.0 };
@@ -694,8 +713,8 @@ pub(super) fn draw_home(
                 Pos2::new(screen.left(), top.bottom()),
                 screen.max,
             )
-            .shrink2(Vec2::new(pad_x, 16.0));
-            let inset = ((body.width() - 760.0) * 0.5).max(0.0);
+            .shrink2(Vec2::new(pad_x, if compact { 10.0 } else { 18.0 }));
+            let inset = ((body.width() - 1080.0) * 0.5).max(0.0);
             body = body.shrink2(Vec2::new(inset, 0.0));
             let mut body_ui = child_at(ui, body);
             egui::ScrollArea::vertical()
@@ -703,7 +722,7 @@ pub(super) fn draw_home(
                 .auto_shrink([false, false])
                 .show(&mut body_ui, |ui| {
                     draw_notices(ui, snapshot.error.or(notice), snapshot.status);
-                    draw_settings_tab(ui, snapshot, scale_mode, state, commands);
+                    draw_settings_tab(ui, snapshot, compact, scale_mode, state, commands);
                 });
         }
         HomeTab::AddRom => {
@@ -875,10 +894,29 @@ fn draw_top_bar(
         if nav_enabled && resp.clicked() {
             state.options_open = false;
             match label {
-                "Library" => state.tab = HomeTab::Library,
-                "Free Games" => commands.push(CouchCommand::OpenFreeGames),
-                "Online" => state.tab = HomeTab::Multiplayer,
-                "Settings" => state.tab = HomeTab::Settings,
+                "Library" => {
+                    if free_games_open {
+                        commands.push(CouchCommand::CloseFreeGames);
+                    }
+                    state.tab = HomeTab::Library;
+                }
+                "Free Games" => {
+                    if !free_games_open {
+                        commands.push(CouchCommand::OpenFreeGames);
+                    }
+                }
+                "Online" => {
+                    if free_games_open {
+                        commands.push(CouchCommand::CloseFreeGames);
+                    }
+                    state.tab = HomeTab::Multiplayer;
+                }
+                "Settings" => {
+                    if free_games_open {
+                        commands.push(CouchCommand::CloseFreeGames);
+                    }
+                    state.tab = HomeTab::Settings;
+                }
                 _ => {}
             }
         }
@@ -1673,6 +1711,27 @@ fn draw_launch_dock(
                     .truncate(),
                 );
             }
+            if !compact {
+                if let Some(year) = game.year.filter(|&y| y > 0) {
+                    paint_meta_dot(ui);
+                    ui.label(
+                        RichText::new(year.to_string())
+                            .font(ui_regular(meta_font_size))
+                            .color(TEXT_MUTED),
+                    );
+                }
+            }
+            if let Some(players) = game.players.map(str::trim).filter(|p| !p.is_empty()) {
+                paint_meta_dot(ui);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(players)
+                            .font(ui_regular(meta_font_size))
+                            .color(TEXT_MUTED),
+                    )
+                    .truncate(),
+                );
+            }
             if let Some(tag) = game.disambiguator {
                 paint_meta_dot(ui);
                 ui.add(
@@ -1987,11 +2046,11 @@ fn draw_focused_game_options_popover(
     } else {
         TOP_BAR_DESKTOP
     };
-    let card_w = 300.0_f32.min(screen.width() - 32.0);
+    let card_w = 344.0_f32.min(screen.width() - 32.0);
     let top_limit = screen.top() + top_bar_h + 8.0;
     let max_scroll_h = (screen.height() - top_bar_h - 48.0)
         .min((screen.height() - 52.0).max(160.0))
-        .clamp(160.0, 560.0);
+        .clamp(160.0, 580.0);
     let est_popover_h = max_scroll_h + 28.0;
     let pos_x = (anchor.right() - card_w).clamp(16.0, (screen.right() - card_w - 16.0).max(16.0));
     let pos_y = (anchor.top() - est_popover_h - 8.0)
@@ -2001,6 +2060,7 @@ fn draw_focused_game_options_popover(
     let mut close_popover = false;
     let area_resp = egui::Area::new(egui::Id::new("fn64-game-options-popover"))
         .order(egui::Order::Foreground)
+        .fade_in(false)
         .fixed_pos(Pos2::new(pos_x, pos_y))
         .show(ui.ctx(), |ui| {
             egui::Frame::new()
@@ -2046,6 +2106,74 @@ fn draw_focused_game_options_popover(
                             )
                             .truncate(),
                         );
+                    }
+
+                    let year = game.year.filter(|&y| y > 0);
+                    let players = game.players.map(str::trim).filter(|s| !s.is_empty());
+                    let developer = game.developer.map(str::trim).filter(|s| !s.is_empty());
+                    let summary = game.summary.map(str::trim).filter(|s| !s.is_empty());
+                    if year.is_some()
+                        || players.is_some()
+                        || developer.is_some()
+                        || summary.is_some()
+                    {
+                        egui::Frame::new()
+                            .fill(RAIL_CARD_BG)
+                            .stroke(Stroke::new(1.0, HAIRLINE))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                if year.is_some() || players.is_some() || developer.is_some() {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let mut has_prev = false;
+                                        if let Some(y) = year {
+                                            ui.label(
+                                                RichText::new(y.to_string())
+                                                    .font(ui_medium(11.5))
+                                                    .color(TEXT_SECONDARY),
+                                            );
+                                            has_prev = true;
+                                        }
+                                        if let Some(p) = players {
+                                            if has_prev {
+                                                paint_meta_dot(ui);
+                                            }
+                                            ui.label(
+                                                RichText::new(p)
+                                                    .font(ui_medium(11.5))
+                                                    .color(TEXT_SECONDARY),
+                                            );
+                                            has_prev = true;
+                                        }
+                                        if let Some(dev) = developer {
+                                            if has_prev {
+                                                paint_meta_dot(ui);
+                                            }
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(dev)
+                                                        .font(ui_regular(11.5))
+                                                        .color(TEXT_MUTED),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
+                                    });
+                                }
+                                if let Some(text) = summary {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(text)
+                                                .font(ui_regular(11.5))
+                                                .color(TEXT_SECONDARY),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            });
                     }
 
                     // Rename display title (persisted in fn64.toml)
@@ -2272,122 +2400,867 @@ fn draw_focused_game_options_popover(
 fn draw_settings_tab(
     ui: &mut Ui,
     snapshot: &CouchHomeSnapshot<'_>,
+    compact: bool,
     scale_mode: &mut UiScaleMode,
     state: &mut HomeState,
     commands: &mut Vec<CouchCommand>,
 ) {
     let mut settings_zone = FocusZone::new(FocusZoneId::HOME_SETTINGS);
-    ui.add_space(6.0);
-    ui.label(
-        RichText::new("Settings")
-            .font(display_font(28.0))
-            .color(TEXT),
-    );
-    ui.add_space(14.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
 
-    card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 10.0;
-        ui.label(
-            RichText::new("LIBRARY & APPEARANCE")
-                .font(ui_semibold(11.5))
-                .color(TEXT_MUTED),
-        );
+    // Calm Obsidian Cinema Settings header.
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = if compact { 1.5 } else { 3.0 };
+            ui.label(
+                RichText::new("Settings")
+                    .font(display_font(if compact { 19.0 } else { 24.0 }))
+                    .color(TEXT),
+            );
+            ui.label(
+                RichText::new("Display defaults, audio, controllers, library folders, and about.")
+                    .font(ui_regular(if compact { 11.0 } else { 12.5 }))
+                    .color(TEXT_MUTED),
+            );
+        });
+    });
+    ui.add_space(if compact { 10.0 } else { 16.0 });
 
-        let mut auto_art = snapshot.auto_fetch_art;
-        let art_cb = ui.checkbox(&mut auto_art, "Fetch Box Art Automatically");
-        settings_zone.register_with_rect(art_cb.id, art_cb.rect);
-        if art_cb.changed() {
-            commands.push(CouchCommand::SetAutoFetchArt(auto_art));
+    let avail_w = ui.available_width();
+    let two_col = !compact && avail_w >= 860.0;
+    let col_gap = 18.0;
+    let section_gap = if compact { 10.0 } else { 14.0 };
+    let hs = snapshot.home_settings;
+
+    if two_col {
+        let col_w = ((avail_w - col_gap) * 0.5).floor();
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = col_gap;
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                draw_settings_display_section(
+                    ui,
+                    hs,
+                    compact,
+                    scale_mode,
+                    &mut settings_zone,
+                    commands,
+                );
+                if let Some(settings) = hs {
+                    ui.add_space(section_gap);
+                    draw_settings_audio_section(ui, settings, compact, &mut settings_zone, commands);
+                    ui.add_space(section_gap);
+                    draw_settings_controllers_section(
+                        ui,
+                        snapshot,
+                        settings,
+                        compact,
+                        &mut settings_zone,
+                        commands,
+                    );
+                } else {
+                    ui.add_space(section_gap);
+                    draw_settings_about_section(ui, snapshot, hs, compact, &mut settings_zone, commands);
+                }
+            });
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                draw_settings_library_section(
+                    ui,
+                    snapshot,
+                    hs,
+                    compact,
+                    &mut settings_zone,
+                    commands,
+                );
+                ui.add_space(section_gap);
+                draw_settings_native_section(
+                    ui,
+                    snapshot,
+                    compact,
+                    &mut settings_zone,
+                    commands,
+                );
+                if hs.is_some() {
+                    ui.add_space(section_gap);
+                    draw_settings_about_section(
+                        ui,
+                        snapshot,
+                        hs,
+                        compact,
+                        &mut settings_zone,
+                        commands,
+                    );
+                }
+            });
+        });
+    } else {
+        draw_settings_display_section(ui, hs, compact, scale_mode, &mut settings_zone, commands);
+        if let Some(settings) = hs {
+            ui.add_space(section_gap);
+            draw_settings_audio_section(ui, settings, compact, &mut settings_zone, commands);
+            ui.add_space(section_gap);
+            draw_settings_controllers_section(
+                ui,
+                snapshot,
+                settings,
+                compact,
+                &mut settings_zone,
+                commands,
+            );
         }
+        ui.add_space(section_gap);
+        draw_settings_library_section(ui, snapshot, hs, compact, &mut settings_zone, commands);
+        ui.add_space(section_gap);
+        draw_settings_native_section(ui, snapshot, compact, &mut settings_zone, commands);
+        ui.add_space(section_gap);
+        draw_settings_about_section(ui, snapshot, hs, compact, &mut settings_zone, commands);
+    }
 
-        if let Some(mut save) = snapshot.ftue.as_ref().map(|f| f.auto_save_on_exit) {
-            let save_cb = ui.checkbox(&mut save, "Auto-save on exit");
-            settings_zone.register_with_rect(save_cb.id, save_cb.rect);
-            if save_cb.changed() {
-                commands.push(CouchCommand::SetAutoSaveEnabled(save));
+    if let Some(center) = &snapshot.build_center {
+        ui.add_space(section_gap);
+        draw_build_center(ui, center, commands);
+    }
+
+    ui.add_space(12.0);
+    state.focus.register_zone(settings_zone);
+}
+
+fn settings_section(ui: &mut Ui, title: &str, compact: bool, body: impl FnOnce(&mut Ui)) {
+    let margin = if compact { 12i8 } else { 15i8 };
+    egui::Frame::new()
+        .fill(RAIL_CARD_BG)
+        .stroke(Stroke::new(1.0, HAIRLINE))
+        .corner_radius(CornerRadius::same(if compact { 10 } else { 12 }))
+        .inner_margin(egui::Margin::same(margin))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = if compact { 7.0 } else { 9.0 };
+            ui.label(
+                RichText::new(title)
+                    .font(mono_semibold(if compact { 10.0 } else { 10.5 }))
+                    .color(TEXT_MUTED),
+            );
+            body(ui);
+        });
+}
+
+fn settings_segmented<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    current: T,
+    choices: &[(T, &str)],
+    compact: bool,
+    zone: &mut FocusZone,
+) -> Option<T> {
+    let mut picked = None;
+    let btn_h = if compact { 24.0 } else { 27.0 };
+    let pad_x = if compact { 8.0 } else { 10.0 };
+    let font_size = if compact { 11.0 } else { 12.0 };
+    let gap = 4.0;
+    let measured: Vec<(T, &str, bool, std::sync::Arc<egui::Galley>, Color32, f32)> = choices
+        .iter()
+        .map(|&(value, label)| {
+            let active = value == current;
+            let fg = if active { CTA_FG } else { TEXT_SECONDARY };
+            let font = if active {
+                ui_semibold(font_size)
+            } else {
+                ui_medium(font_size)
+            };
+            let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
+            let w = galley.size().x + pad_x * 2.0;
+            (value, label, active, galley, fg, w)
+        })
+        .collect();
+    let total_w: f32 = measured.iter().map(|m| m.5).sum::<f32>()
+        + gap * (measured.len().saturating_sub(1) as f32);
+    let draw_row = |ui: &mut Ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(gap, 4.0);
+        for (value, label, active, galley, fg, w) in measured {
+            let (rect, response) =
+                ui.allocate_exact_size(Vec2::new(w, btn_h), Sense::CLICK | Sense::FOCUSABLE);
+            let fill = if active {
+                CTA_BG
+            } else if response.hovered() {
+                RAIL_CARD_HOVER
+            } else {
+                SURFACE_ELEVATED
+            };
+            let stroke = if active {
+                Stroke::new(1.0, CTA_BG)
+            } else if response.hovered() {
+                Stroke::new(1.0, HAIRLINE_STRONG)
+            } else {
+                Stroke::new(1.0, HAIRLINE)
+            };
+            ui.painter()
+                .rect(rect, CornerRadius::same(7), fill, stroke, StrokeKind::Inside);
+            let pos = Align2::CENTER_CENTER.align_size_within_rect(galley.size(), rect);
+            ui.painter().galley(pos.min, galley, fg);
+            paint_focus_ring(ui, &response);
+            if response.gained_focus() {
+                response.scroll_to_me(None);
+            }
+            zone.register_with_rect(response.id, rect);
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label)
+            });
+            let activated = response.clicked()
+                || (response.has_focus()
+                    && ui.input(|i| {
+                        i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)
+                    }));
+            if activated && !active {
+                picked = Some(value);
             }
         }
+    };
+    if ui.layout().main_dir() == egui::Direction::RightToLeft {
+        let (group_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, btn_h), Sense::hover());
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(group_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        draw_row(&mut child);
+    } else {
+        ui.horizontal_wrapped(draw_row);
+    }
+    picked
+}
 
+fn settings_toggle_row(
+    ui: &mut Ui,
+    label: &str,
+    subtitle: Option<&str>,
+    checked: bool,
+    compact: bool,
+    zone: &mut FocusZone,
+) -> bool {
+    let row_h = if subtitle.is_some() {
+        if compact { 40.0 } else { 46.0 }
+    } else if compact {
+        30.0
+    } else {
+        34.0
+    };
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), row_h),
+        Sense::CLICK | Sense::FOCUSABLE,
+    );
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    zone.register_with_rect(response.id, rect);
+    let bg = if response.hovered() || response.has_focus() {
+        RAIL_CARD_HOVER
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 6)
+    };
+    let stroke = if response.has_focus() {
+        Stroke::new(1.5, FOCUS_RING)
+    } else if response.hovered() {
+        Stroke::new(1.0, HAIRLINE_STRONG)
+    } else {
+        Stroke::new(1.0, HAIRLINE)
+    };
+    ui.painter()
+        .rect(rect, CornerRadius::same(8), bg, stroke, StrokeKind::Inside);
+
+    let text_left = rect.left() + 10.0;
+    if let Some(sub) = subtitle {
+        ui.painter().text(
+            Pos2::new(text_left, rect.top() + if compact { 12.0 } else { 15.0 }),
+            Align2::LEFT_CENTER,
+            label,
+            ui_medium(if compact { 11.5 } else { 12.5 }),
+            TEXT,
+        );
+        ui.painter().text(
+            Pos2::new(text_left, rect.bottom() - if compact { 10.0 } else { 12.0 }),
+            Align2::LEFT_CENTER,
+            sub,
+            ui_regular(if compact { 10.0 } else { 11.0 }),
+            TEXT_MUTED,
+        );
+    } else {
+        ui.painter().text(
+            Pos2::new(text_left, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            ui_medium(if compact { 11.5 } else { 12.5 }),
+            TEXT,
+        );
+    }
+
+    // Crisp vector capsule switch on the right edge.
+    let pill_w = 34.0;
+    let pill_h = 18.0;
+    let pill = Rect::from_center_size(
+        Pos2::new(rect.right() - 10.0 - pill_w * 0.5, rect.center().y),
+        Vec2::new(pill_w, pill_h),
+    );
+    let track_fill = if checked { READY } else { RAISED };
+    let track_stroke = if checked {
+        Stroke::NONE
+    } else {
+        Stroke::new(1.0, HAIRLINE_STRONG)
+    };
+    ui.painter().rect(
+        pill,
+        CornerRadius::same(9),
+        track_fill,
+        track_stroke,
+        StrokeKind::Inside,
+    );
+    let knob_x = if checked {
+        pill.right() - 9.0
+    } else {
+        pill.left() + 9.0
+    };
+    let knob_color = if checked { CANVAS } else { TEXT_SECONDARY };
+    ui.painter()
+        .circle_filled(Pos2::new(knob_x, pill.center().y), 6.0, knob_color);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, checked, label));
+
+    response.clicked()
+        || (response.has_focus()
+            && ui.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)))
+}
+
+fn settings_action_button(
+    ui: &mut Ui,
+    label: &str,
+    compact: bool,
+    zone: &mut FocusZone,
+) -> egui::Response {
+    let height = if compact { 26.0 } else { 30.0 };
+    let pad_x = if compact { 10.0 } else { 12.0 };
+    let font_size = if compact { 11.0 } else { 12.0 };
+    let fg = Color32::from_rgb(0xDF, 0xE4, 0xEE);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), ui_medium(font_size), fg);
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(galley.size().x + pad_x * 2.0, height),
+        Sense::CLICK | Sense::FOCUSABLE,
+    );
+    let fill = if response.hovered() {
+        RAIL_CARD_HOVER
+    } else {
+        SURFACE_ELEVATED
+    };
+    let stroke = if response.hovered() {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 52)
+    } else {
+        HAIRLINE_STRONG
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(7),
+        fill,
+        Stroke::new(1.0, stroke),
+        StrokeKind::Inside,
+    );
+    let pos = Align2::CENTER_CENTER.align_size_within_rect(galley.size(), rect);
+    ui.painter()
+        .galley(pos.min, galley, if response.hovered() { TEXT } else { fg });
+    paint_focus_ring(ui, &response);
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    zone.register_with_rect(response.id, rect);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    response
+}
+
+fn draw_settings_labeled_control(
+    ui: &mut Ui,
+    label: &str,
+    compact: bool,
+    control: impl FnOnce(&mut Ui),
+) {
+    if compact {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.label(RichText::new(label).font(ui_medium(11.5)).color(TEXT_SECONDARY));
+            control(ui);
+        });
+    } else {
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Interface scale")
-                    .font(ui_medium(13.0))
-                    .color(TEXT_SECONDARY),
-            );
-            ui.add_space(8.0);
-            if let Some(picked) = segmented(
+            ui.label(RichText::new(label).font(ui_medium(12.5)).color(TEXT_SECONDARY));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                control(ui);
+            });
+        });
+    }
+}
+
+fn draw_settings_display_section(
+    ui: &mut Ui,
+    hs: Option<HomeSettingsUi<'_>>,
+    compact: bool,
+    scale_mode: &mut UiScaleMode,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) {
+    settings_section(ui, "DISPLAY DEFAULTS", compact, |ui| {
+        draw_settings_labeled_control(ui, "Interface Scale", compact, |ui| {
+            if let Some(picked) = settings_segmented(
                 ui,
                 *scale_mode,
                 &[
                     (UiScaleMode::Desktop, "Desktop 1x"),
                     (UiScaleMode::CouchTv, "Couch TV 1.5x"),
                 ],
+                compact,
+                zone,
             ) {
                 *scale_mode = picked;
                 ui.ctx().request_repaint();
             }
         });
 
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            let open_rom = secondary_button(ui, "Open ROM...");
-            settings_zone.register_with_rect(open_rom.id, open_rom.rect);
-            if open_rom.clicked() {
-                commands.push(CouchCommand::OpenRomDialog);
+        let Some(settings) = hs else {
+            return;
+        };
+
+        let aspect_current = match settings.aspect {
+            GameAspect::Wide16x9 => GameAspect::Wide16x9,
+            GameAspect::Ultra21x9 => GameAspect::Ultra21x9,
+            GameAspect::FourThree | GameAspect::Fill => GameAspect::FourThree,
+        };
+        draw_settings_labeled_control(ui, "Aspect Ratio", compact, |ui| {
+            if let Some(picked) = settings_segmented(
+                ui,
+                aspect_current,
+                &[
+                    (GameAspect::FourThree, "4:3"),
+                    (GameAspect::Wide16x9, "16:9"),
+                    (GameAspect::Ultra21x9, "21:9"),
+                ],
+                compact,
+                zone,
+            ) {
+                commands.push(CouchCommand::SetAspect(picked));
             }
-            let add_folder = secondary_button(ui, "Add Folder...");
-            settings_zone.register_with_rect(add_folder.id, add_folder.rect);
-            if add_folder.clicked() {
-                commands.push(CouchCommand::AddLibraryFolder);
+        });
+
+        draw_settings_labeled_control(ui, "Anti-Aliasing", compact, |ui| {
+            if let Some(picked) = settings_segmented(
+                ui,
+                settings.msaa,
+                &[
+                    (crate::MsaaMode::Off, "Off"),
+                    (crate::MsaaMode::X4, "4x MSAA"),
+                ],
+                compact,
+                zone,
+            ) {
+                commands.push(CouchCommand::SetMsaa(picked));
             }
-            let free_games = secondary_button(ui, "Browse Free Games");
-            settings_zone.register_with_rect(free_games.id, free_games.rect);
-            if free_games.clicked() {
-                commands.push(CouchCommand::OpenFreeGames);
+        });
+
+        let filter_current = match settings.filter {
+            ViewFilter::Clean => ViewFilter::Clean,
+            ViewFilter::N64Blur => ViewFilter::N64Blur,
+            ViewFilter::CrtScanlines | ViewFilter::ApertureGrille | ViewFilter::StudioMonitorCrt => {
+                ViewFilter::CrtScanlines
+            }
+        };
+        draw_settings_labeled_control(ui, "Display Filter", compact, |ui| {
+            if let Some(picked) = settings_segmented(
+                ui,
+                filter_current,
+                &[
+                    (ViewFilter::Clean, "Clean"),
+                    (ViewFilter::CrtScanlines, "CRT"),
+                    (ViewFilter::N64Blur, "N64 Blur"),
+                ],
+                compact,
+                zone,
+            ) {
+                commands.push(CouchCommand::SetFilter(picked));
             }
         });
     });
+}
 
-    ui.add_space(14.0);
-    card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 8.0;
-        ui.label(
-            RichText::new("NATIVE ENGINE")
-                .font(ui_semibold(11.5))
-                .color(TEXT_MUTED),
+fn draw_settings_audio_section(
+    ui: &mut Ui,
+    settings: HomeSettingsUi<'_>,
+    compact: bool,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) {
+    settings_section(ui, "AUDIO", compact, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Game Volume")
+                    .font(ui_medium(if compact { 11.5 } else { 12.5 }))
+                    .color(TEXT_SECONDARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mute_label = if settings.muted { "Unmute" } else { "Mute" };
+                let mute = settings_action_button(ui, mute_label, compact, zone);
+                if mute.clicked() {
+                    commands.push(CouchCommand::GameAudio(GameAudioChange::Mute(
+                        !settings.muted,
+                    )));
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(if settings.muted {
+                        "Muted".to_owned()
+                    } else {
+                        format!("{}%", settings.volume_percent)
+                    })
+                    .font(mono_medium(if compact { 11.0 } else { 11.5 }))
+                    .color(TEXT_MUTED),
+                );
+            });
+        });
+
+        let mut vol = settings.volume_percent as i32;
+        ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(120.0);
+        let slider = ui.add(
+            egui::Slider::new(&mut vol, 0..=100)
+                .show_value(false)
+                .step_by(5.0),
         );
-        if let Some(note) = snapshot.engine_unavailable_note {
-            ui.label(RichText::new(note).font(ui_regular(12.5)).color(TEXT_SECONDARY));
+        if slider.gained_focus() {
+            slider.scroll_to_me(None);
         }
-        automatic_native_switch(ui, snapshot.automatic_native, commands);
-        if let Some(mut play_now) = snapshot.play_while_building {
-            let play_cb = ui.checkbox(&mut play_now, "Play while building");
-            settings_zone.register_with_rect(play_cb.id, play_cb.rect);
-            if play_cb.changed() {
-                commands.push(CouchCommand::SetPlayWhileBuilding(play_now));
-            }
+        zone.register_with_rect(slider.id, slider.rect);
+        let percent = vol.clamp(0, 100) as u8;
+        if slider.changed() || slider.drag_stopped() {
+            commands.push(CouchCommand::GameAudio(GameAudioChange::Volume {
+                percent,
+                commit: !slider.dragged(),
+            }));
         }
-        if snapshot
-            .games
-            .iter()
-            .any(|game| game.available && game.native.can_compile())
-        {
-            let compile_all = secondary_button(ui, "Compile All Native");
-            settings_zone.register_with_rect(compile_all.id, compile_all.rect);
-            if compile_all.clicked() {
-                commands.push(CouchCommand::CompileAllNative);
+
+        draw_settings_labeled_control(ui, "Latency Preset", compact, |ui| {
+            if let Some(picked) = settings_segmented(
+                ui,
+                settings.latency_preset,
+                &[
+                    (LatencyPresetChoice::Safe, "Safe (80 ms)"),
+                    (LatencyPresetChoice::Low, "Low (40 ms)"),
+                ],
+                compact,
+                zone,
+            ) {
+                commands.push(CouchCommand::SetLatencyPreset(picked));
             }
+        });
+
+        if settings_toggle_row(
+            ui,
+            "Mute when unfocused",
+            None,
+            settings.mute_on_unfocus,
+            compact,
+            zone,
+        ) {
+            commands.push(CouchCommand::SetMuteOnUnfocus(!settings.mute_on_unfocus));
         }
     });
+}
 
-    if let Some(center) = &snapshot.build_center {
-        ui.add_space(14.0);
-        draw_build_center(ui, center, commands);
+fn draw_settings_controllers_section(
+    ui: &mut Ui,
+    snapshot: &CouchHomeSnapshot<'_>,
+    settings: HomeSettingsUi<'_>,
+    compact: bool,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) {
+    settings_section(ui, "CONTROLLERS", compact, |ui| {
+        ui.horizontal(|ui| {
+            let connected = snapshot.controller.is_some();
+            status_dot(ui, if connected { READY } else { TEXT_MUTED });
+            let label = match snapshot.controller {
+                Some(name) => format!("P1: {name}"),
+                None => "P1: Keyboard (no controller detected)".to_owned(),
+            };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(label)
+                        .font(ui_medium(if compact { 11.5 } else { 12.5 }))
+                        .color(if connected { TEXT } else { TEXT_SECONDARY }),
+                )
+                .truncate(),
+            );
+        });
+
+        draw_settings_labeled_control(ui, "Layout Preset", compact, |ui| {
+            if let Some(picked) = settings_segmented(
+                ui,
+                settings.controller_preset,
+                &[
+                    (ControllerPreset::ModernDualStick, "Modern"),
+                    (ControllerPreset::ClassicSixButton, "Classic 6-Btn"),
+                    (ControllerPreset::Keyboard, "Keyboard"),
+                ],
+                compact,
+                zone,
+            ) {
+                commands.push(CouchCommand::SelectControllerPreset(picked));
+            }
+        });
+
+        let deadzone_bucket = if settings.deadzone_percent <= 12 {
+            10u8
+        } else if settings.deadzone_percent <= 17 {
+            15u8
+        } else {
+            20u8
+        };
+        draw_settings_labeled_control(ui, "Stick Deadzone", compact, |ui| {
+            if let Some(picked) = settings_segmented(
+                ui,
+                deadzone_bucket,
+                &[(10u8, "10%"), (15u8, "15%"), (20u8, "20%")],
+                compact,
+                zone,
+            ) {
+                commands.push(CouchCommand::SetStickDeadzonePercent(picked));
+            }
+        });
+
+        if settings_toggle_row(
+            ui,
+            "Host haptic rumble",
+            None,
+            settings.rumble_enabled,
+            compact,
+            zone,
+        ) {
+            commands.push(CouchCommand::SetRumbleEnabled(!settings.rumble_enabled));
+        }
+    });
+}
+
+fn draw_settings_library_section(
+    ui: &mut Ui,
+    snapshot: &CouchHomeSnapshot<'_>,
+    hs: Option<HomeSettingsUi<'_>>,
+    compact: bool,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) {
+    settings_section(ui, "LIBRARY & ARTWORK", compact, |ui| {
+        if settings_toggle_row(
+            ui,
+            "Fetch Box Art Automatically",
+            Some("Matches exact ROM hashes locally against fn64.app/art/index.json."),
+            snapshot.auto_fetch_art,
+            compact,
+            zone,
+        ) {
+            commands.push(CouchCommand::SetAutoFetchArt(!snapshot.auto_fetch_art));
+        }
+
+        if let Some(save) = snapshot.ftue.as_ref().map(|f| f.auto_save_on_exit) {
+            if settings_toggle_row(ui, "Auto-save on exit", None, save, compact, zone) {
+                commands.push(CouchCommand::SetAutoSaveEnabled(!save));
+            }
+        }
+
+        if let Some(settings) = hs {
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Library Folders")
+                    .font(ui_medium(if compact { 11.5 } else { 12.0 }))
+                    .color(TEXT_SECONDARY),
+            );
+            egui::Frame::new()
+                .fill(SURFACE)
+                .stroke(Stroke::new(1.0, HAIRLINE))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    if !settings.default_roms_dir.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new("Default")
+                                            .font(mono_medium(10.0))
+                                            .color(TEXT_MUTED),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(settings.default_roms_dir)
+                                                        .font(mono_medium(11.0))
+                                                        .color(TEXT_SECONDARY),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
+                                },
+                            );
+                        });
+                    }
+                    for folder in settings.library_folders {
+                        ui.horizontal(|ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let remove = settings_action_button(ui, "Remove", true, zone);
+                                    if remove.clicked() {
+                                        commands.push(CouchCommand::RemoveLibraryFolder(
+                                            PathBuf::from(folder),
+                                        ));
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(*folder)
+                                                        .font(mono_medium(11.0))
+                                                        .color(TEXT),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
+                                },
+                            );
+                        });
+                    }
+                });
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            if settings_action_button(ui, "Add Folder...", compact, zone).clicked() {
+                commands.push(CouchCommand::AddLibraryFolder);
+            }
+            if settings_action_button(ui, "Open ROM...", compact, zone).clicked() {
+                commands.push(CouchCommand::OpenRomDialog);
+            }
+            if settings_action_button(ui, "Browse Free Games", compact, zone).clicked() {
+                commands.push(CouchCommand::OpenFreeGames);
+            }
+            if settings_action_button(ui, "Show Save Files", compact, zone).clicked() {
+                commands.push(CouchCommand::ShowSaveFiles { id: None });
+            }
+        });
+    });
+}
+
+fn draw_settings_native_section(
+    ui: &mut Ui,
+    snapshot: &CouchHomeSnapshot<'_>,
+    compact: bool,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let can_compile_any = snapshot
+        .games
+        .iter()
+        .any(|game| game.available && game.native.can_compile());
+    if snapshot.engine_unavailable_note.is_none()
+        && snapshot.automatic_native.is_none()
+        && snapshot.play_while_building.is_none()
+        && !can_compile_any
+    {
+        return;
     }
+    settings_section(ui, "NATIVE ENGINE", compact, |ui| {
+        if let Some(note) = snapshot.engine_unavailable_note {
+            ui.label(
+                RichText::new(note)
+                    .font(ui_regular(if compact { 11.5 } else { 12.0 }))
+                    .color(TEXT_SECONDARY),
+            );
+        }
+        if let Some(on) = snapshot.automatic_native {
+            if settings_toggle_row(
+                ui,
+                "Build native versions automatically",
+                None,
+                on,
+                compact,
+                zone,
+            ) {
+                commands.push(CouchCommand::SetAutomaticNative(!on));
+            }
+        }
+        if let Some(play_now) = snapshot.play_while_building {
+            if settings_toggle_row(
+                ui,
+                "Play while building",
+                Some("Launch on Instant Play immediately while Native compiles."),
+                play_now,
+                compact,
+                zone,
+            ) {
+                commands.push(CouchCommand::SetPlayWhileBuilding(!play_now));
+            }
+        }
+        if can_compile_any
+            && settings_action_button(ui, "Compile All Native", compact, zone).clicked()
+        {
+            commands.push(CouchCommand::CompileAllNative);
+        }
+    });
+}
 
-    state.focus.register_zone(settings_zone);
+fn draw_settings_about_section(
+    ui: &mut Ui,
+    snapshot: &CouchHomeSnapshot<'_>,
+    hs: Option<HomeSettingsUi<'_>>,
+    compact: bool,
+    _zone: &mut FocusZone,
+    _commands: &mut Vec<CouchCommand>,
+) {
+    settings_section(ui, "UPDATES & ABOUT", compact, |ui| {
+        let version = hs
+            .map(|s| s.app_version)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(env!("CARGO_PKG_VERSION"));
+        let engine = hs
+            .map(|s| s.engine_summary)
+            .filter(|e| !e.is_empty())
+            .unwrap_or(if snapshot.automatic_native.is_some() {
+                "Instant Play + Native AOT"
+            } else {
+                "Instant Play"
+            });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!("fn64 v{version}"))
+                    .font(ui_semibold(if compact { 12.5 } else { 13.5 }))
+                    .color(TEXT),
+            );
+            paint_meta_dot(ui);
+            ui.label(
+                RichText::new(engine)
+                    .font(mono_medium(if compact { 10.5 } else { 11.5 }))
+                    .color(TEXT_SECONDARY),
+            );
+        });
+        ui.label(
+            RichText::new(
+                "No automatic background update checks. Download verified releases directly from fn64.app.",
+            )
+            .font(ui_regular(if compact { 11.0 } else { 12.0 }))
+            .color(TEXT_MUTED),
+        );
+    });
 }
 
 fn draw_mod_profile_preview(
@@ -3308,6 +4181,10 @@ mod tests {
                 title: "Starlight Harbor",
                 raw_title: Some("STARLIGHT_HARBOR_U"),
                 genre: Some("Puzzle"),
+                year: Some(1998),
+                developer: Some("Harbor Works"),
+                players: Some("1-2P"),
+                summary: Some("Cozy lighthouse block-stacking puzzle across coastal stages."),
                 detail: Some("USA / Instant Play"),
                 disambiguator: Some("usa.z64"),
                 content_hash: "11",
@@ -3326,6 +4203,10 @@ mod tests {
                 title: "Alpenglow GP",
                 raw_title: None,
                 genre: Some("Racing"),
+                year: Some(1999),
+                developer: Some("Alpine Soft"),
+                players: Some("1-4P"),
+                summary: Some("Fast mountain circuit racing for up to four players."),
                 detail: Some("JPN / Cached Native"),
                 disambiguator: None,
                 content_hash: "22",

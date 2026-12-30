@@ -2722,6 +2722,10 @@ impl WindowApp {
                     self.netplay_active,
                 );
             }
+            CouchCommand::SetMuteOnUnfocus(on) => {
+                self.audio.mute_on_unfocus = on;
+                self.audio.save();
+            }
             CouchCommand::SetLatencyPreset(preset) => {
                 let effective_preset = apply_latency_preset_choice(
                     &mut self.audio,
@@ -3378,6 +3382,7 @@ impl WindowApp {
             | CouchCommand::ClearCustomCover { .. }
             | CouchCommand::RepairMissingRom { .. }
             | CouchCommand::AddLibraryFolder
+            | CouchCommand::RemoveLibraryFolder(_)
             | CouchCommand::RunInvitePreflight { .. }
             | CouchCommand::ConfirmJoinAfterPreflight { .. }
             | CouchCommand::Play { .. }

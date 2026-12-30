@@ -1,30 +1,37 @@
-//! Curated Free Open-Source Games modal (`#1280`).
+//! Curated Free Open-Source Games Shelf & Modal (`#1280`, `#1365`).
 //!
 //! Strictly opt-in: this view never triggers network activity until the user
-//! opens it from zero-ROM FTUX or Library (`+ Free Games`) or clicks Refresh
-//! / Install. Each card displays title, author, genre, SPDX license, size, and
-//! a 1-click Install / Cancel / Installed / Play action.
+//! opens it from zero-ROM FTUX or the Free Games tab or clicks Refresh /
+//! Install. Aligned with the Obsidian Cinema Gallery visual system: crisp
+//! `10:7` cover cards, quiet genre and SPDX license pills, 1-click Install /
+//! Play + streaming progress state, and an honest GitHub-direct / SHA-256 note.
 
-use egui::{Color32, CornerRadius, Id, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 
+use super::cover::{paint_game_cover_rounded, CoverTextureCache};
 use super::focus::{FocusGraph, FocusZone, FocusZoneId};
+use super::icons::{paint_icon, Icon};
 use super::model::{
     CouchCommand, CouchHomeSnapshot, HomebrewCatalogState, HomebrewGameItem,
     HomebrewInstallStatus, HomebrewShelfUi,
 };
 use super::theme::{
-    display_font, mono_medium, ui_medium, ui_regular, ui_semibold, ALERT, BUILDING, CANVAS,
-    HAIRLINE, HAIRLINE_STRONG, RAISED, READY, SURFACE, SURFACE_ELEVATED, TEXT, TEXT_MUTED,
-    TEXT_SECONDARY,
+    display_font, mono_medium, ui_medium, ui_regular, ui_semibold, ALERT, BUILDING, CTA_BG,
+    CTA_FG, DOCK_BG, HAIRLINE, HAIRLINE_STRONG, HOME_BG, RAIL_CARD_BG, RAISED, READY,
+    SURFACE_ELEVATED, TEXT, TEXT_MUTED, TEXT_SECONDARY,
 };
-use super::widgets::{primary_button, secondary_button, status_dot};
+use super::widgets::{paint_focus_ring, status_dot};
 
 pub const LAYER_ID_SALT: &str = "fn64-free-games-modal-layer";
 
-/// Persistent UI state for the Free Open-Source Games modal.
+const SOURCE_TRUST_NOTE: &str =
+    "Curated open-source N64 games. Direct GitHub HTTPS downloads verified with SHA-256.";
+
+/// Persistent UI state for the Free Open-Source Games shelf and modal.
 #[derive(Debug, Default)]
 pub struct FreeGamesModalState {
     pub focus: FocusGraph,
+    cover_cache: CoverTextureCache,
 }
 
 impl FreeGamesModalState {
@@ -33,7 +40,51 @@ impl FreeGamesModalState {
     }
 }
 
-/// Render the Free Open-Source Games modal when open. Returns `true` when painted.
+/// Render the Free Open-Source Games shelf directly inside the Home Obsidian
+/// Cinema Gallery canvas (below the live top bar).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_shelf(
+    ui: &mut Ui,
+    area: Rect,
+    compact: bool,
+    pad_x: f32,
+    snapshot: &CouchHomeSnapshot<'_>,
+    homebrew: &HomebrewShelfUi<'_>,
+    state: &mut FreeGamesModalState,
+    commands: &mut Vec<CouchCommand>,
+) {
+    state.focus.begin_frame();
+    let mut zone = FocusZone::new(FocusZoneId::FREE_GAMES_MODAL);
+    let ftue_active = snapshot.ftue.as_ref().is_some_and(|ftue| ftue.visible);
+
+    ui.painter().rect_filled(area, CornerRadius::ZERO, HOME_BG);
+
+    let pad_y = if compact { 10.0 } else { 18.0 };
+    let inner = area.shrink2(Vec2::new(pad_x, pad_y));
+    let mut content_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    content_ui.set_clip_rect(inner.intersect(ui.clip_rect()));
+
+    draw_shelf_contents(
+        &mut content_ui,
+        homebrew,
+        state,
+        compact,
+        false,
+        ftue_active,
+        &mut zone,
+        commands,
+    );
+
+    state.focus.register_zone(zone);
+    state.focus.ensure_valid_focus();
+}
+
+/// Render the Free Open-Source Games modal when open (over FTUE or standalone).
+/// Returns `true` when painted.
 pub fn draw(
     ui: &mut Ui,
     snapshot: &CouchHomeSnapshot<'_>,
@@ -49,8 +100,10 @@ pub fn draw(
     let mut zone = FocusZone::new(FocusZoneId::FREE_GAMES_MODAL);
 
     let screen = ui.ctx().content_rect();
-    let modal_w = (screen.width() - 48.0).clamp(380.0, 920.0);
-    let modal_h = (screen.height() - 48.0).clamp(360.0, 720.0);
+    let compact = screen.width() < 960.0 || screen.height() < 540.0;
+    let margin = if compact { 24.0 } else { 48.0 };
+    let modal_w = (screen.width() - margin).clamp(380.0, 920.0);
+    let modal_h = (screen.height() - margin).clamp(360.0, 720.0);
     let modal_rect = Rect::from_center_size(screen.center(), Vec2::new(modal_w, modal_h));
     let ftue_active = snapshot.ftue.as_ref().is_some_and(|ftue| ftue.visible);
 
@@ -65,7 +118,7 @@ pub fn draw(
             ui.painter().rect_filled(
                 full_rect,
                 CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(6, 7, 10, 204),
+                Color32::from_rgba_unmultiplied(6, 7, 10, 212),
             );
             // Absorb pointer clicks strictly outside the modal card.
             let strips = [
@@ -104,85 +157,169 @@ pub fn draw(
             ui.painter().rect(
                 modal_rect,
                 CornerRadius::same(14),
-                SURFACE_ELEVATED,
+                HOME_BG,
                 Stroke::new(1.0, HAIRLINE_STRONG),
                 StrokeKind::Inside,
             );
+            let pad = if compact {
+                Vec2::new(16.0, 14.0)
+            } else {
+                Vec2::new(22.0, 18.0)
+            };
             let mut content_ui = ui.new_child(
                 egui::UiBuilder::new()
-                    .max_rect(modal_rect.shrink2(Vec2::new(22.0, 18.0)))
+                    .max_rect(modal_rect.shrink2(pad))
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
 
-            // Header row.
-            content_ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(
-                        RichText::new("Free Open-Source Games")
-                            .font(display_font(22.0))
-                            .color(TEXT),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Curated open-source N64 games. Downloads verify SHA-256 before install.",
-                        )
-                        .font(ui_regular(12.5))
-                        .color(TEXT_MUTED),
-                    );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                    let close = secondary_button(ui, "Close");
-                    zone.register(close.id);
-                    if close.clicked() {
-                        commands.push(CouchCommand::CloseFreeGames);
-                    }
-                    let loading = matches!(homebrew.catalog, HomebrewCatalogState::Loading);
-                    let refresh = ui
-                        .add_enabled_ui(!loading, |ui| secondary_button(ui, "Refresh"))
-                        .inner;
-                    zone.register_enabled(refresh.id, !loading);
-                    if refresh.clicked() {
-                        commands.push(CouchCommand::RefreshFreeGames);
-                    }
-                });
-            });
-            content_ui.add_space(8.0);
-            if let Some(notice) = homebrew.notice {
-                content_ui.label(
+            draw_shelf_contents(
+                &mut content_ui,
+                homebrew,
+                state,
+                compact,
+                true,
+                ftue_active,
+                &mut zone,
+                commands,
+            );
+        });
+
+    state.focus.register_zone(zone);
+    state.focus.ensure_valid_focus();
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_shelf_contents(
+    ui: &mut Ui,
+    homebrew: &HomebrewShelfUi<'_>,
+    state: &mut FreeGamesModalState,
+    compact: bool,
+    show_close: bool,
+    ftue_active: bool,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) {
+    // Calm Obsidian Cinema header row.
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = if compact { 1.5 } else { 3.0 };
+            ui.label(
+                RichText::new("Free Open-Source Games")
+                    .font(display_font(if compact { 18.0 } else { 22.0 }))
+                    .color(TEXT),
+            );
+            ui.label(
+                RichText::new(SOURCE_TRUST_NOTE)
+                    .font(ui_regular(if compact { 11.0 } else { 12.5 }))
+                    .color(TEXT_MUTED),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if show_close {
+                let close = cinema_secondary_button(ui, "Close", compact);
+                zone.register_with_rect(close.id, close.rect);
+                if close.clicked() {
+                    commands.push(CouchCommand::CloseFreeGames);
+                }
+            }
+            let loading = matches!(homebrew.catalog, HomebrewCatalogState::Loading);
+            let refresh = ui
+                .add_enabled_ui(!loading, |ui| cinema_secondary_button(ui, "Refresh", compact))
+                .inner;
+            zone.register_enabled_with_rect(refresh.id, !loading, refresh.rect);
+            if refresh.clicked() {
+                commands.push(CouchCommand::RefreshFreeGames);
+            }
+            if !compact
+                && matches!(homebrew.catalog, HomebrewCatalogState::Ready)
+                && !homebrew.entries.is_empty()
+            {
+                let count_label = if homebrew.entries.len() == 1 {
+                    "1 title".to_owned()
+                } else {
+                    format!("{} titles", homebrew.entries.len())
+                };
+                header_count_pill(ui, &count_label);
+            }
+        });
+    });
+
+    ui.add_space(if compact { 7.0 } else { 10.0 });
+    if let Some(notice) = homebrew.notice {
+        egui::Frame::new()
+            .fill(DOCK_BG)
+            .stroke(Stroke::new(1.0, HAIRLINE))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
                     RichText::new(notice)
-                        .font(ui_medium(12.5))
+                        .font(ui_medium(if compact { 11.5 } else { 12.5 }))
                         .color(TEXT_SECONDARY),
                 );
-                content_ui.add_space(6.0);
-            }
-            content_ui.separator();
-            content_ui.add_space(8.0);
+            });
+        ui.add_space(if compact { 6.0 } else { 8.0 });
+    }
+    let sep_y = ui.cursor().top();
+    ui.painter().line_segment(
+        [
+            Pos2::new(ui.max_rect().left(), sep_y),
+            Pos2::new(ui.max_rect().right(), sep_y),
+        ],
+        Stroke::new(1.0, HAIRLINE),
+    );
+    ui.add_space(if compact { 8.0 } else { 12.0 });
 
-            egui::ScrollArea::vertical()
-                .id_salt("fn64-free-games-scroll")
-                .auto_shrink([false, false])
-                .show(&mut content_ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 10.0;
-                    match homebrew.catalog {
-                        HomebrewCatalogState::Idle => {
+    egui::ScrollArea::vertical()
+        .id_salt("fn64-free-games-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = if compact { 10.0 } else { 14.0 };
+            match homebrew.catalog {
+                HomebrewCatalogState::Idle => {
+                    egui::Frame::new()
+                        .fill(RAIL_CARD_BG)
+                        .stroke(Stroke::new(1.0, HAIRLINE))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(egui::Margin::same(18))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            ui.label(
+                                RichText::new("Browse curated open-source N64 games on demand.")
+                                    .font(ui_semibold(14.5))
+                                    .color(TEXT),
+                            );
                             ui.label(
                                 RichText::new(
-                                    "Browse curated open-source N64 games on demand. No network requests run until you load the catalog.",
+                                    "No network requests run until you load the catalog. Downloads stream directly from GitHub over HTTPS and verify SHA-256 before install.",
                                 )
-                                .font(ui_regular(13.0))
+                                .font(ui_regular(12.5))
                                 .color(TEXT_SECONDARY),
                             );
-                            let load = primary_button(ui, "Load Catalog");
+                            ui.add_space(4.0);
+                            let load = cinema_primary_button(ui, "Load Catalog", false, compact);
                             if load.gained_focus() {
                                 load.scroll_to_me(None);
                             }
-                            zone.register(load.id);
+                            zone.register_with_rect(load.id, load.rect);
                             if load.clicked() {
                                 commands.push(CouchCommand::RefreshFreeGames);
                             }
-                        }
-                        HomebrewCatalogState::Loading => {
+                        });
+                }
+                HomebrewCatalogState::Loading => {
+                    egui::Frame::new()
+                        .fill(RAIL_CARD_BG)
+                        .stroke(Stroke::new(1.0, HAIRLINE))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(egui::Margin::same(18))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 10.0;
                             ui.horizontal(|ui| {
                                 status_dot(ui, BUILDING);
                                 ui.label(
@@ -191,276 +328,516 @@ pub fn draw(
                                         .color(TEXT),
                                 );
                             });
-                            let cancel = secondary_button(ui, "Cancel");
+                            let cancel = cinema_secondary_button(ui, "Cancel", compact);
                             if cancel.gained_focus() {
                                 cancel.scroll_to_me(None);
                             }
-                            zone.register(cancel.id);
+                            zone.register_with_rect(cancel.id, cancel.rect);
                             if cancel.clicked() {
                                 commands.push(CouchCommand::CancelFreeGame);
                             }
-                        }
-                        HomebrewCatalogState::Error { message } => {
-                            ui.label(
-                                RichText::new(message)
-                                    .font(ui_medium(13.0))
-                                    .color(ALERT),
-                            );
-                            let retry = primary_button(ui, "Retry");
+                        });
+                }
+                HomebrewCatalogState::Error { message } => {
+                    egui::Frame::new()
+                        .fill(RAIL_CARD_BG)
+                        .stroke(Stroke::new(1.0, ALERT.gamma_multiply(0.5)))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(egui::Margin::same(18))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 10.0;
+                            ui.label(RichText::new(message).font(ui_medium(13.0)).color(ALERT));
+                            let retry = cinema_primary_button(ui, "Retry", false, compact);
                             if retry.gained_focus() {
                                 retry.scroll_to_me(None);
                             }
-                            zone.register(retry.id);
+                            zone.register_with_rect(retry.id, retry.rect);
                             if retry.clicked() {
                                 commands.push(CouchCommand::RefreshFreeGames);
                             }
-                        }
-                        HomebrewCatalogState::Ready => {
-                            if homebrew.entries.is_empty() {
-                                ui.label(
-                                    RichText::new("No free games are currently available.")
-                                        .font(ui_regular(13.0))
-                                        .color(TEXT_MUTED),
-                                );
-                                return;
-                            }
-                            let avail_w = ui.available_width();
-                            let columns = if avail_w >= 640.0 { 2 } else { 1 };
-                            let gap = 12.0;
-                            let card_w = (avail_w - gap * (columns - 1) as f32) / columns as f32;
-                            for row in homebrew.entries.chunks(columns) {
-                                ui.horizontal_top(|ui| {
-                                    ui.spacing_mut().item_spacing.x = gap;
-                                    for item in row {
-                                        draw_card(
-                                            ui,
-                                            item,
-                                            card_w,
-                                            homebrew.busy_id,
-                                            ftue_active,
-                                            &mut zone,
-                                            commands,
-                                        );
-                                    }
-                                });
-                            }
-                        }
+                        });
+                }
+                HomebrewCatalogState::Ready => {
+                    if homebrew.entries.is_empty() {
+                        ui.label(
+                            RichText::new("No free games are currently available.")
+                                .font(ui_regular(13.0))
+                                .color(TEXT_MUTED),
+                        );
+                        return;
                     }
-                });
+                    let avail_w = ui.available_width();
+                    let columns = if avail_w >= 1040.0 {
+                        4
+                    } else if avail_w >= 660.0 {
+                        3
+                    } else if avail_w >= 430.0 {
+                        2
+                    } else {
+                        1
+                    };
+                    let gap = if compact { 12.0 } else { 18.0 };
+                    let card_w = ((avail_w - gap * (columns - 1) as f32) / columns as f32)
+                        .floor()
+                        .max(180.0);
+                    let row_gap = if compact { 12.0 } else { 18.0 };
+                    for row in homebrew.entries.chunks(columns) {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for item in row {
+                                draw_card(
+                                    ui,
+                                    item,
+                                    card_w,
+                                    compact,
+                                    homebrew.busy_id,
+                                    ftue_active,
+                                    &mut state.cover_cache,
+                                    zone,
+                                    commands,
+                                );
+                            }
+                        });
+                        ui.add_space(row_gap);
+                    }
+                }
+            }
         });
-
-    state.focus.register_zone(zone);
-    state.focus.ensure_valid_focus();
-    true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_card(
     ui: &mut Ui,
     item: &HomebrewGameItem<'_>,
     width: f32,
+    compact: bool,
     busy_id: Option<&str>,
     ftue_active: bool,
+    cover_cache: &mut CoverTextureCache,
     zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
 ) {
     let another_busy = busy_id.is_some_and(|busy| busy != item.id);
-    let inner_w = (width - 28.0).max(160.0);
-    ui.push_id(item.id, |ui| {
-    ui.vertical(|ui| {
-        ui.set_width(width);
-        egui::Frame::new()
-            .fill(SURFACE)
-            .stroke(Stroke::new(1.0, HAIRLINE))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(egui::Margin::symmetric(14, 12))
-            .show(ui, |ui| {
-                ui.set_min_width(inner_w);
-                ui.set_max_width(inner_w);
-                ui.spacing_mut().item_spacing.y = 6.0;
+    let pad = if compact { 8i8 } else { 10i8 };
+    let inner_w = (width - f32::from(pad) * 2.0 - 2.0).max(140.0);
+    let cover_h = (inner_w * 0.7).round();
+    let cover_radius = if compact { 6 } else { 8 };
 
-                ui.horizontal(|ui| {
+    ui.push_id(item.id, |ui| {
+        ui.vertical(|ui| {
+            ui.set_width(width);
+            egui::Frame::new()
+                .fill(RAIL_CARD_BG)
+                .stroke(Stroke::new(1.0, HAIRLINE))
+                .corner_radius(CornerRadius::same(if compact { 10 } else { 12 }))
+                .inner_margin(egui::Margin::same(pad))
+                .show(ui, |ui| {
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.spacing_mut().item_spacing.y = if compact { 5.0 } else { 7.0 };
+
+                    // 1. Crisp 10:7 cover art (real PNG cover or deterministic procedural art).
+                    let (cover_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(inner_w, cover_h), Sense::hover());
+                    paint_game_cover_rounded(
+                        ui.ctx(),
+                        ui.painter(),
+                        cover_rect,
+                        cover_cache,
+                        item.id,
+                        item.cover,
+                        item.id,
+                        "",
+                        cover_radius,
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+                    );
+
+                    // 2. Title (clean single-line truncation).
                     ui.add(
                         egui::Label::new(
                             RichText::new(item.title)
-                                .font(ui_semibold(15.0))
+                                .font(ui_semibold(if compact { 12.5 } else { 14.0 }))
                                 .color(TEXT),
                         )
                         .truncate(),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        badge(ui, item.license, TEXT_SECONDARY);
+
+                    // 3. Quiet genre + SPDX license pills (single calm row).
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        quiet_pill(ui, item.genre, TEXT_SECONDARY, false);
+                        quiet_pill(ui, item.license, TEXT_MUTED, true);
                     });
-                });
 
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    badge(ui, item.genre, TEXT);
-                    ui.label(
-                        RichText::new(format!(
-                            "by {} / {} / {}",
-                            item.author,
-                            format_size(item.size_bytes),
-                            item.format.to_ascii_uppercase()
-                        ))
-                        .font(ui_regular(11.5))
-                        .color(TEXT_MUTED),
+                    // 4. Calm 1-line summary (hover reveals full text; fixed row rhythm).
+                    let summary_text = item.summary.unwrap_or("");
+                    let summary_resp = ui.add(
+                        egui::Label::new(
+                            RichText::new(summary_text)
+                                .font(ui_regular(if compact { 10.5 } else { 11.5 }))
+                                .color(TEXT_MUTED),
+                        )
+                        .truncate(),
                     );
-                });
+                    if let Some(full) = item.summary.filter(|s| !s.is_empty()) {
+                        let _ = summary_resp.on_hover_text(full);
+                    }
 
-                if let Some(summary) = item.summary {
-                    ui.label(
-                        RichText::new(summary)
-                            .font(ui_regular(12.0))
-                            .color(TEXT_SECONDARY),
+                    // 5. Status / 1-click Install / Play / Progress footer.
+                    let meta_line = format!(
+                        "by {} / {} {}",
+                        item.author,
+                        format_size(item.size_bytes),
+                        item.format.to_ascii_uppercase()
                     );
-                }
-
-                ui.add_space(2.0);
-                match item.status {
-                    HomebrewInstallStatus::Available => {
-                        let install = ui
-                            .add_enabled_ui(!another_busy, |ui| primary_button(ui, "Install"))
-                            .inner;
-                        if install.gained_focus() {
-                            install.scroll_to_me(None);
-                        }
-                        zone.register_enabled(install.id, !another_busy);
-                        if install.clicked() {
-                            commands.push(CouchCommand::InstallFreeGame {
-                                id: item.id.to_owned(),
-                            });
-                        }
-                    }
-                    HomebrewInstallStatus::Downloading {
-                        received_bytes,
-                        total_bytes,
-                    } => {
-                        let total = total_bytes.max(1);
-                        let frac = (received_bytes as f32 / total as f32).clamp(0.0, 1.0);
-                        let pct = (frac * 100.0).round() as u32;
-                        let (bar, _) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 5.0),
-                            Sense::hover(),
-                        );
-                        ui.painter().rect_filled(bar, CornerRadius::same(3), RAISED);
-                        ui.painter().rect_filled(
-                            Rect::from_min_size(
-                                bar.min,
-                                Vec2::new(bar.width() * frac, bar.height()),
-                            ),
-                            CornerRadius::same(3),
-                            BUILDING,
-                        );
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Downloading {pct}% ({} / {})",
-                                    format_size(received_bytes),
-                                    format_size(total_bytes)
-                                ))
-                                .font(mono_medium(11.0))
-                                .color(TEXT_SECONDARY),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let cancel = secondary_button(ui, "Cancel");
-                                    if cancel.gained_focus() {
-                                        cancel.scroll_to_me(None);
-                                    }
-                                    zone.register(cancel.id);
-                                    if cancel.clicked() {
-                                        commands.push(CouchCommand::CancelFreeGame);
-                                    }
-                                },
-                            );
-                        });
-                    }
-                    HomebrewInstallStatus::Verifying => {
-                        ui.horizontal(|ui| {
-                            status_dot(ui, BUILDING);
-                            ui.label(
-                                RichText::new("Verifying SHA-256...")
-                                    .font(ui_medium(12.0))
-                                    .color(TEXT_SECONDARY),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let cancel = secondary_button(ui, "Cancel");
-                                    if cancel.gained_focus() {
-                                        cancel.scroll_to_me(None);
-                                    }
-                                    zone.register(cancel.id);
-                                    if cancel.clicked() {
-                                        commands.push(CouchCommand::CancelFreeGame);
-                                    }
-                                },
-                            );
-                        });
-                    }
-                    HomebrewInstallStatus::Installed { shelf_game_id } => {
-                        ui.horizontal(|ui| {
-                            status_dot(ui, READY);
-                            ui.label(
-                                RichText::new("Installed")
-                                    .font(ui_semibold(12.5))
-                                    .color(READY),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let play = primary_button(ui, "Play");
-                                    if play.gained_focus() {
-                                        play.scroll_to_me(None);
-                                    }
-                                    zone.register(play.id);
-                                    if play.clicked() {
-                                        commands.push(CouchCommand::CloseFreeGames);
-                                        if ftue_active {
-                                            commands.push(CouchCommand::CompleteFtue);
+                    match item.status {
+                        HomebrewInstallStatus::Available => {
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let install = ui
+                                            .add_enabled_ui(!another_busy, |ui| {
+                                                cinema_primary_button(ui, "Install", false, compact)
+                                            })
+                                            .inner;
+                                        if install.gained_focus() {
+                                            install.scroll_to_me(None);
                                         }
-                                        commands.push(CouchCommand::Play {
-                                            id: shelf_game_id.to_owned(),
-                                        });
-                                    }
-                                },
-                            );
-                        });
-                    }
-                    HomebrewInstallStatus::Failed { reason } => {
-                        ui.label(
-                            RichText::new(reason)
-                                .font(ui_regular(11.5))
-                                .color(ALERT),
-                        );
-                        let retry = ui
-                            .add_enabled_ui(!another_busy, |ui| secondary_button(ui, "Retry"))
-                            .inner;
-                        if retry.gained_focus() {
-                            retry.scroll_to_me(None);
+                                        zone.register_enabled_with_rect(
+                                            install.id,
+                                            !another_busy,
+                                            install.rect,
+                                        );
+                                        if install.clicked() {
+                                            commands.push(CouchCommand::InstallFreeGame {
+                                                id: item.id.to_owned(),
+                                            });
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(meta_line)
+                                                            .font(ui_regular(if compact {
+                                                                10.0
+                                                            } else {
+                                                                11.0
+                                                            }))
+                                                            .color(TEXT_MUTED),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            });
                         }
-                        zone.register_enabled(retry.id, !another_busy);
-                        if retry.clicked() {
-                            commands.push(CouchCommand::InstallFreeGame {
-                                id: item.id.to_owned(),
+                        HomebrewInstallStatus::Downloading {
+                            received_bytes,
+                            total_bytes,
+                        } => {
+                            let total = total_bytes.max(1);
+                            let frac = (received_bytes as f32 / total as f32).clamp(0.0, 1.0);
+                            let pct = (frac * 100.0).round() as u32;
+                            let (bar, _) = ui.allocate_exact_size(
+                                Vec2::new(inner_w, 4.0),
+                                Sense::hover(),
+                            );
+                            ui.painter().rect_filled(bar, CornerRadius::same(2), RAISED);
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(
+                                    bar.min,
+                                    Vec2::new(bar.width() * frac, bar.height()),
+                                ),
+                                CornerRadius::same(2),
+                                BUILDING,
+                            );
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let cancel = cinema_secondary_button(ui, "Cancel", compact);
+                                        if cancel.gained_focus() {
+                                            cancel.scroll_to_me(None);
+                                        }
+                                        zone.register_with_rect(cancel.id, cancel.rect);
+                                        if cancel.clicked() {
+                                            commands.push(CouchCommand::CancelFreeGame);
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "{pct}% ({} / {})",
+                                                            format_size(received_bytes),
+                                                            format_size(total_bytes)
+                                                        ))
+                                                        .font(mono_medium(if compact {
+                                                            9.5
+                                                        } else {
+                                                            10.5
+                                                        }))
+                                                        .color(TEXT_SECONDARY),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                        }
+                        HomebrewInstallStatus::Verifying => {
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let cancel = cinema_secondary_button(ui, "Cancel", compact);
+                                        if cancel.gained_focus() {
+                                            cancel.scroll_to_me(None);
+                                        }
+                                        zone.register_with_rect(cancel.id, cancel.rect);
+                                        if cancel.clicked() {
+                                            commands.push(CouchCommand::CancelFreeGame);
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                status_dot(ui, BUILDING);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new("Verifying SHA-256...")
+                                                            .font(ui_medium(if compact {
+                                                                10.5
+                                                            } else {
+                                                                11.5
+                                                            }))
+                                                            .color(TEXT_SECONDARY),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                        }
+                        HomebrewInstallStatus::Installed { shelf_game_id } => {
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let play = cinema_primary_button(ui, "Play", true, compact);
+                                        if play.gained_focus() {
+                                            play.scroll_to_me(None);
+                                        }
+                                        zone.register_with_rect(play.id, play.rect);
+                                        if play.clicked() {
+                                            commands.push(CouchCommand::CloseFreeGames);
+                                            if ftue_active {
+                                                commands.push(CouchCommand::CompleteFtue);
+                                            }
+                                            commands.push(CouchCommand::Play {
+                                                id: shelf_game_id.to_owned(),
+                                            });
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                status_dot(ui, READY);
+                                                ui.label(
+                                                    RichText::new("Installed")
+                                                        .font(ui_semibold(if compact {
+                                                            11.0
+                                                        } else {
+                                                            12.0
+                                                        }))
+                                                        .color(READY),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                        }
+                        HomebrewInstallStatus::Failed { reason } => {
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let retry = ui
+                                            .add_enabled_ui(!another_busy, |ui| {
+                                                cinema_secondary_button(ui, "Retry", compact)
+                                            })
+                                            .inner;
+                                        if retry.gained_focus() {
+                                            retry.scroll_to_me(None);
+                                        }
+                                        zone.register_enabled_with_rect(
+                                            retry.id,
+                                            !another_busy,
+                                            retry.rect,
+                                        );
+                                        if retry.clicked() {
+                                            commands.push(CouchCommand::InstallFreeGame {
+                                                id: item.id.to_owned(),
+                                            });
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                let err = ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(reason)
+                                                            .font(ui_regular(if compact {
+                                                                10.0
+                                                            } else {
+                                                                11.0
+                                                            }))
+                                                            .color(ALERT),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                let _ = err.on_hover_text(reason);
+                                            },
+                                        );
+                                    },
+                                );
                             });
                         }
                     }
-                }
-            });
-    });
+                });
+        });
     });
 }
 
-fn badge(ui: &mut Ui, text: &str, color: Color32) {
+fn cinema_primary_button(
+    ui: &mut Ui,
+    label: &str,
+    with_play_icon: bool,
+    compact: bool,
+) -> egui::Response {
+    let height = if compact { 25.0 } else { 29.0 };
+    let pad_x = if compact { 10.0 } else { 13.0 };
+    let font_size = if compact { 11.0 } else { 12.0 };
+    let icon_size = if with_play_icon {
+        if compact { 9.0 } else { 10.5 }
+    } else {
+        0.0
+    };
+    let icon_gap = if with_play_icon { 5.0 } else { 0.0 };
+    let enabled = ui.is_enabled();
+    let fg = if enabled { CTA_FG } else { TEXT_SECONDARY };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), ui_semibold(font_size), fg);
+    let total_w = pad_x + icon_size + icon_gap + galley.size().x + pad_x;
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(total_w, height), Sense::CLICK | Sense::FOCUSABLE);
+    let (fill, stroke) = if !enabled {
+        (RAISED, Stroke::new(1.0, HAIRLINE_STRONG))
+    } else if response.hovered() {
+        (Color32::WHITE, Stroke::NONE)
+    } else {
+        (CTA_BG, Stroke::NONE)
+    };
+    ui.painter()
+        .rect(rect, CornerRadius::same(7), fill, stroke, StrokeKind::Inside);
+    let mut x = rect.left() + pad_x;
+    if with_play_icon {
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(x + icon_size * 0.5, rect.center().y),
+            Vec2::splat(icon_size),
+        );
+        paint_icon(ui.painter(), icon_rect, Icon::Play, fg);
+        x += icon_size + icon_gap;
+    }
+    ui.painter().galley(
+        Pos2::new(x, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+    paint_focus_ring(ui, &response);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    response
+}
+
+fn cinema_secondary_button(ui: &mut Ui, label: &str, compact: bool) -> egui::Response {
+    let height = if compact { 25.0 } else { 29.0 };
+    let pad_x = if compact { 10.0 } else { 12.0 };
+    let font_size = if compact { 11.0 } else { 12.0 };
+    let enabled = ui.is_enabled();
+    let fg = if !enabled {
+        TEXT_MUTED
+    } else {
+        Color32::from_rgb(0xDF, 0xE4, 0xEE)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), ui_medium(font_size), fg);
+    let total_w = galley.size().x + pad_x * 2.0;
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(total_w, height), Sense::CLICK | Sense::FOCUSABLE);
+    let fill = if enabled && response.hovered() {
+        Color32::from_rgb(0x24, 0x2B, 0x3C)
+    } else {
+        SURFACE_ELEVATED
+    };
+    let border = if enabled && response.hovered() {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 52)
+    } else {
+        HAIRLINE_STRONG
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(7),
+        fill,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    let pos = Align2::CENTER_CENTER.align_size_within_rect(galley.size(), rect);
+    ui.painter()
+        .galley(pos.min, galley, if enabled && response.hovered() { TEXT } else { fg });
+    paint_focus_ring(ui, &response);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    response
+}
+
+fn header_count_pill(ui: &mut Ui, text: &str) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), mono_medium(11.0), TEXT_MUTED);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x + 18.0, 29.0), Sense::hover());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(7),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 6),
+        Stroke::new(1.0, HAIRLINE),
+        StrokeKind::Inside,
+    );
+    let pos = Align2::CENTER_CENTER.align_size_within_rect(galley.size(), rect);
+    ui.painter().galley(pos.min, galley, TEXT_MUTED);
+}
+
+fn quiet_pill(ui: &mut Ui, text: &str, color: Color32, mono: bool) {
+    let font = if mono {
+        mono_medium(10.0)
+    } else {
+        ui_medium(10.5)
+    };
     egui::Frame::new()
-        .fill(CANVAS)
-        .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 8))
+        .stroke(Stroke::new(1.0, HAIRLINE))
         .corner_radius(CornerRadius::same(5))
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).font(mono_medium(10.5)).color(color));
+            ui.add(egui::Label::new(RichText::new(text).font(font).color(color)).truncate());
         });
 }
 
@@ -543,7 +920,7 @@ mod tests {
         let mut state = FreeGamesModalState::default();
         let snap = CouchHomeSnapshot::default();
 
-        // 1. Ready state with available + installed + failed cards.
+        // 1. Ready state with available + installed cards.
         let entries = [
             HomebrewGameItem {
                 id: "alpha-kart",
@@ -555,6 +932,7 @@ mod tests {
                 size_bytes: 2 * 1024 * 1024,
                 format: "z64",
                 status: HomebrewInstallStatus::Available,
+                cover: None,
             },
             HomebrewGameItem {
                 id: "beta-blocks",
@@ -568,6 +946,7 @@ mod tests {
                 status: HomebrewInstallStatus::Installed {
                     shelf_game_id: "/roms/Beta Blocks.zip",
                 },
+                cover: None,
             },
         ];
         let hb = HomebrewShelfUi {
@@ -682,6 +1061,7 @@ mod tests {
                 size_bytes: 1024 * 1024,
                 format: "z64",
                 status: HomebrewInstallStatus::Available,
+                cover: None,
             })
             .collect();
         let hb = HomebrewShelfUi {
@@ -696,7 +1076,10 @@ mod tests {
         let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 720.0));
         let modal_rect = Rect::from_center_size(
             screen.center(),
-            Vec2::new((screen.width() - 48.0).clamp(380.0, 920.0), (screen.height() - 48.0).clamp(360.0, 720.0)),
+            Vec2::new(
+                (screen.width() - 48.0).clamp(380.0, 920.0),
+                (screen.height() - 48.0).clamp(360.0, 720.0),
+            ),
         );
 
         let tab_events = || {
@@ -742,12 +1125,10 @@ mod tests {
         step_frame(vec![]);
         step_frame(vec![]);
 
-        // Header has 2 buttons (Close, Refresh) + 16 Install cards (8 rows).
+        // Header has 2 buttons (Close, Refresh) + 16 Install cards.
         let mut distinct_focused = std::collections::HashSet::new();
         for step in 0..18 {
             step_frame(tab_events());
-            // Allow `gained_focus() -> scroll_to_me(None)` and smooth ScrollArea
-            // animation (~0.25s) to settle cleanly.
             for _ in 0..8 {
                 step_frame(vec![]);
             }
@@ -764,7 +1145,6 @@ mod tests {
                 "step {step}: focused button rect {rect:?} escaped visible modal viewport {modal_rect:?}"
             );
         }
-        // All 18 controls (2 header + 16 Install buttons across all 8 rows) were visited.
         assert_eq!(distinct_focused.len(), 18);
     }
 }

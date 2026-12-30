@@ -177,6 +177,14 @@ pub struct ArtManifestEntry {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub genre: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub developer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub players: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
     #[serde(deserialize_with = "deserialize_url")]
     pub boxart_url: String,
 }
@@ -1204,6 +1212,10 @@ mod tests {
                     "sha256": sha.to_uppercase(),
                     "title": "Alpenglow Grand Prix",
                     "genre": "Racing",
+                    "year": 1998,
+                    "developer": "Alpenglow Studio",
+                    "players": "1-4P",
+                    "summary": "High-speed alpine kart racing with four-player split-screen circuits.",
                     "boxart_url": "https://example.invalid/a.png"
                 },
                 {
@@ -1217,7 +1229,31 @@ mod tests {
         let exact = manifest.lookup_exact_sha256(&sha).unwrap();
         assert_eq!(exact.title, "Alpenglow Grand Prix");
         assert_eq!(exact.genre.as_deref(), Some("Racing"));
+        assert_eq!(exact.year, Some(1998));
+        assert_eq!(exact.developer.as_deref(), Some("Alpenglow Studio"));
+        assert_eq!(exact.players.as_deref(), Some("1-4P"));
+        assert_eq!(
+            exact.summary.as_deref(),
+            Some("High-speed alpine kart racing with four-player split-screen circuits.")
+        );
         assert!(manifest.lookup_exact_sha256(&"cd".repeat(32)).is_none());
-        assert_eq!(manifest.entries[1].genre, None);
+        // Legacy cached entries omitting enriched metadata deserialize cleanly as None.
+        let legacy = &manifest.entries[1];
+        assert_eq!(legacy.genre, None);
+        assert_eq!(legacy.year, None);
+        assert_eq!(legacy.developer, None);
+        assert_eq!(legacy.players, None);
+        assert_eq!(legacy.summary, None);
+
+        // Round-trip through JSON preserves enriched metadata and omits None fields.
+        let round_trip = ArtManifest::parse(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let rt_exact = round_trip.lookup_exact_sha256(&sha).unwrap();
+        assert_eq!(rt_exact.year, Some(1998));
+        assert_eq!(rt_exact.developer.as_deref(), Some("Alpenglow Studio"));
+        assert_eq!(rt_exact.players.as_deref(), Some("1-4P"));
+        assert_eq!(
+            rt_exact.summary.as_deref(),
+            Some("High-speed alpine kart racing with four-player split-screen circuits.")
+        );
     }
 }

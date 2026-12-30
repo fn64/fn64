@@ -37,6 +37,14 @@ pub struct ShelfRom {
     pub genre: Option<String>,
     /// Optional user-configured custom genre override from `fn64.toml`.
     pub custom_genre: Option<String>,
+    /// Optional release year from exact-SHA art manifest metadata.
+    pub year: Option<u16>,
+    /// Optional developer studio from exact-SHA art manifest metadata.
+    pub developer: Option<String>,
+    /// Optional player count label (e.g. `"1-4P"`) from exact-SHA art manifest metadata.
+    pub players: Option<String>,
+    /// Optional 1-line game summary from exact-SHA art manifest metadata.
+    pub summary: Option<String>,
     pub source: Source,
     /// Minimal path context added when another shelf entry shares `title`.
     pub disambiguator: Option<String>,
@@ -970,6 +978,10 @@ fn entry(path: PathBuf, source: Source, available: bool) -> ShelfRom {
         custom_title: None,
         genre: None,
         custom_genre: None,
+        year: None,
+        developer: None,
+        players: None,
+        summary: None,
         source,
         disambiguator: None,
         available,
@@ -999,6 +1011,10 @@ pub fn apply_library_metadata(
             rom.custom_title = None;
             rom.genre = None;
             rom.custom_genre = None;
+            rom.year = None;
+            rom.developer = None;
+            rom.players = None;
+            rom.summary = None;
             continue;
         };
         let sha_lower = sha.to_ascii_lowercase();
@@ -1038,6 +1054,22 @@ pub fn apply_library_metadata(
 
         rom.custom_genre = custom_genre.clone();
         rom.genre = custom_genre.or(catalog_genre);
+        rom.year = art_entry.and_then(|e| e.year).filter(|&y| y > 0);
+        rom.developer = art_entry
+            .and_then(|e| e.developer.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        rom.players = art_entry
+            .and_then(|e| e.players.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        rom.summary = art_entry
+            .and_then(|e| e.summary.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
     }
 }
 
@@ -1967,12 +1999,20 @@ mod tests {
                     "sha256": sha_art,
                     "title": "Alpenglow Grand Prix",
                     "genre": "Racing",
+                    "year": 1998,
+                    "developer": "Alpenglow Studio",
+                    "players": "1-4P",
+                    "summary": "Alpine kart circuits with four-player split-screen.",
                     "boxart_url": "https://example.invalid/art.png"
                 },
                 {
                     "code": "XXXX",
                     "title": "Must Not Match Unrelated",
                     "genre": "WrongGenre",
+                    "year": 1997,
+                    "developer": "Wrong Studio",
+                    "players": "1P",
+                    "summary": "Must never attach by fuzzy code match.",
                     "boxart_url": "https://example.invalid/other.png"
                 }
             ]
@@ -1990,14 +2030,26 @@ mod tests {
         assert_eq!(art_item.title, "Alpenglow Grand Prix");
         assert_eq!(art_item.raw_title, "raw header racer");
         assert_eq!(art_item.genre.as_deref(), Some("Racing"));
+        assert_eq!(art_item.year, Some(1998));
+        assert_eq!(art_item.developer.as_deref(), Some("Alpenglow Studio"));
+        assert_eq!(art_item.players.as_deref(), Some("1-4P"));
+        assert_eq!(
+            art_item.summary.as_deref(),
+            Some("Alpine kart circuits with four-player split-screen.")
+        );
 
         let hb_item = find(&rom_hb);
         assert_eq!(hb_item.title, "Blocks Flash");
         assert_eq!(hb_item.genre.as_deref(), Some("Puzzle"));
+        assert_eq!(hb_item.year, None);
+        assert_eq!(hb_item.developer, None);
 
         let plain_item = find(&rom_plain);
         assert_eq!(plain_item.title, "Lantern Harbor");
         assert_eq!(plain_item.genre, None);
+        assert_eq!(plain_item.year, None);
+        assert_eq!(plain_item.players, None);
+        assert_eq!(plain_item.summary, None);
 
         // 2. Per-game fn64.toml rename and genre override win over catalog entries.
         crate::video_config::save_game_title(

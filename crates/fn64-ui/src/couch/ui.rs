@@ -269,6 +269,10 @@ impl CouchUi {
         }
     }
 
+    pub fn set_home_options_open(&mut self, open: bool) {
+        self.home.options_open = open;
+    }
+
     pub fn drawer_tab(&self) -> DrawerTab {
         self.drawer.tab
     }
@@ -1526,7 +1530,11 @@ impl CouchUi {
                     close_picker = !matches!(action, PickCustomAvatar | DiscardPhoto);
                     commands.push(CouchCommand::Profile(action));
                 }
-            } else if let Some(homebrew) = snapshot.homebrew.as_ref().filter(|hb| hb.open) {
+            } else if let Some(homebrew) = snapshot
+                .homebrew
+                .as_ref()
+                .filter(|hb| hb.open && snapshot.ftue.as_ref().is_some_and(|f| f.visible))
+            {
                 ui.add_enabled_ui(false, |ui| draw_base(ui, &mut commands));
                 let _ = super::free_games_modal::draw(
                     ui,
@@ -1579,7 +1587,7 @@ impl CouchUi {
                     ZoneLayout::VerticalList,
                     None,
                     free_games_layer,
-                    true,
+                    free_games_layer.is_some(),
                 )
             } else if snapshot.join_modal_open {
             (
@@ -1988,6 +1996,10 @@ mod dual_input_nav_tests {
             title: "Alpenglow GP",
             raw_title: None,
             genre: Some("Racing"),
+            year: None,
+            developer: None,
+            players: None,
+            summary: None,
             detail: Some("NTSC"),
             disambiguator: None,
             content_hash: "aa01",
@@ -2006,6 +2018,10 @@ mod dual_input_nav_tests {
             title: "Starlight Harbor",
             raw_title: None,
             genre: Some("Puzzle"),
+            year: None,
+            developer: None,
+            players: None,
+            summary: None,
             detail: Some("NTSC"),
             disambiguator: None,
             content_hash: "bb02",
@@ -2671,6 +2687,7 @@ mod dual_input_nav_tests {
             size_bytes: 1024 * 1024,
             format: "z64",
             status: HomebrewInstallStatus::Available,
+            cover: None,
         }];
         let modal_snap = CouchHomeSnapshot {
             homebrew: Some(HomebrewShelfUi {

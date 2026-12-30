@@ -30,10 +30,11 @@ use fn64_net::room::{
 use fn64_ui::couch::profile_picker::ProfilePickerAction;
 use fn64_ui::couch::{
     BuildCenterUi, BuildQueueRow, BuildTrialUi, ControllerFamily, CouchCommand, CouchGame,
-    CouchHomeSnapshot, CouchPort, CouchUi, FtueState, HomeTab, HomebrewCatalogState,
-    HomebrewGameItem, HomebrewInstallStatus, HomebrewShelfUi, InvitePreflightUi, LivePadPreview,
-    ModProfilePackageUi, ModProfilePreviewUi, PortOccupant, PreflightCheckRow,
-    PreflightCheckStatus, ThumbnailImage,
+    CouchHomeSnapshot, CouchPort, CouchUi, FtueState, GameAspect, GameAudioChange, HomeSettingsUi,
+    HomeTab, HomebrewCatalogState, HomebrewGameItem, HomebrewInstallStatus, HomebrewShelfUi,
+    InvitePreflightUi, LatencyPresetChoice, LivePadPreview, ModProfilePackageUi,
+    ModProfilePreviewUi, PortOccupant, PreflightCheckRow, PreflightCheckStatus, ThumbnailImage,
+    ViewFilter,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -770,6 +771,8 @@ struct RomDropApp {
     confirmed_custom_relays: HashSet<String>,
     pending_custom_relay_confirmation: Option<String>,
     pad_preview_config: InputConfig,
+    video_config: crate::video_config::VideoConfig,
+    audio_config: crate::audio_config::AudioConfig,
     preview_keys: HashSet<KeyCode>,
     input_device: crate::game::ActiveInputDeviceTracker,
     covers: HashMap<String, LocalCoverImage>,
@@ -1634,6 +1637,84 @@ impl RomDropApp {
             CouchCommand::AddLibraryFolder => {
                 self.open_picker(PickerPurpose::AddFolder);
             }
+            CouchCommand::RemoveLibraryFolder(path) => {
+                match crate::rom_shelf::remove_added(&self.paths, &path) {
+                    Ok(()) => {
+                        self.status = Some(format!("Removed folder {}.", path.display()));
+                        self.refresh_shelf();
+                    }
+                    Err(error) => {
+                        self.error = Some(format!("Cannot remove folder: {error}"));
+                    }
+                }
+            }
+            CouchCommand::SetAspect(aspect) => {
+                use crate::video_config::WidescreenMode;
+                match aspect {
+                    GameAspect::FourThree => {
+                        self.video_config.zoom_fill = false;
+                        self.video_config.set_widescreen_mode(WidescreenMode::Classic);
+                    }
+                    GameAspect::Wide16x9 => {
+                        self.video_config.zoom_fill = false;
+                        self.video_config.set_widescreen_mode(WidescreenMode::Wide16x9);
+                    }
+                    GameAspect::Ultra21x9 => {
+                        self.video_config.zoom_fill = false;
+                        self.video_config.set_widescreen_mode(WidescreenMode::Ultra21x9);
+                    }
+                    GameAspect::Fill => {
+                        self.video_config.zoom_fill = true;
+                        self.video_config.set_widescreen_mode(WidescreenMode::Classic);
+                    }
+                }
+                self.video_config.save();
+            }
+            CouchCommand::SetFilter(filter) => {
+                crate::couch_dock::apply_filter(&mut self.video_config, filter);
+                self.video_config.save();
+            }
+            CouchCommand::SetMsaa(mode) => {
+                let msaa = match mode {
+                    fn64_ui::MsaaMode::Off => crate::video_config::MsaaMode::Off,
+                    fn64_ui::MsaaMode::X4 => crate::video_config::MsaaMode::X4,
+                };
+                self.video_config.set_msaa(msaa);
+                self.video_config.save();
+            }
+            CouchCommand::GameAudio(change) => {
+                match change {
+                    GameAudioChange::Volume { percent, commit } => {
+                        self.audio_config.master_volume = f32::from(percent.min(100)) / 100.0;
+                        if commit {
+                            self.audio_config.save();
+                        }
+                    }
+                    GameAudioChange::Mute(muted) => {
+                        self.audio_config.muted = muted;
+                        self.audio_config.save();
+                    }
+                }
+            }
+            CouchCommand::SetMuteOnUnfocus(on) => {
+                self.audio_config.mute_on_unfocus = on;
+                self.audio_config.save();
+            }
+            CouchCommand::SetLatencyPreset(preset) => {
+                self.audio_config.latency_preset = match preset {
+                    LatencyPresetChoice::Safe => crate::audio_config::LatencyPreset::Safe,
+                    LatencyPresetChoice::Low => crate::audio_config::LatencyPreset::Low,
+                };
+                self.audio_config.save();
+            }
+            CouchCommand::SetStickDeadzonePercent(pct) => {
+                self.pad_preview_config.deadzone = f32::from(pct.clamp(5, 25)) / 100.0;
+                self.pad_preview_config.save();
+            }
+            CouchCommand::SetRumbleEnabled(on) => {
+                self.pad_preview_config.set_rumble_enabled(on);
+                self.pad_preview_config.save();
+            }
             CouchCommand::Play { .. }
             | CouchCommand::ColdBoot { .. }
             | CouchCommand::BootToSaveManager { .. }
@@ -2437,6 +2518,10 @@ impl RomDropApp {
                     title: &rom.title,
                     raw_title: Some(&rom.raw_title),
                     genre: rom.genre.as_deref(),
+                    year: rom.year,
+                    developer: rom.developer.as_deref(),
+                    players: rom.players.as_deref(),
+                    summary: rom.summary.as_deref(),
                     detail: Some(detail.as_ref()),
                     disambiguator: rom.disambiguator.as_deref(),
                     content_hash: rom.canonical_sha256.as_deref().unwrap_or(""),
@@ -2647,6 +2732,12 @@ impl RomDropApp {
                     } else {
                         HomebrewInstallStatus::Available
                     };
+                    let cover = self.covers.get(expected_sha).map(|img| ThumbnailImage {
+                        id: img.id,
+                        width: img.width,
+                        height: img.height,
+                        rgba: &img.rgba,
+                    });
                     HomebrewGameItem {
                         id: &entry.id,
                         title: &entry.title,
@@ -2657,6 +2748,7 @@ impl RomDropApp {
                         size_bytes: entry.bytes,
                         format: entry.format.as_str(),
                         status,
+                        cover,
                     }
                 })
                 .collect(),
@@ -2728,6 +2820,55 @@ impl RomDropApp {
                 notice: panel.notice.as_deref(),
             }
         });
+        let default_roms_dir = self.paths.roms_dir().display().to_string();
+        let added_folder_strings: Vec<String> = crate::rom_shelf::user_added_folders(&self.paths)
+            .into_iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        let added_folder_refs: Vec<&str> = added_folder_strings.iter().map(String::as_str).collect();
+        let home_settings_ui = Some(HomeSettingsUi {
+            aspect: match self.video_config.effective_widescreen_mode() {
+                crate::video_config::WidescreenMode::Wide16x9 => GameAspect::Wide16x9,
+                crate::video_config::WidescreenMode::Ultra21x9 => GameAspect::Ultra21x9,
+                crate::video_config::WidescreenMode::Classic => GameAspect::FourThree,
+            },
+            filter: match self.video_config.effective_crt() {
+                crate::video_config::CrtMode::StudioMonitor => ViewFilter::StudioMonitorCrt,
+                crate::video_config::CrtMode::ApertureGrille => ViewFilter::ApertureGrille,
+                crate::video_config::CrtMode::Scanlines => ViewFilter::CrtScanlines,
+                crate::video_config::CrtMode::Off
+                    if self.video_config.display_filter
+                        == crate::video_config::DisplayFilter::Smooth =>
+                {
+                    ViewFilter::N64Blur
+                }
+                crate::video_config::CrtMode::Off => ViewFilter::Clean,
+            },
+            msaa: match self.video_config.effective_msaa() {
+                crate::video_config::MsaaMode::Off => fn64_ui::MsaaMode::Off,
+                crate::video_config::MsaaMode::X4 => fn64_ui::MsaaMode::X4,
+            },
+            volume_percent: (self.audio_config.master_volume.clamp(0.0, 1.0) * 100.0).round() as u8,
+            muted: self.audio_config.muted,
+            mute_on_unfocus: self.audio_config.mute_on_unfocus,
+            latency_preset: match self.audio_config.latency_preset {
+                crate::audio_config::LatencyPreset::Safe => LatencyPresetChoice::Safe,
+                crate::audio_config::LatencyPreset::Low => LatencyPresetChoice::Low,
+            },
+            controller_preset: self.pad_preview_config.effective_controller_preset(),
+            deadzone_percent: (self.pad_preview_config.effective_deadzone().clamp(0.05, 0.25)
+                * 100.0)
+                .round() as u8,
+            rumble_enabled: self.pad_preview_config.effective_rumble_enabled(),
+            default_roms_dir: &default_roms_dir,
+            library_folders: &added_folder_refs,
+            app_version: env!("CARGO_PKG_VERSION"),
+            engine_summary: if automatic.is_some() {
+                "Instant Play + Native AOT"
+            } else {
+                "Instant Play"
+            },
+        });
         let snapshot = CouchHomeSnapshot {
             profiles: self.players.profiles(),
             active_player: Some(&self.players.active_profile().id),
@@ -2754,6 +2895,7 @@ impl RomDropApp {
             relay_url: &self.relay_url,
             mod_profile_preview,
             game_settings: game_settings_ui,
+            home_settings: home_settings_ui,
             ports: screen.as_ref().map_or_else(local, RoomScreen::ports),
             controller: controller.as_deref(),
             room: screen
@@ -3865,6 +4007,8 @@ pub fn run(
     couch.set_relay_url(&knobs.netplay_relay_url);
     let mut gamepads = Gamepads::new();
     let pad_preview_config = InputConfig::load_in(paths.config_dir());
+    let video_config = crate::video_config::VideoConfig::load_in(paths.config_dir(), None);
+    let audio_config = crate::audio_config::AudioConfig::load_in(paths.config_dir());
     gamepads.sticks.start(&pad_preview_config, true);
     let mut input_device = crate::game::ActiveInputDeviceTracker::default();
     input_device.sync_p1_family(crate::gamepad::database::detect_p1_family(&gamepads));
@@ -3899,6 +4043,8 @@ pub fn run(
         confirmed_custom_relays: HashSet::new(),
         pending_custom_relay_confirmation: None,
         pad_preview_config,
+        video_config,
+        audio_config,
         preview_keys: HashSet::new(),
         input_device,
         covers: HashMap::new(),
@@ -4147,6 +4293,10 @@ mod tests {
             custom_title: None,
             genre: None,
             custom_genre: None,
+            year: None,
+            developer: None,
+            players: None,
+            summary: None,
             source: crate::aot_policy::Source::Played,
             disambiguator: None,
             available,

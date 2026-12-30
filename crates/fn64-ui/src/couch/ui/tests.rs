@@ -14,6 +14,10 @@ const GAMES: [CouchGame<'static>; 2] = [
         title: "Alpha Racer",
         raw_title: None,
         genre: Some("Racing"),
+        year: None,
+        developer: None,
+        players: None,
+        summary: None,
         detail: Some("NTSC"),
         disambiguator: None,
         content_hash: "01",
@@ -32,6 +36,10 @@ const GAMES: [CouchGame<'static>; 2] = [
         title: "Beta Quest",
         raw_title: None,
         genre: Some("Adventure"),
+        year: None,
+        developer: None,
+        players: None,
+        summary: None,
         detail: None,
         disambiguator: None,
         content_hash: "02",
@@ -2067,6 +2075,10 @@ fn shelf_filter_recent_toggle_duplicates_disconnected_paths_and_stable_identity(
             title: "Alpha Racer",
             raw_title: None,
             genre: Some("Racing"),
+            year: None,
+            developer: None,
+            players: None,
+            summary: None,
             detail: Some("Recently played / us/alpha.z64"),
             disambiguator: Some("us/alpha.z64"),
             content_hash: "01",
@@ -2085,6 +2097,10 @@ fn shelf_filter_recent_toggle_duplicates_disconnected_paths_and_stable_identity(
             title: "Alpha Racer",
             raw_title: None,
             genre: Some("Racing"),
+            year: None,
+            developer: None,
+            players: None,
+            summary: None,
             detail: Some("Found on this Mac / eu/alpha.z64"),
             disambiguator: Some("eu/alpha.z64"),
             content_hash: "02",
@@ -2103,6 +2119,10 @@ fn shelf_filter_recent_toggle_duplicates_disconnected_paths_and_stable_identity(
             title: "Gamma Drift",
             raw_title: None,
             genre: Some("Action"),
+            year: None,
+            developer: None,
+            players: None,
+            summary: None,
             detail: Some("Recently played / Path unavailable"),
             disambiguator: None,
             content_hash: "03",
@@ -2260,6 +2280,10 @@ fn filtered_selection_stays_stable_across_reorders_and_drives_multiplayer_host()
             title: "Alpha Racer",
             raw_title: None,
             genre: None,
+            year: None,
+            developer: None,
+            players: None,
+            summary: None,
             detail: Some("Recently played"),
             disambiguator: None,
             content_hash: "01",
@@ -2278,6 +2302,10 @@ fn filtered_selection_stays_stable_across_reorders_and_drives_multiplayer_host()
             title: "Beta Quest",
             raw_title: None,
             genre: None,
+            year: None,
+            developer: None,
+            players: None,
+            summary: None,
             detail: Some("Added by you"),
             disambiguator: None,
             content_hash: "02",
@@ -2296,6 +2324,10 @@ fn filtered_selection_stays_stable_across_reorders_and_drives_multiplayer_host()
             title: "Gamma Quest",
             raw_title: None,
             genre: None,
+            year: None,
+            developer: None,
+            players: None,
+            summary: None,
             detail: Some("Added by you"),
             disambiguator: None,
             content_hash: "03",
@@ -2374,6 +2406,10 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
             title: "Alpha Racer",
             raw_title: None,
             genre: Some("Racing"),
+            year: None,
+            developer: None,
+            players: None,
+            summary: None,
             detail: Some("Recently played / 2 copies"),
             disambiguator: None,
             content_hash: "01",
@@ -2402,6 +2438,10 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
             title: "Missing Drift",
             raw_title: None,
             genre: Some("Action"),
+            year: None,
+            developer: None,
+            players: None,
+            summary: None,
             detail: Some("Added by you / Path unavailable"),
             disambiguator: None,
             content_hash: "02",
@@ -3936,6 +3976,10 @@ fn home_engine_status_pills_cover_all_states_portable_preview_and_one_click_buil
             title: "Alpha Racer",
             raw_title: None,
             genre: Some("Racing"),
+            year: None,
+            developer: None,
+            players: None,
+            summary: None,
             detail: Some("NTSC"),
             disambiguator: None,
             content_hash: "01",
@@ -3954,6 +3998,10 @@ fn home_engine_status_pills_cover_all_states_portable_preview_and_one_click_buil
             title: "Beta Quest",
             raw_title: None,
             genre: Some("Adventure"),
+            year: None,
+            developer: None,
+            players: None,
+            summary: None,
             detail: Some("NTSC"),
             disambiguator: None,
             content_hash: "02",
@@ -3972,6 +4020,10 @@ fn home_engine_status_pills_cover_all_states_portable_preview_and_one_click_buil
             title: "Gamma Drift",
             raw_title: None,
             genre: Some("Action"),
+            year: None,
+            developer: None,
+            players: None,
+            summary: None,
             detail: Some("NTSC"),
             disambiguator: None,
             content_hash: "03",
@@ -4134,6 +4186,10 @@ fn layer1_dynamic_genre_pills_rename_options_and_adaptive_hints_work_end_to_end(
             title: "Hamlet Kart",
             raw_title: Some("HAMLET_KART_U"),
             genre: Some("Racing"),
+            year: None,
+            developer: None,
+            players: None,
+            summary: None,
             detail: Some("Recently played"),
             disambiguator: None,
             content_hash: "01",
@@ -4152,6 +4208,10 @@ fn layer1_dynamic_genre_pills_rename_options_and_adaptive_hints_work_end_to_end(
             title: "Blocks Flash",
             raw_title: Some("BLOCKS_FLASH_HB"),
             genre: Some("Puzzle"),
+            year: None,
+            developer: None,
+            players: None,
+            summary: None,
             detail: Some("Added by you"),
             disambiguator: None,
             content_hash: "02",
@@ -4805,4 +4865,388 @@ fn layer2_carryover_gamepad_options_blocked_during_launch_card() {
         !ui.home.options_open,
         "gamepad West/Options must not open options_open during LaunchCard"
     );
+}
+
+fn home_frame_at(ui: &mut CouchUi, snapshot: &CouchHomeSnapshot<'_>, vp: (u32, u32)) -> CouchFrame {
+    let mut frame = ui.run_home(vp, 1.0, snapshot);
+    frame.full_output.textures_delta.clear();
+    frame
+}
+
+#[test]
+fn layer3_free_games_shelf_desktop_and_couch_tv_bounds_and_actions() {
+    use crate::couch::model::{
+        HomebrewCatalogState, HomebrewGameItem, HomebrewInstallStatus, HomebrewShelfUi,
+    };
+
+    let entries = [
+        HomebrewGameItem {
+            id: "hamlet-kart",
+            title: "Hamlet Kart",
+            author: "themisterdragon",
+            genre: "Kart Racing",
+            license: "GPL-3.0",
+            summary: Some("1-4P Shakespeare-themed kart racer."),
+            size_bytes: 4_767_744,
+            format: "z64",
+            status: HomebrewInstallStatus::Installed {
+                shelf_game_id: "/roms/Hamlet Kart.z64",
+            },
+            cover: None,
+        },
+        HomebrewGameItem {
+            id: "baja-challenge",
+            title: "Baja Challenge",
+            author: "andre-bismara",
+            genre: "Off-Road Racing",
+            license: "Apache-2.0",
+            summary: Some("Desert rally racing showcase."),
+            size_bytes: 8_388_608,
+            format: "z64",
+            status: HomebrewInstallStatus::Downloading {
+                received_bytes: 4_194_304,
+                total_bytes: 8_388_608,
+            },
+            cover: None,
+        },
+        HomebrewGameItem {
+            id: "blocks-flash",
+            title: "Blocks Flash",
+            author: "AndreSparvolli",
+            genre: "Puzzle",
+            license: "MIT",
+            summary: Some("Fast falling-block puzzle game."),
+            size_bytes: 1_572_864,
+            format: "z64",
+            status: HomebrewInstallStatus::Available,
+            cover: None,
+        },
+    ];
+
+    let snap = CouchHomeSnapshot {
+        homebrew: Some(HomebrewShelfUi {
+            open: true,
+            catalog: HomebrewCatalogState::Ready,
+            entries: &entries,
+            busy_id: None,
+            notice: None,
+        }),
+        ..home()
+    };
+
+    // Desktop 1280x760: renders in-tab under live top bar, exposes trust note + Play/Cancel/Install.
+    let mut ui = CouchUi::new();
+    let _ = home_frame_at(&mut ui, &snap, (1280, 760));
+    let frame = home_frame_at(&mut ui, &snap, (1280, 760));
+    assert!(ui.free_games_modal_open());
+    for expected in [
+        "Free Open-Source Games",
+        "Curated open-source N64 games. Direct GitHub HTTPS downloads verified with SHA-256.",
+        "Hamlet Kart",
+        "GPL-3.0",
+        "Installed",
+        "Play",
+        "Baja Challenge",
+        "Cancel",
+        "Blocks Flash",
+        "MIT",
+        "Install",
+    ] {
+        assert!(label(&frame, expected).is_some(), "desktop missing {expected:?}");
+    }
+
+    // Clicking Install emits InstallFreeGame.
+    click(&mut ui, &frame, "Install");
+    assert_eq!(
+        home_frame_at(&mut ui, &snap, (1280, 760)).commands,
+        [CouchCommand::InstallFreeGame {
+            id: "blocks-flash".into()
+        }]
+    );
+
+    // Clicking Settings tab in the live top bar closes Free Games and switches to Settings.
+    click(&mut ui, &frame, "Settings");
+    let switch = home_frame_at(&mut ui, &snap, (1280, 760));
+    assert_eq!(switch.commands, [CouchCommand::CloseFreeGames]);
+    assert_eq!(ui.home_tab(), HomeTab::Settings);
+
+    // Couch TV 720p (1280x720 at 1.5x -> 853.33x480 logical): zero clipped or escaped text.
+    let mut tv = CouchUi::new();
+    tv.set_ui_scale_mode(UiScaleMode::CouchTv);
+    let tv_snap = CouchHomeSnapshot {
+        glyph_set: InputGlyphSet::StandardAbxy,
+        ..snap
+    };
+    let _ = home_frame_at(&mut tv, &tv_snap, (1280, 720));
+    let tv_frame = home_frame_at(&mut tv, &tv_snap, (1280, 720));
+    let expected_w = 1280.0f32 / 1.5;
+    let expected_h = 720.0f32 / 1.5;
+    for clipped in &tv_frame.full_output.shapes {
+        if let egui::Shape::Text(shape) = &clipped.shape {
+            let visible = shape.visual_bounding_rect().intersect(clipped.clip_rect);
+            if visible.is_positive() {
+                assert!(
+                    visible.left() >= -1.0
+                        && visible.right() <= expected_w + 1.0
+                        && visible.top() >= -1.0
+                        && visible.bottom() <= expected_h + 1.0,
+                    "Couch TV 853x480 Free Games text {:?} escaped viewport: {visible:?}",
+                    shape.galley.text()
+                );
+            }
+        }
+    }
+    assert!(tv.handle_gamepad_nav(GamepadNavEvent::Back));
+    assert_eq!(
+        home_frame_at(&mut tv, &tv_snap, (1280, 720)).commands,
+        [CouchCommand::CloseFreeGames]
+    );
+}
+
+#[test]
+fn layer3_settings_view_emits_persisted_commands_and_fits_couch_tv_720p() {
+    use crate::couch::model::{
+        ControllerPreset, GameAspect, GameAudioChange, HomeSettingsUi, LatencyPresetChoice,
+        ViewFilter,
+    };
+
+    let folders = ["/Users/example/N64", "/Volumes/Retro/Games"];
+    let hs = HomeSettingsUi {
+        aspect: GameAspect::FourThree,
+        filter: ViewFilter::Clean,
+        msaa: crate::MsaaMode::Off,
+        volume_percent: 80,
+        muted: false,
+        mute_on_unfocus: false,
+        latency_preset: LatencyPresetChoice::Safe,
+        controller_preset: ControllerPreset::ModernDualStick,
+        deadzone_percent: 15,
+        rumble_enabled: true,
+        default_roms_dir: "/profile/roms",
+        library_folders: &folders,
+        app_version: "0.1.0",
+        engine_summary: "Instant Play + Native AOT",
+    };
+    let snap = CouchHomeSnapshot {
+        home_settings: Some(hs),
+        controller: Some("Pro Pad"),
+        automatic_native: Some(true),
+        play_while_building: Some(true),
+        ..home()
+    };
+
+    let mut ui = CouchUi::new();
+    ui.select_home_tab(HomeTab::Settings);
+    let _ = home_frame_at(&mut ui, &snap, (1280, 760));
+    let frame = home_frame_at(&mut ui, &snap, (1280, 760));
+
+    for expected in [
+        "DISPLAY DEFAULTS",
+        "AUDIO",
+        "CONTROLLERS",
+        "LIBRARY & ARTWORK",
+        "NATIVE ENGINE",
+        "UPDATES & ABOUT",
+        "fn64 v0.1.0",
+        "P1: Pro Pad",
+        "Fetch Box Art Automatically",
+    ] {
+        assert!(label(&frame, expected).is_some(), "settings missing {expected:?}");
+    }
+
+    // Display: 16:9, 4x MSAA, CRT.
+    click(&mut ui, &frame, "16:9");
+    assert_eq!(
+        home_frame_at(&mut ui, &snap, (1280, 760)).commands,
+        [CouchCommand::SetAspect(GameAspect::Wide16x9)]
+    );
+    click(&mut ui, &frame, "4x MSAA");
+    assert_eq!(
+        home_frame_at(&mut ui, &snap, (1280, 760)).commands,
+        [CouchCommand::SetMsaa(crate::MsaaMode::X4)]
+    );
+    click(&mut ui, &frame, "CRT");
+    assert_eq!(
+        home_frame_at(&mut ui, &snap, (1280, 760)).commands,
+        [CouchCommand::SetFilter(ViewFilter::CrtScanlines)]
+    );
+
+    // Audio: Mute, Low Latency, Mute when unfocused.
+    click(&mut ui, &frame, "Mute");
+    assert_eq!(
+        home_frame_at(&mut ui, &snap, (1280, 760)).commands,
+        [CouchCommand::GameAudio(GameAudioChange::Mute(true))]
+    );
+    click(&mut ui, &frame, "Low (40 ms)");
+    assert_eq!(
+        home_frame_at(&mut ui, &snap, (1280, 760)).commands,
+        [CouchCommand::SetLatencyPreset(LatencyPresetChoice::Low)]
+    );
+    click(&mut ui, &frame, "Mute when unfocused");
+    assert_eq!(
+        home_frame_at(&mut ui, &snap, (1280, 760)).commands,
+        [CouchCommand::SetMuteOnUnfocus(true)]
+    );
+
+    // Controllers: Classic 6-Btn, 20% deadzone, Rumble toggle.
+    click(&mut ui, &frame, "Classic 6-Btn");
+    assert_eq!(
+        home_frame_at(&mut ui, &snap, (1280, 760)).commands,
+        [CouchCommand::SelectControllerPreset(
+            ControllerPreset::ClassicSixButton
+        )]
+    );
+    click(&mut ui, &frame, "20%");
+    assert_eq!(
+        home_frame_at(&mut ui, &snap, (1280, 760)).commands,
+        [CouchCommand::SetStickDeadzonePercent(20)]
+    );
+    click(&mut ui, &frame, "Host haptic rumble");
+    assert_eq!(
+        home_frame_at(&mut ui, &snap, (1280, 760)).commands,
+        [CouchCommand::SetRumbleEnabled(false)]
+    );
+
+    // Library Folders: Remove first user folder.
+    click(&mut ui, &frame, "Remove");
+    assert_eq!(
+        home_frame_at(&mut ui, &snap, (1280, 760)).commands,
+        [CouchCommand::RemoveLibraryFolder(std::path::PathBuf::from(
+            "/Users/example/N64"
+        ))]
+    );
+
+    // Couch TV 720p (853.33x480 logical): cleanly scrollable single column with zero horizontal escape.
+    let mut tv = CouchUi::new();
+    tv.set_ui_scale_mode(UiScaleMode::CouchTv);
+    tv.select_home_tab(HomeTab::Settings);
+    let _ = home_frame_at(&mut tv, &snap, (1280, 720));
+    let tv_frame = home_frame_at(&mut tv, &snap, (1280, 720));
+    let expected_w = 1280.0f32 / 1.5;
+    let expected_h = 720.0f32 / 1.5;
+    assert!(label(&tv_frame, "DISPLAY DEFAULTS").is_some());
+    for clipped in &tv_frame.full_output.shapes {
+        if let egui::Shape::Text(shape) = &clipped.shape {
+            let visible = shape.visual_bounding_rect().intersect(clipped.clip_rect);
+            if visible.is_positive() {
+                assert!(
+                    visible.left() >= -1.0
+                        && visible.right() <= expected_w + 1.0
+                        && visible.top() >= -1.0
+                        && visible.bottom() <= expected_h + 1.0,
+                    "Couch TV 853x480 Settings text {:?} escaped viewport: {visible:?}",
+                    shape.galley.text()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn layer3_enriched_catalog_metadata_displays_in_options_and_dock_not_poster_grid() {
+    let enriched_games = [
+        CouchGame {
+            id: "alpenglow",
+            title: "Alpenglow Grand Prix",
+            raw_title: Some("ALPENGLOW_GP_U"),
+            genre: Some("Racing"),
+            year: Some(1998),
+            developer: Some("Alpenglow Studio"),
+            players: Some("1-4P"),
+            summary: Some("Blistering anti-gravity alpine circuits for up to four players."),
+            detail: Some("Recently played"),
+            disambiguator: None,
+            content_hash: "aa",
+            native: NativeStatus::Ready,
+            native_elapsed: None,
+            recent: true,
+            available: true,
+            launch_route: LaunchRoute::CachedNative,
+            favorite: true,
+            duplicate_count: 0,
+            custom_cover: None,
+            has_custom_cover: false,
+        },
+        CouchGame {
+            id: "legacy",
+            title: "Legacy Classic",
+            raw_title: None,
+            genre: Some("Puzzle"),
+            year: None,
+            developer: None,
+            players: None,
+            summary: None,
+            detail: None,
+            disambiguator: None,
+            content_hash: "bb",
+            native: NativeStatus::InstantReady,
+            native_elapsed: None,
+            recent: false,
+            available: true,
+            launch_route: LaunchRoute::Unknown,
+            favorite: false,
+            duplicate_count: 0,
+            custom_cover: None,
+            has_custom_cover: false,
+        },
+    ];
+    let snap = CouchHomeSnapshot {
+        games: &enriched_games,
+        ..home()
+    };
+
+    let mut ui = CouchUi::new();
+    let _ = home_frame_at(&mut ui, &snap, (1280, 760));
+    let closed_frame = home_frame_at(&mut ui, &snap, (1280, 760));
+
+    // Launch dock shows subtle year + players; developer & summary stay off the calm poster grid.
+    assert!(label(&closed_frame, "1998").is_some());
+    assert!(label(&closed_frame, "1-4P").is_some());
+    assert!(label(&closed_frame, "Alpenglow Studio").is_none());
+    assert!(
+        label(
+            &closed_frame,
+            "Blistering anti-gravity alpine circuits for up to four players."
+        )
+        .is_none()
+    );
+
+    // Opening Game Options reveals year, players, developer, and summary cleanly.
+    ui.set_home_options_open(true);
+    let _ = home_frame_at(&mut ui, &snap, (1280, 760));
+    let open_frame = home_frame_at(&mut ui, &snap, (1280, 760));
+    assert!(label(&open_frame, "1998").is_some());
+    assert!(label(&open_frame, "1-4P").is_some());
+    assert!(label(&open_frame, "Alpenglow Studio").is_some());
+    assert!(
+        open_frame.full_output.shapes.iter().any(|c| matches!(
+            &c.shape,
+            egui::Shape::Text(shape) if shape.galley.text().contains("Blistering anti-gravity")
+        )),
+        "Game Options popover must display catalog summary"
+    );
+
+    // Couch TV 720p (853x480 logical): Options popover stays strictly inside viewport bounds.
+    let mut tv = CouchUi::new();
+    tv.set_ui_scale_mode(UiScaleMode::CouchTv);
+    tv.set_home_options_open(true);
+    let _ = home_frame_at(&mut tv, &snap, (1280, 720));
+    let tv_open = home_frame_at(&mut tv, &snap, (1280, 720));
+    let expected_w = 1280.0f32 / 1.5;
+    let expected_h = 720.0f32 / 1.5;
+    for clipped in &tv_open.full_output.shapes {
+        if let egui::Shape::Text(shape) = &clipped.shape {
+            let visible = shape.visual_bounding_rect().intersect(clipped.clip_rect);
+            if visible.is_positive() {
+                assert!(
+                    visible.left() >= -1.0
+                        && visible.right() <= expected_w + 1.0
+                        && visible.top() >= -1.0
+                        && visible.bottom() <= expected_h + 1.0,
+                    "Couch TV 853x480 Options popover text {:?} escaped viewport: {visible:?}",
+                    shape.galley.text()
+                );
+            }
+        }
+    }
 }

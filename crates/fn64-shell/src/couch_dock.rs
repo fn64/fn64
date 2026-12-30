@@ -1816,6 +1816,10 @@ mod tests {
                 title: "Alpenglow GP",
                 raw_title: None,
                 genre: Some("Racing"),
+                year: None,
+                developer: None,
+                players: None,
+                summary: None,
                 detail: Some("Alpine Circuit / USA / EEPROM 16K / Last played 14 min ago"),
                 disambiguator: None,
                 content_hash: "alpenglow-gp-seed-2",
@@ -1834,6 +1838,10 @@ mod tests {
                 title: "Aether Drift",
                 raw_title: None,
                 genre: Some("Racing"),
+                year: None,
+                developer: None,
+                players: None,
+                summary: None,
                 detail: Some("Orbital Vector / USA / SRAM"),
                 disambiguator: None,
                 content_hash: "aether-drift-seed-1",
@@ -1852,6 +1860,10 @@ mod tests {
                 title: "Cinder Vale",
                 raw_title: None,
                 genre: Some("Action"),
+                year: None,
+                developer: None,
+                players: None,
+                summary: None,
                 detail: Some("Volcanic Keep / USA / FlashRAM"),
                 disambiguator: None,
                 content_hash: "cinder-vale-seed-3",
@@ -1870,6 +1882,10 @@ mod tests {
                 title: "Vespera Circuit",
                 raw_title: None,
                 genre: Some("Sports"),
+                year: None,
+                developer: None,
+                players: None,
+                summary: None,
                 detail: Some("Coastal Stage / JPN / EEPROM 4K"),
                 disambiguator: None,
                 content_hash: "vespera-circuit-seed-0",
@@ -1891,6 +1907,10 @@ mod tests {
                 title: "Kestrel Spire",
                 raw_title: None,
                 genre: Some("Puzzle"),
+                year: None,
+                developer: None,
+                players: None,
+                summary: None,
                 detail: Some("Skyline Run / USA / Controller Pak"),
                 disambiguator: None,
                 content_hash: "kestrel-spire-seed-4",
@@ -1909,6 +1929,10 @@ mod tests {
                 title: "Boreal Harbor",
                 raw_title: None,
                 genre: Some("Adventure"),
+                year: None,
+                developer: None,
+                players: None,
+                summary: None,
                 detail: Some("Northern Fjord / EUR / EEPROM 4K"),
                 disambiguator: None,
                 content_hash: "boreal-harbor-seed-5",
@@ -2450,6 +2474,10 @@ mod tests {
                     title,
                     raw_title: None,
                     genre: Some(genre),
+                    year: None,
+                    developer: None,
+                    players: None,
+                    summary: None,
                     detail: Some("Recently played"),
                     disambiguator: None,
                     content_hash: id,
@@ -2825,6 +2853,496 @@ mod tests {
             UiScaleMode::CouchTv,
             InputGlyphSet::StandardAbxy,
             false,
+        );
+    }
+
+    /// Headless wgpu screenshot proof for Layer 3 Free Games Shelf, Settings,
+    /// and Enriched Catalog Metadata Display (`#1365`).
+    #[test]
+    #[ignore = "requires a host graphics adapter"]
+    fn render_layer3_ux_screenshots() {
+        use fn64_ui::couch::profile_picker::{Accent, BuiltInAvatar, ProfileAvatar, UserProfile};
+        use fn64_ui::couch::{
+            ControllerPreset, CouchGame, CouchHomeSnapshot, HomeSettingsUi, HomeTab,
+            HomebrewCatalogState, HomebrewGameItem, HomebrewInstallStatus, HomebrewShelfUi,
+            InputGlyphSet, LatencyPresetChoice, LaunchRoute, ThumbnailImage, UiScaleMode,
+        };
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            crate::present::pollster_block_on(instance.request_adapter(&Default::default()))
+                .expect("host graphics adapter");
+        let (device, queue) =
+            crate::present::pollster_block_on(adapter.request_device(&Default::default()))
+                .expect("host graphics device");
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+        let out_dir = std::env::var_os("LAYER3_SCREENSHOT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("fn64-ux-layer3-screenshots"));
+        std::fs::create_dir_all(&out_dir).expect("create layer3 screenshot dir");
+
+        let covers_dir = std::env::var("LAYER3_COVERS_DIR").ok();
+        let cover_files = [
+            "hamlet-kart.png",
+            "baja-challenge.png",
+            "driving-strikers-64.png",
+            "blobby64.png",
+            "blocks-flash.png",
+            "naval-combat-operations.png",
+            "dead-ritual.png",
+            "capture-the-flag.png",
+        ];
+        let decoded: Vec<Option<(u64, u32, u32, Vec<u8>)>> = cover_files
+            .iter()
+            .enumerate()
+            .map(|(idx, file)| {
+                let dir = covers_dir.as_deref()?;
+                let bytes = std::fs::read(std::path::Path::new(dir).join(file)).ok()?;
+                let img = fn64_render_wgpu::texture_pack::decode_png_strict(&bytes).ok()?;
+                Some(((idx as u64) + 300, img.width(), img.height(), img.rgba8().to_vec()))
+            })
+            .collect();
+        let thumb = |idx: usize| -> Option<ThumbnailImage<'_>> {
+            decoded
+                .get(idx)
+                .and_then(|d| d.as_ref())
+                .map(|(cid, w, h, rgba)| ThumbnailImage {
+                    id: *cid,
+                    width: *w,
+                    height: *h,
+                    rgba,
+                })
+        };
+
+        let players = [UserProfile {
+            id: "default".into(),
+            name: "Jeremy".into(),
+            avatar: ProfileAvatar::BuiltIn {
+                icon: BuiltInAvatar::ControllerPort,
+            },
+            accent: Accent::Gold,
+            created_at_epoch_s: 0,
+        }];
+
+        let hb_entries = [
+            HomebrewGameItem {
+                id: "hamlet-kart",
+                title: "Hamlet Kart",
+                author: "themisterdragon",
+                genre: "Kart Racing",
+                license: "GPL-3.0",
+                summary: Some("1-4P Shakespeare-themed arcade kart racer."),
+                size_bytes: 4_767_744,
+                format: "z64",
+                status: HomebrewInstallStatus::Installed {
+                    shelf_game_id: "hamlet-kart",
+                },
+                cover: thumb(0),
+            },
+            HomebrewGameItem {
+                id: "baja-challenge",
+                title: "Baja Challenge",
+                author: "andre-bismara",
+                genre: "Off-Road Racing",
+                license: "Apache-2.0",
+                summary: Some("Desert canyon off-road rally racing challenge."),
+                size_bytes: 8_388_608,
+                format: "z64",
+                status: HomebrewInstallStatus::Downloading {
+                    received_bytes: 4_800_000,
+                    total_bytes: 8_388_608,
+                },
+                cover: thumb(1),
+            },
+            HomebrewGameItem {
+                id: "driving-strikers-64",
+                title: "Driving Strikers 64",
+                author: "SpookyIluha",
+                genre: "Car Soccer",
+                license: "Unlicense",
+                summary: Some("High-speed 4P arcade car soccer arena matches."),
+                size_bytes: 16_547_840,
+                format: "z64",
+                status: HomebrewInstallStatus::Available,
+                cover: thumb(2),
+            },
+            HomebrewGameItem {
+                id: "blobby64",
+                title: "Blobby64",
+                author: "guidoscheffler",
+                genre: "Sports",
+                license: "GPL-2.0",
+                summary: Some("Beach volleyball rallies for solo and couch play."),
+                size_bytes: 2_097_152,
+                format: "z64",
+                status: HomebrewInstallStatus::Installed {
+                    shelf_game_id: "blobby64",
+                },
+                cover: thumb(3),
+            },
+            HomebrewGameItem {
+                id: "blocks-flash",
+                title: "Blocks Flash",
+                author: "AndreSparvolli",
+                genre: "Puzzle",
+                license: "MIT",
+                summary: Some("Fast falling-block color chains and versus mode."),
+                size_bytes: 1_572_864,
+                format: "z64",
+                status: HomebrewInstallStatus::Available,
+                cover: thumb(4),
+            },
+            HomebrewGameItem {
+                id: "naval-combat-operations",
+                title: "Naval Combat Operations",
+                author: "n64brew",
+                genre: "Strategy",
+                license: "MIT",
+                summary: Some("Tactical fleet command across stormy seas."),
+                size_bytes: 6_291_456,
+                format: "z64",
+                status: HomebrewInstallStatus::Verifying,
+                cover: thumb(5),
+            },
+            HomebrewGameItem {
+                id: "dead-ritual",
+                title: "Dead Ritual",
+                author: "n64brew",
+                genre: "Survival Action",
+                license: "MIT",
+                summary: Some("Atmospheric first-person survival horror jam entry."),
+                size_bytes: 12_582_912,
+                format: "z64",
+                status: HomebrewInstallStatus::Available,
+                cover: thumb(6),
+            },
+            HomebrewGameItem {
+                id: "capture-the-flag",
+                title: "Capture the Flag",
+                author: "n64brew",
+                genre: "Arena Action",
+                license: "BSD-3-Clause",
+                summary: Some("Four-player split-screen red vs blue flag sprints."),
+                size_bytes: 3_145_728,
+                format: "z64",
+                status: HomebrewInstallStatus::Available,
+                cover: thumb(7),
+            },
+        ];
+
+        let games = [
+            CouchGame {
+                id: "hamlet-kart",
+                title: "Hamlet Kart",
+                raw_title: Some("HAMLET_KART_V1"),
+                genre: Some("Kart Racing"),
+                year: Some(2025),
+                developer: Some("themisterdragon"),
+                players: Some("1-4P"),
+                summary: Some("Shakespeare-themed four-player kart racer with drifting, boosts, and castle circuits."),
+                detail: Some("Recently played"),
+                disambiguator: None,
+                content_hash: "hamlet-kart",
+                native: NativeStatus::Ready,
+                native_elapsed: None,
+                recent: true,
+                available: true,
+                launch_route: LaunchRoute::CachedNative,
+                favorite: true,
+                duplicate_count: 0,
+                custom_cover: thumb(0),
+                has_custom_cover: thumb(0).is_some(),
+            },
+            CouchGame {
+                id: "baja-challenge",
+                title: "Baja Challenge",
+                raw_title: None,
+                genre: Some("Racing"),
+                year: Some(2024),
+                developer: Some("andre-bismara"),
+                players: Some("1-2P"),
+                summary: Some("Desert canyon rally trucks tackling dusty mountain trails."),
+                detail: Some("Recently played"),
+                disambiguator: None,
+                content_hash: "baja-challenge",
+                native: NativeStatus::Ready,
+                native_elapsed: None,
+                recent: false,
+                available: true,
+                launch_route: LaunchRoute::CachedNative,
+                favorite: false,
+                duplicate_count: 0,
+                custom_cover: thumb(1),
+                has_custom_cover: thumb(1).is_some(),
+            },
+            CouchGame {
+                id: "driving-strikers",
+                title: "Driving Strikers 64",
+                raw_title: None,
+                genre: Some("Sports"),
+                year: Some(2024),
+                developer: Some("SpookyIluha"),
+                players: Some("1-4P"),
+                summary: Some("High-speed rocket car soccer across colorful stadium arenas."),
+                detail: Some("Added by you"),
+                disambiguator: None,
+                content_hash: "driving-strikers",
+                native: NativeStatus::InstantReady,
+                native_elapsed: None,
+                recent: false,
+                available: true,
+                launch_route: LaunchRoute::Unknown,
+                favorite: false,
+                duplicate_count: 0,
+                custom_cover: thumb(2),
+                has_custom_cover: thumb(2).is_some(),
+            },
+            CouchGame {
+                id: "blobby64",
+                title: "Blobby64",
+                raw_title: None,
+                genre: Some("Sports"),
+                year: Some(2023),
+                developer: Some("guidoscheffler"),
+                players: Some("1-2P"),
+                summary: Some("Crisp beach volleyball matches with physics rallies."),
+                detail: Some("Added by you"),
+                disambiguator: None,
+                content_hash: "blobby64",
+                native: NativeStatus::Ready,
+                native_elapsed: None,
+                recent: false,
+                available: true,
+                launch_route: LaunchRoute::CachedNative,
+                favorite: false,
+                duplicate_count: 0,
+                custom_cover: thumb(3),
+                has_custom_cover: thumb(3).is_some(),
+            },
+            CouchGame {
+                id: "blocks-flash",
+                title: "Blocks Flash",
+                raw_title: None,
+                genre: Some("Puzzle"),
+                year: Some(2024),
+                developer: Some("AndreSparvolli"),
+                players: Some("1-2P"),
+                summary: Some("Falling-block puzzle action with chained combos."),
+                detail: Some("Added by you"),
+                disambiguator: None,
+                content_hash: "blocks-flash",
+                native: NativeStatus::Ready,
+                native_elapsed: None,
+                recent: false,
+                available: true,
+                launch_route: LaunchRoute::CachedNative,
+                favorite: false,
+                duplicate_count: 0,
+                custom_cover: thumb(4),
+                has_custom_cover: thumb(4).is_some(),
+            },
+            CouchGame {
+                id: "naval-combat",
+                title: "Naval Combat Operations",
+                raw_title: None,
+                genre: Some("Action"),
+                year: Some(2024),
+                developer: Some("n64brew"),
+                players: Some("1P"),
+                summary: Some("Tactical naval missions across twilight waters."),
+                detail: Some("Added by you"),
+                disambiguator: None,
+                content_hash: "naval-combat",
+                native: NativeStatus::Compiling,
+                native_elapsed: Some(Duration::from_secs(14)),
+                recent: false,
+                available: true,
+                launch_route: LaunchRoute::BuildingAndWait,
+                favorite: false,
+                duplicate_count: 0,
+                custom_cover: thumb(5),
+                has_custom_cover: thumb(5).is_some(),
+            },
+            CouchGame {
+                id: "dead-ritual",
+                title: "Dead Ritual",
+                raw_title: None,
+                genre: Some("Action"),
+                year: Some(2024),
+                developer: Some("n64brew"),
+                players: Some("1P"),
+                summary: Some("Atmospheric first-person survival exploration."),
+                detail: Some("Added by you"),
+                disambiguator: None,
+                content_hash: "dead-ritual",
+                native: NativeStatus::Ready,
+                native_elapsed: None,
+                recent: false,
+                available: true,
+                launch_route: LaunchRoute::CachedNative,
+                favorite: false,
+                duplicate_count: 0,
+                custom_cover: thumb(6),
+                has_custom_cover: thumb(6).is_some(),
+            },
+            CouchGame {
+                id: "capture-flag",
+                title: "Capture the Flag",
+                raw_title: None,
+                genre: Some("Action"),
+                year: Some(2024),
+                developer: Some("n64brew"),
+                players: Some("1-4P"),
+                summary: Some("Four-player team capture sprints."),
+                detail: Some("Added by you"),
+                disambiguator: None,
+                content_hash: "capture-flag",
+                native: NativeStatus::InstantReady,
+                native_elapsed: None,
+                recent: false,
+                available: true,
+                launch_route: LaunchRoute::Unknown,
+                favorite: false,
+                duplicate_count: 0,
+                custom_cover: thumb(7),
+                has_custom_cover: thumb(7).is_some(),
+            },
+        ];
+
+        let folders = ["~/ROMs/N64", "/Volumes/Retro/Homebrew"];
+        let home_settings = HomeSettingsUi {
+            aspect: GameAspect::Wide16x9,
+            filter: ViewFilter::Clean,
+            msaa: fn64_ui::MsaaMode::X4,
+            volume_percent: 85,
+            muted: false,
+            mute_on_unfocus: true,
+            latency_preset: LatencyPresetChoice::Low,
+            controller_preset: ControllerPreset::ModernDualStick,
+            deadzone_percent: 15,
+            rumble_enabled: true,
+            default_roms_dir: "~/.local/share/fn64/roms",
+            library_folders: &folders,
+            app_version: env!("CARGO_PKG_VERSION"),
+            engine_summary: "Instant Play + Native AOT",
+        };
+
+        let render_home_shot = |file_name: &str,
+                                extent: (u32, u32),
+                                scale_mode: UiScaleMode,
+                                tab: HomeTab,
+                                options_open: bool,
+                                snap: &CouchHomeSnapshot<'_>| {
+            let (width, height) = extent;
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(file_name),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut ui = CouchUi::new();
+            ui.set_ui_scale_mode(scale_mode);
+            ui.select_home_tab(tab);
+            ui.set_home_options_open(options_open);
+            for _ in 0..4 {
+                let frame = ui.run_home(extent, 1.0, snap);
+                let prepared =
+                    ui.prepare_gpu_frame(&device, &queue, format, frame.full_output, extent);
+                let mut encoder = device.create_command_encoder(&Default::default());
+                ui.encode_gpu_frame(&device, &queue, &mut encoder, &view, &prepared);
+                queue.submit(std::iter::once(encoder.finish()));
+                ui.finish_gpu_frame(prepared);
+            }
+            let rgba = crate::present::read_texture_rgba8(&device, &queue, &tex, width, height)
+                .expect("readback layer3 screenshot");
+            let path = std::path::Path::new(&out_dir).join(file_name);
+            fn64_render_reference::png_dump::write_png(&path, width, height, &rgba)
+                .expect("write layer3 screenshot PNG");
+        };
+
+        let freegames_desktop = CouchHomeSnapshot {
+            games: &games,
+            profiles: &players,
+            active_player: Some("default"),
+            glyph_set: InputGlyphSet::KeyboardMouse,
+            auto_fetch_art: true,
+            homebrew: Some(HomebrewShelfUi {
+                open: true,
+                catalog: HomebrewCatalogState::Ready,
+                entries: &hb_entries,
+                busy_id: Some("baja-challenge"),
+                notice: None,
+            }),
+            ..CouchHomeSnapshot::default()
+        };
+        render_home_shot(
+            "freegames-desktop-1280x760.png",
+            (1280, 760),
+            UiScaleMode::Desktop,
+            HomeTab::Library,
+            false,
+            &freegames_desktop,
+        );
+
+        let freegames_couch = CouchHomeSnapshot {
+            glyph_set: InputGlyphSet::StandardAbxy,
+            ..freegames_desktop.clone()
+        };
+        render_home_shot(
+            "freegames-couch-720p.png",
+            (1280, 720),
+            UiScaleMode::CouchTv,
+            HomeTab::Library,
+            false,
+            &freegames_couch,
+        );
+
+        let settings_snap = CouchHomeSnapshot {
+            games: &games,
+            profiles: &players,
+            active_player: Some("default"),
+            glyph_set: InputGlyphSet::KeyboardMouse,
+            auto_fetch_art: true,
+            controller: Some("8BitDo Pro 2"),
+            automatic_native: Some(true),
+            play_while_building: Some(true),
+            home_settings: Some(home_settings),
+            ..CouchHomeSnapshot::default()
+        };
+        render_home_shot(
+            "settings-desktop-1280x760.png",
+            (1280, 760),
+            UiScaleMode::Desktop,
+            HomeTab::Settings,
+            false,
+            &settings_snap,
+        );
+
+        let home_options_snap = CouchHomeSnapshot {
+            games: &games,
+            profiles: &players,
+            active_player: Some("default"),
+            glyph_set: InputGlyphSet::KeyboardMouse,
+            auto_fetch_art: true,
+            ..CouchHomeSnapshot::default()
+        };
+        render_home_shot(
+            "home-options-metadata-1280x760.png",
+            (1280, 760),
+            UiScaleMode::Desktop,
+            HomeTab::Library,
+            true,
+            &home_options_snap,
         );
     }
 }

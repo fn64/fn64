@@ -113,6 +113,14 @@ pub struct CouchGame<'a> {
     /// Optional resolved genre powering the dynamic Library filter pills and
     /// focused bottom launch dock metadata.
     pub genre: Option<&'a str>,
+    /// Optional release year from exact-SHA art catalog metadata.
+    pub year: Option<u16>,
+    /// Optional developer studio from exact-SHA art catalog metadata.
+    pub developer: Option<&'a str>,
+    /// Optional player count label (for example `"1-4P"`) from art catalog metadata.
+    pub players: Option<&'a str>,
+    /// Optional 1-line summary from exact-SHA art catalog metadata.
+    pub summary: Option<&'a str>,
     /// Short line such as source, region, or path context.
     pub detail: Option<&'a str>,
     /// Extra path label shown on the dock when another shelf entry shares `title`.
@@ -1092,7 +1100,7 @@ pub enum HomebrewInstallStatus<'a> {
     },
 }
 
-/// One curated open-source game card shown in the Free Games modal (`#1280`).
+/// One curated open-source game card shown in the Free Games shelf (`#1280`, `#1365`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HomebrewGameItem<'a> {
     pub id: &'a str,
@@ -1104,6 +1112,8 @@ pub struct HomebrewGameItem<'a> {
     pub size_bytes: u64,
     pub format: &'a str,
     pub status: HomebrewInstallStatus<'a>,
+    /// Optional decoded 10:7 cover art; falls back to deterministic procedural cover art.
+    pub cover: Option<ThumbnailImage<'a>>,
 }
 
 /// Load state for the opt-in Free Open-Source Games catalog (`#1280`).
@@ -1126,6 +1136,25 @@ pub struct HomebrewShelfUi<'a> {
     pub entries: &'a [HomebrewGameItem<'a>],
     pub busy_id: Option<&'a str>,
     pub notice: Option<&'a str>,
+}
+
+/// Host-persisted global defaults surfaced in the Home Settings view (`#1365`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HomeSettingsUi<'a> {
+    pub aspect: GameAspect,
+    pub filter: ViewFilter,
+    pub msaa: crate::MsaaMode,
+    pub volume_percent: u8,
+    pub muted: bool,
+    pub mute_on_unfocus: bool,
+    pub latency_preset: LatencyPresetChoice,
+    pub controller_preset: ControllerPreset,
+    pub deadzone_percent: u8,
+    pub rumble_enabled: bool,
+    pub default_roms_dir: &'a str,
+    pub library_folders: &'a [&'a str],
+    pub app_version: &'a str,
+    pub engine_summary: &'a str,
 }
 
 /// Default production WebSocket relay URL shown in the Multiplayer relay switcher.
@@ -1176,6 +1205,8 @@ pub struct CouchHomeSnapshot<'a> {
     pub mod_profile_preview: Option<ModProfilePreviewUi<'a>>,
     /// Per-game Saves, Save Chip, and Offline Cheats panel opened from Home.
     pub game_settings: Option<GameSettingsModalState<'a>>,
+    /// Global Display, Audio, Controller, Library Folder, and About state for Settings tab.
+    pub home_settings: Option<HomeSettingsUi<'a>>,
     /// Ports P1 through P4.
     pub ports: [CouchPort<'a>; 4],
     /// Connected controller name, if any.
@@ -1926,6 +1957,8 @@ pub enum CouchCommand {
     },
     /// Add a user-chosen ROM folder for asynchronous background indexing.
     AddLibraryFolder,
+    /// Remove a previously added user ROM folder from the library list.
+    RemoveLibraryFolder(PathBuf),
     /// Run pre-join netplay invite preflight without entering the room yet.
     RunInvitePreflight {
         code: String,
@@ -2012,6 +2045,7 @@ pub enum CouchCommand {
     SetSmoothMotion(bool),
     SetLatencyPreset(LatencyPresetChoice),
     GameAudio(GameAudioChange),
+    SetMuteOnUnfocus(bool),
     SetPresentMode(PresentModeOption),
     ApplyPreset(VisualPreset),
     RestorePreset,
