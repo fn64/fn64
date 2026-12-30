@@ -2258,3 +2258,646 @@ fn c_turn_local_jumps_match_rust_dispatch() {
         harness(&format!("fn64_c_local_{name}"), c, &programs, 128, &main);
     }
 }
+
+mod shared_turn_plan_differential {
+    use super::*;
+    use fn64_cpu_runtime::cpi::{self, TransferPolicy};
+    use fn64_cpu_runtime::primary_cache;
+    use fn64_cpu_runtime::span;
+    use fn64_cpu_runtime::turn_plan::{
+        native_form, CheckedTurnExit, NativeForm, PlannedTurn, TurnBlock as RuntimeTurnBlock,
+        TurnCacheModel, TurnClockModel, TurnDelayContext, TurnExecutionModel, TurnModelError,
+        TurnModelSupport, PAGE_BYTES,
+    };
+    use fn64_cpu_runtime::{
+        BlockExit, CpuException, CpuFault, CpuFaultKind, DynamicMappedUnitCatalogV1, ExecutionKey,
+        GuestPc, Instruction, InstructionBudget, Rdram, RecompContext,
+        MAX_DYNAMIC_BLOCK_INSTRUCTIONS,
+    };
+
+    const SYNC: u32 = 0x0000_000f;
+    const SYSCALL: u32 = 0x0000_000c;
+    const MFC0_COUNT: u32 = 0x4008_4800;
+    const MTC0_COMPARE: u32 = 0x4080_5800;
+    const CACHE_INV_I: u32 = 0xbe00_0000; // cache 0, 0(s0)
+    const ADD_S: u32 = 0x4602_0800; // add.s f0, f1, f2
+    const BEQ_SKIP1: u32 = 0x1000_0002; // beq zero, zero, +2
+    const BNE_ZERO: u32 = 0x1400_0002; // bne zero, zero, +2 (never taken)
+    const BEQL_TAKEN: u32 = 0x5000_0002; // beql zero, zero, +2 (taken)
+    const BNEL_ANNUL: u32 = 0x5400_0002; // bnel zero, zero, +2 (untaken, annuls delay)
+    const BC1F: u32 = 0x4500_0002;
+    const BC1TL: u32 = 0x4503_0002;
+    const BC1FL: u32 = 0x4502_0002;
+    const JAL_LOCAL: u32 = 0x0c00_0800; // jal 0x80002000
+    const JALR_RA: u32 = 0x03e0_f809; // jalr ra, ra
+    const SW_SP: u32 = 0xafa9_0000; // sw t1, 0(sp)
+
+    struct RestoreModel {
+        policy: Option<TransferPolicy>,
+        exact: bool,
+    }
+
+    impl RestoreModel {
+        fn capture() -> Self {
+            Self {
+                policy: cpi::transfer_policy(),
+                exact: primary_cache::exact(),
+            }
+        }
+    }
+
+    impl Drop for RestoreModel {
+        fn drop(&mut self) {
+            cpi::set_issue_timing(self.policy);
+            primary_cache::select_exact(self.exact);
+        }
+    }
+
+    fn kseg0(va: u32) -> u64 {
+        0xffff_ffff_0000_0000 | u64::from(va)
+    }
+
+    fn make_ctx(start_va: u32, status: u32, fpu_cond: bool) -> RecompContext {
+        let mut ctx = RecompContext::new();
+        ctx.cop0_status = status;
+        ctx.fpu_cond = fpu_cond;
+        ctx.set_r(16, kseg0(start_va));
+        ctx.set_r(29, kseg0(0x8000_6000));
+        ctx.set_r(31, kseg0(start_va));
+        ctx
+    }
+
+    fn load_block_memory(start_va: u32, words: &[u32], next_word: Option<u32>) -> Vec<u8> {
+        let mut storage = vec![0u8; 0x8000];
+        let mut mem = Rdram::new(&mut storage);
+        for (idx, &w) in words.iter().enumerate() {
+            mem.store_w(kseg0(start_va + 4 * idx as u32), w);
+        }
+        // Populate the word right after `words` with `next_word` (or a plain
+        // non-terminating instruction so any straight run falling off `words`
+        // extends past `words.len()` in the dynamic catalog).
+        let end_va = start_va + 4 * words.len() as u32;
+        mem.store_w(kseg0(end_va), next_word.unwrap_or(ADDIU_T1));
+        mem.store_w(kseg0(end_va + 4), ADDIU_T1);
+        storage
+    }
+
+    /// Compare `turn_plan::TurnBlock` bidirectionally against live
+    /// `DynamicMappedUnitCatalogV1` admission AND against `codegen::TurnBlock`.
+    fn verify_block_against_dynamic_catalog(
+        start_va: u32,
+        words: &[u32],
+        next_word: Option<u32>,
+        code_follows: bool,
+        check_budgets: bool,
+    ) {
+        let runtime_block = RuntimeTurnBlock {
+            start_va,
+            words,
+            next_word,
+            code_follows,
+        };
+        let codegen_block = TurnBlock {
+            start_va,
+            words,
+            next_word,
+            code_follows,
+        };
+        let layout = runtime_block.layout();
+        let codegen_layout = codegen_block.layout();
+        assert_eq!(layout, codegen_layout, "runtime vs codegen TurnLayout mismatch");
+        assert_eq!(layout.len(), words.len());
+        assert_eq!(layout.shards(32), codegen_layout.shards(32));
+        assert_eq!(layout.covered_words(), codegen_layout.covered_words());
+        assert_eq!(layout.native_words(32), codegen_layout.native_words(32));
+
+        let end_va = start_va + 4 * words.len() as u32;
+        let stop_before = move |va: fn64_cpu_runtime::GuestVAddr| {
+            code_follows && va.to_guest_pc().get() == end_va
+        };
+
+        for entry_idx in 0..words.len() {
+            let planned = layout.entry(entry_idx).unwrap();
+            assert_eq!(
+                runtime_block.plan_entry(entry_idx),
+                Some(planned),
+                "plan_entry disagrees with layout at index {entry_idx}"
+            );
+
+            let entry_va = start_va + 4 * entry_idx as u32;
+            let key = ExecutionKey::new(BankId::new(1), GuestPc::new(entry_va));
+            let mut storage = load_block_memory(start_va, words, next_word);
+            let mut mem = Rdram::new(&mut storage);
+            let mut ctx = make_ctx(start_va, CU1, true);
+            let mut catalog = DynamicMappedUnitCatalogV1::new([0x2A; 32]).unwrap();
+            cpi::reset_caches();
+
+            let view = catalog
+                .activate_and_run_basic_block_view(
+                    key,
+                    InstructionBudget::new(65).unwrap(),
+                    &mut ctx,
+                    &mut mem,
+                    stop_before,
+                    |_| false,
+                )
+                .unwrap();
+
+            let dyn_pas: Vec<u32> = view
+                .instruction_physical_addrs()
+                .map(|pa| pa.get())
+                .collect();
+            let dyn_len = dyn_pas.len();
+            let dyn_words: Vec<u32> = dyn_pas
+                .iter()
+                .map(|&pa| mem.load_w(kseg0(0x8000_0000 | pa)) as u32)
+                .collect();
+            let dyn_instrs: Vec<Instruction> = dyn_words
+                .iter()
+                .copied()
+                .map(fn64_cpu_runtime::decode)
+                .collect();
+            if planned.is_native() {
+                assert_eq!(
+                    dyn_len,
+                    usize::from(planned.words),
+                    "native turn length mismatch at start_va={start_va:#x} entry={entry_idx} code_follows={code_follows} next_word={next_word:?}"
+                );
+                for k in 0..dyn_len {
+                    let expected_word = if entry_idx + k < words.len() {
+                        words[entry_idx + k]
+                    } else {
+                        assert_eq!(entry_idx + k, words.len());
+                        next_word.expect("lookahead word used for trailing delay slot")
+                    };
+                    assert_eq!(
+                        dyn_words[k], expected_word,
+                        "word {k} mismatch at entry {entry_idx}"
+                    );
+                }
+
+                // Verify `checks_next`: mutating the 64th word from a branch to a
+                // straight instruction must change the dynamic block from 63 to 64.
+                if planned.checks_next {
+                    assert_eq!(planned.words as usize, MAX_DYNAMIC_BLOCK_INSTRUCTIONS - 1);
+                    let next_idx = entry_idx + usize::from(planned.words);
+                    assert!(next_idx < words.len());
+                    let mut mutated = load_block_memory(start_va, words, next_word);
+                    {
+                        let mut m_mem = Rdram::new(&mut mutated);
+                        m_mem.store_w(kseg0(start_va + 4 * next_idx as u32), ADDIU_T1);
+                    }
+                    let mut m_mem = Rdram::new(&mut mutated);
+                    let mut m_ctx = make_ctx(start_va, CU1, true);
+                    let mut m_cat = DynamicMappedUnitCatalogV1::new([0x2B; 32]).unwrap();
+                    let m_view = m_cat
+                        .activate_and_run_basic_block_view(
+                            key,
+                            InstructionBudget::new(65).unwrap(),
+                            &mut m_ctx,
+                            &mut m_mem,
+                            stop_before,
+                            |_| false,
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        m_view.instruction_physical_addrs().len(),
+                        MAX_DYNAMIC_BLOCK_INSTRUCTIONS,
+                        "mutating checks_next word must expand dynamic block to 64"
+                    );
+                }
+
+                // Verify `needs_cop1`: entry's dynamic block ends in a COP1 branch
+                // and raises CoprocessorUnusable when CU1 is cleared.
+                if planned.needs_cop1 {
+                    let branch_idx = dyn_len - 2;
+                    let branch_va = entry_va + 4 * branch_idx as u32;
+                    assert_eq!(
+                        native_form(&dyn_instrs[branch_idx], branch_va),
+                        Some(NativeForm::Cop1Transfer)
+                    );
+                }
+
+                if check_budgets {
+                    let mut test_budgets = vec![1u32, 2, u32::from(planned.words)];
+                    if planned.words > 2 {
+                        test_budgets.push(u32::from(planned.words) - 1);
+                    }
+                    for b in test_budgets {
+                        let budget = InstructionBudget::new(b).unwrap();
+                        let mut b_storage = load_block_memory(start_va, words, next_word);
+                        let mut b_mem = Rdram::new(&mut b_storage);
+                        let mut b_ctx = make_ctx(start_va, CU1, true);
+                        let mut b_cat = DynamicMappedUnitCatalogV1::new([0x2C; 32]).unwrap();
+                        let b_view = b_cat
+                            .activate_and_run_basic_block_view(
+                                key,
+                                budget,
+                                &mut b_ctx,
+                                &mut b_mem,
+                                stop_before,
+                                |_| false,
+                            )
+                            .unwrap();
+                        assert_eq!(
+                            b_view.instruction_physical_addrs().len(),
+                            usize::from(planned.words),
+                            "admitted block length must not shrink under budget {b}"
+                        );
+                        assert!(b_view.run.instructions <= b);
+                        if b == 1 && dyn_instrs[0].has_delay_slot() {
+                            assert_eq!(b_view.run.instructions, 0);
+                            assert!(matches!(b_view.run.exit, BlockExit::Checkpoint(_)));
+                        }
+                        let checked = CheckedTurnExit::from_block_run(
+                            b_view.entry,
+                            planned.words,
+                            budget,
+                            b_view.run,
+                            TurnDelayContext::None,
+                            0,
+                            0,
+                            0,
+                        );
+                        assert_eq!(
+                            checked.validate(),
+                            Ok(()),
+                            "CheckedTurnExit invariant failed at entry={entry_idx} budget={b}"
+                        );
+                    }
+                }
+            } else {
+                // Bidirectional check: every zero-length decline must have a real
+                // structural cause in the dynamic block or uncompiled boundary.
+                let ends_with_pair = dyn_len >= 2 && dyn_instrs[dyn_len - 2].has_delay_slot();
+                let non_delay_end = if ends_with_pair { dyn_len - 1 } else { dyn_len };
+                let has_disallowed_op = (0..non_delay_end)
+                    .any(|k| native_form(&dyn_instrs[k], entry_va + 4 * k as u32).is_none());
+                let has_disallowed_delay = ends_with_pair
+                    && native_form(
+                        &dyn_instrs[dyn_len - 1],
+                        entry_va + 4 * (dyn_len - 1) as u32,
+                    ) != Some(NativeForm::Straight);
+                let out_of_compiled_words = if ends_with_pair && next_word.is_some() {
+                    entry_idx + dyn_len > words.len() + 1
+                } else {
+                    entry_idx + dyn_len > words.len()
+                };
+                let uncompiled_64th = dyn_len == MAX_DYNAMIC_BLOCK_INSTRUCTIONS - 1
+                    && entry_idx + dyn_len == words.len()
+                    && !code_follows
+                    && !end_va.is_multiple_of(PAGE_BYTES);
+                assert!(
+                    has_disallowed_op
+                        || has_disallowed_delay
+                        || out_of_compiled_words
+                        || uncompiled_64th,
+                    "unexpected decline at start_va={start_va:#x} entry={entry_idx} dyn_len={dyn_len} code_follows={code_follows} next_word={next_word:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn turn_plan_matches_dynamic_catalog_across_edge_cases() {
+        let _restore = RestoreModel::capture();
+        cpi::set_issue_timing(None);
+        primary_cache::select_exact(false);
+
+        // 1. Page boundaries: straight run stops at 4 KiB edge; branch at 0x...FFC
+        // pulls its delay slot from 0x...000 on the next page.
+        let page_words = [
+            ADDIU_T1, ADDIU_T1, ADDIU_T1, JR_RA, NOP, ADDIU_T1, JR_RA, NOP,
+        ];
+        verify_block_against_dynamic_catalog(0x8000_1000 - 16, &page_words, None, false, true);
+        verify_block_against_dynamic_catalog(0x8000_1000 - 12, &page_words, None, false, true);
+        verify_block_against_dynamic_catalog(0x8000_1000 - 4, &page_words, None, false, true);
+
+        // Branch right at 0x8000_0FFC with delay slot provided via `next_word` at 0x8000_1000.
+        let cross_page_branch = [ADDIU_T1, BEQ_SKIP1];
+        verify_block_against_dynamic_catalog(
+            0x8000_1000 - 8,
+            &cross_page_branch,
+            Some(ADDIU_T1),
+            false,
+            true,
+        );
+        verify_block_against_dynamic_catalog(
+            0x8000_1000 - 8,
+            &cross_page_branch,
+            Some(MFC0_COUNT),
+            false,
+            true,
+        );
+
+        // 2. Lookahead + code_follows combinations.
+        let trailing_branch = [ADDIU_T1, ADDIU_T1, JR_RA];
+        for next_word in [None, Some(NOP), Some(ADDIU_T1), Some(MFC0_COUNT), Some(JR_RA)] {
+            for code_follows in [false, true] {
+                verify_block_against_dynamic_catalog(
+                    0x8000_2000,
+                    &trailing_branch,
+                    next_word,
+                    code_follows,
+                    true,
+                );
+            }
+        }
+
+        // 3. Exact 64-instruction limit + checks_next lookahead + page boundary at 63.
+        let mut long_branch = vec![ADDIU_T1; 63];
+        long_branch.extend([JR_RA, NOP]);
+        verify_block_against_dynamic_catalog(0x8000_2000, &long_branch, None, false, true);
+        verify_block_against_dynamic_catalog(
+            0x8000_1000 - 4 * 63,
+            &long_branch,
+            None,
+            false,
+            true,
+        );
+        let mut long_nowhere = vec![ADDIU_T1; 63];
+        long_nowhere.extend([J_NOWHERE, NOP]);
+        verify_block_against_dynamic_catalog(0x8000_2000, &long_nowhere, None, false, true);
+        let run63 = vec![ADDIU_T1; 63];
+        verify_block_against_dynamic_catalog(0x8000_2000, &run63, Some(JR_RA), false, true);
+        verify_block_against_dynamic_catalog(0x8000_2000, &run63, Some(JR_RA), true, true);
+
+        // 4. Branch-likely, call, indirect jump, COP1 branches, OutsideDelaySlot, and declines.
+        let mixed = [
+            ADDIU_T1,
+            BEQL_TAKEN,
+            ADDIU_T1,
+            BNEL_ANNUL,
+            SW_SP,
+            BC1T,
+            ADDIU_T1,
+            BC1F,
+            NOP,
+            BC1TL,
+            ADDIU_T1,
+            BC1FL,
+            NOP,
+            JAL_LOCAL,
+            NOP,
+            JALR_RA,
+            ADDIU_T1,
+            MFC0_COUNT,
+            MTC0_COMPARE,
+            CACHE_INV_I,
+            JR_RA,
+            MFC0_COUNT, // OutsideDelaySlot in delay slot -> decline
+            SYNC,       // unsupported op -> decline
+            SYSCALL,    // unsupported op -> decline
+            J_NOWHERE,  // unbacked static target -> decline
+            NOP,
+            LDC2,
+            LWC2,
+            JR_RA,
+            NOP,
+        ];
+        verify_block_against_dynamic_catalog(0x8000_2000, &mixed, None, false, true);
+        verify_block_against_dynamic_catalog(0x8000_2000, &mixed, None, true, true);
+
+        // Verify CU1 clear traps on a `needs_cop1` entry in dynamic lane.
+        let cop1_block = RuntimeTurnBlock {
+            start_va: 0x8000_2000,
+            words: &[ADDIU_T1, BC1T, NOP],
+            next_word: None,
+            code_follows: false,
+        };
+        let cop1_layout = cop1_block.layout();
+        assert_eq!(cop1_layout.turns(), [3, 2, 0]);
+        assert_eq!(cop1_layout.needs_cop1(), [true, true, false]);
+        let mut storage = load_block_memory(0x8000_2000, cop1_block.words, None);
+        let mut mem = Rdram::new(&mut storage);
+        let mut ctx = make_ctx(0x8000_2000, 0, true); // CU1 = 0
+        let mut cat = DynamicMappedUnitCatalogV1::new([0x2D; 32]).unwrap();
+        let view = cat
+            .activate_and_run_basic_block_view(
+                ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_2000)),
+                InstructionBudget::new(64).unwrap(),
+                &mut ctx,
+                &mut mem,
+                |_| false,
+                |_| false,
+            )
+            .unwrap();
+        assert!(matches!(
+            view.run.exit,
+            BlockExit::Fault(CpuFault {
+                kind: CpuFaultKind::Exception {
+                    exception: CpuException::CoprocessorUnusable,
+                    coprocessor: Some(1),
+                    ..
+                },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn turn_plan_fuzzed_differential_agrees_with_dynamic_catalog() {
+        let _restore = RestoreModel::capture();
+        cpi::set_issue_timing(None);
+        primary_cache::select_exact(false);
+
+        const POOL: &[u32] = &[
+            NOP,
+            ADDIU_T1,
+            ADDU_T1,
+            LW_T0,
+            SW_SP,
+            ADD_S,
+            MFC0_COUNT,
+            MTC0_COMPARE,
+            CACHE_INV_I,
+            JR_RA,
+            JALR_RA,
+            JAL_LOCAL,
+            BEQ_SKIP1,
+            BNE_ZERO,
+            BEQL_TAKEN,
+            BNEL_ANNUL,
+            BC1T,
+            BC1F,
+            BC1TL,
+            BC1FL,
+            B_SELF,
+            SYNC,
+            SYSCALL,
+            J_NOWHERE,
+            LWC2,
+        ];
+
+        let mut rng = Rng(0x51a6_06f0_72a1_9c3du64);
+        let mut total_entries = 0usize;
+        let mut native_entries = 0usize;
+        let mut declined_entries = 0usize;
+        let mut subset_checked = 0usize;
+
+        for round in 0..256usize {
+            let len = match round % 8 {
+                0 => 1 + rng.below(6) as usize,
+                1 => 62 + rng.below(8) as usize,
+                _ => 4 + rng.below(72) as usize,
+            };
+            let mut words = Vec::with_capacity(len);
+            if round % 8 == 1 {
+                // Stress the 63/64 instruction boundary with long straight runs.
+                for idx in 0..len {
+                    if idx < 61 && rng.below(10) != 0 {
+                        words.push(rng.pick(&[NOP, ADDIU_T1, ADDU_T1, ADD_S]));
+                    } else {
+                        words.push(rng.pick(POOL));
+                    }
+                }
+            } else {
+                for _ in 0..len {
+                    words.push(rng.pick(POOL));
+                }
+            }
+
+            let start_va = match round % 6 {
+                0 => 0x8000_1000 - 4 * (1 + rng.below(8)),
+                1 => 0x8000_1000 - 4 * (60 + rng.below(6)),
+                2 => 0x8000_1000,
+                _ => 0x8000_2000 + 4 * rng.below(64),
+            };
+            let next_word = match rng.below(4) {
+                0 => None,
+                1 => Some(NOP),
+                2 => Some(ADDIU_T1),
+                _ => Some(rng.pick(POOL)),
+            };
+            let code_follows = rng.below(2) == 0;
+
+            verify_block_against_dynamic_catalog(
+                start_va,
+                &words,
+                next_word,
+                code_follows,
+                round < 32,
+            );
+
+            let block = RuntimeTurnBlock {
+                start_va,
+                words: &words,
+                next_word,
+                code_follows,
+            };
+            let full = block.layout();
+            total_entries += full.len();
+            for &t in full.turns() {
+                if t != 0 {
+                    native_entries += 1;
+                } else {
+                    declined_entries += 1;
+                }
+            }
+
+            // Subset non-shortening invariant: rejecting FPU/COP0/memory forms
+            // must NEVER shorten a dynamic turn into a smaller non-zero prefix.
+            let subset_mask = rng.below(4);
+            let allow = |instr: &Instruction, _va: u32, form: NativeForm| match subset_mask {
+                0 => !matches!(instr, Instruction::AddS { .. }),
+                1 => form != NativeForm::OutsideDelaySlot && form != NativeForm::Cop1Transfer,
+                2 => !matches!(instr, Instruction::Lw { .. } | Instruction::Sw { .. }),
+                _ => matches!(
+                    instr,
+                    Instruction::Nop
+                        | Instruction::Addiu { .. }
+                        | Instruction::Addu { .. }
+                        | Instruction::Jr { .. }
+                        | Instruction::Beq { .. }
+                        | Instruction::Bne { .. }
+                ),
+            };
+            let subset = block.layout_for_subset(allow);
+            for idx in 0..words.len() {
+                let full_entry = full.entry(idx).unwrap();
+                let sub_entry = subset.entry(idx).unwrap();
+                assert_eq!(
+                    block.plan_entry_for_subset(idx, allow),
+                    Some(sub_entry),
+                    "plan_entry_for_subset mismatch at round={round} idx={idx}"
+                );
+                assert!(
+                    sub_entry == full_entry || sub_entry == PlannedTurn::decline(),
+                    "subset shortened turn boundary at round={round} idx={idx}: full={full_entry:?} sub={sub_entry:?}"
+                );
+                subset_checked += 1;
+            }
+        }
+
+        assert!(total_entries > 8_000, "too few fuzzed entries: {total_entries}");
+        assert!(native_entries > 2_000, "too few native entries: {native_entries}");
+        assert!(declined_entries > 2_000, "too few declined entries: {declined_entries}");
+        assert_eq!(subset_checked, total_entries);
+    }
+
+    #[test]
+    fn turn_plan_clock_and_cache_model_guards() {
+        let _restore = RestoreModel::capture();
+        let words = [ADDIU_T1, JR_RA, NOP];
+        let block = RuntimeTurnBlock {
+            start_va: 0x8000_2000,
+            words: &words,
+            next_word: None,
+            code_follows: false,
+        };
+
+        // Live thread-local checks for Block+Coherent vs Issue vs Exact caches vs Span.
+        cpi::set_issue_timing(None);
+        primary_cache::select_exact(false);
+        assert_eq!(TurnModelSupport::BlockCoherentOnly.check_current(), Ok(()));
+        assert!(block
+            .layout_for_model(
+                TurnModelSupport::BlockCoherentOnly,
+                TurnExecutionModel::current()
+            )
+            .is_ok());
+
+        span::within(Some(32), || {
+            assert_eq!(
+                TurnModelSupport::BlockCoherentOnly.check_current(),
+                Err(TurnModelError::SpanWindowActive)
+            );
+        });
+
+        for policy in [TransferPolicy::Carry, TransferPolicy::Clear] {
+            cpi::set_issue_timing(Some(policy));
+            primary_cache::select_exact(false);
+            assert_eq!(
+                TurnModelSupport::BlockCoherentOnly.check_current(),
+                Err(TurnModelError::ClockMismatch {
+                    required: TurnClockModel::Block,
+                    actual: TurnClockModel::Issue(policy),
+                })
+            );
+            assert_eq!(
+                TurnModelSupport::ExactClockCoherent(TurnClockModel::Issue(policy)).check_current(),
+                Ok(())
+            );
+
+            primary_cache::select_exact(true);
+            assert_eq!(
+                TurnModelSupport::BlockCoherentOnly.check_current(),
+                Err(TurnModelError::ExactCacheUnsupported)
+            );
+            assert_eq!(
+                TurnModelSupport::ExactClockCoherent(TurnClockModel::Issue(policy)).check_current(),
+                Err(TurnModelError::ExactCacheUnsupported)
+            );
+        }
+
+        cpi::set_issue_timing(None);
+        primary_cache::select_exact(true);
+        assert_eq!(
+            TurnModelSupport::BlockCoherentOnly.check_current(),
+            Err(TurnModelError::IncompatibleClockAndCache {
+                clock: TurnClockModel::Block,
+                cache: TurnCacheModel::Exact,
+            })
+        );
+    }
+}

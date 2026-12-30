@@ -177,6 +177,7 @@ const DYNAMIC_MAPPED_EXECUTION_LIBRARY_SOURCES_V1: &[(&str, &[u8])] = &[
     ),
     ("src/step.rs", include_bytes!("step.rs")),
     ("src/turn.rs", include_bytes!("turn.rs")),
+    ("src/turn_plan.rs", include_bytes!("turn_plan.rs")),
 ];
 
 /// Implementation-issued identity for the exact-unit mapped execution
@@ -397,6 +398,7 @@ pub mod static_micro_op;
 pub mod static_micro_op_exec;
 pub mod step;
 mod turn;
+pub mod turn_plan;
 
 pub use boot::{
     BootCicIdentity, BootContext, BootContextError, BootContextStateField,
