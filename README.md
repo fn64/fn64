@@ -10,11 +10,12 @@ fn64 ships no ROMs, BIOS files or game assets.
 ### Install from source
 
 Install Git and [rustup](https://rustup.rs/). The checkout [pins Rust 1.100.0](rust-toolchain.toml).
-For the native installer, you’ll also need Bash, Python 3 and several GB of free disk space.
+For the native installer, you also need Bash, Python 3, and several GB of free disk space.
+Preview builds remain draft and unsigned, so build from source today.
 
-- **macOS** — Install the Xcode Command Line Tools with `xcode-select --install`. Build from source today. Apple Developer ID signing and DMG notarization are pending.
-- **Linux** — Install a C/C++ toolchain, pkg-config and ALSA, udev, Vulkan, Wayland and X11 development libraries. [Debian and Ubuntu packages](#linux-packages) are listed below.
-- **Windows** — In Visual Studio Build Tools, select **Desktop development with C++** for MSVC and the Windows SDK. Use the Cargo build below.
+- **macOS:** Install the Xcode Command Line Tools with `xcode-select --install`. Apple Developer ID signing and DMG notarization are pending.
+- **Linux:** Install a C/C++ toolchain, pkg-config, and ALSA, udev, Vulkan, Wayland, and X11 development libraries. [Debian and Ubuntu packages](#linux-packages) are listed below.
+- **Windows:** In Visual Studio Build Tools, select **Desktop development with C++** for MSVC and the Windows SDK, then use the Cargo build below.
 
 On macOS or Linux, run the [native installer](scripts/install-desktop-app.sh) from a clean Git checkout.
 
@@ -25,11 +26,19 @@ cd fn64
 ~/.local/bin/fn64-preview
 ```
 
-Drop a local `.z64`, `.n64` or `.v64` file or a single-game ZIP onto the library window.
-During play, press **F1** to open the Quick Drawer for **Game Volume**, **Mute** and full **Settings**.
-**Instant Play** runs the game dynamically. The installer also adds the **Native** engine.
-It normally compiles before play. To play while it builds, [enable background compilation](docs/SETTINGS.md#launching).
-The finished build runs on your next launch.
+Drop a local `.z64`, `.n64`, or `.v64` file or a single-game ZIP onto the library window.
+The installer adds the **Native** engine alongside **Instant Play** (which runs games dynamically).
+Interactive launches default to `play-while-building`: you play on Instant Play right away while
+Native compiles in the background, and use Native on the next launch. Pass `--build-first` or
+disable [Play while building](docs/SETTINGS.md#launching) to wait first.
+
+Interactive desktop launches default to `Auto` HD 3D internal resolution, with a 1-click
+**Remaster** preset in **Display & Latency**. Headless, capture, and test runs stay at `1x`.
+
+During play, **F1** opens the Quick Drawer for **Game Volume**, **Mute**, and full **Settings**.
+**Esc** exits fullscreen first, otherwise toggles the Quick Drawer (matching **F1**), and
+never silently quits a game or drops an online seat. Quitting an active online match prompts
+for confirmation.
 
 For **Instant Play only** on any of the three systems, run `cargo build --release -p fn64-shell`
 from the checkout. Open `target/release/fn64` (`target\release\fn64.exe` on Windows).
@@ -37,6 +46,13 @@ from the checkout. Open `target/release/fn64` (`target\release\fn64.exe` on Wind
 For a bug report, choose **Export Diagnostic Zip** in the **F1** Quick Drawer
 or full **Settings**. The window shows where the file was saved. You decide
 whether to share it. See [what the report contains](docs/RELEASE-DESKTOP.md#local-diagnostic-reports).
+
+### Free open-source games
+
+Home includes a curated Free Games shelf (**Try Free Open-Source Games** on an empty
+library, or **+ Free Games** in Library). Nothing is fetched on startup until you click it.
+Downloads stream over allowlisted GitHub HTTPS and verify SHA-256 before entering the
+shared ROMs folder. See [first run and offline play](docs/RELEASE-DESKTOP.md#first-run-and-offline-play).
 
 ### Open a single-game ZIP
 
@@ -54,13 +70,43 @@ path. Equivalent raw and archived copies share one library entry, cover key,
 save and state identity, online match digest and native cache key through
 SHA-256 of the normalized big-endian image.
 
+### Saves and cross-emulator migration
+
+`fn64 saves show`, `import`, and `export` inspect and convert battery saves and
+Controller Paks across RetroArch `.srm`, Project64, Mupen64Plus, Ares, EverDrive,
+and SummerCart64. Home and the Quick Drawer include **Show Save Files** and a
+per-game **Save Chip** selector. See [save conversion](docs/CLI-RECOMP.md#convert-battery-saves)
+and [cartridge saves](docs/SETTINGS.md#cartridge-saves).
+
+### ROM hacks, mod profiles, and texture packs
+
+`--patch` (`.bps`/`.ips`) and pinned `--mod-profile` patches (including `.xdelta`
+and VCDIFF) compile into isolated Native AOT cache entries
+(`aot-cache/<derived-sha256>`) without touching the base ROM. `fn64 mod init` and
+`fn64 mod validate` scaffold and check profiles, and `--isviewer` streams homebrew
+debug output to stdout offline.
+
+`--dump-textures <dir>` exports RT64 v5 original tiles, and `--watch-textures`
+hot-reloads local PNG or KTX2 overrides live during wgpu play. See
+[mod profiles](docs/MOD-PROFILES.md#author-and-validate-a-profile),
+[CLI tooling](docs/CLI-RECOMP.md#edit-hd-textures-during-play), and
+[live texture workshop](docs/TEXTURE-IMPORT.md#live-texture-workshop).
+
+### Cheats
+
+GameShark codes (including `50` repeaters and offline `88`/`89` GS-button codes)
+run offline per game at VI boundaries. Online rooms default to **Cheats: Off**;
+only the host can enable deterministic host-synced cheats in the lobby, which
+rejects `88`/`89` and code-patching opcodes. Every guest sees the exact active
+cheat names and must confirm before joining or starting. See
+[online cheats](docs/SETTINGS.md#online-cheats) and [memory rules](docs/MEMORY-RULES.md).
+
 ### Save a clip
 
 Instant replay is off by default. Turn it on with `--instant-replay` or in
-**Display & Latency**. With replay on, **F9** saves a clip. With replay off,
-**F9** loads a state. You can also use **F10** when unbound or choose
-**Save Last 15s Clip** in the Quick Drawer. The clip includes up to 15 seconds
-of gameplay at up to 320x240 and 15 fps with 48 kHz stereo audio.
+**Display & Latency**. With replay on, **F10** (when unbound) or
+**Save Last 15s Clip** in the Quick Drawer saves up to 15 seconds of gameplay
+at up to 320x240 and 15 fps with 48 kHz stereo audio. **F9** stays Load State.
 
 Saving requires `ffmpeg` on PATH with libx264 and AAC support. Wait for the
 save notice before quitting or turning off replay. Either action cancels an
@@ -75,7 +121,7 @@ The v0.1.0 preview has separate checks for boot, play and online synchronization
 - [Hardware accuracy](docs/CI.md#hardware-test-suite) is measured with the pinned `n64-systemtest` suite. The [standard baseline](.github/ci/hardware-suite-baseline.json) passes 4,676 of 4,715 checks. The separate [exact-cache baseline](.github/ci/hardware-suite-exact-baseline.json) passes all 4,715. Normal play uses the standard cache behavior.
 
 For online play, each player needs the same ROM revision. Open **Play Online** and select
-**Public → Host Room** to list a game, or paste an invite into **Join** and select **Join Room**.
+**Public -> Host Room** to list a game, or paste an invite into **Join** and select **Join Room**.
 Voice starts muted. The room uses Native only when all players
 have matching eligible builds. Otherwise everyone uses Instant Play.
 
