@@ -266,55 +266,170 @@ pub(super) fn plan_captured_bank_reconciliation(
             requires_guarded_catalog = true;
         }
 
-        for idx in &reconciled_indices {
-            reconciled_proven_banks.insert(overlapping[*idx].bank.clone());
-        }
-
         // Any unreconciled swappable overlay that transitively overlaps a kept
         // competing swappable slot belongs to that same competing slot and must
         // not be subtracted (which would otherwise punch holes in the competing
         // BootCapture generation's SHA-256 image). Reconciled overlays are still
-        // subtracted cleanly.
-        let mut kept_competing_swappable = unreconciled_swappable_indices.clone();
-        if !kept_competing_swappable.is_empty() {
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for (idx, proven) in overlapping.iter().enumerate() {
-                    if !swappable_flags[idx]
-                        || reconciled_indices.contains(&idx)
-                        || kept_competing_swappable.contains(&idx)
-                    {
-                        continue;
+        // subtracted cleanly unless subtracting them would orphan a protected
+        // word (such as a jump table separated from its dispatcher).
+        let expand_competing_swappable =
+            |kept: &mut BTreeSet<usize>, reconciled: &BTreeSet<usize>| {
+                if kept.is_empty() {
+                    return;
+                }
+                let mut changed = true;
+                while changed {
+                    changed = false;
+                    for (idx, proven) in overlapping.iter().enumerate() {
+                        if !swappable_flags[idx]
+                            || reconciled.contains(&idx)
+                            || kept.contains(&idx)
+                        {
+                            continue;
+                        }
+                        let touches_kept = kept.iter().any(|&kept_idx| {
+                            let kept_bank = overlapping[kept_idx];
+                            proven.va_start < kept_bank.va_end && kept_bank.va_start < proven.va_end
+                        });
+                        if touches_kept {
+                            kept.insert(idx);
+                            changed = true;
+                        }
                     }
-                    let touches_kept = kept_competing_swappable.iter().any(|&kept_idx| {
-                        let kept = overlapping[kept_idx];
-                        proven.va_start < kept.va_end && kept.va_start < proven.va_end
-                    });
-                    if touches_kept {
-                        kept_competing_swappable.insert(idx);
-                        changed = true;
+                }
+            };
+
+        let mut kept_swappable = unreconciled_swappable_indices;
+        expand_competing_swappable(&mut kept_swappable, &reconciled_indices);
+
+        // Iteratively compute uncovered segments and verify that trimming never
+        // orphans a protected word (e.g. a competing jump table left in a
+        // rootless dropped segment) or splits an emitted indirect site from its
+        // in-bank memory sources. When every subtracted bank bridging the broken
+        // dependency is swappable, preserve the contiguous capture across those
+        // swappable banks under guarded catalog admission; otherwise fail closed.
+        let emitted_segments: Vec<(u32, u32, Vec<u32>)> = loop {
+            let intervals_to_subtract = overlapping
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| !kept_swappable.contains(idx))
+                .map(|(_, img)| (img.va_start, img.va_end));
+            let uncovered = subtract_intervals(bank.va_start, bank.va_end, intervals_to_subtract);
+            let mut emitted: Vec<(u32, u32, Vec<u32>)> = Vec::new();
+            let mut dropped: Vec<(u32, u32)> = Vec::new();
+            for (seg_start, seg_end) in uncovered {
+                let seg_roots = collect_segment_roots(bank, &captured_analysis, seg_start, seg_end);
+                if seg_roots.is_empty() {
+                    dropped.push((seg_start, seg_end));
+                } else {
+                    emitted.push((seg_start, seg_end, seg_roots));
+                }
+            }
+
+            let mut broken_dependencies: Vec<(Option<u32>, u32)> = Vec::new();
+            for &(drop_start, drop_end) in &dropped {
+                for &protected_va in captured_analysis.protected_words.range(drop_start..drop_end) {
+                    let anchor = captured_analysis
+                        .indirect
+                        .iter()
+                        .find(|res| {
+                            res.memory_sources
+                                .iter()
+                                .any(|&raw_src| (raw_src & !3) == protected_va)
+                        })
+                        .map(|res| res.site_pc)
+                        .or_else(|| {
+                            emitted
+                                .iter()
+                                .map(|&(s, e, _)| {
+                                    if protected_va < s {
+                                        s
+                                    } else {
+                                        e - 4
+                                    }
+                                })
+                                .min_by_key(|&a| a.abs_diff(protected_va))
+                        })
+                        .or_else(|| {
+                            captured_analysis
+                                .code_words
+                                .iter()
+                                .copied()
+                                .min_by_key(|&a| a.abs_diff(protected_va))
+                        });
+                    broken_dependencies.push((anchor, protected_va));
+                }
+            }
+            for res in &captured_analysis.indirect {
+                let Some(&(s_start, s_end, _)) = emitted
+                    .iter()
+                    .find(|&&(s, e, _)| s <= res.site_pc && res.site_pc < e)
+                else {
+                    continue;
+                };
+                for &raw_src in &res.memory_sources {
+                    let src = raw_src & !3;
+                    if bank.va_start <= src
+                        && src < bank.va_end
+                        && !(s_start <= src && src < s_end)
+                    {
+                        broken_dependencies.push((Some(res.site_pc), src));
                     }
                 }
             }
+
+            if broken_dependencies.is_empty() {
+                break emitted;
+            }
+
+            let mut newly_bridged = BTreeSet::new();
+            for (anchor, target_va) in &broken_dependencies {
+                let Some(anchor_va) = *anchor else {
+                    let offender = overlapping
+                        .iter()
+                        .copied()
+                        .find(|p| p.va_start <= *target_va && *target_va < p.va_end)
+                        .unwrap_or(overlapping[0]);
+                    return Err(overlap_error(bank, offender));
+                };
+                let bridge_start = anchor_va.min(*target_va);
+                let bridge_end = anchor_va.max(*target_va).saturating_add(4);
+                for (idx, proven) in overlapping.iter().enumerate() {
+                    if kept_swappable.contains(&idx) {
+                        continue;
+                    }
+                    if proven.va_start < bridge_end && bridge_start < proven.va_end {
+                        if !swappable_flags[idx] {
+                            return Err(overlap_error(bank, proven));
+                        }
+                        newly_bridged.insert(idx);
+                    }
+                }
+            }
+
+            if newly_bridged.is_empty() {
+                let target_va = broken_dependencies[0].1;
+                let offender = overlapping
+                    .iter()
+                    .copied()
+                    .find(|p| p.va_start <= target_va && target_va < p.va_end)
+                    .unwrap_or(overlapping[0]);
+                return Err(overlap_error(bank, offender));
+            }
+
+            for idx in newly_bridged {
+                kept_swappable.insert(idx);
+                reconciled_indices.remove(&idx);
+            }
+            requires_guarded_catalog = true;
+            expand_competing_swappable(&mut kept_swappable, &reconciled_indices);
+        };
+
+        for idx in &reconciled_indices {
+            reconciled_proven_banks.insert(overlapping[*idx].bank.clone());
         }
 
-        // Subtract every reconciled or non-swappable overlapping proven VA
-        // interval (plus reconciled-slot sibling intervals holding only
-        // non-code tail writes) from the captured span, keeping any competing
-        // swappable-slot span intact so it publishes as a distinct
-        // catalog-guarded generation.
-        let intervals_to_subtract = overlapping
-            .iter()
-            .enumerate()
-            .filter(|(idx, _)| !kept_competing_swappable.contains(idx))
-            .map(|(_, img)| (img.va_start, img.va_end));
-        let uncovered = subtract_intervals(bank.va_start, bank.va_end, intervals_to_subtract);
-        for (seg_start, seg_end) in uncovered {
-            let seg_roots = collect_segment_roots(bank, &captured_analysis, seg_start, seg_end);
-            if seg_roots.is_empty() {
-                continue;
-            }
+        for (seg_start, seg_end, seg_roots) in emitted_segments {
             let start_off = (seg_start - bank.va_start) as usize;
             let end_off = (seg_end - bank.va_start) as usize;
             let seg_bytes = bank.bytes[start_off..end_off].to_vec();
@@ -2514,14 +2629,16 @@ mod tests {
         assert_eq!(adm.admitted_banks[0].bank.va_end, PAYLOAD_VA + 0x50);
 
         // D2: Multi-generation capture where gen 0 and gen 1 share identical
-        // resident prefix [0x8020_0000, 0x8020_0010) and differ on swappable
-        // suffix [0x8020_0010, 0x8020_001c) matching overlay_a and overlay_b.
-        // Deduplicating the trimmed identical prefix prevents spurious
+        // resident prefix [0x8020_0000, 0x8020_0020) (two distinct functions at
+        // 0x8020_0000 and 0x8020_0010, called by tail_a in gen 0 and tail_b in
+        // gen 1 respectively) and differ on swappable suffix [0x8020_0020, 0x8020_0040)
+        // matching overlay_a and overlay_b. Deduplicating the trimmed identical
+        // prefix merges both disjoint seed-root sets and prevents spurious
         // `AmbiguousImageIdentity` when building `BackedPrecompiledGenerationCatalogV1`.
         let mut raw = vec![0u8; 0x3000];
         put_u32(&mut raw, 0x00, 0x8037_1240);
         put_u32(&mut raw, 0x08, ENTRY_VA);
-        let load_and_call = |rom_off: u32| -> Vec<u32> {
+        let load_and_call_tail = |rom_off: u32| -> Vec<u32> {
             vec![
                 0x3c08_a460,
                 0x3c09_0020,
@@ -2529,11 +2646,9 @@ mod tests {
                 0x3c09_1000,
                 0x3529_0000 | (rom_off & 0xffff),
                 0xad09_0004,
-                0x2409_001b,
+                0x2409_003f, // 64 bytes (0x40)
                 0xad09_000c,
-                jal(PAYLOAD_VA),
-                0x0000_0000,
-                jal(PAYLOAD_VA + 0x10),
+                jal(PAYLOAD_VA + 0x20),
                 0x0000_0000,
             ]
         };
@@ -2541,8 +2656,14 @@ mod tests {
             0x27bd_fff0, // addiu $sp, $sp, -16
             0xafbf_000c, // sw $ra, 12($sp)
         ];
-        boot_words.extend(load_and_call(0x2000));
-        boot_words.extend(load_and_call(0x2100));
+        boot_words.extend(load_and_call_tail(0x2000));
+        // Clear 0x8020_0000 before reloading img_b so gen 0 is superseded and
+        // its observed root 0x8020_0000 is forgotten before gen 1 runs.
+        boot_words.extend_from_slice(&[
+            0x3c0a_8020, // lui $t2, 0x8020
+            0xad40_0000, // sw  $zero, 0($t2)
+        ]);
+        boot_words.extend(load_and_call_tail(0x2100));
         boot_words.extend_from_slice(&[
             0x8fbf_000c, // lw $ra, 12($sp)
             0x27bd_0010, // addiu $sp, $sp, 16
@@ -2552,13 +2673,19 @@ mod tests {
         for (i, &w) in boot_words.iter().enumerate() {
             put_u32(&mut raw, 0x1000 + i * 4, w);
         }
-        let img_a: [u32; 7] = [
-            0x2402_0007, 0x03e0_0008, 0x0000_0000, 0x0000_0000,
-            0x2402_0001, 0x03e0_0008, 0x0000_0000,
+        let img_a: [u32; 16] = [
+            0x2402_0007, 0x03e0_0008, 0x0000_0000, 0x0000_0000, // fn_p0 @ 0x00
+            0x2402_0008, 0x03e0_0008, 0x0000_0000, 0x0000_0000, // fn_p1 @ 0x10
+            // tail_a @ 0x20..0x40: calls fn_p0 (0x00)
+            0x27bd_fff0, 0xafbf_000c, jal(PAYLOAD_VA), 0x0000_0000,
+            0x8fbf_000c, 0x27bd_0010, 0x03e0_0008, 0x0000_0000,
         ];
-        let img_b: [u32; 7] = [
-            0x2402_0007, 0x03e0_0008, 0x0000_0000, 0x0000_0000,
-            0x2402_0002, 0x03e0_0008, 0x0000_0000,
+        let img_b: [u32; 16] = [
+            0x2402_0007, 0x03e0_0008, 0x0000_0000, 0x0000_0000, // fn_p0 @ 0x00
+            0x2402_0008, 0x03e0_0008, 0x0000_0000, 0x0000_0000, // fn_p1 @ 0x10
+            // tail_b @ 0x20..0x40: calls fn_p1 (0x10)
+            0x27bd_fff0, 0xafbf_000c, jal(PAYLOAD_VA + 0x10), 0x0000_0000,
+            0x8fbf_000c, 0x27bd_0010, 0x03e0_0008, 0x0000_0000,
         ];
         for (i, &w) in img_a.iter().enumerate() {
             put_u32(&mut raw, 0x2000 + i * 4, w);
@@ -2574,24 +2701,34 @@ mod tests {
         .unwrap();
         assert!(multi_receipt.is_generational());
         assert_eq!(multi_receipt.banks.len(), 2);
+        // Verify gen 0 and gen 1 carry genuinely disjoint prefix roots before
+        // deduplication so root-union is directly proved.
+        assert_eq!(
+            multi_receipt.banks[0].seed_roots,
+            vec![PAYLOAD_VA, PAYLOAD_VA + 0x20]
+        );
+        assert_eq!(
+            multi_receipt.banks[1].seed_roots,
+            vec![PAYLOAD_VA + 0x10, PAYLOAD_VA + 0x20]
+        );
 
         let mut multi_facts = FactDb::new();
         insert_proven_rom_bank(
             &mut multi_facts,
             "recovered_overlay_a",
-            0x2010,
-            0x201c,
-            PAYLOAD_VA + 0x10,
-            PAYLOAD_VA + 0x1c,
+            0x2020,
+            0x2040,
+            PAYLOAD_VA + 0x20,
+            PAYLOAD_VA + 0x40,
             true,
         );
         insert_proven_rom_bank(
             &mut multi_facts,
             "recovered_overlay_b",
-            0x2110,
-            0x211c,
-            PAYLOAD_VA + 0x10,
-            PAYLOAD_VA + 0x1c,
+            0x2120,
+            0x2140,
+            PAYLOAD_VA + 0x20,
+            PAYLOAD_VA + 0x40,
             true,
         );
         let multi_adm =
@@ -2599,7 +2736,11 @@ mod tests {
                 .unwrap();
         assert_eq!(multi_adm.admitted_banks.len(), 1);
         assert_eq!(multi_adm.admitted_banks[0].bank.va_start, PAYLOAD_VA);
-        assert_eq!(multi_adm.admitted_banks[0].bank.va_end, PAYLOAD_VA + 0x10);
+        assert_eq!(multi_adm.admitted_banks[0].bank.va_end, PAYLOAD_VA + 0x20);
+        assert_eq!(
+            multi_adm.admitted_banks[0].bank.seed_roots,
+            vec![PAYLOAD_VA, PAYLOAD_VA + 0x10]
+        );
         assert_eq!(
             multi_adm.reconciled_proven_banks,
             vec!["recovered_overlay_a", "recovered_overlay_b"]
@@ -2612,19 +2753,19 @@ mod tests {
                 descriptor_rom_offset: 0x1800,
                 rom_start,
                 rom_end,
-                load_start: PAYLOAD_VA + 0x10,
-                text_start: PAYLOAD_VA + 0x10,
-                text_end: PAYLOAD_VA + 0x1c,
-                data_start: PAYLOAD_VA + 0x1c,
-                data_end: PAYLOAD_VA + 0x1c,
-                bss_start: PAYLOAD_VA + 0x1c,
-                bss_end: PAYLOAD_VA + 0x1c,
+                load_start: PAYLOAD_VA + 0x20,
+                text_start: PAYLOAD_VA + 0x20,
+                text_end: PAYLOAD_VA + 0x40,
+                data_start: PAYLOAD_VA + 0x40,
+                data_end: PAYLOAD_VA + 0x40,
+                bss_start: PAYLOAD_VA + 0x40,
+                bss_end: PAYLOAD_VA + 0x40,
                 loaded_sha256: sha.clone(),
                 text_sha256: sha,
             }
         };
-        let rec_a = make_recipe(0x2010, 0x201c);
-        let rec_b = make_recipe(0x2110, 0x211c);
+        let rec_a = make_recipe(0x2020, 0x2040);
+        let rec_b = make_recipe(0x2120, 0x2140);
         let dense_pack = build_dense_aot_pack_v1(
             &multi_rom,
             &[
@@ -2892,5 +3033,117 @@ mod tests {
             Err(BootCaptureError::OverlapsProvenBank { existing_bank, .. })
                 if existing_bank == "resident_jt"
         ));
+
+        // 4. Split-table regression (Astra R1 blocker): exact swappable overlay
+        //    at [0x30, 0x40) sits between the dispatcher [0x00, 0x30) and the
+        //    competing jump table at [0x40, 0x50). Subtracting [0x30, 0x40)
+        //    would leave [0x40, 0x50) as a rootless segment and silently drop
+        //    the competing jump table from SHA-256 and invalidation coverage.
+        //    4a. When the intervening exact bank is swappable, preserve the
+        //        full contiguous guarded span [0x00, 0x50) without manufacturing
+        //        fake executable roots for the jump table.
+        let mut jt_split_swappable = FactDb::new();
+        insert_proven_rom_bank(
+            &mut jt_split_swappable,
+            "recovered_overlay_exact_mid",
+            CODE_ROM_OFFSET + 0x30,
+            CODE_ROM_OFFSET + 0x40,
+            PAYLOAD_VA + 0x30,
+            PAYLOAD_VA + 0x40,
+            true,
+        );
+        insert_proven_rom_bank(
+            &mut jt_split_swappable,
+            "recovered_overlay_compete_jt",
+            CODE_ROM_OFFSET + 0x1000,
+            CODE_ROM_OFFSET + 0x1010,
+            PAYLOAD_VA + 0x40,
+            PAYLOAD_VA + 0x50,
+            true,
+        );
+        let split_adm = admit_boot_capture_receipt_reconciled(
+            &jt_rom,
+            &mut jt_split_swappable,
+            &jt_receipt,
+        )
+        .unwrap();
+        assert!(split_adm.requires_guarded_catalog);
+        assert!(
+            split_adm.reconciled_proven_banks.is_empty(),
+            "bridged exact swappable overlay must not be reported as subtracted/reconciled"
+        );
+        assert_eq!(split_adm.admitted_banks.len(), 1);
+        let split_bank = &split_adm.admitted_banks[0].bank;
+        assert_eq!(split_bank.va_start, PAYLOAD_VA);
+        assert_eq!(split_bank.va_end, PAYLOAD_VA + 0x50);
+        assert_eq!(split_bank.bytes_sha256, jt_receipt.banks[0].bytes_sha256);
+        assert!(
+            split_bank
+                .seed_roots
+                .iter()
+                .all(|&r| r < PAYLOAD_VA + 0x40),
+            "must not manufacture fake executable roots inside jump-table data"
+        );
+
+        //    4b. When the intervening exact bank at [0x30, 0x40) is NON-swappable,
+        //        bridging across a non-swappable resident bank is unsound, so
+        //        admission must fail closed with OverlapsProvenBank without
+        //        mutating FactDb.
+        let mut jt_split_resident = FactDb::new();
+        insert_proven_rom_bank(
+            &mut jt_split_resident,
+            "resident_exact_mid",
+            CODE_ROM_OFFSET + 0x30,
+            CODE_ROM_OFFSET + 0x40,
+            PAYLOAD_VA + 0x30,
+            PAYLOAD_VA + 0x40,
+            false,
+        );
+        insert_proven_rom_bank(
+            &mut jt_split_resident,
+            "recovered_overlay_compete_jt",
+            CODE_ROM_OFFSET + 0x1000,
+            CODE_ROM_OFFSET + 0x1010,
+            PAYLOAD_VA + 0x40,
+            PAYLOAD_VA + 0x50,
+            true,
+        );
+        let split_before = jt_split_resident.proven_bank_images();
+        assert!(matches!(
+            admit_boot_capture_receipt_reconciled(
+                &jt_rom,
+                &mut jt_split_resident,
+                &jt_receipt,
+            ),
+            Err(BootCaptureError::OverlapsProvenBank { existing_bank, .. })
+                if existing_bank == "resident_exact_mid"
+        ));
+        assert_eq!(jt_split_resident.proven_bank_images(), split_before);
+
+        //    4c. When a single swappable exact overlay covers [0x30, 0x50)
+        //        (both arm 1 and the jump table), subtracting it would strip
+        //        the jump table from the emitted dispatcher [0x00, 0x30);
+        //        reconciliation must bridge across the swappable overlay and
+        //        keep [0x00, 0x50) guarded.
+        let mut jt_exact_swappable_tail = FactDb::new();
+        insert_proven_rom_bank(
+            &mut jt_exact_swappable_tail,
+            "recovered_overlay_exact_tail",
+            CODE_ROM_OFFSET + 0x30,
+            CODE_ROM_OFFSET + 0x50,
+            PAYLOAD_VA + 0x30,
+            PAYLOAD_VA + 0x50,
+            true,
+        );
+        let tail_adm = admit_boot_capture_receipt_reconciled(
+            &jt_rom,
+            &mut jt_exact_swappable_tail,
+            &jt_receipt,
+        )
+        .unwrap();
+        assert!(tail_adm.requires_guarded_catalog);
+        assert_eq!(tail_adm.admitted_banks.len(), 1);
+        assert_eq!(tail_adm.admitted_banks[0].bank.va_start, PAYLOAD_VA);
+        assert_eq!(tail_adm.admitted_banks[0].bank.va_end, PAYLOAD_VA + 0x50);
     }
 }
