@@ -89,6 +89,57 @@ def synthetic_elf(
     return bytes(header) + rodata + shstrtab + null_sh + rodata_sh + shstr_sh + extra
 
 
+def synthetic_elf_with_glibc(*glibc_versions: str) -> bytes:
+    """Build a minimal ELF64 x86_64 image with a .gnu.version_r section."""
+    dynstr = bytearray(b"\x00libc.so.6\x00")
+    libc_name_off = 1
+    ver_name_offs: list[int] = []
+    for ver in glibc_versions:
+        ver_name_offs.append(len(dynstr))
+        dynstr.extend(ver.encode("ascii") + b"\x00")
+
+    verneed = bytearray()
+    # One Elf64_Verneed header (16 bytes) followed by N Elf64_Vernaux entries (16 bytes each).
+    verneed.extend(struct.pack("<HHIII", 1, len(ver_name_offs), libc_name_off, 16, 0))
+    for idx, name_off in enumerate(ver_name_offs):
+        vna_next = 16 if idx + 1 < len(ver_name_offs) else 0
+        verneed.extend(struct.pack("<IHHII", 0, 0, idx + 2, name_off, vna_next))
+
+    shstrtab = b"\x00.dynstr\x00.gnu.version_r\x00.shstrtab\x00"
+    dynstr_off = 64
+    verneed_off = dynstr_off + len(dynstr)
+    shstr_off = verneed_off + len(verneed)
+    shoff = shstr_off + len(shstrtab)
+
+    header = bytearray(64)
+    header[:4] = b"\x7fELF"
+    header[4] = 2
+    header[5] = 1
+    header[6] = 1
+    struct.pack_into("<HHI", header, 16, 3, 62, 1)
+    struct.pack_into("<Q", header, 40, shoff)
+    struct.pack_into("<HHHH", header, 52, 64, 0, 0, 64)
+    struct.pack_into("<HH", header, 60, 4, 3)
+
+    null_sh = bytes(64)
+    dynstr_sh = struct.pack("<IIQQQQIIQQ", 1, 3, 2, 0, dynstr_off, len(dynstr), 0, 0, 1, 0)
+    verneed_sh = struct.pack(
+        "<IIQQQQIIQQ",
+        9,
+        pack.SHT_GNU_VERNEED,
+        2,
+        0,
+        verneed_off,
+        len(verneed),
+        1,  # sh_link -> .dynstr (section 1)
+        1,  # sh_info -> 1 Verneed entry
+        4,
+        0,
+    )
+    shstr_sh = struct.pack("<IIQQQQIIQQ", 24, 3, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0)
+    return bytes(header) + bytes(dynstr) + bytes(verneed) + shstrtab + null_sh + dynstr_sh + verneed_sh + shstr_sh
+
+
 class LinuxPackageTests(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -108,7 +159,9 @@ class LinuxPackageTests(unittest.TestCase):
         pack.package(self.binary, self.output, **kwargs)
 
     def test_clean_packaging_tar_layout_permissions_and_determinism(self) -> None:
-        self.package()
+        status_file = self.root / "denylist-status.txt"
+        self.package(denylist_status_out=status_file)
+        self.assertEqual(status_file.read_text(encoding="ascii").strip(), "denylist_audited=true")
         self.assertTrue(self.output.is_file())
         raw_archive = self.output.read_bytes()
         # Gzip header: magic 1f 8b, deflate 08, flags byte has FNAME (0x08) clear, mtime == 0.
@@ -125,6 +178,7 @@ class LinuxPackageTests(unittest.TestCase):
             "fn64-linux-x64/OFL-Inter.txt",
             "fn64-linux-x64/OFL-JetBrainsMono.txt",
             "fn64-linux-x64/README.txt",
+            "fn64-linux-x64/THIRD-PARTY-NOTICES.txt",
             "fn64-linux-x64/fn64",
         ]
         with tarfile.open(self.output, "r:gz") as tar:
@@ -141,11 +195,21 @@ class LinuxPackageTests(unittest.TestCase):
                 if name != "fn64-linux-x64/fn64":
                     self.assertEqual(mode, 0o644, f"expected 0644 for {name}")
             readme = tar.extractfile("fn64-linux-x64/README.txt").read().decode("ascii")
+            self.assertIn("glibc >= 2.35", readme)
             self.assertIn("Vulkan", readme)
             self.assertIn("Wayland", readme)
             self.assertIn("X11", readme)
             self.assertIn("unsigned", readme.lower())
+            self.assertIn("Save states", readme)
+            self.assertIn("THIRD-PARTY-NOTICES.txt", readme)
             self.assertIn(b"Copyright (c) 2004-2025 ares team", tar.extractfile("fn64-linux-x64/LICENSE-ares").read())
+            third_party_bytes = tar.extractfile("fn64-linux-x64/THIRD-PARTY-NOTICES.txt").read()
+            self.assertIn(b"Hack-Regular.ttf", third_party_bytes)
+            self.assertIn(b"UBUNTU FONT LICENCE Version 1.0", third_party_bytes)
+            third_party_copy = self.root / "THIRD-PARTY-NOTICES.txt"
+            third_party_copy.write_bytes(third_party_bytes)
+            notices_mod = pack.load_script("generate-third-party-notices")
+            self.assertEqual(notices_mod.check_against_lock(third_party_copy), [])
             for ofl_name in ("OFL-InstrumentSans.txt", "OFL-Inter.txt", "OFL-JetBrainsMono.txt"):
                 self.assertIn(
                     b"SIL OPEN FONT LICENSE Version 1.1",
@@ -163,6 +227,17 @@ class LinuxPackageTests(unittest.TestCase):
             hashlib.sha256(self.output.read_bytes()).hexdigest(),
             hashlib.sha256(second_output.read_bytes()).hexdigest(),
         )
+
+    def test_glibc_version_floor_allows_2_35_and_rejects_newer(self) -> None:
+        self.binary.write_bytes(synthetic_elf_with_glibc("GLIBC_2.17", "GLIBC_2.35"))
+        self.package()
+        self.assertTrue(self.output.is_file())
+        self.output.unlink()
+
+        self.binary.write_bytes(synthetic_elf_with_glibc("GLIBC_2.34", "GLIBC_2.38"))
+        with self.assertRaisesRegex(ValueError, "GLIBC_2\\.38.*GLIBC_2\\.35"):
+            self.package()
+        self.assertFalse(self.output.exists())
 
     def test_missing_binary_raises_file_not_found(self) -> None:
         missing = self.root / "does-not-exist"
@@ -236,9 +311,11 @@ class LinuxPackageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.package()
         self.assertFalse(self.output.exists())
+        status_file = self.root / "preview-status.txt"
         with patch("builtins.print") as warning:
-            self.package(ci_preview=True)
+            self.package(ci_preview=True, denylist_status_out=status_file)
             self.assertIn("::warning::", warning.call_args.args[0])
+        self.assertEqual(status_file.read_text(encoding="ascii").strip(), "denylist_audited=false")
 
     def test_forbidden_string_denylist_end_to_end(self) -> None:
         denylist_file = self.root / "denylist.json"
@@ -350,6 +427,61 @@ class PreviewWorkflowContractTests(unittest.TestCase):
         self.assertGreater(probe_idx, upload_idx, "missing singular git/ref/tags/ exact-match probe")
         self.assertGreater(patch_idx, probe_idx, "missing tag-ref PATCH after singular probe")
         self.assertGreater(final_edit_idx, patch_idx, "tag-ref PATCH must precede final gh release edit")
+
+    def test_release_preview_hard_fails_nondraft_without_denylist_attests_and_pins_linux(self) -> None:
+        workflow_path = pack.ROOT / ".github/workflows/release-preview.yml"
+        workflow = workflow_path.read_text(encoding="ascii")
+
+        # P1-1: Linux preview runner pinned to Ubuntu 22.04 (glibc 2.35 floor).
+        linux_block = re.search(r"(?ms)^  linux-x64:\n(.*?)\n  publish:\n", workflow)
+        self.assertIsNotNone(linux_block)
+        self.assertIn("runs-on: ubuntu-22.04", linux_block.group(1))
+        self.assertNotIn("runs-on: ubuntu-latest", linux_block.group(1))
+
+        # P0-3: Non-draft releases require verified private title denylist on every platform.
+        self.assertEqual(workflow.count("Refuse non-draft release without private title denylist"), 3)
+        self.assertEqual(workflow.count("Refusing draft=false release: private title denylist is unavailable on this runner."), 3)
+        self.assertEqual(workflow.count("denylist_audited: ${{ steps.audit.outputs.denylist_audited }}"), 3)
+        self.assertIn("MACOS_DENYLIST_AUDITED: ${{ needs.macos-arm64.outputs.denylist_audited }}", workflow)
+        self.assertIn("WINDOWS_DENYLIST_AUDITED: ${{ needs.windows-x64.outputs.denylist_audited }}", workflow)
+        self.assertIn("LINUX_DENYLIST_AUDITED: ${{ needs.linux-x64.outputs.denylist_audited }}", workflow)
+        self.assertIn('if [[ "$RELEASE_DRAFT" == "false" ]]; then', workflow)
+        self.assertIn(
+            'if [[ "$MACOS_DENYLIST_AUDITED" != "true" || "$WINDOWS_DENYLIST_AUDITED" != "true" || "$LINUX_DENYLIST_AUDITED" != "true" ]]; then',
+            workflow,
+        )
+
+        # P1-2: SLSA build provenance attestation and required permissions on publish job.
+        publish_block = workflow.split("\n  publish:\n", 1)[1]
+        self.assertIn("contents: write", publish_block)
+        self.assertIn("id-token: write", publish_block)
+        self.assertIn("attestations: write", publish_block)
+        self.assertIn("uses: actions/attest-build-provenance@v2", publish_block)
+        for subject in (
+            "dist/fn64-linux-x64.tar.gz",
+            "dist/fn64-macos-arm64.dmg",
+            "dist/fn64-windows-x64.zip",
+            "dist/SHA256SUMS.txt",
+        ):
+            self.assertIn(subject, publish_block)
+
+        # P0-2 / P1-1 / P1-3 / P1-4: Honest generated release notes.
+        for phrase in (
+            "Instant Play",
+            "Native AOT",
+            "Gatekeeper",
+            "Privacy & Security -> Open Anyway",
+            "SmartScreen",
+            "More info -> Run anyway",
+            "glibc >= 2.35",
+            "Save states do not carry across different fn64 versions",
+            "THIRD-PARTY-NOTICES.txt",
+            "gh attestation verify",
+            "Get-FileHash",
+            "shasum -a 256",
+            "sha256sum -c SHA256SUMS.txt",
+        ):
+            self.assertIn(phrase, publish_block)
 
 
 if __name__ == "__main__":

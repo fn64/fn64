@@ -87,27 +87,48 @@ so maintainers can test the downloads before publishing the GitHub Release.
 Each platform job runs with `contents: read`, scrubs linked-game and `FN64_*`
 environment variables, remaps Rust and native C/C++ build paths, audits the
 staged payload before archiving, and uploads its archive for the final
-`publish` job (`contents: write`). The `publish` job writes sorted
+`publish` job (`contents: write`, `id-token: write`, `attestations: write`).
+The Linux preview job is pinned to `ubuntu-22.04` (glibc 2.35) for Steam Deck,
+Debian 12+, and Ubuntu 22.04+ compatibility. The `publish` job writes sorted
 `SHA256SUMS.txt`, appends sizes and SHA-256 digests to the workflow summary,
-and creates or updates the target release with `--clobber`. Because this
-repository is public, any signed-in GitHub user can download workflow run
-artifacts while retained. GitHub-hosted runners do not carry the private title
-denylist, so hosted `release-preview.yml` builds emit a preview warning and
-should be rechecked with the private denylist before public distribution.
+attests SLSA build provenance for the archives via
+`actions/attest-build-provenance@v2` (verifiable with
+`gh attestation verify <archive> --repo fn64/fn64`), and creates or updates the
+target release with `--clobber`. Because this repository is public, any
+signed-in GitHub user can download workflow run artifacts while retained.
+GitHub-hosted runners do not carry the private title denylist, so hosted
+`draft: true` builds emit an explicit preview warning and record
+`denylist_audited=false`. Dispatching `draft: false` fails closed in both the
+build jobs and `publish` unless the private title denylist audit actually ran
+and passed for all three platforms; publish a draft release only after local
+denylist verification against the exact checksummed assets.
+
+Every desktop archive ships `THIRD-PARTY-NOTICES.txt` (generated and checked by
+[scripts/generate-third-party-notices.py](../scripts/generate-third-party-notices.py))
+alongside `LICENSE-MIT`, `LICENSE-APACHE`, `LICENSE-ares`, and the bundled UI
+font `OFL-*.txt` files. Generated release notes state that packaged previews
+provide Instant Play only (Native AOT currently requires a source install on
+macOS or Linux; Windows Native AOT and Path B JIT are in progress), explain
+macOS Gatekeeper and Windows SmartScreen first-run steps, state the Linux
+`glibc >= 2.35` floor, note that save states do not carry across versions while
+battery saves are preserved, and include SHA-256 and provenance verification
+commands.
 
 ### Linux x64 preview
 
 [The Linux packager](../scripts/package-linux.py) checks the ELF64 little-endian
-`x86_64` header, verifies `--print-build-info` reports explicit null
+`x86_64` header and enforces a maximum `GLIBC_2.35` symbol version floor from
+`.gnu.version_r`, verifies `--print-build-info` reports explicit null
 `linked_title` and `engine_revision` plus `runtime-rom`, stages `fn64` (`0755`),
-`README.txt`, both fn64 licenses, the cartridge accessory data license and three
-font licenses (`0644`), and runs the shared content-free allowlist, host-path
-and private title-denylist audits. It writes a deterministic `.tar.gz` with
-sorted entries, zeroed tar/gzip timestamps and ownership, and reads the archive
-back byte for byte before replacing the output path.
-[Its unit tests](../scripts/test-package-linux.py) cover clean packaging,
-permissions, determinism, missing binaries, invalid ELF headers, host-path leaks
-and denylist rejections.
+`README.txt`, `THIRD-PARTY-NOTICES.txt`, both fn64 licenses, the cartridge
+accessory data license and three font licenses (`0644`), and runs the shared
+content-free allowlist, host-path and private title-denylist audits. It writes a
+deterministic `.tar.gz` with sorted entries, zeroed tar/gzip timestamps and
+ownership, and reads the archive back byte for byte before replacing the output
+path. [Its unit tests](../scripts/test-package-linux.py) cover clean packaging,
+permissions, determinism, `THIRD-PARTY-NOTICES.txt` lock verification, missing
+binaries, invalid ELF headers, glibc version-floor enforcement, host-path leaks,
+denylist rejections, and `release-preview.yml` workflow safety invariants.
 
 ## Windows x64 preview
 
@@ -118,9 +139,12 @@ zip's SHA-256 and size in bytes even when the zip stays on the runner.
 
 **Any signed-in GitHub user can download an uploaded zip** because this
 repository is public. Enable `upload` only when the build is cleared for
-distribution. To run an uploaded build, download `fn64-windows-x64.zip`,
-extract all seven files and open `fn64.exe`. Choose a local image or drop
-it onto the home window. The unsigned build includes no installer or game data.
+distribution. To run an uploaded build, verify `fn64-windows-x64.zip` against
+`SHA256SUMS.txt` (`Get-FileHash fn64-windows-x64.zip -Algorithm SHA256`),
+extract all files, and open `fn64.exe`. If Windows Defender SmartScreen prompts
+on this unsigned preview, choose **More info -> Run anyway**. Choose a local
+image or drop it onto the home window. The unsigned build provides Instant Play
+only and includes no installer or game data.
 
 [The release build](../scripts/build-windows.py) uses `-Ctarget-feature=+crt-static`
 and remaps source paths for both Rust and native code. Native dependencies
@@ -141,7 +165,8 @@ macOS exercises none of the Windows system calls.
 
 [The packager](../scripts/package-windows.py) checks the x64 GUI header, requires
 explicit null linked title and engine revision plus the runtime-ROM feature,
-and reuses the macOS file, host-path and private name audits. It stages the executable, both fn64 licenses,
+and reuses the macOS file, host-path and private name audits. It stages the executable,
+`README.txt`, `THIRD-PARTY-NOTICES.txt`, both fn64 licenses,
 the cartridge accessory data license and three font licenses. A host-path failure reports counts by staged
 file, PE section, encoding and path category without printing path values.
 The zip is read back and compared byte for byte

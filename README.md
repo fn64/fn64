@@ -2,7 +2,8 @@
 
 [fn64](https://fn64.app) is a clean-room Rust desktop app for playing your own N64 games.
 It supports static ahead-of-time (AOT) recompilation, four-player online rooms and voice chat.
-The code is available under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+The code is available under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE);
+see [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) for bundled data, font, and crate notices.
 fn64 ships no ROMs, BIOS files or game assets.
 
 ## Quickstart
@@ -11,7 +12,10 @@ fn64 ships no ROMs, BIOS files or game assets.
 
 Install Git and [rustup](https://rustup.rs/). The checkout [pins Rust 1.100.0](rust-toolchain.toml).
 For the native installer, you also need Bash, Python 3, and several GB of free disk space.
-Preview builds remain draft and unsigned, so build from source today.
+Preview builds remain draft and unsigned, and packaged desktop previews provide
+**Instant Play** only. Build from source on macOS or Linux for the **Native AOT**
+recompiler (Windows Native AOT and Path B JIT are in progress). Save states do
+not carry across different fn64 versions; battery saves are preserved.
 
 - **macOS:** Install the Xcode Command Line Tools with `xcode-select --install`. Apple Developer ID signing and DMG notarization are pending.
 - **Linux:** Install a C/C++ toolchain, pkg-config, and ALSA, udev, Vulkan, Wayland, and X11 development libraries. [Debian and Ubuntu packages](#linux-packages) are listed below.

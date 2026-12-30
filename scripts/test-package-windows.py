@@ -188,26 +188,46 @@ class WindowsPackageTests(unittest.TestCase):
 
     def test_zip_contains_only_the_audited_files(self):
         (self.root / "capture.png").write_bytes(b"synthetic")
-        self.package()
+        status_file = self.root / "denylist-status.txt"
+        self.run.return_value.stdout = json.dumps(self.info).encode()
+        audited = pack.package(self.binary, self.output, denylist_status_out=status_file)
+        self.assertTrue(audited)
+        self.assertEqual(status_file.read_text(encoding="ascii").strip(), "denylist_audited=true")
         with zipfile.ZipFile(self.output) as archive:
             self.assertEqual(
                 archive.namelist(),
                 [
                     "fn64.exe",
+                    "README.txt",
                     "LICENSE-MIT",
                     "LICENSE-APACHE",
                     "LICENSE-ares",
                     "OFL-InstrumentSans.txt",
                     "OFL-Inter.txt",
                     "OFL-JetBrainsMono.txt",
+                    "THIRD-PARTY-NOTICES.txt",
                 ],
             )
+            readme = archive.read("README.txt").decode("ascii")
+            self.assertIn("Instant Play only", readme)
+            self.assertIn("SmartScreen", readme)
+            self.assertIn("More info", readme)
+            self.assertIn("Save states", readme)
+            self.assertIn("THIRD-PARTY-NOTICES.txt", readme)
             self.assertIn(b"Copyright (c) 2004-2025 ares team", archive.read("LICENSE-ares"))
+            third_party_bytes = archive.read("THIRD-PARTY-NOTICES.txt")
+            self.assertIn(b"Hack-Regular.ttf", third_party_bytes)
+            self.assertIn(b"UBUNTU FONT LICENCE Version 1.0", third_party_bytes)
+            third_party_copy = self.root / "THIRD-PARTY-NOTICES.txt"
+            third_party_copy.write_bytes(third_party_bytes)
             for ofl_name in ("OFL-InstrumentSans.txt", "OFL-Inter.txt", "OFL-JetBrainsMono.txt"):
                 self.assertIn(b"SIL OPEN FONT LICENSE Version 1.1", archive.read(ofl_name))
             self.assertEqual(archive.read("fn64.exe"), synthetic_pe())
         self.run.assert_called_once()
         self.assertEqual(self.run.call_args.args[0][1], "--print-build-info")
+        # Verify the packaged THIRD-PARTY-NOTICES.txt matches Cargo.lock.
+        notices_mod = pack.load_script("generate-third-party-notices")
+        self.assertEqual(notices_mod.check_against_lock(third_party_copy), [])
 
     def test_wrong_machine_magic_or_subsystem_is_rejected_before_execution(self):
         for offset in (0, 60, 128, 132, 152, 220):
@@ -301,9 +321,11 @@ class WindowsPackageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.package()
         self.assertFalse(self.output.exists())
+        status_file = self.root / "preview-status.txt"
         with patch("builtins.print") as warning:
-            self.package(ci_preview=True)
+            self.package(ci_preview=True, denylist_status_out=status_file)
             self.assertIn("::warning::", warning.call_args.args[0])
+        self.assertEqual(status_file.read_text(encoding="ascii").strip(), "denylist_audited=false")
 
 
 if __name__ == "__main__":

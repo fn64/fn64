@@ -29,14 +29,33 @@ jobs:
     name: macOS arm64 preview
     runs-on: macos-15
     timeout-minutes: 75
+    outputs:
+      denylist_audited: ${{ steps.audit.outputs.denylist_audited }}
     env:
       PYTHONUTF8: "1"
       CARGO_INCREMENTAL: "0"
       TARGET: aarch64-apple-darwin
+      RELEASE_DRAFT: ${{ inputs.draft }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Refuse non-draft release without private title denylist
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import importlib.util, os, pathlib
+          if os.environ.get("RELEASE_DRAFT") == "false":
+              spec = importlib.util.spec_from_file_location("lcrn", "scripts/lint-clean-room-names.py")
+              mod = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(mod)
+              denylist = pathlib.Path(os.environ.get("FN64_TITLE_DENYLIST", str(mod.DEFAULT_DENYLIST)))
+              if not denylist.is_file():
+                  raise SystemExit(
+                      "Refusing draft=false release: private title denylist is unavailable on this runner."
+                  )
+          PY
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: aarch64-apple-darwin
@@ -95,6 +114,7 @@ jobs:
         shell: bash
         run: python3 scripts/test-package-desktop-app.py
       - name: Package and audit the ad-hoc unsigned preview DMG
+        id: audit
         shell: bash
         run: |
           set -euo pipefail
@@ -164,9 +184,14 @@ jobs:
           if matches:
               raise SystemExit("private title check failed")
           if not present:
-              if os.environ.get("GITHUB_ACTIONS") != "true":
-                  raise SystemExit("missing private title denylist")
-              print("::warning::Unsigned CI preview only. Private title denylist unavailable.")
+              if os.environ.get("RELEASE_DRAFT") != "true" or os.environ.get("GITHUB_ACTIONS") != "true":
+                  raise SystemExit("Refusing non-draft release without private title denylist")
+              print("::warning::Unsigned CI draft preview only. Private title denylist unavailable.")
+
+          github_output = os.environ.get("GITHUB_OUTPUT")
+          if github_output:
+              with open(github_output, "a", encoding="ascii", newline="\n") as out_fh:
+                  out_fh.write(f"denylist_audited={'true' if present else 'false'}\n")
 
           dest = repo_root / "dist/fn64-macos-arm64.dmg"
           shutil.move(str(dmg_path), str(dest))
@@ -185,11 +210,14 @@ jobs:
     name: Windows x64 preview
     runs-on: windows-latest
     timeout-minutes: 75
+    outputs:
+      denylist_audited: ${{ steps.audit.outputs.denylist_audited }}
     env:
       PYTHONUTF8: "1"
       CARGO_BUILD_JOBS: "6"
       CARGO_INCREMENTAL: "0"
       TARGET: x86_64-pc-windows-msvc
+      RELEASE_DRAFT: ${{ inputs.draft }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -205,15 +233,41 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
+      - name: Refuse non-draft release without private title denylist
+        shell: python
+        run: |
+          import importlib.util, os, pathlib
+          if os.environ.get("RELEASE_DRAFT") == "false":
+              spec = importlib.util.spec_from_file_location("lcrn", "scripts/lint-clean-room-names.py")
+              mod = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(mod)
+              denylist = pathlib.Path(os.environ.get("FN64_TITLE_DENYLIST", str(mod.DEFAULT_DENYLIST)))
+              if not denylist.is_file():
+                  raise SystemExit(
+                      "Refusing draft=false release: private title denylist is unavailable on this runner."
+                  )
       - name: Test Windows staging and audit failures
         run: python scripts/test-package-windows.py
       - name: Build the unlinked release executable
         run: python scripts/build-windows.py
       - name: Audit and package the unsigned preview zip
-        run: >-
-          python scripts/package-windows.py --ci-preview
-          --binary target/x86_64-pc-windows-msvc/release/fn64.exe
-          --output dist/fn64-windows-x64.zip
+        id: audit
+        shell: python
+        run: |
+          import os, subprocess, sys
+          cmd = [
+              sys.executable,
+              "scripts/package-windows.py",
+              "--binary",
+              "target/x86_64-pc-windows-msvc/release/fn64.exe",
+              "--output",
+              "dist/fn64-windows-x64.zip",
+          ]
+          if os.environ.get("RELEASE_DRAFT") == "true":
+              cmd.append("--ci-preview")
+          if os.environ.get("GITHUB_OUTPUT"):
+              cmd.extend(["--denylist-status-out", os.environ["GITHUB_OUTPUT"]])
+          subprocess.run(cmd, check=True)
       - uses: actions/upload-artifact@v7
         with:
           name: fn64-windows-x64
@@ -223,16 +277,36 @@ jobs:
 
   linux-x64:
     name: Linux x64 preview
-    runs-on: ubuntu-latest
+    # Pin Ubuntu 22.04 (glibc 2.35) for Steam Deck, Debian 12+, and Ubuntu 22.04+ compatibility.
+    runs-on: ubuntu-22.04
     timeout-minutes: 75
+    outputs:
+      denylist_audited: ${{ steps.audit.outputs.denylist_audited }}
     env:
       PYTHONUTF8: "1"
       CARGO_INCREMENTAL: "0"
       TARGET: x86_64-unknown-linux-gnu
+      RELEASE_DRAFT: ${{ inputs.draft }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Refuse non-draft release without private title denylist
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import importlib.util, os, pathlib
+          if os.environ.get("RELEASE_DRAFT") == "false":
+              spec = importlib.util.spec_from_file_location("lcrn", "scripts/lint-clean-room-names.py")
+              mod = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(mod)
+              denylist = pathlib.Path(os.environ.get("FN64_TITLE_DENYLIST", str(mod.DEFAULT_DENYLIST)))
+              if not denylist.is_file():
+                  raise SystemExit(
+                      "Refusing draft=false release: private title denylist is unavailable on this runner."
+                  )
+          PY
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: x86_64-unknown-linux-gnu
@@ -296,10 +370,20 @@ jobs:
 
           cargo build --locked --release --target "$TARGET" -p fn64-shell --bin fn64
       - name: Audit and package the unsigned preview tarball
-        run: >-
-          python3 scripts/package-linux.py --ci-preview
-          --binary target/x86_64-unknown-linux-gnu/release/fn64
-          --output dist/fn64-linux-x64.tar.gz
+        id: audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg_args=(
+            scripts/package-linux.py
+            --binary target/x86_64-unknown-linux-gnu/release/fn64
+            --output dist/fn64-linux-x64.tar.gz
+            --denylist-status-out "$GITHUB_OUTPUT"
+          )
+          if [[ "$RELEASE_DRAFT" == "true" ]]; then
+            pkg_args+=(--ci-preview)
+          fi
+          python3 "${pkg_args[@]}"
       - uses: actions/upload-artifact@v7
         with:
           name: fn64-linux-x64
@@ -314,6 +398,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       PYTHONUTF8: "1"
       GH_TOKEN: ${{ github.token }}
@@ -322,6 +408,9 @@ jobs:
       RELEASE_DRAFT: ${{ inputs.draft }}
       RELEASE_PRERELEASE: ${{ inputs.prerelease }}
       RELEASE_COMMIT: ${{ github.sha }}
+      MACOS_DENYLIST_AUDITED: ${{ needs.macos-arm64.outputs.denylist_audited }}
+      WINDOWS_DENYLIST_AUDITED: ${{ needs.windows-x64.outputs.denylist_audited }}
+      LINUX_DENYLIST_AUDITED: ${{ needs.linux-x64.outputs.denylist_audited }}
     steps:
       - uses: actions/download-artifact@v7
         with:
@@ -380,6 +469,37 @@ jobs:
               for name, size, digest in rows:
                   print(f"| `{name}` | {size} | `{digest}` |", file=summary)
           PY
+      - name: Validate release gate and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^[A-Za-z0-9._+-]+$ || "$RELEASE_TAG" == -* ]]; then
+            echo "Invalid release tag" >&2
+            exit 2
+          fi
+          if [[ "$RELEASE_DRAFT" != "true" && "$RELEASE_DRAFT" != "false" ]]; then
+            echo "Invalid draft flag" >&2
+            exit 2
+          fi
+          if [[ "$RELEASE_PRERELEASE" != "true" && "$RELEASE_PRERELEASE" != "false" ]]; then
+            echo "Invalid prerelease flag" >&2
+            exit 2
+          fi
+          if [[ "$RELEASE_DRAFT" == "false" ]]; then
+            if [[ "$MACOS_DENYLIST_AUDITED" != "true" || "$WINDOWS_DENYLIST_AUDITED" != "true" || "$LINUX_DENYLIST_AUDITED" != "true" ]]; then
+              echo "Refusing draft=false publish: private title denylist audit did not run and pass for all platforms (macos=${MACOS_DENYLIST_AUDITED:-missing}, windows=${WINDOWS_DENYLIST_AUDITED:-missing}, linux=${LINUX_DENYLIST_AUDITED:-missing})." >&2
+              exit 2
+            fi
+          fi
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - name: Attest build provenance for release archives
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/fn64-linux-x64.tar.gz
+            dist/fn64-macos-arm64.dmg
+            dist/fn64-windows-x64.zip
+            dist/SHA256SUMS.txt
       - name: Verify checksums and publish GitHub Release
         shell: bash
         run: |
@@ -395,6 +515,12 @@ jobs:
           if [[ "$RELEASE_PRERELEASE" != "true" && "$RELEASE_PRERELEASE" != "false" ]]; then
             echo "Invalid prerelease flag" >&2
             exit 2
+          fi
+          if [[ "$RELEASE_DRAFT" == "false" ]]; then
+            if [[ "$MACOS_DENYLIST_AUDITED" != "true" || "$WINDOWS_DENYLIST_AUDITED" != "true" || "$LINUX_DENYLIST_AUDITED" != "true" ]]; then
+              echo "Refusing draft=false publish: private title denylist audit did not run and pass for all platforms." >&2
+              exit 2
+            fi
           fi
 
           (cd dist && sha256sum -c SHA256SUMS.txt)
@@ -413,10 +539,36 @@ jobs:
           trap 'rm -f "$notes_file"' EXIT
           {
             printf 'Unsigned, content-free fn64 desktop preview builds for commit `%s`.\n\n' "$RELEASE_COMMIT"
-            printf -- '- **macOS (Apple silicon):** `fn64-macos-arm64.dmg` (ad-hoc signed, not notarized)\n'
-            printf -- '- **Windows (x64):** `fn64-windows-x64.zip` (unsigned, static CRT)\n'
-            printf -- '- **Linux (x64):** `fn64-linux-x64.tar.gz` (unsigned)\n\n'
-            printf 'Verify downloads against `SHA256SUMS.txt`:\n\n```\n'
+            printf '**Engine scope:** Packaged preview builds run **Instant Play** (dynamic runtime) only. '
+            printf 'The **Native AOT** static recompiler currently requires a source install on macOS or Linux (`./scripts/install-desktop-app.sh`); '
+            printf 'Windows Native AOT and Path B JIT support are in progress.\n\n'
+            printf '### Platform packages and first-run notes\n\n'
+            printf -- '- **macOS (Apple silicon):** `fn64-macos-arm64.dmg` (ad-hoc signed, not notarized). '
+            printf 'Copy `fn64.app` to Applications. Verify the SHA-256 below first; if Gatekeeper blocks first open, '
+            printf 'open **System Settings -> Privacy & Security -> Open Anyway** (stop if macOS reports damage or malware).\n'
+            printf -- '- **Windows (x64):** `fn64-windows-x64.zip` (unsigned, static CRT). '
+            printf 'Extract all files and run `fn64.exe`. Verify the SHA-256 below first; if Windows Defender SmartScreen prompts '
+            printf 'on an unsigned preview, choose **More info -> Run anyway**.\n'
+            printf -- '- **Linux (x64):** `fn64-linux-x64.tar.gz` (unsigned, built on Ubuntu 22.04). '
+            printf 'Requires **glibc >= 2.35** (Steam Deck, Debian 12+, Ubuntu 22.04+), Vulkan, Wayland or X11, ALSA, and libudev.\n\n'
+            printf '### Important notes\n\n'
+            printf -- '- **Save states vs. battery saves:** Save states do not carry across different fn64 versions. '
+            printf 'Battery saves (`.srm`, `.eep`, `.fla`, `.mpk`) are preserved across versions.\n'
+            printf -- '- **Third-party notices:** Every archive includes `THIRD-PARTY-NOTICES.txt` alongside fn64 and bundled font/data licenses.\n'
+            printf -- '- **Rolling preview tags:** Dispatching a rolling tag such as `preview` overwrites prior assets and checksums; '
+            printf 'use a commit-pinned tag for immutable public releases.\n\n'
+            printf '### Verify downloads (`SHA256SUMS.txt` and SLSA provenance)\n\n'
+            printf '```sh\n'
+            printf '# macOS\n'
+            printf 'shasum -a 256 fn64-macos-arm64.dmg\n\n'
+            printf '# Linux\n'
+            printf 'sha256sum -c SHA256SUMS.txt --ignore-missing\n\n'
+            printf '# Windows (PowerShell)\n'
+            printf 'Get-FileHash fn64-windows-x64.zip -Algorithm SHA256\n\n'
+            printf '# SLSA build provenance (GitHub CLI)\n'
+            printf 'gh attestation verify <archive> --repo %s\n' "$GH_REPO"
+            printf '```\n\n'
+            printf '`SHA256SUMS.txt`:\n\n```\n'
             cat dist/SHA256SUMS.txt
             printf '```\n'
           } >"$notes_file"

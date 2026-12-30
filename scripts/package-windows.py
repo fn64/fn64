@@ -16,8 +16,8 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
-# The accessory table in the executable is ares data, and fn64-ui embeds SIL OFL-1.1 fonts;
-# both licenses require distributing their notices alongside fn64.exe.
+# The accessory table in the executable is ares data, fn64-ui embeds SIL OFL-1.1 fonts,
+# and statically linked crates / embedded egui default fonts require THIRD-PARTY-NOTICES.txt.
 NOTICES = {
     "LICENSE-MIT": "LICENSE-MIT",
     "LICENSE-APACHE": "LICENSE-APACHE",
@@ -25,8 +25,41 @@ NOTICES = {
     "OFL-InstrumentSans.txt": "crates/fn64-ui/assets/fonts/LICENSES/OFL-InstrumentSans.txt",
     "OFL-Inter.txt": "crates/fn64-ui/assets/fonts/LICENSES/OFL-Inter.txt",
     "OFL-JetBrainsMono.txt": "crates/fn64-ui/assets/fonts/LICENSES/OFL-JetBrainsMono.txt",
+    "THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt",
 }
-FILES = ("fn64.exe", *NOTICES)
+README_NAME = "README.txt"
+FILES = ("fn64.exe", README_NAME, *NOTICES)
+
+
+def readme_text() -> str:
+    return (
+        "fn64 Windows x64 Unsigned Preview\n"
+        "=================================\n"
+        "\n"
+        "This archive contains an unsigned, content-free preview build of the fn64\n"
+        "desktop shell for x86_64 Windows (Instant Play only; no game content included).\n"
+        "The Native AOT recompiler currently requires building from source on macOS or\n"
+        "Linux; Windows Native AOT and Path B JIT support are in progress.\n"
+        "\n"
+        "Quick start:\n"
+        "  1. Verify SHA256SUMS.txt before running an unsigned preview:\n"
+        "       Get-FileHash fn64-windows-x64.zip -Algorithm SHA256\n"
+        "  2. Extract all files from the zip into a folder.\n"
+        "  3. Launch fn64.exe. If Windows Defender SmartScreen shows a warning for this\n"
+        "     unsigned preview, click 'More info' and then 'Run anyway'.\n"
+        "\n"
+        "Choose a local image or drop it onto the home window. To inspect build\n"
+        "metadata without opening a window, run:\n"
+        "  .\\fn64.exe --print-build-info\n"
+        "\n"
+        "Notes:\n"
+        "  - Static CRT build (no separate Visual C++ Redistributable required).\n"
+        "  - Save states do not carry across different fn64 versions; battery saves\n"
+        "    (.srm/.eep/.fla/.mpk) are preserved.\n"
+        "  - License notices for fn64 (MIT OR Apache-2.0), bundled ares accessory data,\n"
+        "    embedded fonts, and statically linked dependencies are included in\n"
+        "    THIRD-PARTY-NOTICES.txt and the accompanying license files.\n"
+    )
 
 
 def load_script(name: str):
@@ -156,13 +189,20 @@ def check_paths(stage: Path) -> None:
         raise ValueError("host paths found: " + report)
 
 
-def package(binary: Path, output: Path, *, ci_preview: bool = False) -> None:
+def package(
+    binary: Path,
+    output: Path,
+    *,
+    ci_preview: bool = False,
+    denylist_status_out: Path | None = None,
+) -> bool:
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as work:
         stage = Path(work) / "stage"
         stage.mkdir()
         executable = stage / FILES[0]
         shutil.copyfile(binary, executable)
+        (stage / README_NAME).write_text(readme_text(), encoding="ascii", newline="\n")
         for name, source in NOTICES.items():
             shutil.copyfile(ROOT / source, stage / name)
         check_pe(executable.read_bytes())
@@ -186,6 +226,10 @@ def package(binary: Path, output: Path, *, ci_preview: bool = False) -> None:
             if tuple(z.namelist()) != FILES or any(z.read(n) != (stage / n).read_bytes() for n in FILES):
                 raise ValueError("zip differs from audited stage")
         archive.replace(output)
+        if denylist_status_out is not None:
+            with denylist_status_out.open("a", encoding="ascii", newline="\n") as out_fh:
+                out_fh.write(f"denylist_audited={'true' if present else 'false'}\n")
+        return present
 
 
 if __name__ == "__main__":
@@ -193,5 +237,11 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--ci-preview", action="store_true")
+    parser.add_argument("--denylist-status-out", type=Path, default=None)
     args = parser.parse_args()
-    package(args.binary.resolve(), args.output.resolve(), ci_preview=args.ci_preview)
+    package(
+        args.binary.resolve(),
+        args.output.resolve(),
+        ci_preview=args.ci_preview,
+        denylist_status_out=args.denylist_status_out,
+    )

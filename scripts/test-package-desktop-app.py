@@ -263,6 +263,27 @@ class PackageDesktopAppTests(unittest.TestCase):
                 app, _ = MOD.package_desktop_app(args)
             notice = (app / "Contents/Resources/LICENSE-ares").read_text(encoding="utf-8")
             self.assertIn("Copyright (c) 2004-2025 ares team", notice)
+            self.assertIn("MIT License", (app / "Contents/Resources/LICENSE-MIT").read_text(encoding="ascii"))
+            self.assertIn(
+                "Apache License",
+                (app / "Contents/Resources/LICENSE-APACHE").read_text(encoding="ascii"),
+            )
+            third_party_path = app / "Contents/Resources/THIRD-PARTY-NOTICES.txt"
+            third_party = third_party_path.read_text(encoding="ascii")
+            self.assertIn("Hack-Regular.ttf", third_party)
+            self.assertIn("UBUNTU FONT LICENCE Version 1.0", third_party)
+            self.assertIn("Copyright (c) 2004-2025 ares team", third_party)
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH.with_name("generate-third-party-notices.py")),
+                    "--check-lock",
+                    "--output",
+                    str(third_party_path),
+                ],
+                check=True,
+                capture_output=True,
+            )
             for font_license in (
                 "OFL-InstrumentSans.txt",
                 "OFL-Inter.txt",
@@ -374,6 +395,38 @@ class PackageDesktopAppTests(unittest.TestCase):
             self.assertEqual(res.returncode, 2)
             self.assertIn("--sign-identity", res.stderr)
             self.assertIn("refusing to fall back", res.stderr)
+
+    def test_third_party_notices_checker_catches_drift_and_non_ascii(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "generate_third_party_notices",
+            SCRIPT_PATH.with_name("generate-third-party-notices.py"),
+        )
+        assert spec is not None and spec.loader is not None
+        notices_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(notices_mod)
+
+        self.assertEqual(notices_mod.check_against_lock(), [])
+        original = (MOD.REPO_ROOT / "THIRD-PARTY-NOTICES.txt").read_text(encoding="ascii")
+        with tempfile.TemporaryDirectory() as tmp:
+            drifted = Path(tmp) / "THIRD-PARTY-NOTICES.txt"
+            # Drop one locked crate line to confirm drift detection fails loudly.
+            lines = original.splitlines()
+            dropped = [line for line in lines if not line.startswith("- epaint_default_fonts ")]
+            self.assertLess(len(dropped), len(lines))
+            drifted.write_text("\n".join(dropped) + "\n", encoding="ascii")
+            problems = notices_mod.check_against_lock(drifted)
+            self.assertTrue(
+                any("missing from THIRD-PARTY-NOTICES.txt" in p for p in problems),
+                f"expected missing-crate failure, got: {problems}",
+            )
+
+            non_ascii = Path(tmp) / "non-ascii.txt"
+            non_ascii.write_text(original + "\u00a9\n", encoding="utf-8")
+            problems = notices_mod.check_against_lock(non_ascii)
+            self.assertTrue(
+                any("pure ASCII" in p for p in problems),
+                f"expected pure-ASCII failure, got: {problems}",
+            )
 
 
 if __name__ == "__main__":

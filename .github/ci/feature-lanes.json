@@ -292,7 +292,7 @@
             "--features",
             "turn-check",
             "-E",
-            "test(observed_turns)"
+            "test(observed_turns) | test(turn_tap) | test(successor::)"
           ],
           "tracked": [
             {

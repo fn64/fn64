@@ -19,8 +19,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 ARCHIVE_ROOT = "fn64-linux-x64"
-# The accessory table in the executable is ares data, and fn64-ui embeds SIL OFL-1.1 fonts;
-# both licenses require distributing their notices alongside fn64.
+# The accessory table in the executable is ares data, fn64-ui embeds SIL OFL-1.1 fonts,
+# and statically linked crates / embedded egui default fonts require THIRD-PARTY-NOTICES.txt.
 NOTICES = {
     "LICENSE-MIT": "LICENSE-MIT",
     "LICENSE-APACHE": "LICENSE-APACHE",
@@ -28,10 +28,14 @@ NOTICES = {
     "OFL-InstrumentSans.txt": "crates/fn64-ui/assets/fonts/LICENSES/OFL-InstrumentSans.txt",
     "OFL-Inter.txt": "crates/fn64-ui/assets/fonts/LICENSES/OFL-Inter.txt",
     "OFL-JetBrainsMono.txt": "crates/fn64-ui/assets/fonts/LICENSES/OFL-JetBrainsMono.txt",
+    "THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt",
 }
 BINARY_NAME = "fn64"
 README_NAME = "README.txt"
 FILES = tuple(sorted((BINARY_NAME, README_NAME, *NOTICES)))
+MAX_GLIBC_VERSION = (2, 35)
+SHT_GNU_VERNEED = 0x6FFFFFFE
+GLIBC_SYMBOL_RE = re.compile(rb"^GLIBC_(\d+)\.(\d+)(?:\.(\d+))?$")
 KNOWN_ELF_SECTIONS = frozenset({
     b".text",
     b".rodata",
@@ -64,8 +68,11 @@ def readme_text() -> str:
         "\n"
         "This archive contains an unsigned, content-free preview build of the fn64\n"
         "desktop shell for x86_64 Linux (Instant Play only; no game content included).\n"
+        "The Native AOT recompiler currently requires building from source via\n"
+        "./scripts/install-desktop-app.sh.\n"
         "\n"
         "Quick start:\n"
+        "  sha256sum -c SHA256SUMS.txt --ignore-missing\n"
         "  tar -xzf fn64-linux-x64.tar.gz\n"
         "  cd fn64-linux-x64\n"
         "  ./fn64\n"
@@ -75,20 +82,83 @@ def readme_text() -> str:
         "  ./fn64 --print-build-info\n"
         "\n"
         "Runtime prerequisites:\n"
-        "  - x86_64 glibc-based Linux\n"
+        "  - x86_64 Linux with glibc >= 2.35 (built on Ubuntu 22.04; compatible with\n"
+        "    Steam Deck, Debian 12+, and Ubuntu 22.04+)\n"
         "  - Vulkan loader and GPU Vulkan driver (e.g. libvulkan1 plus Mesa or\n"
         "    vendor Vulkan drivers)\n"
         "  - Wayland or X11 display session\n"
         "  - ALSA runtime (libasound2) for audio output\n"
         "  - libudev for gamepad discovery\n"
         "\n"
-        "License notices for fn64 (MIT OR Apache-2.0), bundled ares accessory data,\n"
-        "and embedded SIL OFL-1.1 fonts are included alongside the executable.\n"
+        "Notes:\n"
+        "  - Save states do not carry across different fn64 versions; battery saves\n"
+        "    (.srm/.eep/.fla/.mpk) are preserved.\n"
+        "  - License notices for fn64 (MIT OR Apache-2.0), bundled ares accessory data,\n"
+        "    embedded fonts, and statically linked dependencies are included in\n"
+        "    THIRD-PARTY-NOTICES.txt and the accompanying license files.\n"
     )
 
 
+def elf_glibc_versions(blob: bytes) -> list[tuple[int, int, int]]:
+    """Parse ELF64 SHT_GNU_verneed (.gnu.version_r) for required GLIBC versions."""
+    e_shoff = struct.unpack_from("<Q", blob, 40)[0]
+    e_shentsize, e_shnum = struct.unpack_from("<HH", blob, 58)
+    if (
+        e_shoff == 0
+        or e_shnum == 0
+        or e_shentsize < 64
+        or e_shoff + e_shentsize * e_shnum > len(blob)
+    ):
+        return []
+
+    versions: list[tuple[int, int, int]] = []
+    for index in range(e_shnum):
+        hdr = e_shoff + index * e_shentsize
+        _sh_name, sh_type = struct.unpack_from("<II", blob, hdr)
+        if sh_type != SHT_GNU_VERNEED:
+            continue
+        sh_offset, sh_size, sh_link, sh_info = struct.unpack_from("<QQII", blob, hdr + 24)
+        if sh_offset + sh_size > len(blob) or sh_link >= e_shnum:
+            raise ValueError("invalid ELF .gnu.version_r section")
+        str_hdr = e_shoff + sh_link * e_shentsize
+        str_off, str_size = struct.unpack_from("<QQ", blob, str_hdr + 24)
+        if str_off + str_size > len(blob):
+            raise ValueError("invalid ELF .dynstr section linked from .gnu.version_r")
+        dynstr = blob[str_off : str_off + str_size]
+
+        pos = sh_offset
+        end = sh_offset + sh_size
+        for _ in range(sh_info):
+            if pos + 16 > end:
+                raise ValueError("truncated ELF Elf64_Verneed entry")
+            _vn_version, vn_cnt, _vn_file, vn_aux, vn_next = struct.unpack_from("<HHIII", blob, pos)
+            aux_pos = pos + vn_aux
+            for _ in range(vn_cnt):
+                if aux_pos + 16 > end:
+                    raise ValueError("truncated ELF Elf64_Vernaux entry")
+                _vna_hash, _vna_flags, _vna_other, vna_name, vna_next = struct.unpack_from(
+                    "<IHHII", blob, aux_pos
+                )
+                if vna_name >= len(dynstr):
+                    raise ValueError("out-of-bounds version string in .gnu.version_r")
+                raw_name = dynstr[vna_name:].partition(b"\0")[0]
+                match = GLIBC_SYMBOL_RE.match(raw_name)
+                if match:
+                    major = int(match.group(1))
+                    minor = int(match.group(2))
+                    patch = int(match.group(3) or 0)
+                    versions.append((major, minor, patch))
+                if vna_next == 0:
+                    break
+                aux_pos += vna_next
+            if vn_next == 0:
+                break
+            pos += vn_next
+    return versions
+
+
 def check_elf(blob: bytes) -> None:
-    """System V ABI ELF64 little-endian x86_64 executable or PIE header check."""
+    """System V ABI ELF64 little-endian x86_64 executable or PIE header and glibc floor check."""
     if len(blob) < 64 or blob[:4] != b"\x7fELF":
         raise ValueError("missing ELF header")
     ei_class = blob[4]
@@ -96,6 +166,14 @@ def check_elf(blob: bytes) -> None:
     e_type, e_machine = struct.unpack_from("<HH", blob, 16)
     if ei_class != 2 or ei_data != 1 or e_type not in (2, 3) or e_machine != 62:
         raise ValueError("expected a Linux x86_64 ELF64 executable")
+    glibc_versions = elf_glibc_versions(blob)
+    if glibc_versions:
+        highest = max(glibc_versions)
+        if highest[:2] > MAX_GLIBC_VERSION:
+            raise ValueError(
+                f"Linux binary requires GLIBC_{highest[0]}.{highest[1]}, "
+                f"exceeding maximum supported GLIBC_{MAX_GLIBC_VERSION[0]}.{MAX_GLIBC_VERSION[1]}"
+            )
 
 
 def elf_section_ranges(blob: bytes) -> list[tuple[int, int, str]]:
@@ -238,7 +316,13 @@ def _verify_archive(stage: Path, archive: Path) -> None:
                 raise ValueError(f"tarball differs from audited stage: {name}")
 
 
-def package(binary: Path, output: Path, *, ci_preview: bool = False) -> None:
+def package(
+    binary: Path,
+    output: Path,
+    *,
+    ci_preview: bool = False,
+    denylist_status_out: Path | None = None,
+) -> bool:
     if not binary.is_file():
         raise FileNotFoundError(f"fn64 binary not found: {binary}")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -273,6 +357,10 @@ def package(binary: Path, output: Path, *, ci_preview: bool = False) -> None:
         _write_deterministic_tar_gz(stage, archive)
         _verify_archive(stage, archive)
         archive.replace(output)
+        if denylist_status_out is not None:
+            with denylist_status_out.open("a", encoding="ascii", newline="\n") as out_fh:
+                out_fh.write(f"denylist_audited={'true' if present else 'false'}\n")
+        return present
 
 
 if __name__ == "__main__":
@@ -280,5 +368,11 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--ci-preview", action="store_true")
+    parser.add_argument("--denylist-status-out", type=Path, default=None)
     args = parser.parse_args()
-    package(args.binary.resolve(), args.output.resolve(), ci_preview=args.ci_preview)
+    package(
+        args.binary.resolve(),
+        args.output.resolve(),
+        ci_preview=args.ci_preview,
+        denylist_status_out=args.denylist_status_out,
+    )
