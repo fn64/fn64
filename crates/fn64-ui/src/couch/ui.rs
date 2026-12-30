@@ -93,6 +93,8 @@ pub struct CouchUi {
     last_quick_rect: Option<Rect>,
     /// Cached foreground Join Modal layer id for strict modal focus harvesting.
     last_join_modal_layer: Option<egui::LayerId>,
+    /// Cached foreground Free Games Modal layer id for strict modal focus harvesting.
+    last_free_games_layer: Option<egui::LayerId>,
     ptt_held: bool,
     pad_activate_held: bool,
     /// Visible (filtered) game ids and availability from the last home frame,
@@ -104,6 +106,8 @@ pub struct CouchUi {
     ftue_active: bool,
     /// Last home frame showed the Frictionless Join Room modal.
     join_modal_open: bool,
+    /// Last home frame showed the Free Open-Source Games modal.
+    free_games_modal_open: bool,
     /// Last home frame showed the pre-launch mod profile preview card.
     mod_preview_open: bool,
     /// Last home frame had an active online room lobby.
@@ -147,6 +151,7 @@ impl CouchUi {
             last_docked_rect: None,
             last_quick_rect: None,
             last_join_modal_layer: None,
+            last_free_games_layer: None,
             ptt_held: false,
             pad_activate_held: false,
             visible_games: Vec::new(),
@@ -154,6 +159,7 @@ impl CouchUi {
             profile: None,
             ftue_active: false,
             join_modal_open: false,
+            free_games_modal_open: false,
             mod_preview_open: false,
             in_room_lobby: false,
             events: Vec::new(),
@@ -218,6 +224,10 @@ impl CouchUi {
         self.join_modal_open
     }
 
+    pub fn free_games_modal_open(&self) -> bool {
+        self.free_games_modal_open
+    }
+
     pub fn in_quick_subview(&self) -> bool {
         self.quick_drawer_open && self.drawer.quick_subview != QuickSubview::Root
     }
@@ -229,6 +239,7 @@ impl CouchUi {
             || self.quick_drawer_open
             || self.ftue_active
             || self.join_modal_open
+            || self.free_games_modal_open
             || self.mod_preview_open
             || self.wants_keyboard_input()
             || self.focus.trap_guard().is_editing()
@@ -443,6 +454,13 @@ impl CouchUi {
     }
 
     fn sync_home_scope(&mut self) {
+        if self.free_games_modal_open {
+            self.focus.push_modal_scope(FocusViewScope::FreeGamesModal);
+            return;
+        }
+        if self.focus.active_scope() == Some(FocusViewScope::FreeGamesModal) {
+            self.focus.pop_modal_scope();
+        }
         if self.join_modal_open {
             self.focus.push_modal_scope(FocusViewScope::JoinModal);
             return;
@@ -730,6 +748,29 @@ impl CouchUi {
         }
 
         let focused = self.context().memory(|memory| memory.focused()).is_some();
+
+        // 2a. Free Open-Source Games modal (traps focus cleanly above Home/FTUE).
+        if self.view == View::Home && self.free_games_modal_open {
+            match event {
+                GamepadNavEvent::PrevTab | GamepadNavEvent::NextTab => return true,
+                GamepadNavEvent::Up | GamepadNavEvent::Left => {
+                    self.push_key(egui::Key::Tab, egui::Modifiers::SHIFT);
+                }
+                GamepadNavEvent::Down | GamepadNavEvent::Right => {
+                    self.push_key(egui::Key::Tab, egui::Modifiers::NONE);
+                }
+                GamepadNavEvent::Activate => {
+                    if !self.wants_keyboard_input() {
+                        self.push_key(egui::Key::Space, egui::Modifiers::NONE);
+                    }
+                }
+                GamepadNavEvent::Back | GamepadNavEvent::ToggleOverlay => {
+                    self.release_focus();
+                    self.pending.push(CouchCommand::CloseFreeGames);
+                }
+            }
+            return true;
+        }
 
         // 2. Frictionless Join Room modal (highest priority overlay on Home;
         //    Home/FTUE underneath is disabled so focus cannot escape).
@@ -1041,7 +1082,8 @@ impl CouchUi {
                         Key::Named(NamedKey::PageUp) => Some(GamepadNavEvent::PrevTab),
                         Key::Named(NamedKey::PageDown) => Some(GamepadNavEvent::NextTab),
                         Key::Named(NamedKey::Escape)
-                            if self.join_modal_open
+                            if self.free_games_modal_open
+                                || self.join_modal_open
                                 || self.ftue_active
                                 || self.launching
                                 || self.mod_preview_open
@@ -1195,6 +1237,7 @@ impl CouchUi {
             self.home.join_modal.last_preflight_input.clear();
         }
         self.join_modal_open = snapshot.join_modal_open;
+        self.free_games_modal_open = snapshot.homebrew.is_some_and(|hb| hb.open);
         self.mod_preview_open = snapshot.mod_profile_preview.is_some();
         self.in_room_lobby = snapshot.room.is_some();
         self.sync_home_scope();
@@ -1228,6 +1271,7 @@ impl CouchUi {
         );
         let mut ptt = false;
         let mut join_modal_layer = None;
+        let mut free_games_layer = None;
         let player = snapshot
             .profiles
             .iter()
@@ -1318,6 +1362,21 @@ impl CouchUi {
                     close_picker = !matches!(action, PickCustomAvatar | DiscardPhoto);
                     commands.push(CouchCommand::Profile(action));
                 }
+            } else if let Some(homebrew) = snapshot.homebrew.as_ref().filter(|hb| hb.open) {
+                ui.add_enabled_ui(false, |ui| draw_base(ui, &mut commands));
+                let _ = super::free_games_modal::draw(
+                    ui,
+                    snapshot,
+                    homebrew,
+                    &mut home.free_games_modal,
+                    &mut commands,
+                );
+                let layer_id = egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new(super::free_games_modal::LAYER_ID_SALT),
+                );
+                ui.ctx().memory_mut(|m| m.set_modal_layer(layer_id));
+                free_games_layer = Some(layer_id);
             } else if snapshot.join_modal_open {
                 // Disable underlying Home/FTUE layer so focus and pointer clicks
                 // cannot escape beneath the Join Room modal.
@@ -1339,6 +1398,7 @@ impl CouchUi {
             commands.push(CouchCommand::SetPushToTalk(ptt));
         }
         self.last_join_modal_layer = join_modal_layer;
+        self.last_free_games_layer = free_games_layer;
         if open_picker || close_picker || self.profile.is_some() {
             if open_picker || close_picker {
                 self.release_focus();
@@ -1348,7 +1408,16 @@ impl CouchUi {
             return finish(full_output, commands);
         }
 
-        let (zone_id, layout, bounds, layer_filter, strict_modal) = if snapshot.join_modal_open {
+        let (zone_id, layout, bounds, layer_filter, strict_modal) =
+            if self.free_games_modal_open {
+                (
+                    FocusZoneId::FREE_GAMES_MODAL,
+                    ZoneLayout::VerticalList,
+                    None,
+                    free_games_layer,
+                    true,
+                )
+            } else if snapshot.join_modal_open {
             (
                 FocusZoneId::JOIN_MODAL,
                 ZoneLayout::VerticalList,
@@ -1428,6 +1497,7 @@ impl CouchUi {
             self.release_focus();
             self.ftue_active = false;
             self.join_modal_open = false;
+            self.free_games_modal_open = false;
             self.mod_preview_open = false;
             self.in_room_lobby = false;
             self.view = View::Game;
@@ -2354,5 +2424,154 @@ mod dual_input_nav_tests {
         ] {
             assert!(!is_shell_function_key(&non_fk), "{non_fk:?}");
         }
+    }
+
+    #[test]
+    fn free_games_ftux_and_library_ui_transitions_stay_opt_in_and_trap_modal_focus() {
+        use crate::couch::model::{
+            HomebrewCatalogState, HomebrewGameItem, HomebrewInstallStatus, HomebrewShelfUi,
+        };
+
+        let find_label = |frame: &CouchFrame, text: &str| -> Option<Pos2> {
+            frame.full_output.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == text => {
+                    Some(shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+        };
+        let click = |ui: &mut CouchUi, pos: Pos2| {
+            ui.push_event(egui::Event::PointerMoved(pos));
+            ui.push_event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            ui.push_event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        };
+
+        // 1. Zero-ROM FTUX exposes "Try Free Open-Source Games" without issuing any command at startup.
+        let mut ui = CouchUi::new();
+        let ftue_snap = CouchHomeSnapshot {
+            games: &[],
+            ftue: Some(FtueState {
+                visible: true,
+                completed: false,
+                indexed_game_count: 0,
+                ..FtueState::default()
+            }),
+            homebrew: Some(HomebrewShelfUi {
+                open: false,
+                catalog: HomebrewCatalogState::Idle,
+                entries: &[],
+                busy_id: None,
+                notice: None,
+            }),
+            ..CouchHomeSnapshot::default()
+        };
+        let frame = step_home(&mut ui, &ftue_snap);
+        assert!(frame.commands.is_empty(), "startup must emit zero network commands");
+        assert!(!ui.free_games_modal_open());
+        let try_pos = find_label(&frame, "Try Free Open-Source Games")
+            .expect("zero-ROM FTUX should offer Try Free Open-Source Games");
+        click(&mut ui, try_pos);
+        assert_eq!(step_home(&mut ui, &ftue_snap).commands, [CouchCommand::OpenFreeGames]);
+
+        // 2. Open Free Games modal above FTUX: traps focus, Back closes without leaking to FTUE/Home.
+        let items = [HomebrewGameItem {
+            id: "demo-kart",
+            title: "Demo Kart",
+            author: "alice",
+            genre: "Kart Racing",
+            license: "MIT",
+            summary: Some("Curated racer."),
+            size_bytes: 1024 * 1024,
+            format: "z64",
+            status: HomebrewInstallStatus::Available,
+        }];
+        let modal_snap = CouchHomeSnapshot {
+            homebrew: Some(HomebrewShelfUi {
+                open: true,
+                catalog: HomebrewCatalogState::Ready,
+                entries: &items,
+                busy_id: None,
+                notice: None,
+            }),
+            ..ftue_snap.clone()
+        };
+        let frame = step_home(&mut ui, &modal_snap);
+        assert!(ui.free_games_modal_open());
+        assert!(ui.ui_owns_input());
+        assert_eq!(
+            ui.focus_graph().active_scope(),
+            Some(FocusViewScope::FreeGamesModal)
+        );
+        assert!(find_label(&frame, "Demo Kart").is_some());
+        assert!(find_label(&frame, "MIT").is_some());
+
+        // Gamepad NextTab stays trapped inside modal; Back emits CloseFreeGames.
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
+        assert_eq!(ui.home_tab(), HomeTab::Library);
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+        assert_eq!(
+            step_home(&mut ui, &modal_snap).commands,
+            [CouchCommand::CloseFreeGames]
+        );
+
+        // 3. Installed card inside FTUX emits CloseFreeGames + CompleteFtue + Play.
+        let installed_items = [HomebrewGameItem {
+            status: HomebrewInstallStatus::Installed {
+                shelf_game_id: "/roms/Demo Kart.z64",
+            },
+            ..items[0]
+        }];
+        let installed_snap = CouchHomeSnapshot {
+            homebrew: Some(HomebrewShelfUi {
+                open: true,
+                catalog: HomebrewCatalogState::Ready,
+                entries: &installed_items,
+                busy_id: None,
+                notice: None,
+            }),
+            ..ftue_snap
+        };
+        let frame = step_home(&mut ui, &installed_snap);
+        let play_pos = find_label(&frame, "Play").expect("installed card must show Play");
+        click(&mut ui, play_pos);
+        assert_eq!(
+            step_home(&mut ui, &installed_snap).commands,
+            [
+                CouchCommand::CloseFreeGames,
+                CouchCommand::CompleteFtue,
+                CouchCommand::Play {
+                    id: "/roms/Demo Kart.z64".into()
+                }
+            ]
+        );
+
+        // 4. Library toolbar always exposes "+ Free Games" and emits OpenFreeGames.
+        let mut lib_snap = sample_home(InputGlyphSet::KeyboardMouse);
+        lib_snap.homebrew = Some(HomebrewShelfUi {
+            open: false,
+            catalog: HomebrewCatalogState::Idle,
+            entries: &[],
+            busy_id: None,
+            notice: None,
+        });
+        let frame = step_home(&mut ui, &lib_snap);
+        assert!(!ui.free_games_modal_open());
+        let btn_pos = find_label(&frame, "+ Free Games")
+            .expect("Library toolbar must expose + Free Games");
+        click(&mut ui, btn_pos);
+        assert_eq!(
+            step_home(&mut ui, &lib_snap).commands,
+            [CouchCommand::OpenFreeGames]
+        );
     }
 }

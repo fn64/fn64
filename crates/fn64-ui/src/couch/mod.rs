@@ -19,6 +19,7 @@ mod cover;
 mod drawer;
 pub mod enhancements_panel;
 pub mod focus;
+pub mod free_games_modal;
 pub mod ftue;
 pub mod glyphs;
 mod home;
@@ -44,8 +45,10 @@ pub use model::{
     AccessoriesState, BuildCenterUi, BuildQueueRow, BuildTrialUi, ChatLine, ControllerFamily,
     ControllerPreset, ControllerStudioState, ControlsState, CouchCommand, CouchGame,
     CouchHomeSnapshot, CouchPort, DrawerTab, EngineMode, EnhancementsState, ExportStatus,
-    FastForwardHotkey, FeatureAvailability, FtueState, GameAspect, GameAudio, GameAudioChange, GameSnapshot, HdCoverageStats,
-    HomeTab, HudUpscaleMode, InputGlyphSet, InternalResolution, InvitePreflightUi,
+    FastForwardHotkey, FeatureAvailability, FtueState, GameAspect, GameAudio, GameAudioChange,
+    GameSnapshot, HdCoverageStats, HomeTab, HomebrewCatalogState, HomebrewGameItem,
+    HomebrewInstallStatus, HomebrewShelfUi, HudUpscaleMode, InputGlyphSet, InternalResolution,
+    InvitePreflightUi,
     LatencyPresetChoice, LatencyState, LaunchCard, LaunchRoute, LaunchStage, LinkQuality,
     LivePadPreview, LiveStats, LocalTextures, MemberGame, ModProfilePackageUi, ModProfilePreviewUi,
     MouseRouteMode, NativeStatus, OpenRoomItem, P1AccessoryChoice, PakBackupItem,

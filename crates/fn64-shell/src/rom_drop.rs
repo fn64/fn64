@@ -19,6 +19,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,7 +30,8 @@ use fn64_net::room::{
 use fn64_ui::couch::profile_picker::ProfilePickerAction;
 use fn64_ui::couch::{
     BuildCenterUi, BuildQueueRow, BuildTrialUi, ControllerFamily, CouchCommand, CouchGame,
-    CouchHomeSnapshot, CouchPort, CouchUi, FtueState, HomeTab, InvitePreflightUi, LivePadPreview,
+    CouchHomeSnapshot, CouchPort, CouchUi, FtueState, HomeTab, HomebrewCatalogState,
+    HomebrewGameItem, HomebrewInstallStatus, HomebrewShelfUi, InvitePreflightUi, LivePadPreview,
     ModProfilePackageUi, ModProfilePreviewUi, PortOccupant, PreflightCheckRow,
     PreflightCheckStatus, ThumbnailImage,
 };
@@ -48,6 +50,7 @@ use crate::cli::{ConfigLocation, Knobs};
 use crate::display_title::title_from_path;
 use crate::game_identity::LocalCoverImage;
 use crate::gamepad::Gamepads;
+use crate::homebrew::{self, HomebrewEntry, InstalledHomebrew};
 use crate::input_map::InputConfig;
 use crate::present::Presenter;
 use crate::profile_paths::ProfilePaths;
@@ -449,6 +452,22 @@ enum PreflightUiState {
     },
 }
 
+enum HomebrewCatalogStatus {
+    Idle,
+    Loading,
+    Ready(Vec<HomebrewEntry>),
+    Error(String),
+}
+
+struct ActiveHomebrewDownload {
+    seq: u64,
+    id: String,
+    received_bytes: u64,
+    total_bytes: u64,
+    verifying: bool,
+    cancel: Arc<AtomicBool>,
+}
+
 enum Wake {
     Vetted(Result<VettedRom, String>),
     /// The file/folder dialog closed; `None` is a cancel.
@@ -502,6 +521,25 @@ enum Wake {
     /// An OS `fn64://room/...` deep-link arrived (e.g. macOS GURL AppleEvent).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     DeepLink(String),
+    /// Opt-in Free Open-Source Games catalog load completed off-thread.
+    HomebrewCatalogLoaded {
+        seq: u64,
+        result: Result<Vec<HomebrewEntry>, String>,
+    },
+    /// Streaming download / verification progress for one free open-source game.
+    HomebrewDownloadProgress {
+        seq: u64,
+        id: String,
+        received: u64,
+        total: u64,
+        verifying: bool,
+    },
+    /// Verified free open-source game install completed off-thread.
+    HomebrewInstalled {
+        seq: u64,
+        id: String,
+        result: Result<InstalledHomebrew, String>,
+    },
 }
 
 const LEAVE_THE_ROOM: &str = "Leave the room to play on your own.";
@@ -663,6 +701,16 @@ struct RomDropApp {
     ftue_completed: bool,
     auto_save_on_exit: bool,
     join_modal_open: bool,
+    homebrew_open: bool,
+    homebrew_catalog_url: String,
+    homebrew_catalog: HomebrewCatalogStatus,
+    homebrew_catalog_seq: u64,
+    homebrew_catalog_cancel: Option<Arc<AtomicBool>>,
+    homebrew_download: Option<ActiveHomebrewDownload>,
+    homebrew_download_seq: u64,
+    homebrew_errors: HashMap<String, String>,
+    homebrew_notice: Option<String>,
+    pending_select_sha: Option<String>,
     lobby_seq: u64,
     open_rooms: Vec<PublicLobbyEntry>,
     open_rooms_status: Option<String>,
@@ -900,6 +948,7 @@ impl RomDropApp {
         self.last_index_signature = crate::rom_shelf::shallow_folder_signature(&self.paths);
         self.shelf = crate::rom_shelf::discover(&self.paths);
         self.shelf_ids = shelf_ids(&self.shelf);
+        self.select_pending_installed_game();
         self.refresh_continue_playing();
         self.native.shelve(crate::rom_shelf::build_candidates(&self.paths));
         self.native.recheck_ready_soon();
@@ -945,6 +994,7 @@ impl RomDropApp {
             self.refresh_open_rooms();
         }
         self.shelf_ids = shelf_ids(&self.shelf);
+        self.select_pending_installed_game();
         self.covers = snapshot.covers;
         self.scan_art();
         self.refresh_continue_playing();
@@ -1002,6 +1052,140 @@ impl RomDropApp {
         self.preflight_seq = self.preflight_seq.wrapping_add(1);
         self.invite_preflight = None;
         self.pending_custom_relay_confirmation = None;
+    }
+
+    fn select_pending_installed_game(&mut self) {
+        let Some(target_sha) = self.pending_select_sha.as_deref() else {
+            return;
+        };
+        if let Some((id, _)) = self
+            .shelf_ids
+            .iter()
+            .zip(&self.shelf)
+            .find(|(_, rom)| rom.available && rom.canonical_sha256.as_deref() == Some(target_sha))
+        {
+            if self.couch.select_game(id) {
+                self.pending_select_sha = None;
+            }
+        }
+    }
+
+    fn open_free_games(&mut self) {
+        self.homebrew_open = true;
+        self.homebrew_notice = None;
+        if matches!(
+            self.homebrew_catalog,
+            HomebrewCatalogStatus::Idle | HomebrewCatalogStatus::Error(_)
+        ) {
+            self.refresh_free_games();
+        }
+    }
+
+    fn close_free_games(&mut self) {
+        self.homebrew_open = false;
+    }
+
+    fn refresh_free_games(&mut self) {
+        if let Some(cancel) = self.homebrew_catalog_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.homebrew_catalog_seq = self.homebrew_catalog_seq.wrapping_add(1);
+        let seq = self.homebrew_catalog_seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.homebrew_catalog_cancel = Some(Arc::clone(&cancel));
+        self.homebrew_catalog = HomebrewCatalogStatus::Loading;
+        self.homebrew_notice = None;
+        let url = self.homebrew_catalog_url.clone();
+        self.spawn("fn64-homebrew-catalog", move || {
+            let result = homebrew::fetch_catalog(
+                &url,
+                homebrew::production_catalog_policy(),
+                homebrew::production_download_policy(),
+                cancel,
+            )
+            .map_err(|err| format!("Cannot load free games catalog: {err}"));
+            Wake::HomebrewCatalogLoaded { seq, result }
+        });
+    }
+
+    fn install_free_game(&mut self, id: String) {
+        if self.homebrew_download.is_some() {
+            return;
+        }
+        let entry = match &self.homebrew_catalog {
+            HomebrewCatalogStatus::Ready(entries) => {
+                entries.iter().find(|item| item.id == id).cloned()
+            }
+            _ => None,
+        };
+        let Some(entry) = entry else {
+            return;
+        };
+        self.homebrew_errors.remove(&id);
+        self.homebrew_notice = None;
+        self.homebrew_download_seq = self.homebrew_download_seq.wrapping_add(1);
+        let seq = self.homebrew_download_seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let total_bytes = entry.bytes;
+        self.homebrew_download = Some(ActiveHomebrewDownload {
+            seq,
+            id: id.clone(),
+            received_bytes: 0,
+            total_bytes,
+            verifying: false,
+            cancel: Arc::clone(&cancel),
+        });
+        let roms_dir = self.paths.roms_dir().to_path_buf();
+        let proxy_progress = self.proxy.clone();
+        let proxy_verify = self.proxy.clone();
+        let id_progress = id.clone();
+        let id_verify = id.clone();
+        self.spawn("fn64-homebrew-install", move || {
+            let mut last_reported = 0u64;
+            let result = homebrew::install_entry(
+                &entry,
+                &roms_dir,
+                homebrew::production_download_policy(),
+                cancel,
+                move |received, total| {
+                    if received >= total || received.saturating_sub(last_reported) >= 64 * 1024 {
+                        last_reported = received;
+                        let _ = proxy_progress.send_event(Wake::HomebrewDownloadProgress {
+                            seq,
+                            id: id_progress.clone(),
+                            received,
+                            total,
+                            verifying: false,
+                        });
+                    }
+                },
+                move || {
+                    let _ = proxy_verify.send_event(Wake::HomebrewDownloadProgress {
+                        seq,
+                        id: id_verify.clone(),
+                        received: total_bytes,
+                        total: total_bytes,
+                        verifying: true,
+                    });
+                },
+            )
+            .map_err(|err| err.to_string());
+            Wake::HomebrewInstalled { seq, id, result }
+        });
+    }
+
+    fn cancel_free_game(&mut self) {
+        if let Some(active) = self.homebrew_download.take() {
+            active.cancel.store(true, Ordering::Relaxed);
+            self.homebrew_download_seq = self.homebrew_download_seq.wrapping_add(1);
+            self.homebrew_notice = Some("Download cancelled.".to_owned());
+            return;
+        }
+        if let Some(cancel) = self.homebrew_catalog_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+            self.homebrew_catalog_seq = self.homebrew_catalog_seq.wrapping_add(1);
+            self.homebrew_catalog = HomebrewCatalogStatus::Idle;
+        }
     }
 
     fn run_invite_preflight(&mut self, raw_code: String) {
@@ -1447,6 +1631,11 @@ impl RomDropApp {
                 self.refresh_open_rooms();
             }
             CouchCommand::CloseJoinModal => self.close_join_modal(),
+            CouchCommand::OpenFreeGames => self.open_free_games(),
+            CouchCommand::CloseFreeGames => self.close_free_games(),
+            CouchCommand::RefreshFreeGames => self.refresh_free_games(),
+            CouchCommand::InstallFreeGame { id } => self.install_free_game(id),
+            CouchCommand::CancelFreeGame => self.cancel_free_game(),
             CouchCommand::ConfirmCustomRelay(host) => {
                 let normalized = host.trim().to_ascii_lowercase();
                 if !normalized.is_empty() {
@@ -1936,6 +2125,74 @@ impl RomDropApp {
             glyph_set,
         });
         let open_rooms: Vec<_> = self.open_rooms.iter().map(PublicLobbyEntry::item).collect();
+        let homebrew_items: Vec<HomebrewGameItem<'_>> = match &self.homebrew_catalog {
+            HomebrewCatalogStatus::Ready(entries) => entries
+                .iter()
+                .map(|entry| {
+                    let expected_sha = entry.expected_rom_sha256();
+                    let installed_id = self
+                        .shelf_ids
+                        .iter()
+                        .zip(&self.shelf)
+                        .find(|(_, rom)| {
+                            rom.available && rom.canonical_sha256.as_deref() == Some(expected_sha)
+                        })
+                        .map(|(id, _)| id.as_str());
+                    let status = if let Some(shelf_game_id) = installed_id {
+                        HomebrewInstallStatus::Installed { shelf_game_id }
+                    } else if let Some(dl) = self
+                        .homebrew_download
+                        .as_ref()
+                        .filter(|dl| dl.id == entry.id)
+                    {
+                        if dl.verifying {
+                            HomebrewInstallStatus::Verifying
+                        } else {
+                            HomebrewInstallStatus::Downloading {
+                                received_bytes: dl.received_bytes,
+                                total_bytes: dl.total_bytes,
+                            }
+                        }
+                    } else if let Some(reason) = self.homebrew_errors.get(&entry.id) {
+                        HomebrewInstallStatus::Failed {
+                            reason: reason.as_str(),
+                        }
+                    } else {
+                        HomebrewInstallStatus::Available
+                    };
+                    HomebrewGameItem {
+                        id: &entry.id,
+                        title: &entry.title,
+                        author: &entry.author,
+                        genre: &entry.genre,
+                        license: &entry.license,
+                        summary: entry.summary.as_deref(),
+                        size_bytes: entry.bytes,
+                        format: entry.format.as_str(),
+                        status,
+                    }
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let homebrew_catalog_state = match &self.homebrew_catalog {
+            HomebrewCatalogStatus::Idle => HomebrewCatalogState::Idle,
+            HomebrewCatalogStatus::Loading => HomebrewCatalogState::Loading,
+            HomebrewCatalogStatus::Ready(_) => HomebrewCatalogState::Ready,
+            HomebrewCatalogStatus::Error(message) => HomebrewCatalogState::Error {
+                message: message.as_str(),
+            },
+        };
+        let homebrew_ui = Some(HomebrewShelfUi {
+            open: self.homebrew_open,
+            catalog: homebrew_catalog_state,
+            entries: &homebrew_items,
+            busy_id: self
+                .homebrew_download
+                .as_ref()
+                .map(|dl| dl.id.as_str()),
+            notice: self.homebrew_notice.as_deref(),
+        });
         let photos: Vec<_> = self
             .photos
             .iter()
@@ -1955,6 +2212,7 @@ impl RomDropApp {
             continue_game_id: self.continue_game_id.as_deref(),
             ftue,
             join_modal_open: self.join_modal_open,
+            homebrew: homebrew_ui,
             custom_relay_confirmation: self.pending_custom_relay_confirmation.as_deref(),
             glyph_set,
             automatic_native: automatic,
@@ -2004,6 +2262,7 @@ impl RomDropApp {
             );
             return;
         }
+        self.select_pending_installed_game();
         let mut drops = Vec::new();
         for command in frame.commands {
             match command {
@@ -2115,6 +2374,64 @@ impl ApplicationHandler<Wake> for RomDropApp {
             Wake::DeepLink(url) => {
                 self.handle_room_deep_link(url);
                 self.request_redraw();
+            }
+            Wake::HomebrewCatalogLoaded { seq, result } => {
+                if seq == self.homebrew_catalog_seq {
+                    self.homebrew_catalog_cancel = None;
+                    self.homebrew_catalog = match result {
+                        Ok(entries) => HomebrewCatalogStatus::Ready(entries),
+                        Err(error) => HomebrewCatalogStatus::Error(error),
+                    };
+                    self.request_redraw();
+                }
+            }
+            Wake::HomebrewDownloadProgress {
+                seq,
+                id,
+                received,
+                total,
+                verifying,
+            } => {
+                if let Some(active) = self
+                    .homebrew_download
+                    .as_mut()
+                    .filter(|dl| dl.seq == seq && dl.id == id)
+                {
+                    active.received_bytes = received;
+                    active.total_bytes = total;
+                    active.verifying = verifying;
+                    self.request_redraw();
+                }
+            }
+            Wake::HomebrewInstalled { seq, id, result } => {
+                if seq == self.homebrew_download_seq {
+                    self.homebrew_download = None;
+                    match result {
+                        Ok(installed) => {
+                            if let Err(err) = crate::rom_shelf::record_indexed_rom(
+                                &self.paths,
+                                &installed.path,
+                                &installed.rom_sha256,
+                            ) {
+                                eprintln!(
+                                    "[fn64-shell] cannot pre-index installed free game {}: {err}",
+                                    installed.path.display()
+                                );
+                            }
+                            self.homebrew_errors.remove(&id);
+                            self.pending_select_sha = Some(installed.rom_sha256.clone());
+                            self.homebrew_notice =
+                                Some(format!("Installed {}. Ready to play.", installed.title));
+                            self.status =
+                                Some(format!("Installed {} to your library.", installed.title));
+                            self.refresh_shelf();
+                        }
+                        Err(error) => {
+                            self.homebrew_errors.insert(id, error);
+                        }
+                    }
+                    self.request_redraw();
+                }
             }
             Wake::OpenRooms { seq, result } => {
                 if seq == self.lobby_seq {
@@ -2379,8 +2696,13 @@ impl ApplicationHandler<Wake> for RomDropApp {
                         ..
                     }
                 );
-                // Escape closes an open Join Modal first; otherwise one stray key
+                // Escape closes an open modal first; otherwise one stray key
                 // must not end an active online room.
+                if escape && !consumed && self.homebrew_open {
+                    self.close_free_games();
+                    self.request_redraw();
+                    return;
+                }
                 if escape && !consumed && self.join_modal_open {
                     self.close_join_modal();
                     self.request_redraw();
@@ -3019,6 +3341,16 @@ pub fn run(
         ftue_completed: onboarding.ftue_completed,
         auto_save_on_exit: onboarding.auto_save_on_exit,
         join_modal_open: false,
+        homebrew_open: false,
+        homebrew_catalog_url: homebrew::DEFAULT_CATALOG_URL.to_owned(),
+        homebrew_catalog: HomebrewCatalogStatus::Idle,
+        homebrew_catalog_seq: 0,
+        homebrew_catalog_cancel: None,
+        homebrew_download: None,
+        homebrew_download_seq: 0,
+        homebrew_errors: HashMap::new(),
+        homebrew_notice: None,
+        pending_select_sha: None,
         lobby_seq: 0,
         open_rooms: Vec::new(),
         open_rooms_status: None,
@@ -3074,7 +3406,8 @@ pub fn run(
     if let Err(error) = event_loop.run_app(&mut app) {
         app.outcome = Some(Outcome::Failed(format!("event loop error: {error}")));
     }
-    // Cooperatively cancel any in-flight library scan before closing.
+    // Cooperatively cancel any in-flight library scan or free-game transfer before closing.
+    app.cancel_free_game();
     app.indexer.cancel();
     // Leaves the room and stops a running match; `process::exit` would not.
     app.room = None;

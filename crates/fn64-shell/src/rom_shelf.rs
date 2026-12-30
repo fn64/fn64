@@ -780,6 +780,31 @@ pub fn add(paths: &ProfilePaths, dropped: &[PathBuf]) -> std::io::Result<()> {
     save_list(&file, &added)
 }
 
+/// Record a newly installed and already-verified ROM (`.z64` or `.zip`) in
+/// `library-index.json` so it appears on the shelf immediately without waiting
+/// for a second full hash pass.
+pub fn record_indexed_rom(
+    paths: &ProfilePaths,
+    rom_path: &Path,
+    canonical_sha256: &str,
+) -> std::io::Result<()> {
+    let abs = std::path::absolute(rom_path)?;
+    let Some(stamp) = file_stamp(&abs) else {
+        return Ok(());
+    };
+    with_index_lock(paths, || {
+        let mut index = load_index(paths);
+        index.entries.insert(
+            abs,
+            IndexedFile {
+                sha256: canonical_sha256.to_owned(),
+                stamp,
+            },
+        );
+        save_index(paths, &index)
+    })
+}
+
 /// The ROMs at `path`: itself, or those in the folder and its immediate
 /// subfolders.
 pub fn roms_at(path: &Path) -> Vec<PathBuf> {

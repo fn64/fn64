@@ -1,0 +1,1070 @@
+//! Curated Free Open-Source Games catalog fetch, streaming SHA-256 verification,
+//! and atomic no-clobber install into the shared ROMs folder (`#1280`).
+//!
+//! Security & privacy invariants:
+//! - Zero network requests at startup; only runs on explicit user action.
+//! - HTTPS-only catalog fetch (`https://fn64.app/homebrew/index.json`) with no
+//!   redirects in production.
+//! - HTTPS-only pinned download URLs with strict host allowlist checked on the
+//!   initial URL and every redirect hop, hard 64 MiB ceiling, and streaming
+//!   SHA-256 verification into a hidden temp file in `roms_dir` before atomic
+//!   move (zero partial writes on hash mismatch, size limit, or cancel).
+//! - Supports direct `.z64` and single-game `.zip` (validated via
+//!   `fn64_rom_intake::fingerprint_rom_file`).
+
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use fn64_net::{
+    https_get_stream_with_policy, https_get_with_policy, validate_url_with_policy, HttpGetError,
+    HttpPolicy,
+};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tempfile::NamedTempFile;
+
+pub const DEFAULT_CATALOG_URL: &str = "https://fn64.app/homebrew/index.json";
+pub const MAX_CATALOG_BYTES: usize = 64 * 1024;
+pub const MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_CATALOG_ENTRIES: usize = 32;
+pub const CATALOG_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(90);
+
+pub const CATALOG_ALLOWED_HOSTS: &[&str] = &["fn64.app"];
+pub const DOWNLOAD_ALLOWED_HOSTS: &[&str] = &[
+    "github.com",
+    "raw.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
+];
+
+pub const fn production_catalog_policy() -> HttpPolicy<'static> {
+    HttpPolicy {
+        allowed_hosts: CATALOG_ALLOWED_HOSTS,
+        max_redirects: 0,
+        allow_loopback_http: false,
+        require_standard_https_port: true,
+    }
+}
+
+pub const fn production_download_policy() -> HttpPolicy<'static> {
+    HttpPolicy {
+        allowed_hosts: DOWNLOAD_ALLOWED_HOSTS,
+        max_redirects: 3,
+        allow_loopback_http: false,
+        require_standard_https_port: true,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HomebrewFormat {
+    Z64,
+    Zip,
+}
+
+impl HomebrewFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Z64 => "z64",
+            Self::Zip => "zip",
+        }
+    }
+
+    pub const fn extension(self) -> &'static str {
+        self.as_str()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCatalog {
+    version: u32,
+    entries: Vec<HomebrewEntry>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HomebrewEntry {
+    pub id: String,
+    pub title: String,
+    pub author: String,
+    pub genre: String,
+    #[serde(default)]
+    pub summary: Option<String>,
+    pub license: String,
+    pub license_url: String,
+    pub source_url: String,
+    pub url: String,
+    pub bytes: u64,
+    /// Exact lowercase 64-char SHA-256 of the downloaded wire bytes (`.z64` or `.zip`).
+    pub sha256: String,
+    /// Exact lowercase 64-char SHA-256 of the normalized inner `.z64` ROM.
+    /// Defaults to `sha256` when omitted on direct `.z64` entries.
+    #[serde(default)]
+    pub rom_sha256: Option<String>,
+    pub format: HomebrewFormat,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl HomebrewEntry {
+    pub fn expected_rom_sha256(&self) -> &str {
+        self.rom_sha256.as_deref().unwrap_or(&self.sha256)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledHomebrew {
+    pub id: String,
+    pub title: String,
+    pub path: PathBuf,
+    pub rom_sha256: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum HomebrewError {
+    #[error("network request failed: {0}")]
+    Http(#[from] HttpGetError),
+    #[error("catalog JSON is invalid: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("catalog validation failed: {0}")]
+    InvalidCatalog(String),
+    #[error("download size {actual} bytes does not match expected {expected} bytes")]
+    LengthMismatch { expected: u64, actual: u64 },
+    #[error("SHA-256 verification failed (expected {expected}, got {actual})")]
+    DigestMismatch { expected: String, actual: String },
+    #[error("ROM content SHA-256 mismatch (expected {expected}, got {actual})")]
+    RomDigestMismatch { expected: String, actual: String },
+    #[error("ROM validation failed: {0}")]
+    Intake(#[from] fn64_rom_intake::RomIntakeError),
+    #[error("download cancelled")]
+    Cancelled,
+    #[error("filesystem error: {0}")]
+    Io(#[from] io::Error),
+}
+
+fn is_valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 48
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !id.starts_with('-')
+        && !id.ends_with('-')
+}
+
+fn is_clean_text(text: &str, max_len: usize) -> bool {
+    let trimmed = text.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= max_len
+        && trimmed
+            .bytes()
+            .all(|b| (0x20..=0x7E).contains(&b))
+}
+
+fn is_valid_spdx(license: &str) -> bool {
+    !license.is_empty()
+        && license.len() <= 48
+        && license
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'+'))
+}
+
+fn is_lowercase_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Parse and strictly validate a `version: 1` homebrew catalog JSON payload.
+pub fn parse_catalog(
+    raw_bytes: &[u8],
+    download_policy: HttpPolicy<'_>,
+) -> Result<Vec<HomebrewEntry>, HomebrewError> {
+    if raw_bytes.len() > MAX_CATALOG_BYTES {
+        return Err(HomebrewError::Http(HttpGetError::TooLarge(
+            MAX_CATALOG_BYTES,
+        )));
+    }
+    let catalog: RawCatalog = serde_json::from_slice(raw_bytes)?;
+    if catalog.version != 1 {
+        return Err(HomebrewError::InvalidCatalog(format!(
+            "unsupported catalog version {}",
+            catalog.version
+        )));
+    }
+    if catalog.entries.len() > MAX_CATALOG_ENTRIES {
+        return Err(HomebrewError::InvalidCatalog(format!(
+            "catalog has {} entries (max {})",
+            catalog.entries.len(),
+            MAX_CATALOG_ENTRIES
+        )));
+    }
+    let metadata_url_policy = HttpPolicy {
+        allowed_hosts: &[],
+        max_redirects: 0,
+        allow_loopback_http: download_policy.allow_loopback_http,
+        require_standard_https_port: download_policy.require_standard_https_port,
+    };
+    let mut seen_ids = HashSet::new();
+    let mut seen_wire_hashes = HashSet::new();
+    let mut seen_rom_hashes = HashSet::new();
+    let mut enabled = Vec::new();
+
+    for entry in catalog.entries {
+        if !is_valid_id(&entry.id) {
+            return Err(HomebrewError::InvalidCatalog(format!(
+                "invalid game id {:?}",
+                entry.id
+            )));
+        }
+        if !seen_ids.insert(entry.id.clone()) {
+            return Err(HomebrewError::InvalidCatalog(format!(
+                "duplicate game id {}",
+                entry.id
+            )));
+        }
+        if !is_clean_text(&entry.title, 80)
+            || !is_clean_text(&entry.author, 80)
+            || !is_clean_text(&entry.genre, 48)
+            || entry
+                .summary
+                .as_deref()
+                .is_some_and(|s| !is_clean_text(s, 160))
+        {
+            return Err(HomebrewError::InvalidCatalog(format!(
+                "invalid metadata text for {}",
+                entry.id
+            )));
+        }
+        if !is_valid_spdx(&entry.license) {
+            return Err(HomebrewError::InvalidCatalog(format!(
+                "invalid SPDX license for {}",
+                entry.id
+            )));
+        }
+        validate_url_with_policy(&entry.license_url, metadata_url_policy)?;
+        validate_url_with_policy(&entry.source_url, metadata_url_policy)?;
+        validate_url_with_policy(&entry.url, download_policy)?;
+        if entry.bytes < 64 || entry.bytes > MAX_DOWNLOAD_BYTES as u64 {
+            return Err(HomebrewError::InvalidCatalog(format!(
+                "invalid byte size {} for {}",
+                entry.bytes, entry.id
+            )));
+        }
+        if entry.format == HomebrewFormat::Z64 && entry.bytes % 4 != 0 {
+            return Err(HomebrewError::InvalidCatalog(format!(
+                "z64 size {} is not 4-byte aligned for {}",
+                entry.bytes, entry.id
+            )));
+        }
+        if !is_lowercase_sha256(&entry.sha256) {
+            return Err(HomebrewError::InvalidCatalog(format!(
+                "invalid sha256 for {}",
+                entry.id
+            )));
+        }
+        if let Some(rom_sha) = &entry.rom_sha256 {
+            if !is_lowercase_sha256(rom_sha) {
+                return Err(HomebrewError::InvalidCatalog(format!(
+                    "invalid rom_sha256 for {}",
+                    entry.id
+                )));
+            }
+            if entry.format == HomebrewFormat::Z64 && rom_sha != &entry.sha256 {
+                return Err(HomebrewError::InvalidCatalog(format!(
+                    "z64 rom_sha256 must match sha256 for {}",
+                    entry.id
+                )));
+            }
+        }
+        if !seen_wire_hashes.insert(entry.sha256.clone())
+            || !seen_rom_hashes.insert(entry.expected_rom_sha256().to_owned())
+        {
+            return Err(HomebrewError::InvalidCatalog(format!(
+                "duplicate digest for {}",
+                entry.id
+            )));
+        }
+        if entry.enabled {
+            enabled.push(entry);
+        }
+    }
+    Ok(enabled)
+}
+
+/// Fetch and validate the curated homebrew catalog on explicit user request.
+pub fn fetch_catalog(
+    catalog_url: &str,
+    catalog_policy: HttpPolicy<'_>,
+    download_policy: HttpPolicy<'_>,
+    cancel: Arc<AtomicBool>,
+) -> Result<Vec<HomebrewEntry>, HomebrewError> {
+    let raw = https_get_with_policy(
+        catalog_url,
+        MAX_CATALOG_BYTES,
+        CATALOG_TIMEOUT,
+        catalog_policy,
+        cancel,
+    )
+    .map_err(|err| match err {
+        HttpGetError::Cancelled => HomebrewError::Cancelled,
+        other => HomebrewError::Http(other),
+    })?;
+    parse_catalog(&raw, download_policy)
+}
+
+/// Derive a safe local filename inside `roms_dir` from catalog metadata only
+/// (never from the remote URL path).
+pub fn safe_install_filename(entry: &HomebrewEntry) -> String {
+    let mut stem = String::with_capacity(entry.title.len());
+    let mut last_space = true;
+    for ch in entry.title.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            stem.push(ch);
+            last_space = false;
+        } else if ch == ' ' && !last_space {
+            stem.push(' ');
+            last_space = true;
+        }
+    }
+    let stem = stem.trim().trim_matches('-');
+    let base = if stem.is_empty() {
+        entry.id.as_str()
+    } else {
+        stem
+    };
+    format!("{base}.{}", entry.format.extension())
+}
+
+fn disambiguated_filename(entry: &HomebrewEntry) -> String {
+    let base = safe_install_filename(entry);
+    let ext = entry.format.extension();
+    let stem = base
+        .strip_suffix(&format!(".{ext}"))
+        .unwrap_or(entry.id.as_str());
+    format!("{stem}-{}.{ext}", &entry.sha256[..8])
+}
+
+fn existing_matches(path: &Path, expected_rom_sha256: &str) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    fn64_rom_intake::fingerprint_rom_file(path, || false)
+        .ok()
+        .flatten()
+        .is_some_and(|fp| fp.sha256 == expected_rom_sha256)
+}
+
+/// Download `entry` over HTTPS, verify exact length and streaming SHA-256 into
+/// a temporary file in `roms_dir`, validate `.z64`/`.zip` ROM integrity, and
+/// atomically move it into `roms_dir` (zero partial files on any failure or cancel).
+pub fn install_entry<P, V>(
+    entry: &HomebrewEntry,
+    roms_dir: &Path,
+    download_policy: HttpPolicy<'_>,
+    cancel: Arc<AtomicBool>,
+    on_progress: P,
+    mut on_verifying: V,
+) -> Result<InstalledHomebrew, HomebrewError>
+where
+    P: FnMut(u64, u64) + Send + 'static,
+    V: FnMut(),
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Err(HomebrewError::Cancelled);
+    }
+    validate_url_with_policy(&entry.url, download_policy)?;
+    if entry.bytes < 64 || entry.bytes > MAX_DOWNLOAD_BYTES as u64 {
+        return Err(HomebrewError::InvalidCatalog(format!(
+            "download size {} outside allowed bounds",
+            entry.bytes
+        )));
+    }
+    let expected_rom_sha = entry.expected_rom_sha256();
+    let dest = roms_dir.join(safe_install_filename(entry));
+    if existing_matches(&dest, expected_rom_sha) {
+        return Ok(InstalledHomebrew {
+            id: entry.id.clone(),
+            title: entry.title.clone(),
+            path: std::path::absolute(&dest).unwrap_or(dest),
+            rom_sha256: expected_rom_sha.to_owned(),
+            bytes: entry.bytes,
+        });
+    }
+
+    fs::create_dir_all(roms_dir)?;
+
+    struct StreamSink<P> {
+        roms_dir: PathBuf,
+        temp: Option<NamedTempFile>,
+        hasher: Sha256,
+        received: u64,
+        total_hint: u64,
+        on_progress: P,
+    }
+
+    let sink = Arc::new(Mutex::new(StreamSink {
+        roms_dir: roms_dir.to_path_buf(),
+        temp: None,
+        hasher: Sha256::new(),
+        received: 0,
+        total_hint: entry.bytes,
+        on_progress,
+    }));
+    let sink_writer = Arc::clone(&sink);
+    let max_bytes = (entry.bytes as usize).min(MAX_DOWNLOAD_BYTES);
+
+    let stream_res = https_get_stream_with_policy(
+        &entry.url,
+        max_bytes,
+        DOWNLOAD_TIMEOUT,
+        download_policy,
+        Arc::clone(&cancel),
+        move |chunk, content_len| {
+            let mut guard = sink_writer.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.temp.is_none() {
+                guard.temp = Some(NamedTempFile::new_in(&guard.roms_dir)?);
+            }
+            let file = guard
+                .temp
+                .as_mut()
+                .ok_or_else(|| io::Error::other("staging file closed"))?;
+            file.write_all(chunk)?;
+            guard.hasher.update(chunk);
+            guard.received = guard.received.saturating_add(chunk.len() as u64);
+            let total = content_len
+                .map(|len| len as u64)
+                .unwrap_or(guard.total_hint)
+                .max(guard.received);
+            let received = guard.received;
+            (guard.on_progress)(received, total);
+            Ok(())
+        },
+    );
+
+    if let Err(err) = stream_res {
+        // Close the race where the HTTP worker thread returns `Finished(Err)`
+        // before unwinding `on_chunk`: synchronously unlink any staging file
+        // before returning so callers immediately observe zero partial files.
+        let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+        drop(guard.temp.take());
+        return Err(match err {
+            HttpGetError::Cancelled => HomebrewError::Cancelled,
+            other => HomebrewError::Http(other),
+        });
+    }
+    if cancel.load(Ordering::Relaxed) {
+        let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+        drop(guard.temp.take());
+        return Err(HomebrewError::Cancelled);
+    }
+
+    let (temp, received, wire_digest) = {
+        let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(temp) = guard.temp.take() else {
+            return Err(HomebrewError::LengthMismatch {
+                expected: entry.bytes,
+                actual: guard.received,
+            });
+        };
+        let digest = fn64_net::hex(&guard.hasher.clone().finalize());
+        (temp, guard.received, digest)
+    };
+
+    if received != entry.bytes {
+        return Err(HomebrewError::LengthMismatch {
+            expected: entry.bytes,
+            actual: received,
+        });
+    }
+    if wire_digest != entry.sha256 {
+        return Err(HomebrewError::DigestMismatch {
+            expected: entry.sha256.clone(),
+            actual: wire_digest,
+        });
+    }
+
+    on_verifying();
+    temp.as_file().sync_all()?;
+
+    let cancel_for_intake = Arc::clone(&cancel);
+    let fingerprint = fn64_rom_intake::fingerprint_rom_file(temp.path(), move || {
+        cancel_for_intake.load(Ordering::Relaxed)
+    })?;
+    let Some(fingerprint) = fingerprint else {
+        return Err(HomebrewError::Cancelled);
+    };
+    if fingerprint.sha256 != expected_rom_sha {
+        return Err(HomebrewError::RomDigestMismatch {
+            expected: expected_rom_sha.to_owned(),
+            actual: fingerprint.sha256,
+        });
+    }
+
+    let final_path = match temp.persist_noclobber(&dest) {
+        Ok(_) => dest,
+        Err(persist_err) if persist_err.error.kind() == io::ErrorKind::AlreadyExists => {
+            if existing_matches(&dest, expected_rom_sha) {
+                dest
+            } else {
+                let alt = roms_dir.join(disambiguated_filename(entry));
+                if existing_matches(&alt, expected_rom_sha) {
+                    alt
+                } else {
+                    persist_err
+                        .file
+                        .persist_noclobber(&alt)
+                        .map_err(|e| HomebrewError::Io(e.error))?;
+                    alt
+                }
+            }
+        }
+        Err(persist_err) => return Err(HomebrewError::Io(persist_err.error)),
+    };
+
+    Ok(InstalledHomebrew {
+        id: entry.id.clone(),
+        title: entry.title.clone(),
+        path: std::path::absolute(&final_path).unwrap_or(final_path),
+        rom_sha256: fingerprint.sha256,
+        bytes: entry.bytes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+
+    fn synthetic_z64(seed: u8, size: usize) -> Vec<u8> {
+        let mut rom = vec![seed; size.max(4096)];
+        rom[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        rom[0x20..0x34].fill(b' ');
+        rom[0x20..0x29].copy_from_slice(b"HOMEBREW ");
+        rom
+    }
+
+    fn synthetic_stored_zip(member_name: &str, payload: &[u8]) -> Vec<u8> {
+        let crc = fn64_rom_intake::zip_crc32(payload);
+        let name = member_name.as_bytes();
+        let mut out = Vec::new();
+        // Local file header.
+        out.extend_from_slice(&0x04034b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // Stored
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name);
+        out.extend_from_slice(payload);
+
+        let cd_offset = out.len() as u32;
+        // Central directory header.
+        out.extend_from_slice(&0x02014b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // local header offset 0
+        out.extend_from_slice(name);
+
+        let cd_size = out.len() as u32 - cd_offset;
+        // End of central directory.
+        out.extend_from_slice(&0x06054b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        fn64_net::hex(&Sha256::digest(bytes))
+    }
+
+    fn local_policy() -> HttpPolicy<'static> {
+        HttpPolicy {
+            allowed_hosts: &["127.0.0.1"],
+            max_redirects: 2,
+            allow_loopback_http: true,
+            require_standard_https_port: false,
+        }
+    }
+
+    fn spawn_mock_server(
+        responses: Vec<Vec<u8>>,
+    ) -> (u16, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            for response in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line).unwrap();
+                    if n == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+        });
+        (port, handle)
+    }
+
+    fn http_200(body: &[u8]) -> Vec<u8> {
+        let mut resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        resp.extend_from_slice(body);
+        resp
+    }
+
+    fn catalog_json_for(port: u16, entry_json: &str) -> Vec<u8> {
+        format!(r#"{{"version":1,"entries":[{entry_json}]}}"#)
+            .replace("{PORT}", &port.to_string())
+            .into_bytes()
+    }
+
+    #[test]
+    fn mock_http_z64_and_zip_install_verify_sha256_and_write_atomically() {
+        let z64 = synthetic_z64(0x11, 8192);
+        let z64_sha = sha256_hex(&z64);
+
+        let zip_inner = synthetic_z64(0x22, 8192);
+        let zip_inner_sha = sha256_hex(&zip_inner);
+        let zip_bytes = synthetic_stored_zip("Game.z64", &zip_inner);
+        let zip_sha = sha256_hex(&zip_bytes);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let catalog_body = format!(
+            r#"{{
+              "version": 1,
+              "entries": [
+                {{
+                  "id": "demo-kart",
+                  "title": "Demo Kart",
+                  "author": "alice",
+                  "genre": "Racing",
+                  "summary": "Fast kart demo.",
+                  "license": "MIT",
+                  "license_url": "http://127.0.0.1:{port}/license",
+                  "source_url": "http://127.0.0.1:{port}/source",
+                  "url": "http://127.0.0.1:{port}/demo-kart.z64",
+                  "bytes": {},
+                  "sha256": "{z64_sha}",
+                  "format": "z64",
+                  "enabled": true
+                }},
+                {{
+                  "id": "demo-zip",
+                  "title": "Demo Zip Puzzle",
+                  "author": "bob",
+                  "genre": "Puzzle",
+                  "license": "Unlicense",
+                  "license_url": "http://127.0.0.1:{port}/license",
+                  "source_url": "http://127.0.0.1:{port}/source",
+                  "url": "http://127.0.0.1:{port}/demo-zip.zip",
+                  "bytes": {},
+                  "sha256": "{zip_sha}",
+                  "rom_sha256": "{zip_inner_sha}",
+                  "format": "zip",
+                  "enabled": true
+                }}
+              ]
+            }}"#,
+            z64.len(),
+            zip_bytes.len()
+        )
+        .into_bytes();
+
+        let z64_clone = z64.clone();
+        let zip_clone = zip_bytes.clone();
+        let server = thread::spawn(move || {
+            for body in [catalog_body, z64_clone, zip_clone] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let _ = stream.write_all(&http_200(&body));
+            }
+        });
+
+        let entries = fetch_catalog(
+            &format!("http://127.0.0.1:{port}/index.json"),
+            local_policy(),
+            local_policy(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 2);
+
+        let dir = tempfile::tempdir().unwrap();
+        let roms_dir = dir.path().join("roms");
+
+        let progress_seen = Arc::new(AtomicBool::new(false));
+        let progress_flag = Arc::clone(&progress_seen);
+        let mut verifying_seen = false;
+        let installed_z64 = install_entry(
+            &entries[0],
+            &roms_dir,
+            local_policy(),
+            Arc::new(AtomicBool::new(false)),
+            move |got, total| {
+                assert!(got <= total);
+                if got > 0 {
+                    progress_flag.store(true, Ordering::Relaxed);
+                }
+            },
+            || verifying_seen = true,
+        )
+        .unwrap();
+        assert!(progress_seen.load(Ordering::Relaxed));
+        assert!(verifying_seen);
+        assert_eq!(installed_z64.rom_sha256, z64_sha);
+        assert_eq!(installed_z64.path.file_name().unwrap(), "Demo Kart.z64");
+        assert_eq!(
+            fn64_rom_intake::ingest_rom_file(&installed_z64.path)
+                .unwrap()
+                .sha256,
+            z64_sha
+        );
+
+        let installed_zip = install_entry(
+            &entries[1],
+            &roms_dir,
+            local_policy(),
+            Arc::new(AtomicBool::new(false)),
+            |_, _| {},
+            || {},
+        )
+        .unwrap();
+        assert_eq!(installed_zip.rom_sha256, zip_inner_sha);
+        assert_eq!(
+            installed_zip.path.file_name().unwrap(),
+            "Demo Zip Puzzle.zip"
+        );
+        assert_eq!(
+            fn64_rom_intake::ingest_rom_file(&installed_zip.path)
+                .unwrap()
+                .sha256,
+            zip_inner_sha
+        );
+
+        // Recording both newly installed games immediately surfaces them on the shelf
+        // with canonical SHA-256 populated (including the single-game .zip!).
+        let paths = crate::profile_paths::ProfilePaths::resolve(Some(dir.path()));
+        crate::rom_shelf::record_indexed_rom(&paths, &installed_z64.path, &installed_z64.rom_sha256)
+            .unwrap();
+        crate::rom_shelf::record_indexed_rom(&paths, &installed_zip.path, &installed_zip.rom_sha256)
+            .unwrap();
+        let shelf = crate::rom_shelf::discover(&paths);
+        assert_eq!(shelf.len(), 2);
+        assert!(shelf
+            .iter()
+            .any(|r| r.title == "Demo Kart" && r.canonical_sha256.as_deref() == Some(z64_sha.as_str())));
+        assert!(shelf
+            .iter()
+            .any(|r| r.title == "Demo Zip Puzzle" && r.canonical_sha256.as_deref() == Some(zip_inner_sha.as_str())));
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sha256_mismatch_rejects_and_leaves_zero_bytes_in_roms_dir() {
+        let mut payload = synthetic_z64(0x33, 4096);
+        let expected_sha = sha256_hex(&payload);
+        // Flip one byte in transit.
+        payload[100] ^= 0xFF;
+
+        let (port, server) = spawn_mock_server(vec![http_200(&payload)]);
+        let entry = HomebrewEntry {
+            id: "tampered".into(),
+            title: "Tampered Game".into(),
+            author: "dev".into(),
+            genre: "Action".into(),
+            summary: None,
+            license: "MIT".into(),
+            license_url: format!("http://127.0.0.1:{port}/license"),
+            source_url: format!("http://127.0.0.1:{port}/source"),
+            url: format!("http://127.0.0.1:{port}/tampered.z64"),
+            bytes: payload.len() as u64,
+            sha256: expected_sha,
+            rom_sha256: None,
+            format: HomebrewFormat::Z64,
+            enabled: true,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let roms_dir = dir.path().join("roms");
+        let err = install_entry(
+            &entry,
+            &roms_dir,
+            local_policy(),
+            Arc::new(AtomicBool::new(false)),
+            |_, _| {},
+            || {},
+        )
+        .unwrap_err();
+        server.join().unwrap();
+
+        assert!(
+            matches!(err, HomebrewError::DigestMismatch { .. }),
+            "expected DigestMismatch, got {err:?}"
+        );
+        let remaining: Vec<_> = fs::read_dir(&roms_dir).unwrap().collect();
+        assert!(remaining.is_empty(), "expected 0 files in roms_dir");
+    }
+
+    #[test]
+    fn oversized_body_is_rejected_with_zero_files_written() {
+        let oversized = synthetic_z64(0x44, 8192);
+        let (port, server) = spawn_mock_server(vec![http_200(&oversized)]);
+        let entry = HomebrewEntry {
+            id: "too-big".into(),
+            title: "Too Big".into(),
+            author: "dev".into(),
+            genre: "Action".into(),
+            summary: None,
+            license: "MIT".into(),
+            license_url: format!("http://127.0.0.1:{port}/license"),
+            source_url: format!("http://127.0.0.1:{port}/source"),
+            url: format!("http://127.0.0.1:{port}/big.z64"),
+            bytes: 4096, // server sends 8192 bytes (> declared 4096)
+            sha256: "a".repeat(64),
+            rom_sha256: None,
+            format: HomebrewFormat::Z64,
+            enabled: true,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let roms_dir = dir.path().join("roms");
+        let err = install_entry(
+            &entry,
+            &roms_dir,
+            local_policy(),
+            Arc::new(AtomicBool::new(false)),
+            |_, _| {},
+            || {},
+        )
+        .unwrap_err();
+        server.join().unwrap();
+
+        assert!(
+            matches!(err, HomebrewError::Http(HttpGetError::TooLarge(4096))),
+            "expected TooLarge(4096), got {err:?}"
+        );
+        let remaining: Vec<_> = fs::read_dir(&roms_dir).unwrap().collect();
+        assert!(remaining.is_empty(), "expected 0 files in roms_dir");
+    }
+
+    #[test]
+    fn non_https_and_disallowed_redirect_hosts_are_blocked() {
+        let rom = synthetic_z64(0x55, 4096);
+        let sha = sha256_hex(&rom);
+        // 1. Production policy rejects plain HTTP and unlisted hosts during catalog parse.
+        let bad_http = catalog_json_for(
+            80,
+            &format!(
+                r#"{{"id":"bad","title":"Bad","author":"dev","genre":"Puzzle","license":"MIT","license_url":"https://github.com/a/b","source_url":"https://github.com/a/b","url":"http://github.com/a/b.z64","bytes":4096,"sha256":"{sha}","format":"z64","enabled":true}}"#
+            ),
+        );
+        assert!(matches!(
+            parse_catalog(&bad_http, production_download_policy()),
+            Err(HomebrewError::Http(HttpGetError::InvalidUrl))
+        ));
+
+        let bad_host = catalog_json_for(
+            443,
+            &format!(
+                r#"{{"id":"bad","title":"Bad","author":"dev","genre":"Puzzle","license":"MIT","license_url":"https://github.com/a/b","source_url":"https://github.com/a/b","url":"https://evil.example/rom.z64","bytes":4096,"sha256":"{sha}","format":"z64","enabled":true}}"#
+            ),
+        );
+        assert!(matches!(
+            parse_catalog(&bad_host, production_download_policy()),
+            Err(HomebrewError::Http(HttpGetError::DisallowedHost))
+        ));
+
+        // 2. Runtime redirect to an unlisted host is blocked before connecting.
+        let redirect =
+            b"HTTP/1.1 302 Found\r\nLocation: https://evil.example/payload.z64\r\n\r\n".to_vec();
+        let (port, server) = spawn_mock_server(vec![redirect]);
+        let entry = HomebrewEntry {
+            id: "redir".into(),
+            title: "Redirect Test".into(),
+            author: "dev".into(),
+            genre: "Puzzle".into(),
+            summary: None,
+            license: "MIT".into(),
+            license_url: format!("http://127.0.0.1:{port}/license"),
+            source_url: format!("http://127.0.0.1:{port}/source"),
+            url: format!("http://127.0.0.1:{port}/start.z64"),
+            bytes: 4096,
+            sha256: sha,
+            rom_sha256: None,
+            format: HomebrewFormat::Z64,
+            enabled: true,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let roms_dir = dir.path().join("roms");
+        let err = install_entry(
+            &entry,
+            &roms_dir,
+            local_policy(),
+            Arc::new(AtomicBool::new(false)),
+            |_, _| {},
+            || {},
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(
+            matches!(err, HomebrewError::Http(HttpGetError::DisallowedHost)),
+            "expected DisallowedHost, got {err:?}"
+        );
+        assert!(fs::read_dir(&roms_dir).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn mid_download_cancel_aborts_cleanly_with_zero_files_written() {
+        let rom = synthetic_z64(0x66, 8192);
+        let sha = sha256_hex(&rom);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sent_tx, sent_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let rom_len = rom.len();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                line.clear();
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {rom_len}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&rom[..512]);
+            let _ = stream.flush();
+            let _ = sent_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+        });
+
+        let entry = HomebrewEntry {
+            id: "cancel-me".into(),
+            title: "Cancel Me".into(),
+            author: "dev".into(),
+            genre: "Puzzle".into(),
+            summary: None,
+            license: "MIT".into(),
+            license_url: format!("http://127.0.0.1:{port}/license"),
+            source_url: format!("http://127.0.0.1:{port}/source"),
+            url: format!("http://127.0.0.1:{port}/cancel.z64"),
+            bytes: rom_len as u64,
+            sha256: sha,
+            rom_sha256: None,
+            format: HomebrewFormat::Z64,
+            enabled: true,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let roms_dir = dir.path().join("roms");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        let err = install_entry(
+            &entry,
+            &roms_dir,
+            local_policy(),
+            cancel,
+            move |_got, _total| {
+                let _ = sent_rx.recv_timeout(Duration::from_secs(3));
+                cancel_trigger.store(true, Ordering::Relaxed);
+            },
+            || {},
+        )
+        .unwrap_err();
+        let _ = release_tx.send(());
+        server.join().unwrap();
+
+        assert!(
+            matches!(err, HomebrewError::Cancelled),
+            "expected Cancelled, got {err:?}"
+        );
+        assert!(
+            fs::read_dir(&roms_dir).unwrap().next().is_none(),
+            "cancelled install must leave 0 bytes in roms_dir"
+        );
+    }
+
+    #[test]
+    fn http_error_and_offline_connection_refused_report_clean_errors() {
+        let (port, server) = spawn_mock_server(vec![
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        ]);
+        let err = fetch_catalog(
+            &format!("http://127.0.0.1:{port}/index.json"),
+            local_policy(),
+            local_policy(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(err, HomebrewError::Http(HttpGetError::Status(503))));
+
+        // Offline: bind then immediately drop listener so port refuses connection.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let err = fetch_catalog(
+            &format!("http://127.0.0.1:{dead_port}/index.json"),
+            local_policy(),
+            local_policy(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap_err();
+        assert!(matches!(err, HomebrewError::Http(HttpGetError::Io(_))));
+    }
+}

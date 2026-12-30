@@ -2914,6 +2914,11 @@ impl WindowApp {
             | CouchCommand::SkipFtue
             | CouchCommand::OpenJoinModal
             | CouchCommand::CloseJoinModal
+            | CouchCommand::OpenFreeGames
+            | CouchCommand::CloseFreeGames
+            | CouchCommand::RefreshFreeGames
+            | CouchCommand::InstallFreeGame { .. }
+            | CouchCommand::CancelFreeGame
             | CouchCommand::ConfirmCustomRelay(_) => return,
         }
         self.request_redraw_if_visible();

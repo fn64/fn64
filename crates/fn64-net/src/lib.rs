@@ -20,7 +20,10 @@ pub use bridge::{BridgeStats, DigestTally, Outbound, TwoPartyBridge};
 pub use fingerprint::{
     SaveTypeMode, SemanticFingerprint, SemanticIdentity, SIMULATION_PROTOCOL_VERSION,
 };
-pub use http_get::{https_get_bytes, validate_https_url, validate_resource_url, HttpGetError};
+pub use http_get::{
+    https_get_bytes, https_get_stream_with_policy, https_get_with_policy, validate_https_url,
+    validate_resource_url, validate_url_with_policy, HttpGetError, HttpPolicy,
+};
 pub use loopback::{BridgeOutcome, BridgeReport, LoopbackBridge, SeatAddresses};
 
 pub fn parse_hex<const N: usize>(value: &str) -> Option<[u8; N]> {

@@ -230,6 +230,9 @@ mod relaunch;
 /// and achievements hooks.
 #[allow(dead_code)]
 mod rich_presence;
+/// Curated opt-in Free Open-Source Games catalog fetcher and verifier.
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+mod homebrew;
 /// The no-ROM window of an unlinked build: vets a dropped ROM, then relaunches
 /// into it. While in an online room it stays, and runs matches as children.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]

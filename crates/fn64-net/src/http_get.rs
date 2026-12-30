@@ -3,18 +3,26 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use fn64_relay_local::stream::{system_tls_config, RelayStream};
 
 const MAX_HEADERS: usize = 16 * 1024;
 const MAX_REDIRECTS: usize = 3;
+const STREAM_CHUNK: usize = 64 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HttpGetError {
     #[error("expected an HTTPS URL or a loopback HTTP URL")]
     InvalidUrl,
+    #[error("host is not allowed by HTTP policy")]
+    DisallowedHost,
+    #[error("HTTPS port 443 is required")]
+    DisallowedPort,
+    #[error("HTTP redirect is not allowed")]
+    RedirectDisallowed,
     #[error("invalid or unsupported HTTP response")]
     InvalidResponse,
     #[error("HTTP status {0}")]
@@ -25,11 +33,63 @@ pub enum HttpGetError {
     TooLarge(usize),
     #[error("HTTP request timed out")]
     Timeout,
+    #[error("HTTP request was cancelled")]
+    Cancelled,
     #[error(transparent)]
     Io(#[from] io::Error),
 }
 
-use HttpGetError::{InvalidResponse, InvalidUrl, Timeout, TooLarge};
+use HttpGetError::{
+    Cancelled, DisallowedHost, DisallowedPort, InvalidResponse, InvalidUrl, RedirectDisallowed,
+    Timeout, TooLarge,
+};
+
+/// Security policy enforced on the initial request URL and every redirect hop
+/// before DNS lookup or socket connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpPolicy<'a> {
+    /// Allowed lowercase hostnames for the initial URL and all redirect hops.
+    /// Empty permits any valid non-loopback HTTPS host (or loopback HTTP when enabled).
+    pub allowed_hosts: &'a [&'a str],
+    /// Maximum redirect hops allowed (`0` forbids redirects completely).
+    pub max_redirects: usize,
+    /// Permit plain `http://127.0.0.1:<port>` or `http://localhost:<port>` (for tests).
+    pub allow_loopback_http: bool,
+    /// Require standard port `443` on HTTPS endpoints.
+    pub require_standard_https_port: bool,
+}
+
+impl HttpPolicy<'_> {
+    pub const DEFAULT_PUBLIC: Self = Self {
+        allowed_hosts: &[],
+        max_redirects: MAX_REDIRECTS,
+        allow_loopback_http: true,
+        require_standard_https_port: false,
+    };
+}
+
+#[derive(Debug, Clone)]
+struct OwnedHttpPolicy {
+    allowed_hosts: Vec<String>,
+    max_redirects: usize,
+    allow_loopback_http: bool,
+    require_standard_https_port: bool,
+}
+
+impl From<HttpPolicy<'_>> for OwnedHttpPolicy {
+    fn from(policy: HttpPolicy<'_>) -> Self {
+        Self {
+            allowed_hosts: policy
+                .allowed_hosts
+                .iter()
+                .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+                .collect(),
+            max_redirects: policy.max_redirects,
+            allow_loopback_http: policy.allow_loopback_http,
+            require_standard_https_port: policy.require_standard_https_port,
+        }
+    }
+}
 
 struct Endpoint<'a> {
     tls: bool,
@@ -100,6 +160,31 @@ impl<'a> Endpoint<'a> {
                 .is_ok_and(|ip| ip.to_canonical().is_loopback())
     }
 
+    fn check_policy(&self, policy: &OwnedHttpPolicy) -> Result<(), HttpGetError> {
+        if !self.tls && !(policy.allow_loopback_http && self.loopback()) {
+            return Err(InvalidUrl);
+        }
+        if !policy.allow_loopback_http {
+            if self.loopback() || self.host.parse::<std::net::IpAddr>().is_ok() {
+                return Err(DisallowedHost);
+            }
+        }
+        if self.tls && policy.require_standard_https_port && self.port != 443 {
+            return Err(DisallowedPort);
+        }
+        if !policy.allowed_hosts.is_empty() {
+            let normalized = self.host.trim_end_matches('.');
+            let allowed = policy
+                .allowed_hosts
+                .iter()
+                .any(|host| normalized.eq_ignore_ascii_case(host));
+            if !allowed {
+                return Err(DisallowedHost);
+            }
+        }
+        Ok(())
+    }
+
     fn redirect(&self, location: &str) -> Result<String, HttpGetError> {
         let scheme = if self.tls { "https" } else { "http" };
         let origin = format!("{scheme}://{}", self.authority);
@@ -131,6 +216,12 @@ pub fn validate_https_url(url: &str) -> Result<(), HttpGetError> {
     Endpoint::parse(url).map(|_| ())
 }
 
+/// Validate a URL against a strict [`HttpPolicy`] before scheduling any I/O.
+pub fn validate_url_with_policy(url: &str, policy: HttpPolicy<'_>) -> Result<(), HttpGetError> {
+    let endpoint = Endpoint::parse(url)?;
+    endpoint.check_policy(&OwnedHttpPolicy::from(policy))
+}
+
 /// A public catalog must never direct the client to a local service.
 pub fn validate_resource_url(index: &str, resource: &str) -> Result<(), HttpGetError> {
     let source = Endpoint::parse(index)?;
@@ -141,9 +232,9 @@ pub fn validate_resource_url(index: &str, resource: &str) -> Result<(), HttpGetE
     Ok(())
 }
 
-enum Progress {
+enum Progress<T> {
     Connected(TcpStream),
-    Finished(Result<Vec<u8>, HttpGetError>),
+    Finished(Result<T, HttpGetError>),
 }
 
 /// Fetch at most `max_bytes` raw body bytes. The deadline includes DNS, TLS,
@@ -153,49 +244,144 @@ pub fn https_get_bytes(
     max_bytes: usize,
     timeout: Duration,
 ) -> Result<Vec<u8>, HttpGetError> {
-    validate_https_url(url)?;
+    https_get_with_policy(
+        url,
+        max_bytes,
+        timeout,
+        HttpPolicy::DEFAULT_PUBLIC,
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+/// Fetch at most `max_bytes` raw body bytes while enforcing `policy` on the
+/// initial URL and every redirect hop, with cooperative cancellation.
+pub fn https_get_with_policy(
+    url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+    policy: HttpPolicy<'_>,
+    cancel: Arc<AtomicBool>,
+) -> Result<Vec<u8>, HttpGetError> {
+    let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&bytes);
+    https_get_stream_with_policy(
+        url,
+        max_bytes,
+        timeout,
+        policy,
+        cancel,
+        move |chunk, content_length| {
+            let mut buf = sink.lock().unwrap_or_else(|e| e.into_inner());
+            if buf.is_empty() {
+                if let Some(len) = content_length {
+                    buf.reserve(len.min(max_bytes));
+                }
+            }
+            buf.extend_from_slice(chunk);
+            Ok(())
+        },
+    )?;
+    let mut guard = bytes.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(std::mem::take(&mut *guard))
+}
+
+/// Stream an HTTP/1.1 200 response body in bounded chunks (<= 64 KiB) while
+/// enforcing `policy`, a hard `max_bytes` ceiling, total `timeout`, and
+/// cooperative `cancel` (immediately closing the active socket on cancel or timeout).
+/// Returns the total byte count delivered to `on_chunk`.
+pub fn https_get_stream_with_policy<F>(
+    url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+    policy: HttpPolicy<'_>,
+    cancel: Arc<AtomicBool>,
+    mut on_chunk: F,
+) -> Result<usize, HttpGetError>
+where
+    F: FnMut(&[u8], Option<usize>) -> io::Result<()> + Send + 'static,
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Cancelled);
+    }
+    let owned_policy = OwnedHttpPolicy::from(policy);
+    Endpoint::parse(url)?.check_policy(&owned_policy)?;
     let deadline = Instant::now().checked_add(timeout).ok_or(Timeout)?;
     let (tx, rx) = mpsc::channel();
     let url = url.to_owned();
+    let worker_cancel = Arc::clone(&cancel);
     // Neither system DNS nor the relay's blocking TLS handshake takes a deadline.
     // Keep a cancellation handle to the active socket while waiting for either.
     std::thread::Builder::new()
         .name("fn64-http-get".into())
         .spawn(move || {
-            let result = fetch(url, max_bytes, deadline, &tx);
+            let result = fetch_stream(
+                url,
+                max_bytes,
+                deadline,
+                &owned_policy,
+                &worker_cancel,
+                &tx,
+                &mut on_chunk,
+            );
             let _ = tx.send(Progress::Finished(result));
         })?;
     let mut active: Option<TcpStream> = None;
     loop {
-        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Progress::Finished(result)) => return result,
+        if cancel.load(Ordering::Relaxed) {
+            if let Some(socket) = active {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+            return Err(Cancelled);
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            if let Some(socket) = active {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+            return Err(Timeout);
+        };
+        let poll_slice = remaining.min(Duration::from_millis(20));
+        match rx.recv_timeout(poll_slice) {
+            Ok(Progress::Finished(result)) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Cancelled);
+                }
+                return result;
+            }
             Ok(Progress::Connected(socket)) => active = Some(socket),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Cancelled);
+                }
                 return Err(io::Error::other("HTTP worker stopped").into());
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if let Some(socket) = active {
-                    let _ = socket.shutdown(Shutdown::Both);
-                }
-                return Err(Timeout);
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
 }
 
-fn fetch(
+fn fetch_stream(
     mut url: String,
     max: usize,
     deadline: Instant,
-    progress: &mpsc::Sender<Progress>,
-) -> Result<Vec<u8>, HttpGetError> {
+    policy: &OwnedHttpPolicy,
+    cancel: &AtomicBool,
+    progress: &mpsc::Sender<Progress<usize>>,
+    on_chunk: &mut (impl FnMut(&[u8], Option<usize>) -> io::Result<()> + ?Sized),
+) -> Result<usize, HttpGetError> {
     let remaining = || {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Cancelled);
+        }
         deadline
             .checked_duration_since(Instant::now())
             .ok_or(Timeout)
     };
-    for hop in 0..=MAX_REDIRECTS {
+    for hop in 0..=policy.max_redirects {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Cancelled);
+        }
         let endpoint = Endpoint::parse(&url)?;
+        endpoint.check_policy(policy)?;
         // Never let a hosts-file override route plain HTTP off loopback.
         let host = if endpoint.tls {
             endpoint.host
@@ -215,12 +401,24 @@ fn fetch(
                 break;
             }
         }
-        let socket = connected?;
+        let socket = connected.map_err(|err| {
+            if cancel.load(Ordering::Relaxed) {
+                Cancelled
+            } else {
+                HttpGetError::Io(err)
+            }
+        })?;
         socket.set_read_timeout(Some(remaining()?))?;
         socket.set_write_timeout(Some(remaining()?))?;
         progress
             .send(Progress::Connected(socket.try_clone()?))
-            .map_err(|_| Timeout)?;
+            .map_err(|_| {
+                if cancel.load(Ordering::Relaxed) {
+                    Cancelled
+                } else {
+                    Timeout
+                }
+            })?;
         let stream = if endpoint.tls {
             RelayStream::tls(socket, endpoint.host, system_tls_config()?)?
         } else {
@@ -234,14 +432,27 @@ fn fetch(
         )?;
         writer.flush()?;
         let mut reader = BufReader::new(reader);
-        let headers = Headers::read(&mut reader)?;
+        let headers = Headers::read(&mut reader).map_err(|err| {
+            if cancel.load(Ordering::Relaxed) {
+                Cancelled
+            } else {
+                err
+            }
+        })?;
         match headers.status {
-            200 => return headers.body(&mut reader, max),
-            301 | 302 | 303 | 307 | 308 if hop == MAX_REDIRECTS => {
-                return Err(HttpGetError::RedirectLimit)
+            200 => {
+                return headers.stream_body(&mut reader, max, cancel, on_chunk);
+            }
+            301 | 302 | 303 | 307 | 308 if policy.max_redirects == 0 => {
+                return Err(RedirectDisallowed);
+            }
+            301 | 302 | 303 | 307 | 308 if hop == policy.max_redirects => {
+                return Err(HttpGetError::RedirectLimit);
             }
             301 | 302 | 303 | 307 | 308 => {
-                url = endpoint.redirect(&headers.location.ok_or(InvalidResponse)?)?;
+                let next_url = endpoint.redirect(&headers.location.ok_or(InvalidResponse)?)?;
+                Endpoint::parse(&next_url)?.check_policy(policy)?;
+                url = next_url;
             }
             status => return Err(HttpGetError::Status(status)),
         }
@@ -310,30 +521,75 @@ impl Headers {
         }
     }
 
+    #[cfg(test)]
     fn body(&self, reader: &mut impl BufRead, max: usize) -> Result<Vec<u8>, HttpGetError> {
         let mut bytes = Vec::new();
+        let cancel = AtomicBool::new(false);
+        self.stream_body(reader, max, &cancel, &mut |chunk, _| {
+            bytes.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        Ok(bytes)
+    }
+
+    fn stream_body(
+        &self,
+        reader: &mut impl BufRead,
+        max: usize,
+        cancel: &AtomicBool,
+        on_chunk: &mut (impl FnMut(&[u8], Option<usize>) -> io::Result<()> + ?Sized),
+    ) -> Result<usize, HttpGetError> {
+        let mut total = 0usize;
+        let mut buf = vec![0u8; STREAM_CHUNK];
+        let map_io = |err: io::Error| {
+            if cancel.load(Ordering::Relaxed) {
+                Cancelled
+            } else {
+                HttpGetError::Io(err)
+            }
+        };
         if self.chunked {
             loop {
-                let size = line(reader, 128)?;
-                let n = usize::from_str_radix(size.split(';').next().unwrap().trim(), 16)
-                    .map_err(|_| InvalidResponse)?;
-                if n == 0 {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Cancelled);
+                }
+                let size = line(reader, 128).map_err(|err| {
+                    if cancel.load(Ordering::Relaxed) {
+                        Cancelled
+                    } else {
+                        err
+                    }
+                })?;
+                let mut chunk_rem =
+                    usize::from_str_radix(size.split(';').next().unwrap().trim(), 16)
+                        .map_err(|_| InvalidResponse)?;
+                if chunk_rem == 0 {
                     // Each request closes its connection. Trailers are never reused.
                     let mut budget = MAX_HEADERS;
                     loop {
                         let trailer = line(reader, budget)?;
                         if trailer.is_empty() {
-                            return Ok(bytes);
+                            return Ok(total);
                         }
                         budget -= trailer.len() + 2;
                     }
                 }
-                if n > max - bytes.len() {
+                if chunk_rem > max - total {
                     return Err(TooLarge(max));
                 }
-                let start = bytes.len();
-                bytes.resize(start + n, 0);
-                reader.read_exact(&mut bytes[start..])?;
+                while chunk_rem > 0 {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(Cancelled);
+                    }
+                    let want = chunk_rem.min(buf.len());
+                    let read = reader.read(&mut buf[..want]).map_err(map_io)?;
+                    if read == 0 {
+                        return Err(InvalidResponse);
+                    }
+                    on_chunk(&buf[..read], None)?;
+                    total += read;
+                    chunk_rem -= read;
+                }
                 if !line(reader, 2)?.is_empty() {
                     return Err(InvalidResponse);
                 }
@@ -343,17 +599,41 @@ impl Headers {
             if length > max {
                 return Err(TooLarge(max));
             }
-            bytes.resize(length, 0);
-            reader.read_exact(&mut bytes)?;
+            let mut rem = length;
+            while rem > 0 {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Cancelled);
+                }
+                let want = rem.min(buf.len());
+                let read = reader.read(&mut buf[..want]).map_err(map_io)?;
+                if read == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated HTTP response body",
+                    )
+                    .into());
+                }
+                on_chunk(&buf[..read], Some(length))?;
+                total += read;
+                rem -= read;
+            }
         } else {
-            reader
-                .take((max as u64).saturating_add(1))
-                .read_to_end(&mut bytes)?;
-            if bytes.len() > max {
-                return Err(TooLarge(max));
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Cancelled);
+                }
+                let read = reader.read(&mut buf).map_err(map_io)?;
+                if read == 0 {
+                    break;
+                }
+                if read > max - total {
+                    return Err(TooLarge(max));
+                }
+                on_chunk(&buf[..read], None)?;
+                total += read;
             }
         }
-        Ok(bytes)
+        Ok(total)
     }
 }
 
@@ -479,5 +759,149 @@ mod tests {
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let result = https_get_bytes(&url, 2, Duration::from_millis(50));
         assert!(matches!(result, Err(Timeout) | Err(HttpGetError::Io(_))));
+    }
+
+    #[test]
+    fn policy_enforces_https_only_standard_port_and_host_allowlist() {
+        let strict = HttpPolicy {
+            allowed_hosts: &["fn64.app", "github.com", "release-assets.githubusercontent.com"],
+            max_redirects: 0,
+            allow_loopback_http: false,
+            require_standard_https_port: true,
+        };
+        assert!(validate_url_with_policy("https://fn64.app/homebrew/index.json", strict).is_ok());
+        assert!(validate_url_with_policy("https://FN64.APP:443/homebrew/index.json", strict).is_ok());
+        assert!(matches!(
+            validate_url_with_policy("http://fn64.app/homebrew/index.json", strict),
+            Err(InvalidUrl)
+        ));
+        assert!(matches!(
+            validate_url_with_policy("http://127.0.0.1:8080/index.json", strict),
+            Err(InvalidUrl)
+        ));
+        assert!(matches!(
+            validate_url_with_policy("https://127.0.0.1/index.json", strict),
+            Err(DisallowedHost)
+        ));
+        assert!(matches!(
+            validate_url_with_policy("https://198.51.100.1/index.json", strict),
+            Err(DisallowedHost)
+        ));
+        assert!(matches!(
+            validate_url_with_policy("https://evil.example/index.json", strict),
+            Err(DisallowedHost)
+        ));
+        assert!(matches!(
+            validate_url_with_policy("https://fn64.app:8443/homebrew/index.json", strict),
+            Err(DisallowedPort)
+        ));
+    }
+
+    #[test]
+    fn policy_blocks_disallowed_redirects_and_zero_redirect_hops() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            for target in [
+                "https://evil.example/payload.z64".to_owned(),
+                format!("http://127.0.0.1:{port}/next"),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                let mut reader = BufReader::new(&stream);
+                while !line(&mut reader, 256).unwrap().is_empty() {}
+                write!(
+                    stream,
+                    "HTTP/1.1 302 Found\r\nLocation: {target}\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+
+        let allow_local = HttpPolicy {
+            allowed_hosts: &["127.0.0.1"],
+            max_redirects: 3,
+            allow_loopback_http: true,
+            require_standard_https_port: false,
+        };
+        let err = https_get_with_policy(
+            &format!("http://127.0.0.1:{port}/start"),
+            1024,
+            WAIT,
+            allow_local,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap_err();
+        assert!(matches!(err, DisallowedHost), "expected DisallowedHost, got {err:?}");
+
+        let no_redirects = HttpPolicy {
+            allowed_hosts: &["127.0.0.1"],
+            max_redirects: 0,
+            allow_loopback_http: true,
+            require_standard_https_port: false,
+        };
+        let err = https_get_with_policy(
+            &format!("http://127.0.0.1:{port}/start"),
+            1024,
+            WAIT,
+            no_redirects,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, RedirectDisallowed),
+            "expected RedirectDisallowed, got {err:?}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn streaming_download_can_be_cancelled_mid_transfer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sent_first_tx, sent_first_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            let mut reader = BufReader::new(&stream);
+            while !line(&mut reader, 256).unwrap().is_empty() {}
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n");
+            let _ = stream.write_all(&[0xAB; 64]);
+            let _ = stream.flush();
+            let _ = sent_first_tx.send(());
+            let _ = release_rx.recv_timeout(WAIT);
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_on_chunk = Arc::clone(&cancel);
+        let policy = HttpPolicy {
+            allowed_hosts: &["127.0.0.1"],
+            max_redirects: 0,
+            allow_loopback_http: true,
+            require_standard_https_port: false,
+        };
+        let mut chunks = 0usize;
+        let result = https_get_stream_with_policy(
+            &format!("http://127.0.0.1:{port}/rom.z64"),
+            2048,
+            WAIT,
+            policy,
+            cancel,
+            move |_chunk, _total| {
+                chunks += 1;
+                if chunks == 1 {
+                    let _ = sent_first_rx.recv_timeout(WAIT);
+                    cancel_on_chunk.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            },
+        );
+        let _ = release_tx.send(());
+        server.join().unwrap();
+        assert!(
+            matches!(result, Err(Cancelled)),
+            "expected Cancelled, got {result:?}"
+        );
     }
 }

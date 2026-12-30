@@ -55,6 +55,12 @@ Folder…** or drop a game. Stick calibration appears for analog controllers.
 Home shows the selected game above the library. Use **Settings** for automatic
 cover lookup, native builds and auto-save.
 
+First-time users with zero local ROMs can also choose **Try Free Open-Source
+Games** (or **+ Free Games** in Library) to browse a curated open-source
+catalog at `https://fn64.app/homebrew/index.json` on demand. No catalog
+requests happen at startup; each download streams over HTTPS from pinned GitHub
+hosts and verifies SHA-256 before moving into the shared ROMs folder.
+
 **Quick Launch** tries to restore the last verified title snapshot for this
 game and player. It checks the simulation protocol, connected controller ports
 and saved progress before applying it. Without a usable snapshot the game

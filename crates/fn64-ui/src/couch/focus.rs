@@ -35,6 +35,7 @@ impl FocusZoneId {
     pub const HOME_LAUNCH: Self = Self("home.launch");
     pub const MOD_PREVIEW: Self = Self("modal.mod_preview");
     pub const JOIN_MODAL: Self = Self("modal.join");
+    pub const FREE_GAMES_MODAL: Self = Self("modal.free_games");
     pub const DRAWER_DOCKED: Self = Self("drawer.docked");
     pub const QUICK_ROOT: Self = Self("drawer.quick_root");
     pub const ENHANCEMENTS: Self = Self("drawer.enhancements");
@@ -62,6 +63,7 @@ pub enum FocusViewScope {
     HomeLaunch,
     HomeModPreview,
     JoinModal,
+    FreeGamesModal,
     DockedDrawer,
     QuickDrawerRoot,
     QuickDrawerSubview(u8),

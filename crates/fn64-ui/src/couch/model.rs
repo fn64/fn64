@@ -819,6 +819,60 @@ pub struct ControllerStudioState<'a> {
     pub glyph_set: InputGlyphSet,
 }
 
+/// Per-entry install status in the Free Open-Source Games modal (`#1280`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HomebrewInstallStatus<'a> {
+    #[default]
+    Available,
+    Downloading {
+        received_bytes: u64,
+        total_bytes: u64,
+    },
+    Verifying,
+    Installed {
+        shelf_game_id: &'a str,
+    },
+    Failed {
+        reason: &'a str,
+    },
+}
+
+/// One curated open-source game card shown in the Free Games modal (`#1280`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HomebrewGameItem<'a> {
+    pub id: &'a str,
+    pub title: &'a str,
+    pub author: &'a str,
+    pub genre: &'a str,
+    pub license: &'a str,
+    pub summary: Option<&'a str>,
+    pub size_bytes: u64,
+    pub format: &'a str,
+    pub status: HomebrewInstallStatus<'a>,
+}
+
+/// Load state for the opt-in Free Open-Source Games catalog (`#1280`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HomebrewCatalogState<'a> {
+    #[default]
+    Idle,
+    Loading,
+    Ready,
+    Error {
+        message: &'a str,
+    },
+}
+
+/// Host snapshot for the Free Open-Source Games drawer/modal (`#1280`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HomebrewShelfUi<'a> {
+    pub open: bool,
+    pub catalog: HomebrewCatalogState<'a>,
+    pub entries: &'a [HomebrewGameItem<'a>],
+    pub busy_id: Option<&'a str>,
+    pub notice: Option<&'a str>,
+}
+
 /// Default production WebSocket relay URL shown in the Multiplayer relay switcher.
 pub const PRODUCTION_RELAY_URL: &str = "wss://relay.fn64.app";
 /// Default local/LAN WebSocket relay URL offered in the Multiplayer relay switcher.
@@ -838,6 +892,8 @@ pub struct CouchHomeSnapshot<'a> {
     pub ftue: Option<FtueState<'a>>,
     /// Whether the Frictionless Join Room modal is currently open.
     pub join_modal_open: bool,
+    /// Opt-in Free Open-Source Games shelf modal (`#1280`).
+    pub homebrew: Option<HomebrewShelfUi<'a>>,
     /// Public open rooms filtered for the Join Room modal quick list.
     pub open_rooms: &'a [OpenRoomItem<'a>],
     pub open_rooms_status: Option<&'a str>,
@@ -1733,6 +1789,18 @@ pub enum CouchCommand {
     OpenJoinModal,
     /// Close the Frictionless Join Room modal.
     CloseJoinModal,
+    /// Open the Free Open-Source Games modal and fetch its catalog on demand.
+    OpenFreeGames,
+    /// Close the Free Open-Source Games modal.
+    CloseFreeGames,
+    /// Explicitly refresh the Free Open-Source Games catalog over HTTPS.
+    RefreshFreeGames,
+    /// Download, SHA-256 verify, and install a curated free open-source game.
+    InstallFreeGame {
+        id: String,
+    },
+    /// Cancel an active free-game catalog fetch or download.
+    CancelFreeGame,
     /// Capture a clean game viewport screenshot immediately.
     CaptureScreenshot,
     /// Toggle offline periodic + exit auto-save.

@@ -285,6 +285,16 @@ pub(super) fn draw_with_games(
                             if r.clicked() {
                                 commands.push(CouchCommand::AddLibraryFolder);
                             }
+                            let free = secondary_button(ui, "Try Free Open-Source Games");
+                            actions.register(free.id);
+                            if free.clicked() {
+                                commands.push(CouchCommand::OpenFreeGames);
+                            }
+                            ui.label(
+                                RichText::new("Optional curated open-source N64 games downloaded on demand")
+                                    .font(ui_medium(12.))
+                                    .color(TEXT_SECONDARY),
+                            );
                         }
                         let mut auto = state.auto_fetch_art;
                         let art = ui
@@ -519,6 +529,7 @@ mod tests {
         for (label, command) in [
             ("Calibrate Stick…", CouchCommand::BeginStickCalibration),
             ("Add Games Folder…", CouchCommand::AddLibraryFolder),
+            ("Try Free Open-Source Games", CouchCommand::OpenFreeGames),
             ("Join a Room", CouchCommand::OpenJoinModal),
             ("Skip to Library", CouchCommand::SkipFtue),
             (

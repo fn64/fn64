@@ -8,6 +8,7 @@ use super::cover::{
     cover_art, paint_cover, paint_game_cover, AmbientBackdropCache, CoverTextureCache,
 };
 use super::focus::{FocusGraph, FocusZone, FocusZoneId};
+use super::free_games_modal::FreeGamesModalState;
 use super::ftue::{self, FtueViewState};
 use super::glyphs::{draw_footer_hint_bar, UiAction, UiActionHint};
 use super::icons::{paint_icon, Icon};
@@ -87,6 +88,8 @@ pub(super) struct HomeState {
     pub ftue: FtueViewState,
     /// Persistent state for the Frictionless Join Room modal.
     pub join_modal: JoinModalState,
+    /// Persistent state for the Free Open-Source Games modal.
+    pub free_games_modal: FreeGamesModalState,
     /// Per-frame dual-input focus graph across hero, library, and lobby zones.
     pub focus: FocusGraph,
 }
@@ -809,6 +812,12 @@ fn draw_library(
             if add_folder.clicked() {
                 commands.push(CouchCommand::AddLibraryFolder);
             }
+            ui.spacing_mut().button_padding.x = 14.;
+            let free_games = secondary_button(ui, "+ Free Games");
+            library_zone.register(free_games.id);
+            if free_games.clicked() {
+                commands.push(CouchCommand::OpenFreeGames);
+            }
             if snapshot.library_indexing && ui.available_width() > 145. {
                 inline_building_pill(ui, "Indexing library…");
             }
@@ -1317,9 +1326,16 @@ fn draw_drop_prompt(
                 .color(TEXT_MUTED),
         );
         ui.add_space(8.0);
-        if secondary_button(ui, "Open ROM...").clicked() {
-            commands.push(CouchCommand::OpenRomDialog);
-        }
+        ui.horizontal(|ui| {
+            let total_w = 340.0;
+            ui.add_space(((ui.available_width() - total_w) * 0.5).max(0.0));
+            if secondary_button(ui, "Open ROM...").clicked() {
+                commands.push(CouchCommand::OpenRomDialog);
+            }
+            if primary_button(ui, "Try Free Open-Source Games").clicked() {
+                commands.push(CouchCommand::OpenFreeGames);
+            }
+        });
     });
 }
 
