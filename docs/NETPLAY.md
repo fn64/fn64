@@ -605,6 +605,10 @@ resident turns to dynamic block timing. The save layout is unchanged. See the
 [entry state](HARDWARE-AMBIGUITY.md#cp0-at-cartridge-and-flashcart-entry)
 and [rectangle edges](HARDWARE-AMBIGUITY.md#texture-rectangle-edges-with-antialiasing-disabled).
 
+Protocol 39 extends a raw RSP graphics slice when its budget expires inside
+an RDP command. The interpreter can finish the command before suspending.
+The save layout is unchanged. See [RSP polling](HARDWARE-AMBIGUITY.md#rsp-polling).
+
 ### Bridge
 
 `fn64-net-bridge` stands between two runners. Each runner still speaks the
