@@ -185,6 +185,7 @@ pub(super) fn resolve_cli_rom(
     patch: Option<&Path>,
     mod_profile: Option<&Path>,
     paths: &ProfilePaths,
+    require_profile_approval: bool,
 ) -> Result<ResolvedCliRom> {
     if let Some(profile_path) = mod_profile {
         #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
@@ -197,8 +198,25 @@ pub(super) fn resolve_cli_rom(
                 None,
             )
             .map_err(|e| e.to_string())?;
-            let source_sha256 = resolved.source_sha256.to_hex();
             let receipt_sha256 = resolved.receipt_sha256.to_hex();
+            if require_profile_approval {
+                let approved = crate::mod_profile::check_receipt_approved(
+                    paths,
+                    resolved.receipt_sha256,
+                    &resolved.canonical_receipt_bytes,
+                )
+                .map_err(|e| e.to_string())?;
+                if !approved {
+                    return Err(crate::mod_profile::ModProfileError::ApprovalRequired {
+                        receipt: receipt_sha256,
+                    }
+                    .to_string());
+                }
+                if let Some(reason) = resolved.native_aot_ineligible_reason() {
+                    return Err(reason.to_owned());
+                }
+            }
+            let source_sha256 = resolved.source_sha256.to_hex();
             let patch_steps_sha256 = resolved
                 .patch_steps
                 .iter()
@@ -222,7 +240,7 @@ pub(super) fn resolve_cli_rom(
         }
         #[cfg(not(all(fn64_runtime_rom, not(fn64_game_linked))))]
         {
-            let _ = (profile_path, paths);
+            let _ = (profile_path, paths, require_profile_approval);
             return Err("Mod profiles require a runtime-rom desktop build of fn64.".into());
         }
     }
@@ -271,7 +289,7 @@ fn inspect(
     mod_profile: Option<&Path>,
     paths: &ProfilePaths,
 ) -> Result<Value> {
-    let resolved = resolve_cli_rom(rom, patch, mod_profile, paths)?;
+    let resolved = resolve_cli_rom(rom, patch, mod_profile, paths, false)?;
     let image = &resolved.image;
     let bytes = &image.bytes;
     let word = |at| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());

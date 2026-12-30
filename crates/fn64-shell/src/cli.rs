@@ -2954,6 +2954,7 @@ impl Knobs {
 
     /// True when an offline mod-isolation surface (`--mod-profile`, `--patch`,
     /// or `--memory-rules`) is active, excluding online play.
+    #[cfg(test)]
     pub fn is_offline_mod_isolated(&self) -> bool {
         self.mod_profile.is_some() || self.patch.is_some() || self.memory_rules.is_some()
     }

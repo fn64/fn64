@@ -435,27 +435,45 @@ pub fn build_patched_relaunch_argv(
     argv
 }
 
-/// Relaunch into a soft-patched ROM from the home window on the isolated
-/// offline dynamic engine.
+/// Construct the home-relaunch argv for a soft-patched ROM, preserving
+/// `build_first` (`--no-build-first` when `false` so "Play on Dynamic" or a
+/// failed build never loops back into build-first).
+pub fn build_patched_home_argv(
+    current_args: &[OsString],
+    rom: &Path,
+    patch: &Path,
+    started_by: StartedBy,
+    build_first: bool,
+) -> Vec<OsString> {
+    let mut argv = build_patched_relaunch_argv(current_args, rom, patch);
+    argv.retain(|arg| arg != NO_BUILD_FIRST_FLAG);
+    if !build_first {
+        argv.push(NO_BUILD_FIRST_FLAG.into());
+    }
+    match started_by {
+        StartedBy::Player => with_players_game_flag(argv),
+        StartedBy::CommandLine => argv,
+    }
+}
+
+/// Relaunch into a soft-patched ROM from the home window.
 pub fn start_patched_from_home(
     rom: &Path,
     patch: &Path,
     started_by: StartedBy,
+    build_first: bool,
     player: Option<&str>,
 ) -> io::Error {
     match std::env::current_exe() {
         Ok(exe) => {
             let current_args = home_args(player);
-            let mut argv = build_patched_relaunch_argv(&current_args, rom, patch);
+            let mut argv =
+                build_patched_home_argv(&current_args, rom, patch, started_by, build_first);
             if argv.is_empty() {
                 argv.push(exe.as_os_str().to_os_string());
             } else {
                 argv[0] = exe.as_os_str().to_os_string();
             }
-            let argv = match started_by {
-                StartedBy::Player => with_players_game_flag(argv),
-                StartedBy::CommandLine => argv,
-            };
             exec_args(&exe, argv)
         }
         Err(error) => error,
@@ -465,8 +483,9 @@ pub fn start_patched_from_home(
 /// Construct the argv list for launching an approved mod profile from the home
 /// window: passes absolute base ROM and profile paths, internal
 /// `--approved-mod-receipt <R>`, `--no-patch --no-memory-rules`, and strips
-/// netplay/room/build flags. Native AOT selection runs against the post-patch
-/// effective ROM SHA-256 and verifies `<R>` before executing.
+/// netplay/room/build-worker flags (preserving `--no-build-first`). Native AOT
+/// selection runs against the post-patch effective ROM SHA-256 and verifies
+/// `<R>` before executing.
 pub fn build_mod_profile_relaunch_argv(
     current_args: &[OsString],
     rom: &Path,
@@ -478,7 +497,6 @@ pub fn build_mod_profile_relaunch_argv(
     argv = without_option(&argv, APPROVED_MOD_RECEIPT_FLAG);
     argv.retain(|arg| {
         arg != NO_MOD_PROFILE_FLAG
-            && arg != NO_BUILD_FIRST_FLAG
             && arg != "--finish-native-build"
             && arg != "--trial-start"
             && arg != "--build-first"
@@ -505,6 +523,29 @@ pub fn build_mod_profile_relaunch_argv(
     argv
 }
 
+/// Construct the home-relaunch argv for an approved mod profile, preserving
+/// `build_first` (`--no-build-first` when `false` so "Play on Dynamic" or a
+/// failed build never loops back into build-first).
+pub fn build_mod_profile_home_argv(
+    current_args: &[OsString],
+    rom: &Path,
+    profile: &Path,
+    approved_receipt_hex: &str,
+    started_by: StartedBy,
+    build_first: bool,
+) -> Vec<OsString> {
+    let mut argv =
+        build_mod_profile_relaunch_argv(current_args, rom, profile, approved_receipt_hex);
+    argv.retain(|arg| arg != NO_BUILD_FIRST_FLAG);
+    if !build_first {
+        argv.push(NO_BUILD_FIRST_FLAG.into());
+    }
+    match started_by {
+        StartedBy::Player => with_players_game_flag(argv),
+        StartedBy::CommandLine => argv,
+    }
+}
+
 /// Exec into a native binary with `--approved-mod-receipt <receipt_hex>` pinned
 /// in argv (replacing any prior value) so the exec'd native runner verifies the
 /// exact approved mod-profile receipt before executing.
@@ -528,22 +569,25 @@ pub fn start_mod_profile_from_home(
     profile: &Path,
     approved_receipt_hex: &str,
     started_by: StartedBy,
+    build_first: bool,
     player: Option<&str>,
 ) -> io::Error {
     match std::env::current_exe() {
         Ok(exe) => {
             let current_args = home_args(player);
-            let mut argv =
-                build_mod_profile_relaunch_argv(&current_args, rom, profile, approved_receipt_hex);
+            let mut argv = build_mod_profile_home_argv(
+                &current_args,
+                rom,
+                profile,
+                approved_receipt_hex,
+                started_by,
+                build_first,
+            );
             if argv.is_empty() {
                 argv.push(exe.as_os_str().to_os_string());
             } else {
                 argv[0] = exe.as_os_str().to_os_string();
             }
-            let argv = match started_by {
-                StartedBy::Player => with_players_game_flag(argv),
-                StartedBy::CommandLine => argv,
-            };
             exec_args(&exe, argv)
         }
         Err(error) => error,
@@ -981,6 +1025,66 @@ mod tests {
         assert!(!launched.iter().any(|a| a == "--finish-native-build"));
         assert!(!launched.iter().any(|a| a == "--build-first"));
         assert!(!launched.iter().any(|a| a == "--netplay-role"));
+
+        // Preserves `--no-build-first` when already set in argv.
+        let with_nbf = os(&["/app/fn64", "--no-build-first", "--rom", "/source.z64"]);
+        let preserved = build_mod_profile_relaunch_argv(
+            &with_nbf,
+            Path::new("/source.z64"),
+            Path::new("/mods/profile.toml"),
+            &receipt,
+        );
+        assert!(preserved.iter().any(|a| a == NO_BUILD_FIRST_FLAG));
+
+        // Home launch helpers propagate `build_first == false` as `--no-build-first`
+        // for both `--patch` and `--mod-profile` so "Play on Dynamic" / failed builds
+        // never loop back into build-first.
+        let patched_dyn = build_patched_home_argv(
+            &os(&["/app/fn64"]),
+            Path::new("/base.v64"),
+            Path::new("/mod.bps"),
+            StartedBy::CommandLine,
+            false,
+        );
+        assert_eq!(
+            patched_dyn
+                .iter()
+                .filter(|a| *a == NO_BUILD_FIRST_FLAG)
+                .count(),
+            1
+        );
+        let patched_wait = build_patched_home_argv(
+            &patched_dyn,
+            Path::new("/base.v64"),
+            Path::new("/mod.bps"),
+            StartedBy::CommandLine,
+            true,
+        );
+        assert!(!patched_wait.iter().any(|a| a == NO_BUILD_FIRST_FLAG));
+
+        let mod_dyn = build_mod_profile_home_argv(
+            &os(&["/app/fn64"]),
+            Path::new("/source.z64"),
+            Path::new("/mods/profile.toml"),
+            &receipt,
+            StartedBy::Player,
+            false,
+        );
+        assert_eq!(
+            mod_dyn.iter().filter(|a| *a == NO_BUILD_FIRST_FLAG).count(),
+            1
+        );
+        assert!(mod_dyn.iter().any(|a| a == PLAYERS_GAME_FLAG));
+        let mod_wait = build_mod_profile_home_argv(
+            &os(&["/app/fn64", NO_BUILD_FIRST_FLAG]),
+            Path::new("/source.z64"),
+            Path::new("/mods/profile.toml"),
+            &receipt,
+            StartedBy::CommandLine,
+            true,
+        );
+        assert!(!mod_wait.iter().any(|a| a == NO_BUILD_FIRST_FLAG));
+        assert!(!mod_wait.iter().any(|a| a == PLAYERS_GAME_FLAG));
 
         // Same-ROM restart preserves `--mod-profile` and `--approved-mod-receipt`
         // (both with explicit same path and with `None` for RestartNow).

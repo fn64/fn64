@@ -266,6 +266,9 @@ pub fn vet_held_launch(
                 None,
             )
             .map_err(|error| error.to_string())?;
+            if let Some(reason) = resolved.native_aot_ineligible_reason() {
+                return Err(reason.to_owned());
+            }
             let actual_hex = resolved.receipt_sha256.to_hex();
             if let Some(pinned) = approved_receipt {
                 if pinned != &actual_hex {
@@ -547,12 +550,12 @@ fn boot(waiting: &Waiting, saves: &Path, build_first: bool) -> Result<Boot, Stri
             profile,
             approved_receipt,
             ..
-        } => (
-            None,
-            approved_receipt
-                .as_ref()
-                .map(|receipt| (profile.clone(), receipt.clone())),
-        ),
+        } => {
+            let receipt = approved_receipt.clone().ok_or_else(|| {
+                "mod profile build-first launch is missing an approved receipt".to_owned()
+            })?;
+            (None, Some((profile.clone(), receipt)))
+        }
     };
     Ok(Boot {
         source_sha256: rom.sha256,
@@ -3097,11 +3100,16 @@ pub fn run(
                     profile,
                     receipt,
                     boot.started_by,
+                    boot.build_first,
                     player,
                 ),
-                (None, Some(patch)) => {
-                    crate::relaunch::start_patched_from_home(path, patch, boot.started_by, player)
-                }
+                (None, Some(patch)) => crate::relaunch::start_patched_from_home(
+                    path,
+                    patch,
+                    boot.started_by,
+                    boot.build_first,
+                    player,
+                ),
                 (None, None) => crate::relaunch::start_from_home(
                     path,
                     &boot.source_sha256,
@@ -3596,6 +3604,31 @@ mod tests {
             vet_patched_to_play(&rom_path, &patch_path, &paths).unwrap_err(),
             IN_USE
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn boot_fails_closed_if_mod_profile_waiting_target_lacks_approved_receipt() {
+        let bench = crate::aot_manager::tests::Bench::new("");
+        let rom = bench.rom("a.z64", 1);
+        let native = bench.without_a_game();
+        let held = crate::before_play::HeldLaunch {
+            rom: VettedRom {
+                path: rom.clone(),
+                sha256: "a".repeat(64),
+            },
+            target: crate::aot_manager::EffectiveRomSource::ModProfile {
+                rom,
+                profile: PathBuf::from("/tmp/profile.toml"),
+                approved_receipt: None,
+                render_backend: crate::cli::RenderBackendKind::Reference,
+            },
+            save_path: None,
+        };
+        let waiting = Waiting::begin_held(&native, held, StartedBy::CommandLine);
+        let dir = tempfile::tempdir().unwrap();
+        let err = boot(&waiting, dir.path(), false).unwrap_err();
+        assert!(err.contains("approved receipt"), "{err}");
     }
 
     #[test]

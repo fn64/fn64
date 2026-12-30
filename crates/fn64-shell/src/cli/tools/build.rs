@@ -65,7 +65,7 @@ fn batch(
     }
     let mut seen = HashSet::new();
     for source in files {
-        let mut row = match resolve_cli_rom(&source, patch, mod_profile, paths) {
+        let mut row = match resolve_cli_rom(&source, patch, mod_profile, paths, true) {
             Err(error) => json!({"status":"failed","error":error}),
             Ok(resolved) => {
                 let sha = resolved.image.sha256.clone();
@@ -277,6 +277,7 @@ pub(super) fn pack(args: Pack, paths: &ProfilePaths, json: bool) -> Result<Value
             args.patch.as_deref(),
             args.mod_profile.as_deref(),
             paths,
+            true,
         )?;
         let compiler = Compiler::open(paths, Some(temp.path()), 1)?;
         let built = compiler
@@ -305,7 +306,8 @@ pub(super) fn pack(args: Pack, paths: &ProfilePaths, json: bool) -> Result<Value
                 sidecar["mod_profile"].as_str().map(PathBuf::from),
             )
         };
-        let resolved = resolve_cli_rom(&rom, patch.as_deref(), mod_profile.as_deref(), paths)?;
+        let resolved =
+            resolve_cli_rom(&rom, patch.as_deref(), mod_profile.as_deref(), paths, true)?;
         if sidecar["sha256"]
             .as_str()
             .is_some_and(|id| id != resolved.image.sha256)
@@ -629,4 +631,133 @@ fn cli_recompile_and_pack_work_end_to_end_with_soft_patched_v64_rom() {
 
     // Base .v64 ROM on disk is 100% untouched.
     assert_eq!(fs::read(&rom_path).unwrap(), base_v64);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn cli_recompile_and_pack_require_mod_profile_approval_while_inspect_stays_open() {
+    use clap::Parser as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let profile_root = dir.path().join("profile");
+    let paths = ProfilePaths::resolve(Some(&profile_root));
+
+    // Minimal ELF-bootable synthetic ROM so `resolve_mod_profile` succeeds.
+    let mut base_z64 = vec![0x22u8; 0x4000];
+    base_z64[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+    base_z64[0x20..0x34].fill(b' ');
+    base_z64[0x20..0x29].copy_from_slice(b"MODCLITST");
+    base_z64[0x3e] = b'E';
+    let elf = &mut base_z64[0x1900..];
+    elf[0..6].copy_from_slice(&[0x7f, b'E', b'L', b'F', 1, 2]);
+    elf[0x10..0x14].copy_from_slice(&[0, 2, 0, 8]);
+    let entry: u32 = 0x8000_0400;
+    elf[0x18..0x1c].copy_from_slice(&entry.to_be_bytes());
+    elf[0x1c..0x20].copy_from_slice(&0x34u32.to_be_bytes());
+    elf[0x2a..0x2c].copy_from_slice(&0x20u16.to_be_bytes());
+    elf[0x2c..0x2e].copy_from_slice(&1u16.to_be_bytes());
+    let words: [u32; 4] = [0x3c08_8000, 0x2508_0001, 0x1000_ffff, 0];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+    elf[0x34..0x38].copy_from_slice(&1u32.to_be_bytes());
+    elf[0x38..0x3c].copy_from_slice(&0x400u32.to_be_bytes());
+    elf[0x3c..0x40].copy_from_slice(&entry.to_be_bytes());
+    elf[0x40..0x44].copy_from_slice(&0u32.to_be_bytes());
+    elf[0x44..0x48].copy_from_slice(&(code.len() as u32).to_be_bytes());
+    elf[0x48..0x4c].copy_from_slice(&(code.len() as u32).to_be_bytes());
+    elf[0x4c..0x50].copy_from_slice(&5u32.to_be_bytes());
+    elf[0x400..0x400 + code.len()].copy_from_slice(&code);
+    let base_sha = format!("{:x}", Sha256::digest(&base_z64));
+    let rom_path = dir.path().join("base.z64");
+    fs::write(&rom_path, &base_z64).unwrap();
+
+    let mut ips = Vec::from(&b"PATCH"[..]);
+    ips.extend_from_slice(&[0x00, 0x00, 0x20, 0x00, 0x04]);
+    ips.extend_from_slice(b"MCLI");
+    ips.extend_from_slice(b"EOF");
+    let mut derived = base_z64.clone();
+    derived[0x20..0x24].copy_from_slice(b"MCLI");
+    let patch_sha = format!("{:x}", Sha256::digest(&ips));
+    let derived_sha = format!("{:x}", Sha256::digest(&derived));
+
+    let mod_dir = dir.path().join("mod");
+    fs::create_dir_all(mod_dir.join("patches")).unwrap();
+    fs::write(mod_dir.join("patches/p.ips"), &ips).unwrap();
+    let profile_path = mod_dir.join("profile.toml");
+    fs::write(
+        &profile_path,
+        format!(
+            r#"schema = "fn64.mod-profile.v1"
+id = "cli-approval-test"
+source_sha256 = "{base_sha}"
+output_sha256 = "{derived_sha}"
+
+[[packages]]
+id = "core"
+version = "1.0.0"
+dependencies = []
+permissions = ["image.patch"]
+settings = []
+memory_rules = []
+
+[[packages.patches]]
+path = "patches/p.ips"
+sha256 = "{patch_sha}"
+format = "ips"
+input_sha256 = "{base_sha}"
+output_sha256 = "{derived_sha}"
+"#
+        ),
+    )
+    .unwrap();
+
+    // `inspect --mod-profile` remains open without prior approval.
+    let inspect_cli = Cli::parse_from([
+        "fn64",
+        "inspect",
+        rom_path.to_str().unwrap(),
+        "--mod-profile",
+        profile_path.to_str().unwrap(),
+    ]);
+    let inspected = execute(inspect_cli.command.unwrap(), &paths, true).expect("inspect stays open");
+    assert_eq!(inspected["sha256"], derived_sha);
+    assert_eq!(inspected["source_sha256"], base_sha);
+
+    // `recompile --mod-profile` and `pack --mod-profile` fail closed when unapproved.
+    let rec_cli = Cli::parse_from([
+        "fn64",
+        "recompile",
+        rom_path.to_str().unwrap(),
+        "--mod-profile",
+        profile_path.to_str().unwrap(),
+        "--out",
+        dir.path().join("out").to_str().unwrap(),
+    ]);
+    let Command::Recompile(rec_args) = rec_cli.command.unwrap() else {
+        unreachable!()
+    };
+    let rec_report = recompile(rec_args, &paths, true).unwrap();
+    assert_eq!(rec_report["failed"], 1);
+    assert!(
+        rec_report["results"][0]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("approval"),
+        "{rec_report}"
+    );
+
+    let pack_cli = Cli::parse_from([
+        "fn64",
+        "pack",
+        rom_path.to_str().unwrap(),
+        "--mod-profile",
+        profile_path.to_str().unwrap(),
+        "--target",
+        "linux",
+        "--romless",
+    ]);
+    let Command::Pack(pack_args) = pack_cli.command.unwrap() else {
+        unreachable!()
+    };
+    let pack_err = pack(pack_args, &paths, true).unwrap_err();
+    assert!(pack_err.contains("approval"), "{pack_err}");
 }

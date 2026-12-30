@@ -124,18 +124,24 @@ Four distinct SHA-256 newtypes prevent identity confusion:
   profile. Lock or storage failures under a mod profile abort launch instead of
   falling back to volatile saves or outer files. Derived ROM bytes never enter
   the ROM shelf or global ROM store.
-- **Native AOT caching & Quick Launch:** Approved mod profiles and in-memory
-  soft-patched ROMs (`.bps`/`.ips`/`.xdelta`/VCDIFF) compile, trial, cache, and
-  execute native AOT builds keyed cleanly by the post-patch effective
-  normalized ROM SHA-256 (`aot-cache/<D>/fn64-<D>`), recording provenance in
-  `fn64-<D>.json` while leaving base ROM files untouched on disk and keeping
-  derived builds isolated from unpatched base ROM caches and online room
-  negotiation. Generated native runners verify both the post-patch effective
-  ROM digest (`D`) and active soft-patch / mod-profile provenance (`B`, `D`,
-  `R`, `S`, and patch-step chain) before executing, falling back and
-  re-discovering safely whenever patch bytes or the mod profile change. Quick
-  Launch snapshots are stored under `<child>/states/<D>/` (or `<states>/<D>/`
-  for legacy `--patch`) and gated by the same `D`/`R`/`S` save-state policy.
+- **Native AOT caching & Quick Launch:** Legacy `--patch` soft-patched ROMs
+  (`.bps`/`.ips`) and approved patch-bearing mod profiles (`.bps`/`.ips`/
+  `.xdelta`/VCDIFF with `D != B`, no memory rules, and no WASM extension)
+  compile, trial, cache, and execute native AOT builds keyed cleanly by the
+  post-patch effective normalized ROM SHA-256 (`aot-cache/<D>/fn64-<D>`),
+  recording provenance metadata in `fn64-<D>.json` while leaving base ROM files
+  untouched on disk and keeping derived builds isolated from unpatched base ROM
+  caches and online room negotiation. Settings-only mod profiles (`D == B`) and
+  mod profiles declaring memory rules or WASM extensions remain on the
+  dynamic-mapped runtime and never read or write `aot-cache/<B>/`. Before
+  executing native code, `enter_native_build` pins `--approved-mod-receipt <R>`
+  across `exec`, `Shell::boot` re-verifies the pinned `<R>` against the
+  recomputed receipt and local approval store, and `InstalledRom::start`
+  verifies `generated.rom_digest == D`, re-validates `ModProfileProvenance`
+  chain integrity (`verify_for_rom(D)`), and checks `expected_provenance`
+  (`B`, `D`, `R`, `S` or `B`, `P`, `D`). Quick Launch snapshots are stored
+  under `<child>/states/<D>/` (or `<states>/<D>/` for legacy `--patch`) and
+  gated by the same `D`/`R`/`S` save-state policy.
 
 ### Save-State Header Bit 5 (`FLAG_MOD_PROFILE`)
 
@@ -160,8 +166,12 @@ fn64 --rom path/to/source.z64 --mod-profile path/to/profile.toml
   `--room-link`, `--record-flight`, `--replay-flight`, `--export-video`, or
   `--demo` fails closed. Native AOT lifecycle flags (`--finish-native-build`,
   `--trial-start`) and CLI `fn64 recompile` / `fn64 pack` / `fn64 inspect`
-  accept `--patch` and `--mod-profile` (mutually exclusive) and key outputs by
-  the post-patch effective normalized ROM SHA-256 (`D`).
+  accept `--patch` (`.bps`/`.ips`) and `--mod-profile` (mutually exclusive) and
+  key outputs by the post-patch effective normalized ROM SHA-256 (`D`).
+  `fn64 recompile --mod-profile` and `fn64 pack --mod-profile` require prior
+  local receipt approval and native-AOT eligibility (`D != B`, no memory rules,
+  no WASM extension), while `fn64 inspect --mod-profile` remains open for
+  read-only inspection.
 - The Home UI previews packages, permissions, `B`/`D`/`R` prefixes, and child
   profile path before asking for explicit confirmation, provides a separate
   "Launch Unmodified" action, and passes internal `--approved-mod-receipt <R>`

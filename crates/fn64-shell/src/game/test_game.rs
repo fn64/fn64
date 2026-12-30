@@ -457,6 +457,7 @@ fn child() {
         "soft patch isolated" => run_soft_patch_isolated_scene(&dir),
         "soft patch native aot" => run_soft_patch_native_aot_scene(&dir, false),
         "soft patch native invalidated" => run_soft_patch_native_aot_scene(&dir, true),
+        "mod profile memory rules gate" => run_mod_profile_memory_rules_gate_scene(&dir),
         other => panic!("no scene {other}"),
     }
     // Guest threads outlive the shell; see `BootedShell`.
@@ -1773,4 +1774,168 @@ fn soft_patch_native_aot_executes_matching_effective_digest_and_invalidates_on_p
     assert_eq!(&std::fs::read(&v1_save).unwrap()[..4], &[0x07, 0xc1, 0x07, 0xc1]);
     assert_eq!(std::fs::read(&base_save).unwrap(), sentinel);
     assert_eq!(std::fs::read(&rom_path).unwrap(), base_v64);
+}
+
+fn synthetic_elf_rom_for_mod_profile() -> Vec<u8> {
+    let mut rom = vec![0x24u8; 0x4000];
+    rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+    rom[0x20..0x34].fill(b' ');
+    rom[0x20..0x29].copy_from_slice(b"MODRULET ");
+    rom[0x3e] = b'E';
+    let elf = &mut rom[0x1900..];
+    elf[0..6].copy_from_slice(&[0x7f, b'E', b'L', b'F', 1, 2]);
+    elf[0x10..0x14].copy_from_slice(&[0, 2, 0, 8]);
+    let entry: u32 = ENTRY;
+    elf[0x18..0x1c].copy_from_slice(&entry.to_be_bytes());
+    elf[0x1c..0x20].copy_from_slice(&0x34u32.to_be_bytes());
+    elf[0x2a..0x2c].copy_from_slice(&0x20u16.to_be_bytes());
+    elf[0x2c..0x2e].copy_from_slice(&1u16.to_be_bytes());
+    let words: [u32; 4] = [0x3c08_8000, 0x2508_0001, 0x1000_ffff, 0];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+    elf[0x34..0x38].copy_from_slice(&1u32.to_be_bytes());
+    elf[0x38..0x3c].copy_from_slice(&0x400u32.to_be_bytes());
+    elf[0x3c..0x40].copy_from_slice(&entry.to_be_bytes());
+    elf[0x40..0x44].copy_from_slice(&0u32.to_be_bytes());
+    elf[0x44..0x48].copy_from_slice(&(code.len() as u32).to_be_bytes());
+    elf[0x48..0x4c].copy_from_slice(&(code.len() as u32).to_be_bytes());
+    elf[0x4c..0x50].copy_from_slice(&5u32.to_be_bytes());
+    elf[0x400..0x400 + code.len()].copy_from_slice(&code);
+    rom
+}
+
+fn run_mod_profile_memory_rules_gate_scene(dir: &Path) {
+    let derived_hex = std::fs::read_to_string(dir.join("derived-sha")).unwrap();
+    let receipt_hex = std::fs::read_to_string(dir.join("receipt-sha")).unwrap();
+    let derived_digest = crate::mod_profile::parse_sha256_hex(derived_hex.trim()).unwrap();
+    // Simulate a native binary compiled for the exact post-patch effective SHA `D`.
+    install_native_for_digest(derived_digest);
+
+    let mut knobs = Knobs {
+        rom: Some(dir.join("base.z64")),
+        mod_profile: Some(dir.join("mod/profile.toml")),
+        approved_mod_receipt: Some(receipt_hex.trim().to_owned()),
+        profile_dir: Some(dir.join("profile")),
+        ..Knobs::default()
+    };
+    knobs.audio.enabled = false;
+    knobs.render.backend = RenderBackendKind::Reference;
+
+    // Even if `enter_native_build` is bypassed (or runs first), both gates keep
+    // a mod profile carrying memory rules on the dynamic-mapped runtime.
+    assert!(crate::enter_native_build(&mut knobs).is_none());
+    assert!(knobs.no_native);
+    // Reset `no_native = false` to also prove `native_program::select` enforces
+    // the memory-rules gate directly inside `Shell::boot`.
+    knobs.no_native = false;
+    let (mut shell, mut abi) = boot(&knobs);
+    assert!(
+        !native_program::running(),
+        "mod profile declaring memory rules must stay on dynamic runtime even with matching D"
+    );
+    assert!(fn64_abi::run_one_step());
+    super::prepare_clean_exit(&mut shell, "mod-profile-rules-gate", &mut abi);
+}
+
+#[test]
+fn mod_profile_with_memory_rules_stays_dynamic_even_with_matching_effective_native_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_z64 = synthetic_elf_rom_for_mod_profile();
+    let base_sha = format!("{:x}", sha2::Sha256::digest(&base_z64));
+    let rom_path = dir.path().join("base.z64");
+    std::fs::write(&rom_path, &base_z64).unwrap();
+    std::fs::write(dir.path().join("game.z64"), &base_z64).unwrap();
+
+    let mut ips = Vec::from(&b"PATCH"[..]);
+    ips.extend_from_slice(&[0x00, 0x00, 0x20, 0x00, 0x04]);
+    ips.extend_from_slice(b"MRL1");
+    ips.extend_from_slice(b"EOF");
+    let mut derived = base_z64.clone();
+    derived[0x20..0x24].copy_from_slice(b"MRL1");
+    let patch_sha = format!("{:x}", sha2::Sha256::digest(&ips));
+    let derived_sha = format!("{:x}", sha2::Sha256::digest(&derived));
+    assert_ne!(base_sha, derived_sha);
+
+    let mod_dir = dir.path().join("mod");
+    std::fs::create_dir_all(mod_dir.join("patches")).unwrap();
+    std::fs::create_dir_all(mod_dir.join("rules")).unwrap();
+    std::fs::write(mod_dir.join("patches/p.ips"), &ips).unwrap();
+    let rules = b"81300010 1234\n";
+    let rules_sha = format!("{:x}", sha2::Sha256::digest(rules));
+    std::fs::write(mod_dir.join("rules/data.gs"), rules).unwrap();
+    let profile_path = mod_dir.join("profile.toml");
+    std::fs::write(
+        &profile_path,
+        format!(
+            r#"schema = "fn64.mod-profile.v1"
+id = "synthetic-rules-gate"
+source_sha256 = "{base_sha}"
+output_sha256 = "{derived_sha}"
+
+[[packages]]
+id = "core"
+version = "1.0.0"
+dependencies = []
+permissions = ["image.patch", "memory.read", "memory.write"]
+settings = []
+
+[[packages.patches]]
+path = "patches/p.ips"
+sha256 = "{patch_sha}"
+format = "ips"
+input_sha256 = "{base_sha}"
+output_sha256 = "{derived_sha}"
+
+[[packages.memory_rules]]
+path = "rules/data.gs"
+sha256 = "{rules_sha}"
+format = "gameshark"
+target_sha256 = "{derived_sha}"
+"#
+        ),
+    )
+    .unwrap();
+
+    let profile_dir = dir.path().join("profile");
+    let paths = crate::profile_paths::ProfilePaths::resolve(Some(&profile_dir));
+    let resolved = crate::mod_profile::resolve_mod_profile(
+        &rom_path,
+        &profile_path,
+        &paths,
+        RenderBackendKind::Reference,
+        None,
+    )
+    .expect("resolve profile");
+    let receipt_hex = resolved.receipt_sha256.to_hex();
+    crate::mod_profile::record_receipt_approval(
+        &paths,
+        resolved.receipt_sha256,
+        &resolved.canonical_receipt_bytes,
+    )
+    .expect("approve profile");
+
+    std::fs::write(dir.path().join("derived-sha"), &derived_sha).unwrap();
+    std::fs::write(dir.path().join("receipt-sha"), &receipt_hex).unwrap();
+
+    let _forks = crate::hold_test_forks();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "game::test_game::child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(SCENE, "mod profile memory rules gate")
+        .env(FOLDER, dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "mod profile memory rules gate child failed:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("engine: dynamic"),
+        "expected dynamic lane when mod profile declares memory rules:\n{stdout}"
+    );
 }

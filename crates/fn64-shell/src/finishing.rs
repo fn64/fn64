@@ -48,6 +48,13 @@ pub fn run(knobs: &Knobs) {
         return;
     };
     let (paths, config_file) = (knobs.profile_paths(), knobs.config_file());
+    if matches!(
+        target,
+        crate::aot_manager::EffectiveRomSource::ModProfile { .. }
+    ) && crate::aot_manager::effective_rom_identity(&paths, &target).is_err()
+    {
+        return;
+    }
     let beside_game = knobs.native.beside_game;
     AotManager::new(&paths, config_file, beside_game, Play::Nothing, || {}).finish_target(target);
 }

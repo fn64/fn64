@@ -337,6 +337,33 @@ impl ResolvedModProfile {
         out
     }
 
+    /// Why this resolved mod profile is ineligible for native AOT compilation,
+    /// caching, or execution under `aot-cache/<D>/`, if so.
+    ///
+    /// Native AOT requires:
+    /// - A distinct post-patch derived ROM (`D != B`) so settings-only profiles
+    ///   never share `aot-cache/<B>/` or crash/trial markers with the base ROM.
+    /// - No declared memory rules and no WASM extension, keeping mutating
+    ///   rule/extension sessions on the dynamic-mapped runtime.
+    pub fn native_aot_ineligible_reason(&self) -> Option<&'static str> {
+        if self.source_sha256.as_bytes() == self.derived_sha256.as_bytes() {
+            return Some(
+                "settings-only mod profile shares base ROM digest; keeping base aot-cache isolated on dynamic runtime",
+            );
+        }
+        if self.expected_m1_rules_digest.is_some() || self.memory_rules.is_some() {
+            return Some(
+                "mod profile declares memory rules; running on isolated dynamic runtime",
+            );
+        }
+        if self.extension_digest.is_some() || self.extension.is_some() {
+            return Some(
+                "mod profile declares a WASM extension; running on isolated dynamic runtime",
+            );
+        }
+        None
+    }
+
     #[cfg(fn64_runtime_rom)]
     pub fn take_prepared_rom(&mut self) -> Result<fn64_session::PreparedRom, ModProfileError> {
         let prepared = self

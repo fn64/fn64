@@ -1905,6 +1905,10 @@ mod game {
             #[cfg(fn64_game_linked)]
             let mod_profile_pinned = false;
             #[cfg(not(fn64_game_linked))]
+            let mod_profile_native_aot_eligible = resolved_mod_profile
+                .as_ref()
+                .is_none_or(|p| p.native_aot_ineligible_reason().is_none());
+            #[cfg(not(fn64_game_linked))]
             let mod_profile_sim_policy = resolved_mod_profile
                 .as_ref()
                 .map(|p| *p.sim_policy_sha256.as_bytes());
@@ -3021,22 +3025,36 @@ mod game {
             #[cfg(not(fn64_game_linked))]
             let (generated, lane) = crate::native_program::select(
                 identity.id(),
-                !knobs.no_native && knobs.memory_rules.is_none(),
+                !knobs.no_native
+                    && knobs.memory_rules.is_none()
+                    && mod_profile_native_aot_eligible,
             );
             #[cfg(not(fn64_game_linked))]
             let expected_provenance = if generated.is_some() {
-                Some(
-                    installed_rom
-                        .rom()
-                        .generated_provenance()
-                        .unwrap_or_else(|error| {
+                let mut expected = installed_rom
+                    .rom()
+                    .generated_provenance()
+                    .unwrap_or_else(|error| {
+                        eprintln!(
+                            "[fn64-shell] native runner provenance invalid for {}: {error}",
+                            rom_path.display()
+                        );
+                        std::process::exit(2);
+                    });
+                if let (
+                    fn64_session::GeneratedProvenance::ModProfile { receipt_sha256, .. },
+                    Some(pinned_hex),
+                ) = (&mut expected, knobs.approved_mod_receipt.as_deref())
+                {
+                    *receipt_sha256 =
+                        crate::mod_profile::parse_sha256_hex(pinned_hex).unwrap_or_else(|error| {
                             eprintln!(
-                                "[fn64-shell] native runner provenance invalid for {}: {error}",
-                                rom_path.display()
+                                "[fn64-shell] invalid pinned mod-profile receipt {pinned_hex}: {error}"
                             );
                             std::process::exit(2);
-                        }),
-                )
+                        });
+                }
+                Some(expected)
             } else {
                 None
             };
@@ -3117,12 +3135,8 @@ mod game {
             }
             #[cfg(not(fn64_game_linked))]
             let observed_store_dir = {
-                let profile_allows_observed = !mod_profile_pinned
-                    || resolved_mod_profile.as_ref().is_some_and(|p| {
-                        p.source_sha256.as_bytes() != p.derived_sha256.as_bytes()
-                            && p.expected_m1_rules_digest.is_none()
-                            && p.extension_digest.is_none()
-                    });
+                let profile_allows_observed =
+                    !mod_profile_pinned || mod_profile_native_aot_eligible;
                 if knobs.is_attended()
                     && profile_allows_observed
                     && !knobs.trial_start
@@ -6727,8 +6741,18 @@ mod game {
         {
             if let Some(target) = crate::aot_manager::EffectiveRomSource::from_knobs(&effective_knobs)
             {
-                let running = crate::native_program::running();
-                app.offer_native_build(&effective_knobs, target, running);
+                let eligible = !matches!(
+                    target,
+                    crate::aot_manager::EffectiveRomSource::ModProfile { .. }
+                ) || crate::aot_manager::effective_rom_identity(
+                    &effective_knobs.profile_paths(),
+                    &target,
+                )
+                .is_ok();
+                if eligible {
+                    let running = crate::native_program::running();
+                    app.offer_native_build(&effective_knobs, target, running);
+                }
             }
         }
         event_loop.set_control_flow(ControlFlow::Poll);

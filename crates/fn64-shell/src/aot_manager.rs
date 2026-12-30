@@ -279,6 +279,9 @@ impl RomImage {
                     None,
                 )
                 .map_err(|e| e.to_string())?;
+                if let Some(reason) = resolved.native_aot_ineligible_reason() {
+                    return Err(reason.to_owned());
+                }
                 let actual_receipt = resolved.receipt_sha256.to_hex();
                 if let Some(pinned) = approved_receipt {
                     if pinned != &actual_receipt {
@@ -7670,5 +7673,177 @@ output_sha256 = "{out_sha}"
         ));
         // Base ROM untouched on disk.
         assert_eq!(std::fs::read(&rom_path).unwrap(), base_z64);
+    }
+
+    #[test]
+    fn settings_only_mod_profile_refuses_native_aot_and_never_touches_base_cache() {
+        let bench = Bench::new(&format!("game native\n{BUILT}"));
+        let base_z64 = synthetic_elf_z64(0x33);
+        let base_sha = hex_digest(&base_z64);
+        let rom_path = bench.dir.path().join("base.z64");
+        std::fs::write(&rom_path, &base_z64).unwrap();
+
+        // Pre-populate a ready native build in `aot-cache/<B>/` for the unpatched base ROM.
+        let manager = bench.without_a_game();
+        manager.launch(rom_path.clone(), false);
+        until("base ready", || manager.phase(&rom_path) == Some(Phase::Ready));
+        let cache = bench.cache(REVISION);
+        let base_dir = cache.dir(&base_sha);
+        let snapshot_entries = || -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&base_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let before_entries = snapshot_entries();
+        let before_receipt = std::fs::read(cache.receipt(&base_sha)).unwrap();
+
+        // Create and approve a settings-only mod profile (`source_sha256 == output_sha256`).
+        let profile_dir = bench.dir.path().join("settings-only");
+        std::fs::create_dir_all(&profile_dir).unwrap();
+        let profile_path = profile_dir.join("profile.toml");
+        let toml = format!(
+            r#"schema = "fn64.mod-profile.v1"
+id = "synthetic-settings-only"
+source_sha256 = "{base_sha}"
+output_sha256 = "{base_sha}"
+
+[[packages]]
+id = "sim-settings"
+version = "1.0.0"
+dependencies = []
+permissions = ["settings.simulation"]
+patches = []
+memory_rules = []
+
+[[packages.settings]]
+key = "controller-pak"
+kind = "bool"
+value = false
+"#
+        );
+        std::fs::write(&profile_path, toml).unwrap();
+
+        let paths = ProfilePaths::resolve(Some(bench.dir.path()));
+        let resolved = crate::mod_profile::resolve_mod_profile(
+            &rom_path,
+            &profile_path,
+            &paths,
+            crate::cli::RenderBackendKind::Reference,
+            None,
+        )
+        .expect("resolve settings-only profile");
+        assert!(resolved.native_aot_ineligible_reason().is_some());
+        let receipt_hex = resolved.receipt_sha256.to_hex();
+        crate::mod_profile::record_receipt_approval(
+            &paths,
+            resolved.receipt_sha256,
+            &resolved.canonical_receipt_bytes,
+        )
+        .expect("approve settings-only profile");
+
+        let target = EffectiveRomSource::ModProfile {
+            rom: rom_path.clone(),
+            profile: profile_path.clone(),
+            approved_receipt: Some(receipt_hex),
+            render_backend: crate::cli::RenderBackendKind::Reference,
+        };
+        // Refused by `effective_rom_identity` and `RomImage::read_target`.
+        let err = effective_rom_identity(&paths, &target).unwrap_err();
+        assert!(err.contains("settings-only"), "{err}");
+
+        // Launching via AotManager fails without touching `aot-cache/<B>/` or
+        // writing any staging/starting/crashed markers.
+        let manager2 = bench.without_a_game();
+        manager2.launch_target(target.clone(), false);
+        until("settings-only refused", || {
+            matches!(manager2.phase_target(&target), Some(Phase::Failed(_)))
+        });
+        assert_eq!(snapshot_entries(), before_entries);
+        assert_eq!(std::fs::read(cache.receipt(&base_sha)).unwrap(), before_receipt);
+        assert!(cache.cold_aot_build(&base_sha).is_some());
+    }
+
+    #[test]
+    fn mod_profile_with_memory_rules_refuses_native_aot_and_never_touches_cache() {
+        let bench = Bench::new(&format!("game native\n{BUILT}"));
+        let base_z64 = synthetic_elf_z64(0x44);
+        let base_sha = hex_digest(&base_z64);
+        let rom_path = bench.dir.path().join("base.z64");
+        std::fs::write(&rom_path, &base_z64).unwrap();
+
+        let (vcdiff, derived) = build_test_vcdiff_suffix(&base_z64, &[0xcc; 16]);
+        let patch_sha = hex_digest(&vcdiff);
+        let derived_sha = hex_digest(&derived);
+        assert_ne!(base_sha, derived_sha);
+
+        let profile_dir = bench.dir.path().join("with-rules");
+        std::fs::create_dir_all(profile_dir.join("patches")).unwrap();
+        std::fs::create_dir_all(profile_dir.join("rules")).unwrap();
+        std::fs::write(profile_dir.join("patches/step1.vcdiff"), &vcdiff).unwrap();
+        let rules_bytes = b"81300010 1234\n";
+        let rules_sha = hex_digest(rules_bytes);
+        std::fs::write(profile_dir.join("rules/data.gs"), rules_bytes).unwrap();
+        let profile_path = profile_dir.join("profile.toml");
+        let toml = format!(
+            r#"schema = "fn64.mod-profile.v1"
+id = "synthetic-rules-aot-gate"
+source_sha256 = "{base_sha}"
+output_sha256 = "{derived_sha}"
+
+[[packages]]
+id = "core"
+version = "1.0.0"
+dependencies = []
+permissions = ["image.patch", "memory.read", "memory.write"]
+settings = []
+
+[[packages.patches]]
+path = "patches/step1.vcdiff"
+sha256 = "{patch_sha}"
+format = "vcdiff"
+input_sha256 = "{base_sha}"
+output_sha256 = "{derived_sha}"
+
+[[packages.memory_rules]]
+path = "rules/data.gs"
+sha256 = "{rules_sha}"
+format = "gameshark"
+target_sha256 = "{derived_sha}"
+"#
+        );
+        std::fs::write(&profile_path, toml).unwrap();
+
+        let paths = ProfilePaths::resolve(Some(bench.dir.path()));
+        let resolved = crate::mod_profile::resolve_mod_profile(
+            &rom_path,
+            &profile_path,
+            &paths,
+            crate::cli::RenderBackendKind::Reference,
+            None,
+        )
+        .expect("resolve profile with rules");
+        assert!(resolved.native_aot_ineligible_reason().is_some());
+        let receipt_hex = resolved.receipt_sha256.to_hex();
+        crate::mod_profile::record_receipt_approval(
+            &paths,
+            resolved.receipt_sha256,
+            &resolved.canonical_receipt_bytes,
+        )
+        .expect("approve profile with rules");
+
+        let target = EffectiveRomSource::ModProfile {
+            rom: rom_path,
+            profile: profile_path,
+            approved_receipt: Some(receipt_hex),
+            render_backend: crate::cli::RenderBackendKind::Reference,
+        };
+        let err = effective_rom_identity(&paths, &target).unwrap_err();
+        assert!(err.contains("memory rules"), "{err}");
+        let cache = bench.cache(REVISION);
+        assert!(!cache.dir(&derived_sha).exists());
+        assert!(!cache.dir(&base_sha).exists());
     }
 }
