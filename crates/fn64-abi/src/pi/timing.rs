@@ -872,7 +872,7 @@ pub(crate) fn commit_due_host_kernel_work() {
 /// handling at this boundary lets a VI mode latch reschedule the following
 /// field before the fabric advances again, while executor wakeups remain
 /// deferred until the committed event has been converted to owned messages.
-#[cfg(all(test, feature = "recomp-rs"))]
+#[cfg(all(test, feature = "recomp-rs", feature = "dynamic-mapped-runtime"))]
 pub(crate) fn advance_device_time_step(now: u64) -> u32 {
     crate::guest_crash::panic_on_crash(try_advance_device_time_step(now))
 }
