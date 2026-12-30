@@ -68,6 +68,39 @@ playback and loading a save bypass Quick Launch. Its snapshot is separate
 from auto-save and manual slots. Saving to an occupied manual slot requires
 a second save request for the same slot within five seconds.
 
+## 3-platform preview release
+
+Run [Desktop preview release](../.github/workflows/release-preview.yml) manually
+on GitHub Actions (`workflow_dispatch`) to build and audit unsigned preview
+archives for `aarch64-apple-darwin` (`fn64-macos-arm64.dmg`),
+`x86_64-pc-windows-msvc` (`fn64-windows-x64.zip`), and
+`x86_64-unknown-linux-gnu` (`fn64-linux-x64.tar.gz`).
+
+The workflow defaults to `tag: preview`, `draft: true`, and `prerelease: true`
+so maintainers can test the downloads before publishing the GitHub Release.
+Each platform job runs with `contents: read`, scrubs linked-game and `FN64_*`
+environment variables, remaps Rust and native C/C++ build paths, audits the
+staged payload before archiving, and uploads its archive for the final
+`publish` job (`contents: write`). The `publish` job writes sorted
+`SHA256SUMS.txt`, appends sizes and SHA-256 digests to the workflow summary,
+and creates or updates the target release with `--clobber`. Because this
+repository is public, any signed-in GitHub user can download workflow run
+artifacts while retained.
+
+### Linux x64 preview
+
+[The Linux packager](../scripts/package-linux.py) checks the ELF64 little-endian
+`x86_64` header, verifies `--print-build-info` reports explicit null
+`linked_title` and `engine_revision` plus `runtime-rom`, stages `fn64` (`0755`),
+`README.txt`, both fn64 licenses, the cartridge accessory data license and three
+font licenses (`0644`), and runs the shared content-free allowlist, host-path
+and private title-denylist audits. It writes a deterministic `.tar.gz` with
+sorted entries, zeroed tar/gzip timestamps and ownership, and reads the archive
+back byte for byte before replacing the output path.
+[Its unit tests](../scripts/test-package-linux.py) cover clean packaging,
+permissions, determinism, missing binaries, invalid ELF headers, host-path leaks
+and denylist rejections.
+
 ## Windows x64 preview
 
 Run [Windows x64 desktop preview](../.github/workflows/release-windows.yml) manually

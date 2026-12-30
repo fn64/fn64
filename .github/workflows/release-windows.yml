@@ -18,6 +18,7 @@ jobs:
     env:
       PYTHONUTF8: "1"
       CARGO_BUILD_JOBS: "6"
+      CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       TARGET: x86_64-pc-windows-msvc
@@ -28,6 +29,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          prefix-key: v1-release-windows
+          shared-key: windows-x64
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"

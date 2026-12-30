@@ -14,6 +14,7 @@ and the only Linux coverage. Read it with `scripts/ci-main-status.sh`.
 | `ci.yml` `clippy`, `doc-drift lint` | Linux | lints; `doc-drift lint` also runs the lane coverage lint below |
 | `ci.yml` `desktop build & test (macos-latest)` | self-hosted Studio | macOS-bound code only (see the macOS audit) |
 | `release-windows.yml` | Windows x64, manual dispatch only | native write tracking, picker and replay tests, release link and audited unsigned preview zip |
+| `release-preview.yml` | macOS arm64, Windows x64, Linux x64, manual dispatch only | builds, audits and attaches unsigned 3-platform preview archives and `SHA256SUMS.txt` to a GitHub Release (draft prerelease by default) |
 | `portable-tests.yml` | Linux | every portable crate x feature configuration, built and tested |
 | `scheduled-main.yml` | same as the two rows above | `ci.yml` and `portable-tests.yml` on main's HEAD every 3 hours, in its own concurrency group (see "Scheduled main CI") |
 | `portable-nightly.yml` | Linux | `#[ignore]`d slow and GPU tests, depth-2 feature powerset |

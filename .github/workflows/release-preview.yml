@@ -1,0 +1,439 @@
+name: Desktop preview release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        type: string
+        default: preview
+        required: true
+        description: GitHub Release tag name to create or update
+      draft:
+        type: boolean
+        default: true
+        description: Keep the GitHub Release as a draft until tested
+      prerelease:
+        type: boolean
+        default: true
+        description: Mark the GitHub Release as a prerelease
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64:
+    name: macOS arm64 preview
+    runs-on: macos-15
+    timeout-minutes: 75
+    env:
+      PYTHONUTF8: "1"
+      CARGO_INCREMENTAL: "0"
+      TARGET: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          prefix-key: v1-release-preview
+          shared-key: macos-arm64
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Build the unlinked release executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset RUSTFLAGS
+          unset CARGO_ENCODED_RUSTFLAGS
+          unset CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS
+          unset CFLAGS
+          unset CXXFLAGS
+          unset TARGET_CFLAGS
+          unset TARGET_CXXFLAGS
+          unset CFLAGS_aarch64_apple_darwin
+          unset CXXFLAGS_aarch64_apple_darwin
+          unset RECOMPILED_DIR
+          unset RECOMP_H_DIR
+          unset ROM
+          while IFS= read -r var; do
+            unset "$var"
+          done < <(compgen -e FN64_ || true)
+
+          home_dir="$(cd "$HOME" && pwd -P)"
+          repo_root="$(pwd -P)"
+          cargo_home_dir="${CARGO_HOME:-$home_dir/.cargo}"
+          rustup_home_dir="${RUSTUP_HOME:-$home_dir/.rustup}"
+          target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
+
+          sep=$'\x1f'
+          remap_rustflags="--remap-path-prefix=${home_dir}=/builder"
+          remap_rustflags+="${sep}--remap-path-prefix=${cargo_home_dir}=/cargo"
+          remap_rustflags+="${sep}--remap-path-prefix=${rustup_home_dir}=/rustup"
+          remap_rustflags+="${sep}--remap-path-prefix=${repo_root}=/src"
+          remap_rustflags+="${sep}--remap-path-prefix=${target_dir}=/target"
+          export CARGO_ENCODED_RUSTFLAGS="$remap_rustflags"
+
+          prefix_c_flags="-ffile-prefix-map=${home_dir}=/builder"
+          prefix_c_flags+=" -ffile-prefix-map=${cargo_home_dir}=/cargo"
+          prefix_c_flags+=" -ffile-prefix-map=${rustup_home_dir}=/rustup"
+          prefix_c_flags+=" -ffile-prefix-map=${repo_root}=/src"
+          prefix_c_flags+=" -ffile-prefix-map=${target_dir}=/target"
+          export CFLAGS="$prefix_c_flags"
+          export CXXFLAGS="$prefix_c_flags"
+
+          cargo build --locked --release --target "$TARGET" -p fn64-shell --bin fn64
+      - name: Test macOS desktop packager
+        shell: bash
+        run: python3 scripts/test-package-desktop-app.py
+      - name: Package and audit the ad-hoc unsigned preview DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist/macos-stage dist/fn64-macos-arm64.dmg
+          mkdir -p dist/macos-stage
+
+          pkg_json="$(
+            python3 scripts/package-desktop-app.py \
+              --binary "target/${TARGET}/release/fn64" \
+              --output-dir dist/macos-stage \
+              --signing adhoc \
+              --force
+          )"
+
+          python3 - "$pkg_json" <<'PY'
+          import importlib.util
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import sys
+
+          payload = json.loads(sys.argv[1].strip().splitlines()[-1])
+          app_path = Path(payload["app"]).resolve()
+          dmg_path = Path(payload["dmg"]).resolve()
+          repo_root = Path.cwd().resolve()
+
+          spec = importlib.util.spec_from_file_location(
+              "package_desktop_app",
+              repo_root / "scripts/package-desktop-app.py",
+          )
+          assert spec is not None and spec.loader is not None
+          desktop = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(desktop)
+
+          build_info = subprocess.check_output(
+              [str(app_path / "Contents/MacOS/fn64"), "--print-build-info"],
+              text=True,
+              timeout=30,
+          )
+          info = desktop.validate_build_info_payload(build_info)
+          if info.get("linked_title") is not None or info.get("engine_revision") is not None:
+              raise SystemExit("expected unlinked build with null linked_title and engine_revision")
+
+          violations = desktop.scan_bundle_for_host_paths(
+              app_path,
+              home_dir=Path.home(),
+              repo_root=repo_root,
+          )
+          if violations:
+              print("host paths found in fn64.app:", "; ".join(violations), file=sys.stderr)
+              raise SystemExit(1)
+
+          subprocess.run(
+              [
+                  sys.executable,
+                  str(repo_root / "scripts/clean-ip-bundle-audit.py"),
+                  "--content-free",
+                  "--bundle",
+                  str(app_path),
+              ],
+              check=True,
+          )
+
+          present, matches = desktop.scan_bundle_for_title_denylist(app_path)
+          if matches:
+              raise SystemExit("private title check failed")
+          if not present:
+              if os.environ.get("GITHUB_ACTIONS") != "true":
+                  raise SystemExit("missing private title denylist")
+              print("::warning::Unsigned CI preview only. Private title denylist unavailable.")
+
+          dest = repo_root / "dist/fn64-macos-arm64.dmg"
+          shutil.move(str(dmg_path), str(dest))
+          PY
+
+          rm -rf dist/macos-stage
+          test -s dist/fn64-macos-arm64.dmg
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fn64-macos-arm64
+          path: dist/fn64-macos-arm64.dmg
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-x64:
+    name: Windows x64 preview
+    runs-on: windows-latest
+    timeout-minutes: 75
+    env:
+      PYTHONUTF8: "1"
+      CARGO_BUILD_JOBS: "6"
+      CARGO_INCREMENTAL: "0"
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          prefix-key: v1-release-preview
+          shared-key: windows-x64
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Test Windows staging and audit failures
+        run: python scripts/test-package-windows.py
+      - name: Build the unlinked release executable
+        run: python scripts/build-windows.py
+      - name: Audit and package the unsigned preview zip
+        run: >-
+          python scripts/package-windows.py --ci-preview
+          --binary target/x86_64-pc-windows-msvc/release/fn64.exe
+          --output dist/fn64-windows-x64.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fn64-windows-x64
+          path: dist/fn64-windows-x64.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+
+  linux-x64:
+    name: Linux x64 preview
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      PYTHONUTF8: "1"
+      CARGO_INCREMENTAL: "0"
+      TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: rui314/setup-mold@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          prefix-key: v1-release-preview
+          shared-key: linux-x64
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install Linux system dependencies
+        run: >-
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends
+          libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers
+      - name: Test Linux staging and audit failures
+        run: python3 scripts/test-package-linux.py
+      - name: Build the unlinked release executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset RUSTFLAGS
+          unset CARGO_ENCODED_RUSTFLAGS
+          unset CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS
+          unset CFLAGS
+          unset CXXFLAGS
+          unset TARGET_CFLAGS
+          unset TARGET_CXXFLAGS
+          unset CFLAGS_x86_64_unknown_linux_gnu
+          unset CXXFLAGS_x86_64_unknown_linux_gnu
+          unset RECOMPILED_DIR
+          unset RECOMP_H_DIR
+          unset ROM
+          while IFS= read -r var; do
+            unset "$var"
+          done < <(compgen -e FN64_ || true)
+
+          home_dir="$(cd "$HOME" && pwd -P)"
+          repo_root="$(pwd -P)"
+          cargo_home_dir="${CARGO_HOME:-$home_dir/.cargo}"
+          rustup_home_dir="${RUSTUP_HOME:-$home_dir/.rustup}"
+          target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
+
+          sep=$'\x1f'
+          remap_rustflags="--remap-path-prefix=${home_dir}=/builder"
+          remap_rustflags+="${sep}--remap-path-prefix=${cargo_home_dir}=/cargo"
+          remap_rustflags+="${sep}--remap-path-prefix=${rustup_home_dir}=/rustup"
+          remap_rustflags+="${sep}--remap-path-prefix=${repo_root}=/src"
+          remap_rustflags+="${sep}--remap-path-prefix=${target_dir}=/target"
+          export CARGO_ENCODED_RUSTFLAGS="$remap_rustflags"
+
+          prefix_c_flags="-ffile-prefix-map=${home_dir}=/builder"
+          prefix_c_flags+=" -ffile-prefix-map=${cargo_home_dir}=/cargo"
+          prefix_c_flags+=" -ffile-prefix-map=${rustup_home_dir}=/rustup"
+          prefix_c_flags+=" -ffile-prefix-map=${repo_root}=/src"
+          prefix_c_flags+=" -ffile-prefix-map=${target_dir}=/target"
+          export CFLAGS="$prefix_c_flags"
+          export CXXFLAGS="$prefix_c_flags"
+
+          cargo build --locked --release --target "$TARGET" -p fn64-shell --bin fn64
+      - name: Audit and package the unsigned preview tarball
+        run: >-
+          python3 scripts/package-linux.py --ci-preview
+          --binary target/x86_64-unknown-linux-gnu/release/fn64
+          --output dist/fn64-linux-x64.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fn64-linux-x64
+          path: dist/fn64-linux-x64.tar.gz
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish preview release
+    needs: [macos-arm64, windows-x64, linux-x64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      PYTHONUTF8: "1"
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ inputs.tag }}
+      RELEASE_DRAFT: ${{ inputs.draft }}
+      RELEASE_PRERELEASE: ${{ inputs.prerelease }}
+      RELEASE_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: fn64-macos-arm64
+          path: dist
+      - uses: actions/download-artifact@v7
+        with:
+          name: fn64-windows-x64
+          path: dist
+      - uses: actions/download-artifact@v7
+        with:
+          name: fn64-linux-x64
+          path: dist
+      - name: Generate SHA256SUMS.txt and job summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+
+          dist = Path("dist")
+          artifacts = sorted([
+              "fn64-linux-x64.tar.gz",
+              "fn64-macos-arm64.dmg",
+              "fn64-windows-x64.zip",
+          ])
+          rows = []
+          sum_lines = []
+          for name in artifacts:
+              path = dist / name
+              if not path.is_file() or path.stat().st_size == 0:
+                  raise SystemExit(f"missing or empty release artifact: {path}")
+              with path.open("rb") as stream:
+                  digest = hashlib.file_digest(stream, "sha256").hexdigest()
+              size = path.stat().st_size
+              sum_lines.append(f"{digest}  {name}\n")
+              rows.append((name, size, digest))
+
+          sums_path = dist / "SHA256SUMS.txt"
+          sums_path.write_text("".join(sum_lines), encoding="ascii", newline="\n")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              print("## Desktop preview release assets", file=summary)
+              print("", file=summary)
+              print(
+                  f"- Tag: `{os.environ['RELEASE_TAG']}`\n"
+                  f"- Draft: `{os.environ['RELEASE_DRAFT']}`\n"
+                  f"- Prerelease: `{os.environ['RELEASE_PRERELEASE']}`\n"
+                  f"- Commit: `{os.environ['RELEASE_COMMIT']}`\n",
+                  file=summary,
+              )
+              print("| Artifact | Size (bytes) | SHA-256 |", file=summary)
+              print("|---|---:|---|", file=summary)
+              for name, size, digest in rows:
+                  print(f"| `{name}` | {size} | `{digest}` |", file=summary)
+          PY
+      - name: Verify checksums and publish GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^[A-Za-z0-9._+-]+$ || "$RELEASE_TAG" == -* ]]; then
+            echo "Invalid release tag" >&2
+            exit 2
+          fi
+          if [[ "$RELEASE_DRAFT" != "true" && "$RELEASE_DRAFT" != "false" ]]; then
+            echo "Invalid draft flag" >&2
+            exit 2
+          fi
+          if [[ "$RELEASE_PRERELEASE" != "true" && "$RELEASE_PRERELEASE" != "false" ]]; then
+            echo "Invalid prerelease flag" >&2
+            exit 2
+          fi
+
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+          assets=(
+            dist/fn64-linux-x64.tar.gz
+            dist/fn64-macos-arm64.dmg
+            dist/fn64-windows-x64.zip
+            dist/SHA256SUMS.txt
+          )
+          for asset in "${assets[@]}"; do
+            test -s "$asset"
+          done
+
+          notes_file="$(mktemp)"
+          trap 'rm -f "$notes_file"' EXIT
+          {
+            printf 'Unsigned, content-free fn64 desktop preview builds for commit `%s`.\n\n' "$RELEASE_COMMIT"
+            printf -- '- **macOS (Apple silicon):** `fn64-macos-arm64.dmg` (ad-hoc signed, not notarized)\n'
+            printf -- '- **Windows (x64):** `fn64-windows-x64.zip` (unsigned, static CRT)\n'
+            printf -- '- **Linux (x64):** `fn64-linux-x64.tar.gz` (unsigned)\n\n'
+            printf 'Verify downloads against `SHA256SUMS.txt`:\n\n```\n'
+            cat dist/SHA256SUMS.txt
+            printf '```\n'
+          } >"$notes_file"
+
+          title="fn64 preview (${RELEASE_TAG})"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+            gh release edit "$RELEASE_TAG" \
+              --target "$RELEASE_COMMIT" \
+              --title "$title" \
+              --notes-file "$notes_file" \
+              --draft="$RELEASE_DRAFT" \
+              --prerelease="$RELEASE_PRERELEASE"
+          else
+            gh release create "$RELEASE_TAG" "${assets[@]}" \
+              --target "$RELEASE_COMMIT" \
+              --title "$title" \
+              --notes-file "$notes_file" \
+              --draft="$RELEASE_DRAFT" \
+              --prerelease="$RELEASE_PRERELEASE"
+          fi

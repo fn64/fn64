@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""Synthetic Linux x64 package and negative controls. No Linux loader required."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import re
+import struct
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SPEC = importlib.util.spec_from_file_location(
+    "package_linux",
+    Path(__file__).with_name("package-linux.py"),
+)
+assert SPEC is not None and SPEC.loader is not None
+pack = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(pack)
+
+
+def synthetic_elf(
+    extra: bytes = b"",
+    *,
+    ei_class: int = 2,
+    ei_data: int = 1,
+    e_type: int = 3,
+    e_machine: int = 62,
+    rodata: bytes | None = None,
+) -> bytes:
+    """Build a minimal ELF64 little-endian x86_64 image for unit testing."""
+    if rodata is None:
+        header = bytearray(64)
+        header[:4] = b"\x7fELF"
+        header[4] = ei_class
+        header[5] = ei_data
+        header[6] = 1
+        struct.pack_into("<HHI", header, 16, e_type, e_machine, 1)
+        struct.pack_into("<H", header, 52, 64)
+        return bytes(header) + extra
+
+    # Build a 3-section ELF64 image: null, .rodata, .shstrtab.
+    shstrtab = b"\x00.rodata\x00.shstrtab\x00"
+    rodata_off = 64
+    shstr_off = rodata_off + len(rodata)
+    shoff = shstr_off + len(shstrtab)
+    header = bytearray(64)
+    header[:4] = b"\x7fELF"
+    header[4] = ei_class
+    header[5] = ei_data
+    header[6] = 1
+    struct.pack_into("<HHI", header, 16, e_type, e_machine, 1)
+    struct.pack_into("<Q", header, 40, shoff)
+    struct.pack_into("<HHHH", header, 52, 64, 0, 0, 64)
+    struct.pack_into("<HH", header, 60, 3, 2)
+
+    null_sh = bytes(64)
+    rodata_sh = struct.pack(
+        "<IIQQQQIIQQ",
+        1,  # sh_name: ".rodata"
+        1,  # SHT_PROGBITS
+        2,  # SHF_ALLOC
+        0,
+        rodata_off,
+        len(rodata),
+        0,
+        0,
+        1,
+        0,
+    )
+    shstr_sh = struct.pack(
+        "<IIQQQQIIQQ",
+        9,  # sh_name: ".shstrtab"
+        3,  # SHT_STRTAB
+        0,
+        0,
+        shstr_off,
+        len(shstrtab),
+        0,
+        0,
+        1,
+        0,
+    )
+    return bytes(header) + rodata + shstrtab + null_sh + rodata_sh + shstr_sh + extra
+
+
+class LinuxPackageTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.binary = self.root / "fn64"
+        self.binary.write_bytes(synthetic_elf())
+        self.output = self.root / "fn64-linux-x64.tar.gz"
+        self.info = dict(linked_title=None, engine_revision=None, features=["runtime-rom"])
+        self.run = self.enterContext(patch.object(subprocess, "run"))
+        self.real_denylist_scan = pack.desktop.scan_bundle_for_title_denylist
+        self.denylist = self.enterContext(patch.object(pack.desktop, "scan_bundle_for_title_denylist"))
+        self.denylist.return_value = (True, 0)
+
+    def package(self, **kwargs) -> None:
+        self.run.return_value.stdout = json.dumps(self.info).encode()
+        pack.package(self.binary, self.output, **kwargs)
+
+    def test_clean_packaging_tar_layout_permissions_and_determinism(self) -> None:
+        self.package()
+        self.assertTrue(self.output.is_file())
+        raw_archive = self.output.read_bytes()
+        # Gzip header: magic 1f 8b, deflate 08, flags byte has FNAME (0x08) clear, mtime == 0.
+        self.assertEqual(raw_archive[:3], b"\x1f\x8b\x08")
+        self.assertEqual(raw_archive[3] & 0x08, 0, "gzip header must not embed a filename")
+        self.assertEqual(struct.unpack_from("<I", raw_archive, 4)[0], 0, "gzip mtime must be 0")
+
+        expected_members = [
+            "fn64-linux-x64",
+            "fn64-linux-x64/LICENSE-APACHE",
+            "fn64-linux-x64/LICENSE-MIT",
+            "fn64-linux-x64/LICENSE-ares",
+            "fn64-linux-x64/OFL-InstrumentSans.txt",
+            "fn64-linux-x64/OFL-Inter.txt",
+            "fn64-linux-x64/OFL-JetBrainsMono.txt",
+            "fn64-linux-x64/README.txt",
+            "fn64-linux-x64/fn64",
+        ]
+        with tarfile.open(self.output, "r:gz") as tar:
+            members = tar.getmembers()
+            self.assertEqual([m.name for m in members], expected_members)
+            self.assertEqual([m.name for m in members], sorted(m.name for m in members))
+            self.assertTrue(members[0].isdir())
+            self.assertEqual(members[0].mode, 0o755)
+            for member in members:
+                self.assertEqual((member.uid, member.gid, member.uname, member.gname, member.mtime), (0, 0, "", "", 0))
+            modes = {m.name: m.mode for m in members[1:]}
+            self.assertEqual(modes["fn64-linux-x64/fn64"], 0o755)
+            for name, mode in modes.items():
+                if name != "fn64-linux-x64/fn64":
+                    self.assertEqual(mode, 0o644, f"expected 0644 for {name}")
+            readme = tar.extractfile("fn64-linux-x64/README.txt").read().decode("ascii")
+            self.assertIn("Vulkan", readme)
+            self.assertIn("Wayland", readme)
+            self.assertIn("X11", readme)
+            self.assertIn("unsigned", readme.lower())
+            self.assertIn(b"Copyright (c) 2004-2025 ares team", tar.extractfile("fn64-linux-x64/LICENSE-ares").read())
+            for ofl_name in ("OFL-InstrumentSans.txt", "OFL-Inter.txt", "OFL-JetBrainsMono.txt"):
+                self.assertIn(
+                    b"SIL OPEN FONT LICENSE Version 1.1",
+                    tar.extractfile(f"fn64-linux-x64/{ofl_name}").read(),
+                )
+            self.assertEqual(tar.extractfile("fn64-linux-x64/fn64").read(), synthetic_elf())
+
+        self.run.assert_called_once()
+        self.assertEqual(self.run.call_args.args[0][1], "--print-build-info")
+
+        # Deterministic output: repacking into another directory produces identical bytes.
+        second_output = self.root / "second/fn64-linux-x64.tar.gz"
+        pack.package(self.binary, second_output)
+        self.assertEqual(
+            hashlib.sha256(self.output.read_bytes()).hexdigest(),
+            hashlib.sha256(second_output.read_bytes()).hexdigest(),
+        )
+
+    def test_missing_binary_raises_file_not_found(self) -> None:
+        missing = self.root / "does-not-exist"
+        with self.assertRaises(FileNotFoundError):
+            pack.package(missing, self.output)
+        self.run.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_non_x86_64_elf_rejected_before_execution(self) -> None:
+        bad_images = [
+            b"MZ" + bytes(64),
+            b"\xcf\xfa\xed\xfe" + bytes(64),
+            b"\x7fELF" + bytes(12),
+            synthetic_elf(ei_class=1),
+            synthetic_elf(ei_data=2),
+            synthetic_elf(e_type=1),
+            synthetic_elf(e_machine=183),
+        ]
+        for idx, image in enumerate(bad_images):
+            with self.subTest(case=idx):
+                self.binary.write_bytes(image)
+                with self.assertRaises(ValueError):
+                    self.package()
+        self.run.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_build_info_must_report_unlinked_and_unstamped(self) -> None:
+        for field, value in [("linked_title", "synthetic"), ("engine_revision", "test"), ("features", [])]:
+            with patch.dict(self.info, {field: value}), self.assertRaises(ValueError):
+                self.package()
+        del self.info["linked_title"]
+        with self.assertRaises(ValueError):
+            self.package()
+        self.assertFalse(self.output.exists())
+
+    def test_host_path_leaks_rejected_without_echoing_path(self) -> None:
+        for text, category in [
+            ("/home/privatebuilder/src/main.rs", "user profile"),
+            ("/Users/privatebuilder/fn64", "user profile"),
+            (str(pack.ROOT), "repo"),
+            (str(Path.home()), "home"),
+        ]:
+            with self.subTest(category=category):
+                self.binary.write_bytes(synthetic_elf(rodata=b"\x00" + text.encode("utf-8") + b"\x00"))
+                with self.assertRaises(ValueError) as error:
+                    self.package()
+                report = str(error.exception)
+                self.assertNotIn(text, report, "audit echoed the leaked path")
+                self.assertNotIn("privatebuilder", report, "audit echoed username")
+                self.assertIn("fn64", report)
+                self.assertIn(".rodata", report)
+                self.assertIn(category, report)
+        self.assertFalse(self.output.exists())
+
+    def test_staged_stray_file_is_rejected(self) -> None:
+        def inject_stray(argv, **kwargs):
+            Path(argv[0]).with_name("capture.png").write_bytes(b"synthetic")
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(self.info).encode())
+
+        self.run.side_effect = inject_stray
+        with self.assertRaises(ValueError):
+            self.package()
+        self.assertFalse(self.output.exists())
+
+    @patch.dict("os.environ", {"GITHUB_ACTIONS": "true"})
+    def test_only_ci_preview_can_lack_denylist_and_hits_always_fail(self) -> None:
+        self.denylist.return_value = (True, 1)
+        with self.assertRaises(ValueError):
+            self.package(ci_preview=True)
+        self.denylist.return_value = (False, 0)
+        with self.assertRaises(ValueError):
+            self.package()
+        self.assertFalse(self.output.exists())
+        with patch("builtins.print") as warning:
+            self.package(ci_preview=True)
+            self.assertIn("::warning::", warning.call_args.args[0])
+
+    def test_forbidden_string_denylist_end_to_end(self) -> None:
+        denylist_file = self.root / "denylist.json"
+        denylist_file.write_text(
+            json.dumps({
+                "schema": "fn64.title-denylist.v1",
+                "names": ["examplecanarytitle"],
+                "cart_ids": ["ZXQY"],
+            }),
+            encoding="utf-8",
+        )
+        self.binary.write_bytes(synthetic_elf(extra=b"\x00Example Canary Title\x00"))
+        self.denylist.side_effect = lambda stage: self.real_denylist_scan(
+            stage, denylist_path=denylist_file
+        )
+        with self.assertRaises(ValueError) as error:
+            self.package(ci_preview=True)
+        self.assertNotIn("Example Canary Title", str(error.exception))
+        self.assertFalse(self.output.exists())
+
+
+class PreviewWorkflowContractTests(unittest.TestCase):
+    def test_release_preview_workflow_defaults_and_safety(self) -> None:
+        workflow_path = pack.ROOT / ".github/workflows/release-preview.yml"
+        workflow = workflow_path.read_text(encoding="ascii")
+        self.assertIn("permissions:\n  contents: read\n", workflow)
+        self.assertIn("  workflow_dispatch:\n    inputs:\n", workflow)
+        self.assertRegex(workflow, r"(?m)^      tag:\n(?:        .*\n)*?        default: preview$")
+        self.assertRegex(workflow, r"(?m)^      draft:\n(?:        .*\n)*?        default: true$")
+        self.assertRegex(workflow, r"(?m)^      prerelease:\n(?:        .*\n)*?        default: true$")
+        for job_name in ("macos-arm64:", "windows-x64:", "linux-x64:", "publish:"):
+            self.assertIn(f"  {job_name}\n", workflow)
+        self.assertEqual(workflow.count("uses: Swatinem/rust-cache@v2"), 3)
+        self.assertEqual(workflow.count("cache-on-failure: true"), 3)
+        self.assertEqual(workflow.count("prefix-key: v1-release-preview"), 3)
+        for key in ("macos-arm64", "windows-x64", "linux-x64"):
+            self.assertIn(f"shared-key: {key}\n", workflow)
+        self.assertEqual(workflow.count("uses: rui314/setup-mold@v1"), 1)
+        # Ensure inputs are only referenced in env:/with:/if: fields, never interpolated inside run: blocks.
+        in_run_block = False
+        run_indent = 0
+        for line in workflow.splitlines():
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+            if in_run_block:
+                if stripped and indent <= run_indent:
+                    in_run_block = False
+                else:
+                    self.assertNotIn("${{ inputs.", line, "shell injection via inputs in run block")
+                    continue
+            if re.match(r"^(?:-\s+)?run:\s*[|>]", stripped):
+                in_run_block = True
+                run_indent = indent
+            elif re.match(r"^(?:-\s+)?run:\s+", stripped):
+                self.assertNotIn("${{ inputs.", line, "shell injection via inputs in inline run")
+
+
+if __name__ == "__main__":
+    unittest.main()
