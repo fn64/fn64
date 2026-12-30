@@ -3374,7 +3374,9 @@ impl WindowApp {
             | CouchCommand::RefreshFreeGames
             | CouchCommand::InstallFreeGame { .. }
             | CouchCommand::CancelFreeGame
-            | CouchCommand::ConfirmCustomRelay(_) => return,
+            | CouchCommand::ConfirmCustomRelay(_)
+            | CouchCommand::SetGameTitle { .. }
+            | CouchCommand::SetGameGenre { .. } => return,
         }
         self.request_redraw_if_visible();
     }

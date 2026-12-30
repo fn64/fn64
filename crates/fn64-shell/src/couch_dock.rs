@@ -1807,6 +1807,8 @@ mod tests {
             CouchGame {
                 id: "alpenglow",
                 title: "Alpenglow GP",
+                raw_title: None,
+                genre: Some("Racing"),
                 detail: Some("Alpine Circuit / USA / EEPROM 16K / Last played 14 min ago"),
                 disambiguator: None,
                 content_hash: "alpenglow-gp-seed-2",
@@ -1823,6 +1825,8 @@ mod tests {
             CouchGame {
                 id: "aether",
                 title: "Aether Drift",
+                raw_title: None,
+                genre: Some("Racing"),
                 detail: Some("Orbital Vector / USA / SRAM"),
                 disambiguator: None,
                 content_hash: "aether-drift-seed-1",
@@ -1839,6 +1843,8 @@ mod tests {
             CouchGame {
                 id: "cinder",
                 title: "Cinder Vale",
+                raw_title: None,
+                genre: Some("Action"),
                 detail: Some("Volcanic Keep / USA / FlashRAM"),
                 disambiguator: None,
                 content_hash: "cinder-vale-seed-3",
@@ -1855,6 +1861,8 @@ mod tests {
             CouchGame {
                 id: "vespera",
                 title: "Vespera Circuit",
+                raw_title: None,
+                genre: Some("Sports"),
                 detail: Some("Coastal Stage / JPN / EEPROM 4K"),
                 disambiguator: None,
                 content_hash: "vespera-circuit-seed-0",
@@ -1874,6 +1882,8 @@ mod tests {
             CouchGame {
                 id: "kestrel",
                 title: "Kestrel Spire",
+                raw_title: None,
+                genre: Some("Puzzle"),
                 detail: Some("Skyline Run / USA / Controller Pak"),
                 disambiguator: None,
                 content_hash: "kestrel-spire-seed-4",
@@ -1890,6 +1900,8 @@ mod tests {
             CouchGame {
                 id: "boreal",
                 title: "Boreal Harbor",
+                raw_title: None,
+                genre: Some("Adventure"),
                 detail: Some("Northern Fjord / EUR / EEPROM 4K"),
                 disambiguator: None,
                 content_hash: "boreal-harbor-seed-5",
@@ -2011,7 +2023,7 @@ mod tests {
                 save_png(name, &rgba);
                 match name {
                     "01-home-library.png" => {
-                        let pos = labels.iter().find(|(text, _)| text == "Jeremy").unwrap().1;
+                        let pos = labels.iter().find(|(text, _)| text == "J").unwrap().1;
                         ui.push_event(egui::Event::PointerMoved(pos));
                         for pressed in [true, false] {
                             ui.push_event(egui::Event::PointerButton {
@@ -2367,5 +2379,155 @@ mod tests {
                 .expect("readback quick drawer");
             save_png(file_name, &rgba);
         }
+    }
+
+    /// Headless wgpu screenshot proof for Layer 1 Cinema Gallery Home Shell
+    /// at Desktop `1280x760 (1.0x)` and Couch TV `1280x720 (1.5x = 853x480 logical)`.
+    #[test]
+    #[ignore = "requires a host graphics adapter"]
+    fn render_layer1_home_shell_screenshots() {
+        use fn64_ui::couch::profile_picker::{Accent, BuiltInAvatar, ProfileAvatar, UserProfile};
+        use fn64_ui::couch::{
+            CouchGame, CouchHomeSnapshot, InputGlyphSet, LaunchRoute, ThumbnailImage, UiScaleMode,
+        };
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            crate::present::pollster_block_on(instance.request_adapter(&Default::default()))
+                .expect("host graphics adapter");
+        let (device, queue) =
+            crate::present::pollster_block_on(adapter.request_device(&Default::default()))
+                .expect("host graphics device");
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+        let out_dir = std::env::var("LAYER1_SCREENSHOT_DIR").unwrap_or_else(|_| {
+            "/Users/jer/.local/state/pm/fn64-corpus-audit/reports/1363-ux-layer1-screenshots"
+                .to_owned()
+        });
+        std::fs::create_dir_all(&out_dir).expect("create layer1 screenshot dir");
+
+        let covers_dir = std::env::var("LAYER1_COVERS_DIR").ok();
+        let specs = [
+            ("hamlet-kart", "Hamlet Kart", "Racing", NativeStatus::Ready, true, "hamlet-kart.png"),
+            ("baja-challenge", "Baja Challenge", "Racing", NativeStatus::Ready, false, "baja-challenge.png"),
+            ("driving-strikers", "Driving Strikers 64", "Sports", NativeStatus::InstantReady, false, "driving-strikers-64.png"),
+            ("blobby64", "Blobby64", "Sports", NativeStatus::Ready, false, "blobby64.png"),
+            ("blocks-flash", "Blocks Flash", "Puzzle", NativeStatus::Ready, false, "blocks-flash.png"),
+            ("naval-combat", "Naval Combat Operations", "Action", NativeStatus::Compiling, false, "naval-combat-operations.png"),
+            ("starlight-jp", "\u{661F}\u{7A7A}\u{30B0}\u{30E9}\u{30F3}\u{30D7}\u{30EA} 64", "Action", NativeStatus::Ready, false, "dead-ritual.png"),
+            ("capture-flag", "Capture the Flag", "Action", NativeStatus::InstantReady, false, "capture-the-flag.png"),
+        ];
+
+        let decoded: Vec<Option<(u64, u32, u32, Vec<u8>)>> = specs
+            .iter()
+            .enumerate()
+            .map(|(idx, (_, _, _, _, _, file))| {
+                let dir = covers_dir.as_deref()?;
+                let bytes = std::fs::read(std::path::Path::new(dir).join(file)).ok()?;
+                let img = fn64_render_wgpu::texture_pack::decode_png_strict(&bytes).ok()?;
+                Some(((idx as u64) + 100, img.width(), img.height(), img.rgba8().to_vec()))
+            })
+            .collect();
+
+        let games: Vec<CouchGame<'_>> = specs
+            .iter()
+            .zip(&decoded)
+            .map(|((id, title, genre, native, favorite, _), img)| {
+                let custom_cover = img.as_ref().map(|(cid, w, h, rgba)| ThumbnailImage {
+                    id: *cid,
+                    width: *w,
+                    height: *h,
+                    rgba,
+                });
+                CouchGame {
+                    id,
+                    title,
+                    raw_title: None,
+                    genre: Some(genre),
+                    detail: Some("Recently played"),
+                    disambiguator: None,
+                    content_hash: id,
+                    native: *native,
+                    native_elapsed: matches!(native, NativeStatus::Compiling)
+                        .then_some(Duration::from_secs(14)),
+                    recent: *favorite,
+                    available: true,
+                    launch_route: LaunchRoute::CachedNative,
+                    favorite: *favorite,
+                    duplicate_count: 0,
+                    custom_cover,
+                    has_custom_cover: img.is_some(),
+                }
+            })
+            .collect();
+
+        let players = [UserProfile {
+            id: "default".into(),
+            name: "Jeremy".into(),
+            avatar: ProfileAvatar::BuiltIn {
+                icon: BuiltInAvatar::ControllerPort,
+            },
+            accent: Accent::Gold,
+            created_at_epoch_s: 0,
+        }];
+
+        let render_shot = |file_name: &str,
+                           extent: (u32, u32),
+                           scale_mode: UiScaleMode,
+                           glyph_set: InputGlyphSet| {
+            let (width, height) = extent;
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(file_name),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut ui = CouchUi::new();
+            ui.set_ui_scale_mode(scale_mode);
+            let snap = CouchHomeSnapshot {
+                games: &games,
+                profiles: &players,
+                active_player: Some("default"),
+                glyph_set,
+                auto_fetch_art: true,
+                ..CouchHomeSnapshot::default()
+            };
+            for _ in 0..4 {
+                let frame = ui.run_home(extent, 1.0, &snap);
+                let prepared =
+                    ui.prepare_gpu_frame(&device, &queue, format, frame.full_output, extent);
+                let mut encoder = device.create_command_encoder(&Default::default());
+                ui.encode_gpu_frame(&device, &queue, &mut encoder, &view, &prepared);
+                queue.submit(std::iter::once(encoder.finish()));
+                ui.finish_gpu_frame(prepared);
+            }
+            let rgba = crate::present::read_texture_rgba8(&device, &queue, &tex, width, height)
+                .expect("readback layer1 home shell");
+            let path = std::path::Path::new(&out_dir).join(file_name);
+            fn64_render_reference::png_dump::write_png(&path, width, height, &rgba)
+                .expect("write layer1 screenshot PNG");
+        };
+
+        render_shot(
+            "desktop-1280x760.png",
+            (1280, 760),
+            UiScaleMode::Desktop,
+            InputGlyphSet::KeyboardMouse,
+        );
+        render_shot(
+            "couch-720p-1.5x.png",
+            (1280, 720),
+            UiScaleMode::CouchTv,
+            InputGlyphSet::StandardAbxy,
+        );
     }
 }

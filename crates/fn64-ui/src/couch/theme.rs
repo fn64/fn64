@@ -13,6 +13,13 @@ use super::cjk_fonts::{append_cjk_fallback, system_cjk_fallback_font};
 // ── Color Tokens ──────────────────────────────────────────
 
 pub const CANVAS: Color32 = Color32::from_rgb(0x06, 0x07, 0x0A);
+/// Calm Cinema Gallery Home Shell surfaces (100% solid/alpha fills, zero blur).
+pub(crate) const HOME_BG: Color32 = Color32::from_rgb(0x0C, 0x0E, 0x13);
+pub(crate) const TOPBAR_BG: Color32 = Color32::from_rgb(0x0F, 0x12, 0x19);
+pub(crate) const DOCK_BG: Color32 = Color32::from_rgb(0x14, 0x18, 0x21);
+pub(crate) const CTA_BG: Color32 = Color32::from_rgb(0xF4, 0xF6, 0xFA);
+pub(crate) const CTA_FG: Color32 = Color32::from_rgb(0x0B, 0x0D, 0x12);
+pub(crate) const HOME_FOCUS_RING: Color32 = Color32::from_rgb(0xED, 0xF4, 0xFF);
 pub const SURFACE: Color32 = Color32::from_rgb(0x0E, 0x10, 0x16);
 pub const SURFACE_ELEVATED: Color32 = Color32::from_rgb(0x14, 0x17, 0x20);
 pub const RAISED: Color32 = Color32::from_rgb(0x1A, 0x1E, 0x2A);

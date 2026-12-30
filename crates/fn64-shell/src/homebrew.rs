@@ -128,6 +128,7 @@ impl HomebrewEntry {
 pub struct InstalledHomebrew {
     pub id: String,
     pub title: String,
+    pub genre: String,
     pub path: PathBuf,
     pub rom_sha256: String,
     pub bytes: u64,
@@ -490,6 +491,7 @@ where
         return Ok(InstalledHomebrew {
             id: entry.id.clone(),
             title: entry.title.clone(),
+            genre: entry.genre.clone(),
             path: std::path::absolute(&dest).unwrap_or(dest),
             rom_sha256: expected_rom_sha.to_owned(),
             bytes: entry.bytes,
@@ -603,6 +605,7 @@ where
     Ok(InstalledHomebrew {
         id: entry.id.clone(),
         title: entry.title.clone(),
+        genre: entry.genre.clone(),
         path: std::path::absolute(&final_path).unwrap_or(final_path),
         rom_sha256: fingerprint.sha256,
         bytes: entry.bytes,

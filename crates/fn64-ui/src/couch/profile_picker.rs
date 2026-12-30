@@ -78,6 +78,71 @@ fn paint_avatar(
     }
 }
 
+/// Compact circular avatar chip rendered in the top-right utility cluster of
+/// the Cinema Gallery Home Shell (`32x32` desktop / `26x26` Couch TV).
+pub fn draw_compact_avatar_chip(
+    ui: &mut Ui,
+    active: Option<&UserProfile>,
+    texture: Option<TextureId>,
+    diameter: f32,
+    zone: &mut FocusZone,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::click());
+    let radius = diameter * 0.5;
+    let fill = if response.hovered() {
+        Color32::from_rgb(0x23, 0x29, 0x3A)
+    } else {
+        Color32::from_rgb(0x1B, 0x20, 0x2D)
+    };
+    let border = if response.hovered() {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 68)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 42)
+    };
+    ui.painter()
+        .circle(rect.center(), radius, fill, Stroke::new(1.0, border));
+    if let Some(profile) = active {
+        if matches!(profile.avatar, ProfileAvatar::CustomImage) && texture.is_some() {
+            paint_avatar(
+                ui,
+                rect.shrink(1.0),
+                profile.avatar,
+                profile.accent,
+                &profile.name,
+                texture,
+            );
+        } else {
+            let initial = profile
+                .name
+                .trim()
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "P".to_owned());
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                initial,
+                ui_semibold((diameter * 0.40).clamp(10.5, 13.0)),
+                TEXT,
+            );
+        }
+    } else {
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "P",
+            ui_semibold((diameter * 0.40).clamp(10.5, 13.0)),
+            TEXT,
+        );
+    }
+    paint_focus_ring(ui, &response);
+    let label = active.map_or("Profile", |p| p.name.as_str());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    zone.register_with_rect(response.id, response.rect);
+    response
+}
+
 /// Draw at the right edge of the remaining header. Submit `zone` with the other
 /// header controls and open the modal when the response is activated.
 pub fn draw_profile_chip(

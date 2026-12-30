@@ -878,6 +878,10 @@ pub struct FileGameConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub widescreen_mode: Option<WidescreenMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genre: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overscan: Option<u32>,
     /// Declarative per-title `SettingDecl` overrides (`key = value`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -904,6 +908,8 @@ impl FileGameConfig {
             && self.frame_rate.is_none()
             && self.motion_interpolation.is_none()
             && self.widescreen_mode.is_none()
+            && self.title.is_none()
+            && self.genre.is_none()
             && self.overscan.is_none()
             && self.settings.is_empty()
     }

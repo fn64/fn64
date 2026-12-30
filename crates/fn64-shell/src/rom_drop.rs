@@ -721,6 +721,10 @@ fn run_osascript_picker(script: &str) -> Result<Option<PathBuf>, String> {
 struct HomeGameSettings {
     game_id: String,
     title: String,
+    raw_title: String,
+    custom_title: Option<String>,
+    genre: Option<String>,
+    custom_genre: Option<String>,
     rom_sha256: Option<String>,
     save_chip: fn64_ui::couch::SaveChipChoice,
     detected_save_chip: Option<String>,
@@ -1125,6 +1129,10 @@ impl RomDropApp {
         self.game_settings = Some(HomeGameSettings {
             game_id: id.to_owned(),
             title: rom.title,
+            raw_title: rom.raw_title,
+            custom_title: rom.custom_title,
+            genre: rom.genre,
+            custom_genre: rom.custom_genre,
             rom_sha256: sha,
             save_chip,
             detected_save_chip,
@@ -1687,6 +1695,110 @@ impl RomDropApp {
                     }
                     Err(err) => {
                         self.error = Some(format!("Cannot save chip setting: {err}"));
+                    }
+                }
+            }
+            CouchCommand::SetGameTitle { id, title } => {
+                let target_sha = self
+                    .shelf_entry(&id)
+                    .and_then(|rom| rom.canonical_sha256.clone())
+                    .or_else(|| {
+                        self.game_settings
+                            .as_ref()
+                            .filter(|s| s.game_id == id)
+                            .and_then(|s| s.rom_sha256.clone())
+                    });
+                let Some(sha) = target_sha else {
+                    self.error = Some(
+                        "Cannot rename this game before library indexing finishes.".to_owned(),
+                    );
+                    return;
+                };
+                match crate::video_config::save_game_title(
+                    self.paths.config_dir(),
+                    &sha,
+                    title.as_deref(),
+                ) {
+                    Ok(()) => {
+                        let cleaned = title
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        self.refresh_shelf();
+                        let updated_title = self.shelf_entry(&id).map(|u| u.title.clone());
+                        if let Some(panel) = &mut self.game_settings {
+                            if panel.rom_sha256.as_deref() == Some(sha.as_str()) {
+                                panel.custom_title = cleaned.clone();
+                                if let Some(new_title) = updated_title {
+                                    panel.title = new_title;
+                                }
+                                panel.notice = Some(if cleaned.is_some() {
+                                    "Saved custom display title.".to_owned()
+                                } else {
+                                    "Reset display title to default.".to_owned()
+                                });
+                            }
+                        }
+                        self.status = Some(if cleaned.is_some() {
+                            "Saved custom display title.".to_owned()
+                        } else {
+                            "Reset display title to default.".to_owned()
+                        });
+                    }
+                    Err(err) => {
+                        self.error = Some(format!("Cannot save display title: {err}"));
+                    }
+                }
+            }
+            CouchCommand::SetGameGenre { id, genre } => {
+                let target_sha = self
+                    .shelf_entry(&id)
+                    .and_then(|rom| rom.canonical_sha256.clone())
+                    .or_else(|| {
+                        self.game_settings
+                            .as_ref()
+                            .filter(|s| s.game_id == id)
+                            .and_then(|s| s.rom_sha256.clone())
+                    });
+                let Some(sha) = target_sha else {
+                    self.error = Some(
+                        "Cannot update genre before library indexing finishes.".to_owned(),
+                    );
+                    return;
+                };
+                match crate::video_config::save_game_genre(
+                    self.paths.config_dir(),
+                    &sha,
+                    genre.as_deref(),
+                ) {
+                    Ok(()) => {
+                        let cleaned = genre
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        self.refresh_shelf();
+                        let updated_genre = self.shelf_entry(&id).and_then(|u| u.genre.clone());
+                        if let Some(panel) = &mut self.game_settings {
+                            if panel.rom_sha256.as_deref() == Some(sha.as_str()) {
+                                panel.custom_genre = cleaned.clone();
+                                panel.genre = updated_genre;
+                                panel.notice = Some(if cleaned.is_some() {
+                                    "Saved custom genre.".to_owned()
+                                } else {
+                                    "Reset genre to default.".to_owned()
+                                });
+                            }
+                        }
+                        self.status = Some(if cleaned.is_some() {
+                            "Saved custom genre.".to_owned()
+                        } else {
+                            "Reset genre to default.".to_owned()
+                        });
+                    }
+                    Err(err) => {
+                        self.error = Some(format!("Cannot save genre: {err}"));
                     }
                 }
             }
@@ -2323,6 +2435,8 @@ impl RomDropApp {
                 CouchGame {
                     id,
                     title: &rom.title,
+                    raw_title: Some(&rom.raw_title),
+                    genre: rom.genre.as_deref(),
                     detail: Some(detail.as_ref()),
                     disambiguator: rom.disambiguator.as_deref(),
                     content_hash: rom.canonical_sha256.as_deref().unwrap_or(""),
@@ -2601,6 +2715,10 @@ impl RomDropApp {
             fn64_ui::couch::GameSettingsModalState {
                 game_id: panel.game_id.as_str(),
                 title: panel.title.as_str(),
+                raw_title: Some(panel.raw_title.as_str()),
+                custom_title: panel.custom_title.as_deref(),
+                genre: panel.genre.as_deref(),
+                custom_genre: panel.custom_genre.as_deref(),
                 rom_sha256: panel.rom_sha256.as_deref(),
                 save_chip: panel.save_chip,
                 detected_save_chip: panel.detected_save_chip.as_deref(),
@@ -2827,10 +2945,12 @@ impl ApplicationHandler<Wake> for RomDropApp {
                     self.homebrew_download = None;
                     match result {
                         Ok(installed) => {
-                            if let Err(err) = crate::rom_shelf::record_indexed_rom(
+                            if let Err(err) = crate::rom_shelf::record_indexed_homebrew(
                                 &self.paths,
                                 &installed.path,
                                 &installed.rom_sha256,
+                                &installed.title,
+                                &installed.genre,
                             ) {
                                 eprintln!(
                                     "[fn64-shell] cannot pre-index installed free game {}: {err}",
@@ -2887,6 +3007,8 @@ impl ApplicationHandler<Wake> for RomDropApp {
             Wake::Art(generation, sha, image) => {
                 if generation == self.art_generation {
                     self.covers.insert(sha, image);
+                    let index = crate::rom_shelf::load_index(&self.paths);
+                    crate::rom_shelf::apply_library_metadata(&self.paths, &mut self.shelf, &index);
                     self.request_redraw();
                 }
             }
@@ -4021,6 +4143,10 @@ mod tests {
         let make_shelf = |path: &Path, title: &str, available: bool| ShelfRom {
             path: path.to_path_buf(),
             title: title.to_owned(),
+            raw_title: title.to_owned(),
+            custom_title: None,
+            genre: None,
+            custom_genre: None,
             source: crate::aot_policy::Source::Played,
             disambiguator: None,
             available,

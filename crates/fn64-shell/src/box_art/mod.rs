@@ -15,8 +15,8 @@ mod shelf;
 pub(crate) use shelf::RomArtKey;
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 pub use shelf::{
-    clear_custom_cover, import_custom_cover, library_worker, load_cover_image, BoxArtSettings,
-    CoverScan,
+    clear_custom_cover, import_custom_cover, library_worker, load_cached_manifest,
+    load_cover_image, BoxArtSettings, CoverScan,
 };
 
 #[derive(Debug, thiserror::Error)]

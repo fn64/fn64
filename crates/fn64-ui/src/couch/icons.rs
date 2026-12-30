@@ -11,6 +11,8 @@ pub(crate) enum Icon {
     Gamepad,
     Layers,
     ChevronRight,
+    ChevronDown,
+    Search,
 }
 
 /// Paint `icon` centered inside `rect` using `color`.
@@ -87,6 +89,16 @@ pub(crate) fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color
                 vec![at(0.36, 0.22), at(0.66, 0.50), at(0.36, 0.78)],
                 stroke,
             ));
+        }
+        Icon::ChevronDown => {
+            painter.add(Shape::line(
+                vec![at(0.24, 0.38), at(0.50, 0.66), at(0.76, 0.38)],
+                stroke,
+            ));
+        }
+        Icon::Search => {
+            painter.circle_stroke(at(0.44, 0.44), size * 0.25, stroke);
+            painter.line_segment([at(0.63, 0.63), at(0.84, 0.84)], stroke);
         }
     }
 }

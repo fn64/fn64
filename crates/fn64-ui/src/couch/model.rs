@@ -107,9 +107,15 @@ pub struct CouchGame<'a> {
     /// Stable host identity, echoed back in commands.
     pub id: &'a str,
     pub title: &'a str,
+    /// Optional raw/original ROM title before catalog or custom rename, kept
+    /// searchable and visible inside the focused game's Options popover.
+    pub raw_title: Option<&'a str>,
+    /// Optional resolved genre powering the dynamic Library filter pills and
+    /// focused bottom launch dock metadata.
+    pub genre: Option<&'a str>,
     /// Short line such as source, region, or path context.
     pub detail: Option<&'a str>,
-    /// Extra path label shown on the card when another shelf entry shares `title`.
+    /// Extra path label shown on the dock when another shelf entry shares `title`.
     pub disambiguator: Option<&'a str>,
     /// Content hash seeding the placeholder cover; the title seeds it if empty.
     pub content_hash: &'a str,
@@ -120,7 +126,7 @@ pub struct CouchGame<'a> {
     pub recent: bool,
     /// `false` when a remembered or added ROM path is currently unreachable.
     pub available: bool,
-    /// Expected launch route shown on the selected shelf card before Play.
+    /// Expected launch route shown on the focused game before Play.
     pub launch_route: LaunchRoute<'a>,
     /// Whether the player starred this game as a favorite in the active profile.
     pub favorite: bool,
@@ -1026,6 +1032,10 @@ pub struct OfflineCheatsState<'a> {
 pub struct GameSettingsModalState<'a> {
     pub game_id: &'a str,
     pub title: &'a str,
+    pub raw_title: Option<&'a str>,
+    pub custom_title: Option<&'a str>,
+    pub genre: Option<&'a str>,
+    pub custom_genre: Option<&'a str>,
     pub rom_sha256: Option<&'a str>,
     pub save_chip: SaveChipChoice,
     pub detected_save_chip: Option<&'a str>,
@@ -1183,6 +1193,7 @@ pub enum HomeTab {
     #[default]
     Library,
     Multiplayer,
+    Settings,
     AddRom,
 }
 
@@ -2125,6 +2136,16 @@ pub enum CouchCommand {
     SetGameSaveChip {
         id: Option<String>,
         chip: SaveChipChoice,
+    },
+    /// Persist (`Some`) or reset (`None`) a per-game display title override in `fn64.toml`.
+    SetGameTitle {
+        id: String,
+        title: Option<String>,
+    },
+    /// Persist (`Some`) or reset (`None`) a per-game genre override in `fn64.toml`.
+    SetGameGenre {
+        id: String,
+        genre: Option<String>,
     },
     /// Parse and append a GameShark `.gs` code block to the game's offline rules file.
     AddOfflineCheatBlock {

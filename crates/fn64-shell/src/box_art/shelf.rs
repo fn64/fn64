@@ -175,6 +175,8 @@ pub struct ArtManifestEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genre: Option<String>,
     #[serde(deserialize_with = "deserialize_url")]
     pub boxart_url: String,
 }
@@ -229,6 +231,25 @@ impl ArtManifest {
                 self.entries.iter().find(|e| e.code.as_ref() == Some(code))
             })
     }
+
+    /// Exact-SHA256 metadata lookup used for clean display titles and genres.
+    /// Never falls back to fuzzy code or header matches so unrelated ROMs are
+    /// never mislabeled.
+    pub fn lookup_exact_sha256(&self, sha256: &str) -> Option<&ArtManifestEntry> {
+        self.entries.iter().find(|e| {
+            e.sha256
+                .as_ref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(sha256))
+        })
+    }
+}
+
+/// Read the profile-local cached `art-manifest.json` without network I/O.
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+pub fn load_cached_manifest(paths: &ProfilePaths) -> Option<ArtManifest> {
+    let path = cache_dir(paths).join("art-manifest.json");
+    let bytes = read_bounded(&path, REMOTE_LIMIT + 256).ok()?;
+    ArtManifest::parse(&bytes).ok()
 }
 
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, BoxArtError> {
@@ -1171,5 +1192,32 @@ mod tests {
         }
         responder.join().unwrap();
         assert!(!cache_dir(&paths).join("covers").exists());
+    }
+
+    #[test]
+    fn art_manifest_parses_optional_genre_and_lookup_exact_sha256_never_fuzzes() {
+        let sha = "ab".repeat(32);
+        let data = json!({
+            "version": 1,
+            "entries": [
+                {
+                    "sha256": sha.to_uppercase(),
+                    "title": "Alpenglow Grand Prix",
+                    "genre": "Racing",
+                    "boxart_url": "https://example.invalid/a.png"
+                },
+                {
+                    "code": "ABCD",
+                    "title": "Code Only Entry",
+                    "boxart_url": "https://example.invalid/b.png"
+                }
+            ]
+        });
+        let manifest = ArtManifest::parse(data.to_string().as_bytes()).unwrap();
+        let exact = manifest.lookup_exact_sha256(&sha).unwrap();
+        assert_eq!(exact.title, "Alpenglow Grand Prix");
+        assert_eq!(exact.genre.as_deref(), Some("Racing"));
+        assert!(manifest.lookup_exact_sha256(&"cd".repeat(32)).is_none());
+        assert_eq!(manifest.entries[1].genre, None);
     }
 }

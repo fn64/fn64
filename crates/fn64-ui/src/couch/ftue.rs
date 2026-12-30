@@ -558,6 +558,8 @@ mod tests {
         let games = [CouchGame {
             id: "alpenglow",
             title: "Alpenglow GP",
+            raw_title: None,
+            genre: Some("Racing"),
             detail: Some("USA / Cached Native"),
             disambiguator: None,
             content_hash: "aa",

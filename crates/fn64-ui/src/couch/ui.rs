@@ -484,6 +484,7 @@ impl CouchUi {
             match self.home.tab {
                 HomeTab::Library => FocusViewScope::HomeLibrary,
                 HomeTab::Multiplayer => FocusViewScope::HomeMultiplayer,
+                HomeTab::Settings => FocusViewScope::HomeSettings,
                 HomeTab::AddRom => FocusViewScope::HomeAddRom,
             }
         };
@@ -882,15 +883,22 @@ impl CouchUi {
             return true;
         }
 
-        // 6. Standard Home tabs (Library / Multiplayer & Room Lobby / Add ROM)
+        // 6. Standard Home tabs (Library / Online & Room Lobby / Settings / Add ROM)
         //    and Tab Docked Drawer.
         match event {
             GamepadNavEvent::PrevTab | GamepadNavEvent::NextTab => {
                 self.release_focus();
                 match self.view {
+                    View::Home if self.home.tab == HomeTab::Library => {
+                        self.home.cycle_filter(event == GamepadNavEvent::NextTab);
+                    }
                     View::Home => {
-                        const TABS: [HomeTab; 3] =
-                            [HomeTab::Library, HomeTab::Multiplayer, HomeTab::AddRom];
+                        const TABS: [HomeTab; 4] = [
+                            HomeTab::Library,
+                            HomeTab::Multiplayer,
+                            HomeTab::Settings,
+                            HomeTab::AddRom,
+                        ];
                         let step = if event == GamepadNavEvent::NextTab {
                             1
                         } else {
@@ -917,13 +925,46 @@ impl CouchUi {
                     }
                 }
             }
-            GamepadNavEvent::Up => self.push_key(egui::Key::Tab, egui::Modifiers::SHIFT),
-            GamepadNavEvent::Down => self.push_key(egui::Key::Tab, egui::Modifiers::NONE),
+            GamepadNavEvent::Up | GamepadNavEvent::Down => {
+                let down = event == GamepadNavEvent::Down;
+                let count = self.visible_games.len();
+                let cols = self.home.grid_columns();
+                let on_multi_row_grid = self.view == View::Home
+                    && self.home.tab == HomeTab::Library
+                    && !self.home.options_open
+                    && !focused
+                    && !self.wants_keyboard_input()
+                    && count > cols;
+                if on_multi_row_grid {
+                    let target = if down {
+                        let next = self.home.selected + cols;
+                        (next < count).then_some(next)
+                    } else {
+                        self.home.selected.checked_sub(cols)
+                    };
+                    if let Some(next_idx) = target {
+                        self.home.selected = next_idx;
+                        let id = self.visible_games[next_idx].0.clone();
+                        self.home.preferred_id = Some(id.clone());
+                        self.home.active_id = Some(id);
+                        self.home.reveal_selected = true;
+                    } else if down {
+                        self.push_key(egui::Key::Tab, egui::Modifiers::NONE);
+                    } else {
+                        self.push_key(egui::Key::Tab, egui::Modifiers::SHIFT);
+                    }
+                } else if down {
+                    self.push_key(egui::Key::Tab, egui::Modifiers::NONE);
+                } else {
+                    self.push_key(egui::Key::Tab, egui::Modifiers::SHIFT);
+                }
+            }
             GamepadNavEvent::Left | GamepadNavEvent::Right => {
                 let right = event == GamepadNavEvent::Right;
                 let count = self.visible_games.len();
                 if self.view == View::Home
                     && self.home.tab == HomeTab::Library
+                    && !self.home.options_open
                     && count > 0
                     && !self.wants_keyboard_input()
                 {
@@ -944,8 +985,10 @@ impl CouchUi {
                 }
             }
             GamepadNavEvent::Activate => {
-                let on_shelf =
-                    self.view == View::Home && self.home.tab == HomeTab::Library && !focused;
+                let on_shelf = self.view == View::Home
+                    && self.home.tab == HomeTab::Library
+                    && !self.home.options_open
+                    && !focused;
                 if on_shelf {
                     if let Some((id, available)) = self.visible_games.get(self.home.selected) {
                         if *available {
@@ -957,7 +1000,10 @@ impl CouchUi {
                 }
             }
             GamepadNavEvent::Back => {
-                if self.wants_keyboard_input() || focused {
+                if self.home.options_open {
+                    self.home.options_open = false;
+                    self.release_focus();
+                } else if self.wants_keyboard_input() || focused {
                     self.release_focus();
                 } else if self.view == View::Game && self.quick_drawer_open {
                     self.set_quick_drawer_open(false);
@@ -1078,6 +1124,33 @@ impl CouchUi {
                     return true;
                 }
                 if self.view == View::Home && !typing && pressed {
+                    let library_shortcuts_ok = self.home.tab == HomeTab::Library
+                        && !self.ftue_active
+                        && !self.join_modal_open
+                        && !self.free_games_modal_open
+                        && !self.launching
+                        && !self.mod_preview_open
+                        && !self.game_settings_open;
+                    if library_shortcuts_ok && !key.repeat {
+                        if let Key::Character(ch) = &key.logical_key {
+                            if ch.eq_ignore_ascii_case("s") {
+                                if let Some((id, _)) = self.visible_games.get(self.home.selected) {
+                                    self.home.options_open = false;
+                                    self.pending.push(CouchCommand::ManageSaves { id: id.clone() });
+                                    return true;
+                                }
+                            } else if ch.eq_ignore_ascii_case("o") {
+                                if !self.visible_games.is_empty() {
+                                    self.home.options_open = !self.home.options_open;
+                                    return true;
+                                }
+                            } else if ch == "/" {
+                                self.home.search_open = true;
+                                self.home.focus_search_next_frame = true;
+                                return true;
+                            }
+                        }
+                    }
                     let focused = self.context().memory(|memory| memory.focused()).is_some();
                     let nav = match key.logical_key {
                         Key::Named(NamedKey::ArrowUp) => Some(GamepadNavEvent::Up),
@@ -1088,7 +1161,8 @@ impl CouchUi {
                         Key::Named(NamedKey::PageUp) => Some(GamepadNavEvent::PrevTab),
                         Key::Named(NamedKey::PageDown) => Some(GamepadNavEvent::NextTab),
                         Key::Named(NamedKey::Escape)
-                            if self.free_games_modal_open
+                            if self.home.options_open
+                                || self.free_games_modal_open
                                 || self.join_modal_open
                                 || self.ftue_active
                                 || self.launching
@@ -1254,7 +1328,8 @@ impl CouchUi {
             snapshot.games,
             &self.home.search_query,
             self.home.recent_only,
-            self.home.favorites_only,
+            &self.home.filter,
+            self.home.sort,
         );
         resolve_selection(snapshot.games, &visible, &mut self.home);
 
@@ -1322,17 +1397,20 @@ impl CouchUi {
                     }
                 }
                 if !drew_ftue {
-                    ptt = draw_home(
+                    let outcome = draw_home(
                         ui,
                         snapshot,
                         home,
                         scale_mode,
                         hovering,
                         notice.as_deref(),
+                        player,
+                        player.and_then(|p| photo(&p.id)),
                         commands,
                     );
-                }
-                if let Some(active) = player.filter(|_| {
+                    ptt = outcome.ptt_held;
+                    open_picker |= outcome.open_profile_picker;
+                } else if let Some(active) = player.filter(|_| {
                     snapshot.launch.is_none()
                         && snapshot.room.is_none()
                         && snapshot.mod_profile_preview.is_none()
@@ -1470,6 +1548,7 @@ impl CouchUi {
                 HomeTab::Library => FocusZoneId::HOME_LIBRARY,
                 HomeTab::Multiplayer if self.in_room_lobby => FocusZoneId::HOME_ROOM,
                 HomeTab::Multiplayer => FocusZoneId::HOME_MULTIPLAYER,
+                HomeTab::Settings => FocusZoneId::HOME_SETTINGS,
                 HomeTab::AddRom => FocusZoneId::HOME_ADD_ROM,
             };
             (zid, ZoneLayout::VerticalList, None, None, false)
@@ -1480,7 +1559,8 @@ impl CouchUi {
             snapshot.games,
             &self.home.search_query,
             self.home.recent_only,
-            self.home.favorites_only,
+            &self.home.filter,
+            self.home.sort,
         );
         resolve_selection(snapshot.games, &post_visible, &mut self.home);
         self.visible_games = post_visible
@@ -1862,6 +1942,8 @@ mod dual_input_nav_tests {
         CouchGame {
             id: "alpenglow",
             title: "Alpenglow GP",
+            raw_title: None,
+            genre: Some("Racing"),
             detail: Some("NTSC"),
             disambiguator: None,
             content_hash: "aa01",
@@ -1878,6 +1960,8 @@ mod dual_input_nav_tests {
         CouchGame {
             id: "starlight",
             title: "Starlight Harbor",
+            raw_title: None,
+            genre: Some("Puzzle"),
             detail: Some("NTSC"),
             disambiguator: None,
             content_hash: "bb02",
@@ -2013,16 +2097,33 @@ mod dual_input_nav_tests {
             [CouchCommand::DismissModProfilePreview]
         );
 
-        // 4. Home Library -> Multiplayer (Room Lobby) -> Add ROM -> Back unwinds cleanly.
+        // 4. Home Library LB/RB cycles dynamic filters; Online/Settings/AddRom tabs switch & Back unwinds cleanly.
         let mut room_snap = sample_home(InputGlyphSet::StandardAbxy);
         room_snap.room = Some(RoomInfo {
             code: "ROOM42",
             ..RoomInfo::default()
         });
         step_home(&mut ui, &room_snap);
+        // In Library, LB/RB cycles All -> Favorites -> Puzzle -> Racing -> All.
         assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
+        assert_eq!(ui.home_tab(), HomeTab::Library);
+        assert_eq!(
+            ui.home.filter,
+            crate::couch::home::LibraryFilter::Favorites
+        );
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
+        assert_eq!(
+            ui.home.filter,
+            crate::couch::home::LibraryFilter::Genre("Puzzle".to_owned())
+        );
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+        assert_eq!(ui.home.filter, crate::couch::home::LibraryFilter::All);
+
+        ui.select_home_tab(HomeTab::Multiplayer);
         assert_eq!(ui.home_tab(), HomeTab::Multiplayer);
         step_home(&mut ui, &room_snap);
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
+        assert_eq!(ui.home_tab(), HomeTab::Settings);
         assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
         assert_eq!(ui.home_tab(), HomeTab::AddRom);
         assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
@@ -2585,7 +2686,7 @@ mod dual_input_nav_tests {
             ]
         );
 
-        // 4. Library toolbar always exposes "+ Free Games" and emits OpenFreeGames.
+        // 4. Top bar always exposes "Free Games" tab and emits OpenFreeGames.
         let mut lib_snap = sample_home(InputGlyphSet::KeyboardMouse);
         lib_snap.homebrew = Some(HomebrewShelfUi {
             open: false,
@@ -2596,8 +2697,8 @@ mod dual_input_nav_tests {
         });
         let frame = step_home(&mut ui, &lib_snap);
         assert!(!ui.free_games_modal_open());
-        let btn_pos = find_label(&frame, "+ Free Games")
-            .expect("Library toolbar must expose + Free Games");
+        let btn_pos = find_label(&frame, "Free Games")
+            .expect("Top bar must expose Free Games tab");
         click(&mut ui, btn_pos);
         assert_eq!(
             step_home(&mut ui, &lib_snap).commands,

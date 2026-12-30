@@ -1967,6 +1967,145 @@ pub fn save_game_save_type(
     write_atomic(&path, &rendered)
 }
 
+/// User-configured per-game display title and genre overrides from
+/// `[game.<rom_sha256>]` in `<config_dir>/fn64.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GameLibraryMetadata {
+    pub title: Option<String>,
+    pub genre: Option<String>,
+}
+
+fn non_empty_trimmed(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Load all persisted per-game title and genre overrides from `[game.<sha256>]`
+/// in `<config_dir>/fn64.toml`.
+pub fn load_all_game_library_metadata(
+    config_dir: Option<&Path>,
+) -> std::collections::HashMap<String, GameLibraryMetadata> {
+    let mut out = std::collections::HashMap::new();
+    let Some(dir) = config_dir
+        .map(Path::to_path_buf)
+        .or_else(VideoConfig::config_dir)
+    else {
+        return out;
+    };
+    let path = dir.join("fn64.toml");
+    let Ok(root) = read_preferences(&path) else {
+        return out;
+    };
+    let Some(games) = root.get("game").and_then(toml::Value::as_table) else {
+        return out;
+    };
+    for (sha, entry) in games {
+        let Some(table) = entry.as_table() else {
+            continue;
+        };
+        let title = table
+            .get("title")
+            .and_then(toml::Value::as_str)
+            .and_then(non_empty_trimmed);
+        let genre = table
+            .get("genre")
+            .and_then(toml::Value::as_str)
+            .and_then(non_empty_trimmed);
+        if title.is_some() || genre.is_some() {
+            out.insert(
+                sha.to_ascii_lowercase(),
+                GameLibraryMetadata { title, genre },
+            );
+        }
+    }
+    out
+}
+
+/// Load persisted per-game display title and genre override for one ROM SHA-256.
+pub fn load_game_library_metadata(
+    config_dir: Option<&Path>,
+    rom_sha256: &str,
+) -> GameLibraryMetadata {
+    if !fn64_boot_harness::is_valid_sha256_hex(rom_sha256) {
+        return GameLibraryMetadata::default();
+    }
+    load_all_game_library_metadata(config_dir)
+        .remove(&rom_sha256.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn save_game_string_field(
+    config_dir: Option<&Path>,
+    rom_sha256: &str,
+    field: &str,
+    value: Option<&str>,
+) -> io::Result<()> {
+    assert!(
+        fn64_boot_harness::is_valid_sha256_hex(rom_sha256),
+        "save_game_{field}: invalid ROM SHA-256 {rom_sha256:?}"
+    );
+    let Some(dir) = config_dir
+        .map(Path::to_path_buf)
+        .or_else(VideoConfig::config_dir)
+    else {
+        return Ok(());
+    };
+    let path = dir.join("fn64.toml");
+    let mut root = read_preferences(&path)?;
+    match value.and_then(non_empty_trimmed) {
+        Some(cleaned) => {
+            let game_table = root
+                .entry("game".to_owned())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "expected table at [game]")
+                })?;
+            let per_game = game_table
+                .entry(rom_sha256.to_owned())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("expected table at [game.{rom_sha256}]"),
+                    )
+                })?;
+            per_game.insert(field.to_owned(), toml::Value::String(cleaned));
+        }
+        None => {
+            if let Some(per_game) = root
+                .get_mut("game")
+                .and_then(toml::Value::as_table_mut)
+                .and_then(|games| games.get_mut(rom_sha256))
+                .and_then(toml::Value::as_table_mut)
+            {
+                per_game.remove(field);
+            }
+        }
+    }
+    let rendered = toml::to_string_pretty(&root).expect("serialize fn64.toml");
+    write_atomic(&path, &rendered)
+}
+
+/// Persist or clear `[game.<rom_sha256>] title` in `<config_dir>/fn64.toml`.
+pub fn save_game_title(
+    config_dir: Option<&Path>,
+    rom_sha256: &str,
+    title: Option<&str>,
+) -> io::Result<()> {
+    save_game_string_field(config_dir, rom_sha256, "title", title)
+}
+
+/// Persist or clear `[game.<rom_sha256>] genre` in `<config_dir>/fn64.toml`.
+pub fn save_game_genre(
+    config_dir: Option<&Path>,
+    rom_sha256: &str,
+    genre: Option<&str>,
+) -> io::Result<()> {
+    save_game_string_field(config_dir, rom_sha256, "genre", genre)
+}
+
 pub(crate) fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     crate::save_file::write_atomic(path, text.as_bytes())
 }
@@ -2733,6 +2872,35 @@ mod tests {
         );
         let cleared = fs::read_to_string(dir.path().join("fn64.toml")).unwrap();
         assert!(!cleared.contains("save-type"), "{cleared}");
+    }
+
+    #[test]
+    fn per_game_title_and_genre_persist_and_reset_in_fn64_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = "b".repeat(64);
+        assert_eq!(
+            load_game_library_metadata(Some(dir.path()), &sha),
+            GameLibraryMetadata::default()
+        );
+
+        save_game_title(Some(dir.path()), &sha, Some("  Lantern Drift  ")).unwrap();
+        save_game_genre(Some(dir.path()), &sha, Some("Racing")).unwrap();
+        let loaded = load_game_library_metadata(Some(dir.path()), &sha);
+        assert_eq!(loaded.title.as_deref(), Some("Lantern Drift"));
+        assert_eq!(loaded.genre.as_deref(), Some("Racing"));
+
+        let toml_text = fs::read_to_string(dir.path().join("fn64.toml")).unwrap();
+        let parsed: crate::cli::FileConfig = toml::from_str(&toml_text).unwrap();
+        let game_cfg = parsed.game.get(&sha).expect("parsed [game.<sha>]");
+        assert_eq!(game_cfg.title.as_deref(), Some("Lantern Drift"));
+        assert_eq!(game_cfg.genre.as_deref(), Some("Racing"));
+
+        save_game_title(Some(dir.path()), &sha, None).unwrap();
+        save_game_genre(Some(dir.path()), &sha, Some("   ")).unwrap();
+        assert_eq!(
+            load_game_library_metadata(Some(dir.path()), &sha),
+            GameLibraryMetadata::default()
+        );
     }
 
     #[test]

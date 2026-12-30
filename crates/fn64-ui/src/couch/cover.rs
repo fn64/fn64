@@ -2,6 +2,7 @@
 //! Original procedural geometry supplies the cover and palette when absent.
 
 use std::collections::HashMap;
+#[cfg(test)]
 use std::time::Instant;
 
 use egui::epaint::{Mesh, RectShape, Vertex};
@@ -11,12 +12,14 @@ use sha2::{Digest, Sha256};
 use super::model::ThumbnailImage;
 use super::theme::{display_font, CANVAS, HAIRLINE_STRONG, SURFACE};
 
+#[cfg(test)]
 const AMBIENT_W: usize = 64;
+#[cfg(test)]
 const AMBIENT_H: usize = 36;
-const AMBIENT_CROSSFADE_SECS: f32 = 0.32;
 
-/// 4×4 Bayer ordered dithering matrix normalized to `[-0.5, +0.5)` LSB to
+/// 4x4 Bayer ordered dithering matrix normalized to `[-0.5, +0.5)` LSB to
 /// eliminate 8-bit dark-gradient banding against `#06070A`.
+#[cfg(test)]
 const BAYER_4X4: [[f32; 4]; 4] = [
     [0.0 / 16.0 - 0.5, 8.0 / 16.0 - 0.5, 2.0 / 16.0 - 0.5, 10.0 / 16.0 - 0.5],
     [12.0 / 16.0 - 0.5, 4.0 / 16.0 - 0.5, 14.0 / 16.0 - 0.5, 6.0 / 16.0 - 0.5],
@@ -68,8 +71,10 @@ impl CoverTextureCache {
     }
 }
 
-/// Pre-blurred `64×36` Bayer-dithered ambient cinema backdrop with smooth
-/// 320 ms crossfade when the focused library game changes.
+/// Pre-blurred `64x36` Bayer-dithered ambient cinema backdrop retained for
+/// unit tests of the dithered gradient builder.
+#[cfg(test)]
+#[allow(dead_code)]
 #[derive(Default)]
 pub(super) struct AmbientBackdropCache {
     current_key: Option<(String, Option<u64>)>,
@@ -78,6 +83,7 @@ pub(super) struct AmbientBackdropCache {
     transition_started: Option<Instant>,
 }
 
+#[cfg(test)]
 impl std::fmt::Debug for AmbientBackdropCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AmbientBackdropCache")
@@ -87,61 +93,8 @@ impl std::fmt::Debug for AmbientBackdropCache {
     }
 }
 
-impl AmbientBackdropCache {
-    /// Paint the seamless `64×36` Bayer-dithered ambient wash across `rect`
-    /// reacting to the focused game's cover palette.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn paint(
-        &mut self,
-        ctx: &egui::Context,
-        painter: &Painter,
-        rect: Rect,
-        game_id: &str,
-        content_hash: &str,
-        title: &str,
-        custom_cover: Option<ThumbnailImage<'_>>,
-    ) {
-        let desired_key = (game_id.to_owned(), custom_cover.map(|c| c.id));
-        if self.current_key.as_ref() != Some(&desired_key) {
-            let (primary, secondary) = extract_ambient_colors(content_hash, title, custom_cover);
-            let image = build_ambient_wash_image(primary, secondary);
-            let handle = ctx.load_texture(
-                format!("fn64-ambient-wash-{game_id}"),
-                image,
-                egui::TextureOptions::LINEAR,
-            );
-            self.previous = self.current.take();
-            self.current = Some(handle);
-            self.current_key = Some(desired_key);
-            self.transition_started = Some(Instant::now());
-        }
-
-        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-        let alpha = match self.transition_started {
-            Some(started) if self.previous.is_some() => {
-                let raw = (started.elapsed().as_secs_f32() / AMBIENT_CROSSFADE_SECS).clamp(0.0, 1.0);
-                if raw < 1.0 {
-                    ctx.request_repaint();
-                } else {
-                    self.previous = None;
-                    self.transition_started = None;
-                }
-                // smoothstep(0, 1, raw)
-                raw * raw * (3.0 - 2.0 * raw)
-            }
-            _ => 1.0,
-        };
-
-        if let Some(prev) = &self.previous {
-            painter.image(prev.id(), rect, uv, Color32::WHITE);
-        }
-        if let Some(curr) = &self.current {
-            let tint = Color32::from_rgba_unmultiplied(255, 255, 255, (alpha * 255.0).round() as u8);
-            painter.image(curr.id(), rect, uv, tint);
-        }
-    }
-}
-
+#[cfg(test)]
+#[allow(dead_code)]
 fn cover_palette(image: ThumbnailImage<'_>) -> Option<([f32; 3], [f32; 3])> {
     let [width, height] = cover_size(image)?;
     let mut base = [0.0; 3];
@@ -178,6 +131,8 @@ fn cover_palette(image: ThumbnailImage<'_>) -> Option<([f32; 3], [f32; 3])> {
     Some((accent, base))
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 fn extract_ambient_colors(
     content_hash: &str,
     title: &str,
@@ -193,8 +148,9 @@ fn extract_ambient_colors(
     )
 }
 
-/// Build the `64×36` pre-blurred ambient backdrop with ±0.5 LSB Bayer ordered
+/// Build the `64x36` pre-blurred ambient backdrop with +/-0.5 LSB Bayer ordered
 /// dithering so dark gradients stay completely smooth without banding.
+#[cfg(test)]
 pub(crate) fn build_ambient_wash_image(primary: [f32; 3], secondary: [f32; 3]) -> egui::ColorImage {
     let bg = [CANVAS.r() as f32, CANVAS.g() as f32, CANVAS.b() as f32];
     let mut pixels = Vec::with_capacity(AMBIENT_W * AMBIENT_H * 4);
@@ -238,6 +194,7 @@ fn cover_uv(card: Rect, image: ThumbnailImage<'_>) -> Rect {
     Rect::from_center_size(Pos2::new(0.5, 0.5), size)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_game_cover(
     ctx: &egui::Context,
@@ -249,23 +206,47 @@ pub(super) fn paint_game_cover(
     content_hash: &str,
     title: &str,
 ) {
+    paint_game_cover_rounded(
+        ctx,
+        painter,
+        rect,
+        cache,
+        key,
+        custom_cover,
+        content_hash,
+        title,
+        10,
+        Stroke::new(1.0, HAIRLINE_STRONG),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_game_cover_rounded(
+    ctx: &egui::Context,
+    painter: &Painter,
+    rect: Rect,
+    cache: &mut CoverTextureCache,
+    key: &str,
+    custom_cover: Option<ThumbnailImage<'_>>,
+    content_hash: &str,
+    title: &str,
+    radius_px: u8,
+    border: Stroke,
+) {
     if !rect.intersect(painter.clip_rect()).is_positive() {
         return;
     }
     if let Some(image) = custom_cover {
         if let Some(tex_id) = cache.resolve(ctx, key, image) {
-            let radius = CornerRadius::same(10);
+            let radius = CornerRadius::same(radius_px);
             painter.rect_filled(rect, radius, SURFACE);
             painter.add(
                 RectShape::filled(rect, radius, Color32::WHITE)
                     .with_texture(tex_id, cover_uv(rect, image)),
             );
-            painter.rect_stroke(
-                rect,
-                radius,
-                Stroke::new(1.0, HAIRLINE_STRONG),
-                StrokeKind::Inside,
-            );
+            if border.width > 0.0 {
+                painter.rect_stroke(rect, radius, border, StrokeKind::Inside);
+            }
             return;
         }
     }

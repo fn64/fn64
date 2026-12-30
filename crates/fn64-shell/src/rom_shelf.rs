@@ -29,6 +29,14 @@ static INDEX_IO_MUTEX: Mutex<()> = Mutex::new(());
 pub struct ShelfRom {
     pub path: PathBuf,
     pub title: String,
+    /// Clean filename/fallback title prior to catalog or custom overrides.
+    pub raw_title: String,
+    /// Optional user-configured custom title override from `fn64.toml`.
+    pub custom_title: Option<String>,
+    /// Optional resolved genre (custom override -> exact-SHA art manifest -> homebrew).
+    pub genre: Option<String>,
+    /// Optional user-configured custom genre override from `fn64.toml`.
+    pub custom_genre: Option<String>,
     pub source: Source,
     /// Minimal path context added when another shelf entry shares `title`.
     pub disambiguator: Option<String>,
@@ -184,6 +192,12 @@ pub struct IndexedFile {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomebrewShelfMeta {
+    pub title: String,
+    pub genre: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibraryIndex {
     pub schema: String,
     #[serde(default)]
@@ -192,6 +206,8 @@ pub struct LibraryIndex {
     pub favorites: BTreeSet<String>,
     #[serde(default)]
     pub custom_covers: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    pub homebrew_metadata: BTreeMap<String, HomebrewShelfMeta>,
 }
 
 impl Default for LibraryIndex {
@@ -201,6 +217,7 @@ impl Default for LibraryIndex {
             entries: BTreeMap::new(),
             favorites: BTreeSet::new(),
             custom_covers: BTreeMap::new(),
+            homebrew_metadata: BTreeMap::new(),
         }
     }
 }
@@ -783,10 +800,36 @@ pub fn add(paths: &ProfilePaths, dropped: &[PathBuf]) -> std::io::Result<()> {
 /// Record a newly installed and already-verified ROM (`.z64` or `.zip`) in
 /// `library-index.json` so it appears on the shelf immediately without waiting
 /// for a second full hash pass.
+#[cfg(test)]
 pub fn record_indexed_rom(
     paths: &ProfilePaths,
     rom_path: &Path,
     canonical_sha256: &str,
+) -> std::io::Result<()> {
+    record_indexed_rom_with_homebrew_meta(paths, rom_path, canonical_sha256, None)
+}
+
+/// Record a newly installed verified homebrew ROM along with its curated title
+/// and genre so the library shows both immediately offline.
+pub fn record_indexed_homebrew(
+    paths: &ProfilePaths,
+    rom_path: &Path,
+    canonical_sha256: &str,
+    title: &str,
+    genre: &str,
+) -> std::io::Result<()> {
+    let meta = HomebrewShelfMeta {
+        title: title.trim().to_owned(),
+        genre: genre.trim().to_owned(),
+    };
+    record_indexed_rom_with_homebrew_meta(paths, rom_path, canonical_sha256, Some(meta))
+}
+
+fn record_indexed_rom_with_homebrew_meta(
+    paths: &ProfilePaths,
+    rom_path: &Path,
+    canonical_sha256: &str,
+    homebrew_meta: Option<HomebrewShelfMeta>,
 ) -> std::io::Result<()> {
     let abs = std::path::absolute(rom_path)?;
     let Some(stamp) = file_stamp(&abs) else {
@@ -801,6 +844,11 @@ pub fn record_indexed_rom(
                 stamp,
             },
         );
+        if let Some(meta) = homebrew_meta {
+            index
+                .homebrew_metadata
+                .insert(canonical_sha256.to_ascii_lowercase(), meta);
+        }
         save_index(paths, &index)
     })
 }
@@ -917,7 +965,11 @@ fn entry(path: PathBuf, source: Source, available: bool) -> ShelfRom {
     let title = crate::display_title::title_from_path(&path);
     ShelfRom {
         path,
+        raw_title: title.clone(),
         title,
+        custom_title: None,
+        genre: None,
+        custom_genre: None,
         source,
         disambiguator: None,
         available,
@@ -925,6 +977,67 @@ fn entry(path: PathBuf, source: Source, available: bool) -> ShelfRom {
         duplicate_paths: Vec::new(),
         favorite: false,
         custom_cover_path: None,
+    }
+}
+
+/// Apply clean display titles and genre metadata to shelf entries using
+/// exact-SHA256 matching only:
+/// 1. Per-game overrides under `[game.<sha256>]` in `fn64.toml`
+/// 2. Exact-SHA256 entry in profile-cached `art-manifest.json`
+/// 3. Exact-SHA256 installed homebrew metadata in `library-index.json`
+/// 4. Clean tag-stripped filename fallback (`raw_title`)
+pub fn apply_library_metadata(
+    paths: &ProfilePaths,
+    shelf: &mut [ShelfRom],
+    index: &LibraryIndex,
+) {
+    let manifest = crate::box_art::load_cached_manifest(paths);
+    let overrides = crate::video_config::load_all_game_library_metadata(paths.config_dir());
+    for rom in shelf.iter_mut() {
+        let Some(sha) = rom.canonical_sha256.as_deref() else {
+            rom.title = rom.raw_title.clone();
+            rom.custom_title = None;
+            rom.genre = None;
+            rom.custom_genre = None;
+            continue;
+        };
+        let sha_lower = sha.to_ascii_lowercase();
+        let art_entry = manifest.as_ref().and_then(|m| m.lookup_exact_sha256(sha));
+        let hb_meta = index.homebrew_metadata.get(&sha_lower);
+        let user_override = overrides.get(&sha_lower);
+
+        let custom_title = user_override.and_then(|o| o.title.clone());
+        let catalog_title = art_entry
+            .map(|e| e.title.trim())
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                hb_meta
+                    .map(|m| m.title.trim())
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned)
+            });
+
+        rom.custom_title = custom_title.clone();
+        rom.title = custom_title
+            .or(catalog_title)
+            .unwrap_or_else(|| rom.raw_title.clone());
+
+        let custom_genre = user_override.and_then(|o| o.genre.clone());
+        let catalog_genre = art_entry
+            .and_then(|e| e.genre.as_deref())
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                hb_meta
+                    .map(|m| m.genre.trim())
+                    .filter(|g| !g.is_empty())
+                    .map(str::to_owned)
+            });
+
+        rom.custom_genre = custom_genre.clone();
+        rom.genre = custom_genre.or(catalog_genre);
     }
 }
 
@@ -968,6 +1081,7 @@ fn apply_index(shelf: Vec<ShelfRom>, index: &LibraryIndex, covers_root: &Path) -
                 if !existing.available && rom.available {
                     let old_path = std::mem::replace(&mut existing.path, rom.path);
                     existing.available = true;
+                    existing.raw_title = rom.raw_title;
                     existing.title = rom.title;
                     if !existing.duplicate_paths.contains(&old_path) {
                         existing.duplicate_paths.push(old_path);
@@ -1113,6 +1227,7 @@ fn library_with_index(
     recent.truncate(played);
     let raw = collect(recent, load_list(&added_file(paths)), &game_folders(paths));
     let mut grouped = apply_index(raw, index, &covers_dir(paths));
+    apply_library_metadata(paths, &mut grouped, index);
     for rom in &mut grouped {
         rom.disambiguator = None;
     }
@@ -1821,5 +1936,91 @@ mod tests {
         save_index(&paths, &bad_index).unwrap();
         let err = relink_missing_rom(&paths, &missing, &rom_b).unwrap_err();
         assert!(err.contains("expected abc"), "{err}");
+    }
+
+    #[test]
+    fn exact_sha_manifest_homebrew_and_toml_overrides_drive_clean_titles_and_genres() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(dir.path()));
+        std::fs::create_dir_all(paths.roms_dir()).unwrap();
+
+        let rom_art = paths.roms_dir().join("raw_header_racer (USA) [!].z64");
+        let rom_hb = paths.roms_dir().join("hb_puzzle_v1.z64");
+        let rom_plain = paths.roms_dir().join("Lantern_Harbor_(U)_[!].z64");
+        std::fs::write(&rom_art, b"rom-art").unwrap();
+        std::fs::write(&rom_hb, b"rom-hb").unwrap();
+        std::fs::write(&rom_plain, b"rom-plain").unwrap();
+
+        let sha_art = "11".repeat(32);
+        let sha_hb = "22".repeat(32);
+        let sha_plain = "33".repeat(32);
+        record_indexed_rom(&paths, &rom_art, &sha_art).unwrap();
+        record_indexed_homebrew(&paths, &rom_hb, &sha_hb, "Blocks Flash", "Puzzle").unwrap();
+        record_indexed_rom(&paths, &rom_plain, &sha_plain).unwrap();
+
+        let cache_dir = paths.roms_dir().with_file_name("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let manifest = serde_json::json!({
+            "version": 1,
+            "entries": [
+                {
+                    "sha256": sha_art,
+                    "title": "Alpenglow Grand Prix",
+                    "genre": "Racing",
+                    "boxart_url": "https://example.invalid/art.png"
+                },
+                {
+                    "code": "XXXX",
+                    "title": "Must Not Match Unrelated",
+                    "genre": "WrongGenre",
+                    "boxart_url": "https://example.invalid/other.png"
+                }
+            ]
+        });
+        std::fs::write(
+            cache_dir.join("art-manifest.json"),
+            manifest.to_string(),
+        )
+        .unwrap();
+
+        // 1. Exact-SHA art manifest + homebrew metadata + tag-stripped fallback
+        let shelf = discover(&paths);
+        let find = |p: &Path| shelf.iter().find(|r| r.path == p).unwrap();
+        let art_item = find(&rom_art);
+        assert_eq!(art_item.title, "Alpenglow Grand Prix");
+        assert_eq!(art_item.raw_title, "raw header racer");
+        assert_eq!(art_item.genre.as_deref(), Some("Racing"));
+
+        let hb_item = find(&rom_hb);
+        assert_eq!(hb_item.title, "Blocks Flash");
+        assert_eq!(hb_item.genre.as_deref(), Some("Puzzle"));
+
+        let plain_item = find(&rom_plain);
+        assert_eq!(plain_item.title, "Lantern Harbor");
+        assert_eq!(plain_item.genre, None);
+
+        // 2. Per-game fn64.toml rename and genre override win over catalog entries.
+        crate::video_config::save_game_title(
+            paths.config_dir(),
+            &sha_art,
+            Some("My Favorite Racer"),
+        )
+        .unwrap();
+        crate::video_config::save_game_genre(paths.config_dir(), &sha_art, Some("Sports"))
+            .unwrap();
+        let overridden = discover(&paths);
+        let art_over = overridden.iter().find(|r| r.path == rom_art).unwrap();
+        assert_eq!(art_over.title, "My Favorite Racer");
+        assert_eq!(art_over.custom_title.as_deref(), Some("My Favorite Racer"));
+        assert_eq!(art_over.genre.as_deref(), Some("Sports"));
+        assert_eq!(art_over.raw_title, "raw header racer");
+
+        // 3. Clearing overrides falls back cleanly to exact-SHA art manifest.
+        crate::video_config::save_game_title(paths.config_dir(), &sha_art, None).unwrap();
+        crate::video_config::save_game_genre(paths.config_dir(), &sha_art, None).unwrap();
+        let restored = discover(&paths);
+        let art_restored = restored.iter().find(|r| r.path == rom_art).unwrap();
+        assert_eq!(art_restored.title, "Alpenglow Grand Prix");
+        assert_eq!(art_restored.genre.as_deref(), Some("Racing"));
     }
 }

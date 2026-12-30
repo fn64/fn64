@@ -1,44 +1,51 @@
-//! The Home view (Library Hero & Shelf, Multiplayer, Add ROM).
+//! The Home view: Cinema Gallery Library Shell, Online Lobby, Settings, and Add ROM.
 
 use std::time::Instant;
 
-use egui::{Color32, CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui::{Align2, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 
-use super::cover::{
-    cover_art, paint_cover, paint_game_cover, AmbientBackdropCache, CoverTextureCache,
-};
+use super::cover::{paint_game_cover_rounded, CoverTextureCache};
 use super::focus::{FocusGraph, FocusZone, FocusZoneId};
 use super::free_games_modal::FreeGamesModalState;
 use super::ftue::{self, FtueViewState};
 use super::glyphs::{draw_footer_hint_bar, UiAction, UiActionHint};
 use super::icons::{paint_icon, Icon};
 use super::join_modal::{invite_layout, JoinModalState};
-use super::logo::paint_app_mark;
 use super::model::{
-    save_label, BuildCenterUi, BuildTrialUi, CouchCommand, CouchGame, CouchHomeSnapshot,
-    EngineMode, EnginePillTone, EngineStatusPill, GameSettingsModalState, HomeTab, LaunchCard,
+    BuildCenterUi, BuildTrialUi, CouchCommand, CouchGame, CouchHomeSnapshot, EngineMode,
+    EnginePillTone, EngineStatusPill, GameSettingsModalState, HomeTab, InputGlyphSet, LaunchCard,
     LaunchStage, ModProfilePreviewUi, NativeStatus, PortOccupant, SaveChipChoice, LOCAL_RELAY_URL,
     PRODUCTION_RELAY_URL,
 };
+use super::profile_picker::{draw_compact_avatar_chip, UserProfile};
 use super::room::draw_lobby;
 use super::theme::{
-    display_font, mono_medium, ui_medium, ui_regular, ui_semibold, UiScaleMode, ALERT, BUILDING,
-    CANVAS, FOCUS_RING, HAIRLINE, HAIRLINE_STRONG, RAISED, READY, SURFACE_ELEVATED, TEXT,
-    TEXT_MUTED, TEXT_SECONDARY,
+    display_font, mono_medium, mono_semibold, ui_medium, ui_regular, ui_semibold, UiScaleMode,
+    ALERT, BUILDING, CTA_BG, CTA_FG, DOCK_BG, HAIRLINE, HAIRLINE_STRONG, HOME_BG, HOME_FOCUS_RING,
+    RAISED, READY, TEXT, TEXT_MUTED, TEXT_SECONDARY, TOPBAR_BG,
 };
 use super::widgets::{
-    automatic_native_switch, card_frame, child_at, compact_action_button, drop_zone,
-    elevated_card_frame, engine_status_pill, hline, native_status, paint_focus_ring, port_badge,
-    port_status, primary_button, secondary_button, status_dot, tab, BUILD_NATIVE, COMPILE_NATIVE,
-    STOP_NATIVE,
+    automatic_native_switch, card_frame, child_at, drop_zone, elevated_card_frame, hline,
+    native_status, paint_focus_ring, port_badge, port_status, primary_button, secondary_button,
+    segmented, status_dot, BUILD_NATIVE, STOP_NATIVE,
 };
 
-const TOP_BAR: f32 = 56.0;
+const TOP_BAR_DESKTOP: f32 = 56.0;
+const TOP_BAR_COMPACT: f32 = 42.0;
+const FILTER_ROW_DESKTOP: f32 = 40.0;
+const FILTER_ROW_COMPACT: f32 = 32.0;
+const DOCK_ZONE_DESKTOP: f32 = 112.0;
+const DOCK_ZONE_COMPACT: f32 = 84.0;
 const COUCH_BAR: f32 = 58.0;
-const MARGIN: f32 = 76.0;
-/// Room around the shelf for the selection ring.
-const RING: f32 = 6.0;
+const COMPACT_WIDTH_THRESHOLD: f32 = 960.0;
 const FOCUS_GLIDE_SECS: f32 = 0.14;
+
+const SEARCH_CHAR_LIMIT: usize = 80;
+/// A room link holds the relay URL and a join key besides the code.
+const JOIN_CHAR_LIMIT: usize = 512;
+const NAME_CHAR_LIMIT: usize = 24;
+const TITLE_CHAR_LIMIT: usize = 96;
+const GENRE_CHAR_LIMIT: usize = 40;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum RoomPrivacy {
@@ -46,6 +53,40 @@ enum RoomPrivacy {
     #[default]
     Unlisted,
     Public,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) enum LibraryFilter {
+    #[default]
+    All,
+    Favorites,
+    Genre(String),
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LibrarySort {
+    #[default]
+    Recent,
+    Alphabetical,
+    Favorites,
+}
+
+impl LibrarySort {
+    pub(super) const ALL: [Self; 3] = [Self::Recent, Self::Alphabetical, Self::Favorites];
+
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Recent => "Recent",
+            Self::Alphabetical => "A-Z",
+            Self::Favorites => "Favorites",
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct HomeFrameOutcome {
+    pub ptt_held: bool,
+    pub open_profile_picker: bool,
 }
 
 #[derive(Debug, Default)]
@@ -57,20 +98,36 @@ pub(super) struct HomeState {
     /// so clearing the filter restores the exact same game.
     pub preferred_id: Option<String>,
     /// Currently active visible game identity inside the filtered shelf slice,
-    /// used by Multiplayer Host and preserved across reorders while filtered.
+    /// used by Online Host and preserved across reorders while filtered.
     pub active_id: Option<String>,
     /// Case-insensitive multi-term filter applied to the current shelf.
     pub search_query: String,
-    /// Shortcut filter showing only recently played games.
+    /// Whether the quiet top-bar search field is expanded.
+    pub search_open: bool,
+    /// Requests keyboard focus for the top-bar search input on the next frame.
+    pub focus_search_next_frame: bool,
+    /// Legacy programmatic shortcut filter showing only recently played games.
     pub recent_only: bool,
-    /// Shortcut filter showing only starred favorite games.
-    pub favorites_only: bool,
-    /// Whether the inline Native Build Center detail panel is expanded.
-    pub build_center_open: bool,
+    /// Active Library filter pill (`All`, `Favorites`, or a dynamic genre).
+    pub filter: LibraryFilter,
+    /// Active Library sort order (`Recent`, `A-Z`, `Favorites`).
+    pub sort: LibrarySort,
+    /// Distinct genres discovered in the most recent Library snapshot.
+    pub available_genres: Vec<String>,
+    /// Column count painted on the last Library cover grid frame.
+    pub last_grid_columns: usize,
+    /// Whether the focused game's Options popover is open.
+    pub options_open: bool,
+    /// Tracks which game id the inline rename/genre edit buffers belong to.
+    options_edit_game_id: Option<String>,
+    options_title_buf: String,
+    options_genre_buf: String,
+    /// Tracks which game id the GameSettings panel edit buffers belong to.
+    settings_edit_game_id: Option<String>,
+    settings_title_buf: String,
+    settings_genre_buf: String,
     /// GPU texture cache for opt-in local custom cover images.
     pub cover_cache: CoverTextureCache,
-    /// Pre-blurred `64×36` Bayer-dithered ambient backdrop reacting to focused game.
-    pub ambient: AmbientBackdropCache,
     /// Animated focus ring glide state (`140 ms` `ease_out_cubic`).
     focus_ring_from: Option<Rect>,
     focus_ring_target: Option<Rect>,
@@ -84,8 +141,6 @@ pub(super) struct HomeState {
     pub chat_input: String,
     /// Multiline `.gs` cheat paste buffer for the Home per-game settings panel.
     pub cheat_input: String,
-    /// Inline smart join bar input in the Library hero (`#1272`).
-    pub inline_join_input: String,
     /// Last `continue_game_id` automatically applied on initial launch (`#1257`).
     applied_continue_id: Option<String>,
     /// Persistent state for the welcome view (`#1272`).
@@ -94,19 +149,84 @@ pub(super) struct HomeState {
     pub join_modal: JoinModalState,
     /// Persistent state for the Free Open-Source Games modal.
     pub free_games_modal: FreeGamesModalState,
-    /// Per-frame dual-input focus graph across hero, library, and lobby zones.
+    /// Per-frame dual-input focus graph across top bar, filter, library, and lobby zones.
     pub focus: FocusGraph,
 }
 
 impl HomeState {
     pub(super) fn has_active_filter(&self) -> bool {
-        self.recent_only || self.favorites_only || !self.search_query.trim().is_empty()
+        self.recent_only
+            || self.filter != LibraryFilter::All
+            || !self.search_query.trim().is_empty()
     }
 
     pub(super) fn clear_filter(&mut self) {
         self.search_query.clear();
+        self.search_open = false;
         self.recent_only = false;
-        self.favorites_only = false;
+        self.filter = LibraryFilter::All;
+    }
+
+    pub(super) fn grid_columns(&self) -> usize {
+        self.last_grid_columns.max(1)
+    }
+
+    /// Cycle through `All -> Favorites -> <dynamic genres...>` using LB/RB.
+    pub(super) fn cycle_filter(&mut self, forward: bool) {
+        let mut choices: Vec<LibraryFilter> = Vec::with_capacity(2 + self.available_genres.len());
+        choices.push(LibraryFilter::All);
+        choices.push(LibraryFilter::Favorites);
+        for genre in &self.available_genres {
+            choices.push(LibraryFilter::Genre(genre.clone()));
+        }
+        let current = choices
+            .iter()
+            .position(|choice| match (choice, &self.filter) {
+                (LibraryFilter::All, LibraryFilter::All) => true,
+                (LibraryFilter::Favorites, LibraryFilter::Favorites) => true,
+                (LibraryFilter::Genre(a), LibraryFilter::Genre(b)) => a.eq_ignore_ascii_case(b),
+                _ => false,
+            })
+            .unwrap_or(0);
+        let step = if forward { 1 } else { choices.len() - 1 };
+        self.filter = choices[(current + step) % choices.len()].clone();
+        self.options_open = false;
+    }
+
+    fn sync_available_genres(&mut self, games: &[CouchGame<'_>]) {
+        self.available_genres = collect_library_genres(games);
+        if let LibraryFilter::Genre(active) = &self.filter {
+            if !self
+                .available_genres
+                .iter()
+                .any(|g| g.eq_ignore_ascii_case(active))
+            {
+                self.filter = LibraryFilter::All;
+            }
+        }
+    }
+
+    fn sync_options_buffers(&mut self, game: &CouchGame<'_>) {
+        if self.options_edit_game_id.as_deref() != Some(game.id) {
+            self.options_edit_game_id = Some(game.id.to_owned());
+            self.options_title_buf = game.title.to_owned();
+            self.options_genre_buf = game.genre.unwrap_or("").to_owned();
+        }
+    }
+
+    fn sync_settings_buffers(&mut self, settings: &GameSettingsModalState<'_>) {
+        if self.settings_edit_game_id.as_deref() != Some(settings.game_id) {
+            self.settings_edit_game_id = Some(settings.game_id.to_owned());
+            self.settings_title_buf = settings
+                .custom_title
+                .unwrap_or(settings.title)
+                .to_owned();
+            self.settings_genre_buf = settings
+                .custom_genre
+                .or(settings.genre)
+                .unwrap_or("")
+                .to_owned();
+        }
     }
 
     fn animate_focus_ring(&mut self, ctx: &egui::Context, target: Rect) -> Rect {
@@ -148,10 +268,9 @@ impl HomeState {
             return fallback;
         };
         let raw = (started.elapsed().as_secs_f32() / FOCUS_GLIDE_SECS).clamp(0.0, 1.0);
-        // ease_out_cubic
         let t = 1.0 - (1.0 - raw).powi(3);
         let lerp_pos =
-            |a: egui::Pos2, b: egui::Pos2| egui::pos2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+            |a: Pos2, b: Pos2| egui::pos2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
         Rect::from_min_max(
             lerp_pos(from.min, fallback.min),
             lerp_pos(from.max, fallback.max),
@@ -159,29 +278,66 @@ impl HomeState {
     }
 }
 
-/// Whether `game` matches the shelf's text query and Recent/Favorites filters.
-fn matches_shelf_filter_all(
+/// Collect unique non-empty genres actually present in `games`, deduplicated
+/// case-insensitively and sorted alphabetically for stable pill order.
+pub(super) fn collect_library_genres(games: &[CouchGame<'_>]) -> Vec<String> {
+    let mut genres: Vec<String> = Vec::new();
+    for game in games {
+        let Some(raw) = game.genre else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !genres.iter().any(|g| g.eq_ignore_ascii_case(trimmed)) {
+            genres.push(trimmed.to_owned());
+        }
+    }
+    genres.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    genres
+}
+
+fn matches_shelf_filter(
     game: &CouchGame<'_>,
     query: &str,
     recent_only: bool,
-    favorites_only: bool,
+    filter: &LibraryFilter,
 ) -> bool {
     if recent_only && !game.recent {
         return false;
     }
-    if favorites_only && !game.favorite {
-        return false;
+    match filter {
+        LibraryFilter::All => {}
+        LibraryFilter::Favorites => {
+            if !game.favorite {
+                return false;
+            }
+        }
+        LibraryFilter::Genre(target) => {
+            let matches = game
+                .genre
+                .map(str::trim)
+                .is_some_and(|g| g.eq_ignore_ascii_case(target));
+            if !matches {
+                return false;
+            }
+        }
     }
     let query = query.trim();
     if query.is_empty() {
         return true;
     }
     let title = game.title.to_ascii_lowercase();
+    let raw_title = game.raw_title.map(str::to_ascii_lowercase);
+    let genre = game.genre.map(str::to_ascii_lowercase);
     let disambiguator = game.disambiguator.map(str::to_ascii_lowercase);
     let detail = game.detail.map(str::to_ascii_lowercase);
     query.split_whitespace().all(|term| {
         let term = term.to_ascii_lowercase();
         title.contains(&term)
+            || raw_title.as_ref().is_some_and(|text| text.contains(&term))
+            || genre.as_ref().is_some_and(|text| text.contains(&term))
             || disambiguator
                 .as_ref()
                 .is_some_and(|text| text.contains(&term))
@@ -189,26 +345,48 @@ fn matches_shelf_filter_all(
     })
 }
 
-/// Indices into `games` that match the current shelf filter, preserving order.
+/// Indices into `games` that match the current shelf filter and sort order.
 pub(super) fn filtered_indices(
     games: &[CouchGame<'_>],
     query: &str,
     recent_only: bool,
-    favorites_only: bool,
+    filter: &LibraryFilter,
+    sort: LibrarySort,
 ) -> Vec<usize> {
-    games
+    let mut visible: Vec<usize> = games
         .iter()
         .enumerate()
         .filter_map(|(index, game)| {
-            matches_shelf_filter_all(game, query, recent_only, favorites_only).then_some(index)
+            matches_shelf_filter(game, query, recent_only, filter).then_some(index)
         })
-        .collect()
+        .collect();
+    match sort {
+        LibrarySort::Recent => {}
+        LibrarySort::Alphabetical => {
+            visible.sort_by(|&a, &b| {
+                games[a]
+                    .title
+                    .to_ascii_lowercase()
+                    .cmp(&games[b].title.to_ascii_lowercase())
+                    .then_with(|| a.cmp(&b))
+            });
+        }
+        LibrarySort::Favorites => {
+            visible.sort_by(|&a, &b| {
+                games[b]
+                    .favorite
+                    .cmp(&games[a].favorite)
+                    .then_with(|| a.cmp(&b))
+            });
+        }
+    }
+    visible
 }
 
 /// Keep selection pinned to `state.preferred_id` when that game is visible;
 /// while a filter temporarily hides `preferred_id`, pin the visible fallback
-/// by `state.active_id` so host reorders never drift and Multiplayer Host
-/// always targets the displayed game.
+/// by `state.active_id` so host reorders never drift and Online Host always
+/// targets the displayed game.
 pub(super) fn resolve_selection(games: &[CouchGame<'_>], visible: &[usize], state: &mut HomeState) {
     if let Some(id) = state.preferred_id.as_deref() {
         if let Some(pos) = visible.iter().position(|&idx| games[idx].id == id) {
@@ -216,7 +394,6 @@ pub(super) fn resolve_selection(games: &[CouchGame<'_>], visible: &[usize], stat
             state.active_id = Some(id.to_owned());
             return;
         }
-        // Only forget the remembered id if the host removed it from the shelf.
         if !games.iter().any(|game| game.id == id) {
             state.preferred_id = None;
         }
@@ -240,10 +417,15 @@ pub(super) fn resolve_selection(games: &[CouchGame<'_>], visible: &[usize], stat
     }
 }
 
-const SEARCH_CHAR_LIMIT: usize = 80;
-/// A room link holds the relay URL and a join key besides the code.
-const JOIN_CHAR_LIMIT: usize = 512;
-const NAME_CHAR_LIMIT: usize = 24;
+fn grid_columns_for_width(screen_width: f32) -> usize {
+    if screen_width >= 1000.0 {
+        4
+    } else if screen_width >= 620.0 {
+        3
+    } else {
+        2
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_home(
@@ -253,9 +435,11 @@ pub(super) fn draw_home(
     scale_mode: &mut UiScaleMode,
     hovering_file: bool,
     notice: Option<&str>,
+    active_profile: Option<&UserProfile>,
+    active_photo: Option<egui::TextureId>,
     commands: &mut Vec<CouchCommand>,
-) -> bool {
-    let mut ptt_held = false;
+) -> HomeFrameOutcome {
+    let mut outcome = HomeFrameOutcome::default();
     if let Some(ftue_state) = &snapshot.ftue {
         if ftue_state.visible
             && ftue::draw_with_games(
@@ -267,20 +451,31 @@ pub(super) fn draw_home(
                 commands,
             )
         {
-            return false;
+            return outcome;
         }
     }
 
     state.focus.begin_frame();
-    let screen = ui.ctx().content_rect();
-    ui.painter().rect_filled(screen, CornerRadius::ZERO, CANVAS);
+    state.sync_available_genres(snapshot.games);
 
-    // Pre-blurred 64×36 Bayer-dithered ambient cinema wash reacting to focused cover.
-    let visible = filtered_indices(
+    let screen = ui.ctx().content_rect();
+    let compact = screen.width() < COMPACT_WIDTH_THRESHOLD;
+    let pad_x = if compact { 22.0 } else { 32.0 };
+    let top_bar_h = if compact {
+        TOP_BAR_COMPACT
+    } else {
+        TOP_BAR_DESKTOP
+    };
+
+    ui.painter()
+        .rect_filled(screen, CornerRadius::ZERO, HOME_BG);
+
+    let mut visible = filtered_indices(
         snapshot.games,
         &state.search_query,
         state.recent_only,
-        state.favorites_only,
+        &state.filter,
+        state.sort,
     );
     if let Some(continue_id) = snapshot.continue_game_id {
         if state.applied_continue_id.as_deref() != Some(continue_id) {
@@ -296,284 +491,1885 @@ pub(super) fn draw_home(
         }
     }
     resolve_selection(snapshot.games, &visible, state);
-    let online_setup = state.tab == HomeTab::Multiplayer && snapshot.room.is_none();
-    if state.tab == HomeTab::Library || online_setup {
-        if let Some(&idx) = visible.get(state.selected) {
-            let game = &snapshot.games[idx];
-            state.ambient.paint(
-                ui.ctx(),
-                ui.painter(),
-                screen,
-                game.id,
-                game.content_hash,
-                game.title,
-                game.custom_cover,
-            );
-            if !online_setup
-                && snapshot.launch.is_none()
-                && snapshot.mod_profile_preview.is_none()
-                && snapshot.game_settings.is_none()
-            {
-                let art = Rect::from_min_max(
-                    egui::pos2(screen.left() + screen.width() * 0.27, screen.top()),
-                    egui::pos2(screen.right(), screen.top() + screen.height() * 0.75),
-                );
-                paint_game_cover(
-                    ui.ctx(),
-                    ui.painter(),
-                    art,
-                    &mut state.cover_cache,
-                    game.id,
-                    game.custom_cover,
-                    game.content_hash,
-                    "",
-                );
-                let clear = Color32::TRANSPARENT;
-                let dark = CANVAS.linear_multiply(0.52);
-                let shade = super::cover::paint_gradient_quad;
-                let lead = Rect::from_min_max(screen.min, art.left_bottom());
-                shade(ui.painter(), lead, 0., clear, CANVAS, clear, CANVAS);
-                shade(ui.painter(), art, 0., CANVAS, clear, CANVAS, clear);
-                shade(ui.painter(), art, 0., dark, clear, dark, clear);
-                shade(ui.painter(), art, 0., dark, dark, clear, clear);
-                let mut fade = art;
-                fade.set_top(art.center().y);
-                shade(ui.painter(), fade, 0., clear, clear, CANVAS, CANVAS);
-            }
-        }
-    }
 
-    let top = Rect::from_min_size(screen.min, Vec2::new(screen.width(), TOP_BAR));
-    let footer = state.tab == HomeTab::Multiplayer && snapshot.room.is_some();
-    let bottom = Rect::from_min_max(
-        egui::pos2(
-            screen.left(),
-            (screen.bottom() - if footer { COUCH_BAR } else { 0. }).max(top.bottom()),
-        ),
-        screen.max,
-    );
-    let pad_x = MARGIN.min(screen.width() * 0.045);
-    let mut body = Rect::from_min_max(
-        egui::pos2(screen.left(), top.bottom()),
-        egui::pos2(screen.right(), bottom.top()),
-    )
-    .shrink2(Vec2::new(pad_x, 12.0));
-    if online_setup && snapshot.launch.is_none() && snapshot.mod_profile_preview.is_none() {
-        let inset = ((body.width() - 760.0) * 0.5).max(0.0);
-        body = body.shrink2(Vec2::new(inset, 0.0));
-        body.min.y += ((body.height() - 560.0) * 0.35).max(0.0);
-    }
-
-    draw_top_bar(
+    let top = Rect::from_min_size(screen.min, Vec2::new(screen.width(), top_bar_h));
+    outcome.open_profile_picker = draw_top_bar(
         &mut child_at(ui, top),
         top,
+        compact,
+        pad_x,
         snapshot,
         state,
-        scale_mode,
+        active_profile,
+        active_photo,
         commands,
     );
 
-    let mut body_ui = child_at(ui, body);
-    egui::ScrollArea::vertical()
-        .id_salt("fn64-couch-home")
-        .auto_shrink([false, false])
-        .show(&mut body_ui, |ui| {
-            if let Some(error) = snapshot.error.or(notice) {
-                ui.label(RichText::new(error).font(ui_medium(13.0)).color(ALERT));
-            }
-            if let Some(status) = snapshot.status {
-                ui.label(
-                    RichText::new(status)
-                        .font(ui_regular(13.0))
-                        .color(TEXT_MUTED),
-                );
-            }
-            if let Some(launch) = &snapshot.launch {
-                draw_launch(ui, launch, commands);
-                return;
-            }
-            if let Some(preview) = &snapshot.mod_profile_preview {
-                draw_mod_profile_preview(ui, preview, commands);
-                return;
-            }
-            if let Some(settings) = &snapshot.game_settings {
-                draw_game_settings_panel(ui, settings, &mut state.cheat_input, commands);
-                return;
-            }
-            match state.tab {
-                HomeTab::Library => {
-                    draw_library(ui, snapshot, state, hovering_file, commands);
-                }
-                HomeTab::Multiplayer => {
-                    ptt_held = draw_multiplayer(ui, snapshot, state, commands);
-                }
-                HomeTab::AddRom => {
-                    let height = (ui.available_height() - 4.0).max(180.0);
-                    draw_drop_prompt(
+    let showing_overlay_card = snapshot.launch.is_some()
+        || snapshot.mod_profile_preview.is_some()
+        || snapshot.game_settings.is_some();
+
+    if showing_overlay_card {
+        let body = Rect::from_min_max(
+            Pos2::new(screen.left(), top.bottom()),
+            screen.max,
+        )
+        .shrink2(Vec2::new(pad_x, 16.0));
+        let mut body_ui = child_at(ui, body);
+        egui::ScrollArea::vertical()
+            .id_salt("fn64-couch-home-overlay")
+            .auto_shrink([false, false])
+            .show(&mut body_ui, |ui| {
+                draw_notices(ui, snapshot.error.or(notice), snapshot.status);
+                if let Some(launch) = &snapshot.launch {
+                    draw_launch(ui, launch, commands);
+                } else if let Some(preview) = &snapshot.mod_profile_preview {
+                    draw_mod_profile_preview(ui, preview, commands);
+                } else if let Some(settings) = &snapshot.game_settings {
+                    state.sync_settings_buffers(settings);
+                    draw_game_settings_panel(
                         ui,
-                        Vec2::new(ui.available_width(), height),
-                        hovering_file,
+                        settings,
+                        &mut state.settings_title_buf,
+                        &mut state.settings_genre_buf,
+                        &mut state.cheat_input,
+                        commands,
+                    );
+                }
+            });
+        state.focus.ensure_valid_focus();
+        return outcome;
+    }
+
+    match state.tab {
+        HomeTab::Library => {
+            let filter_top_gap = if compact { 7.0 } else { 10.0 };
+            let filter_h = if compact {
+                FILTER_ROW_COMPACT
+            } else {
+                FILTER_ROW_DESKTOP
+            };
+            let filter_rect = Rect::from_min_size(
+                Pos2::new(screen.left(), top.bottom() + filter_top_gap),
+                Vec2::new(screen.width(), filter_h),
+            );
+            let mut filter_zone = FocusZone::new(FocusZoneId::HOME_LIBRARY);
+            let filter_changed = draw_filter_row(
+                &mut child_at(ui, filter_rect),
+                filter_rect,
+                compact,
+                pad_x,
+                snapshot,
+                state,
+                &mut filter_zone,
+            );
+            if filter_changed {
+                visible = filtered_indices(
+                    snapshot.games,
+                    &state.search_query,
+                    state.recent_only,
+                    &state.filter,
+                    state.sort,
+                );
+                resolve_selection(snapshot.games, &visible, state);
+                ui.ctx().request_repaint();
+            }
+
+            let selected_game = visible
+                .get(state.selected)
+                .map(|&index| &snapshot.games[index]);
+            let show_dock = selected_game.is_some();
+            let dock_h = if show_dock {
+                if compact {
+                    DOCK_ZONE_COMPACT
+                } else {
+                    DOCK_ZONE_DESKTOP
+                }
+            } else {
+                0.0
+            };
+
+            let grid_top = filter_rect.bottom();
+            let grid_bottom = (screen.bottom() - dock_h).max(grid_top + 40.0);
+            let grid_area = Rect::from_min_max(
+                Pos2::new(screen.left(), grid_top),
+                Pos2::new(screen.right(), grid_bottom),
+            );
+
+            let mut grid_ui = child_at(ui, grid_area);
+            draw_library_grid(
+                &mut grid_ui,
+                grid_area,
+                compact,
+                pad_x,
+                snapshot,
+                &visible,
+                state,
+                hovering_file,
+                notice,
+                &mut filter_zone,
+                commands,
+            );
+
+            if show_dock {
+                // Soft vertical fade over the bottom edge of the scrolling cover grid.
+                let fade_h = if compact { 30.0 } else { 24.0 };
+                let fade_rect = Rect::from_min_max(
+                    Pos2::new(screen.left(), (grid_bottom - fade_h).max(grid_top)),
+                    Pos2::new(screen.right(), grid_bottom),
+                );
+                super::cover::paint_gradient_quad(
+                    ui.painter(),
+                    fade_rect,
+                    0.0,
+                    Color32::TRANSPARENT,
+                    Color32::TRANSPARENT,
+                    HOME_BG,
+                    HOME_BG,
+                );
+
+                let dock_rect = Rect::from_min_max(
+                    Pos2::new(screen.left(), grid_bottom),
+                    screen.max,
+                );
+                if let Some(game) = selected_game {
+                    draw_launch_dock(
+                        &mut child_at(ui, dock_rect),
+                        dock_rect,
+                        compact,
+                        pad_x,
+                        snapshot,
+                        game,
+                        state,
+                        &mut filter_zone,
                         commands,
                     );
                 }
             }
-        });
-
-    if footer {
-        ui.painter().rect_filled(
-            bottom,
-            CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(6, 7, 10, 235),
-        );
-        hline(ui, screen, bottom.top());
-        draw_couch_bar(
-            ui,
-            bottom.shrink2(Vec2::new(pad_x, 8.0)),
-            snapshot,
-            commands,
-        );
+            state.focus.register_zone(filter_zone);
+        }
+        HomeTab::Multiplayer => {
+            let footer = snapshot.room.is_some();
+            let bottom = Rect::from_min_max(
+                Pos2::new(
+                    screen.left(),
+                    (screen.bottom() - if footer { COUCH_BAR } else { 0.0 }).max(top.bottom()),
+                ),
+                screen.max,
+            );
+            let mut body = Rect::from_min_max(
+                Pos2::new(screen.left(), top.bottom()),
+                Pos2::new(screen.right(), bottom.top()),
+            )
+            .shrink2(Vec2::new(pad_x, 12.0));
+            if snapshot.room.is_none() {
+                let inset = ((body.width() - 760.0) * 0.5).max(0.0);
+                body = body.shrink2(Vec2::new(inset, 0.0));
+            }
+            let mut body_ui = child_at(ui, body);
+            egui::ScrollArea::vertical()
+                .id_salt("fn64-couch-online")
+                .auto_shrink([false, false])
+                .show(&mut body_ui, |ui| {
+                    draw_notices(ui, snapshot.error.or(notice), snapshot.status);
+                    outcome.ptt_held = draw_multiplayer(ui, snapshot, state, commands);
+                });
+            if footer {
+                ui.painter().rect_filled(
+                    bottom,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(6, 7, 10, 235),
+                );
+                hline(ui, screen, bottom.top());
+                draw_couch_bar(
+                    ui,
+                    bottom.shrink2(Vec2::new(pad_x, 8.0)),
+                    snapshot,
+                    commands,
+                );
+            }
+        }
+        HomeTab::Settings => {
+            let mut body = Rect::from_min_max(
+                Pos2::new(screen.left(), top.bottom()),
+                screen.max,
+            )
+            .shrink2(Vec2::new(pad_x, 16.0));
+            let inset = ((body.width() - 760.0) * 0.5).max(0.0);
+            body = body.shrink2(Vec2::new(inset, 0.0));
+            let mut body_ui = child_at(ui, body);
+            egui::ScrollArea::vertical()
+                .id_salt("fn64-couch-settings")
+                .auto_shrink([false, false])
+                .show(&mut body_ui, |ui| {
+                    draw_notices(ui, snapshot.error.or(notice), snapshot.status);
+                    draw_settings_tab(ui, snapshot, scale_mode, state, commands);
+                });
+        }
+        HomeTab::AddRom => {
+            let body = Rect::from_min_max(
+                Pos2::new(screen.left(), top.bottom()),
+                screen.max,
+            )
+            .shrink2(Vec2::new(pad_x, 16.0));
+            let mut body_ui = child_at(ui, body);
+            draw_notices(&mut body_ui, snapshot.error.or(notice), snapshot.status);
+            let width = body_ui.available_width();
+            let height = (body_ui.available_height() - 4.0).max(180.0);
+            draw_drop_prompt(&mut body_ui, Vec2::new(width, height), hovering_file, commands);
+        }
     }
+
     state.focus.ensure_valid_focus();
-    ptt_held
+    outcome
 }
 
+fn draw_notices(ui: &mut Ui, error: Option<&str>, status: Option<&str>) {
+    if let Some(error) = error {
+        ui.label(RichText::new(error).font(ui_medium(13.0)).color(ALERT));
+        ui.add_space(4.0);
+    }
+    if let Some(status) = status {
+        ui.label(
+            RichText::new(status)
+                .font(ui_regular(12.5))
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(4.0);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_top_bar(
     ui: &mut Ui,
     rect: Rect,
+    compact: bool,
+    pad_x: f32,
     snapshot: &CouchHomeSnapshot<'_>,
     state: &mut HomeState,
-    scale_mode: &mut UiScaleMode,
+    active_profile: Option<&UserProfile>,
+    active_photo: Option<egui::TextureId>,
     commands: &mut Vec<CouchCommand>,
-) {
-    ui.set_min_size(rect.size());
-    ui.horizontal_centered(|ui| {
-        ui.add_space(MARGIN.min(rect.width() * 0.045));
-        let (mark, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
-        paint_app_mark(ui.painter(), mark);
-        ui.add_space(2.0);
-        ui.label(RichText::new("fn64").font(display_font(24.0)).color(TEXT));
-        ui.add_space(if rect.width() > 900. { 32. } else { 4. });
-        // Behind a waiting game there is no tab to see.
-        ui.add_enabled_ui(snapshot.launch.is_none(), |ui| {
-            for (value, label) in [
-                (HomeTab::Library, "Library"),
-                (HomeTab::Multiplayer, "Multiplayer"),
-            ] {
-                if tab(ui, label, state.tab == value) {
-                    state.tab = value;
-                }
-                ui.add_space(4.0);
-            }
-        });
-        if rect.width() > 860. && state.tab == HomeTab::Library && snapshot.launch.is_none() {
-            let rooms = match snapshot.open_rooms.len() {
-                0 => "Join by Code".to_owned(),
-                1 => "1 Open Room Live".to_owned(),
-                n => format!("{n} Open Rooms Live"),
+) -> bool {
+    let mut open_profile_picker = false;
+    let mut top_zone = FocusZone::new(FocusZoneId::HOME_TOP_BAR);
+
+    ui.painter()
+        .rect_filled(rect, CornerRadius::ZERO, TOPBAR_BG);
+    ui.painter().line_segment(
+        [
+            Pos2::new(rect.left(), rect.bottom() - 0.5),
+            Pos2::new(rect.right(), rect.bottom() - 0.5),
+        ],
+        Stroke::new(1.0, HAIRLINE),
+    );
+
+    // 1. Left brand mark (`[64] fn64`)
+    let glyph_side = if compact { 20.0 } else { 24.0 };
+    let glyph_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + pad_x + glyph_side * 0.5, rect.center().y),
+        Vec2::splat(glyph_side),
+    );
+    ui.painter().rect_filled(
+        glyph_rect,
+        CornerRadius::same(if compact { 5 } else { 6 }),
+        CTA_BG,
+    );
+    ui.painter().text(
+        glyph_rect.center(),
+        Align2::CENTER_CENTER,
+        "64",
+        mono_semibold(if compact { 9.5 } else { 11.0 }),
+        CTA_FG,
+    );
+    ui.painter().text(
+        Pos2::new(
+            glyph_rect.right() + if compact { 8.0 } else { 10.0 },
+            rect.center().y,
+        ),
+        Align2::LEFT_CENTER,
+        "fn64",
+        display_font(if compact { 14.5 } else { 17.0 }),
+        TEXT,
+    );
+
+    // 2. Center navigation tabs (`Library`, `Free Games`, `Online`, `Settings`)
+    let free_games_open = snapshot.homebrew.is_some_and(|hb| hb.open);
+    let tab_font_size = if compact { 12.0 } else { 14.0 };
+    let tab_gap = if compact { 20.0 } else { 28.0 };
+    let tabs = [
+        ("Library", state.tab == HomeTab::Library && !free_games_open),
+        ("Free Games", free_games_open),
+        ("Online", state.tab == HomeTab::Multiplayer && !free_games_open),
+        ("Settings", state.tab == HomeTab::Settings && !free_games_open),
+    ];
+
+    let tab_widths: Vec<f32> = tabs
+        .iter()
+        .map(|(label, active)| {
+            let font = if *active {
+                ui_semibold(tab_font_size)
+            } else {
+                ui_medium(tab_font_size)
             };
-            if snapshot.open_rooms.is_empty() {
-                let join = secondary_button(ui, &rooms);
-                egui::Popup::from_toggle_button_response(&join)
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                    .show(|ui| {
-                        ui.set_min_width(250.);
-                        let join_field = ui.add(
-                            egui::TextEdit::singleline(&mut state.inline_join_input)
-                                .layouter(&mut invite_layout)
-                                .hint_text("Room code or invite link")
-                                .margin(egui::Margin::symmetric(10, 6))
-                                .desired_width(220.0)
-                                .char_limit(JOIN_CHAR_LIMIT),
-                        );
+            ui.painter()
+                .layout_no_wrap((*label).to_owned(), font, TEXT)
+                .size()
+                .x
+        })
+        .collect();
+    let total_tabs_w: f32 =
+        tab_widths.iter().sum::<f32>() + tab_gap * (tabs.len().saturating_sub(1) as f32);
+    let mut tab_x = (rect.center().x - total_tabs_w * 0.5).max(glyph_rect.right() + 68.0);
+    let nav_enabled = snapshot.launch.is_none();
 
-                        let trimmed = state.inline_join_input.trim().to_owned();
-                        let submitted = join_field.lost_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                            && !trimmed.is_empty();
-                        let join_btn = ui
-                            .add_enabled_ui(!trimmed.is_empty(), |ui| secondary_button(ui, "Join"))
-                            .inner;
+    for ((label, active), width) in tabs.into_iter().zip(tab_widths) {
+        let tab_rect = Rect::from_min_size(Pos2::new(tab_x, rect.top()), Vec2::new(width, rect.height()));
+        let sense = if nav_enabled {
+            Sense::CLICK | Sense::FOCUSABLE
+        } else {
+            Sense::hover()
+        };
+        let resp = ui.interact(tab_rect, ui.make_persistent_id(("top-tab", label)), sense);
+        top_zone.register_enabled_with_rect(resp.id, nav_enabled, tab_rect);
 
-                        if submitted || (join_btn.clicked() && !trimmed.is_empty()) {
-                            state.join_modal.input = trimmed.clone();
-                            state.join_modal.last_preflight_input = trimmed.clone();
-                            commands.push(CouchCommand::OpenJoinModal);
-                            commands.push(CouchCommand::RunInvitePreflight { code: trimmed });
-                        }
+        let text_color = if active {
+            TEXT
+        } else if nav_enabled && resp.hovered() {
+            Color32::from_rgb(0xCE, 0xD4, 0xE2)
+        } else {
+            Color32::from_rgb(0x84, 0x8D, 0xA0)
+        };
+        let font = if active {
+            ui_semibold(tab_font_size)
+        } else {
+            ui_medium(tab_font_size)
+        };
+        ui.painter()
+            .text(tab_rect.center(), Align2::CENTER_CENTER, label, font, text_color);
 
-                        if ui.button("Open Rooms").clicked() {
-                            commands.push(CouchCommand::OpenJoinModal);
-                        }
-                    });
-            } else if secondary_button(ui, &rooms).clicked() {
-                commands.push(CouchCommand::OpenJoinModal);
+        if label == "Online" && (!snapshot.open_rooms.is_empty() || snapshot.room.is_some()) {
+            ui.painter().circle_filled(
+                Pos2::new(tab_rect.right() + 6.0, tab_rect.center().y),
+                3.0,
+                READY,
+            );
+        }
+
+        if active {
+            let underline = Rect::from_min_max(
+                Pos2::new(tab_rect.left(), rect.bottom() - 2.0),
+                Pos2::new(tab_rect.right(), rect.bottom()),
+            );
+            ui.painter()
+                .rect_filled(underline, CornerRadius::same(1), CTA_BG);
+        } else if resp.has_focus() {
+            let underline = Rect::from_min_max(
+                Pos2::new(tab_rect.left(), rect.bottom() - 2.0),
+                Pos2::new(tab_rect.right(), rect.bottom()),
+            );
+            ui.painter()
+                .rect_filled(underline, CornerRadius::same(1), TEXT_SECONDARY);
+        }
+
+        if nav_enabled && resp.clicked() {
+            state.options_open = false;
+            match label {
+                "Library" => state.tab = HomeTab::Library,
+                "Free Games" => commands.push(CouchCommand::OpenFreeGames),
+                "Online" => state.tab = HomeTab::Multiplayer,
+                "Settings" => state.tab = HomeTab::Settings,
+                _ => {}
             }
         }
-        if snapshot.launch.is_some()
-            || snapshot.mod_profile_preview.is_some()
-            || snapshot.game_settings.is_some()
-        {
-            return;
-        }
-        let settings = secondary_button(ui, "Settings");
-        egui::Popup::from_toggle_button_response(&settings)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
-                ui.set_min_width(226.);
-                ui.spacing_mut().item_spacing.y = 7.;
-                let mut auto = snapshot.auto_fetch_art;
-                if ui
-                    .checkbox(&mut auto, "Fetch Box Art Automatically")
-                    .changed()
-                {
-                    commands.push(CouchCommand::SetAutoFetchArt(auto));
-                }
-                if let Some(mut save) = snapshot.ftue.as_ref().map(|f| f.auto_save_on_exit) {
-                    if ui.checkbox(&mut save, "Auto-save on exit").changed() {
-                        commands.push(CouchCommand::SetAutoSaveEnabled(save));
-                    }
-                }
-                if ui.button(scale_mode.label()).clicked() {
-                    *scale_mode = scale_mode.toggled();
-                    ui.ctx().request_repaint();
-                }
-                ui.separator();
-                if ui.button("Open ROM...").clicked() {
+        tab_x += width + tab_gap;
+    }
+
+    // 3. Right utility cluster: Search + Add ROM + Profile avatar chip
+    let right_rect = Rect::from_min_max(
+        Pos2::new(tab_x.max(rect.center().x + total_tabs_w * 0.5 + 12.0), rect.top()),
+        Pos2::new(rect.right() - pad_x, rect.bottom()),
+    );
+    if right_rect.width() > 36.0 && snapshot.launch.is_none() {
+        let mut right_ui = child_at(ui, right_rect);
+        right_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let btn_h = if compact { 26.0 } else { 32.0 };
+            let btn_radius = if compact { 6 } else { 8 };
+            ui.spacing_mut().item_spacing.x = if compact { 7.0 } else { 10.0 };
+
+            // Circular Profile chip
+            let avatar_resp =
+                draw_compact_avatar_chip(ui, active_profile, active_photo, btn_h, &mut top_zone);
+            if active_profile.is_some() && avatar_resp.clicked() {
+                open_profile_picker = true;
+            }
+
+            // `+ Add ROM` button (full pill on Desktop, `+` icon button on Couch TV 1.5x)
+            let add_resp = if compact {
+                let (r, resp) = ui.allocate_exact_size(Vec2::splat(btn_h), Sense::click());
+                paint_topbar_button_bg(ui, r, btn_radius, resp.hovered(), false);
+                paint_icon(
+                    ui.painter(),
+                    Rect::from_center_size(r.center(), Vec2::splat(13.0)),
+                    Icon::Plus,
+                    if resp.hovered() { TEXT } else { TEXT_SECONDARY },
+                );
+                paint_focus_ring(ui, &resp);
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Add ROM")
+                });
+                resp.on_hover_text("Add ROM or Folder")
+            } else {
+                let galley = ui.painter().layout_no_wrap(
+                    "Add ROM".to_owned(),
+                    ui_medium(12.5),
+                    Color32::from_rgb(0xDC, 0xE1, 0xEC),
+                );
+                let total_w = 12.0 + 13.0 + 6.0 + galley.size().x + 12.0;
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(total_w, btn_h), Sense::click());
+                paint_topbar_button_bg(ui, r, btn_radius, resp.hovered(), true);
+                let icon_rect = Rect::from_center_size(
+                    Pos2::new(r.left() + 12.0 + 6.5, r.center().y),
+                    Vec2::splat(13.0),
+                );
+                let fg = if resp.hovered() {
+                    TEXT
+                } else {
+                    Color32::from_rgb(0xDC, 0xE1, 0xEC)
+                };
+                paint_icon(ui.painter(), icon_rect, Icon::Plus, fg);
+                ui.painter().galley(
+                    Pos2::new(icon_rect.right() + 6.0, r.center().y - galley.size().y * 0.5),
+                    galley,
+                    fg,
+                );
+                paint_focus_ring(ui, &resp);
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Add ROM")
+                });
+                resp
+            };
+            top_zone.register_with_rect(add_resp.id, add_resp.rect);
+            egui::Popup::menu(&add_resp).show(|ui| {
+                ui.set_min_width(176.0);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                if ui.button("Open ROM File...").clicked() {
                     commands.push(CouchCommand::OpenRomDialog);
                     ui.close();
                 }
-                ui.collapsing("Advanced", |ui| {
-                    automatic_native_switch(ui, snapshot.automatic_native, commands);
-                    if let Some(mut play_now) = snapshot.play_while_building {
-                        if ui.checkbox(&mut play_now, "Play while building").changed() {
-                            commands.push(CouchCommand::SetPlayWhileBuilding(play_now));
-                            ui.close();
-                        }
-                    }
-                    if snapshot
-                        .games
-                        .iter()
-                        .any(|game| game.available && game.native.can_compile())
-                        && ui.button("Compile All Native").clicked()
-                    {
-                        commands.push(CouchCommand::CompileAllNative);
+                if ui.button("Add ROM Folder...").clicked() {
+                    commands.push(CouchCommand::AddLibraryFolder);
+                    ui.close();
+                }
+                if ui.button("Drop ROMs or Folder").clicked() {
+                    state.tab = HomeTab::AddRom;
+                    ui.close();
+                }
+            });
+
+            // Quiet Search trigger (expands cleanly inline when clicked or active)
+            let search_active = state.search_open || !state.search_query.is_empty();
+            let (s_rect, s_resp) = ui.allocate_exact_size(Vec2::splat(btn_h), Sense::click());
+            paint_topbar_button_bg(ui, s_rect, btn_radius, s_resp.hovered() || search_active, false);
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(s_rect.center(), Vec2::splat(if compact { 12.5 } else { 14.5 })),
+                Icon::Search,
+                if s_resp.hovered() || search_active {
+                    TEXT
+                } else {
+                    TEXT_SECONDARY
+                },
+            );
+            paint_focus_ring(ui, &s_resp);
+            top_zone.register_with_rect(s_resp.id, s_resp.rect);
+            if s_resp.on_hover_text("Search library (/)").clicked() {
+                if state.search_open && state.search_query.is_empty() {
+                    state.search_open = false;
+                } else {
+                    state.tab = HomeTab::Library;
+                    state.search_open = true;
+                    state.focus_search_next_frame = true;
+                }
+            }
+
+            if search_active && ui.available_width() > 96.0 {
+                let field_w = (ui.available_width() - 6.0).min(if compact { 120.0 } else { 175.0 });
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut state.search_query)
+                        .hint_text("Search library...")
+                        .margin(egui::Margin::symmetric(9, if compact { 4 } else { 6 }))
+                        .desired_width(field_w)
+                        .char_limit(SEARCH_CHAR_LIMIT),
+                );
+                top_zone.register_text_edit_with_rect(field.id, true, field.rect);
+                if std::mem::take(&mut state.focus_search_next_frame) {
+                    field.request_focus();
+                }
+                if field.changed() {
+                    state.tab = HomeTab::Library;
+                }
+                if field.lost_focus() && state.search_query.is_empty() {
+                    state.search_open = false;
+                }
+            }
+        });
+    }
+
+    state.focus.register_zone(top_zone);
+    open_profile_picker
+}
+
+fn paint_topbar_button_bg(ui: &Ui, rect: Rect, radius: u8, highlighted: bool, emphasized: bool) {
+    let fill = if highlighted {
+        Color32::from_rgb(0x1C, 0x21, 0x2F)
+    } else if emphasized {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 12)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 9)
+    };
+    let border = if highlighted {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 48)
+    } else if emphasized {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 34)
+    } else {
+        HAIRLINE
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(radius),
+        fill,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+}
+
+fn draw_filter_row(
+    ui: &mut Ui,
+    rect: Rect,
+    compact: bool,
+    pad_x: f32,
+    snapshot: &CouchHomeSnapshot<'_>,
+    state: &mut HomeState,
+    zone: &mut FocusZone,
+) -> bool {
+    let mut changed = false;
+    let inner = rect.shrink2(Vec2::new(pad_x, 0.0));
+    let mut row_ui = child_at(ui, inner);
+
+    row_ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = if compact { 5.0 } else { 7.0 };
+
+        let show_bumpers = snapshot.glyph_set.is_gamepad();
+        if show_bumpers {
+            paint_bumper_hint(ui, snapshot.glyph_set.cap_label(UiAction::PrevTab), compact);
+        }
+
+        let all_active = state.filter == LibraryFilter::All && !state.recent_only;
+        let all_resp = library_filter_pill(ui, "All", all_active, compact);
+        zone.register_with_rect(all_resp.id, all_resp.rect);
+        if all_resp.clicked() && !all_active {
+            state.filter = LibraryFilter::All;
+            state.recent_only = false;
+            state.options_open = false;
+            changed = true;
+        }
+
+        let fav_active = state.filter == LibraryFilter::Favorites;
+        let fav_resp = library_filter_pill(ui, "Favorites", fav_active, compact);
+        zone.register_with_rect(fav_resp.id, fav_resp.rect);
+        if fav_resp.clicked() && !fav_active {
+            state.filter = LibraryFilter::Favorites;
+            state.recent_only = false;
+            state.options_open = false;
+            changed = true;
+        }
+
+        let genres = state.available_genres.clone();
+        // Reserve space for the right-aligned Sort dropdown (plus RB hint).
+        let reserve_right = if compact { 126.0 } else { 160.0 };
+        for genre in genres {
+            if ui.available_width() < reserve_right + 56.0 {
+                break;
+            }
+            let active = matches!(&state.filter, LibraryFilter::Genre(g) if g.eq_ignore_ascii_case(&genre));
+            let resp = library_filter_pill(ui, &genre, active, compact);
+            zone.register_with_rect(resp.id, resp.rect);
+            if resp.clicked() && !active {
+                state.filter = LibraryFilter::Genre(genre);
+                state.recent_only = false;
+                state.options_open = false;
+                changed = true;
+            }
+        }
+
+        if show_bumpers {
+            paint_bumper_hint(ui, snapshot.glyph_set.cap_label(UiAction::NextTab), compact);
+        }
+
+        if !state.search_query.trim().is_empty() && ui.available_width() > reserve_right + 48.0 {
+            let clear = library_filter_pill(ui, "Clear", false, compact);
+            zone.register_with_rect(clear.id, clear.rect);
+            if clear.clicked() {
+                state.clear_filter();
+                changed = true;
+            }
+        }
+
+        // Right side: quiet `Sort: Recent v` dropdown
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let sort_resp = draw_sort_button(ui, state.sort, compact);
+            zone.register_with_rect(sort_resp.id, sort_resp.rect);
+            egui::Popup::menu(&sort_resp).show(|ui| {
+                ui.set_min_width(128.0);
+                ui.spacing_mut().item_spacing.y = 3.0;
+                for option in LibrarySort::ALL {
+                    let selected = state.sort == option;
+                    if ui.selectable_label(selected, option.label()).clicked() && !selected {
+                        state.sort = option;
+                        changed = true;
                         ui.close();
                     }
-                    if let Some(center) = &snapshot.build_center {
-                        let label = if center.active_count > 0 {
-                            format!("Build Center ({})", center.active_count)
-                        } else {
-                            "Build Center".to_owned()
-                        };
-                        if ui.button(label).clicked() {
-                            state.build_center_open = !state.build_center_open;
-                            state.tab = HomeTab::Library;
-                            ui.close();
-                        }
+                }
+            });
+        });
+    });
+
+    changed
+}
+
+fn paint_bumper_hint(ui: &mut Ui, label: &str, compact: bool) {
+    let font = mono_semibold(if compact { 9.0 } else { 10.0 });
+    let color = Color32::from_rgb(0x72, 0x7B, 0x8E);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
+    let pad_x = if compact { 5.0 } else { 6.0 };
+    let pad_y = if compact { 2.5 } else { 3.5 };
+    let size = Vec2::new(galley.size().x + pad_x * 2.0, galley.size().y + pad_y * 2.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(if compact { 4 } else { 5 }),
+        Color32::from_rgb(0x13, 0x16, 0x20),
+        Stroke::new(1.0, HAIRLINE),
+        StrokeKind::Inside,
+    );
+    let pos = Align2::CENTER_CENTER.align_size_within_rect(galley.size(), rect);
+    ui.painter().galley(pos.min, galley, color);
+}
+
+fn library_filter_pill(ui: &mut Ui, label: &str, active: bool, compact: bool) -> egui::Response {
+    let height = if compact { 23.0 } else { 28.0 };
+    let pad_x = if compact { 10.0 } else { 13.0 };
+    let radius = if compact { 12 } else { 14 };
+    let font_size = if compact { 11.0 } else { 12.5 };
+    let font = if active {
+        ui_semibold(font_size)
+    } else {
+        ui_medium(font_size)
+    };
+    let text_color = if active {
+        CTA_FG
+    } else {
+        Color32::from_rgb(0x93, 0x9C, 0xAE)
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, text_color);
+    let size = Vec2::new(galley.size().x + pad_x * 2.0, height);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+
+    let (fill, stroke, fg) = if active {
+        (CTA_BG, Stroke::new(1.0, CTA_BG), CTA_FG)
+    } else if response.hovered() {
+        (
+            Color32::from_rgb(0x1C, 0x21, 0x2F),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+            TEXT,
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(255, 255, 255, 7),
+            Stroke::new(1.0, HAIRLINE),
+            text_color,
+        )
+    };
+    ui.painter()
+        .rect(rect, CornerRadius::same(radius), fill, stroke, StrokeKind::Inside);
+    let pos = Align2::CENTER_CENTER.align_size_within_rect(galley.size(), rect);
+    ui.painter().galley(pos.min, galley, fg);
+    paint_focus_ring(ui, &response);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    response
+}
+
+fn draw_sort_button(ui: &mut Ui, sort: LibrarySort, compact: bool) -> egui::Response {
+    let height = if compact { 23.0 } else { 28.0 };
+    let radius = if compact { 6 } else { 7 };
+    let font_size = if compact { 11.0 } else { 12.5 };
+    let pad_x = if compact { 9.0 } else { 11.0 };
+
+    let prefix_color = Color32::from_rgb(0x72, 0x7B, 0x8E);
+    let value_color = Color32::from_rgb(0xD7, 0xDC, 0xE8);
+    let prefix = ui
+        .painter()
+        .layout_no_wrap("Sort:".to_owned(), ui_regular(font_size), prefix_color);
+    let value = ui
+        .painter()
+        .layout_no_wrap(sort.label().to_owned(), ui_medium(font_size), value_color);
+    let chevron_w = if compact { 9.0 } else { 10.0 };
+    let gap = if compact { 4.0 } else { 6.0 };
+    let total_w = pad_x + prefix.size().x + gap + value.size().x + gap + chevron_w + pad_x;
+
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::click());
+    let fill = if response.hovered() {
+        Color32::from_rgb(0x1C, 0x21, 0x2F)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 7)
+    };
+    let stroke = if response.hovered() {
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 34))
+    } else {
+        Stroke::new(1.0, HAIRLINE)
+    };
+    ui.painter()
+        .rect(rect, CornerRadius::same(radius), fill, stroke, StrokeKind::Inside);
+
+    let mut x = rect.left() + pad_x;
+    ui.painter().galley(
+        Pos2::new(x, rect.center().y - prefix.size().y * 0.5),
+        prefix.clone(),
+        prefix_color,
+    );
+    x += prefix.size().x + gap;
+    ui.painter().galley(
+        Pos2::new(x, rect.center().y - value.size().y * 0.5),
+        value.clone(),
+        value_color,
+    );
+    x += value.size().x + gap;
+    let chev_rect = Rect::from_center_size(
+        Pos2::new(x + chevron_w * 0.5, rect.center().y),
+        Vec2::splat(chevron_w),
+    );
+    paint_icon(ui.painter(), chev_rect, Icon::ChevronDown, prefix_color);
+    paint_focus_ring(ui, &response);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            format!("Sort: {}", sort.label()),
+        )
+    });
+    response
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_library_grid(
+    ui: &mut Ui,
+    area: Rect,
+    compact: bool,
+    pad_x: f32,
+    snapshot: &CouchHomeSnapshot<'_>,
+    visible: &[usize],
+    state: &mut HomeState,
+    hovering_file: bool,
+    notice: Option<&str>,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let top_pad = if compact { 12.0 } else { 16.0 };
+    let ring_pad = 4.0;
+    let columns = grid_columns_for_width(area.width());
+    state.last_grid_columns = columns;
+
+    let col_gap = if compact {
+        18.0
+    } else if columns >= 4 {
+        24.0
+    } else {
+        18.0
+    };
+    let row_gap = if compact { 16.0 } else { 22.0 };
+    let cover_radius = if compact { 8 } else { 10 };
+
+    egui::ScrollArea::vertical()
+        .id_salt("fn64-cinema-cover-grid")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let content_w = (ui.available_width() - pad_x * 2.0).max(160.0);
+            ui.add_space(top_pad);
+
+            if let Some(error) = snapshot.error.or(notice) {
+                ui.horizontal(|ui| {
+                    ui.add_space(pad_x);
+                    ui.label(RichText::new(error).font(ui_medium(12.5)).color(ALERT));
+                });
+                ui.add_space(8.0);
+            }
+
+            if hovering_file && !snapshot.games.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(pad_x);
+                    ui.label(
+                        RichText::new("Release to add")
+                            .font(ui_semibold(13.0))
+                            .color(HOME_FOCUS_RING),
+                    );
+                });
+                ui.add_space(8.0);
+            }
+
+            if snapshot.games.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(pad_x);
+                    let h = (area.height() - 48.0).max(200.0);
+                    draw_drop_prompt(ui, Vec2::new(content_w, h), hovering_file, commands);
+                });
+                return;
+            }
+
+            if visible.is_empty() {
+                let message = if state.filter == LibraryFilter::Favorites
+                    && state.search_query.trim().is_empty()
+                {
+                    "No favorite games yet."
+                } else if let LibraryFilter::Genre(g) = &state.filter {
+                    if state.search_query.trim().is_empty() {
+                        "No games in this genre match."
+                    } else {
+                        let _ = g;
+                        "No matching games."
+                    }
+                } else {
+                    "No matching games."
+                };
+                ui.horizontal(|ui| {
+                    ui.add_space(pad_x);
+                    ui.label(
+                        RichText::new(message)
+                            .font(ui_regular(13.5))
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(10.0);
+                    let show_all = secondary_button(ui, "Show All");
+                    zone.register_with_rect(show_all.id, show_all.rect);
+                    if show_all.clicked() {
+                        state.clear_filter();
+                        ui.ctx().request_repaint();
                     }
                 });
-            });
+                return;
+            }
+
+            let card_w = ((content_w - col_gap * (columns - 1) as f32)
+                / columns as f32)
+                .max(80.0);
+            let card_h = (card_w * 0.7).round();
+            let card_size = Vec2::new(card_w, card_h);
+            let title_gap = if compact { 7.0 } else { 9.0 };
+            let title_size = if compact { 12.0 } else { 13.5 };
+            let reveal = std::mem::take(&mut state.reveal_selected);
+            let mut selected_cover_rect: Option<Rect> = None;
+
+            ui.add_space(ring_pad);
+            for (row_idx, chunk) in visible.chunks(columns).enumerate() {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(pad_x);
+                    ui.spacing_mut().item_spacing.x = col_gap;
+                    for (offset, &raw_index) in chunk.iter().enumerate() {
+                        let vis_index = row_idx * columns + offset;
+                        let game = &snapshot.games[raw_index];
+                        let is_selected = vis_index == state.selected;
+
+                        ui.vertical(|ui| {
+                            ui.set_width(card_w);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+
+                            let (rect, response) = ui.allocate_exact_size(card_size, Sense::CLICK);
+                            zone.register_with_rect(response.id, rect);
+
+                            let border = if is_selected {
+                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 56))
+                            } else if response.hovered() {
+                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 72))
+                            } else {
+                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 23))
+                            };
+
+                            paint_game_cover_rounded(
+                                ui.ctx(),
+                                ui.painter(),
+                                rect,
+                                &mut state.cover_cache,
+                                game.id,
+                                game.custom_cover,
+                                game.content_hash,
+                                "",
+                                cover_radius,
+                                border,
+                            );
+
+                            if is_selected {
+                                selected_cover_rect = Some(rect.expand(2.0));
+                            }
+                            if is_selected && reveal {
+                                ui.scroll_to_rect(rect.expand(8.0), None);
+                            }
+                            if response.clicked() {
+                                state.selected = vis_index;
+                                let id = game.id.to_owned();
+                                state.preferred_id = Some(id.clone());
+                                state.active_id = Some(id);
+                                state.options_open = false;
+                            }
+                            if response.double_clicked() && game.available {
+                                commands.push(CouchCommand::Play {
+                                    id: game.id.to_owned(),
+                                });
+                            }
+
+                            ui.add_space(title_gap);
+                            let title_color = if is_selected {
+                                TEXT
+                            } else {
+                                Color32::from_rgb(0xB4, 0xBC, 0xCB)
+                            };
+                            let title_font = if is_selected {
+                                ui_semibold(title_size)
+                            } else {
+                                ui_medium(title_size)
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(game.title)
+                                        .font(title_font)
+                                        .color(title_color),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    }
+                });
+                ui.add_space(row_gap);
+            }
+
+            if let Some(target_rect) = selected_cover_rect {
+                let animated = state.animate_focus_ring(ui.ctx(), target_rect);
+                ui.painter().rect_stroke(
+                    animated,
+                    CornerRadius::same(cover_radius + 2),
+                    Stroke::new(2.0, HOME_FOCUS_RING),
+                    StrokeKind::Outside,
+                );
+            }
+            ui.add_space(12.0);
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_launch_dock(
+    ui: &mut Ui,
+    rect: Rect,
+    compact: bool,
+    pad_x: f32,
+    snapshot: &CouchHomeSnapshot<'_>,
+    game: &CouchGame<'_>,
+    state: &mut HomeState,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) {
+    ui.painter()
+        .rect_filled(rect, CornerRadius::ZERO, HOME_BG);
+    if compact {
+        ui.painter().line_segment(
+            [
+                Pos2::new(rect.left(), rect.top() + 0.5),
+                Pos2::new(rect.right(), rect.top() + 0.5),
+            ],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+        );
+    }
+
+    let dock_h = if compact { 44.0 } else { 62.0 };
+    let dock_w = if compact {
+        (rect.width() - pad_x * 2.0).max(280.0)
+    } else {
+        (rect.width() - pad_x * 2.0).clamp(480.0, 740.0)
+    };
+    let dock_top = rect.top() + if compact { 6.0 } else { 4.0 };
+    let dock_rect = Rect::from_min_size(
+        Pos2::new(rect.center().x - dock_w * 0.5, dock_top),
+        Vec2::new(dock_w, dock_h),
+    );
+    let dock_radius = if compact { 10 } else { 14 };
+    ui.painter().rect(
+        dock_rect,
+        CornerRadius::same(dock_radius),
+        DOCK_BG,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 33)),
+        StrokeKind::Inside,
+    );
+
+    let engine_pill = EngineStatusPill::for_home(
+        game.native,
+        game.native_elapsed,
+        snapshot.engine_unavailable_note,
+    );
+    if game.native.in_progress() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(1));
+    }
+
+    // Reserve right side for buttons, left side for thumbnail + title + metadata.
+    let pad_l = if compact { 8.0 } else { 11.0 };
+    let pad_r = if compact { 9.0 } else { 12.0 };
+    let btn_h = if compact { 30.0 } else { 38.0 };
+    let btn_radius = if compact { 7 } else { 9 };
+    let btn_gap = if compact { 6.0 } else { 8.0 };
+
+    let inner = Rect::from_min_max(
+        Pos2::new(dock_rect.left() + pad_l, dock_rect.top()),
+        Pos2::new(dock_rect.right() - pad_r, dock_rect.bottom()),
+    );
+
+    let mut options_anchor = Rect::NOTHING;
+    let mut actions_left_x = inner.right();
+
+    // Right actions cluster (measured right-to-left)
+    let mut right_ui = child_at(ui, inner);
+    right_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = btn_gap;
+
+        let opt_resp = dock_secondary_button(ui, "Options", btn_h, btn_radius, compact);
+        zone.register_with_rect(opt_resp.id, opt_resp.rect);
+        options_anchor = opt_resp.rect;
+        if opt_resp.clicked() {
+            state.options_open = !state.options_open;
+            if state.options_open {
+                state.options_edit_game_id = None;
+            }
+        }
+        actions_left_x = actions_left_x.min(opt_resp.rect.left());
+
+        if !compact {
+            let saves_resp = dock_secondary_button(ui, "Saves", btn_h, btn_radius, compact);
+            zone.register_with_rect(saves_resp.id, saves_resp.rect);
+            if saves_resp.clicked() {
+                state.options_open = false;
+                commands.push(CouchCommand::ManageSaves {
+                    id: game.id.to_owned(),
+                });
+            }
+            actions_left_x = actions_left_x.min(saves_resp.rect.left());
+        }
+
+        let play_resp = if game.available {
+            dock_play_button(ui, "Play", btn_h, btn_radius, compact)
+        } else {
+            dock_play_button(ui, "Locate ROM...", btn_h, btn_radius, compact)
+        };
+        zone.register_with_rect(play_resp.id, play_resp.rect);
+        if play_resp.clicked() {
+            state.options_open = false;
+            if game.available {
+                commands.push(CouchCommand::Play {
+                    id: game.id.to_owned(),
+                });
+            } else {
+                commands.push(CouchCommand::RepairMissingRom {
+                    id: game.id.to_owned(),
+                });
+            }
+        }
+        actions_left_x = actions_left_x.min(play_resp.rect.left());
     });
+
+    // Left cluster: mini cover thumb + focused title + live engine & genre metadata
+    let thumb_size = if compact {
+        Vec2::new(40.0, 28.0)
+    } else {
+        Vec2::new(56.0, 40.0)
+    };
+    let thumb_radius = if compact { 4 } else { 6 };
+    let thumb_rect = Rect::from_center_size(
+        Pos2::new(inner.left() + thumb_size.x * 0.5, inner.center().y),
+        thumb_size,
+    );
+    paint_game_cover_rounded(
+        ui.ctx(),
+        ui.painter(),
+        thumb_rect,
+        &mut state.cover_cache,
+        game.id,
+        game.custom_cover,
+        game.content_hash,
+        "",
+        thumb_radius,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
+    );
+
+    let text_left = thumb_rect.right() + if compact { 10.0 } else { 13.0 };
+    let text_right = (actions_left_x - 12.0).max(text_left + 40.0);
+    let text_rect = Rect::from_min_max(
+        Pos2::new(text_left, dock_rect.top() + if compact { 5.0 } else { 10.0 }),
+        Pos2::new(text_right, dock_rect.bottom() - if compact { 4.0 } else { 8.0 }),
+    );
+    let mut text_ui = child_at(ui, text_rect);
+    text_ui.spacing_mut().item_spacing.y = if compact { 1.5 } else { 3.0 };
+    text_ui.add(
+        egui::Label::new(
+            RichText::new(game.title)
+                .font(display_font(if compact { 13.0 } else { 15.5 }))
+                .color(TEXT),
+        )
+        .truncate(),
+    );
+
+    // Live metadata row: engine status dot + label + optional genre + optional disambiguator/copies
+    let meta_font_size = if compact { 10.5 } else { 12.0 };
+    let dot_color = if !game.available {
+        BUILDING
+    } else {
+        match engine_pill.tone {
+            EnginePillTone::Native => READY,
+            EnginePillTone::Building => BUILDING,
+            EnginePillTone::Failed => ALERT,
+            EnginePillTone::InstantPlay => BUILDING,
+        }
+    };
+    let runtime_label = if !game.available {
+        "Path unavailable"
+    } else {
+        engine_pill.label.as_str()
+    };
+    let runtime_color = if !game.available {
+        BUILDING
+    } else if engine_pill.tone == EnginePillTone::Failed {
+        ALERT
+    } else {
+        Color32::from_rgb(0xD2, 0xDA, 0xE8)
+    };
+
+    let meta_resp = text_ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (dot_r, _) = ui.allocate_exact_size(Vec2::new(7.0, 13.0), Sense::hover());
+            ui.painter().circle_filled(dot_r.center(), 3.2, dot_color);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(runtime_label)
+                        .font(ui_medium(meta_font_size))
+                        .color(runtime_color),
+                )
+                .truncate(),
+            );
+            if let Some(genre) = game.genre.map(str::trim).filter(|g| !g.is_empty()) {
+                paint_meta_dot(ui);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(genre)
+                            .font(ui_regular(meta_font_size))
+                            .color(TEXT_SECONDARY),
+                    )
+                    .truncate(),
+                );
+            }
+            if let Some(tag) = game.disambiguator {
+                paint_meta_dot(ui);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(tag)
+                            .font(ui_regular(meta_font_size))
+                            .color(TEXT_MUTED),
+                    )
+                    .truncate(),
+                );
+            }
+            if game.duplicate_count > 0 {
+                paint_meta_dot(ui);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{} copies", game.duplicate_count + 1))
+                            .font(ui_regular(meta_font_size))
+                            .color(TEXT_MUTED),
+                    )
+                    .truncate(),
+                );
+            }
+        })
+        .response;
+    if let Some(detail) = engine_pill.detail.as_deref() {
+        meta_resp.on_hover_text(detail);
+    }
+
+    // Input-adaptive legend directly below the floating dock
+    let legend_top = dock_rect.bottom() + if compact { 6.0 } else { 11.0 };
+    let legend_bottom = (rect.bottom() - if compact { 4.0 } else { 14.0 }).max(legend_top + 16.0);
+    let legend_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + pad_x, legend_top),
+        Pos2::new(rect.right() - pad_x, legend_bottom),
+    );
+    draw_adaptive_legend(ui, legend_rect, snapshot.glyph_set, compact);
+
+    // Focused game Options popover (rename title, edit genre, saves, cover, online, native build)
+    if state.options_open {
+        draw_focused_game_options_popover(
+            ui,
+            options_anchor,
+            snapshot,
+            game,
+            state,
+            commands,
+        );
+    }
+}
+
+fn paint_meta_dot(ui: &mut Ui) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(4.0, 12.0), Sense::hover());
+    ui.painter()
+        .circle_filled(r.center(), 1.5, Color32::from_rgb(0x55, 0x5E, 0x70));
+}
+
+fn dock_play_button(
+    ui: &mut Ui,
+    label: &str,
+    height: f32,
+    radius: u8,
+    compact: bool,
+) -> egui::Response {
+    let font_size = if compact { 12.0 } else { 13.5 };
+    let pad_x = if compact { 14.0 } else { 20.0 };
+    let icon_size = if compact { 10.0 } else { 12.0 };
+    let gap = if compact { 6.0 } else { 8.0 };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), ui_semibold(font_size), CTA_FG);
+    let total_w = pad_x + icon_size + gap + galley.size().x + pad_x;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::click());
+    let fill = if response.hovered() {
+        Color32::WHITE
+    } else {
+        CTA_BG
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(radius), fill);
+    let icon_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + pad_x + icon_size * 0.5, rect.center().y),
+        Vec2::splat(icon_size),
+    );
+    paint_icon(ui.painter(), icon_rect, Icon::Play, CTA_FG);
+    ui.painter().galley(
+        Pos2::new(icon_rect.right() + gap, rect.center().y - galley.size().y * 0.5),
+        galley,
+        CTA_FG,
+    );
+    paint_focus_ring(ui, &response);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    response
+}
+
+fn dock_secondary_button(
+    ui: &mut Ui,
+    label: &str,
+    height: f32,
+    radius: u8,
+    compact: bool,
+) -> egui::Response {
+    let font_size = if compact { 11.5 } else { 13.0 };
+    let pad_x = if compact { 12.0 } else { 15.0 };
+    let fg = Color32::from_rgb(0xDF, 0xE4, 0xEE);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), ui_medium(font_size), fg);
+    let total_w = galley.size().x + pad_x * 2.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::click());
+    let fill = if response.hovered() {
+        Color32::from_rgb(0x24, 0x2B, 0x3C)
+    } else {
+        Color32::from_rgb(0x1C, 0x21, 0x2E)
+    };
+    let border = if response.hovered() {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 52)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(radius),
+        fill,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    let pos = Align2::CENTER_CENTER.align_size_within_rect(galley.size(), rect);
+    ui.painter()
+        .galley(pos.min, galley, if response.hovered() { TEXT } else { fg });
+    paint_focus_ring(ui, &response);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    response
+}
+
+fn draw_adaptive_legend(ui: &mut Ui, rect: Rect, glyph_set: InputGlyphSet, compact: bool) {
+    let label_font = ui_regular(if compact { 10.5 } else { 11.5 });
+    let label_color = Color32::from_rgb(0x72, 0x7B, 0x8E);
+    let cap_font = mono_medium(if compact { 9.5 } else { 10.5 });
+    let gp_font = mono_semibold(if compact { 9.0 } else { 10.0 });
+
+    enum Token<'a> {
+        Keycap(&'a str),
+        GamepadCircle(&'a str),
+        Bumper(&'a str),
+        Text(&'a str),
+        Dot,
+    }
+
+    let tokens: Vec<Token<'static>> = match glyph_set {
+        InputGlyphSet::KeyboardMouse => vec![
+            Token::Keycap("Enter"),
+            Token::Text("Play"),
+            Token::Dot,
+            Token::Keycap("S"),
+            Token::Text("Saves"),
+            Token::Dot,
+            Token::Keycap("O"),
+            Token::Text("Options"),
+        ],
+        InputGlyphSet::StandardAbxy => vec![
+            Token::GamepadCircle("A"),
+            Token::Text("Play"),
+            Token::Dot,
+            Token::GamepadCircle("X"),
+            Token::Text("Options"),
+            Token::Dot,
+            Token::Bumper("LB"),
+            Token::Text("/"),
+            Token::Bumper("RB"),
+            Token::Text("Genre"),
+        ],
+        InputGlyphSet::ShapeButtons => vec![
+            Token::GamepadCircle("Cross"),
+            Token::Text("Play"),
+            Token::Dot,
+            Token::GamepadCircle("Square"),
+            Token::Text("Options"),
+            Token::Dot,
+            Token::Bumper("L1"),
+            Token::Text("/"),
+            Token::Bumper("R1"),
+            Token::Text("Genre"),
+        ],
+        InputGlyphSet::ClassicSixButton => vec![
+            Token::GamepadCircle("A"),
+            Token::Text("Play"),
+            Token::Dot,
+            Token::GamepadCircle("C"),
+            Token::Text("Options"),
+            Token::Dot,
+            Token::Bumper("L"),
+            Token::Text("/"),
+            Token::Bumper("R"),
+            Token::Text("Genre"),
+        ],
+    };
+
+    // Measure total width so the legend stays cleanly centered under the dock.
+    let gap = if compact { 6.0 } else { 7.0 };
+    let widths: Vec<f32> = tokens
+        .iter()
+        .map(|tok| match tok {
+            Token::Keycap(s) | Token::Bumper(s) => {
+                ui.painter()
+                    .layout_no_wrap((*s).to_owned(), cap_font.clone(), label_color)
+                    .size()
+                    .x
+                    + 12.0
+            }
+            Token::GamepadCircle(s) => (ui
+                .painter()
+                .layout_no_wrap((*s).to_owned(), gp_font.clone(), CTA_FG)
+                .size()
+                .x
+                + 9.0)
+                .max(if compact { 16.0 } else { 17.0 }),
+            Token::Text(s) => ui
+                .painter()
+                .layout_no_wrap((*s).to_owned(), label_font.clone(), label_color)
+                .size()
+                .x,
+            Token::Dot => 10.0,
+        })
+        .collect();
+    let total_w: f32 =
+        widths.iter().sum::<f32>() + gap * (tokens.len().saturating_sub(1) as f32);
+    let mut x = rect.center().x - total_w * 0.5;
+    let cy = rect.center().y;
+
+    for (tok, w) in tokens.into_iter().zip(widths) {
+        match tok {
+            Token::Keycap(s) => {
+                let h = if compact { 16.0 } else { 18.0 };
+                let r = Rect::from_center_size(Pos2::new(x + w * 0.5, cy), Vec2::new(w, h));
+                ui.painter().rect(
+                    r,
+                    CornerRadius::same(4),
+                    Color32::from_rgb(0x15, 0x19, 0x23),
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                    StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    s,
+                    cap_font.clone(),
+                    Color32::from_rgb(0xAA, 0xB3, 0xC4),
+                );
+            }
+            Token::Bumper(s) => {
+                let h = if compact { 15.0 } else { 17.0 };
+                let r = Rect::from_center_size(Pos2::new(x + w * 0.5, cy), Vec2::new(w, h));
+                ui.painter().rect(
+                    r,
+                    CornerRadius::same(4),
+                    Color32::from_rgb(0x13, 0x16, 0x20),
+                    Stroke::new(1.0, HAIRLINE),
+                    StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    s,
+                    gp_font.clone(),
+                    label_color,
+                );
+            }
+            Token::GamepadCircle(s) => {
+                let h = if compact { 16.0 } else { 17.0 };
+                let r = Rect::from_center_size(Pos2::new(x + w * 0.5, cy), Vec2::new(w, h));
+                ui.painter().rect_filled(
+                    r,
+                    CornerRadius::same((h * 0.5) as u8),
+                    Color32::from_rgb(0xCB, 0xD4, 0xE4),
+                );
+                ui.painter()
+                    .text(r.center(), Align2::CENTER_CENTER, s, gp_font.clone(), CTA_FG);
+            }
+            Token::Text(s) => {
+                ui.painter().text(
+                    Pos2::new(x, cy),
+                    Align2::LEFT_CENTER,
+                    s,
+                    label_font.clone(),
+                    label_color,
+                );
+            }
+            Token::Dot => {
+                ui.painter().circle_filled(
+                    Pos2::new(x + w * 0.5, cy),
+                    1.5,
+                    Color32::from_rgb(0x46, 0x4E, 0x5F),
+                );
+            }
+        }
+        x += w + gap;
+    }
+}
+
+fn draw_focused_game_options_popover(
+    ui: &mut Ui,
+    anchor: Rect,
+    snapshot: &CouchHomeSnapshot<'_>,
+    game: &CouchGame<'_>,
+    state: &mut HomeState,
+    commands: &mut Vec<CouchCommand>,
+) {
+    state.sync_options_buffers(game);
+    let screen = ui.ctx().content_rect();
+    let card_w = 300.0_f32.min(screen.width() - 32.0);
+    let pos_x = (anchor.right() - card_w).clamp(16.0, (screen.right() - card_w - 16.0).max(16.0));
+    let pos_y = (anchor.top() - 340.0).max(TOP_BAR_DESKTOP + 8.0);
+    let id = game.id.to_owned();
+
+    let mut close_popover = false;
+    let area_resp = egui::Area::new(egui::Id::new("fn64-game-options-popover"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(Pos2::new(pos_x, pos_y))
+        .show(ui.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(DOCK_BG)
+                .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(card_w - 28.0);
+                    ui.spacing_mut().item_spacing.y = 7.0;
+
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(game.title)
+                                    .font(ui_semibold(14.0))
+                                    .color(TEXT),
+                            )
+                            .truncate(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Close").clicked() {
+                                close_popover = true;
+                            }
+                        });
+                    });
+
+                    if let Some(raw) = game
+                        .raw_title
+                        .filter(|r| !r.is_empty() && *r != game.title)
+                    {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("ROM name: {raw}"))
+                                    .font(ui_regular(11.0))
+                                    .color(TEXT_MUTED),
+                            )
+                            .truncate(),
+                        );
+                    }
+
+                    // Rename display title (persisted in fn64.toml)
+                    ui.label(
+                        RichText::new("Display title")
+                            .font(ui_medium(11.5))
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.horizontal(|ui| {
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut state.options_title_buf)
+                                .hint_text("Custom display title")
+                                .desired_width((card_w - 146.0).max(110.0))
+                                .char_limit(TITLE_CHAR_LIMIT),
+                        );
+                        let submit =
+                            edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if submit || ui.small_button("Save").clicked() {
+                            let trimmed = state.options_title_buf.trim();
+                            commands.push(CouchCommand::SetGameTitle {
+                                id: id.clone(),
+                                title: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                            });
+                            close_popover = true;
+                        }
+                        if ui.small_button("Reset").clicked() {
+                            commands.push(CouchCommand::SetGameTitle {
+                                id: id.clone(),
+                                title: None,
+                            });
+                            state.options_edit_game_id = None;
+                            close_popover = true;
+                        }
+                    });
+
+                    // Genre metadata override (persisted in fn64.toml)
+                    ui.label(
+                        RichText::new("Genre")
+                            .font(ui_medium(11.5))
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.horizontal(|ui| {
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut state.options_genre_buf)
+                                .hint_text("Racing, Sports, Action...")
+                                .desired_width((card_w - 146.0).max(110.0))
+                                .char_limit(GENRE_CHAR_LIMIT),
+                        );
+                        let submit =
+                            edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if submit || ui.small_button("Save").clicked() {
+                            let trimmed = state.options_genre_buf.trim();
+                            commands.push(CouchCommand::SetGameGenre {
+                                id: id.clone(),
+                                genre: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                            });
+                            close_popover = true;
+                        }
+                        if ui.small_button("Reset").clicked() {
+                            commands.push(CouchCommand::SetGameGenre {
+                                id: id.clone(),
+                                genre: None,
+                            });
+                            state.options_edit_game_id = None;
+                            close_popover = true;
+                        }
+                    });
+
+                    ui.separator();
+
+                    let online_label = if snapshot.room.is_some_and(|room| room.is_host) {
+                        "Use in Online Room"
+                    } else {
+                        "Play Online"
+                    };
+                    if ui.button(online_label).clicked() {
+                        if snapshot.room.is_some_and(|room| room.is_host) {
+                            commands.push(CouchCommand::HostOnline {
+                                id: id.clone(),
+                                private: false,
+                            });
+                        }
+                        state.tab = HomeTab::Multiplayer;
+                        close_popover = true;
+                    }
+
+                    let mut action = |ui: &mut Ui, label: &str, command: CouchCommand| {
+                        let resp = ui.button(label);
+                        if resp.clicked() {
+                            commands.push(command);
+                            close_popover = true;
+                        }
+                        resp
+                    };
+
+                    action(
+                        ui,
+                        if game.favorite {
+                            "Remove from Favorites"
+                        } else {
+                            "Add to Favorites"
+                        },
+                        CouchCommand::ToggleFavorite { id: id.clone() },
+                    );
+                    action(
+                        ui,
+                        "Manage Saves & Cheats",
+                        CouchCommand::ManageSaves { id: id.clone() },
+                    );
+                    action(
+                        ui,
+                        "Show Save Files",
+                        CouchCommand::ShowSaveFiles {
+                            id: Some(id.clone()),
+                        },
+                    );
+                    if game.available {
+                        action(ui, "Cold Boot", CouchCommand::ColdBoot { id: id.clone() });
+                    } else {
+                        action(
+                            ui,
+                            "Locate / Relink ROM...",
+                            CouchCommand::RepairMissingRom { id: id.clone() },
+                        );
+                    }
+                    action(
+                        ui,
+                        "Change Cover Art...",
+                        CouchCommand::ChooseCustomCover { id: id.clone() },
+                    );
+                    ui.add_enabled_ui(game.has_custom_cover, |ui| {
+                        action(
+                            ui,
+                            "Reset Cover",
+                            CouchCommand::ClearCustomCover { id: id.clone() },
+                        );
+                    });
+                    let mod_resp = action(
+                        ui,
+                        "Mod Profile...",
+                        CouchCommand::ChooseModProfile { id: id.clone() },
+                    );
+                    if mod_resp.hovered() || mod_resp.has_focus() {
+                        mod_resp.show_tooltip_text(
+                            "Preview your mods and play offline with separate saves.",
+                        );
+                    }
+
+                    ui.separator();
+                    if let NativeStatus::Failed { reason } = game.native {
+                        ui.label(
+                            RichText::new(format!("Native build failed: {reason}"))
+                                .font(ui_regular(11.5))
+                                .color(ALERT),
+                        );
+                    } else if matches!(game.native, NativeStatus::Unavailable) {
+                        if let Some(note) = snapshot.engine_unavailable_note {
+                            ui.label(
+                                RichText::new(note)
+                                    .font(ui_regular(11.5))
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                    }
+                    if game.launch_route.can_play_dynamic_now() {
+                        let dyn_resp =
+                            action(ui, "Play Now", CouchCommand::PlayDynamic { id: id.clone() });
+                        if dyn_resp.hovered() || dyn_resp.has_focus() {
+                            dyn_resp.show_tooltip_text(
+                                "Play now without waiting for the build. Restart the game to use it once ready.",
+                            );
+                        }
+                    }
+                    if game.native.can_compile() {
+                        action(
+                            ui,
+                            BUILD_NATIVE,
+                            CouchCommand::CompileNative { id: id.clone() },
+                        );
+                    }
+                    if game.native.in_progress() {
+                        action(
+                            ui,
+                            STOP_NATIVE,
+                            CouchCommand::StopNative { id: id.clone() },
+                        );
+                    }
+                    let switch = match game.native {
+                        NativeStatus::Ready => {
+                            Some(("Switch to Instant Play", EngineMode::InstantPlay))
+                        }
+                        NativeStatus::Declined => Some(("Use Native", EngineMode::LocalNativeAot)),
+                        _ => None,
+                    };
+                    if let Some((label, mode)) = switch {
+                        action(
+                            ui,
+                            label,
+                            CouchCommand::ChooseEngine {
+                                id: id.clone(),
+                                mode,
+                            },
+                        );
+                    }
+                });
+        });
+
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        close_popover = true;
+    }
+    if ui.input(|i| i.pointer.any_pressed()) {
+        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+            if !area_resp.response.rect.contains(pos) && !anchor.contains(pos) {
+                close_popover = true;
+            }
+        }
+    }
+    if close_popover {
+        state.options_open = false;
+    }
+}
+
+fn draw_settings_tab(
+    ui: &mut Ui,
+    snapshot: &CouchHomeSnapshot<'_>,
+    scale_mode: &mut UiScaleMode,
+    state: &mut HomeState,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let mut settings_zone = FocusZone::new(FocusZoneId::HOME_SETTINGS);
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new("Settings")
+            .font(display_font(28.0))
+            .color(TEXT),
+    );
+    ui.add_space(14.0);
+
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 10.0;
+        ui.label(
+            RichText::new("LIBRARY & APPEARANCE")
+                .font(ui_semibold(11.5))
+                .color(TEXT_MUTED),
+        );
+
+        let mut auto_art = snapshot.auto_fetch_art;
+        let art_cb = ui.checkbox(&mut auto_art, "Fetch Box Art Automatically");
+        settings_zone.register_with_rect(art_cb.id, art_cb.rect);
+        if art_cb.changed() {
+            commands.push(CouchCommand::SetAutoFetchArt(auto_art));
+        }
+
+        if let Some(mut save) = snapshot.ftue.as_ref().map(|f| f.auto_save_on_exit) {
+            let save_cb = ui.checkbox(&mut save, "Auto-save on exit");
+            settings_zone.register_with_rect(save_cb.id, save_cb.rect);
+            if save_cb.changed() {
+                commands.push(CouchCommand::SetAutoSaveEnabled(save));
+            }
+        }
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Interface scale")
+                    .font(ui_medium(13.0))
+                    .color(TEXT_SECONDARY),
+            );
+            ui.add_space(8.0);
+            if let Some(picked) = segmented(
+                ui,
+                *scale_mode,
+                &[
+                    (UiScaleMode::Desktop, "Desktop 1x"),
+                    (UiScaleMode::CouchTv, "Couch TV 1.5x"),
+                ],
+            ) {
+                *scale_mode = picked;
+                ui.ctx().request_repaint();
+            }
+        });
+
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            let open_rom = secondary_button(ui, "Open ROM...");
+            settings_zone.register_with_rect(open_rom.id, open_rom.rect);
+            if open_rom.clicked() {
+                commands.push(CouchCommand::OpenRomDialog);
+            }
+            let add_folder = secondary_button(ui, "Add Folder...");
+            settings_zone.register_with_rect(add_folder.id, add_folder.rect);
+            if add_folder.clicked() {
+                commands.push(CouchCommand::AddLibraryFolder);
+            }
+            let free_games = secondary_button(ui, "Browse Free Games");
+            settings_zone.register_with_rect(free_games.id, free_games.rect);
+            if free_games.clicked() {
+                commands.push(CouchCommand::OpenFreeGames);
+            }
+        });
+    });
+
+    ui.add_space(14.0);
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.label(
+            RichText::new("NATIVE ENGINE")
+                .font(ui_semibold(11.5))
+                .color(TEXT_MUTED),
+        );
+        if let Some(note) = snapshot.engine_unavailable_note {
+            ui.label(RichText::new(note).font(ui_regular(12.5)).color(TEXT_SECONDARY));
+        }
+        automatic_native_switch(ui, snapshot.automatic_native, commands);
+        if let Some(mut play_now) = snapshot.play_while_building {
+            let play_cb = ui.checkbox(&mut play_now, "Play while building");
+            settings_zone.register_with_rect(play_cb.id, play_cb.rect);
+            if play_cb.changed() {
+                commands.push(CouchCommand::SetPlayWhileBuilding(play_now));
+            }
+        }
+        if snapshot
+            .games
+            .iter()
+            .any(|game| game.available && game.native.can_compile())
+        {
+            let compile_all = secondary_button(ui, "Compile All Native");
+            settings_zone.register_with_rect(compile_all.id, compile_all.rect);
+            if compile_all.clicked() {
+                commands.push(CouchCommand::CompileAllNative);
+            }
+        }
+    });
+
+    if let Some(center) = &snapshot.build_center {
+        ui.add_space(14.0);
+        draw_build_center(ui, center, commands);
+    }
+
+    state.focus.register_zone(settings_zone);
 }
 
 fn draw_mod_profile_preview(
@@ -584,7 +2380,7 @@ fn draw_mod_profile_preview(
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(
-            RichText::new(format!("Mod Profile Preview — {}", preview.profile_id))
+            RichText::new(format!("Mod Profile Preview - {}", preview.profile_id))
                 .font(display_font(22.0))
                 .color(TEXT),
         );
@@ -619,7 +2415,7 @@ fn draw_mod_profile_preview(
             for (idx, pkg) in preview.packages.iter().enumerate() {
                 ui.label(
                     RichText::new(format!(
-                        "{}. {}@{} — {} [{}]",
+                        "{}. {}@{} - {} [{}]",
                         idx + 1,
                         pkg.id,
                         pkg.version,
@@ -654,6 +2450,8 @@ fn draw_mod_profile_preview(
 fn draw_game_settings_panel(
     ui: &mut Ui,
     settings: &GameSettingsModalState<'_>,
+    title_buf: &mut String,
+    genre_buf: &mut String,
     cheat_input: &mut String,
     commands: &mut Vec<CouchCommand>,
 ) {
@@ -676,7 +2474,78 @@ fn draw_game_settings_panel(
             ui.add_space(4.0);
             ui.label(RichText::new(notice).font(ui_regular(12.0)).color(READY));
         }
-        ui.add_space(8.0);
+
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("TITLE & GENRE")
+                .font(ui_semibold(11.5))
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(4.0);
+        if let Some(raw) = settings
+            .raw_title
+            .filter(|r| !r.is_empty() && *r != settings.title)
+        {
+            ui.label(
+                RichText::new(format!("Original ROM title: {raw}"))
+                    .font(ui_regular(12.0))
+                    .color(TEXT_MUTED),
+            );
+        }
+        let has_sha = settings.rom_sha256.is_some();
+        ui.add_enabled_ui(has_sha, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Title").font(ui_medium(12.5)).color(TEXT_SECONDARY));
+                let title_edit = ui.add(
+                    egui::TextEdit::singleline(title_buf)
+                        .desired_width(240.0)
+                        .char_limit(TITLE_CHAR_LIMIT),
+                );
+                let title_enter =
+                    title_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if title_enter || secondary_button(ui, "Save Title").clicked() {
+                    let trimmed = title_buf.trim();
+                    commands.push(CouchCommand::SetGameTitle {
+                        id: game_id.clone(),
+                        title: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                    });
+                }
+                if settings.custom_title.is_some() && secondary_button(ui, "Reset Title").clicked()
+                {
+                    commands.push(CouchCommand::SetGameTitle {
+                        id: game_id.clone(),
+                        title: None,
+                    });
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Genre").font(ui_medium(12.5)).color(TEXT_SECONDARY));
+                let genre_edit = ui.add(
+                    egui::TextEdit::singleline(genre_buf)
+                        .hint_text("Racing, Sports, Action...")
+                        .desired_width(200.0)
+                        .char_limit(GENRE_CHAR_LIMIT),
+                );
+                let genre_enter =
+                    genre_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if genre_enter || secondary_button(ui, "Save Genre").clicked() {
+                    let trimmed = genre_buf.trim();
+                    commands.push(CouchCommand::SetGameGenre {
+                        id: game_id.clone(),
+                        genre: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                    });
+                }
+                if settings.custom_genre.is_some() && secondary_button(ui, "Reset Genre").clicked()
+                {
+                    commands.push(CouchCommand::SetGameGenre {
+                        id: game_id.clone(),
+                        genre: None,
+                    });
+                }
+            });
+        });
+
+        ui.add_space(10.0);
         ui.label(
             RichText::new("SAVE FILES")
                 .font(ui_semibold(11.5))
@@ -722,7 +2591,6 @@ fn draw_game_settings_panel(
                     .color(TEXT_MUTED),
             );
         }
-        let has_sha = settings.rom_sha256.is_some();
         ui.add_enabled_ui(has_sha && !settings.in_room, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for chip in SaveChipChoice::ALL {
@@ -738,7 +2606,7 @@ fn draw_game_settings_panel(
         });
         if !has_sha {
             ui.label(
-                RichText::new("Launch this game once or let library indexing finish to save a per-game chip override.")
+                RichText::new("Launch this game once or let library indexing finish to save per-game overrides.")
                     .font(ui_regular(11.5))
                     .color(TEXT_MUTED),
             );
@@ -799,13 +2667,11 @@ fn draw_launch(ui: &mut Ui, launch: &LaunchCard<'_>, commands: &mut Vec<CouchCom
                     Sense::hover(),
                 );
                 ui.painter().rect_filled(track, 2, RAISED);
-                // Build steps have no percentage. Move a short highlight without implying progress.
                 let phase = ui.input(|i| (i.time * 2.0).sin() as f32);
                 let center = track.center() + Vec2::new(phase * track.width() * 0.35, 0.0);
                 let bar =
                     Rect::from_center_size(center, Vec2::new(track.width() * 0.3, track.height()));
-                ui.painter()
-                    .rect_filled(bar, 2, super::profile_picker::Accent::Gold.color());
+                ui.painter().rect_filled(bar, 2, CTA_BG);
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(33));
                 ui.add_space(12.0);
@@ -847,470 +2713,6 @@ fn draw_launch(ui: &mut Ui, launch: &LaunchCard<'_>, commands: &mut Vec<CouchCom
             }
         });
     });
-}
-
-fn draw_library(
-    ui: &mut Ui,
-    snapshot: &CouchHomeSnapshot<'_>,
-    state: &mut HomeState,
-    hovering_file: bool,
-    commands: &mut Vec<CouchCommand>,
-) {
-    let mut visible = filtered_indices(
-        snapshot.games,
-        &state.search_query,
-        state.recent_only,
-        state.favorites_only,
-    );
-    resolve_selection(snapshot.games, &visible, state);
-    let selected = visible
-        .get(state.selected)
-        .map(|&index| &snapshot.games[index]);
-
-    let body_height = ui.available_height();
-    let width = ui.available_width();
-    let columns = ((width / 147.).floor() as usize).clamp(2, 6);
-    let card_gap = (width * 0.014).clamp(10., 26.);
-    let card_w = (width - 2. * RING - card_gap * (columns - 1) as f32) / columns as f32;
-    let card = Vec2::new(card_w, card_w * 0.68);
-    let hero_height = (body_height * 0.59)
-        .min(body_height - card.y - 170.)
-        .max(140.);
-
-    let mut hero_zone = FocusZone::new(FocusZoneId::HOME_HERO);
-    let mut library_zone = FocusZone::new(FocusZoneId::HOME_LIBRARY);
-
-    match selected {
-        None => draw_drop_prompt(ui, Vec2::new(width, hero_height), hovering_file, commands),
-        Some(game) => {
-            draw_hero(
-                ui,
-                snapshot,
-                game,
-                state,
-                hovering_file,
-                Vec2::new(width, hero_height),
-                &mut hero_zone,
-                commands,
-            );
-        }
-    }
-    state.focus.register_zone(hero_zone);
-
-    ui.add_space(10.0);
-    let mut filter_changed = false;
-    ui.horizontal(|ui| {
-        ui.set_height(38.);
-        ui.spacing_mut().item_spacing.x = if width < 750. { 3. } else { 10. };
-        for (label, favorites, recent) in [
-            ("All", false, false),
-            ("Favorites", true, false),
-            ("Recent", false, true),
-        ] {
-            let active = state.recent_only == recent && state.favorites_only == favorites;
-            let response = filter_pill_response(ui, label, active);
-            library_zone.register(response.id);
-            if response.clicked() {
-                state.recent_only = recent;
-                state.favorites_only = favorites;
-                filter_changed = true;
-            }
-        }
-        let search = ui.add(
-            egui::TextEdit::singleline(&mut state.search_query)
-                .hint_text("Filter library…")
-                .margin(egui::Margin::symmetric(11, 7))
-                .desired_width((width * 0.19).clamp(90., 250.))
-                .char_limit(SEARCH_CHAR_LIMIT),
-        );
-        library_zone.register_text_edit(search.id, true);
-        filter_changed |= search.changed();
-        if state.has_active_filter() {
-            let clear = secondary_button(ui, "Clear");
-            library_zone.register(clear.id);
-            if clear.clicked() {
-                state.clear_filter();
-                filter_changed = true;
-            }
-            if width > 730. {
-                ui.label(
-                    RichText::new(format!("{} of {}", visible.len(), snapshot.games.len()))
-                        .color(TEXT_MUTED),
-                );
-            }
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().button_padding.x = 20.;
-            let add_folder = secondary_button(ui, "Add Folder…");
-            paint_icon(
-                ui.painter(),
-                Rect::from_center_size(
-                    add_folder.rect.left_center() + Vec2::new(12., 0.),
-                    Vec2::splat(14.),
-                ),
-                Icon::Plus,
-                TEXT,
-            );
-            library_zone.register(add_folder.id);
-            if add_folder.clicked() {
-                commands.push(CouchCommand::AddLibraryFolder);
-            }
-            ui.spacing_mut().button_padding.x = 14.;
-            let free_games = secondary_button(ui, "+ Free Games");
-            library_zone.register(free_games.id);
-            if free_games.clicked() {
-                commands.push(CouchCommand::OpenFreeGames);
-            }
-            if snapshot.library_indexing && ui.available_width() > 145. {
-                inline_building_pill(ui, "Indexing library…");
-            }
-            let n = snapshot
-                .games
-                .iter()
-                .filter(|game| game.available && game.native.in_progress())
-                .count();
-            if n > 0 && ui.available_width() > 165. {
-                inline_building_pill(
-                    ui,
-                    &format!("Optimizing {n} game{}…", if n == 1 { "" } else { "s" }),
-                );
-            }
-        });
-    });
-    ui.add_space(8.);
-    if filter_changed {
-        visible = filtered_indices(
-            snapshot.games,
-            &state.search_query,
-            state.recent_only,
-            state.favorites_only,
-        );
-        resolve_selection(snapshot.games, &visible, state);
-        ui.ctx().request_repaint();
-    }
-    if let Some(center) = &snapshot.build_center {
-        if state.build_center_open {
-            ui.add_space(8.0);
-            draw_build_center(ui, center, commands);
-            ui.add_space(6.0);
-        }
-    }
-    if snapshot.games.is_empty() {
-        state.focus.register_zone(library_zone);
-        ui.label(RichText::new("No ROMs yet. Drop one above to begin.").color(TEXT_MUTED));
-        return;
-    }
-    if visible.is_empty() {
-        let message = if state.favorites_only && state.search_query.trim().is_empty() {
-            "No favorite games yet."
-        } else if state.recent_only && state.search_query.trim().is_empty() {
-            "No recently played games yet."
-        } else {
-            "No matching games."
-        };
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(message).color(TEXT_MUTED));
-            let show_all = secondary_button(ui, "Show All");
-            library_zone.register(show_all.id);
-            if show_all.clicked() {
-                state.clear_filter();
-                ui.ctx().request_repaint();
-            }
-        });
-        state.focus.register_zone(library_zone);
-        return;
-    }
-
-    let reveal = std::mem::take(&mut state.reveal_selected);
-    let mut selected_card_rect: Option<Rect> = None;
-
-    ui.add_space(RING);
-    for (row, group) in visible.chunks(columns).enumerate() {
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = card_gap;
-            ui.add_space(RING);
-            for (offset, &raw_index) in group.iter().enumerate() {
-                let vis_index = row * columns + offset;
-                let game = &snapshot.games[raw_index];
-                ui.vertical(|ui| {
-                    ui.set_width(card.x);
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    // Clickable but not focusable: the shelf has its own
-                    // gamepad cursor, the titanium-ivory focus ring.
-                    let (rect, response) = ui.allocate_exact_size(card, Sense::CLICK);
-                    library_zone.register(response.id);
-                    // Paint cover without redundant uppercase imprint so
-                    // every card shows a single clean title below the art.
-                    if game.custom_cover.is_some() {
-                        paint_game_cover(
-                            ui.ctx(),
-                            ui.painter(),
-                            rect,
-                            &mut state.cover_cache,
-                            game.id,
-                            game.custom_cover,
-                            game.content_hash,
-                            "",
-                        );
-                    } else {
-                        paint_cover(
-                            ui.painter(),
-                            rect,
-                            cover_art(game.content_hash, game.title),
-                            "",
-                        );
-                    }
-                    if let Some(region) = infer_region_pill(game) {
-                        paint_region_pill(ui.painter(), rect, region);
-                    }
-                    // Calm 3 px amber hairline along the bottom edge of compiling covers.
-                    if game.native.in_progress() {
-                        let bar = Rect::from_min_max(
-                            egui::pos2(rect.left() + 2.0, rect.bottom() - 4.0),
-                            egui::pos2(rect.right() - 2.0, rect.bottom() - 1.0),
-                        );
-                        ui.painter().rect_filled(bar, CornerRadius::same(2), RAISED);
-                        let prog = Rect::from_min_size(
-                            bar.min,
-                            Vec2::new(bar.width() * 0.62, bar.height()),
-                        );
-                        ui.painter()
-                            .rect_filled(prog, CornerRadius::same(2), BUILDING);
-                    }
-
-                    let is_selected = vis_index == state.selected;
-                    if is_selected {
-                        selected_card_rect = Some(rect.expand(3.0));
-                    } else if response.hovered() {
-                        ui.painter().rect_stroke(
-                            rect.expand(2.0),
-                            CornerRadius::same(11),
-                            Stroke::new(1.5, HAIRLINE_STRONG),
-                            StrokeKind::Outside,
-                        );
-                    }
-                    if is_selected && reveal {
-                        ui.scroll_to_rect(rect.expand(8.0), None);
-                    }
-                    if response.clicked() {
-                        state.selected = vis_index;
-                        let id = game.id.to_owned();
-                        state.preferred_id = Some(id.clone());
-                        state.active_id = Some(id);
-                    }
-                    if response.double_clicked() && game.available {
-                        commands.push(CouchCommand::Play {
-                            id: game.id.to_owned(),
-                        });
-                    }
-                    ui.add_space(5.0);
-                    let card_title = if game.favorite {
-                        format!("★ {}", game.title)
-                    } else {
-                        game.title.to_owned()
-                    };
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(card_title)
-                                .font(if is_selected {
-                                    ui_semibold(13.5)
-                                } else {
-                                    ui_medium(13.0)
-                                })
-                                .color(if is_selected { TEXT } else { TEXT_SECONDARY }),
-                        )
-                        .truncate(),
-                    );
-                    if !game.available {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            status_dot(ui, BUILDING);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new("Path unavailable")
-                                        .font(ui_regular(11.5))
-                                        .color(TEXT_MUTED),
-                                )
-                                .truncate(),
-                            );
-                        });
-                    } else {
-                        if let Some(tag) = game.disambiguator {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(shelf_metadata(tag))
-                                        .font(ui_regular(11.5))
-                                        .color(TEXT_MUTED),
-                                )
-                                .truncate(),
-                            );
-                        }
-                        if game.duplicate_count > 0 {
-                            let copies = format!("{} copies", game.duplicate_count + 1);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(copies)
-                                        .font(ui_regular(11.5))
-                                        .color(TEXT_MUTED),
-                                )
-                                .truncate(),
-                            );
-                        }
-                        let pill = EngineStatusPill::for_home(
-                            game.native,
-                            game.native_elapsed,
-                            snapshot.engine_unavailable_note,
-                        );
-                        if game.native.in_progress() {
-                            ui.ctx()
-                                .request_repaint_after(std::time::Duration::from_secs(1));
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.spacing_mut().item_spacing.y = 4.0;
-                            engine_status_pill(ui, &pill, true);
-                            if game.native.can_compile() {
-                                let build = compact_action_button(ui, BUILD_NATIVE);
-                                if build.clicked() {
-                                    commands.push(CouchCommand::CompileNative {
-                                        id: game.id.to_owned(),
-                                    });
-                                }
-                            }
-                        });
-                    }
-                });
-            }
-        });
-        ui.add_space(card_gap);
-    }
-    if let Some(target_rect) = selected_card_rect {
-        let animated = state.animate_focus_ring(ui.ctx(), target_rect);
-        ui.painter().rect_stroke(
-            animated,
-            CornerRadius::same(12),
-            Stroke::new(2.0, FOCUS_RING),
-            StrokeKind::Outside,
-        );
-    }
-    state.focus.register_zone(library_zone);
-}
-
-fn shelf_metadata(detail: &str) -> String {
-    detail
-        .split(" / ")
-        .map(save_label)
-        .collect::<Vec<_>>()
-        .join(" / ")
-}
-
-fn infer_region_pill(game: &CouchGame<'_>) -> Option<&'static str> {
-    for source in [game.detail, game.disambiguator].into_iter().flatten() {
-        let upper = source.to_ascii_uppercase();
-        if upper.contains("USA") || upper.contains("NTSC-U") || upper.contains("(U)") {
-            return Some("USA");
-        }
-        if upper.contains("JPN")
-            || upper.contains("JAPAN")
-            || upper.contains("NTSC-J")
-            || upper.contains("(J)")
-        {
-            return Some("JPN");
-        }
-        if upper.contains("EUR")
-            || upper.contains("EUROPE")
-            || upper.contains("PAL")
-            || upper.contains("(E)")
-        {
-            return Some("EUR");
-        }
-        // Check path/segment hints like `us/`, `jp/`, `eu/`.
-        if upper.contains("US/") || upper.contains("/US") {
-            return Some("USA");
-        }
-        if upper.contains("JP/") || upper.contains("/JP") {
-            return Some("JPN");
-        }
-        if upper.contains("EU/") || upper.contains("/EU") {
-            return Some("EUR");
-        }
-    }
-    None
-}
-
-fn paint_region_pill(painter: &egui::Painter, card_rect: Rect, region: &str) {
-    let galley = painter.layout_no_wrap(region.to_owned(), mono_medium(10.0), TEXT_SECONDARY);
-    let size = Vec2::new(galley.size().x + 12.0, galley.size().y + 5.0);
-    let pill = Rect::from_min_size(
-        egui::pos2(card_rect.left() + 8.0, card_rect.top() + 8.0),
-        size,
-    );
-    painter.rect(
-        pill,
-        CornerRadius::same(5),
-        Color32::from_rgba_unmultiplied(10, 11, 15, 200),
-        Stroke::new(1.0, HAIRLINE_STRONG),
-        StrokeKind::Inside,
-    );
-    let pos = egui::Align2::CENTER_CENTER.align_size_within_rect(galley.size(), pill);
-    painter.galley(pos.min, galley, TEXT_SECONDARY);
-}
-
-fn filter_pill_response(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
-    let fill = if active {
-        Color32::from_rgb(0x25, 0x2B, 0x3A)
-    } else {
-        Color32::TRANSPARENT
-    };
-    let stroke = if active {
-        Stroke::new(1.0, HAIRLINE_STRONG)
-    } else {
-        Stroke::NONE
-    };
-    let color = if active { TEXT } else { TEXT_MUTED };
-    let response = ui.add(
-        egui::Button::new(
-            RichText::new(label)
-                .font(if active {
-                    ui_semibold(12.5)
-                } else {
-                    ui_medium(12.5)
-                })
-                .color(color),
-        )
-        .fill(fill)
-        .stroke(stroke)
-        .min_size(Vec2::new(52., 32.))
-        .corner_radius(CornerRadius::same(16)),
-    );
-    paint_focus_ring(ui, &response);
-    response
-}
-
-fn inline_building_pill(ui: &mut Ui, text: &str) {
-    egui::Frame::new()
-        .fill(SURFACE_ELEVATED)
-        .stroke(Stroke::new(1.0, HAIRLINE))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(egui::Margin::symmetric(10, 4))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                status_dot(ui, BUILDING);
-                ui.label(
-                    RichText::new(text)
-                        .font(ui_medium(12.0))
-                        .color(TEXT_SECONDARY),
-                );
-                let (bar, _) = ui.allocate_exact_size(Vec2::new(34.0, 3.0), Sense::hover());
-                ui.painter().rect_filled(bar, CornerRadius::same(2), RAISED);
-                ui.painter().rect_filled(
-                    Rect::from_min_size(bar.min, Vec2::new(bar.width() * 0.65, bar.height())),
-                    CornerRadius::same(2),
-                    BUILDING,
-                );
-            });
-        });
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -1363,24 +2765,6 @@ fn draw_build_center(ui: &mut Ui, center: &BuildCenterUi<'_>, commands: &mut Vec
                         .font(ui_regular(12.0))
                         .color(TEXT_MUTED),
                 );
-            });
-            ui.horizontal_wrapped(|ui| {
-                automatic_native_switch(ui, center.automatic, commands);
-                if let Some(mut play_now) = center.play_while_building {
-                    if ui
-                        .checkbox(
-                            &mut play_now,
-                            RichText::new(
-                                "Play while building (Instant Play now, Native Build after restart)",
-                            )
-                            .font(ui_regular(12.0))
-                            .color(TEXT_MUTED),
-                        )
-                        .changed()
-                    {
-                        commands.push(CouchCommand::SetPlayWhileBuilding(play_now));
-                    }
-                }
             });
             if center.rows.is_empty() {
                 ui.label(
@@ -1501,224 +2885,6 @@ fn draw_drop_prompt(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_hero(
-    ui: &mut Ui,
-    snapshot: &CouchHomeSnapshot<'_>,
-    game: &CouchGame<'_>,
-    state: &mut HomeState,
-    hovering_file: bool,
-    size: Vec2,
-    hero_zone: &mut FocusZone,
-    commands: &mut Vec<CouchCommand>,
-) {
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let compact = size.y < 220.;
-    let width = (size.x * 0.66).max(458.).min(size.x);
-    let height = if compact { 164. } else { 220. };
-    let pos = rect.left_center() - Vec2::new(0., height * 0.5);
-    let mut content = child_at(ui, Rect::from_min_size(pos, Vec2::new(width, height)));
-    content.spacing_mut().item_spacing.y = if compact { 4. } else { 8. };
-    if hovering_file {
-        content.label(RichText::new("Release to add").color(FOCUS_RING));
-    }
-    let title_size = (size.x * 0.048).clamp(28., if compact { 36. } else { 68. });
-    content.add(
-        egui::Label::new(
-            RichText::new(game.title)
-                .font(display_font(title_size))
-                .color(TEXT),
-        )
-        .truncate(),
-    );
-    let engine_pill = EngineStatusPill::for_home(
-        game.native,
-        game.native_elapsed,
-        snapshot.engine_unavailable_note,
-    );
-    if game.native.in_progress() {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_secs(1));
-    }
-    content.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 12.0;
-        if let Some(detail) = game.detail {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(shelf_metadata(detail))
-                        .font(ui_medium(14.))
-                        .color(TEXT_SECONDARY),
-                )
-                .truncate(),
-            );
-        }
-        engine_status_pill(ui, &engine_pill, false);
-        if let Some(route) = game.launch_route.label() {
-            let r = egui::Frame::new()
-                .fill(SURFACE_ELEVATED)
-                .corner_radius(14)
-                .inner_margin(egui::Margin::symmetric(10, 4))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(route)
-                            .font(ui_medium(13.))
-                            .color(TEXT_SECONDARY),
-                    )
-                })
-                .response;
-            if let Some(detail) = game.launch_route.detail() {
-                r.on_hover_text(detail);
-            }
-        }
-    });
-    if let Some(note) = engine_pill.detail.as_deref() {
-        let note_color = if engine_pill.tone == EnginePillTone::Failed {
-            ALERT
-        } else {
-            TEXT_MUTED
-        };
-        content.add(
-            egui::Label::new(RichText::new(note).font(ui_regular(12.0)).color(note_color))
-                .truncate(),
-        );
-    }
-    let id = || game.id.to_owned();
-    if !game.available {
-        content.label(
-            RichText::new("Reconnect the drive or re-add this ROM to play.").color(TEXT_SECONDARY),
-        );
-        let repair = primary_button(&mut content, "Locate / Relink ROM...");
-        hero_zone.register(repair.id);
-        if repair.clicked() {
-            commands.push(CouchCommand::RepairMissingRom { id: id() });
-        }
-        return;
-    }
-
-    content.add_space(if compact { 2. } else { 10. });
-    content.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.;
-        ui.spacing_mut().button_padding.x = 22.;
-        let launch = primary_button(ui, "Quick Launch");
-        paint_icon(
-            ui.painter(),
-            Rect::from_center_size(
-                launch.rect.left_center() + Vec2::new(12., 0.),
-                Vec2::splat(16.),
-            ),
-            Icon::Play,
-            CANVAS,
-        );
-        hero_zone.register(launch.id);
-        if launch.clicked() {
-            commands.push(CouchCommand::Play { id: id() });
-        }
-        ui.spacing_mut().button_padding.x = 15.;
-        let online = secondary_button(
-            ui,
-            if snapshot.room.is_some_and(|room| room.is_host) {
-                "Use in Room"
-            } else {
-                "Play Online"
-            },
-        );
-        hero_zone.register(online.id);
-        if online.clicked() {
-            if snapshot.room.is_some_and(|room| room.is_host) {
-                commands.push(CouchCommand::HostOnline {
-                    id: id(),
-                    private: false,
-                });
-            }
-            state.tab = HomeTab::Multiplayer;
-        }
-        if game.native.can_compile() {
-            let build = secondary_button(ui, BUILD_NATIVE);
-            hero_zone.register(build.id);
-            if build.clicked() {
-                commands.push(CouchCommand::CompileNative { id: id() });
-            }
-        }
-        ui.spacing_mut().button_padding.x = 10.;
-        let more = secondary_button(ui, "…").on_hover_text("Game actions");
-        hero_zone.register(more.id);
-        egui::Popup::menu(&more).show(|ui| {
-            ui.set_min_width(192.);
-            ui.spacing_mut().item_spacing.y = 4.;
-            let mut action = |ui: &mut Ui, label: &str, command: CouchCommand| {
-                let response = ui.button(label);
-                if response.clicked() {
-                    commands.push(command);
-                    ui.close();
-                }
-                response
-            };
-            action(ui, "Cold Boot", CouchCommand::ColdBoot { id: id() });
-            action(
-                ui,
-                "Change Cover Art…",
-                CouchCommand::ChooseCustomCover { id: id() },
-            );
-            ui.add_enabled_ui(game.has_custom_cover, |ui| {
-                action(
-                    ui,
-                    "Reset Cover",
-                    CouchCommand::ClearCustomCover { id: id() },
-                );
-            });
-            action(ui, "Manage Saves", CouchCommand::ManageSaves { id: id() });
-            action(
-                ui,
-                "Show Save Files",
-                CouchCommand::ShowSaveFiles { id: Some(id()) },
-            );
-            action(
-                ui,
-                if game.favorite {
-                    "★ Favorite"
-                } else {
-                    "☆ Favorite"
-                },
-                CouchCommand::ToggleFavorite { id: id() },
-            );
-            ui.separator();
-            if game.launch_route.can_play_dynamic_now() {
-                let dynamic = action(ui, "Play Now", CouchCommand::PlayDynamic { id: id() });
-                if dynamic.hovered() || dynamic.has_focus() {
-                    dynamic.show_tooltip_text(
-                        "Play now without waiting for the build. \
-                         Restart the game to use it once it’s ready.",
-                    );
-                }
-            }
-            let mods = action(
-                ui,
-                "Mod Profile...",
-                CouchCommand::ChooseModProfile { id: id() },
-            );
-            if mods.hovered() || mods.has_focus() {
-                mods.show_tooltip_text("Preview your mods and play offline with separate saves.");
-            }
-            if game.native.can_compile() {
-                action(ui, COMPILE_NATIVE, CouchCommand::CompileNative { id: id() });
-            }
-            if game.native.in_progress() {
-                action(ui, STOP_NATIVE, CouchCommand::StopNative { id: id() });
-            }
-            let other = match game.native {
-                NativeStatus::Ready => {
-                    Some(("Switch to Instant Play", EngineMode::InstantPlay))
-                }
-                NativeStatus::Declined => Some(("Use Native", EngineMode::LocalNativeAot)),
-                _ => None,
-            };
-            if let Some((label, mode)) = other {
-                action(ui, label, CouchCommand::ChooseEngine { id: id(), mode });
-            }
-        });
-    });
-}
-
 fn draw_multiplayer(
     ui: &mut Ui,
     snapshot: &CouchHomeSnapshot<'_>,
@@ -1728,10 +2894,10 @@ fn draw_multiplayer(
     ui.add_space(10.0);
     ui.label(
         RichText::new("Play Online")
-            .font(display_font(34.0))
+            .font(display_font(30.0))
             .color(TEXT),
     );
-    ui.add_space(18.0);
+    ui.add_space(16.0);
     if let Some(room) = &snapshot.room {
         return draw_lobby(
             ui,
@@ -1750,7 +2916,6 @@ fn draw_multiplayer(
         state.relay_url = snapshot.relay_url.to_owned();
     }
 
-    // Identity
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         ui.label(
@@ -1773,7 +2938,7 @@ fn draw_multiplayer(
 
     ui.add_space(10.0);
 
-    // Host card.
+    // Host card
     elevated_card_frame().inner_margin(22).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let selected_game = state
@@ -1792,8 +2957,8 @@ fn draw_multiplayer(
             return;
         };
         ui.horizontal(|ui| {
-            let (art, _) = ui.allocate_exact_size(Vec2::new(84.0, 54.0), Sense::hover());
-            paint_game_cover(
+            let (art, _) = ui.allocate_exact_size(Vec2::new(84.0, 58.0), Sense::hover());
+            paint_game_cover_rounded(
                 ui.ctx(),
                 ui.painter(),
                 art,
@@ -1802,6 +2967,8 @@ fn draw_multiplayer(
                 game.custom_cover,
                 game.content_hash,
                 "",
+                8,
+                Stroke::new(1.0, HAIRLINE_STRONG),
             );
             ui.add_space(6.0);
             ui.vertical(|ui| {
@@ -1827,7 +2994,7 @@ fn draw_multiplayer(
                 (RoomPrivacy::Unlisted, "Unlisted"),
                 (RoomPrivacy::Public, "Public"),
             ] {
-                let choice = filter_pill_response(ui, name, state.privacy == privacy);
+                let choice = library_filter_pill(ui, name, state.privacy == privacy, false);
                 mp_zone.register(choice.id);
                 if choice.clicked() {
                     state.privacy = privacy;
@@ -1863,13 +3030,18 @@ fn draw_multiplayer(
     });
     ui.add_space(14.0);
 
-    // Join card.
+    // Join card
     elevated_card_frame().inner_margin(22).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Join").font(display_font(20.0)).color(TEXT));
             ui.add_space((ui.available_rect_before_wrap().width() - 118.0).max(0.0));
-            let browse = secondary_button(ui, "Open Rooms");
+            let browse_label = match snapshot.open_rooms.len() {
+                0 => "Open Rooms".to_owned(),
+                1 => "1 Open Room Live".to_owned(),
+                n => format!("{n} Open Rooms Live"),
+            };
+            let browse = secondary_button(ui, &browse_label);
             mp_zone.register(browse.id);
             if browse.clicked() {
                 commands.push(CouchCommand::OpenJoinModal);
@@ -1932,13 +3104,13 @@ fn draw_multiplayer(
             }
             let is_prod = state.relay_url.trim() == PRODUCTION_RELAY_URL;
             let is_local = state.relay_url.trim() == LOCAL_RELAY_URL;
-            let prod_resp = filter_pill_response(ui, "Production", is_prod);
+            let prod_resp = library_filter_pill(ui, "Production", is_prod, false);
             mp_zone.register(prod_resp.id);
             if prod_resp.clicked() && !is_prod {
                 state.relay_url = PRODUCTION_RELAY_URL.to_owned();
                 commands.push(CouchCommand::SetRelayUrl(PRODUCTION_RELAY_URL.to_owned()));
             }
-            let local_resp = filter_pill_response(ui, "Local", is_local);
+            let local_resp = library_filter_pill(ui, "Local", is_local, false);
             mp_zone.register(local_resp.id);
             if local_resp.clicked() && !is_local {
                 state.relay_url = LOCAL_RELAY_URL.to_owned();
@@ -1978,7 +3150,7 @@ fn draw_couch_bar(
     let slot_w = (ports_width - 3.0 * gap) / 4.0;
     for (index, port) in snapshot.ports.iter().enumerate() {
         let slot = Rect::from_min_size(
-            egui::pos2(rect.left() + index as f32 * (slot_w + gap), rect.top()),
+            Pos2::new(rect.left() + index as f32 * (slot_w + gap), rect.top()),
             Vec2::new(slot_w, rect.height()),
         );
         let mut content = child_at(ui, slot);
@@ -2015,7 +3187,7 @@ fn draw_couch_bar(
 
     if show_hints {
         let hints_rect = Rect::from_min_max(
-            egui::pos2(rect.left() + ports_width + 12.0, rect.top()),
+            Pos2::new(rect.left() + ports_width + 12.0, rect.top()),
             rect.max,
         );
         let mut hints = child_at(ui, hints_rect);
@@ -2033,20 +3205,18 @@ fn draw_couch_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::couch::model::{InputGlyphSet, LaunchRoute, OpenRoomItem};
+    use crate::couch::model::{InputGlyphSet, LaunchRoute};
     use crate::couch::theme::apply_couch_theme;
 
     fn run_home_ui(
         ctx: &egui::Context,
         snap: &CouchHomeSnapshot<'_>,
         state: &mut HomeState,
+        size: Vec2,
         events: Vec<egui::Event>,
     ) -> (egui::FullOutput, Vec<CouchCommand>) {
         let mut raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(
-                egui::Pos2::ZERO,
-                Vec2::new(1440.0, 900.0),
-            )),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             events,
             ..Default::default()
         };
@@ -2057,7 +3227,17 @@ mod tests {
         let mut scale_mode = UiScaleMode::Desktop;
         let mut commands = Vec::new();
         let mut out = ctx.run_ui(raw, |ui| {
-            draw_home(ui, snap, state, &mut scale_mode, false, None, &mut commands);
+            let _ = draw_home(
+                ui,
+                snap,
+                state,
+                &mut scale_mode,
+                false,
+                None,
+                None,
+                None,
+                &mut commands,
+            );
         });
         out.textures_delta.clear();
         (out, commands)
@@ -2073,7 +3253,7 @@ mod tests {
             .count()
     }
 
-    fn find_label(out: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
+    fn find_label(out: &egui::FullOutput, text: &str) -> Option<Pos2> {
         out.shapes.iter().find_map(|clipped| match &clipped.shape {
             egui::Shape::Text(shape) if shape.galley.text() == text => {
                 Some(shape.visual_bounding_rect().center())
@@ -2082,7 +3262,7 @@ mod tests {
         })
     }
 
-    fn click_events(pos: egui::Pos2) -> Vec<egui::Event> {
+    fn click_events(pos: Pos2) -> Vec<egui::Event> {
         vec![
             egui::Event::PointerMoved(pos),
             egui::Event::PointerButton {
@@ -2101,15 +3281,17 @@ mod tests {
     }
 
     #[test]
-    fn continue_playing_hero_defaults_to_continue_game_and_shows_open_rooms_chip() {
+    fn cinema_gallery_shows_dynamic_genres_spotless_cards_and_adaptive_dock_hints() {
         let ctx = egui::Context::default();
         apply_couch_theme(&ctx);
         let games = [
             CouchGame {
                 id: "starlight",
                 title: "Starlight Harbor",
+                raw_title: Some("STARLIGHT_HARBOR_U"),
+                genre: Some("Puzzle"),
                 detail: Some("USA / Instant Play"),
-                disambiguator: None,
+                disambiguator: Some("usa.z64"),
                 content_hash: "11",
                 native: NativeStatus::Ready,
                 native_elapsed: None,
@@ -2117,72 +3299,95 @@ mod tests {
                 available: true,
                 launch_route: LaunchRoute::CachedNative,
                 favorite: false,
-                duplicate_count: 0,
+                duplicate_count: 2,
                 custom_cover: None,
                 has_custom_cover: false,
             },
             CouchGame {
                 id: "alpenglow",
                 title: "Alpenglow GP",
+                raw_title: None,
+                genre: Some("Racing"),
                 detail: Some("JPN / Cached Native"),
                 disambiguator: None,
                 content_hash: "22",
                 native: NativeStatus::Compiling,
-                native_elapsed: None,
+                native_elapsed: Some(std::time::Duration::from_secs(7)),
                 recent: true,
                 available: true,
-                launch_route: LaunchRoute::CachedNative,
-                favorite: false,
+                launch_route: LaunchRoute::BuildingAndWait,
+                favorite: true,
                 duplicate_count: 0,
                 custom_cover: None,
                 has_custom_cover: false,
             },
         ];
-        let open_rooms = [OpenRoomItem {
-            code: "K7M4P2",
-            game_title: "Alpenglow GP",
-            host_name: "Elena",
-            seated_count: 2,
-            max_seats: 4,
-            ping_ms: Some(24),
-            region: Some("US-East"),
-            library_match: true,
-        }];
+
+        // Desktop 1280x760 with KeyboardMouse input
         let snap = CouchHomeSnapshot {
             games: &games,
             continue_game_id: Some("alpenglow"),
-            open_rooms: &open_rooms,
             glyph_set: InputGlyphSet::KeyboardMouse,
             ..CouchHomeSnapshot::default()
         };
         let mut state = HomeState::default();
-        let _ = run_home_ui(&ctx, &snap, &mut state, Vec::new());
-        let (out, _) = run_home_ui(&ctx, &snap, &mut state, Vec::new());
+        let _ = run_home_ui(&ctx, &snap, &mut state, Vec2::new(1280.0, 760.0), Vec::new());
+        let (out, _) = run_home_ui(&ctx, &snap, &mut state, Vec2::new(1280.0, 760.0), Vec::new());
 
         assert_eq!(state.active_id.as_deref(), Some("alpenglow"));
-        assert!(find_label(&out, "Quick Launch").is_some());
-        assert!(find_label(&out, "Play Online").is_some());
-        assert!(find_label(&out, "1 Open Room Live").is_some());
-        // Singular pluralization fix for 1 active native build!
-        assert!(find_label(&out, "Optimizing 1 game…").is_some());
-        assert!(find_label(&out, "Optimizing 1 games…").is_none());
-        // Region pills rendered on cover rail.
-        assert!(find_label(&out, "USA").is_some());
-        assert!(find_label(&out, "JPN").is_some());
-        // Zero duplicate uppercase cover title imprints!
-        assert_eq!(text_occurrences(&out, "STARLIGHT HARBOR"), 0);
-        assert_eq!(text_occurrences(&out, "ALPENGLOW GP"), 0);
-        // Starlight Harbor appears exactly once (below its cover card).
-        assert_eq!(text_occurrences(&out, "Starlight Harbor"), 1);
+        assert_eq!(state.grid_columns(), 4);
+        // Clean 4-tab top bar
+        for tab_name in ["Library", "Free Games", "Online", "Settings"] {
+            assert!(find_label(&out, tab_name).is_some(), "missing tab {tab_name}");
+        }
+        // Dynamic genre pills contain ONLY genres present in the library
+        assert!(find_label(&out, "All").is_some());
+        assert!(find_label(&out, "Favorites").is_some());
+        assert!(find_label(&out, "Puzzle").is_some());
+        assert!(find_label(&out, "Racing").is_some());
+        assert!(find_label(&out, "Sports").is_none());
+        // Keyboard mode hides LB/RB bumper hints and shows keyboard dock legend
+        assert!(find_label(&out, "LB").is_none());
+        assert!(find_label(&out, "Enter").is_some());
+        assert!(find_label(&out, "Saves").is_some());
+        assert!(find_label(&out, "Options").is_some());
+        // Spotless cards: zero region pills, zero per-card duplicate/disambiguator spam
+        assert!(find_label(&out, "USA").is_none());
+        assert!(find_label(&out, "JPN").is_none());
+        assert!(find_label(&out, "3 copies").is_none());
+        assert!(find_label(&out, "usa.z64").is_none());
+        assert!(find_label(&out, "Build Native").is_none());
+        // Focused game's live engine status appears in the bottom launch dock
+        assert!(find_label(&out, "Building Native (compiling, 7s)").is_some());
 
-        // Clicking Open Rooms chip emits OpenJoinModal.
-        let rooms_pos = find_label(&out, "1 Open Room Live").unwrap();
-        let (_, cmds) = run_home_ui(&ctx, &snap, &mut state, click_events(rooms_pos));
-        assert_eq!(cmds, [CouchCommand::OpenJoinModal]);
+        // Clicking a genre pill filters the grid
+        let puzzle_pos = find_label(&out, "Puzzle").unwrap();
+        let _ = run_home_ui(
+            &ctx,
+            &snap,
+            &mut state,
+            Vec2::new(1280.0, 760.0),
+            click_events(puzzle_pos),
+        );
+        let (filtered_out, _) =
+            run_home_ui(&ctx, &snap, &mut state, Vec2::new(1280.0, 760.0), Vec::new());
+        assert_eq!(state.active_id.as_deref(), Some("starlight"));
+        assert!(find_label(&filtered_out, "Native").is_some());
+        assert!(find_label(&filtered_out, "3 copies").is_some());
 
-        // Focus zones registered for Hero and Library.
-        let zone_ids: Vec<FocusZoneId> = state.focus.zones().iter().map(|z| z.id()).collect();
-        assert!(zone_ids.contains(&FocusZoneId::HOME_HERO));
-        assert!(zone_ids.contains(&FocusZoneId::HOME_LIBRARY));
+        // Couch TV 853x480 logical with Gamepad input switches to 3 columns and gamepad hints
+        let gp_snap = CouchHomeSnapshot {
+            glyph_set: InputGlyphSet::StandardAbxy,
+            ..snap
+        };
+        let _ = run_home_ui(&ctx, &gp_snap, &mut state, Vec2::new(853.0, 480.0), Vec::new());
+        let (gp_out, _) =
+            run_home_ui(&ctx, &gp_snap, &mut state, Vec2::new(853.0, 480.0), Vec::new());
+        assert_eq!(state.grid_columns(), 3);
+        assert!(find_label(&gp_out, "LB").is_some());
+        assert!(find_label(&gp_out, "RB").is_some());
+        assert!(find_label(&gp_out, "Genre").is_some());
+        assert!(find_label(&gp_out, "Enter").is_none());
+        assert_eq!(text_occurrences(&gp_out, "Saves"), 0);
     }
 }
