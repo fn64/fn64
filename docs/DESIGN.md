@@ -450,7 +450,7 @@ Measurements live in the
   `.z64` ROMs under `--features recomp-rs` shard recovery stays open);
   (3) process-wide `atexit` diagnostic
   counters (`render_join_census`, `dpc_copy_census`, `session_phase_census`,
-  `mprotect_census`), `write_barrier::STATE.poisoned` (latched fail-closed if
+  `mprotect_census`), `write_barrier::POISONED` (latched fail-closed if
   an unaccounted fault ever poisoned the process-wide signal handler), and
   `fn64_cpu_runtime`'s optional `diagnostic-targeted-checkpoint` TLS remain
   process-scoped; and (4) process-wide OS/renderer pools outside

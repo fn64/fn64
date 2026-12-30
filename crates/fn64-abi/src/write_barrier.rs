@@ -84,9 +84,11 @@
 //!
 //! The handler runs on the guest store path, on a `corosensei` coroutine stack,
 //! with whatever locks and `RefCell` borrows the runtime happened to be holding
-//! when the store issued. It therefore does exactly three things -- read two
-//! atomics, set a bit in a preallocated atomic bitmap, and call `mprotect` --
-//! and touches no allocator, no `RefCell`, and no lock. `SA_ONSTACK` is set.
+//! when the store issued. It therefore does only lock-free atomic work and one
+//! syscall -- scan the preallocated atomic slot table under each slot's
+//! even/odd seqlock epoch, record the faulted page index in that slot's
+//! preallocated atomic dirty array, and call `mprotect` -- and touches no
+//! allocator, no `RefCell`, no TLS, and no lock. `SA_ONSTACK` is set.
 //!
 //! Delivery onto a coroutine stack is the obstacle that could have invalidated
 //! the design; `reference/mprotect-bench/coroutine-fault.rs` settles it with
@@ -661,10 +663,10 @@ impl WriteTracker for ActiveWriteTracker {
 ///
 /// Play mode (`#[cfg(not(test))]`) defaults to [`BarrierMode::Mprotect`] so
 /// whole-region `memcmp` scans are eliminated by default; `fn64-abi`'s own
-/// parallel unit-test binary defaults to [`BarrierMode::MemcmpScan`] unless
-/// `FN64_MPROTECT_BARRIER=1` is explicitly set so parallel test threads do not
-/// race on the single process-wide `SIGSEGV` handler. Windows x64 play uses
-/// write watch. Hosts without a barrier scan.
+/// unit-test binary defaults to [`BarrierMode::MemcmpScan`] unless
+/// `FN64_MPROTECT_BARRIER=1` is explicitly set so ordinary unit tests avoid
+/// installing a process-wide signal handler unless requested. Windows x64 play
+/// uses write watch. Hosts without a barrier scan.
 pub const fn default_barrier_mode() -> BarrierMode {
     #[cfg(all(not(test), target_os = "macos"))]
     {
@@ -1725,13 +1727,16 @@ impl Barrier {
         #[cfg(all(windows, target_arch = "x86_64"))]
         if active_barrier_mode() == BarrierMode::WriteWatch {
             let watch = write_watch::Watch::bind(base as usize, allocation_len);
+            let usable = watch.is_some();
             return Self {
+                watch: watch.map(std::cell::RefCell::new),
+                slot_index: None,
+                spans: Vec::new(),
+                watched: watched_ranges.into(),
                 base: base as usize,
                 allocation_len,
-                watched: watched_ranges.into(),
-                usable: watch.is_some(),
-                watch: watch.map(std::cell::RefCell::new),
-                ..unusable
+                usable,
+                hot: std::cell::RefCell::new(HotPageTracker::default()),
             };
         }
         let Some(offset_spans) = normalize_watched_spans(page, allocation_len, &watched_ranges)
@@ -3309,7 +3314,7 @@ mod tests {
     }
 
     /// Takes the thread's guard barrier down when a guard-level test ends,
-    /// panicking or not, so process-global `STATE` never names freed memory.
+    /// panicking or not, so its slot in the barrier table never names freed memory.
     struct GuardTeardown;
     impl Drop for GuardTeardown {
         fn drop(&mut self) {

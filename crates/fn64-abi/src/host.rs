@@ -1184,7 +1184,7 @@ pub fn prepare_process_exit() -> fn64_runtime::ProcessExitSummary {
 ///   step.
 /// - Process-wide `atexit` diagnostic counters (`render_join_census`,
 ///   `dpc_copy_census`, `session_phase_census`, `mprotect_census`),
-///   `write_barrier::STATE.poisoned` (latched fail-closed if a fault ever
+///   `write_barrier::POISONED` (latched fail-closed if a fault ever
 ///   poisoned the process-wide signal handler), optional `fn64_cpu_runtime`
 ///   `diagnostic-targeted-checkpoint` TLS, and
 ///   `fn64_cpu_runtime::rom_image::NORMALIZED_ROM_IMAGE` remain process-scoped.
@@ -1202,9 +1202,9 @@ pub fn teardown_and_reset_session() -> fn64_runtime::SessionTeardownSummary {
         });
     });
 
-    // 1. Disarm and clear the RDRAM write barrier before dropping backends or
-    //    RDRAM so no page remains `PROT_READ` and process-global `STATE` holds
-    //    no stale pointers to reclaimed memory.
+    // 1. Disarm and release this thread's RDRAM write barrier before dropping
+    //    backends or RDRAM so no page remains `PROT_READ` and its slot in the
+    //    barrier table holds no stale pointers to reclaimed memory.
     #[cfg(feature = "recomp-rs")]
     {
         crate::recompiled::clean_handoff::clear_all();

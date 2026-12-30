@@ -866,7 +866,7 @@ fn recomp_rs_session_teardown_disarms_barrier_resets_host_call_depth_and_matches
     let thread_id = 0x8a10;
 
     // Phase 1: Boot with generation-backed watched code, arm the write barrier,
-    // suspend at a Yield checkpoint with `STATE.armed == true`, then tear down.
+    // suspend at a Yield checkpoint with the barrier slot armed, then tear down.
     seed_recomp_teardown_rdram(&mut rdram);
     unsafe {
         boot_thread0_catalog_generation_program_v1(
@@ -887,7 +887,7 @@ fn recomp_rs_session_teardown_disarms_barrier_resets_host_call_depth_and_matches
         "write barrier must be active after clean generation step"
     );
     let (armed, base, spans, _dirty) = crate::write_barrier::guard::state_snapshot_for_test();
-    assert!(armed, "write barrier STATE.armed must be true before teardown");
+    assert!(armed, "write barrier slot must be armed before teardown");
     assert_eq!(base, rdram.as_ptr() as usize);
     assert!(spans >= 1, "expected at least one protected span");
 
@@ -906,7 +906,7 @@ fn recomp_rs_session_teardown_disarms_barrier_resets_host_call_depth_and_matches
     assert_eq!(
         crate::write_barrier::guard::state_snapshot_for_test(),
         (false, 0, 0, 0),
-        "process-global write barrier STATE pointers and spans must be cleared"
+        "this thread's write barrier slot pointers and spans must be cleared"
     );
     // Writing directly to the previously watched page must succeed without faulting.
     rdram[0x4000] ^= 0xFF;
