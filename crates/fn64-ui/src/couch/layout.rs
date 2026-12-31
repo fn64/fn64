@@ -19,8 +19,9 @@ impl ViewportRect {
     }
 }
 
-/// Reserve the same physical gutter for the game, dock and adjacent quick drawer.
-/// The shell provides physical size only. Leave half the window for very small games.
+/// Legacy physical-pixel drawer gutter helper retained for
+/// [`compute_game_viewport_rect`] unit geometry only. All live overlaid
+/// Command Rail paths use the scale-aware [`compute_command_rail_rect`].
 pub fn compute_drawer_rect(window_size: (u32, u32)) -> ViewportRect {
     let width = (window_size.0 / 4).max(300).min(window_size.0 / 2);
     ViewportRect {
@@ -151,22 +152,37 @@ mod tests {
 
     #[test]
     fn command_rail_overlays_right_edge_at_desktop_and_couch_tv_720p() {
-        // Desktop 1280x760 at 1.0x: exact 320px right-edge rail, full height.
-        let desktop = compute_command_rail_rect((1280, 760), 1.0);
-        assert_eq!(desktop, rect(960, 0, 320, 760));
-        assert_eq!(desktop.right(), 1280);
+        // Compact 1280x760 at 1.0x: exact 320px right-edge rail, full height.
+        let compact = compute_command_rail_rect((1280, 760), 1.0);
+        assert_eq!(compact, rect(960, 0, 320, 760));
+        assert_eq!(compact.right(), 1280);
 
-        // Couch TV 1280x720 at 1.5x (853x480 logical): 320pt = 480px wide, full height.
-        let couch = compute_command_rail_rect((1280, 720), 1.5);
-        assert_eq!(couch, rect(800, 0, 480, 720));
+        // Couch 1280x720 at 1.25x (1024x576 logical): 320pt = 400px wide, full height.
+        let couch = compute_command_rail_rect((1280, 720), 1.25);
+        assert_eq!(couch, rect(880, 0, 400, 720));
         assert_eq!(couch.right(), 1280);
-        assert!(couch.x >= 640, "game keeps at least half the width on Couch TV");
+        assert!(couch.x >= 640, "game keeps at least half the width on Couch");
 
-        // 1920x1080 at 1.0x: 320px right-edge rail leaving 1600px live game.
-        let hd = compute_command_rail_rect((1920, 1080), 1.0);
-        assert_eq!(hd, rect(1600, 0, 320, 1080));
-        assert_eq!(compute_floating_drawer_rect((1920, 1080), 1.0, false), hd);
-        assert_eq!(compute_floating_drawer_rect((1920, 1080), 1.0, true), hd);
+        // TV 1280x720 at 1.5x (853x480 logical): 320pt = 480px wide, full height.
+        let tv = compute_command_rail_rect((1280, 720), 1.5);
+        assert_eq!(tv, rect(800, 0, 480, 720));
+        assert_eq!(tv.right(), 1280);
+        assert!(tv.x >= 640, "game keeps at least half the width on TV");
+
+        // 1920x1080 and 2560x1440 across all three scale stops.
+        for (win, scale, expected_w) in [
+            ((1920, 1080), 1.0, 320),
+            ((1920, 1080), 1.25, 400),
+            ((1920, 1080), 1.5, 480),
+            ((2560, 1440), 1.0, 320),
+            ((2560, 1440), 1.25, 400),
+            ((2560, 1440), 1.5, 480),
+        ] {
+            let rail = compute_command_rail_rect(win, scale);
+            assert_eq!(rail, rect(win.0 - expected_w, 0, expected_w, win.1));
+            assert_eq!(compute_floating_drawer_rect(win, scale, false), rail);
+            assert_eq!(compute_floating_drawer_rect(win, scale, true), rail);
+        }
     }
 
     #[test]

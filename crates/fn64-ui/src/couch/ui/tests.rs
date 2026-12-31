@@ -192,6 +192,8 @@ fn home_invite_hint_fits_the_couch_field() {
 #[test]
 fn gamepad_dock_pins_actions_below_live_stats_on_every_tab() {
     let mut ui = CouchUi::new();
+    // Explicit 1.0x mode because this test passes 1.5 directly as the OS scale_factor.
+    ui.set_ui_scale_mode(UiScaleMode::Compact);
     let snapshot = GameSnapshot {
         glyph_set: InputGlyphSet::StandardAbxy,
         fps: Some(60.0),
@@ -467,7 +469,7 @@ fn drawer_paints_only_the_right_quarter_and_collapses_to_nothing() {
                 .visual_bounding_rect()
                 .intersect(clipped.clip_rect);
             assert!(
-                !painted.is_positive() || painted.left() >= 1280.0 - 65.0,
+                !painted.is_positive() || painted.left() >= 960.0 - 65.0,
                 "shape at {painted:?} overlaps the left game area beyond rail + vignette"
             );
         }
@@ -495,6 +497,7 @@ fn drawer_paints_only_the_right_quarter_and_collapses_to_nothing() {
 #[test]
 fn push_to_talk_is_held_and_released_even_when_the_drawer_closes() {
     let mut ui = CouchUi::new();
+    ui.set_ui_scale_mode(UiScaleMode::Compact);
     ui.open_online_room_subview();
     ui.drawer.quick_opened_at = None;
     let frame = game_frame(&mut ui, &game());
@@ -518,6 +521,7 @@ fn push_to_talk_is_held_and_released_even_when_the_drawer_closes() {
 #[test]
 fn chat_sends_on_enter_and_only_inside_a_room() {
     let mut ui = CouchUi::new();
+    ui.set_ui_scale_mode(UiScaleMode::Compact);
     ui.open_online_room_subview();
     ui.drawer.quick_opened_at = None;
     let frame = game_frame_at(&mut ui, &game(), (1600, 1200));
@@ -565,7 +569,7 @@ fn drawer_visuals_aspect_selector_exposes_true_widescreen_and_fill_without_camer
 #[test]
 fn drawer_visuals_actions_and_disabled_reasons() {
     fn game_frame(ui: &mut CouchUi, snapshot: &GameSnapshot<'_>) -> CouchFrame {
-        game_frame_at(ui, snapshot, (1600, 3200))
+        game_frame_at(ui, snapshot, (1600, 4000))
     }
 
     use crate::couch::{
@@ -777,12 +781,12 @@ fn m3_texture_import_and_nrm_preview_controls_emit_nested_texture_actions() {
     });
 
     ui.context().global_style_mut(|s| s.animation_time = 0.);
-    let base = game_frame_at(&mut ui, &snapshot, (1600, 2600));
+    let base = game_frame_at(&mut ui, &snapshot, (1600, 3600));
     assert!(label(&base, "Observed tiles (session): 3").is_none());
     click(&mut ui, &base, "More Display, Textures & Engine");
-    let more = game_frame_at(&mut ui, &snapshot, (1600, 2600));
+    let more = game_frame_at(&mut ui, &snapshot, (1600, 3600));
     click(&mut ui, &more, "Advanced");
-    let frame = game_frame_at(&mut ui, &snapshot, (1600, 2600));
+    let frame = game_frame_at(&mut ui, &snapshot, (1600, 3600));
     for expected_label in [
         "Observed tiles (session): 3",
         "NRM IMPORT PREVIEW / Job #7",
@@ -824,7 +828,7 @@ fn m3_texture_import_and_nrm_preview_controls_emit_nested_texture_actions() {
         ),
     ] {
         click(&mut ui, &frame, btn);
-        let out = game_frame_at(&mut ui, &snapshot, (1600, 2600));
+        let out = game_frame_at(&mut ui, &snapshot, (1600, 3600));
         assert_eq!(out.commands, [cmd], "{btn}");
     }
 }
@@ -1230,6 +1234,7 @@ fn a_long_chat_never_scrolls_the_players_away() {
         ..game()
     };
     let mut ui = CouchUi::new();
+    ui.set_ui_scale_mode(UiScaleMode::Compact);
     ui.open_online_room_subview();
     ui.drawer.quick_opened_at = None;
     for _ in 0..3 {
@@ -1300,12 +1305,12 @@ fn a_toast_centers_over_the_visible_game() {
     let mut snapshot = game();
     snapshot.toast = Some(Toast { text: "Saved Slot 1", failed: false });
     let x = |frame: &CouchFrame| label(frame, "Saved Slot 1").expect("toast").x;
-    // Closed rail -> centered over full 1600px width (x = 800).
-    assert!((x(&game_frame(&mut ui, &snapshot)) - 800.0).abs() < 2.0);
-    // Open 320px right-edge rail -> centered over left 1280px visible game (x = 640).
+    // Closed rail -> centered over full 1280pt logical width (1600px @ Couch 1.25x -> x = 640).
+    assert!((x(&game_frame(&mut ui, &snapshot)) - 640.0).abs() < 2.0);
+    // Open 320pt right-edge rail -> centered over left 960pt visible game (x = 480).
     ui.set_quick_drawer_open(true);
     ui.drawer.quick_opened_at = None;
-    assert!((x(&game_frame(&mut ui, &snapshot)) - 640.0).abs() < 2.0);
+    assert!((x(&game_frame(&mut ui, &snapshot)) - 480.0).abs() < 2.0);
 }
 
 #[test]
@@ -1912,7 +1917,7 @@ fn live_stats_render_in_side_panel_only_across_all_tabs_with_scale_and_engine() 
             .visual_bounding_rect()
             .intersect(clipped.clip_rect);
         assert!(
-            !painted.is_positive() || painted.left() >= 1280.0 - 65.0,
+            !painted.is_positive() || painted.left() >= 960.0 - 65.0,
             "shape at {painted:?} overlaps the left game viewport"
         );
     }
@@ -2909,10 +2914,10 @@ fn floating_f1_quick_drawer_works_and_coexists_cleanly_with_tab_docked_chat() {
         [CouchCommand::ReturnToLibrary]
     );
 
-    // Scale mode toggle between Desktop 1.0x and CouchTv 1.5x keeps all 6 root rows visible.
-    assert_eq!(ui.ui_scale_mode(), UiScaleMode::Desktop);
-    ui.set_ui_scale_mode(UiScaleMode::CouchTv);
-    assert_eq!(ui.ui_scale_mode(), UiScaleMode::CouchTv);
+    // Scale mode defaults to Couch (1.25x) and cycles across Compact/Couch/Tv keeping all 6 root rows visible.
+    assert_eq!(ui.ui_scale_mode(), UiScaleMode::Couch);
+    ui.set_ui_scale_mode(UiScaleMode::Tv);
+    assert_eq!(ui.ui_scale_mode(), UiScaleMode::Tv);
     let scaled_frame = game_frame_at(&mut ui, &snap, (1280, 720));
     assert!(label(&scaled_frame, "Online Room").is_some());
 }
@@ -3511,6 +3516,7 @@ fn narrow_dock_aligns_tabs_and_peer_volume_columns_across_mute_states() {
         port.name = member.name;
     }
     let mut ui = CouchUi::new();
+    ui.set_ui_scale_mode(UiScaleMode::Compact);
     ui.open_online_room_subview();
     ui.drawer.quick_opened_at = None;
     let mut frame = ui.run_game((1000, 1200), 1.0, &snap);
@@ -3839,7 +3845,7 @@ fn home_game_settings_panel_renders_save_chip_show_files_and_offline_cheats_only
         ..home()
     };
 
-    let frame = home_frame(&mut ui, &snap);
+    let frame = home_frame_at(&mut ui, &snap, (1600, 1200));
     assert!(label(&frame, "Show Save Files").is_some());
     assert!(label(&frame, "OFFLINE CHEATS (GAMESHARK)").is_some());
     assert!(label(&frame, "Offline only").is_some());
@@ -3847,16 +3853,16 @@ fn home_game_settings_panel_renders_save_chip_show_files_and_offline_cheats_only
 
     click(&mut ui, &frame, "Show Save Files");
     assert_eq!(
-        home_frame(&mut ui, &snap).commands,
+        home_frame_at(&mut ui, &snap, (1600, 1200)).commands,
         [CouchCommand::ShowSaveFiles {
             id: Some("sample-game".to_owned()),
         }]
     );
 
-    let frame = home_frame(&mut ui, &snap);
+    let frame = home_frame_at(&mut ui, &snap, (1600, 1200));
     click(&mut ui, &frame, "SRAM");
     assert_eq!(
-        home_frame(&mut ui, &snap).commands,
+        home_frame_at(&mut ui, &snap, (1600, 1200)).commands,
         [CouchCommand::SetGameSaveChip {
             id: Some("sample-game".to_owned()),
             chip: SaveChipChoice::Sram,
@@ -4395,7 +4401,7 @@ fn b1_options_popover_fits_couch_tv_720p_and_exposes_native_controls() {
             s.animation_time = 0.0;
             s.scroll_animation = egui::style::ScrollAnimation::none();
         });
-        ui.set_ui_scale_mode(UiScaleMode::CouchTv);
+        ui.set_ui_scale_mode(UiScaleMode::Tv);
         let frame = run_couch(&mut ui, &snap);
         click(&mut ui, &frame, "Options");
         let _open = run_couch(&mut ui, &snap);
@@ -4546,11 +4552,11 @@ fn b3_down_from_above_empty_cell_in_uneven_last_row_clamps_to_last_game() {
     assert_eq!(desktop_ui.selected_game_id(), Some("g5"));
     assert_eq!(desktop_ui.context().memory(|m| m.focused()), None);
 
-    // Case 2: 8 games in 3 columns (Couch TV 1280x720 @ 1.5x = 853x480 logical).
+    // Case 2: 8 games in 3 columns (TV 1280x720 @ 1.5x = 853x480 logical).
     // Row 0: [g0, g1, g2], Row 1: [g3, g4, g5], Row 2: [g6, g7, _].
     // Down from g5 (index 5) must clamp to g7 (index 7), not eject from the grid.
     let mut couch_ui = CouchUi::new();
-    couch_ui.set_ui_scale_mode(UiScaleMode::CouchTv);
+    couch_ui.set_ui_scale_mode(UiScaleMode::Tv);
     let eight_snap = CouchHomeSnapshot {
         games: &eight_games,
         ..home()
@@ -4606,7 +4612,7 @@ fn layer2_esc_command_rail_geometry_and_couch_tv_853x480_bounds_have_zero_overfl
 
     for (mode, viewport, glyph_set, expected_logical_w, expected_logical_h, expected_legend) in [
         (
-            UiScaleMode::Desktop,
+            UiScaleMode::Compact,
             (1280, 760),
             InputGlyphSet::KeyboardMouse,
             1280.0f32,
@@ -4614,7 +4620,15 @@ fn layer2_esc_command_rail_geometry_and_couch_tv_853x480_bounds_have_zero_overfl
             &["Esc Resume", "F5 Save", "F9 Load"][..],
         ),
         (
-            UiScaleMode::CouchTv,
+            UiScaleMode::Couch,
+            (1280, 720),
+            InputGlyphSet::KeyboardMouse,
+            1280.0f32 / 1.25,
+            720.0f32 / 1.25,
+            &["Esc Resume", "F5 Save", "F9 Load"][..],
+        ),
+        (
+            UiScaleMode::Tv,
             (1280, 720),
             InputGlyphSet::StandardAbxy,
             1280.0f32 / 1.5,
@@ -4776,7 +4790,7 @@ fn layer2_save_states_battery_save_reveal_and_export_without_live_import() {
 
     for in_match in [false, true] {
         snap.in_match = in_match;
-        let frame = game_frame_at(&mut ui, &snap, (1280, 1400));
+        let frame = game_frame_at(&mut ui, &snap, (1280, 1800));
         assert!(label(&frame, "BATTERY SAVE").is_some());
         assert!(
             label(&frame, "Import").is_none(),
@@ -4792,7 +4806,7 @@ fn layer2_save_states_battery_save_reveal_and_export_without_live_import() {
         ] {
             click(&mut ui, &frame, btn);
             assert_eq!(
-                game_frame_at(&mut ui, &snap, (1280, 1400)).commands,
+                game_frame_at(&mut ui, &snap, (1280, 1800)).commands,
                 [cmd],
                 "{btn} (in_match={in_match})"
             );
@@ -4854,7 +4868,7 @@ fn layer2_all_six_one_level_drill_ins_and_back_navigation() {
     // drill-in subviews render cleanly inside the 320px rail bounds with zero
     // horizontal/vertical escape.
     let mut tv_ui = CouchUi::new();
-    tv_ui.set_ui_scale_mode(UiScaleMode::CouchTv);
+    tv_ui.set_ui_scale_mode(UiScaleMode::Tv);
     tv_ui.set_quick_drawer_open(true);
     tv_ui.drawer.quick_opened_at = None;
     let tv_snap = GameSnapshot {
@@ -5028,9 +5042,9 @@ fn layer3_free_games_shelf_desktop_and_couch_tv_bounds_and_actions() {
     assert_eq!(switch.commands, [CouchCommand::CloseFreeGames]);
     assert_eq!(ui.home_tab(), HomeTab::Settings);
 
-    // Couch TV 720p (1280x720 at 1.5x -> 853.33x480 logical): zero clipped or escaped text.
+    // TV 720p (1280x720 at 1.5x -> 853.33x480 logical): zero clipped or escaped text.
     let mut tv = CouchUi::new();
-    tv.set_ui_scale_mode(UiScaleMode::CouchTv);
+    tv.set_ui_scale_mode(UiScaleMode::Tv);
     let tv_snap = CouchHomeSnapshot {
         glyph_set: InputGlyphSet::StandardAbxy,
         ..snap
@@ -5093,10 +5107,13 @@ fn layer3_settings_view_emits_persisted_commands_and_fits_couch_tv_720p() {
         ..home()
     };
 
+    // Display: Interface Scale emits persisted SetUiScaleMode, plus 16:9, 4x MSAA, CRT.
     let mut ui = CouchUi::new();
+    ui.set_ui_scale_mode(UiScaleMode::Compact);
     ui.select_home_tab(HomeTab::Settings);
-    let _ = home_frame_at(&mut ui, &snap, (1280, 760));
-    let frame = home_frame_at(&mut ui, &snap, (1280, 760));
+    let settings_vp = (1280, 900);
+    let _ = home_frame_at(&mut ui, &snap, settings_vp);
+    let frame = home_frame_at(&mut ui, &snap, settings_vp);
 
     for expected in [
         "DISPLAY DEFAULTS",
@@ -5108,92 +5125,113 @@ fn layer3_settings_view_emits_persisted_commands_and_fits_couch_tv_720p() {
         "fn64 v0.1.0",
         "P1: Pro Pad",
         "Fetch Box Art Automatically",
+        "Compact (1x)",
+        "Couch (1.25x)",
+        "TV (1.5x)",
     ] {
         assert!(label(&frame, expected).is_some(), "settings missing {expected:?}");
     }
 
+    // Interface Scale emits SetUiScaleMode for persistence across restarts.
+    click(&mut ui, &frame, "Couch (1.25x)");
+    assert_eq!(
+        home_frame_at(&mut ui, &snap, settings_vp).commands,
+        [CouchCommand::SetUiScaleMode(UiScaleMode::Couch)]
+    );
+    assert_eq!(ui.ui_scale_mode(), UiScaleMode::Couch);
+    let couch_settings_frame = home_frame_at(&mut ui, &snap, settings_vp);
+    click(&mut ui, &couch_settings_frame, "TV (1.5x)");
+    assert_eq!(
+        home_frame_at(&mut ui, &snap, settings_vp).commands,
+        [CouchCommand::SetUiScaleMode(UiScaleMode::Tv)]
+    );
+    assert_eq!(ui.ui_scale_mode(), UiScaleMode::Tv);
+    ui.set_ui_scale_mode(UiScaleMode::Compact);
+    let frame = home_frame_at(&mut ui, &snap, settings_vp);
+
     // Display: 16:9, 4x MSAA, CRT.
     click(&mut ui, &frame, "16:9");
     assert_eq!(
-        home_frame_at(&mut ui, &snap, (1280, 760)).commands,
+        home_frame_at(&mut ui, &snap, settings_vp).commands,
         [CouchCommand::SetAspect(GameAspect::Wide16x9)]
     );
     click(&mut ui, &frame, "4x MSAA");
     assert_eq!(
-        home_frame_at(&mut ui, &snap, (1280, 760)).commands,
+        home_frame_at(&mut ui, &snap, settings_vp).commands,
         [CouchCommand::SetMsaa(crate::MsaaMode::X4)]
     );
     click(&mut ui, &frame, "CRT");
     assert_eq!(
-        home_frame_at(&mut ui, &snap, (1280, 760)).commands,
+        home_frame_at(&mut ui, &snap, settings_vp).commands,
         [CouchCommand::SetFilter(ViewFilter::CrtScanlines)]
     );
 
     // Audio: Mute, Low Latency, Mute when unfocused.
     click(&mut ui, &frame, "Mute");
     assert_eq!(
-        home_frame_at(&mut ui, &snap, (1280, 760)).commands,
+        home_frame_at(&mut ui, &snap, settings_vp).commands,
         [CouchCommand::GameAudio(GameAudioChange::Mute(true))]
     );
     click(&mut ui, &frame, "Low (40 ms)");
     assert_eq!(
-        home_frame_at(&mut ui, &snap, (1280, 760)).commands,
+        home_frame_at(&mut ui, &snap, settings_vp).commands,
         [CouchCommand::SetLatencyPreset(LatencyPresetChoice::Low)]
     );
     click(&mut ui, &frame, "Mute when unfocused");
     assert_eq!(
-        home_frame_at(&mut ui, &snap, (1280, 760)).commands,
+        home_frame_at(&mut ui, &snap, settings_vp).commands,
         [CouchCommand::SetMuteOnUnfocus(true)]
     );
 
     // Controllers: Classic 6-Btn, 20% deadzone, Rumble toggle.
     click(&mut ui, &frame, "Classic 6-Btn");
     assert_eq!(
-        home_frame_at(&mut ui, &snap, (1280, 760)).commands,
+        home_frame_at(&mut ui, &snap, settings_vp).commands,
         [CouchCommand::SelectControllerPreset(
             ControllerPreset::ClassicSixButton
         )]
     );
     click(&mut ui, &frame, "20%");
     assert_eq!(
-        home_frame_at(&mut ui, &snap, (1280, 760)).commands,
+        home_frame_at(&mut ui, &snap, settings_vp).commands,
         [CouchCommand::SetStickDeadzonePercent(20)]
     );
     click(&mut ui, &frame, "Host haptic rumble");
     assert_eq!(
-        home_frame_at(&mut ui, &snap, (1280, 760)).commands,
+        home_frame_at(&mut ui, &snap, settings_vp).commands,
         [CouchCommand::SetRumbleEnabled(false)]
     );
 
     // Library Folders: Remove first user folder.
     click(&mut ui, &frame, "Remove");
     assert_eq!(
-        home_frame_at(&mut ui, &snap, (1280, 760)).commands,
+        home_frame_at(&mut ui, &snap, settings_vp).commands,
         [CouchCommand::RemoveLibraryFolder(std::path::PathBuf::from(
             "/Users/example/N64"
         ))]
     );
 
-    // Couch TV 720p (853.33x480 logical): cleanly scrollable single column with zero horizontal escape.
+    // TV 720p (853.33x480 logical): measure UNCLIPPED visual bounding rects
+    // (never .intersect(clip_rect), which masks real horizontal clipping!).
     let mut tv = CouchUi::new();
-    tv.set_ui_scale_mode(UiScaleMode::CouchTv);
+    tv.set_ui_scale_mode(UiScaleMode::Tv);
     tv.select_home_tab(HomeTab::Settings);
     let _ = home_frame_at(&mut tv, &snap, (1280, 720));
     let tv_frame = home_frame_at(&mut tv, &snap, (1280, 720));
     let expected_w = 1280.0f32 / 1.5;
-    let expected_h = 720.0f32 / 1.5;
     assert!(label(&tv_frame, "DISPLAY DEFAULTS").is_some());
     for clipped in &tv_frame.full_output.shapes {
         if let egui::Shape::Text(shape) = &clipped.shape {
-            let visible = shape.visual_bounding_rect().intersect(clipped.clip_rect);
-            if visible.is_positive() {
+            let unclipped = shape.visual_bounding_rect();
+            if unclipped.is_positive() {
                 assert!(
-                    visible.left() >= -1.0
-                        && visible.right() <= expected_w + 1.0
-                        && visible.top() >= -1.0
-                        && visible.bottom() <= expected_h + 1.0,
-                    "Couch TV 853x480 Settings text {:?} escaped viewport: {visible:?}",
-                    shape.galley.text()
+                    unclipped.left() >= -1.0
+                        && unclipped.right() <= expected_w + 1.0
+                        && unclipped.left() >= clipped.clip_rect.left() - 1.0
+                        && unclipped.right() <= clipped.clip_rect.right() + 1.0,
+                    "TV 853x480 Settings text {:?} clipped or escaped horizontally: unclipped={unclipped:?}, clip={:?}",
+                    shape.galley.text(),
+                    clipped.clip_rect
                 );
             }
         }
@@ -5284,9 +5322,9 @@ fn layer3_enriched_catalog_metadata_displays_in_options_and_dock_not_poster_grid
         "Game Options popover must display catalog summary"
     );
 
-    // Couch TV 720p (853x480 logical): Options popover stays strictly inside viewport bounds.
+    // TV 720p (853x480 logical): Options popover stays strictly inside viewport bounds.
     let mut tv = CouchUi::new();
-    tv.set_ui_scale_mode(UiScaleMode::CouchTv);
+    tv.set_ui_scale_mode(UiScaleMode::Tv);
     tv.set_home_options_open(true);
     let _ = home_frame_at(&mut tv, &snap, (1280, 720));
     let tv_open = home_frame_at(&mut tv, &snap, (1280, 720));
@@ -5554,8 +5592,9 @@ fn multiplayer_1380_staging_v5_ready_toggle_voice_and_couch_853x480_bounds() {
         },
     ];
 
-    // 1. Desktop 1280x760: single E2EE pill, Ready toggle, unified voice strip without Mute Self.
+    // 1. Compact 1280x760: single E2EE pill, Ready toggle, unified voice strip without Mute Self.
     let mut ui = multiplayer_tab();
+    ui.set_ui_scale_mode(UiScaleMode::Compact);
     let snap = CouchHomeSnapshot {
         room: Some(room),
         chat: &chat,
@@ -5585,9 +5624,10 @@ fn multiplayer_1380_staging_v5_ready_toggle_voice_and_couch_853x480_bounds() {
     ready_out.full_output.textures_delta.clear();
     assert_eq!(ready_out.commands, [CouchCommand::SetReady(true)]);
 
-    // 2. Couch TV 1280x720 @ 1.5x (853x480 logical): zero overflow + pure gamepad hints (L3 PTT, no LT/Z).
+    // 2. TV 1280x720 @ 1.5x (853x480 logical, narrow < 820pt) with Gamepad:
+    //    voice mode selector (Muted / Push-to-Talk / Open Mic) remains visible & selectable!
     let mut tv = multiplayer_tab();
-    tv.set_ui_scale_mode(UiScaleMode::CouchTv);
+    tv.set_ui_scale_mode(UiScaleMode::Tv);
     let tv_snap = CouchHomeSnapshot {
         room: Some(room),
         chat: &chat,
@@ -5603,20 +5643,65 @@ fn multiplayer_1380_staging_v5_ready_toggle_voice_and_couch_853x480_bounds() {
         "E2EE",
         "K7M9P2",
         "L3",
+        "Muted",
         "Push-to-Talk",
+        "Open Mic",
         "Peer Options",
         "Copy Link",
         "Quick Chat",
         "Deafen",
     ] {
         let pos = label(&tv_frame, expected)
-            .unwrap_or_else(|| panic!("Couch TV 853x480 missing {expected:?}"));
+            .unwrap_or_else(|| panic!("TV 853x480 missing {expected:?}"));
         assert!(
             pos.x >= 0.0 && pos.x <= 854.0 && pos.y >= 0.0 && pos.y <= 481.0,
-            "Couch TV 853x480: {expected:?} at {pos:?} escaped logical viewport"
+            "TV 853x480: {expected:?} at {pos:?} escaped logical viewport"
         );
     }
-    // Pure gamepad Couch TV staging: X opens Peer Options, RB sends Quick Chat without switching tabs.
+    // 3. TV 1280x720 @ 1.5x (853x480 logical, narrow < 820pt) with KeyboardMouse:
+    //    desktop controls MUST remain visible (decoupled from viewport width) AND
+    //    voice mode controls (Muted / Push-to-Talk / Open Mic) are truly selectable!
+    let mut tv_kb = multiplayer_tab();
+    tv_kb.set_ui_scale_mode(UiScaleMode::Tv);
+    let mut tv_kb_first = tv_kb.run_home((1280, 720), 1.0, &snap);
+    tv_kb_first.full_output.textures_delta.clear();
+    let mut tv_kb_frame = tv_kb.run_home((1280, 720), 1.0, &snap);
+    tv_kb_frame.full_output.textures_delta.clear();
+    for desktop_control in [
+        "Leave",
+        "Change Game",
+        "Host Cheats: Off",
+        "Invite",
+        "Send",
+        "Muted",
+        "Push-to-Talk",
+        "Open Mic",
+        "MacBook Pro Mic",
+    ] {
+        assert!(
+            label(&tv_kb_frame, desktop_control).is_some(),
+            "narrow KB/mouse staging at TV 1.5x hid desktop control {desktop_control:?}"
+        );
+    }
+    click(&mut tv_kb, &tv_kb_frame, "Open Mic");
+    let mut open_mic_out = tv_kb.run_home((1280, 720), 1.0, &snap);
+    open_mic_out.full_output.textures_delta.clear();
+    assert_eq!(
+        open_mic_out.commands,
+        [CouchCommand::SetVoiceMode(VoiceModeChoice::OpenMic)]
+    );
+    click_last(&mut tv_kb, &tv_kb_frame, "Muted");
+    let mut muted_out = tv_kb.run_home((1280, 720), 1.0, &snap);
+    muted_out.full_output.textures_delta.clear();
+    assert_eq!(
+        muted_out.commands,
+        [
+            CouchCommand::SetVoiceMode(VoiceModeChoice::Muted),
+            CouchCommand::SetMuted(true),
+        ]
+    );
+
+    // Pure gamepad TV staging: X opens Peer Options, RB sends Quick Chat without switching tabs.
     assert!(tv.handle_gamepad_nav(GamepadNavEvent::Options));
     let mut opt_frame = tv.run_home((1280, 720), 1.0, &tv_snap);
     opt_frame.full_output.textures_delta.clear();
@@ -5997,4 +6082,497 @@ fn multiplayer_1380_staging_ptt_label_and_lb_rb_gating() {
     let _ = ui.handle_gamepad_nav(GamepadNavEvent::NextTab);
     assert!(!ui.home.pending_send_quick_chat);
     assert!(home_frame(&mut ui, &modal_snap).commands.is_empty());
+}
+
+fn find_unclipped_text_rect(frame: &CouchFrame, needle: &str) -> Option<(egui::Rect, egui::Rect)> {
+    frame.full_output.shapes.iter().find_map(|clipped| match &clipped.shape {
+        egui::Shape::Text(shape) if shape.galley.text() == needle => {
+            Some((shape.visual_bounding_rect(), clipped.clip_rect))
+        }
+        _ => None,
+    })
+}
+
+fn assert_unclipped_horizontal_bounds(
+    frame: &CouchFrame,
+    logical_w: f32,
+    context: &str,
+) {
+    for clipped in &frame.full_output.shapes {
+        if let egui::Shape::Text(shape) = &clipped.shape {
+            let unclipped = shape.visual_bounding_rect();
+            if unclipped.is_positive() {
+                assert!(
+                    unclipped.left() >= -1.0
+                        && unclipped.right() <= logical_w + 1.0
+                        && unclipped.left() >= clipped.clip_rect.left() - 1.0
+                        && unclipped.right() <= clipped.clip_rect.right() + 1.0,
+                    "{context}: text {:?} clipped or escaped horizontally: unclipped={unclipped:?}, clip={:?}, logical_w={logical_w}",
+                    shape.galley.text(),
+                    clipped.clip_rect
+                );
+            }
+        }
+    }
+}
+
+fn assert_pinned_label_fully_visible(
+    frame: &CouchFrame,
+    needle: &str,
+    logical_w: f32,
+    logical_h: f32,
+    context: &str,
+) -> egui::Rect {
+    let (unclipped, clip) = find_unclipped_text_rect(frame, needle)
+        .unwrap_or_else(|| panic!("{context}: missing pinned label {needle:?}"));
+    assert!(
+        unclipped.left() >= -0.5
+            && unclipped.right() <= logical_w + 0.5
+            && unclipped.top() >= -0.5
+            && unclipped.bottom() <= logical_h + 0.5,
+        "{context}: pinned label {needle:?} escaped viewport ({logical_w}x{logical_h}): {unclipped:?}"
+    );
+    assert!(
+        unclipped.left() >= clip.left() - 0.5
+            && unclipped.right() <= clip.right() + 0.5
+            && unclipped.top() >= clip.top() - 0.5
+            && unclipped.bottom() <= clip.bottom() + 0.5,
+        "{context}: pinned label {needle:?} clipped by {clip:?}: {unclipped:?}"
+    );
+    unclipped
+}
+
+#[test]
+fn fn64_1410_multi_scale_settings_unclipped_bounds_and_920pt_threshold() {
+    use crate::couch::model::{
+        ControllerPreset, GameAspect, HomeSettingsUi, LatencyPresetChoice, ViewFilter,
+    };
+
+    let folders = ["/roms/n64", "/mnt/retro/classics"];
+    let hs = HomeSettingsUi {
+        aspect: GameAspect::FourThree,
+        filter: ViewFilter::Clean,
+        msaa: crate::MsaaMode::Off,
+        volume_percent: 80,
+        muted: false,
+        mute_on_unfocus: false,
+        latency_preset: LatencyPresetChoice::Safe,
+        controller_preset: ControllerPreset::ModernDualStick,
+        deadzone_percent: 15,
+        rumble_enabled: true,
+        default_roms_dir: "/profile/roms",
+        library_folders: &folders,
+        app_version: "0.1.0",
+        engine_summary: "Instant Play + Native AOT",
+    };
+    let snap = CouchHomeSnapshot {
+        home_settings: Some(hs),
+        controller: Some("Pro Pad"),
+        automatic_native: Some(true),
+        play_while_building: Some(true),
+        ..home()
+    };
+
+    for viewport in [(1280, 720), (1920, 1080), (2560, 1440)] {
+        for mode in UiScaleMode::ALL {
+            let mut ui = CouchUi::new();
+            ui.set_ui_scale_mode(mode);
+            ui.select_home_tab(HomeTab::Settings);
+            let _ = home_frame_at(&mut ui, &snap, viewport);
+            let frame = home_frame_at(&mut ui, &snap, viewport);
+            let logical_w = viewport.0 as f32 / mode.factor();
+            let ctx = format!("Settings {viewport:?} @ {mode:?}");
+
+            assert_unclipped_horizontal_bounds(&frame, logical_w, &ctx);
+
+            // Non-overlap between the three scale-stop labels in the segmented control.
+            let r_compact = find_unclipped_text_rect(&frame, "Compact (1x)")
+                .unwrap_or_else(|| panic!("{ctx}: missing Compact (1x)"))
+                .0;
+            let r_couch = find_unclipped_text_rect(&frame, "Couch (1.25x)")
+                .unwrap_or_else(|| panic!("{ctx}: missing Couch (1.25x)"))
+                .0;
+            let r_tv = find_unclipped_text_rect(&frame, "TV (1.5x)")
+                .unwrap_or_else(|| panic!("{ctx}: missing TV (1.5x)"))
+                .0;
+            assert!(!r_compact.intersects(r_couch), "{ctx}: Compact overlaps Couch");
+            assert!(!r_couch.intersects(r_tv), "{ctx}: Couch overlaps TV");
+
+            // 920pt 2-column threshold check:
+            // - 1280x720 @ Couch (1.25x) => 1024pt logical => avail_w ~946pt >= 920pt => 2 columns.
+            // - 1280x720 @ TV (1.5x) => 853pt logical => avail_w ~795pt < 920pt => 1 column
+            //   (so LIBRARY & ARTWORK stacks in column 1 below DISPLAY/AUDIO/CONTROLLERS).
+            let display_rect = find_unclipped_text_rect(&frame, "DISPLAY DEFAULTS")
+                .expect("DISPLAY DEFAULTS")
+                .0;
+            if viewport == (1280, 720) && mode == UiScaleMode::Tv {
+                if let Some((library_rect, _)) =
+                    find_unclipped_text_rect(&frame, "LIBRARY & ARTWORK")
+                {
+                    assert!(
+                        (library_rect.left() - display_rect.left()).abs() < 4.0,
+                        "{ctx}: expected single-column Settings below 920pt (display={display_rect:?}, library={library_rect:?})"
+                    );
+                }
+            } else {
+                let library_rect = find_unclipped_text_rect(&frame, "LIBRARY & ARTWORK")
+                    .unwrap_or_else(|| panic!("{ctx}: missing right-column LIBRARY & ARTWORK"))
+                    .0;
+                assert!(
+                    library_rect.left() > display_rect.right() + 40.0,
+                    "{ctx}: expected 2-column Settings >= 920pt (display={display_rect:?}, library={library_rect:?})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn fn64_1410_multi_scale_room_lobby_and_staging_unclipped_and_decoupled() {
+    use crate::couch::{OpenRoomItem, OpenRoomStatus, VoiceModeChoice, VoicePeerUi, VoiceState};
+
+    let open_rooms = [OpenRoomItem {
+        code: "K7M9P2",
+        game_title: "Hamlet Kart",
+        host_name: "Maya",
+        seated_count: 2,
+        max_seats: 4,
+        ping_ms: Some(18),
+        region: Some("US-East"),
+        library_match: true,
+        rom_sha256: "1111",
+        voice_enabled: true,
+        cheats_enabled: false,
+        in_match: false,
+        status: OpenRoomStatus::Joinable,
+        custom_cover: None,
+    }];
+    let lobby_snap = CouchHomeSnapshot {
+        open_rooms: &open_rooms,
+        relay_url: "wss://relay.fn64.app",
+        relay_rtt_ms: Some(18),
+        relay_region: Some("US-East"),
+        glyph_set: InputGlyphSet::KeyboardMouse,
+        ..home()
+    };
+
+    let members = [
+        RoomMember {
+            id: 0,
+            name: "PlayerOne",
+            seat: Some(1),
+            game: MemberGame::Ready,
+            ping_ms: None,
+            me: true,
+            host: true,
+            chat_muted: false,
+            ready: false,
+            region: None,
+        },
+        RoomMember {
+            id: 1,
+            name: "Maya",
+            seat: Some(2),
+            game: MemberGame::Ready,
+            ping_ms: Some(18),
+            me: false,
+            host: false,
+            chat_muted: false,
+            ready: true,
+            region: Some("US-East"),
+        },
+    ];
+    let peers = [VoicePeerUi {
+        member_id: 1,
+        speaking: false,
+        level_pct: 0,
+        muted: false,
+        volume_pct: 100,
+    }];
+    let room = RoomInfo {
+        code: "K7M9P2",
+        is_host: true,
+        game: Some("Hamlet Kart"),
+        members: &members,
+        phase: RoomPhase::Lobby,
+        voice: Some(VoiceState {
+            mode: VoiceModeChoice::PushToTalk,
+            muted: false,
+            deafened: false,
+            ptt_active: false,
+            local_speaking: false,
+            local_level_pct: 40,
+            input_device: Some("Studio Mic"),
+            input_devices: &["Studio Mic"],
+            status: None,
+            peers: &peers,
+        }),
+        ..RoomInfo::default()
+    };
+    let chat = [ChatLine {
+        author: "Maya",
+        text: "Ready!",
+        seat: Some(2),
+        received_at_unix_secs: 1_700_000_000,
+    }];
+
+    for viewport in [(1280, 720), (1920, 1080), (2560, 1440)] {
+        for mode in UiScaleMode::ALL {
+            let logical_w = viewport.0 as f32 / mode.factor();
+
+            // Online Lobby unclipped bounds across all 9 combos.
+            let mut lobby_ui = multiplayer_tab();
+            lobby_ui.set_ui_scale_mode(mode);
+            let _ = home_frame_at(&mut lobby_ui, &lobby_snap, viewport);
+            let lobby_frame = home_frame_at(&mut lobby_ui, &lobby_snap, viewport);
+            assert_unclipped_horizontal_bounds(
+                &lobby_frame,
+                logical_w,
+                &format!("Lobby {viewport:?} @ {mode:?}"),
+            );
+
+            // Room Staging in BOTH KeyboardMouse and StandardAbxy across all 9 combos.
+            for glyph_set in [InputGlyphSet::KeyboardMouse, InputGlyphSet::StandardAbxy] {
+                let snap = CouchHomeSnapshot {
+                    room: Some(room),
+                    chat: &chat,
+                    glyph_set,
+                    ptt_key_label: Some("V"),
+                    ..home()
+                };
+                let mut ui = multiplayer_tab();
+                ui.set_ui_scale_mode(mode);
+                let _ = home_frame_at(&mut ui, &snap, viewport);
+                let frame = home_frame_at(&mut ui, &snap, viewport);
+                let ctx = format!("Room {viewport:?} @ {mode:?} ({glyph_set:?})");
+                assert_unclipped_horizontal_bounds(&frame, logical_w, &ctx);
+
+                // Voice mode controls ALWAYS visible & non-overlapping in every mode.
+                let r_muted = find_unclipped_text_rect(&frame, "Muted")
+                    .unwrap_or_else(|| panic!("{ctx}: missing Muted"))
+                    .0;
+                let r_open = find_unclipped_text_rect(&frame, "Open Mic")
+                    .unwrap_or_else(|| panic!("{ctx}: missing Open Mic"))
+                    .0;
+                assert!(!r_muted.intersects(r_open), "{ctx}: Muted overlaps Open Mic");
+
+                if !glyph_set.is_gamepad() {
+                    for ctrl in ["Leave", "Change Game", "Host Cheats: Off", "Invite", "Send"] {
+                        assert!(
+                            label(&frame, ctrl).is_some(),
+                            "{ctx}: KB/mouse missing {ctrl:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Online Lobby top action bar wraps cleanly below 720pt (e.g. 960x720 @ TV 1.5x -> 640pt).
+    let mut narrow_lobby = multiplayer_tab();
+    narrow_lobby.set_ui_scale_mode(UiScaleMode::Tv);
+    let _ = home_frame_at(&mut narrow_lobby, &lobby_snap, (960, 720));
+    let narrow_frame = home_frame_at(&mut narrow_lobby, &lobby_snap, (960, 720));
+    let narrow_w = 960.0 / 1.5;
+    assert_unclipped_horizontal_bounds(&narrow_frame, narrow_w, "Lobby wrapped < 720pt");
+    let all_rooms = find_unclipped_text_rect(&narrow_frame, "All Rooms")
+        .expect("All Rooms")
+        .0;
+    let join_btn = find_unclipped_text_rect(&narrow_frame, "Join")
+        .expect("Join")
+        .0;
+    assert!(
+        join_btn.top() > all_rooms.bottom(),
+        "Online Lobby inline join bar must wrap onto second row below 720pt: all={all_rooms:?}, join={join_btn:?}"
+    );
+}
+
+#[test]
+fn fn64_1410_multi_scale_pinned_modal_footers_and_esc_rail_breathing_room() {
+    use crate::couch::profile_picker::{Accent, BuiltInAvatar, ProfileAvatar, UserProfile};
+    use crate::couch::{GameAudio, OpenRoomItem, OpenRoomStatus};
+
+    let many_rooms = [
+        OpenRoomItem {
+            code: "AA11BB",
+            game_title: "Hamlet Kart",
+            host_name: "Maya",
+            seated_count: 2,
+            max_seats: 4,
+            ping_ms: Some(18),
+            region: Some("US-East"),
+            library_match: true,
+            status: OpenRoomStatus::Joinable,
+            ..Default::default()
+        },
+        OpenRoomItem {
+            code: "CC22DD",
+            game_title: "Baja Challenge",
+            host_name: "Riku",
+            seated_count: 3,
+            max_seats: 4,
+            ping_ms: Some(32),
+            region: Some("US-West"),
+            library_match: true,
+            status: OpenRoomStatus::Joinable,
+            ..Default::default()
+        },
+        OpenRoomItem {
+            code: "EE33FF",
+            game_title: "Blocks Flash",
+            host_name: "Kenji",
+            seated_count: 1,
+            max_seats: 4,
+            ping_ms: Some(44),
+            region: Some("EU-West"),
+            library_match: false,
+            status: OpenRoomStatus::RomRequired,
+            ..Default::default()
+        },
+        OpenRoomItem {
+            code: "GG44HH",
+            game_title: "Blobby64",
+            host_name: "Sora",
+            seated_count: 2,
+            max_seats: 4,
+            ping_ms: Some(55),
+            region: Some("US-East"),
+            library_match: true,
+            status: OpenRoomStatus::Joinable,
+            ..Default::default()
+        },
+        OpenRoomItem {
+            code: "JJ55KK",
+            game_title: "Capture the Flag",
+            host_name: "Tessa",
+            seated_count: 2,
+            max_seats: 4,
+            ping_ms: Some(29),
+            region: Some("US-East"),
+            library_match: true,
+            status: OpenRoomStatus::Joinable,
+            ..Default::default()
+        },
+    ];
+    let profiles = [
+        UserProfile {
+            id: "default".into(),
+            name: "River".into(),
+            avatar: ProfileAvatar::BuiltIn {
+                icon: BuiltInAvatar::ControllerPort,
+            },
+            accent: Accent::Gold,
+            created_at_epoch_s: 1,
+        },
+        UserProfile {
+            id: "p2".into(),
+            name: "Sky".into(),
+            avatar: ProfileAvatar::BuiltIn {
+                icon: BuiltInAvatar::Cat,
+            },
+            accent: Accent::Cyan,
+            created_at_epoch_s: 2,
+        },
+    ];
+
+    for viewport in [(1280, 720), (1920, 1080), (2560, 1440)] {
+        for mode in UiScaleMode::ALL {
+            let logical_w = viewport.0 as f32 / mode.factor();
+            let logical_h = viewport.1 as f32 / mode.factor();
+
+            // 1. Join Room modal: Cancel + Watch as Spectator + Join Room stay pinned on-screen.
+            let join_snap = CouchHomeSnapshot {
+                join_modal_open: true,
+                open_rooms: &many_rooms,
+                ..home()
+            };
+            let mut join_ui = CouchUi::new();
+            join_ui.set_ui_scale_mode(mode);
+            let _ = home_frame_at(&mut join_ui, &join_snap, viewport);
+            let join_frame = home_frame_at(&mut join_ui, &join_snap, viewport);
+            let join_ctx = format!("JoinModal {viewport:?} @ {mode:?}");
+            let r_cancel =
+                assert_pinned_label_fully_visible(&join_frame, "Cancel", logical_w, logical_h, &join_ctx);
+            let r_join = assert_pinned_label_fully_visible(
+                &join_frame,
+                "Join Room",
+                logical_w,
+                logical_h,
+                &join_ctx,
+            );
+            assert!(!r_cancel.intersects(r_join), "{join_ctx}: Cancel overlaps Join Room");
+
+            // 2. Profile Picker modal: Cancel + Save Profile stay pinned on-screen.
+            let prof_snap = CouchHomeSnapshot {
+                profiles: &profiles,
+                active_player: Some("default"),
+                ..home()
+            };
+            let mut prof_ui = CouchUi::new();
+            prof_ui.set_ui_scale_mode(mode);
+            prof_ui.profile = Some(crate::couch::profile_picker::ProfilePickerState::default());
+            let _ = home_frame_at(&mut prof_ui, &prof_snap, viewport);
+            let prof_frame = home_frame_at(&mut prof_ui, &prof_snap, viewport);
+            let prof_ctx = format!("ProfileModal {viewport:?} @ {mode:?}");
+            let p_cancel = assert_pinned_label_fully_visible(
+                &prof_frame,
+                "Cancel",
+                logical_w,
+                logical_h,
+                &prof_ctx,
+            );
+            let p_save = assert_pinned_label_fully_visible(
+                &prof_frame,
+                "Save Profile",
+                logical_w,
+                logical_h,
+                &prof_ctx,
+            );
+            assert!(!p_cancel.intersects(p_save), "{prof_ctx}: Cancel overlaps Save Profile");
+
+            // 3. In-game Esc Command Rail Root: Quit to Library + legend stay unclipped with >= 10pt bottom breathing room.
+            let mut rail_ui = CouchUi::new();
+            rail_ui.set_ui_scale_mode(mode);
+            rail_ui.set_quick_drawer_open(true);
+            rail_ui.drawer.quick_opened_at = None;
+            let rail_snap = GameSnapshot {
+                game_title: Some("Hamlet Kart"),
+                engine: EngineMode::LocalNativeAot,
+                native: NativeStatus::Ready,
+                fps: Some(60.0),
+                glyph_set: InputGlyphSet::StandardAbxy,
+                game_audio: Some(GameAudio {
+                    volume_percent: 80,
+                    muted: false,
+                }),
+                ..game()
+            };
+            let _ = game_frame_at(&mut rail_ui, &rail_snap, viewport);
+            let rail_frame = game_frame_at(&mut rail_ui, &rail_snap, viewport);
+            let rail_ctx = format!("EscRail {viewport:?} @ {mode:?}");
+            let quit_rect = assert_pinned_label_fully_visible(
+                &rail_frame,
+                "Quit to Library",
+                logical_w,
+                logical_h,
+                &rail_ctx,
+            );
+            let legend_rect = assert_pinned_label_fully_visible(
+                &rail_frame,
+                "A Select",
+                logical_w,
+                logical_h,
+                &rail_ctx,
+            );
+            assert!(
+                legend_rect.top() > quit_rect.bottom(),
+                "{rail_ctx}: legend overlaps Quit to Library"
+            );
+            assert!(
+                logical_h - legend_rect.bottom() >= 10.0,
+                "{rail_ctx}: bottom breathing room < 10pt (bottom={}, logical_h={logical_h})",
+                legend_rect.bottom()
+            );
+        }
+    }
 }

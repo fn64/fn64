@@ -997,6 +997,8 @@ pub struct FileVideo {
     #[serde(default)]
     pub present_mode: Option<PresentModePreference>,
     #[serde(default)]
+    pub ui_scale: Option<fn64_ui::couch::UiScaleMode>,
+    #[serde(default)]
     pub screenshot_dir: Option<PathBuf>,
 }
 
@@ -1566,6 +1568,8 @@ pub struct VideoKnobs {
     pub widescreen_mode: Option<WidescreenMode>,
     /// A session override for the swapchain present mode preference.
     pub present_mode: Option<PresentModePreference>,
+    /// Persisted UI density scale (`compact` 1x, `couch` 1.25x, `tv` 1.5x).
+    pub ui_scale: Option<fn64_ui::couch::UiScaleMode>,
     /// `None` means `screenshot::resolve_dir`'s own default.
     pub screenshot_dir: Option<PathBuf>,
 }
@@ -1784,6 +1788,7 @@ impl Default for Knobs {
                 motion_interpolation: None,
                 widescreen_mode: None,
                 present_mode: None,
+                ui_scale: None,
                 screenshot_dir: None,
             },
             boot: BootKnobs {
@@ -1855,6 +1860,7 @@ impl Default for Knobs {
                 motion_interpolation: None,
                 widescreen_mode: None,
                 present_mode: None,
+                ui_scale: None,
                 screenshot_dir: None,
             },
             audio_cli_latency_preset: None,
@@ -2465,6 +2471,7 @@ impl Knobs {
                     .or(file.video.motion_interpolation),
                 widescreen_mode: cli.widescreen_mode.or(file.video.widescreen_mode),
                 present_mode: cli.present_mode.or(file.video.present_mode),
+                ui_scale: file.video.ui_scale,
                 screenshot_dir,
             },
             boot: BootKnobs {
@@ -2569,6 +2576,7 @@ impl Knobs {
                 motion_interpolation: cli.motion_interpolation,
                 widescreen_mode: cli.widescreen_mode,
                 present_mode: cli.present_mode,
+                ui_scale: None,
                 screenshot_dir: cli_screenshot_dir,
             },
             audio_cli_latency_preset: cli.latency_preset,
@@ -2640,6 +2648,7 @@ impl Knobs {
                 .or(self.video.motion_interpolation),
             widescreen_mode: game.widescreen_mode.or(self.video.widescreen_mode),
             present_mode: self.video.present_mode,
+            ui_scale: self.video.ui_scale,
             screenshot_dir: self.video.screenshot_dir.clone(),
         }
     }
@@ -3377,6 +3386,10 @@ impl Knobs {
                 toml::Value::try_from(present_mode).expect("serialize present-mode");
             out.push_str(&format!("present-mode = {present_mode}\n"));
         }
+        if let Some(ui_scale) = self.video.ui_scale {
+            let ui_scale = toml::Value::try_from(ui_scale).expect("serialize ui-scale");
+            out.push_str(&format!("ui-scale = {ui_scale}\n"));
+        }
         out.push_str(&path_line("screenshot-dir", &self.video.screenshot_dir));
 
         out.push_str("\n[boot]\n");
@@ -3749,6 +3762,10 @@ pub fn import_legacy_configs_once_checked(
         v.insert(
             "widescreen-mode".into(),
             toml::Value::try_from(legacy.widescreen_mode).expect("serialize widescreen-mode"),
+        );
+        v.insert(
+            "ui-scale".into(),
+            toml::Value::try_from(legacy.ui_scale).expect("serialize ui-scale"),
         );
         root.insert("video".into(), toml::Value::Table(v));
         for (sha, cam) in legacy.game_cameras {

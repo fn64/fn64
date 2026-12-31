@@ -128,7 +128,8 @@ pub const fn classify_additive_command(command: &CouchCommand) -> Option<Command
         | CouchCommand::SetFloatPrecision(_)
         | CouchCommand::SetRemasterLighting(_)
         | CouchCommand::SetHudSpriteUpscale(_)
-        | CouchCommand::SetMsaa(_) => Some(CommandRoute::VideoConfig),
+        | CouchCommand::SetMsaa(_)
+        | CouchCommand::SetUiScaleMode(_) => Some(CommandRoute::VideoConfig),
 
         _ => None,
     }
@@ -801,6 +802,7 @@ impl CouchDock {
                 .map_or(0, |d| d.as_secs()),
             ..GameSnapshot::default()
         };
+        self.ui.set_ui_scale_mode(host.video.ui_scale);
         let frame = self.ui.run_game(size, scale, &snapshot);
         for command in &frame.commands {
             match command {
@@ -2594,13 +2596,13 @@ mod tests {
         render_shot(
             "desktop-1280x760.png",
             (1280, 760),
-            UiScaleMode::Desktop,
+            UiScaleMode::Compact,
             InputGlyphSet::KeyboardMouse,
         );
         render_shot(
             "couch-720p-1.5x.png",
             (1280, 720),
-            UiScaleMode::CouchTv,
+            UiScaleMode::Tv,
             InputGlyphSet::StandardAbxy,
         );
     }
@@ -2876,21 +2878,21 @@ mod tests {
         render_shot(
             "esc-root-desktop-1280x760.png",
             (1280, 760),
-            UiScaleMode::Desktop,
+            UiScaleMode::Compact,
             InputGlyphSet::KeyboardMouse,
             false,
         );
         render_shot(
             "esc-display-desktop-1280x760.png",
             (1280, 760),
-            UiScaleMode::Desktop,
+            UiScaleMode::Compact,
             InputGlyphSet::KeyboardMouse,
             true,
         );
         render_shot(
             "esc-root-couch-720p.png",
             (1280, 720),
-            UiScaleMode::CouchTv,
+            UiScaleMode::Tv,
             InputGlyphSet::StandardAbxy,
             false,
         );
@@ -3328,7 +3330,7 @@ mod tests {
         render_home_shot(
             "freegames-desktop-1280x760.png",
             (1280, 760),
-            UiScaleMode::Desktop,
+            UiScaleMode::Compact,
             HomeTab::Library,
             false,
             &freegames_desktop,
@@ -3341,7 +3343,7 @@ mod tests {
         render_home_shot(
             "freegames-couch-720p.png",
             (1280, 720),
-            UiScaleMode::CouchTv,
+            UiScaleMode::Tv,
             HomeTab::Library,
             false,
             &freegames_couch,
@@ -3362,7 +3364,7 @@ mod tests {
         render_home_shot(
             "settings-desktop-1280x760.png",
             (1280, 760),
-            UiScaleMode::Desktop,
+            UiScaleMode::Compact,
             HomeTab::Settings,
             false,
             &settings_snap,
@@ -3379,7 +3381,7 @@ mod tests {
         render_home_shot(
             "home-options-metadata-1280x760.png",
             (1280, 760),
-            UiScaleMode::Desktop,
+            UiScaleMode::Compact,
             HomeTab::Library,
             true,
             &home_options_snap,
@@ -3621,7 +3623,7 @@ mod tests {
         render_home_shot(
             "lobby-desktop-1280x760.png",
             (1280, 760),
-            UiScaleMode::Desktop,
+            UiScaleMode::Compact,
             &lobby_snap,
         );
 
@@ -3753,7 +3755,7 @@ mod tests {
         render_home_shot(
             "staging-desktop-1280x760.png",
             (1280, 760),
-            UiScaleMode::Desktop,
+            UiScaleMode::Compact,
             &staging_desktop_snap,
         );
 
@@ -3800,7 +3802,7 @@ mod tests {
         render_home_shot(
             "staging-couch-720p.png",
             (1280, 720),
-            UiScaleMode::CouchTv,
+            UiScaleMode::Tv,
             &staging_couch_snap,
         );
 
@@ -3900,6 +3902,387 @@ mod tests {
             let path = std::path::Path::new(&out_dir).join("ingame-playing-1280x760.png");
             fn64_render_reference::png_dump::write_png(&path, width, height, &rgba)
                 .expect("write ingame playing PNG");
+        }
+    }
+
+    #[test]
+    fn set_ui_scale_mode_routes_to_video_config() {
+        for mode in fn64_ui::couch::UiScaleMode::ALL {
+            assert_eq!(
+                classify_additive_command(&CouchCommand::SetUiScaleMode(mode)),
+                Some(CommandRoute::VideoConfig)
+            );
+        }
+    }
+
+    /// Headless wgpu verification proof captures for #1410 (3-stop scale +
+    /// narrow/gamepad decoupling + pinned modal footers + Esc rail breathing room).
+    #[test]
+    #[ignore = "requires a host graphics adapter"]
+    fn render_fn64_1410_scale_proof_screenshots() {
+        use fn64_ui::couch::profile_picker::{Accent, BuiltInAvatar, ProfileAvatar, UserProfile};
+        use fn64_ui::couch::{
+            ControllerPreset, CouchHomeSnapshot, GameAudio, HomeSettingsUi, HomeTab,
+            InputGlyphSet, MemberGame, OpenRoomItem, OpenRoomStatus, RoomInfo, RoomMember,
+            RoomPhase, UiScaleMode, VoiceModeChoice, VoicePeerUi, VoiceState,
+        };
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            crate::present::pollster_block_on(instance.request_adapter(&Default::default()))
+                .expect("host graphics adapter");
+        let (device, queue) =
+            crate::present::pollster_block_on(adapter.request_device(&Default::default()))
+                .expect("host graphics device");
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+        let out_dir = std::env::var_os("PROOFS_1410_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("fn64-proofs-1410"));
+        std::fs::create_dir_all(&out_dir).expect("create proofs-1410 dir");
+
+        let players = [UserProfile {
+            id: "default".into(),
+            name: "River".into(),
+            avatar: ProfileAvatar::BuiltIn {
+                icon: BuiltInAvatar::ControllerPort,
+            },
+            accent: Accent::Gold,
+            created_at_epoch_s: 0,
+        }];
+        let folders = ["/roms/n64", "/mnt/retro/classics"];
+        let home_settings = HomeSettingsUi {
+            aspect: GameAspect::FourThree,
+            filter: ViewFilter::Clean,
+            msaa: fn64_ui::MsaaMode::X4,
+            volume_percent: 80,
+            muted: false,
+            mute_on_unfocus: true,
+            latency_preset: LatencyPresetChoice::Low,
+            controller_preset: ControllerPreset::ModernDualStick,
+            deadzone_percent: 15,
+            rumble_enabled: true,
+            default_roms_dir: "/profile/roms",
+            library_folders: &folders,
+            app_version: env!("CARGO_PKG_VERSION"),
+            engine_summary: "Instant Play + Native AOT",
+        };
+
+        let render_home = |file_name: &str,
+                           extent: (u32, u32),
+                           scale_mode: UiScaleMode,
+                           tab: HomeTab,
+                           snap: &CouchHomeSnapshot<'_>| {
+            let (width, height) = extent;
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(file_name),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut ui = CouchUi::new();
+            ui.set_ui_scale_mode(scale_mode);
+            ui.select_home_tab(tab);
+            for _ in 0..4 {
+                let frame = ui.run_home(extent, 1.0, snap);
+                let prepared =
+                    ui.prepare_gpu_frame(&device, &queue, format, frame.full_output, extent);
+                let mut encoder = device.create_command_encoder(&Default::default());
+                ui.encode_gpu_frame(&device, &queue, &mut encoder, &view, &prepared);
+                queue.submit(std::iter::once(encoder.finish()));
+                ui.finish_gpu_frame(prepared);
+            }
+            let rgba = crate::present::read_texture_rgba8(&device, &queue, &tex, width, height)
+                .expect("readback home proof");
+            fn64_render_reference::png_dump::write_png(&out_dir.join(file_name), width, height, &rgba)
+                .expect("write proof png");
+        };
+
+        // 1. Settings across all 3 stops at 1280x720.
+        let settings_snap = CouchHomeSnapshot {
+            profiles: &players,
+            active_player: Some("default"),
+            glyph_set: InputGlyphSet::KeyboardMouse,
+            auto_fetch_art: true,
+            controller: Some("Pro Pad"),
+            automatic_native: Some(true),
+            play_while_building: Some(true),
+            home_settings: Some(home_settings),
+            ..CouchHomeSnapshot::default()
+        };
+        for (name, mode) in [
+            ("settings-1280x720-compact.png", UiScaleMode::Compact),
+            ("settings-1280x720-couch.png", UiScaleMode::Couch),
+            ("settings-1280x720-tv.png", UiScaleMode::Tv),
+        ] {
+            render_home(name, (1280, 720), mode, HomeTab::Settings, &settings_snap);
+        }
+
+        // 2. Room Staging: KB/mouse at Couch 1.25x & TV 1.5x (proves desktop controls stay visible),
+        //    plus Gamepad at TV 1.5x (proves voice mode selector stays interactive).
+        let members = [
+            RoomMember {
+                id: 0,
+                name: "River",
+                seat: Some(1),
+                game: MemberGame::Ready,
+                ping_ms: None,
+                me: true,
+                host: true,
+                chat_muted: false,
+                ready: true,
+                region: None,
+            },
+            RoomMember {
+                id: 1,
+                name: "Maya",
+                seat: Some(2),
+                game: MemberGame::Ready,
+                ping_ms: Some(18),
+                me: false,
+                host: false,
+                chat_muted: false,
+                ready: true,
+                region: Some("US-East"),
+            },
+        ];
+        let peers = [VoicePeerUi {
+            member_id: 1,
+            speaking: true,
+            level_pct: 72,
+            muted: false,
+            volume_pct: 100,
+        }];
+        let room = RoomInfo {
+            code: "K7M9P2",
+            is_host: true,
+            game: Some("Hamlet Kart"),
+            members: &members,
+            phase: RoomPhase::Lobby,
+            voice: Some(VoiceState {
+                mode: VoiceModeChoice::PushToTalk,
+                muted: false,
+                deafened: false,
+                ptt_active: false,
+                local_speaking: false,
+                local_level_pct: 54,
+                input_device: Some("Studio Mic"),
+                input_devices: &["Studio Mic"],
+                status: None,
+                peers: &peers,
+            }),
+            ..RoomInfo::default()
+        };
+        let chat = [ChatLine {
+            author: "Maya",
+            text: "Ready whenever you are!",
+            seat: Some(2),
+            received_at_unix_secs: 41_520,
+        }];
+        let room_kb = CouchHomeSnapshot {
+            profiles: &players,
+            active_player: Some("default"),
+            room: Some(room),
+            chat: &chat,
+            glyph_set: InputGlyphSet::KeyboardMouse,
+            ptt_key_label: Some("V"),
+            ..CouchHomeSnapshot::default()
+        };
+        render_home(
+            "room-kb-1280x720-couch.png",
+            (1280, 720),
+            UiScaleMode::Couch,
+            HomeTab::Multiplayer,
+            &room_kb,
+        );
+        render_home(
+            "room-kb-1280x720-tv.png",
+            (1280, 720),
+            UiScaleMode::Tv,
+            HomeTab::Multiplayer,
+            &room_kb,
+        );
+        let room_pad = CouchHomeSnapshot {
+            glyph_set: InputGlyphSet::StandardAbxy,
+            ..room_kb.clone()
+        };
+        render_home(
+            "room-gamepad-1280x720-tv.png",
+            (1280, 720),
+            UiScaleMode::Tv,
+            HomeTab::Multiplayer,
+            &room_pad,
+        );
+
+        // 3. Join Modal with overflowing Open Rooms list (proves footer stays pinned on-screen).
+        let open_rooms = [
+            OpenRoomItem {
+                code: "AA11BB",
+                game_title: "Hamlet Kart",
+                host_name: "Maya",
+                seated_count: 2,
+                max_seats: 4,
+                ping_ms: Some(18),
+                region: Some("US-East"),
+                library_match: true,
+                status: OpenRoomStatus::Joinable,
+                ..Default::default()
+            },
+            OpenRoomItem {
+                code: "CC22DD",
+                game_title: "Baja Challenge",
+                host_name: "Riku",
+                seated_count: 3,
+                max_seats: 4,
+                ping_ms: Some(32),
+                region: Some("US-West"),
+                library_match: true,
+                status: OpenRoomStatus::Joinable,
+                ..Default::default()
+            },
+            OpenRoomItem {
+                code: "EE33FF",
+                game_title: "Blocks Flash",
+                host_name: "Kenji",
+                seated_count: 1,
+                max_seats: 4,
+                ping_ms: Some(44),
+                region: Some("EU-West"),
+                library_match: false,
+                status: OpenRoomStatus::RomRequired,
+                ..Default::default()
+            },
+            OpenRoomItem {
+                code: "GG44HH",
+                game_title: "Blobby64",
+                host_name: "Sora",
+                seated_count: 2,
+                max_seats: 4,
+                ping_ms: Some(55),
+                region: Some("US-East"),
+                library_match: true,
+                status: OpenRoomStatus::Joinable,
+                ..Default::default()
+            },
+        ];
+        let join_snap = CouchHomeSnapshot {
+            profiles: &players,
+            active_player: Some("default"),
+            join_modal_open: true,
+            open_rooms: &open_rooms,
+            glyph_set: InputGlyphSet::KeyboardMouse,
+            ..CouchHomeSnapshot::default()
+        };
+        render_home(
+            "join-modal-1280x720-couch.png",
+            (1280, 720),
+            UiScaleMode::Couch,
+            HomeTab::Multiplayer,
+            &join_snap,
+        );
+        render_home(
+            "join-modal-1280x720-tv.png",
+            (1280, 720),
+            UiScaleMode::Tv,
+            HomeTab::Multiplayer,
+            &join_snap,
+        );
+
+        // 4. Esc Command Rail Root at 1280x720 Couch 1.25x & TV 1.5x (proves footer breathing room).
+        let rail_snap = GameSnapshot {
+            game_title: Some("Hamlet Kart"),
+            engine: EngineMode::LocalNativeAot,
+            native: NativeStatus::Ready,
+            fps: Some(60.0),
+            glyph_set: InputGlyphSet::StandardAbxy,
+            game_audio: Some(GameAudio {
+                volume_percent: 80,
+                muted: false,
+            }),
+            ..GameSnapshot::default()
+        };
+        for (file_name, mode) in [
+            ("esc-rail-1280x720-couch.png", UiScaleMode::Couch),
+            ("esc-rail-1280x720-tv.png", UiScaleMode::Tv),
+        ] {
+            let (width, height) = (1280u32, 720u32);
+            let mut backdrop = vec![0u8; (width * height * 4) as usize];
+            for y in 0..height {
+                for x in 0..width {
+                    let idx = ((y * width + x) * 4) as usize;
+                    backdrop[idx] = 16 + ((x * 24) / width) as u8;
+                    backdrop[idx + 1] = 22 + ((y * 28) / height) as u8;
+                    backdrop[idx + 2] = 36 + (((x + y) * 20) / (width + height)) as u8;
+                    backdrop[idx + 3] = 255;
+                }
+            }
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(file_name),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut ui = CouchUi::new();
+            ui.set_ui_scale_mode(mode);
+            ui.set_quick_drawer_open(true);
+            std::thread::sleep(Duration::from_millis(160));
+            for _ in 0..4 {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &backdrop,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width * 4),
+                        rows_per_image: Some(height),
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let frame = ui.run_game((width, height), 1.0, &rail_snap);
+                let prepared = ui.prepare_gpu_frame(
+                    &device,
+                    &queue,
+                    format,
+                    frame.full_output,
+                    (width, height),
+                );
+                let mut encoder = device.create_command_encoder(&Default::default());
+                ui.encode_gpu_frame(&device, &queue, &mut encoder, &view, &prepared);
+                queue.submit(std::iter::once(encoder.finish()));
+                ui.finish_gpu_frame(prepared);
+            }
+            let rgba = crate::present::read_texture_rgba8(&device, &queue, &tex, width, height)
+                .expect("readback esc rail proof");
+            fn64_render_reference::png_dump::write_png(&out_dir.join(file_name), width, height, &rgba)
+                .expect("write esc rail proof png");
         }
     }
 }

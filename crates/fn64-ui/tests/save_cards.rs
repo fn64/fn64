@@ -7,8 +7,8 @@ use fn64_ui::couch::{
 use fn64_ui::GamepadNavEvent;
 
 /// Tall enough that the live preview, undo banner, and all four 160x120 slot
-/// cards sit inside the drawer's scroll viewport without clipping.
-const WINDOW: (u32, u32) = (1600, 1200);
+/// cards sit inside the drawer's scroll viewport without clipping at default Couch (1.25x).
+const WINDOW: (u32, u32) = (1600, 1500);
 const THUMB_BYTES: usize = (THUMBNAIL_WIDTH as usize) * (THUMBNAIL_HEIGHT as usize) * 4;
 
 fn thumb(id: u64, rgba: &[u8; THUMB_BYTES]) -> ThumbnailImage<'_> {

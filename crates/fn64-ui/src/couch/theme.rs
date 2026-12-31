@@ -73,37 +73,70 @@ pub(crate) const FORM_TOGGLE_MIN_HEIGHT: f32 = 38.0;
 pub const AMBER: Color32 = BUILDING;
 pub const EMERALD: Color32 = READY;
 
-// ── Desktop (1.0×) vs Couch TV (1.5×) Density Scale ─────────────────────────
+// -- 3-Stop UI Density Scale (Compact 1x / Couch 1.25x / TV 1.5x) -------------
 
-/// Explicit UI density mode: `Desktop` (`1.0×` at monitor viewing distance)
-/// versus `CouchTv` (`1.5×` for 10-foot living-room legibility).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Explicit UI density mode:
+/// - `Compact` (`1.0x`): dense desktop monitor viewing distance.
+/// - `Couch` (`1.25x`, default): balanced desktop/laptop and living-room readability.
+/// - `Tv` (`1.5x`): 10-foot living-room television legibility.
+///
+/// Legacy serialized values (`Desktop` -> `Compact`, `CouchTv` -> `Tv`) are
+/// accepted via serde aliases for backwards-compatible config loading.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum UiScaleMode {
+    #[serde(
+        rename = "compact",
+        alias = "Compact",
+        alias = "desktop",
+        alias = "Desktop",
+        alias = "1x"
+    )]
+    Compact,
     #[default]
-    Desktop,
-    CouchTv,
+    #[serde(rename = "couch", alias = "Couch", alias = "1.25x")]
+    Couch,
+    #[serde(
+        rename = "tv",
+        alias = "Tv",
+        alias = "TV",
+        alias = "couch-tv",
+        alias = "couch_tv",
+        alias = "CouchTv",
+        alias = "couchtv",
+        alias = "1.5x"
+    )]
+    Tv,
 }
 
 impl UiScaleMode {
+    pub const ALL: [Self; 3] = [Self::Compact, Self::Couch, Self::Tv];
+
     pub const fn factor(self) -> f32 {
         match self {
-            Self::Desktop => 1.0,
-            Self::CouchTv => 1.5,
+            Self::Compact => 1.0,
+            Self::Couch => 1.25,
+            Self::Tv => 1.5,
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Desktop => "Desktop 1×",
-            Self::CouchTv => "Couch TV 1.5×",
+            Self::Compact => "Compact (1x)",
+            Self::Couch => "Couch (1.25x)",
+            Self::Tv => "TV (1.5x)",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Compact => Self::Couch,
+            Self::Couch => Self::Tv,
+            Self::Tv => Self::Compact,
         }
     }
 
     pub const fn toggled(self) -> Self {
-        match self {
-            Self::Desktop => Self::CouchTv,
-            Self::CouchTv => Self::Desktop,
-        }
+        self.next()
     }
 }
 
@@ -388,10 +421,16 @@ mod tests {
     }
 
     #[test]
-    fn scale_modes_provide_desktop_1x_and_couch_tv_1_5x() {
-        assert!((UiScaleMode::Desktop.factor() - 1.0).abs() < f32::EPSILON);
-        assert!((UiScaleMode::CouchTv.factor() - 1.5).abs() < f32::EPSILON);
-        assert_eq!(UiScaleMode::Desktop.toggled(), UiScaleMode::CouchTv);
-        assert_eq!(UiScaleMode::CouchTv.toggled(), UiScaleMode::Desktop);
+    fn scale_modes_provide_three_stops_and_couch_default() {
+        assert_eq!(UiScaleMode::default(), UiScaleMode::Couch);
+        assert!((UiScaleMode::Compact.factor() - 1.0).abs() < f32::EPSILON);
+        assert!((UiScaleMode::Couch.factor() - 1.25).abs() < f32::EPSILON);
+        assert!((UiScaleMode::Tv.factor() - 1.5).abs() < f32::EPSILON);
+        assert_eq!(UiScaleMode::Compact.label(), "Compact (1x)");
+        assert_eq!(UiScaleMode::Couch.label(), "Couch (1.25x)");
+        assert_eq!(UiScaleMode::Tv.label(), "TV (1.5x)");
+        assert_eq!(UiScaleMode::Compact.toggled(), UiScaleMode::Couch);
+        assert_eq!(UiScaleMode::Couch.toggled(), UiScaleMode::Tv);
+        assert_eq!(UiScaleMode::Tv.toggled(), UiScaleMode::Compact);
     }
 }

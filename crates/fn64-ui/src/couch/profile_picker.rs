@@ -11,10 +11,12 @@ use super::focus::{
     ZoneLayout, SCROLL_INTO_VIEW_MARGIN_PT,
 };
 use super::theme::{
-    display_font, ui_medium, ui_semibold, ALERT, CANVAS, FOCUS_RING, HAIRLINE, HAIRLINE_STRONG,
-    RAISED, SURFACE_ELEVATED, TEXT, TEXT_MUTED, TEXT_SECONDARY,
+    display_font, ui_medium, ui_semibold, CANVAS, FOCUS_RING, HAIRLINE, HAIRLINE_STRONG, RAISED,
+    SURFACE_ELEVATED, TEXT, TEXT_MUTED, TEXT_SECONDARY,
 };
-use super::widgets::{paint_focus_ring, secondary_button};
+use super::widgets::{
+    destructive_button, form_primary_button, form_secondary_button, paint_focus_ring,
+};
 use crate::GamepadNavEvent;
 
 pub const DEFAULT_PROFILE_ID: &str = "default";
@@ -396,14 +398,7 @@ fn caption(ui: &mut Ui, label: &str) {
 }
 
 fn destructive(ui: &mut Ui, label: &str) -> Response {
-    let response = ui.add(
-        egui::Button::new(RichText::new(label).font(ui_medium(13.5)).color(ALERT))
-            .fill(SURFACE_ELEVATED)
-            .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
-            .corner_radius(9),
-    );
-    paint_focus_ring(ui, &response);
-    response
+    destructive_button(ui, label)
 }
 
 fn player_editor(profile: &UserProfile) -> Editor {
@@ -639,7 +634,7 @@ fn editor(
         );
         let mut zone = row("profiles.delete");
         ui.horizontal(|ui| {
-            if nav.button(&mut zone, secondary_button(ui, "Cancel")) {
+            if nav.button(&mut zone, form_secondary_button(ui, "Cancel")) {
                 change = Some(Change::Back);
             }
             if nav.button(&mut zone, destructive(ui, "Delete permanently")) {
@@ -687,7 +682,7 @@ fn editor(
                         change = Some(Change::ConfirmDelete(player.id.clone()));
                     }
                 }
-                if nav.button(&mut players, secondary_button(ui, "+ Add Player")) {
+                if nav.button(&mut players, form_secondary_button(ui, "+ Add Player")) {
                     change = Some(Change::Edit(Editor {
                         name: format!("Player {}", profiles.len() + 1),
                         ..Default::default()
@@ -742,26 +737,24 @@ fn editor(
     if let Some(action) = choices(ui, nav, draft) {
         change = Some(action);
     }
+    nav.graph.register_zone(close);
+    change
+}
+
+fn editor_footer(ui: &mut Ui, nav: &mut Controls<'_>, draft: &Editor) -> Option<Change> {
+    let mut change = None;
     ui.separator();
     let mut footer = row("profiles.save");
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), 40.),
         egui::Layout::right_to_left(egui::Align::Center),
         |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             let name = draft.name.trim();
             let valid = name.chars().any(|c| !c.is_control() && !c.is_whitespace());
-            let save = ui.add_enabled(
-                valid,
-                egui::Button::new(
-                    RichText::new("Save Profile")
-                        .font(ui_semibold(14.))
-                        .color(CANVAS),
-                )
-                .fill(Accent::Gold.color())
-                .corner_radius(22)
-                .min_size(vec2(125., 40.)),
-            );
-            paint_focus_ring(ui, &save);
+            let save = ui
+                .add_enabled_ui(valid, |ui| form_primary_button(ui, "Save Profile"))
+                .inner;
             if nav.button(&mut footer, save) {
                 change = Some(Change::Emit(match &draft.id {
                     Some(id) => ProfilePickerAction::UpdateProfile {
@@ -777,13 +770,12 @@ fn editor(
                     },
                 }));
             }
-            if nav.button(&mut footer, secondary_button(ui, "Cancel")) {
+            if nav.button(&mut footer, form_secondary_button(ui, "Cancel")) {
                 change = Some(Change::Back);
             }
         },
     );
     nav.graph.register_zone(footer);
-    nav.graph.register_zone(close);
     change
 }
 
@@ -812,29 +804,34 @@ pub fn draw_profile_modal(
         clicked: None,
     };
     let screen = ui.ctx().content_rect();
-    let height = (screen.height() - 72.0).max(90.0);
+    let compact_modal = screen.height() <= 540.0;
+    let margin = if compact_modal { 16i8 } else { 22i8 };
+    let outer_pad = if compact_modal { 48.0 } else { 72.0 };
+    let height = (screen.height() - outer_pad).max(160.0);
     let id = Id::new("profiles.modal");
     let modal = egui::Modal::new(id)
         .area(egui::Modal::default_area(id).fade_in(false))
         .backdrop_color(Color32::from_black_alpha(185))
         .frame(
             egui::Frame::new()
-                .inner_margin(24)
-                .corner_radius(CornerRadius::same(18))
-                .fill(Color32::from_rgb(32, 35, 40))
+                .inner_margin(margin)
+                .corner_radius(CornerRadius::same(14))
+                .fill(SURFACE_ELEVATED)
                 .stroke(Stroke::new(1.0, HAIRLINE_STRONG)),
         )
         .show(ui.ctx(), |ui| {
-            ui.set_width((screen.width() - 72.0).clamp(244.0, 634.0));
+            ui.set_width((screen.width() - outer_pad).clamp(244.0, 634.0));
             ui.set_max_height(height);
-            ui.spacing_mut().item_spacing = vec2(8.0, 12.0);
+            ui.spacing_mut().item_spacing = vec2(8.0, if compact_modal { 10.0 } else { 12.0 });
             ui.spacing_mut().button_padding = vec2(12.0, 8.0);
             let page = state.deleting.is_some();
-            egui::ScrollArea::vertical()
+            let footer_reserve = if page { 0.0 } else { 64.0 };
+            let scroll_max_h = (height - footer_reserve).max(96.0);
+            let mut change = egui::ScrollArea::vertical()
                 .id_salt(("profile.page", page))
-                .max_height(height)
+                .max_height(scroll_max_h)
                 .show(ui, |ui| {
-                    let change = editor(
+                    let body_change = editor(
                         ui,
                         &mut nav,
                         state.editor.as_mut().unwrap(),
@@ -843,28 +840,38 @@ pub fn draw_profile_modal(
                         state.deleting.as_deref(),
                         &texture,
                     );
-                    if let Some((zone, id)) = nav.clicked {
-                        nav.graph.on_pointer_click(zone, id);
-                    }
-                    if !state.focused_once && !page {
-                        let zone = FocusZoneId("profiles.list");
-                        let first = nav
-                            .graph
-                            .zones()
-                            .iter()
-                            .find(|z| z.id() == zone)
-                            .and_then(|z| z.enabled_controls().next())
-                            .map(|c| c.id);
-                        if let Some(id) = first {
-                            state.focused_once = nav.graph.set_active(zone, id);
-                        }
-                    }
-                    nav.graph.ensure_valid_focus();
                     nav.graph
                         .apply_scroll_into_view(ui, SCROLL_INTO_VIEW_MARGIN_PT);
-                    change
+                    body_change
                 })
-                .inner
+                .inner;
+            // Pin Cancel + Save Profile outside ScrollArea so primary actions
+            // never scroll off-screen at 1280x720 in Couch (1.25x) or TV (1.5x).
+            if !page {
+                if let Some(footer_change) =
+                    editor_footer(ui, &mut nav, state.editor.as_ref().unwrap())
+                {
+                    change = Some(footer_change);
+                }
+            }
+            if let Some((zone, id)) = nav.clicked {
+                nav.graph.on_pointer_click(zone, id);
+            }
+            if !state.focused_once && !page {
+                let zone = FocusZoneId("profiles.list");
+                let first = nav
+                    .graph
+                    .zones()
+                    .iter()
+                    .find(|z| z.id() == zone)
+                    .and_then(|z| z.enabled_controls().next())
+                    .map(|c| c.id);
+                if let Some(id) = first {
+                    state.focused_once = nav.graph.set_active(zone, id);
+                }
+            }
+            nav.graph.ensure_valid_focus();
+            change
         });
 
     state.focus.sync_egui_focus(ui.ctx());

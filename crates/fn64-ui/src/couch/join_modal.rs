@@ -27,7 +27,9 @@ use super::theme::{
     HAIRLINE, HAIRLINE_STRONG, RAISED, READY, SURFACE, SURFACE_ELEVATED, TEXT, TEXT_MUTED,
     TEXT_SECONDARY,
 };
-use super::widgets::{paint_focus_ring, primary_button, secondary_button, status_dot};
+use super::widgets::{
+    child_at, form_primary_button, form_secondary_button, hline, paint_focus_ring, status_dot,
+};
 
 const MAX_INVITE_BYTES: usize = 512;
 const WEB_JOIN_PREFIX: &str = "https://fn64.app/join/";
@@ -150,8 +152,14 @@ pub fn draw(
     let mut zone = FocusZone::new(FocusZoneId::JOIN_MODAL);
 
     let screen = ui.ctx().content_rect();
-    let modal_w = (screen.width() - 48.0).clamp(360.0, 620.0);
-    let modal_h = (screen.height() - 48.0).clamp(340.0, 680.0);
+    let modal_w = (screen.width() - 32.0)
+        .min(620.0)
+        .max(320.0)
+        .min(screen.width());
+    let modal_h = (screen.height() - 32.0)
+        .min(680.0)
+        .max(260.0)
+        .min(screen.height());
     let modal_rect = Rect::from_center_size(screen.center(), Vec2::new(modal_w, modal_h));
 
     let default_relay = if snapshot.relay_url.trim().is_empty() {
@@ -168,6 +176,7 @@ pub fn draw(
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
         .interactable(true)
+        .fade_in(false)
         .show(ui.ctx(), |ui| {
             ui.set_min_size(screen.size());
             ui.set_max_size(screen.size());
@@ -222,11 +231,18 @@ pub fn draw(
                 Stroke::new(1.0, HAIRLINE_STRONG),
                 StrokeKind::Inside,
             );
-            let mut content_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(modal_rect.shrink2(Vec2::new(22.0, 18.0)))
-                    .layout(egui::Layout::top_down(egui::Align::Min)),
-            );
+            let inner = modal_rect.shrink2(Vec2::new(22.0, 16.0));
+            let footer_h = 54.0;
+            let split_y = (inner.bottom() - footer_h).max(inner.top());
+            let body_rect = Rect::from_min_max(inner.min, egui::pos2(inner.right(), split_y));
+            let footer_rect =
+                Rect::from_min_max(egui::pos2(inner.left(), split_y), inner.max);
+
+            let mut enter_pressed = false;
+            let mut preview = PreviewResult::Empty;
+            let mut custom_relay_unconfirmed = false;
+
+            let mut content_ui = child_at(ui, body_rect);
             egui::ScrollArea::vertical()
                 .id_salt("fn64-join-modal-scroll")
                 .auto_shrink([false, false])
@@ -265,10 +281,9 @@ pub fn draw(
                     });
 
                     // Input bar + Check button.
-                    let mut enter_pressed = false;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let input_w = (ui.available_width() - 88.0).max(180.0);
+                        let input_w = (ui.available_width() - 96.0).max(180.0);
                         let field = ui.add(
                             egui::TextEdit::singleline(&mut state.input)
                                 .layouter(&mut invite_layout)
@@ -283,7 +298,7 @@ pub fn draw(
                         }
                         let check_enabled = !state.input.trim().is_empty();
                         let check_btn = ui
-                            .add_enabled_ui(check_enabled, |ui| secondary_button(ui, "Check"))
+                            .add_enabled_ui(check_enabled, |ui| form_secondary_button(ui, "Check"))
                             .inner;
                         zone.register_enabled(check_btn.id, check_enabled);
                         if check_btn.clicked() && check_enabled {
@@ -294,7 +309,7 @@ pub fn draw(
                     });
 
                     // Live security-checked parse preview.
-                    let preview = parse_preview(&state.input, default_relay);
+                    preview = parse_preview(&state.input, default_relay);
                     if let PreviewResult::Valid(_) = &preview {
                         let trimmed = state.input.trim();
                         if state.last_preflight_input != trimmed {
@@ -316,7 +331,7 @@ pub fn draw(
                             _ => None,
                         });
 
-                    let custom_relay_unconfirmed = match custom_relay_host.as_deref() {
+                    custom_relay_unconfirmed = match custom_relay_host.as_deref() {
                         Some(host) => state.confirmed_custom_relay.as_deref() != Some(host),
                         None => false,
                     };
@@ -351,53 +366,56 @@ pub fn draw(
                             commands,
                         );
                     }
-
-                    // Footer action row: Cancel | Watch as Spectator | Join Room.
                     ui.add_space(4.0);
-                    let parsed_code = match &preview {
-                        PreviewResult::Valid(p) => Some(p.code.as_str()),
-                        _ => None,
-                    };
-                    let preflight_blocks = snapshot
-                        .invite_preflight
-                        .as_ref()
-                        .is_some_and(|p| p.busy || !p.ready_to_join);
-                    let can_connect =
-                        parsed_code.is_some() && !preflight_blocks && !custom_relay_unconfirmed;
-
-                    ui.horizontal(|ui| {
-                        let cancel_btn = secondary_button(ui, "Cancel");
-                        zone.register(cancel_btn.id);
-                        if cancel_btn.clicked() {
-                            commands.push(CouchCommand::CloseJoinModal);
-                        }
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            paint_glyph_cap(ui, snapshot.glyph_set, UiAction::Select);
-                            let join_btn = ui
-                                .add_enabled_ui(can_connect, |ui| primary_button(ui, "Join Room"))
-                                .inner;
-                            zone.register_enabled(join_btn.id, can_connect);
-
-                            let spectate_btn = ui
-                                .add_enabled_ui(can_connect, |ui| {
-                                    secondary_button(ui, "Watch as Spectator")
-                                })
-                                .inner;
-                            zone.register_enabled(spectate_btn.id, can_connect);
-
-                            if can_connect && (join_btn.clicked() || enter_pressed) {
-                                state.spectator_requested = false;
-                                emit_join_command(snapshot, state, commands);
-                            } else if can_connect && spectate_btn.clicked() {
-                                state.spectator_requested = true;
-                                emit_join_command(snapshot, state, commands);
-                                commands.push(CouchCommand::RequestSeat { seat: None });
-                            }
-                        });
-                    });
                 });
+
+            // Pinned footer outside ScrollArea so primary CTAs never scroll off-screen.
+            let parsed_code = match &preview {
+                PreviewResult::Valid(p) => Some(p.code.as_str()),
+                _ => None,
+            };
+            let preflight_blocks = snapshot
+                .invite_preflight
+                .as_ref()
+                .is_some_and(|p| p.busy || !p.ready_to_join);
+            let can_connect =
+                parsed_code.is_some() && !preflight_blocks && !custom_relay_unconfirmed;
+
+            let mut footer_ui = child_at(ui, footer_rect);
+            footer_ui.spacing_mut().item_spacing.y = 0.0;
+            hline(&footer_ui, modal_rect, footer_rect.top());
+            footer_ui.add_space(10.0);
+            footer_ui.horizontal(|ui| {
+                let cancel_btn = form_secondary_button(ui, "Cancel");
+                zone.register(cancel_btn.id);
+                if cancel_btn.clicked() {
+                    commands.push(CouchCommand::CloseJoinModal);
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let join_btn = ui
+                        .add_enabled_ui(can_connect, |ui| form_primary_button(ui, "Join Room"))
+                        .inner;
+                    zone.register_enabled(join_btn.id, can_connect);
+
+                    let spectate_btn = ui
+                        .add_enabled_ui(can_connect, |ui| {
+                            form_secondary_button(ui, "Watch as Spectator")
+                        })
+                        .inner;
+                    zone.register_enabled(spectate_btn.id, can_connect);
+
+                    if can_connect && (join_btn.clicked() || enter_pressed) {
+                        state.spectator_requested = false;
+                        emit_join_command(snapshot, state, commands);
+                    } else if can_connect && spectate_btn.clicked() {
+                        state.spectator_requested = true;
+                        emit_join_command(snapshot, state, commands);
+                        commands.push(CouchCommand::RequestSeat { seat: None });
+                    }
+                });
+            });
         });
 
     state.focus.register_zone(zone);
@@ -614,12 +632,12 @@ fn draw_preflight_summary(
                             && check.status == PreflightCheckStatus::Fail
                         {
                             ui.horizontal_wrapped(|ui| {
-                                let locate = secondary_button(ui, "Locate Game…");
+                                let locate = form_secondary_button(ui, "Locate Game...");
                                 zone.register(locate.id);
                                 if locate.clicked() {
                                     commands.push(CouchCommand::OpenRomDialog);
                                 }
-                                let folder = secondary_button(ui, "Add Folder…");
+                                let folder = form_secondary_button(ui, "Add Folder...");
                                 zone.register(folder.id);
                                 if folder.clicked() {
                                     commands.push(CouchCommand::AddLibraryFolder);
@@ -1339,13 +1357,13 @@ mod tests {
         )
         .is_some());
         assert!(find_label(&out, "Your game").is_some());
-        assert!(find_label(&out, "Locate Game…").is_some());
+        assert!(find_label(&out, "Locate Game...").is_some());
         assert!(find_label(&out, "Add the matching ROM revision to your Library.").is_some());
         assert!(find_label(&out, "2 / 4 seats / 31 ms / US-East").is_some());
         assert!(find_label(&out, "Starlight Harbor").is_some());
 
-        // Clicking Locate Game… emits OpenRomDialog.
-        let locate_pos = find_label(&out, "Locate Game…").unwrap();
+        // Clicking Locate Game... emits OpenRomDialog.
+        let locate_pos = find_label(&out, "Locate Game...").unwrap();
         let (_, locate_cmds, _) = run_modal(&ctx, &snap, &mut state, click_events(locate_pos));
         assert_eq!(locate_cmds, [CouchCommand::OpenRomDialog]);
 

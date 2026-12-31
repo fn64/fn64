@@ -2098,6 +2098,7 @@ pub enum CouchCommand {
     RefreshVoiceInputDevices,
     SendChat(String),
     SetResolution(InternalResolution),
+    SetUiScaleMode(super::theme::UiScaleMode),
     SetAspect(GameAspect),
     SetFilter(ViewFilter),
     SetMsaa(crate::MsaaMode),

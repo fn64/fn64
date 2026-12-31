@@ -23,22 +23,25 @@ use super::profile_picker::{draw_compact_avatar_chip, UserProfile};
 use super::room::{draw_lobby, RoomStagingState};
 use super::theme::{
     display_font, mono_medium, mono_semibold, ui_medium, ui_regular, ui_semibold, UiScaleMode,
-    ALERT, BUILDING, CANVAS, CTA_BG, CTA_FG, DOCK_BG, FOCUS_RING, HAIRLINE, HAIRLINE_STRONG,
-    HOME_BG, HOME_FOCUS_RING, RAIL_CARD_BG, RAIL_CARD_HOVER, RAISED, READY, SURFACE,
+    ALERT, BUILDING, CTA_BG, CTA_FG, DOCK_BG, HAIRLINE, HAIRLINE_STRONG, HOME_BG,
+    HOME_FOCUS_RING, RAIL_CARD_BG, RAIL_CARD_HOVER, RAISED, READY, SURFACE,
     SURFACE_ELEVATED, TEXT, TEXT_MUTED, TEXT_SECONDARY, TOPBAR_BG,
 };
 use super::widgets::{
-    card_frame, child_at, drop_zone, elevated_card_frame, native_status, paint_focus_ring,
-    primary_button, secondary_button, status_dot, BUILD_NATIVE, STOP_NATIVE,
+    card_frame, child_at, drop_zone, elevated_card_frame, form_segmented, form_toggle_row,
+    native_status, paint_focus_ring, primary_button, secondary_button, status_dot,
+    FormSegmentedOptions, FormToggleOptions, BUILD_NATIVE, STOP_NATIVE,
 };
 
 const TOP_BAR_DESKTOP: f32 = 56.0;
-const TOP_BAR_COMPACT: f32 = 42.0;
+const TOP_BAR_COMPACT: f32 = 46.0;
 const FILTER_ROW_DESKTOP: f32 = 40.0;
-const FILTER_ROW_COMPACT: f32 = 32.0;
+const FILTER_ROW_COMPACT: f32 = 36.0;
 const DOCK_ZONE_DESKTOP: f32 = 112.0;
-const DOCK_ZONE_COMPACT: f32 = 84.0;
+const DOCK_ZONE_COMPACT: f32 = 88.0;
 const COMPACT_WIDTH_THRESHOLD: f32 = 960.0;
+const SETTINGS_TWO_COL_THRESHOLD: f32 = 920.0;
+const LOBBY_WRAP_THRESHOLD: f32 = 720.0;
 const FOCUS_GLIDE_SECS: f32 = 0.14;
 
 const SEARCH_CHAR_LIMIT: usize = 80;
@@ -938,7 +941,7 @@ fn draw_top_bar(
     if right_rect.width() > 36.0 && snapshot.launch.is_none() {
         let mut right_ui = child_at(ui, right_rect);
         right_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let btn_h = if compact { 26.0 } else { 32.0 };
+            let btn_h = 32.0;
             let btn_radius = if compact { 6 } else { 8 };
             ui.spacing_mut().item_spacing.x = if compact { 7.0 } else { 10.0 };
 
@@ -1203,10 +1206,10 @@ fn paint_bumper_hint(ui: &mut Ui, label: &str, compact: bool) {
 }
 
 fn library_filter_pill(ui: &mut Ui, label: &str, active: bool, compact: bool) -> egui::Response {
-    let height = if compact { 23.0 } else { 28.0 };
+    let height = 32.0;
     let pad_x = if compact { 10.0 } else { 13.0 };
-    let radius = if compact { 12 } else { 14 };
-    let font_size = if compact { 11.0 } else { 12.5 };
+    let radius = 14;
+    let font_size = if compact { 11.5 } else { 12.5 };
     let font = if active {
         ui_semibold(font_size)
     } else {
@@ -1246,9 +1249,9 @@ fn library_filter_pill(ui: &mut Ui, label: &str, active: bool, compact: bool) ->
 }
 
 fn draw_sort_button(ui: &mut Ui, sort: LibrarySort, compact: bool) -> egui::Response {
-    let height = if compact { 23.0 } else { 28.0 };
-    let radius = if compact { 6 } else { 7 };
-    let font_size = if compact { 11.0 } else { 12.5 };
+    let height = 32.0;
+    let radius = 7;
+    let font_size = if compact { 11.5 } else { 12.5 };
     let pad_x = if compact { 9.0 } else { 11.0 };
 
     let prefix_color = Color32::from_rgb(0x72, 0x7B, 0x8E);
@@ -1534,7 +1537,7 @@ fn draw_launch_dock(
         );
     }
 
-    let dock_h = if compact { 44.0 } else { 62.0 };
+    let dock_h = if compact { 48.0 } else { 62.0 };
     let dock_w = if compact {
         (rect.width() - pad_x * 2.0).max(280.0)
     } else {
@@ -1567,7 +1570,7 @@ fn draw_launch_dock(
     // Reserve right side for buttons, left side for thumbnail + title + metadata.
     let pad_l = if compact { 8.0 } else { 11.0 };
     let pad_r = if compact { 9.0 } else { 12.0 };
-    let btn_h = if compact { 30.0 } else { 38.0 };
+    let btn_h = if compact { 34.0 } else { 38.0 };
     let btn_radius = if compact { 7 } else { 9 };
     let btn_gap = if compact { 6.0 } else { 8.0 };
 
@@ -1595,7 +1598,7 @@ fn draw_launch_dock(
         }
         actions_left_x = actions_left_x.min(opt_resp.rect.left());
 
-        if !compact {
+        if !snapshot.glyph_set.is_gamepad() {
             let saves_resp = dock_secondary_button(ui, "Saves", btn_h, btn_radius, compact);
             zone.register_with_rect(saves_resp.id, saves_resp.rect);
             if saves_resp.clicked() {
@@ -2434,7 +2437,7 @@ fn draw_settings_tab(
     ui.add_space(if compact { 10.0 } else { 16.0 });
 
     let avail_w = ui.available_width();
-    let two_col = !compact && avail_w >= 860.0;
+    let two_col = avail_w >= SETTINGS_TWO_COL_THRESHOLD;
     let col_gap = 18.0;
     let section_gap = if compact { 10.0 } else { 14.0 };
     let hs = snapshot.home_settings;
@@ -2556,86 +2559,88 @@ fn settings_section(ui: &mut Ui, title: &str, compact: bool, body: impl FnOnce(&
 
 fn settings_segmented<T: Copy + PartialEq>(
     ui: &mut Ui,
+    id_salt: &str,
+    current: T,
+    choices: &[(T, &str)],
+    zone: &mut FocusZone,
+) -> Option<T> {
+    form_segmented(
+        ui,
+        id_salt,
+        current,
+        choices,
+        FormSegmentedOptions::inline().with_height(32.0),
+        Some(zone),
+    )
+}
+
+fn measure_segmented_inline_width<T: Copy + PartialEq>(
+    ui: &Ui,
+    current: T,
+    choices: &[(T, &str)],
+) -> f32 {
+    let gap = 4.0;
+    let pad_x = 11.0;
+    let frame_pad = 4.0;
+    let sum: f32 = choices
+        .iter()
+        .map(|&(value, label)| {
+            let font = if value == current {
+                ui_semibold(12.0)
+            } else {
+                ui_medium(12.0)
+            };
+            let w = ui
+                .painter()
+                .layout_no_wrap(label.to_owned(), font, TEXT)
+                .size()
+                .x;
+            (w + pad_x * 2.0).max(40.0)
+        })
+        .sum();
+    sum + gap * (choices.len().saturating_sub(1) as f32) + frame_pad * 2.0
+}
+
+fn draw_settings_segmented_row<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    label: &str,
     current: T,
     choices: &[(T, &str)],
     compact: bool,
     zone: &mut FocusZone,
 ) -> Option<T> {
-    let mut picked = None;
-    let btn_h = if compact { 24.0 } else { 27.0 };
-    let pad_x = if compact { 8.0 } else { 10.0 };
-    let font_size = if compact { 11.0 } else { 12.0 };
-    let gap = 4.0;
-    let measured: Vec<(T, &str, bool, std::sync::Arc<egui::Galley>, Color32, f32)> = choices
-        .iter()
-        .map(|&(value, label)| {
-            let active = value == current;
-            let fg = if active { CTA_FG } else { TEXT_SECONDARY };
-            let font = if active {
-                ui_semibold(font_size)
-            } else {
-                ui_medium(font_size)
-            };
-            let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
-            let w = galley.size().x + pad_x * 2.0;
-            (value, label, active, galley, fg, w)
+    let label_w = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), ui_medium(12.5), TEXT_SECONDARY)
+        .size()
+        .x;
+    let seg_w = measure_segmented_inline_width(ui, current, choices);
+    let stack = compact || label_w + 12.0 + seg_w > ui.available_width();
+    if stack {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.label(
+                RichText::new(label)
+                    .font(ui_medium(12.0))
+                    .color(TEXT_SECONDARY),
+            );
+            settings_segmented(ui, label, current, choices, zone)
         })
-        .collect();
-    let total_w: f32 = measured.iter().map(|m| m.5).sum::<f32>()
-        + gap * (measured.len().saturating_sub(1) as f32);
-    let draw_row = |ui: &mut Ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(gap, 4.0);
-        for (value, label, active, galley, fg, w) in measured {
-            let (rect, response) =
-                ui.allocate_exact_size(Vec2::new(w, btn_h), Sense::CLICK | Sense::FOCUSABLE);
-            let fill = if active {
-                CTA_BG
-            } else if response.hovered() {
-                RAIL_CARD_HOVER
-            } else {
-                SURFACE_ELEVATED
-            };
-            let stroke = if active {
-                Stroke::new(1.0, CTA_BG)
-            } else if response.hovered() {
-                Stroke::new(1.0, HAIRLINE_STRONG)
-            } else {
-                Stroke::new(1.0, HAIRLINE)
-            };
-            ui.painter()
-                .rect(rect, CornerRadius::same(7), fill, stroke, StrokeKind::Inside);
-            let pos = Align2::CENTER_CENTER.align_size_within_rect(galley.size(), rect);
-            ui.painter().galley(pos.min, galley, fg);
-            paint_focus_ring(ui, &response);
-            if response.gained_focus() {
-                response.scroll_to_me(None);
-            }
-            zone.register_with_rect(response.id, rect);
-            response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label)
-            });
-            let activated = response.clicked()
-                || (response.has_focus()
-                    && ui.input(|i| {
-                        i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)
-                    }));
-            if activated && !active {
-                picked = Some(value);
-            }
-        }
-    };
-    if ui.layout().main_dir() == egui::Direction::RightToLeft {
-        let (group_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, btn_h), Sense::hover());
-        let mut child = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(group_rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        );
-        draw_row(&mut child);
+        .inner
     } else {
-        ui.horizontal_wrapped(draw_row);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(label)
+                    .font(ui_medium(12.5))
+                    .color(TEXT_SECONDARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                settings_segmented(ui, label, current, choices, zone)
+            })
+            .inner
+        })
+        .inner
     }
-    picked
 }
 
 fn settings_toggle_row(
@@ -2643,98 +2648,18 @@ fn settings_toggle_row(
     label: &str,
     subtitle: Option<&str>,
     checked: bool,
-    compact: bool,
+    _compact: bool,
     zone: &mut FocusZone,
 ) -> bool {
-    let row_h = if subtitle.is_some() {
-        if compact { 40.0 } else { 46.0 }
-    } else if compact {
-        30.0
-    } else {
-        34.0
-    };
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), row_h),
-        Sense::CLICK | Sense::FOCUSABLE,
-    );
-    if response.gained_focus() {
-        response.scroll_to_me(None);
-    }
-    zone.register_with_rect(response.id, rect);
-    let bg = if response.hovered() || response.has_focus() {
-        RAIL_CARD_HOVER
-    } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 6)
-    };
-    let stroke = if response.has_focus() {
-        Stroke::new(1.5, FOCUS_RING)
-    } else if response.hovered() {
-        Stroke::new(1.0, HAIRLINE_STRONG)
-    } else {
-        Stroke::new(1.0, HAIRLINE)
-    };
-    ui.painter()
-        .rect(rect, CornerRadius::same(8), bg, stroke, StrokeKind::Inside);
-
-    let text_left = rect.left() + 10.0;
-    if let Some(sub) = subtitle {
-        ui.painter().text(
-            Pos2::new(text_left, rect.top() + if compact { 12.0 } else { 15.0 }),
-            Align2::LEFT_CENTER,
-            label,
-            ui_medium(if compact { 11.5 } else { 12.5 }),
-            TEXT,
-        );
-        ui.painter().text(
-            Pos2::new(text_left, rect.bottom() - if compact { 10.0 } else { 12.0 }),
-            Align2::LEFT_CENTER,
-            sub,
-            ui_regular(if compact { 10.0 } else { 11.0 }),
-            TEXT_MUTED,
-        );
-    } else {
-        ui.painter().text(
-            Pos2::new(text_left, rect.center().y),
-            Align2::LEFT_CENTER,
-            label,
-            ui_medium(if compact { 11.5 } else { 12.5 }),
-            TEXT,
-        );
-    }
-
-    // Crisp vector capsule switch on the right edge.
-    let pill_w = 34.0;
-    let pill_h = 18.0;
-    let pill = Rect::from_center_size(
-        Pos2::new(rect.right() - 10.0 - pill_w * 0.5, rect.center().y),
-        Vec2::new(pill_w, pill_h),
-    );
-    let track_fill = if checked { READY } else { RAISED };
-    let track_stroke = if checked {
-        Stroke::NONE
-    } else {
-        Stroke::new(1.0, HAIRLINE_STRONG)
-    };
-    ui.painter().rect(
-        pill,
-        CornerRadius::same(9),
-        track_fill,
-        track_stroke,
-        StrokeKind::Inside,
-    );
-    let knob_x = if checked {
-        pill.right() - 9.0
-    } else {
-        pill.left() + 9.0
-    };
-    let knob_color = if checked { CANVAS } else { TEXT_SECONDARY };
-    ui.painter()
-        .circle_filled(Pos2::new(knob_x, pill.center().y), 6.0, knob_color);
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, checked, label));
-
-    response.clicked()
-        || (response.has_focus()
-            && ui.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)))
+    form_toggle_row(
+        ui,
+        label,
+        label,
+        checked,
+        FormToggleOptions::default().with_subtitle(subtitle),
+        Some(zone),
+    )
+    .is_some()
 }
 
 fn settings_action_button(
@@ -2743,9 +2668,9 @@ fn settings_action_button(
     compact: bool,
     zone: &mut FocusZone,
 ) -> egui::Response {
-    let height = if compact { 26.0 } else { 30.0 };
+    let height = 32.0;
     let pad_x = if compact { 10.0 } else { 12.0 };
-    let font_size = if compact { 11.0 } else { 12.0 };
+    let font_size = if compact { 11.5 } else { 12.0 };
     let fg = Color32::from_rgb(0xDF, 0xE4, 0xEE);
     let galley = ui
         .painter()
@@ -2783,28 +2708,6 @@ fn settings_action_button(
     response
 }
 
-fn draw_settings_labeled_control(
-    ui: &mut Ui,
-    label: &str,
-    compact: bool,
-    control: impl FnOnce(&mut Ui),
-) {
-    if compact {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ui.label(RichText::new(label).font(ui_medium(11.5)).color(TEXT_SECONDARY));
-            control(ui);
-        });
-    } else {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(label).font(ui_medium(12.5)).color(TEXT_SECONDARY));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                control(ui);
-            });
-        });
-    }
-}
-
 fn draw_settings_display_section(
     ui: &mut Ui,
     hs: Option<HomeSettingsUi<'_>>,
@@ -2814,21 +2717,22 @@ fn draw_settings_display_section(
     commands: &mut Vec<CouchCommand>,
 ) {
     settings_section(ui, "DISPLAY DEFAULTS", compact, |ui| {
-        draw_settings_labeled_control(ui, "Interface Scale", compact, |ui| {
-            if let Some(picked) = settings_segmented(
-                ui,
-                *scale_mode,
-                &[
-                    (UiScaleMode::Desktop, "Desktop 1x"),
-                    (UiScaleMode::CouchTv, "Couch TV 1.5x"),
-                ],
-                compact,
-                zone,
-            ) {
-                *scale_mode = picked;
-                ui.ctx().request_repaint();
-            }
-        });
+        if let Some(picked) = draw_settings_segmented_row(
+            ui,
+            "Interface Scale",
+            *scale_mode,
+            &[
+                (UiScaleMode::Compact, UiScaleMode::Compact.label()),
+                (UiScaleMode::Couch, UiScaleMode::Couch.label()),
+                (UiScaleMode::Tv, UiScaleMode::Tv.label()),
+            ],
+            compact,
+            zone,
+        ) {
+            *scale_mode = picked;
+            commands.push(CouchCommand::SetUiScaleMode(picked));
+            ui.ctx().request_repaint();
+        }
 
         let Some(settings) = hs else {
             return;
@@ -2839,36 +2743,34 @@ fn draw_settings_display_section(
             GameAspect::Ultra21x9 => GameAspect::Ultra21x9,
             GameAspect::FourThree | GameAspect::Fill => GameAspect::FourThree,
         };
-        draw_settings_labeled_control(ui, "Aspect Ratio", compact, |ui| {
-            if let Some(picked) = settings_segmented(
-                ui,
-                aspect_current,
-                &[
-                    (GameAspect::FourThree, "4:3"),
-                    (GameAspect::Wide16x9, "16:9"),
-                    (GameAspect::Ultra21x9, "21:9"),
-                ],
-                compact,
-                zone,
-            ) {
-                commands.push(CouchCommand::SetAspect(picked));
-            }
-        });
+        if let Some(picked) = draw_settings_segmented_row(
+            ui,
+            "Aspect Ratio",
+            aspect_current,
+            &[
+                (GameAspect::FourThree, "4:3"),
+                (GameAspect::Wide16x9, "16:9"),
+                (GameAspect::Ultra21x9, "21:9"),
+            ],
+            compact,
+            zone,
+        ) {
+            commands.push(CouchCommand::SetAspect(picked));
+        }
 
-        draw_settings_labeled_control(ui, "Anti-Aliasing", compact, |ui| {
-            if let Some(picked) = settings_segmented(
-                ui,
-                settings.msaa,
-                &[
-                    (crate::MsaaMode::Off, "Off"),
-                    (crate::MsaaMode::X4, "4x MSAA"),
-                ],
-                compact,
-                zone,
-            ) {
-                commands.push(CouchCommand::SetMsaa(picked));
-            }
-        });
+        if let Some(picked) = draw_settings_segmented_row(
+            ui,
+            "Anti-Aliasing",
+            settings.msaa,
+            &[
+                (crate::MsaaMode::Off, "Off"),
+                (crate::MsaaMode::X4, "4x MSAA"),
+            ],
+            compact,
+            zone,
+        ) {
+            commands.push(CouchCommand::SetMsaa(picked));
+        }
 
         let filter_current = match settings.filter {
             ViewFilter::Clean => ViewFilter::Clean,
@@ -2877,21 +2779,20 @@ fn draw_settings_display_section(
                 ViewFilter::CrtScanlines
             }
         };
-        draw_settings_labeled_control(ui, "Display Filter", compact, |ui| {
-            if let Some(picked) = settings_segmented(
-                ui,
-                filter_current,
-                &[
-                    (ViewFilter::Clean, "Clean"),
-                    (ViewFilter::CrtScanlines, "CRT"),
-                    (ViewFilter::N64Blur, "N64 Blur"),
-                ],
-                compact,
-                zone,
-            ) {
-                commands.push(CouchCommand::SetFilter(picked));
-            }
-        });
+        if let Some(picked) = draw_settings_segmented_row(
+            ui,
+            "Display Filter",
+            filter_current,
+            &[
+                (ViewFilter::Clean, "Clean"),
+                (ViewFilter::CrtScanlines, "CRT"),
+                (ViewFilter::N64Blur, "N64 Blur"),
+            ],
+            compact,
+            zone,
+        ) {
+            commands.push(CouchCommand::SetFilter(picked));
+        }
     });
 }
 
@@ -2949,20 +2850,19 @@ fn draw_settings_audio_section(
             }));
         }
 
-        draw_settings_labeled_control(ui, "Latency Preset", compact, |ui| {
-            if let Some(picked) = settings_segmented(
-                ui,
-                settings.latency_preset,
-                &[
-                    (LatencyPresetChoice::Safe, "Safe (80 ms)"),
-                    (LatencyPresetChoice::Low, "Low (40 ms)"),
-                ],
-                compact,
-                zone,
-            ) {
-                commands.push(CouchCommand::SetLatencyPreset(picked));
-            }
-        });
+        if let Some(picked) = draw_settings_segmented_row(
+            ui,
+            "Latency Preset",
+            settings.latency_preset,
+            &[
+                (LatencyPresetChoice::Safe, "Safe (80 ms)"),
+                (LatencyPresetChoice::Low, "Low (40 ms)"),
+            ],
+            compact,
+            zone,
+        ) {
+            commands.push(CouchCommand::SetLatencyPreset(picked));
+        }
 
         if settings_toggle_row(
             ui,
@@ -3003,21 +2903,20 @@ fn draw_settings_controllers_section(
             );
         });
 
-        draw_settings_labeled_control(ui, "Layout Preset", compact, |ui| {
-            if let Some(picked) = settings_segmented(
-                ui,
-                settings.controller_preset,
-                &[
-                    (ControllerPreset::ModernDualStick, "Modern"),
-                    (ControllerPreset::ClassicSixButton, "Classic 6-Btn"),
-                    (ControllerPreset::Keyboard, "Keyboard"),
-                ],
-                compact,
-                zone,
-            ) {
-                commands.push(CouchCommand::SelectControllerPreset(picked));
-            }
-        });
+        if let Some(picked) = draw_settings_segmented_row(
+            ui,
+            "Layout Preset",
+            settings.controller_preset,
+            &[
+                (ControllerPreset::ModernDualStick, "Modern"),
+                (ControllerPreset::ClassicSixButton, "Classic 6-Btn"),
+                (ControllerPreset::Keyboard, "Keyboard"),
+            ],
+            compact,
+            zone,
+        ) {
+            commands.push(CouchCommand::SelectControllerPreset(picked));
+        }
 
         let deadzone_bucket = if settings.deadzone_percent <= 12 {
             10u8
@@ -3026,17 +2925,16 @@ fn draw_settings_controllers_section(
         } else {
             20u8
         };
-        draw_settings_labeled_control(ui, "Stick Deadzone", compact, |ui| {
-            if let Some(picked) = settings_segmented(
-                ui,
-                deadzone_bucket,
-                &[(10u8, "10%"), (15u8, "15%"), (20u8, "20%")],
-                compact,
-                zone,
-            ) {
-                commands.push(CouchCommand::SetStickDeadzonePercent(picked));
-            }
-        });
+        if let Some(picked) = draw_settings_segmented_row(
+            ui,
+            "Stick Deadzone",
+            deadzone_bucket,
+            &[(10u8, "10%"), (15u8, "15%"), (20u8, "20%")],
+            compact,
+            zone,
+        ) {
+            commands.push(CouchCommand::SetStickDeadzonePercent(picked));
+        }
 
         if settings_toggle_row(
             ui,
@@ -3124,7 +3022,7 @@ fn draw_settings_library_section(
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    let remove = settings_action_button(ui, "Remove", true, zone);
+                                    let remove = settings_action_button(ui, "Remove", compact, zone);
                                     if remove.clicked() {
                                         commands.push(CouchCommand::RemoveLibraryFolder(
                                             PathBuf::from(folder),
@@ -3940,90 +3838,130 @@ fn draw_multiplayer(
     }
 
     // 1. Top Action Row: Filter pills left | Inline code/invite bar + prominent Create Room right.
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        for filter in OnlineLobbyFilter::ALL {
-            let active = state.lobby_filter == filter;
-            let pill = library_filter_pill(ui, filter.label(), active, compact);
-            mp_zone.register(pill.id);
-            if pill.clicked() {
-                state.lobby_filter = filter;
-                state.lobby_selected = 0;
-            }
+    // Below 720 pt logical width, wrap gracefully onto two rows so nothing clips off the right edge.
+    let wrap_lobby_bar = ui.available_width() < LOBBY_WRAP_THRESHOLD;
+    let create_h = if compact { 34.0 } else { 36.0 };
+
+    let mut draw_inline_join_bar = |ui: &mut Ui, field_w: f32, mp_zone: &mut FocusZone| {
+        let code_trimmed = state.join_code.trim().to_owned();
+        let can_join = !code_trimmed.is_empty();
+        let mut submit_inline = false;
+        egui::Frame::new()
+            .fill(Color32::from_rgb(0x11, 0x15, 0x1E))
+            .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(egui::Margin::symmetric(5, 3))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let join_btn = ui.add_enabled(
+                        can_join,
+                        egui::Button::new(
+                            RichText::new("Join")
+                                .font(ui_medium(if compact { 11.5 } else { 12.5 }))
+                                .color(if can_join { TEXT } else { TEXT_MUTED }),
+                        )
+                        .fill(Color32::from_rgb(0x1A, 0x20, 0x2C))
+                        .stroke(Stroke::new(1.0, HAIRLINE))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(52.0, 30.0)),
+                    );
+                    paint_focus_ring(ui, &join_btn);
+                    mp_zone.register_enabled(join_btn.id, can_join);
+                    if join_btn.clicked() {
+                        submit_inline = true;
+                    }
+
+                    let field = ui.add(
+                        egui::TextEdit::singleline(&mut state.join_code)
+                            .layouter(&mut invite_layout)
+                            .hint_text("Enter code or paste invite link...")
+                            .frame(egui::Frame::NONE)
+                            .margin(egui::Margin::symmetric(8, 5))
+                            .desired_width(field_w)
+                            .char_limit(JOIN_CHAR_LIMIT),
+                    );
+                    mp_zone.register_text_edit(field.id, true);
+                    if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit_inline = true;
+                    }
+                });
+            });
+        if submit_inline && !code_trimmed.is_empty() {
+            commands.push(CouchCommand::JoinRoom { code: code_trimmed });
         }
+    };
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-
-            let create_h = if compact { 30.0 } else { 36.0 };
+    if wrap_lobby_bar {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            for filter in OnlineLobbyFilter::ALL {
+                let active = state.lobby_filter == filter;
+                let pill = library_filter_pill(ui, filter.label(), active, compact);
+                mp_zone.register(pill.id);
+                if pill.clicked() {
+                    state.lobby_filter = filter;
+                    state.lobby_selected = 0;
+                }
+            }
             let create_btn = ui.add(
                 egui::Button::new(
                     RichText::new("+  Create Room")
-                        .font(ui_semibold(if compact { 12.0 } else { 13.0 }))
+                        .font(ui_semibold(12.5))
                         .color(CTA_FG),
                 )
                 .fill(CTA_BG)
                 .stroke(Stroke::NONE)
                 .corner_radius(CornerRadius::same(9))
-                .min_size(Vec2::new(if compact { 112.0 } else { 132.0 }, create_h)),
+                .min_size(Vec2::new(118.0, create_h)),
             );
             paint_focus_ring(ui, &create_btn);
             mp_zone.register(create_btn.id);
             if create_btn.clicked() {
                 state.create_room_open = !state.create_room_open;
             }
-
-            // Inline invite code/link input + Join button inside one sleek container.
-            let code_trimmed = state.join_code.trim().to_owned();
-            let can_join = !code_trimmed.is_empty();
-            let mut submit_inline = false;
-            egui::Frame::new()
-                .fill(Color32::from_rgb(0x11, 0x15, 0x1E))
-                .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
-                .corner_radius(CornerRadius::same(9))
-                .inner_margin(egui::Margin::symmetric(5, 3))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let join_btn = ui.add_enabled(
-                            can_join,
-                            egui::Button::new(
-                                RichText::new("Join")
-                                    .font(ui_medium(if compact { 11.5 } else { 12.5 }))
-                                    .color(if can_join { TEXT } else { TEXT_MUTED }),
-                            )
-                            .fill(Color32::from_rgb(0x1A, 0x20, 0x2C))
-                            .stroke(Stroke::new(1.0, HAIRLINE))
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(Vec2::new(50.0, create_h - 8.0)),
-                        );
-                        paint_focus_ring(ui, &join_btn);
-                        mp_zone.register_enabled(join_btn.id, can_join);
-                        if join_btn.clicked() {
-                            submit_inline = true;
-                        }
-
-                        let field_w = if compact { 170.0 } else { 244.0 };
-                        let field = ui.add(
-                            egui::TextEdit::singleline(&mut state.join_code)
-                                .layouter(&mut invite_layout)
-                                .hint_text("Enter code or paste invite link...")
-                                .frame(egui::Frame::NONE)
-                                .margin(egui::Margin::symmetric(8, 5))
-                                .desired_width(field_w)
-                                .char_limit(JOIN_CHAR_LIMIT),
-                        );
-                        mp_zone.register_text_edit(field.id, true);
-                        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            submit_inline = true;
-                        }
-                    });
-                });
-            if submit_inline && !code_trimmed.is_empty() {
-                commands.push(CouchCommand::JoinRoom { code: code_trimmed });
-            }
         });
-    });
+        ui.add_space(6.0);
+        let field_w = (ui.available_width() - 80.0).max(160.0);
+        draw_inline_join_bar(ui, field_w, &mut mp_zone);
+    } else {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            for filter in OnlineLobbyFilter::ALL {
+                let active = state.lobby_filter == filter;
+                let pill = library_filter_pill(ui, filter.label(), active, compact);
+                mp_zone.register(pill.id);
+                if pill.clicked() {
+                    state.lobby_filter = filter;
+                    state.lobby_selected = 0;
+                }
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+
+                let create_btn = ui.add(
+                    egui::Button::new(
+                        RichText::new("+  Create Room")
+                            .font(ui_semibold(if compact { 12.5 } else { 13.0 }))
+                            .color(CTA_FG),
+                    )
+                    .fill(CTA_BG)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(9))
+                    .min_size(Vec2::new(if compact { 118.0 } else { 132.0 }, create_h)),
+                );
+                paint_focus_ring(ui, &create_btn);
+                mp_zone.register(create_btn.id);
+                if create_btn.clicked() {
+                    state.create_room_open = !state.create_room_open;
+                }
+
+                let field_w = if compact { 160.0 } else { 244.0 };
+                draw_inline_join_bar(ui, field_w, &mut mp_zone);
+            });
+        });
+    }
 
     // Optional inline Create Room panel (toggled by + Create Room or C hotkey).
     if state.create_room_open {
@@ -4082,7 +4020,7 @@ fn draw_multiplayer(
                 .fill(RAIL_CARD_BG)
                 .stroke(Stroke::new(1.0, HAIRLINE))
                 .corner_radius(CornerRadius::same(7))
-                .min_size(Vec2::new(66.0, 26.0)),
+                .min_size(Vec2::new(66.0, 32.0)),
             );
             paint_focus_ring(ui, &refresh);
             mp_zone.register(refresh.id);
@@ -4782,7 +4720,7 @@ mod tests {
             .entry(egui::ViewportId::ROOT)
             .or_default()
             .native_pixels_per_point = Some(1.0);
-        let mut scale_mode = UiScaleMode::Desktop;
+        let mut scale_mode = UiScaleMode::Compact;
         let mut commands = Vec::new();
         let mut out = ctx.run_ui(raw, |ui| {
             let _ = draw_home(

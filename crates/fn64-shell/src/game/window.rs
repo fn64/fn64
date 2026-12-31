@@ -2627,6 +2627,10 @@ impl WindowApp {
                     _ => self.couch_note("Higher resolution needs the wgpu renderer."),
                 }
             }
+            CouchCommand::SetUiScaleMode(mode) => {
+                self.video.ui_scale = mode;
+                self.video.save();
+            }
             CouchCommand::SetAspect(aspect) => {
                 if self.netplay_active {
                     self.couch_note("Locked during online matches");

@@ -150,7 +150,7 @@ impl CouchUi {
         Self {
             painter,
             view: View::Home,
-            scale_mode: UiScaleMode::Desktop,
+            scale_mode: UiScaleMode::default(),
             home: HomeState::default(),
             ftue_view: FtueViewState::default(),
             drawer: DrawerState::default(),
@@ -2495,12 +2495,18 @@ mod dual_input_nav_tests {
         );
 
         // Compute centered modal card bounds matching join_modal::draw.
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(VP.0 as f32, VP.1 as f32));
+        let screen = ui.context().content_rect();
         let modal_rect = Rect::from_center_size(
             screen.center(),
             Vec2::new(
-                (screen.width() - 48.0).clamp(360.0, 620.0),
-                (screen.height() - 48.0).clamp(340.0, 680.0),
+                (screen.width() - 32.0)
+                    .min(620.0)
+                    .max(320.0)
+                    .min(screen.width()),
+                (screen.height() - 32.0)
+                    .min(680.0)
+                    .max(260.0)
+                    .min(screen.height()),
             ),
         );
 
@@ -2553,8 +2559,9 @@ mod dual_input_nav_tests {
 
         assert!(!ui.drawer_open());
         let quick_rect = ui.last_quick_rect.expect("Command Rail rect cached");
-        assert_eq!(quick_rect.left(), 1280.0);
-        assert_eq!(quick_rect.right(), 1600.0);
+        // Default Couch (1.25x) scale on 1600x900 yields 1280x720 logical.
+        assert_eq!(quick_rect.left(), 960.0);
+        assert_eq!(quick_rect.right(), 1280.0);
         assert_eq!(quick_rect.width(), 320.0);
         assert!(
             !ui.focus_graph().zones().is_empty(),

@@ -1921,6 +1921,11 @@ impl RomDropApp {
                     }
                 }
             }
+            CouchCommand::SetUiScaleMode(mode) => {
+                self.couch.set_ui_scale_mode(mode);
+                self.video_config.ui_scale = mode;
+                self.video_config.save();
+            }
             CouchCommand::SetAspect(aspect) => {
                 use crate::video_config::WidescreenMode;
                 match aspect {
@@ -4542,6 +4547,7 @@ pub fn run(
     let mut gamepads = Gamepads::new();
     let pad_preview_config = InputConfig::load_in(paths.config_dir());
     let video_config = crate::video_config::VideoConfig::load_in(paths.config_dir(), None);
+    couch.set_ui_scale_mode(video_config.ui_scale);
     let audio_config = crate::audio_config::AudioConfig::load_in(paths.config_dir());
     gamepads.sticks.start(&pad_preview_config, true);
     let mut input_device = crate::game::ActiveInputDeviceTracker::default();

@@ -647,7 +647,7 @@ pub(super) fn draw_rail_voice_strip(
             let avail = ui.available_width();
             let gap = 5.0;
             let btn_w = ((avail - gap * 3.0) / 4.0).floor().max(48.0);
-            let btn_h = if compact { 24.0 } else { 28.0 };
+            let btn_h = 32.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 let items = [
@@ -895,33 +895,41 @@ pub(super) fn draw_lobby(
     }
 
     let avail_w = ui.available_width();
-    let compact = avail_w < 900.0;
+    let narrow = avail_w < 820.0;
+    let stack_cols = avail_w < 644.0;
+    let gamepad = glyph_set.is_gamepad();
 
     if let Some(notice) = room.notice {
         notice_card(ui, notice);
-        ui.add_space(if compact { 6.0 } else { 10.0 });
+        ui.add_space(if narrow { 6.0 } else { 10.0 });
     }
 
-    // 1. Single-row Staging Header: Cover + Title + ONE E2EE lock pill | Code + Copy Link + Leave.
+    // 1. Staging Header: Cover + Title + ONE E2EE lock pill | Code + Copy Link + Leave.
     draw_staging_header(
         ui,
         room,
         cover_cache,
-        compact,
-        glyph_set,
+        narrow,
+        gamepad,
         &mut zone,
         commands,
     );
-    ui.add_space(if compact { 10.0 } else { 16.0 });
+    ui.add_space(if narrow { 8.0 } else { 16.0 });
 
-    // 2. Main 2-column split (Left ~56% Ports + Start Match, Right ~44% Chat + Voice).
-    let split_gap = if compact { 14.0 } else { 20.0 };
-    let right_w = if compact {
-        ((avail_w - split_gap) * 0.44).floor().clamp(310.0, 420.0)
+    // 2. Main 2-column split (Left ~56% Ports + Start Match, Right ~44% Chat + Voice),
+    // stacking vertically below 644 pt so narrow viewports never clip horizontally.
+    let split_gap = if narrow { 14.0 } else { 20.0 };
+    let (left_w, right_w) = if stack_cols {
+        (avail_w, avail_w)
     } else {
-        ((avail_w - split_gap) * 0.42).floor().clamp(390.0, 520.0)
+        let right = if narrow {
+            ((avail_w - split_gap) * 0.44).floor().clamp(300.0, 420.0)
+        } else {
+            ((avail_w - split_gap) * 0.42).floor().clamp(390.0, 520.0)
+        };
+        let left = (avail_w - right - split_gap).max(300.0);
+        (left, right)
     };
-    let left_w = (avail_w - right_w - split_gap).max(320.0);
 
     let seated_count = room.members.iter().filter(|m| m.seat.is_some()).count();
     let ready_count = room
@@ -934,116 +942,144 @@ pub(super) fn draw_lobby(
         .map(|l| l.ping_ms)
         .or_else(|| room.members.iter().filter_map(|m| m.ping_ms).max());
 
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = split_gap;
+    let mut draw_left_column = |ui: &mut Ui,
+                                staging: &mut RoomStagingState,
+                                zone: &mut FocusZone,
+                                commands: &mut Vec<CouchCommand>| {
+        ui.set_width(left_w);
+        ui.spacing_mut().item_spacing.y = 0.0;
 
-        // Left Column: Controller Ports + Launch Controls
-        ui.vertical(|ui| {
-            ui.set_width(left_w);
-            ui.spacing_mut().item_spacing.y = 0.0;
-
-            if !compact {
-                ui.horizontal(|ui| {
+        if !narrow {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Controller Ports")
+                        .font(ui_semibold(13.0))
+                        .color(TEXT_SECONDARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let delay_text = if let Some(link) = room.link {
+                        let frames = ((f64::from(link.delay_ms) * 60.0 / 1000.0).round() as u8)
+                            .max(1);
+                        format!("Input delay {frames} frames ({} ms)", link.delay_ms)
+                    } else if let Some(ping) = max_peer_ping {
+                        let (frames, ms) = estimated_delay_frames(ping);
+                        format!("Est. input delay {frames} frames ({ms} ms)")
+                    } else {
+                        format!("{ready_count}/{seated_count} ready")
+                    };
                     ui.label(
-                        RichText::new("Controller Ports")
-                            .font(ui_semibold(13.0))
-                            .color(TEXT_SECONDARY),
+                        RichText::new(delay_text)
+                            .font(mono_medium(11.5))
+                            .color(TEXT_MUTED),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let delay_text = if let Some(link) = room.link {
-                            let frames = ((f64::from(link.delay_ms) * 60.0 / 1000.0).round() as u8)
-                                .max(1);
-                            format!("Input delay {frames} frames ({} ms)", link.delay_ms)
-                        } else if let Some(ping) = max_peer_ping {
-                            let (frames, ms) = estimated_delay_frames(ping);
-                            format!("Est. input delay {frames} frames ({ms} ms)")
-                        } else {
-                            format!("{ready_count}/{seated_count} ready")
-                        };
-                        ui.label(
-                            RichText::new(delay_text)
-                                .font(mono_medium(11.5))
-                                .color(TEXT_MUTED),
-                        );
-                    });
                 });
-                ui.add_space(10.0);
+            });
+            ui.add_space(10.0);
+        }
+
+        let card_gap = if narrow { 7.0 } else { 10.0 };
+        for port in 1u8..=4 {
+            match room.members.iter().find(|m| m.seat == Some(port)) {
+                Some(member) => draw_staged_seat_card(
+                    ui,
+                    left_w,
+                    port,
+                    room,
+                    member,
+                    staging,
+                    narrow,
+                    gamepad,
+                    zone,
+                    commands,
+                ),
+                None => draw_staged_open_seat_card(
+                    ui,
+                    left_w,
+                    port,
+                    seated_count,
+                    room,
+                    narrow,
+                    gamepad,
+                    zone,
+                    commands,
+                ),
             }
-
-            let card_gap = if compact { 7.0 } else { 10.0 };
-            for port in 1u8..=4 {
-                match room.members.iter().find(|m| m.seat == Some(port)) {
-                    Some(member) => draw_staged_seat_card(
-                        ui,
-                        left_w,
-                        port,
-                        room,
-                        member,
-                        staging,
-                        compact,
-                        glyph_set,
-                        &mut zone,
-                        commands,
-                    ),
-                    None => draw_staged_open_seat_card(
-                        ui,
-                        left_w,
-                        port,
-                        seated_count,
-                        room,
-                        compact,
-                        &mut zone,
-                        commands,
-                    ),
-                }
-                if port < 4 {
-                    ui.add_space(card_gap);
-                }
+            if port < 4 {
+                ui.add_space(card_gap);
             }
+        }
 
-            // Compact spectators list when any unseated watchers are present.
-            let spectators: Vec<&RoomMember<'_>> =
-                room.members.iter().filter(|m| m.seat.is_none()).collect();
-            if !spectators.is_empty() {
-                ui.add_space(8.0);
-                draw_spectators_strip(ui, room, &spectators, &mut zone, commands);
-            }
+        // Compact spectators list when any unseated watchers are present.
+        let spectators: Vec<&RoomMember<'_>> =
+            room.members.iter().filter(|m| m.seat.is_none()).collect();
+        if !spectators.is_empty() {
+            ui.add_space(8.0);
+            draw_spectators_strip(ui, room, &spectators, zone, commands);
+        }
 
-            ui.add_space(if compact { 10.0 } else { 18.0 });
-            draw_staging_left_footer(
-                ui,
-                room,
-                seated_count,
-                ready_count,
-                compact,
-                glyph_set,
-                &mut zone,
-                commands,
-                &mut outcome.switch_to_library,
-            );
-        });
+        ui.add_space(if narrow { 10.0 } else { 18.0 });
+        draw_staging_left_footer(
+            ui,
+            left_w,
+            room,
+            seated_count,
+            ready_count,
+            narrow,
+            gamepad,
+            zone,
+            commands,
+            &mut outcome.switch_to_library,
+        );
+    };
 
-        // Right Column: Room Chat + Quick Chat + Voice Strip
+    if stack_cols {
         ui.vertical(|ui| {
-            ui.set_width(right_w);
-            outcome.ptt_held = draw_staging_chat_and_voice_card(
-                ui,
-                right_w,
-                room,
-                chat,
-                chat_input,
-                staging,
-                compact,
-                glyph_set,
-                ptt_key_label,
-                &mut zone,
-                commands,
-            );
+            draw_left_column(ui, staging, &mut zone, commands);
+            ui.add_space(split_gap);
+            ui.vertical(|ui| {
+                ui.set_width(right_w);
+                outcome.ptt_held = draw_staging_chat_and_voice_card(
+                    ui,
+                    right_w,
+                    room,
+                    chat,
+                    chat_input,
+                    staging,
+                    narrow,
+                    gamepad,
+                    ptt_key_label,
+                    &mut zone,
+                    commands,
+                );
+            });
         });
-    });
+    } else {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = split_gap;
+            ui.vertical(|ui| {
+                draw_left_column(ui, staging, &mut zone, commands);
+            });
+            ui.vertical(|ui| {
+                ui.set_width(right_w);
+                outcome.ptt_held = draw_staging_chat_and_voice_card(
+                    ui,
+                    right_w,
+                    room,
+                    chat,
+                    chat_input,
+                    staging,
+                    narrow,
+                    gamepad,
+                    ptt_key_label,
+                    &mut zone,
+                    commands,
+                );
+            });
+        });
+    }
 
-    if compact {
-        ui.add_space(10.0);
+    if gamepad {
+        ui.add_space(8.0);
         draw_couch_staging_footer_hints(ui, room, glyph_set, ptt_key_label);
     }
 
@@ -1116,18 +1152,92 @@ fn draw_staging_header(
     ui: &mut Ui,
     room: &RoomInfo<'_>,
     cover_cache: &mut CoverTextureCache,
-    compact: bool,
-    glyph_set: InputGlyphSet,
+    narrow: bool,
+    gamepad: bool,
     zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
 ) {
-    let header_h = if compact { 36.0 } else { 44.0 };
+    let header_h = if narrow { 36.0 } else { 44.0 };
+    let stack_header = ui.available_width() < 600.0;
+    let mut draw_right_cluster = |ui: &mut Ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if !gamepad {
+            let leave = ui.add(
+                egui::Button::new(
+                    RichText::new("Leave")
+                        .font(ui_medium(12.5))
+                        .color(TEXT_SECONDARY),
+                )
+                .fill(RAIL_CARD_BG)
+                .stroke(Stroke::new(1.0, HAIRLINE))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(66.0, 34.0)),
+            );
+            paint_focus_ring(ui, &leave);
+            zone.register(leave.id);
+            if leave.clicked() {
+                commands.push(CouchCommand::LeaveRoom);
+            }
+        }
+
+        let copy_label = if gamepad {
+            "Y  Copy Link"
+        } else {
+            "Copy Invite Link"
+        };
+        let copy_btn = ui
+            .add(
+                egui::Button::new(
+                    RichText::new(copy_label)
+                        .font(ui_medium(if narrow { 11.5 } else { 12.5 }))
+                        .color(TEXT),
+                )
+                .fill(Color32::from_rgb(0x18, 0x1D, 0x28))
+                .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(
+                    if narrow { 108.0 } else { 128.0 },
+                    34.0,
+                )),
+            )
+            .on_hover_text("Copy invite link to clipboard");
+        paint_focus_ring(ui, &copy_btn);
+        zone.register(copy_btn.id);
+        if copy_btn.clicked() {
+            commands.push(CouchCommand::CopyRoomLink);
+        }
+
+        // Room code pill (emitted right-to-left: code then "Code" label).
+        egui::Frame::new()
+            .fill(RAIL_CARD_BG)
+            .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(if narrow { 10 } else { 12 }, 7))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    ui.label(
+                        RichText::new(room.code)
+                            .font(mono_semibold(if narrow { 13.0 } else { 14.5 }))
+                            .color(TEXT),
+                    );
+                    if !narrow {
+                        ui.label(
+                            RichText::new("Code")
+                                .font(ui_regular(11.5))
+                                .color(TEXT_MUTED),
+                        );
+                    }
+                });
+            });
+    };
+
     ui.horizontal(|ui| {
         ui.set_min_height(header_h);
-        ui.spacing_mut().item_spacing.x = if compact { 10.0 } else { 14.0 };
+        ui.spacing_mut().item_spacing.x = if narrow { 10.0 } else { 14.0 };
 
         let game_title = room.game.unwrap_or("Room Lobby");
-        let thumb_size = if compact {
+        let thumb_size = if narrow {
             Vec2::new(46.0, 32.0)
         } else {
             Vec2::new(58.0, 40.0)
@@ -1159,14 +1269,17 @@ fn draw_staging_header(
             None if room.is_host => "Pick a game from Library",
             None => "Host is picking a game...",
         };
-        ui.label(
-            RichText::new(title_text)
-                .font(display_font(if compact { 18.0 } else { 22.0 }))
-                .color(if room.game.is_some() {
-                    TEXT
-                } else {
-                    TEXT_MUTED
-                }),
+        ui.add(
+            egui::Label::new(
+                RichText::new(title_text)
+                    .font(display_font(if narrow { 18.0 } else { 22.0 }))
+                    .color(if room.game.is_some() {
+                        TEXT
+                    } else {
+                        TEXT_MUTED
+                    }),
+            )
+            .truncate(),
         );
 
         // Single E2EE lock pill in the staging header (never duplicated in chat).
@@ -1182,86 +1295,26 @@ fn draw_staging_header(
                     paint_icon(ui.painter(), icon_rect, Icon::Lock, READY);
                     ui.label(
                         RichText::new("E2EE")
-                            .font(mono_semibold(if compact { 10.0 } else { 11.0 }))
+                            .font(mono_semibold(if narrow { 10.0 } else { 11.0 }))
                             .color(Color32::from_rgb(0x76, 0xE6, 0xAB)),
                     );
                 });
             });
 
-        // Right cluster: Code pill + 1-click Copy Invite Link + Leave (desktop).
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if !compact {
-                let leave = ui.add(
-                    egui::Button::new(
-                        RichText::new("Leave")
-                            .font(ui_medium(12.5))
-                            .color(TEXT_SECONDARY),
-                    )
-                    .fill(RAIL_CARD_BG)
-                    .stroke(Stroke::new(1.0, HAIRLINE))
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(Vec2::new(66.0, 34.0)),
-                );
-                paint_focus_ring(ui, &leave);
-                zone.register(leave.id);
-                if leave.clicked() {
-                    commands.push(CouchCommand::LeaveRoom);
-                }
-            }
-
-            let copy_label = if compact && glyph_set.is_gamepad() {
-                "Y  Copy Link"
-            } else {
-                "Copy Invite Link"
-            };
-            let copy_btn = ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(copy_label)
-                            .font(ui_medium(if compact { 11.5 } else { 12.5 }))
-                            .color(TEXT),
-                    )
-                    .fill(Color32::from_rgb(0x18, 0x1D, 0x28))
-                    .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(Vec2::new(
-                        if compact { 106.0 } else { 128.0 },
-                        if compact { 30.0 } else { 34.0 },
-                    )),
-                )
-                .on_hover_text("Copy invite link to clipboard");
-            paint_focus_ring(ui, &copy_btn);
-            zone.register(copy_btn.id);
-            if copy_btn.clicked() {
-                commands.push(CouchCommand::CopyRoomLink);
-            }
-
-            // Room code pill (emitted right-to-left: code then "Code" label).
-            egui::Frame::new()
-                .fill(RAIL_CARD_BG)
-                .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(if compact { 10 } else { 12 }, if compact { 6 } else { 7 }))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0;
-                        ui.label(
-                            RichText::new(room.code)
-                                .font(mono_semibold(if compact { 13.0 } else { 14.5 }))
-                                .color(TEXT),
-                        );
-                        if !compact {
-                            ui.label(
-                                RichText::new("Code")
-                                    .font(ui_regular(11.5))
-                                    .color(TEXT_MUTED),
-                            );
-                        }
-                    });
-                });
-        });
+        if !stack_header {
+            // Right cluster: Code pill + 1-click Copy Invite Link + Leave (non-gamepad).
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                draw_right_cluster(ui);
+            });
+        }
     });
+
+    if stack_header {
+        ui.add_space(6.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            draw_right_cluster(ui);
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1272,8 +1325,8 @@ fn draw_staged_seat_card(
     room: &RoomInfo<'_>,
     member: &RoomMember<'_>,
     staging: &mut RoomStagingState,
-    compact: bool,
-    glyph_set: InputGlyphSet,
+    narrow: bool,
+    gamepad: bool,
     zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
 ) {
@@ -1294,7 +1347,7 @@ fn draw_staged_seat_card(
     });
     let peer_muted = voice_peer.is_some_and(|p| p.muted);
     let peer_vol = voice_peer.map_or(100, |p| p.volume_pct);
-    let is_selected = compact && staging.selected_seat == port;
+    let is_selected = gamepad && staging.selected_seat == port;
 
     let fill = if speaking {
         Color32::from_rgba_unmultiplied(17, 36, 30, 245)
@@ -1308,9 +1361,9 @@ fn draw_staged_seat_card(
     } else {
         Stroke::new(1.0, HAIRLINE)
     };
-    let pad_x = if compact { 11 } else { 14 };
-    let pad_y = if compact { 8 } else { 12 };
-    let card_h = if compact { 54.0 } else { 68.0 };
+    let pad_x = if narrow { 11 } else { 14 };
+    let pad_y = if narrow { 8 } else { 12 };
+    let card_h = if narrow { 54.0 } else { 68.0 };
 
     let card_resp = egui::Frame::new()
         .fill(fill)
@@ -1321,11 +1374,11 @@ fn draw_staged_seat_card(
             ui.set_width((width - f32::from(pad_x) * 2.0 - 2.0).max(0.0));
             ui.set_min_height((card_h - f32::from(pad_y) * 2.0).max(32.0));
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = if compact { 10.0 } else { 12.0 };
+                ui.spacing_mut().item_spacing.x = if narrow { 10.0 } else { 12.0 };
 
                 // Color-coded P1-P4 port badge square.
                 let (badge_fill, badge_stroke, badge_fg) = port_accent_colors(port);
-                let badge_side = if compact { 32.0 } else { 36.0 };
+                let badge_side = if narrow { 32.0 } else { 36.0 };
                 let (badge_rect, _) =
                     ui.allocate_exact_size(Vec2::splat(badge_side), Sense::hover());
                 ui.painter().rect(
@@ -1339,7 +1392,7 @@ fn draw_staged_seat_card(
                     badge_rect.center(),
                     Align2::CENTER_CENTER,
                     format!("P{port}"),
-                    mono_semibold(if compact { 12.0 } else { 13.0 }),
+                    mono_semibold(if narrow { 12.0 } else { 13.0 }),
                     badge_fg,
                 );
 
@@ -1350,7 +1403,7 @@ fn draw_staged_seat_card(
                         ui.spacing_mut().item_spacing.x = 7.0;
                         ui.label(
                             RichText::new(member.name)
-                                .font(ui_semibold(if compact { 13.5 } else { 14.5 }))
+                                .font(ui_semibold(if narrow { 13.5 } else { 14.5 }))
                                 .color(TEXT),
                         );
                         let role_parts: Option<Vec<String>> = match (member.me, member.host) {
@@ -1366,7 +1419,7 @@ fn draw_staged_seat_card(
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(egui::Margin::symmetric(6, 1))
                                 .show(ui, |ui| {
-                                    let font = ui_medium(if compact { 10.0 } else { 10.5 });
+                                    let font = ui_medium(if narrow { 10.0 } else { 10.5 });
                                     let w: f32 = parts
                                         .iter()
                                         .map(|p| {
@@ -1393,7 +1446,7 @@ fn draw_staged_seat_card(
                         }
                         if speaking {
                             paint_speaking_bars(ui, level_pct);
-                            if !compact {
+                            if !narrow {
                                 ui.label(
                                     RichText::new("Speaking")
                                         .font(ui_medium(11.5))
@@ -1417,16 +1470,16 @@ fn draw_staged_seat_card(
                     if let Some((text, color)) = rom_exception {
                         ui.label(
                             RichText::new(text)
-                                .font(ui_medium(if compact { 11.0 } else { 11.5 }))
+                                .font(ui_medium(if narrow { 11.0 } else { 11.5 }))
                                 .color(color),
                         );
                     } else if member.chat_muted {
                         ui.label(
                             RichText::new("Muted by host")
-                                .font(ui_medium(if compact { 11.0 } else { 11.5 }))
+                                .font(ui_medium(if narrow { 11.0 } else { 11.5 }))
                                 .color(ALERT),
                         );
-                    } else if compact && speaking {
+                    } else if narrow && speaking {
                         let mut parts = vec!["Speaking".to_owned()];
                         if let Some(region) = member.region.filter(|s| !s.is_empty()) {
                             parts.push(region.to_owned());
@@ -1443,19 +1496,19 @@ fn draw_staged_seat_card(
                     } else if !member.me && peer_muted {
                         ui.label(
                             RichText::new("Mic muted")
-                                .font(ui_regular(if compact { 11.0 } else { 11.5 }))
+                                .font(ui_regular(if narrow { 11.0 } else { 11.5 }))
                                 .color(TEXT_MUTED),
                         );
                     } else if member.me {
                         ui.label(
                             RichText::new("Local controller")
-                                .font(ui_regular(if compact { 11.0 } else { 11.5 }))
+                                .font(ui_regular(if narrow { 11.0 } else { 11.5 }))
                                 .color(TEXT_MUTED),
                         );
                     } else if let Some(region) = member.region.filter(|s| !s.is_empty()) {
                         ui.label(
                             RichText::new(region)
-                                .font(ui_regular(if compact { 11.0 } else { 11.5 }))
+                                .font(ui_regular(if narrow { 11.0 } else { 11.5 }))
                                 .color(TEXT_MUTED),
                         );
                     }
@@ -1463,21 +1516,16 @@ fn draw_staged_seat_card(
 
                 // Right cluster: Ready toggle/pill + neutral RTT pill + Peer Options / volume.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = if compact { 6.0 } else { 8.0 };
+                    ui.spacing_mut().item_spacing.x = if narrow { 6.0 } else { 8.0 };
 
                     // Per-peer volume / Peer Options button on remote seats.
                     if !member.me {
                         let is_open = staging.peer_options_member == Some(member.id);
-                        if compact {
+                        if gamepad {
                             if is_selected || is_open {
-                                let label = if glyph_set.is_gamepad() {
-                                    "X  Options"
-                                } else {
-                                    "Options"
-                                };
                                 let btn = ui.add(
                                     egui::Button::new(
-                                        RichText::new(label)
+                                        RichText::new("X  Options")
                                             .font(ui_medium(11.0))
                                             .color(TEXT),
                                     )
@@ -1488,7 +1536,7 @@ fn draw_staged_seat_card(
                                     })
                                     .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
                                     .corner_radius(CornerRadius::same(7))
-                                    .min_size(Vec2::new(72.0, 26.0)),
+                                    .min_size(Vec2::new(72.0, 32.0)),
                                 );
                                 paint_focus_ring(ui, &btn);
                                 zone.register(btn.id);
@@ -1505,7 +1553,7 @@ fn draw_staged_seat_card(
                                 format!("{peer_vol}%")
                             };
                             let (btn_rect, btn_resp) = ui.allocate_exact_size(
-                                Vec2::new(66.0, 28.0),
+                                Vec2::new(66.0, 32.0),
                                 Sense::CLICK | Sense::FOCUSABLE,
                             );
                             let bg = if is_open || btn_resp.hovered() {
@@ -1561,7 +1609,7 @@ fn draw_staged_seat_card(
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(format!("{ping} ms"))
-                                        .font(mono_medium(if compact { 10.5 } else { 11.0 }))
+                                        .font(mono_medium(if narrow { 10.5 } else { 11.0 }))
                                         .color(TEXT_SECONDARY),
                                 );
                             });
@@ -1592,16 +1640,13 @@ fn draw_staged_seat_card(
                                 can_ready,
                                 egui::Button::new(
                                     RichText::new(label)
-                                        .font(ui_semibold(if compact { 10.5 } else { 11.5 }))
+                                        .font(ui_semibold(if narrow { 11.0 } else { 11.5 }))
                                         .color(fg),
                                 )
                                 .fill(fill)
                                 .stroke(Stroke::new(1.0, stroke_col))
                                 .corner_radius(CornerRadius::same(7))
-                                .min_size(Vec2::new(
-                                    if compact { 66.0 } else { 78.0 },
-                                    if compact { 24.0 } else { 28.0 },
-                                )),
+                                .min_size(Vec2::new(if narrow { 72.0 } else { 80.0 }, 32.0)),
                             );
                             paint_focus_ring(ui, &resp);
                             zone.register_enabled(resp.id, resp.enabled());
@@ -1609,8 +1654,8 @@ fn draw_staged_seat_card(
                                 commands.push(CouchCommand::SetReady(!member.ready));
                             }
                         } else if member.ready {
-                            let pill_w = if compact { 62.0 } else { 68.0 };
-                            let pill_h = if compact { 24.0 } else { 26.0 };
+                            let pill_w = if narrow { 62.0 } else { 68.0 };
+                            let pill_h = 26.0;
                             let (prect, _) =
                                 ui.allocate_exact_size(Vec2::new(pill_w, pill_h), Sense::hover());
                             ui.painter().rect(
@@ -1632,7 +1677,7 @@ fn draw_staged_seat_card(
                                 Pos2::new(prect.left() + 23.0, prect.center().y),
                                 Align2::LEFT_CENTER,
                                 "Ready",
-                                ui_semibold(if compact { 10.0 } else { 11.0 }),
+                                ui_semibold(if narrow { 10.0 } else { 11.0 }),
                                 Color32::from_rgb(0x76, 0xE6, 0xAB),
                             );
                         }
@@ -1697,13 +1742,14 @@ fn draw_staged_open_seat_card(
     port: u8,
     seated_count: usize,
     room: &RoomInfo<'_>,
-    compact: bool,
+    narrow: bool,
+    gamepad: bool,
     zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
 ) {
-    let pad_x = if compact { 11 } else { 14 };
-    let pad_y = if compact { 8 } else { 12 };
-    let card_h = if compact { 54.0 } else { 68.0 };
+    let pad_x = if narrow { 11 } else { 14 };
+    let pad_y = if narrow { 8 } else { 12 };
+    let card_h = if narrow { 54.0 } else { 68.0 };
     let me_watching = room.members.iter().any(|m| m.me && m.seat.is_none());
 
     // Solid dim 1px border (rgba(255,255,255,0.055)) -- zero dashed strokes.
@@ -1719,8 +1765,8 @@ fn draw_staged_open_seat_card(
             ui.set_width((width - f32::from(pad_x) * 2.0 - 2.0).max(0.0));
             ui.set_min_height((card_h - f32::from(pad_y) * 2.0).max(32.0));
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = if compact { 10.0 } else { 12.0 };
-                let badge_side = if compact { 32.0 } else { 36.0 };
+                ui.spacing_mut().item_spacing.x = if narrow { 10.0 } else { 12.0 };
+                let badge_side = if narrow { 32.0 } else { 36.0 };
                 let (badge_rect, _) =
                     ui.allocate_exact_size(Vec2::splat(badge_side), Sense::hover());
                 ui.painter().rect(
@@ -1734,7 +1780,7 @@ fn draw_staged_open_seat_card(
                     badge_rect.center(),
                     Align2::CENTER_CENTER,
                     format!("P{port}"),
-                    mono_semibold(if compact { 12.0 } else { 13.0 }),
+                    mono_semibold(if narrow { 12.0 } else { 13.0 }),
                     TEXT_MUTED,
                 );
 
@@ -1742,24 +1788,27 @@ fn draw_staged_open_seat_card(
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(
                         RichText::new("Open seat")
-                            .font(ui_medium(if compact { 13.0 } else { 14.0 }))
+                            .font(ui_medium(if narrow { 13.0 } else { 14.0 }))
                             .color(TEXT_SECONDARY),
                     );
-                    let hint = if compact {
+                    let hint = if gamepad {
                         "Press Y to copy invite link".to_owned()
                     } else if seated_count >= 2 {
                         format!("Share the invite link, or start with {seated_count} players.")
                     } else {
                         "Share the invite link to fill this controller port.".to_owned()
                     };
-                    ui.label(
-                        RichText::new(hint)
-                            .font(ui_regular(if compact { 10.5 } else { 11.5 }))
-                            .color(TEXT_MUTED),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(hint)
+                                .font(ui_regular(if narrow { 10.5 } else { 11.5 }))
+                                .color(TEXT_MUTED),
+                        )
+                        .truncate(),
                     );
                 });
 
-                if !compact && room.phase == RoomPhase::Lobby {
+                if !gamepad && room.phase == RoomPhase::Lobby {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (label, is_sit) = if me_watching {
                             (format!("Sit P{port}"), true)
@@ -1775,7 +1824,7 @@ fn draw_staged_open_seat_card(
                             .fill(Color32::from_rgb(0x15, 0x19, 0x23))
                             .stroke(Stroke::new(1.0, HAIRLINE))
                             .corner_radius(CornerRadius::same(7))
-                            .min_size(Vec2::new(62.0, 28.0)),
+                            .min_size(Vec2::new(62.0, 32.0)),
                         );
                         paint_focus_ring(ui, &btn);
                         zone.register(btn.id);
@@ -1829,11 +1878,12 @@ fn draw_spectators_strip(
 #[allow(clippy::too_many_arguments)]
 fn draw_staging_left_footer(
     ui: &mut Ui,
+    left_w: f32,
     room: &RoomInfo<'_>,
     seated_count: usize,
     ready_count: usize,
-    compact: bool,
-    glyph_set: InputGlyphSet,
+    narrow: bool,
+    gamepad: bool,
     zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
     switch_to_library: &mut bool,
@@ -1848,8 +1898,8 @@ fn draw_staging_left_footer(
         ui.add_space(6.0);
     }
 
-    if compact {
-        // Couch TV 1.5x: Full-width ivory Start Match (host) or Ready toggle (guest).
+    if gamepad {
+        // Gamepad input adaptation: full-width ivory Start Match (host) or Ready toggle (guest).
         match room.phase {
             RoomPhase::Lobby if room.is_host => {
                 let can_start = room.start_block.is_none();
@@ -1881,24 +1931,22 @@ fn draw_staging_left_footer(
                     .layout_no_wrap(label.clone(), font.clone(), fg)
                     .size()
                     .x;
-                let badge_w = if glyph_set.is_gamepad() { 20.0 } else { 0.0 };
-                let gap = if glyph_set.is_gamepad() { 8.0 } else { 0.0 };
+                let badge_w = 20.0;
+                let gap = 8.0;
                 let start_x = btn_rect.center().x - (badge_w + gap + text_w) * 0.5;
-                if glyph_set.is_gamepad() {
-                    let cap_rect = Rect::from_center_size(
-                        Pos2::new(start_x + badge_w * 0.5, btn_rect.center().y),
-                        Vec2::splat(19.0),
-                    );
-                    ui.painter()
-                        .circle_filled(cap_rect.center(), 9.5, Color32::from_rgb(0x16, 0x19, 0x22));
-                    ui.painter().text(
-                        cap_rect.center(),
-                        Align2::CENTER_CENTER,
-                        "A",
-                        mono_semibold(10.5),
-                        CTA_BG,
-                    );
-                }
+                let cap_rect = Rect::from_center_size(
+                    Pos2::new(start_x + badge_w * 0.5, btn_rect.center().y),
+                    Vec2::splat(19.0),
+                );
+                ui.painter()
+                    .circle_filled(cap_rect.center(), 9.5, Color32::from_rgb(0x16, 0x19, 0x22));
+                ui.painter().text(
+                    cap_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "A",
+                    mono_semibold(10.5),
+                    CTA_BG,
+                );
                 ui.painter().text(
                     Pos2::new(start_x + badge_w + gap, btn_rect.center().y),
                     Align2::LEFT_CENTER,
@@ -1955,10 +2003,13 @@ fn draw_staging_left_footer(
         return;
     }
 
-    // Desktop footer row: Change Game + ONE Host Cheats control left | Start Match CTA right.
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-
+    // Keyboard/Mouse footer: ALWAYS keep Change Game + Host Cheats + Start Match accessible;
+    // stack cleanly onto two rows when left_w is narrow so nothing clips horizontally.
+    let stack_footer = narrow || left_w < 480.0;
+    let secondary_h = 36.0;
+    let mut draw_secondary_controls =
+        |ui: &mut Ui, zone: &mut FocusZone, commands: &mut Vec<CouchCommand>| {
+        ui.spacing_mut().item_spacing.x = 8.0;
         if room.is_host && room.phase == RoomPhase::Lobby {
             let change = ui.add(
                 egui::Button::new(
@@ -1969,7 +2020,7 @@ fn draw_staging_left_footer(
                 .fill(RAIL_CARD_BG)
                 .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
                 .corner_radius(CornerRadius::same(8))
-                .min_size(Vec2::new(108.0, 38.0)),
+                .min_size(Vec2::new(108.0, secondary_h)),
             );
             paint_focus_ring(ui, &change);
             zone.register(change.id);
@@ -2009,85 +2060,118 @@ fn draw_staging_left_footer(
                 },
             ))
             .corner_radius(CornerRadius::same(8))
-            .min_size(Vec2::new(124.0, 38.0)),
+            .min_size(Vec2::new(124.0, secondary_h)),
         );
         paint_focus_ring(ui, &cheats_btn);
         zone.register_enabled(cheats_btn.id, can_toggle_cheats);
         if cheats_btn.clicked() {
             commands.push(CouchCommand::SetHostCheats(!cheats_active));
         }
+    };
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            match room.phase {
-                RoomPhase::Lobby if room.is_host => {
-                    let can_start = room.start_block.is_none();
-                    let label = format!("Start Match ({seated_count} Players)");
-                    let (btn_rect, btn_resp) = ui.allocate_exact_size(
-                        Vec2::new(204.0, 42.0),
-                        if can_start {
-                            Sense::CLICK | Sense::FOCUSABLE
-                        } else {
-                            Sense::hover()
-                        },
-                    );
-                    let fill = if !can_start {
-                        SURFACE_ELEVATED
-                    } else if btn_resp.hovered() {
-                        Color32::WHITE
+    let draw_primary_cta =
+        |ui: &mut Ui, full_width: bool, zone: &mut FocusZone, commands: &mut Vec<CouchCommand>| {
+        match room.phase {
+            RoomPhase::Lobby if room.is_host => {
+                let can_start = room.start_block.is_none();
+                let label = format!("Start Match ({seated_count} Players)");
+                let btn_w = if full_width {
+                    ui.available_width()
+                } else {
+                    204.0
+                };
+                let (btn_rect, btn_resp) = ui.allocate_exact_size(
+                    Vec2::new(btn_w, 40.0),
+                    if can_start {
+                        Sense::CLICK | Sense::FOCUSABLE
                     } else {
-                        CTA_BG
-                    };
-                    let fg = if can_start { CTA_FG } else { TEXT_MUTED };
-                    ui.painter()
-                        .rect_filled(btn_rect, CornerRadius::same(10), fill);
-                    paint_focus_ring(ui, &btn_resp);
-                    zone.register_enabled(btn_resp.id, can_start);
+                        Sense::hover()
+                    },
+                );
+                let fill = if !can_start {
+                    SURFACE_ELEVATED
+                } else if btn_resp.hovered() {
+                    Color32::WHITE
+                } else {
+                    CTA_BG
+                };
+                let fg = if can_start { CTA_FG } else { TEXT_MUTED };
+                ui.painter()
+                    .rect_filled(btn_rect, CornerRadius::same(10), fill);
+                paint_focus_ring(ui, &btn_resp);
+                zone.register_enabled(btn_resp.id, can_start);
 
-                    let icon_rect = Rect::from_center_size(
-                        Pos2::new(btn_rect.left() + 20.0, btn_rect.center().y),
-                        Vec2::splat(10.0),
-                    );
-                    paint_icon(ui.painter(), icon_rect, Icon::Play, fg);
-                    ui.painter().text(
-                        Pos2::new(btn_rect.left() + 34.0, btn_rect.center().y),
-                        Align2::LEFT_CENTER,
-                        label,
-                        ui_semibold(13.5),
-                        fg,
-                    );
-                    if can_start && btn_resp.clicked() {
-                        commands.push(CouchCommand::StartMatch);
-                    }
-                    if ready_count > 0 && ready_count < seated_count {
-                        ui.label(
-                            RichText::new(format!("{ready_count}/{seated_count} ready"))
-                                .font(mono_medium(11.0))
-                                .color(TEXT_MUTED),
-                        );
-                    }
+                let font = ui_semibold(13.5);
+                let text_w = ui
+                    .painter()
+                    .layout_no_wrap(label.clone(), font.clone(), fg)
+                    .size()
+                    .x;
+                let content_w = 10.0 + 8.0 + text_w;
+                let start_x = if full_width {
+                    btn_rect.center().x - content_w * 0.5
+                } else {
+                    btn_rect.left() + 16.0
+                };
+                let icon_rect = Rect::from_center_size(
+                    Pos2::new(start_x + 5.0, btn_rect.center().y),
+                    Vec2::splat(10.0),
+                );
+                paint_icon(ui.painter(), icon_rect, Icon::Play, fg);
+                ui.painter().text(
+                    Pos2::new(start_x + 18.0, btn_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    font,
+                    fg,
+                );
+                if can_start && btn_resp.clicked() {
+                    commands.push(CouchCommand::StartMatch);
                 }
-                RoomPhase::Lobby => {
+                if !full_width && ready_count > 0 && ready_count < seated_count {
                     ui.label(
-                        RichText::new("Waiting for host to start")
-                            .font(ui_regular(12.5))
+                        RichText::new(format!("{ready_count}/{seated_count} ready"))
+                            .font(mono_medium(11.0))
                             .color(TEXT_MUTED),
                     );
                 }
-                _ => {
-                    let label = if room.is_host {
-                        "End Match"
-                    } else {
-                        "Leave Match"
-                    };
-                    let btn = primary_button(ui, label);
-                    zone.register(btn.id);
-                    if btn.clicked() {
-                        commands.push(CouchCommand::EndMatch);
-                    }
+            }
+            RoomPhase::Lobby => {
+                ui.label(
+                    RichText::new("Waiting for host to start")
+                        .font(ui_regular(12.5))
+                        .color(TEXT_MUTED),
+                );
+            }
+            _ => {
+                let label = if room.is_host {
+                    "End Match"
+                } else {
+                    "Leave Match"
+                };
+                let btn = primary_button(ui, label);
+                zone.register(btn.id);
+                if btn.clicked() {
+                    commands.push(CouchCommand::EndMatch);
                 }
             }
+        }
+    };
+
+    if stack_footer {
+        ui.horizontal_wrapped(|ui| {
+            draw_secondary_controls(ui, zone, commands);
         });
-    });
+        ui.add_space(8.0);
+        draw_primary_cta(ui, true, zone, commands);
+    } else {
+        ui.horizontal(|ui| {
+            draw_secondary_controls(ui, zone, commands);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                draw_primary_cta(ui, false, zone, commands);
+            });
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2098,14 +2182,14 @@ fn draw_staging_chat_and_voice_card(
     chat: &[ChatLine<'_>],
     chat_input: &mut String,
     staging: &mut RoomStagingState,
-    compact: bool,
-    glyph_set: InputGlyphSet,
+    narrow: bool,
+    gamepad: bool,
     ptt_key_label: Option<&str>,
     zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
 ) -> bool {
     let mut ptt_held = false;
-    let pad = if compact { 12 } else { 16 };
+    let pad = if narrow { 11 } else { 16 };
     let inner_w = (width - f32::from(pad) * 2.0 - 2.0).max(0.0);
 
     egui::Frame::new()
@@ -2121,7 +2205,7 @@ fn draw_staging_chat_and_voice_card(
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Room Chat")
-                        .font(ui_semibold(if compact { 13.0 } else { 14.0 }))
+                        .font(ui_semibold(if narrow { 13.0 } else { 14.0 }))
                         .color(TEXT),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2132,10 +2216,18 @@ fn draw_staging_chat_and_voice_card(
                     );
                 });
             });
-            ui.add_space(if compact { 8.0 } else { 10.0 });
+            ui.add_space(if narrow { 6.0 } else { 10.0 });
 
-            // Scrollable chat messages.
-            let chat_h = if compact { 128.0 } else { 280.0 };
+            // Scrollable chat messages: scale height to viewport so the voice
+            // strip stays visible above the fold at 1280x720 in Couch & TV modes.
+            let screen_h = ui.ctx().content_rect().height();
+            let chat_h = if narrow || screen_h <= 520.0 {
+                76.0
+            } else if screen_h < 660.0 {
+                136.0
+            } else {
+                240.0
+            };
             if chat.is_empty() {
                 ui.allocate_ui_with_layout(
                     Vec2::new(inner_w, chat_h),
@@ -2149,7 +2241,7 @@ fn draw_staging_chat_and_voice_card(
                     },
                 );
             } else {
-                chat_lines_styled(ui, "fn64-lobby-chat", chat, chat_h, compact);
+                chat_lines_styled(ui, "fn64-lobby-chat", chat, chat_h, narrow);
             }
 
             if room.muted_by_host() {
@@ -2161,10 +2253,10 @@ fn draw_staging_chat_and_voice_card(
                 );
             }
 
-            ui.add_space(if compact { 8.0 } else { 10.0 });
+            ui.add_space(if narrow { 7.0 } else { 10.0 });
 
-            if compact {
-                // Couch TV: Quick Chat header + [RB] Send + 2x2 curated grid.
+            if gamepad {
+                // Gamepad input mode: Quick Chat header + [RB] Send + 2x2 curated grid.
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Quick Chat")
@@ -2184,7 +2276,7 @@ fn draw_staging_chat_and_voice_card(
                             .inner_margin(egui::Margin::symmetric(6, 2))
                             .show(ui, |ui| {
                                 ui.label(
-                                    RichText::new(if glyph_set.is_gamepad() { "RB" } else { "Q" })
+                                    RichText::new("RB")
                                         .font(mono_semibold(10.0))
                                         .color(TEXT),
                                 );
@@ -2218,7 +2310,7 @@ fn draw_staging_chat_and_voice_card(
                                     if selected { HOME_FOCUS_RING } else { HAIRLINE },
                                 ))
                                 .corner_radius(CornerRadius::same(8))
-                                .min_size(Vec2::new(pill_w, 28.0)),
+                                .min_size(Vec2::new(pill_w, 32.0)),
                             );
                             paint_focus_ring(ui, &btn);
                             zone.register_enabled(btn.id, btn.enabled());
@@ -2233,9 +2325,9 @@ fn draw_staging_chat_and_voice_card(
                     }
                 }
             } else {
-                // Desktop: 4 Quick-Chat chips + composer row.
+                // Keyboard/Mouse: 4 Quick-Chat chips + text composer ALWAYS available at every width.
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
                     for (idx, phrase) in QUICK_CHAT_PHRASES.iter().enumerate() {
                         let chip = ui.add_enabled(
                             !room.muted_by_host(),
@@ -2247,7 +2339,7 @@ fn draw_staging_chat_and_voice_card(
                             .fill(Color32::from_rgb(0x17, 0x1B, 0x25))
                             .stroke(Stroke::new(1.0, HAIRLINE))
                             .corner_radius(CornerRadius::same(12))
-                            .min_size(Vec2::new(0.0, 26.0)),
+                            .min_size(Vec2::new(0.0, 32.0)),
                         );
                         paint_focus_ring(ui, &chip);
                         zone.register_enabled(chip.id, chip.enabled());
@@ -2266,7 +2358,7 @@ fn draw_staging_chat_and_voice_card(
                         !room.muted_by_host(),
                         egui::TextEdit::singleline(chat_input)
                             .hint_text("Message room...")
-                            .margin(egui::Margin::symmetric(10, 7))
+                            .margin(egui::Margin::symmetric(10, 8))
                             .desired_width(input_w)
                             .char_limit(CHAT_CHAR_LIMIT),
                     );
@@ -2284,7 +2376,7 @@ fn draw_staging_chat_and_voice_card(
                         .fill(Color32::from_rgb(0x1A, 0x20, 0x2C))
                         .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
                         .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(send_w, 32.0)),
+                        .min_size(Vec2::new(send_w, 34.0)),
                     );
                     paint_focus_ring(ui, &send);
                     zone.register_enabled(send.id, can_send);
@@ -2300,14 +2392,14 @@ fn draw_staging_chat_and_voice_card(
 
             // Voice Strip at bottom of Chat card.
             if let Some(voice) = room.voice {
-                ui.add_space(if compact { 10.0 } else { 12.0 });
+                ui.add_space(if narrow { 8.0 } else { 12.0 });
                 ptt_held = draw_staging_voice_strip(
                     ui,
                     inner_w,
                     room,
                     voice,
-                    compact,
-                    glyph_set,
+                    narrow,
+                    gamepad,
                     ptt_key_label,
                     zone,
                     commands,
@@ -2319,13 +2411,140 @@ fn draw_staging_chat_and_voice_card(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_voice_mode_segmented(
+    ui: &mut Ui,
+    total_w: f32,
+    voice: VoiceState<'_>,
+    current_mode: VoiceModeChoice,
+    host_muted: bool,
+    ptt_label: &str,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) -> bool {
+    let mut ptt_held = false;
+    egui::Frame::new()
+        .fill(Color32::from_rgb(0x15, 0x19, 0x23))
+        .stroke(Stroke::new(1.0, HAIRLINE))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(egui::Margin::same(3))
+        .show(ui, |ui| {
+            let inner = (total_w - 8.0).max(180.0);
+            ui.set_width(inner);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let w_muted = ((inner - 6.0) * 0.27).floor().max(52.0);
+                let w_ptt = ((inner - 6.0) * 0.43).floor().max(80.0);
+                let w_open = (inner - 6.0 - w_muted - w_ptt).max(58.0);
+                let segs = [
+                    (VoiceModeChoice::Muted, "Muted", w_muted),
+                    (VoiceModeChoice::PushToTalk, ptt_label, w_ptt),
+                    (VoiceModeChoice::OpenMic, "Open Mic", w_open),
+                ];
+                for (mode, label, w) in segs {
+                    let active = current_mode == mode;
+                    let is_ptt = mode == VoiceModeChoice::PushToTalk;
+                    let enabled = !host_muted || mode == VoiceModeChoice::Muted;
+                    let mut button = egui::Button::new(
+                        RichText::new(label)
+                            .font(ui_semibold(11.5))
+                            .color(if active { CTA_FG } else { TEXT_SECONDARY }),
+                    )
+                    .fill(if active {
+                        CTA_BG
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(Vec2::new(w, 32.0));
+                    if is_ptt {
+                        button = button.sense(Sense::click_and_drag());
+                    }
+                    let resp = ui.add_enabled(enabled, button);
+                    paint_focus_ring(ui, &resp);
+                    zone.register_enabled(resp.id, resp.enabled());
+                    if is_ptt && active && !host_muted && !voice.deafened {
+                        ptt_held = talk_held(&resp);
+                    }
+                    if resp.clicked() && !active {
+                        match mode {
+                            VoiceModeChoice::Muted => {
+                                commands.push(CouchCommand::SetVoiceMode(VoiceModeChoice::Muted));
+                                if !voice.muted {
+                                    commands.push(CouchCommand::SetMuted(true));
+                                }
+                            }
+                            VoiceModeChoice::PushToTalk => {
+                                if voice.muted {
+                                    commands.push(CouchCommand::SetMuted(false));
+                                }
+                                commands
+                                    .push(CouchCommand::SetVoiceMode(VoiceModeChoice::PushToTalk));
+                            }
+                            VoiceModeChoice::OpenMic => {
+                                if voice.muted {
+                                    commands.push(CouchCommand::SetMuted(false));
+                                }
+                                commands
+                                    .push(CouchCommand::SetVoiceMode(VoiceModeChoice::OpenMic));
+                            }
+                        }
+                    }
+                }
+            });
+        });
+    ptt_held
+}
+
+fn draw_voice_input_device_picker(
+    ui: &mut Ui,
+    voice: VoiceState<'_>,
+    combo_w: f32,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let selected = voice.input_device.unwrap_or("Default mic");
+    let combo_id = ui.make_persistent_id("fn64-voice-input-device");
+    let was_open_id = combo_id.with("was_open");
+    let was_open = ui.data(|data| data.get_temp::<bool>(was_open_id).unwrap_or(false));
+    let mut is_open = false;
+    let device = egui::ComboBox::from_id_salt("fn64-voice-input-device")
+        .selected_text(selected)
+        .width(combo_w)
+        .show_ui(ui, |ui| {
+            is_open = true;
+            if ui
+                .selectable_label(voice.input_device.is_none(), "Default mic")
+                .clicked()
+            {
+                commands.push(CouchCommand::SetVoiceInputDevice(None));
+            }
+            for &device in voice.input_devices {
+                let is_selected = voice.input_device == Some(device);
+                if ui.selectable_label(is_selected, device).clicked() {
+                    commands.push(CouchCommand::SetVoiceInputDevice(Some(device.to_owned())));
+                }
+            }
+            ui.separator();
+            if ui.selectable_label(false, "Refresh microphones").clicked() {
+                commands.push(CouchCommand::RefreshVoiceInputDevices);
+            }
+        });
+    zone.register(device.response.id);
+    if is_open && !was_open {
+        commands.push(CouchCommand::RefreshVoiceInputDevices);
+    }
+    ui.data_mut(|data| data.insert_temp(was_open_id, is_open));
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_staging_voice_strip(
     ui: &mut Ui,
     width: f32,
     room: &RoomInfo<'_>,
     voice: VoiceState<'_>,
-    compact: bool,
-    glyph_set: InputGlyphSet,
+    narrow: bool,
+    gamepad: bool,
     ptt_key_label: Option<&str>,
     zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
@@ -2338,17 +2557,16 @@ fn draw_staging_voice_strip(
         voice.mode
     };
     let mut ptt_held = false;
+    let stacked_voice = narrow || width < 380.0;
 
-    if compact {
-        // Couch TV 1.5x compact voice bar: dot + [L3 / key] Push-to-Talk + 6-seg meter | Deafen.
+    if stacked_voice {
+        // Narrow layout: Row 1 = speaking indicator + PTT cap + RMS meter | Deafen;
+        // Row 2 = full-width Muted / Push-to-Talk / Open Mic mode selector (ALWAYS interactive);
+        // Row 3 (non-gamepad lobby) = Mic input device picker.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 7.0;
             paint_speaking_dot(ui, voice.local_speaking || voice.ptt_active);
-            let ptt_cap = if glyph_set.is_gamepad() {
-                Some("L3")
-            } else {
-                ptt_key
-            };
+            let ptt_cap = if gamepad { Some("L3") } else { ptt_key };
             if let Some(cap) = ptt_cap {
                 egui::Frame::new()
                     .fill(Color32::from_rgb(0x1B, 0x20, 0x2C))
@@ -2359,16 +2577,6 @@ fn draw_staging_voice_strip(
                         ui.label(RichText::new(cap).font(mono_semibold(10.0)).color(TEXT));
                     });
             }
-            let mode_text = match current_mode {
-                VoiceModeChoice::Muted => "Muted",
-                VoiceModeChoice::PushToTalk => "Push-to-Talk",
-                VoiceModeChoice::OpenMic => "Open Mic",
-            };
-            ui.label(
-                RichText::new(mode_text)
-                    .font(ui_medium(11.5))
-                    .color(TEXT_SECONDARY),
-            );
             paint_rms_meter(
                 ui,
                 voice.local_level_pct,
@@ -2379,7 +2587,7 @@ fn draw_staging_voice_strip(
                 let deafen = ui.add(
                     egui::Button::new(
                         RichText::new("Deafen")
-                            .font(ui_medium(11.5))
+                            .font(ui_medium(12.0))
                             .color(if voice.deafened { CTA_FG } else { TEXT_SECONDARY }),
                     )
                     .fill(if voice.deafened {
@@ -2388,8 +2596,8 @@ fn draw_staging_voice_strip(
                         Color32::from_rgb(0x18, 0x1D, 0x28)
                     })
                     .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
-                    .corner_radius(CornerRadius::same(7))
-                    .min_size(Vec2::new(66.0, 26.0)),
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(Vec2::new(72.0, 32.0)),
                 );
                 paint_focus_ring(ui, &deafen);
                 zone.register(deafen.id);
@@ -2398,92 +2606,62 @@ fn draw_staging_voice_strip(
                 }
             });
         });
-        return false;
+
+        ui.add_space(6.0);
+        ptt_held = draw_voice_mode_segmented(
+            ui,
+            width,
+            voice,
+            current_mode,
+            host_muted,
+            "Push-to-Talk",
+            zone,
+            commands,
+        );
+
+        if !gamepad && room.phase == RoomPhase::Lobby {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new("Mic")
+                        .font(ui_regular(11.5))
+                        .color(TEXT_MUTED),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let combo_w = (width - 42.0).clamp(120.0, 220.0);
+                    draw_voice_input_device_picker(ui, voice, combo_w, zone, commands);
+                });
+            });
+        }
+
+        if let Some(status) = voice.status {
+            ui.add_space(4.0);
+            ui.label(RichText::new(status).font(ui_regular(11.0)).color(AMBER));
+        }
+
+        return ptt_held;
     }
 
-    // Desktop Row 1: Segmented Muted | Push-to-Talk [V] | Open Mic + Deafen.
+    // Wide Row 1: Segmented Muted | Push-to-Talk [V] | Open Mic + Deafen.
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let deafen_w = 72.0;
         let seg_total_w = (width - deafen_w - 8.0).max(200.0);
-
-        egui::Frame::new()
-            .fill(Color32::from_rgb(0x15, 0x19, 0x23))
-            .stroke(Stroke::new(1.0, HAIRLINE))
-            .corner_radius(CornerRadius::same(9))
-            .inner_margin(egui::Margin::same(3))
-            .show(ui, |ui| {
-                ui.set_width((seg_total_w - 8.0).max(180.0));
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    let inner = ui.available_width();
-                    let w_muted = (inner * 0.27).floor();
-                    let w_ptt = (inner * 0.43).floor();
-                    let w_open = (inner - w_muted - w_ptt - 6.0).max(60.0);
-                    let ptt_label = match ptt_key {
-                        Some(key) => format!("Push-to-Talk  {key}"),
-                        None => "Push-to-Talk".to_owned(),
-                    };
-                    let segs = [
-                        (VoiceModeChoice::Muted, "Muted", w_muted),
-                        (VoiceModeChoice::PushToTalk, ptt_label.as_str(), w_ptt),
-                        (VoiceModeChoice::OpenMic, "Open Mic", w_open),
-                    ];
-                    for (mode, label, w) in segs {
-                        let active = current_mode == mode;
-                        let is_ptt = mode == VoiceModeChoice::PushToTalk;
-                        let enabled = !host_muted || mode == VoiceModeChoice::Muted;
-                        let mut button = egui::Button::new(
-                            RichText::new(label)
-                                .font(ui_semibold(11.5))
-                                .color(if active { CTA_FG } else { TEXT_SECONDARY }),
-                        )
-                        .fill(if active {
-                            CTA_BG
-                        } else {
-                            Color32::TRANSPARENT
-                        })
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(Vec2::new(w, 28.0));
-                        if is_ptt {
-                            button = button.sense(Sense::click_and_drag());
-                        }
-                        let resp = ui.add_enabled(enabled, button);
-                        paint_focus_ring(ui, &resp);
-                        zone.register_enabled(resp.id, resp.enabled());
-                        if is_ptt && active && !host_muted && !voice.deafened {
-                            ptt_held = talk_held(&resp);
-                        }
-                        if resp.clicked() && !active {
-                            match mode {
-                                VoiceModeChoice::Muted => {
-                                    commands
-                                        .push(CouchCommand::SetVoiceMode(VoiceModeChoice::Muted));
-                                    if !voice.muted {
-                                        commands.push(CouchCommand::SetMuted(true));
-                                    }
-                                }
-                                VoiceModeChoice::PushToTalk => {
-                                    if voice.muted {
-                                        commands.push(CouchCommand::SetMuted(false));
-                                    }
-                                    commands.push(CouchCommand::SetVoiceMode(
-                                        VoiceModeChoice::PushToTalk,
-                                    ));
-                                }
-                                VoiceModeChoice::OpenMic => {
-                                    if voice.muted {
-                                        commands.push(CouchCommand::SetMuted(false));
-                                    }
-                                    commands
-                                        .push(CouchCommand::SetVoiceMode(VoiceModeChoice::OpenMic));
-                                }
-                            }
-                        }
-                    }
-                });
-            });
+        let ptt_label = match ptt_key {
+            Some(key) if !gamepad => format!("Push-to-Talk  {key}"),
+            _ => "Push-to-Talk".to_owned(),
+        };
+        ptt_held = draw_voice_mode_segmented(
+            ui,
+            seg_total_w,
+            voice,
+            current_mode,
+            host_muted,
+            &ptt_label,
+            zone,
+            commands,
+        );
 
         let deafen = ui.add(
             egui::Button::new(
@@ -2498,7 +2676,7 @@ fn draw_staging_voice_strip(
             })
             .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
             .corner_radius(CornerRadius::same(9))
-            .min_size(Vec2::new(deafen_w, 34.0)),
+            .min_size(Vec2::new(deafen_w, 38.0)),
         );
         paint_focus_ring(ui, &deafen);
         zone.register(deafen.id);
@@ -2509,7 +2687,7 @@ fn draw_staging_voice_strip(
 
     ui.add_space(10.0);
 
-    // Desktop Row 2: Mic + 12-segment solid-rect RMS level meter | Input Device selector.
+    // Wide Row 2: Mic + 12-segment solid-rect RMS level meter | Input Device selector.
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.label(
@@ -2524,42 +2702,9 @@ fn draw_staging_voice_strip(
             !voice.muted && !voice.deafened && current_mode != VoiceModeChoice::Muted,
         );
 
-        if room.phase == RoomPhase::Lobby {
+        if !gamepad && room.phase == RoomPhase::Lobby {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let selected = voice.input_device.unwrap_or("Default mic");
-                let combo_id = ui.make_persistent_id("fn64-voice-input-device");
-                let was_open_id = combo_id.with("was_open");
-                let was_open = ui.data(|data| data.get_temp::<bool>(was_open_id).unwrap_or(false));
-                let mut is_open = false;
-                let device = egui::ComboBox::from_id_salt("fn64-voice-input-device")
-                    .selected_text(selected)
-                    .width(148.0)
-                    .show_ui(ui, |ui| {
-                        is_open = true;
-                        if ui
-                            .selectable_label(voice.input_device.is_none(), "Default mic")
-                            .clicked()
-                        {
-                            commands.push(CouchCommand::SetVoiceInputDevice(None));
-                        }
-                        for &device in voice.input_devices {
-                            let is_selected = voice.input_device == Some(device);
-                            if ui.selectable_label(is_selected, device).clicked() {
-                                commands.push(CouchCommand::SetVoiceInputDevice(Some(
-                                    device.to_owned(),
-                                )));
-                            }
-                        }
-                        ui.separator();
-                        if ui.selectable_label(false, "Refresh microphones").clicked() {
-                            commands.push(CouchCommand::RefreshVoiceInputDevices);
-                        }
-                    });
-                zone.register(device.response.id);
-                if is_open && !was_open {
-                    commands.push(CouchCommand::RefreshVoiceInputDevices);
-                }
-                ui.data_mut(|data| data.insert_temp(was_open_id, is_open));
+                draw_voice_input_device_picker(ui, voice, 148.0, zone, commands);
             });
         }
     });

@@ -122,7 +122,7 @@ pub(super) fn draw_quick_drawer(
 
     state.volume_slider = None;
     let glyph_set = snapshot.glyph_set;
-    let compact = target_rect.height() <= 520.0;
+    let compact = target_rect.height() <= 620.0;
 
     // Short tactile slide-in when opened.
     let progress = match state.quick_opened_at {
@@ -164,7 +164,7 @@ pub(super) fn draw_quick_drawer(
     }
 
     // Reserve pinned footer for Quit to Library + adaptive input legend.
-    let footer_h = if compact { 68.0 } else { 84.0 };
+    let footer_h = if compact { 74.0 } else { 84.0 };
     let available = ui.available_rect_before_wrap();
     let split = (available.bottom() - footer_h).max(available.top());
     let body_rect = Rect::from_min_max(available.min, Pos2::new(available.right(), split));
@@ -684,7 +684,7 @@ fn draw_rail_subview_header(
         QuickSubview::OnlineRoom => "Online Room",
     };
     ui.horizontal(|ui| {
-        let back_size = Vec2::new((ui.available_width() - 64.0).max(120.0), 28.0);
+        let back_size = Vec2::new((ui.available_width() - 64.0).max(120.0), 32.0);
         let (rect, response) = ui.allocate_exact_size(back_size, Sense::CLICK | Sense::FOCUSABLE);
         if response.hovered() || response.has_focus() {
             ui.painter()

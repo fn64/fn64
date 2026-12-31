@@ -665,6 +665,9 @@ pub struct VideoConfig {
     pub frame_rate: FrameRateTarget,
     pub motion_interpolation: MotionInterpolation,
     pub present_mode: PresentModePreference,
+    /// Explicit UI density scale (`compact` 1x, `couch` 1.25x [default], `tv` 1.5x).
+    #[serde(alias = "ui-scale")]
+    pub ui_scale: fn64_ui::couch::UiScaleMode,
     #[serde(skip)]
     pub geometry_control: Option<fn64_render_wgpu::PresentationGeometryControl>,
     /// Thread-safe Presentation-only frame-rate & compatibility handle attached
@@ -805,6 +808,7 @@ impl Default for VideoConfig {
             frame_rate: FrameRateTarget::Native,
             motion_interpolation: MotionInterpolation::Off,
             present_mode: PresentModePreference::Auto,
+            ui_scale: fn64_ui::couch::UiScaleMode::default(),
             geometry_control: None,
             interpolation_control: None,
             resolution_override: None,
@@ -1545,6 +1549,9 @@ impl VideoConfig {
                         if let Some(present_mode) = file.video.present_mode {
                             config.present_mode = present_mode;
                         }
+                        if let Some(ui_scale) = file.video.ui_scale {
+                            config.ui_scale = ui_scale;
+                        }
                         for (sha, game) in file.game {
                             if let Some(cam) = game.camera {
                                 config.game_cameras.insert(sha.clone(), cam);
@@ -1726,6 +1733,10 @@ impl VideoConfig {
         video_table.insert(
             "present-mode".into(),
             toml::Value::try_from(self.present_mode).expect("serialize present_mode"),
+        );
+        video_table.insert(
+            "ui-scale".into(),
+            toml::Value::try_from(self.ui_scale).expect("serialize ui_scale"),
         );
 
         let has_valid_game_entries = self
@@ -2208,6 +2219,7 @@ mod tests {
             frame_rate: FrameRateTarget::Hz120,
             motion_interpolation: MotionInterpolation::Guarded3d,
             present_mode: PresentModePreference::Mailbox,
+            ui_scale: fn64_ui::couch::UiScaleMode::Tv,
             geometry_control: None,
             interpolation_control: None,
             resolution_override: None,
@@ -2252,6 +2264,7 @@ mod tests {
         assert!(text.contains("\"4x\""), "{text}");
         assert_eq!(back.sprite_filter, SpriteFilter::EdgeSmooth);
         assert_eq!(back.msaa, MsaaMode::Off);
+        assert_eq!(back.ui_scale, fn64_ui::couch::UiScaleMode::Tv);
         assert_eq!(back.anti_aliasing, AntiAliasing::Fxaa);
         assert!(back.vi_deblur);
         assert_eq!(back.crt, CrtMode::ApertureGrille);
@@ -2971,5 +2984,60 @@ mod tests {
         cli_override.set_auto_resolved_scale(ResolvedScale::X4);
         assert_eq!(cli_override.effective_scale(), ResolvedScale::X4);
         assert_eq!(cli_override.effective_msaa(), MsaaMode::X4);
+    }
+
+    #[test]
+    fn ui_scale_defaults_to_couch_persists_across_restarts_and_accepts_legacy_aliases() {
+        use fn64_ui::couch::UiScaleMode;
+
+        assert_eq!(VideoConfig::default().ui_scale, UiScaleMode::Couch);
+
+        let dir = tempfile::tempdir().unwrap();
+        for mode in UiScaleMode::ALL {
+            let mut config = VideoConfig {
+                config_dir_override: Some(dir.path().to_path_buf()),
+                ..VideoConfig::default()
+            };
+            config.ui_scale = mode;
+            config.save();
+
+            let reloaded = VideoConfig::load_in(Some(dir.path()), None);
+            assert_eq!(
+                reloaded.ui_scale, mode,
+                "ui_scale {mode:?} must survive save/reload via fn64.toml"
+            );
+        }
+
+        // Legacy Desktop -> Compact and CouchTv -> Tv values deserialize cleanly
+        // from both fn64.toml ([video] ui-scale) and legacy video.toml.
+        for (raw, expected) in [
+            ("Desktop", UiScaleMode::Compact),
+            ("desktop", UiScaleMode::Compact),
+            ("compact", UiScaleMode::Compact),
+            ("couch", UiScaleMode::Couch),
+            ("Couch", UiScaleMode::Couch),
+            ("CouchTv", UiScaleMode::Tv),
+            ("couch-tv", UiScaleMode::Tv),
+            ("couch_tv", UiScaleMode::Tv),
+            ("tv", UiScaleMode::Tv),
+        ] {
+            let fn64_toml = dir.path().join("fn64.toml");
+            fs::write(&fn64_toml, format!("[video]\nui-scale = \"{raw}\"\n")).unwrap();
+            let loaded = VideoConfig::load_in(Some(dir.path()), None);
+            assert_eq!(
+                loaded.ui_scale, expected,
+                "fn64.toml ui-scale = {raw:?} should deserialize to {expected:?}"
+            );
+            fs::remove_file(&fn64_toml).unwrap();
+
+            let legacy_toml = dir.path().join("video.toml");
+            fs::write(&legacy_toml, format!("ui_scale = \"{raw}\"\n")).unwrap();
+            let loaded_legacy = VideoConfig::load_in(Some(dir.path()), None);
+            assert_eq!(
+                loaded_legacy.ui_scale, expected,
+                "legacy video.toml ui_scale = {raw:?} should deserialize to {expected:?}"
+            );
+            fs::remove_file(&legacy_toml).unwrap();
+        }
     }
 }
