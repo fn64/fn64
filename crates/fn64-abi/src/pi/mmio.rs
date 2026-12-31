@@ -1713,12 +1713,11 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
             retained_tail,
         } => {
             // Every RDRAM-mutating path inside `try_dispatch_dpc_submission`
-            // marks its own writes: legacy dispatch calls
-            // `note_external_rdram_writer()`, while validated T4 session
-            // copyback and GPU-resident range syncs mark the exact written
-            // 4 KiB physical pages via `mark_external_rdram_pages` (and
-            // state-only submissions touch zero RDRAM bytes). Avoid blindly
-            // invalidating every code page.
+            // marks its own writes: legacy dispatch and GPU-resident range
+            // syncs call `note_external_rdram_writer()`, while validated T4
+            // session copyback marks the exact written 4 KiB physical pages via
+            // `mark_external_rdram_pages` (and state-only submissions touch
+            // zero RDRAM bytes). Avoid blindly invalidating every code page.
             assert!(
                 !rdram.is_null(),
                 "raw DPC submission has no registered RDRAM"

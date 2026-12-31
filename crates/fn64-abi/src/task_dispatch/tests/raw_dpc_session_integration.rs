@@ -6611,6 +6611,104 @@ fn deferred_gpu_resident_session_skips_rdram_copyback_and_lazy_syncs_on_read() {
     teardown();
 }
 
+#[cfg(feature = "recomp-rs")]
+#[test]
+fn deferred_gpu_resident_subrange_sync_advances_external_rdram_writer_epoch_for_whole_surface() {
+    crate::load_rom(Vec::new());
+    let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+    // 64x64 RGBA16 = 8192 bytes (two 4 KiB physical pages: 0x10_0000 and 0x10_1000).
+    let width = 64u32;
+    let height = 64u32;
+    let cfb_addr = 0x0010_0000u32;
+
+    let knobs = fn64_render_wgpu::WgpuKnobs {
+        dpc_readback_mode: fn64_render_wgpu::DpcReadbackMode::DeferredGpuResident,
+        ..fn64_render_wgpu::WgpuKnobs::default()
+    };
+    let (mut backend, session) =
+        fn64_render_wgpu::WgpuBackend::try_new_with_knobs(&knobs).unwrap();
+    let has_gpu = backend
+        .create(&fn64_render::RenderConfig {
+            width,
+            height,
+            tv_type: fn64_runtime::TvType::default(),
+        })
+        .is_ok();
+    if !has_gpu {
+        teardown();
+        return;
+    }
+    set_render_backend(Box::new(backend), rdram.len());
+    set_raw_dpc_session(session);
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+
+    let words = vec![
+        (0x3fu32 << 24) | (2u32 << 19) | (width - 1),
+        cfb_addr,
+        0x2du32 << 24,
+        ((width * 4) << 12) | (height * 4),
+        (0x2fu32 << 24) | (3u32 << 20),
+        0,
+        0x37u32 << 24,
+        0xF801_F801,
+        (0x36u32 << 24) | (((width - 1) * 4) << 12) | ((height - 1) * 4),
+        0,
+    ];
+    dispatch_words(&mut rdram, &words);
+
+    let layout = fn64_render::ir::PhysicalMemoryLayout::try_new(rdram.len() as u32).unwrap();
+    let unrelated = layout.range(0x0020_0000, 0x0020_0100).unwrap();
+    let epoch_before_unrelated = fn64_cpu_runtime::external_rdram_writer_epoch();
+    assert_eq!(
+        crate::task_dispatch::rsp_commit::sync_gpu_resident_rdram_range(unrelated),
+        fn64_render::GpuRangeSyncOutcome::AlreadyCoherent
+    );
+    assert_eq!(
+        fn64_cpu_runtime::external_rdram_writer_epoch(),
+        epoch_before_unrelated,
+        "non-overlapping GPU-resident check must not bump external writer epoch"
+    );
+
+    // Sync only a 16-byte subrange on the first 4 KiB page; the backend
+    // materializes the full 8 KiB surface (including the second page at +0x1000).
+    let subrange = layout.range(cfb_addr, cfb_addr + 16).unwrap();
+    let epoch_before_sync = fn64_cpu_runtime::external_rdram_writer_epoch();
+    assert_eq!(
+        crate::task_dispatch::rsp_commit::sync_gpu_resident_rdram_range(subrange),
+        fn64_render::GpuRangeSyncOutcome::Synchronized {
+            color_targets_synced: 1,
+            z_buffers_synced: 0,
+        }
+    );
+    let epoch_after_sync = fn64_cpu_runtime::external_rdram_writer_epoch();
+    assert!(
+        epoch_after_sync > epoch_before_sync,
+        "GPU-resident sync must advance external_rdram_writer_epoch for the whole synced surface"
+    );
+
+    // Confirm second page (+0x1000, outside `subrange`) was materialized too.
+    let mut second_page_sample = [0u8; 4];
+    fn64_runtime::RdramView::from_storage(&rdram).copy_logical_bytes(
+        fn64_runtime::RdramAddr::from_offset(cfb_addr + 0x1000),
+        &mut second_page_sample,
+    );
+    assert_eq!(second_page_sample, [0xF8, 0x01, 0xF8, 0x01]);
+
+    // Repeated sync is a no-op and does not advance the epoch again.
+    assert_eq!(
+        crate::task_dispatch::rsp_commit::sync_gpu_resident_rdram_range(subrange),
+        fn64_render::GpuRangeSyncOutcome::AlreadyCoherent
+    );
+    assert_eq!(
+        fn64_cpu_runtime::external_rdram_writer_epoch(),
+        epoch_after_sync
+    );
+    teardown();
+}
+
 #[test]
 fn deferred_gpu_resident_raw_pi_dma_partial_write_syncs_and_preserves_surrounding_gpu_pixels() {
     // Prepare a synthetic ROM whose first 16 bytes carry distinct green RGBA5551

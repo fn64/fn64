@@ -667,7 +667,12 @@ pub(super) fn sync_gpu_resident_range_if_overlapping(
         .unwrap_or_else(|error| panic!("sync_gpu_resident_rdram_range: {error}"))
     });
     if synced {
-        fn64_cpu_runtime::mark_external_rdram_pages(range.start().get(), range.len());
+        // `sync_gpu_resident_rdram_range` materializes the full stale color
+        // and/or depth surface(s) overlapping `range`, not only `range` itself,
+        // so invalidate via `note_external_rdram_writer()` rather than only
+        // marking `range`'s pages.
+        #[cfg(feature = "recomp-rs")]
+        fn64_cpu_runtime::note_external_rdram_writer();
         remove_gpu_resident_overlapping(range.start().get(), range.end());
     }
     outcome
