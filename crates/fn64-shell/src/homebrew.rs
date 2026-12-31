@@ -18,7 +18,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use fn64_net::{
     https_get_stream_with_policy, https_get_with_policy, validate_url_with_policy, HttpGetError,
@@ -38,6 +38,7 @@ pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(90);
 pub const COVER_TIMEOUT: Duration = Duration::from_secs(10);
 pub const STAGING_PREFIX: &str = ".fn64-homebrew-tmp-";
 pub const COVER_STAGING_PREFIX: &str = ".fn64-homebrew-cover-tmp-";
+pub const COVER_STAGING_STALE_AGE: Duration = Duration::from_secs(600);
 
 pub const CATALOG_ALLOWED_HOSTS: &[&str] = &["fn64.app"];
 pub const COVER_ALLOWED_HOSTS: &[&str] = CATALOG_ALLOWED_HOSTS;
@@ -96,7 +97,6 @@ impl HomebrewFormat {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawCatalog {
     version: u32,
     entries: Vec<HomebrewEntry>,
@@ -107,7 +107,6 @@ const fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HomebrewEntry {
     pub id: String,
     pub title: String,
@@ -860,8 +859,26 @@ pub fn homebrew_cover_cache_path(cache_dir: &Path, cover_sha256: &str) -> Option
     is_lowercase_sha256(cover_sha256).then(|| cache_dir.join(format!("{cover_sha256}.png")))
 }
 
-/// Remove any leftover `.fn64-homebrew-cover-tmp-*` staging files in `cache_dir`.
+/// Remove leftover `.fn64-homebrew-cover-tmp-*` staging files in `cache_dir`
+/// whose modification time is older than [`COVER_STAGING_STALE_AGE`] (10 min).
+///
+/// Interleaving closed: up to 4 concurrent cover workers plus the install
+/// thread (and sibling `fn64` processes sharing the household cache) create
+/// staging files in `cache_dir` concurrently. Gating deletion on `mtime` age
+/// prevents one worker from unlinking another worker's in-flight temp file.
 pub fn sweep_stale_cover_staging_files(cache_dir: &Path) {
+    sweep_stale_cover_staging_files_older_than(
+        cache_dir,
+        COVER_STAGING_STALE_AGE,
+        SystemTime::now(),
+    );
+}
+
+fn sweep_stale_cover_staging_files_older_than(
+    cache_dir: &Path,
+    max_age: Duration,
+    now: SystemTime,
+) {
     let Ok(entries) = fs::read_dir(cache_dir) else {
         return;
     };
@@ -874,7 +891,19 @@ pub fn sweep_stale_cover_staging_files(cache_dir: &Path) {
             continue;
         }
         let path = entry.path();
-        if path.is_file() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age > max_age {
             let _ = fs::remove_file(&path);
         }
     }
@@ -994,7 +1023,6 @@ fn fetch_or_load_cover_with_limit(
     }
 
     fs::create_dir_all(cache_dir)?;
-    sweep_stale_cover_staging_files(cache_dir);
 
     let mut temp = tempfile::Builder::new()
         .prefix(COVER_STAGING_PREFIX)
@@ -1012,7 +1040,16 @@ fn fetch_or_load_cover_with_limit(
     match persist_noclobber_with_retry(temp_path, &dest) {
         Ok(()) => {}
         Err(persist_err) if persist_err.error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(persist_err) => return Err(HomebrewError::Io(persist_err.error)),
+        Err(persist_err) => {
+            let sha8 = &cover_sha256[..8.min(cover_sha256.len())];
+            crate::runtime_log::warn(
+                "homebrew",
+                format!(
+                    "cover_cache_persist_failed sha8={sha8} err={}",
+                    persist_err.error
+                ),
+            );
+        }
     }
     Ok(image)
 }
@@ -2067,5 +2104,95 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, HomebrewError::Cancelled));
         assert!(!cache_dir.exists());
+    }
+
+    #[test]
+    fn cover_fetch_preserves_fresh_inflight_staging_file_and_sweeps_only_stale_files() {
+        let png = synthetic_cover_png(20, 14, [60, 180, 120, 255]);
+        let sha = sha256_hex(&png);
+        let (port, server) = spawn_mock_server(vec![http_200(&png)]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("homebrew-covers");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        // Simulate a concurrent worker holding a fresh in-flight staging file.
+        let inflight = cache_dir.join(format!("{COVER_STAGING_PREFIX}inflight.png"));
+        fs::write(&inflight, b"partial-inflight-cover").unwrap();
+
+        let img = fetch_or_load_cover(
+            &cache_dir,
+            &format!("http://127.0.0.1:{port}/other-cover.png"),
+            &sha,
+            local_policy(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!((img.width, img.height), (20, 14));
+        assert!(
+            inflight.is_file(),
+            "fetch_or_load_cover must never unlink a fresh concurrent staging file"
+        );
+
+        // Age-gated sweep keeps fresh staging files and real covers, and removes >10 min stale staging files.
+        let stale = cache_dir.join(format!("{COVER_STAGING_PREFIX}stale.png"));
+        {
+            let f = fs::File::create(&stale).unwrap();
+            f.set_modified(SystemTime::now() - COVER_STAGING_STALE_AGE - Duration::from_secs(60))
+                .unwrap();
+        }
+        let cached_cover = homebrew_cover_cache_path(&cache_dir, &sha).unwrap();
+        {
+            let f = fs::OpenOptions::new().write(true).open(&cached_cover).unwrap();
+            f.set_modified(SystemTime::now() - COVER_STAGING_STALE_AGE - Duration::from_secs(60))
+                .unwrap();
+        }
+
+        sweep_stale_cover_staging_files(&cache_dir);
+
+        assert!(!stale.exists(), "staging file older than 10 min must be swept");
+        assert!(inflight.is_file(), "fresh in-flight staging file must remain intact");
+        assert!(cached_cover.is_file(), "real cached cover must never be swept");
+    }
+
+    #[test]
+    fn catalog_parsing_ignores_future_additive_unknown_fields() {
+        let sha = "a".repeat(64);
+        let cover_sha = "b".repeat(64);
+        let raw = format!(
+            r#"{{
+                "version": 1,
+                "generated_at": "2027-01-01T00:00:00Z",
+                "future_catalog_flag": true,
+                "entries": [{{
+                    "id": "future-game",
+                    "title": "Future Game",
+                    "author": "dev",
+                    "genre": "Action",
+                    "license": "MIT",
+                    "license_url": "https://github.com/a/b",
+                    "source_url": "https://github.com/a/b",
+                    "url": "https://github.com/a/b/releases/download/v1/game.z64",
+                    "bytes": 4096,
+                    "sha256": "{sha}",
+                    "format": "z64",
+                    "enabled": true,
+                    "cover_url": "https://fn64.app/homebrew/covers/future-game.png",
+                    "cover_sha256": "{cover_sha}",
+                    "future_entry_field": {{"nested": [1, 2, 3]}}
+                }}]
+            }}"#
+        );
+        let entries = parse_catalog(raw.as_bytes(), production_download_policy()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "future-game");
+        assert_eq!(
+            entries[0].validated_cover(),
+            Some((
+                "https://fn64.app/homebrew/covers/future-game.png",
+                cover_sha.as_str()
+            ))
+        );
     }
 }

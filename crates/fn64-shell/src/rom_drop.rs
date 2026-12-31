@@ -1400,49 +1400,54 @@ impl RomDropApp {
             let proxy = self.proxy.clone();
             let _ = std::thread::Builder::new()
                 .name(format!("fn64-homebrew-cover-{worker_idx}"))
-                .spawn(move || loop {
-                    if cancel.load(Ordering::Relaxed) {
-                        break;
+                .spawn(move || {
+                    if worker_idx == 0 {
+                        homebrew::sweep_stale_cover_staging_files(&cache_dir);
                     }
-                    let next = {
-                        let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.pop_front()
-                    };
-                    let Some((rom_sha256, title, genre, cover_url, cover_sha256)) = next else {
-                        break;
-                    };
-                    match homebrew::fetch_or_load_cover(
-                        &cache_dir,
-                        &cover_url,
-                        &cover_sha256,
-                        homebrew::production_cover_policy(),
-                        Arc::clone(&cancel),
-                    ) {
-                        Ok(image) => {
-                            if proxy
-                                .send_event(Wake::HomebrewCoverLoaded {
-                                    seq,
-                                    rom_sha256,
-                                    title,
-                                    genre,
-                                    cover_sha256,
-                                    image,
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
                         }
-                        Err(homebrew::HomebrewError::Cancelled) => break,
-                        Err(err) => {
-                            let sha8 = &cover_sha256[..8.min(cover_sha256.len())];
-                            crate::runtime_log::warn(
-                                "homebrew",
-                                format!(
-                                    "cover_fetch_failed sha8={sha8} {}",
-                                    homebrew::format_error_chain(&err)
-                                ),
-                            );
+                        let next = {
+                            let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.pop_front()
+                        };
+                        let Some((rom_sha256, title, genre, cover_url, cover_sha256)) = next else {
+                            break;
+                        };
+                        match homebrew::fetch_or_load_cover(
+                            &cache_dir,
+                            &cover_url,
+                            &cover_sha256,
+                            homebrew::production_cover_policy(),
+                            Arc::clone(&cancel),
+                        ) {
+                            Ok(image) => {
+                                if proxy
+                                    .send_event(Wake::HomebrewCoverLoaded {
+                                        seq,
+                                        rom_sha256,
+                                        title,
+                                        genre,
+                                        cover_sha256,
+                                        image,
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(homebrew::HomebrewError::Cancelled) => break,
+                            Err(err) => {
+                                let sha8 = &cover_sha256[..8.min(cover_sha256.len())];
+                                crate::runtime_log::warn(
+                                    "homebrew",
+                                    format!(
+                                        "cover_fetch_failed sha8={sha8} {}",
+                                        homebrew::format_error_chain(&err)
+                                    ),
+                                );
+                            }
                         }
                     }
                 });
