@@ -448,7 +448,8 @@ fn launch_knobs() -> Option<cli::Knobs> {
 }
 
 /// The engine revision natively compiled games are bound to: the clean commit
-/// `scripts/build-aot-gate.sh` stamped, or empty for an ordinary build.
+/// stamped by release and source-install scripts, or empty for an unstamped
+/// local dev build.
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
 pub const ENGINE_REVISION: &[u8] = match option_env!("FN64_AOT_CACHE_REVISION") {
     Some(revision) => revision.as_bytes(),
@@ -566,7 +567,7 @@ fn enter_native_build(knobs: &mut cli::Knobs) -> Option<before_play::HeldLaunch>
         .as_deref()
         .is_some_and(|eff| native_program::installed().is_some_and(|inst| inst != eff));
     let (why, dynamic) = match start {
-        // An ordinary build of fn64 compiles nothing, and says so.
+        // An unstamped dev build of fn64 compiles nothing, and says so.
         Start::AsIs
             if aot_manager::engine_revision().is_none()
                 && (native_program::installed().is_none() || installed_mismatches_effective) =>

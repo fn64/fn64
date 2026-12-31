@@ -385,24 +385,154 @@ fn doctor(paths: &ProfilePaths, check_relay: bool) -> Result<Value> {
     let mut sha = Sha256::new();
     std::io::copy(&mut file, &mut sha).map_err(|e| e.to_string())?;
     let installed = engine(paths);
-    let rustc = std::process::Command::new("rustc")
-        .arg("--version")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
     #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
-    let expected = crate::aot_manager::cli_build::expected_revision();
+    let (expected, native_setup_plan, plan_rustc) = {
+        let expected = crate::aot_manager::cli_build::expected_revision();
+        let plan = crate::aot_manager::setup_plan::probe_native_setup(paths);
+        let plan_rustc = plan
+            .detected_tools
+            .rustc
+            .as_ref()
+            .map(|tc| tc.version_output.clone());
+        let plan_val = serde_json::to_value(&plan).map_err(|e| e.to_string())?;
+        (expected, plan_val, plan_rustc)
+    };
     #[cfg(not(all(fn64_runtime_rom, not(fn64_game_linked))))]
-    let expected = None::<&str>;
+    let (expected, native_setup_plan, plan_rustc) = (None::<&str>, Value::Null, None::<String>);
+
+    let rustc = plan_rustc.or_else(|| {
+        std::process::Command::new("rustc")
+            .arg("--version")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    });
+
     Ok(json!({
         "version": env!("CARGO_PKG_VERSION"), "binary_sha256": format!("{:x}", sha.finalize()),
         "engine_revision": expected, "installed_revision": installed.as_ref().ok(),
         "revision_match": expected.map(|rev| installed.as_deref().ok() == Some(rev)),
         "engine_error": installed.err(), "rustc": rustc, "platform": std::env::consts::OS,
         "gpu_backends": format!("{:?}", wgpu::Instance::enabled_backend_features()),
-        "relay": relay_status(check_relay), "cache_bytes": cache::usage(paths)?
+        "relay": relay_status(check_relay), "cache_bytes": cache::usage(paths)?,
+        "native_setup_plan": native_setup_plan
     }))
+}
+
+fn format_bytes_short(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0 B".to_owned();
+    }
+    if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+    } else if bytes >= 1_000 {
+        format!("{:.1} KB", bytes as f64 / 1_000.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_native_setup_plan_text(plan: &Value) -> String {
+    let mut lines = vec!["native setup plan:".to_owned()];
+    let status = plan["status"].as_str().unwrap_or("unknown");
+    let target = plan["target_triple"].as_str().unwrap_or("unknown");
+    let abi = plan["abi_lane"].as_str().unwrap_or("unknown");
+    let pinned = plan["pinned_rustc_version"].as_str().unwrap_or("1.100.0");
+    let total_bytes = plan["total_download_bytes"].as_u64().unwrap_or(0);
+
+    lines.push(format!("  status: {status}"));
+    lines.push(format!("  target: {target} (abi: {abi})"));
+
+    if let Some(rustc) = plan["detected_tools"]["rustc"].as_object() {
+        let ver = rustc
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or(pinned);
+        let path = rustc
+            .get("rustc_path")
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        let src = rustc.get("source").and_then(Value::as_str).unwrap_or("?");
+        lines.push(format!("  compiler: rustc {ver} ({path}) [{src}]"));
+    } else if let Some(first_mismatch) = plan["detected_tools"]["mismatched_rustc"]
+        .as_array()
+        .and_then(|arr| arr.first())
+    {
+        let found = first_mismatch["detected_version"]
+            .as_str()
+            .unwrap_or("unknown");
+        let path = first_mismatch["path"].as_str().unwrap_or("?");
+        lines.push(format!(
+            "  compiler: mismatch (found rustc {found} at {path}; pinned {pinned} required)"
+        ));
+    } else {
+        lines.push(format!("  compiler: missing (pinned rustc {pinned} required)"));
+    }
+
+    if let Some(linker) = plan["detected_tools"]["linker"].as_object() {
+        let kind = linker
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("detected");
+        let path = linker.get("path").and_then(Value::as_str).unwrap_or("-");
+        lines.push(format!("  linker: {kind} ({path})"));
+    } else {
+        lines.push("  linker: missing".to_owned());
+    }
+
+    lines.push(format!(
+        "  estimated download: {}",
+        format_bytes_short(total_bytes)
+    ));
+
+    if let Some(missing) = plan["missing_layers"].as_array() {
+        if !missing.is_empty() {
+            lines.push("  missing layers:".to_owned());
+            for layer in missing {
+                let title = layer["title"].as_str().unwrap_or("?");
+                let bytes = layer["estimated_download_bytes"].as_u64().unwrap_or(0);
+                lines.push(format!("    - {title} ({})", format_bytes_short(bytes)));
+            }
+        }
+    }
+
+    if let Some(steps) = plan["remediation_steps"].as_array() {
+        if !steps.is_empty() {
+            lines.push("  remediation:".to_owned());
+            for (idx, step) in steps.iter().enumerate() {
+                let title = step["title"].as_str().unwrap_or("?");
+                if let Some(cmd) = step["command"].as_str() {
+                    lines.push(format!("    {}. {title}: {cmd}", idx + 1));
+                } else {
+                    lines.push(format!("    {}. {title}", idx + 1));
+                }
+            }
+        }
+    }
+
+    lines.join("\n")
+}
+
+fn format_key_value_report(value: &Value) -> String {
+    let mut lines = Vec::new();
+    for (key, item) in value.as_object().unwrap() {
+        if key == "warnings" && item.is_array() {
+            continue;
+        }
+        if key == "native_setup_plan" && item.is_object() {
+            lines.push(format_native_setup_plan_text(item));
+            continue;
+        }
+        lines.push(format!(
+            "{}: {}",
+            key.replace('_', " "),
+            item.as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| item.to_string())
+        ));
+    }
+    lines.join("\n")
 }
 
 fn execute(command: Command, paths: &ProfilePaths, json: bool) -> Result<Value> {
@@ -482,18 +612,7 @@ pub(super) fn run(command: Command, profile: Option<&Path>, json: bool) -> ! {
                 }
                 println!("{} bytes in cache", value["bytes"]);
             } else {
-                for (key, item) in value.as_object().unwrap() {
-                    if key == "warnings" && item.is_array() {
-                        continue;
-                    }
-                    println!(
-                        "{}: {}",
-                        key.replace('_', " "),
-                        item.as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| item.to_string())
-                    );
-                }
+                println!("{}", format_key_value_report(&value));
             }
             std::process::exit(i32::from(value["failed"].as_u64().unwrap_or(0) > 0));
         }
@@ -653,6 +772,61 @@ mod tests {
                 Knobs::resolve(flag, None, |_| None),
                 Knobs::resolve(Cli::default(), Some(file), |_| None)
             );
+        }
+    }
+
+    #[test]
+    fn doctor_json_includes_native_setup_plan_and_preserves_existing_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(dir.path()));
+        let report = doctor(&paths, false).unwrap();
+        let obj = report.as_object().expect("doctor root must be a JSON object");
+
+        // All legacy keys required by `scripts/windows-preplaytest-gate.py` stay intact.
+        for key in [
+            "version",
+            "binary_sha256",
+            "engine_revision",
+            "installed_revision",
+            "revision_match",
+            "engine_error",
+            "rustc",
+            "platform",
+            "gpu_backends",
+            "relay",
+            "cache_bytes",
+            "native_setup_plan",
+        ] {
+            assert!(obj.contains_key(key), "missing doctor JSON key {key:?}");
+        }
+        assert_eq!(obj["relay"], "skipped");
+
+        #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+        {
+            let plan = obj["native_setup_plan"]
+                .as_object()
+                .expect("native_setup_plan must be a JSON object on runtime-rom builds");
+            assert_eq!(
+                plan["schema"],
+                crate::aot_manager::setup_plan::SETUP_PLAN_SCHEMA
+            );
+            assert_eq!(
+                plan["pinned_rustc_version"],
+                crate::aot_manager::setup_plan::PINNED_RUSTC_VERSION
+            );
+            assert!(plan["status"].is_string());
+            assert!(plan["target_triple"].is_string());
+            assert!(plan["abi_lane"].is_string());
+            assert!(plan["detected_tools"].is_object());
+            assert!(plan["missing_layers"].is_array());
+            assert!(plan["total_download_bytes"].is_u64());
+            assert!(plan["remediation_steps"].is_array());
+
+            let rendered = format_key_value_report(&report);
+            assert!(rendered.contains("native setup plan:"), "{rendered}");
+            assert!(rendered.contains("  status:"), "{rendered}");
+            assert!(rendered.contains("  target:"), "{rendered}");
+            assert!(rendered.contains("  estimated download:"), "{rendered}");
         }
     }
 }

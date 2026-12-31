@@ -62,6 +62,7 @@ use crate::relaunch::PLAYERS_GAME_FLAG;
 pub(crate) mod cli_build;
 mod disk_space;
 mod engine_manifest;
+pub(crate) mod setup_plan;
 
 use self::disk_space::free_space;
 use self::engine_manifest::ResolvedEngineManifest;
@@ -1952,6 +1953,25 @@ impl Engine {
 
     fn open_dir(dir: PathBuf, revision: &str) -> Result<Self, String> {
         let resolved = ResolvedEngineManifest::load(&dir, revision)?;
+        Ok(Self {
+            dir,
+            discover_bin: resolved.discover_bin,
+            shell_jsonl: resolved.shell_jsonl,
+            rlib_dir: resolved.rlib_dir,
+            toolchain_bin: resolved.toolchain_bin,
+            free_space_floor: FREE_SPACE_FLOOR,
+            free_space,
+            trial_patience: TRIAL_PATIENCE,
+        })
+    }
+
+    #[cfg(test)]
+    fn open_dir_with_probe(
+        dir: PathBuf,
+        revision: &str,
+        probe: &dyn setup_plan::EnvProbe,
+    ) -> Result<Self, String> {
+        let resolved = ResolvedEngineManifest::load_with_probe(&dir, revision, probe)?;
         Ok(Self {
             dir,
             discover_bin: resolved.discover_bin,
@@ -8398,7 +8418,32 @@ mod cross_platform_tests {
 
         let rustc = toolchain_bin.join(native_executable_name("rustc"));
         std::fs::write(&rustc, b"stub").unwrap();
-        let engine = Engine::open_dir(engine_dir.clone(), "0123abcd").unwrap();
+        // A non-executable / unverified stub must be rejected by real `open_dir`.
+        assert!(Engine::open_dir(engine_dir.clone(), "0123abcd").is_err());
+
+        let probe = setup_plan::test_support::MockProbe::new(
+            if cfg!(windows) {
+                setup_plan::HostOs::Windows
+            } else if cfg!(target_os = "macos") {
+                setup_plan::HostOs::MacOs
+            } else {
+                setup_plan::HostOs::Linux
+            },
+            if cfg!(target_arch = "aarch64") {
+                setup_plan::HostArch::Aarch64
+            } else {
+                setup_plan::HostArch::X86_64
+            },
+        )
+        .with_file(&rustc.to_string_lossy(), "stub")
+        .with_cmd(
+            &rustc.to_string_lossy(),
+            &["--version"],
+            true,
+            "rustc 1.100.0 (test 2026-06-01)\n",
+            "",
+        );
+        let engine = Engine::open_dir_with_probe(engine_dir.clone(), "0123abcd", &probe).unwrap();
         let identity = CacheIdentity {
             timing_revision: "block".to_owned(),
             engine_revision: "0123abcd".to_owned(),

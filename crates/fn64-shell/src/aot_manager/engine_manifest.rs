@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use super::{native_executable_name, BUILDER, ENGINE_MANIFEST, HOST_RECORDS, INSTALL_REMEDY};
+use super::setup_plan::{self, EnvProbe, SystemProbe};
+use super::{BUILDER, ENGINE_MANIFEST, HOST_RECORDS, INSTALL_REMEDY};
 
 pub(super) const ENGINE_MANIFEST_SCHEMA_V2: &str = "fn64.aot-engine.v2";
 const DEFAULT_RLIB_DIR_PARTS: [&str; 3] = ["target", "release", "deps"];
@@ -44,14 +45,13 @@ struct RawEngineManifest {
 
 impl ResolvedEngineManifest {
     pub(super) fn load(dir: &Path, revision: &str) -> Result<Self, String> {
-        Self::load_with_options(dir, revision, None, true)
+        Self::load_with_probe(dir, revision, &SystemProbe)
     }
 
-    fn load_with_options(
+    pub(super) fn load_with_probe(
         dir: &Path,
         revision: &str,
-        external_toolchain_bin: Option<&Path>,
-        search_path: bool,
+        probe: &dyn EnvProbe,
     ) -> Result<Self, String> {
         let bytes = std::fs::read(dir.join(ENGINE_MANIFEST))
             .map_err(|_| format!("the native engine is not installed: {INSTALL_REMEDY}"))?;
@@ -64,30 +64,35 @@ impl ResolvedEngineManifest {
         }
 
         match raw.schema.as_deref() {
-            None => Self::resolve_v1(dir, raw),
-            Some(ENGINE_MANIFEST_SCHEMA_V2) => {
-                Self::resolve_v2(dir, raw, external_toolchain_bin, search_path)
-            }
+            None => Self::resolve_v1(dir, raw, probe),
+            Some(ENGINE_MANIFEST_SCHEMA_V2) => Self::resolve_v2(dir, raw, probe),
             Some(other) => Err(format!(
                 "unsupported native engine manifest schema {other:?}: {INSTALL_REMEDY}"
             )),
         }
     }
 
-    fn resolve_v1(dir: &Path, raw: RawEngineManifest) -> Result<Self, String> {
+    fn resolve_v1(dir: &Path, raw: RawEngineManifest, probe: &dyn EnvProbe) -> Result<Self, String> {
         let raw_bin = raw.toolchain_bin.ok_or_else(|| {
             format!("unreadable native engine (missing field `toolchain_bin`): {INSTALL_REMEDY}")
         })?;
-        if raw_bin.trim().is_empty() || raw_bin.contains('\0') {
+        if raw_bin.trim().is_empty()
+            || raw_bin.contains('\0')
+            || has_disallowed_colon_segment(&raw_bin, true)
+        {
             return Err(format!(
                 "unreadable native engine (invalid `toolchain_bin`): {INSTALL_REMEDY}"
             ));
         }
         let toolchain_bin = PathBuf::from(raw_bin);
-        verify_rustc_in(&toolchain_bin)?;
+        setup_plan::verify_exact_rustc_in_bin(&toolchain_bin, probe)?;
         let toolchain_root = raw
             .toolchain_root
-            .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+            .filter(|s| {
+                !s.trim().is_empty()
+                    && !s.contains('\0')
+                    && !has_disallowed_colon_segment(s, true)
+            })
             .map(PathBuf::from);
         let deps_dir = DEFAULT_RLIB_DIR_PARTS
             .iter()
@@ -114,8 +119,7 @@ impl ResolvedEngineManifest {
     fn resolve_v2(
         dir: &Path,
         raw: RawEngineManifest,
-        external_toolchain_bin: Option<&Path>,
-        search_path: bool,
+        probe: &dyn EnvProbe,
     ) -> Result<Self, String> {
         let canonical_dir = std::fs::canonicalize(dir).map_err(|error| {
             format!(
@@ -160,14 +164,15 @@ impl ResolvedEngineManifest {
         };
 
         let toolchain_bin = if let Some(bin) = explicit_bin {
-            verify_rustc_in(&bin)?;
+            setup_plan::verify_exact_rustc_in_bin(&bin, probe)?;
             bin
         } else if let Some(ref root) = toolchain_root {
             let bin = root.join("bin");
-            verify_rustc_in(&bin)?;
+            setup_plan::verify_exact_rustc_in_bin(&bin, probe)?;
             bin
         } else {
-            discover_layer2_toolchain_bin(dir, external_toolchain_bin, search_path)?
+            let data_dir = dir.parent().and_then(Path::parent);
+            setup_plan::discover_verified_toolchain_bin(data_dir, probe)?.bin_dir
         };
 
         Ok(Self {
@@ -190,30 +195,48 @@ impl PathJoinExt for PathBuf {
     }
 }
 
-fn verify_rustc_in(toolchain_bin: &Path) -> Result<(), String> {
-    let rustc = native_executable_name("rustc");
-    if !toolchain_bin.join(&rustc).is_file() {
-        return Err(format!(
-            "the engine's Rust toolchain is gone from {}: {INSTALL_REMEDY}",
-            toolchain_bin.display()
-        ));
-    }
-    Ok(())
-}
-
 /// Detect whether `raw` uses an absolute path syntax on either Unix or Windows
-/// (leading `/` or `\`, or a Windows drive prefix like `C:\...` or `C:rel`).
+/// (leading `/` or `\`, or a Windows drive prefix like `C:\...` or `C:rel`),
+/// or contains a mid-path colon segment such as `sub/C:/x`.
 fn has_absolute_or_drive_prefix(raw: &str) -> bool {
     if Path::new(raw).is_absolute() || raw.starts_with('/') || raw.starts_with('\\') {
         return true;
     }
     let bytes = raw.as_bytes();
-    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    raw.split(['/', '\\']).any(|segment| segment.contains(':'))
+}
+
+/// Reject `:` in any path segment other than a legitimate leading Windows drive
+/// root (`C:\...` or `\\?\C:\...`) when `allow_leading_drive` is true.
+fn has_disallowed_colon_segment(raw: &str, allow_leading_drive: bool) -> bool {
+    let trimmed = if allow_leading_drive {
+        raw.strip_prefix(r"\\?\")
+            .or_else(|| raw.strip_prefix(r"\\.\"))
+            .unwrap_or(raw)
+    } else {
+        raw
+    };
+    for (idx, segment) in trimmed.split(['/', '\\']).enumerate() {
+        if !segment.contains(':') {
+            continue;
+        }
+        if allow_leading_drive && idx == 0 {
+            let b = segment.as_bytes();
+            if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                continue;
+            }
+        }
+        return true;
+    }
+    false
 }
 
 /// Resolve an engine-local v2 manifest field strictly inside `engine_dir`.
-/// Rejects empty strings, NULs, absolute paths, Windows drive prefixes, and any
-/// `..` parent traversal across both `/` and `\` separators.
+/// Rejects empty strings, NULs, absolute paths, Windows drive prefixes,
+/// mid-path `:` segments, and any `..` parent traversal across `/` and `\`.
 pub(super) fn resolve_engine_relative_path(
     engine_dir: &Path,
     field: &str,
@@ -231,7 +254,7 @@ pub(super) fn resolve_engine_relative_path(
     }
     if has_absolute_or_drive_prefix(raw) {
         return Err(format!(
-            "native engine manifest `{field}` must be relative to engine_dir (got absolute path {raw:?}): {INSTALL_REMEDY}"
+            "native engine manifest `{field}` must be relative to engine_dir (got disallowed path {raw:?}): {INSTALL_REMEDY}"
         ));
     }
 
@@ -241,6 +264,11 @@ pub(super) fn resolve_engine_relative_path(
         if segment == ".." {
             return Err(format!(
                 "native engine manifest `{field}` rejects path traversal (`..`): {INSTALL_REMEDY}"
+            ));
+        }
+        if segment.contains(':') {
+            return Err(format!(
+                "native engine manifest `{field}` rejects colon/drive segment {segment:?}: {INSTALL_REMEDY}"
             ));
         }
         if segment.is_empty() || segment == "." {
@@ -258,19 +286,26 @@ pub(super) fn resolve_engine_relative_path(
 }
 
 /// Resolve optional Layer 2 `toolchain_root` / `toolchain_bin`. Absolute paths
-/// are permitted because Layer 2 lives outside Layer 1; relative paths are still
-/// checked against `..` traversal so they cannot escape `engine_dir`.
+/// are permitted because Layer 2 lives outside Layer 1; mid-path colon segments
+/// and relative `..` traversal are always rejected.
 fn resolve_optional_toolchain_path(
     engine_dir: &Path,
     field: &str,
     raw: &str,
 ) -> Result<PathBuf, String> {
-    if raw.trim().is_empty() || raw.contains('\0') {
+    if raw.trim().is_empty()
+        || raw.contains('\0')
+        || has_disallowed_colon_segment(raw, true)
+    {
         return Err(format!(
             "native engine manifest `{field}` is invalid: {INSTALL_REMEDY}"
         ));
     }
-    if has_absolute_or_drive_prefix(raw) {
+    if Path::new(raw).is_absolute()
+        || raw.starts_with('/')
+        || raw.starts_with('\\')
+        || (raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':')
+    {
         return Ok(PathBuf::from(raw));
     }
     resolve_engine_relative_path(engine_dir, field, raw)
@@ -318,48 +353,38 @@ fn verify_contained_dir(canonical_dir: &Path, path: &Path, field: &str) -> Resul
     Ok(())
 }
 
-fn discover_layer2_toolchain_bin(
-    engine_dir: &Path,
-    external_toolchain_bin: Option<&Path>,
-    search_path: bool,
-) -> Result<PathBuf, String> {
-    let rustc = native_executable_name("rustc");
-    if let Some(bin) = external_toolchain_bin {
-        if bin.join(&rustc).is_file() {
-            return Ok(bin.to_path_buf());
-        }
-        return Err(format!(
-            "the engine's Rust toolchain is gone from {}: {INSTALL_REMEDY}",
-            bin.display()
-        ));
-    }
-
-    // Sibling Layer 2 layout: <data_dir>/aot-toolchain/bin next to <data_dir>/aot-engine/<rev>.
-    if let Some(data_dir) = engine_dir.parent().and_then(Path::parent) {
-        let sibling_bin = data_dir.join("aot-toolchain").join("bin");
-        if sibling_bin.join(&rustc).is_file() {
-            return Ok(sibling_bin);
-        }
-    }
-
-    if search_path {
-        if let Some(path_var) = std::env::var_os("PATH") {
-            for candidate in std::env::split_paths(&path_var) {
-                if candidate.join(&rustc).is_file() {
-                    return Ok(candidate);
-                }
-            }
-        }
-    }
-
-    Err(format!(
-        "no Layer 2 Rust toolchain found for native engine: {INSTALL_REMEDY}"
-    ))
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::setup_plan::test_support::MockProbe;
+    use super::super::setup_plan::{HostArch, HostOs};
     use super::*;
+
+    fn test_host() -> (HostOs, HostArch) {
+        #[cfg(windows)]
+        let os = HostOs::Windows;
+        #[cfg(target_os = "macos")]
+        let os = HostOs::MacOs;
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let os = HostOs::Linux;
+
+        #[cfg(target_arch = "aarch64")]
+        let arch = HostArch::Aarch64;
+        #[cfg(not(target_arch = "aarch64"))]
+        let arch = HostArch::X86_64;
+
+        (os, arch)
+    }
+
+    fn test_target_triple(os: HostOs, arch: HostArch) -> &'static str {
+        match (os, arch) {
+            (HostOs::Windows, HostArch::X86_64) => "x86_64-pc-windows-gnullvm",
+            (HostOs::Windows, HostArch::Aarch64) => "aarch64-pc-windows-gnullvm",
+            (HostOs::MacOs, HostArch::Aarch64) => "aarch64-apple-darwin",
+            (HostOs::MacOs, HostArch::X86_64) => "x86_64-apple-darwin",
+            (HostOs::Linux, HostArch::X86_64) => "x86_64-unknown-linux-gnu",
+            (HostOs::Linux, HostArch::Aarch64) => "aarch64-unknown-linux-gnu",
+        }
+    }
 
     fn create_v2_engine_files(engine_dir: &Path) {
         std::fs::create_dir_all(engine_dir.join("target").join("release").join("deps")).unwrap();
@@ -367,11 +392,12 @@ mod tests {
         std::fs::write(engine_dir.join(HOST_RECORDS), b"{}\n").unwrap();
     }
 
-    fn create_toolchain(root: &Path) -> PathBuf {
-        let bin = root.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join(native_executable_name("rustc")), b"rustc-stub").unwrap();
-        bin
+    fn probe_with_rustc(rustc_path: &Path, version_out: &str) -> MockProbe {
+        let (os, arch) = test_host();
+        let path_str = rustc_path.to_string_lossy().into_owned();
+        MockProbe::new(os, arch)
+            .with_file(&path_str, "stub")
+            .with_cmd(&path_str, &["--version"], true, version_out, "")
     }
 
     #[test]
@@ -379,7 +405,9 @@ mod tests {
         let orig = tempfile::tempdir().unwrap();
         let moved_parent = tempfile::tempdir().unwrap();
         let toolchain_root = tempfile::tempdir().unwrap();
-        let toolchain_bin = create_toolchain(toolchain_root.path());
+        let toolchain_bin = toolchain_root.path().join("bin");
+        let rustc_bin = toolchain_bin.join(super::super::native_executable_name("rustc"));
+        let probe = probe_with_rustc(&rustc_bin, "rustc 1.100.0 (test 2026-06-01)\n");
 
         let engine_orig = orig.path().join("aot-engine").join("0123abcd");
         create_v2_engine_files(&engine_orig);
@@ -398,7 +426,8 @@ mod tests {
         )
         .unwrap();
 
-        let loaded_orig = ResolvedEngineManifest::load(&engine_orig, "0123abcd").unwrap();
+        let loaded_orig =
+            ResolvedEngineManifest::load_with_probe(&engine_orig, "0123abcd", &probe).unwrap();
         assert_eq!(loaded_orig.discover_bin, engine_orig.join(BUILDER));
         assert_eq!(loaded_orig.shell_jsonl, engine_orig.join(HOST_RECORDS));
         assert_eq!(
@@ -413,7 +442,8 @@ mod tests {
         std::fs::rename(&engine_orig, &engine_moved).unwrap();
         assert!(!engine_orig.exists());
 
-        let loaded_moved = ResolvedEngineManifest::load(&engine_moved, "0123abcd").unwrap();
+        let loaded_moved =
+            ResolvedEngineManifest::load_with_probe(&engine_moved, "0123abcd", &probe).unwrap();
         assert_eq!(loaded_moved.discover_bin, engine_moved.join(BUILDER));
         assert_eq!(loaded_moved.shell_jsonl, engine_moved.join(HOST_RECORDS));
         assert_eq!(
@@ -428,14 +458,15 @@ mod tests {
     }
 
     #[test]
-    fn v2_manifest_supports_toolchain_root_only_and_decoupled_layer2_discovery() {
+    fn v2_manifest_enforces_strict_layer2_path_and_exact_rustc_1_100_version() {
         let data = tempfile::tempdir().unwrap();
         let engine_dir = data.path().join("aot-engine").join("deadbeef");
         create_v2_engine_files(&engine_dir);
 
-        // Case 1: toolchain_root only (toolchain_bin omitted).
+        // Case 1: toolchain_root only (toolchain_bin omitted) rejects wrong rustc version.
         let tc_root = tempfile::tempdir().unwrap();
-        let tc_bin = create_toolchain(tc_root.path());
+        let tc_bin = tc_root.path().join("bin");
+        let tc_rustc = tc_bin.join(super::super::native_executable_name("rustc"));
         std::fs::write(
             engine_dir.join(ENGINE_MANIFEST),
             serde_json::to_vec(&serde_json::json!({
@@ -449,13 +480,19 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        let wrong_probe = probe_with_rustc(&tc_rustc, "rustc 1.99.0 (old 2026-04-01)\n");
+        let err = ResolvedEngineManifest::load_with_probe(&engine_dir, "deadbeef", &wrong_probe)
+            .unwrap_err();
+        assert!(err.contains("1.99.0") && err.contains("1.100.0"), "{err}");
+
+        let ok_probe = probe_with_rustc(&tc_rustc, "rustc 1.100.0 (ok 2026-06-01)\n");
         let loaded =
-            ResolvedEngineManifest::load_with_options(&engine_dir, "deadbeef", None, false)
-                .unwrap();
+            ResolvedEngineManifest::load_with_probe(&engine_dir, "deadbeef", &ok_probe).unwrap();
         assert_eq!(loaded.toolchain_bin, tc_bin);
         assert_eq!(loaded.toolchain_root.as_deref(), Some(tc_root.path()));
 
-        // Case 2: Layer 1 completely decoupled (both toolchain fields omitted/null).
+        // Case 2: Decoupled Layer 1 rejects legacy `aot-toolchain/bin` and wrong PATH rustc,
+        // and accepts `<data>/toolchains/rustc-1.100.0-<target>/bin` with exact 1.100.0.
         std::fs::write(
             engine_dir.join(ENGINE_MANIFEST),
             serde_json::to_vec(&serde_json::json!({
@@ -471,18 +508,51 @@ mod tests {
         )
         .unwrap();
 
-        // Fails loudly when no Layer 2 toolchain exists and PATH search is disabled.
-        let err = ResolvedEngineManifest::load_with_options(&engine_dir, "deadbeef", None, false)
-            .unwrap_err();
-        assert!(err.contains("Layer 2 Rust toolchain"), "{err}");
+        let (os, arch) = test_host();
+        let target = test_target_triple(os, arch);
+        let legacy_rustc = data
+            .path()
+            .join("aot-toolchain")
+            .join("bin")
+            .join(super::super::native_executable_name("rustc"));
+        let wrong_path_dir = data.path().join("usr-bin");
+        let wrong_path_rustc = wrong_path_dir.join(super::super::native_executable_name("rustc"));
+        let legacy_only_probe = MockProbe::new(os, arch)
+            .with_file(&legacy_rustc.to_string_lossy(), "stub")
+            .with_cmd(
+                &legacy_rustc.to_string_lossy(),
+                &["--version"],
+                true,
+                "rustc 1.100.0 (legacy)\n",
+                "",
+            )
+            .with_path_dir(&wrong_path_dir.to_string_lossy())
+            .with_file(&wrong_path_rustc.to_string_lossy(), "stub")
+            .with_cmd(
+                &wrong_path_rustc.to_string_lossy(),
+                &["--version"],
+                true,
+                "rustc 1.101.0 (newer)\n",
+                "",
+            );
+        let err =
+            ResolvedEngineManifest::load_with_probe(&engine_dir, "deadbeef", &legacy_only_probe)
+                .unwrap_err();
+        assert!(err.contains("1.101.0") && err.contains("1.100.0"), "{err}");
 
-        // Succeeds when sibling <data_dir>/aot-toolchain/bin is installed.
-        let sibling_bin = create_toolchain(&data.path().join("aot-toolchain"));
-        let loaded_sibling =
-            ResolvedEngineManifest::load_with_options(&engine_dir, "deadbeef", None, false)
+        // Now install strict `<data>/toolchains/rustc-1.100.0-<target>/bin/rustc`.
+        let cached_bin = data
+            .path()
+            .join("toolchains")
+            .join(format!("rustc-1.100.0-{target}"))
+            .join("bin");
+        let cached_rustc = cached_bin.join(super::super::native_executable_name("rustc"));
+        let cached_probe = probe_with_rustc(&cached_rustc, "rustc 1.100.0 (cached 2026-06-01)\n");
+        let loaded_cached =
+            ResolvedEngineManifest::load_with_probe(&engine_dir, "deadbeef", &cached_probe)
                 .unwrap();
-        assert_eq!(loaded_sibling.toolchain_bin, sibling_bin);
-        assert_eq!(loaded_sibling.toolchain_root, None);
+        assert_eq!(loaded_cached.toolchain_bin, cached_bin);
+        assert_eq!(loaded_cached.toolchain_root, None);
     }
 
     #[test]
@@ -490,7 +560,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine_dir = dir.path().join("v1-engine");
         std::fs::create_dir_all(&engine_dir).unwrap();
-        let tc_bin = create_toolchain(&dir.path().join("sysroot"));
+        let tc_bin = dir.path().join("sysroot").join("bin");
+        let tc_rustc = tc_bin.join(super::super::native_executable_name("rustc"));
+        let probe = probe_with_rustc(&tc_rustc, "rustc 1.100.0 (v1 2026-06-01)\n");
         std::fs::write(
             engine_dir.join(ENGINE_MANIFEST),
             serde_json::to_vec(&serde_json::json!({
@@ -501,7 +573,8 @@ mod tests {
         )
         .unwrap();
 
-        let loaded = ResolvedEngineManifest::load(&engine_dir, "11223344").unwrap();
+        let loaded =
+            ResolvedEngineManifest::load_with_probe(&engine_dir, "11223344", &probe).unwrap();
         assert_eq!(loaded.discover_bin, engine_dir.join(BUILDER));
         assert_eq!(loaded.shell_jsonl, engine_dir.join(HOST_RECORDS));
         assert_eq!(
@@ -519,7 +592,9 @@ mod tests {
         let build_dir = engine_dir.join("target").join("release").join("build");
         std::fs::create_dir_all(build_dir.join("fn64_shell_play").join("abc123").join("out"))
             .unwrap();
-        let tc_bin = create_toolchain(&dir.path().join("sysroot"));
+        let tc_bin = dir.path().join("sysroot").join("bin");
+        let tc_rustc = tc_bin.join(super::super::native_executable_name("rustc"));
+        let probe = probe_with_rustc(&tc_rustc, "rustc 1.100.0 (v1 2026-06-01)\n");
         std::fs::write(
             engine_dir.join(ENGINE_MANIFEST),
             serde_json::to_vec(&serde_json::json!({
@@ -530,13 +605,15 @@ mod tests {
         )
         .unwrap();
 
-        let loaded = ResolvedEngineManifest::load(&engine_dir, "11223344").unwrap();
+        let loaded =
+            ResolvedEngineManifest::load_with_probe(&engine_dir, "11223344", &probe).unwrap();
         assert_eq!(loaded.rlib_dir, build_dir);
 
         // Once target/release/deps exists alongside build, deps takes precedence.
         let deps_dir = engine_dir.join("target").join("release").join("deps");
         std::fs::create_dir_all(&deps_dir).unwrap();
-        let loaded_with_deps = ResolvedEngineManifest::load(&engine_dir, "11223344").unwrap();
+        let loaded_with_deps =
+            ResolvedEngineManifest::load_with_probe(&engine_dir, "11223344", &probe).unwrap();
         assert_eq!(loaded_with_deps.rlib_dir, deps_dir);
     }
 
@@ -555,7 +632,9 @@ mod tests {
         std::fs::write(build_out.join("libfn64_shell_play-abc123.rlib"), b"rlib").unwrap();
         std::fs::write(engine_dir.join(BUILDER), b"discover-stub").unwrap();
         std::fs::write(engine_dir.join(HOST_RECORDS), b"{}\n").unwrap();
-        let tc_bin = create_toolchain(&dir.path().join("tc"));
+        let tc_bin = dir.path().join("tc").join("bin");
+        let tc_rustc = tc_bin.join(super::super::native_executable_name("rustc"));
+        let probe = probe_with_rustc(&tc_rustc, "rustc 1.100.0 (ok 2026-06-01)\n");
 
         std::fs::write(
             engine_dir.join(ENGINE_MANIFEST),
@@ -571,7 +650,8 @@ mod tests {
         )
         .unwrap();
 
-        let loaded = ResolvedEngineManifest::load(&engine_dir, "55667788").unwrap();
+        let loaded =
+            ResolvedEngineManifest::load_with_probe(&engine_dir, "55667788", &probe).unwrap();
         assert_eq!(
             loaded.rlib_dir,
             engine_dir.join("target").join("release").join("build")
@@ -591,16 +671,19 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let err = ResolvedEngineManifest::load(&engine_dir, "55667788").unwrap_err();
+        let err =
+            ResolvedEngineManifest::load_with_probe(&engine_dir, "55667788", &probe).unwrap_err();
         assert!(err.contains("rlib_dir"), "{err}");
     }
 
     #[test]
-    fn v2_manifest_rejects_path_traversal_and_absolute_escape() {
+    fn v2_manifest_rejects_path_traversal_mid_path_colon_and_absolute_escape() {
         let dir = tempfile::tempdir().unwrap();
         let engine_dir = dir.path().join("engine");
         create_v2_engine_files(&engine_dir);
-        let tc_bin = create_toolchain(&dir.path().join("tc"));
+        let tc_bin = dir.path().join("tc").join("bin");
+        let tc_rustc = tc_bin.join(super::super::native_executable_name("rustc"));
+        let probe = probe_with_rustc(&tc_rustc, "rustc 1.100.0 (ok 2026-06-01)\n");
 
         let bad_values = [
             "../outside",
@@ -611,11 +694,22 @@ mod tests {
             r"\Windows\System32",
             r"C:\fn64\fn64-discover.exe",
             "C:relative.exe",
+            "sub/C:/x",
+            r"sub\C:\x",
+            "a/foo:bar/x",
             "",
             ".",
             "./",
             "bad\0name",
         ];
+
+        assert!(has_absolute_or_drive_prefix("sub/C:/x"));
+        assert!(has_absolute_or_drive_prefix(r"sub\C:\x"));
+        assert!(has_absolute_or_drive_prefix("a/foo:bar/x"));
+        assert!(!has_disallowed_colon_segment(r"C:\fn64\toolchains\bin", true));
+        assert!(!has_disallowed_colon_segment(r"\\?\C:\fn64\toolchains\bin", true));
+        assert!(has_disallowed_colon_segment("sub/C:/x", true));
+        assert!(has_disallowed_colon_segment(r"C:\fn64\D:\escape", true));
 
         for field in ["discover_bin", "shell_jsonl", "rlib_dir"] {
             for bad in bad_values {
@@ -633,30 +727,32 @@ mod tests {
                     serde_json::to_vec(&obj).unwrap(),
                 )
                 .unwrap();
-                let err = ResolvedEngineManifest::load(&engine_dir, "0123abcd")
+                let err = ResolvedEngineManifest::load_with_probe(&engine_dir, "0123abcd", &probe)
                     .expect_err(&format!("expected rejection for {field}={bad:?}"));
                 assert!(err.contains(field), "{field}={bad:?}: {err}");
             }
         }
 
-        // Relative traversal in optional toolchain fields is also rejected.
+        // Relative traversal and mid-path colon segments in optional toolchain fields are rejected.
         for field in ["toolchain_root", "toolchain_bin"] {
-            let mut obj = serde_json::json!({
-                "schema": ENGINE_MANIFEST_SCHEMA_V2,
-                "revision": "0123abcd",
-                "discover_bin": BUILDER,
-                "shell_jsonl": HOST_RECORDS,
-                "rlib_dir": "target/release/deps",
-            });
-            obj[field] = serde_json::Value::String("../../escape".to_owned());
-            std::fs::write(
-                engine_dir.join(ENGINE_MANIFEST),
-                serde_json::to_vec(&obj).unwrap(),
-            )
-            .unwrap();
-            let err = ResolvedEngineManifest::load(&engine_dir, "0123abcd")
-                .expect_err(&format!("expected traversal rejection for {field}"));
-            assert!(err.contains("traversal"), "{field}: {err}");
+            for bad in ["../../escape", "sub/C:/x", r"C:\valid\D:\bad"] {
+                let mut obj = serde_json::json!({
+                    "schema": ENGINE_MANIFEST_SCHEMA_V2,
+                    "revision": "0123abcd",
+                    "discover_bin": BUILDER,
+                    "shell_jsonl": HOST_RECORDS,
+                    "rlib_dir": "target/release/deps",
+                });
+                obj[field] = serde_json::Value::String(bad.to_owned());
+                std::fs::write(
+                    engine_dir.join(ENGINE_MANIFEST),
+                    serde_json::to_vec(&obj).unwrap(),
+                )
+                .unwrap();
+                let err = ResolvedEngineManifest::load_with_probe(&engine_dir, "0123abcd", &probe)
+                    .expect_err(&format!("expected rejection for {field}={bad:?}"));
+                assert!(err.contains(field), "{field}={bad:?}: {err}");
+            }
         }
 
         // Unknown schema is rejected loudly.
@@ -673,7 +769,8 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let err = ResolvedEngineManifest::load(&engine_dir, "0123abcd").unwrap_err();
+        let err = ResolvedEngineManifest::load_with_probe(&engine_dir, "0123abcd", &probe)
+            .unwrap_err();
         assert!(err.contains("unsupported native engine manifest schema"), "{err}");
     }
 
@@ -687,7 +784,9 @@ mod tests {
         std::fs::create_dir_all(engine_dir.join("target/release/deps")).unwrap();
         std::fs::write(engine_dir.join(HOST_RECORDS), b"{}\n").unwrap();
         std::os::unix::fs::symlink(&outside, engine_dir.join(BUILDER)).unwrap();
-        let tc_bin = create_toolchain(&dir.path().join("tc"));
+        let tc_bin = dir.path().join("tc").join("bin");
+        let tc_rustc = tc_bin.join(super::super::native_executable_name("rustc"));
+        let probe = probe_with_rustc(&tc_rustc, "rustc 1.100.0 (ok 2026-06-01)\n");
         std::fs::write(
             engine_dir.join(ENGINE_MANIFEST),
             serde_json::to_vec(&serde_json::json!({
@@ -701,7 +800,8 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let err = ResolvedEngineManifest::load(&engine_dir, "0123abcd").unwrap_err();
+        let err = ResolvedEngineManifest::load_with_probe(&engine_dir, "0123abcd", &probe)
+            .unwrap_err();
         assert!(err.contains("escapes engine_dir"), "{err}");
     }
 }

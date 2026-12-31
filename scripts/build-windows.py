@@ -1,21 +1,51 @@
 #!/usr/bin/env python3
 """Build the unlinked Windows preview with remapped Rust and native source paths."""
 
+import argparse
 from collections.abc import Callable
 import os
 from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 
 TARGET = "x86_64-pc-windows-msvc"
 ROOT = Path(__file__).resolve().parent.parent
 REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
-def git_head_revision(root: Path | None = None) -> str:
-    """Return the exact 40-char lowercase hex git HEAD commit SHA."""
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="scripts/build-windows.py",
+        description="Build the unlinked Windows preview with remapped paths and HEAD revision stamp.",
+    )
+    parser.add_argument(
+        "--allow-dirty",
+        action="store_true",
+        help="Allow stamping HEAD from a dirty working tree (disallowed for releases).",
+    )
+    return parser.parse_args(argv)
+
+
+def git_head_revision(root: Path | None = None, *, allow_dirty: bool = False) -> str:
+    """Return the exact 40-char lowercase hex git HEAD commit SHA.
+
+    Refuses a dirty working tree unless `allow_dirty=True`, matching
+    `install-desktop-app.py` and `release-desktop.sh` clean-revision discipline.
+    """
     repo = root if root is not None else ROOT
+    if not allow_dirty:
+        status = subprocess.check_output(
+            ["git", "status", "--porcelain"],
+            cwd=repo,
+            text=True,
+        )
+        if status.strip():
+            raise RuntimeError(
+                "build-windows: refusing dirty checkout; commit or clean working tree first "
+                "(or pass --allow-dirty for local testing)"
+            )
     rev = subprocess.check_output(
         ["git", "rev-parse", "--verify", "HEAD"],
         cwd=repo,
@@ -65,7 +95,11 @@ def _get_short_path(path: str) -> str:
     return buffer.value
 
 
-def release_environment(revision: str | None = None) -> dict[str, str]:
+def release_environment(
+    revision: str | None = None,
+    *,
+    allow_dirty: bool = False,
+) -> dict[str, str]:
     env = os.environ.copy()
     for key in (
         "RUSTFLAGS", "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS",
@@ -75,7 +109,7 @@ def release_environment(revision: str | None = None) -> dict[str, str]:
     ):
         env.pop(key, None)
 
-    rev = revision if revision is not None else git_head_revision()
+    rev = revision if revision is not None else git_head_revision(allow_dirty=allow_dirty)
     if not REVISION_RE.fullmatch(rev):
         raise ValueError(f"invalid release revision {rev!r}: expected 40-char lowercase hex SHA")
     env["FN64_BUILD_SHA"] = rev
@@ -112,8 +146,19 @@ def release_environment(revision: str | None = None) -> dict[str, str]:
     return env
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    try:
+        env = release_environment(allow_dirty=args.allow_dirty)
+    except RuntimeError as err:
+        print(str(err), file=sys.stderr)
+        return 2
     subprocess.run(
         ["cargo", "build", "--locked", "--release", "--target", TARGET, "-p", "fn64-shell", "--bin", "fn64"],
-        cwd=ROOT, env=release_environment(), check=True,
+        cwd=ROOT, env=env, check=True,
     )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -496,7 +496,7 @@ fn cli_recompile_and_pack_work_end_to_end_with_soft_patched_v64_rom() {
     let bin_dir = engine_dir.join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
     let rustc = bin_dir.join("rustc");
-    fs::write(&rustc, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::write(&rustc, "#!/bin/sh\necho \"rustc 1.100.0 (test 2026-06-01)\"\n").unwrap();
     fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(
         engine_dir.join("engine.json"),

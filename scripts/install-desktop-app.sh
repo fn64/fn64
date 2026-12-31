@@ -29,8 +29,8 @@ export FN64_BUILD_SLOT=${FN64_BUILD_SLOT:-off}
 mkdir -p "$data/aot-engine" "$(dirname "$app")"
 engine=$(cd "$data/aot-engine" && pwd -P)/$revision
 if [[ ! -f $engine/engine.json ]]; then
-  # Built in place: the records name absolute paths inside target/. The
-  # manifest goes last, so an interrupted build is not an engine.
+  # Built in place before relativizing shell.jsonl and emitting relocatable
+  # engine.json v2; the manifest goes last, so an interrupted build is not an engine.
   mkdir -p "$engine"
   scripts/build-aot-gate.sh > "$engine/generator.jsonl"
   generator=$(python3 -c '

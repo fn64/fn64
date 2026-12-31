@@ -276,7 +276,41 @@ fn collect(records: &str, build: Build<'_>, base_dir: Option<&Path>) -> Result<A
     Ok(artifacts)
 }
 
-fn is_absolute_or_drive_prefixed(raw: &str) -> bool {
+fn has_absolute_or_drive_prefix(raw: &str) -> bool {
+    if Path::new(raw).is_absolute() || raw.starts_with('/') || raw.starts_with('\\') {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    raw.split(['/', '\\']).any(|segment| segment.contains(':'))
+}
+
+fn has_disallowed_colon_segment(raw: &str, allow_leading_drive: bool) -> bool {
+    let trimmed = if allow_leading_drive {
+        raw.strip_prefix(r"\\?\")
+            .or_else(|| raw.strip_prefix(r"\\.\"))
+            .unwrap_or(raw)
+    } else {
+        raw
+    };
+    for (idx, segment) in trimmed.split(['/', '\\']).enumerate() {
+        if !segment.contains(':') {
+            continue;
+        }
+        if allow_leading_drive && idx == 0 {
+            let b = segment.as_bytes();
+            if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                continue;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn is_leading_absolute_or_drive(raw: &str) -> bool {
     if Path::new(raw).is_absolute() || raw.starts_with('/') || raw.starts_with('\\') {
         return true;
     }
@@ -288,12 +322,22 @@ fn resolve_relative_under(base_dir: &Path, raw: &str, kind: &str) -> Result<Path
     if raw.trim().is_empty() || raw.contains('\0') {
         return Err(format!("invalid relative Cargo {kind} path {raw:?}"));
     }
+    if has_absolute_or_drive_prefix(raw) {
+        return Err(format!(
+            "Cargo {kind} path rejects absolute/drive/colon segment: {raw:?}"
+        ));
+    }
     let mut resolved = base_dir.to_path_buf();
     let mut segments = 0usize;
     for part in raw.split(['/', '\\']) {
         if part == ".." {
             return Err(format!(
                 "Cargo {kind} path rejects parent traversal (`..`): {raw:?}"
+            ));
+        }
+        if part.contains(':') {
+            return Err(format!(
+                "Cargo {kind} path rejects colon segment {part:?}: {raw:?}"
             ));
         }
         if part.is_empty() || part == "." {
@@ -312,7 +356,12 @@ fn resolve_artifact_path(base_dir: Option<&Path>, path: &Path) -> Result<PathBuf
     let Some(raw) = path.to_str() else {
         return Ok(path.to_path_buf());
     };
-    if is_absolute_or_drive_prefixed(raw) {
+    if has_disallowed_colon_segment(raw, true) {
+        return Err(format!(
+            "Cargo artifact path rejects mid-path colon/drive segment: {raw:?}"
+        ));
+    }
+    if is_leading_absolute_or_drive(raw) {
         return Ok(path.to_path_buf());
     }
     if raw.split(['/', '\\']).any(|part| part == "..") {
@@ -340,7 +389,12 @@ fn resolve_linked_path(base_dir: Option<&Path>, linked: &str) -> Result<String, 
         Some(pair) => pair,
         None => ("", linked),
     };
-    if is_absolute_or_drive_prefixed(raw_path) {
+    if has_disallowed_colon_segment(raw_path, true) {
+        return Err(format!(
+            "Cargo linked path rejects mid-path colon/drive segment: {linked:?}"
+        ));
+    }
+    if is_leading_absolute_or_drive(raw_path) {
         return Ok(linked.to_owned());
     }
     if raw_path.split(['/', '\\']).any(|part| part == "..") {
@@ -362,7 +416,10 @@ fn resolve_linked_path(base_dir: Option<&Path>, linked: &str) -> Result<String, 
 /// Layer 1 `shell.jsonl`) match against the suffix of `lexical(expected)`.
 fn matches_manifest(recorded: &Path, expected: &Path) -> bool {
     if let Some(raw) = recorded.to_str() {
-        if !is_absolute_or_drive_prefixed(raw) {
+        if has_disallowed_colon_segment(raw, true) {
+            return false;
+        }
+        if !is_leading_absolute_or_drive(raw) {
             if raw.trim().is_empty()
                 || raw.contains('\0')
                 || raw.split(['/', '\\']).any(|part| part == "..")
@@ -641,5 +698,31 @@ mod tests {
             "native=../../outside/native-out",
         );
         assert!(host_link_args_in(&bad_linked, Host::Shell, Some(&engine_moved)).is_err());
+
+        // Mid-path `:` segments (e.g. `sub/C:/x`) must be rejected across artifacts,
+        // linked paths, and manifest paths.
+        assert!(has_absolute_or_drive_prefix("sub/C:/x"));
+        assert!(has_absolute_or_drive_prefix(r"sub\C:\x"));
+        assert!(has_absolute_or_drive_prefix("a/foo:bar/x"));
+        assert!(!has_disallowed_colon_segment(r"C:\sdk\windows_x86_64_msvc\out", true));
+        assert!(has_disallowed_colon_segment("sub/C:/x", true));
+        assert!(has_disallowed_colon_segment(r"C:\sdk\D:\escape", true));
+
+        let mid_colon_artifact = records.replace(
+            "target/release/deps/libfn64_shell_play-222.rlib",
+            "sub/C:/libfn64_shell_play-222.rlib",
+        );
+        assert!(host_link_args_in(&mid_colon_artifact, Host::Shell, Some(&engine_moved)).is_err());
+
+        let mid_colon_linked = records.replace(
+            "native=target/release/build/native-out",
+            "native=sub/C:/x",
+        );
+        assert!(host_link_args_in(&mid_colon_linked, Host::Shell, Some(&engine_moved)).is_err());
+
+        assert!(!matches_manifest(
+            Path::new("sub/C:/crates/fn64-shell/play/Cargo.toml"),
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../fn64-shell/play/Cargo.toml"),
+        ));
     }
 }

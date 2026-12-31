@@ -119,7 +119,7 @@ commands.
 [The Linux packager](../scripts/package-linux.py) checks the ELF64 little-endian
 `x86_64` header and enforces a maximum `GLIBC_2.35` symbol version floor from
 `.gnu.version_r`, verifies `--print-build-info` reports explicit null
-`linked_title` and `engine_revision` plus `runtime-rom`, stages `fn64` (`0755`),
+`linked_title`, exact git HEAD `engine_revision`, and `runtime-rom`, stages `fn64` (`0755`),
 `README.txt`, `THIRD-PARTY-NOTICES.txt`, both fn64 licenses, the cartridge
 accessory data license and three font licenses (`0644`), and runs the shared
 content-free allowlist, host-path and private title-denylist audits. It writes a
@@ -164,7 +164,7 @@ then audit and verify the zip regardless of `upload`. Cross-checking from
 macOS exercises none of the Windows system calls.
 
 [The packager](../scripts/package-windows.py) checks the x64 GUI header, requires
-explicit null linked title and engine revision plus the runtime-ROM feature,
+explicit null linked title, exact git HEAD engine revision, and the runtime-ROM feature,
 and reuses the macOS file, host-path and private name audits. It stages the executable,
 `README.txt`, `THIRD-PARTY-NOTICES.txt`, both fn64 licenses,
 the cartridge accessory data license and three font licenses. A host-path failure reports counts by staged
@@ -214,10 +214,10 @@ scripts/release-desktop.sh --dry-run --version 0.1.0
 What this does:
 
 1. Verifies the git working tree is clean and the output directory is safe.
-2. Builds `fn64` for `aarch64-apple-darwin` through [`scripts/cargo-slot.sh`](../scripts/cargo-slot.sh) with linked-game / AOT-revision / native-CPU environment variables stripped, and with `CARGO_ENCODED_RUSTFLAGS` (`--remap-path-prefix`) and `CFLAGS`/`CXXFLAGS` (`-ffile-prefix-map`) remapping Cargo home, rustup home, repo root, target dir, and builder home paths.
+2. Builds `fn64` for `aarch64-apple-darwin` through [`scripts/cargo-slot.sh`](../scripts/cargo-slot.sh) with linked-game and native-CPU environment variables stripped, `FN64_BUILD_SHA` and `FN64_AOT_CACHE_REVISION` stamped to git HEAD, and `CARGO_ENCODED_RUSTFLAGS` (`--remap-path-prefix`) and `CFLAGS`/`CXXFLAGS` (`-ffile-prefix-map`) remapping Cargo home, rustup home, repo root, target dir, and builder home paths.
 3. Asserts from `build.log` that the exact `--crate-name fn64` binary was compiled with zero `-Ctarget-cpu=native` flags.
 4. Stages `fn64.app` and `fn64-<version>-macos-arm64.dmg` via [`scripts/package-desktop-app.py`](../scripts/package-desktop-app.py) in a temporary directory, ad-hoc signed with `codesign --force --sign - --entitlements entitlements.plist` so Apple silicon can execute it locally.
-5. Verifies `fn64.app/Contents/MacOS/fn64 --print-build-info` reports `linked_title: null`, `engine_revision: null`, and `"runtime-rom"` in `features`.
+5. Verifies `fn64.app/Contents/MacOS/fn64 --print-build-info` reports `linked_title: null`, `engine_revision` matching git HEAD, and `"runtime-rom"` in `features`.
 6. Scans every file in `fn64.app` and fails if any builder home directory, username-in-path, or repo root path leaked into the bundle.
 7. Runs [`scripts/clean-ip-bundle-audit.py`](../scripts/clean-ip-bundle-audit.py) (`--content-free`, enforcing an exact allowlist of bundle files plus `Contents/MacOS/fn64`, and optionally `--rom <PATH>` if `--audit-rom <PATH>` is passed) and requires exit code 0.
 8. Runs the private title-denylist string check (reusing [`scripts/lint-clean-room-names.py`](../scripts/lint-clean-room-names.py)'s loader, reporting only the match count and never any string): warns clearly on `--dry-run`, and fails closed (refuses missing denylist or non-zero matches) on a real release.
@@ -291,13 +291,15 @@ Any packaged or local `fn64` binary prints its build metadata as JSON:
 fn64 --print-build-info
 ```
 
-Expected fields when the workspace version is `0.1.0` and the build is portable.
+Expected fields when the workspace version is `0.1.0` and the build is a
+release-packaged desktop build stamped to git HEAD (unstamped local `cargo build`
+builds report `"engine_revision": null`).
 The packaging flag `--version` sets the bundle version. Verify the compiled version
 separately before release.
 
 ```json
 {
-  "engine_revision": null,
+  "engine_revision": "<40-char git HEAD SHA>",
   "features": [
     "runtime-rom"
   ],

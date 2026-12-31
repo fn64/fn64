@@ -201,8 +201,8 @@ class WindowsWorkflowTests(unittest.TestCase):
             ),
             patch.object(build, "short_path", side_effect=lambda p: alias if p == cargo else p),
         ):
-            env = build.release_environment()
-        expected_head = build.git_head_revision()
+            env = build.release_environment(allow_dirty=True)
+        expected_head = build.git_head_revision(allow_dirty=True)
         self.assertEqual(env["FN64_AOT_CACHE_REVISION"], expected_head)
         self.assertEqual(env["FN64_BUILD_SHA"], expected_head)
         self.assertFalse("FN64_RECOMP" in env)
@@ -252,6 +252,40 @@ class WindowsWorkflowTests(unittest.TestCase):
                     self.assertEqual(spelling.as_posix().encode() in data, leaked)
                     if not leaked:
                         self.assertTrue(b"/cargo/probe.c" in data)
+
+    def test_build_windows_refuses_dirty_tree_unless_allow_dirty(self):
+        build = pack.load_script("build-windows")
+        self.assertFalse(build.parse_args([]).allow_dirty)
+        self.assertTrue(build.parse_args(["--allow-dirty"]).allow_dirty)
+
+        sha = "d" * 40
+
+        def dirty_git(cmd, **_kwargs):
+            if cmd[:2] == ["git", "status"]:
+                return " M scripts/build-windows.py\n"
+            if cmd[:2] == ["git", "rev-parse"]:
+                return f"{sha}\n"
+            raise AssertionError(f"unexpected git command: {cmd}")
+
+        with patch.object(build.subprocess, "check_output", side_effect=dirty_git):
+            with self.assertRaisesRegex(RuntimeError, "dirty"):
+                build.git_head_revision()
+            with self.assertRaisesRegex(RuntimeError, "dirty"):
+                build.release_environment()
+            self.assertEqual(build.git_head_revision(allow_dirty=True), sha)
+            env = build.release_environment(allow_dirty=True)
+            self.assertEqual(env["FN64_AOT_CACHE_REVISION"], sha)
+            self.assertEqual(env["FN64_BUILD_SHA"], sha)
+
+        def clean_git(cmd, **_kwargs):
+            if cmd[:2] == ["git", "status"]:
+                return ""
+            if cmd[:2] == ["git", "rev-parse"]:
+                return f"{sha}\n"
+            raise AssertionError(f"unexpected git command: {cmd}")
+
+        with patch.object(build.subprocess, "check_output", side_effect=clean_git):
+            self.assertEqual(build.git_head_revision(), sha)
 
     def test_artifact_upload_requires_explicit_opt_in(self):
         workflow = (pack.ROOT / ".github/workflows/release-windows.yml").read_text(encoding="utf-8")
