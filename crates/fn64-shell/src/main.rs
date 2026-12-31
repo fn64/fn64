@@ -1983,7 +1983,13 @@ mod game {
                 rom_bytes.len(),
                 ingested.source_order
             );
-            let identity = crate::app_identity::linked_identity(&rom_bytes).unwrap_or_else(|e| {
+            let identity = crate::game_identity::GameIdentity::for_launch(
+                &rom_bytes,
+                crate::game_identity::build_time_app_title().as_deref(),
+                knobs,
+                &profile_paths,
+            )
+            .unwrap_or_else(|e| {
                 panic!(
                     "fn64-shell: invalid game identity for {}: {e}",
                     rom_path.display()

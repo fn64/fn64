@@ -930,12 +930,27 @@ impl RomDropApp {
         event_loop.exit();
     }
 
+    fn shelf_title_for_path(&self, rom_path: &Path) -> String {
+        self.shelf
+            .iter()
+            .find(|rom| {
+                rom.path == rom_path || rom.duplicate_paths.iter().any(|dup| dup == rom_path)
+            })
+            .map(|rom| rom.title.clone())
+            .unwrap_or_else(|| title_from_path(rom_path))
+    }
+
     fn record_continue_playing(&self, rom_path: &Path, sha: &str) {
         let title = self
             .shelf
             .iter()
-            .find(|rom| rom.path == rom_path)
+            .find(|rom| {
+                rom.path == rom_path
+                    || rom.duplicate_paths.iter().any(|dup| dup == rom_path)
+                    || rom.canonical_sha256.as_deref() == Some(sha)
+            })
             .map(|rom| rom.title.clone())
+            .or_else(|| crate::rom_shelf::curated_title_for_sha(&self.paths, sha))
             .unwrap_or_else(|| title_from_path(rom_path));
         if let Err(error) = self.profile_state.record_game_played(
             rom_path,
@@ -1017,8 +1032,9 @@ impl RomDropApp {
         self.error = None;
         self.status = None;
         self.launch_target = None;
+        let display_title = self.shelf_title_for_path(&path);
         self.vetting = Some(Vetting {
-            message: format!("Checking {}…", title_from_path(&path)),
+            message: format!("Checking {display_title}\u{2026}"),
             build_first,
         });
         let (proxy, saves) = (self.proxy.clone(), self.paths.saves_dir().to_owned());
@@ -2401,9 +2417,9 @@ impl RomDropApp {
         }
         self.error = None;
         self.status = None;
-        let title = title_from_path(&rom);
+        let title = self.shelf_title_for_path(&rom);
         self.vetting = Some(Vetting {
-            message: format!("Checking {title}…"),
+            message: format!("Checking {title}\u{2026}"),
             build_first: true,
         });
         let known = self.known.clone();
@@ -2706,7 +2722,7 @@ impl RomDropApp {
             })
             .collect();
         let center_report = self.native.build_center_report();
-        let owned_rows = build_center_rows(&center_report);
+        let owned_rows = build_center_rows(&center_report, &self.shelf);
         let ui_rows: Vec<BuildQueueRow<'_>> = owned_rows
             .iter()
             .map(|row| row.as_ui())
@@ -3857,7 +3873,7 @@ impl OwnedBuildRow {
     }
 }
 
-fn build_center_rows(report: &BuildCenterReport) -> Vec<OwnedBuildRow> {
+fn build_center_rows(report: &BuildCenterReport, shelf: &[ShelfRom]) -> Vec<OwnedBuildRow> {
     let play_now = report.play_while_building == Some(true);
     let auto_on = report.automatic == Some(true);
     report
@@ -3928,7 +3944,14 @@ fn build_center_rows(report: &BuildCenterReport) -> Vec<OwnedBuildRow> {
             let ui_status = game.phase.to_ui();
             OwnedBuildRow {
                 id: game.path.to_string_lossy().into_owned(),
-                title: title_from_path(&game.path),
+                title: shelf
+                    .iter()
+                    .find(|rom| {
+                        rom.path == game.path
+                            || rom.duplicate_paths.iter().any(|dup| dup == &game.path)
+                    })
+                    .map(|rom| rom.title.clone())
+                    .unwrap_or_else(|| title_from_path(&game.path)),
                 phase: game.phase.clone(),
                 work_label,
                 pace_label,

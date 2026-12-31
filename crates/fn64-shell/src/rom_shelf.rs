@@ -843,6 +843,7 @@ fn record_indexed_rom_with_homebrew_meta(
     let Some(stamp) = file_stamp(&abs) else {
         return Ok(());
     };
+    let sha_lower = canonical_sha256.to_ascii_lowercase();
     with_index_lock(paths, || {
         let mut index = load_index(paths);
         index.entries.insert(
@@ -852,13 +853,22 @@ fn record_indexed_rom_with_homebrew_meta(
                 stamp,
             },
         );
-        if let Some(meta) = homebrew_meta {
-            index
-                .homebrew_metadata
-                .insert(canonical_sha256.to_ascii_lowercase(), meta);
+        if let Some(meta) = homebrew_meta.clone() {
+            index.homebrew_metadata.insert(sha_lower.clone(), meta);
         }
         save_index(paths, &index)
-    })
+    })?;
+    if let Some(meta) = homebrew_meta {
+        let household = paths.household();
+        if household != *paths {
+            with_index_lock(&household, || {
+                let mut index = load_index(&household);
+                index.homebrew_metadata.insert(sha_lower.clone(), meta);
+                save_index(&household, &index)
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// The ROMs at `path`: itself, or those in the folder and its immediate
@@ -992,6 +1002,65 @@ fn entry(path: PathBuf, source: Source, available: bool) -> ShelfRom {
     }
 }
 
+fn non_empty_trimmed(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn lookup_homebrew_meta<'a>(
+    index: &'a LibraryIndex,
+    household_index: Option<&'a LibraryIndex>,
+    sha_lower: &str,
+) -> Option<&'a HomebrewShelfMeta> {
+    index
+        .homebrew_metadata
+        .get(sha_lower)
+        .or_else(|| household_index.and_then(|h| h.homebrew_metadata.get(sha_lower)))
+}
+
+fn resolve_catalog_title(
+    art_title: Option<&str>,
+    hb_meta: Option<&HomebrewShelfMeta>,
+) -> Option<String> {
+    art_title
+        .and_then(non_empty_trimmed)
+        .or_else(|| hb_meta.and_then(|m| non_empty_trimmed(&m.title)))
+}
+
+/// Resolve the curated player-facing title for one canonical normalized ROM
+/// SHA-256 using exact-SHA256 matching only:
+/// 1. Per-game `[game.<sha256>] title` override in `fn64.toml`
+/// 2. Exact-SHA256 entry in profile-cached `art-manifest.json`
+/// 3. Exact-SHA256 installed homebrew metadata in `library-index.json`
+///    (falling back to the shared household index for secondary player profiles)
+///
+/// Returns `None` when no curated metadata matches so callers fall back to the
+/// ROM header (game launch) or clean filename (shelf). Performs zero network
+/// I/O and never reads host filenames.
+pub fn curated_title_for_sha(paths: &ProfilePaths, rom_sha256: &str) -> Option<String> {
+    let sha_lower = rom_sha256.to_ascii_lowercase();
+    if !fn64_boot_harness::is_valid_sha256_hex(&sha_lower) {
+        return None;
+    }
+    if let Some(title) =
+        crate::video_config::load_game_library_metadata(paths.config_dir(), &sha_lower).title
+    {
+        return Some(title);
+    }
+    if let Some(title) = crate::box_art::load_cached_manifest(paths).and_then(|manifest| {
+        manifest
+            .lookup_exact_sha256(&sha_lower)
+            .and_then(|entry| non_empty_trimmed(&entry.title))
+    }) {
+        return Some(title);
+    }
+    let index = load_index(paths);
+    let household = paths.household();
+    let household_index = (household != *paths).then(|| load_index(&household));
+    let hb_meta = lookup_homebrew_meta(&index, household_index.as_ref(), &sha_lower);
+    resolve_catalog_title(None, hb_meta)
+}
+
 /// Apply clean display titles and genre metadata to shelf entries using
 /// exact-SHA256 matching only:
 /// 1. Per-game overrides under `[game.<sha256>]` in `fn64.toml`
@@ -1005,6 +1074,8 @@ pub fn apply_library_metadata(
 ) {
     let manifest = crate::box_art::load_cached_manifest(paths);
     let overrides = crate::video_config::load_all_game_library_metadata(paths.config_dir());
+    let household = paths.household();
+    let household_index = (household != *paths).then(|| load_index(&household));
     for rom in shelf.iter_mut() {
         let Some(sha) = rom.canonical_sha256.as_deref() else {
             rom.title = rom.raw_title.clone();
@@ -1019,20 +1090,12 @@ pub fn apply_library_metadata(
         };
         let sha_lower = sha.to_ascii_lowercase();
         let art_entry = manifest.as_ref().and_then(|m| m.lookup_exact_sha256(sha));
-        let hb_meta = index.homebrew_metadata.get(&sha_lower);
+        let hb_meta = lookup_homebrew_meta(index, household_index.as_ref(), &sha_lower);
         let user_override = overrides.get(&sha_lower);
 
         let custom_title = user_override.and_then(|o| o.title.clone());
-        let catalog_title = art_entry
-            .map(|e| e.title.trim())
-            .filter(|t| !t.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                hb_meta
-                    .map(|m| m.title.trim())
-                    .filter(|t| !t.is_empty())
-                    .map(str::to_owned)
-            });
+        let catalog_title =
+            resolve_catalog_title(art_entry.map(|e| e.title.as_str()), hb_meta);
 
         rom.custom_title = custom_title.clone();
         rom.title = custom_title
@@ -1042,34 +1105,21 @@ pub fn apply_library_metadata(
         let custom_genre = user_override.and_then(|o| o.genre.clone());
         let catalog_genre = art_entry
             .and_then(|e| e.genre.as_deref())
-            .map(str::trim)
-            .filter(|g| !g.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                hb_meta
-                    .map(|m| m.genre.trim())
-                    .filter(|g| !g.is_empty())
-                    .map(str::to_owned)
-            });
+            .and_then(non_empty_trimmed)
+            .or_else(|| hb_meta.and_then(|m| non_empty_trimmed(&m.genre)));
 
         rom.custom_genre = custom_genre.clone();
         rom.genre = custom_genre.or(catalog_genre);
         rom.year = art_entry.and_then(|e| e.year).filter(|&y| y > 0);
         rom.developer = art_entry
             .and_then(|e| e.developer.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            .and_then(non_empty_trimmed);
         rom.players = art_entry
             .and_then(|e| e.players.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            .and_then(non_empty_trimmed);
         rom.summary = art_entry
             .and_then(|e| e.summary.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            .and_then(non_empty_trimmed);
     }
 }
 
@@ -2078,5 +2128,81 @@ mod tests {
         let art_restored = restored.iter().find(|r| r.path == rom_art).unwrap();
         assert_eq!(art_restored.title, "Alpenglow Grand Prix");
         assert_eq!(art_restored.genre.as_deref(), Some("Racing"));
+    }
+
+    #[test]
+    fn curated_title_for_sha_matches_shelf_precedence_and_shares_homebrew_across_players() {
+        let dir = tempfile::tempdir().unwrap();
+        let household = ProfilePaths::resolve(Some(dir.path()));
+        let player2 = household.player(&dir.path().join("profiles/player-0123456789abcdef"));
+        std::fs::create_dir_all(household.roms_dir()).unwrap();
+
+        let rom_a = household.roms_dir().join("Junkrunner 64.z64");
+        let rom_b = household.roms_dir().join("Orbit Dash.z64");
+        std::fs::write(&rom_a, b"rom-a").unwrap();
+        std::fs::write(&rom_b, b"rom-b").unwrap();
+
+        let sha_a = "aa".repeat(32);
+        let sha_b = "bb".repeat(32);
+        let sha_unknown = "cc".repeat(32);
+
+        assert_eq!(curated_title_for_sha(&household, "not-a-sha"), None);
+        assert_eq!(curated_title_for_sha(&household, &sha_unknown), None);
+
+        // Household install is visible to both household and secondary player.
+        record_indexed_homebrew(&household, &rom_a, &sha_a, "Junkrunner 64", "Action").unwrap();
+        assert_eq!(
+            curated_title_for_sha(&household, &sha_a).as_deref(),
+            Some("Junkrunner 64")
+        );
+        assert_eq!(
+            curated_title_for_sha(&player2, &sha_a).as_deref(),
+            Some("Junkrunner 64")
+        );
+
+        // Secondary player install is mirrored into shared household homebrew metadata
+        // without sharing personal favorites.
+        record_indexed_homebrew(&player2, &rom_b, &sha_b, "Orbit Dash", "Racing").unwrap();
+        let p2_shelf = discover(&player2);
+        let p2_b = p2_shelf.iter().find(|r| r.path == rom_b).unwrap();
+        assert!(toggle_favorite(&player2, p2_b).unwrap());
+        assert_eq!(
+            curated_title_for_sha(&household, &sha_b).as_deref(),
+            Some("Orbit Dash")
+        );
+        assert!(!load_index(&household).favorites.contains(&sha_b));
+
+        // Exact-SHA art manifest beats homebrew metadata; fn64.toml override beats both.
+        let cache_dir = household.roms_dir().with_file_name("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let manifest = serde_json::json!({
+            "version": 1,
+            "entries": [{
+                "sha256": sha_a,
+                "title": "Junkrunner 64 DX",
+                "boxart_url": "https://example.invalid/jr.png"
+            }]
+        });
+        std::fs::write(cache_dir.join("art-manifest.json"), manifest.to_string()).unwrap();
+        assert_eq!(
+            curated_title_for_sha(&household, &sha_a).as_deref(),
+            Some("Junkrunner 64 DX")
+        );
+
+        crate::video_config::save_game_title(
+            household.config_dir(),
+            &sha_a,
+            Some("Custom Junkrunner"),
+        )
+        .unwrap();
+        assert_eq!(
+            curated_title_for_sha(&household, &sha_a).as_deref(),
+            Some("Custom Junkrunner")
+        );
+        // Player 2 has its own config_dir so household fn64.toml rename does not bleed over.
+        assert_eq!(
+            curated_title_for_sha(&player2, &sha_a).as_deref(),
+            Some("Junkrunner 64 DX")
+        );
     }
 }

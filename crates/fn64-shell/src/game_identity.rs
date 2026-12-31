@@ -151,6 +151,20 @@ impl GameIdentity {
     }
 
     pub fn from_rom_with_title(rom: &[u8], configured: Option<&str>) -> Result<Self, &'static str> {
+        Self::from_rom_with_resolved_title(rom, configured, |_| None)
+    }
+
+    /// Construct player-facing identity for a canonical big-endian ROM,
+    /// consulting `resolve_curated` with the normalized SHA-256 hex digest when
+    /// no explicit `configured` title override was supplied.
+    pub fn from_rom_with_resolved_title<F>(
+        rom: &[u8],
+        configured: Option<&str>,
+        resolve_curated: F,
+    ) -> Result<Self, &'static str>
+    where
+        F: FnOnce(&str) -> Option<String>,
+    {
         if rom.len() < 0x40 || !rom.len().is_multiple_of(4) || rom[..4] != [0x80, 0x37, 0x12, 0x40]
         {
             return Err("expected a word-aligned, big-endian N64 ROM with a complete header");
@@ -158,14 +172,61 @@ impl GameIdentity {
         let digest = Sha256::digest(rom);
         let id = format!("{digest:x}");
         let hash: [u8; 32] = digest.into();
-        // Decode the 20-byte N64 cartridge header using Shift-JIS + NFKC so
-        // Japanese half-width katakana and fullwidth Latin titles render cleanly.
-        let header = fn64_rom_intake::decode_n64_header_title(&rom[0x20..0x34]);
-        let title_source = configured
+        let chosen = configured
             .map(clean_title)
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| crate::display_title::clean_display_title(&header));
+            .or_else(|| {
+                resolve_curated(&id)
+                    .map(|s| clean_title(&s))
+                    .filter(|s| !s.is_empty())
+            });
+        let title_source = chosen.unwrap_or_else(|| {
+            // Decode the 20-byte N64 cartridge header using Shift-JIS + NFKC so
+            // Japanese half-width katakana and fullwidth Latin titles render cleanly.
+            let header = fn64_rom_intake::decode_n64_header_title(&rom[0x20..0x34]);
+            crate::display_title::clean_display_title(&header)
+        });
         Ok(Self::from_parts(&title_source, hash, id))
+    }
+
+    /// Construct player-facing identity for a launched ROM against the active
+    /// `Knobs` and `ProfilePaths`.
+    ///
+    /// Title precedence:
+    /// 1. Explicit `configured` override (e.g. build-time linked app title)
+    /// 2. Session `[game.<sha256>] title` override from `knobs.games`
+    ///    (covers `--config` overrides as well as loaded profile `fn64.toml`)
+    /// 3. Exact-SHA256 curated profile metadata (`fn64.toml` -> cached
+    ///    `art-manifest.json` -> installed homebrew metadata in `library-index.json`)
+    /// 4. Cleaned N64 cartridge header (`0x20..0x34`)
+    #[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
+    pub fn for_launch(
+        rom: &[u8],
+        configured: Option<&str>,
+        knobs: &crate::cli::Knobs,
+        profile_paths: &crate::profile_paths::ProfilePaths,
+    ) -> Result<Self, &'static str> {
+        Self::from_rom_with_resolved_title(rom, configured, |sha| {
+            let from_knobs = knobs
+                .games
+                .get(sha)
+                .and_then(|game| game.title.as_deref())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            if from_knobs.is_some() {
+                return from_knobs;
+            }
+            #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+            {
+                crate::rom_shelf::curated_title_for_sha(profile_paths, sha)
+            }
+            #[cfg(not(all(fn64_runtime_rom, not(fn64_game_linked))))]
+            {
+                crate::video_config::load_game_library_metadata(profile_paths.config_dir(), sha)
+                    .title
+            }
+        })
     }
 
     /// Construct player-facing identity purely from a compiled `TitleManifest`'s
@@ -349,6 +410,21 @@ impl GameIdentity {
             letters.alpha_at(x, y).max(caption.alpha_at(x, y)),
         )
     }
+}
+
+/// Recover any compile-time linked app-title override via
+/// `app_identity::linked_identity` so `app_identity.rs` stays the single
+/// compile-time title lookup site tracked by `docs/RUNTIME-KNOBS.md`.
+#[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
+pub fn build_time_app_title() -> Option<String> {
+    let mut probe_a = [0u8; 0x40];
+    probe_a[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+    probe_a[0x20..0x34].fill(b' ');
+    let mut probe_b = probe_a;
+    probe_b[0x3f] = 1;
+    let a = crate::app_identity::linked_identity(&probe_a).ok()?;
+    let b = crate::app_identity::linked_identity(&probe_b).ok()?;
+    (a.display_title() == b.display_title()).then(|| a.display_title().to_owned())
 }
 
 fn clean_title(value: &str) -> String {
@@ -620,5 +696,262 @@ mod tests {
                 "Latin icon_rgba({size}) must remain byte-identical to FontDefinitions::default()"
             );
         }
+    }
+
+    #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+    fn knobs_from_argv(argv: &[std::ffi::OsString]) -> crate::cli::Knobs {
+        use clap::Parser as _;
+
+        let cli = crate::cli::Cli::try_parse_from(argv).expect("valid launch argv");
+        let file = crate::cli::load_file_config_with_profile(
+            cli.config.as_deref(),
+            cli.profile_dir.as_deref(),
+            cli.shard_root.as_deref(),
+        );
+        crate::cli::Knobs::resolve(cli, file, |_| None)
+    }
+
+    #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+    #[test]
+    fn curated_homebrew_title_overrides_stale_rom_header_on_launch_relaunch_and_switch() {
+        let profile = tempfile::tempdir().unwrap();
+        let paths = crate::profile_paths::ProfilePaths::resolve(Some(profile.path()));
+        std::fs::create_dir_all(paths.roms_dir()).unwrap();
+
+        // Stale header literally contains "SpellCraft          " while installed
+        // from the Free Games catalog as "Junkrunner 64".
+        let junkrunner_bytes = synthetic_rom(b"SpellCraft          ");
+        let junkrunner_path = paths.roms_dir().join("Junkrunner 64.z64");
+        std::fs::write(&junkrunner_path, &junkrunner_bytes).unwrap();
+        let junkrunner_sha = format!("{:x}", Sha256::digest(&junkrunner_bytes));
+
+        let retail_bytes = synthetic_rom(b"STAR RACER          ");
+        let retail_dir = profile.path().join("private-host-folder");
+        std::fs::create_dir_all(&retail_dir).unwrap();
+        let retail_path = retail_dir.join("unrelated_filename.z64");
+        std::fs::write(&retail_path, &retail_bytes).unwrap();
+
+        // Without homebrew metadata, GameIdentity falls back to the ROM header.
+        assert_eq!(
+            GameIdentity::from_rom(&junkrunner_bytes)
+                .unwrap()
+                .display_title(),
+            "SpellCraft"
+        );
+
+        crate::rom_shelf::record_indexed_homebrew(
+            &paths,
+            &junkrunner_path,
+            &junkrunner_sha,
+            "Junkrunner 64",
+            "Action",
+        )
+        .unwrap();
+
+        let shelf = crate::rom_shelf::discover(&paths);
+        let shelf_entry = shelf
+            .iter()
+            .find(|rom| rom.path == junkrunner_path)
+            .expect("installed homebrew on shelf");
+        assert_eq!(shelf_entry.title, "Junkrunner 64");
+
+        // 1. Initial launch from Home shelf.
+        let base_home_argv: Vec<std::ffi::OsString> = vec![
+            "fn64".into(),
+            "--profile-dir".into(),
+            profile.path().as_os_str().to_os_string(),
+        ];
+        let home_launch_argv = crate::relaunch::build_unpatched_home_argv(
+            &base_home_argv,
+            &junkrunner_path,
+            crate::relaunch::StartedBy::Player,
+            true,
+        );
+        let home_knobs = knobs_from_argv(&home_launch_argv);
+        let launched = GameIdentity::for_launch(
+            &junkrunner_bytes,
+            None,
+            &home_knobs,
+            &home_knobs.profile_paths(),
+        )
+        .unwrap();
+        assert_eq!(launched.display_title(), "Junkrunner 64");
+        assert_eq!(launched.id(), junkrunner_sha);
+        assert_eq!(
+            launched.icon_rgba(32),
+            GameIdentity::from_rom_with_title(&junkrunner_bytes, Some("Junkrunner 64"))
+                .unwrap()
+                .icon_rgba(32)
+        );
+
+        // 2. Direct CLI launch (`fn64 --profile-dir <dir> --rom <path>`).
+        let cli_argv: Vec<std::ffi::OsString> = vec![
+            "fn64".into(),
+            "--profile-dir".into(),
+            profile.path().as_os_str().to_os_string(),
+            "--rom".into(),
+            junkrunner_path.as_os_str().to_os_string(),
+        ];
+        let cli_knobs = knobs_from_argv(&cli_argv);
+        let cli_launched = GameIdentity::for_launch(
+            &junkrunner_bytes,
+            None,
+            &cli_knobs,
+            &cli_knobs.profile_paths(),
+        )
+        .unwrap();
+        assert_eq!(cli_launched.display_title(), "Junkrunner 64");
+
+        // 3. Same-game relaunch (e.g. requires_restart setting or native exec).
+        let relaunch_argv = crate::relaunch::build_relaunch_argv(&home_launch_argv, None);
+        let relaunch_knobs = knobs_from_argv(&relaunch_argv);
+        let relaunched = GameIdentity::for_launch(
+            &junkrunner_bytes,
+            None,
+            &relaunch_knobs,
+            &relaunch_knobs.profile_paths(),
+        )
+        .unwrap();
+        assert_eq!(relaunched.display_title(), "Junkrunner 64");
+
+        // 4. Game switch: Junkrunner -> retail ROM never leaks Junkrunner's title
+        //    or host path; switching back -> Junkrunner restores "Junkrunner 64".
+        let switched_to_retail_argv = crate::relaunch::build_unpatched_home_argv(
+            &home_launch_argv,
+            &retail_path,
+            crate::relaunch::StartedBy::Player,
+            true,
+        );
+        let retail_knobs = knobs_from_argv(&switched_to_retail_argv);
+        let retail_identity = GameIdentity::for_launch(
+            &retail_bytes,
+            None,
+            &retail_knobs,
+            &retail_knobs.profile_paths(),
+        )
+        .unwrap();
+        assert_eq!(retail_identity.display_title(), "STAR RACER");
+        assert!(!retail_identity
+            .display_title()
+            .contains("private-host-folder"));
+        assert!(!retail_identity.display_title().contains("unrelated"));
+
+        let switched_back_argv = crate::relaunch::build_unpatched_home_argv(
+            &switched_to_retail_argv,
+            &junkrunner_path,
+            crate::relaunch::StartedBy::Player,
+            true,
+        );
+        let back_knobs = knobs_from_argv(&switched_back_argv);
+        let back_identity = GameIdentity::for_launch(
+            &junkrunner_bytes,
+            None,
+            &back_knobs,
+            &back_knobs.profile_paths(),
+        )
+        .unwrap();
+        assert_eq!(back_identity.display_title(), "Junkrunner 64");
+
+        // 5. Secondary player profile resolves the shared household homebrew title.
+        let player2 = paths.player(&profile.path().join("profiles/player-0123456789abcdef"));
+        let p2_identity = GameIdentity::for_launch(
+            &junkrunner_bytes,
+            None,
+            &crate::cli::Knobs::default(),
+            &player2,
+        )
+        .unwrap();
+        assert_eq!(p2_identity.display_title(), "Junkrunner 64");
+    }
+
+    #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+    #[test]
+    fn launch_title_precedence_respects_explicit_override_fn64_toml_manifest_homebrew_and_header() {
+        let profile = tempfile::tempdir().unwrap();
+        let paths = crate::profile_paths::ProfilePaths::resolve(Some(profile.path()));
+        std::fs::create_dir_all(paths.roms_dir()).unwrap();
+
+        let rom = synthetic_rom(b"SpellCraft          ");
+        let rom_path = paths.roms_dir().join("Junkrunner 64.z64");
+        std::fs::write(&rom_path, &rom).unwrap();
+        let sha = format!("{:x}", Sha256::digest(&rom));
+
+        let empty_knobs = crate::cli::Knobs::default();
+
+        // Precedence 5: no curated metadata -> cleaned ROM header.
+        let base = GameIdentity::for_launch(&rom, None, &empty_knobs, &paths).unwrap();
+        assert_eq!(base.display_title(), "SpellCraft");
+
+        // Precedence 4: installed homebrew metadata beats stale ROM header.
+        crate::rom_shelf::record_indexed_homebrew(
+            &paths,
+            &rom_path,
+            &sha,
+            "Junkrunner 64",
+            "Action",
+        )
+        .unwrap();
+        let hb = GameIdentity::for_launch(&rom, None, &empty_knobs, &paths).unwrap();
+        assert_eq!(hb.display_title(), "Junkrunner 64");
+
+        // Precedence 3: exact-SHA256 art-manifest.json beats homebrew metadata.
+        let cache_dir = paths.roms_dir().with_file_name("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let manifest = serde_json::json!({
+            "version": 1,
+            "entries": [
+                {
+                    "sha256": sha,
+                    "title": "Junkrunner 64 Manifest",
+                    "boxart_url": "https://example.invalid/jr.png"
+                },
+                {
+                    "sha256": "ff".repeat(32),
+                    "title": "Wrong Game",
+                    "boxart_url": "https://example.invalid/other.png"
+                }
+            ]
+        });
+        std::fs::write(cache_dir.join("art-manifest.json"), manifest.to_string()).unwrap();
+        let art = GameIdentity::for_launch(&rom, None, &empty_knobs, &paths).unwrap();
+        assert_eq!(art.display_title(), "Junkrunner 64 Manifest");
+
+        // Precedence 2b: profile fn64.toml [game.<sha256>] title beats art manifest.
+        crate::video_config::save_game_title(paths.config_dir(), &sha, Some("Profile Renamed"))
+            .unwrap();
+        let prof_toml = GameIdentity::for_launch(&rom, None, &empty_knobs, &paths).unwrap();
+        assert_eq!(prof_toml.display_title(), "Profile Renamed");
+
+        // Precedence 2a: external --config fn64.toml override beats profile fn64.toml.
+        let ext_cfg = profile.path().join("external.toml");
+        std::fs::write(
+            &ext_cfg,
+            format!("[game.{sha}]\ntitle = \"External Config Title\"\n"),
+        )
+        .unwrap();
+        let ext_argv: Vec<std::ffi::OsString> = vec![
+            "fn64".into(),
+            "--profile-dir".into(),
+            profile.path().as_os_str().to_os_string(),
+            "--config".into(),
+            ext_cfg.as_os_str().to_os_string(),
+            "--rom".into(),
+            rom_path.as_os_str().to_os_string(),
+        ];
+        let ext_knobs = knobs_from_argv(&ext_argv);
+        let ext = GameIdentity::for_launch(&rom, None, &ext_knobs, &paths).unwrap();
+        assert_eq!(ext.display_title(), "External Config Title");
+
+        // Precedence 1: explicit app-title override wins over every config/catalog tier.
+        let explicit =
+            GameIdentity::for_launch(&rom, Some("Explicit App Title"), &ext_knobs, &paths)
+                .unwrap();
+        assert_eq!(explicit.display_title(), "Explicit App Title");
+        assert_eq!(explicit.id(), sha);
+
+        // Retail ROM with no curated metadata keeps cleaned cartridge header.
+        let retail = synthetic_rom(b"CAPTAIN_S_FOG (U)   ");
+        let retail_id = GameIdentity::for_launch(&retail, None, &ext_knobs, &paths).unwrap();
+        assert_eq!(retail_id.display_title(), "CAPTAIN'S FOG");
     }
 }
