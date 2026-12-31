@@ -295,7 +295,8 @@ pub fn build_return_to_home_argv(
 static HOME_SHELL_BINARY_MARKER: [u8; 32] = *b"fn64.shell.home-exe.trust.v1\0\0\0\0";
 
 const HOME_SHELL_RECORD_FILE: &str = "home-shell.json";
-const MAX_HOME_SHELL_RECORD_BYTES: u64 = 8 * 1024;
+const MAX_HOME_SHELL_RECORD_BYTES: u64 = 64 * 1024;
+const MAX_RECORDED_HOME_SHELLS: usize = 16;
 const MAX_PE_HEADER_OFFSET: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -303,6 +304,11 @@ struct RecordedHomeShell {
     path: PathBuf,
     size: u64,
     sha256: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct RecordedHomeShellStore {
+    shells: Vec<RecordedHomeShell>,
 }
 
 #[cfg(any(windows, test))]
@@ -459,9 +465,35 @@ fn household_data_dir_from_args(args: &[OsString]) -> Option<PathBuf> {
     paths.aot_cache_dir().parent().map(Path::to_path_buf)
 }
 
+fn read_recorded_home_shells(data_dir: &Path) -> Vec<RecordedHomeShell> {
+    let record_path = data_dir.join(HOME_SHELL_RECORD_FILE);
+    let Ok(record_meta) = std::fs::symlink_metadata(&record_path) else {
+        return Vec::new();
+    };
+    if !record_meta.is_file() || record_meta.len() > MAX_HOME_SHELL_RECORD_BYTES {
+        return Vec::new();
+    }
+    let Ok(bytes) = std::fs::read(&record_path) else {
+        return Vec::new();
+    };
+    let mut shells = if let Ok(store) = serde_json::from_slice::<RecordedHomeShellStore>(&bytes) {
+        store.shells
+    } else if let Ok(single) = serde_json::from_slice::<RecordedHomeShell>(&bytes) {
+        vec![single]
+    } else {
+        return Vec::new();
+    };
+    shells.truncate(MAX_RECORDED_HOME_SHELLS);
+    shells
+}
+
 /// Record the installed `fn64` shell binary in `<household_data_dir>/home-shell.json`
 /// before handing off execution to a per-game native AOT child so Return to
 /// Library can verify the parent shell against a profile-owned trust record.
+///
+/// Entries are keyed by canonical path and bounded to the 16 most recently
+/// recorded installations so concurrent `fn64` installs sharing a household
+/// data directory never invalidate each other.
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
 pub fn record_home_shell(
     paths: &crate::profile_paths::ProfilePaths,
@@ -478,12 +510,26 @@ pub fn record_home_shell(
         )
     })?;
     std::fs::create_dir_all(data_dir)?;
-    let record = RecordedHomeShell {
-        path: canonical,
-        size: meta.len(),
-        sha256,
-    };
-    let bytes = serde_json::to_vec_pretty(&record).map_err(io::Error::other)?;
+    let mut shells = read_recorded_home_shells(data_dir);
+    shells.retain(|entry| {
+        std::fs::canonicalize(&entry.path)
+            .ok()
+            .map(normalize_canonical_path)
+            .as_deref()
+            .unwrap_or(&entry.path)
+            != canonical.as_path()
+    });
+    shells.insert(
+        0,
+        RecordedHomeShell {
+            path: canonical,
+            size: meta.len(),
+            sha256,
+        },
+    );
+    shells.truncate(MAX_RECORDED_HOME_SHELLS);
+    let store = RecordedHomeShellStore { shells };
+    let bytes = serde_json::to_vec_pretty(&store).map_err(io::Error::other)?;
     let mut temp = tempfile::NamedTempFile::new_in(data_dir)?;
     temp.write_all(&bytes)?;
     temp.flush()?;
@@ -497,82 +543,19 @@ fn matches_recorded_home_shell(
     canonical: &Path,
     meta: &std::fs::Metadata,
 ) -> bool {
-    let record_path = data_dir.join(HOME_SHELL_RECORD_FILE);
-    let Ok(record_meta) = std::fs::symlink_metadata(&record_path) else {
+    let shells = read_recorded_home_shells(data_dir);
+    let Some(recorded) = shells.into_iter().find(|entry| {
+        std::fs::canonicalize(&entry.path)
+            .ok()
+            .map(normalize_canonical_path)
+            .is_some_and(|recorded_canonical| recorded_canonical == canonical)
+    }) else {
         return false;
     };
-    if !record_meta.is_file() || record_meta.len() > MAX_HOME_SHELL_RECORD_BYTES {
-        return false;
-    }
-    let Ok(bytes) = std::fs::read(&record_path) else {
-        return false;
-    };
-    let Ok(recorded) = serde_json::from_slice::<RecordedHomeShell>(&bytes) else {
-        return false;
-    };
-    let Ok(recorded_canonical) = std::fs::canonicalize(&recorded.path) else {
-        return false;
-    };
-    let recorded_canonical = normalize_canonical_path(recorded_canonical);
-    if recorded_canonical != canonical || recorded.size != meta.len() {
+    if recorded.size != meta.len() {
         return false;
     }
     sha256_file(canonical).is_ok_and(|actual| actual == recorded.sha256)
-}
-
-fn is_genuine_macos_app_bundle(canonical: &Path) -> bool {
-    let Some(macos_dir) = canonical.parent() else {
-        return false;
-    };
-    let Some(contents_dir) = macos_dir.parent() else {
-        return false;
-    };
-    let Some(app_dir) = contents_dir.parent() else {
-        return false;
-    };
-    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS")
-        || contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents")
-    {
-        return false;
-    }
-    if !app_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("fn64.app"))
-    {
-        return false;
-    }
-    let plist = contents_dir.join("Info.plist");
-    let Ok(meta) = std::fs::metadata(&plist) else {
-        return false;
-    };
-    if !meta.is_file() || meta.len() > 256 * 1024 {
-        return false;
-    }
-    std::fs::read_to_string(&plist)
-        .is_ok_and(|text| text.contains("<string>fn64</string>"))
-}
-
-fn is_sibling_installation(canonical: &Path, current_exe: Option<&Path>) -> bool {
-    let Some(parent) = canonical.parent() else {
-        return false;
-    };
-    if let Some(exe) = current_exe {
-        if let Ok(exe_canonical) = std::fs::canonicalize(exe) {
-            let exe_canonical = normalize_canonical_path(exe_canonical);
-            if exe_canonical.parent() == Some(parent) {
-                return true;
-            }
-        }
-    }
-    if parent.join("aot-engine").is_dir() {
-        return true;
-    }
-    #[cfg(windows)]
-    let discover_name = "fn64-discover.exe";
-    #[cfg(not(windows))]
-    let discover_name = "fn64-discover";
-    parent.join(discover_name).is_file()
 }
 
 fn is_trusted_home_exe_origin(
@@ -588,13 +571,7 @@ fn is_trusted_home_exe_origin(
             }
         }
     }
-    if data_dir.is_some_and(|dir| matches_recorded_home_shell(dir, canonical, meta)) {
-        return true;
-    }
-    if is_genuine_macos_app_bundle(canonical) {
-        return true;
-    }
-    is_sibling_installation(canonical, current_exe)
+    data_dir.is_some_and(|dir| matches_recorded_home_shell(dir, canonical, meta))
 }
 
 /// Fail-closed binary validation for a parent `fn64` shell executable: checks
@@ -703,9 +680,9 @@ fn validate_home_exe_binary(candidate: &Path) -> io::Result<PathBuf> {
 }
 
 /// Fail-closed validation for a parent `fn64` shell executable path passed via
-/// `--home-exe`: requires a verified native `fn64` binary anchored to either
-/// `current_exe`, the profile's own `home-shell.json` record, a genuine
-/// `fn64.app` bundle, or a sibling `fn64` installation.
+/// `--home-exe`: requires a verified native `fn64` binary anchored strictly to
+/// either `current_exe` or a matching path + size + SHA-256 entry in the
+/// household's `home-shell.json` trust store.
 pub(crate) fn validate_home_exe(
     candidate: &Path,
     current_exe: Option<&Path>,
@@ -2314,14 +2291,62 @@ quick-launch = true
             PathBuf::from(r"\\?\UNC\server\share\fn64.exe")
         );
 
-        // Genuine macOS fn64.app/Contents/MacOS/fn64 bundle passes on macOS.
-        #[cfg(target_os = "macos")]
+        // Unrecorded forged fn64.app/Contents/MacOS/fn64 bundle (even with
+        // Info.plist + valid native magic + marker) MUST be rejected!
+        let forged_bundle = make_fake_macos_app_bundle(&dir.path().join("ForgedApps"), true);
+        assert!(
+            validate_home_exe(&forged_bundle, Some(&game_exe), Some(&profile_dir)).is_err(),
+            "unrecorded forged fn64.app bundle must be rejected without a home-shell.json match"
+        );
+
+        // Once legitimately recorded in home-shell.json, the bundle passes —
+        // and mutating its bytes afterward (SHA-256 mismatch) MUST reject it!
+        let paths = crate::profile_paths::ProfilePaths::resolve(Some(&profile_dir));
+        #[cfg(not(windows))]
         {
-            let app_bin = make_fake_macos_app_bundle(&dir.path().join("Apps"), true);
-            let validated = validate_home_exe(&app_bin, Some(&game_exe), Some(&profile_dir))
-                .expect("genuine fn64.app bundle must pass");
-            assert_eq!(validated, std::fs::canonicalize(&app_bin).unwrap());
+            record_home_shell(&paths, &forged_bundle).expect("record bundle");
+            let validated = validate_home_exe(&forged_bundle, Some(&game_exe), Some(&profile_dir))
+                .expect("recorded bundle must pass");
+            assert_eq!(
+                validated,
+                normalize_canonical_path(std::fs::canonicalize(&forged_bundle).unwrap())
+            );
+            let mut tampered = minimal_native_exe_bytes(true);
+            tampered.extend_from_slice(b"tampered");
+            write_test_file(&forged_bundle, &tampered, true);
+            assert!(
+                validate_home_exe(&forged_bundle, Some(&game_exe), Some(&profile_dir)).is_err(),
+                "modified binary with stale home-shell.json SHA-256 must be rejected"
+            );
         }
+        #[cfg(windows)]
+        {
+            let recorded_win = make_fake_native_exe(
+                &dir.path().join("RecordedWin"),
+                test_shell_exe_name(),
+                true,
+            );
+            record_home_shell(&paths, &recorded_win).expect("record win shell");
+            validate_home_exe(&recorded_win, Some(&game_exe), Some(&profile_dir))
+                .expect("recorded win shell must pass");
+            let mut tampered = minimal_native_exe_bytes(true);
+            tampered.extend_from_slice(b"tampered");
+            write_test_file(&recorded_win, &tampered, true);
+            assert!(
+                validate_home_exe(&recorded_win, Some(&game_exe), Some(&profile_dir)).is_err(),
+                "modified binary with stale home-shell.json SHA-256 must be rejected"
+            );
+        }
+
+        // Sibling directory with aot-engine also MUST be rejected when unrecorded.
+        let unrecorded_sibling_dir = dir.path().join("UnrecordedSibling");
+        std::fs::create_dir_all(unrecorded_sibling_dir.join("aot-engine")).expect("mkdir aot-engine");
+        let unrecorded_sibling =
+            make_fake_native_exe(&unrecorded_sibling_dir, test_shell_exe_name(), true);
+        assert!(
+            validate_home_exe(&unrecorded_sibling, Some(&game_exe), Some(&profile_dir)).is_err(),
+            "unrecorded sibling binary must be rejected without a home-shell.json match"
+        );
 
         // Arbitrary `#!/bin/sh` script named `fn64` (even with the marker in a
         // comment AND inside a fake fn64.app bundle) MUST be rejected!
@@ -2440,6 +2465,63 @@ quick-launch = true
         assert_eq!(
             resolve_home_exe_from_args(&no_home_args, Some(&game_exe), false).unwrap(),
             game_exe
+        );
+    }
+
+    #[test]
+    fn home_shell_trust_store_retains_concurrent_installations_and_enforces_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile_dir = dir.path().join("profile");
+        let paths = crate::profile_paths::ProfilePaths::resolve(Some(&profile_dir));
+        let game_exe = make_fake_native_exe(
+            &dir.path().join("aot-cache").join("e".repeat(64)),
+            &format!("fn64-{}", "e".repeat(64)),
+            true,
+        );
+
+        let install_a = make_fake_native_exe(&dir.path().join("install-a"), test_shell_exe_name(), true);
+        let mut bytes_b = minimal_native_exe_bytes(true);
+        bytes_b.extend_from_slice(b"preview-build-b");
+        let install_b = write_test_file(
+            &dir.path().join("install-b").join(test_shell_exe_name()),
+            &bytes_b,
+            true,
+        );
+
+        // Recording A then B preserves BOTH entries in home-shell.json.
+        record_home_shell(&paths, &install_a).expect("record install A");
+        record_home_shell(&paths, &install_b).expect("record install B");
+
+        let expected_a = normalize_canonical_path(std::fs::canonicalize(&install_a).unwrap());
+        let expected_b = normalize_canonical_path(std::fs::canonicalize(&install_b).unwrap());
+        assert_eq!(
+            validate_home_exe(&install_a, Some(&game_exe), Some(&profile_dir))
+                .expect("install A must remain valid after B is recorded"),
+            expected_a
+        );
+        assert_eq!(
+            validate_home_exe(&install_b, Some(&game_exe), Some(&profile_dir))
+                .expect("install B must be valid"),
+            expected_b
+        );
+
+        // Re-recording A deduplicates by canonical path without evicting B.
+        record_home_shell(&paths, &install_a).expect("re-record install A");
+        assert_eq!(read_recorded_home_shells(&profile_dir).len(), 2);
+        assert!(validate_home_exe(&install_b, Some(&game_exe), Some(&profile_dir)).is_ok());
+
+        // Recording beyond MAX_RECORDED_HOME_SHELLS caps the store cleanly.
+        for idx in 0..=MAX_RECORDED_HOME_SHELLS {
+            let extra = make_fake_native_exe(
+                &dir.path().join(format!("extra-{idx}")),
+                test_shell_exe_name(),
+                true,
+            );
+            record_home_shell(&paths, &extra).expect("record extra install");
+        }
+        assert_eq!(
+            read_recorded_home_shells(&profile_dir).len(),
+            MAX_RECORDED_HOME_SHELLS
         );
     }
 }
