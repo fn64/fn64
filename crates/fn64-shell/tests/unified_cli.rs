@@ -182,7 +182,9 @@ fn install_engine(root: &Path) -> std::path::PathBuf {
         json!({"revision":rev,"toolchain_bin":engine}).to_string(),
     )
     .unwrap();
-    fs::write(engine.join("rustc"), "").unwrap();
+    let rustc = engine.join("rustc");
+    fs::write(&rustc, "#!/bin/sh\necho 'rustc 1.100.0 (0ef1bc386 2026-11-09)'\n").unwrap();
+    fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(engine.join("shell.jsonl"), "").unwrap();
     let compiler = engine.join("fn64-discover");
     let script = r#"#!/bin/sh
