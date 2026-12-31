@@ -70,6 +70,10 @@ const PI_ROM_WINDOW: std::ops::Range<u32> = 0x1000_0000..0x1fc0_0000;
 const BOOT_INITIAL_COP0_STATUS: u32 = 0x3400_0000;
 const SENTINEL_RETURN_PC: u32 = 0x807f_fffc;
 const FULL_INIT_MASK: u8 = 0xff;
+const FGR_LO: u8 = 0b01;
+const FGR_HI: u8 = 0b10;
+const FGR_BOTH: u8 = FGR_LO | FGR_HI;
+const COP0_STATUS_FR: u32 = 1 << 26;
 
 fn decode_cart_rom_transfer(cart_addr: u32, len: u32) -> Option<u32> {
     if !PI_ROM_WINDOW.contains(&cart_addr) {
@@ -498,7 +502,8 @@ struct Stage2RegTaint {
     gpr: [u8; 32],
     hi: bool,
     lo: bool,
-    fgr: [bool; 32],
+    /// Per-physical-FGR low/high 32-bit word initializedness (`FGR_LO` | `FGR_HI`).
+    fgr: [u8; 32],
     fp_cond: bool,
 }
 
@@ -511,7 +516,7 @@ impl Stage2RegTaint {
             gpr,
             hi: false,
             lo: false,
-            fgr: [false; 32],
+            fgr: [0u8; 32],
             fp_cond: false,
         }
     }
@@ -526,7 +531,52 @@ impl Stage2RegTaint {
         }
     }
 
-    fn store_value_init(&self, insn: Instruction) -> bool {
+    #[inline]
+    fn fgr_word_slot(idx: u8, fr: bool) -> (usize, u8) {
+        if fr {
+            (idx as usize, FGR_LO)
+        } else {
+            (
+                (idx & !1) as usize,
+                if (idx & 1) == 0 { FGR_LO } else { FGR_HI },
+            )
+        }
+    }
+
+    #[inline]
+    fn fgr_double_slot(idx: u8, fr: bool) -> usize {
+        if fr {
+            idx as usize
+        } else {
+            (idx & !1) as usize
+        }
+    }
+
+    fn fgr_word_init(&self, idx: u8, fr: bool) -> bool {
+        let (slot, bit) = Self::fgr_word_slot(idx, fr);
+        (self.fgr[slot] & bit) == bit
+    }
+
+    fn set_fgr_word(&mut self, idx: u8, fr: bool, init: bool) {
+        let (slot, bit) = Self::fgr_word_slot(idx, fr);
+        if init {
+            self.fgr[slot] |= bit;
+        } else {
+            self.fgr[slot] &= !bit;
+        }
+    }
+
+    fn fgr_double_init(&self, idx: u8, fr: bool) -> bool {
+        let slot = Self::fgr_double_slot(idx, fr);
+        (self.fgr[slot] & FGR_BOTH) == FGR_BOTH
+    }
+
+    fn set_fgr_double(&mut self, idx: u8, fr: bool, init: bool) {
+        let slot = Self::fgr_double_slot(idx, fr);
+        self.fgr[slot] = if init { FGR_BOTH } else { 0 };
+    }
+
+    fn store_value_init(&self, insn: Instruction, fr: bool) -> bool {
         match insn {
             Instruction::Sb { rt, .. }
             | Instruction::Sh { rt, .. }
@@ -538,7 +588,8 @@ impl Stage2RegTaint {
             | Instruction::Sdr { rt, .. }
             | Instruction::Sc { rt, .. }
             | Instruction::Scd { rt, .. } => self.gpr_init(rt),
-            Instruction::Swc1 { ft, .. } | Instruction::Sdc1 { ft, .. } => self.fgr[ft as usize],
+            Instruction::Swc1 { ft, .. } => self.fgr_word_init(ft, fr),
+            Instruction::Sdc1 { ft, .. } => self.fgr_double_init(ft, fr),
             _ => true,
         }
     }
@@ -697,17 +748,35 @@ impl Stage2RegTaint {
                 }
                 self.set_gpr(rt, true);
             }
-            Instruction::Lwc1 { ft, base, .. } | Instruction::Ldc1 { ft, base, .. } => {
+            Instruction::Lwc1 { ft, base, .. } => {
                 if !self.gpr_init(base) {
                     return Err("fpu load base register uninitialized");
                 }
-                self.fgr[ft as usize] = load_init;
+                let fr = (ctx_before.cop0_status & COP0_STATUS_FR) != 0;
+                self.set_fgr_word(ft, fr, load_init);
             }
-            Instruction::Mfc1 { rt, fs } | Instruction::Dmfc1 { rt, fs } => {
-                self.set_gpr(rt, self.fgr[fs as usize]);
+            Instruction::Ldc1 { ft, base, .. } => {
+                if !self.gpr_init(base) {
+                    return Err("fpu load base register uninitialized");
+                }
+                let fr = (ctx_before.cop0_status & COP0_STATUS_FR) != 0;
+                self.set_fgr_double(ft, fr, load_init);
             }
-            Instruction::Mtc1 { rt, fs } | Instruction::Dmtc1 { rt, fs } => {
-                self.fgr[fs as usize] = self.gpr_init(rt);
+            Instruction::Mfc1 { rt, fs } => {
+                let fr = (ctx_before.cop0_status & COP0_STATUS_FR) != 0;
+                self.set_gpr(rt, self.fgr_word_init(fs, fr));
+            }
+            Instruction::Dmfc1 { rt, fs } => {
+                let fr = (ctx_before.cop0_status & COP0_STATUS_FR) != 0;
+                self.set_gpr(rt, self.fgr_double_init(fs, fr));
+            }
+            Instruction::Mtc1 { rt, fs } => {
+                let fr = (ctx_before.cop0_status & COP0_STATUS_FR) != 0;
+                self.set_fgr_word(fs, fr, self.gpr_init(rt));
+            }
+            Instruction::Dmtc1 { rt, fs } => {
+                let fr = (ctx_before.cop0_status & COP0_STATUS_FR) != 0;
+                self.set_fgr_double(fs, fr, self.gpr_init(rt));
             }
             Instruction::Cfc1 { rt, .. } => self.set_gpr(rt, true),
             Instruction::Ctc1 { rt, .. } => {
@@ -787,22 +856,28 @@ impl Stage2RegTaint {
     }
 }
 
-fn is_branch_likely(insn: Instruction) -> bool {
-    matches!(
-        insn,
-        Instruction::Beql { .. }
-            | Instruction::Bnel { .. }
-            | Instruction::Blezl { .. }
-            | Instruction::Bgtzl { .. }
-            | Instruction::Bltzl { .. }
-            | Instruction::Bgezl { .. }
-            | Instruction::Bltzall { .. }
-            | Instruction::Bgezall { .. }
-            | Instruction::Bc1tl { .. }
-            | Instruction::Bc1fl { .. }
-            | Instruction::Bc0tl { .. }
-            | Instruction::Bc0fl { .. }
-    )
+/// Evaluate whether a branch-likely instruction actually took its branch (and
+/// therefore executed its delay slot) directly from the pre-step CPU state.
+/// Returns `None` for non-branch-likely instructions (whose delay slots always
+/// execute). Using the exact condition avoids confusing a taken `b*l +1`
+/// (which lands at `pc + 8` after executing its delay slot) with a not-taken
+/// branch-likely that nullified its delay slot.
+fn branch_likely_taken(insn: Instruction, ctx_before: &RecompContext) -> Option<bool> {
+    match insn {
+        Instruction::Beql { rs, rt, .. } => Some(ctx_before.r(rs) == ctx_before.r(rt)),
+        Instruction::Bnel { rs, rt, .. } => Some(ctx_before.r(rs) != ctx_before.r(rt)),
+        Instruction::Blezl { rs, .. } => Some((ctx_before.r(rs) as i64) <= 0),
+        Instruction::Bgtzl { rs, .. } => Some((ctx_before.r(rs) as i64) > 0),
+        Instruction::Bltzl { rs, .. } | Instruction::Bltzall { rs, .. } => {
+            Some((ctx_before.r(rs) as i64) < 0)
+        }
+        Instruction::Bgezl { rs, .. } | Instruction::Bgezall { rs, .. } => {
+            Some((ctx_before.r(rs) as i64) >= 0)
+        }
+        Instruction::Bc1tl { .. } => Some(ctx_before.fpu_cond),
+        Instruction::Bc1fl { .. } => Some(!ctx_before.fpu_cond),
+        _ => None,
+    }
 }
 
 fn resolve_rom_tv_type(rom_bytes: &[u8]) -> TvType {
@@ -968,6 +1043,7 @@ fn run_single_boot_stage2(
             // a link instruction (`jal`/`jalr`/`*al`), `$ra`/`rd` is already
             // initialized before the delay slot runs.
             let mut preview_taint = taint;
+            let fr_before = (ctx.cop0_status & COP0_STATUS_FR) != 0;
             if let Some(d_insn) = delay_insn {
                 match insn {
                     Instruction::Jal { .. }
@@ -978,9 +1054,9 @@ fn run_single_boot_stage2(
                     Instruction::Jalr { rd, .. } => preview_taint.set_gpr(rd, true),
                     _ => {}
                 }
-                guard.prepare_step(preview_taint.store_value_init(d_insn));
+                guard.prepare_step(preview_taint.store_value_init(d_insn, fr_before));
             } else {
-                guard.prepare_step(taint.store_value_init(insn));
+                guard.prepare_step(taint.store_value_init(insn, fr_before));
             }
 
             let ctx_before = ctx.clone();
@@ -1023,7 +1099,7 @@ fn run_single_boot_stage2(
                 if let Err(reason) = taint.step_insn(insn, &ctx_before, false) {
                     break Err(format!("taint violation at 0x{pc:08x}: {reason}"));
                 }
-                let delay_executed = !is_branch_likely(insn) || next_pc != pc.wrapping_add(8);
+                let delay_executed = branch_likely_taken(insn, &ctx_before).unwrap_or(true);
                 if delay_executed {
                     if let Err(reason) = taint.step_insn(d_insn, &ctx_before, read_uninit) {
                         break Err(format!(
@@ -1840,6 +1916,67 @@ mod tests {
             let admission =
                 admit_boot_stage2_evaluated_overlays_v1(&rom, &mut db, boot_span, None).unwrap();
             assert!(admission.stages.is_empty());
+        }
+
+        // 7. B2a: Taken branch-likely with `+1` offset (`beql $zero, $zero, +1`)
+        //    lands at `pc + 8` AFTER executing its delay slot. A delay-slot load
+        //    from unwritten RDRAM masked with `(word & 3) < 3` (which evaluates
+        //    to 1 under both `0x55` and `0xaa` contrast fills) must still
+        //    propagate taint and fail closed.
+        {
+            let mut boot = Vec::new();
+            emit_const(&mut boot, 8, 0x8008_0000);
+            boot.push(ori(9, 0, 0)); // $t1 starts initialized!
+            boot.push(i_type(0x14, 0, 0, 1)); // beql $zero, $zero, +1 (taken -> pc + 8)
+            boot.push(i_type(0x23, 8, 9, 0)); // delay slot: lw $t1, 0($t0) (unwritten RDRAM)
+            boot.push(i_type(0x0c, 9, 9, 3)); // andi $t1, $t1, 3 (1 under 0x55, 2 under 0xaa)
+            boot.push(i_type(0x0b, 9, 9, 3)); // sltiu $t1, $t1, 3 (1 under BOTH 0x55 and 0xaa)
+            emit_const(&mut boot, 11, 0x2402_002a); // addiu $v0, $zero, 42
+            boot.push(r_type(11, 9, 11, 0, 0x25)); // or $t3, $t3, $t1 (taints $t3)
+            emit_const(&mut boot, 10, STAGE2_VA);
+            boot.push(i_type(0x2b, 10, 11, 0)); // sw $t3, 0($t2)
+            emit_const(&mut boot, 12, JR_RA);
+            boot.push(i_type(0x2b, 10, 12, 4));
+            boot.push(i_type(0x2b, 10, 0, 8));
+            boot.push(r_type(10, 0, 31, 0, 0x09));
+            boot.push(NOP);
+            let (rom, mut db, boot_span) = build_synthetic_rom(&boot, &[]);
+            let admission =
+                admit_boot_stage2_evaluated_overlays_v1(&rom, &mut db, boot_span, None).unwrap();
+            assert!(
+                admission.stages.is_empty(),
+                "taken beql +1 delay-slot unwritten load must fail closed"
+            );
+        }
+
+        // 8. B2b: Partial 32-bit COP1 write (`mtc1 $zero, $f0`) after 64-bit
+        //    `ldc1` from unwritten RDRAM must keep `$f0`'s upper 32-bit word
+        //    tainted so `dmfc1; dsrl32` masked with `(word & 3) < 3` fails closed.
+        {
+            let mut boot = Vec::new();
+            emit_const(&mut boot, 8, 0x8008_0000);
+            boot.push(i_type(0x35, 8, 0, 0)); // ldc1 $f0, 0($t0) (unwritten 64-bit RDRAM)
+            boot.push((0x11u32 << 26) | (0x04u32 << 21)); // mtc1 $zero, $f0 (writes low 32 bits only)
+            boot.push((0x11u32 << 26) | (0x01u32 << 21) | (9u32 << 16)); // dmfc1 $t1, $f0
+            boot.push(r_type(0, 9, 9, 0, 0x3e)); // dsrl32 $t1, $t1, 0 (exposes upper 32 bits)
+            boot.push(i_type(0x0c, 9, 9, 3)); // andi $t1, $t1, 3
+            boot.push(i_type(0x0b, 9, 9, 3)); // sltiu $t1, $t1, 3 (1 under both 0x55 and 0xaa)
+            emit_const(&mut boot, 11, 0x2402_002a);
+            boot.push(r_type(11, 9, 11, 0, 0x25)); // or $t3, $t3, $t1
+            emit_const(&mut boot, 10, STAGE2_VA);
+            boot.push(i_type(0x2b, 10, 11, 0));
+            emit_const(&mut boot, 12, JR_RA);
+            boot.push(i_type(0x2b, 10, 12, 4));
+            boot.push(i_type(0x2b, 10, 0, 8));
+            boot.push(r_type(10, 0, 31, 0, 0x09));
+            boot.push(NOP);
+            let (rom, mut db, boot_span) = build_synthetic_rom(&boot, &[]);
+            let admission =
+                admit_boot_stage2_evaluated_overlays_v1(&rom, &mut db, boot_span, None).unwrap();
+            assert!(
+                admission.stages.is_empty(),
+                "partial 32-bit mtc1 after unwritten ldc1 must not clear upper-half taint"
+            );
         }
     }
 
