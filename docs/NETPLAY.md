@@ -621,6 +621,15 @@ and joins any pending async raw-DPC batch via `LaterGraphics` before reapplying
 those trailing DPC registers. The save layout is unchanged. See
 [RSP encodings](HARDWARE-AMBIGUITY.md#40-rsp-encodings-that-the-programmers-guide-leaves-out).
 
+Protocol 42 sets the direct 4-byte SI-to-PIF (`WR4B` / direct PIF RAM word
+store) completion latency to the hardware 3,225 VR4300 master cycles (`2,150`
+RCP clocks at 62.5 MHz, retaining `MI_INTR_SI` on completion), applies hardware
+additive `AlphaDither` (`alpha.saturating_add(offset)`) before
+`AlphaCompare::Threshold` and blending in lockstep across `fn64-render-reference`
+and `fn64-render-wgpu`, and adds level-2 aPLib and level-3 Shrinkler decoding to
+the libdragon ELF boot loader. The save layout is unchanged. See
+[direct PIF responses](HARDWARE-AMBIGUITY.md#65-protocol-28-device-responses-and-command-termination).
+
 ### Bridge
 
 `fn64-net-bridge` stands between two runners. Each runner still speaks the
