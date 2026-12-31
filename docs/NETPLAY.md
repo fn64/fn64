@@ -630,6 +630,15 @@ and `fn64-render-wgpu`, and adds level-2 aPLib and level-3 Shrinkler decoding to
 the libdragon ELF boot loader. The save layout is unchanged. See
 [direct PIF responses](HARDWARE-AMBIGUITY.md#65-protocol-28-device-responses-and-command-termination).
 
+Protocol 43 matches VR4300 r2.2 signed 32-bit `DIV` behavior on non-sign-extended
+64-bit divisors across both the interpreter (`fn64-cpu-runtime`) and AOT codegen
+(`fn64-cpu-runtime-codegen`), flushes overlapping parked async raw-DPC RDRAM
+writes before guest CPU stores so CPU framebuffer draws survive deferred
+`DpcRetire` publication without shifting `DpcPublish`/`DpcRetire` deadlines, and
+seeds measured CIC-6102 post-IPL3 `PI_DRAM_ADDR` and `PI_CART_ADDR` (`0x1000000C`)
+at cartridge boot handoff. The save layout is unchanged. See
+[DIV with a divisor that is not a sign-extended word](HARDWARE-AMBIGUITY.md#72-div-with-a-divisor-that-is-not-a-sign-extended-word).
+
 ### Bridge
 
 `fn64-net-bridge` stands between two runners. Each runner still speaks the

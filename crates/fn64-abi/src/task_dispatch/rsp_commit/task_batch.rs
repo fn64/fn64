@@ -1456,35 +1456,21 @@ impl JoinedRawDpcTaskBatch {
 /// Join and validate every member of a multi-run batch, partitioning validated
 /// writes into their scheduled early publication groups and the final
 /// retirement group without yet copying any byte to RDRAM.
+///
+/// When `real_len_override` is `Some(len)`, the caller already holds a mutable
+/// borrow of guest RDRAM (for example, pre-CPU-store coherence flushing), so
+/// this path avoids creating an aliasing slice and materializes every staged
+/// write (`materialize_all = true`).
 pub(crate) fn prepare_joined_raw_dpc_task_batch(
-    pending: PendingRawDpcTaskBatch,
-    prepared: ThreadedRawDpcBatchExecution,
-    early_groups: Vec<ScheduledEarlyRunGroup>,
-) -> JoinedRawDpcTaskBatch {
-    let real_len = unsafe { renderer_rdram_slice(pending.rdram as *mut u8).len() };
-    prepare_joined_raw_dpc_task_batch_inner(pending, prepared, early_groups, real_len, false)
-}
-
-/// Join and validate every member of a parked batch for pre-CPU-store RDRAM
-/// coherence, materializing every staged write so overlapping ranges can be
-/// written to `real` without aliasing the active CPU store borrow.
-#[cfg(feature = "recomp-rs")]
-pub(crate) fn prepare_joined_raw_dpc_task_batch_for_cpu_coherence(
-    pending: PendingRawDpcTaskBatch,
-    prepared: ThreadedRawDpcBatchExecution,
-    early_groups: Vec<ScheduledEarlyRunGroup>,
-    real_len: usize,
-) -> JoinedRawDpcTaskBatch {
-    prepare_joined_raw_dpc_task_batch_inner(pending, prepared, early_groups, real_len, true)
-}
-
-fn prepare_joined_raw_dpc_task_batch_inner(
     mut pending: PendingRawDpcTaskBatch,
     prepared: ThreadedRawDpcBatchExecution,
     early_groups: Vec<ScheduledEarlyRunGroup>,
-    real_len: usize,
-    materialize_all: bool,
+    real_len_override: Option<usize>,
 ) -> JoinedRawDpcTaskBatch {
+    let (real_len, materialize_all) = match real_len_override {
+        Some(len) => (len, true),
+        None => (fn64_runtime::rdram::DEFAULT_RDRAM_SIZE, false),
+    };
     if let Some(observation) = pending.render_observation.as_mut() {
         observation.set_worker_span(prepared.worker_span);
         observation.set_execution_mechanism(prepared.mechanism);

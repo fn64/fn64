@@ -1684,6 +1684,7 @@ fn flush_pending_async_rdp_for_cpu_store(real: &mut [u8], physical: u32, len: u3
     let stage = scheduled
         .stage
         .take()
+        // host-invariant: a parked ScheduledRawDpcTaskBatch always owns a stage until joined or dropped
         .expect("scheduled raw-DPC batch missing stage");
     let mut joined = match stage {
         ScheduledRawDpcStage::Running {
@@ -1694,6 +1695,7 @@ fn flush_pending_async_rdp_for_cpu_store(real: &mut [u8], physical: u32, len: u3
             let started = std::time::Instant::now();
             #[cfg(feature = "field-costs")]
             let joining = fn64_runtime::field_costs::sound(fn64_runtime::field_costs::Sound::Join);
+            // host-invariant: Running stage guarantees an active raw-DPC worker; blocking poll returns its result
             let prepared = poll_raw_dpc_worker(true)
                 .expect("a blocking raw-DPC worker poll must return completed execution");
             #[cfg(feature = "field-costs")]
@@ -1709,11 +1711,11 @@ fn flush_pending_async_rdp_for_cpu_store(real: &mut [u8], physical: u32, len: u3
                 crate::RenderBatchJoinCause::RdpDeadline,
                 std::time::Duration::from_nanos(elapsed),
             );
-            Box::new(prepare_joined_raw_dpc_task_batch_for_cpu_coherence(
+            Box::new(prepare_joined_raw_dpc_task_batch(
                 *pending,
                 prepared,
                 early_groups,
-                real.len(),
+                Some(real.len()),
             ))
         }
         ScheduledRawDpcStage::CompletedWorker {
@@ -1722,11 +1724,11 @@ fn flush_pending_async_rdp_for_cpu_store(real: &mut [u8], physical: u32, len: u3
             prepared,
         } => {
             pending.note_join(crate::RenderBatchJoinCause::RdpDeadline);
-            Box::new(prepare_joined_raw_dpc_task_batch_for_cpu_coherence(
+            Box::new(prepare_joined_raw_dpc_task_batch(
                 *pending,
                 prepared,
                 early_groups,
-                real.len(),
+                Some(real.len()),
             ))
         }
         ScheduledRawDpcStage::Joined(joined) => joined,
@@ -1734,6 +1736,7 @@ fn flush_pending_async_rdp_for_cpu_store(real: &mut [u8], physical: u32, len: u3
     let remaining = joined.flush_overlapping_for_cpu_store(real, physical, len);
     scheduled.stage = Some(ScheduledRawDpcStage::Joined(joined));
     ASYNC_LLE_RENDER_CONTINUATION.with(|cell| {
+        // host-invariant: ASYNC_LLE_RENDER_CONTINUATION was taken above and cannot be repopulated during single-threaded flush
         assert!(
             cell.borrow().is_none(),
             "re-parking joined raw-DPC batch collided with another batch"
@@ -1806,6 +1809,7 @@ pub(crate) fn publish_due_async_lle_render_runs(boundary: u64) {
                 *pending,
                 prepared,
                 early_groups,
+                None,
             ))
         }
         ScheduledRawDpcStage::CompletedWorker {
@@ -1816,6 +1820,7 @@ pub(crate) fn publish_due_async_lle_render_runs(boundary: u64) {
             *pending,
             prepared,
             early_groups,
+            None,
         )),
         ScheduledRawDpcStage::Joined(joined) => joined,
     };
