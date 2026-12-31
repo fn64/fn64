@@ -6610,7 +6610,7 @@ mod tests {
             "-L",
             r"dependency=C:\Program Files\fn64\deps",
             "-o",
-            r"C:\Users\Player One\GoldenEye 007\game.exe",
+            r"C:\Users\Player One\Sample Game 01\game.exe",
         ]
         .into_iter()
         .map(std::ffi::OsString::from)
@@ -6623,7 +6623,7 @@ mod tests {
             r"fn64_cpu_runtime=C:\Users\Player One\AppData\Roaming\fn64\aot-engine\rev\target\release\deps\libfn64_cpu_runtime.rlib"
         );
         assert_eq!(lines[4], r"dependency=C:\Program Files\fn64\deps");
-        assert_eq!(lines[6], r"C:\Users\Player One\GoldenEye 007\game.exe");
+        assert_eq!(lines[6], r"C:\Users\Player One\Sample Game 01\game.exe");
 
         for bad in ["has\nnewline", "has\rcarriage"] {
             let err = format_rustc_response_file(&[std::ffi::OsString::from(bad)]).unwrap_err();
@@ -6634,7 +6634,7 @@ mod tests {
     #[test]
     fn rustc_response_file_compiles_real_source_in_spaced_directory() {
         let root = TempDirGuard::create(&std::env::temp_dir(), "fn64-rsp-test").unwrap();
-        let spaced = root.path().join("GoldenEye 007 build");
+        let spaced = root.path().join("Sample Game 01 build");
         std::fs::create_dir(&spaced).unwrap();
         let src = spaced.join("shard 0.rs");
         std::fs::write(&src, "pub fn answer() -> u32 { 42 }\n").unwrap();
