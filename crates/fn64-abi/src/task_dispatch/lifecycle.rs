@@ -1435,6 +1435,15 @@ impl ScheduledRawDpcTaskBatch {
             .deadline()
     }
 
+    #[cfg(feature = "recomp-rs")]
+    fn rdram_ptr(&self) -> Option<usize> {
+        match self.stage.as_ref()? {
+            ScheduledRawDpcStage::Running { pending, .. }
+            | ScheduledRawDpcStage::CompletedWorker { pending, .. } => Some(pending.rdram_ptr()),
+            ScheduledRawDpcStage::Joined(joined) => Some(joined.rdram_ptr()),
+        }
+    }
+
     fn next_early_publish_deadline(&self) -> Option<fn64_runtime::EmulatedInstant> {
         match self.stage.as_ref()? {
             ScheduledRawDpcStage::Running { early_groups, .. }
@@ -1501,6 +1510,7 @@ impl ScheduledRawDpcTaskBatch {
 
 impl Drop for ScheduledRawDpcTaskBatch {
     fn drop(&mut self) {
+        disarm_async_rdp_cpu_store_watch();
         // On process exit or test unwind, cancel the fabric retirement BEFORE
         // `pending`'s `LiveDpcTransaction` drops and calls `cancel_dpc_submission`
         // (which traps loudly if a retirement ticket is still outstanding).
@@ -1615,6 +1625,7 @@ pub(crate) fn schedule_raw_dpc_task_batch(mut pending: PendingRawDpcTaskBatch, s
             },
         );
     }
+    let watch_ranges = pending.declared_write_ranges().to_vec();
     let scheduled = ScheduledRawDpcTaskBatch {
         stage: Some(ScheduledRawDpcStage::Running {
             pending: Box::new(pending),
@@ -1630,6 +1641,106 @@ pub(crate) fn schedule_raw_dpc_task_batch(mut pending: PendingRawDpcTaskBatch, s
         );
         cell.replace(Some(scheduled));
     });
+    arm_async_rdp_cpu_store_watch(&watch_ranges);
+}
+
+#[cfg(feature = "recomp-rs")]
+fn arm_async_rdp_cpu_store_watch(ranges: &[(u32, u32)]) {
+    if ranges.is_empty() {
+        fn64_cpu_runtime::set_pre_store_watch(&[], None);
+    } else {
+        fn64_cpu_runtime::set_pre_store_watch(ranges, Some(flush_pending_async_rdp_for_cpu_store));
+    }
+}
+
+#[cfg(not(feature = "recomp-rs"))]
+fn arm_async_rdp_cpu_store_watch(_ranges: &[(u32, u32)]) {}
+
+#[cfg(feature = "recomp-rs")]
+fn disarm_async_rdp_cpu_store_watch() {
+    fn64_cpu_runtime::set_pre_store_watch(&[], None);
+}
+
+#[cfg(not(feature = "recomp-rs"))]
+fn disarm_async_rdp_cpu_store_watch() {}
+
+/// Materialize any overlapping pending async RDP render-target writes into
+/// `real` BEFORE a guest CPU store writes into that target range, keeping
+/// `DpcPublish`, `DpcRetire`, `DPC_STATUS`, and `MI_INTR_DP` deadlines intact.
+#[cfg(feature = "recomp-rs")]
+fn flush_pending_async_rdp_for_cpu_store(real: &mut [u8], physical: u32, len: u32) {
+    let Some(mut scheduled) = ASYNC_LLE_RENDER_CONTINUATION.with(|cell| cell.borrow_mut().take())
+    else {
+        disarm_async_rdp_cpu_store_watch();
+        return;
+    };
+    if scheduled.rdram_ptr() != Some(real.as_ptr() as usize) {
+        ASYNC_LLE_RENDER_CONTINUATION.with(|cell| {
+            cell.replace(Some(scheduled));
+        });
+        return;
+    }
+    disarm_async_rdp_cpu_store_watch();
+    let stage = scheduled
+        .stage
+        .take()
+        .expect("scheduled raw-DPC batch missing stage");
+    let mut joined = match stage {
+        ScheduledRawDpcStage::Running {
+            mut pending,
+            early_groups,
+        } => {
+            pending.note_join(crate::RenderBatchJoinCause::RdpDeadline);
+            let started = std::time::Instant::now();
+            #[cfg(feature = "field-costs")]
+            let joining = fn64_runtime::field_costs::sound(fn64_runtime::field_costs::Sound::Join);
+            let prepared = poll_raw_dpc_worker(true)
+                .expect("a blocking raw-DPC worker poll must return completed execution");
+            #[cfg(feature = "field-costs")]
+            drop(joining);
+            let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            RDP_DEADLINE_STALLS.with(|cell| cell.set(cell.get().saturating_add(1)));
+            RDP_DEADLINE_STALL_NS.with(|cell| cell.set(cell.get().saturating_add(elapsed)));
+            if time_pump_stages() {
+                note_nested_stage(elapsed);
+                note_render_join_wait(crate::RenderBatchJoinCause::RdpDeadline, elapsed);
+            }
+            rdp_cost_shadow::joined(
+                crate::RenderBatchJoinCause::RdpDeadline,
+                std::time::Duration::from_nanos(elapsed),
+            );
+            Box::new(prepare_joined_raw_dpc_task_batch_for_cpu_coherence(
+                *pending,
+                prepared,
+                early_groups,
+                real.len(),
+            ))
+        }
+        ScheduledRawDpcStage::CompletedWorker {
+            mut pending,
+            early_groups,
+            prepared,
+        } => {
+            pending.note_join(crate::RenderBatchJoinCause::RdpDeadline);
+            Box::new(prepare_joined_raw_dpc_task_batch_for_cpu_coherence(
+                *pending,
+                prepared,
+                early_groups,
+                real.len(),
+            ))
+        }
+        ScheduledRawDpcStage::Joined(joined) => joined,
+    };
+    let remaining = joined.flush_overlapping_for_cpu_store(real, physical, len);
+    scheduled.stage = Some(ScheduledRawDpcStage::Joined(joined));
+    ASYNC_LLE_RENDER_CONTINUATION.with(|cell| {
+        assert!(
+            cell.borrow().is_none(),
+            "re-parking joined raw-DPC batch collided with another batch"
+        );
+        cell.replace(Some(scheduled));
+    });
+    arm_async_rdp_cpu_store_watch(&remaining);
 }
 
 /// The outstanding batch's deterministic retirement deadline, if any.
@@ -1758,6 +1869,7 @@ pub(crate) fn join_async_lle_render_task(cause: crate::RenderBatchJoinCause) {
     else {
         return;
     };
+    disarm_async_rdp_cpu_store_watch();
     let (stage, mut retirement, scheduled_at) = scheduled.into_parts();
     assert_ne!(
         cause,

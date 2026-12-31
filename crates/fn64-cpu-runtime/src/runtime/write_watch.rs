@@ -57,6 +57,60 @@ thread_local! {
     static HOOKS: Cell<Option<WriteWatchHooks>> = const { Cell::new(None) };
     static RANGES: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
     static HELD_STORE: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
+    static PRE_STORE_HOOK: Cell<Option<fn(&mut [u8], u32, u32)>> = const { Cell::new(None) };
+    static PRE_STORE_RANGES: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Install (or, with `None`, clear) the current thread's pre-store coherence
+/// hook over physical `(start, end)` ranges.
+///
+/// When a guest CPU store targets an overlapping physical range, the hook runs
+/// BEFORE the CPU bytes are written, receiving the active mutable RDRAM slice
+/// so host subsystems (such as an in-flight async RDP batch) can materialize
+/// pending writes into RDRAM without aliasing UB or clobbering the CPU store.
+/// Uses `try_with` so Drop/teardown during TLS destruction never panics.
+pub fn set_pre_store_watch(ranges: &[(u32, u32)], hook: Option<fn(&mut [u8], u32, u32)>) {
+    let active = hook.is_some() && !ranges.is_empty();
+    let effective_hook = active.then_some(hook).flatten();
+    let replaced = match PRE_STORE_HOOK.try_with(|slot| slot.replace(None)) {
+        Ok(prev) => prev,
+        Err(_) => return,
+    };
+    let _ = PRE_STORE_RANGES.try_with(|watched| {
+        if active {
+            *watched.borrow_mut() = ranges.to_vec();
+        } else {
+            watched.borrow_mut().clear();
+        }
+    });
+    if replaced.is_some() != effective_hook.is_some() {
+        super::host::count_pre_store_watching_thread(effective_hook.is_some());
+    }
+    let _ = PRE_STORE_HOOK.try_with(|slot| slot.set(effective_hook));
+}
+
+fn pre_store_watched(physical_offset: u32, len: u32) -> bool {
+    let write_end = physical_offset.saturating_add(len);
+    PRE_STORE_RANGES
+        .try_with(|ranges| {
+            ranges
+                .borrow()
+                .iter()
+                .any(|&(start, end)| physical_offset < end && start < write_end)
+        })
+        .unwrap_or(false)
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn pre_cpu_store(storage: &mut [u8], physical_offset: u32, len: u32) {
+    if !pre_store_watched(physical_offset, len) {
+        return;
+    }
+    let Some(hook) = PRE_STORE_HOOK.try_with(Cell::get).ok().flatten() else {
+        return;
+    };
+    hook(storage, physical_offset, len);
 }
 
 /// Install (or, with `None`, clear) the current thread's watch over physical
@@ -366,5 +420,38 @@ mod tests {
         assert_eq!(sites(), [StoreSite::Unattributed]);
         set_write_watch(&[], None);
         assert!(!write_watch_armed());
+    }
+
+    #[test]
+    fn pre_store_watch_flushes_overlapping_range_before_cpu_bytes_land() {
+        thread_local! {
+            static CALLS: Cell<u32> = const { Cell::new(0) };
+        }
+        fn flush_target(storage: &mut [u8], _physical: u32, _len: u32) {
+            CALLS.with(|c| c.set(c.get() + 1));
+            // Simulate an RDP fill of 0x0000_00FF across [0x100, 0x110).
+            for chunk in storage[0x100..0x110].chunks_exact_mut(4) {
+                chunk.copy_from_slice(&0x0000_00FFu32.to_ne_bytes());
+            }
+            set_pre_store_watch(&[], None);
+        }
+        CALLS.with(|c| c.set(0));
+        let mut bytes = vec![0u8; 0x200];
+        set_pre_store_watch(&[(0x100, 0x110)], Some(flush_target));
+        let mut mem = Rdram::new(&mut bytes);
+        // Non-overlapping store must not fire the hook.
+        mem.store_w(RDRAM_VBASE | 0x80, 0x1122_3344);
+        assert_eq!(CALLS.with(Cell::get), 0);
+        // Overlapping KSEG1 store flushes the RDP fill FIRST, then writes CPU bytes on top.
+        mem.store_w(0xFFFF_FFFF_A000_0104, 0xCAFE_BABE);
+        assert_eq!(CALLS.with(Cell::get), 1);
+        // Second store into the same range runs with the watch already disarmed.
+        mem.store_w(0xFFFF_FFFF_A000_0108, 0xDEAD_BEEF);
+        assert_eq!(CALLS.with(Cell::get), 1);
+        assert_eq!(mem.load_w(RDRAM_VBASE | 0x100) as u32, 0x0000_00FF);
+        assert_eq!(mem.load_w(RDRAM_VBASE | 0x104) as u32, 0xCAFE_BABE);
+        assert_eq!(mem.load_w(RDRAM_VBASE | 0x108) as u32, 0xDEAD_BEEF);
+        assert_eq!(mem.load_w(RDRAM_VBASE | 0x10C) as u32, 0x0000_00FF);
+        set_pre_store_watch(&[], None);
     }
 }

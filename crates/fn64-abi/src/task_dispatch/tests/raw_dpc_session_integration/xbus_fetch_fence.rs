@@ -912,3 +912,84 @@ fn assert_batched_stores(stores: &[GuestStore]) {
     expected_post[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
     assert_eq!(observed.after_post_retirement_store, expected_post);
 }
+
+#[cfg(feature = "recomp-rs")]
+#[test]
+fn cpu_rdram_store_into_parked_xbus_target_flushes_before_store_and_survives_retirement() {
+    if !xbus_batch_requested() {
+        return;
+    }
+    on_fresh_emulation_thread(|| {
+        crate::load_rom(Vec::new());
+        let mut rdram = rdram_with_texture_source();
+        let _poison = poison_fill_target(&mut rdram);
+        let gate = register_gated_threaded_backend(rdram.len());
+        with_host(|host| {
+            host.runtime_rdram = rdram.as_mut_ptr();
+            host.runtime_rdram_len = rdram.len();
+        });
+        stage_members(&[
+            overlap_member0_words(),
+            one_load_block_then_full_sync_words(),
+        ]);
+        let parked = dispatch_and_park_gated_task(&mut rdram, &gate, SP_RSP_CYCLES);
+        gate.release.send(()).unwrap();
+        wait_for_batch_body(&gate);
+
+        // Before retirement, a direct CPU store via `fn64_cpu_runtime::Rdram`
+        // into the active fill rectangle must flush the pending RDP fill first,
+        // land the CPU pixel on top, keep CMD_BUSY set until the deadline, and
+        // preserve the CPU pixel once DpcRetire fires.
+        let target_x = RECT_X.0;
+        let target_y = RECT_Y.0;
+        let target_offset = FILL_TARGET_ADDR + pixel_offset(target_x, target_y) as u32;
+        let cpu_pixel: u16 = 0x7A09;
+        {
+            let mut cpu_mem = fn64_cpu_runtime::Rdram::new(&mut rdram);
+            cpu_mem.store_h(0xFFFF_FFFF_A000_0000 | u64::from(target_offset), cpu_pixel as u32);
+        }
+
+        assert!(
+            crate::task_dispatch::async_lle_render_pending(),
+            "CPU coherence flush must keep DpcRetire parked until its modeled deadline"
+        );
+        assert_ne!(
+            guest_dpc().status & fn64_runtime::DPC_STATUS_CMD_BUSY,
+            0,
+            "CMD_BUSY must remain set until DpcRetire"
+        );
+        assert!(!dp_pending(), "MI_INTR_DP must not fire early");
+
+        let before_retire = read_fill_target_logical(&rdram);
+        assert_eq!(
+            halfword_at(&before_retire, target_x, target_y),
+            cpu_pixel,
+            "CPU pixel must survive the pre-store RDP flush"
+        );
+        assert_eq!(
+            halfword_at(&before_retire, target_x + 1, target_y),
+            expected_fill_halfword(OVERLAP_FILL_COLOR, target_x + 1),
+            "adjacent untouched pixel in the fill rectangle must already hold the flushed RDP fill"
+        );
+
+        crate::advance_virtual_time(parked.deadline);
+        assert!(!crate::task_dispatch::async_lle_render_pending());
+        assert!(dp_pending(), "MI_INTR_DP must fire at the exact original deadline");
+        assert_eq!(
+            guest_dpc().status & fn64_runtime::DPC_STATUS_CMD_BUSY,
+            0
+        );
+        let after_retire = read_fill_target_logical(&rdram);
+        assert_eq!(
+            halfword_at(&after_retire, target_x, target_y),
+            cpu_pixel,
+            "DpcRetire must not clobber the CPU pixel written after the pre-store flush"
+        );
+        assert_eq!(
+            halfword_at(&after_retire, target_x + 1, target_y),
+            expected_fill_halfword(OVERLAP_FILL_COLOR, target_x + 1)
+        );
+        drop(gate);
+        teardown();
+    });
+}

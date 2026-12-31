@@ -52,6 +52,7 @@ const WATCH_UNINIT: u64 = 0;
 const WATCH_DISABLED: u64 = 1;
 const WATCH_ACTIVE_BIT: u64 = 1 << 32;
 const WATCH_RANGES_BIT: u64 = 1 << 33;
+const WATCH_PRE_STORE_BIT: u64 = 1 << 34;
 
 static WATCH_FAST: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(WATCH_UNINIT);
@@ -134,6 +135,37 @@ pub(super) fn count_watching_thread(watching: bool) {
         if *threads == 0 {
             WATCH_FAST.fetch_and(!WATCH_RANGES_BIT, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+}
+
+/// Threads with a pre-store coherence hook installed. Shares `WATCH_FAST`
+/// so C-turn fast stores automatically yield to Rust while armed.
+static PRE_STORE_WATCHING_THREADS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+/// Count the calling thread in or out of pre-store coherence watching.
+pub(super) fn count_pre_store_watching_thread(watching: bool) {
+    watch_guest_store(&[], 0, 0, 0, "arm");
+    // Closes `thread A counts down to zero -> thread B counts in and sets the
+    // bit -> A clears it`: count and bit update under one lock.
+    let mut threads = PRE_STORE_WATCHING_THREADS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if watching {
+        *threads += 1;
+        WATCH_FAST.fetch_or(WATCH_PRE_STORE_BIT, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        *threads -= 1;
+        if *threads == 0 {
+            WATCH_FAST.fetch_and(!WATCH_PRE_STORE_BIT, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Run any armed pre-store coherence hook BEFORE writing guest bytes to `storage`.
+#[inline(always)]
+pub(super) fn pre_store_guest_write(storage: &mut [u8], physical: u32, len: u32) {
+    if (WATCH_FAST.load(std::sync::atomic::Ordering::Relaxed) & WATCH_PRE_STORE_BIT) != 0 {
+        super::write_watch::pre_cpu_store(storage, physical, len);
     }
 }
 
@@ -1917,6 +1949,9 @@ impl<'a> Rdram<'a> {
         if written == WrittenBytes::WORD && self.repeat_word(vaddr, value) {
             return;
         }
+        if let Some(offset) = Self::physical_rdram_offset(vaddr) {
+            pre_store_guest_write(self.mem, offset + written.skip, written.len);
+        }
         let p = Self::backing_offset(vaddr);
         self.mem[p..p + 4].copy_from_slice(&value.to_ne_bytes());
         if let Some(offset) = Self::physical_rdram_offset(vaddr) {
@@ -2363,15 +2398,21 @@ impl<'a> Rdram<'a> {
     /// pushed the line out.
     pub(crate) fn write_line<const WORDS: usize>(&mut self, physical: u32, words: &[u32; WORDS]) {
         let range = Self::line_range::<WORDS>(physical);
-        let Some(bytes) = range.clone().and_then(|range| self.mem.get_mut(range)) else {
+        if range
+            .as_ref()
+            .is_none_or(|range| range.end > self.mem.len())
+        {
             trap_unsupported(format!(
                 "a dirty cache line would be written back to {physical:#010x}, outside RDRAM"
             ))
-        };
+        }
+        let range = range.expect("checked above");
+        let (offset, len) = (range.start as u32, 4 * WORDS as u32);
+        pre_store_guest_write(self.mem, offset, len);
+        let bytes = &mut self.mem[range];
         for (stored, word) in bytes.chunks_exact_mut(4).zip(words) {
             stored.copy_from_slice(&word.to_ne_bytes());
         }
-        let (offset, len) = (range.expect("checked above").start as u32, 4 * WORDS as u32);
         watch_guest_store(self.mem, offset, len, u64::from(words[0]), "cache line write-back");
         notify_cpu_instruction_store(offset, len);
     }
@@ -2404,8 +2445,9 @@ impl<'a> Rdram<'a> {
         let off = vaddr.wrapping_sub(RDRAM_VBASE);
         if (off & 3) == 0 && off < RDRAM_LEN as u64 {
             let p = off as usize;
-            if let Some(dst) = self.mem.get_mut(p..p + 4) {
-                dst.copy_from_slice(&val.to_ne_bytes());
+            if p + 4 <= self.mem.len() {
+                pre_store_guest_write(self.mem, off as u32 + written.skip, written.len);
+                self.mem[p..p + 4].copy_from_slice(&val.to_ne_bytes());
                 watch_guest_store(
                     self.mem,
                     off as u32 + written.skip,
@@ -2429,6 +2471,9 @@ impl<'a> Rdram<'a> {
         {
             return;
         }
+        if let Some(offset) = Self::physical_rdram_offset(vaddr) {
+            pre_store_guest_write(self.mem, offset, 2);
+        }
         let val = rt as u16;
         let p = Self::backing_offset(vaddr) ^ 2;
         self.mem[p..p + 2].copy_from_slice(&val.to_ne_bytes());
@@ -2446,8 +2491,9 @@ impl<'a> Rdram<'a> {
         let off = vaddr.wrapping_sub(RDRAM_VBASE);
         if (off & 1) == 0 && off < RDRAM_LEN as u64 {
             let p = (off as usize) ^ 2;
-            if let Some(dst) = self.mem.get_mut(p..p + 2) {
-                dst.copy_from_slice(&val.to_ne_bytes());
+            if p + 2 <= self.mem.len() {
+                pre_store_guest_write(self.mem, off as u32, 2);
+                self.mem[p..p + 2].copy_from_slice(&val.to_ne_bytes());
                 watch_guest_store(self.mem, off as u32, 2, u64::from(val), "store_h");
                 notify_cpu_instruction_store16(off as u32, val);
                 return;
@@ -2463,6 +2509,9 @@ impl<'a> Rdram<'a> {
             || self.repeat_word(vaddr, rt << Self::lane_shift(vaddr, 1))
         {
             return;
+        }
+        if let Some(offset) = Self::physical_rdram_offset(vaddr) {
+            pre_store_guest_write(self.mem, offset, 1);
         }
         let val = rt as u8;
         let p = Self::backing_offset(vaddr) ^ 3;
@@ -2481,8 +2530,9 @@ impl<'a> Rdram<'a> {
         let off = vaddr.wrapping_sub(RDRAM_VBASE);
         if off < RDRAM_LEN as u64 {
             let p = (off as usize) ^ 3;
-            if let Some(dst) = self.mem.get_mut(p) {
-                *dst = val;
+            if p < self.mem.len() {
+                pre_store_guest_write(self.mem, off as u32, 1);
+                self.mem[p] = val;
                 watch_guest_store(self.mem, off as u32, 1, u64::from(val), "store_b");
                 notify_cpu_instruction_store_aligned(off as u32, 1);
                 return;
@@ -2634,6 +2684,7 @@ impl<'a> Rdram<'a> {
             return;
         }
         if let Some(offset) = Self::physical_rdram_offset(vaddr) {
+            pre_store_guest_write(self.mem, offset + written.skip, written.len);
             let high = Self::backing_offset(vaddr);
             let low = Self::backing_offset(vaddr.wrapping_add(4));
             // Match N64Recomp's low-word then high-word commit order. The
@@ -2660,9 +2711,10 @@ impl<'a> Rdram<'a> {
         let off = vaddr.wrapping_sub(RDRAM_VBASE);
         if (off & 7) == 0 && off < RDRAM_LEN as u64 {
             let p = off as usize;
-            if let Some(dst) = self.mem.get_mut(p..p + 8) {
-                dst[4..8].copy_from_slice(&(val as u32).to_ne_bytes());
-                dst[0..4].copy_from_slice(&((val >> 32) as u32).to_ne_bytes());
+            if p + 8 <= self.mem.len() {
+                pre_store_guest_write(self.mem, off as u32 + written.skip, written.len);
+                self.mem[p + 4..p + 8].copy_from_slice(&(val as u32).to_ne_bytes());
+                self.mem[p..p + 4].copy_from_slice(&((val >> 32) as u32).to_ne_bytes());
                 watch_guest_store(
                     self.mem,
                     off as u32 + written.skip,
@@ -3122,6 +3174,7 @@ impl<'a> Rdram<'a> {
         } else if (ctx.cop0_config.raw() & 0b111) == 2 {
             return false;
         }
+        pre_store_guest_write(self.mem, pa, 4);
         self.mem[p..p + 4].copy_from_slice(&val.to_ne_bytes());
         watch_guest_store(self.mem, pa, 4, u64::from(val), "store_backed_word");
         Self::finish_direct_kseg_store(
@@ -3160,6 +3213,7 @@ impl<'a> Rdram<'a> {
         } else if (ctx.cop0_config.raw() & 0b111) == 2 {
             return false;
         }
+        pre_store_guest_write(self.mem, pa, 8);
         self.mem[p + 4..p + 8].copy_from_slice(&(val as u32).to_ne_bytes());
         self.mem[p..p + 4].copy_from_slice(&((val >> 32) as u32).to_ne_bytes());
         watch_guest_store(self.mem, pa, 8, val, "store_d");
@@ -3200,6 +3254,7 @@ impl<'a> Rdram<'a> {
         } else if (ctx.cop0_config.raw() & 0b111) == 2 {
             return false;
         }
+        pre_store_guest_write(self.mem, pa, 2);
         self.mem[p..p + 2].copy_from_slice(&val.to_ne_bytes());
         watch_guest_store(self.mem, pa, 2, u64::from(val), "store_h");
         Self::finish_direct_kseg_store(
@@ -3239,6 +3294,7 @@ impl<'a> Rdram<'a> {
         } else if (ctx.cop0_config.raw() & 0b111) == 2 {
             return false;
         }
+        pre_store_guest_write(self.mem, pa, 1);
         self.mem[p] = val;
         watch_guest_store(self.mem, pa, 1, u64::from(val), "store_b");
         Self::finish_direct_kseg_store(
@@ -3551,8 +3607,9 @@ impl<'a> Rdram<'a> {
         {
             let pa = vaddr as u32 & 0x1fff_ffff;
             let p = pa as usize;
-            if let Some(dst) = self.mem.get_mut(p..p + 4) {
-                dst.copy_from_slice(&val.to_ne_bytes());
+            if p + 4 <= self.mem.len() {
+                pre_store_guest_write(self.mem, pa, 4);
+                self.mem[p..p + 4].copy_from_slice(&val.to_ne_bytes());
                 watch_guest_store(self.mem, pa, 4, u64::from(val), "store_backed_word");
                 Self::finish_direct_kseg_store(
                     ctx,
@@ -3604,8 +3661,9 @@ impl<'a> Rdram<'a> {
             let pa = vaddr as u32 & 0x1fff_ffff;
             let val = rt as u16;
             let p = (pa as usize) ^ 2;
-            if let Some(dst) = self.mem.get_mut(p..p + 2) {
-                dst.copy_from_slice(&val.to_ne_bytes());
+            if p + 2 <= self.mem.len() {
+                pre_store_guest_write(self.mem, pa, 2);
+                self.mem[p..p + 2].copy_from_slice(&val.to_ne_bytes());
                 watch_guest_store(self.mem, pa, 2, u64::from(val), "store_h");
                 Self::finish_direct_kseg_store(
                     ctx,
@@ -3655,8 +3713,9 @@ impl<'a> Rdram<'a> {
             let pa = vaddr as u32 & 0x1fff_ffff;
             let val = rt as u8;
             let p = (pa as usize) ^ 3;
-            if let Some(dst) = self.mem.get_mut(p) {
-                *dst = val;
+            if p < self.mem.len() {
+                pre_store_guest_write(self.mem, pa, 1);
+                self.mem[p] = val;
                 watch_guest_store(self.mem, pa, 1, u64::from(val), "store_b");
                 Self::finish_direct_kseg_store(
                     ctx,
@@ -3765,9 +3824,10 @@ impl<'a> Rdram<'a> {
         {
             let pa = vaddr as u32 & 0x1fff_ffff;
             let p = pa as usize;
-            if let Some(dst) = self.mem.get_mut(p..p + 8) {
-                dst[4..8].copy_from_slice(&(val as u32).to_ne_bytes());
-                dst[0..4].copy_from_slice(&((val >> 32) as u32).to_ne_bytes());
+            if p + 8 <= self.mem.len() {
+                pre_store_guest_write(self.mem, pa, 8);
+                self.mem[p + 4..p + 8].copy_from_slice(&(val as u32).to_ne_bytes());
+                self.mem[p..p + 4].copy_from_slice(&((val >> 32) as u32).to_ne_bytes());
                 watch_guest_store(self.mem, pa, 8, val, "store_d");
                 Self::finish_direct_kseg_store(
                     ctx,

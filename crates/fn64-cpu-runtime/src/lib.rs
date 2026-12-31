@@ -504,7 +504,7 @@ pub use runtime::{
     RecompContextEvidenceSnapshotV1, RecompFunc, Tlb, TlbEntryRaw, TlbFault, TlbFaultKind,
     TranslatedDataAddress, TranslatedFunctionIdentity, TranslatedInstructionAddress,
     UnsupportedObserver, WriteObserver, WriterChannel, FUNCTION_ENTRY_OBSERVATION_SCHEMA,
-    set_write_watch, StoreSite, WatchedWrite, WriteWatchHooks,
+    set_pre_store_watch, set_write_watch, StoreSite, WatchedWrite, WriteWatchHooks,
     EXCEPTION_VECTOR_REGION_BYTES, RDRAM_LEN, RDRAM_VBASE,
 };
 #[cfg(all(not(feature = "dev-interpreter"), feature = "dynamic-mapped-runtime"))]

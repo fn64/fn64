@@ -2443,7 +2443,7 @@ use crate::execution::WidePc;
 use tlb::FetchAddress;
 pub use tlb::{TLB_ENTRIES, Tlb};
 pub use write_watch::{
-    set_write_watch, StoreSite, WatchedWrite, WriteWatchHooks,
+    set_pre_store_watch, set_write_watch, StoreSite, WatchedWrite, WriteWatchHooks,
     EXCEPTION_VECTOR_REGION_BYTES,
 };
 

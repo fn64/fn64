@@ -59,6 +59,27 @@ impl PlannedRawDpcSubmission {
             &self.plan.accesses,
         );
     }
+
+    /// Physical RDRAM byte ranges `[start, end)` declared as guest-visible
+    /// write or read-write targets by this member's validated plan.
+    pub fn declared_rdram_write_ranges(&self) -> Vec<(u32, u32)> {
+        let mut ranges = Vec::new();
+        for access in &self.plan.accesses {
+            if !matches!(
+                access.mode(),
+                fn64_render_ir::AccessMode::Write | fn64_render_ir::AccessMode::ReadWrite
+            ) {
+                continue;
+            }
+            if let fn64_render_ir::ResourceRegion::Rdram { range, .. } = access.region() {
+                let pair = (range.start().get(), range.end());
+                if !ranges.contains(&pair) {
+                    ranges.push(pair);
+                }
+            }
+        }
+        ranges
+    }
 }
 
 /// Sealed transport: publicly nameable only because it crosses the

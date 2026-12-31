@@ -301,6 +301,9 @@ pub(crate) struct PendingRawDpcTaskBatch {
     /// Ordered per-target-run publication schedule under `WorkV3` when the
     /// batch contains at least two write-bearing target runs.
     pub(crate) run_schedule: Option<fn64_render::BatchRunSchedule>,
+    /// Physical RDRAM write ranges declared at plan time, watched so a CPU
+    /// store into an active render target flushes pending RDP writes first.
+    declared_write_ranges: Vec<(u32, u32)>,
 }
 
 struct PendingRawDpcVisualMemberEvidence {
@@ -330,6 +333,15 @@ impl PendingRawDpcTaskBatch {
     /// bound to it.
     pub(crate) fn first_dpc_token(&self) -> u64 {
         self.reserved[0].token
+    }
+
+    #[cfg(feature = "recomp-rs")]
+    pub(crate) fn rdram_ptr(&self) -> usize {
+        self.rdram
+    }
+
+    pub(crate) fn declared_write_ranges(&self) -> &[(u32, u32)] {
+        &self.declared_write_ranges
     }
 
     pub(crate) fn retirement_workload(&self) -> fn64_render::RawDpcWorkloadInputs {
@@ -604,6 +616,14 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
             unique_bytes,
         );
     }
+    let mut declared_write_ranges = Vec::new();
+    for member in &planned {
+        for range in member.declared_rdram_write_ranges() {
+            if !declared_write_ranges.contains(&range) {
+                declared_write_ranges.push(range);
+            }
+        }
+    }
     let retirement_workload = planned.iter().fold(
         fn64_render::RawDpcWorkloadInputs::new(batch_structural, 0, 0),
         |inputs, member| {
@@ -751,6 +771,7 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
         work,
         released_cycles,
         run_schedule,
+        declared_write_ranges,
     };
     let Some(prepared) = prepared else {
         return Ok(RawDpcTaskBatchDispatch::Pending(pending));
@@ -1149,8 +1170,86 @@ pub(crate) struct JoinedRawDpcTaskBatch {
 }
 
 impl JoinedRawDpcTaskBatch {
+    #[cfg(feature = "recomp-rs")]
+    pub(crate) fn rdram_ptr(&self) -> usize {
+        self.rdram
+    }
+
     pub(crate) fn census_command_words(&self) -> &[u32] {
         self.census_command_words.as_deref().unwrap_or(&[])
+    }
+
+    /// Flush all pending RDP writes whose target range overlaps the upcoming
+    /// CPU store `[physical, physical + len)` into `real` BEFORE the CPU store
+    /// lands, preserving `DpcPublish` and `DpcRetire` deadlines and returning
+    /// any remaining unflushed write ranges.
+    #[cfg(feature = "recomp-rs")]
+    pub(crate) fn flush_overlapping_for_cpu_store(
+        &mut self,
+        real: &mut [u8],
+        physical: u32,
+        len: u32,
+    ) -> Vec<(u32, u32)> {
+        let write_end = physical.saturating_add(len);
+        let overlaps = |range: fn64_render::ir::PhysicalRange| {
+            physical < range.end() && range.start().get() < write_end
+        };
+        let mut to_flush = Vec::new();
+        for group in &mut self.remaining_early_groups {
+            let mut keep = Vec::with_capacity(group.writes.len());
+            for write in core::mem::take(&mut group.writes) {
+                if overlaps(write.range) {
+                    to_flush.push(write);
+                } else {
+                    keep.push(write);
+                }
+            }
+            group.writes = keep;
+        }
+        let mut keep_final = Vec::with_capacity(self.final_writes.len());
+        for write in core::mem::take(&mut self.final_writes) {
+            if overlaps(write.range) {
+                to_flush.push(write);
+            } else {
+                keep_final.push(write);
+            }
+        }
+        self.final_writes = keep_final;
+        if !to_flush.is_empty() {
+            let observation_started = self
+                .render_observation
+                .as_ref()
+                .map(crate::render_observation::PendingRenderBatchObservation::phase_started);
+            task_batch_phase_census::timed(task_batch_phase_census::Phase::Copyback, || {
+                super::session_dispatch::apply_owned_validated_guest_writes(
+                    real,
+                    &to_flush,
+                    &[],
+                );
+            });
+            if let (Some(observation), Some(started)) =
+                (self.render_observation.as_mut(), observation_started)
+            {
+                observation.finish_copyback(started);
+            }
+            self.published_early_writes.extend(to_flush);
+        }
+        let mut remaining = Vec::new();
+        for group in &self.remaining_early_groups {
+            for write in &group.writes {
+                let pair = (write.range.start().get(), write.range.end());
+                if !remaining.contains(&pair) {
+                    remaining.push(pair);
+                }
+            }
+        }
+        for write in &self.final_writes {
+            let pair = (write.range.start().get(), write.range.end());
+            if !remaining.contains(&pair) {
+                remaining.push(pair);
+            }
+        }
+        remaining
     }
 
     pub(crate) fn next_early_publish_deadline(&self) -> Option<fn64_runtime::EmulatedInstant> {
@@ -1358,9 +1457,33 @@ impl JoinedRawDpcTaskBatch {
 /// writes into their scheduled early publication groups and the final
 /// retirement group without yet copying any byte to RDRAM.
 pub(crate) fn prepare_joined_raw_dpc_task_batch(
+    pending: PendingRawDpcTaskBatch,
+    prepared: ThreadedRawDpcBatchExecution,
+    early_groups: Vec<ScheduledEarlyRunGroup>,
+) -> JoinedRawDpcTaskBatch {
+    let real_len = unsafe { renderer_rdram_slice(pending.rdram as *mut u8).len() };
+    prepare_joined_raw_dpc_task_batch_inner(pending, prepared, early_groups, real_len, false)
+}
+
+/// Join and validate every member of a parked batch for pre-CPU-store RDRAM
+/// coherence, materializing every staged write so overlapping ranges can be
+/// written to `real` without aliasing the active CPU store borrow.
+#[cfg(feature = "recomp-rs")]
+pub(crate) fn prepare_joined_raw_dpc_task_batch_for_cpu_coherence(
+    pending: PendingRawDpcTaskBatch,
+    prepared: ThreadedRawDpcBatchExecution,
+    early_groups: Vec<ScheduledEarlyRunGroup>,
+    real_len: usize,
+) -> JoinedRawDpcTaskBatch {
+    prepare_joined_raw_dpc_task_batch_inner(pending, prepared, early_groups, real_len, true)
+}
+
+fn prepare_joined_raw_dpc_task_batch_inner(
     mut pending: PendingRawDpcTaskBatch,
     prepared: ThreadedRawDpcBatchExecution,
     early_groups: Vec<ScheduledEarlyRunGroup>,
+    real_len: usize,
+    materialize_all: bool,
 ) -> JoinedRawDpcTaskBatch {
     if let Some(observation) = pending.render_observation.as_mut() {
         observation.set_worker_span(prepared.worker_span);
@@ -1371,23 +1494,30 @@ pub(crate) fn prepare_joined_raw_dpc_task_batch(
     let prepared = prepared
         .result
         .unwrap_or_else(|error| panic!("execute_raw_dpc_task_batch: {error}"));
-    let schedule = pending
-        .run_schedule
-        .take()
-        .expect("early publication groups require a planned BatchRunSchedule");
-    let runs = schedule.into_runs();
-    let real_len = unsafe { renderer_rdram_slice(pending.rdram as *mut u8).len() };
+    let runs = match pending.run_schedule.take() {
+        Some(schedule) => Some(schedule.into_runs()),
+        None => {
+            assert!(
+                early_groups.is_empty(),
+                "early publication groups require a planned BatchRunSchedule"
+            );
+            None
+        }
+    };
     assert_eq!(prepared.len(), pending.reserved.len());
 
-    // Mark which members contribute to at least one early run so deferred GPU
-    // surfaces for those members materialize host bytes for early RDRAM copy.
+    // Mark which members contribute to at least one early run (or all members
+    // under CPU-store coherence) so deferred GPU surfaces materialize host
+    // bytes for RDRAM copy.
     let early_run_end = early_groups
         .last()
         .map_or(0, |group| group.run_range.end);
-    let mut member_has_early_run = vec![false; pending.member_count];
-    for run in &runs[..early_run_end] {
-        for &(member_index, _) in &run.writes {
-            member_has_early_run[member_index] = true;
+    let mut member_has_early_run = vec![materialize_all; pending.member_count];
+    if let Some(runs) = runs.as_ref() {
+        for run in &runs[..early_run_end] {
+            for &(member_index, _) in &run.writes {
+                member_has_early_run[member_index] = true;
+            }
         }
     }
 
@@ -1473,60 +1603,75 @@ pub(crate) fn prepare_joined_raw_dpc_task_batch(
         });
     }
 
-    let mut take_run_writes =
-        |run: &fn64_render::ScheduledTargetRun,
-         writes_out: &mut Vec<super::session_dispatch::OwnedValidatedGuestWrite>,
-         deferred_out: &mut Vec<fn64_render::ir::PhysicalRange>| {
-            for &(member_index, expected_access) in &run.writes {
-                let (actual_access, staged) = member_staged[member_index]
-                    .pop_front()
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "BatchRunSchedule expected a guest write for member {member_index} \
-                             ({expected_access:?}) but staged writes ended early"
-                        )
-                    });
-                assert_eq!(
-                    actual_access, expected_access,
-                    "BatchRunSchedule write access diverged from staged guest write for member \
-                     {member_index}"
-                );
+    let mut remaining_early_groups = std::collections::VecDeque::with_capacity(early_groups.len());
+    let mut final_writes = Vec::new();
+    let mut final_deferred_ranges = Vec::new();
+    if let Some(runs) = runs {
+        let mut take_run_writes =
+            |run: &fn64_render::ScheduledTargetRun,
+             writes_out: &mut Vec<super::session_dispatch::OwnedValidatedGuestWrite>,
+             deferred_out: &mut Vec<fn64_render::ir::PhysicalRange>| {
+                for &(member_index, expected_access) in &run.writes {
+                    let (actual_access, staged) = member_staged[member_index]
+                        .pop_front()
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "BatchRunSchedule expected a guest write for member {member_index} \
+                                 ({expected_access:?}) but staged writes ended early"
+                            )
+                        });
+                    assert_eq!(
+                        actual_access, expected_access,
+                        "BatchRunSchedule write access diverged from staged guest write for member \
+                         {member_index}"
+                    );
+                    match staged {
+                        super::session_dispatch::StagedMemberGuestWrite::Materialized(write) => {
+                            writes_out.push(write);
+                        }
+                        super::session_dispatch::StagedMemberGuestWrite::Deferred(range) => {
+                            deferred_out.push(range);
+                        }
+                    }
+                }
+            };
+
+        for group in early_groups {
+            let mut writes = Vec::new();
+            let mut deferred_ranges = Vec::new();
+            for run in &runs[group.run_range] {
+                take_run_writes(run, &mut writes, &mut deferred_ranges);
+            }
+            remaining_early_groups.push_back(ReadyEarlyRunGroup {
+                run_index: group.run_index,
+                deadline: group.deadline,
+                writes,
+                deferred_ranges,
+            });
+        }
+        for run in &runs[early_run_end..] {
+            take_run_writes(run, &mut final_writes, &mut final_deferred_ranges);
+        }
+        for (member_index, remaining) in member_staged.iter().enumerate() {
+            assert!(
+                remaining.is_empty(),
+                "member {member_index} had {} staged guest write(s) unclaimed by BatchRunSchedule",
+                remaining.len()
+            );
+        }
+    } else {
+        for queue in member_staged {
+            for (_, staged) in queue {
                 match staged {
                     super::session_dispatch::StagedMemberGuestWrite::Materialized(write) => {
-                        writes_out.push(write);
+                        final_writes.push(write);
                     }
                     super::session_dispatch::StagedMemberGuestWrite::Deferred(range) => {
-                        deferred_out.push(range);
+                        final_deferred_ranges.push(range);
                     }
                 }
             }
-        };
-
-    let mut remaining_early_groups = std::collections::VecDeque::with_capacity(early_groups.len());
-    for group in early_groups {
-        let mut writes = Vec::new();
-        let mut deferred_ranges = Vec::new();
-        for run in &runs[group.run_range] {
-            take_run_writes(run, &mut writes, &mut deferred_ranges);
         }
-        remaining_early_groups.push_back(ReadyEarlyRunGroup {
-            run_index: group.run_index,
-            deadline: group.deadline,
-            writes,
-            deferred_ranges,
-        });
-    }
-    let mut final_writes = Vec::new();
-    let mut final_deferred_ranges = Vec::new();
-    for run in &runs[early_run_end..] {
-        take_run_writes(run, &mut final_writes, &mut final_deferred_ranges);
-    }
-    for (member_index, remaining) in member_staged.iter().enumerate() {
-        assert!(
-            remaining.is_empty(),
-            "member {member_index} had {} staged guest write(s) unclaimed by BatchRunSchedule",
-            remaining.len()
-        );
     }
 
     JoinedRawDpcTaskBatch {
