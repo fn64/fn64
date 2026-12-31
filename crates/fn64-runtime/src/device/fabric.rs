@@ -813,10 +813,24 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     /// Validation and deadline arithmetic precede byte mutation so a rejected
     /// overlap or overflow cannot leave a half-admitted command image.
     pub fn pif_ram_cpu_write_w(&mut self, offset: usize, value: u32) -> Result<(), DeviceFault> {
-        self.post_pif_word(0x7c0 | (offset as u16 & 0x3c), value)
+        self.pif_ram_cpu_write_w_at(offset, value, Cycles::ZERO)
     }
 
-    pub(crate) fn post_pif_word(&mut self, address: u16, value: u32) -> Result<(), DeviceFault> {
+    pub fn pif_ram_cpu_write_w_at(
+        &mut self,
+        offset: usize,
+        value: u32,
+        elapsed: Cycles,
+    ) -> Result<(), DeviceFault> {
+        self.post_pif_word_at(0x7c0 | (offset as u16 & 0x3c), value, elapsed)
+    }
+
+    pub(crate) fn post_pif_word_at(
+        &mut self,
+        address: u16,
+        value: u32,
+        elapsed: Cycles,
+    ) -> Result<(), DeviceFault> {
         let address = address & 0x7fc;
         if self.pending_si.is_some() {
             self.si_dma_error = true;
@@ -828,7 +842,12 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         } else {
             PifControlCommand::WordWrite
         };
-        let deadline = self.now.checked_add(self.pif_control_latency)
+        let start = self
+            .now
+            .checked_add(elapsed)
+            .ok_or(DeviceFault::DeadlineOverflow)?;
+        let deadline = start
+            .checked_add(self.pif_control_latency)
             .ok_or(DeviceFault::DeadlineOverflow)?;
         let token = self.next_event_sequence;
         self.next_event_sequence = token.checked_add(1).ok_or(DeviceFault::DeadlineOverflow)?;
@@ -2116,22 +2135,33 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         self.record(DeviceTraceKind::PiBytesCommitted(request));
     }
 
+    /// Whether `PI_CART_ADDR` currently targets PI Domain 2 Address 2
+    /// (`0x0800_0000..0x1000_0000`, cartridge SRAM / FlashRAM window).
+    pub const fn pi_cart_addr_is_dom2(&self) -> bool {
+        self.pi_cart_addr >= PI_DOM2_ADDR2_START && self.pi_cart_addr < PI_DOM2_ADDR2_END
+    }
+
     /// Start the transfer a length-register write asks for. A read from the
     /// cartridge bus lands block by block. The save domain stays whole: its
     /// devices (`PiDom2DmaHandler`) and the save journal see one access.
-    pub(crate) fn start_latched_pi_dma(
+    pub(crate) fn start_latched_pi_dma_at(
         &mut self,
         request: PiDmaRequest,
+        elapsed: Cycles,
     ) -> Result<(), DeviceFault> {
-        let (_, completes_at) = self.preflight_pi_dma(request)?;
+        let (_, completes_at) = self.preflight_pi_dma_at(request, elapsed)?;
         let by_block = request.direction == DmaDirection::ToRdram
             && request.domain() == PiDomain::Domain1;
         if !by_block {
             self.admit_pi_dma(request, completes_at, PiBytes::AtCompletion);
             return Ok(());
         }
+        let started_at = self
+            .now
+            .checked_add(elapsed)
+            .ok_or(DeviceFault::DeadlineOverflow)?;
         let progress = PiBlockProgress {
-            started_at: self.now,
+            started_at,
             completes_at,
             timing: self.pi_domain_timing(request.domain()),
             landed: 0,
@@ -2178,6 +2208,14 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         &self,
         request: PiDmaRequest,
     ) -> Result<(u32, crate::EmulatedInstant), DeviceFault> {
+        self.preflight_pi_dma_at(request, Cycles::ZERO)
+    }
+
+    pub(crate) fn preflight_pi_dma_at(
+        &self,
+        request: PiDmaRequest,
+        elapsed: Cycles,
+    ) -> Result<(u32, crate::EmulatedInstant), DeviceFault> {
         if self.pending_pi.is_some() {
             return Err(DeviceFault::PiBusy);
         }
@@ -2186,8 +2224,11 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         }
         let physical = physical_pi_device_range(request.device, request.len)?;
         let timing = self.pi_domain_timing(request.domain());
-        let deadline = self
+        let start = self
             .now
+            .checked_add(elapsed)
+            .ok_or(DeviceFault::DeadlineOverflow)?;
+        let deadline = start
             .checked_add(self.pi_timing.completion_latency(request, timing))
             .ok_or(DeviceFault::DeadlineOverflow)?;
         self.next_event_sequence
@@ -2460,6 +2501,14 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     }
 
     pub fn start_si_dma(&mut self, request: SiDmaRequest) -> Result<(), DeviceFault> {
+        self.start_si_dma_at(request, Cycles::ZERO)
+    }
+
+    pub(crate) fn start_si_dma_at(
+        &mut self,
+        request: SiDmaRequest,
+        elapsed: Cycles,
+    ) -> Result<(), DeviceFault> {
         assert!(
             matches!(request.kind, SiDmaKind::DramToPif | SiDmaKind::PifToDram),
             "Controller Manager SI DMA {:?} must use start_controller_si_dma",
@@ -2470,8 +2519,11 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             return Err(DeviceFault::SiBusy);
         }
         let latency = self.effective_si_latency(request.kind, &self.pif_ram, self.pif_latch);
-        let deadline = self
+        let start = self
             .now
+            .checked_add(elapsed)
+            .ok_or(DeviceFault::DeadlineOverflow)?;
+        let deadline = start
             .checked_add(latency)
             .ok_or(DeviceFault::DeadlineOverflow)?;
         let token = self.next_event_sequence;
@@ -2614,6 +2666,14 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     }
 
     pub(crate) fn begin_sp_dma(&mut self, request: SpDmaRequest) -> Result<(), DeviceFault> {
+        self.begin_sp_dma_at(request, Cycles::ZERO)
+    }
+
+    pub(crate) fn begin_sp_dma_at(
+        &mut self,
+        request: SpDmaRequest,
+        elapsed: Cycles,
+    ) -> Result<(), DeviceFault> {
         // RSP Programmer's Guide p. 96: eight bytes per RCP clock.
         // Each aligned descriptor has one setup, including strided transfers.
         let beats =
@@ -2623,8 +2683,11 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             .sp_dma_setup_cycles
             .checked_add(Cycles::new(transfer_cycles))
             .ok_or(DeviceFault::DeadlineOverflow)?;
-        let deadline = self
+        let start = self
             .now
+            .checked_add(elapsed)
+            .ok_or(DeviceFault::DeadlineOverflow)?;
+        let deadline = start
             .checked_add(latency)
             .ok_or(DeviceFault::DeadlineOverflow)?;
         let token = self.next_event_sequence;
@@ -2640,10 +2703,14 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         Ok(())
     }
 
-    pub(crate) fn start_sp_dma(&mut self, request: SpDmaRequest) -> Result<(), DeviceFault> {
+    pub(crate) fn start_sp_dma_at(
+        &mut self,
+        request: SpDmaRequest,
+        elapsed: Cycles,
+    ) -> Result<(), DeviceFault> {
         Self::validate_sp_dma(request)?;
         if self.active_sp_dma.is_none() {
-            self.begin_sp_dma(request)
+            self.begin_sp_dma_at(request, elapsed)
         } else if self.queued_sp_dma.is_none() {
             self.queued_sp_dma = Some(request);
             self.record(DeviceTraceKind::SpDmaQueued(request));

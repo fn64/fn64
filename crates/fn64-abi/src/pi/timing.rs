@@ -417,6 +417,7 @@ fn read_raw_mmio_word_inner(vaddr: u64, elapsed: Cycles) -> Option<u32> {
         return Some(sample_pi_word(pi_open_bus_word(physical)));
     }
     if let Some(offset) = pi_dom2_addr2_offset(vaddr) {
+        try_resolve_deferred_dom2_save(None);
         let device = with_host(classify_pi_dom2_addr2_device);
         match device {
             PiDom2Addr2Device::SramBanked => {
@@ -515,7 +516,7 @@ pub(crate) fn write_raw_mmio_word_at(vaddr: u64, value: u32, elapsed: Cycles) ->
         }
     }
     if let Some(offset) = pif_ram_window_offset(vaddr) {
-        match with_host(|host| host.device_fabric.pif_ram_cpu_write_w(offset, value)) {
+        match with_host(|host| host.device_fabric.pif_ram_cpu_write_w_at(offset, value, elapsed)) {
             // The fabric has already latched DMA_ERROR and kept the first owner.
             Ok(()) | Err(fn64_runtime::DeviceFault::SiBusy) => {}
             Err(fault) => crate::guest_crash::raise_guest_fault(
@@ -542,6 +543,7 @@ pub(crate) fn write_raw_mmio_word_at(vaddr: u64, value: u32, elapsed: Cycles) ->
     }
     if let Some(offset) = pi_dom2_addr2_offset(vaddr) {
         sample_pi_word(value);
+        try_resolve_deferred_dom2_save(None);
         let device = with_host(classify_pi_dom2_addr2_device);
         match device {
             PiDom2Addr2Device::SramBanked => {
@@ -576,7 +578,7 @@ pub(crate) fn write_raw_mmio_word_at(vaddr: u64, value: u32, elapsed: Cycles) ->
             return true;
         }
     }
-    if write_live_device_mmio(vaddr, value) {
+    if write_live_device_mmio_at(vaddr, value, elapsed) {
         return true;
     }
     if !fn64_runtime::is_mmio_offset(offset) {
@@ -1086,6 +1088,7 @@ fn try_advance_device_time_step_inner(
 
         if let Some(save_type) = resolved_cartridge_save {
             host.cartridge_save = CartridgeSaveEvidenceSnapshot::Configured(save_type);
+            clear_deferred_dom2_save_resolver();
         }
         raw_save_operations.extend(host.device_fabric.pi_dma_mut().take_save_operations());
         host.save_operations.extend(raw_save_operations);
@@ -1828,6 +1831,7 @@ pub(crate) unsafe fn epi_read_io_impl(rdram: *mut u8, ctx: *mut RecompContext, u
     };
     let dram_addr = RdramAddr::from_gpr(ctx.r6).offset() as usize;
     if let fn64_runtime::PiDeviceAddress::SramOffset(offset) = target {
+        try_resolve_deferred_dom2_save(None);
         match with_host(classify_pi_dom2_addr2_device) {
             PiDom2Addr2Device::FlashRam => {
                 let buf = sample_pi_word(crate::save::flash_mmio_read_word(offset)).to_be_bytes();
@@ -2013,6 +2017,7 @@ pub unsafe extern "C" fn osEPiWriteIo_recomp(rdram: *mut u8, ctx: *mut RecompCon
         match target {
             fn64_runtime::PiDeviceAddress::SramOffset(offset) => {
                 sample_pi_word(ctx.r6 as u32);
+                try_resolve_deferred_dom2_save(None);
                 match with_host(classify_pi_dom2_addr2_device) {
                     PiDom2Addr2Device::FlashRam => {
                         crate::save::flash_mmio_write_word(offset, ctx.r6 as u32);

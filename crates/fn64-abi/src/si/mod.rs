@@ -1327,6 +1327,38 @@ pub(crate) fn clear_deferred_eeprom_resolver() {
     DEFERRED_EEPROM_RESOLVER.with_borrow_mut(|slot| *slot = None);
 }
 
+/// Snapshot big-endian MIPS instruction words from populated live RDRAM
+/// starting at physical `0x0000_0000` (`0x8000_0000`), trimmed to the last
+/// nonzero 4 KiB page.
+///
+/// # Safety
+/// `rdram_ptr` must be valid for `rdram_len` bytes on the single emulation
+/// thread while no guest coroutine is concurrently mutating RDRAM.
+pub(crate) unsafe fn read_populated_rdram_words(rdram_ptr: *const u8, rdram_len: usize) -> Vec<u32> {
+    const PAGE_WORDS: usize = 1024;
+    let word_count = rdram_len.min(fn64_runtime::rdram::DEFAULT_RDRAM_SIZE) / 4;
+    let mut words = Vec::with_capacity(word_count);
+    let mut last_nonzero_page = 0usize;
+    // Native-endian word reads match `PhysicalRdramRead::read_u32`.
+    let word_ptr = rdram_ptr as *const u32;
+    for page_start in (0..word_count).step_by(PAGE_WORDS) {
+        let page_end = (page_start + PAGE_WORDS).min(word_count);
+        let mut page_nonzero = false;
+        for idx in page_start..page_end {
+            let word = unsafe { word_ptr.add(idx).read_unaligned() };
+            if word != 0 {
+                page_nonzero = true;
+            }
+            words.push(word);
+        }
+        if page_nonzero {
+            last_nonzero_page = page_end;
+        }
+    }
+    words.truncate(last_nonzero_page);
+    words
+}
+
 fn try_resolve_deferred_eeprom<R: fn64_runtime::RomStorage>(
     now: Cycles,
     ctx: DeferredEepromProbeContext,
@@ -1334,7 +1366,6 @@ fn try_resolve_deferred_eeprom<R: fn64_runtime::RomStorage>(
     observations: &mut PifExecutionObservations,
 ) {
     const MAX_DEFERRED_TIME_SCANS: u8 = 4;
-    const PAGE_WORDS: usize = 1024;
     let Some((rdram_ptr, rdram_len)) = ctx.rdram else {
         return;
     };
@@ -1354,28 +1385,10 @@ fn try_resolve_deferred_eeprom<R: fn64_runtime::RomStorage>(
         return;
     }
 
-    let word_count = rdram_len.min(fn64_runtime::rdram::DEFAULT_RDRAM_SIZE) / 4;
-    let mut words = Vec::with_capacity(word_count);
-    let mut last_nonzero_page = 0usize;
     // SAFETY: `ctx.rdram` comes from `host.runtime_rdram` inside a live device
     // advance on the single emulation thread; no guest coroutine runs during
-    // device execution. Native-endian word reads match `PhysicalRdramRead::read_u32`.
-    let word_ptr = rdram_ptr as *const u32;
-    for page_start in (0..word_count).step_by(PAGE_WORDS) {
-        let page_end = (page_start + PAGE_WORDS).min(word_count);
-        let mut page_nonzero = false;
-        for idx in page_start..page_end {
-            let word = unsafe { word_ptr.add(idx).read_unaligned() };
-            if word != 0 {
-                page_nonzero = true;
-            }
-            words.push(word);
-        }
-        if page_nonzero {
-            last_nonzero_page = page_end;
-        }
-    }
-    words.truncate(last_nonzero_page);
+    // device execution.
+    let words = unsafe { read_populated_rdram_words(rdram_ptr, rdram_len) };
 
     let resolved = DEFERRED_EEPROM_RESOLVER.with_borrow_mut(|slot| {
         let state = slot.as_mut()?;

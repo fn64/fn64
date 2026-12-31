@@ -637,6 +637,7 @@ pub fn set_save(save: Box<dyn fn64_runtime::SaveStorage>) {
         host.device_fabric.pi_dma_mut().set_save(save);
         host.cartridge_save = CartridgeSaveEvidenceSnapshot::Unidentified;
         crate::si::clear_deferred_eeprom_resolver();
+        clear_deferred_dom2_save_resolver();
     });
 }
 
@@ -661,6 +662,7 @@ pub fn set_cartridge_save(save_type: CartridgeSaveType, save: Box<dyn fn64_runti
         host.device_fabric.pi_dma_mut().set_save(save);
         host.cartridge_save = CartridgeSaveEvidenceSnapshot::Configured(save_type);
         crate::si::clear_deferred_eeprom_resolver();
+        clear_deferred_dom2_save_resolver();
     });
 }
 
@@ -683,7 +685,138 @@ pub fn configure_no_cartridge_save() {
         );
         host.cartridge_save = CartridgeSaveEvidenceSnapshot::NoCartridgeSave;
         crate::si::clear_deferred_eeprom_resolver();
+        clear_deferred_dom2_save_resolver();
     });
+}
+
+type DeferredDom2SaveResolverFn = Box<
+    dyn FnMut(&[u32]) -> Option<(CartridgeSaveType, Box<dyn fn64_runtime::SaveStorage>)>,
+>;
+
+struct DeferredDom2SaveResolverState {
+    resolver: DeferredDom2SaveResolverFn,
+    last_pi_dma_epoch: Option<u64>,
+    last_scan_at: Option<Cycles>,
+    scans: u8,
+}
+
+thread_local! {
+    static DEFERRED_DOM2_SAVE_RESOLVER: std::cell::RefCell<Option<DeferredDom2SaveResolverState>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Register a deterministic runtime PI Domain-2 save-chip resolver for boots
+/// whose static boot bank contained no save driver (`NoBootBankSaveDriver`,
+/// e.g. compressed or dynamically relocated overlay engines).
+///
+/// The callback runs only on a PI Domain-2 Address-2 (`0x0800_0000`) DMA or
+/// direct MMIO/EPI access while no cartridge save chip is mounted, receives
+/// big-endian MIPS words from populated live RDRAM starting at physical
+/// `0x0000_0000` (`0x8000_0000`), and is disarmed once an `SramBanked` or
+/// `FlashRam` chip is attached or when the session resets. Explicit `None`
+/// overrides and Advanced Homebrew headers never install this.
+pub fn set_deferred_dom2_save_resolver(
+    resolver: impl FnMut(&[u32]) -> Option<(CartridgeSaveType, Box<dyn fn64_runtime::SaveStorage>)>
+        + 'static,
+) {
+    DEFERRED_DOM2_SAVE_RESOLVER.with_borrow_mut(|slot| {
+        *slot = Some(DeferredDom2SaveResolverState {
+            resolver: Box::new(resolver),
+            last_pi_dma_epoch: None,
+            last_scan_at: None,
+            scans: 0,
+        });
+    });
+}
+
+pub(crate) fn clear_deferred_dom2_save_resolver() {
+    DEFERRED_DOM2_SAVE_RESOLVER.with_borrow_mut(|slot| *slot = None);
+}
+
+#[inline]
+pub(crate) fn has_deferred_dom2_save_resolver() -> bool {
+    DEFERRED_DOM2_SAVE_RESOLVER.with_borrow(Option::is_some)
+}
+
+pub(crate) fn try_resolve_deferred_dom2_save(rdram_override: Option<(*const u8, usize)>) {
+    const MAX_DEFERRED_TIME_SCANS: u8 = 4;
+    if !has_deferred_dom2_save_resolver() {
+        return;
+    }
+    let probe = with_host(|host| {
+        if !host.rom_installed
+            || host.cartridge_save != CartridgeSaveEvidenceSnapshot::NoCartridgeSave
+            || host.device_fabric.pi_dma().save_len().is_some()
+        {
+            return None;
+        }
+        let rdram = (!host.runtime_rdram.is_null() && host.runtime_rdram_len >= 4)
+            .then_some((host.runtime_rdram as *const u8, host.runtime_rdram_len))
+            .or_else(|| rdram_override.filter(|(ptr, len)| !ptr.is_null() && *len >= 4))?;
+        Some((
+            rdram,
+            Cycles::new(host.device_fabric.now().get()),
+            host.device_fabric.trace_summary().pi_dma_started,
+        ))
+    });
+    let Some(((rdram_ptr, rdram_len), now, pi_dma_epoch)) = probe else {
+        return;
+    };
+    let should_scan = DEFERRED_DOM2_SAVE_RESOLVER.with_borrow(|slot| {
+        let Some(state) = slot.as_ref() else {
+            return false;
+        };
+        if state.last_pi_dma_epoch != Some(pi_dma_epoch) {
+            return true;
+        }
+        state.scans < MAX_DEFERRED_TIME_SCANS
+            && state
+                .last_scan_at
+                .is_some_and(|t| now.get().saturating_sub(t.get()) >= fn64_runtime::CPU_CLOCK_HZ)
+    });
+    if !should_scan {
+        return;
+    }
+
+    // SAFETY: `rdram_ptr` comes from live guest RDRAM on the single emulation
+    // thread while guest execution is paused inside the PI/MMIO handler.
+    let words = unsafe { crate::si::read_populated_rdram_words(rdram_ptr, rdram_len) };
+
+    let resolved = DEFERRED_DOM2_SAVE_RESOLVER.with_borrow_mut(|slot| {
+        let state = slot.as_mut()?;
+        state.last_pi_dma_epoch = Some(pi_dma_epoch);
+        state.last_scan_at = Some(now);
+        state.scans = state.scans.saturating_add(1);
+        let outcome = (state.resolver)(&words);
+        if outcome.is_some() {
+            *slot = None;
+        }
+        outcome
+    });
+
+    if let Some((save_type, storage)) = resolved {
+        // host-invariant: deferred PI Domain-2 resolver only constructs SRAM or FlashRAM storage
+        assert!(
+            matches!(
+                save_type,
+                CartridgeSaveType::SramBanked | CartridgeSaveType::FlashRam
+            ),
+            "deferred PI Domain-2 save resolver returned non-Domain-2 save type {save_type:?}"
+        );
+        // host-invariant: deferred Domain-2 storage is created with exact device capacity
+        assert_eq!(
+            storage.len(),
+            save_type.byte_len(),
+            "deferred PI Domain-2 save storage length does not match {save_type:?}"
+        );
+        with_host(|host| {
+            host.save_operations
+                .extend(host.device_fabric.pi_dma_mut().take_save_operations());
+            host.device_fabric.pi_dma_mut().set_save(storage);
+            host.cartridge_save = CartridgeSaveEvidenceSnapshot::Configured(save_type);
+        });
+        crate::si::clear_deferred_eeprom_resolver();
+    }
 }
 
 pub(crate) fn with_pi_dma<R>(shim: &str, f: impl FnOnce(&mut PiDma<InMemoryRom>) -> R) -> R {
@@ -741,6 +874,11 @@ pub(crate) fn start_timed_pi_dma(
                 crate::sync_and_invalidate_gpu_resident_rdram_range(range);
             }
         }
+    }
+    if matches!(request.device, fn64_runtime::PiDeviceAddress::SramOffset(_))
+        && has_deferred_dom2_save_resolver()
+    {
+        try_resolve_deferred_dom2_save(Some((rdram as *const u8, rdram_len)));
     }
     let result = with_host(|host| {
         if matches!(
@@ -1573,6 +1711,10 @@ fn note_external_rdram_writer() {
 }
 
 pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
+    write_live_device_mmio_at(vaddr, value, Cycles::ZERO)
+}
+
+pub(crate) fn write_live_device_mmio_at(vaddr: u64, value: u32, elapsed: Cycles) -> bool {
     let Some(addr) = live_device_mmio_addr(vaddr, true) else {
         return false;
     };
@@ -1580,8 +1722,14 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
         write_raw_si_status(value);
         return true;
     }
+    let is_pi_dma_start = matches!(addr.get(), 0xA460_0008 | 0xA460_000C);
+    if is_pi_dma_start
+        && has_deferred_dom2_save_resolver()
+        && with_host(|host| host.device_fabric.pi_cart_addr_is_dom2())
+    {
+        try_resolve_deferred_dom2_save(None);
+    }
     let write_outcome = with_host(|host| -> Result<_, String> {
-        let is_pi_dma_start = matches!(addr.get(), 0xA460_0008 | 0xA460_000C);
         let is_si_dma_start = matches!(addr.get(), 0xA480_0004 | 0xA480_0010);
         let is_sp_dma_start = matches!(addr.get(), 0xA404_0008 | 0xA404_000C);
         let is_host_memory_transaction_start = matches!(
@@ -1610,7 +1758,7 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
             } else {
                 DmaDirection::ToRdram
             };
-            match fabric.write_pi_length(direction, value, rdram_len) {
+            match fabric.write_pi_length_at(direction, value, rdram_len, elapsed) {
                 Ok(None) => {
                     return Ok((
                         fn64_runtime::DeviceMmioWriteEffect::None,
@@ -1623,7 +1771,7 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
                 Err(error) => Err(error),
             }
         } else {
-            fabric.write_mmio(addr, value)
+            fabric.write_mmio_at(addr, value, elapsed)
         };
         if (is_si_dma_start || matches!(addr.get(), 0xA480_0008 | 0xA480_0014))
             && matches!(write_result, Err(DeviceFault::SiBusy))

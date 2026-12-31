@@ -197,8 +197,9 @@ pub fn boot_prepared(
                 && inference.provenance
                     == fn64_discover_core::host_bindings::SaveChipInferenceProvenance::NoBootBankSaveDriver
             {
-                let mut save_storage = options.save_storage;
-                let rom_sha256_hex = info.rom_sha256_hex.clone();
+                let save_storage = std::rc::Rc::new(std::cell::RefCell::new(options.save_storage));
+                let eeprom_storage = std::rc::Rc::clone(&save_storage);
+                let eeprom_sha = info.rom_sha256_hex.clone();
                 let log_tag = options.log_tag;
                 fn64_abi::set_deferred_eeprom_resolver(move |rdram_words| {
                     let (cart_ty, save_ty, provenance) =
@@ -206,8 +207,22 @@ pub fn boot_prepared(
                     eprintln!(
                         "[{log_tag}] deferred_eeprom_chip={save_ty:?} provenance={provenance:?}"
                     );
-                    let storage = match save_storage.take() {
-                        Some(open) => open(save_ty, &rom_sha256_hex),
+                    let storage = match eeprom_storage.borrow_mut().take() {
+                        Some(open) => open(save_ty, &eeprom_sha),
+                        None => Box::new(fn64_runtime::InMemorySaveStorage::for_device(save_ty)),
+                    };
+                    Some((cart_ty, storage))
+                });
+                let dom2_storage = save_storage;
+                let dom2_sha = info.rom_sha256_hex.clone();
+                fn64_abi::set_deferred_dom2_save_resolver(move |rdram_words| {
+                    let (cart_ty, save_ty, provenance) =
+                        infer_deferred_dom2_save_from_rdram(rdram_words)?;
+                    eprintln!(
+                        "[{log_tag}] deferred_dom2_save_chip={save_ty:?} provenance={provenance:?}"
+                    );
+                    let storage = match dom2_storage.borrow_mut().take() {
+                        Some(open) => open(save_ty, &dom2_sha),
                         None => Box::new(fn64_runtime::InMemorySaveStorage::for_device(save_ty)),
                     };
                     Some((cart_ty, storage))
@@ -276,6 +291,32 @@ fn infer_deferred_eeprom_from_rdram(
         fn64_discover_core::host_bindings::InferredCartridgeSave::Eeprom16k => (
             fn64_abi::CartridgeSaveType::Eeprom16k,
             fn64_runtime::SaveType::Eeprom16k,
+        ),
+        _ => return None,
+    };
+    Some((cart_ty, save_ty, inferred.provenance))
+}
+
+fn infer_deferred_dom2_save_from_rdram(
+    rdram_words: &[u32],
+) -> Option<(
+    fn64_abi::CartridgeSaveType,
+    fn64_runtime::SaveType,
+    fn64_discover_core::host_bindings::SaveChipInferenceProvenance,
+)> {
+    let inferred = fn64_discover_core::host_bindings::infer_cartridge_save_chip(
+        rdram_words,
+        0x8000_0000,
+        &[],
+    );
+    let (cart_ty, save_ty) = match inferred.chip {
+        fn64_discover_core::host_bindings::InferredCartridgeSave::SramBanked => (
+            fn64_abi::CartridgeSaveType::SramBanked,
+            fn64_runtime::SaveType::SramBanked,
+        ),
+        fn64_discover_core::host_bindings::InferredCartridgeSave::FlashRam => (
+            fn64_abi::CartridgeSaveType::FlashRam,
+            fn64_runtime::SaveType::FlashRam,
         ),
         _ => return None,
     };
@@ -371,5 +412,80 @@ mod tests {
                 SaveChipInferenceProvenance::Eeprom4kOnlySdk,
             ))
         );
+        assert_eq!(infer_deferred_dom2_save_from_rdram(&rdram_4k), None);
+    }
+
+    #[test]
+    fn deferred_rdram_dom2_save_inference_detects_sram_and_flash_and_ignores_empty() {
+        assert_eq!(infer_deferred_dom2_save_from_rdram(&[]), None);
+        assert_eq!(infer_deferred_dom2_save_from_rdram(&[0u32; 512]), None);
+
+        // Synthetic libultra SramInit() in RDRAM (`lui $v1, 0xa800` + 5 `sb`s
+        // with immediates 5, 0x0c, 0x0d, 2, 1).
+        let mut rdram_sram = vec![0u32; 1024];
+        let sram_init = [
+            0x27bd_ffe8, // addiu $sp, $sp, -24
+            0x3c03_a800, // lui $v1, 0xa800
+            0x2404_0005, // addiu $a0, $zero, 5 (latency)
+            0x2405_000c, // addiu $a1, $zero, 0x0c (pulse)
+            0x2406_000d, // addiu $a2, $zero, 0x0d (pageSize)
+            0x2407_0002, // addiu $a3, $zero, 2 (relDuration)
+            0x2408_0001, // addiu $t0, $zero, 1 (domain)
+            0xa044_0005, // sb $a0, 5($v0)
+            0xa045_0008, // sb $a1, 8($v0)
+            0xa046_0006, // sb $a2, 6($v0)
+            0xa047_0007, // sb $a3, 7($v0)
+            0xa048_0009, // sb $t0, 9($v0)
+            0xac43_000c, // sw $v1, 12($v0)
+            0x03e0_0008, // jr $ra
+            0x27bd_0018, // addiu $sp, $sp, 24
+        ];
+        rdram_sram[0x100..0x100 + sram_init.len()].copy_from_slice(&sram_init);
+        assert_eq!(
+            infer_deferred_dom2_save_from_rdram(&rdram_sram),
+            Some((
+                fn64_abi::CartridgeSaveType::SramBanked,
+                fn64_runtime::SaveType::SramBanked,
+                SaveChipInferenceProvenance::SramPiHandle,
+            ))
+        );
+        assert_eq!(infer_deferred_eeprom_from_rdram(&rdram_sram), None);
+
+        // Synthetic libultra FlashRAM OSPiHandle init (`lui $v1, 0xa800`,
+        // pageSize=0x0f, latency=5, pulse=0x0c, release=2, domain=1, type=8)
+        // paired with FlashRAM command words (0xe100_0000 / 0xd200_0000).
+        let mut rdram_flash = vec![0u32; 1024];
+        let flash_init = [
+            0x27bd_ffe8, // addiu $sp, $sp, -24
+            0x3c03_a800, // lui $v1, 0xa800
+            0x2404_0005, // addiu $a0, $zero, 5
+            0x2405_000c, // addiu $a1, $zero, 0x0c
+            0x2406_000f, // addiu $a2, $zero, 0x0f
+            0x2407_0002, // addiu $a3, $zero, 2
+            0x2408_0001, // addiu $t0, $zero, 1
+            0x2409_0008, // addiu $t1, $zero, 8
+            0xa049_0004, // sb $t1, 4($v0)
+            0xa044_0005, // sb $a0, 5($v0)
+            0xa046_0006, // sb $a2, 6($v0)
+            0xa047_0007, // sb $a3, 7($v0)
+            0xa045_0008, // sb $a1, 8($v0)
+            0xa048_0009, // sb $t0, 9($v0)
+            0xac43_000c, // sw $v1, 12($v0)
+            0x3c0a_e100, // lui $t2, 0xe100 (Flash SiliconId cmd)
+            0x3c0b_d200, // lui $t3, 0xd200 (Flash Status cmd)
+            0x3c0c_7800, // lui $t4, 0x7800 (Flash ExecuteErase cmd)
+            0x03e0_0008, // jr $ra
+            0x27bd_0018, // addiu $sp, $sp, 24
+        ];
+        rdram_flash[0x100..0x100 + flash_init.len()].copy_from_slice(&flash_init);
+        assert_eq!(
+            infer_deferred_dom2_save_from_rdram(&rdram_flash),
+            Some((
+                fn64_abi::CartridgeSaveType::FlashRam,
+                fn64_runtime::SaveType::FlashRam,
+                SaveChipInferenceProvenance::FlashPiHandle,
+            ))
+        );
+        assert_eq!(infer_deferred_eeprom_from_rdram(&rdram_flash), None);
     }
 }

@@ -4251,3 +4251,192 @@ fn ipl3_pi_exit_seeds_hardware_registers_and_leaves_unrecognized_zero() {
     assert_eq!(read_raw_mmio_word(0xa460_0000), Some(0x0010_1000));
     assert_eq!(read_raw_mmio_word(0xa460_0004), Some(0x1000_000c));
 }
+
+#[test]
+fn in_slice_mmio_dma_triggers_anchor_deadlines_at_elapsed_offset() {
+    let elapsed = Cycles::new(250);
+    let rdram = crate::test_support::process_lifetime_rdram_with_len(0x4000);
+
+    // 1. Raw PI DMA (`PI_WR_LEN`).
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    with_host(|host| *host = HostState::default());
+    load_rom_with_fixed_pi_latency(vec![0u8; 0x1000], 100);
+    unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_0000, 0x1000));
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_0004, 0x1000_0000));
+    assert!(write_raw_mmio_word_at(0xffff_ffff_a460_000c, 7, elapsed));
+    let pi_deadline = with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+    assert_eq!(pi_deadline, 250 + 100);
+
+    // 2. Raw SI 64B DMA (`SI_PIF_ADDR_WR64B`).
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    with_host(|host| *host = HostState::default());
+    load_rom(vec![0u8; 0x1000]);
+    with_host(|host| host.device_fabric.set_si_latency(Cycles::new(120)));
+    unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+    assert!(write_raw_mmio_word(0xffff_ffff_a480_0000, 0x1000));
+    assert!(write_raw_mmio_word_at(0xffff_ffff_a480_0010, 0x1fc0_07c0, elapsed));
+    let si_deadline = with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+    assert_eq!(si_deadline, 250 + 120);
+
+    // 3. Direct PIF RAM word write (`0xBFC0_07FC`).
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    with_host(|host| *host = HostState::default());
+    load_rom(vec![0u8; 0x1000]);
+    with_host(|host| host.device_fabric.set_pif_control_latency(Cycles::new(80)));
+    assert!(write_raw_mmio_word_at(0xffff_ffff_bfc0_07fc, 8, elapsed));
+    let pif_deadline = with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+    assert_eq!(pif_deadline, 250 + 80);
+
+    // 4. Raw SP DMA (`SP_WR_LEN`).
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    with_host(|host| *host = HostState::default());
+    load_rom(vec![0u8; 0x1000]);
+    unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+    assert!(write_raw_mmio_word(0xffff_ffff_a404_0000, 0));
+    assert!(write_raw_mmio_word(0xffff_ffff_a404_0004, 0x1000));
+    assert!(write_raw_mmio_word_at(0xffff_ffff_a404_000c, 7, Cycles::ZERO));
+    let sp_zero = with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    with_host(|host| *host = HostState::default());
+    load_rom(vec![0u8; 0x1000]);
+    unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+    assert!(write_raw_mmio_word(0xffff_ffff_a404_0000, 0));
+    assert!(write_raw_mmio_word(0xffff_ffff_a404_0004, 0x1000));
+    assert!(write_raw_mmio_word_at(0xffff_ffff_a404_000c, 7, elapsed));
+    let sp_elapsed = with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+    assert_eq!(sp_elapsed, sp_zero + 250);
+}
+
+#[test]
+fn deferred_dom2_save_resolver_attaches_sram_and_flash_and_respects_epoch_and_clear() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    // 1. Raw PI DMA to Domain 2 (`0x0800_0000`) triggers deferred SRAM attachment
+    //    and disarms both the Domain-2 and EEPROM deferred resolvers.
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    with_host(|host| *host = HostState::default());
+    load_rom_with_fixed_pi_latency(vec![0u8; 0x1000], 10);
+    configure_no_cartridge_save();
+
+    let rdram = crate::test_support::process_lifetime_rdram_with_len(0x4000);
+    let sentinel: u32 = 0x3c03_a800; // lui $v1, 0xa800
+    rdram[0x1000..0x1004].copy_from_slice(&sentinel.to_ne_bytes());
+    rdram[0x2000..0x2004].copy_from_slice(&0xdead_beefu32.to_ne_bytes());
+    unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+
+    let dom2_calls = Rc::new(Cell::new(0u32));
+    let dom2_cb = Rc::clone(&dom2_calls);
+    set_deferred_dom2_save_resolver(move |words| {
+        dom2_cb.set(dom2_cb.get() + 1);
+        assert!(words.len() > 0x400);
+        assert_eq!(words[0x400], sentinel);
+        use fn64_runtime::SaveStorage as _;
+        let mut storage = fn64_runtime::InMemorySaveStorage::for_device(
+            fn64_runtime::SaveType::SramBanked,
+        );
+        storage.write_from(0, &0x1122_3344u32.to_be_bytes());
+        Some((CartridgeSaveType::SramBanked, Box::new(storage)))
+    });
+    let eeprom_calls = Rc::new(Cell::new(0u32));
+    let eeprom_cb = Rc::clone(&eeprom_calls);
+    crate::set_deferred_eeprom_resolver(move |_| {
+        eeprom_cb.set(eeprom_cb.get() + 1);
+        None
+    });
+
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_0000, 0x2000));
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_0004, 0x0800_0000));
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_000c, 3));
+    assert_eq!(dom2_calls.get(), 1, "raw PI Domain-2 DMA must invoke resolver");
+    crate::advance_virtual_time(20);
+    assert_eq!(
+        u32::from_ne_bytes(rdram[0x2000..0x2004].try_into().unwrap()),
+        0x1122_3344,
+        "deferred SRAM must serve real data on the triggering DMA",
+    );
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a800_0000), Some(0x1122_3344));
+    assert_eq!(dom2_calls.get(), 1, "resolver must stay disarmed after attach");
+
+    // Verify EEPROM resolver was also disarmed when SRAM attached.
+    let mut pif = [0u8; 64];
+    pif[..10].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x01, 0x03, 0x00, 0, 0, 0]);
+    pif[10] = 0xFE;
+    let ctx = crate::si::DeferredEepromProbeContext {
+        rdram: Some((rdram.as_ptr(), rdram.len())),
+        pi_dma_epoch: 99,
+    };
+    let _ = with_pi_dma("dom2-disarms-eeprom", |dma| {
+        crate::si::try_execute_controller_pif(Cycles::new(100), &mut pif, dma, ctx)
+    });
+    assert_eq!(
+        eeprom_calls.get(),
+        0,
+        "attaching Domain-2 save must disarm the deferred EEPROM resolver",
+    );
+
+    // 2. Direct CPU MMIO access to Domain 2 (`0xA800_0000`) respects pi_dma_epoch
+    //    and attaches FlashRAM once an overlay arrives via PI DMA.
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    with_host(|host| *host = HostState::default());
+    load_rom_with_fixed_pi_latency(vec![0u8; 0x1000], 10);
+    configure_no_cartridge_save();
+
+    let rdram2 = crate::test_support::process_lifetime_rdram_with_len(0x4000);
+    unsafe { crate::register_process_rdram(rdram2.as_mut_ptr(), rdram2.len()) };
+    let flash_calls = Rc::new(Cell::new(0u32));
+    let flash_cb = Rc::clone(&flash_calls);
+    set_deferred_dom2_save_resolver(move |words| {
+        flash_cb.set(flash_cb.get() + 1);
+        if words.get(0x400).copied() == Some(0x3c04_e100) {
+            Some((
+                CartridgeSaveType::FlashRam,
+                Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+                    fn64_runtime::SaveType::FlashRam,
+                )),
+            ))
+        } else {
+            None
+        }
+    });
+
+    // Before overlay arrives: returns PI open bus and records epoch 0.
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a800_0000), Some(0x0000_0000));
+    assert_eq!(flash_calls.get(), 1);
+    // Same epoch and < 1s later: must NOT rescan.
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a800_0004), Some(0x0004_0004));
+    assert_eq!(flash_calls.get(), 1, "must not rescan within same PI DMA epoch");
+
+    // Advance PI DMA epoch via a ROM DMA, write the Flash sentinel, and issue
+    // a direct Domain-2 Flash status read.
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_0000, 0x2000));
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_0004, 0x1000_0000));
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_000c, 7));
+    crate::advance_virtual_time(20);
+    rdram2[0x1000..0x1004].copy_from_slice(&0x3c04_e100u32.to_ne_bytes());
+    assert!(write_raw_mmio_word(0xffff_ffff_a801_0000, 0xe100_0000));
+    assert_eq!(flash_calls.get(), 2, "must rescan once PI DMA epoch advances");
+    // FlashRAM silicon-ID mode reports 0x1111_8001 at offset 0.
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a800_0000), Some(0x1111_8001));
+
+    // 3. Explicit configure_no_cartridge_save() clears any armed Domain-2 resolver.
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    with_host(|host| *host = HostState::default());
+    load_rom(vec![0u8; 0x1000]);
+    unsafe { crate::register_process_rdram(rdram2.as_mut_ptr(), rdram2.len()) };
+    let cleared_calls = Rc::new(Cell::new(0u32));
+    let cleared_cb = Rc::clone(&cleared_calls);
+    set_deferred_dom2_save_resolver(move |_| {
+        cleared_cb.set(cleared_cb.get() + 1);
+        None
+    });
+    configure_no_cartridge_save();
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a800_0004), Some(0x0004_0004));
+    assert_eq!(
+        cleared_calls.get(),
+        0,
+        "configure_no_cartridge_save must clear any armed deferred Domain-2 resolver",
+    );
+}

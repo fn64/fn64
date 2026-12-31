@@ -657,6 +657,18 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         encoded: u32,
         capacity: usize,
     ) -> Result<Option<PiDmaRequest>, DeviceFault> {
+        self.write_pi_length_at(direction, encoded, capacity, Cycles::ZERO)
+    }
+
+    /// [`Self::write_pi_length`] for a store retired `elapsed` cycles into an
+    /// open execution slice whose device clock still sits at slice entry.
+    pub fn write_pi_length_at(
+        &mut self,
+        direction: DmaDirection,
+        encoded: u32,
+        capacity: usize,
+        elapsed: Cycles,
+    ) -> Result<Option<PiDmaRequest>, DeviceFault> {
         let len = (encoded & 0x00ff_ffff) + 1;
         let Ok(device) = decode_raw_pi_device_address(self.pi_cart_addr) else {
             self.pi_status |= PI_STATUS_ERROR;
@@ -687,14 +699,14 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             self.pi_status |= PI_STATUS_ERROR;
             return Ok(None);
         }
-        self.start_latched_pi_dma(request)?;
+        self.start_latched_pi_dma_at(request, elapsed)?;
         if pi_raw_trace::enabled() {
             let register = match direction {
                 DmaDirection::FromRdram => pi_raw_trace::PiLengthRegister::Read,
                 DmaDirection::ToRdram => pi_raw_trace::PiLengthRegister::Write,
             };
             pi_raw_trace::emit(pi_raw_trace::PiRawTraceEvent::Start {
-                at: self.now,
+                at: self.now.checked_add(elapsed).unwrap_or(self.now),
                 register,
                 request,
             });
@@ -706,6 +718,19 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         &mut self,
         addr: MmioAddr,
         value: u32,
+    ) -> Result<DeviceMmioWriteEffect, DeviceFault> {
+        self.write_mmio_at(addr, value, Cycles::ZERO)
+    }
+
+    /// [`Self::write_mmio`] for a store retired `elapsed` cycles into an open
+    /// execution slice. Short DMA triggers (PI, SI, PIF word, SP) anchor their
+    /// deadlines at `now + elapsed + latency` so a mid-slice trigger cannot
+    /// backdate its completion to slice entry or finish in zero cycles.
+    pub fn write_mmio_at(
+        &mut self,
+        addr: MmioAddr,
+        value: u32,
+        elapsed: Cycles,
     ) -> Result<DeviceMmioWriteEffect, DeviceFault> {
         self.validate_mmio(addr)?;
         match addr {
@@ -1070,14 +1095,15 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             }
             _ => {}
         }
-        self.write_mmio_without_effect(addr, value)?;
+        self.write_mmio_without_effect_at(addr, value, elapsed)?;
         Ok(DeviceMmioWriteEffect::None)
     }
 
-    pub(crate) fn write_mmio_without_effect(
+    pub(crate) fn write_mmio_without_effect_at(
         &mut self,
         addr: MmioAddr,
         value: u32,
+        elapsed: Cycles,
     ) -> Result<(), DeviceFault> {
         match addr {
             addr if (SP_DMEM_START..SP_IMEM_END).contains(&addr.get()) => self
@@ -1123,20 +1149,26 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             addr if crate::mmio::ignores_register_write(addr.get()) => Ok(()),
             SP_RD_LEN_REG | SP_WR_LEN_REG if self.queued_sp_dma.is_some() => Ok(()),
             SP_RD_LEN_REG => {
-                self.start_sp_dma(SpDmaRequest {
-                    direction: SpDmaDirection::RdramToRsp,
-                    mem_addr: self.sp_mem_addr.dma_aligned(),
-                    dram_addr: RdramAddr::from_offset(self.sp_dram_addr.offset() & !7),
-                    encoded_len: value,
-                })
+                self.start_sp_dma_at(
+                    SpDmaRequest {
+                        direction: SpDmaDirection::RdramToRsp,
+                        mem_addr: self.sp_mem_addr.dma_aligned(),
+                        dram_addr: RdramAddr::from_offset(self.sp_dram_addr.offset() & !7),
+                        encoded_len: value,
+                    },
+                    elapsed,
+                )
             }
             SP_WR_LEN_REG => {
-                self.start_sp_dma(SpDmaRequest {
-                    direction: SpDmaDirection::RspToRdram,
-                    mem_addr: self.sp_mem_addr.dma_aligned(),
-                    dram_addr: RdramAddr::from_offset(self.sp_dram_addr.offset() & !7),
-                    encoded_len: value,
-                })
+                self.start_sp_dma_at(
+                    SpDmaRequest {
+                        direction: SpDmaDirection::RspToRdram,
+                        mem_addr: self.sp_mem_addr.dma_aligned(),
+                        dram_addr: RdramAddr::from_offset(self.sp_dram_addr.offset() & !7),
+                        encoded_len: value,
+                    },
+                    elapsed,
+                )
             }
             SP_STATUS_REG => {
                 self.write_sp_status(value);
@@ -1235,7 +1267,12 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 } else {
                     DmaDirection::ToRdram
                 };
-                self.write_pi_length(direction, value, crate::rdram::DEFAULT_RDRAM_SIZE)?;
+                self.write_pi_length_at(
+                    direction,
+                    value,
+                    crate::rdram::DEFAULT_RDRAM_SIZE,
+                    elapsed,
+                )?;
                 Ok(())
             }
             PI_STATUS_REG => {
@@ -1297,7 +1334,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 self.pi_domain2.release = (value & 0x3) as u8;
                 Ok(())
             }
-            SI_PIF_ADDR_WR4B_REG => self.post_pif_word(self.si_word_addr, value),
+            SI_PIF_ADDR_WR4B_REG => self.post_pif_word_at(self.si_word_addr, value, elapsed),
             SI_PIF_ADDR_RD4B_REG => {
                 if self.pending_si.is_some() {
                     self.si_dma_error = true;
@@ -1310,14 +1347,20 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 self.si_dram_addr = RdramAddr::from_offset(value & 0x00FF_FFFF);
                 Ok(())
             }
-            SI_PIF_ADDR_RD64B_REG => self.start_si_dma(SiDmaRequest {
-                kind: SiDmaKind::PifToDram,
-                dram_addr: self.si_dram_addr,
-            }),
-            SI_PIF_ADDR_WR64B_REG => self.start_si_dma(SiDmaRequest {
-                kind: SiDmaKind::DramToPif,
-                dram_addr: self.si_dram_addr,
-            }),
+            SI_PIF_ADDR_RD64B_REG => self.start_si_dma_at(
+                SiDmaRequest {
+                    kind: SiDmaKind::PifToDram,
+                    dram_addr: self.si_dram_addr,
+                },
+                elapsed,
+            ),
+            SI_PIF_ADDR_WR64B_REG => self.start_si_dma_at(
+                SiDmaRequest {
+                    kind: SiDmaKind::DramToPif,
+                    dram_addr: self.si_dram_addr,
+                },
+                elapsed,
+            ),
             SI_STATUS_REG => {
                 self.clear_interrupt(InterruptSource::Si);
                 Ok(())

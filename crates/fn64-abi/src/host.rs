@@ -1297,6 +1297,7 @@ pub fn teardown_and_reset_session() -> fn64_runtime::SessionTeardownSummary {
     // 5. Reset every remaining session-scoped thread-local slot across
     //    `fn64-abi` and `fn64-runtime`.
     crate::si::reset_for_session();
+    crate::pi::clear_deferred_dom2_save_resolver();
     crate::ai::reset_for_session();
     crate::ai_stages::reset_for_session();
     crate::vi::reset_for_session();

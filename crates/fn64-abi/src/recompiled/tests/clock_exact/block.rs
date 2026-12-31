@@ -85,7 +85,7 @@ fn digest(lane: Lane) -> String {
 #[test]
 fn control_the_block_clock_keeps_its_traces() {
     let seen = [Lane::Dynamic, Lane::Dense, Lane::Sparse, Lane::Fixed].map(digest);
-    assert_eq!(seen, ["2aa1a8ee8ca5535c"; 4]);
+    assert_eq!(seen, ["75146eedf896b26d"; 4]);
 }
 
 /// `addiu t1,t1,1 / sw t1,-0x100(sp) / b -3 / nop`: four cycles a pass, and the
@@ -234,9 +234,19 @@ fn a_dma_started_inside_a_slice_ends_the_slice_and_completes_on_time() {
             guest.put(0x8000_5000, OLD);
             guest.aim_pi();
             assert!(crate::run_one_step());
+            let deadline = with_host(|host| {
+                host.device_fabric
+                    .next_deadline()
+                    .expect("in-slice PI DMA must schedule a completion deadline")
+                    .get()
+            });
             assert!(
-                crate::sim_time() < due,
-                "{lane:?} due={due}: slice ran to {} past newly scheduled DMA deadline",
+                deadline > due,
+                "{lane:?} due={due}: in-slice DMA deadline {deadline} must include store elapsed offset",
+            );
+            assert!(
+                crate::sim_time() < deadline,
+                "{lane:?} due={due}: slice ran to {} past newly scheduled DMA deadline {deadline}",
                 crate::sim_time(),
             );
             assert!(
@@ -248,15 +258,74 @@ fn a_dma_started_inside_a_slice_ends_the_slice_and_completes_on_time() {
                 assert!(crate::run_one_step());
             }
             assert!(
-                crate::sim_time() <= due + 1,
-                "{lane:?} due={due}: PI interrupt raised late at {}",
+                crate::sim_time() >= deadline && crate::sim_time() <= deadline + 1,
+                "{lane:?} due={due}: PI interrupt raised at {}, expected {deadline}..={}",
                 crate::sim_time(),
+                deadline + 1,
             );
             assert_eq!(guest.get(0x8000_5000), 0, "{lane:?}: DMA bytes must commit");
             let taken = guest.taken().expect("guest exception handler must take PI interrupt");
             assert_eq!(taken.code, 0, "{lane:?}: expected hardware interrupt (ExcCode 0)");
         }
     }
+}
+
+/// A short DMA started deep inside an open slice (`elapsed > pi_latency`) must
+/// anchor its completion at `store_cycle + pi_latency` rather than backdating
+/// to `slice_start + pi_latency` (which previously caused it to expire in zero
+/// cycles at slice exit).
+#[test]
+fn in_slice_dma_anchors_deadline_at_store_cycle_and_never_completes_early() {
+    let mut words = vec![0u32; 64]; // 64 NOPs before PI_WR_LEN
+    words.push(0xac85_000c); // sw a1, 12(a0) -> PI_WR_LEN
+    words.extend([0x1000_ffff, 0]); // b . ; nop
+    let program = Program {
+        words: words.leak(),
+        at: PC,
+        native: [None; 3],
+    };
+    let pi_latency = 50u64;
+    let setup = Setup {
+        budget: 4_096,
+        status: IE | IM_RCP,
+        pi_latency,
+        stored: 7,
+        clock: TimingRevision::Block,
+        ..Setup::default()
+    };
+    let guest = Guest::boot(Lane::Dynamic, &program, &setup).unwrap();
+    guest.put(0x8000_5000, OLD);
+    guest.aim_pi();
+
+    assert!(crate::run_one_step());
+    assert!(
+        !with_host(|host| host.device_fabric.interrupt_pending(InterruptSource::Pi)),
+        "PI DMA with latency {pi_latency} started after 64 NOPs must not complete on slice exit at {}",
+        crate::sim_time(),
+    );
+    let deadline = with_host(|host| {
+        host.device_fabric
+            .next_deadline()
+            .expect("PI DMA deadline must remain pending after slice exit")
+            .get()
+    });
+    assert!(
+        deadline >= 64 + pi_latency,
+        "expected deadline >= {}, got {deadline}",
+        64 + pi_latency,
+    );
+    assert!(crate::sim_time() < deadline);
+
+    while !with_host(|host| host.device_fabric.interrupt_pending(InterruptSource::Pi)) {
+        assert!(crate::run_one_step());
+    }
+    assert!(
+        crate::sim_time() >= deadline && crate::sim_time() <= deadline + 1,
+        "PI interrupt raised at {}, expected {deadline}..={}",
+        crate::sim_time(),
+        deadline + 1,
+    );
+    assert_eq!(guest.get(0x8000_5000), 0);
 }
 
 /// A raw MMIO write that does not schedule an earlier device deadline (either a
@@ -350,18 +419,29 @@ fn static_catalog_runner_ends_a_slice_on_an_in_slice_dma_and_completes_on_time()
     assert!(crate::pi::write_raw_mmio_word(PI + 4, 0x1000_0000));
 
     assert!(crate::run_one_step());
+    let deadline = with_host(|host| {
+        host.device_fabric
+            .next_deadline()
+            .expect("static catalog in-slice PI DMA must schedule a deadline")
+            .get()
+    });
     assert!(
-        crate::sim_time() < due,
-        "static catalog runner must end slice after PI_WR_LEN instead of running to {}",
+        deadline > due,
+        "static catalog runner deadline {deadline} must include store elapsed offset past {due}",
+    );
+    assert!(
+        crate::sim_time() < deadline,
+        "static catalog runner must end slice after PI_WR_LEN instead of running to {} past {deadline}",
         crate::sim_time(),
     );
     while !with_host(|host| host.device_fabric.interrupt_pending(InterruptSource::Pi)) {
         assert!(crate::run_one_step());
     }
     assert!(
-        crate::sim_time() <= due + 1,
-        "static catalog runner raised PI interrupt late at {} (due {due})",
+        crate::sim_time() >= deadline && crate::sim_time() <= deadline + 1,
+        "static catalog runner raised PI interrupt at {}, expected {deadline}..={}",
         crate::sim_time(),
+        deadline + 1,
     );
 
     with_executor(|executor| *executor = fn64_runtime::Executor::new());

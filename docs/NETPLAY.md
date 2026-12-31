@@ -647,6 +647,15 @@ EEPROM command after decompressing or overlay-loading its libultra EEPROM driver
 into RDRAM, leaving explicit `None` and Advanced Homebrew ROM Header
 declarations untouched. The save layout is unchanged.
 
+Protocol 45 anchors in-slice raw MMIO DMA triggers (`PI_RD_LEN`/`PI_WR_LEN`,
+`SI_PIF_ADDR_RD64B`/`WR64B`, `SI_PIF_ADDR_WR4B`/direct PIF RAM word writes, and
+`SP_RD_LEN`/`SP_WR_LEN`) at `slice_start + elapsed + latency` rather than
+`slice_start + latency` so mid-slice transfers do not backdate their completion
+deadlines, and resolves deferred PI Domain-2 Address-2 (`0x0800_0000`) cartridge
+save chips (`SramBanked`/`FlashRam`) on inferred `NoBootBankSaveDriver` sessions
+when an overlay-loaded driver first accesses Domain 2. The save layout is
+unchanged.
+
 ### Bridge
 
 `fn64-net-bridge` stands between two runners. Each runner still speaks the
