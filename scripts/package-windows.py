@@ -119,6 +119,128 @@ def imported_dlls(blob: bytes, pe: int) -> list[bytes]:
     return names
 
 
+RT_ICON = 3
+RT_GROUP_ICON = 14
+PE_RESOURCE_DIRECTORY_INDEX = 2
+PE_RESOURCE_SUBDIR_BIT = 0x8000_0000
+
+
+def _pe_section_region(blob: bytes, pe: int, rva: int) -> memoryview:
+    optional = pe + 24
+    size = struct.unpack_from("<H", blob, pe + 20)[0]
+    count = struct.unpack_from("<H", blob, pe + 6)[0]
+    sections = optional + size
+    for section in range(sections, sections + count * 40, 40):
+        start, length, raw = struct.unpack_from("<III", blob, section + 12)
+        if start <= rva < start + length and raw + length <= len(blob):
+            return memoryview(blob)[raw + rva - start:raw + length]
+    raise ValueError("unmapped PE section address")
+
+
+def check_pe_icon_resource(blob: bytes, pe: int) -> None:
+    """Verify PE32+ .rsrc contains a valid RT_GROUP_ICON (type 14) and matching RT_ICON entries."""
+    optional = pe + 24
+    size = struct.unpack_from("<H", blob, pe + 20)[0]
+    count = struct.unpack_from("<H", blob, pe + 6)[0]
+    sections = optional + size
+    if size < 112 or sections + count * 40 > len(blob):
+        raise ValueError("invalid PE headers")
+    directories = struct.unpack_from("<I", blob, optional + 108)[0]
+    if directories <= PE_RESOURCE_DIRECTORY_INDEX or directories > (size - 112) // 8:
+        raise ValueError("missing PE resource table (.rsrc)")
+    rsrc_rva, rsrc_size = struct.unpack_from(
+        "<II", blob, optional + 112 + 8 * PE_RESOURCE_DIRECTORY_INDEX,
+    )
+    if not rsrc_rva or not rsrc_size:
+        raise ValueError("missing PE resource table (.rsrc)")
+
+    rsrc = None
+    for section in range(sections, sections + count * 40, 40):
+        name = blob[section:section + 8].rstrip(b"\0")
+        start, length, raw = struct.unpack_from("<III", blob, section + 12)
+        if name == b".rsrc" and start <= rsrc_rva < start + length:
+            offset = raw + rsrc_rva - start
+            avail = length - (rsrc_rva - start)
+            if raw + length > len(blob) or rsrc_size > avail:
+                raise ValueError("truncated PE .rsrc section")
+            rsrc = memoryview(blob)[offset:offset + rsrc_size]
+            break
+    if rsrc is None:
+        raise ValueError("missing PE .rsrc section")
+
+    def read_dir(offset: int) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+        if offset + 16 > len(rsrc):
+            raise ValueError("truncated PE resource directory")
+        named_count, id_count = struct.unpack_from("<HH", rsrc, offset + 12)
+        pos = offset + 16
+        end = pos + (named_count + id_count) * 8
+        if end > len(rsrc):
+            raise ValueError("truncated PE resource directory entries")
+        named = [
+            struct.unpack_from("<II", rsrc, pos + 8 * i)
+            for i in range(named_count)
+        ]
+        ids = [
+            struct.unpack_from("<II", rsrc, pos + 8 * (named_count + i))
+            for i in range(id_count)
+        ]
+        return named, ids
+
+    def read_leaf_data(lang_dir_offset: int) -> memoryview:
+        named_langs, id_langs = read_dir(lang_dir_offset)
+        entries = named_langs + id_langs
+        if not entries:
+            raise ValueError("empty PE resource language directory")
+        _, data_entry_off = entries[0]
+        if data_entry_off & PE_RESOURCE_SUBDIR_BIT:
+            raise ValueError("unexpected nested PE resource language directory")
+        if data_entry_off + 16 > len(rsrc):
+            raise ValueError("truncated PE resource data entry")
+        data_rva, data_size = struct.unpack_from("<II", rsrc, data_entry_off)
+        if data_size == 0:
+            raise ValueError("empty PE icon resource payload")
+        region = _pe_section_region(blob, pe, data_rva)
+        if data_size > len(region):
+            raise ValueError("truncated PE icon resource payload")
+        return region[:data_size]
+
+    _, root_ids = read_dir(0)
+    root_map = {res_id: off for res_id, off in root_ids}
+    group_off = root_map.get(RT_GROUP_ICON)
+    if group_off is None or not (group_off & PE_RESOURCE_SUBDIR_BIT):
+        raise ValueError("missing PE RT_GROUP_ICON resource in .rsrc")
+    icon_off = root_map.get(RT_ICON)
+    if icon_off is None or not (icon_off & PE_RESOURCE_SUBDIR_BIT):
+        raise ValueError("missing PE RT_ICON resources in .rsrc")
+
+    _, icon_id_entries = read_dir(icon_off & ~PE_RESOURCE_SUBDIR_BIT)
+    rt_icon_sizes: dict[int, int] = {}
+    for icon_id, lang_off in icon_id_entries:
+        if not (lang_off & PE_RESOURCE_SUBDIR_BIT):
+            raise ValueError("malformed PE RT_ICON directory")
+        rt_icon_sizes[icon_id] = len(read_leaf_data(lang_off & ~PE_RESOURCE_SUBDIR_BIT))
+
+    named_groups, id_groups = read_dir(group_off & ~PE_RESOURCE_SUBDIR_BIT)
+    group_entries = named_groups + id_groups
+    if not group_entries:
+        raise ValueError("empty PE RT_GROUP_ICON directory")
+    _, group_lang_off = group_entries[0]
+    if not (group_lang_off & PE_RESOURCE_SUBDIR_BIT):
+        raise ValueError("malformed PE RT_GROUP_ICON directory")
+    group_data = read_leaf_data(group_lang_off & ~PE_RESOURCE_SUBDIR_BIT)
+    if len(group_data) < 6:
+        raise ValueError("truncated PE RT_GROUP_ICON payload")
+    reserved, icon_type, frame_count = struct.unpack_from("<HHH", group_data, 0)
+    if reserved != 0 or icon_type != 1 or frame_count == 0:
+        raise ValueError("invalid PE RT_GROUP_ICON header")
+    if len(group_data) < 6 + 14 * frame_count:
+        raise ValueError("truncated PE RT_GROUP_ICON entries")
+    for idx in range(frame_count):
+        bytes_in_res, n_id = struct.unpack_from("<IH", group_data, 6 + 14 * idx + 8)
+        if rt_icon_sizes.get(n_id) != bytes_in_res:
+            raise ValueError("PE RT_GROUP_ICON references missing or mismatched RT_ICON entry")
+
+
 def check_pe(blob: bytes) -> None:
     # Microsoft PE Format, COFF Machine, PE32+ magic and Windows GUI Subsystem.
     if len(blob) < 64 or blob[:2] != b"MZ":
@@ -132,6 +254,7 @@ def check_pe(blob: bytes) -> None:
     for dll in imported_dlls(blob, pe):
         if dll.lower().startswith((b"vcruntime", b"msvcp", b"api-ms-win-crt")):
             raise ValueError("external Visual C++ runtime import in desktop executable")
+    check_pe_icon_resource(blob, pe)
 
 
 def check_build_info(executable: Path) -> None:

@@ -56,6 +56,9 @@ use std::path::{Path, PathBuf};
 #[path = "../fn64-boot-harness/build_support.rs"]
 mod build_support;
 
+#[path = "windows_icon_res.rs"]
+mod windows_icon_res;
+
 type ColdLookup = fn(&[u8], &str, &[u8], &str) -> String;
 
 pub fn main() {
@@ -116,6 +119,7 @@ pub fn build(cold: Option<ColdLookup>) {
     println!("cargo:rerun-if-env-changed=FN64_PORT_COUNT");
     println!("cargo:rerun-if-env-changed=FN64_ROM_TRANSFORM");
     emit_app_title();
+    emit_windows_app_icon_resource();
     // Declared so a clean `#[cfg(fn64_game_linked)]` doesn't warn as an
     // unexpected cfg under `-Wunexpected_cfgs` (Rust 1.80+ lint).
     // The standalone manifests compile shared sources with a subset of these features.
@@ -382,6 +386,51 @@ fn emit_app_title() {
         );
         println!("cargo:rustc-env=FN64_APP_TITLE={title}");
     }
+}
+
+/// Embed the canonical multi-size Windows icon (`RT_ICON` + `RT_GROUP_ICON`)
+/// into `fn64.exe` when building for Windows, with zero external crates.
+fn emit_windows_app_icon_resource() {
+    let manifest_dir =
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("Cargo must provide CARGO_MANIFEST_DIR"));
+    let rel_ico = if manifest_dir.join("assets/fn64-app-icon.ico").is_file() {
+        "assets/fn64-app-icon.ico"
+    } else if manifest_dir.join("../assets/fn64-app-icon.ico").is_file() {
+        "../assets/fn64-app-icon.ico"
+    } else {
+        panic!(
+            "fn64-shell build.rs: missing canonical Windows icon asset relative to {}",
+            manifest_dir.display()
+        );
+    };
+    println!("cargo:rerun-if-changed={rel_ico}");
+
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+
+    let ico_path = manifest_dir.join(rel_ico);
+    let ico_bytes = std::fs::read(&ico_path).unwrap_or_else(|error| {
+        panic!(
+            "fn64-shell build.rs: failed to read Windows icon {}: {error}",
+            ico_path.display()
+        )
+    });
+    let res_bytes = windows_icon_res::encode_ico_to_res(&ico_bytes).unwrap_or_else(|error| {
+        panic!(
+            "fn64-shell build.rs: failed to encode {} into Win32 .res: {error}",
+            ico_path.display()
+        )
+    });
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("Cargo must provide OUT_DIR"));
+    let res_path = out_dir.join("fn64-app-icon.res");
+    std::fs::write(&res_path, res_bytes).unwrap_or_else(|error| {
+        panic!(
+            "fn64-shell build.rs: failed to write {}: {error}",
+            res_path.display()
+        )
+    });
+    println!("cargo:rustc-link-arg-bin=fn64={}", res_path.display());
 }
 
 /// Bake the build's game provenance into the binary for `src/stack.rs`'s

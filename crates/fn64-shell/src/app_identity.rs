@@ -123,6 +123,10 @@ pub fn install_platform_icon_from_rgba(rgba: &[u8]) {
 pub fn install_platform_icon_from_rgba(_rgba: &[u8]) {}
 
 #[cfg(test)]
+#[path = "../windows_icon_res.rs"]
+mod windows_icon_res;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -168,6 +172,16 @@ mod tests {
     fn embedded_icon_is_complete_rgba_and_constructible() {
         assert_eq!(ICON_RGBA.len(), ICON_SIZE as usize * ICON_SIZE as usize * 4);
         let _ = window_icon();
+    }
+
+    #[test]
+    fn windows_ico_top_frame_matches_runtime_icon_size() {
+        let frames = windows_icon_res::parse_ico(include_bytes!("../assets/fn64-app-icon.ico"))
+            .expect("canonical .ico must parse");
+        let largest = frames.last().expect("canonical .ico must be non-empty");
+        assert_eq!(u32::from(largest.pixel_width()), ICON_SIZE);
+        assert_eq!(u32::from(largest.pixel_height()), ICON_SIZE);
+        assert!(largest.is_png());
     }
 
     #[test]

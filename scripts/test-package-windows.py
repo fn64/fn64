@@ -19,18 +19,101 @@ pack = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pack)
 
 
-def synthetic_pe(dll: bytes = b"KERNEL32.dll", *, delayed: bool = False) -> bytes:
-    image = bytearray(1024)
+def synthetic_rsrc(
+    rsrc_rva: int,
+    *,
+    include_group: bool = True,
+    include_icon: bool = True,
+    include_named_and_extra: bool = False,
+    group_icon_id: int = 1,
+    group_icon_size: int = 40,
+) -> bytes:
+    """Build a minimal valid PE .rsrc section for check_pe_icon_resource tests."""
+    rsrc = bytearray(512)
+    named_entries: list[tuple[int, int]] = []
+    id_entries: list[tuple[int, int]] = []
+
+    cursor = 0
+    # Reserve space for the root directory; fill after laying out children.
+    root_named_count = 1 if include_named_and_extra else 0
+    root_id_count = int(include_icon) + int(include_group) + int(include_named_and_extra)
+    cursor = 16 + (root_named_count + root_id_count) * 8
+
+    def add_leaf_tree(entry_id: int, payload: bytes) -> int:
+        nonlocal cursor
+        lvl2 = cursor
+        lvl3 = lvl2 + 24
+        data_entry = lvl3 + 24
+        data_off = data_entry + 16
+        cursor = (data_off + len(payload) + 3) & ~3
+        assert cursor <= len(rsrc)
+        # Level 2 (Name/ID directory: 1 ID entry)
+        struct.pack_into("<HH", rsrc, lvl2 + 12, 0, 1)
+        struct.pack_into("<II", rsrc, lvl2 + 16, entry_id, 0x8000_0000 | lvl3)
+        # Level 3 (Language directory: 1 ID entry, en-US 0x0409)
+        struct.pack_into("<HH", rsrc, lvl3 + 12, 0, 1)
+        struct.pack_into("<II", rsrc, lvl3 + 16, 0x0409, data_entry)
+        # IMAGE_RESOURCE_DATA_ENTRY (RVA, Size, CodePage, Reserved)
+        struct.pack_into("<IIII", rsrc, data_entry, rsrc_rva + data_off, len(payload), 0, 0)
+        rsrc[data_off:data_off + len(payload)] = payload
+        return lvl2
+
+    if include_named_and_extra:
+        # Put a valid UTF-16LE name entry first to verify named entries are skipped cleanly.
+        name_off = cursor
+        label = "CUSTOM"
+        struct.pack_into("<H", rsrc, name_off, len(label))
+        encoded = label.encode("utf-16le")
+        rsrc[name_off + 2:name_off + 2 + len(encoded)] = encoded
+        cursor = (name_off + 2 + len(encoded) + 3) & ~3
+        custom_lvl2 = add_leaf_tree(1, b"custom")
+        named_entries.append((0x8000_0000 | name_off, 0x8000_0000 | custom_lvl2))
+
+    if include_icon:
+        # Minimal 40-byte BITMAPINFOHEADER payload for synthetic RT_ICON id=1.
+        icon_payload = struct.pack("<IiiHHIIiiII", 40, 16, 32, 1, 32, 0, 0, 0, 0, 0, 0)
+        icon_lvl2 = add_leaf_tree(1, icon_payload)
+        id_entries.append((3, 0x8000_0000 | icon_lvl2))
+
+    if include_group:
+        group_payload = struct.pack(
+            "<HHHBBBBHHIH",
+            0, 1, 1,  # GRPICONDIR: reserved=0, type=1, count=1
+            16, 16, 0, 0, 1, 32, group_icon_size, group_icon_id,
+        )
+        group_lvl2 = add_leaf_tree(1, group_payload)
+        id_entries.append((14, 0x8000_0000 | group_lvl2))
+
+    if include_named_and_extra:
+        manifest_lvl2 = add_leaf_tree(1, b"<assembly/>")
+        id_entries.append((24, 0x8000_0000 | manifest_lvl2))
+
+    struct.pack_into("<HH", rsrc, 12, len(named_entries), len(id_entries))
+    pos = 16
+    for key, val in named_entries + id_entries:
+        struct.pack_into("<II", rsrc, pos, key, val)
+        pos += 8
+    return bytes(rsrc)
+
+
+def synthetic_pe(
+    dll: bytes = b"KERNEL32.dll",
+    *,
+    delayed: bool = False,
+    with_rsrc: bool = True,
+    rsrc_bytes: bytes | None = None,
+) -> bytes:
+    image = bytearray(1536 if with_rsrc else 1024)
     image[:2] = b"MZ"
     struct.pack_into("<I", image, 60, 128)
     struct.pack_into("<4sH", image, 128, b"PE\0\0", 0x8664)
     struct.pack_into("<H", image, 152, 0x20B)
     struct.pack_into("<H", image, 220, 2)
-    struct.pack_into("<H", image, 134, 1)
+    struct.pack_into("<H", image, 134, 2 if with_rsrc else 1)
     struct.pack_into("<H", image, 148, 240)
     struct.pack_into("<I", image, 152 + 108, 16)
     struct.pack_into("<II", image, 152 + 112 + 8, 4096, 40)
-    struct.pack_into("<IIII", image, 392 + 8, 512, 4096, 512, 512)
+    struct.pack_into("<8sIIII", image, 392, b".rdata", 512, 4096, 512, 512)
     struct.pack_into("<I", image, 512 + 12, 4096 + 128)
     if delayed:
         struct.pack_into("<II", image, 152 + 112 + 13 * 8, 4096 + 48, 64)
@@ -38,6 +121,12 @@ def synthetic_pe(dll: bytes = b"KERNEL32.dll", *, delayed: bool = False) -> byte
         image[704:704 + len(dll)] = dll
         dll = b"KERNEL32.dll"
     image[640:640 + len(dll)] = dll
+    if with_rsrc:
+        rsrc_rva = 8192
+        section_data = rsrc_bytes if rsrc_bytes is not None else synthetic_rsrc(rsrc_rva)
+        struct.pack_into("<II", image, 152 + 112 + 2 * 8, rsrc_rva, len(section_data))
+        struct.pack_into("<8sIIII", image, 432, b".rsrc", len(section_data), rsrc_rva, len(section_data), 1024)
+        image[1024:1024 + len(section_data)] = section_data
     return bytes(image)
 
 
@@ -255,6 +344,45 @@ class WindowsPackageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pack.check_pe(data)
 
+    def test_missing_or_invalid_pe_icon_resource_fails_before_execution(self):
+        cases = [
+            ("missing_rsrc", synthetic_pe(with_rsrc=False), "resource table"),
+            (
+                "missing_group_icon",
+                synthetic_pe(rsrc_bytes=synthetic_rsrc(8192, include_group=False, include_icon=True)),
+                "RT_GROUP_ICON",
+            ),
+            (
+                "missing_rt_icon",
+                synthetic_pe(rsrc_bytes=synthetic_rsrc(8192, include_group=True, include_icon=False)),
+                "RT_ICON",
+            ),
+            (
+                "dangling_icon_id",
+                synthetic_pe(rsrc_bytes=synthetic_rsrc(8192, group_icon_id=99)),
+                "RT_ICON",
+            ),
+            (
+                "mismatched_icon_size",
+                synthetic_pe(rsrc_bytes=synthetic_rsrc(8192, group_icon_size=123)),
+                "RT_ICON",
+            ),
+        ]
+        for label, blob, expected_msg in cases:
+            with self.subTest(case=label):
+                self.binary.write_bytes(blob)
+                with self.assertRaisesRegex(ValueError, expected_msg):
+                    self.package()
+        self.run.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_rsrc_with_named_entries_and_extra_types_passes(self):
+        self.binary.write_bytes(
+            synthetic_pe(rsrc_bytes=synthetic_rsrc(8192, include_named_and_extra=True)),
+        )
+        self.package()
+        self.assertTrue(self.output.exists())
+
     def test_build_info_must_explicitly_report_unlinked_and_unstamped(self):
         for field, value in [("linked_title", "synthetic"), ("engine_revision", "test"), ("features", [])]:
             with patch.dict(self.info, {field: value}), self.assertRaises(ValueError):
@@ -283,15 +411,14 @@ class WindowsPackageTests(unittest.TestCase):
 
     def test_audit_reports_all_kinds_and_sections_without_values(self):
         image = bytearray(synthetic_pe())
-        struct.pack_into("<H", image, 134, 2)
-        struct.pack_into("<8s", image, 392, b".rdata")
-        struct.pack_into("<8sIIII", image, 432, b".text", 512, 8192, 512, 1024)
+        struct.pack_into("<H", image, 134, 3)
+        struct.pack_into("<8sIIII", image, 472, b".text", 512, 12288, 512, 1536)
         image.extend(bytes(512))
         private = "privatefixture"
         narrow = f"C:/Users/{private}/".encode()
         wide = f"D:/Users/{private}/".encode("utf-16le")
         image[720:720 + len(narrow) * 2] = narrow * 2
-        image[1060:1060 + len(wide)] = wide
+        image[1560:1560 + len(wide)] = wide
         image.extend(str(pack.ROOT).encode())
         self.binary.write_bytes(image)
         with self.assertRaises(ValueError) as error:
