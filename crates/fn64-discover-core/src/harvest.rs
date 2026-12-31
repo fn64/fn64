@@ -331,6 +331,8 @@ fn load_images(
         if !matches!(
             receipt.evaluator,
             crate::facts::MaterializationEvaluatorV1::RawLz4CodeV1 { .. }
+                | crate::facts::MaterializationEvaluatorV1::RawAplibCodeV1 { .. }
+                | crate::facts::MaterializationEvaluatorV1::RawShrinklerCodeV1 { .. }
         ) || !db.proven_bank_conclusion_cites(bank, index)
         {
             continue;

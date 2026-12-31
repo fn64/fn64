@@ -1,7 +1,7 @@
 use super::*;
 
 mod lz4;
-pub use lz4::Lz4RomBlock;
+pub use lz4::{ElfCompression, Lz4RomBlock};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogGenerationInstallEvidenceV1 {

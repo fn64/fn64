@@ -205,9 +205,15 @@ pub enum MaterializationEvaluatorV1 {
     /// Exact byte copy of a physical ROM interval `[rom_start, rom_end)` (`cursor == 0`).
     #[serde(rename = "raw_physical_rom_copy_v1")]
     RawPhysicalRomCopyV1,
-    /// Complete instruction words of an independent level-1 block.
+    /// Complete instruction words of an independent level-1 LZ4 block.
     #[serde(rename = "raw_lz4_code_v1")]
     RawLz4CodeV1 { initialized_len: u32 },
+    /// Complete instruction words of an independent level-2 aPLib block.
+    #[serde(rename = "raw_aplib_code_v1")]
+    RawAplibCodeV1 { initialized_len: u32 },
+    /// Complete instruction words of an independent level-3 Shrinkler block.
+    #[serde(rename = "raw_shrinkler_code_v1")]
+    RawShrinklerCodeV1 { initialized_len: u32 },
     /// Pure, two-run register-fill-independent deterministic execution of a
     /// physical ROM overlay `[load_start, data_end)` with zeroed
     /// `[bss_start, bss_end)` from `entry_pc` to `transfer_pc`, extracting
@@ -357,6 +363,14 @@ pub fn evaluated_image_receipt_sha256_v1(receipt: &EvaluatedImageReceiptV1) -> S
         }
         MaterializationEvaluatorV1::RawLz4CodeV1 { initialized_len } => {
             hasher.update([14]);
+            hash_u32(&mut hasher, *initialized_len);
+        }
+        MaterializationEvaluatorV1::RawAplibCodeV1 { initialized_len } => {
+            hasher.update([15]);
+            hash_u32(&mut hasher, *initialized_len);
+        }
+        MaterializationEvaluatorV1::RawShrinklerCodeV1 { initialized_len } => {
+            hasher.update([16]);
             hash_u32(&mut hasher, *initialized_len);
         }
         MaterializationEvaluatorV1::RawPhysicalRomCopyV1 => {

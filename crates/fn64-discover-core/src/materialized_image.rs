@@ -385,7 +385,9 @@ pub(crate) fn evaluate_materialized_image_with_cache_v1(
             });
         }
         MaterializationEvaluatorV1::RawPhysicalRomCopyV1
-        | MaterializationEvaluatorV1::RawLz4CodeV1 { .. } => {
+        | MaterializationEvaluatorV1::RawLz4CodeV1 { .. }
+        | MaterializationEvaluatorV1::RawAplibCodeV1 { .. }
+        | MaterializationEvaluatorV1::RawShrinklerCodeV1 { .. } => {
             if source.rom_space != RomAddressSpace::Physical
                 || source_cursor != 0
                 || materialized.bytes.is_empty()
@@ -400,9 +402,18 @@ pub(crate) fn evaluate_materialized_image_with_cache_v1(
                 });
             }
             let source_sha256 = sha256(&materialized.bytes);
-            let initialized_len = match evaluator {
-                MaterializationEvaluatorV1::RawLz4CodeV1 { initialized_len } => *initialized_len,
-                _ => source_len_u32,
+            let (codec, initialized_len) = match evaluator {
+                MaterializationEvaluatorV1::RawLz4CodeV1 { initialized_len } => {
+                    (Some(crate::elf_boot::ElfCompression::Lz4), *initialized_len)
+                }
+                MaterializationEvaluatorV1::RawAplibCodeV1 { initialized_len } => {
+                    (Some(crate::elf_boot::ElfCompression::Aplib), *initialized_len)
+                }
+                MaterializationEvaluatorV1::RawShrinklerCodeV1 { initialized_len } => (
+                    Some(crate::elf_boot::ElfCompression::Shrinkler),
+                    *initialized_len,
+                ),
+                _ => (None, source_len_u32),
             };
             let max_output = limits
                 .max_stream_output_bytes
@@ -413,25 +424,25 @@ pub(crate) fn evaluate_materialized_image_with_cache_v1(
                     limit: max_output,
                 });
             }
-            let (bytes, output_sha256) =
-                if matches!(evaluator, MaterializationEvaluatorV1::RawLz4CodeV1 { .. }) {
-                    let block = crate::elf_boot::Lz4RomBlock::decode(
-                        &materialized.bytes,
-                        initialized_len as usize,
-                    )
-                    .filter(|block| {
-                        block.bytes().len() == initialized_len as usize && initialized_len >= 4
-                    })
-                    .ok_or_else(|| {
-                        MaterializedImageErrorV1::SourceMaterialization {
-                            reason: "invalid raw LZ4 block or initialized length".to_owned(),
-                        }
-                    })?;
-                    let words = &block.bytes()[..initialized_len as usize & !3];
-                    (words.to_vec(), sha256(words))
-                } else {
-                    (materialized.bytes, source_sha256.clone())
-                };
+            let (bytes, output_sha256) = if let Some(codec) = codec {
+                let block = crate::elf_boot::Lz4RomBlock::decode_with(
+                    codec,
+                    &materialized.bytes,
+                    initialized_len as usize,
+                )
+                .filter(|block| {
+                    block.bytes().len() == initialized_len as usize && initialized_len >= 4
+                })
+                .ok_or_else(|| MaterializedImageErrorV1::SourceMaterialization {
+                    reason: format!(
+                        "invalid raw {codec:?} block or initialized length"
+                    ),
+                })?;
+                let words = &block.bytes()[..initialized_len as usize & !3];
+                (words.to_vec(), sha256(words))
+            } else {
+                (materialized.bytes, source_sha256.clone())
+            };
             let output_len = bytes.len() as u32;
             let source_range = MaterializedByteRangeV1 {
                 start: 0,

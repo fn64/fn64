@@ -21,10 +21,10 @@ use std::sync::Arc;
 #[path = "../../fn64-abi/src/recompiled/receipts/lz4.rs"]
 mod lz4;
 #[cfg(feature = "dynamic-host-binding-adapter")]
-pub use fn64_abi::recompiled::Lz4RomBlock;
+pub use fn64_abi::recompiled::{ElfCompression, Lz4RomBlock};
 use fn64_runtime::{Ipl3Build, TvType};
 #[cfg(not(feature = "dynamic-host-binding-adapter"))]
-pub use lz4::Lz4RomBlock;
+pub use lz4::{ElfCompression, Lz4RomBlock};
 
 const SCAN_START: usize = 0x1000;
 const SCAN_STEP: usize = 0x100;
@@ -56,6 +56,10 @@ pub enum ElfBootError {
     Compressed(u16),
     #[error("segment {0} is not a valid level-1 LZ4 block within its memory limit")]
     InvalidLz4(u16),
+    #[error("segment {0} is not a valid level-2 aPLib block within its memory limit")]
+    InvalidAplib(u16),
+    #[error("segment {0} is not a valid level-3 Shrinkler block within its memory limit")]
+    InvalidShrinkler(u16),
     #[error("segment {0} is misaligned")]
     Misaligned(u16),
     #[error("segment {0} runs past the end of the ROM")]
@@ -137,7 +141,7 @@ impl ElfBoot {
             return Err(ElfBootError::Truncated);
         }
         let mut segments = Vec::new();
-        let mut has_decompressor = false;
+        let mut decompressor: Option<DecompressorKind> = None;
         let mut remaining = RDRAM_LEN as usize;
         let mut entry_index = None;
         let mut executable = Vec::new();
@@ -184,13 +188,13 @@ impl ElfBoot {
                 .filter(|&end| end <= rom.len().min(MAX_ROM_BYTES))
                 .ok_or(ElfBootError::SegmentOutsideRom(index))?;
             if kind == PT_N64_DECOMP {
-                // IPL3 calls this code. We only admit the standard level-1
-                // block format and never execute a cartridge decoder.
-                has_decompressor = file_len != 0;
+                // IPL3 calls this code. We classify the standard libdragon
+                // level-1/2/3 codecs without ever executing a cartridge decoder.
+                decompressor = (file_len != 0).then(|| classify_decompressor(&rom[rom_start..rom_end]));
                 continue;
             }
             let compressed = flags & PF_N64_COMPRESSED != 0;
-            if compressed && !has_decompressor {
+            if compressed && decompressor.is_none() {
                 return Err(ElfBootError::Compressed(index));
             }
             // n64elfcompress stages input at p_vaddr and expands at p_paddr.
@@ -210,8 +214,12 @@ impl ElfBoot {
                 .checked_sub(mem_len)
                 .ok_or(ElfBootError::SegmentOutsideRdram(index))?;
             let decoded = if compressed {
-                let block = Lz4RomBlock::decode(&rom[rom_start..rom_end], mem_len)
-                    .ok_or(ElfBootError::InvalidLz4(index))?;
+                let block = decode_compressed_segment(
+                    decompressor.expect("checked above"),
+                    &rom[rom_start..rom_end],
+                    mem_len,
+                    index,
+                )?;
                 Some(block.into())
             } else {
                 None
@@ -286,7 +294,18 @@ impl ElfBoot {
             let initialized_len = segment.bytes(&rom.bytes).len() as u32;
             let output_len = initialized_len & !3;
             let va_end = va_start + output_len;
-            let mapping = if segment.decoded.is_some() {
+            let mapping = if let Some(block) = &segment.decoded {
+                let evaluator = match block.codec() {
+                    ElfCompression::Lz4 => MaterializationEvaluatorV1::RawLz4CodeV1 {
+                        initialized_len,
+                    },
+                    ElfCompression::Aplib => MaterializationEvaluatorV1::RawAplibCodeV1 {
+                        initialized_len,
+                    },
+                    ElfCompression::Shrinkler => MaterializationEvaluatorV1::RawShrinklerCodeV1 {
+                        initialized_len,
+                    },
+                };
                 let image = evaluate_materialized_image_v1(
                     rom,
                     &db,
@@ -296,7 +315,7 @@ impl ElfBoot {
                         rom_end,
                         cursor: 0,
                     },
-                    &MaterializationEvaluatorV1::RawLz4CodeV1 { initialized_len },
+                    &evaluator,
                     MaterializedImageLimitsV1::default(),
                 )
                 .expect("the loader validated this raw block with the same decoder");
@@ -386,4 +405,271 @@ fn offset(bytes: &[u8], at: usize, wide: bool) -> Result<usize, ElfBootError> {
     }
     let value = u64::from(word(bytes, at)?) << 32 | u64::from(word(bytes, at + 4)?);
     usize::try_from(value).map_err(|_| ElfBootError::Truncated)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecompressorKind {
+    Fixed(ElfCompression),
+    Probe,
+}
+
+/// Identify libdragon's hand-written MIPS assembly decompressor prologues
+/// (`lz4_dec_fast.S`, `aplib_dec_fast.S`, `shrinkler_dec_fast.S`). An
+/// all-zero placeholder selects level-1 LZ4; an unrecognized non-zero binary
+/// probes level-1/2/3 in order.
+fn classify_decompressor(bytes: &[u8]) -> DecompressorKind {
+    // Shrinkler prologue: `li $t2, 0x80008000` (`lui t2, 0x8000; ori t2, t2, 0x8000`)
+    // initializing the 1025 probability contexts.
+    const SHRINKLER_INIT: [u8; 8] = [0x3c, 0x0a, 0x80, 0x00, 0x35, 0x4a, 0x80, 0x00];
+    // aPLib prologue: `move $a3, $ra; move $t7, $a2` followed by `li $t8, 0` and `li $t4, -1`.
+    const APLIB_HEAD: [u8; 8] = [0x03, 0xe0, 0x38, 0x25, 0x00, 0xc0, 0x78, 0x25];
+    // LZ4 prologue: `add $a1, $a0; move $t4, $ra; move $v1, $a2; lui $t8, 0x8000`.
+    const LZ4_HEAD: [u8; 16] = [
+        0x00, 0xa4, 0x28, 0x20, 0x03, 0xe0, 0x60, 0x25, 0x00, 0xc0, 0x18, 0x25, 0x3c, 0x18, 0x80,
+        0x00,
+    ];
+
+    if bytes.iter().all(|&b| b == 0) {
+        return DecompressorKind::Fixed(ElfCompression::Lz4);
+    }
+    let prefix = &bytes[..bytes.len().min(32)];
+    if prefix.windows(SHRINKLER_INIT.len()).any(|w| w == SHRINKLER_INIT) {
+        return DecompressorKind::Fixed(ElfCompression::Shrinkler);
+    }
+    if bytes.starts_with(&APLIB_HEAD)
+        && bytes.get(12..16) == Some(&[0x24, 0x18, 0x00, 0x00])
+        && bytes.get(20..24) == Some(&[0x24, 0x0c, 0xff, 0xff])
+    {
+        return DecompressorKind::Fixed(ElfCompression::Aplib);
+    }
+    if bytes.starts_with(&LZ4_HEAD) {
+        return DecompressorKind::Fixed(ElfCompression::Lz4);
+    }
+    DecompressorKind::Probe
+}
+
+fn decode_compressed_segment(
+    kind: DecompressorKind,
+    source: &[u8],
+    limit: usize,
+    index: u16,
+) -> Result<Lz4RomBlock, ElfBootError> {
+    match kind {
+        DecompressorKind::Fixed(ElfCompression::Lz4) => {
+            Lz4RomBlock::decode(source, limit).ok_or(ElfBootError::InvalidLz4(index))
+        }
+        DecompressorKind::Fixed(ElfCompression::Aplib) => {
+            Lz4RomBlock::decode_aplib(source, limit).ok_or(ElfBootError::InvalidAplib(index))
+        }
+        DecompressorKind::Fixed(ElfCompression::Shrinkler) => {
+            Lz4RomBlock::decode_shrinkler(source, limit).ok_or(ElfBootError::InvalidShrinkler(index))
+        }
+        DecompressorKind::Probe => [
+            ElfCompression::Lz4,
+            ElfCompression::Aplib,
+            ElfCompression::Shrinkler,
+        ]
+        .into_iter()
+        .find_map(|codec| Lz4RomBlock::decode_with(codec, source, limit))
+        .ok_or(ElfBootError::InvalidLz4(index)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::materialized_image::rederive_materialized_image_v1;
+    use crate::rom::normalize;
+
+    const APLIB_STREAM: &[u8] = &[60, 10, 8, 128, 0, 170, 1, 219, 135, 28, 5, 85, 132, 192, 0];
+    const SHRINKLER_STREAM: &[u8] = &[
+        195, 251, 221, 255, 253, 18, 55, 19, 42, 102, 142, 46, 158, 142, 185, 237, 31, 255, 236,
+    ];
+
+    fn expected_aplib_payload() -> Vec<u8> {
+        let mut out = vec![0x3c, 0x08, 0x80, 0x00];
+        out.extend([0xaa; 16]);
+        out.extend([0x00, 0x00, 0x00, 0x00, 0x00, 0x55, 0x00, 0x55, 0x00, 0x55]);
+        out
+    }
+
+    fn expected_shrinkler_payload() -> Vec<u8> {
+        let mut out = vec![0x3c, 0x08, 0x80, 0x00, 0x25, 0x08, 0x04, 0x00];
+        out.extend([0xaa; 16]);
+        out.extend([0x03, 0xe0, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00]);
+        out
+    }
+
+    fn build_compressed_elf_rom(decomp: &[u8], payload: &[u8], mem_len: u32) -> Vec<u8> {
+        const ELF_AT: usize = 0x1000;
+        const ENTRY: u32 = 0x8000_0400;
+        let mut rom = vec![0u8; 0x3000];
+        rom[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        // Unrecognized IPL3 so ElfBoot::find scans for the embedded ELF.
+        let elf = &mut rom[ELF_AT..];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 1; // ELF32
+        elf[5] = 2; // big-endian
+        elf[0x10..0x12].copy_from_slice(&ET_EXEC.to_be_bytes());
+        elf[0x12..0x14].copy_from_slice(&EM_MIPS.to_be_bytes());
+        elf[0x18..0x1c].copy_from_slice(&ENTRY.to_be_bytes());
+        elf[0x1c..0x20].copy_from_slice(&0x34u32.to_be_bytes());
+        elf[0x2a..0x2c].copy_from_slice(&0x20u16.to_be_bytes());
+        elf[0x2c..0x2e].copy_from_slice(&2u16.to_be_bytes());
+
+        let decomp_off = 0x80u32;
+        let payload_off = 0x100u32;
+        let write_ph = |dst: &mut [u8],
+                        kind: u32,
+                        off: u32,
+                        vaddr: u32,
+                        paddr: u32,
+                        filesz: u32,
+                        memsz: u32,
+                        flags: u32| {
+            dst[0..4].copy_from_slice(&kind.to_be_bytes());
+            dst[4..8].copy_from_slice(&off.to_be_bytes());
+            dst[8..12].copy_from_slice(&vaddr.to_be_bytes());
+            dst[12..16].copy_from_slice(&paddr.to_be_bytes());
+            dst[16..20].copy_from_slice(&filesz.to_be_bytes());
+            dst[20..24].copy_from_slice(&memsz.to_be_bytes());
+            dst[24..28].copy_from_slice(&flags.to_be_bytes());
+        };
+        write_ph(
+            &mut elf[0x34..0x54],
+            PT_N64_DECOMP,
+            decomp_off,
+            0,
+            0,
+            decomp.len() as u32,
+            0,
+            5,
+        );
+        write_ph(
+            &mut elf[0x54..0x74],
+            PT_LOAD,
+            payload_off,
+            ENTRY + 0x100,
+            ENTRY,
+            payload.len() as u32,
+            mem_len,
+            PF_X | PF_N64_COMPRESSED,
+        );
+        elf[decomp_off as usize..decomp_off as usize + decomp.len()].copy_from_slice(decomp);
+        elf[payload_off as usize..payload_off as usize + payload.len()].copy_from_slice(payload);
+        rom
+    }
+
+    #[test]
+    fn aplib_decoder_round_trips_and_rejects_truncation_and_limits() {
+        let expected = expected_aplib_payload();
+        let block = Lz4RomBlock::decode_aplib(APLIB_STREAM, expected.len() + 16).unwrap();
+        assert_eq!(block.codec(), ElfCompression::Aplib);
+        assert_eq!(block.bytes(), expected.as_slice());
+
+        // Exact limit succeeds; one byte under limit fails.
+        assert!(Lz4RomBlock::decode_aplib(APLIB_STREAM, expected.len()).is_some());
+        assert!(Lz4RomBlock::decode_aplib(APLIB_STREAM, expected.len() - 1).is_none());
+
+        // Every truncation fails cleanly.
+        for cut in 0..APLIB_STREAM.len() {
+            assert!(
+                Lz4RomBlock::decode_aplib(&APLIB_STREAM[..cut], expected.len() + 16).is_none(),
+                "truncated aPLib at {cut} must fail"
+            );
+        }
+        // Trailing unconsumed byte fails.
+        let mut trailing = APLIB_STREAM.to_vec();
+        trailing.push(0);
+        assert!(Lz4RomBlock::decode_aplib(&trailing, expected.len() + 16).is_none());
+    }
+
+    #[test]
+    fn shrinkler_decoder_round_trips_and_rejects_truncation_and_limits() {
+        let expected = expected_shrinkler_payload();
+        let block = Lz4RomBlock::decode_shrinkler(SHRINKLER_STREAM, expected.len() + 16).unwrap();
+        assert_eq!(block.codec(), ElfCompression::Shrinkler);
+        assert_eq!(block.bytes(), expected.as_slice());
+
+        assert!(Lz4RomBlock::decode_shrinkler(SHRINKLER_STREAM, expected.len()).is_some());
+        assert!(Lz4RomBlock::decode_shrinkler(SHRINKLER_STREAM, expected.len() - 1).is_none());
+        assert!(Lz4RomBlock::decode_shrinkler(&SHRINKLER_STREAM[..3], 64).is_none());
+
+        // Oversized trailing garbage after EOF marker fails the consumption check.
+        let mut trailing = SHRINKLER_STREAM.to_vec();
+        trailing.extend([0x55; 16]);
+        assert!(Lz4RomBlock::decode_shrinkler(&trailing, expected.len() + 64).is_none());
+    }
+
+    #[test]
+    fn elf_boot_admits_level2_aplib_and_level3_shrinkler_segments_and_receipts() {
+        let aplib_decomp: [u8; 24] = [
+            0x03, 0xe0, 0x38, 0x25, 0x00, 0xc0, 0x78, 0x25, 0x04, 0x11, 0x00, 0x10, 0x24, 0x18,
+            0x00, 0x00, 0x10, 0x00, 0x00, 0x08, 0x24, 0x0c, 0xff, 0xff,
+        ];
+        let shrinkler_decomp: [u8; 24] = [
+            0x00, 0xc0, 0xc8, 0x25, 0x27, 0xa9, 0xff, 0xf0, 0x27, 0xbd, 0xf7, 0xe8, 0x03, 0xa0,
+            0x40, 0x25, 0x3c, 0x0a, 0x80, 0x00, 0x35, 0x4a, 0x80, 0x00,
+        ];
+        assert_eq!(
+            classify_decompressor(&aplib_decomp),
+            DecompressorKind::Fixed(ElfCompression::Aplib)
+        );
+        assert_eq!(
+            classify_decompressor(&shrinkler_decomp),
+            DecompressorKind::Fixed(ElfCompression::Shrinkler)
+        );
+
+        for (decomp, stream, expected, codec) in [
+            (
+                &aplib_decomp[..],
+                APLIB_STREAM,
+                expected_aplib_payload(),
+                ElfCompression::Aplib,
+            ),
+            (
+                &shrinkler_decomp[..],
+                SHRINKLER_STREAM,
+                expected_shrinkler_payload(),
+                ElfCompression::Shrinkler,
+            ),
+        ] {
+            let rom_bytes = build_compressed_elf_rom(decomp, stream, (expected.len() + 32) as u32);
+            let boot = ElfBoot::find(&rom_bytes)
+                .expect("ELF present")
+                .expect("compressed ELF should boot");
+            let entry_seg = boot.entry_segment();
+            assert_eq!(entry_seg.bytes(&rom_bytes), expected.as_slice());
+            assert_eq!(entry_seg.decoded.as_ref().unwrap().codec(), codec);
+
+            // Facts and materialized-image rederivation round-trip deterministically.
+            let normalized = normalize(&rom_bytes).unwrap();
+            let db = boot.facts(&normalized);
+            let receipt = db
+                .facts()
+                .iter()
+                .find_map(|fact| match fact {
+                    Fact::EvaluatedImage { receipt, .. } => Some(receipt),
+                    _ => None,
+                })
+                .expect("compressed executable load emits an evaluated-image receipt");
+            let rederived = rederive_materialized_image_v1(
+                &normalized,
+                &db,
+                receipt,
+                MaterializedImageLimitsV1::default(),
+            )
+            .expect("receipt must rederive cleanly");
+            assert_eq!(rederived.bytes(), &expected[..expected.len() & !3]);
+        }
+
+        // Corrupt level-2 and level-3 streams report their specific codec error.
+        let bad_aplib = build_compressed_elf_rom(&aplib_decomp, &[0xff, 0xff], 64);
+        assert_eq!(ElfBoot::find(&bad_aplib), Some(Err(ElfBootError::InvalidAplib(1))));
+        let bad_shrinkler = build_compressed_elf_rom(&shrinkler_decomp, &[0xff, 0xff], 64);
+        assert_eq!(
+            ElfBoot::find(&bad_shrinkler),
+            Some(Err(ElfBootError::InvalidShrinkler(1)))
+        );
+    }
 }

@@ -230,6 +230,8 @@ impl ProgramSnapshotV1 {
                         | MaterializationEvaluatorV1::RncMethod1V1
                         | MaterializationEvaluatorV1::RawPhysicalRomCopyV1
                         | MaterializationEvaluatorV1::RawLz4CodeV1 { .. }
+                        | MaterializationEvaluatorV1::RawAplibCodeV1 { .. }
+                        | MaterializationEvaluatorV1::RawShrinklerCodeV1 { .. }
                         | MaterializationEvaluatorV1::OverlayBssSelfMaterializeV1 { .. } => {
                             if receipt.output_len > 0 {
                                 if let Some(span) =
