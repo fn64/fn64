@@ -2769,8 +2769,6 @@ fn fog_noise_terminal_matches_noise_endpoint_and_generic_rgb_domain() {
     let other_mode = OtherMode::from_wire(0x0018_acef, 0x0050_4240);
     for alpha in 0u16..=255 {
         let alpha = alpha as u8;
-        let five = alpha >> 3;
-        let expected = (five << 3) | (five >> 2);
         assert_eq!(
             crate::alpha_compare::apply_alpha_dither(
                 alpha,
@@ -2778,9 +2776,9 @@ fn fog_noise_terminal_matches_noise_endpoint_and_generic_rgb_domain() {
                 other_mode.rgb_dither(),
                 0,
                 0,
-                crate::alpha_compare::AlphaCompareNoise(7),
+                crate::alpha_compare::AlphaCompareNoise(0),
             ),
-            expected,
+            alpha,
             "alpha endpoint mismatch alpha={alpha}"
         );
     }

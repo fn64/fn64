@@ -118,30 +118,23 @@ fn the_two_cycle_counts_disagree_by_design_and_the_reason_is_pinned() {
 fn the_noise_dither_threshold_is_an_endpoint_not_an_invention() {
     assert_eq!(
         NOISE_DITHER_THRESHOLD.dither(),
-        7,
-        "the maximum 3-bit threshold"
+        0,
+        "the minimum 3-bit additive offset"
     );
     for alpha in 0u8..=255 {
-        let floor = u16::from(alpha >> 3);
         let mut seen = std::collections::BTreeSet::new();
-        for threshold in 0u8..8 {
-            // Re-derived from `apply_alpha_dither`'s documented
-            // arithmetic, independently of the function itself.
-            let rounded = floor + u16::from((alpha & 7) > threshold);
-            seen.insert(rounded.min(31));
+        for offset in 0u8..8 {
+            seen.insert(alpha.saturating_add(offset));
         }
-        assert!(
-            seen.len() <= 2 && *seen.iter().next().unwrap() == floor.min(31),
-            "alpha {alpha}: the mode's output set must be {{floor, floor+1}}, got {seen:?}"
+        assert_eq!(
+            *seen.iter().next().unwrap(),
+            alpha,
+            "alpha {alpha}: floor endpoint must equal the undithered alpha"
         );
         assert!(
-            seen.iter().all(|&v| v.abs_diff(floor.min(31)) <= 1),
-            "alpha {alpha}: dither must never move the channel by more than one step"
+            seen.iter().all(|&v| v.abs_diff(alpha) <= 7),
+            "alpha {alpha}: dither must stay within +0..=+7"
         );
-
-        // And the function itself, at threshold 7, must equal the
-        // undithered floor re-expanded.
-        let five = (floor.min(31)) as u8;
         assert_eq!(
             apply_alpha_dither(
                 alpha,
@@ -151,8 +144,8 @@ fn the_noise_dither_threshold_is_an_endpoint_not_an_invention() {
                 0,
                 NOISE_DITHER_THRESHOLD
             ),
-            (five << 3) | (five >> 2),
-            "alpha {alpha} at the maximum threshold must be the undithered floor"
+            alpha,
+            "alpha {alpha} at offset 0 must be the undithered floor"
         );
     }
 }
@@ -652,31 +645,24 @@ fn the_alpha_dither_bayer_tile_matches_hardware_and_reference_at_every_cell() {
 #[test]
 fn the_alpha_dither_stage_perturbs_where_the_mode_says_it_should() {
     // `AlphaDither::Pattern` with `RgbDither::Disabled` substitutes `Bayer`
-    // (`BAYER[0][0] == 0`), bumping alpha 223 -> 231 while keeping RGB dither
-    // off so the output isolates the alpha-dither stage cleanly.
+    // (`BAYER[0][1] == 4`), adding +4 to alpha 223 -> 227 while keeping RGB
+    // dither off so the output isolates the alpha-dither stage cleanly.
     let magic = mode(0x0008_accf, 0x0050_4240);
     let stages = TexrectFragmentStages::try_new(magic, Color4::from_wire(0)).unwrap();
     assert_eq!(stages.alpha_dither, AlphaDither::Pattern);
 
-    // alpha 223: floor 27, low bits 7 > threshold 0 -> rounds to 28.
+    // alpha 223 + BAYER[0][1] (4) = 227 -> 5-bit 28 (vs undithered 223 -> 27).
     let dithered = apply_alpha_dither(
         223,
         stages.alpha_dither,
         stages.rgb_dither,
-        0,
+        1,
         0,
         NOISE_DITHER_THRESHOLD,
     );
-    assert_eq!(dithered, (28u8 << 3) | (28u8 >> 2), "231");
+    assert_eq!(dithered, 227);
     assert_ne!(dithered, 223, "the ordered tile must actually perturb here");
 
-    // **And it reaches the pixel loop**, not just the helper.
-    // Measured, not assumed: while this test went only through
-    // `apply_alpha_dither`, replacing the executor's call with an
-    // identity function left the whole suite green. The stage is
-    // observable here because `MagicSquare` at cell (0,0) has
-    // threshold 0, which bumps alpha 223 to 231 and moves the blended
-    // channel by a whole five-bit step.
     let blend_state =
         TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0)).mode_state(magic);
     let mut stored = 0x0001u16.to_be_bytes();
@@ -686,13 +672,11 @@ fn the_alpha_dither_stage_perturbs_where_the_mode_says_it_should() {
         [255, 255, 255, 223],
         blend_state,
         stages,
-        0,
+        1,
         0,
     )
     .unwrap();
-    // Hand-derived: dithered alpha 231 over a zero destination gives
-    // 255 * 231/255 = 231 -> 5-bit 28. Undithered would be 27.
-    let dithered_five = (255.0f32 * (231.0 / 255.0)).round() as u16 >> 3;
+    let dithered_five = (255.0f32 * (227.0 / 255.0)).round() as u16 >> 3;
     let undithered_five = (255.0f32 * (223.0 / 255.0)).round() as u16 >> 3;
     assert_eq!(
         (dithered_five, undithered_five),
@@ -705,7 +689,7 @@ fn the_alpha_dither_stage_perturbs_where_the_mode_says_it_should() {
         "the executor must have applied the ordered dither before blending"
     );
 
-    // And the captured Noise mode at the endpoint does not.
+    // And the captured Noise mode at offset 0 is the undithered floor.
     let noise =
         TexrectFragmentStages::try_new(mode(CAPTURED_HIGH, CAPTURED_LOW), Color4::from_wire(0))
             .unwrap();
@@ -718,7 +702,7 @@ fn the_alpha_dither_stage_perturbs_where_the_mode_says_it_should() {
             0,
             NOISE_DITHER_THRESHOLD
         ),
-        (27u8 << 3) | (27u8 >> 2),
-        "222 -- the endpoint, which is the undithered floor"
+        223,
+        "223 -- the endpoint, which is the undithered floor"
     );
 }

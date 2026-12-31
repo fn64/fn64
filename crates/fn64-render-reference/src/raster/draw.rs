@@ -304,7 +304,18 @@ impl Framebuffer {
                         noise,
                     },
                 );
-                let (rgba, coverage) = apply_coverage_alpha(rect.other_mode, rgba, Coverage::FULL);
+                let (mut rgba, coverage) =
+                    apply_coverage_alpha(rect.other_mode, rgba, Coverage::FULL);
+                if !rect.other_mode.alpha_coverage_select() {
+                    rgba[3] = apply_alpha_dither(
+                        rgba[3],
+                        rect.other_mode.alpha_dither(),
+                        rect.other_mode.rgb_dither(),
+                        x,
+                        y,
+                        noise,
+                    );
+                }
                 if coverage.count() == 0
                     || !alpha_compare_value(
                         rect.other_mode.alpha_compare(),
@@ -594,9 +605,20 @@ impl Framebuffer {
                         noise,
                     },
                 );
-                let (rgba, coverage) = apply_coverage_alpha(rect.other_mode, rgba, Coverage::FULL);
+                let (mut rgba, coverage) =
+                    apply_coverage_alpha(rect.other_mode, rgba, Coverage::FULL);
                 if coverage.count() == 0 {
                     continue;
+                }
+                if !rect.other_mode.alpha_coverage_select() {
+                    rgba[3] = apply_alpha_dither(
+                        rgba[3],
+                        rect.other_mode.alpha_dither(),
+                        rect.other_mode.rgb_dither(),
+                        x,
+                        y,
+                        noise,
+                    );
                 }
                 if !alpha_compare_value(
                     rect.other_mode.alpha_compare(),
@@ -679,14 +701,9 @@ impl Framebuffer {
         }
         let idx = pix * 4;
         let mut rgba = fragment.rgba;
-        rgba[3] = apply_alpha_dither(
-            rgba[3],
-            other_mode.alpha_dither(),
-            other_mode.rgb_dither(),
-            x,
-            y,
-            fragment.noise,
-        );
+        if !other_mode.alpha_coverage_select() {
+            rgba[3] = quantize_dithered_alpha_for_blender(rgba[3], other_mode.alpha_dither());
+        }
         let out = blend_fragment(
             rgba,
             memory,
@@ -770,14 +787,9 @@ impl Framebuffer {
             }
             let idx = pix * 4;
             let mut rgba = fragment.rgba;
-            rgba[3] = apply_alpha_dither(
-                rgba[3],
-                other_mode.alpha_dither(),
-                other_mode.rgb_dither(),
-                x,
-                y,
-                fragment.noise,
-            );
+            if !other_mode.alpha_coverage_select() {
+                rgba[3] = quantize_dithered_alpha_for_blender(rgba[3], other_mode.alpha_dither());
+            }
             let out = blend_fragment(
                 rgba,
                 memory,
@@ -1122,9 +1134,20 @@ impl Framebuffer {
                 noise,
             },
         );
-        let (rgba, coverage) = apply_coverage_alpha(pipeline.other_mode, rgba, fragment.coverage);
+        let (mut rgba, coverage) =
+            apply_coverage_alpha(pipeline.other_mode, rgba, fragment.coverage);
         if coverage.count() == 0 {
             return false;
+        }
+        if !pipeline.other_mode.alpha_coverage_select() {
+            rgba[3] = apply_alpha_dither(
+                rgba[3],
+                pipeline.other_mode.alpha_dither(),
+                pipeline.other_mode.rgb_dither(),
+                x,
+                y,
+                noise,
+            );
         }
         if !alpha_compare_value(
             pipeline.other_mode.alpha_compare(),

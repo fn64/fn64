@@ -14,7 +14,7 @@
 
 use super::texrect::{RdpScissorRect, TexrectAxis};
 #[cfg(test)]
-use crate::alpha_compare::apply_alpha_dither;
+use crate::alpha_compare::{apply_alpha_dither, quantize_dithered_alpha_for_blender};
 use crate::alpha_compare::{alpha_compare_value, AlphaCompareNoise};
 #[cfg(test)]
 use crate::blend::{blend_fragment, BlendedFragment};

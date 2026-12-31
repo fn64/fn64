@@ -7759,3 +7759,139 @@ fn cross_backend_differential_texrect_lod_fraction() {
         );
     }
 }
+
+#[test]
+fn cross_backend_differential_alpha_compare_threshold_with_ordered_alpha_dither() {
+    use fn64_render::RenderConfig;
+
+    const W: u32 = 4;
+    const H: u32 = 4;
+    const CBUF: u32 = TARGET_ADDRESS;
+    const TEX: u32 = 0x0400;
+    const TARGET_BYTES: usize = (W * H * 2) as usize;
+    const BG: u16 = 0x003f; // opaque blue
+    const FG: u16 = 0xff8f; // yellow (RGB555 = 31,30,7; A=1 in FB)
+    const MAGIC_SQUARE: [[u8; 4]; 4] = [[0, 6, 1, 7], [4, 2, 5, 3], [3, 5, 2, 4], [7, 1, 6, 0]];
+    const BAYER: [[u8; 4]; 4] = [[0, 4, 1, 5], [4, 0, 5, 1], [3, 7, 2, 6], [7, 3, 6, 2]];
+
+    // 1x1 RGBA32 texture: RGB = (248, 240, 56) (packs to 0xff0f with cov=1), configurable alpha.
+    let run_case = |name: &str,
+                    tex_alpha: u8,
+                    threshold: u8,
+                    rgb_dither_bits: u32,
+                    alpha_dither_bits: u32,
+                    alpha_cvg_sel: bool|
+     -> [[bool; 4]; 4] {
+        let tex_bytes = [248u8, 240, 56, tex_alpha];
+        let mut words = Vec::new();
+        words.extend([(0x2du32 << 24), ((W * 4) << 12) | (H * 4)]);
+        words.extend([0x2f30_0000, 0]);
+        words.extend([(0x3fu32 << 24) | (2 << 19) | (W - 1), CBUF]);
+        words.extend([0x37u32 << 24, (u32::from(BG) << 16) | u32::from(BG)]);
+        words.extend([(0x36u32 << 24) | (((W - 1) * 4) << 12) | ((H - 1) * 4), 0]);
+        // Load 1x1 RGBA32 texture into TMEM word 0 via tile 0.
+        words.extend([(0x3du32 << 24) | (3 << 19), TEX]);
+        words.extend([(0x35u32 << 24) | (3 << 19) | (1 << 9), 0]);
+        words.extend([0x26u32 << 24, 0]);
+        words.extend([(0x34u32 << 24), 0]);
+        words.extend([(0x32u32 << 24), 0]);
+        words.extend([0x39u32 << 24, u32::from(threshold)]);
+        // 1-cycle: Color = Tex0, Alpha = Tex0Alpha.
+        words.extend([0x3cff_ffff, 0xfffc_f279]);
+        // 1-cycle, BI_LERP_0|BI_LERP_1, requested rgb/alpha dither, ALPHA_COMPARE_EN.
+        let high = (1 << 11) | (1 << 10) | (rgb_dither_bits << 6) | (alpha_dither_bits << 4);
+        let low = 1u32 | if alpha_cvg_sel { 1 << 13 } else { 0 };
+        words.extend([(0x2fu32 << 24) | high, low]);
+        // 4x4 texrect with dsdx=0, dtdy=0 so every pixel samples the 1x1 texel.
+        words.extend([(0x24u32 << 24) | ((W * 4) << 12) | (H * 4), 0, 0, 0]);
+
+        let mut ref_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        for (i, &w) in words.iter().enumerate() {
+            let off = COMMAND_START as usize + i * 4;
+            ref_rdram[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+        }
+        for (i, &b) in tex_bytes.iter().enumerate() {
+            ref_rdram[(TEX as usize + i) ^ 3] = b;
+        }
+        let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+        ref_backend
+            .create(&RenderConfig {
+                width: W,
+                height: H,
+                tv_type: fn64_runtime::TvType::default(),
+            })
+            .unwrap();
+        let end = COMMAND_START + (words.len() * 4) as u32;
+        ref_backend
+            .process_rdp_commands(&mut ref_rdram, COMMAND_START, end, CBUF, true)
+            .unwrap_or_else(|e| panic!("[{name}] reference failed: {e}"));
+        let expected: Vec<u8> = (0..TARGET_BYTES)
+            .map(|i| ref_rdram[(CBUF as usize + i) ^ 3])
+            .collect();
+
+        let actual = run_raw_dpc_wgpu(W, H, CBUF, TARGET_BYTES, &words, &[(TEX, &tex_bytes)]);
+        assert_eq!(
+            actual, expected,
+            "[{name}] fn64-render-wgpu diverged from fn64-render-reference"
+        );
+
+        let mut mask = [[false; 4]; 4];
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let idx = (y * 4 + x) * 2;
+                let px = u16::from_be_bytes([actual[idx], actual[idx + 1]]);
+                assert!(px == BG || px == FG, "[{name}] unexpected pixel {px:#06x} at ({x},{y})");
+                mask[y][x] = px == FG;
+            }
+        }
+        mask
+    };
+
+    // MagicSquare + Pattern (RGB=0, Alpha=0): alpha=0 against thresholds 1..=8.
+    for threshold in 1u8..=8 {
+        let mask = run_case(
+            &format!("magic_pattern_a0_th{threshold}"),
+            0,
+            threshold,
+            0,
+            0,
+            false,
+        );
+        for y in 0..4 {
+            for x in 0..4 {
+                assert_eq!(
+                    mask[y][x],
+                    MAGIC_SQUARE[y][x] >= threshold,
+                    "magic pattern a=0 th={threshold} at ({x},{y})"
+                );
+            }
+        }
+    }
+
+    // Saturating boundary: alpha=254 against threshold=255 with MagicSquare Pattern.
+    let mask_254 = run_case("magic_pattern_a254_th255", 254, 255, 0, 0, false);
+    for y in 0..4 {
+        for x in 0..4 {
+            assert_eq!(
+                mask_254[y][x],
+                254u8.saturating_add(MAGIC_SQUARE[y][x]) >= 255,
+                "magic pattern a=254 th=255 at ({x},{y})"
+            );
+        }
+    }
+
+    // RGB=Disabled(3) + Alpha=Pattern(0) substitutes Bayer; InversePattern(1) uses 7 - Bayer.
+    let mask_bayer = run_case("bayer_pattern_a0_th4", 0, 4, 3, 0, false);
+    let mask_inv = run_case("bayer_inv_pattern_a0_th4", 0, 4, 3, 1, false);
+    for y in 0..4 {
+        for x in 0..4 {
+            assert_eq!(mask_bayer[y][x], BAYER[y][x] >= 4, "bayer at ({x},{y})");
+            assert_eq!(mask_inv[y][x], (7 - BAYER[y][x]) >= 4, "inv bayer at ({x},{y})");
+        }
+    }
+
+    // ALPHA_CVG_SEL bypasses alpha dither: full coverage alpha (255) passes threshold 255
+    // everywhere even when texel alpha=0 and MagicSquare[0][0]=0.
+    let mask_cvg = run_case("alpha_cvg_sel_bypasses_dither", 0, 255, 0, 0, true);
+    assert_eq!(mask_cvg, [[true; 4]; 4]);
+}

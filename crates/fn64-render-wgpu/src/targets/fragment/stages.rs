@@ -32,7 +32,8 @@ use super::*;
 /// threshold is a screen-registered function this crate's two ports
 /// disagree about, so no endpoint argument applies -- picking one would be
 /// picking a side.
-pub(in crate::targets) const NOISE_DITHER_THRESHOLD: AlphaCompareNoise = AlphaCompareNoise(7);
+/// The floor endpoint for `AlphaDither::Noise` (`alpha.saturating_add(0) == alpha`).
+pub(in crate::targets) const NOISE_DITHER_THRESHOLD: AlphaCompareNoise = AlphaCompareNoise(0);
 
 /// Which stage a noise/ordered-dither refusal came from, so the error names
 /// the mode that could not be evaluated rather than "dither" in general.
@@ -529,7 +530,7 @@ pub(in crate::targets) fn blend_and_write_pixel_with_coverage_outcome(
             commit_depth: true,
         });
     }
-    let (combined, pixel_coverage) = apply_coverage_alpha(
+    let (mut combined, pixel_coverage) = apply_coverage_alpha(
         stages.coverage_times_alpha,
         stages.alpha_coverage_select,
         combined,
@@ -541,6 +542,16 @@ pub(in crate::targets) fn blend_and_write_pixel_with_coverage_outcome(
             wrote_color: false,
             commit_depth: false,
         });
+    }
+    if !stages.alpha_coverage_select {
+        combined[3] = apply_alpha_dither(
+            combined[3],
+            stages.alpha_dither,
+            stages.rgb_dither,
+            column as i32,
+            row as i32,
+            NOISE_DITHER_THRESHOLD,
+        );
     }
     let visible_memory_coverage = match format {
         ColorTargetFormat::Index8 => memory_coverage,
@@ -584,14 +595,10 @@ pub(in crate::targets) fn blend_and_write_pixel_with_coverage_outcome(
             ClearOnCoverageSource::Constant(rgb) => [rgb[0], rgb[1], rgb[2], 255],
             ClearOnCoverageSource::TwoCycleCycle0Output => {
                 let mut combined = combined;
-                combined[3] = apply_alpha_dither(
-                    combined[3],
-                    stages.alpha_dither,
-                    stages.rgb_dither,
-                    column as i32,
-                    row as i32,
-                    NOISE_DITHER_THRESHOLD,
-                );
+                if !stages.alpha_coverage_select {
+                    combined[3] =
+                        quantize_dithered_alpha_for_blender(combined[3], stages.alpha_dither);
+                }
                 let c0_state = crate::blend::cycle0_handoff_state(state);
                 let read_memory = || {
                     Ok::<_, TexrectExecutionError>(blender_sample(
@@ -607,14 +614,9 @@ pub(in crate::targets) fn blend_and_write_pixel_with_coverage_outcome(
         }
     } else {
         let mut combined = combined;
-        combined[3] = apply_alpha_dither(
-            combined[3],
-            stages.alpha_dither,
-            stages.rgb_dither,
-            column as i32,
-            row as i32,
-            NOISE_DITHER_THRESHOLD,
-        );
+        if !stages.alpha_coverage_select {
+            combined[3] = quantize_dithered_alpha_for_blender(combined[3], stages.alpha_dither);
+        }
         let read_memory = || {
             Ok::<_, TexrectExecutionError>(blender_sample(
                 format,
@@ -729,20 +731,26 @@ impl PreparedAlphaDither {
     #[inline(always)]
     const fn apply(self, alpha: u8, column: u32, row: u32) -> u8 {
         match self {
-            Self::Disabled => alpha,
-            Self::NoiseFloor => (alpha & 0xf8) | (alpha >> 5),
+            Self::Disabled | Self::NoiseFloor => alpha,
             Self::Pattern(pattern) => {
-                let threshold =
+                let offset =
                     crate::rgb_dither::ordered_tile_value(pattern, column as i32, row as i32);
-                let rounded = (alpha >> 3) + ((alpha & 7) > threshold) as u8;
-                let five = if rounded > 31 { 31 } else { rounded };
-                (five << 3) | (five >> 2)
+                alpha.saturating_add(offset)
             }
             Self::InversePattern(pattern) => {
-                let threshold =
+                let offset =
                     7 - crate::rgb_dither::ordered_tile_value(pattern, column as i32, row as i32);
-                let rounded = (alpha >> 3) + ((alpha & 7) > threshold) as u8;
-                let five = if rounded > 31 { 31 } else { rounded };
+                alpha.saturating_add(offset)
+            }
+        }
+    }
+
+    #[inline(always)]
+    const fn quantize_for_blend(self, dithered_alpha: u8) -> u8 {
+        match self {
+            Self::Disabled => dithered_alpha,
+            Self::NoiseFloor | Self::Pattern(_) | Self::InversePattern(_) => {
+                let five = dithered_alpha >> 3;
                 (five << 3) | (five >> 2)
             }
         }
@@ -888,6 +896,7 @@ enum FastRgba16ExactPath {
         coverage_dest: crate::state::CoverageDestination,
         alpha_cvg_sel: bool,
         threshold: Option<u8>,
+        alpha_dither: PreparedAlphaDither,
         rgb_dither: PreparedRgbDither,
     },
     AlphaBlend {
@@ -999,6 +1008,7 @@ impl PreparedFragmentTerminal {
                     coverage_dest: stages.coverage_mode.coverage_destination,
                     alpha_cvg_sel: stages.alpha_coverage_select,
                     threshold,
+                    alpha_dither,
                     rgb_dither,
                 }
             }
@@ -1244,6 +1254,7 @@ impl PreparedFragmentTerminal {
             coverage_dest,
             alpha_cvg_sel,
             threshold,
+            alpha_dither,
             rgb_dither,
         } = self.fast_rgba16
         else {
@@ -1254,13 +1265,21 @@ impl PreparedFragmentTerminal {
             return true;
         }
         if let Some(t) = threshold {
-            let cmp_alpha = if alpha_cvg_sel {
-                pixel_coverage.alpha()
-            } else {
-                combined[3]
-            };
-            if cmp_alpha < t {
+            if alpha_cvg_sel {
+                if pixel_coverage.alpha() < t {
+                    return true;
+                }
+            } else if matches!(
+                alpha_dither,
+                PreparedAlphaDither::Disabled | PreparedAlphaDither::NoiseFloor
+            ) {
+                if combined[3] < t {
+                    return true;
+                }
+            } else if combined[3].saturating_add(7) < t {
                 return true;
+            } else if combined[3] < t {
+                return false;
             }
         }
         let destination = match coverage_dest {
@@ -1403,6 +1422,7 @@ impl PreparedFragmentTerminal {
                 coverage_dest,
                 alpha_cvg_sel,
                 threshold,
+                alpha_dither,
                 rgb_dither,
             } => {
                 let p = pixel_coverage.count();
@@ -1429,7 +1449,7 @@ impl PreparedFragmentTerminal {
                     let cmp_alpha = if alpha_cvg_sel {
                         pixel_coverage.alpha()
                     } else {
-                        combined[3]
+                        alpha_dither.apply(combined[3], column, row)
                     };
                     if cmp_alpha < t {
                         return Ok(FragmentWriteOutcome {
@@ -1493,13 +1513,13 @@ impl PreparedFragmentTerminal {
                         (memory_coverage.stored() >> 2) & 1
                     );
                 }
-                let alpha = if alpha_cvg_sel {
+                let a_u8 = if alpha_cvg_sel {
                     pixel_coverage.alpha()
                 } else {
-                    combined[3]
+                    alpha_dither.apply(combined[3], column, row)
                 };
                 if let Some(t) = threshold {
-                    if alpha < t {
+                    if a_u8 < t {
                         return Ok(FragmentWriteOutcome {
                             destination: memory_coverage,
                             wrote_color: false,
@@ -1548,7 +1568,11 @@ impl PreparedFragmentTerminal {
                         commit_depth: true,
                     });
                 }
-                let a_u8 = alpha_dither.apply(alpha, column, row);
+                let a_u8 = if alpha_cvg_sel {
+                    a_u8
+                } else {
+                    alpha_dither.quantize_for_blend(a_u8)
+                };
                 if a_u8 == 255 {
                     let (r, g, b) =
                         rgb_dither.apply_rgb(combined[0], combined[1], combined[2], column, row);
@@ -1597,7 +1621,7 @@ impl PreparedFragmentTerminal {
                 let alpha = if alpha_cvg_sel {
                     pixel_coverage.alpha()
                 } else {
-                    combined[3]
+                    alpha_dither.apply(combined[3], column, row)
                 };
                 if let Some(t) = threshold {
                     if alpha < t {
@@ -1622,11 +1646,10 @@ impl PreparedFragmentTerminal {
                     | crate::state::CoverageDestination::Save => Coverage::FULL,
                 };
                 let cov_bit = (destination.stored() >> 2) & 1;
-                let src_alpha = if matches!(fog_alpha_input, crate::blend::BlendAlphaInput::Combined)
-                {
-                    alpha_dither.apply(alpha, column, row)
-                } else {
+                let src_alpha = if alpha_cvg_sel {
                     alpha
+                } else {
+                    alpha_dither.quantize_for_blend(alpha)
                 };
                 let a_val = crate::blend::blend_a_fast(
                     fog_alpha_input,
@@ -1679,13 +1702,13 @@ impl PreparedFragmentTerminal {
                         commit_depth: false,
                     });
                 }
-                let alpha = if alpha_cvg_sel {
+                let a_u8 = if alpha_cvg_sel {
                     pixel_coverage.alpha()
                 } else {
-                    combined[3]
+                    alpha_dither.apply(combined[3], column, row)
                 };
                 if let Some(t) = threshold {
-                    if alpha < t {
+                    if a_u8 < t {
                         return Ok(FragmentWriteOutcome {
                             destination: memory_coverage,
                             wrote_color: false,
@@ -1721,7 +1744,11 @@ impl PreparedFragmentTerminal {
                         commit_depth: true,
                     });
                 }
-                let a_u8 = alpha_dither.apply(alpha, column, row);
+                let a_u8 = if alpha_cvg_sel {
+                    a_u8
+                } else {
+                    alpha_dither.quantize_for_blend(a_u8)
+                };
                 if blend_enabled && a_u8 == 0 {
                     dest[1] = (dest[1] & !1) | cov_bit;
                     return Ok(FragmentWriteOutcome {
@@ -1824,6 +1851,8 @@ impl PreparedFragmentTerminal {
         }
         if self.alpha_coverage_select {
             combined[3] = pixel_coverage.alpha();
+        } else {
+            combined[3] = self.alpha_dither.apply(combined[3], column, row);
         }
 
         #[cfg(debug_assertions)]
@@ -1877,7 +1906,9 @@ impl PreparedFragmentTerminal {
                 ClearOnCoverageSource::Combined => [combined[0], combined[1], combined[2], 255],
                 ClearOnCoverageSource::Constant(rgb) => [rgb[0], rgb[1], rgb[2], 255],
                 ClearOnCoverageSource::TwoCycleCycle0Output => {
-                    combined[3] = self.alpha_dither.apply(combined[3], column, row);
+                    if !self.alpha_coverage_select {
+                        combined[3] = self.alpha_dither.quantize_for_blend(combined[3]);
+                    }
                     let read_memory = || {
                         Ok::<_, TexrectExecutionError>(blender_sample(
                             self.format,
@@ -1895,7 +1926,9 @@ impl PreparedFragmentTerminal {
                 }
             }
         } else {
-            combined[3] = self.alpha_dither.apply(combined[3], column, row);
+            if !self.alpha_coverage_select {
+                combined[3] = self.alpha_dither.quantize_for_blend(combined[3]);
+            }
             let read_memory = || {
                 Ok::<_, TexrectExecutionError>(blender_sample(
                     self.format,

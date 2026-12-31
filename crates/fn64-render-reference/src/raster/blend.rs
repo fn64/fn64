@@ -70,10 +70,12 @@ pub(super) fn apply_rgb_dither(
     rgba
 }
 
-/// Reduce post-combiner pixel alpha to the blender's five-bit input. Public
+/// Add the hardware three-bit alpha dither offset to post-combiner alpha,
+/// clamped to `[0, 255]`, before alpha compare and blending (paraLLEl-RDP
+/// [MIT] `shaders/dither.h` and `shaders/combiner.h:222-284`). Public
 /// `gDPSetAlphaDither` defines PATTERN as the selected RGB matrix, with Bayer
 /// substituted when RGB dither is disabled and magic square substituted when
-/// RGB noise is selected. NOTPATTERN reverses the three-bit threshold.
+/// RGB noise is selected. NOTPATTERN reverses the three-bit offset (`7 - d`).
 pub(super) fn apply_alpha_dither(
     alpha: u8,
     alpha_mode: AlphaDither,
@@ -82,7 +84,7 @@ pub(super) fn apply_alpha_dither(
     y: i32,
     noise: NoiseSample,
 ) -> u8 {
-    let threshold = match alpha_mode {
+    let offset = match alpha_mode {
         AlphaDither::Disabled => return alpha,
         AlphaDither::Noise => noise.dither(),
         AlphaDither::Pattern | AlphaDither::InversePattern => {
@@ -91,17 +93,28 @@ pub(super) fn apply_alpha_dither(
                 RgbDither::Noise => RgbDither::MagicSquare,
                 RgbDither::Disabled => RgbDither::Bayer,
             };
-            let threshold = ordered_rgb_dither_threshold(pattern, x, y);
+            let value = ordered_rgb_dither_threshold(pattern, x, y);
             if alpha_mode == AlphaDither::InversePattern {
-                7 - threshold
+                7 - value
             } else {
-                threshold
+                value
             }
         }
     };
-    let rounded = u16::from(alpha >> 3) + u16::from((alpha & 7) > threshold);
-    let five = rounded.min(31) as u8;
-    (five << 3) | (five >> 2)
+    alpha.saturating_add(offset)
+}
+
+/// Reduce dithered post-combiner alpha to the blender's five-bit `A` input
+/// (`paraLLEl-RDP` [MIT] `shaders/blender.h:109`: `a0 >>= 3`). When alpha
+/// dither is disabled, the full 8-bit combiner alpha passes through unchanged.
+pub(super) const fn quantize_dithered_alpha_for_blender(alpha: u8, mode: AlphaDither) -> u8 {
+    match mode {
+        AlphaDither::Disabled => alpha,
+        AlphaDither::Pattern | AlphaDither::InversePattern | AlphaDither::Noise => {
+            let five = alpha >> 3;
+            (five << 3) | (five >> 2)
+        }
+    }
 }
 
 pub(super) fn alpha_compare_value(

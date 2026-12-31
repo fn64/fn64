@@ -16,6 +16,7 @@ use crate::depth::EncodedDepth;
 
 #[test]
 fn alpha_pattern_uses_rgb_pattern_fallback_and_inverse_before_blending() {
+    // MAGIC_SQUARE[0][0] = 0, inverse = 7.
     assert_eq!(
         apply_alpha_dither(
             93,
@@ -25,7 +26,7 @@ fn alpha_pattern_uses_rgb_pattern_fallback_and_inverse_before_blending() {
             0,
             NoiseSample::ZERO,
         ),
-        99
+        93
     );
     assert_eq!(
         apply_alpha_dither(
@@ -36,20 +37,22 @@ fn alpha_pattern_uses_rgb_pattern_fallback_and_inverse_before_blending() {
             0,
             NoiseSample::ZERO,
         ),
-        90
+        100
     );
+    // Disabled RGB dither substitutes Bayer: BAYER[0][1] = 4.
     assert_eq!(
         apply_alpha_dither(
             93,
             AlphaDither::Pattern,
             RgbDither::Disabled,
-            0,
+            1,
             0,
             NoiseSample::ZERO,
         ),
-        99,
+        97,
         "disabled RGB dither must route the standard Bayer alpha pattern"
     );
+    // RGB noise substitutes MagicSquare: MAGIC_SQUARE[0][3] = 7.
     assert_eq!(
         apply_alpha_dither(
             93,
@@ -59,8 +62,20 @@ fn alpha_pattern_uses_rgb_pattern_fallback_and_inverse_before_blending() {
             0,
             NoiseSample::ZERO,
         ),
-        90,
+        100,
         "RGB noise must route the magic-square alpha fallback"
+    );
+    // Saturates at 255.
+    assert_eq!(
+        apply_alpha_dither(
+            254,
+            AlphaDither::Pattern,
+            RgbDither::MagicSquare,
+            1,
+            0,
+            NoiseSample::ZERO,
+        ),
+        255
     );
 }
 
@@ -73,7 +88,7 @@ fn noise_selectors_share_one_fragment_sample_at_their_documented_widths() {
     );
     assert_eq!(
         apply_alpha_dither(6, AlphaDither::Noise, RgbDither::Disabled, 99, 99, noise),
-        8
+        11
     );
     assert!(alpha_compare_value(AlphaCompare::Dither, 6, 0, noise));
     assert!(!alpha_compare_value(AlphaCompare::Dither, 4, 0, noise));

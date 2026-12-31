@@ -361,9 +361,9 @@ const FOG_ALPHA_DITHER_MAGIC_SQUARE: array<u32, 16> = array<u32, 16>(
 
 fn fog_alpha_dither(alpha: f32, x: u32, y: u32) -> f32 {
     let alpha_byte = u32(round(clamp(alpha, 0.0, 1.0) * 255.0));
-    let threshold = FOG_ALPHA_DITHER_MAGIC_SQUARE[((y & 3u) << 2u) | (x & 3u)];
-    let rounded = min(31u, (alpha_byte >> 3u) + select(0u, 1u, (alpha_byte & 7u) > threshold));
-    let expanded = (rounded << 3u) | (rounded >> 2u);
+    let offset = FOG_ALPHA_DITHER_MAGIC_SQUARE[((y & 3u) << 2u) | (x & 3u)];
+    let five = min(255u, alpha_byte + offset) >> 3u;
+    let expanded = (five << 3u) | (five >> 2u);
     return f32(expanded) / 255.0;
 }
 

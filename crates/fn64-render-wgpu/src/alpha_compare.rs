@@ -218,21 +218,18 @@ pub(crate) const fn alpha_dither_pattern_threshold_for_tests(
     ordered_dither_threshold(mode, x, y)
 }
 
-/// Pre-blend alpha dither: reduce post-combiner pixel alpha to the
-/// blender's five-bit input. Literal port of `apply_alpha_dither`
-/// (`blend.rs:75-103`). Distinct from alpha *compare* dither above (same
-/// noise byte, different consumer) -- do not conflate the two.
+/// Pre-compare/pre-blend alpha dither: add the hardware three-bit dither
+/// offset to post-combiner pixel alpha, clamping at `255` (paraLLEl-RDP [MIT]
+/// `shaders/dither.h` and `shaders/combiner.h:222-284`, mirrored verbatim in
+/// `fn64-render-reference/src/raster/blend.rs`). Distinct from alpha *compare*
+/// dither above (same noise byte, different consumer) -- do not conflate the
+/// two.
 ///
 /// Public `gDPSetAlphaDither` defines `PATTERN` as the currently-selected
 /// RGB dither matrix, with `Bayer` substituted when RGB dither is
 /// `Disabled` and `MagicSquare` substituted when RGB dither is `Noise`.
-/// `InversePattern` (`NOTPATTERN`) reverses the three-bit threshold
-/// (`7 - threshold`).
-///
-/// Rounding: `rounded = (alpha>>3) + (1 if (alpha&7)>threshold else 0)`,
-/// clamped to 31, then expanded back to eight bits via
-/// `(five<<3)|(five>>2)` -- the standard N64 5-to-8-bit channel expansion
-/// (replicate the top two bits into the low two bits of the result).
+/// `InversePattern` (`NOTPATTERN`) reverses the three-bit offset
+/// (`7 - value`).
 pub const fn apply_alpha_dither(
     alpha: u8,
     alpha_mode: AlphaDitherMode,
@@ -241,7 +238,7 @@ pub const fn apply_alpha_dither(
     y: i32,
     noise: AlphaCompareNoise,
 ) -> u8 {
-    let threshold = match alpha_mode {
+    let offset = match alpha_mode {
         AlphaDitherMode::Disabled => return alpha,
         AlphaDitherMode::Noise => noise.dither(),
         AlphaDitherMode::Pattern | AlphaDitherMode::InversePattern => {
@@ -250,17 +247,29 @@ pub const fn apply_alpha_dither(
                 RgbDitherMode::Noise => RgbDitherMode::MagicSquare,
                 RgbDitherMode::Disabled => RgbDitherMode::Bayer,
             };
-            let threshold = ordered_dither_threshold(pattern, x, y);
+            let value = ordered_dither_threshold(pattern, x, y);
             if matches!(alpha_mode, AlphaDitherMode::InversePattern) {
-                7 - threshold
+                7 - value
             } else {
-                threshold
+                value
             }
         }
     };
-    let rounded = (alpha >> 3) as u16 + ((alpha & 7) > threshold) as u16;
-    let five = if rounded > 31 { 31 } else { rounded as u8 };
-    (five << 3) | (five >> 2)
+    alpha.saturating_add(offset)
+}
+
+/// Reduce dithered post-combiner alpha to the blender's five-bit `A` input
+/// (`paraLLEl-RDP` [MIT] `shaders/blender.h:109`: `a0 >>= 3`), mirrored
+/// verbatim in `fn64-render-reference/src/raster/blend.rs`. When alpha dither
+/// is disabled, the full 8-bit combiner alpha passes through unchanged.
+pub const fn quantize_dithered_alpha_for_blender(alpha: u8, mode: AlphaDitherMode) -> u8 {
+    match mode {
+        AlphaDitherMode::Disabled => alpha,
+        AlphaDitherMode::Pattern | AlphaDitherMode::InversePattern | AlphaDitherMode::Noise => {
+            let five = alpha >> 3;
+            (five << 3) | (five >> 2)
+        }
+    }
 }
 
 // Task 4.4 (single-source WGSL bodies): `alpha_compare.wgsl`'s and
@@ -603,12 +612,15 @@ mod tests {
         // noise byte 0b0000_1101 -> dither() = 0b101 = 5.
         let n = noise(0b0000_1101);
         assert_eq!(n.dither(), 5);
-        // alpha low bits (alpha & 7) = 6 > threshold 5 -> rounds up one step.
-        let alpha = 0b1111_0110u8; // high=0b11110=30, low=6
-        let result =
-            apply_alpha_dither(alpha, AlphaDitherMode::Noise, RgbDitherMode::Noise, 0, 0, n);
-        let expected_five = 31u8;
-        assert_eq!(result, (expected_five << 3) | (expected_five >> 2));
+        assert_eq!(
+            apply_alpha_dither(200, AlphaDitherMode::Noise, RgbDitherMode::Noise, 0, 0, n),
+            205
+        );
+        // Saturates at 255.
+        assert_eq!(
+            apply_alpha_dither(252, AlphaDitherMode::Noise, RgbDitherMode::Noise, 0, 0, n),
+            255
+        );
     }
 
     #[test]
@@ -617,18 +629,15 @@ mod tests {
         for x in 0..4 {
             for y in 0..4 {
                 let via_pattern = apply_alpha_dither(
-                    0b1111_0111, // low bits = 7, always exceeds any 0..=7 threshold except 7
+                    100,
                     AlphaDitherMode::Pattern,
                     RgbDitherMode::Disabled,
                     x,
                     y,
                     noise(0),
                 );
-                let bayer_threshold = ordered_dither_threshold(RgbDitherMode::Bayer, x, y);
-                let expected_bump = (7 > bayer_threshold) as u16;
-                let expected_five = (0b11110u16 + expected_bump).min(31) as u8;
-                let expected = (expected_five << 3) | (expected_five >> 2);
-                assert_eq!(via_pattern, expected, "x={x} y={y}");
+                let bayer_offset = ordered_dither_threshold(RgbDitherMode::Bayer, x, y);
+                assert_eq!(via_pattern, 100u8.saturating_add(bayer_offset), "x={x} y={y}");
             }
         }
     }
@@ -638,18 +647,15 @@ mod tests {
         for x in 0..4 {
             for y in 0..4 {
                 let via_pattern = apply_alpha_dither(
-                    0b1111_0111,
+                    100,
                     AlphaDitherMode::Pattern,
                     RgbDitherMode::Noise,
                     x,
                     y,
                     noise(0),
                 );
-                let magic_threshold = ordered_dither_threshold(RgbDitherMode::MagicSquare, x, y);
-                let expected_bump = (7 > magic_threshold) as u16;
-                let expected_five = (0b11110u16 + expected_bump).min(31) as u8;
-                let expected = (expected_five << 3) | (expected_five >> 2);
-                assert_eq!(via_pattern, expected, "x={x} y={y}");
+                let magic_offset = ordered_dither_threshold(RgbDitherMode::MagicSquare, x, y);
+                assert_eq!(via_pattern, 100u8.saturating_add(magic_offset), "x={x} y={y}");
             }
         }
     }
@@ -663,18 +669,19 @@ mod tests {
             for x in 0..4 {
                 for y in 0..4 {
                     let via_pattern = apply_alpha_dither(
-                        0b1111_0111,
+                        100,
                         AlphaDitherMode::Pattern,
                         rgb_mode,
                         x,
                         y,
                         noise(0),
                     );
-                    let threshold = ordered_dither_threshold(matrix_mode, x, y);
-                    let expected_bump = (7 > threshold) as u16;
-                    let expected_five = (0b11110u16 + expected_bump).min(31) as u8;
-                    let expected = (expected_five << 3) | (expected_five >> 2);
-                    assert_eq!(via_pattern, expected, "rgb_mode={rgb_mode:?} x={x} y={y}");
+                    let offset = ordered_dither_threshold(matrix_mode, x, y);
+                    assert_eq!(
+                        via_pattern,
+                        100u8.saturating_add(offset),
+                        "rgb_mode={rgb_mode:?} x={x} y={y}"
+                    );
                 }
             }
         }
@@ -684,11 +691,9 @@ mod tests {
     fn alpha_dither_inverse_pattern_reverses_threshold() {
         for x in 0..4 {
             for y in 0..4 {
-                let base_threshold = ordered_dither_threshold(RgbDitherMode::Bayer, x, y);
-                let inverse_threshold = 7 - base_threshold;
-                let alpha = 0b0000_0100u8; // low bits = 4
-                let pattern_bump = (4u8 > base_threshold) as u16;
-                let inverse_bump = (4u8 > inverse_threshold) as u16;
+                let base_offset = ordered_dither_threshold(RgbDitherMode::Bayer, x, y);
+                let inverse_offset = 7 - base_offset;
+                let alpha = 4u8;
                 let pattern = apply_alpha_dither(
                     alpha,
                     AlphaDitherMode::Pattern,
@@ -705,37 +710,20 @@ mod tests {
                     y,
                     noise(0),
                 );
-                let pattern_five = pattern_bump.min(31) as u8;
-                let inverse_five = inverse_bump.min(31) as u8;
-                assert_eq!(pattern, (pattern_five << 3) | (pattern_five >> 2));
-                assert_eq!(inverse, (inverse_five << 3) | (inverse_five >> 2));
-                if base_threshold != inverse_threshold {
-                    // Different thresholds generally produce different bump
-                    // decisions for at least some alpha low-bits value; this
-                    // specific alpha=4 case need not always differ (both
-                    // could round the same way), so this test only asserts
-                    // both are internally consistent with their own
-                    // threshold, checked above.
-                }
+                assert_eq!(pattern, alpha + base_offset);
+                assert_eq!(inverse, alpha + inverse_offset);
+                assert_eq!(u16::from(pattern) + u16::from(inverse), 2 * u16::from(alpha) + 7);
             }
         }
     }
 
     #[test]
-    fn alpha_dither_5_bit_quantize_expand_matches_standard_replication_exhaustively() {
-        // Exhaustive over the function under test (not a re-derivation):
-        // every alpha 0..=255 through Pattern/Bayer at every one of the 16
-        // matrix cells must equal the documented (v<<3)|(v>>2) expansion of
-        // its own rounded 5-bit value, and every produced 8-bit result must
-        // be a valid replicated-top-bits expansion (low 3 bits equal the
-        // high 3 bits of the whole byte).
+    fn alpha_dither_additive_saturation_matches_hardware_exhaustively() {
         for alpha in 0u16..=255 {
             for x in 0..4 {
                 for y in 0..4 {
-                    let threshold = ordered_dither_threshold(RgbDitherMode::Bayer, x, y);
-                    let bump = ((alpha as u8 & 7) > threshold) as u16;
-                    let expected_five = ((alpha >> 3) + bump).min(31) as u8;
-                    let expected_eight = (expected_five << 3) | (expected_five >> 2);
+                    let offset = ordered_dither_threshold(RgbDitherMode::Bayer, x, y);
+                    let expected = (alpha as u8).saturating_add(offset);
                     let actual = apply_alpha_dither(
                         alpha as u8,
                         AlphaDitherMode::Pattern,
@@ -744,30 +732,47 @@ mod tests {
                         y,
                         noise(0),
                     );
-                    assert_eq!(actual, expected_eight, "alpha={alpha} x={x} y={y}");
-                    // Standard 5-to-8-bit replication invariant: the result's
-                    // low 3 bits equal its top 3 bits.
-                    assert_eq!(actual & 0b111, actual >> 5, "alpha={alpha} x={x} y={y}");
+                    assert_eq!(actual, expected, "alpha={alpha} x={x} y={y}");
                 }
             }
         }
     }
 
     #[test]
-    fn alpha_dither_rounded_value_clamps_at_31() {
-        // alpha=0b1111_1111: high=31 already, any bump must clamp not
-        // overflow into a 6th bit.
-        let alpha = 0b1111_1111u8;
-        let result = apply_alpha_dither(
-            alpha,
-            AlphaDitherMode::Pattern,
-            RgbDitherMode::Bayer,
-            0,
-            0,
-            noise(0),
+    fn alpha_dither_saturates_at_255() {
+        assert_eq!(
+            apply_alpha_dither(
+                254,
+                AlphaDitherMode::Pattern,
+                RgbDitherMode::MagicSquare,
+                0,
+                0,
+                noise(0),
+            ),
+            254
         );
-        // 31 clamped, expanded: (31<<3)|(31>>2) = 248|7 = 255.
-        assert_eq!(result, 255);
+        assert_eq!(
+            apply_alpha_dither(
+                254,
+                AlphaDitherMode::Pattern,
+                RgbDitherMode::MagicSquare,
+                1,
+                0,
+                noise(0),
+            ),
+            255
+        );
+        assert_eq!(
+            apply_alpha_dither(
+                255,
+                AlphaDitherMode::Pattern,
+                RgbDitherMode::Bayer,
+                1,
+                0,
+                noise(0),
+            ),
+            255
+        );
     }
 
     #[test]

@@ -337,7 +337,7 @@ impl SourceOverProgram {
     /// combined alpha as the weight, storing full coverage.
     #[inline(always)]
     pub(super) fn write(self, dest: &mut [u8], combined: [u8; 4], column: u32, row: u32) {
-        let weight = crate::alpha_compare::apply_alpha_dither(
+        let dithered = crate::alpha_compare::apply_alpha_dither(
             combined[3],
             self.alpha_dither,
             self.rgb_dither,
@@ -345,6 +345,8 @@ impl SourceOverProgram {
             row as i32,
             NOISE_DITHER_THRESHOLD,
         );
+        let weight =
+            crate::alpha_compare::quantize_dithered_alpha_for_blender(dithered, self.alpha_dither);
         if self.two_cycle {
             super::write_two_cycle_source_over_weighted_rgba16(dest, combined, weight, 1);
         } else {
