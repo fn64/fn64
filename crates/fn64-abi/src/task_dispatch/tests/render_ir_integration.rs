@@ -739,6 +739,54 @@ fn with_ready_commit_succeeds_through_a_real_interleaved_xbus_mode_command() {
 }
 
 #[test]
+fn with_ready_commit_succeeds_after_rsp_dpc_end_below_start_rollback() {
+    // Regression for Junkrunner 64 (#1398): an RSP segment that writes
+    // DPC_START > DPC_END (a valid 0-command hardware no-op that clears
+    // START_VALID and leaves start == current > end) commits that register
+    // image before the task batch activates its first reserved DPC member.
+    // `LiveDpcTransaction::with_ready_commit` must prepare and commit without
+    // panicking on a false rollback-ordering rejection.
+    crate::load_rom(Vec::new());
+    let active = with_host(|host| {
+        let mut state = host.device_fabric.rsp_execution_state();
+        state.dpc_start = 0x0024_e678;
+        state.dpc_current = 0x0024_e678;
+        state.dpc_end = 0x0024_c100;
+        state.dpc_status = 0x28;
+        host.device_fabric
+            .commit_complete_rsp_execution_state(state)
+            .unwrap();
+        let mut reservation = host
+            .device_fabric
+            .reserve_dpc_submission_batch_with_temporal_spans(&[(
+                fn64_runtime::DpcSubmissionSource::Rdram,
+                0x0027_a638,
+                0x0027_a640,
+                1,
+            )])
+            .unwrap();
+        let active = host
+            .device_fabric
+            .activate_reserved_dpc_submission(&mut reservation)
+            .unwrap()
+            .expect("reserved submission must activate");
+        host.device_fabric
+            .complete_dpc_dma_after_worker_handoff(active.token)
+            .unwrap();
+        active
+    });
+    let (mut transaction, ack) = LiveDpcTransaction::new(active);
+    transaction.validate_atomic_completion(ack);
+    transaction.with_ready_commit(|ready| ready.commit());
+
+    assert!(with_host(|host| host.device_fabric.pending_dpc_submission()).is_none());
+    assert_eq!(
+        with_host(|host| host.device_fabric.snapshot().dpc_current),
+        0x0027_a640
+    );
+}
+
+#[test]
 fn validate_atomic_completion_rejects_a_guard_minted_for_another_transaction() {
     // The `DpcAckGuard` typestate makes "this transaction was already
     // validated" unrepresentable, but it cannot by itself stop a caller from

@@ -2009,13 +2009,14 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     /// 5. required status: `DPC_STATUS_END_VALID | DPC_STATUS_CMD_BUSY` and,
     ///    unless immutable worker handoff completed DMA, `DPC_STATUS_DMA_BUSY`
     ///    are all set in `self.dpc.status`;
-    /// 6. complete rollback consistency: when `DPC_STATUS_START_VALID` is clear
-    ///    in `rollback.status`, `rollback.start <= rollback.end` and
-    ///    `rollback.current` is within `[rollback.start, rollback.end]`; when
-    ///    `DPC_STATUS_START_VALID` is set (`DPC_START_REG` latched a fresh
-    ///    pending start ahead of the prior stream's `current`/`end`),
-    ///    `rollback.current <= rollback.end` and both `start` and `end` stay
-    ///    within `DPC_ADDR_MASK`.
+    /// 6. complete rollback address-domain consistency: `rollback.start` fits
+    ///    `DPC_ADDR_MASK` (24-bit, 8-byte-aligned), and `rollback.end` and
+    ///    `rollback.current` are 8-byte-aligned and `<= 0x0100_0000` (matching
+    ///    `validate_dpc_range`). Any relative ordering of `(start, end,
+    ///    current)` is hardware-valid with or without `DPC_STATUS_START_VALID`
+    ///    (e.g., `DPC_START` followed by `DPC_END <= start`, `DPC_END <=
+    ///    current`, `DPC_END` under `DPC_STATUS_FLUSH`, or RSP
+    ///    `MTC0 DPC_START`/`DPC_END` buffer switches).
     ///
     /// Checks 3-6 above are each individually reachability-audited, not
     /// assumed unreachable as a group:
@@ -2033,11 +2034,12 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     ///   overwrite them as part of the same take-to-`None` step) and
     ///   `write_mmio(DPC_STATUS_REG, ..)`'s mode-command bits (0-5), which
     ///   never touch bits 6/8/9.
-    /// - Rollback consistency (6) is unreachable: `apply_dpc_status_mode_commands`
-    ///   (the only thing `write_mmio(DPC_STATUS_REG, ..)` can do to a pending
-    ///   submission's mirrored `pending.rollback`, see that write arm's own
-    ///   interleaving comment) only ever touches `rollback.status`, never
-    ///   `rollback.start`/`end`/`current`.
+    /// - Rollback address-domain consistency (6) is unreachable: every public
+    ///   writer masks `start`/`end`/`current` into the 24-bit 8-byte-aligned
+    ///   DPC register domain (or validates `<= 0x0100_0000` via
+    ///   `validate_dpc_range`), and `DPC_STATUS_REG` writes only ever mirror
+    ///   mode bits into `rollback.status` or set `rollback.current =
+    ///   rollback.end` on `FLUSH`.
     ///
     /// **A fifth check -- source/XBUS status correspondence,
     /// `self.dpc.status`'s `DPC_STATUS_XBUS_DMEM_DMA` bit matching the
@@ -2219,21 +2221,26 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             });
         }
         let rollback = pending.rollback;
-        // When `DPC_START_REG` latched a fresh pending start address before
-        // `DPC_END_REG`, `rollback.status` has `DPC_STATUS_START_VALID` set:
-        // `rollback.start` belongs to the newly-latched stream while
-        // `rollback.current` and `rollback.end` still belong to the previous
-        // stream (e.g. boot `0..0` or a lower prior buffer), so `start > end`
-        // and `current < start` are legitimate hardware states.
-        let rollback_inconsistent = if rollback.status & DPC_STATUS_START_VALID != 0 {
-            rollback.current > rollback.end
-                || (rollback.start & !DPC_ADDR_MASK) != 0
-                || (rollback.end & !DPC_ADDR_MASK) != 0
-        } else {
-            rollback.start > rollback.end
-                || rollback.current < rollback.start
-                || rollback.current > rollback.end
-        };
+        // Every relative ordering of `(start, end, current)` is reachable on
+        // real N64 hardware and in this fabric, both with and without
+        // `DPC_STATUS_START_VALID`:
+        // - `DPC_START` followed by `DPC_END <= start` (or `DPC_END <= current`
+        //   with `START_VALID == 0`) clears `START_VALID`, runs 0 commands, and
+        //   leaves `current > end` (with `start > end` or `start < end`).
+        // - `DPC_END` under `DPC_STATUS_FLUSH` sets `current = end`, which can
+        //   leave `current == end < start`.
+        // - RSP `MTC0 DPC_START`/`DPC_END` buffer switches (e.g., libdragon
+        //   `rspq`/`rdpq`) leave the same hardware register states before a
+        //   reserved task batch activates its first DPC member.
+        // The true architectural invariant on the rollback address latches is
+        // their 24-bit 8-byte-aligned register domain (`start` fits
+        // `DPC_ADDR_MASK`; `end` and `current` are 8-byte aligned and
+        // `<= 0x0100_0000`, matching `validate_dpc_range`).
+        let rollback_inconsistent = (rollback.start & !DPC_ADDR_MASK) != 0
+            || !rollback.end.is_multiple_of(8)
+            || rollback.end > 0x0100_0000
+            || !rollback.current.is_multiple_of(8)
+            || rollback.current > 0x0100_0000;
         if rollback_inconsistent {
             self.pending_dpc = Some(pending);
             return Err(DeviceFault::StaleDpcSubmission {
@@ -2730,47 +2737,70 @@ mod ready_dpc_fabric_commit_tests {
 
     #[test]
     fn prepare_rejects_an_inconsistent_rollback_image_and_leaves_it_cancellable() {
-        let mut fabric = fabric();
-        let submission = submitted(&mut fabric);
-        let mut inconsistent = fabric.pending_dpc.unwrap();
-        // `current` outside `[start, end]` can never occur on a real fabric
-        // (the rollback image is a snapshot of the exact pre-admission DPC
-        // registers), so this is a hand-corrupted fixture proving the check
-        // exists and fires, not a reachable production state.
-        inconsistent.rollback.current = inconsistent.rollback.end + 8;
-        fabric.pending_dpc = Some(inconsistent);
-        // Captured AFTER the hand-corruption above and BEFORE the rejected
-        // `prepare_dpc_commit` call: this is the exact live-register image
-        // and exact full `PendingDpc` (including the corrupted `rollback`,
-        // not just the `DpcSubmission` half) the rejection must leave
-        // completely untouched.
-        let live_before_prepare = fabric.dpc;
-        let full_pending_before_prepare = fabric.pending_dpc;
-        assert_eq!(
-            fabric.prepare_dpc_commit(submission.token).unwrap_err(),
-            DeviceFault::StaleDpcSubmission {
-                pending_token: submission.token,
-                received_token: submission.token,
-            }
-        );
-        // Immediately across the rejected call, BEFORE any cancel runs:
-        // exact `DpcRegisters` unchanged, and the exact FULL `PendingDpc`
-        // (submission AND rollback, not just the submission half a looser
-        // `pending_dpc_submission()` comparison would check) restored
-        // byte-for-byte, including the still-corrupted `rollback` this test
-        // put there -- `prepare_dpc_commit` must put back exactly what it
-        // took, not a repaired or partial copy.
-        assert_eq!(fabric.dpc, live_before_prepare);
-        assert_eq!(fabric.pending_dpc, full_pending_before_prepare);
-        // This is the class of `prepare_dpc_commit` rejection where `token`
-        // still legitimately owns the pending slot (unlike
-        // `NoPendingDpcSubmission`/token-mismatched `StaleDpcSubmission`,
-        // where nothing valid is left to cancel either). Only now, after the
-        // exact-unchanged assertions above, does cancellation run -- proven
-        // directly here via `cancel_dpc_submission`, the same call
-        // `LiveDpcTransaction::drop` makes.
-        assert!(fabric.cancel_dpc_submission(submission.token).is_ok());
-        assert!(fabric.pending_dpc_submission().is_none());
+        for (label, corrupt) in [
+            (
+                "current past 24-bit RDP bus",
+                (|rollback: &mut DpcRegisters| rollback.current = 0x0100_0008)
+                    as fn(&mut DpcRegisters),
+            ),
+            ("unaligned current", |rollback: &mut DpcRegisters| {
+                rollback.current |= 1;
+            }),
+            ("start outside DPC_ADDR_MASK", |rollback: &mut DpcRegisters| {
+                rollback.start = 0x0100_0000;
+            }),
+            ("unaligned start", |rollback: &mut DpcRegisters| {
+                rollback.start |= 4;
+            }),
+            ("end past 24-bit RDP bus", |rollback: &mut DpcRegisters| {
+                rollback.end = 0x0100_0008;
+            }),
+            ("unaligned end", |rollback: &mut DpcRegisters| {
+                rollback.end |= 2;
+            }),
+        ] {
+            let mut fabric = fabric();
+            let submission = submitted(&mut fabric);
+            let mut inconsistent = fabric.pending_dpc.unwrap();
+            // Addresses outside the 24-bit 8-byte-aligned DPC register domain
+            // can never occur on a real fabric, so this hand-corrupted fixture
+            // proves check 6 exists and fires without mutating state.
+            corrupt(&mut inconsistent.rollback);
+            fabric.pending_dpc = Some(inconsistent);
+            // Captured AFTER the hand-corruption above and BEFORE the rejected
+            // `prepare_dpc_commit` call: this is the exact live-register image
+            // and exact full `PendingDpc` (including the corrupted `rollback`,
+            // not just the `DpcSubmission` half) the rejection must leave
+            // completely untouched.
+            let live_before_prepare = fabric.dpc;
+            let full_pending_before_prepare = fabric.pending_dpc;
+            assert_eq!(
+                fabric.prepare_dpc_commit(submission.token).unwrap_err(),
+                DeviceFault::StaleDpcSubmission {
+                    pending_token: submission.token,
+                    received_token: submission.token,
+                },
+                "{label} must be rejected"
+            );
+            // Immediately across the rejected call, BEFORE any cancel runs:
+            // exact `DpcRegisters` unchanged, and the exact FULL `PendingDpc`
+            // (submission AND rollback, not just the submission half a looser
+            // `pending_dpc_submission()` comparison would check) restored
+            // byte-for-byte, including the still-corrupted `rollback` this test
+            // put there -- `prepare_dpc_commit` must put back exactly what it
+            // took, not a repaired or partial copy.
+            assert_eq!(fabric.dpc, live_before_prepare, "{label}");
+            assert_eq!(fabric.pending_dpc, full_pending_before_prepare, "{label}");
+            // This is the class of `prepare_dpc_commit` rejection where `token`
+            // still legitimately owns the pending slot (unlike
+            // `NoPendingDpcSubmission`/token-mismatched `StaleDpcSubmission`,
+            // where nothing valid is left to cancel either). Only now, after
+            // the exact-unchanged assertions above, does cancellation run --
+            // proven directly here via `cancel_dpc_submission`, the same call
+            // `LiveDpcTransaction::drop` makes.
+            assert!(fabric.cancel_dpc_submission(submission.token).is_ok());
+            assert!(fabric.pending_dpc_submission().is_none());
+        }
     }
 
     #[test]
@@ -2846,6 +2876,145 @@ mod ready_dpc_fabric_commit_tests {
             fabric.write_mmio(DPC_END_REG, 0x3028).unwrap(),
             DeviceMmioWriteEffect::DpcSubmissionRequested { .. }
         ));
+    }
+
+    #[test]
+    fn prepare_accepts_hardware_valid_rollback_orderings_after_noop_end_flush_and_rsp_commit() {
+        // 1. CPU MMIO `DPC_START = 0x3000`, `DPC_END = 0x1000` (END < START)
+        //    clears START_VALID and runs 0 commands, leaving start == current > end.
+        //    The next submission must prepare, drop-rollback cleanly, and commit.
+        let mut fabric = fabric();
+        assert_eq!(
+            fabric.write_mmio(DPC_START_REG, 0x3000).unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+        assert_eq!(
+            fabric.write_mmio(DPC_END_REG, 0x1000).unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+        assert_eq!(
+            (
+                fabric.dpc.start,
+                fabric.dpc.current,
+                fabric.dpc.end,
+                fabric.dpc.status & DPC_STATUS_START_VALID
+            ),
+            (0x3000, 0x3000, 0x1000, 0)
+        );
+        let submission = match fabric.write_mmio(DPC_END_REG, 0x3028).unwrap() {
+            DeviceMmioWriteEffect::DpcSubmissionRequested { submission, .. } => submission,
+            other => panic!("expected DpcSubmissionRequested, got {other:?}"),
+        };
+        drop(
+            fabric
+                .prepare_dpc_commit(submission.token)
+                .expect("prepare_dpc_commit must accept start == current > end rollback"),
+        );
+        assert_eq!(
+            (fabric.dpc.start, fabric.dpc.current, fabric.dpc.end),
+            (0x3000, 0x3000, 0x1000)
+        );
+        let submission = match fabric.write_mmio(DPC_END_REG, 0x3028).unwrap() {
+            DeviceMmioWriteEffect::DpcSubmissionRequested { submission, .. } => submission,
+            other => panic!("expected DpcSubmissionRequested, got {other:?}"),
+        };
+        fabric
+            .prepare_dpc_commit(submission.token)
+            .expect("prepare_dpc_commit must accept start == current > end rollback on commit")
+            .commit();
+        assert_eq!(fabric.dpc.current, 0x3028);
+
+        // 2. CPU MMIO `DPC_END = 0` when current == 0x3028 leaves current > end,
+        //    followed by a fresh `DPC_START = 0x4000` (START_VALID set, still
+        //    current > end) and `DPC_END = 0x4028`.
+        assert_eq!(
+            fabric.write_mmio(DPC_END_REG, 0).unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+        assert_eq!(
+            fabric.write_mmio(DPC_START_REG, 0x4000).unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+        assert_eq!((fabric.dpc.start, fabric.dpc.current, fabric.dpc.end), (0x4000, 0x3028, 0));
+        assert_ne!(fabric.dpc.status & DPC_STATUS_START_VALID, 0);
+        let submission = match fabric.write_mmio(DPC_END_REG, 0x4028).unwrap() {
+            DeviceMmioWriteEffect::DpcSubmissionRequested { submission, .. } => submission,
+            other => panic!("expected DpcSubmissionRequested, got {other:?}"),
+        };
+        fabric
+            .prepare_dpc_commit(submission.token)
+            .expect("prepare_dpc_commit must accept START_VALID rollback with current > end")
+            .commit();
+        assert_eq!(fabric.dpc.current, 0x4028);
+
+        // 3. `DPC_END` under `DPC_STATUS_FLUSH` sets current = end < start with
+        //    START_VALID cleared.
+        assert_eq!(
+            fabric.write_mmio(DPC_START_REG, 0x5000).unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+        assert_eq!(
+            fabric.write_mmio(DPC_STATUS_REG, 0x20).unwrap(), // SET_FLUSH
+            DeviceMmioWriteEffect::None
+        );
+        assert_eq!(
+            fabric.write_mmio(DPC_END_REG, 0x1000).unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+        assert_eq!(
+            fabric.write_mmio(DPC_STATUS_REG, 0x10).unwrap(), // CLR_FLUSH
+            DeviceMmioWriteEffect::None
+        );
+        assert_eq!(
+            (
+                fabric.dpc.start,
+                fabric.dpc.current,
+                fabric.dpc.end,
+                fabric.dpc.status & DPC_STATUS_START_VALID
+            ),
+            (0x5000, 0x1000, 0x1000, 0)
+        );
+        let submission = fabric
+            .request_dpc_submission(DpcSubmissionSource::Rdram, 0x2000, 0x2028)
+            .unwrap()
+            .expect("unfrozen submission after FLUSH must publish");
+        fabric
+            .prepare_dpc_commit(submission.token)
+            .expect("prepare_dpc_commit must accept current == end < start rollback after FLUSH")
+            .commit();
+        assert_eq!(fabric.dpc.current, 0x2028);
+
+        // 4. RSP segment ending with `DPC_START = 0x24e678` and
+        //    `DPC_END = 0x24c100` (start == current > end, START_VALID == 0),
+        //    followed by reserved task-batch activation and worker handoff.
+        let mut state = fabric.rsp_execution_state();
+        state.dpc_start = 0x0024_e678;
+        state.dpc_current = 0x0024_e678;
+        state.dpc_end = 0x0024_c100;
+        state.dpc_status = 0x28;
+        fabric.commit_complete_rsp_execution_state(state).unwrap();
+
+        let mut reservation = fabric
+            .reserve_dpc_submission_batch_with_temporal_spans(&[(
+                DpcSubmissionSource::Rdram,
+                0x0027_a638,
+                0x0027_a640,
+                1,
+            )])
+            .unwrap();
+        let active = fabric
+            .activate_reserved_dpc_submission(&mut reservation)
+            .unwrap()
+            .expect("reserved submission must activate");
+        fabric
+            .complete_dpc_dma_after_worker_handoff(active.token)
+            .unwrap();
+        fabric
+            .prepare_dpc_commit(active.token)
+            .expect("prepare_dpc_commit must accept RSP-committed start == current > end rollback")
+            .commit();
+        assert_eq!(fabric.dpc.current, 0x0027_a640);
+        assert!(fabric.pending_dpc_submission().is_none());
     }
 
     #[test]
