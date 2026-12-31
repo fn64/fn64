@@ -138,25 +138,86 @@ pub(super) fn count_watching_thread(watching: bool) {
 }
 
 /// Update the current thread's inline pre-store coherence bounding box
-/// `[lo, hi)`. Disarmed state is `(u32::MAX, 0)`. Uses `try_with` so
+/// `[lo, hi)` and 4 KiB physical page bitmap over `[0, RDRAM_LEN)`. Disarmed
+/// state is `(u32::MAX, 0)` with an all-zero bitmap. Uses `try_with` so
 /// teardown during TLS destruction never panics.
-pub(super) fn set_pre_store_bounds(lo: u32, hi: u32) {
+pub(super) fn set_pre_store_watch_state(lo: u32, hi: u32, coalesced_ranges: &[(u32, u32)]) {
     let _ = EXECUTION.try_with(|execution| {
+        let prev_lo = execution.pre_store_lo.get();
+        let prev_hi = execution.pre_store_hi.get();
+        if prev_lo < prev_hi {
+            let first_word = ((prev_lo as usize) >> 18).min(PRE_STORE_BITMAP_WORDS);
+            let last_word = (((prev_hi - 1) as usize) >> 18).min(PRE_STORE_BITMAP_WORDS - 1);
+            for slot in &execution.pre_store_pages[first_word..=last_word] {
+                slot.set(0);
+            }
+        }
+        for &(start, end) in coalesced_ranges {
+            if start >= end {
+                continue;
+            }
+            let first_page = (start as usize) >> 12;
+            if first_page >= RDRAM_PAGES {
+                continue;
+            }
+            let last_page = (((end - 1) as usize) >> 12).min(RDRAM_PAGES - 1);
+            let mut page = first_page;
+            while page <= last_page {
+                let word = page >> 6;
+                let bit = page & 63;
+                let end_bit = (last_page - (word << 6)).min(63);
+                let count = end_bit - bit + 1;
+                let mask = if count == 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << count) - 1) << bit
+                };
+                let slot = &execution.pre_store_pages[word];
+                slot.set(slot.get() | mask);
+                page = (word + 1) << 6;
+            }
+        }
         execution.pre_store_lo.set(lo);
         execution.pre_store_hi.set(hi);
     });
 }
 
+#[cfg(test)]
+pub(super) fn pre_store_page_watched(page: usize) -> bool {
+    if page >= RDRAM_PAGES {
+        return false;
+    }
+    EXECUTION.with(|execution| (execution.pre_store_pages[page >> 6].get() >> (page & 63)) & 1 != 0)
+}
+
 /// Run any armed pre-store coherence hook BEFORE writing guest bytes to `storage`.
 ///
-/// Checks the thread-local `[pre_store_lo, pre_store_hi)` bounding box inline
-/// on `EXECUTION` (already hot on every store) so disarmed and non-overlapping
-/// stores never touch `WATCH_FAST` or enter the slow path.
+/// Checks the thread-local `[pre_store_lo, pre_store_hi)` bounding box and
+/// exact 4 KiB physical page bitmap inline on `EXECUTION` so disarmed stores
+/// and stores into unwatched pages between disjoint render targets stay off
+/// the slow path.
 #[inline(always)]
 pub(super) fn pre_store_guest_write(storage: &mut [u8], physical: u32, len: u32) {
     let hit = EXECUTION.with(|execution| {
-        physical < execution.pre_store_hi.get()
-            && physical.saturating_add(len) > execution.pre_store_lo.get()
+        if physical >= execution.pre_store_hi.get()
+            || physical.saturating_add(len) <= execution.pre_store_lo.get()
+        {
+            return false;
+        }
+        let first_page = (physical as usize) >> 12;
+        let last_page = (physical.saturating_add(len.saturating_sub(1)) as usize) >> 12;
+        if first_page == last_page {
+            if first_page >= RDRAM_PAGES {
+                return true;
+            }
+            (execution.pre_store_pages[first_page >> 6].get() >> (first_page & 63)) & 1 != 0
+        } else if last_page >= RDRAM_PAGES {
+            true
+        } else {
+            (first_page..=last_page).any(|page| {
+                (execution.pre_store_pages[page >> 6].get() >> (page & 63)) & 1 != 0
+            })
+        }
     });
     if hit {
         super::write_watch::pre_cpu_store(storage, physical, len);
@@ -604,6 +665,8 @@ pub const FUNCTION_ENTRY_OBSERVATION_SCHEMA: FunctionEntryObservationSchema =
 pub type FunctionEntryObserver = fn(TranslatedFunctionIdentity);
 
 const RDRAM_PAGES: usize = RDRAM_LEN / 4096;
+const PRE_STORE_BITMAP_WORDS: usize = RDRAM_PAGES / 64;
+const _: () = assert!(RDRAM_PAGES.is_multiple_of(64));
 
 /// What translated code touches at every instruction or store, in one
 /// const-initialized thread-local: a runner pays for one address lookup
@@ -624,6 +687,10 @@ pub(crate) struct ExecutionState {
     /// pre-store coherence flushing (`u32::MAX, 0` when disarmed).
     pub(crate) pre_store_lo: std::cell::Cell<u32>,
     pub(crate) pre_store_hi: std::cell::Cell<u32>,
+    /// Exact 4 KiB physical page bitmap over `[0, RDRAM_LEN)` for pre-store
+    /// coherence checks so CPU stores in the gap between watched targets avoid
+    /// false-positive `COLD` exits and `pre_cpu_store` calls.
+    pub(crate) pre_store_pages: [std::cell::Cell<u64>; PRE_STORE_BITMAP_WORDS],
     guest_writes: GuestWriteState,
 }
 
@@ -749,6 +816,7 @@ thread_local! {
             read_observer: std::cell::Cell::new(None),
             pre_store_lo: std::cell::Cell::new(u32::MAX),
             pre_store_hi: std::cell::Cell::new(0),
+            pre_store_pages: [const { std::cell::Cell::new(0) }; PRE_STORE_BITMAP_WORDS],
             guest_writes: GuestWriteState::new(),
         }
     };

@@ -2069,6 +2069,14 @@ fn main() {
     assert_eq!(run.instructions, 5);
     assert_eq!(mem.load_w(direct(0x8000_6004)) as u32, 0x0000_0020);
 
+    // 1b. Bracketing watched ranges (below and above 0x6000..0x7000) must also
+    // stay on the C fast-store path without firing the hook on the gap page.
+    set_pre_store_watch(&[(0x0000_2000, 0x0000_3000), (0x0000_7000, 0x0000_8000)], Some(panic_hook));
+    mem.store_w(direct(DATA_VA), 0x0000_0030);
+    let run = pre_store_c_0(entry, budget, &mut ctx, &mut mem);
+    assert_eq!(run.instructions, 5);
+    assert_eq!(mem.load_w(direct(0x8000_6004)) as u32, 0x0000_0060);
+
     // 2. Overlapping armed pre-store watch must exit COLD from C, flush RDP
     // bytes BEFORE the SW commits, and land the CPU store on top.
     static HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

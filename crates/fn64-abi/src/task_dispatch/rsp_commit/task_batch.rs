@@ -618,12 +618,9 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
     }
     let mut declared_write_ranges = Vec::new();
     for member in &planned {
-        for range in member.declared_rdram_write_ranges() {
-            if !declared_write_ranges.contains(&range) {
-                declared_write_ranges.push(range);
-            }
-        }
+        member.extend_declared_rdram_write_ranges(&mut declared_write_ranges);
     }
+    fn64_render::PlannedRawDpcSubmission::coalesce_rdram_write_ranges(&mut declared_write_ranges);
     let retirement_workload = planned.iter().fold(
         fn64_render::RawDpcWorkloadInputs::new(batch_structural, 0, 0),
         |inputs, member| {
@@ -1245,21 +1242,29 @@ impl JoinedRawDpcTaskBatch {
             }
             self.published_early_writes.extend(to_flush);
         }
-        let mut remaining = Vec::new();
+        let mut remaining: Vec<(u32, u32)> = Vec::new();
+        let mut push_range = |start: u32, end: u32| {
+            if start >= end {
+                return;
+            }
+            if let Some(last) = remaining.last_mut() {
+                if start <= last.1 && end >= last.0 {
+                    last.0 = last.0.min(start);
+                    last.1 = last.1.max(end);
+                    return;
+                }
+            }
+            remaining.push((start, end));
+        };
         for group in &self.remaining_early_groups {
             for write in &group.writes {
-                let pair = (write.range.start().get(), write.range.end());
-                if !remaining.contains(&pair) {
-                    remaining.push(pair);
-                }
+                push_range(write.range.start().get(), write.range.end());
             }
         }
         for write in &self.final_writes {
-            let pair = (write.range.start().get(), write.range.end());
-            if !remaining.contains(&pair) {
-                remaining.push(pair);
-            }
+            push_range(write.range.start().get(), write.range.end());
         }
+        fn64_render::PlannedRawDpcSubmission::coalesce_rdram_write_ranges(&mut remaining);
         remaining
     }
 

@@ -61,6 +61,39 @@ thread_local! {
     static PRE_STORE_RANGES: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
 }
 
+fn coalesce_pre_store_ranges(ranges: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut coalesced: Vec<(u32, u32)> = Vec::with_capacity(ranges.len().min(64));
+    for &(start, end) in ranges {
+        if start >= end {
+            continue;
+        }
+        if let Some(last) = coalesced.last_mut() {
+            if start <= last.1 && end >= last.0 {
+                last.0 = last.0.min(start);
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        coalesced.push((start, end));
+    }
+    if coalesced.len() <= 1 {
+        return coalesced;
+    }
+    coalesced.sort_unstable();
+    let mut write = 0usize;
+    for read in 1..coalesced.len() {
+        let (start, end) = coalesced[read];
+        if start <= coalesced[write].1 {
+            coalesced[write].1 = coalesced[write].1.max(end);
+        } else {
+            write += 1;
+            coalesced[write] = (start, end);
+        }
+    }
+    coalesced.truncate(write + 1);
+    coalesced
+}
+
 /// Install (or, with `None`, clear) the current thread's pre-store coherence
 /// hook over physical `(start, end)` ranges.
 ///
@@ -70,30 +103,28 @@ thread_local! {
 /// pending writes into RDRAM without aliasing UB or clobbering the CPU store.
 /// Uses `try_with` so Drop/teardown during TLS destruction never panics.
 pub fn set_pre_store_watch(ranges: &[(u32, u32)], hook: Option<fn(&mut [u8], u32, u32)>) {
-    let (lo, hi) = if hook.is_some() {
-        ranges
-            .iter()
-            .copied()
-            .filter(|&(start, end)| start < end)
-            .fold((u32::MAX, 0u32), |(lo, hi), (start, end)| {
-                (lo.min(start), hi.max(end))
-            })
+    let coalesced = if hook.is_some() {
+        coalesce_pre_store_ranges(ranges)
     } else {
-        (u32::MAX, 0)
+        Vec::new()
+    };
+    let (lo, hi) = match (coalesced.first(), coalesced.last()) {
+        (Some(&(lo, _)), Some(&(_, hi))) => (lo, hi),
+        _ => (u32::MAX, 0),
     };
     let active = hook.is_some() && lo < hi;
     let effective_hook = active.then_some(hook).flatten();
     if PRE_STORE_HOOK.try_with(|slot| slot.set(None)).is_err() {
         return;
     }
+    super::host::set_pre_store_watch_state(lo, hi, &coalesced);
     let _ = PRE_STORE_RANGES.try_with(|watched| {
         if active {
-            *watched.borrow_mut() = ranges.to_vec();
+            *watched.borrow_mut() = coalesced;
         } else {
             watched.borrow_mut().clear();
         }
     });
-    super::host::set_pre_store_bounds(lo, hi);
     let _ = PRE_STORE_HOOK.try_with(|slot| slot.set(effective_hook));
 }
 
@@ -101,10 +132,12 @@ fn pre_store_watched(physical_offset: u32, len: u32) -> bool {
     let write_end = physical_offset.saturating_add(len);
     PRE_STORE_RANGES
         .try_with(|ranges| {
+            let ranges = ranges.borrow();
+            // PRE_STORE_RANGES is maintained as sorted disjoint non-empty intervals.
+            let idx = ranges.partition_point(|&(_, end)| end <= physical_offset);
             ranges
-                .borrow()
-                .iter()
-                .any(|&(start, end)| physical_offset < end && start < write_end)
+                .get(idx)
+                .is_some_and(|&(start, _)| start < write_end)
         })
         .unwrap_or(false)
 }
@@ -524,5 +557,68 @@ mod tests {
             assert_eq!(mem.load_d(RDRAM_VBASE | 0x110), 0xCAFE_BABE_1122_3344);
         }
         set_pre_store_watch(&[], None);
+    }
+
+    #[test]
+    fn pre_store_watch_coalesces_ranges_and_keeps_gap_pages_unwatched() {
+        fn noop(_storage: &mut [u8], _physical: u32, _len: u32) {}
+        // Simulate Z-buffer in low RDRAM and color buffer in high RDRAM, with
+        // unsorted/overlapping/adjacent/empty spans and a 64-page bitmap word
+        // boundary crossing (pages 60..=130).
+        let raw = [
+            (0x003B_2000, 0x003C_0000),
+            (0x0003_C000, 0x0008_3000), // pages 60..=130 (crosses words 0, 1, 2)
+            (0x0003_D000, 0x0004_0000), // contained overlap
+            (0x003B_0000, 0x003B_2000), // adjacent predecessor
+            (0x0020_0000, 0x0020_0000), // empty (ignored)
+            (0x0020_1000, 0x0020_0000), // reversed (ignored)
+        ];
+        assert_eq!(
+            coalesce_pre_store_ranges(&raw),
+            vec![(0x0003_C000, 0x0008_3000), (0x003B_0000, 0x003C_0000)]
+        );
+
+        set_pre_store_watch(&raw, Some(noop));
+        // Pages strictly inside the watched spans are set, including across 64-page word boundaries.
+        assert!(!crate::runtime::host::pre_store_page_watched(59));
+        for page in [60usize, 63, 64, 127, 128, 130, 0x3B0, 0x3BF] {
+            assert!(
+                crate::runtime::host::pre_store_page_watched(page),
+                "watched page {page} must be set in bitmap"
+            );
+        }
+        // Pages in the gap between the low and high targets stay unwatched (bit = 0).
+        for page in [131usize, 192, 0x100, 0x200, 0x3AF, 0x3C0] {
+            assert!(
+                !crate::runtime::host::pre_store_page_watched(page),
+                "gap page {page} must stay unwatched in bitmap"
+            );
+        }
+
+        // Binary-search exact boundary semantics.
+        assert!(!pre_store_watched(0x0003_BFFC, 4));
+        assert!(pre_store_watched(0x0003_BFFE, 4));
+        assert!(pre_store_watched(0x0003_C000, 1));
+        assert!(pre_store_watched(0x0008_2FFF, 1));
+        assert!(!pre_store_watched(0x0008_3000, 4));
+        assert!(!pre_store_watched(0x0020_0000, 4));
+        assert!(!pre_store_watched(0x003A_FFFC, 4));
+        assert!(pre_store_watched(0x003A_FFFE, 4));
+        assert!(pre_store_watched(0x003B_FFFC, 4));
+        assert!(!pre_store_watched(0x003C_0000, 4));
+
+        // Re-arming to a smaller range clears previously watched pages.
+        set_pre_store_watch(&[(0x0000_2000, 0x0000_3000)], Some(noop));
+        assert!(crate::runtime::host::pre_store_page_watched(2));
+        for page in [60usize, 64, 128, 0x3B0] {
+            assert!(
+                !crate::runtime::host::pre_store_page_watched(page),
+                "stale page {page} must be cleared on re-arm"
+            );
+        }
+
+        // Disarming clears all pages.
+        set_pre_store_watch(&[], None);
+        assert!(!crate::runtime::host::pre_store_page_watched(2));
     }
 }

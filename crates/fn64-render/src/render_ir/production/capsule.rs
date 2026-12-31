@@ -60,10 +60,31 @@ impl PlannedRawDpcSubmission {
         );
     }
 
-    /// Physical RDRAM byte ranges `[start, end)` declared as guest-visible
-    /// write or read-write targets by this member's validated plan.
-    pub fn declared_rdram_write_ranges(&self) -> Vec<(u32, u32)> {
-        let mut ranges = Vec::new();
+    /// Sort and coalesce half-open physical RDRAM byte ranges `[start, end)`
+    /// into minimal sorted disjoint intervals.
+    pub fn coalesce_rdram_write_ranges(ranges: &mut Vec<(u32, u32)>) {
+        ranges.retain(|&(start, end)| start < end);
+        if ranges.len() <= 1 {
+            return;
+        }
+        ranges.sort_unstable();
+        let mut write = 0usize;
+        for read in 1..ranges.len() {
+            let (start, end) = ranges[read];
+            if start <= ranges[write].1 {
+                ranges[write].1 = ranges[write].1.max(end);
+            } else {
+                write += 1;
+                ranges[write] = (start, end);
+            }
+        }
+        ranges.truncate(write + 1);
+    }
+
+    /// Append physical RDRAM byte ranges `[start, end)` declared as
+    /// guest-visible write or read-write targets by this member's validated
+    /// plan, folding consecutive overlapping or adjacent spans inline.
+    pub fn extend_declared_rdram_write_ranges(&self, out: &mut Vec<(u32, u32)>) {
         for access in &self.plan.accesses {
             if !matches!(
                 access.mode(),
@@ -72,12 +93,29 @@ impl PlannedRawDpcSubmission {
                 continue;
             }
             if let fn64_render_ir::ResourceRegion::Rdram { range, .. } = access.region() {
-                let pair = (range.start().get(), range.end());
-                if !ranges.contains(&pair) {
-                    ranges.push(pair);
+                let start = range.start().get();
+                let end = range.end();
+                if start >= end {
+                    continue;
                 }
+                if let Some(last) = out.last_mut() {
+                    if start <= last.1 && end >= last.0 {
+                        last.0 = last.0.min(start);
+                        last.1 = last.1.max(end);
+                        continue;
+                    }
+                }
+                out.push((start, end));
             }
         }
+    }
+
+    /// Coalesced, sorted disjoint physical RDRAM byte ranges `[start, end)`
+    /// declared as guest-visible write or read-write targets by this member.
+    pub fn declared_rdram_write_ranges(&self) -> Vec<(u32, u32)> {
+        let mut ranges = Vec::new();
+        self.extend_declared_rdram_write_ranges(&mut ranges);
+        Self::coalesce_rdram_write_ranges(&mut ranges);
         ranges
     }
 }
@@ -364,5 +402,28 @@ pub struct CommittedRawDpcOutcome {
 impl CommittedRawDpcOutcome {
     pub const fn submission(self) -> SubmissionIdentity {
         self.submission
+    }
+}
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::PlannedRawDpcSubmission;
+
+    #[test]
+    fn coalesce_rdram_write_ranges_merges_overlapping_and_adjacent_spans() {
+        let mut ranges = vec![
+            (0x003B_2000, 0x003B_4000),
+            (0x0002_0000, 0x0002_0800),
+            (0x003B_0000, 0x003B_2000),
+            (0x0002_0400, 0x0002_1000),
+            (0x0010_0000, 0x0010_0000),
+            (0x0010_0400, 0x0010_0000),
+            (0x003B_1000, 0x003B_3000),
+        ];
+        PlannedRawDpcSubmission::coalesce_rdram_write_ranges(&mut ranges);
+        assert_eq!(
+            ranges,
+            vec![(0x0002_0000, 0x0002_1000), (0x003B_0000, 0x003B_4000)]
+        );
     }
 }

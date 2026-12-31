@@ -18,6 +18,7 @@ pub struct Hot {
     data_tags: *const u32,
     epoch: *mut u64,
     pages: *mut u64,
+    pre_store_pages: *const u64,
     publish: extern "C-unwind" fn(u32, u32, u32, u32, u32) -> u32,
     exit: Effect,
     len: u32,
@@ -204,6 +205,7 @@ impl Shard<'_> {
                     data_tags: e.clock.dcache.as_ptr().cast(),
                     epoch,
                     pages: pages.cast_mut().cast(),
+                    pre_store_pages: e.pre_store_pages.as_ptr().cast(),
                     publish,
                     exit: Effect {
                         value: 0,

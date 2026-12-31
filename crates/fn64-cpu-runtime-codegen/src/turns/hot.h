@@ -6,6 +6,7 @@ typedef struct {
     uint32_t *tags;
     const uint32_t *data_tags;
     uint64_t *epoch, *pages;
+    const uint64_t *pre_store_pages;
     uint32_t (*publish)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
     fn64_effect exit;
     uint32_t len, lo, hi, pre_store_lo, pre_store_hi, cond, stores, pc, budget, completed, turns, stalls, prefix;
@@ -62,13 +63,16 @@ static inline __attribute__((always_inline)) int access_kseg0(fn64_hot *h, uint3
     case 39: x = live_word(h->ram, p); break;
     case 40: case 41: case 43: case 63:
         if (!h->stores) return COLD;
+        if (op == 63 && ((p & 7) || p + 8 > h->len)) return COLD;
         {
             uint32_t width = op == 63 ? 8 : (op & 3) + 1;
-            if (p < h->pre_store_hi && p + width > h->pre_store_lo) return COLD;
+            if (p < h->pre_store_hi && p + width > h->pre_store_lo) {
+                uint32_t page = p >> 12;
+                if ((h->pre_store_pages[page >> 6] >> (page & 63)) & 1) return COLD;
+            }
         }
         value = (uint32_t)reg(h->regs, rt);
         if (op == 63) {
-            if ((p & 7) || p + 8 > h->len) return COLD;
             uint32_t hi = reg(h->regs, rt) >> 32;
             __builtin_memcpy(h->ram + p + 4, &value, 4);
             __builtin_memcpy(h->ram + p, &hi, 4);
