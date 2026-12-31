@@ -132,7 +132,9 @@ Folder builds scan the immediate directory unless you pass `--recursive`.
 They accept `.z64`, `.v64`, `.n64` and single-image `.zip` files. Extract
 archives with multiple games first. Copies in different byte orders count
 once. A bad file gets its own error row and the next game still builds.
-`--jobs` limits compiler workers per game (default 1). Games build in path
+`--jobs` limits compiler workers per game. When omitted, `fn64 recompile` and
+`fn64 pack` use `FN64_RECOMPILE_JOBS` if set, or automatic host parallelism
+(all available cores up to 8, reserving 2 cores above 8). Games build in path
 order so each gets the full worker budget.
 
 `--resume` checks the build identity and executable digest before reusing a

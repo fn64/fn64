@@ -96,9 +96,9 @@ pub(super) struct Recompile {
     out: Option<PathBuf>,
     #[arg(long)]
     into_app_cache: bool,
-    /// Maximum number of compiler workers.
-    #[arg(long, default_value = "1")]
-    jobs: std::num::NonZeroUsize,
+    /// Maximum number of compiler workers per game (defaults to FN64_RECOMPILE_JOBS or automatic host parallelism).
+    #[arg(long)]
+    jobs: Option<std::num::NonZeroUsize>,
     #[arg(long)]
     resume: bool,
     #[arg(long)]
@@ -687,6 +687,9 @@ mod tests {
             "cache",
             "completions unknown",
             "recompile file --jobs 0",
+            "recompile file --jobs -1",
+            "recompile file --jobs abc",
+            "recompile file --jobs=",
             "recompile file --romless",
             "recompile file --out x --into-app-cache",
             "recompile file --patch a.bps --mod-profile b.toml",
@@ -760,6 +763,48 @@ mod tests {
         assert_eq!(copy.hd_texture_pack, knobs.hd_texture_pack);
         assert_eq!(copy.box_art_index_url, knobs.box_art_index_url);
         assert_eq!(copy.auto_fetch_box_art, Some(false));
+    }
+
+    #[test]
+    fn recompile_jobs_cli_parsing_and_help() {
+        let default_cli = Cli::parse_from(["fn64", "recompile", "game.z64"]);
+        let Command::Recompile(default_args) = default_cli.command.unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(default_args.jobs, None);
+
+        for expected in [1usize, 4] {
+            let cli = Cli::parse_from([
+                "fn64",
+                "recompile",
+                "game.z64",
+                "--jobs",
+                &expected.to_string(),
+            ]);
+            let Command::Recompile(args) = cli.command.unwrap() else {
+                unreachable!()
+            };
+            assert_eq!(args.jobs.map(std::num::NonZeroUsize::get), Some(expected));
+        }
+
+        for invalid in ["0", "-1", "abc", ""] {
+            assert!(
+                Cli::try_parse_from(["fn64", "recompile", "game.z64", "--jobs", invalid]).is_err(),
+                "invalid --jobs {invalid:?} must be rejected"
+            );
+        }
+
+        let mut cmd = Cli::command();
+        let sub = cmd.find_subcommand_mut("recompile").unwrap();
+        let help = sub.render_long_help().to_string();
+        assert!(
+            !help.contains("[default: 1]"),
+            "recompile --help must not advertise [default: 1]:\n{help}"
+        );
+        assert!(
+            help.contains("FN64_RECOMPILE_JOBS"),
+            "recompile --help should mention FN64_RECOMPILE_JOBS:\n{help}"
+        );
     }
 
     #[test]

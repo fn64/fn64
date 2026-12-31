@@ -379,6 +379,130 @@ fn standalone_defaults_stay_out_of_the_desktop_cache() {
     assert!(!config.exists());
 }
 
+#[cfg(all(unix, feature = "runtime-rom"))]
+#[test]
+fn recompile_and_pack_default_to_auto_parallelism_and_honor_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let engine = install_engine(root);
+    fs::write(root.join("game.z64"), image(1)).unwrap();
+
+    let cores = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    let expected_auto = if cores <= 8 {
+        cores.max(1)
+    } else {
+        cores.saturating_sub(2).max(8)
+    };
+    assert!(expected_auto >= 1);
+    if cores > 1 {
+        assert!(expected_auto > 1);
+    }
+
+    let run_with_jobs_env = |args: &[&str], env_jobs: Option<&str>, ok: bool| -> Value {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_fn64"));
+        cmd.current_dir(root)
+            .args(args)
+            .arg("--profile-dir")
+            .arg(root)
+            .env_remove("ROM")
+            .env_remove("FN64_ROM");
+        match env_jobs {
+            Some(val) => {
+                cmd.env("FN64_RECOMPILE_JOBS", val);
+            }
+            None => {
+                cmd.env_remove("FN64_RECOMPILE_JOBS");
+            }
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.success(), ok, "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"))
+    };
+
+    // 1. Default `fn64 recompile` without --jobs or FN64_RECOMPILE_JOBS uses auto-parallelism.
+    let auto_rec = run_with_jobs_env(
+        &["recompile", "game.z64", "--out", "out-auto", "--json"],
+        None,
+        true,
+    );
+    assert_eq!(auto_rec["built"], 1);
+
+    // 2. FN64_RECOMPILE_JOBS overrides the default when --jobs is omitted.
+    let env_rec = run_with_jobs_env(
+        &["recompile", "game.z64", "--out", "out-env", "--json"],
+        Some("5"),
+        true,
+    );
+    assert_eq!(env_rec["built"], 1);
+
+    // 3. Explicit --jobs 1 beats FN64_RECOMPILE_JOBS and auto-parallelism.
+    let cli_one = run_with_jobs_env(
+        &[
+            "recompile",
+            "game.z64",
+            "--out",
+            "out-one",
+            "--jobs",
+            "1",
+            "--json",
+        ],
+        Some("5"),
+        true,
+    );
+    assert_eq!(cli_one["built"], 1);
+
+    // 4. Explicit --jobs 4 overrides the default cleanly.
+    let cli_four = run_with_jobs_env(
+        &[
+            "recompile",
+            "game.z64",
+            "--out",
+            "out-four",
+            "--jobs",
+            "4",
+            "--json",
+        ],
+        None,
+        true,
+    );
+    assert_eq!(cli_four["built"], 1);
+
+    // 5. Invalid FN64_RECOMPILE_JOBS is rejected cleanly when --jobs is omitted.
+    let bad_env = run_with_jobs_env(
+        &["recompile", "game.z64", "--out", "out-bad", "--json"],
+        Some("0"),
+        false,
+    );
+    assert!(
+        bad_env["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("FN64_RECOMPILE_JOBS"),
+        "{bad_env}"
+    );
+
+    // 6. `fn64 pack` from a ROM uses auto-parallelism by default and honors FN64_RECOMPILE_JOBS.
+    let pack_auto = run_with_jobs_env(
+        &["pack", "game.z64", "--target", "linux", "--out", "pkg-auto", "--json"],
+        None,
+        true,
+    );
+    assert!(Path::new(pack_auto["output"].as_str().unwrap()).exists());
+    let pack_env = run_with_jobs_env(
+        &["pack", "game.z64", "--target", "linux", "--out", "pkg-env", "--json"],
+        Some("2"),
+        true,
+    );
+    assert!(Path::new(pack_env["output"].as_str().unwrap()).exists());
+
+    assert_eq!(
+        fs::read_to_string(engine.join("calls")).unwrap(),
+        format!("{expected_auto}\n5\n1\n4\n{expected_auto}\n2\n")
+    );
+}
+
 #[cfg(all(target_os = "linux", feature = "runtime-rom"))]
 #[test]
 fn batch_handles_non_utf8_filenames() {

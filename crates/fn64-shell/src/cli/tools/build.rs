@@ -136,6 +136,52 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+const RECOMPILE_JOBS_ENV: &str = "FN64_RECOMPILE_JOBS";
+
+/// Default compiler worker count for one CLI build, matching `fn64-discover`'s
+/// `default_shard_compile_jobs`: use all available cores up to 8, and reserve
+/// 2 cores above 8 so high-core hosts stay responsive during parallel compiles.
+fn default_compile_jobs(available_parallelism: usize) -> usize {
+    if available_parallelism <= 8 {
+        available_parallelism.max(1)
+    } else {
+        available_parallelism.saturating_sub(2).max(8)
+    }
+}
+
+fn host_parallelism() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+}
+
+fn resolve_compile_jobs_with(
+    cli_jobs: Option<std::num::NonZeroUsize>,
+    env_value: Option<&std::ffi::OsStr>,
+    available_parallelism: usize,
+) -> Result<usize> {
+    if let Some(jobs) = cli_jobs {
+        return Ok(jobs.get());
+    }
+    if let Some(raw) = env_value {
+        let text = raw
+            .to_str()
+            .ok_or_else(|| format!("{RECOMPILE_JOBS_ENV} is not valid UTF-8"))?;
+        return match text.parse::<std::num::NonZeroUsize>() {
+            Ok(jobs) => Ok(jobs.get()),
+            Err(_) => Err(format!(
+                "{RECOMPILE_JOBS_ENV} must be a positive integer, got {text:?}"
+            )),
+        };
+    }
+    Ok(default_compile_jobs(available_parallelism))
+}
+
+fn resolve_compile_jobs(cli_jobs: Option<std::num::NonZeroUsize>) -> Result<usize> {
+    let env_value = crate::cli::process_env_os(RECOMPILE_JOBS_ENV);
+    resolve_compile_jobs_with(cli_jobs, env_value.as_deref(), host_parallelism())
+}
+
 fn host() -> Result<Target> {
     Target::from_str(std::env::consts::OS, false)
 }
@@ -154,11 +200,12 @@ pub(super) fn recompile(args: Recompile, paths: &ProfilePaths, json: bool) -> Re
         return Err("--into-app-cache uses the profile fn64.toml. Use --out or --pack-standalone with --config or --preset.".into());
     }
     let defaults = args.defaults.text()?;
+    let jobs = resolve_compile_jobs(args.jobs)?;
     let root = args.out.unwrap_or_else(|| PathBuf::from("fn64-builds"));
     let compiler = Compiler::open(
         paths,
         (!args.into_app_cache).then_some(&root),
-        args.jobs.get(),
+        jobs,
     );
     batch(
         &args.input,
@@ -279,7 +326,8 @@ pub(super) fn pack(args: Pack, paths: &ProfilePaths, json: bool) -> Result<Value
             paths,
             true,
         )?;
-        let compiler = Compiler::open(paths, Some(temp.path()), 1)?;
+        let jobs = resolve_compile_jobs(None)?;
+        let compiler = Compiler::open(paths, Some(temp.path()), jobs)?;
         let built = compiler
             .compile_with_provenance(&resolved.image, resolved.provenance.clone(), false, |s| {
                 if !json {
@@ -465,6 +513,86 @@ fn package(
         .last()
         .map(PathBuf::from)
         .ok_or("Packager did not report an output path.".into())
+}
+
+#[cfg(test)]
+#[test]
+fn compile_jobs_defaults_to_auto_parallelism_and_honors_overrides() {
+    use std::ffi::OsStr;
+    use std::num::NonZeroUsize;
+
+    for (cores, expected) in [
+        (0, 1),
+        (1, 1),
+        (2, 2),
+        (4, 4),
+        (8, 8),
+        (9, 8),
+        (10, 8),
+        (12, 10),
+        (14, 12),
+        (18, 16),
+        (24, 22),
+    ] {
+        assert_eq!(default_compile_jobs(cores), expected, "cores={cores}");
+        assert_eq!(
+            resolve_compile_jobs_with(None, None, cores).unwrap(),
+            expected,
+            "default resolve for cores={cores}"
+        );
+    }
+
+    let live_cores = host_parallelism();
+    let live_default = resolve_compile_jobs_with(None, None, live_cores).unwrap();
+    assert!(live_default >= 1);
+    if live_cores > 1 {
+        assert!(
+            live_default > 1,
+            "multi-core host ({live_cores} cores) should default to > 1 job, got {live_default}"
+        );
+    }
+
+    // Explicit --jobs overrides both default auto-parallelism and env.
+    assert_eq!(
+        resolve_compile_jobs_with(NonZeroUsize::new(1), None, 24).unwrap(),
+        1
+    );
+    assert_eq!(
+        resolve_compile_jobs_with(NonZeroUsize::new(4), None, 24).unwrap(),
+        4
+    );
+    assert_eq!(
+        resolve_compile_jobs_with(NonZeroUsize::new(1), Some(OsStr::new("6")), 24).unwrap(),
+        1
+    );
+    assert_eq!(
+        resolve_compile_jobs_with(NonZeroUsize::new(4), Some(OsStr::new("invalid")), 24).unwrap(),
+        4
+    );
+
+    // FN64_RECOMPILE_JOBS overrides the default when --jobs is omitted.
+    assert_eq!(
+        resolve_compile_jobs_with(None, Some(OsStr::new("1")), 24).unwrap(),
+        1
+    );
+    assert_eq!(
+        resolve_compile_jobs_with(None, Some(OsStr::new("6")), 24).unwrap(),
+        6
+    );
+
+    for bad in ["0", "-1", "", " 4", "4 ", "abc", "4.0"] {
+        assert!(
+            resolve_compile_jobs_with(None, Some(OsStr::new(bad)), 24).is_err(),
+            "FN64_RECOMPILE_JOBS={bad:?} must be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bad_utf8 = OsStr::from_bytes(b"\xff");
+        assert!(resolve_compile_jobs_with(None, Some(bad_utf8), 24).is_err());
+    }
 }
 
 #[cfg(all(test, unix))]
