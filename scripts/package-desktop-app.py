@@ -50,6 +50,7 @@ MICROPHONE_USAGE_DESCRIPTION = (
 BUNDLE_ID = "app.fn64.desktop"
 PER_GAME_BUNDLE_PREFIX = "org.fn64.game."
 TEAM_ID_RE = re.compile(r"^[A-Z0-9]{10}$")
+REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
 PRINTABLE_ASCII_RUN_RE = re.compile(rb"[ -~]{4,}")
 # epaint_default_fonts 0.36.1, Hack-Regular.ttf, glyf table.
 HACK_FONT_SIZE = 309_408
@@ -298,15 +299,37 @@ def validate_signing_args(
         )
 
 
-def validate_build_info_payload(raw_json: str) -> dict[str, object]:
-    """Ensure the staged binary is content-free (linked_title is null, runtime-rom enabled)."""
+def read_git_head_revision(repo_root: Path = REPO_ROOT) -> str:
+    """Return the exact 40-char lowercase hex git HEAD commit SHA."""
+    rev = subprocess.run(
+        ["git", "rev-parse", "--verify", "HEAD"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    if not REVISION_RE.fullmatch(rev):
+        raise ValueError(f"invalid git HEAD revision: {rev!r}")
+    return rev
+
+
+def validate_build_info_payload(
+    raw_json: str,
+    *,
+    expected_engine_revision: str | None = None,
+) -> dict[str, object]:
+    """Ensure the staged binary is content-free (linked_title is null, runtime-rom enabled).
+
+    When `expected_engine_revision` is supplied, also require `engine_revision`
+    to match that exact 40-char lowercase hex commit SHA.
+    """
     try:
         info = json.loads(raw_json)
     except ValueError as err:
         raise ValueError(f"fn64 --print-build-info did not return valid JSON: {err}") from err
     if not isinstance(info, dict):
         raise ValueError("fn64 --print-build-info must return a JSON object")
-    if info.get("linked_title") is not None:
+    if "linked_title" not in info or info.get("linked_title") is not None:
         raise ValueError(
             f"refusing to package a game-linked binary as fn64.app "
             f"(linked_title={info.get('linked_title')!r})"
@@ -316,6 +339,16 @@ def validate_build_info_payload(raw_json: str) -> dict[str, object]:
         raise ValueError(
             f"fn64.app requires the runtime-rom feature; binary reported features={features!r}"
         )
+    if expected_engine_revision is not None:
+        if not REVISION_RE.fullmatch(expected_engine_revision):
+            raise ValueError(
+                f"invalid expected engine revision {expected_engine_revision!r}: expected 40-char hex SHA"
+            )
+        actual = info.get("engine_revision")
+        if actual != expected_engine_revision:
+            raise ValueError(
+                f"fn64.app engine_revision mismatch: expected {expected_engine_revision!r}, got {actual!r}"
+            )
     return info
 
 
@@ -556,11 +589,15 @@ def package_desktop_app(args: argparse.Namespace) -> tuple[Path, Path]:
         staged_bin.chmod(0o755)
 
         verify_arm64_binary(staged_bin)
+        expected_revision = args.expected_revision or read_git_head_revision()
         build_info_raw = subprocess.check_output(
             [str(staged_bin), "--print-build-info"],
             text=True,
         )
-        validate_build_info_payload(build_info_raw)
+        validate_build_info_payload(
+            build_info_raw,
+            expected_engine_revision=expected_revision,
+        )
 
         icon_png = work / "fn64-icon-1024.png"
         render_app_icon_png(args.icon_svg, args.icon_rgba, icon_png, work)
@@ -677,6 +714,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=DEFAULT_ICON_RGBA,
         help="256x256 raw RGBA fallback for fn64.icns",
+    )
+    parser.add_argument(
+        "--expected-revision",
+        default=None,
+        help="expected 40-char git HEAD SHA stamped into FN64_AOT_CACHE_REVISION (defaults to git HEAD)",
     )
     parser.add_argument(
         "--force",

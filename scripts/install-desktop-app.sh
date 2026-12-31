@@ -40,13 +40,34 @@ found = [m["executable"] for m in map(json.loads, open(sys.argv[1]))
 print(found[-1])' "$engine/generator.jsonl")
   install -m 755 "$generator" "$engine/fn64-discover"
   # The shards are compiled for this CPU, so the library they link is too.
-  RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Ctarget-cpu=native" CARGO_TARGET_DIR="$engine/target" \
-    scripts/build-aot-gate.sh --shell > "$engine/shell.jsonl"
-  python3 - "$revision" "$(rustc --print sysroot)/bin" > "$engine/engine.json.tmp" <<'PY'
-import json, sys
-print(json.dumps({"revision": sys.argv[1], "toolchain_bin": sys.argv[2]}))
+  # Strip LLVM bitcode from fn64-shell-play rlibs while preserving caller flags.
+  if [[ ${CARGO_ENCODED_RUSTFLAGS+x} ]]; then
+    shell_flags="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$'\x1f'}-Ctarget-cpu=native"$'\x1f'"-Cembed-bitcode=no"
+    CARGO_ENCODED_RUSTFLAGS="$shell_flags" CARGO_TARGET_DIR="$engine/target" \
+      scripts/build-aot-gate.sh --shell > "$engine/shell.jsonl"
+  else
+    RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Ctarget-cpu=native -Cembed-bitcode=no" \
+      CARGO_TARGET_DIR="$engine/target" \
+      scripts/build-aot-gate.sh --shell > "$engine/shell.jsonl"
+  fi
+  sysroot=$(rustc --print sysroot)
+  python3 - "$engine" "$PWD" "$revision" "$sysroot" <<'PY'
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("install_desktop_app", "scripts/install-desktop-app.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+engine_dir = pathlib.Path(sys.argv[1])
+repo_root = pathlib.Path(sys.argv[2])
+revision = sys.argv[3]
+sysroot = pathlib.Path(sys.argv[4])
+mod.relativize_shell_jsonl(engine_dir / "shell.jsonl", engine_dir, repo_root)
+mod.write_engine_manifest(
+    engine_dir,
+    revision,
+    sysroot / "bin",
+    toolchain_root=sysroot,
+)
 PY
-  mv "$engine/engine.json.tmp" "$engine/engine.json"
 fi
 
 mkdir -p "$engine/scripts" "$engine/crates/fn64-ui/assets/fonts/LICENSES"

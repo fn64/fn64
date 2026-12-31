@@ -73,7 +73,7 @@ toml = "0.8"
 dirs = "5"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_System_LibraryLoader", "Win32_UI_Controls_Dialogs"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_UI_Controls_Dialogs"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

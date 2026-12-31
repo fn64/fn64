@@ -148,7 +148,8 @@ PY
 
 build_log="$output_dir/build.log"
 
-# Portable, content-free, unstamped build: strip any native-CPU or linked-game env vars.
+# Portable, content-free build stamped with the exact git HEAD commit revision
+# (strip any native-CPU or linked-game env vars first).
 unset RUSTFLAGS
 unset CARGO_ENCODED_RUSTFLAGS
 unset CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS
@@ -162,6 +163,10 @@ unset ROM
 unset FN64_RECOMP
 unset FN64_APP_TITLE
 unset FN64_BOOT_CONTEXT
+
+release_revision="$(git rev-parse --verify HEAD)"
+export FN64_BUILD_SHA="$release_revision"
+export FN64_AOT_CACHE_REVISION="$release_revision"
 
 # Remap builder host paths (cargo home, rustup home, repo root, target dir, home dir)
 # without adding any CPU flags. Also pass -ffile-prefix-map to C/C++ build scripts.
@@ -264,6 +269,7 @@ pkg_args=(
   --binary "$binary"
   --output-dir "$stage_dir"
   --version "$version"
+  --expected-revision "$release_revision"
   --signing "$signing_mode"
 )
 if [[ "$signing_mode" == "developer-id" ]]; then
@@ -282,11 +288,14 @@ staged_dmg="$stage_dir/fn64-$version-macos-arm64.dmg"
 
 # 1. Verify --print-build-info on the packaged executable inside fn64.app.
 build_info="$("$staged_app/Contents/MacOS/fn64" --print-build-info)"
-python3 - "$build_info" <<'PY'
+python3 - "$build_info" "$release_revision" <<'PY'
 import json, sys
 info = json.loads(sys.argv[1])
+expected_rev = sys.argv[2]
 assert info["linked_title"] is None, f"expected linked_title null, got {info!r}"
-assert info["engine_revision"] is None, f"expected engine_revision null, got {info!r}"
+assert info["engine_revision"] == expected_rev, (
+    f"expected engine_revision {expected_rev!r}, got {info!r}"
+)
 assert "runtime-rom" in info["features"], f"expected runtime-rom feature, got {info!r}"
 print("release-desktop: build-info verified:", json.dumps(info))
 PY

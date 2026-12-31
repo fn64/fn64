@@ -290,7 +290,11 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
     }
     let records = fs::read_to_string(&args.probe_artifacts)
         .map_err(|e| format!("reading K10 build records: {e}"))?;
-    let link = cargo_artifacts::host_link_args(&records, args.host)?;
+    let link = cargo_artifacts::host_link_args_in(
+        &records,
+        args.host,
+        args.probe_artifacts.parent(),
+    )?;
     let stage = |name: &str| {
         if args.progress {
             println!("{}", stage_record(name));

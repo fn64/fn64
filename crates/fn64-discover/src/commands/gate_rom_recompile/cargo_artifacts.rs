@@ -92,7 +92,7 @@ fn link_args(
 type LibraryPaths = (BTreeSet<PathBuf>, BTreeSet<PathBuf>);
 
 fn from_build(records: &str, executable: &Path) -> Result<LibraryPaths, String> {
-    let artifacts = collect(records, Build::Discover(executable))?;
+    let artifacts = collect(records, Build::Discover(executable), None)?;
     Ok((artifacts.libraries, artifacts.directories))
 }
 
@@ -118,7 +118,11 @@ struct HostLibrary<'a> {
     manifest: &'a Path,
 }
 
-pub(super) fn host_link_args(records: &str, host: Host) -> Result<ProbeLink, String> {
+pub(super) fn host_link_args_in(
+    records: &str,
+    host: Host,
+    base_dir: Option<&Path>,
+) -> Result<ProbeLink, String> {
     let (name, manifest) = match host {
         Host::Probe => ("fn64_k10_probe", "../../tools/k10-probe/Cargo.toml"),
         Host::Shell => ("fn64_shell_play", "../fn64-shell/play/Cargo.toml"),
@@ -130,12 +134,22 @@ pub(super) fn host_link_args(records: &str, host: Host) -> Result<ProbeLink, Str
             name,
             manifest: &manifest,
         },
+        base_dir,
     )
 }
 
-fn host_link_args_for(records: &str, host: HostLibrary<'_>) -> Result<ProbeLink, String> {
+#[cfg(test)]
+pub(super) fn host_link_args(records: &str, host: Host) -> Result<ProbeLink, String> {
+    host_link_args_in(records, host, None)
+}
+
+fn host_link_args_for(
+    records: &str,
+    host: HostLibrary<'_>,
+    base_dir: Option<&Path>,
+) -> Result<ProbeLink, String> {
     let HostLibrary { name, manifest } = host;
-    let artifacts = collect(records, Build::Host(host))?;
+    let artifacts = collect(records, Build::Host(host), base_dir)?;
     let mut probes = artifacts.probe.into_iter();
     let probe = probes
         .next()
@@ -173,10 +187,11 @@ enum Build<'a> {
     Host(HostLibrary<'a>),
 }
 
-fn collect(records: &str, build: Build<'_>) -> Result<Artifacts, String> {
+fn collect(records: &str, build: Build<'_>, base_dir: Option<&Path>) -> Result<Artifacts, String> {
     let discover = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fn64-cpu-runtime/Cargo.toml");
     let abi = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fn64-abi/Cargo.toml");
+    let base_dir = base_dir.filter(|dir| !dir.as_os_str().is_empty());
     let mut artifacts = Artifacts::default();
     let mut matched_binary = false;
     let mut finished = false;
@@ -193,11 +208,13 @@ fn collect(records: &str, build: Build<'_>) -> Result<Artifacts, String> {
                 features,
             } => {
                 if let Build::Discover(executable) = build {
-                    if target.name == "fn64-discover" && same_path(&manifest_path, &discover) {
+                    if target.name == "fn64-discover" && matches_manifest(&manifest_path, &discover)
+                    {
                         matched_binary |= built.is_some_and(|path| same_path(&path, executable));
                     }
                 }
-                for path in filenames {
+                for raw_path in filenames {
+                    let path = resolve_artifact_path(base_dir, &raw_path)?;
                     let is_rlib = path.extension().is_some_and(|ext| ext == "rlib");
                     if is_rlib
                         || target
@@ -210,7 +227,7 @@ fn collect(records: &str, build: Build<'_>) -> Result<Artifacts, String> {
                     }
                     if is_rlib
                         && target.name == "fn64_cpu_runtime"
-                        && same_path(&manifest_path, &runtime)
+                        && matches_manifest(&manifest_path, &runtime)
                     {
                         if !path.is_file() {
                             return Err(format!(
@@ -222,18 +239,22 @@ fn collect(records: &str, build: Build<'_>) -> Result<Artifacts, String> {
                         artifacts.libraries.insert(path);
                     } else if is_rlib
                         && target.name == "fn64_abi"
-                        && same_path(&manifest_path, &abi)
+                        && matches_manifest(&manifest_path, &abi)
                     {
                         artifacts.abi.insert(path);
                     } else if is_rlib
                         && matches!(build, Build::Host(host)
-                            if target.name == host.name && same_path(&manifest_path, host.manifest))
+                            if target.name == host.name && matches_manifest(&manifest_path, host.manifest))
                     {
                         artifacts.probe.insert(path);
                     }
                 }
             }
-            Message::BuildScriptExecuted { linked_paths } => artifacts.native.extend(linked_paths),
+            Message::BuildScriptExecuted { linked_paths } => {
+                for linked in linked_paths {
+                    artifacts.native.insert(resolve_linked_path(base_dir, &linked)?);
+                }
+            }
             Message::BuildFinished { success: true } => finished = true,
             Message::BuildFinished { success: false } => {
                 return Err("recorded Cargo build failed".into())
@@ -253,6 +274,120 @@ fn collect(records: &str, build: Build<'_>) -> Result<Artifacts, String> {
         }
     }
     Ok(artifacts)
+}
+
+fn is_absolute_or_drive_prefixed(raw: &str) -> bool {
+    if Path::new(raw).is_absolute() || raw.starts_with('/') || raw.starts_with('\\') {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn resolve_relative_under(base_dir: &Path, raw: &str, kind: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err(format!("invalid relative Cargo {kind} path {raw:?}"));
+    }
+    let mut resolved = base_dir.to_path_buf();
+    let mut segments = 0usize;
+    for part in raw.split(['/', '\\']) {
+        if part == ".." {
+            return Err(format!(
+                "Cargo {kind} path rejects parent traversal (`..`): {raw:?}"
+            ));
+        }
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        resolved.push(part);
+        segments += 1;
+    }
+    if segments == 0 {
+        return Err(format!("empty relative Cargo {kind} path {raw:?}"));
+    }
+    Ok(resolved)
+}
+
+fn resolve_artifact_path(base_dir: Option<&Path>, path: &Path) -> Result<PathBuf, String> {
+    let Some(raw) = path.to_str() else {
+        return Ok(path.to_path_buf());
+    };
+    if is_absolute_or_drive_prefixed(raw) {
+        return Ok(path.to_path_buf());
+    }
+    if raw.split(['/', '\\']).any(|part| part == "..") {
+        return Err(format!(
+            "Cargo artifact path rejects parent traversal (`..`): {raw:?}"
+        ));
+    }
+    match base_dir {
+        Some(dir) => resolve_relative_under(dir, raw, "artifact"),
+        None => Ok(path.to_path_buf()),
+    }
+}
+
+fn resolve_linked_path(base_dir: Option<&Path>, linked: &str) -> Result<String, String> {
+    let (prefix, raw_path) = match [
+        "native=",
+        "all=",
+        "dependency=",
+        "crate=",
+        "framework=",
+    ]
+    .into_iter()
+    .find_map(|tag| linked.strip_prefix(tag).map(|rest| (tag, rest)))
+    {
+        Some(pair) => pair,
+        None => ("", linked),
+    };
+    if is_absolute_or_drive_prefixed(raw_path) {
+        return Ok(linked.to_owned());
+    }
+    if raw_path.split(['/', '\\']).any(|part| part == "..") {
+        return Err(format!(
+            "Cargo linked path rejects parent traversal (`..`): {linked:?}"
+        ));
+    }
+    match base_dir {
+        Some(dir) => {
+            let resolved = resolve_relative_under(dir, raw_path, "linked")?;
+            Ok(format!("{prefix}{}", resolved.display()))
+        }
+        None => Ok(linked.to_owned()),
+    }
+}
+
+/// Match a Cargo `manifest_path` against `expected`. Absolute paths compare
+/// via `same_path`; clean workspace-relative paths (e.g. from a relocatable
+/// Layer 1 `shell.jsonl`) match against the suffix of `lexical(expected)`.
+fn matches_manifest(recorded: &Path, expected: &Path) -> bool {
+    if let Some(raw) = recorded.to_str() {
+        if !is_absolute_or_drive_prefixed(raw) {
+            if raw.trim().is_empty()
+                || raw.contains('\0')
+                || raw.split(['/', '\\']).any(|part| part == "..")
+            {
+                return false;
+            }
+            let mut rel = PathBuf::new();
+            let mut count = 0usize;
+            for part in raw.split(['/', '\\']) {
+                if part.is_empty() || part == "." {
+                    continue;
+                }
+                #[cfg(windows)]
+                rel.push(part.to_ascii_lowercase());
+                #[cfg(not(windows))]
+                rel.push(part);
+                count += 1;
+            }
+            if count < 2 {
+                return false;
+            }
+            return lexical(expected).ends_with(&rel);
+        }
+    }
+    same_path(recorded, expected)
 }
 
 /// Compares spellings when the files are gone: a prebuilt engine outlives the
@@ -348,7 +483,7 @@ mod tests {
             name: "fn64_k10_probe",
             manifest: &manifest,
         };
-        let parse = |messages: &str| host_link_args_for(messages, host);
+        let parse = |messages: &str| host_link_args_for(messages, host, None);
         assert!(host_link_args(&records, Host::Probe).is_err());
         assert!(host_link_args(&records, Host::Shell).is_err());
         let args = parse(&records).unwrap();
@@ -408,7 +543,7 @@ mod tests {
             name: "fn64_shell_play",
             manifest: &manifest,
         };
-        let args = host_link_args_for(&records, host).unwrap();
+        let args = host_link_args_for(&records, host, None).unwrap();
         assert!(args
             .driver
             .contains(&OsString::from("native=C:\\sdk\\windows_x86_64_msvc\\out")));
@@ -420,5 +555,91 @@ mod tests {
             .driver
             .iter()
             .any(|arg| arg.to_string_lossy().starts_with("fn64_abi=")));
+    }
+
+    #[test]
+    fn relocatable_shell_jsonl_resolves_after_moving_engine_dir_and_rejects_traversal() {
+        let orig =
+            super::super::TempDirGuard::create(&std::env::temp_dir(), "fn64-reloc-orig").unwrap();
+        let moved_parent =
+            super::super::TempDirGuard::create(&std::env::temp_dir(), "fn64-reloc-moved").unwrap();
+
+        let engine_orig = orig.path().join("engine");
+        let deps_orig = engine_orig.join("target").join("release").join("deps");
+        let native_orig = engine_orig
+            .join("target")
+            .join("release")
+            .join("build")
+            .join("native-out");
+        std::fs::create_dir_all(&deps_orig).unwrap();
+        std::fs::create_dir_all(&native_orig).unwrap();
+        std::fs::File::create_new(deps_orig.join("libfn64_cpu_runtime-111.rlib")).unwrap();
+        std::fs::File::create_new(deps_orig.join("libfn64_shell_play-222.rlib")).unwrap();
+        std::fs::File::create_new(deps_orig.join("libfn64_abi-333.rlib")).unwrap();
+
+        let records = [
+            json!({
+                "reason": "compiler-artifact",
+                "manifest_path": "crates/fn64-shell/play/Cargo.toml",
+                "target": {"name": "fn64_shell_play", "kind": ["lib"]},
+                "filenames": ["target/release/deps/libfn64_shell_play-222.rlib"]
+            }),
+            json!({
+                "reason": "compiler-artifact",
+                "manifest_path": "crates/fn64-cpu-runtime/Cargo.toml",
+                "target": {"name": "fn64_cpu_runtime", "kind": ["lib"]},
+                "filenames": ["target/release/deps/libfn64_cpu_runtime-111.rlib"],
+                "features": ["dynamic-mapped-runtime", "aot-runtime"]
+            }),
+            json!({
+                "reason": "compiler-artifact",
+                "manifest_path": "crates/fn64-abi/Cargo.toml",
+                "target": {"name": "fn64_abi", "kind": ["lib"]},
+                "filenames": ["target/release/deps/libfn64_abi-333.rlib"]
+            }),
+            json!({
+                "reason": "build-script-executed",
+                "linked_paths": ["native=target/release/build/native-out"]
+            }),
+            json!({"reason": "build-finished", "success": true}),
+        ]
+        .map(|msg| msg.to_string())
+        .join("\n");
+
+        let engine_moved = moved_parent.path().join("relocated");
+        std::fs::rename(&engine_orig, &engine_moved).unwrap();
+
+        let link = host_link_args_in(&records, Host::Shell, Some(&engine_moved)).unwrap();
+        let expected_deps = engine_moved.join("target").join("release").join("deps");
+        let expected_native = engine_moved
+            .join("target")
+            .join("release")
+            .join("build")
+            .join("native-out");
+        assert!(link.driver.contains(&OsString::from(format!(
+            "fn64_shell_play={}",
+            expected_deps.join("libfn64_shell_play-222.rlib").display()
+        ))));
+        assert!(link.driver.contains(&OsString::from(format!(
+            "dependency={}",
+            expected_deps.display()
+        ))));
+        assert!(link.driver.contains(&OsString::from(format!(
+            "native={}",
+            expected_native.display()
+        ))));
+
+        // Path traversal in relative artifact or linked paths must fail loudly.
+        let bad_artifact = records.replace(
+            "target/release/deps/libfn64_shell_play-222.rlib",
+            "../outside/libfn64_shell_play-222.rlib",
+        );
+        assert!(host_link_args_in(&bad_artifact, Host::Shell, Some(&engine_moved)).is_err());
+
+        let bad_linked = records.replace(
+            "native=target/release/build/native-out",
+            "native=../../outside/native-out",
+        );
+        assert!(host_link_args_in(&bad_linked, Host::Shell, Some(&engine_moved)).is_err());
     }
 }

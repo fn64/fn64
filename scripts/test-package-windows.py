@@ -173,7 +173,7 @@ class WindowsWorkflowTests(unittest.TestCase):
                 "CARGO_HOME": str(root / "cache" / "cargo"),
                 "RUSTUP_HOME": str(root / "cache" / "rustup"),
             }):
-                env = build.release_environment()
+                env = build.release_environment(revision="a" * 40)
             rust = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
             native = shlex.split(env["CFLAGS_x86_64_pc_windows_msvc"])
             for suffix, dest in (
@@ -191,10 +191,20 @@ class WindowsWorkflowTests(unittest.TestCase):
         cargo = r"C:\Build Root\registry"
         alias = r"C:\BUILDR~3\REGIST~2"
         with (
-            patch.dict(os.environ, {"CARGO_HOME": cargo, "FN64_RECOMP": "test"}),
+            patch.dict(
+                os.environ,
+                {
+                    "CARGO_HOME": cargo,
+                    "FN64_RECOMP": "test",
+                    "FN64_AOT_CACHE_REVISION": "stale-caller-stamp",
+                },
+            ),
             patch.object(build, "short_path", side_effect=lambda p: alias if p == cargo else p),
         ):
             env = build.release_environment()
+        expected_head = build.git_head_revision()
+        self.assertEqual(env["FN64_AOT_CACHE_REVISION"], expected_head)
+        self.assertEqual(env["FN64_BUILD_SHA"], expected_head)
         self.assertFalse("FN64_RECOMP" in env)
         self.assertTrue(env["CC_SHELL_ESCAPED_FLAGS"] == "1", "missing flag quoting")
         rust = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
@@ -226,7 +236,7 @@ class WindowsWorkflowTests(unittest.TestCase):
             short = Path(build.short_path(str(registry)))
             (registry / "probe.c").write_text("const char *source_name(void) { return __FILE__; }\n")
             with patch.dict(os.environ, {"CARGO_HOME": str(registry)}):
-                env = build.release_environment()
+                env = build.release_environment(revision="b" * 40)
             obj = registry / "probe.obj"
             compiler = env["CC_x86_64_pc_windows_msvc"]
             flags = shlex.split(env["CFLAGS_x86_64_pc_windows_msvc"])
@@ -266,8 +276,20 @@ class WindowsPackageTests(unittest.TestCase):
         self.binary = self.root / "fn64.exe"
         self.binary.write_bytes(synthetic_pe())
         self.output = self.root / "candidate.zip"
-        self.info = dict(linked_title=None, engine_revision=None, features=["runtime-rom"])
+        self.expected_revision = pack.desktop.read_git_head_revision(pack.ROOT)
+        self.info = dict(
+            linked_title=None,
+            engine_revision=self.expected_revision,
+            features=["runtime-rom"],
+        )
         self.run = self.enterContext(patch.object(subprocess, "run"))
+        self.enterContext(
+            patch.object(
+                pack.desktop,
+                "read_git_head_revision",
+                return_value=self.expected_revision,
+            )
+        )
         self.denylist = self.enterContext(patch.object(pack.desktop, "scan_bundle_for_title_denylist"))
         self.denylist.return_value = (True, 0)
 
@@ -383,14 +405,35 @@ class WindowsPackageTests(unittest.TestCase):
         self.package()
         self.assertTrue(self.output.exists())
 
-    def test_build_info_must_explicitly_report_unlinked_and_unstamped(self):
-        for field, value in [("linked_title", "synthetic"), ("engine_revision", "test"), ("features", [])]:
+    def test_build_info_must_report_unlinked_and_matching_engine_revision(self):
+        for field, value in [
+            ("linked_title", "synthetic"),
+            ("engine_revision", None),
+            ("engine_revision", "test"),
+            ("engine_revision", "0" * 40),
+            ("features", []),
+        ]:
             with patch.dict(self.info, {field: value}), self.assertRaises(ValueError):
                 self.package()
-        del self.info["linked_title"]
-        with self.assertRaises(ValueError):
-            self.package()
+        for missing in ("linked_title", "engine_revision"):
+            copy = dict(self.info)
+            del copy[missing]
+            with patch.object(self, "info", copy), self.assertRaises(ValueError):
+                self.package()
         self.assertFalse(self.output.exists())
+
+        # package-desktop-app validator also enforces exact expected_engine_revision.
+        valid_payload = json.dumps(self.info)
+        validated = pack.desktop.validate_build_info_payload(
+            valid_payload,
+            expected_engine_revision=self.expected_revision,
+        )
+        self.assertEqual(validated["engine_revision"], self.expected_revision)
+        with self.assertRaises(ValueError):
+            pack.desktop.validate_build_info_payload(
+                valid_payload,
+                expected_engine_revision="f" * 40,
+            )
 
     def test_narrow_and_wide_paths_fail_without_echoing_the_value(self):
         for text, category in [

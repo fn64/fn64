@@ -215,12 +215,13 @@ class InstallDesktopAppTests(unittest.TestCase):
                 json.dumps({"reason": "build-finished", "success": True})
             )
 
-    def test_write_engine_manifest_validates_rustc_and_writes_json(self) -> None:
+    def test_write_engine_manifest_validates_rustc_and_writes_v2_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             engine_dir = root / "engine"
             engine_dir.mkdir()
-            toolchain_bin = root / "toolchain" / "bin"
+            toolchain_root = root / "toolchain"
+            toolchain_bin = toolchain_root / "bin"
             toolchain_bin.mkdir(parents=True)
 
             with self.assertRaises(RuntimeError):
@@ -237,7 +238,98 @@ class InstallDesktopAppTests(unittest.TestCase):
             data = json.loads(manifest.read_text(encoding="utf-8"))
             self.assertEqual(
                 data,
-                {"revision": "0123abcd", "toolchain_bin": str(toolchain_bin)},
+                {
+                    "schema": "fn64.aot-engine.v2",
+                    "revision": "0123abcd",
+                    "discover_bin": "fn64-discover.exe",
+                    "shell_jsonl": "shell.jsonl",
+                    "rlib_dir": "target/release/deps",
+                    "toolchain_root": str(toolchain_root),
+                    "toolchain_bin": str(toolchain_bin),
+                },
+            )
+
+            # Layer 1 pack without baked-in Layer 2 toolchain paths.
+            decoupled = installer.write_engine_manifest(
+                engine_dir, "0123abcd", None, platform="darwin"
+            )
+            decoupled_data = json.loads(decoupled.read_text(encoding="utf-8"))
+            self.assertEqual(decoupled_data["schema"], "fn64.aot-engine.v2")
+            self.assertEqual(decoupled_data["discover_bin"], "fn64-discover")
+            self.assertIsNone(decoupled_data["toolchain_root"])
+            self.assertIsNone(decoupled_data["toolchain_bin"])
+
+            # Path traversal and absolute escape in engine-local fields are rejected.
+            for bad in ("../escape", "/abs/path", r"C:\abs\path"):
+                with self.assertRaises(ValueError):
+                    installer.write_engine_manifest(
+                        engine_dir,
+                        "0123abcd",
+                        None,
+                        discover_bin=bad,
+                        platform="darwin",
+                    )
+
+    def test_shell_rlib_build_env_passes_embed_bitcode_no_preserving_rustflags(self) -> None:
+        engine = Path("/data/aot-engine/rev")
+        env_plain = installer.shell_rlib_build_env(
+            {"RUSTFLAGS": "-Cdebuginfo=0"}, engine_dir=engine
+        )
+        self.assertEqual(
+            env_plain["RUSTFLAGS"],
+            "-Cdebuginfo=0 -Ctarget-cpu=native -Cembed-bitcode=no",
+        )
+        self.assertEqual(env_plain["CARGO_TARGET_DIR"], str(engine / "target"))
+
+        env_encoded = installer.shell_rlib_build_env(
+            {"CARGO_ENCODED_RUSTFLAGS": "-Copt-level=3"}, engine_dir=engine
+        )
+        self.assertEqual(
+            env_encoded["CARGO_ENCODED_RUSTFLAGS"],
+            "-Copt-level=3\x1f-Ctarget-cpu=native\x1f-Cembed-bitcode=no",
+        )
+
+    def test_relativize_shell_jsonl_rewrites_engine_and_repo_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            engine = Path(tmp) / "engine"
+            root.mkdir()
+            engine.mkdir()
+            jsonl = engine / "shell.jsonl"
+            records = [
+                {
+                    "reason": "compiler-artifact",
+                    "manifest_path": str(root / "crates" / "fn64-shell" / "play" / "Cargo.toml"),
+                    "target": {"name": "fn64_shell_play", "kind": ["lib"]},
+                    "filenames": [
+                        str(engine / "target" / "release" / "deps" / "libfn64_shell_play-1.rlib"),
+                    ],
+                },
+                {
+                    "reason": "build-script-executed",
+                    "linked_paths": [
+                        f"native={engine / 'target' / 'release' / 'build' / 'pkg' / 'out'}",
+                        r"native=C:\sdk\external\lib",
+                    ],
+                },
+                {"reason": "build-finished", "success": True},
+            ]
+            jsonl.write_text(
+                "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"
+            )
+            installer.relativize_shell_jsonl(jsonl, engine, root)
+            parsed = [json.loads(line) for line in jsonl.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(parsed[0]["manifest_path"], "crates/fn64-shell/play/Cargo.toml")
+            self.assertEqual(
+                parsed[0]["filenames"],
+                ["target/release/deps/libfn64_shell_play-1.rlib"],
+            )
+            self.assertEqual(
+                parsed[1]["linked_paths"],
+                [
+                    "native=target/release/build/pkg/out",
+                    r"native=C:\sdk\external\lib",
+                ],
             )
 
     def test_query_toolchain_bin_passes_repo_root_as_cwd(self) -> None:
@@ -419,7 +511,15 @@ class InstallDesktopAppTests(unittest.TestCase):
             manifest = json.loads((engine / "engine.json").read_text(encoding="utf-8"))
             self.assertEqual(
                 manifest,
-                {"revision": rev, "toolchain_bin": str(toolchain_bin)},
+                {
+                    "schema": "fn64.aot-engine.v2",
+                    "revision": rev,
+                    "discover_bin": "fn64-discover.exe",
+                    "shell_jsonl": "shell.jsonl",
+                    "rlib_dir": "target/release/deps",
+                    "toolchain_root": str(toolchain_bin.parent),
+                    "toolchain_bin": str(toolchain_bin),
+                },
             )
             self.assertTrue((engine / "scripts" / "fn64-pack.py").is_file())
             self.assertTrue(
@@ -431,6 +531,7 @@ class InstallDesktopAppTests(unittest.TestCase):
                 gate_calls[1][1]["CARGO_TARGET_DIR"], str(engine / "target")
             )
             self.assertIn("-Ctarget-cpu=native", gate_calls[1][1]["RUSTFLAGS"])
+            self.assertIn("-Cembed-bitcode=no", gate_calls[1][1]["RUSTFLAGS"])
 
 
 if __name__ == "__main__":

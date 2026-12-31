@@ -60,6 +60,11 @@ use crate::profile_state::{Lease, ProfileState};
 use crate::relaunch::PLAYERS_GAME_FLAG;
 
 pub(crate) mod cli_build;
+mod disk_space;
+mod engine_manifest;
+
+use self::disk_space::free_space;
+use self::engine_manifest::ResolvedEngineManifest;
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 /// How soon builds notice what another window of the profile does.
@@ -1772,30 +1777,6 @@ pub fn new_file(path: &Path) -> std::io::Result<File> {
     File::options().write(true).create_new(true).open(path)
 }
 
-/// What this user can still write on the disk of `folder`, in bytes.
-#[cfg(unix)]
-fn free_space(folder: &Path) -> std::io::Result<u64> {
-    use std::os::unix::ffi::OsStrExt as _;
-    let path = std::ffi::CString::new(folder.as_os_str().as_bytes())?;
-    // SAFETY: an all-zero statvfs is valid, and statvfs(3) reads a C string and
-    // writes only to it.
-    let (result, disk) = unsafe {
-        let mut disk: libc::statvfs = std::mem::zeroed();
-        (libc::statvfs(path.as_ptr(), &mut disk), disk)
-    };
-    if result != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    #[allow(clippy::unnecessary_cast)] // The types differ between systems.
-    Ok(disk.f_bavail as u64 * disk.f_frsize as u64)
-}
-
-/// Non-Unix builds skip disk free-space probing and return `u64::MAX`.
-#[cfg(not(unix))]
-fn free_space(_folder: &Path) -> std::io::Result<u64> {
-    Ok(u64::MAX)
-}
-
 fn same_file(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
@@ -1952,15 +1933,12 @@ fn is_refresh_standing(standing: &Standing) -> bool {
     )
 }
 
-#[derive(Deserialize)]
-struct EngineManifest {
-    revision: String,
-    /// Directory of the exact `rustc` that built the engine's libraries.
-    toolchain_bin: PathBuf,
-}
-
 struct Engine {
     dir: PathBuf,
+    discover_bin: PathBuf,
+    shell_jsonl: PathBuf,
+    #[allow(dead_code)] // Validated by v2 manifest for Layer 1 rlib pack layout.
+    rlib_dir: PathBuf,
     toolchain_bin: PathBuf,
     free_space_floor: u64,
     free_space: fn(&Path) -> std::io::Result<u64>,
@@ -1973,25 +1951,13 @@ impl Engine {
     }
 
     fn open_dir(dir: PathBuf, revision: &str) -> Result<Self, String> {
-        let manifest = std::fs::read(dir.join(ENGINE_MANIFEST))
-            .map_err(|_| format!("the native engine is not installed: {INSTALL_REMEDY}"))?;
-        let manifest: EngineManifest = serde_json::from_slice(&manifest)
-            .map_err(|error| format!("unreadable native engine ({error}): {INSTALL_REMEDY}"))?;
-        if manifest.revision != revision {
-            return Err(format!(
-                "the native engine is another revision: {INSTALL_REMEDY}"
-            ));
-        }
-        let rustc = native_executable_name("rustc");
-        if !manifest.toolchain_bin.join(&rustc).is_file() {
-            return Err(format!(
-                "the engine's Rust toolchain is gone from {}: {INSTALL_REMEDY}",
-                manifest.toolchain_bin.display()
-            ));
-        }
+        let resolved = ResolvedEngineManifest::load(&dir, revision)?;
         Ok(Self {
             dir,
-            toolchain_bin: manifest.toolchain_bin,
+            discover_bin: resolved.discover_bin,
+            shell_jsonl: resolved.shell_jsonl,
+            rlib_dir: resolved.rlib_dir,
+            toolchain_bin: resolved.toolchain_bin,
             free_space_floor: FREE_SPACE_FLOOR,
             free_space,
             trial_patience: TRIAL_PATIENCE,
@@ -2020,7 +1986,7 @@ impl Engine {
         jobs: usize,
         pace: Pace,
     ) -> Command {
-        let command = command_with_pace(&self.dir.join(BUILDER), pace);
+        let command = command_with_pace(&self.discover_bin, pace);
         self.configure(command, build, rom, out, scratch, observed_store, jobs)
     }
 
@@ -2041,7 +2007,7 @@ impl Engine {
             .arg("--rom")
             .arg(rom)
             .arg("--probe-artifacts")
-            .arg(self.dir.join(HOST_RECORDS))
+            .arg(&self.shell_jsonl)
             .arg("--out")
             .arg(out)
             .current_dir(&self.dir)
@@ -4695,8 +4661,12 @@ pub(crate) mod tests {
         play: Play,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> AotManager {
+        let engine_dir = bench.join("engine");
         let engine = Engine {
-            dir: bench.join("engine"),
+            discover_bin: engine_dir.join(BUILDER),
+            shell_jsonl: engine_dir.join(HOST_RECORDS),
+            rlib_dir: engine_dir.join("target").join("release").join("deps"),
+            dir: engine_dir,
             toolchain_bin: PathBuf::from("/usr/bin"),
             free_space_floor: 1,
             free_space: |game| {
@@ -6317,8 +6287,12 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
         let free = free_space(bench.dir.path()).unwrap();
         assert!(free > 0);
         for (free_space_floor, built) in [(free.saturating_mul(2), false), (0, true)] {
+            let engine_dir = bench.engine_dir();
             let engine = Engine {
-                dir: bench.engine_dir(),
+                discover_bin: engine_dir.join(BUILDER),
+                shell_jsonl: engine_dir.join(HOST_RECORDS),
+                rlib_dir: engine_dir.join("target").join("release").join("deps"),
+                dir: engine_dir,
                 toolchain_bin: PathBuf::from("/usr/bin"),
                 free_space_floor,
                 free_space,

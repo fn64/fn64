@@ -18,7 +18,7 @@ fn locate(paths: &ProfilePaths) -> Result<Engine, String> {
     } else {
         Engine::open_dir(dir.to_owned(), rev)?
     };
-    if !engine.dir.join(BUILDER).is_file() || !engine.dir.join(HOST_RECORDS).is_file() {
+    if !engine.discover_bin.is_file() || !engine.shell_jsonl.is_file() {
         return Err("Native compiler or desktop libraries missing. Reinstall the engine.".into());
     }
     Ok(engine)
@@ -171,7 +171,7 @@ impl Compiler {
             .is_some()
             .then_some(store.as_path());
         let mut command = self.engine.configure(
-            Command::new(self.engine.dir.join(BUILDER)),
+            Command::new(&self.engine.discover_bin),
             &expected,
             &rom,
             &out,

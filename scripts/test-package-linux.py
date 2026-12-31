@@ -148,8 +148,20 @@ class LinuxPackageTests(unittest.TestCase):
         self.binary = self.root / "fn64"
         self.binary.write_bytes(synthetic_elf())
         self.output = self.root / "fn64-linux-x64.tar.gz"
-        self.info = dict(linked_title=None, engine_revision=None, features=["runtime-rom"])
+        self.expected_revision = pack.desktop.read_git_head_revision(pack.ROOT)
+        self.info = dict(
+            linked_title=None,
+            engine_revision=self.expected_revision,
+            features=["runtime-rom"],
+        )
         self.run = self.enterContext(patch.object(subprocess, "run"))
+        self.enterContext(
+            patch.object(
+                pack.desktop,
+                "read_git_head_revision",
+                return_value=self.expected_revision,
+            )
+        )
         self.real_denylist_scan = pack.desktop.scan_bundle_for_title_denylist
         self.denylist = self.enterContext(patch.object(pack.desktop, "scan_bundle_for_title_denylist"))
         self.denylist.return_value = (True, 0)
@@ -264,8 +276,14 @@ class LinuxPackageTests(unittest.TestCase):
         self.run.assert_not_called()
         self.assertFalse(self.output.exists())
 
-    def test_build_info_must_report_unlinked_and_unstamped(self) -> None:
-        for field, value in [("linked_title", "synthetic"), ("engine_revision", "test"), ("features", [])]:
+    def test_build_info_must_report_unlinked_and_matching_engine_revision(self) -> None:
+        for field, value in [
+            ("linked_title", "synthetic"),
+            ("engine_revision", None),
+            ("engine_revision", "test"),
+            ("engine_revision", "0" * 40),
+            ("features", []),
+        ]:
             with patch.dict(self.info, {field: value}), self.assertRaises(ValueError):
                 self.package()
         del self.info["linked_title"]
@@ -383,7 +401,11 @@ class PreviewWorkflowContractTests(unittest.TestCase):
             workflow,
         )
         self.assertIn(
-            'if any(key not in info or info[key] is not None for key in ("linked_title", "engine_revision")):',
+            'export FN64_AOT_CACHE_REVISION="$release_revision"',
+            workflow,
+        )
+        self.assertIn(
+            "expected_engine_revision=expected_revision,",
             workflow,
         )
 

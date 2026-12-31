@@ -109,6 +109,10 @@ jobs:
           export CFLAGS="$prefix_c_flags"
           export CXXFLAGS="$prefix_c_flags"
 
+          release_revision="$(git rev-parse --verify HEAD)"
+          export FN64_BUILD_SHA="$release_revision"
+          export FN64_AOT_CACHE_REVISION="$release_revision"
+
           cargo build --locked --release --target "$TARGET" -p fn64-shell --bin fn64
       - name: Test macOS desktop packager
         shell: bash
@@ -121,10 +125,12 @@ jobs:
           rm -rf dist/macos-stage dist/fn64-macos-arm64.dmg
           mkdir -p dist/macos-stage
 
+          release_revision="$(git rev-parse --verify HEAD)"
           pkg_json="$(
             python3 scripts/package-desktop-app.py \
               --binary "target/${TARGET}/release/fn64" \
               --output-dir dist/macos-stage \
+              --expected-revision "$release_revision" \
               --signing adhoc \
               --force
           )"
@@ -156,9 +162,13 @@ jobs:
               text=True,
               timeout=30,
           )
-          info = desktop.validate_build_info_payload(build_info)
-          if any(key not in info or info[key] is not None for key in ("linked_title", "engine_revision")):
-              raise SystemExit("expected unlinked build with null linked_title and engine_revision")
+          expected_revision = desktop.read_git_head_revision(repo_root)
+          info = desktop.validate_build_info_payload(
+              build_info,
+              expected_engine_revision=expected_revision,
+          )
+          if info.get("linked_title") is not None:
+              raise SystemExit("expected unlinked build with null linked_title")
 
           violations = desktop.scan_bundle_for_host_paths(
               app_path,
@@ -368,16 +378,22 @@ jobs:
           export CFLAGS="$prefix_c_flags"
           export CXXFLAGS="$prefix_c_flags"
 
+          release_revision="$(git rev-parse --verify HEAD)"
+          export FN64_BUILD_SHA="$release_revision"
+          export FN64_AOT_CACHE_REVISION="$release_revision"
+
           cargo build --locked --release --target "$TARGET" -p fn64-shell --bin fn64
       - name: Audit and package the unsigned preview tarball
         id: audit
         shell: bash
         run: |
           set -euo pipefail
+          release_revision="$(git rev-parse --verify HEAD)"
           pkg_args=(
             scripts/package-linux.py
             --binary target/x86_64-unknown-linux-gnu/release/fn64
             --output dist/fn64-linux-x64.tar.gz
+            --expected-revision "$release_revision"
             --denylist-status-out "$GITHUB_OUTPUT"
           )
           if [[ "$RELEASE_DRAFT" == "true" ]]; then

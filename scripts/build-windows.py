@@ -4,11 +4,26 @@
 from collections.abc import Callable
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 
 TARGET = "x86_64-pc-windows-msvc"
 ROOT = Path(__file__).resolve().parent.parent
+REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def git_head_revision(root: Path | None = None) -> str:
+    """Return the exact 40-char lowercase hex git HEAD commit SHA."""
+    repo = root if root is not None else ROOT
+    rev = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "HEAD"],
+        cwd=repo,
+        text=True,
+    ).strip()
+    if not REVISION_RE.fullmatch(rev):
+        raise ValueError(f"invalid git HEAD revision: {rev!r}")
+    return rev
 
 
 def short_path(path: str) -> str:
@@ -50,7 +65,7 @@ def _get_short_path(path: str) -> str:
     return buffer.value
 
 
-def release_environment() -> dict[str, str]:
+def release_environment(revision: str | None = None) -> dict[str, str]:
     env = os.environ.copy()
     for key in (
         "RUSTFLAGS", "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS",
@@ -59,6 +74,12 @@ def release_environment() -> dict[str, str]:
         "FN64_APP_TITLE", "FN64_BOOT_CONTEXT",
     ):
         env.pop(key, None)
+
+    rev = revision if revision is not None else git_head_revision()
+    if not REVISION_RE.fullmatch(rev):
+        raise ValueError(f"invalid release revision {rev!r}: expected 40-char lowercase hex SHA")
+    env["FN64_BUILD_SHA"] = rev
+    env["FN64_AOT_CACHE_REVISION"] = rev
 
     home = Path.home()
     roots = [

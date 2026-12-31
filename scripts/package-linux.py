@@ -211,19 +211,29 @@ def elf_section_ranges(blob: bytes) -> list[tuple[int, int, str]]:
     return ranges
 
 
-def check_build_info(executable: Path) -> None:
+def check_build_info(executable: Path, *, expected_revision: str | None = None) -> None:
     result = subprocess.run(
         [str(executable), "--print-build-info"],
         check=True,
         capture_output=True,
         timeout=30,
     )
+    expected = (
+        expected_revision
+        if expected_revision is not None
+        else desktop.read_git_head_revision(ROOT)
+    )
     try:
-        info = desktop.validate_build_info_payload(result.stdout.decode("utf-8"))
+        info = desktop.validate_build_info_payload(
+            result.stdout.decode("utf-8"),
+            expected_engine_revision=expected,
+        )
     except ValueError:
-        raise ValueError("invalid or game-linked desktop build") from None
-    if any(key not in info or info[key] is not None for key in ("linked_title", "engine_revision")):
-        raise ValueError("expected an unlinked build without a native engine revision")
+        raise ValueError(
+            "invalid, game-linked, or engine_revision-mismatched desktop build"
+        ) from None
+    if info.get("linked_title") is not None or info.get("engine_revision") != expected:
+        raise ValueError("expected an unlinked build stamped with the exact git HEAD engine revision")
 
 
 def check_paths(stage: Path) -> None:
@@ -322,6 +332,7 @@ def package(
     *,
     ci_preview: bool = False,
     denylist_status_out: Path | None = None,
+    expected_revision: str | None = None,
 ) -> bool:
     if not binary.is_file():
         raise FileNotFoundError(f"fn64 binary not found: {binary}")
@@ -340,7 +351,7 @@ def package(
             dest.chmod(0o644)
 
         check_elf(executable.read_bytes())
-        check_build_info(executable)
+        check_build_info(executable, expected_revision=expected_revision)
         clean, _ = audit.scan_content_free_bundle(stage, allowlist=frozenset(FILES), required=FILES)
         if not clean or set(stage.iterdir()) != {stage / name for name in FILES}:
             raise ValueError("unexpected or missing Linux package files")
@@ -369,10 +380,12 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--ci-preview", action="store_true")
     parser.add_argument("--denylist-status-out", type=Path, default=None)
+    parser.add_argument("--expected-revision", default=None)
     args = parser.parse_args()
     package(
         args.binary.resolve(),
         args.output.resolve(),
         ci_preview=args.ci_preview,
         denylist_status_out=args.denylist_status_out,
+        expected_revision=args.expected_revision,
     )

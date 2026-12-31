@@ -33,6 +33,9 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 UNIT_SEP = "\x1f"
+ENGINE_MANIFEST_SCHEMA_V2 = "fn64.aot-engine.v2"
+DEFAULT_RLIB_DIR = "target/release/deps"
+LINKED_PATH_PREFIXES = ("native=", "all=", "dependency=", "crate=", "framework=")
 
 SUPPORT_SCRIPTS = (
     "scripts/fn64-pack.py",
@@ -136,14 +139,122 @@ def append_rustflags(env: dict[str, str], extra: list[str]) -> dict[str, str]:
     if "CARGO_ENCODED_RUSTFLAGS" in updated:
         raw = updated["CARGO_ENCODED_RUSTFLAGS"]
         flags = raw.split(UNIT_SEP) if raw else []
-        flags.extend(extra)
+        for flag in extra:
+            if flag not in flags:
+                flags.append(flag)
         updated["CARGO_ENCODED_RUSTFLAGS"] = UNIT_SEP.join(flags)
     else:
         existing = updated.get("RUSTFLAGS", "").strip()
         parts = existing.split() if existing else []
-        parts.extend(extra)
+        for flag in extra:
+            if flag not in parts:
+                parts.append(flag)
         updated["RUSTFLAGS"] = " ".join(parts)
     return updated
+
+
+def shell_rlib_build_env(
+    base_env: dict[str, str],
+    *,
+    engine_dir: Path,
+) -> dict[str, str]:
+    env = append_rustflags(
+        base_env, ["-Ctarget-cpu=native", "-Cembed-bitcode=no"]
+    )
+    env["CARGO_TARGET_DIR"] = str(engine_dir / "target")
+    return env
+
+
+def _validate_relative_engine_field(field: str, value: str) -> str:
+    if not value or not value.strip() or "\0" in value:
+        raise ValueError(f"invalid engine manifest `{field}`: {value!r}")
+    if (
+        value.startswith(("/", "\\"))
+        or (len(value) >= 2 and value[0].isalpha() and value[1] == ":")
+    ):
+        raise ValueError(
+            f"engine manifest `{field}` must be relative to engine_dir: {value!r}"
+        )
+    parts = [part for part in value.replace("\\", "/").split("/") if part not in ("", ".")]
+    if not parts or any(part == ".." for part in parts):
+        raise ValueError(
+            f"engine manifest `{field}` rejects path traversal: {value!r}"
+        )
+    return "/".join(parts)
+
+
+def _relativize_under(raw_path: str, base_dir: Path) -> str | None:
+    if not raw_path:
+        return None
+    norm_raw = raw_path.replace("\\", "/")
+    candidates = [str(base_dir).replace("\\", "/").rstrip("/")]
+    resolved_base = str(base_dir.resolve()).replace("\\", "/").rstrip("/")
+    if resolved_base not in candidates:
+        candidates.append(resolved_base)
+    raw_lower = norm_raw.lower()
+    for prefix in candidates:
+        prefix_slash = prefix + "/"
+        if norm_raw.startswith(prefix_slash):
+            rel = norm_raw[len(prefix_slash) :]
+            if rel and ".." not in rel.split("/"):
+                return rel
+        elif raw_lower.startswith(prefix_slash.lower()):
+            rel = norm_raw[len(prefix_slash) :]
+            if rel and ".." not in rel.split("/"):
+                return rel
+    return None
+
+
+def relativize_shell_jsonl(
+    jsonl_path: Path,
+    engine_dir: Path,
+    repo_root: Path,
+) -> None:
+    """Rewrite engine-local artifact and repo manifest paths in shell.jsonl to relative paths."""
+    lines = jsonl_path.read_text(encoding="utf-8").splitlines()
+    rewritten: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        msg = json.loads(stripped)
+        if isinstance(msg, dict):
+            manifest_path = msg.get("manifest_path")
+            if isinstance(manifest_path, str):
+                rel_manifest = _relativize_under(manifest_path, repo_root)
+                if rel_manifest is not None:
+                    msg["manifest_path"] = rel_manifest
+            filenames = msg.get("filenames")
+            if isinstance(filenames, list):
+                msg["filenames"] = [
+                    (_relativize_under(item, engine_dir) or item)
+                    if isinstance(item, str)
+                    else item
+                    for item in filenames
+                ]
+            linked_paths = msg.get("linked_paths")
+            if isinstance(linked_paths, list):
+                new_linked: list[object] = []
+                for item in linked_paths:
+                    if not isinstance(item, str):
+                        new_linked.append(item)
+                        continue
+                    prefix = ""
+                    raw = item
+                    for tag in LINKED_PATH_PREFIXES:
+                        if item.startswith(tag):
+                            prefix = tag
+                            raw = item[len(tag) :]
+                            break
+                    rel_linked = _relativize_under(raw, engine_dir)
+                    new_linked.append(
+                        f"{prefix}{rel_linked}" if rel_linked is not None else item
+                    )
+                msg["linked_paths"] = new_linked
+        rewritten.append(json.dumps(msg))
+    tmp_path = jsonl_path.with_name(jsonl_path.name + ".tmp")
+    tmp_path.write_text("\n".join(rewritten) + ("\n" if rewritten else ""), encoding="utf-8")
+    os.replace(tmp_path, jsonl_path)
 
 
 def find_generator_executable(jsonl_text: str) -> Path:
@@ -169,19 +280,48 @@ def find_generator_executable(jsonl_text: str) -> Path:
 def write_engine_manifest(
     engine_dir: Path,
     revision: str,
-    toolchain_bin: Path,
+    toolchain_bin: Path | None = None,
     *,
+    toolchain_root: Path | None = None,
+    discover_bin: str | None = None,
+    shell_jsonl: str = "shell.jsonl",
+    rlib_dir: str = DEFAULT_RLIB_DIR,
     platform: str | None = None,
 ) -> Path:
     rustc_name = f"rustc{exe_suffix(platform)}"
-    rustc_path = toolchain_bin / rustc_name
-    if not rustc_path.is_file():
-        raise RuntimeError(
-            f"expected {rustc_name} in toolchain bin directory {toolchain_bin}"
-        )
-    payload = json.dumps(
-        {"revision": revision, "toolchain_bin": str(toolchain_bin)}
-    ) + "\n"
+    effective_root = toolchain_root
+    if toolchain_bin is not None:
+        rustc_path = toolchain_bin / rustc_name
+        if not rustc_path.is_file():
+            raise RuntimeError(
+                f"expected {rustc_name} in toolchain bin directory {toolchain_bin}"
+            )
+        if effective_root is None and toolchain_bin.name.lower() == "bin":
+            effective_root = toolchain_bin.parent
+    elif effective_root is not None:
+        rustc_path = effective_root / "bin" / rustc_name
+        if not rustc_path.is_file():
+            raise RuntimeError(
+                f"expected {rustc_name} in toolchain root {effective_root}"
+            )
+
+    rel_discover = _validate_relative_engine_field(
+        "discover_bin",
+        discover_bin if discover_bin is not None else f"fn64-discover{exe_suffix(platform)}",
+    )
+    rel_shell = _validate_relative_engine_field("shell_jsonl", shell_jsonl)
+    rel_rlib = _validate_relative_engine_field("rlib_dir", rlib_dir)
+
+    manifest_obj: dict[str, object] = {
+        "schema": ENGINE_MANIFEST_SCHEMA_V2,
+        "revision": revision,
+        "discover_bin": rel_discover,
+        "shell_jsonl": rel_shell,
+        "rlib_dir": rel_rlib,
+        "toolchain_root": str(effective_root) if effective_root is not None else None,
+        "toolchain_bin": str(toolchain_bin) if toolchain_bin is not None else None,
+    }
+    payload = json.dumps(manifest_obj) + "\n"
     tmp_path = engine_dir / "engine.json.tmp"
     manifest_path = engine_dir / "engine.json"
     tmp_path.write_text(payload, encoding="utf-8")
@@ -351,12 +491,18 @@ def install_desktop_app(
             platform=plat,
         )
 
-        shell_env = append_rustflags(env, ["-Ctarget-cpu=native"])
-        shell_env["CARGO_TARGET_DIR"] = str(engine / "target")
+        shell_env = shell_rlib_build_env(env, engine_dir=engine)
         run_gate_to_file(root, ["--shell"], engine / "shell.jsonl", shell_env)
+        relativize_shell_jsonl(engine / "shell.jsonl", engine, root)
 
         toolchain_bin = query_toolchain_bin(root, env)
-        write_engine_manifest(engine, revision, toolchain_bin, platform=plat)
+        write_engine_manifest(
+            engine,
+            revision,
+            toolchain_bin,
+            toolchain_root=toolchain_bin.parent,
+            platform=plat,
+        )
 
     copy_support_files(root, engine)
 
