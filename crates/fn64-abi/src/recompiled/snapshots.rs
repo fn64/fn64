@@ -1398,6 +1398,7 @@ pub(super) fn record_canonical_executable_and_renderer_write(event: GuestWriteEv
         mprotect_census::note_write(offset, len);
     }
     let end = offset.saturating_add(len);
+    #[cfg(feature = "dynamic-mapped-runtime")]
     let mut dirty_tracking_armed = false;
     super::RECOMPILED_TLS.with(|tls| {
         if event.channel() == WriterChannel::CpuInstructionStore {
