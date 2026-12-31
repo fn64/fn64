@@ -265,10 +265,12 @@ class RealWorkspaceScopeTests(unittest.TestCase):
         self.assertTrue(any("tools/stage-d/Cargo.toml" in c for c in skipped_ci))
         self.assertTrue(any("hardware-suite.py" in c for c in skipped_ci))
 
-    def test_b4_render_reference_edit_triggers_render_wgpu_dev_tests(self):
-        """B4: fn64-render-wgpu dev-depends on fn64-render-reference; editing fn64-render-reference
+    def test_b4_render_reference_edit_triggers_render_wgpu_dev_tests_and_keeps_render_rest(self):
+        """B4 + B5: fn64-render-wgpu dev-depends on fn64-render-reference; editing fn64-render-reference
         MUST trigger fn64-render-wgpu's GPU nextest and --all-targets cargo hack (while skipping
-        --lib-only clippy on fn64-render-wgpu since it's a dev-only edge)."""
+        --lib-only clippy on fn64-render-wgpu since it's a dev-only edge), AND MUST retain the
+        render-rest default nextest lane (because --workspace enables transitive external features
+        like cc/parallel and syn/full that the package-specific selection does not)."""
         plan = self.plan_for(["crates/fn64-render-reference/src/lib.rs"])
         self.assertIn("fn64-render-wgpu", plan["affected_dev"])
         self.assertNotIn("fn64-render-wgpu", plan["affected_nb"])
@@ -278,6 +280,11 @@ class RealWorkspaceScopeTests(unittest.TestCase):
         ran_lanes = [c for _, c, _ in sim["ran_lanes"]]
         self.assertTrue(any("fn64-render-wgpu --features host-gpu-tests" in c for c in ran_ci), ran_ci)
         self.assertTrue(any("cargo hack" in c and "-p fn64-render-wgpu" in c for c in ran_lanes), ran_lanes)
+        # B5: render-rest default nextest MUST NOT be falsely skipped against --workspace
+        self.assertIn(
+            "cargo nextest run --profile ci -p fn64-render-ir -p fn64-render -p fn64-render-reference",
+            ran_lanes,
+        )
         # Strictly --lib clippy on fn64-render-wgpu is NOT triggered by a dev-only edge
         self.assertTrue(any("clippy -p fn64-render-wgpu --lib -- " in c for c in skipped_ci), skipped_ci)
 
@@ -581,7 +588,33 @@ class GitFailClosedReceiptAndSoundnessTests(unittest.TestCase):
         receipt_path.write_text(json.dumps(tampered, indent=1) + "\n")
         self.assertFalse(watcher.receipt_for(head), "tampered exhaustive flag must fail HMAC")
 
-        # 2. Record an EXHAUSTIVE `--full` receipt (no `--scoped`)
+        # 2. A validly signed legacy v3 receipt LACKING the `exhaustive` field MUST still pass
+        #    normal `has-receipt` (for land.sh), but MUST FAIL `has-receipt --full --exhaustive`
+        #    and `Watch.receipt_for()`!
+        lt_mod = load_module("land_train_b2_mod", repo / "scripts" / "land-train.py")
+        train = lt_mod.Train(repo)
+        legacy_doc = {k: v for k, v in doc.items() if k not in ("exhaustive", "mac")}
+        legacy_doc["mac"] = train.receipt_mac(train.receipt_key(), legacy_doc)
+        receipt_path.write_text(json.dumps(legacy_doc, indent=1) + "\n")
+        chk_legacy_norm = subprocess.run(
+            [sys.executable, str(repo / "scripts" / "land-train.py"), "has-receipt", "--sha", head],
+            cwd=repo,
+            env=self.git_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(chk_legacy_norm.returncode, 0, "legacy v3 receipt without exhaustive must still work for land.sh")
+        chk_legacy_ex = subprocess.run(
+            [sys.executable, str(repo / "scripts" / "land-train.py"), "has-receipt", "--full", "--exhaustive", "--sha", head],
+            cwd=repo,
+            env=self.git_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(chk_legacy_ex.returncode, 0, "receipt missing explicit exhaustive: true must fail --exhaustive")
+        self.assertFalse(watcher.receipt_for(head), "Watch.receipt_for() must reject receipt missing exhaustive: true")
+
+        # 3. Record an EXHAUSTIVE `--full` receipt (no `--scoped`)
         r_ex = subprocess.run(base_rr, cwd=repo, env=self.git_env, capture_output=True, text=True)
         self.assertEqual(r_ex.returncode, 0, r_ex.stderr)
         doc_ex = json.loads(receipt_path.read_text())

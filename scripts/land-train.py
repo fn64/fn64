@@ -606,14 +606,14 @@ class Train:
             doc = json.loads(text)
             key = (self.receipts / ".key").read_bytes()
             scope = doc.get("scope", "full")
-            exhaustive = doc.get("exhaustive", True)
-            if not isinstance(exhaustive, bool):
+            raw_exhaustive = doc.get("exhaustive")
+            if raw_exhaustive is not None and not isinstance(raw_exhaustive, bool):
                 return False
             if doc.get("skipped_lanes") and scope == "full":
                 return False
             if scope != "full" and not (doc.get("rustc") == rustc_version() and self.watcher_alive()):
                 return False
-            if require_exhaustive and not (scope == "full" and exhaustive):
+            if require_exhaustive and not (scope == "full" and raw_exhaustive is True):
                 return False
             return (
                 doc.get("schema") == RECEIPT_SCHEMA

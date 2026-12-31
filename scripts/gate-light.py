@@ -35,11 +35,13 @@ diff-aware plan against `origin/main` (or `--base REF`):
 - Fast hygiene/policy lints, `cargo clippy --workspace --all-targets`,
   `cargo nextest run --workspace`, `no-op rebuild check`, `cargo build --workspace --all-targets`,
   and the Windows MSVC cross-check ALWAYS run.
-- Default-feature package-specific `nextest` / `build` passes are deduplicated against
-  `--workspace` ONLY when the package's complete resolved dependency feature graph (workspace
-  and external dependencies) is provably identical to `--workspace` OR the package is untouched
-  (outside `affected_nb | affected_dev`). Exact duplicate standalone passes of the same root
-  set in the same gate are also deduplicated.
+- Default-feature package-specific `nextest` / `build` passes are kept whenever
+  any named package is affected (`affected_nb | affected_dev` for tests,
+  `affected_nb` for production builds), because `--workspace` feature unification
+  can activate transitive workspace or external dependency features (such as
+  `cc/parallel` or `syn/full`) that a package-specific build does not. Untouched
+  package-specific passes (already covered by `--workspace`) and exact duplicate
+  standalone passes of the same root set in the same gate are skipped.
 - Feature-gated suites (`motion-qualification`, `wasm-extensions`, `field-costs`,
   `tools/stage-d`, `hardware-suite`, per-crate optional feature matrices, `cargo hack`, and
   heavy Python script self-tests) run whenever ANY named package is in `affected_nb | affected_dev`
@@ -1096,11 +1098,8 @@ def decide_command(
         build_scope = affected_tests if (parsed["all_targets"] or parsed["tests_flag"]) else affected_nb
         if pkgs and not (pkgs & build_scope):
             return "skip", None, f"packages {sorted(pkgs)} untouched"
-        # Deduplicate against `cargo build --workspace --all-targets` ONLY when complete
-        # dependency feature resolution is provably identical to `--workspace`.
-        if workspace_build_planned and pkgs and not has_non_default_features(parsed, pkg_defaults) and not parsed["manifest_path"]:
-            if matches_workspace_resolution(pkgs, pkg_graph, ws_resolved_ws, ws_resolved_ext, include_root_dev=(parsed["all_targets"] or parsed["tests_flag"])):
-                return "skip", None, f"provably identical to cargo build --workspace --all-targets ({', '.join(sorted(pkgs))})"
+        # Conservatively keep affected package-specific builds: `--workspace --all-targets`
+        # unifies transitive workspace + external dependency features that `-p` builds do not.
         return "run", command, f"affected build packages {sorted(pkgs & build_scope)}"
 
     if sub == "check":
@@ -1170,11 +1169,9 @@ def decide_command(
             skey = standalone_default_key(parsed, pkg_defaults)
             if skey is not None and skey in ran_standalone:
                 return "skip", None, f"exact duplicate standalone default-feature pass ({skey})"
-            # Provably identical resolved dependency feature graph (workspace + external) to `--workspace`.
-            if matches_workspace_resolution(pkgs, pkg_graph, ws_resolved_ws, ws_resolved_ext, include_root_dev=True):
-                return "skip", None, f"provably identical to --workspace ({', '.join(sorted(pkgs))})"
-            # Otherwise, skip ONLY when untouched (`pkgs & affected_tests` is empty); if affected,
-            # KEEP IT so the non-unified resolved dependency feature graph is tested!
+            # Skip ONLY when untouched (`pkgs & affected_tests` is empty). Affected packages
+            # conservatively keep their standalone pass because `--workspace` can unify
+            # transitive workspace or external dependency features (e.g. `cc/parallel`, `syn/full`).
             if not (pkgs & affected_tests):
                 return "skip", None, f"default-feature nextest packages {sorted(pkgs)} untouched (ran in --workspace)"
             return "run", command, f"non-unified default-feature pass for affected {sorted(pkgs & affected_tests)}"

@@ -1907,12 +1907,12 @@ every landing while skipping strictly redundant or untouched heavy suites:
   `cargo clippy --workspace --all-targets -- -D warnings -A clippy::all`,
   `cargo nextest run --workspace`, the no-op rebuild check,
   `cargo build --workspace --all-targets`, and the Windows MSVC cross-check.
-- **Sound deduplication:** default-feature package-specific `nextest` / `build`
-  passes are deduplicated against `--workspace` only when the package's
-  complete resolved dependency feature graph (both workspace crates and
-  external dependencies) is provably identical to `--workspace` or the package
-  is untouched (`affected_nb | affected_dev`). Exact duplicate standalone
-  passes of the same package set in the same gate are also deduplicated.
+- **Sound deduplication:** untouched package-specific default-feature
+  `nextest` / `build` passes (outside `affected_nb | affected_dev` for tests
+  or `affected_nb` for production builds) and exact duplicate standalone passes
+  of the same root set in the same gate are skipped; affected packages always
+  keep their standalone pass so `--workspace` feature unification (including
+  transitive external dependencies) never masks a non-unified break.
 - **Conservatively path- and dependency-gated (`scripts/gate-light.py`):**
   optional feature suites (`motion-qualification`, `wasm-extensions`,
   `field-costs`/`play-recording`, `tools/stage-d`, `scripts/hardware-suite.py`,
@@ -1936,6 +1936,7 @@ every landing while skipping strictly redundant or untouched heavy suites:
 - **Receipts:** diff-scoped `--full` runs record an HMAC-signed
   `fn64.gate-receipt.v3` receipt with `exhaustive: false` (`--scoped`), which
   `scripts/land.sh` and `scripts/land-train.py` accept for landings while
-  `scripts/main-watch.py` (`has-receipt --full --exhaustive`) still runs its
-  post-land exhaustive gate. Verify the scoping and receipt rules with
-  `python3 scripts/test-local-gate-scope.py`.
+  `scripts/main-watch.py` (`has-receipt --full --exhaustive`) requires an
+  explicit HMAC-signed `exhaustive: true` receipt so scoped or legacy receipts
+  never suppress the post-land exhaustive gate. Verify the scoping and receipt
+  rules with `python3 scripts/test-local-gate-scope.py`.
