@@ -26,7 +26,7 @@ use fn64_net::{
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, PathPersistError, TempPath};
 
 pub const DEFAULT_CATALOG_URL: &str = "https://fn64.app/homebrew/index.json";
 pub const MAX_CATALOG_BYTES: usize = 64 * 1024;
@@ -460,6 +460,57 @@ impl<P: FnMut(u64, u64)> StreamSink<P> {
     }
 }
 
+const PERSIST_RETRY_DELAYS_MS: &[u64] = &[25, 50, 100, 200, 400];
+
+/// Windows antivirus / search-indexer scans can briefly hold a freshly written
+/// staging file without `FILE_SHARE_DELETE`, causing `SetFileAttributesW` /
+/// `MoveFileExW` inside `persist_noclobber` to return `ERROR_SHARING_VIOLATION`
+/// (32) or `ERROR_ACCESS_DENIED` (5 / `PermissionDenied`).
+fn is_transient_persist_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32))
+}
+
+fn persist_with_retry_attempts<T, F, S>(
+    mut item: T,
+    delays_ms: &[u64],
+    mut attempt: F,
+    mut sleep_ms: S,
+) -> Result<(), (T, io::Error)>
+where
+    F: FnMut(T) -> Result<(), (T, io::Error)>,
+    S: FnMut(u64),
+{
+    let mut attempt_idx = 0usize;
+    loop {
+        match attempt(item) {
+            Ok(()) => return Ok(()),
+            Err((returned, err)) => {
+                if attempt_idx < delays_ms.len() && is_transient_persist_error(&err) {
+                    sleep_ms(delays_ms[attempt_idx]);
+                    attempt_idx += 1;
+                    item = returned;
+                    continue;
+                }
+                return Err((returned, err));
+            }
+        }
+    }
+}
+
+fn persist_noclobber_with_retry(temp_path: TempPath, dest: &Path) -> Result<(), PathPersistError> {
+    persist_with_retry_attempts(
+        temp_path,
+        PERSIST_RETRY_DELAYS_MS,
+        |path| {
+            path.persist_noclobber(dest)
+                .map_err(|err| (err.path, err.error))
+        },
+        |ms| std::thread::sleep(Duration::from_millis(ms)),
+    )
+    .map_err(|(path, error)| PathPersistError { error, path })
+}
+
 /// Download `entry` over HTTPS, verify exact length and streaming SHA-256 into
 /// a temporary file in `roms_dir`, validate `.z64`/`.zip` ROM integrity, and
 /// atomically move it into `roms_dir` (zero partial files on any failure or cancel).
@@ -566,9 +617,14 @@ where
 
     on_verifying();
     temp.as_file().sync_all()?;
+    // Close our write handle before intake verification and rename so Windows
+    // never holds an open write descriptor across `fingerprint_rom_file` or
+    // `SetFileAttributesW`/`MoveFileExW` inside `persist_noclobber`. `TempPath`
+    // still unlinks the staging file automatically on any error or cancel drop.
+    let temp_path = temp.into_temp_path();
 
     let cancel_for_intake = Arc::clone(&cancel);
-    let fingerprint = fn64_rom_intake::fingerprint_rom_file(temp.path(), move || {
+    let fingerprint = fn64_rom_intake::fingerprint_rom_file(&temp_path, move || {
         cancel_for_intake.load(Ordering::Relaxed)
     })?;
     let Some(fingerprint) = fingerprint else {
@@ -581,8 +637,8 @@ where
         });
     }
 
-    let final_path = match temp.persist_noclobber(&dest) {
-        Ok(_) => dest,
+    let final_path = match persist_noclobber_with_retry(temp_path, &dest) {
+        Ok(()) => dest,
         Err(persist_err) if persist_err.error.kind() == io::ErrorKind::AlreadyExists => {
             if existing_matches(&dest, expected_rom_sha) {
                 dest
@@ -591,9 +647,7 @@ where
                 if existing_matches(&alt, expected_rom_sha) {
                     alt
                 } else {
-                    persist_err
-                        .file
-                        .persist_noclobber(&alt)
+                    persist_noclobber_with_retry(persist_err.path, &alt)
                         .map_err(|e| HomebrewError::Io(e.error))?;
                     alt
                 }
@@ -1198,5 +1252,116 @@ mod tests {
         assert!(!stale_b.exists());
         assert!(keep_rom.is_file());
         assert!(keep_hidden.is_file());
+    }
+
+    #[test]
+    fn persist_retry_recovers_from_transient_windows_sharing_violation() {
+        let mut sleeps = Vec::new();
+        let mut tries = 0usize;
+        let res = persist_with_retry_attempts(
+            "staging",
+            &[25, 50, 100],
+            |item| {
+                tries += 1;
+                if tries < 3 {
+                    Err((
+                        item,
+                        io::Error::new(io::ErrorKind::PermissionDenied, "sharing violation"),
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+            |ms| sleeps.push(ms),
+        );
+        assert!(res.is_ok());
+        assert_eq!(tries, 3);
+        assert_eq!(sleeps, vec![25, 50]);
+
+        // AlreadyExists must NOT be retried (immediate noclobber fallback).
+        let mut exists_sleeps = Vec::new();
+        let mut exists_tries = 0usize;
+        let err = persist_with_retry_attempts(
+            "staging",
+            &[25, 50],
+            |item| {
+                exists_tries += 1;
+                Err((item, io::Error::new(io::ErrorKind::AlreadyExists, "exists")))
+            },
+            |ms| exists_sleeps.push(ms),
+        )
+        .unwrap_err();
+        assert_eq!(err.1.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(exists_tries, 1);
+        assert!(exists_sleeps.is_empty());
+
+        // Exhausting retries propagates the final error and returns the item.
+        let mut exhaust_sleeps = Vec::new();
+        let err = persist_with_retry_attempts(
+            "staging",
+            &[10, 20],
+            |item| {
+                Err((
+                    item,
+                    io::Error::new(io::ErrorKind::PermissionDenied, "still locked"),
+                ))
+            },
+            |ms| exhaust_sleeps.push(ms),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, "staging");
+        assert_eq!(err.1.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(exhaust_sleeps, vec![10, 20]);
+    }
+
+    #[test]
+    fn install_closes_staging_handle_before_persist_and_disambiguates_on_conflict() {
+        let rom = synthetic_z64(0x77, 4096);
+        let sha = sha256_hex(&rom);
+        let (port, server) = spawn_mock_server(vec![http_200(&rom)]);
+        let entry = HomebrewEntry {
+            id: "conflict-demo".into(),
+            title: "Conflict Demo".into(),
+            author: "dev".into(),
+            genre: "Action".into(),
+            summary: None,
+            license: "MIT".into(),
+            license_url: format!("http://127.0.0.1:{port}/license"),
+            source_url: format!("http://127.0.0.1:{port}/source"),
+            url: format!("http://127.0.0.1:{port}/conflict.z64"),
+            bytes: rom.len() as u64,
+            sha256: sha.clone(),
+            rom_sha256: None,
+            format: HomebrewFormat::Z64,
+            enabled: true,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let roms_dir = dir.path().join("roms");
+        fs::create_dir_all(&roms_dir).unwrap();
+        // Pre-populate destination with different bytes to force disambiguation via alt path.
+        let existing = roms_dir.join("Conflict Demo.z64");
+        fs::write(&existing, synthetic_z64(0x88, 4096)).unwrap();
+
+        let installed = install_entry(
+            &entry,
+            &roms_dir,
+            local_policy(),
+            Arc::new(AtomicBool::new(false)),
+            |_, _| {},
+            || {},
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        let expected_alt = format!("Conflict Demo-{}.z64", &sha[..8]);
+        assert_eq!(installed.path.file_name().unwrap(), expected_alt.as_str());
+        assert!(existing.is_file());
+        // Zero staging files left behind.
+        let staging_left: Vec<_> = fs::read_dir(&roms_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(STAGING_PREFIX))
+            .collect();
+        assert!(staging_left.is_empty());
     }
 }

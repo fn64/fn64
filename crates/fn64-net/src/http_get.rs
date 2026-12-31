@@ -12,6 +12,18 @@ use fn64_relay_local::stream::{system_tls_config, RelayStream};
 const MAX_HEADERS: usize = 16 * 1024;
 const MAX_REDIRECTS: usize = 3;
 const STREAM_CHUNK: usize = 64 * 1024;
+const PER_ADDRESS_CONNECT_CAP: Duration = Duration::from_secs(10);
+
+/// When DNS returns multiple addresses (e.g., IPv6 + IPv4 where IPv6 is
+/// blackholed), cap each individual connect attempt so one unreachable address
+/// cannot burn the full transfer deadline before failover to the next address.
+fn per_address_connect_timeout(remaining: Duration, total_addrs: usize) -> Duration {
+    if total_addrs > 1 {
+        remaining.min(PER_ADDRESS_CONNECT_CAP)
+    } else {
+        remaining
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum HttpGetError {
@@ -392,11 +404,14 @@ fn fetch_stream(
             io::ErrorKind::AddrNotAvailable,
             "no address",
         ));
-        for address in (host, endpoint.port).to_socket_addrs()? {
+        let addrs: Vec<_> = (host, endpoint.port).to_socket_addrs()?.collect();
+        let total_addrs = addrs.len();
+        for address in addrs {
             if address.ip().to_canonical().is_loopback() && !endpoint.loopback() {
                 return Err(InvalidUrl);
             }
-            connected = TcpStream::connect_timeout(&address, remaining()?);
+            let connect_budget = per_address_connect_timeout(remaining()?, total_addrs);
+            connected = TcpStream::connect_timeout(&address, connect_budget);
             if connected.is_ok() {
                 break;
             }
@@ -902,6 +917,22 @@ mod tests {
         assert!(
             matches!(result, Err(Cancelled)),
             "expected Cancelled, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn multi_address_connect_timeout_bounds_failover_budget() {
+        assert_eq!(
+            per_address_connect_timeout(Duration::from_secs(90), 1),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            per_address_connect_timeout(Duration::from_secs(90), 2),
+            PER_ADDRESS_CONNECT_CAP
+        );
+        assert_eq!(
+            per_address_connect_timeout(Duration::from_secs(3), 2),
+            Duration::from_secs(3)
         );
     }
 }
