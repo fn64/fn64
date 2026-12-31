@@ -289,18 +289,31 @@ fn with_digest_input<R>(
 }
 
 /// Recordings hold such digests, so the value for the same state may change only
-/// with the digest's domain. Version 11 includes bus latches and diagnostic buffers.
+/// with the digest's domain. Version 11 includes bus latches and diagnostic buffers;
+/// Protocol 42 changed default `pif_control_latency` from 4,616 to 3,225 cycles, so
+/// we pin the new default digest and assert that restoring 4,616 reproduces the
+/// prior domain-v11 digest verbatim.
 #[test]
 fn s2_a_block_clock_digest_keeps_its_value() {
     with_peer_digest(|digest| {
         select_clock(TimingRevision::Block);
-        let hex: String = digest()
-            .as_bytes()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let format_hex = || -> String {
+            digest()
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        };
         assert_eq!(
-            hex,
+            format_hex(),
+            "359bd16068b4a6e14efbef9f76063fbdbb569c677990a68e3def015ea16df6af"
+        );
+        with_host(|host| {
+            host.device_fabric
+                .set_pif_control_latency(fn64_runtime::Cycles::new(4_616));
+        });
+        assert_eq!(
+            format_hex(),
             "57177117fcf8e8f8dbb31cc6844c31e72351e7ef944fb94fd9e24363d9fadef8"
         );
     });
