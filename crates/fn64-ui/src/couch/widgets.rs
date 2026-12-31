@@ -533,10 +533,18 @@ fn layout_wrapped_bounded(
     max_width: f32,
     max_rows: usize,
 ) -> Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, max_width.max(1.0));
+    let limit = max_width.max(1.0);
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font.clone(), color, limit);
     job.wrap.max_rows = max_rows.max(1);
     job.wrap.break_anywhere = false;
-    painter.layout_job(job)
+    let galley = painter.layout_job(job);
+    if galley.size().x <= limit + 0.5 {
+        return galley;
+    }
+    let mut fallback = egui::text::LayoutJob::simple(text.to_owned(), font, color, limit);
+    fallback.wrap.max_rows = max_rows.max(1);
+    fallback.wrap.break_anywhere = true;
+    painter.layout_job(fallback)
 }
 
 /// Sizing behavior for [`form_segmented`].
@@ -732,16 +740,18 @@ pub(crate) fn form_segmented<T: Copy + PartialEq>(
         }
     };
 
+    let track_stroke_w = 1.0;
+    let frame_pad = inset + track_stroke_w;
     let track_frame = egui::Frame::new()
         .fill(RAIL_CARD_BG)
-        .stroke(Stroke::new(1.0, HAIRLINE))
+        .stroke(Stroke::new(track_stroke_w, HAIRLINE))
         .corner_radius(CornerRadius::same(FORM_RADIUS_TRACK))
         .inner_margin(egui::Margin::same(inset as i8));
 
     ui.push_id(("fn64-form-seg", id_salt), |ui| match options.sizing {
         SegmentedSizing::FullWidth => {
             let avail_outer = ui.available_width().max(46.0);
-            let avail_inner = (avail_outer - inset * 2.0).max(40.0);
+            let avail_inner = (avail_outer - frame_pad * 2.0).max(40.0);
             let count = choices.len() as f32;
             let equal_w = (avail_inner - gap * (count - 1.0)) / count;
             let max_needed = measured_widths
@@ -766,11 +776,12 @@ pub(crate) fn form_segmented<T: Copy + PartialEq>(
         }
         SegmentedSizing::Inline => {
             let avail_outer = ui.available_width().max(46.0);
-            let avail_inner = (avail_outer - inset * 2.0).max(40.0);
+            let avail_inner = (avail_outer - frame_pad * 2.0).max(40.0);
             let needs_wrap = total_measured_w > avail_inner;
 
             if ui.layout().main_dir() == egui::Direction::RightToLeft && !needs_wrap {
-                let outer_size = Vec2::new(total_measured_w + inset * 2.0, pill_h + inset * 2.0);
+                let outer_size =
+                    Vec2::new(total_measured_w + frame_pad * 2.0, pill_h + frame_pad * 2.0);
                 let (group_rect, _) = ui.allocate_exact_size(outer_size, Sense::hover());
                 let mut child = ui.new_child(
                     egui::UiBuilder::new()
@@ -875,7 +886,7 @@ pub(crate) fn form_toggle_row(
     label: &str,
     checked: bool,
     options: FormToggleOptions<'_>,
-    mut zone: Option<&mut FocusZone>,
+    zone: Option<&mut FocusZone>,
 ) -> Option<bool> {
     let enabled = options.enabled && ui.is_enabled();
     let row_width = ui.available_width().max(120.0);
@@ -950,7 +961,7 @@ pub(crate) fn form_toggle_row(
     if response.gained_focus() {
         response.scroll_to_me(None);
     }
-    if let Some(z) = zone.as_deref_mut() {
+    if let Some(z) = zone {
         z.register_enabled_with_rect(response.id, enabled, rect);
     }
 
@@ -1209,7 +1220,7 @@ fn draw_form_text_input(
     value: &mut String,
     options: FormTextInputOptions<'_>,
     multiline: bool,
-    mut zone: Option<&mut FocusZone>,
+    zone: Option<&mut FocusZone>,
 ) -> FormTextOutput {
     let enabled = options.enabled && ui.is_enabled();
     let input_id = form_text_input_id(ui, id_salt);
@@ -1274,7 +1285,12 @@ fn draw_form_text_input(
                         let resp = if multiline {
                             ui.add(edit)
                         } else {
-                            ui.horizontal_centered(|ui| ui.add(edit)).inner
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(inner_w, min_inner_h),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| ui.add(edit),
+                            )
+                            .inner
                         };
                         out_response = Some(resp);
                     });
@@ -1286,15 +1302,11 @@ fn draw_form_text_input(
                 text_resp.scroll_to_me(None);
             }
 
-            // Clicking anywhere inside the padded frame focuses the inner TextEdit.
+            // Clicking anywhere inside the unoccluded padded frame focuses the inner TextEdit.
             if enabled
                 && !text_resp.has_focus()
-                && ui.input(|i| {
-                    i.pointer.primary_clicked()
-                        && i.pointer
-                            .interact_pos()
-                            .is_some_and(|p| frame_rect.contains(p))
-                })
+                && ui.rect_contains_pointer(frame_rect)
+                && ui.input(|i| i.pointer.primary_clicked())
             {
                 text_resp.request_focus();
             }
@@ -1320,7 +1332,7 @@ fn draw_form_text_input(
                 paint_focus_ring_rect(ui, frame_rect, FORM_RADIUS_CONTROL);
             }
 
-            if let Some(z) = zone.as_deref_mut() {
+            if let Some(z) = zone {
                 z.register_text_edit_with_rect(text_resp.id, enabled, frame_rect);
             }
 
@@ -1440,11 +1452,13 @@ pub(crate) fn form_slider_row(
     options: FormSliderOptions<'_>,
     zone: Option<&mut FocusZone>,
 ) -> FormSliderOutput {
-    form_slider_row_with_action(ui, id_salt, label, value, options, zone, |_| ()).0
+    form_slider_row_with_action(ui, id_salt, label, value, options, zone, |_, _| ()).0
 }
 
 /// Variant of [`form_slider_row`] that places a caller-supplied trailing action
-/// (such as a Mute button) inline to the right of the fixed-width mono readout.
+/// (such as a Mute button) inline to the right of the fixed-width mono readout,
+/// threading `zone` through so callers can register the action in the same
+/// [`FocusZone`] without overlapping mutable borrows.
 #[allow(dead_code)]
 pub(crate) fn form_slider_row_with_action<R>(
     ui: &mut Ui,
@@ -1453,7 +1467,7 @@ pub(crate) fn form_slider_row_with_action<R>(
     value: &mut f32,
     options: FormSliderOptions<'_>,
     mut zone: Option<&mut FocusZone>,
-    trailing_action: impl FnOnce(&mut Ui) -> R,
+    trailing_action: impl FnOnce(&mut Ui, Option<&mut FocusZone>) -> R,
 ) -> (FormSliderOutput, R) {
     let enabled = options.enabled && ui.is_enabled();
     let min = options.min.min(options.max);
@@ -1508,7 +1522,7 @@ pub(crate) fn form_slider_row_with_action<R>(
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        action_result = Some(trailing_action(ui));
+                        action_result = Some(trailing_action(ui, zone.as_deref_mut()));
                         let (readout_rect, _) =
                             ui.allocate_exact_size(Vec2::new(readout_w, 20.0), Sense::hover());
                         let readout_galley = layout_single_line_truncated(
@@ -1540,7 +1554,7 @@ pub(crate) fn form_slider_row_with_action<R>(
                 if response.gained_focus() {
                     response.scroll_to_me(None);
                 }
-                if let Some(z) = zone.as_deref_mut() {
+                if let Some(z) = zone {
                     z.register_enabled_with_rect(response.id, enabled, track_rect);
                 }
 
@@ -1653,7 +1667,7 @@ pub(crate) fn form_select_row<T: Copy + PartialEq>(
     current: T,
     choices: &[(T, &str)],
     enabled: bool,
-    mut zone: Option<&mut FocusZone>,
+    zone: Option<&mut FocusZone>,
 ) -> Option<T> {
     let enabled = enabled && ui.is_enabled();
     let selected_label = choices
@@ -1674,7 +1688,7 @@ pub(crate) fn form_select_row<T: Copy + PartialEq>(
         if response.gained_focus() {
             response.scroll_to_me(None);
         }
-        if let Some(z) = zone.as_deref_mut() {
+        if let Some(z) = zone {
             z.register_enabled_with_rect(response.id, enabled, rect);
         }
 
@@ -1812,7 +1826,9 @@ pub(crate) struct FormDisclosureOutput<R> {
 
 /// Shared Obsidian Cinema collapsible disclosure card replacing raw
 /// `egui::CollapsingHeader` triangles with a full-row focusable trigger using
-/// `Icon::ChevronRight` / `Icon::ChevronDown`.
+/// `Icon::ChevronRight` / `Icon::ChevronDown`. Threads `zone` into `body` so
+/// inner controls can register into the same [`FocusZone`] without borrow
+/// conflicts.
 #[allow(dead_code)]
 pub(crate) fn form_disclosure<R>(
     ui: &mut Ui,
@@ -1821,8 +1837,9 @@ pub(crate) fn form_disclosure<R>(
     summary: Option<&str>,
     default_open: bool,
     mut zone: Option<&mut FocusZone>,
-    body: impl FnOnce(&mut Ui) -> R,
+    body: impl FnOnce(&mut Ui, Option<&mut FocusZone>) -> R,
 ) -> FormDisclosureOutput<R> {
+    let enabled = ui.is_enabled();
     let state_id = ui.make_persistent_id(("fn64-form-disclosure", id_salt));
     let mut open = ui
         .ctx()
@@ -1841,17 +1858,20 @@ pub(crate) fn form_disclosure<R>(
             ui.set_width(full_w);
             ui.spacing_mut().item_spacing.y = 0.0;
 
-            let (hdr_rect, resp) = ui.allocate_exact_size(
-                Vec2::new(full_w, FORM_MENU_ROW_HEIGHT),
-                Sense::CLICK | Sense::FOCUSABLE,
-            );
+            let hdr_sense = if enabled {
+                Sense::CLICK | Sense::FOCUSABLE
+            } else {
+                Sense::hover()
+            };
+            let (hdr_rect, resp) =
+                ui.allocate_exact_size(Vec2::new(full_w, FORM_MENU_ROW_HEIGHT), hdr_sense);
             if resp.gained_focus() {
                 resp.scroll_to_me(None);
             }
-            if let Some(z) = zone.as_deref_mut() {
-                z.register_enabled_with_rect(resp.id, true, hdr_rect);
+            if let Some(z) = &mut zone {
+                z.register_enabled_with_rect(resp.id, enabled, hdr_rect);
             }
-            if resp.hovered() || resp.has_focus() {
+            if enabled && (resp.hovered() || resp.has_focus()) {
                 ui.painter().rect_filled(
                     hdr_rect,
                     CornerRadius::same(FORM_RADIUS_CONTROL),
@@ -1872,7 +1892,7 @@ pub(crate) fn form_disclosure<R>(
                 } else {
                     Icon::ChevronRight
                 },
-                TEXT_SECONDARY,
+                if enabled { TEXT_SECONDARY } else { TEXT_MUTED },
             );
 
             let title_x = chev_rect.right() + 8.0;
@@ -1898,7 +1918,9 @@ pub(crate) fn form_disclosure<R>(
                 title_right_limit = (sum_x - 10.0).max(title_x + 16.0);
             }
 
-            let title_color = if open || resp.hovered() || resp.has_focus() {
+            let title_color = if !enabled {
+                TEXT_MUTED
+            } else if open || resp.hovered() || resp.has_focus() {
                 TEXT
             } else {
                 TEXT_SECONDARY
@@ -1917,10 +1939,10 @@ pub(crate) fn form_disclosure<R>(
             );
 
             resp.widget_info(|| {
-                egui::WidgetInfo::selected(egui::WidgetType::Button, true, open, title)
+                egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, open, title)
             });
 
-            if activated_by_click_or_key(ui, &resp) {
+            if enabled && activated_by_click_or_key(ui, &resp) {
                 open = !open;
                 ui.ctx().data_mut(|d| d.insert_temp(state_id, open));
             }
@@ -1932,7 +1954,7 @@ pub(crate) fn form_disclosure<R>(
                     .inner_margin(egui::Margin::symmetric(12, 10))
                     .show(ui, |ui| {
                         ui.set_width((full_w - 24.0).max(60.0));
-                        body_out = Some(body(ui));
+                        body_out = Some(body(ui, zone));
                     });
             }
         });
@@ -2050,7 +2072,7 @@ pub(crate) fn form_menu_row(
     id_salt: impl Hash + Debug,
     label: &str,
     options: FormMenuRowOptions<'_>,
-    mut zone: Option<&mut FocusZone>,
+    zone: Option<&mut FocusZone>,
 ) -> FormMenuRowOutput {
     let enabled = options.enabled && ui.is_enabled();
     let row_w = ui.available_width().max(100.0);
@@ -2070,7 +2092,7 @@ pub(crate) fn form_menu_row(
     if response.gained_focus() {
         response.scroll_to_me(None);
     }
-    if let Some(z) = zone.as_deref_mut() {
+    if let Some(z) = zone {
         z.register_enabled_with_rect(response.id, enabled, rect);
     }
 
@@ -2327,8 +2349,21 @@ mod primitive_tests {
         assert_eq!(disabled_emit, None);
     }
 
-    fn pointer_click_events(pos: Pos2, pressed: bool) -> egui::RawInput {
+    fn rail_280_screen() -> Rect {
+        // CentralPanel applies an 8 pt horizontal margin on each side -> 280 pt inner width.
+        Rect::from_min_size(Pos2::ZERO, Vec2::new(296.0, 720.0))
+    }
+
+    fn rail_280_input() -> egui::RawInput {
         egui::RawInput {
+            screen_rect: Some(rail_280_screen()),
+            ..Default::default()
+        }
+    }
+
+    fn rail_280_pointer_click(pos: Pos2, pressed: bool) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(rail_280_screen()),
             events: vec![
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {
@@ -2342,8 +2377,9 @@ mod primitive_tests {
         }
     }
 
-    fn key_press_input(key: egui::Key) -> egui::RawInput {
+    fn rail_280_key_press(key: egui::Key) -> egui::RawInput {
         egui::RawInput {
+            screen_rect: Some(rail_280_screen()),
             events: vec![egui::Event::Key {
                 key,
                 physical_key: None,
@@ -2351,6 +2387,22 @@ mod primitive_tests {
                 repeat: false,
                 modifiers: egui::Modifiers::NONE,
             }],
+            ..Default::default()
+        }
+    }
+
+    fn pointer_click_events(pos: Pos2, pressed: bool) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 720.0))),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
             ..Default::default()
         }
     }
@@ -2402,9 +2454,11 @@ mod primitive_tests {
         let choices = [(0u8, "4:3"), (1u8, "16:9"), (2u8, "21:9")];
 
         let mut zone = FocusZone::new(FocusZoneId::ENHANCEMENTS);
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut panel_rect = Rect::NOTHING;
+        let mut out = ctx.run_ui(rail_280_input(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
+                assert!((ui.available_width() - 280.0).abs() < 0.5);
+                panel_rect = ui.available_rect_before_wrap();
                 let _ = form_segmented(
                     ui,
                     "aspect-fw",
@@ -2439,23 +2493,39 @@ mod primitive_tests {
         let seg1_rect = zone.control_rect(seg1_id).expect("segment rect registered");
         assert!((seg1_rect.height() - 30.0).abs() < 0.5);
 
-        // Verify recessed track and CTA_BG active pill are painted.
-        let has_track = out.shapes.iter().any(|s| {
-            matches!(&s.shape, egui::Shape::Rect(r)
-                if r.fill == RAIL_CARD_BG && r.corner_radius == CornerRadius::same(FORM_RADIUS_TRACK))
-        });
+        // Verify all recessed tracks fit strictly within the 280 pt rail width (zero 2 pt overflow).
+        let tracks: Vec<Rect> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == RAIL_CARD_BG
+                        && r.corner_radius == CornerRadius::same(FORM_RADIUS_TRACK) =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tracks.len(), 3, "expected FullWidth, Inline, and RTL Inline tracks");
+        for (idx, tr) in tracks.iter().enumerate() {
+            assert!(
+                tr.width() <= 280.0 + 0.05 && tr.right() <= panel_rect.right() + 0.05,
+                "segmented track {idx} rect {:?} overflowed 280 pt panel {:?}",
+                tr,
+                panel_rect
+            );
+        }
         let has_active_pill = out.shapes.iter().any(|s| {
             matches!(&s.shape, egui::Shape::Rect(r)
                 if r.fill == CTA_BG && r.corner_radius == CornerRadius::same(FORM_RADIUS_PILL))
         });
-        assert!(has_track, "segmented control should paint recessed RAIL_CARD_BG track");
         assert!(has_active_pill, "segmented control should paint CTA_BG active pill");
 
         // Click second segment ("16:9") and verify selection.
         let click_pos = seg1_rect.center();
-        let mut out = ctx.run_ui(pointer_click_events(click_pos, true), |ui| {
+        let mut out = ctx.run_ui(rail_280_pointer_click(click_pos, true), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
                 let _ = form_segmented(
                     ui,
                     "aspect-fw",
@@ -2468,9 +2538,8 @@ mod primitive_tests {
         });
         out.textures_delta.clear();
         let mut picked = None;
-        let mut out = ctx.run_ui(pointer_click_events(click_pos, false), |ui| {
+        let mut out = ctx.run_ui(rail_280_pointer_click(click_pos, false), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
                 picked = form_segmented(
                     ui,
                     "aspect-fw",
@@ -2487,9 +2556,8 @@ mod primitive_tests {
         // Keyboard Space activation on focused segment + radius-matched outer focus ring.
         ctx.memory_mut(|m| m.request_focus(seg1_id));
         let mut kb_picked = None;
-        let mut out = ctx.run_ui(key_press_input(egui::Key::Space), |ui| {
+        let mut out = ctx.run_ui(rail_280_key_press(egui::Key::Space), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
                 kb_picked = form_segmented(
                     ui,
                     "aspect-fw",
@@ -2509,9 +2577,8 @@ mod primitive_tests {
 
         // Disabled state ignores click and marks zone entries disabled.
         let mut disabled_zone = FocusZone::new(FocusZoneId::ENHANCEMENTS);
-        let mut out = ctx.run_ui(pointer_click_events(click_pos, true), |ui| {
+        let mut out = ctx.run_ui(rail_280_pointer_click(click_pos, true), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
                 let _ = form_segmented(
                     ui,
                     "aspect-fw",
@@ -2524,9 +2591,8 @@ mod primitive_tests {
         });
         out.textures_delta.clear();
         let mut disabled_picked = None;
-        let mut out = ctx.run_ui(pointer_click_events(click_pos, false), |ui| {
+        let mut out = ctx.run_ui(rail_280_pointer_click(click_pos, false), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
                 disabled_picked = form_segmented(
                     ui,
                     "aspect-fw",
@@ -2555,9 +2621,9 @@ mod primitive_tests {
             .with_active_tint(Some(BUILDING));
 
         let mut zone = FocusZone::new(FocusZoneId::HOME_SETTINGS);
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(rail_280_input(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
+                assert!((ui.available_width() - 280.0).abs() < 0.5);
                 let _ = form_toggle_row(ui, "boxart", long_title, true, opts, Some(&mut zone));
             });
         });
@@ -2565,9 +2631,11 @@ mod primitive_tests {
 
         let toggle_id = zone.controls()[0].id;
         let row_rect = zone.control_rect(toggle_id).expect("toggle rect registered");
+        assert!((row_rect.width() - 280.0).abs() < 0.5);
         assert!(row_rect.height() >= FORM_TOGGLE_MIN_HEIGHT);
 
-        // Locate the 36x20 switch capsule (tinted BUILDING) and verify zero text overlap.
+        // Locate the 36x20 switch capsule (tinted BUILDING) and verify unclipped text bounds
+        // never overlap the status text or switch at true 280 pt rail width.
         let switch_rect = out
             .shapes
             .iter()
@@ -2584,26 +2652,36 @@ mod primitive_tests {
             .expect("36x20 switch capsule with custom BUILDING tint");
 
         let mut saw_title = false;
+        let mut saw_sub = false;
         let mut saw_status = false;
         let mut status_left = switch_rect.left();
         for clipped in &out.shapes {
             if let egui::Shape::Text(text) = &clipped.shape {
-                let bounds = text.visual_bounding_rect().intersect(clipped.clip_rect);
+                let bounds = text.visual_bounding_rect();
                 let raw = text.galley.text();
                 if raw.starts_with("Top-Left") {
                     saw_status = true;
                     status_left = bounds.left();
                     assert!(
                         bounds.right() <= switch_rect.left(),
-                        "status text right {} collided with switch left {}",
+                        "unclipped status text right {} collided with switch left {}",
                         bounds.right(),
                         switch_rect.left()
                     );
-                } else if raw.starts_with("Fetch Box Art") || raw.starts_with("Matches exact") {
+                } else if raw.starts_with("Fetch Box Art") {
                     saw_title = true;
                     assert!(
                         bounds.right() <= switch_rect.left() - 8.0,
-                        "row text '{}' right {} collided with switch left {}",
+                        "unclipped title '{}' right {} collided with switch left {}",
+                        raw,
+                        bounds.right(),
+                        switch_rect.left()
+                    );
+                } else if raw.starts_with("Matches exact") {
+                    saw_sub = true;
+                    assert!(
+                        bounds.right() <= switch_rect.left() - 8.0,
+                        "unclipped subtitle '{}' right {} collided with switch left {}",
                         raw,
                         bounds.right(),
                         switch_rect.left()
@@ -2611,15 +2689,15 @@ mod primitive_tests {
                 }
             }
         }
-        assert!(saw_title && saw_status);
+        assert!(saw_title && saw_sub && saw_status);
         for clipped in &out.shapes {
             if let egui::Shape::Text(text) = &clipped.shape {
-                let bounds = text.visual_bounding_rect().intersect(clipped.clip_rect);
+                let bounds = text.visual_bounding_rect();
                 let raw = text.galley.text();
                 if raw.starts_with("Fetch Box Art") || raw.starts_with("Matches exact") {
                     assert!(
                         bounds.right() <= status_left,
-                        "left text '{}' right {} overlapped status left {}",
+                        "unclipped left text '{}' right {} overlapped status left {}",
                         raw,
                         bounds.right(),
                         status_left
@@ -2630,17 +2708,15 @@ mod primitive_tests {
 
         // Full-row click on the LEFT side (far from the switch) activates the toggle.
         let left_click = Pos2::new(row_rect.left() + 18.0, row_rect.center().y);
-        let mut out = ctx.run_ui(pointer_click_events(left_click, true), |ui| {
+        let mut out = ctx.run_ui(rail_280_pointer_click(left_click, true), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
                 let _ = form_toggle_row(ui, "boxart", long_title, true, opts, None);
             });
         });
         out.textures_delta.clear();
         let mut clicked_emit = None;
-        let mut out = ctx.run_ui(pointer_click_events(left_click, false), |ui| {
+        let mut out = ctx.run_ui(rail_280_pointer_click(left_click, false), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
                 clicked_emit = form_toggle_row(ui, "boxart", long_title, true, opts, None);
             });
         });
@@ -2650,9 +2726,8 @@ mod primitive_tests {
         // Keyboard Space activation + full-row outer focus ring.
         ctx.memory_mut(|m| m.request_focus(toggle_id));
         let mut kb_emit = None;
-        let mut out = ctx.run_ui(key_press_input(egui::Key::Space), |ui| {
+        let mut out = ctx.run_ui(rail_280_key_press(egui::Key::Space), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
                 kb_emit = form_toggle_row(ui, "boxart", long_title, false, opts, None);
             });
         });
@@ -2673,39 +2748,60 @@ mod primitive_tests {
         let mut invite = "ABCD-1234".to_owned();
         let mut zone = FocusZone::new(FocusZoneId::HOME_MULTIPLAYER);
 
-        // 1. Resting state: 34 pt min height, INPUT_BG fill, 1 px HAIRLINE_STRONG stroke.
+        // 1. Resting state inside both CentralPanel and ScrollArea::vertical():
+        // exact 34 pt height (never expanding to panel height), INPUT_BG fill,
+        // and 1 px HAIRLINE_STRONG stroke.
         let mut resting_rect = Rect::NOTHING;
+        let mut scroll_rect = Rect::NOTHING;
         let mut expected_relay_id = egui::Id::NULL;
         let mut actual_relay_id = egui::Id::NULL;
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                expected_relay_id = form_text_input_id(ui, "relay-url");
-                let res = form_text_input(
-                    ui,
-                    "relay-url",
-                    &mut relay,
-                    FormTextInputOptions::default()
-                        .with_placeholder("wss://relay.fn64.app")
-                        .with_width(260.0)
-                        .with_mono(true),
-                    Some(&mut zone),
-                );
-                resting_rect = res.frame_rect;
-                actual_relay_id = res.response.id;
-                let _ = form_text_input(
-                    ui,
-                    "invite-mask",
-                    &mut invite,
-                    FormTextInputOptions::default()
-                        .with_password(true)
-                        .with_mono(true)
-                        .with_width(220.0),
-                    Some(&mut zone),
-                );
-            });
-        });
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 720.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    expected_relay_id = form_text_input_id(ui, "relay-url");
+                    let res = form_text_input(
+                        ui,
+                        "relay-url",
+                        &mut relay,
+                        FormTextInputOptions::default()
+                            .with_placeholder("wss://relay.fn64.app")
+                            .with_width(260.0)
+                            .with_mono(true),
+                        Some(&mut zone),
+                    );
+                    resting_rect = res.frame_rect;
+                    actual_relay_id = res.response.id;
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let sres = form_text_input(
+                            ui,
+                            "invite-mask",
+                            &mut invite,
+                            FormTextInputOptions::default()
+                                .with_password(true)
+                                .with_mono(true)
+                                .with_width(220.0),
+                            Some(&mut zone),
+                        );
+                        scroll_rect = sres.frame_rect;
+                    });
+                });
+            },
+        );
         out.textures_delta.clear();
-        assert!(resting_rect.height() >= FORM_INPUT_HEIGHT);
+        assert!(
+            (resting_rect.height() - FORM_INPUT_HEIGHT).abs() < 0.5,
+            "CentralPanel input height {} != {FORM_INPUT_HEIGHT}",
+            resting_rect.height()
+        );
+        assert!(
+            (scroll_rect.height() - FORM_INPUT_HEIGHT).abs() < 0.5,
+            "ScrollArea input height {} != {FORM_INPUT_HEIGHT}",
+            scroll_rect.height()
+        );
         assert_eq!(actual_relay_id, expected_relay_id);
         assert_eq!(zone.len(), 2);
         assert!(zone.controls()[0].is_text_edit);
@@ -2784,6 +2880,89 @@ mod primitive_tests {
     }
 
     #[test]
+    fn form_text_input_padding_click_focuses_but_occluding_area_blocks_it() {
+        let ctx = egui::Context::default();
+        crate::couch::theme::apply_couch_theme(&ctx);
+        let mut text = String::new();
+        let mut frame_rect = Rect::NOTHING;
+
+        let render_scene = |ctx: &egui::Context,
+                            input: egui::RawInput,
+                            text: &mut String,
+                            occlude: bool,
+                            frame_rect: &mut Rect|
+         -> bool {
+            let mut focused = false;
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let res = form_text_input(
+                        ui,
+                        "occlude-field",
+                        text,
+                        FormTextInputOptions::default().with_width(240.0),
+                        None,
+                    );
+                    *frame_rect = res.frame_rect;
+                    focused = res.response.has_focus();
+                });
+                if occlude {
+                    egui::Area::new(egui::Id::new("occluding-overlay"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(Pos2::ZERO)
+                        .show(ui.ctx(), |ui| {
+                            let _ = ui.allocate_exact_size(
+                                Vec2::new(400.0, 200.0),
+                                Sense::click(),
+                            );
+                        });
+                }
+            });
+            out.textures_delta.clear();
+            focused
+        };
+
+        // Prime frame with occluding foreground layer covering the field.
+        let _ = render_scene(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 720.0))),
+                ..Default::default()
+            },
+            &mut text,
+            true,
+            &mut frame_rect,
+        );
+        let pad_click = Pos2::new(frame_rect.left() + 3.0, frame_rect.center().y);
+
+        // Clicking the occluded padding strip must NOT focus the underlying TextEdit.
+        let _ = render_scene(&ctx, pointer_click_events(pad_click, true), &mut text, true, &mut frame_rect);
+        let focused_while_occluded =
+            render_scene(&ctx, pointer_click_events(pad_click, false), &mut text, true, &mut frame_rect);
+        assert!(
+            !focused_while_occluded,
+            "clicking through an occluding foreground Area must not focus form_text_input"
+        );
+
+        // Once the occluding layer is gone, clicking the 10 pt left padding strip focuses it.
+        let _ = render_scene(&ctx, pointer_click_events(pad_click, true), &mut text, false, &mut frame_rect);
+        let _ = render_scene(&ctx, pointer_click_events(pad_click, false), &mut text, false, &mut frame_rect);
+        let focused_after_unoccluded = render_scene(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 720.0))),
+                ..Default::default()
+            },
+            &mut text,
+            false,
+            &mut frame_rect,
+        );
+        assert!(
+            focused_after_unoccluded,
+            "clicking unoccluded frame padding strip should focus form_text_input"
+        );
+    }
+
+    #[test]
     fn form_multiline_input_mono_dpad_focus_and_error_caption() {
         let ctx = egui::Context::default();
         crate::couch::theme::apply_couch_theme(&ctx);
@@ -2791,9 +2970,9 @@ mod primitive_tests {
         let mut zone = FocusZone::new(FocusZoneId::QUICK_MODS);
         let mut frame_rect = Rect::NOTHING;
 
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(rail_280_input(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
+                assert!((ui.available_width() - 280.0).abs() < 0.5);
                 let res = form_multiline_input(
                     ui,
                     "cheats-hex",
@@ -2810,6 +2989,7 @@ mod primitive_tests {
         });
         out.textures_delta.clear();
         assert!(frame_rect.height() > 60.0);
+        assert!((frame_rect.width() - 280.0).abs() < 0.5);
         assert_eq!(zone.len(), 1);
         assert!(zone.controls()[0].is_text_edit);
         assert!(out.shapes.iter().any(|s| {
@@ -2833,9 +3013,9 @@ mod primitive_tests {
         let mut track_rect = Rect::NOTHING;
         let mut slider_id = egui::Id::NULL;
         let mut action_ran = false;
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(rail_280_input(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
+                assert!((ui.available_width() - 280.0).abs() < 0.5);
                 let (slider, ran) = form_slider_row_with_action(
                     ui,
                     "game-volume",
@@ -2843,8 +3023,11 @@ mod primitive_tests {
                     &mut volume,
                     opts,
                     Some(&mut zone),
-                    |ui| {
-                        let _ = ui.small_button("Mute");
+                    |ui, z| {
+                        let btn = ui.small_button("Mute");
+                        if let Some(z) = z {
+                            z.register_with_rect(btn.id, btn.rect);
+                        }
                         true
                     },
                 );
@@ -2855,14 +3038,14 @@ mod primitive_tests {
         });
         out.textures_delta.clear();
         assert!(action_ran);
-        assert_eq!(zone.len(), 1);
+        // Both trailing Mute button and slider track registered in the same FocusZone.
+        assert_eq!(zone.len(), 2);
 
         // Drag across track -> live preview (changed=true, commit=false), then release -> commit=true.
         let drag_start = Pos2::new(track_rect.left() + track_rect.width() * 0.25, track_rect.center().y);
         let drag_end = Pos2::new(track_rect.left() + track_rect.width() * 0.80, track_rect.center().y);
-        let mut out = ctx.run_ui(pointer_click_events(drag_start, true), |ui| {
+        let mut out = ctx.run_ui(rail_280_pointer_click(drag_start, true), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
                 let _ = form_slider_row(ui, "game-volume", "Game Volume", &mut volume, opts, None);
             });
         });
@@ -2871,12 +3054,12 @@ mod primitive_tests {
         let mut preview_commit = true;
         let mut out = ctx.run_ui(
             egui::RawInput {
+                screen_rect: Some(rail_280_screen()),
                 events: vec![egui::Event::PointerMoved(drag_end)],
                 ..Default::default()
             },
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    ui.set_max_width(280.0);
                     let res =
                         form_slider_row(ui, "game-volume", "Game Volume", &mut volume, opts, None);
                     preview_changed = res.changed;
@@ -2890,9 +3073,8 @@ mod primitive_tests {
         assert!(volume >= 70.0);
 
         let mut release_commit = false;
-        let mut out = ctx.run_ui(pointer_click_events(drag_end, false), |ui| {
+        let mut out = ctx.run_ui(rail_280_pointer_click(drag_end, false), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
                 let res =
                     form_slider_row(ui, "game-volume", "Game Volume", &mut volume, opts, None);
                 release_commit = res.commit;
@@ -2905,9 +3087,8 @@ mod primitive_tests {
         volume = 50.0;
         ctx.memory_mut(|m| m.request_focus(slider_id));
         let mut kb_out = (false, false);
-        let mut out = ctx.run_ui(key_press_input(egui::Key::ArrowRight), |ui| {
+        let mut out = ctx.run_ui(rail_280_key_press(egui::Key::ArrowRight), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
                 let res =
                     form_slider_row(ui, "game-volume", "Game Volume", &mut volume, opts, None);
                 kb_out = (res.changed, res.commit);
@@ -2926,9 +3107,9 @@ mod primitive_tests {
         let choices = [(0u8, "Auto"), (1u8, "EEPROM 4K"), (2u8, "SRAM 32K")];
         let mut zone = FocusZone::new(FocusZoneId::SAVES);
 
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(rail_280_input(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
+                assert!((ui.available_width() - 280.0).abs() < 0.5);
                 let _ = form_select_row(ui, "save-chip", 0u8, &choices, true, Some(&mut zone));
             });
         });
@@ -2936,7 +3117,7 @@ mod primitive_tests {
         assert_eq!(zone.len(), 1);
         let select_id = zone.controls()[0].id;
         let rect = zone.control_rect(select_id).expect("select rect registered");
-        assert!(rect.width() >= 270.0);
+        assert!((rect.width() - 280.0).abs() < 0.5);
         assert!((rect.height() - FORM_INPUT_HEIGHT).abs() < 0.5);
         assert!(out.shapes.iter().any(|s| {
             matches!(&s.shape, egui::Shape::Rect(r)
@@ -2947,9 +3128,8 @@ mod primitive_tests {
         }));
 
         ctx.memory_mut(|m| m.request_focus(select_id));
-        let mut out = ctx.run_ui(key_press_input(egui::Key::Space), |ui| {
+        let mut out = ctx.run_ui(rail_280_key_press(egui::Key::Space), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
                 let _ = form_select_row(ui, "save-chip", 0u8, &choices, true, None);
             });
         });
@@ -2959,9 +3139,8 @@ mod primitive_tests {
             Some(FORM_RADIUS_CONTROL + 2)
         );
         // Opening via Space renders popup options; clicking "EEPROM 4K" selects it.
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(rail_280_input(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
                 let _ = form_select_row(ui, "save-chip", 0u8, &choices, true, None);
             });
         });
@@ -2977,17 +3156,15 @@ mod primitive_tests {
             })
             .expect("popup option list should open on Space");
 
-        let mut out = ctx.run_ui(pointer_click_events(option_pos, true), |ui| {
+        let mut out = ctx.run_ui(rail_280_pointer_click(option_pos, true), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
                 let _ = form_select_row(ui, "save-chip", 0u8, &choices, true, None);
             });
         });
         out.textures_delta.clear();
         let mut selected = None;
-        let mut out = ctx.run_ui(pointer_click_events(option_pos, false), |ui| {
+        let mut out = ctx.run_ui(rail_280_pointer_click(option_pos, false), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
                 selected = form_select_row(ui, "save-chip", 0u8, &choices, true, None);
             });
         });
@@ -3004,9 +3181,9 @@ mod primitive_tests {
         let mut hdr_rect = Rect::NOTHING;
         let mut hdr_id = egui::Id::NULL;
         let mut initially_open = true;
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(rail_280_input(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
+                assert!((ui.available_width() - 280.0).abs() < 0.5);
                 let res = form_disclosure(
                     ui,
                     "custom-relay",
@@ -3014,8 +3191,11 @@ mod primitive_tests {
                     Some("Default"),
                     false,
                     Some(&mut zone),
-                    |ui| {
-                        ui.label("Relay body");
+                    |ui, z| {
+                        let btn = form_secondary_button(ui, "Reset Relay");
+                        if let Some(z) = z {
+                            z.register_with_rect(btn.id, btn.rect);
+                        }
                     },
                 );
                 hdr_rect = res.header_response.rect;
@@ -3028,10 +3208,9 @@ mod primitive_tests {
         assert!(!initially_open);
         assert_eq!(zone.len(), 1);
 
-        // Click header to open.
-        let mut out = ctx.run_ui(pointer_click_events(hdr_rect.center(), true), |ui| {
+        // Click header to open and verify body receives the same FocusZone cleanly.
+        let mut out = ctx.run_ui(rail_280_pointer_click(hdr_rect.center(), true), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
                 let _ = form_disclosure(
                     ui,
                     "custom-relay",
@@ -3039,8 +3218,8 @@ mod primitive_tests {
                     Some("Default"),
                     false,
                     None,
-                    |ui| {
-                        ui.label("Relay body");
+                    |ui, _| {
+                        let _ = form_secondary_button(ui, "Reset Relay");
                     },
                 );
             });
@@ -3048,18 +3227,21 @@ mod primitive_tests {
         out.textures_delta.clear();
         let mut opened = false;
         let mut body_rendered = false;
-        let mut out = ctx.run_ui(pointer_click_events(hdr_rect.center(), false), |ui| {
+        let mut open_zone = FocusZone::new(FocusZoneId::HOME_MULTIPLAYER);
+        let mut out = ctx.run_ui(rail_280_pointer_click(hdr_rect.center(), false), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
                 let res = form_disclosure(
                     ui,
                     "custom-relay",
                     "Custom Relay (Advanced)",
                     Some("Default"),
                     false,
-                    None,
-                    |ui| {
-                        ui.label("Relay body");
+                    Some(&mut open_zone),
+                    |ui, z| {
+                        let btn = form_secondary_button(ui, "Reset Relay");
+                        if let Some(z) = z {
+                            z.register_with_rect(btn.id, btn.rect);
+                        }
                     },
                 );
                 opened = res.open;
@@ -3068,13 +3250,13 @@ mod primitive_tests {
         });
         out.textures_delta.clear();
         assert!(opened && body_rendered);
+        assert_eq!(open_zone.len(), 2, "header + inner control registered in same FocusZone");
 
         // Space when focused closes it again.
         ctx.memory_mut(|m| m.request_focus(hdr_id));
         let mut closed = true;
-        let mut out = ctx.run_ui(key_press_input(egui::Key::Space), |ui| {
+        let mut out = ctx.run_ui(rail_280_key_press(egui::Key::Space), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
                 let res = form_disclosure(
                     ui,
                     "custom-relay",
@@ -3082,8 +3264,8 @@ mod primitive_tests {
                     Some("Default"),
                     false,
                     None,
-                    |ui| {
-                        ui.label("Relay body");
+                    |ui, _| {
+                        let _ = form_secondary_button(ui, "Reset Relay");
                     },
                 );
                 closed = !res.open;
@@ -3091,6 +3273,27 @@ mod primitive_tests {
         });
         out.textures_delta.clear();
         assert!(closed);
+
+        // Disabled UI propagates `ui.is_enabled()` to FocusZone header registration.
+        let mut disabled_zone = FocusZone::new(FocusZoneId::HOME_MULTIPLAYER);
+        let mut out = ctx.run_ui(rail_280_input(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.add_enabled_ui(false, |ui| {
+                    let _ = form_disclosure(
+                        ui,
+                        "disabled-relay",
+                        "Custom Relay (Advanced)",
+                        None,
+                        false,
+                        Some(&mut disabled_zone),
+                        |_, _| {},
+                    );
+                });
+            });
+        });
+        out.textures_delta.clear();
+        assert_eq!(disabled_zone.len(), 1);
+        assert!(!disabled_zone.has_enabled_controls());
     }
 
     #[test]
@@ -3105,9 +3308,9 @@ mod primitive_tests {
 
         let mut row_rect = Rect::NOTHING;
         let mut row_id = egui::Id::NULL;
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(rail_280_input(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
+                assert!((ui.available_width() - 280.0).abs() < 0.5);
                 let res = form_menu_row(
                     ui,
                     "long-menu-row",
@@ -3120,6 +3323,7 @@ mod primitive_tests {
             });
         });
         out.textures_delta.clear();
+        assert!((row_rect.width() - 280.0).abs() < 0.5);
         assert!((row_rect.height() - FORM_MENU_ROW_HEIGHT).abs() < 0.5);
         assert_eq!(zone.len(), 1);
 
@@ -3127,7 +3331,7 @@ mod primitive_tests {
         let mut hint_bounds: Option<Rect> = None;
         for clipped in &out.shapes {
             if let egui::Shape::Text(text) = &clipped.shape {
-                let bounds = text.visual_bounding_rect().intersect(clipped.clip_rect);
+                let bounds = text.visual_bounding_rect();
                 let raw = text.galley.text();
                 if raw.starts_with("Manage Offline") {
                     label_bounds = Some(bounds);
@@ -3140,7 +3344,7 @@ mod primitive_tests {
         let hb = hint_bounds.expect("menu row hint painted");
         assert!(
             lb.right() + 8.0 < hb.left(),
-            "menu row label right {} overlapped hint left {} at 280 pt width",
+            "unclipped menu row label right {} overlapped hint left {} at true 280 pt width",
             lb.right(),
             hb.left()
         );
@@ -3148,9 +3352,8 @@ mod primitive_tests {
         // Space activation when focused + RAIL_CARD_HOVER fill + outer focus ring.
         ctx.memory_mut(|m| m.request_focus(row_id));
         let mut activated = false;
-        let mut out = ctx.run_ui(key_press_input(egui::Key::Space), |ui| {
+        let mut out = ctx.run_ui(rail_280_key_press(egui::Key::Space), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(280.0);
                 let res = form_menu_row(
                     ui,
                     "long-menu-row",
