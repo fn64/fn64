@@ -161,7 +161,7 @@ impl Compiler {
         }
         self.engine.check_space(&dir)?;
         let staging = Staging::create(&dir)?;
-        let out = staging.0.join("game");
+        let out = staging.0.join(native_executable_name("game"));
         let rom = staging.0.join("input.z64");
         std::fs::write(&rom, &image.bytes)?;
         let store = cache.observed_dir(sha);
@@ -254,7 +254,7 @@ impl Compiler {
                 return Err(format!("Cannot compile this ROM: {}", reason.replace('_', " ")).into())
             }
             _ => {
-                std::fs::rename(staging.0.join("compiler.log"), dir.join("build.log"))?;
+                replace_file(&staging.0.join("compiler.log"), &dir.join("build.log"))?;
                 return Err(format!(
                     "Native build failed. See {}",
                     dir.join("build.log").display()
@@ -276,12 +276,12 @@ impl Compiler {
         if self.shared {
             cache.commit(sha, &out)?;
         } else {
-            std::fs::rename(&out, &executable)?;
-            std::fs::rename(out.with_extension("json"), cache.receipt(sha))?;
+            replace_file(&out, &executable)?;
+            replace_file(&staged_receipt(&out), &cache.receipt(sha))?;
         }
         let summary_tmp = staging.0.join("summary.json");
         std::fs::write(&summary_tmp, serde_json::to_vec(&summary)?)?;
-        std::fs::rename(summary_tmp, summary_file)?;
+        replace_file(&summary_tmp, &summary_file)?;
         Ok(Output {
             executable,
             summary,

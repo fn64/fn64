@@ -41,12 +41,18 @@ use fn64_ui::couch::EngineMode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::aot_guard::{self, Guarded, Leash};
+#[cfg(not(windows))]
+use crate::aot_guard::{self, Guarded};
+#[cfg(windows)]
+use crate::aot_guard;
 use crate::aot_policy::{
     self, BesideGame, Build, Job, Pace, Play, Reason, Rules, Source, Standing, Step, Work,
 };
 use crate::aot_trial::{self, End, Outcome, Progress, Verdict};
+#[cfg(unix)]
 use crate::native_start::{self, Marker, Next};
+#[cfg(not(unix))]
+use crate::native_start;
 use crate::profile_paths::ProfilePaths;
 use crate::profile_state::{Lease, ProfileState};
 use crate::relaunch::PLAYERS_GAME_FLAG;
@@ -57,7 +63,14 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 /// How soon builds notice what another window of the profile does.
 const PLAY_POLL: Duration = Duration::from_millis(250);
 const RECEIPT_SCHEMA: &str = "fn64.native-game.v1";
+#[cfg(windows)]
+const BUILDER: &str = "fn64-discover.exe";
+#[cfg(not(windows))]
 const BUILDER: &str = "fn64-discover";
+#[cfg(windows)]
+const INSTALL_REMEDY: &str = "run python scripts/install-desktop-app.py";
+#[cfg(not(windows))]
+const INSTALL_REMEDY: &str = "run scripts/install-desktop-app.sh";
 const HOST_RECORDS: &str = "shell.jsonl";
 const ENGINE_MANIFEST: &str = "engine.json";
 const FAILURE_SCHEMA: &str = "fn64.native-game-failure.v1";
@@ -71,6 +84,10 @@ const STAGING_PREFIX: &str = ".build-";
 /// Held while building or cleaning up a game. Empty, or it asks its holder,
 /// and whoever waits for it by then, to stop.
 const BUILD_LOCK: &str = "build.lock";
+/// Sibling stop signal used on Windows where mandatory file locks prevent
+/// another process from writing directly to a locked `build.lock`.
+#[cfg(windows)]
+const BUILD_STOP_MARKER: &str = "build.stop";
 /// Held while replacing a finished game, and while starting it.
 const PUBLISH_LOCK: &str = "publish.lock";
 /// The builder's `--overlays` and `--profile`. Changing one makes every
@@ -629,11 +646,17 @@ impl Cache {
     }
 
     fn executable(&self, sha: &str) -> PathBuf {
-        self.dir(sha).join(format!("fn64-{sha}"))
+        self.dir(sha)
+            .join(native_executable_name(&format!("fn64-{sha}")))
     }
 
     fn receipt(&self, sha: &str) -> PathBuf {
         self.dir(sha).join(format!("fn64-{sha}.json"))
+    }
+
+    #[cfg(windows)]
+    fn stop_marker(&self, sha: &str) -> PathBuf {
+        self.dir(sha).join(BUILD_STOP_MARKER)
     }
 
     fn failure(&self, sha: &str) -> PathBuf {
@@ -669,7 +692,8 @@ impl Cache {
     }
 
     fn refresh_executable(&self, sha: &str) -> PathBuf {
-        self.refresh_dir(sha).join(format!("fn64-{sha}"))
+        self.refresh_dir(sha)
+            .join(native_executable_name(&format!("fn64-{sha}")))
     }
 
     fn refresh_receipt(&self, sha: &str) -> PathBuf {
@@ -964,7 +988,7 @@ impl Cache {
         use std::io::Write as _;
         let fresh = path.with_extension("new");
         new_file(&fresh)?.write_all(&serde_json::to_vec_pretty(record)?)?;
-        std::fs::rename(fresh, path)
+        replace_file(&fresh, path)
     }
 
     /// Give a finished build that failed its trials, or crashed for the player,
@@ -1023,6 +1047,7 @@ impl Cache {
     /// holds compiler/trial rejections under `BUILD_LOCK`). Neither overwrites
     /// the other; `crashed.json` is cleared only when the active build is
     /// replaced or forgiven.
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn record_active_crash(
         &self,
         sha: &str,
@@ -1104,6 +1129,7 @@ impl Cache {
         match lock.try_lock() {
             Ok(()) => {
                 remove_stagings(&self.dir(sha))?;
+                remove_replaced_backups(&self.dir(sha))?;
                 let expected = self.identity_for(sha);
                 if self.intact_refresh(sha, &expected).is_none() {
                     self.clear_refresh(sha)?;
@@ -1228,10 +1254,22 @@ impl Cache {
     /// Ask whichever process builds `sha` to stop. Does nothing if none does.
     fn ask_to_stop(&self, sha: &str) -> std::io::Result<()> {
         use std::io::Write as _;
+        #[cfg(not(windows))]
         let mut lock = self.lock_file(sha, BUILD_LOCK)?;
+        #[cfg(windows)]
+        let lock = self.lock_file(sha, BUILD_LOCK)?;
         match lock.try_lock() {
             Ok(()) => Ok(()),
-            Err(TryLockError::WouldBlock) => lock.write_all(b"stop"),
+            Err(TryLockError::WouldBlock) => {
+                #[cfg(windows)]
+                {
+                    new_file(&self.stop_marker(sha))?.write_all(b"stop")
+                }
+                #[cfg(not(windows))]
+                {
+                    lock.write_all(b"stop")
+                }
+            }
             Err(TryLockError::Error(error)) => Err(error),
         }
     }
@@ -1260,7 +1298,7 @@ impl Cache {
             provenance,
         };
         let receipt = serde_json::to_vec_pretty(&receipt)?;
-        std::fs::write(built.with_extension("json"), receipt)
+        std::fs::write(staged_receipt(built), receipt)
     }
 
     /// Move a staged build into place. The receipt goes last and names the
@@ -1269,8 +1307,8 @@ impl Cache {
     /// Needs the publish lock. Without it: a launch verifies the old build,
     /// this replaces it, and the launch then starts the new one unverified.
     fn commit(&self, sha: &str, built: &Path) -> std::io::Result<()> {
-        std::fs::rename(built, self.executable(sha))?;
-        std::fs::rename(built.with_extension("json"), self.receipt(sha))?;
+        replace_file(built, &self.executable(sha))?;
+        replace_file(&staged_receipt(built), &self.receipt(sha))?;
         let cleared = remove_if_there(&self.failure(sha))
             .and(remove_if_there(&self.crashed_file(sha)))
             .and(native_start::forget(&self.dir(sha), None));
@@ -1286,8 +1324,8 @@ impl Cache {
     fn commit_refresh(&self, sha: &str, built: &Path) -> std::io::Result<()> {
         self.clear_refresh(sha)?;
         self.own(&self.refresh_dir(sha))?;
-        std::fs::rename(built, self.refresh_executable(sha))?;
-        std::fs::rename(built.with_extension("json"), self.refresh_receipt(sha))?;
+        replace_file(built, &self.refresh_executable(sha))?;
+        replace_file(&staged_receipt(built), &self.refresh_receipt(sha))?;
         Ok(())
     }
 
@@ -1295,9 +1333,9 @@ impl Cache {
     /// native build. Needs both the build lock and the publish lock.
     fn promote_refresh(&self, sha: &str, record: &TrialRecord) -> std::io::Result<()> {
         self.record_refresh_trial(sha, record)?;
-        std::fs::rename(self.refresh_executable(sha), self.executable(sha))?;
-        std::fs::rename(self.refresh_receipt(sha), self.receipt(sha))?;
-        std::fs::rename(self.refresh_trial_file(sha), self.trial_file(sha))?;
+        replace_file(&self.refresh_executable(sha), &self.executable(sha))?;
+        replace_file(&self.refresh_receipt(sha), &self.receipt(sha))?;
+        replace_file(&self.refresh_trial_file(sha), &self.trial_file(sha))?;
         let _ = self.clear_refresh(sha);
         let cleared = remove_if_there(&self.failure(sha))
             .and(remove_if_there(&self.crashed_file(sha)))
@@ -1324,9 +1362,11 @@ impl Cache {
                 return Ok(Err(NotNative::NoBuild));
             }
         }
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let Some(receipt) = self.read_receipt(sha) else {
             return Ok(Err(NotNative::NoBuild));
         };
+        #[cfg(unix)]
         let marker = match native_start::next(&self.dir(sha), &receipt.executable_sha256)? {
             Next::Native(marker) => marker,
             Next::Dynamic => {
@@ -1346,6 +1386,7 @@ impl Cache {
         };
         Ok(Ok(Launch {
             game: self.executable(sha),
+            #[cfg(unix)]
             marker,
             _lock: lock,
         }))
@@ -1465,20 +1506,34 @@ impl Cache {
             })
         };
         if installed == Some(sha) {
-            let launched = native_start::begin(&self.dir(sha));
-            let cached = current_exe.is_some_and(|exe| same_file(exe, &self.executable(sha)));
-            if launched || !cached {
-                return Start::AsIs;
-            }
-            // No launcher chose this start: the game restarted itself. What
-            // rules a build out, the player's choice included, counts here too.
-            return match hold() {
-                Ok(launch) => {
-                    launch.begin_here(&self.dir(sha));
-                    Start::AsIs
+            #[cfg(unix)]
+            {
+                let launched = native_start::begin(&self.dir(sha));
+                let cached = current_exe.is_some_and(|exe| same_file(exe, &self.executable(sha)));
+                if launched || !cached {
+                    return Start::AsIs;
                 }
-                Err(why) => Start::Dynamic(why),
-            };
+                // No launcher chose this start: the game restarted itself. What
+                // rules a build out, the player's choice included, counts here too.
+                return match hold() {
+                    Ok(launch) => {
+                        launch.begin_here(&self.dir(sha));
+                        Start::AsIs
+                    }
+                    Err(why) => Start::Dynamic(why),
+                };
+            }
+            #[cfg(not(unix))]
+            {
+                let cached = current_exe.is_some_and(|exe| same_file(exe, &self.executable(sha)));
+                if !cached {
+                    return Start::AsIs;
+                }
+                return match hold() {
+                    Ok(_launch) => Start::AsIs,
+                    Err(why) => Start::Dynamic(why),
+                };
+            }
         }
         // An unknown executable could be the game itself.
         let Some(current_exe) = current_exe else {
@@ -1527,6 +1582,7 @@ pub enum NotNative {
     /// The player chose Instant Play for the build that is there.
     Declined,
     /// It crashed early last time: see [`crate::native_start`].
+    #[cfg_attr(not(unix), allow(dead_code))]
     CrashedEarly,
     /// Its build could not be looked at.
     Unknown(String),
@@ -1535,6 +1591,7 @@ pub enum NotNative {
 /// A native game about to be started.
 pub struct Launch {
     pub game: PathBuf,
+    #[cfg(unix)]
     marker: Marker,
     /// See [`Cache::commit`].
     _lock: File,
@@ -1543,6 +1600,7 @@ pub struct Launch {
 impl Launch {
     /// It was not started after all.
     pub fn give_up(&self) {
+        #[cfg(unix)]
         if let Err(error) = self.marker.give_up() {
             eprintln!("[fn64-shell] cannot forget a native start: {error}");
         }
@@ -1550,10 +1608,73 @@ impl Launch {
 
     /// This process is that game already. The marker's lock is held until it
     /// ends, by the open file nobody closes.
+    #[cfg(unix)]
     fn begin_here(self, game: &Path) {
         std::mem::forget(self.marker);
         native_start::begin(game);
     }
+}
+
+pub(crate) fn native_executable_name(stem: &str) -> String {
+    format!("{stem}{}", std::env::consts::EXE_SUFFIX)
+}
+
+pub(crate) fn staged_receipt(built: &Path) -> PathBuf {
+    built.with_extension("json")
+}
+
+/// Replace `dst` with `src`. On Unix `rename` replaces atomically; on Windows
+/// an existing read-only or running `.exe` target may reject in-place
+/// overwrite, so move it aside to a sibling `.old.<pid>` file first.
+pub(crate) fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && exists(dst)? =>
+        {
+            let aside = old_replaced_path(dst);
+            let _ = remove_if_there(&aside);
+            std::fs::rename(dst, &aside)?;
+            match std::fs::rename(src, dst) {
+                Ok(()) => {
+                    let _ = remove_if_there(&aside);
+                    Ok(())
+                }
+                Err(rename_err) => {
+                    let _ = std::fs::rename(&aside, dst);
+                    Err(rename_err)
+                }
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn old_replaced_path(dst: &Path) -> PathBuf {
+    let mut name = dst.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".old.{}", std::process::id()));
+    dst.with_file_name(name)
+}
+
+fn remove_replaced_backups(game: &Path) -> std::io::Result<()> {
+    for child in std::fs::read_dir(game)? {
+        let child = child?;
+        if child.file_type()?.is_dir() {
+            continue;
+        }
+        let name = child.file_name();
+        if name.to_string_lossy().contains(".old.") {
+            // On Windows, a still-running older `.exe` cannot be unlinked until
+            // it exits; leave it for the next sweep.
+            let _ = remove_if_there(&child.path());
+        }
+    }
+    Ok(())
 }
 
 fn is_sha256(name: &str) -> bool {
@@ -1630,7 +1751,7 @@ fn free_space(folder: &Path) -> std::io::Result<u64> {
     Ok(disk.f_bavail as u64 * disk.f_frsize as u64)
 }
 
-/// No build starts here anyway: see [`aot_guard::spawn`].
+/// Non-Unix builds skip disk free-space probing and return `u64::MAX`.
 #[cfg(not(unix))]
 fn free_space(_folder: &Path) -> std::io::Result<u64> {
     Ok(u64::MAX)
@@ -1647,7 +1768,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 fn open_engine(paths: &ProfilePaths) -> Result<Engine, String> {
     match engine_revision() {
         Some(revision) => Engine::open(&paths.aot_engine_dir(), revision),
-        None => Err("this build has no native engine: run scripts/install-desktop-app.sh".into()),
+        None => Err(format!("this build has no native engine: {INSTALL_REMEDY}")),
     }
 }
 
@@ -1813,17 +1934,19 @@ impl Engine {
     }
 
     fn open_dir(dir: PathBuf, revision: &str) -> Result<Self, String> {
-        const REMEDY: &str = "run scripts/install-desktop-app.sh";
         let manifest = std::fs::read(dir.join(ENGINE_MANIFEST))
-            .map_err(|_| format!("the native engine is not installed: {REMEDY}"))?;
+            .map_err(|_| format!("the native engine is not installed: {INSTALL_REMEDY}"))?;
         let manifest: EngineManifest = serde_json::from_slice(&manifest)
-            .map_err(|error| format!("unreadable native engine ({error}): {REMEDY}"))?;
+            .map_err(|error| format!("unreadable native engine ({error}): {INSTALL_REMEDY}"))?;
         if manifest.revision != revision {
-            return Err(format!("the native engine is another revision: {REMEDY}"));
-        }
-        if !manifest.toolchain_bin.join("rustc").is_file() {
             return Err(format!(
-                "the engine's Rust toolchain is gone from {}: {REMEDY}",
+                "the native engine is another revision: {INSTALL_REMEDY}"
+            ));
+        }
+        let rustc = native_executable_name("rustc");
+        if !manifest.toolchain_bin.join(&rustc).is_file() {
+            return Err(format!(
+                "the engine's Rust toolchain is gone from {}: {INSTALL_REMEDY}",
                 manifest.toolchain_bin.display()
             ));
         }
@@ -1858,15 +1981,7 @@ impl Engine {
         jobs: usize,
         pace: Pace,
     ) -> Command {
-        // Both apply to everything the builder starts.
-        let (launcher, yielding): (_, &[&str]) = match pace {
-            Pace::Full => ("/usr/bin/nice", &["-n", "10"]),
-            // Efficiency cores and throttled disk access.
-            Pace::Background if cfg!(target_os = "macos") => ("/usr/sbin/taskpolicy", &["-b"]),
-            Pace::Background => ("/usr/bin/nice", &["-n", "19"]),
-        };
-        let mut command = Command::new(launcher);
-        command.args(yielding).arg(self.dir.join(BUILDER));
+        let command = command_with_pace(&self.dir.join(BUILDER), pace);
         self.configure(command, build, rom, out, scratch, observed_store, jobs)
     }
 
@@ -1894,17 +2009,104 @@ impl Engine {
             .env("TMPDIR", scratch)
             .env("FN64_RECOMPILE_JOBS", jobs.to_string())
             .env_remove("FN64_BOOT_CAPTURE_RECEIPT");
+        #[cfg(windows)]
+        command.env("TEMP", scratch).env("TMP", scratch);
         if let Some(store) = observed_store.filter(|_| build.overlays == "native") {
             command.arg("--observed-store").arg(store);
         }
         let mut path = vec![self.toolchain_bin.clone()];
-        path.extend(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
-        ));
+        if let Some(existing) = std::env::var_os("PATH") {
+            path.extend(std::env::split_paths(&existing));
+        } else {
+            #[cfg(not(windows))]
+            path.extend(std::env::split_paths("/usr/bin:/bin"));
+        }
         if let Ok(path) = std::env::join_paths(path) {
             command.env("PATH", path);
         }
         command
+    }
+}
+
+fn command_with_pace(program: &Path, pace: Pace) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+        let priority = match pace {
+            Pace::Full => BELOW_NORMAL_PRIORITY_CLASS,
+            Pace::Background => IDLE_PRIORITY_CLASS,
+        };
+        let mut command = Command::new(program);
+        command.creation_flags(CREATE_NO_WINDOW | priority);
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        // Both apply to everything the builder starts.
+        let (launcher, yielding): (_, &[&str]) = match pace {
+            Pace::Full => ("/usr/bin/nice", &["-n", "10"]),
+            // Efficiency cores and throttled disk access.
+            Pace::Background if cfg!(target_os = "macos") => ("/usr/sbin/taskpolicy", &["-b"]),
+            Pace::Background => ("/usr/bin/nice", &["-n", "19"]),
+        };
+        let mut command = Command::new(launcher);
+        command.args(yielding).arg(program);
+        command
+    }
+}
+
+#[cfg(not(windows))]
+struct BuildLeash(crate::aot_guard::Leash);
+
+#[cfg(not(windows))]
+impl BuildLeash {
+    fn kill(&mut self) -> bool {
+        self.0.kill()
+    }
+}
+
+#[cfg(windows)]
+struct BuildLeash {
+    pid: u32,
+    disarmed: bool,
+}
+
+#[cfg(windows)]
+impl BuildLeash {
+    fn new(pid: u32) -> Self {
+        Self {
+            pid,
+            disarmed: false,
+        }
+    }
+
+    fn kill(&mut self) -> bool {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("taskkill")
+            .args(["/PID", &self.pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+#[cfg(windows)]
+impl Drop for BuildLeash {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = self.kill();
+        }
     }
 }
 
@@ -2089,9 +2291,11 @@ struct Running {
     started_at: Instant,
     patience: Option<Patience>,
     /// The builder's processes, while there are any.
-    leash: Option<Leash>,
+    leash: Option<BuildLeash>,
     /// [`BUILD_LOCK`], once it is this build's turn.
     lock: Option<File>,
+    #[cfg(windows)]
+    stop_marker: Option<PathBuf>,
     /// Being killed; its thread has yet to notice. The game may already wait
     /// for its next turn.
     cancelled: bool,
@@ -2260,11 +2464,24 @@ impl Shared {
             Ok(on) => state.play_while_building = on,
             Err(error) => unknown("whether play-while-building is enabled", error),
         }
-        let asked_to_stop = |lock: &File| lock.metadata().is_ok_and(|file| file.len() > 0);
+        let asked_to_stop = |run: &Running| {
+            let lock_marked = run
+                .lock
+                .as_ref()
+                .is_some_and(|lock| lock.metadata().is_ok_and(|file| file.len() > 0));
+            #[cfg(windows)]
+            let marker_set = run
+                .stop_marker
+                .as_ref()
+                .is_some_and(|marker| marker.is_file());
+            #[cfg(not(windows))]
+            let marker_set = false;
+            lock_marked || marker_set
+        };
         let stopped: Vec<EffectiveRomSource> = state
             .running
             .iter()
-            .filter(|run| !run.cancelled && run.lock.as_ref().is_some_and(asked_to_stop))
+            .filter(|run| !run.cancelled && asked_to_stop(run))
             .map(|running| running.build.job.key.clone())
             .collect();
         for target in &stopped {
@@ -2406,6 +2623,8 @@ impl Shared {
             patience: None,
             leash: None,
             lock: None,
+            #[cfg(windows)]
+            stop_marker: None,
             cancelled: false,
         });
         let shared = Arc::clone(self);
@@ -2657,6 +2876,10 @@ impl Shared {
             let mut state = self.state();
             let running = self.uninterrupted(&mut state, target)?;
             running.lock = Some(lock);
+            #[cfg(windows)]
+            {
+                running.stop_marker = Some(self.cache.stop_marker(sha));
+            }
             running.build.job.reason.asks_again()
         };
         let mut standing = self.cache.standing(sha);
@@ -2784,6 +3007,10 @@ impl Shared {
             let was_requested = std::mem::replace(&mut requested, !reason.is_automatic());
             if (locked && !waited) || (requested && !was_requested) {
                 lock.set_len(0).map_err(io(WHAT))?;
+                #[cfg(windows)]
+                if name == BUILD_LOCK {
+                    remove_if_there(&self.cache.stop_marker(sha)).map_err(io(WHAT))?;
+                }
             }
             if locked {
                 return Ok(lock);
@@ -2798,7 +3025,7 @@ impl Shared {
     }
 
     /// Forget the builder's processes, for the caller to drop.
-    fn take_leash(&self, target: &EffectiveRomSource) -> Option<Leash> {
+    fn take_leash(&self, target: &EffectiveRomSource) -> Option<BuildLeash> {
         let mut state = self.state();
         let mut running = state.running.iter_mut();
         running
@@ -2812,7 +3039,7 @@ impl Shared {
     fn supervise(
         self: &Arc<Self>,
         target: &EffectiveRomSource,
-        command: &Command,
+        #[allow(unused_mut)] mut command: Command,
         stderr: File,
         patience: Option<Duration>,
         mut line: impl FnMut(&str) -> bool,
@@ -2827,39 +3054,91 @@ impl Shared {
             let mut state = self.state();
             self.advance(&mut state);
             self.uninterrupted(&mut state, target)?;
-            let Guarded { builder, leash } = aot_guard::spawn(command, stderr.into())
-                .map_err(io("cannot start a native build's process"))?;
+            #[cfg(not(windows))]
+            let (builder, leash) = {
+                let Guarded { builder, leash } = aot_guard::spawn(&command, stderr.into())
+                    .map_err(io("cannot start a native build's process"))?;
+                (builder, BuildLeash(leash))
+            };
+            #[cfg(windows)]
+            let (builder, leash) = {
+                let builder = command
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(stderr)
+                    .spawn()
+                    .map_err(io("cannot start a native build's process"))?;
+                let leash = BuildLeash::new(builder.id());
+                (builder, leash)
+            };
             let running = self.uninterrupted(&mut state, target)?;
             running.leash = Some(leash);
             running.patience = wait();
             builder
         };
         let stdout = child.stdout.take().expect("the child's stdout is piped");
-        std::thread::scope(|scope| {
-            // The end of its output says nothing about the child: a compiler
-            // it left behind can hold the pipe open, and the child can close
-            // it and go on. So its exit is awaited beside it, and whatever is
-            // left of the group dies before the child is reaped below.
-            let end = std::thread::Builder::new().spawn_scoped(scope, || {
-                aot_guard::wait_for_exit(&child);
-                drop(self.take_leash(target));
-            });
-            if let Err(error) = end {
-                eprintln!("[fn64-shell] cannot watch a native build: {error}");
-                drop(self.take_leash(target));
-            }
-            for text in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if line(&text) && patience.is_some() {
-                    if let Some(running) = self.state().live(target) {
-                        // Too late once it is over: it is being killed.
-                        if running.patience.as_ref().is_some_and(|now| !now.over) {
-                            running.patience = wait();
+        #[cfg(not(windows))]
+        let status = {
+            std::thread::scope(|scope| {
+                // The end of its output says nothing about the child: a compiler
+                // it left behind can hold the pipe open, and the child can close
+                // it and go on. So its exit is awaited beside it, and whatever is
+                // left of the group dies before the child is reaped below.
+                let end = std::thread::Builder::new().spawn_scoped(scope, || {
+                    aot_guard::wait_for_exit(&child);
+                    drop(self.take_leash(target));
+                });
+                if let Err(error) = end {
+                    eprintln!("[fn64-shell] cannot watch a native build: {error}");
+                    drop(self.take_leash(target));
+                }
+                for text in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if line(&text) && patience.is_some() {
+                        if let Some(running) = self.state().live(target) {
+                            // Too late once it is over: it is being killed.
+                            if running.patience.as_ref().is_some_and(|now| !now.over) {
+                                running.patience = wait();
+                            }
                         }
                     }
                 }
-            }
-        });
-        let status = child.wait().map_err(io("lost a native build's process"))?;
+            });
+            child.wait().map_err(io("lost a native build's process"))?
+        };
+        #[cfg(windows)]
+        let status = {
+            let mut waited: Option<std::io::Result<ExitStatus>> = None;
+            std::thread::scope(|scope| {
+                let end = std::thread::Builder::new().spawn_scoped(scope, || {
+                    let result = child.wait();
+                    if let Some(mut leash) = self.take_leash(target) {
+                        leash.disarm();
+                    }
+                    result
+                });
+                for text in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if line(&text) && patience.is_some() {
+                        if let Some(running) = self.state().live(target) {
+                            // Too late once it is over: it is being killed.
+                            if running.patience.as_ref().is_some_and(|now| !now.over) {
+                                running.patience = wait();
+                            }
+                        }
+                    }
+                }
+                waited = match end {
+                    Ok(handle) => Some(handle.join().expect("native build wait thread panicked")),
+                    Err(error) => {
+                        eprintln!("[fn64-shell] cannot watch a native build: {error}");
+                        drop(self.take_leash(target));
+                        None
+                    }
+                };
+            });
+            waited
+                .unwrap_or_else(|| child.wait())
+                .map_err(io("lost a native build's process"))?
+        };
         let mut state = self.state();
         let patience = state.live(target).and_then(|running| running.patience.take());
         self.advance(&mut state);
@@ -3010,10 +3289,8 @@ impl Shared {
         let temporary = staging.0.join("tmp");
         std::fs::create_dir(&temporary).map_err(io(WHAT))?;
         let log = log.try_clone().map_err(io(WHAT))?;
-        let mut command = Command::new("/usr/bin/nice");
+        let mut command = command_with_pace(executable, Pace::Full);
         command
-            .args(["-n", "10"])
-            .arg(executable)
             .args(["--trial-start", "--no-audio", PLAYERS_GAME_FLAG])
             .arg("--profile-dir")
             .arg(&staging.0)
@@ -3029,10 +3306,12 @@ impl Shared {
                 command.env_remove(name);
             }
         }
-        command.env("TMPDIR", temporary);
+        command.env("TMPDIR", &temporary);
+        #[cfg(windows)]
+        command.env("TEMP", &temporary).env("TMP", &temporary);
         let mut last = None;
         let patience = Some(engine.trial_patience);
-        let (status, stalled) = self.supervise(target, &command, log, patience, |line| {
+        let (status, stalled) = self.supervise(target, command, log, patience, |line| {
             let progress = Progress::parse(line);
             last = progress.or(last);
             progress.is_some()
@@ -3056,7 +3335,7 @@ impl Shared {
             .map_err(io("cannot create the build scratch folder"))?;
         engine.check_space(&dir)?;
         let staging = Staging::create(&dir).map_err(io("cannot create a staging folder"))?;
-        let out = staging.0.join("game");
+        let out = staging.0.join(native_executable_name("game"));
         let staged_rom = staging.0.join("rom.z64");
         std::fs::write(&staged_rom, &image.bytes).map_err(io("cannot stage the ROM"))?;
         let log = dir.join("build.log");
@@ -3084,7 +3363,7 @@ impl Shared {
         let compile_started = Instant::now();
         let mut compiling_started: Option<Instant> = None;
         let mut last = None;
-        let (status, _) = self.supervise(target, &command, stderr, None, |line| {
+        let (status, _) = self.supervise(target, command, stderr, None, |line| {
             match BuildLine::parse(line) {
                 Some(BuildLine::Compiling) => {
                     compiling_started.get_or_insert_with(Instant::now);
@@ -8017,5 +8296,114 @@ target_sha256 = "{derived_sha}"
         assert!(timings.discover_secs.is_some());
         assert!(timings.compile_secs.is_some());
         assert!(timings.total_secs.is_some());
+    }
+}
+
+#[cfg(test)]
+mod cross_platform_tests {
+    use super::*;
+
+    #[test]
+    fn executable_and_receipt_paths_match_platform_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().to_path_buf(), "rev1");
+        let sha = "a".repeat(64);
+        let expected_exe = format!("fn64-{sha}{}", std::env::consts::EXE_SUFFIX);
+        assert_eq!(
+            cache.executable(&sha).file_name().unwrap().to_str().unwrap(),
+            expected_exe
+        );
+        assert_eq!(
+            cache
+                .refresh_executable(&sha)
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            expected_exe
+        );
+        assert_eq!(
+            staged_receipt(&dir.path().join("game.exe")),
+            dir.path().join("game.json")
+        );
+        assert_eq!(
+            staged_receipt(&dir.path().join("game")),
+            dir.path().join("game.json")
+        );
+    }
+
+    #[test]
+    fn replace_file_overwrites_existing_target_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("fresh.bin");
+        let dst = dir.path().join("target.bin");
+        std::fs::write(&dst, b"old-bytes").unwrap();
+        std::fs::write(&src, b"new-bytes").unwrap();
+        replace_file(&src, &dst).unwrap();
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new-bytes");
+        assert!(old_replaced_path(&dst)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("target.bin.old."));
+    }
+
+    #[test]
+    fn engine_open_checks_platform_rustc_and_configure_sets_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let toolchain_bin = dir.path().join("toolchain").join("bin");
+        std::fs::create_dir_all(&engine_dir).unwrap();
+        std::fs::create_dir_all(&toolchain_bin).unwrap();
+        let manifest = serde_json::json!({
+            "revision": "0123abcd",
+            "toolchain_bin": toolchain_bin,
+        });
+        std::fs::write(
+            engine_dir.join(ENGINE_MANIFEST),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let missing = Engine::open_dir(engine_dir.clone(), "0123abcd")
+            .err()
+            .expect("missing rustc must fail");
+        assert!(missing.contains(INSTALL_REMEDY), "{missing}");
+
+        let rustc = toolchain_bin.join(native_executable_name("rustc"));
+        std::fs::write(&rustc, b"stub").unwrap();
+        let engine = Engine::open_dir(engine_dir.clone(), "0123abcd").unwrap();
+        let identity = CacheIdentity {
+            timing_revision: "block".to_owned(),
+            engine_revision: "0123abcd".to_owned(),
+            profile: PROFILE.to_owned(),
+            overlays: OVERLAYS.to_owned(),
+            capture_policy: CapturePolicy::None,
+            observed_plan_digest: ObservedPlanDigest::none(),
+        };
+        let scratch = dir.path().join("scratch");
+        let cmd = engine.command(
+            &identity,
+            &dir.path().join("rom.z64"),
+            &dir.path().join(native_executable_name("game")),
+            &scratch,
+            None,
+            2,
+            Pace::Full,
+        );
+        let envs: HashMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_owned())))
+            .collect();
+        assert_eq!(envs.get("TMPDIR").map(PathBuf::from), Some(scratch.clone()));
+        #[cfg(windows)]
+        {
+            assert_eq!(envs.get("TEMP").map(PathBuf::from), Some(scratch.clone()));
+            assert_eq!(envs.get("TMP").map(PathBuf::from), Some(scratch.clone()));
+            assert_eq!(cmd.get_program(), engine_dir.join(BUILDER).as_os_str());
+        }
+        let path_entries: Vec<PathBuf> =
+            std::env::split_paths(envs.get("PATH").expect("PATH set")).collect();
+        assert_eq!(path_entries.first(), Some(&toolchain_bin));
     }
 }

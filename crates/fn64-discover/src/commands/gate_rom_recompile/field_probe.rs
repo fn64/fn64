@@ -521,7 +521,17 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("setting private probe permissions: {e}"))?;
     }
-    fs::hard_link(binary, &args.out).map_err(|e| format!("publishing field probe: {e}"))?;
+    if let Err(err) = fs::hard_link(&binary, &args.out) {
+        #[cfg(windows)]
+        if !args.out.exists() {
+            fs::rename(&binary, &args.out)
+                .map_err(|e| format!("publishing field probe (hard_link: {err}; rename: {e})"))?;
+        } else {
+            return Err(format!("publishing field probe: {err}").into());
+        }
+        #[cfg(not(windows))]
+        return Err(format!("publishing field probe: {err}").into());
+    }
     let built = Built {
         functions,
         rom_digest,
@@ -879,6 +889,12 @@ fn measured_{index}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Re
     }
     identity.update(fn64_runtime::TimingRevision::PLAY.cache_suffix());
     let artifact: [u8; 32] = identity.finalize().into();
+    // Desktop native games use the Windows GUI subsystem so launching them does
+    // not flash a console window; inserted after hashing so ProgramArtifactIdentity
+    // remains identical across platforms and independent of host metadata.
+    if args.host == Host::Shell {
+        source.insert_str(0, "#![cfg_attr(windows, windows_subsystem = \"windows\")]\n");
+    }
     let (resident_runner, overlay_runner, report) = match args.host {
         Host::Probe => (
             "measured",
@@ -1064,6 +1080,9 @@ mod tests {
             let clock = fn64_runtime::TimingRevision::PLAY;
             let stamp = format!("timing_revision: {library}::TimingRevision::{clock:?},");
             assert!(driver.lines().any(|line| line.trim() == stamp), "{host:?}");
+            let has_win_subsystem =
+                driver.starts_with("#![cfg_attr(windows, windows_subsystem = \"windows\")]\n");
+            assert_eq!(has_win_subsystem, host == Host::Shell, "{host:?}");
         }
     }
 

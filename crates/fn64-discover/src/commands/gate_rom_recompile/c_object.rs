@@ -60,6 +60,8 @@ impl Cache {
             "CCC_OVERRIDE_OPTIONS",
             "CPATH",
             "C_INCLUDE_PATH",
+            #[cfg(windows)]
+            "INCLUDE",
         ] {
             update_len_prefixed(
                 &mut identity,
@@ -113,7 +115,14 @@ impl Cache {
         }
         let sidecar = stage.path().join("shard.o.sha256");
         fs::write(&sidecar, format!("{key} {}\n", sha256_hex(&bytes)))
-            .and_then(|()| fs::rename(output, &object))
+            .and_then(|()| {
+                #[cfg(windows)]
+                {
+                    let _ = fs::remove_file(&object);
+                    let _ = fs::remove_file(&digest);
+                }
+                fs::rename(output, &object)
+            })
             .and_then(|()| fs::rename(sidecar, &digest))
             .map_err(|e| format!("publishing C shard {index}: {e}"))?;
         if !validate_cached_artifact(&object, &digest, &key) {

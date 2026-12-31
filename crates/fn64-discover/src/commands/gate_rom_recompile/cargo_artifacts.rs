@@ -273,6 +273,24 @@ fn lexical(path: &Path) -> PathBuf {
                 out.pop();
             }
             Component::CurDir => {}
+            #[cfg(windows)]
+            Component::Prefix(prefix) => {
+                use std::path::Prefix;
+                match prefix.kind() {
+                    Prefix::VerbatimDisk(drive) | Prefix::Disk(drive) => {
+                        let drive = (drive as char).to_ascii_lowercase();
+                        out.push(format!("{drive}:"));
+                    }
+                    _ => {
+                        let text = prefix.as_os_str().to_string_lossy().to_ascii_lowercase();
+                        out.push(text.strip_prefix(r"\\?\").unwrap_or(&text));
+                    }
+                }
+            }
+            #[cfg(windows)]
+            Component::Normal(segment) => {
+                out.push(segment.to_string_lossy().to_ascii_lowercase());
+            }
             part => out.push(part),
         }
     }
@@ -352,5 +370,55 @@ mod tests {
         let finished = json!({"reason":"build-finished","success":true});
         assert!(from_build(&record.to_string(), &executable).is_err());
         assert!(from_build(&format!("{record}\n{finished}"), Path::new("different")).is_err());
+    }
+
+    #[test]
+    fn host_link_args_collects_proc_macro_dll_and_native_lib_search_dirs() {
+        let package = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let temp =
+            super::super::TempDirGuard::create(&std::env::temp_dir(), "fn64-shell-link").unwrap();
+        let runtime = temp.path().join("libfn64_cpu_runtime-abc.rlib");
+        let shell = temp.path().join("libfn64_shell_play-def.rlib");
+        let abi = temp.path().join("libfn64_abi-123.rlib");
+        let proc_macro_dir = temp.path().join("proc-deps");
+        std::fs::create_dir(&proc_macro_dir).unwrap();
+        let proc_macro = proc_macro_dir.join("serde_derive.dll");
+        std::fs::File::create_new(&runtime).unwrap();
+        std::fs::File::create_new(&shell).unwrap();
+        std::fs::File::create_new(&abi).unwrap();
+        std::fs::File::create_new(&proc_macro).unwrap();
+        let manifest = temp.path().join("Cargo.toml");
+        std::fs::File::create_new(&manifest).unwrap();
+        let records = [
+            json!({"reason":"compiler-artifact", "manifest_path":manifest,
+                   "target":{"name":"fn64_shell_play","kind":["lib"]},"filenames":[shell]}),
+            json!({"reason":"compiler-artifact", "manifest_path":package.join("../fn64-cpu-runtime/Cargo.toml"),
+                   "target":{"name":"fn64_cpu_runtime","kind":["lib"]},"filenames":[runtime],
+                   "features":["dynamic-mapped-runtime","aot-runtime"]}),
+            json!({"reason":"compiler-artifact", "manifest_path":package.join("../fn64-abi/Cargo.toml"),
+                   "target":{"name":"fn64_abi","kind":["lib"]},"filenames":[abi]}),
+            json!({"reason":"compiler-artifact", "manifest_path":"other/Cargo.toml",
+                   "target":{"name":"serde_derive","kind":["proc-macro"]},"filenames":[proc_macro]}),
+            json!({"reason":"build-script-executed","linked_paths":["native=C:\\sdk\\windows_x86_64_msvc\\out"]}),
+            json!({"reason":"build-finished","success":true}),
+        ]
+        .map(|msg| msg.to_string())
+        .join("\n");
+        let host = HostLibrary {
+            name: "fn64_shell_play",
+            manifest: &manifest,
+        };
+        let args = host_link_args_for(&records, host).unwrap();
+        assert!(args
+            .driver
+            .contains(&OsString::from("native=C:\\sdk\\windows_x86_64_msvc\\out")));
+        assert!(args
+            .driver
+            .iter()
+            .any(|arg| arg == &OsString::from(format!("dependency={}", proc_macro_dir.display()))));
+        assert!(args
+            .driver
+            .iter()
+            .any(|arg| arg.to_string_lossy().starts_with("fn64_abi=")));
     }
 }

@@ -11,6 +11,14 @@ use std::process::Command;
 const SCHEMA: &str = "fn64.aot-driver.v1";
 const KEEP: usize = 32;
 
+fn driver_filename() -> String {
+    format!("driver{}", std::env::consts::EXE_SUFFIX)
+}
+
+fn runner_filename() -> String {
+    format!("generated_runner{}", std::env::consts::EXE_SUFFIX)
+}
+
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Inputs {
@@ -53,7 +61,7 @@ fn hash_libraries(h: &mut Sha256, dir: &Path) -> io::Result<()> {
     for path in paths {
         if matches!(
             path.extension().and_then(|s| s.to_str()),
-            Some("rlib" | "rmeta" | "so" | "a" | "dylib" | "o" | "tbd")
+            Some("rlib" | "rmeta" | "so" | "a" | "dylib" | "o" | "tbd" | "lib" | "dll" | "obj")
         ) {
             hash_file(h, &path)?;
         }
@@ -79,6 +87,7 @@ fn link_digest(args: &[OsString], shards: &[PathBuf]) -> io::Result<String> {
             let dir = path
                 .strip_prefix("dependency=")
                 .or_else(|| path.strip_prefix("native="))
+                .or_else(|| path.strip_prefix("all="))
                 .ok_or_else(|| io::Error::other(format!("unsupported cached link input {path}")))?;
             hash_libraries(&mut h, Path::new(dir))?;
         } else {
@@ -119,15 +128,34 @@ fn toolchain_digest() -> io::Result<String> {
         "LDFLAGS",
         "CC",
         "LD",
+        #[cfg(windows)]
+        "LIB",
+        #[cfg(windows)]
+        "LIBPATH",
+        #[cfg(windows)]
+        "LINK",
+        #[cfg(windows)]
+        "_LINK_",
+        #[cfg(windows)]
+        "VCToolsInstallDir",
+        #[cfg(windows)]
+        "VCINSTALLDIR",
+        #[cfg(windows)]
+        "WindowsSdkDir",
+        #[cfg(windows)]
+        "WindowsSDKVersion",
+        #[cfg(windows)]
+        "VSCMD_VER",
     ] {
         if let Some(value) = std::env::var_os(name) {
             update_len_prefixed(&mut h, name.as_bytes());
             update_len_prefixed(&mut h, value.as_encoded_bytes());
         }
     }
-    // generated_rustc has no --target override and uses the host's default cc.
+    // generated_rustc has no --target override and uses the host's default linker.
     update_len_prefixed(&mut h, &query("rustc", &["-vV"])?);
     update_len_prefixed(&mut h, &query("rustc", &["--print", "cfg"])?);
+    #[cfg(not(windows))]
     update_len_prefixed(&mut h, &query("cc", &["--version"])?);
     let libdir = String::from_utf8(query("rustc", &["--print", "target-libdir"])?)
         .map_err(io::Error::other)?;
@@ -142,8 +170,20 @@ fn toolchain_digest() -> io::Result<String> {
         update_len_prefixed(&mut h, &query("xcrun", &["--show-sdk-path"])?);
         update_len_prefixed(&mut h, &query("xcrun", &["--show-sdk-build-version"])?);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     update_len_prefixed(&mut h, &query("ld", &["--version"])?);
+    #[cfg(windows)]
+    {
+        // `rustc` locates MSVC `link.exe` via VS installation discovery even
+        // when `vcvars64.bat` is not active; hash `link.exe` when on PATH.
+        let linker = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join("link.exe"))
+            .find(|p| p.is_file());
+        match linker {
+            Some(path) => hash_file(&mut h, &path)?,
+            None => update_len_prefixed(&mut h, b"msvc-auto"),
+        }
+    }
     Ok(format!("{:x}", h.finalize()))
 }
 
@@ -259,7 +299,7 @@ impl Entry {
         if let Some(r) =
             receipt.filter(|r| r.schema == SCHEMA && r.key == self.key && r.inputs == self.inputs)
         {
-            let driver = dir.join("driver");
+            let driver = dir.join(driver_filename());
             if driver.is_file() {
                 fs::copy(driver, destination)?;
                 if file_digest(destination)? == r.executable_sha256 {
@@ -274,7 +314,7 @@ impl Entry {
 
     pub(super) fn publish(self, driver: &Path) -> io::Result<()> {
         let stage = TempDirGuard::create(&self.root, ".stage").map_err(io::Error::other)?;
-        let executable = stage.path().join("driver");
+        let executable = stage.path().join(driver_filename());
         fs::copy(driver, &executable)?;
         let receipt = Receipt {
             schema: SCHEMA.to_owned(),
@@ -288,7 +328,11 @@ impl Entry {
         )?;
         let _guard = lock(self.root.join("catalog.lock"))?;
         prune(&self.root, KEEP - 1)?;
-        fs::rename(stage.path(), self.root.join(&self.key))
+        let target = self.root.join(&self.key);
+        if target.exists() {
+            fs::remove_dir_all(&target)?;
+        }
+        fs::rename(stage.path(), target)
     }
 }
 
@@ -322,17 +366,16 @@ pub(super) fn reuse(
     use std::time::Instant;
     let started = Instant::now();
     let context = |e| format!("field driver cache: {e}");
-    if !cfg!(unix)
-        || parent
-            .canonicalize()
-            .map_err(context)?
-            .starts_with(checkout)
-    {
-        return Err("driver reuse requires a Unix temporary directory outside the checkout".into());
+    let parent_canon = parent.canonicalize().map_err(context)?;
+    let checkout_canon = checkout
+        .canonicalize()
+        .unwrap_or_else(|_| checkout.to_path_buf());
+    if parent_canon.starts_with(&checkout_canon) {
+        return Err("driver reuse requires a temporary directory outside the checkout".into());
     }
     let entry = Entry::acquire(parent, inputs().map_err(context)?).map_err(context)?;
     let key = entry.key.clone();
-    let mut binary = temp.join("generated_runner");
+    let mut binary = temp.join(runner_filename());
     let hit = entry.restore(&binary).map_err(context)?;
     let mut driver_secs = 0.0;
     if !hit {
@@ -418,6 +461,7 @@ mod tests {
         let rt = root.join("runtime.rlib");
         let dep = root.join("dep.rlib");
         let native = root.join("libhost.a");
+        let msvc_lib = root.join("host.lib");
         let shards = [root.join("first"), root.join("second")];
         let args = [
             "--extern".into(),
@@ -425,7 +469,7 @@ mod tests {
             "-L".into(),
             format!("dependency={}", root.display()).into(),
         ];
-        let files = [&rt, &dep, &native, &shards[0], &shards[1]];
+        let files = [&rt, &dep, &native, &msvc_lib, &shards[0], &shards[1]];
         for (i, file) in files.iter().enumerate() {
             fs::write(file, [i as u8]).unwrap();
         }
@@ -450,7 +494,8 @@ mod tests {
         fs::write(&path, b"original").unwrap();
         let acquire = || Entry::acquire(tmp.path(), fixture()).unwrap();
         let dir = private_root(tmp.path()).unwrap().join(fixture().key());
-        for file in ["driver", "receipt.json"] {
+        let driver_name = driver_filename();
+        for file in [driver_name.as_str(), "receipt.json"] {
             acquire().publish(&path).unwrap();
             fs::write(&path, b"user changed the output").unwrap();
             assert!(acquire().restore(&path).unwrap());
@@ -495,12 +540,14 @@ mod tests {
         assert_eq!(report["hit"], true);
         fs::remove_file(copy).unwrap();
         fs::write(
-            root.join(SCHEMA).join(fixture().key()).join("driver"),
+            root.join(SCHEMA)
+                .join(fixture().key())
+                .join(driver_filename()),
             b"bad",
         )
         .unwrap();
         assert!(lookup().is_none());
-        assert!(!root.join("generated_runner").exists());
+        assert!(!root.join(runner_filename()).exists());
     }
 
     #[test]

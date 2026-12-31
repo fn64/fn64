@@ -3111,11 +3111,16 @@ fn link_driver(
     let driver_source_path = temp.path().join("generated_runner.rs");
     std::fs::write(&driver_source_path, driver_source)
         .map_err(|error| format!("writing generated runner source: {error}"))?;
-    let binary = temp.path().join("generated_runner");
+    let binary = temp
+        .path()
+        .join(format!("generated_runner{}", std::env::consts::EXE_SUFFIX));
     let mut command = generated_rustc(temp.path());
     command.args(driver_flags).args(runtime_link_args);
     for (unit_index, shard_rlib_path) in shard_rlibs.iter().enumerate() {
-        if shard_rlib_path.extension().is_some_and(|ext| ext == "o") {
+        if shard_rlib_path
+            .extension()
+            .is_some_and(|ext| ext == "o" || ext == "obj")
+        {
             let mut arg = std::ffi::OsString::from("link-arg=");
             arg.push(shard_rlib_path);
             command.arg("-C").arg(arg);
