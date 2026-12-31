@@ -2073,10 +2073,13 @@ fn plan_raw_dpc_inner_decodes_once_against_durable_state_not_default() {
         .unwrap_or(source.len());
     let body = &source[body_start..next_fn];
     assert!(
-        body.contains("crate::raw_dpc::decode_raw_dpc_for_planning(ticket, durable_state)"),
+        body.contains("crate::raw_dpc::decode_raw_dpc_capture_for_planning(capture, durable_state)"),
         "the one planning decode must derive commands and journal against durable state",
     );
-    assert_eq!(body.matches("decode_raw_dpc_for_planning(").count(), 1);
+    assert_eq!(
+        body.matches("decode_raw_dpc_capture_for_planning(").count(),
+        1
+    );
     assert!(!body.contains("crate::decode_raw_dpc("));
     let default_state_appearances = body.matches("RdpState::default()").count();
     assert_eq!(

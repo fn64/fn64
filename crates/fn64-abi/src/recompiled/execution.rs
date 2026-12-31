@@ -246,18 +246,37 @@ fn set_catalog_program_parts(
         // instruction word at 0x8009b0b0, `notify_cpu_instruction_store` fires,
         // and the commit boundary still reports `events=0 declarations=0`
         // because the observer had filtered it out.
-        EXECUTABLE_WRITE_RANGES.with(|installed| {
-            installed
-                .borrow_mut()
-                .extend(state.borrow().watched_ranges_slice().iter().copied());
+        let (lo, hi) = EXECUTABLE_WRITE_RANGES.with(|installed| {
+            let mut installed = installed.borrow_mut();
+            installed.extend(state.borrow().watched_ranges_slice().iter().copied());
+            installed.bounds()
         });
-        let classify = if install.overlays.is_some() {
-            classify_live_write_beside_native_images
-        } else {
-            classify_live_executable_write
+        let watched_covers_generations = {
+            let watched = state.borrow();
+            let watched_slice = watched.watched_ranges_slice();
+            ranges.iter().all(|&(start, end)| {
+                watched_slice
+                    .iter()
+                    .any(|&(ws, we)| ws <= start && end <= we)
+            })
         };
-        fn64_cpu_runtime::set_guest_write_boundary_observer(Some(classify));
-        fn64_cpu_runtime::set_write_observer(Some(record_executable_and_renderer_write));
+        if install.overlays.is_some() {
+            fn64_cpu_runtime::set_guest_write_boundary_observer(Some(
+                classify_live_write_beside_native_images,
+            ));
+        } else {
+            fn64_cpu_runtime::set_guest_write_boundary_observer(Some(
+                classify_live_executable_write,
+            ));
+            fn64_cpu_runtime::enable_guest_write_boundary_bounds(lo, hi);
+        }
+        fn64_cpu_runtime::set_write_observer(Some(
+            if install.overlays.is_none() && watched_covers_generations {
+                record_canonical_executable_and_renderer_write
+            } else {
+                record_executable_and_renderer_write
+            },
+        ));
     } else {
         fn64_cpu_runtime::set_guest_write_boundary_observer(None);
         fn64_cpu_runtime::set_write_observer(Some(observe_renderer_write));
@@ -1103,7 +1122,7 @@ pub(crate) fn begin_catalog_nested_writer(
 #[cfg(all(test, feature = "recomp-rs"))]
 #[must_use = "dropping the guard restores the prior executable-write preflight state"]
 pub(crate) struct TestExecutableWritePreflightState {
-    prior_ranges: ExecutableRanges,
+    prior_ranges: ExecutableRanges<true>,
     prior_pending: Vec<(u32, u32)>,
     prior_attributed: Vec<GuestWriteEvent>,
     _thread_bound: std::marker::PhantomData<Rc<()>>,
@@ -1117,6 +1136,8 @@ impl Drop for TestExecutableWritePreflightState {
                 let mut ranges = ranges.borrow_mut();
                 let mut pending = pending.borrow_mut();
                 *ranges = std::mem::take(&mut self.prior_ranges);
+                let (lo, hi) = ranges.bounds();
+                fn64_cpu_runtime::update_guest_write_boundary_bounds(lo, hi);
                 *pending = std::mem::take(&mut self.prior_pending);
             });
         });
@@ -1131,7 +1152,7 @@ pub(crate) fn scoped_test_executable_write_preflight_state(
     ranges: Vec<(u32, u32)>,
     pending: Vec<(u32, u32)>,
 ) -> TestExecutableWritePreflightState {
-    let mut scoped = ExecutableRanges::new();
+    let mut scoped = ExecutableRanges::<true>::new();
     scoped.extend(ranges);
     let (prior_ranges, prior_pending) = EXECUTABLE_WRITE_RANGES.with(|current_ranges| {
         PENDING_EXECUTABLE_WRITES.with(|current_pending| {

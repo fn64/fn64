@@ -676,6 +676,101 @@ impl CandidateColorTarget {
         self.predecessor
     }
 
+    /// Seals a sparse checkpoint directly from a horizontal row-band strip
+    /// `[strip_y0..strip_y1)` executed against a host-materialized predecessor
+    /// resident, avoiding cloning untouched rows outside the drawn strip.
+    pub(crate) fn admit_sparse_strip_checkpoint(
+        self,
+        claimed: TargetRectangle,
+        strip_y0: u32,
+        strip_bytes: &[u8],
+        strip_coverage: &[u8],
+        accesses: &[ResourceAccess],
+    ) -> Result<(SparseInitializedColorCheckpoint, Vec<CompletedWrite>), TargetError> {
+        let key = self.key;
+        let extent = key.extent;
+        if claimed.x + claimed.width > extent.width || claimed.y + claimed.height > extent.height {
+            return Err(TargetError::RectangleOutOfBounds {
+                key,
+                rectangle: claimed,
+            });
+        }
+        assert!(
+            self.predecessor.is_some(),
+            "sparse strip checkpoint requires a durable host-materialized predecessor"
+        );
+        let bpp = key.format.bytes_per_pixel() as usize;
+        let row_pixels = extent.width as usize;
+        let row_bytes = row_pixels * bpp;
+        assert_eq!(strip_bytes.len() % row_bytes, 0);
+        let strip_rows = strip_bytes.len() / row_bytes;
+        assert_eq!(strip_coverage.len(), strip_rows * row_pixels);
+
+        let base = key.address.get();
+        let target_end = key.range.end();
+        let strip_byte_start = (strip_y0 as usize) * row_bytes;
+        let strip_byte_end = strip_byte_start + strip_bytes.len();
+        let strip_pixel_start = (strip_y0 as usize) * row_pixels;
+
+        let mut patches = Vec::with_capacity(accesses.len());
+        let mut cell_count = 0usize;
+        for &access in accesses {
+            let ResourceRegion::Rdram { range, .. } = access.region() else {
+                return Err(TargetError::SparseCheckpointNonRdramWrite {
+                    operation: access.operation().get(),
+                });
+            };
+            if range.start().get() < base || range.end() > target_end {
+                return Err(TargetError::SparseCheckpointRangeOutsideTarget { key, range });
+            }
+            let start = (range.start().get() - base) as usize;
+            let len = range.len() as usize;
+            let end = start + len;
+            if start < strip_byte_start || end > strip_byte_end {
+                return Err(TargetError::SparseCheckpointRangeOutsideTarget { key, range });
+            }
+            let local_start = start - strip_byte_start;
+            let bytes: Arc<[u8]> = strip_bytes[local_start..local_start + len].into();
+            let write =
+                CompletedWrite::try_from_bytes(access, &bytes).map_err(TargetError::Address)?;
+            cell_count += len / bpp;
+            patches.push(SparseColorPatch { write, bytes });
+        }
+
+        let mut coverage = Vec::with_capacity(cell_count);
+        let hidden = HiddenCoveragePublication::try_from_fragments(
+            key,
+            patches.iter().map(|patch| {
+                let start = sparse_byte_offset(patch.write, base);
+                let bytes = patch.bytes.as_ref();
+                let pix_start = start / bpp - strip_pixel_start;
+                let pix_len = bytes.len() / bpp;
+                let cells = &strip_coverage[pix_start..pix_start + pix_len];
+                coverage.extend_from_slice(cells);
+                (start, bytes, cells)
+            }),
+        )?;
+
+        let writes = patches.iter().map(|patch| patch.write).collect();
+        let proof = InitializedRegionProof {
+            range: key.range,
+            rows: claimed.height,
+            covered: claimed,
+            generation: self.generation,
+        };
+        let checkpoint = SparseInitializedColorCheckpoint {
+            key,
+            generation: self.generation,
+            predecessor: self.predecessor,
+            proof,
+            patches: patches.into_boxed_slice(),
+            coverage: coverage.into_boxed_slice(),
+            hidden,
+            first_generation_base: None,
+        };
+        Ok((checkpoint, writes))
+    }
+
     pub fn plan_rows(&self, rectangle: TargetRectangle) -> Result<ExactRowPlan, TargetError> {
         let extent = self.key.extent;
         let end_x = rectangle.x + rectangle.width;
@@ -4353,5 +4448,141 @@ mod sparse_checkpoint_tests {
             .unwrap();
         assert_eq!(writes, [second, first]);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn admit_sparse_strip_checkpoint_matches_full_target_commit() {
+        use crate::Coverage;
+
+        let layout = PhysicalMemoryLayout::try_new(0x20_0000).unwrap();
+        let key = ColorTargetKey::try_new(
+            layout.address(0x400).unwrap(),
+            ColorTargetExtent::try_new(8, 4).unwrap(),
+            ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let row_bytes = (key.extent().width() * key.format().bytes_per_pixel()) as usize;
+        let total_bytes = key.range().len() as usize;
+        let mut initial = vec![0u8; total_bytes];
+        for (idx, chunk) in initial.chunks_exact_mut(2).enumerate() {
+            let v = ((idx as u16).wrapping_mul(37) << 1) | 1;
+            chunk.copy_from_slice(&v.to_be_bytes());
+        }
+
+        let mut reg_full = ColorTargetRegistry::try_new(layout, 2).unwrap();
+        let mut reg_strip = ColorTargetRegistry::try_new(layout, 2).unwrap();
+
+        let seed_rect =
+            TargetRectangle::try_new(0, 0, key.extent().width(), key.extent().height()).unwrap();
+        let init_full = initialized_with(&reg_full, key, initial.clone(), seed_rect);
+        let init_strip = initialized_with(&reg_strip, key, initial.clone(), seed_rect);
+        reg_full.commit_initialized(init_full).unwrap();
+        reg_strip.commit_initialized(init_strip).unwrap();
+
+        // Patch rows 1..3 (a 2-row strip inside the 4-row target) with distinct RGBA16 + coverage.
+        let strip_y0 = 1u32;
+        let strip_y1 = 3u32;
+        let mut full_next = initial.clone();
+        let mut full_cov = reg_full
+            .residents()
+            .iter()
+            .find(|r| r.key() == key)
+            .unwrap()
+            .coverage()
+            .clone();
+        full_cov.reconcile_unknown_visible(key, &initial);
+        let mut strip_bytes =
+            initial[(strip_y0 as usize * row_bytes)..(strip_y1 as usize * row_bytes)].to_vec();
+        let mut strip_cov =
+            Vec::with_capacity((strip_y1 - strip_y0) as usize * key.extent().width() as usize);
+        for row in strip_y0..strip_y1 {
+            for col in 0..key.extent().width() {
+                let pixel_idx = (row * key.extent().width() + col) as usize;
+                let existing = full_cov.exact(pixel_idx).unwrap();
+                strip_cov.push(existing.count());
+            }
+        }
+        let patch_x0 = 2u32;
+        let patch_w = 4u32;
+        for row in strip_y0..strip_y1 {
+            for col in patch_x0..(patch_x0 + patch_w) {
+                let cov_stored = ((row + col) % 8) as u8;
+                let cov = Coverage::from_stored(cov_stored);
+                let pixel = (0x8000u16 | ((row as u16) << 6) | ((col as u16) << 1))
+                    | u16::from((cov_stored >> 2) & 1);
+                let full_off = (row as usize) * row_bytes + (col as usize) * 2;
+                let strip_off = ((row - strip_y0) as usize) * row_bytes + (col as usize) * 2;
+                full_next[full_off..full_off + 2].copy_from_slice(&pixel.to_be_bytes());
+                strip_bytes[strip_off..strip_off + 2].copy_from_slice(&pixel.to_be_bytes());
+                full_cov.set_exact((row * key.extent().width() + col) as usize, cov);
+                strip_cov[((row - strip_y0) * key.extent().width() + col) as usize] = cov.count();
+            }
+        }
+
+        let accesses: Vec<ResourceAccess> = (strip_y0..strip_y1)
+            .enumerate()
+            .map(|(op, row)| {
+                let addr = key.address().get() + row * row_bytes as u32 + patch_x0 * 2;
+                let off = (row as usize) * row_bytes + (patch_x0 as usize) * 2;
+                write(
+                    key,
+                    op as u32 + 1,
+                    addr,
+                    &full_next[off..off + (patch_w as usize) * 2],
+                )
+                .access()
+            })
+            .collect();
+        let rect =
+            TargetRectangle::try_new(patch_x0, strip_y0, patch_w, strip_y1 - strip_y0).unwrap();
+
+        let cand_full = reg_full.begin_candidate(key).unwrap();
+        let gen_full = cand_full.generation();
+        let device_full =
+            DeviceColorBytes::new_for_fill(key, gen_full, key.format(), full_next).unwrap();
+        let committed_full = cand_full
+            .admit_completed_initialization(CompletedColorTargetWrite::new_for_fill(
+                key,
+                gen_full,
+                key.range(),
+                rect,
+                device_full,
+                Some(full_cov),
+            ))
+            .unwrap();
+        let (expected_ckpt, expected_writes) = committed_full
+            .sparse_checkpoint_from_accesses(&accesses)
+            .unwrap();
+        reg_full.commit_sparse_checkpoint(expected_ckpt).unwrap();
+
+        let cand_strip = reg_strip.begin_candidate(key).unwrap();
+        let (actual_ckpt, actual_writes) = cand_strip
+            .admit_sparse_strip_checkpoint(
+                rect,
+                strip_y0,
+                &strip_bytes,
+                &strip_cov,
+                &accesses,
+            )
+            .unwrap();
+        reg_strip.commit_sparse_checkpoint(actual_ckpt).unwrap();
+
+        assert_eq!(actual_writes, expected_writes);
+        let res_strip = reg_strip
+            .residents()
+            .iter()
+            .find(|r| r.key() == key)
+            .unwrap();
+        let res_full = reg_full
+            .residents()
+            .iter()
+            .find(|r| r.key() == key)
+            .unwrap();
+        assert_eq!(
+            res_strip.device_bytes().device_bytes(),
+            res_full.device_bytes().device_bytes()
+        );
+        assert_eq!(res_strip.coverage(), res_full.coverage());
+        assert_eq!(reg_strip.hidden_coverage(), reg_full.hidden_coverage());
     }
 }

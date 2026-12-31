@@ -873,6 +873,97 @@ pub(super) fn stage_color_commands(
     // Lazily materialize any overlapping dirty GPU surfaces into the registry first.
     materialize_gpu_overlapping_into_registry(collector, key.range())?;
 
+    // Fast path for standalone CPU texrect schedules chaining onto a durable
+    // host-materialized resident: rasterize only the touched scanline band
+    // `[seg_y0..seg_y1)` and publish via `PendingColorPublication::Sparse` so
+    // small UI/sprite DPC packets on large (e.g. 640x480) targets avoid
+    // cloning the entire framebuffer and coverage plane on every submission.
+    if ordered_seed.is_none()
+        && prior_targets.is_empty()
+        && replacement.is_none()
+        && !collector.collect_compute_probe
+        && collector.ordered_cpu_color_batch.is_none()
+        && collector.earlier_task_writes.is_none()
+        && collector.task_gpu_coherence.is_none()
+        && !wants_depth
+        && !key.has_partial_row()
+        && key.format() != crate::ColorTargetFormat::Index8
+        && !schedule.is_empty()
+        && schedule
+            .iter()
+            .all(|&(_, kind)| matches!(kind, ColorCommandKind::Texrect(_)))
+    {
+        match try_execute_sparse_resident_texrect_strip(
+            collector,
+            &candidate,
+            key,
+            &schedule,
+            &tmem,
+        )? {
+            SparseStripOutcome::Fallback => {}
+            SparseStripOutcome::Empty => return Ok(None),
+            SparseStripOutcome::Ready {
+                claimed,
+                strip_y0,
+                strip_bytes,
+                strip_coverage,
+                accesses,
+            } => {
+                let (checkpoint, guest_writes) = candidate
+                    .admit_sparse_strip_checkpoint(
+                        claimed,
+                        strip_y0,
+                        &strip_bytes,
+                        &strip_coverage,
+                        &accesses,
+                    )?;
+                return Ok(Some(StagedFill {
+                    prior_targets,
+                    prior_target_write_counts,
+                    staged_depths: depth_workspace.into_staged(),
+                    color: PendingColorPublication::Sparse(checkpoint),
+                    guest_writes,
+                    prepared_sparse_checkpoint: None,
+                    cpu_phase_attributed: false,
+                    execution_backend: ColorExecutionBackend::Cpu,
+                }));
+            }
+        }
+    }
+
+    let first_fill_overwrites_full_target = ordered_seed.is_none()
+        && prior_targets.is_empty()
+        && replacement.is_none()
+        && schedule.first().is_some_and(|&(_, kind)| {
+            let ColorCommandKind::Fill(index) = kind else {
+                return false;
+            };
+            let (_, fill, mode, scissor, ..) = &collector.plan.fills[index];
+            if mode.cycle_type() != CycleType::Fill || fill.seed_access_index.is_some() {
+                return false;
+            }
+            let rect = crate::FillRectangle::from_wire_fields(
+                fill.upper_left_x,
+                fill.upper_left_y,
+                fill.lower_right_x,
+                fill.lower_right_y,
+            );
+            matches!(
+                crate::targets::resolve_fill_bounds(
+                    rect,
+                    CycleType::Fill,
+                    *scissor,
+                    key.extent().width(),
+                    key.extent().height(),
+                ),
+                crate::PrimitiveClip::Visible(bounds)
+                    if bounds.left() == 0
+                        && bounds.top() == 0
+                        && bounds.right() + 1 == key.extent().width()
+                        && bounds.bottom() + 1 == key.extent().height()
+            )
+        });
+
     let (mut accumulated, mut ordered_coverage) = task_cpu_phase_census::timed(
         collector.task_cpu_phase_census.as_deref_mut(),
         cpu_phase_attributed,
@@ -883,6 +974,9 @@ pub(super) fn stage_color_commands(
                 .as_ref()
                 .expect("color_target_key populates the registry");
             let chained = || {
+                if first_fill_overwrites_full_target {
+                    return None;
+                }
                 chained_target_seed(
                     registry,
                     prior_runs.targets,
@@ -1635,6 +1729,130 @@ impl PreparedSegmentDraw<'_> {
             }
         }
     }
+}
+
+enum SparseStripOutcome {
+    Fallback,
+    Empty,
+    Ready {
+        claimed: TargetRectangle,
+        strip_y0: u32,
+        strip_bytes: Vec<u8>,
+        strip_coverage: Vec<u8>,
+        accesses: Vec<ResourceAccess>,
+    },
+}
+
+fn try_execute_sparse_resident_texrect_strip(
+    collector: &ExecutionCollector<'_>,
+    candidate: &CandidateColorTarget,
+    key: ColorTargetKey,
+    schedule: &[(u32, ColorCommandKind)],
+    tmem: &TexrectTmemSource<'_>,
+) -> Result<SparseStripOutcome, WgpuRawDpcExecutionError> {
+    if crate::targets::force_exact_stepping()
+        || crate::combiner::census::enabled()
+        || crate::targets::draw_census_enabled()
+        || crate::targets::texrect_timing_census_enabled()
+    {
+        return Ok(SparseStripOutcome::Fallback);
+    }
+    let Some(predecessor) = candidate.predecessor() else {
+        return Ok(SparseStripOutcome::Fallback);
+    };
+    let registry = collector
+        .color_targets
+        .as_ref()
+        .expect("color_target_key populates the registry");
+    let Some(resident) = registry
+        .residents()
+        .iter()
+        .find(|resident| resident.key() == key && resident.generation() == predecessor)
+    else {
+        return Ok(SparseStripOutcome::Fallback);
+    };
+    let (Some(res_bytes), Some(res_cov)) = (resident.try_device_bytes(), resident.try_coverage())
+    else {
+        return Ok(SparseStripOutcome::Fallback);
+    };
+    if res_cov.unknown_cells() != 0 {
+        return Ok(SparseStripOutcome::Fallback);
+    }
+
+    let mut prepared = Vec::with_capacity(schedule.len());
+    let mut accesses = Vec::new();
+    let mut seg_y0 = u32::MAX;
+    let mut seg_y1 = 0u32;
+    let mut claimed: Option<TargetRectangle> = None;
+
+    for &(_, kind) in schedule {
+        let ColorCommandKind::Texrect(index) = kind else {
+            return Ok(SparseStripOutcome::Fallback);
+        };
+        let (_, _, _, command_index, ..) = collector.plan.texrect_commands[index];
+        let (image, expect_proposed) = match tmem {
+            TexrectTmemSource::Pending { pending, prefixes } => {
+                match prefix_before(prefixes, command_index) {
+                    Some(prefix) => (SegmentTmemImage::Pending(pending.prefix_image(prefix)?), true),
+                    None => (SegmentTmemImage::Committed(collector.physical), false),
+                }
+            }
+            TexrectTmemSource::Committed(state) => (SegmentTmemImage::Committed(*state), false),
+        };
+        let outcome = prepare_scheduled_texrect_strip(
+            collector,
+            candidate,
+            image,
+            expect_proposed,
+            index,
+            false,
+        )?;
+        if let crate::PrimitiveClip::Visible((strip_rect, cmd_accesses)) = outcome {
+            let (y0, y1) = strip_rect.y_bounds();
+            seg_y0 = seg_y0.min(y0);
+            seg_y1 = seg_y1.max(y1);
+            claimed = Some(union_target_rectangle(strip_rect.drawn(), claimed));
+            accesses.extend(cmd_accesses);
+            prepared.push(strip_rect);
+        }
+    }
+
+    if prepared.is_empty() || seg_y0 >= seg_y1 {
+        return Ok(SparseStripOutcome::Empty);
+    }
+    let Some(final_claimed) = claimed else {
+        return Ok(SparseStripOutcome::Empty);
+    };
+
+    let extent = key.extent();
+    let bpp = key.format().bytes_per_pixel() as usize;
+    let row_pixels = extent.width() as usize;
+    let row_bytes = row_pixels * bpp;
+    let byte_start = (seg_y0 as usize) * row_bytes;
+    let byte_end = (seg_y1 as usize) * row_bytes;
+    let pix_start = (seg_y0 as usize) * row_pixels;
+    let pix_end = (seg_y1 as usize) * row_pixels;
+
+    let mut strip_bytes = res_bytes.device_bytes()[byte_start..byte_end].to_vec();
+    let mut strip_coverage = res_cov.cells()[pix_start..pix_end].to_vec();
+
+    for draw in &prepared {
+        draw.raster_strip(
+            &mut strip_bytes,
+            Some(&mut strip_coverage),
+            None,
+            seg_y0,
+            seg_y1,
+        )?;
+    }
+
+    Ok(SparseStripOutcome::Ready {
+        claimed: final_claimed,
+        strip_y0: seg_y0,
+        strip_bytes,
+        strip_coverage,
+        accesses,
+    })
 }
 
 fn can_join_strip_segment(
@@ -3959,6 +4177,19 @@ fn try_execute_schedule_on_gpu_rdp_raster(
 ) -> Result<Option<GpuScheduleOutcome>, WgpuRawDpcExecutionError> {
     use crate::targets::rdp_raster::session::{DepthAttachmentSeed, GpuRdpCommitToken};
     use crate::targets::rdp_raster::{DepthSeed, RdpRasterError, SurfaceSeed};
+
+    // Under `MaterializeHostDigest`, every GPU execution immediately forces a
+    // full-target GPU->CPU staging copy, `device.poll(Wait)`, and full-target
+    // unpack. For pure rectangle schedules (no `RawTriangle` commands), CPU
+    // execution avoids the GPU sync stall and full-target readback completely
+    // while producing bit-identical output.
+    if collector.dpc_readback_mode == crate::DpcReadbackMode::MaterializeHostDigest
+        && !schedule
+            .iter()
+            .any(|&(_, kind)| matches!(kind, ColorCommandKind::RawTriangle(_)))
+    {
+        return Ok(None);
+    }
 
     let lowered = match lower_schedule_for_gpu_rdp_raster(collector, candidate, key, schedule, tmem)
     {

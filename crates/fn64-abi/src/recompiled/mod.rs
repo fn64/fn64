@@ -64,8 +64,10 @@ struct RecompiledTls {
     pending_attributed_executable_writes: RefCell<Vec<GuestWriteEvent>>,
     scratch_executable_writes: RefCell<Vec<(u32, u32)>>,
     scratch_attributed_executable_writes: RefCell<Vec<GuestWriteEvent>>,
-    executable_write_ranges: RefCell<ExecutableRanges>,
-    native_image_ranges: RefCell<ExecutableRanges>,
+    executable_write_ranges: RefCell<ExecutableRanges<true>>,
+    native_image_ranges: RefCell<ExecutableRanges<false>>,
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    dynamic_host_binding_dirty_tracking_armed: Cell<bool>,
     #[cfg(feature = "dynamic-mapped-runtime")]
     dynamic_executed_words: RefCell<Option<Box<[u64; DYNAMIC_EXECUTED_WORD_SLOTS]>>>,
     function_lane_artifact_identity: std::cell::Cell<Option<ProgramArtifactIdentity>>,
@@ -90,8 +92,10 @@ impl RecompiledTls {
             pending_attributed_executable_writes: RefCell::new(Vec::new()),
             scratch_executable_writes: RefCell::new(Vec::new()),
             scratch_attributed_executable_writes: RefCell::new(Vec::new()),
-            executable_write_ranges: RefCell::new(ExecutableRanges::new()),
-            native_image_ranges: RefCell::new(ExecutableRanges::new()),
+            executable_write_ranges: RefCell::new(ExecutableRanges::<true>::new()),
+            native_image_ranges: RefCell::new(ExecutableRanges::<false>::new()),
+            #[cfg(feature = "dynamic-mapped-runtime")]
+            dynamic_host_binding_dirty_tracking_armed: Cell::new(false),
             #[cfg(feature = "dynamic-mapped-runtime")]
             dynamic_executed_words: RefCell::new(None),
             function_lane_artifact_identity: std::cell::Cell::new(None),
@@ -160,11 +164,14 @@ static SCRATCH_EXECUTABLE_WRITES: RecompiledTlsSlot<RefCell<Vec<(u32, u32)>>> =
     RecompiledTlsSlot(|t| &t.scratch_executable_writes);
 static SCRATCH_ATTRIBUTED_EXECUTABLE_WRITES: RecompiledTlsSlot<RefCell<Vec<GuestWriteEvent>>> =
     RecompiledTlsSlot(|t| &t.scratch_attributed_executable_writes);
-static EXECUTABLE_WRITE_RANGES: RecompiledTlsSlot<RefCell<ExecutableRanges>> =
+static EXECUTABLE_WRITE_RANGES: RecompiledTlsSlot<RefCell<ExecutableRanges<true>>> =
     RecompiledTlsSlot(|t| &t.executable_write_ranges);
 /// Backing of the adopted native overlays. A write there ends no block.
-static NATIVE_IMAGE_RANGES: RecompiledTlsSlot<RefCell<ExecutableRanges>> =
+static NATIVE_IMAGE_RANGES: RecompiledTlsSlot<RefCell<ExecutableRanges<false>>> =
     RecompiledTlsSlot(|t| &t.native_image_ranges);
+#[cfg(feature = "dynamic-mapped-runtime")]
+static DYNAMIC_HOST_BINDING_DIRTY_TRACKING_ARMED: RecompiledTlsSlot<Cell<bool>> =
+    RecompiledTlsSlot(|t| &t.dynamic_host_binding_dirty_tracking_armed);
 /// Per-4-byte-word bitmap of dynamically executed RDRAM instruction words
 /// (8 MiB / 4 bytes / 64 bits = 32,768 u64s), allocated lazily only when
 /// dynamic execution retires an instruction. Keeps data-only enforcement

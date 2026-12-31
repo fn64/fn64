@@ -1,12 +1,12 @@
 /// Registration and journal consumers retain the original order and duplicates.
 /// Only overlap queries use the sorted (start, largest end so far) pairs.
 #[derive(Default)]
-pub(super) struct ExecutableRanges {
+pub(super) struct ExecutableRanges<const SYNC_BOUNDARY: bool = false> {
     registered: Vec<(u32, u32)>,
     prefix: Vec<(u32, u32)>,
 }
 
-impl ExecutableRanges {
+impl<const SYNC_BOUNDARY: bool> ExecutableRanges<SYNC_BOUNDARY> {
     pub(super) const fn new() -> Self {
         Self {
             registered: Vec::new(),
@@ -18,9 +18,20 @@ impl ExecutableRanges {
         &self.registered
     }
 
+    #[inline]
+    pub(super) fn bounds(&self) -> (u32, u32) {
+        let Some(&(_, max_end)) = self.prefix.last() else {
+            return (0, 0);
+        };
+        (self.prefix[0].0, max_end)
+    }
+
     pub(super) fn clear(&mut self) {
         self.registered.clear();
         self.prefix.clear();
+        if SYNC_BOUNDARY {
+            fn64_cpu_runtime::update_guest_write_boundary_bounds(0, 0);
+        }
     }
 
     pub(super) fn extend(&mut self, ranges: impl IntoIterator<Item = (u32, u32)>) {
@@ -31,6 +42,10 @@ impl ExecutableRanges {
         for (_, end) in &mut self.prefix {
             max_end = max_end.max(*end);
             *end = max_end;
+        }
+        if SYNC_BOUNDARY {
+            let (lo, hi) = self.bounds();
+            fn64_cpu_runtime::update_guest_write_boundary_bounds(lo, hi);
         }
     }
 
@@ -55,7 +70,7 @@ mod tests {
 
     #[test]
     fn overlap_matches_linear_scan_after_each_registration_and_reset() {
-        let mut ranges = ExecutableRanges::new();
+        let mut ranges = ExecutableRanges::<false>::new();
         let mut registered = Vec::new();
         for range in [
             (4096, 4110),

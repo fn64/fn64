@@ -574,20 +574,12 @@ pub(super) fn plan_raw_dpc_inner(
 > {
     let capture = request.capture();
     let layout = capture.memory_layout();
-    let submission = capture.submission().clone();
-    let capture_words = submission.command_words();
-
-    let ticket = raw_dpc_plan_census::timed(raw_dpc_plan_census::Phase::Prepare, || {
-        let seed_journal = planning_seed_journal(&submission, layout)
-            .map_err(|error| format!("raw-DPC plan seed journal failed: {error}"))?;
-        let decoded_ticket = finalize_capture_with_zero_reads(capture, seed_journal)
-            .map_err(|error| format!("raw-DPC plan preflight failed: {error}"))?;
-        submit_locally(decoded_ticket)
-            .map_err(|error| format!("raw-DPC plan submission failed: {error}"))
-    })?;
+    let capture_words = raw_dpc_plan_census::timed(raw_dpc_plan_census::Phase::Prepare, || {
+        capture.submission().command_words()
+    });
 
     let decoded = raw_dpc_plan_census::timed(raw_dpc_plan_census::Phase::DecodeAndDerive, || {
-        crate::raw_dpc::decode_raw_dpc_for_planning(ticket, durable_state)
+        crate::raw_dpc::decode_raw_dpc_capture_for_planning(capture, durable_state)
     })
     .map_err(|error| format!("raw-DPC plan decode failed: {error}"))?;
     #[cfg(feature = "host-gpu-tests")]
@@ -889,6 +881,7 @@ pub(super) fn classify_no_raw_triangle_flags(
     }
 }
 
+#[cfg(test)]
 pub(super) fn submit_locally(decoded: DecodedTicket) -> Result<SubmittedTicket, ValidationError> {
     let (mut queue, _, _) = TicketAuthoritySet::try_new()?.into_roles();
     queue.submit(decoded)
@@ -898,6 +891,7 @@ pub(super) fn submit_locally(decoded: DecodedTicket) -> Result<SubmittedTicket, 
 /// ring-wrapped) with zero-filled deferred guest reads for shape-only planning
 /// decode. Preserves every chunk timeline and `FullSyncBoundary` from `capture`
 /// verbatim so stream derivation matches the production submission shape.
+#[cfg(test)]
 pub(super) fn finalize_capture_with_zero_reads(
     capture: &fn64_render::OwnedRawDpcCapture,
     journal: ResourceJournal,
@@ -972,6 +966,7 @@ pub(super) fn finalize_with_zero_reads(
 /// It contains no speculative TMEM source: the typed planning decode derives
 /// those exact ranges, and preflight need not allocate or zero bytes for a
 /// placeholder read that execution can never consume.
+#[cfg(test)]
 pub(super) fn planning_seed_journal(
     submission: &fn64_render::OwnedRawDpcSubmission,
     layout: fn64_render_ir::PhysicalMemoryLayout,

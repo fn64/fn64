@@ -1138,29 +1138,31 @@ impl GpuRdpRasterBackend {
         raw_color: &[u8],
     ) -> Result<(Vec<u8>, ColorCoverageState), RdpRasterError> {
         let pixels = key.extent().pixels() as usize;
-        let mut cov = ColorCoverageState::unknown(key.extent());
+        let mut cov_cells = Vec::with_capacity(pixels);
         let bytes = match GpuColorFormat::try_from(key.format())? {
             GpuColorFormat::Rgba16 => {
                 let mut bytes = Vec::with_capacity(pixels * 2);
                 for (i, chunk) in raw_color.chunks_exact(4).take(pixels).enumerate() {
                     let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                    let hw = (word & 0xffff) as u16;
                     let cov_raw = (word >> 16) & 0xf;
                     if cov_raw == 0 || cov_raw > 8 {
                         return Err(RdpRasterError::GpuReadback(format!(
                             "corrupt GPU RGBA16 coverage {cov_raw} at pixel {i}"
                         )));
                     }
-                    bytes.extend_from_slice(&hw.to_be_bytes());
-                    cov.set_exact(i, Coverage::new(cov_raw as u8));
+                    bytes.push(((word >> 8) & 0xff) as u8);
+                    bytes.push((word & 0xff) as u8);
+                    cov_cells.push(cov_raw as u8);
                 }
                 bytes
             }
             GpuColorFormat::Rgba32 => {
                 let mut bytes = Vec::with_capacity(pixels * 4);
                 for chunk in raw_color.chunks_exact(4).take(pixels) {
-                    let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                    bytes.extend_from_slice(&word.to_be_bytes());
+                    bytes.push(chunk[3]);
+                    bytes.push(chunk[2]);
+                    bytes.push(chunk[1]);
+                    bytes.push(chunk[0]);
                 }
                 for (i, chunk) in raw_color
                     .chunks_exact(4)
@@ -1174,11 +1176,18 @@ impl GpuRdpRasterBackend {
                             "corrupt GPU RGBA32 coverage {word} at pixel {i}"
                         )));
                     }
-                    cov.set_exact(i, Coverage::new(word as u8));
+                    cov_cells.push(word as u8);
                 }
                 bytes
             }
         };
+        if cov_cells.len() != pixels {
+            return Err(RdpRasterError::GpuReadback(format!(
+                "truncated GPU readback buffer: expected {pixels} pixels, decoded {}",
+                cov_cells.len()
+            )));
+        }
+        let cov = ColorCoverageState::from_exact_cells(key.extent(), cov_cells);
         Ok((bytes, cov))
     }
 

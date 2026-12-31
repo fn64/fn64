@@ -874,89 +874,122 @@ pub(crate) fn start_raw_pi_dma(
     .is_ok()
 }
 
+#[inline]
 pub(crate) fn live_device_mmio_addr(vaddr: u64, write: bool) -> Option<MmioAddr> {
     let upper = vaddr >> 32;
     if upper != 0 && upper != u32::MAX as u64 {
         return None;
     }
     let addr = MmioAddr::new(vaddr as u32).get();
-    let is_sp = (0xA400_0000..0xA400_2000).contains(&addr)
-        || matches!(
+    let live = match addr >> 20 {
+        0xA40 => {
+            (0xA400_0000..0xA400_2000).contains(&addr)
+                || matches!(
+                    addr,
+                    0xA404_0000
+                        | 0xA404_0004
+                        | 0xA404_0008
+                        | 0xA404_000C
+                        | 0xA404_0010
+                        | 0xA404_0014
+                        | 0xA404_0018
+                        | 0xA404_001C
+                        | 0xA408_0000
+                        | 0xA408_0004
+                )
+        }
+        0xA41 => {
+            if write {
+                matches!(addr, 0xA410_0000 | 0xA410_0004 | 0xA410_000C)
+                    || fn64_runtime::mmio::ignores_register_write(addr)
+            } else {
+                matches!(
+                    addr,
+                    0xA410_0000
+                        | 0xA410_0004
+                        | 0xA410_0008
+                        | 0xA410_000C
+                        // Performance counters (clock/cmd/pipe/tmem) -- readable so the
+                        // STATUS counter-clear commands are observable over raw MMIO.
+                        | 0xA410_0010
+                        | 0xA410_0014
+                        | 0xA410_0018
+                        | 0xA410_001C
+                )
+            }
+        }
+        0xA42 => matches!(addr, 0xA420_0000 | 0xA420_0004 | 0xA420_0008 | 0xA420_000C),
+        0xA43 => {
+            if write {
+                addr == 0xA430_000C || fn64_runtime::mmio::ignores_register_write(addr)
+            } else {
+                matches!(addr, 0xA430_0008 | 0xA430_000C)
+                    || fn64_runtime::mmio::board_register(addr).is_some()
+            }
+        }
+        0xA44 => {
+            (VI_MMIO_BASE..VI_MMIO_END).contains(&addr)
+                || matches!(addr, 0xA440_0038 | 0xA440_003C)
+        }
+        0xA45 => matches!(
             addr,
-            0xA404_0000
-                | 0xA404_0004
-                | 0xA404_0008
-                | 0xA404_000C
-                | 0xA404_0010
-                | 0xA404_0014
-                | 0xA404_0018
-                | 0xA404_001C
-                | 0xA408_0000
-                | 0xA408_0004
-        );
-    let is_pi_write = write && (0xA460_0000..=0xA460_0030).contains(&addr);
-    let is_pi_read = !write
-        && matches!(
+            0xA450_0000
+                | 0xA450_0004
+                | 0xA450_0008
+                | 0xA450_000C
+                | 0xA450_0010
+                | 0xA450_0014
+        ),
+        0xA46 => {
+            if write {
+                (0xA460_0000..=0xA460_0030).contains(&addr)
+                    || fn64_runtime::mmio::ignores_register_write(addr)
+            } else {
+                matches!(
+                    addr,
+                    0xA460_0000
+                        | 0xA460_0004
+                        | 0xA460_0008
+                        | 0xA460_000C
+                        | 0xA460_0010
+                        | 0xA460_0014
+                        | 0xA460_0018
+                        | 0xA460_001C
+                        | 0xA460_0020
+                        | 0xA460_0024
+                        | 0xA460_0028
+                        | 0xA460_002C
+                        | 0xA460_0030
+                        | 0xA460_0034
+                        | 0xA460_0038
+                )
+            }
+        }
+        0xA47 => {
+            if write {
+                fn64_runtime::mmio::ignores_register_write(addr)
+            } else {
+                fn64_runtime::mmio::board_register(addr).is_some()
+            }
+        }
+        0xA48 => matches!(
             addr,
-            0xA460_0000
-                | 0xA460_0004
-                | 0xA460_0008
-                | 0xA460_000C
-                | 0xA460_0010
-                | 0xA460_0014
-                | 0xA460_0018
-                | 0xA460_001C
-                | 0xA460_0020
-                | 0xA460_0024
-                | 0xA460_0028
-                | 0xA460_002C
-                | 0xA460_0030
-                | 0xA460_0034
-                | 0xA460_0038
-        );
-    let is_mi_read = !write
-        && (matches!(addr, 0xA430_0008 | 0xA430_000C)
-            || fn64_runtime::mmio::board_register(addr).is_some());
-    let is_mi_write = write && addr == 0xA430_000C;
-    let is_dpc_read = !write
-        && matches!(
-            addr,
-            0xA410_0000
-                | 0xA410_0004
-                | 0xA410_0008
-                | 0xA410_000C
-                // Performance counters (clock/cmd/pipe/tmem) -- readable so the
-                // STATUS counter-clear commands are observable over raw MMIO.
-                | 0xA410_0010
-                | 0xA410_0014
-                | 0xA410_0018
-                | 0xA410_001C
-        );
-    let is_dpc_write = write && matches!(addr, 0xA410_0000 | 0xA410_0004 | 0xA410_000C);
-    let is_dps = matches!(addr, 0xA420_0000 | 0xA420_0004 | 0xA420_0008 | 0xA420_000C);
-    let is_vi = (VI_MMIO_BASE..VI_MMIO_END).contains(&addr)
-        || matches!(addr, 0xA440_0038 | 0xA440_003C);
-    let is_ai = matches!(
-        addr,
-        0xA450_0000 | 0xA450_0004 | 0xA450_0008 | 0xA450_000C | 0xA450_0010 | 0xA450_0014
-    );
-    let is_si = matches!(
-        addr,
-        0xA480_0000 | 0xA480_0004 | 0xA480_0008 | 0xA480_0010 | 0xA480_0014 | SI_STATUS_REG
-    );
-    ((write && fn64_runtime::mmio::ignores_register_write(addr))
-        || is_sp
-        || is_pi_write
-        || is_pi_read
-        || is_mi_read
-        || is_mi_write
-        || is_dpc_read
-        || is_dps
-        || is_dpc_write
-        || is_vi
-        || is_ai
-        || is_si)
-        .then(|| MmioAddr::new(addr))
+            0xA480_0000
+                | 0xA480_0004
+                | 0xA480_0008
+                | 0xA480_0010
+                | 0xA480_0014
+                | SI_STATUS_REG
+        ),
+        _ => {
+            if write {
+                fn64_runtime::mmio::ignores_register_write(addr)
+            } else {
+                fn64_runtime::mmio::board_register(addr).is_some()
+            }
+        }
+    };
+    live.then(|| MmioAddr::new(addr))
 }
 
 /// Sample the level-sensitive RCP interrupt output presented to CPU IP2.
@@ -1679,7 +1712,12 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
             submission,
             retained_tail,
         } => {
-            note_external_rdram_writer();
+            // Every RDRAM-mutating path inside `try_dispatch_dpc_submission`
+            // marks its own writes: legacy dispatch and GPU-resident syncs call
+            // `note_external_rdram_writer()`, while validated T4 session
+            // copyback marks the exact written 4 KiB physical pages via
+            // `mark_external_rdram_pages` (and state-only submissions touch
+            // zero RDRAM bytes). Avoid blindly invalidating every code page.
             assert!(
                 !rdram.is_null(),
                 "raw DPC submission has no registered RDRAM"

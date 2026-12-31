@@ -45,11 +45,13 @@ use fn64_render::{
     ReadyRawDpcCommitCapsule, RenderBackend, RenderConfig, RenderError, SettingsSink,
     TmemLoadSemantics, TmemLoadShape, TriangleSource,
 };
+#[cfg(test)]
+use fn64_render_ir::{DecodedTicket, SubmittedTicket, TicketAuthoritySet};
 use fn64_render_ir::{
     AccessMode, AccessPurpose, BackendEffectReport, CapturedGuestRead, CompletedWrite,
-    DecodedTicket, DeferredBackendEffectReport, DeferredGuestRead, FastContentDigest,
-    PhysicalRange, ResourceAccess, ResourceJournal, ResourceJournalLimits, ResourceRegion,
-    SubmittedTicket, TicketAuthoritySet, ValidationError, WorkloadAdmission, WorkloadPacket,
+    DeferredBackendEffectReport, DeferredGuestRead, FastContentDigest, PhysicalRange,
+    ResourceAccess, ResourceJournal, ResourceJournalLimits, ResourceRegion, ValidationError,
+    WorkloadAdmission, WorkloadPacket,
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};

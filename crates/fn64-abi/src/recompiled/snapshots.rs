@@ -1385,6 +1385,68 @@ pub(super) fn record_executable_and_renderer_write(event: GuestWriteEvent) {
     observe_renderer_write(event);
 }
 
+/// Fast canonical write observer used when `EXECUTABLE_WRITE_RANGES` is a
+/// verified superset of all installed generation physical backings.
+///
+/// Packs all thread-local checks into one `RECOMPILED_TLS.with` access and
+/// skips queueing non-executable data/stack stores into
+/// `PENDING_EXECUTABLE_WRITES` (preventing false direct-chain aborts and
+/// redundant generation invalidation scans on stack/framebuffer writes).
+pub(super) fn record_canonical_executable_and_renderer_write(event: GuestWriteEvent) {
+    let (offset, len) = event.range();
+    if mprotect_census::enabled() {
+        mprotect_census::note_write(offset, len);
+    }
+    let end = offset.saturating_add(len);
+    let mut dirty_tracking_armed = false;
+    super::RECOMPILED_TLS.with(|tls| {
+        if event.channel() == WriterChannel::CpuInstructionStore {
+            if let Some(trace) = tls.cpu_instruction_store_trace.borrow_mut().as_mut() {
+                trace.events.push((offset, len));
+            }
+        }
+        if tls.executable_write_ranges.borrow().overlaps(offset, end) {
+            tls.pending_executable_writes.borrow_mut().push((offset, len));
+            tls.pending_attributed_executable_writes
+                .borrow_mut()
+                .push(event);
+        }
+        #[cfg(feature = "dynamic-mapped-runtime")]
+        {
+            dirty_tracking_armed = tls.dynamic_host_binding_dirty_tracking_armed.get();
+        }
+    });
+    if fn64_runtime::rcp_trace::active() {
+        let source = match event.channel() {
+            WriterChannel::CpuInstructionStore => "cpu",
+            WriterChannel::PiDma => "pi",
+            WriterChannel::SiDma => "si",
+            WriterChannel::SpDma => "sp",
+            WriterChannel::RspExecutionOrHleWriteback => "rsp",
+            WriterChannel::RdpRenderer => "rdp",
+            WriterChannel::HostAbi => "host",
+            WriterChannel::BootstrapOrImport => "import",
+        };
+        fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::Write {
+            source,
+            offset,
+            len,
+        });
+    }
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    if dirty_tracking_armed {
+        super::dynamic_bindings::note_physical_write_armed_slow(event);
+    }
+    if let GuestWriteEvent::NonRdpWrite16 {
+        logical_offset,
+        value,
+        ..
+    } = event
+    {
+        crate::task_dispatch::observe_non_rdp_write16(logical_offset, value);
+    }
+}
+
 /// Whether one committed guest write must break the current block.
 ///
 /// This is separate from [`record_executable_and_renderer_write`] above, which
@@ -1517,12 +1579,24 @@ fn track_catalog_nested_mutation<R>(
     operation: impl FnOnce(&mut [u8]) -> R,
     notify: impl Fn(u32, u32),
 ) -> R {
+    track_catalog_nested_mutation_with_external_mark(
+        rdram,
+        operation,
+        notify,
+        fn64_cpu_runtime::note_external_rdram_writer,
+    )
+}
+
+fn track_catalog_nested_mutation_with_external_mark<R>(
+    rdram: &mut [u8],
+    operation: impl FnOnce(&mut [u8]) -> R,
+    notify: impl Fn(u32, u32),
+    mark_external: impl FnOnce(),
+) -> R {
     let transaction = begin_catalog_nested_writer(rdram, "tracked renderer/RSP publication");
     let operation = |rdram: &mut [u8]| {
         let result = operation(rdram);
-        // `notify` hears only about watched ranges; dynamic code can be
-        // anywhere.
-        fn64_cpu_runtime::note_external_rdram_writer();
+        mark_external();
         result
     };
     if transaction.is_canonical() {
@@ -1627,6 +1701,29 @@ pub(crate) fn track_rdp_renderer_mutation<R>(
             rdram,
             operation,
             fn64_cpu_runtime::notify_rdp_renderer_write,
+        )
+    })
+}
+
+/// Like [`track_rdp_renderer_mutation`], for validated T4 raw-DPC copyback
+/// whose exact modified physical byte ranges `(start, len)` are known. Marks
+/// only the written 4 KiB physical pages in `fn64_cpu_runtime` so untouched
+/// dynamic code pages keep their cached `CodePageStamp`.
+pub(crate) fn track_rdp_renderer_mutation_ranges<R>(
+    rdram: &mut [u8],
+    ranges: impl IntoIterator<Item = (u32, u32)>,
+    operation: impl FnOnce(&mut [u8]) -> R,
+) -> R {
+    super::exception_forensics::attribute(WriterChannel::RdpRenderer, rdram, |rdram| {
+        track_catalog_nested_mutation_with_external_mark(
+            rdram,
+            operation,
+            fn64_cpu_runtime::notify_rdp_renderer_write,
+            || {
+                for (start, len) in ranges {
+                    fn64_cpu_runtime::mark_external_rdram_pages(start, len);
+                }
+            },
         )
     })
 }

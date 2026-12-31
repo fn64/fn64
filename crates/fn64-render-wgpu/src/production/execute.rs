@@ -2438,6 +2438,14 @@ pub(super) fn stage_and_report(
     // by the decoder's single stream walk), so a texrect at command C reads
     // the LAST entry whose command index is below C -- see
     // `tmem_source_for_command`.
+    // Only capture per-load TMEM prefix snapshots when at least one draw in
+    // this packet will actually read them (texrect, raw triangle, or projected
+    // GPU triangle). Standalone LoadTile/LoadBlock/LoadTlut submissions have no
+    // consumer for `prefixes`.
+    let needs_tmem_prefixes = (collector.project_gpu_tmem
+        && !collector.plan.triangle_commands.is_empty())
+        || !collector.plan.texrect_commands.is_empty()
+        || !collector.plan.raw_triangle_commands.is_empty();
     let mut prefixes: Vec<(u32, crate::tmem::TmemPrefixSnapshot)> = Vec::new();
     let mut expected_destination_elements = 0u64;
 
@@ -2556,13 +2564,15 @@ pub(super) fn stage_and_report(
         // snapshot is exactly what TMEM holds at this command's position.
         // A read of arrays that already exist: it cannot fail and touches
         // no registry, so the load loop stays a pure phase.
-        let prefix = task_cpu_phase_census::timed(
-            collector.task_cpu_phase_census.as_deref_mut(),
-            cpu_phase_attributed,
-            task_cpu_phase_census::Phase::PrefixCapture,
-            || finished.capture_prefix(),
-        );
-        prefixes.push((command_index, prefix));
+        if needs_tmem_prefixes {
+            let prefix = task_cpu_phase_census::timed(
+                collector.task_cpu_phase_census.as_deref_mut(),
+                cpu_phase_attributed,
+                task_cpu_phase_census::Phase::PrefixCapture,
+                || finished.capture_prefix(),
+            );
+            prefixes.push((command_index, prefix));
+        }
         packet_transaction = Some(finished);
     }
 

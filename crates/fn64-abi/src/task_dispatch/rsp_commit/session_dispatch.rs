@@ -1008,23 +1008,33 @@ pub(super) fn apply_owned_validated_guest_writes(
         // A committed write group is one writer transaction. Observing its
         // rows separately repeats catalog snapshot/diff work and exposes
         // intermediate row states that no guest instruction can observe.
-        track_rdp_renderer_mutation(real, |real| {
-            let mut view = fn64_runtime::RdramViewMut::from_storage(real);
-            for write in materialized {
-                view.write_logical_bytes(
-                    fn64_runtime::RdramAddr::from_offset(write.range.start().get()),
-                    &write.bytes,
-                );
-            }
-        });
+        track_rdp_renderer_mutation_ranges(
+            real,
+            materialized
+                .iter()
+                .map(|write| (write.range.start().get(), write.range.len())),
+            |real| {
+                let mut view = fn64_runtime::RdramViewMut::from_storage(real);
+                for write in materialized {
+                    view.write_logical_bytes(
+                        fn64_runtime::RdramAddr::from_offset(write.range.start().get()),
+                        &write.bytes,
+                    );
+                }
+            },
+        );
     } else {
         for write in materialized {
-            track_rdp_renderer_mutation(real, |real| {
-                fn64_runtime::RdramViewMut::from_storage(real).write_logical_bytes(
-                    fn64_runtime::RdramAddr::from_offset(write.range.start().get()),
-                    &write.bytes,
-                );
-            });
+            track_rdp_renderer_mutation_ranges(
+                real,
+                [(write.range.start().get(), write.range.len())],
+                |real| {
+                    fn64_runtime::RdramViewMut::from_storage(real).write_logical_bytes(
+                        fn64_runtime::RdramAddr::from_offset(write.range.start().get()),
+                        &write.bytes,
+                    );
+                },
+            );
         }
     }
     for write in materialized {

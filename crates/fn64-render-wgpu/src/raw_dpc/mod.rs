@@ -30,11 +30,12 @@ pub use triangle_vertices::{decode_triangle_vertices, TriangleVertex, TriangleVe
 use core::fmt;
 
 use fn64_render::raw_rdp_command_width;
+#[cfg(test)]
+use fn64_render_ir::{SubmittedTicket, WorkloadAdmission};
 use fn64_render_ir::{
     AccessMode, AccessPurpose, DmemRange, FullSyncOccurrence, OperationId, RawCommandStream,
     RawStreamIdentity, RdramResource, ResourceAccess, ResourceJournal, ResourceJournalLimits,
-    ResourceRegion, SubmittedTicket, ValidationError, WorkloadAdmission, WorkloadIdentity,
-    MAX_RESOURCE_ACCESSES,
+    ResourceRegion, ValidationError, WorkloadIdentity, MAX_RESOURCE_ACCESSES,
 };
 
 use crate::combiner::CombineParams;
@@ -945,6 +946,7 @@ impl DecodedRawDpc {
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RawDpcDecodeError {
+    #[cfg(test)]
     #[error("workload {workload} is not admitted as raw DPC")]
     UnsupportedAdmission { workload: WorkloadIdentity },
     #[cfg(test)]
@@ -1005,12 +1007,220 @@ pub fn decode_raw_dpc(
     decode_exact_from_state(submitted, durable_state.fork_for_decode())
 }
 
+#[cfg(test)]
 pub(crate) fn decode_raw_dpc_for_planning(
     submitted: SubmittedTicket,
     durable_state: &RdpState,
 ) -> Result<PlanningDecodedRawDpc, RawDpcDecodeError> {
     decode_derivation(submitted, durable_state.fork_for_decode())
         .map(RawDpcDecodeDerivation::into_planning)
+}
+
+#[derive(Clone, Copy)]
+struct PlanningPlaceholderIdentities {
+    workload: WorkloadIdentity,
+    stream: RawStreamIdentity,
+    journal: fn64_render_ir::JournalIdentity,
+    submission: fn64_render_ir::SubmissionIdentity,
+}
+
+fn planning_placeholder_identities() -> PlanningPlaceholderIdentities {
+    static PLACEHOLDER: std::sync::OnceLock<PlanningPlaceholderIdentities> =
+        std::sync::OnceLock::new();
+    *PLACEHOLDER.get_or_init(|| {
+        let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x0040_0000)
+            .expect("4 MiB layout is valid");
+        let submission =
+            fn64_render::OwnedRawDpcSubmission::from_rdram_words(0, 8, vec![0, 0])
+                .expect("zeroed two-word RDRAM submission is valid");
+        let range = layout.range(0, 8).expect("0..8 fits in 4 MiB");
+        let journal = ResourceJournal::try_new(
+            ResourceJournalLimits::try_new(1, 8).expect("journal limits valid"),
+            vec![ResourceAccess::try_new(
+                OperationId::new(0),
+                AccessMode::Read,
+                AccessPurpose::CommandDecode,
+                ResourceRegion::Rdram {
+                    resource: RdramResource::RawCommands,
+                    range,
+                },
+            )
+            .expect("seed access valid")],
+        )
+        .expect("seed journal valid");
+        let capture = fn64_render::OwnedRawDpcCapture::new(
+            submission,
+            layout,
+            0,
+            fn64_render_ir::TemporalBoundary::new(0, fn64_render_ir::DpInterruptState::Clear),
+        );
+        let preflight = fn64_render::preflight_owned_raw_dpc_capture(&capture, journal)
+            .expect("placeholder preflight valid");
+        let reads = fn64_render_ir::DeferredGuestReadCapture::new(
+            preflight
+                .guest_read_plan()
+                .reads()
+                .iter()
+                .map(|read| {
+                    fn64_render_ir::CapturedGuestRead::try_new(
+                        *read,
+                        vec![0; read.range().len() as usize],
+                    )
+                    .expect("placeholder read valid")
+                })
+                .collect(),
+        );
+        let decoded = preflight.finalize(reads).expect("placeholder finalize valid");
+        let (mut queue, _, _) = fn64_render_ir::TicketAuthoritySet::try_new()
+            .expect("placeholder authority valid")
+            .into_roles();
+        let ticket = queue.submit(decoded).expect("placeholder submit valid");
+        let packet = ticket.packet();
+        PlanningPlaceholderIdentities {
+            workload: packet.identity(),
+            stream: packet.streams()[0].identity(),
+            journal: packet.journal().identity(),
+            submission: ticket.identity(),
+        }
+    })
+}
+
+/// Decode one [`fn64_render::OwnedRawDpcCapture`] directly for production
+/// planning against `durable_state`, without minting a throwaway
+/// `WorkloadPacketPreflight` / `SubmittedTicket` / zero-read capture on every
+/// submission. The authoritative `WorkloadPacketPreflight` is still constructed
+/// and validated once when `ExactRawDpcPlanWriter::finish` seals the derived
+/// journal.
+pub(crate) fn decode_raw_dpc_capture_for_planning(
+    capture: &fn64_render::OwnedRawDpcCapture,
+    durable_state: &RdpState,
+) -> Result<PlanningDecodedRawDpc, RawDpcDecodeError> {
+    let layout = capture.memory_layout();
+    let submission = capture.submission();
+    let placeholder = planning_placeholder_identities();
+    let flattened = if capture.full_sync_boundaries().is_empty() {
+        FlattenedStream::from_capture_without_full_syncs(
+            placeholder.workload,
+            placeholder.stream,
+            submission,
+        )
+    } else {
+        let raw_stream = raw_stream_from_capture(capture)?;
+        FlattenedStream::new(placeholder.workload, 0, &raw_stream)
+    };
+    let mut planned = Vec::with_capacity(submission.segments().len());
+    for range in submission.contiguous_source_ranges() {
+        let region = match submission.source() {
+            fn64_render::RawDpcSource::Rdram => ResourceRegion::Rdram {
+                resource: RdramResource::RawCommands,
+                range: layout.range(range.start(), range.end())?,
+            },
+            fn64_render::RawDpcSource::XbusDmem => {
+                ResourceRegion::RspDmem(DmemRange::try_new(range.start(), range.end())?)
+            }
+        };
+        push_access(
+            placeholder.workload,
+            &mut planned,
+            AccessMode::Read,
+            AccessPurpose::CommandDecode,
+            region,
+        )?;
+    }
+    let tmem_source_identity = TmemLoadSourceIdentity::new(
+        placeholder.workload,
+        placeholder.journal,
+        placeholder.submission,
+        layout,
+    );
+    let (base_state, _final_state, commands, state_delta, resource_plan) =
+        decode_flattened_derivation(
+            &[flattened],
+            layout,
+            durable_state.fork_for_decode(),
+            tmem_source_identity,
+            planned,
+        )?;
+    Ok(PlanningDecodedRawDpc {
+        base_state,
+        commands,
+        state_delta,
+        resource_plan,
+    })
+}
+
+fn raw_stream_from_capture(
+    capture: &fn64_render::OwnedRawDpcCapture,
+) -> Result<RawCommandStream, ValidationError> {
+    use fn64_render_ir::{
+        DramCommandChunk, DramCommandStream, XbusCommandChunk, XbusCommandStream,
+    };
+    let layout = capture.memory_layout();
+    let submission = capture.submission();
+    let segments = submission.segments();
+    let chunk_timelines = capture.chunk_timelines();
+    let full_sync_boundaries = capture.full_sync_boundaries();
+    assert_eq!(
+        segments.len(),
+        chunk_timelines.len(),
+        "chunk timeline count must match submission segment count"
+    );
+    match submission.source() {
+        fn64_render::RawDpcSource::Rdram => {
+            let all_words = submission.command_words();
+            let mut word_cursor = 0usize;
+            let mut sync_cursor = 0usize;
+            let mut chunks = Vec::with_capacity(segments.len());
+            for (segment, timeline) in segments.iter().zip(chunk_timelines) {
+                let word_len = segment.byte_len() as usize / core::mem::size_of::<u32>();
+                let chunk_words = all_words[word_cursor..word_cursor + word_len].to_vec();
+                word_cursor += word_len;
+                let sync_end = sync_cursor + timeline.full_sync_count();
+                let chunk_syncs = full_sync_boundaries[sync_cursor..sync_end].to_vec();
+                sync_cursor = sync_end;
+                chunks.push(DramCommandChunk::try_new(
+                    layout.range(segment.start(), segment.end())?,
+                    chunk_words,
+                    timeline.cmd_end(),
+                    chunk_syncs,
+                )?);
+            }
+            let built = if submission.is_ring_wrapped() {
+                DramCommandStream::try_new_ring_wrapped(chunks)?
+            } else {
+                DramCommandStream::try_new(chunks)?
+            };
+            Ok(RawCommandStream::Dram(built))
+        }
+        fn64_render::RawDpcSource::XbusDmem => {
+            let all_bytes = submission
+                .xbus_payload()
+                .expect("validated XBUS capture owns its sole byte image");
+            let mut byte_cursor = 0usize;
+            let mut sync_cursor = 0usize;
+            let mut chunks = Vec::with_capacity(segments.len());
+            for (segment, timeline) in segments.iter().zip(chunk_timelines) {
+                let byte_len = segment.byte_len() as usize;
+                let chunk_bytes = all_bytes[byte_cursor..byte_cursor + byte_len].to_vec();
+                byte_cursor += byte_len;
+                let sync_end = sync_cursor + timeline.full_sync_count();
+                let chunk_syncs = full_sync_boundaries[sync_cursor..sync_end].to_vec();
+                sync_cursor = sync_end;
+                chunks.push(XbusCommandChunk::try_new(
+                    DmemRange::try_new(segment.start(), segment.end())?,
+                    chunk_bytes,
+                    timeline.cmd_end(),
+                    chunk_syncs,
+                )?);
+            }
+            let built = if submission.is_ring_wrapped() {
+                XbusCommandStream::try_new_ring_wrapped(chunks)?
+            } else {
+                XbusCommandStream::try_new(chunks)?
+            };
+            Ok(RawCommandStream::Xbus(built))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1047,19 +1257,18 @@ pub fn decode_raw_dpc_after(
     decode_exact_from_state(submitted, state)
 }
 
+#[cfg(test)]
 struct RawDpcDecodeDerivation {
-    #[cfg(test)]
     submitted: SubmittedTicket,
     base_state: RdpState,
     commands: Box<[DecodedRawDpcCommand]>,
     state_delta: RdpStateDelta,
-    #[cfg(test)]
     staged_state: StagedRdpState,
     resource_plan: RawDpcResourcePlan,
 }
 
+#[cfg(test)]
 impl RawDpcDecodeDerivation {
-    #[cfg(test)]
     fn into_exact(self) -> DecodedRawDpc {
         DecodedRawDpc {
             submitted: self.submitted,
@@ -1099,9 +1308,10 @@ fn decode_exact_from_state(
     Ok(derived.into_exact())
 }
 
+#[cfg(test)]
 fn decode_derivation(
     submitted: SubmittedTicket,
-    mut state: RdpState,
+    state: RdpState,
 ) -> Result<RawDpcDecodeDerivation, RawDpcDecodeError> {
     let packet = submitted.packet();
     let workload = packet.identity();
@@ -1111,27 +1321,15 @@ fn decode_derivation(
         .enumerate()
         .map(|(stream_index, stream)| FlattenedStream::new(workload, stream_index, stream))
         .collect();
-    // Raised before the fork: every key this packet binds reads its rows from
-    // here, and the executor reads the same rows from the carry-in.
-    let raised_rows = raised_target_rows(&state, &flattened, packet.memory_layout());
-    if let Some(rows) = raised_rows {
-        state.set_target_rows(rows);
-    }
-    // The plan writer needs inherited draw state before this stream's
-    // first SetOtherMode, SetColorImage, or SetFillColor.
-    let base_state = state.fork_for_decode();
     let submission = submitted.identity();
     let WorkloadAdmission::RawDpc {
-        #[cfg(test)]
         transaction_sequence,
         ..
     } = packet.admission()
     else {
         return Err(RawDpcDecodeError::UnsupportedAdmission { workload });
     };
-    #[cfg(test)]
     let queue = submitted.queue();
-    #[cfg(test)]
     let submission_ordinal = submitted.ordinal();
     let tmem_source_identity = TmemLoadSourceIdentity::new(
         workload,
@@ -1162,6 +1360,52 @@ fn decode_derivation(
         }
     }
 
+    let (base_state, final_state, commands, state_delta, resource_plan) =
+        decode_flattened_derivation(
+            &flattened,
+            packet.memory_layout(),
+            state,
+            tmem_source_identity,
+            planned,
+        )?;
+    let staged_state =
+        StagedRdpState::from_transaction(final_state, queue, submission_ordinal, transaction_sequence);
+    Ok(RawDpcDecodeDerivation {
+        submitted,
+        base_state,
+        commands,
+        state_delta,
+        staged_state,
+        resource_plan,
+    })
+}
+
+fn decode_flattened_derivation(
+    flattened: &[FlattenedStream],
+    layout: fn64_render_ir::PhysicalMemoryLayout,
+    mut state: RdpState,
+    tmem_source_identity: TmemLoadSourceIdentity,
+    mut planned: Vec<ResourceAccess>,
+) -> Result<
+    (
+        RdpState,
+        RdpState,
+        Box<[DecodedRawDpcCommand]>,
+        RdpStateDelta,
+        RawDpcResourcePlan,
+    ),
+    RawDpcDecodeError,
+> {
+    // Raised before the fork: every key this packet binds reads its rows from
+    // here, and the executor reads the same rows from the carry-in.
+    let raised_rows = raised_target_rows(&state, flattened, layout);
+    if let Some(rows) = raised_rows {
+        state.set_target_rows(rows);
+    }
+    // The plan writer needs inherited draw state before this stream's
+    // first SetOtherMode, SetColorImage, or SetFillColor.
+    let base_state = state.fork_for_decode();
+
     let mut delta = RdpStateDelta::default();
     if let Some(rows) = raised_rows {
         delta.set_target_rows(rows);
@@ -1170,10 +1414,10 @@ fn decode_derivation(
     let mut fill_spans: Vec<FillAccessSpan> = Vec::new();
     let mut fill_seeds: Vec<FillSeedRead> = Vec::new();
     let mut seeded_targets = PacketTargetLedger::default();
-    for flattened in &flattened {
+    for flattened in flattened {
         decode_stream(
             flattened,
-            packet.memory_layout(),
+            layout,
             &mut state,
             tmem_source_identity,
             &mut delta,
@@ -1200,9 +1444,6 @@ fn decode_derivation(
         })
         .collect::<Vec<_>>()
         .into_boxed_slice();
-    #[cfg(test)]
-    let staged_state =
-        StagedRdpState::from_transaction(state, queue, submission_ordinal, transaction_sequence);
 
     let commands = commands.into_boxed_slice();
     let resource_plan = RawDpcResourcePlan {
@@ -1213,16 +1454,7 @@ fn decode_derivation(
         fill_seeds: fill_seeds.into_boxed_slice(),
         written_targets: seeded_targets.into_touch_order(),
     };
-    Ok(RawDpcDecodeDerivation {
-        #[cfg(test)]
-        submitted,
-        base_state,
-        commands,
-        state_delta: delta,
-        #[cfg(test)]
-        staged_state,
-        resource_plan,
-    })
+    Ok((base_state, state, commands, delta, resource_plan))
 }
 
 #[derive(Clone, Copy)]
@@ -1370,6 +1602,48 @@ impl FlattenedStream {
             let w1 = u32::from_be_bytes(command[4..8].try_into().expect("width is at least 8"));
             Some((wire_opcode & 0x3f, w0, w1))
         })
+    }
+
+    fn from_capture_without_full_syncs(
+        workload: WorkloadIdentity,
+        stream: RawStreamIdentity,
+        submission: &fn64_render::OwnedRawDpcSubmission,
+    ) -> Self {
+        let segments = submission.segments();
+        let bytes = match submission.source() {
+            fn64_render::RawDpcSource::Rdram => {
+                let words = submission.command_words();
+                let mut bytes = Vec::with_capacity(words.len() * 4);
+                for word in words {
+                    bytes.extend_from_slice(&word.to_be_bytes());
+                }
+                bytes
+            }
+            fn64_render::RawDpcSource::XbusDmem => submission
+                .xbus_payload()
+                .expect("validated XBUS capture owns its sole byte image")
+                .to_vec(),
+        };
+        let mut chunks = Vec::with_capacity(segments.len());
+        let mut stream_start = 0u32;
+        for (index, segment) in segments.iter().enumerate() {
+            let stream_end = stream_start + segment.byte_len();
+            chunks.push(ChunkSpan {
+                index: index as u32,
+                stream_start,
+                stream_end,
+                source_start: segment.start(),
+            });
+            stream_start = stream_end;
+        }
+        Self {
+            workload,
+            stream,
+            stream_index: 0,
+            bytes,
+            chunks,
+            full_syncs: Vec::new(),
+        }
     }
 
     fn new(workload: WorkloadIdentity, stream_index: usize, stream: &RawCommandStream) -> Self {

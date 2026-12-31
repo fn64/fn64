@@ -1306,6 +1306,18 @@ impl ColorCoverageState {
         }
     }
 
+    pub(crate) fn from_exact_cells(extent: ColorTargetExtent, cells: Vec<u8>) -> Self {
+        assert_eq!(cells.len(), extent.pixels() as usize);
+        debug_assert!(
+            cells.iter().all(|&c| (1..=8).contains(&c)),
+            "exact coverage cells must all lie in 1..=8"
+        );
+        Self {
+            cells: Arc::new(cells),
+            unknown_cells: 0,
+        }
+    }
+
     /// Moves the plane out of its exclusive owner. The owner must restore it
     /// before exposing the target or discard the incomplete task.
     pub(crate) fn take_plane(&mut self) -> Self {
@@ -1324,7 +1336,6 @@ impl ColorCoverageState {
         (count != 0).then(|| Coverage::new(count))
     }
 
-    #[cfg(test)]
     pub(crate) const fn unknown_cells(&self) -> usize {
         self.unknown_cells
     }
@@ -1497,5 +1508,30 @@ impl ColorCoverageState {
         let start = byte_start / bpp;
         let end = start + byte_len / bpp;
         &self.cells[start..end]
+    }
+}
+
+#[cfg(test)]
+mod from_exact_cells_tests {
+    use super::*;
+    use crate::targets::ColorTargetExtent;
+
+    #[test]
+    fn from_exact_cells_matches_cell_by_cell_set_cell() {
+        let extent = ColorTargetExtent::try_new(8, 4).unwrap();
+        let mut expected = ColorCoverageState::unknown(extent);
+        let mut raw_cells = Vec::with_capacity(32);
+        for i in 0..32u8 {
+            let stored = i % 8;
+            let cov = Coverage::from_stored(stored);
+            expected.set_exact(i as usize, cov);
+            raw_cells.push(cov.count());
+        }
+        let actual = ColorCoverageState::from_exact_cells(extent, raw_cells);
+        assert_eq!(actual, expected);
+        assert_eq!(actual.unknown_cells, 0);
+        for i in 0..32 {
+            assert_eq!(actual.exact(i), expected.exact(i));
+        }
     }
 }

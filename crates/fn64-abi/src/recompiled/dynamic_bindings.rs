@@ -59,12 +59,9 @@ const DIRTY_PAGE_COUNT: usize = fn64_cpu_runtime::RDRAM_LEN / DIRTY_PAGE_BYTES;
 pub const DYNAMIC_HOST_BINDING_EVIDENCE_SCHEMA_V1: &str = "fn64.dynamic-host-binding-evidence.v1";
 const DYNAMIC_HOST_BINDING_SCAN_HISTORY_CAPACITY: usize = 4096;
 
-thread_local! {
-    /// Fast-path gate consulted by `observe_renderer_write`. Stays `false` on
-    /// every static AOT run and every dynamic run without a recognizer so
-    /// unrelated runs pay only one thread-local bool check.
-    static DYNAMIC_HOST_BINDING_DIRTY_TRACKING_ARMED: Cell<bool> = const { Cell::new(false) };
+use super::DYNAMIC_HOST_BINDING_DIRTY_TRACKING_ARMED;
 
+thread_local! {
     /// Per-4KiB-page 64-bit dirty bitmap (1 bit per 64-byte line across 8 MiB
     /// RDRAM = 16 KiB total).
     static DYNAMIC_HOST_BINDING_DIRTY_LINES: RefCell<Box<[u64; DIRTY_PAGE_COUNT]>> =
@@ -122,9 +119,15 @@ pub(super) fn reset_dirty_line_tracker(armed: bool) {
 /// can install or mutate executable CPU code.
 #[inline]
 pub(super) fn note_physical_write_if_armed(event: GuestWriteEvent) {
-    if !DYNAMIC_HOST_BINDING_DIRTY_TRACKING_ARMED.with(Cell::get) {
+    if !DYNAMIC_HOST_BINDING_DIRTY_TRACKING_ARMED.get() {
         return;
     }
+    note_physical_write_armed_slow(event);
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn note_physical_write_armed_slow(event: GuestWriteEvent) {
     if !is_code_generation_writer_channel(event.channel()) {
         return;
     }

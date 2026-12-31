@@ -1021,6 +1021,7 @@ impl DynamicMappedUnitCatalogV1 {
         )
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn run_proven_direct_chain_inner(
         &mut self,
@@ -1048,148 +1049,239 @@ impl DynamicMappedUnitCatalogV1 {
         let mut no_mmio = NoMmio;
         let mut port = MemoryPort::backing(&mut no_mmio);
 
-        let final_exit = crate::with_mmio_turn(base_retired, || loop {
-            let remaining = budget
-                .get()
-                .saturating_sub(retired_total)
-                .saturating_sub(crate::mmio_stall_cycles().saturating_sub(stall_at_entry));
-            if remaining < InstructionBudget::MIN
-                || (retired_total > 0 && crate::take_interrupt_window_boundary())
-            {
-                break Some(BlockExit::Checkpoint(entry));
-            }
-            let Some(index) = self.proven_direct_block_with_source(
-                entry,
-                source_is_dynamic,
-                revision,
-                ctx,
-                mem,
-                &mut reserved_by_static_program,
-            ) else {
-                if entries == 0 {
-                    break None;
-                }
-                break Some(BlockExit::ResolveTransfer {
-                    source_bank: entry.bank,
-                    target_pc: entry.pc,
-                });
-            };
-            let block = self
-                .block_store
-                .get(index)
-                .expect("proven basic block index is valid");
-            let turn_budget = InstructionBudget::new(remaining)
-                .expect("remaining direct chain budget was checked");
-            if retired_total != 0 {
-                crate::runtime::set_mmio_turn_base(base_retired + retired_total);
-            }
-            ctx.provenance = Default::default();
-            entries += 1;
-            let write_before = crate::guest_write_epoch();
-            let ext_before = crate::external_rdram_writer_epoch();
-            let mut clock = crate::semantic::IssuePrefix {
-                static_stalls: block.static_stalls,
-                extra: 0,
-                span: false,
-            };
-            let result = run_predecoded_basic_block_with_memory_port::<false>(
-                &block,
-                entry.pc,
-                &mut clock,
-                turn_budget,
-                ctx,
-                mem,
-                &mut port,
-            );
-            let run = match result {
-                Ok(run) => run,
-                Err(unsupported) => {
-                    BlockRun::new(BlockExit::Fault(unsupported.into_cpu_fault()), 0)
-                }
-            };
-            histogram(|h| {
-                h.direct += 1;
-                h.turns += 1;
-                h.charged += u64::from(run.instructions);
-                h.kernel_segment += u64::from(
-                    ctx.in_kernel_mode() && (0x8000_0000..0xc000_0000).contains(&entry.pc.get()),
-                );
-                h.self_transfer += u64::from(matches!(run.exit,
-                    BlockExit::ResolveTransfer { target_pc, .. } if target_pc == entry.pc));
-                match run.exit {
-                    BlockExit::ResolveTransfer { .. } | BlockExit::Transfer(_) => h.transfer += 1,
-                    BlockExit::ResolveCall { .. } => h.call += 1,
-                    _ => h.other += 1,
-                }
-                if h.turns.is_multiple_of(250_000) {
-                    eprintln!("[dynamic] {h:?}");
-                }
-            });
-            if let Some(last) = run.instructions.checked_sub(1) {
-                let last = (last as usize).min(block.instrs.len() - 1);
-                let words = std::num::NonZeroU32::new(last as u32 + 1)
-                    .expect("nonempty direct block fetch");
-                crate::cpi::charge_direct_block_exit(
-                    entry.pc.get(),
-                    block.icache_lines,
-                    block.lines_spanned,
-                    words,
-                    block.static_stalls[last],
-                );
-            }
-            if run.instructions == 0
-                && matches!(run.exit, BlockExit::Checkpoint(_))
-                && !turn_budget.can_fit(0, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS)
-            {
-                if retired_total > 0 {
-                    break Some(BlockExit::Checkpoint(entry));
-                }
-                break Some(run.exit);
-            }
-            retired_total += run.instructions;
-            blocks += 1;
-            ctx.settle_count_write_turn();
+        let final_exit = crate::with_mmio_turn(base_retired, || {
+            crate::runtime::with_execution(|execution| {
+                let mut recent_blocks: [Option<(ExecutionKey, u32, UnitIndex)>; 4] = [None; 4];
+                ctx.provenance = Default::default();
+                loop {
+                    let remaining = budget
+                        .get()
+                        .saturating_sub(retired_total)
+                        .saturating_sub(
+                            execution.stall_cycles.get().saturating_sub(stall_at_entry),
+                        );
+                    if remaining < InstructionBudget::MIN
+                        || (retired_total > 0 && execution.take_interrupt_window_boundary())
+                    {
+                        break Some(BlockExit::Checkpoint(entry));
+                    }
+                    let cache_slot = ((entry.pc.get() >> 2) as usize) & 3;
+                    let index = if let Some((prev_entry, prev_status, prev_index)) =
+                        recent_blocks[cache_slot]
+                    {
+                        if source_is_dynamic
+                            && entry == prev_entry
+                            && ctx.cop0_status == prev_status
+                        {
+                            prev_index
+                        } else {
+                            let Some(idx) = self.proven_direct_block_with_source_exec(
+                                execution,
+                                entry,
+                                source_is_dynamic,
+                                revision,
+                                ctx,
+                                mem,
+                                &mut reserved_by_static_program,
+                            ) else {
+                                if entries == 0 {
+                                    break None;
+                                }
+                                break Some(BlockExit::ResolveTransfer {
+                                    source_bank: entry.bank,
+                                    target_pc: entry.pc,
+                                });
+                            };
+                            idx
+                        }
+                    } else {
+                        let Some(idx) = self.proven_direct_block_with_source_exec(
+                            execution,
+                            entry,
+                            source_is_dynamic,
+                            revision,
+                            ctx,
+                            mem,
+                            &mut reserved_by_static_program,
+                        ) else {
+                            if entries == 0 {
+                                break None;
+                            }
+                            break Some(BlockExit::ResolveTransfer {
+                                source_bank: entry.bank,
+                                target_pc: entry.pc,
+                            });
+                        };
+                        idx
+                    };
+                    let block = self
+                        .block_store
+                        .get_exec(index)
+                        .expect("proven basic block index is valid");
+                    let turn_budget = InstructionBudget::new(remaining)
+                        .expect("remaining direct chain budget was checked");
+                    if retired_total != 0 {
+                        execution.set_retired((base_retired + retired_total, 0));
+                    }
+                    // `ctx.provenance` was cleared on entry to the loop; only
+                    // `indirect` can be populated inside the chain (by
+                    // `record_indirect_transfer` on `Jr`/`Jalr`).
+                    ctx.provenance.indirect = None;
+                    entries += 1;
+                    let status_before = ctx.cop0_status;
+                    let write_before = execution.guest_write_epoch();
+                    let ext_before = execution.external_rdram_writer_epoch();
+                    let mut clock = crate::semantic::IssuePrefix {
+                        static_stalls: block.static_stalls,
+                        extra: 0,
+                        span: false,
+                    };
+                    let step = crate::semantic::run_predecoded_basic_block_with_execution::<false>(
+                        execution,
+                        &block,
+                        entry.pc,
+                        &mut clock,
+                        turn_budget,
+                        ctx,
+                        mem,
+                        &mut port,
+                    );
+                    let (step_instructions, fast_next_pc, slow_exit) = match step {
+                        crate::semantic::DirectChainStep::ResolveTransfer {
+                            target_pc,
+                            retired,
+                        } => (retired, Some(target_pc), None),
+                        crate::semantic::DirectChainStep::ResolveCall {
+                            target_pc,
+                            fallthrough,
+                            retired,
+                        } => {
+                            if !has_active_hosts {
+                                (retired, Some(target_pc), None)
+                            } else {
+                                (
+                                    retired,
+                                    None,
+                                    Some(BlockExit::ResolveCall {
+                                        source_bank: block.bank,
+                                        target_pc: GuestPc::new(target_pc),
+                                        resume: ExecutionKey::new(
+                                            block.bank,
+                                            GuestPc::new(fallthrough),
+                                        ),
+                                    }),
+                                )
+                            }
+                        }
+                        crate::semantic::DirectChainStep::Other(run) => {
+                            (run.instructions, None, Some(run.exit))
+                        }
+                        crate::semantic::DirectChainStep::Unsupported(unsupported) => {
+                            (0, None, Some(BlockExit::Fault(unsupported.into_cpu_fault())))
+                        }
+                    };
+                    if HISTOGRAM {
+                        histogram(|h| {
+                            h.direct += 1;
+                            h.turns += 1;
+                            h.charged += u64::from(step_instructions);
+                            h.kernel_segment += u64::from(
+                                ctx.in_kernel_mode()
+                                    && (0x8000_0000..0xc000_0000).contains(&entry.pc.get()),
+                            );
+                            if let Some(target_pc) = fast_next_pc {
+                                h.self_transfer += u64::from(target_pc == entry.pc.get());
+                                h.transfer += 1;
+                            } else if let Some(ref exit) = slow_exit {
+                                h.self_transfer += u64::from(matches!(exit,
+                                    BlockExit::ResolveTransfer { target_pc, .. } if *target_pc == entry.pc));
+                                match exit {
+                                    BlockExit::ResolveTransfer { .. } | BlockExit::Transfer(_) => {
+                                        h.transfer += 1
+                                    }
+                                    BlockExit::ResolveCall { .. } => h.call += 1,
+                                    _ => h.other += 1,
+                                }
+                            }
+                            if h.turns.is_multiple_of(250_000) {
+                                eprintln!("[dynamic] {h:?}");
+                            }
+                        });
+                    }
+                    if let Some(last) = step_instructions.checked_sub(1) {
+                        let last = (last as usize).min(block.instrs.len() - 1);
+                        let words = std::num::NonZeroU32::new(last as u32 + 1)
+                            .expect("nonempty direct block fetch");
+                        crate::cpi::charge_direct_block_exit_with(
+                            execution,
+                            entry.pc.get(),
+                            block.icache_lines,
+                            block.lines_spanned,
+                            words,
+                            block.static_stalls[last],
+                        );
+                    }
+                    if step_instructions == 0 {
+                        if let Some(exit) = slow_exit {
+                            if matches!(exit, BlockExit::Checkpoint(_))
+                                && !turn_budget
+                                    .can_fit(0, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS)
+                            {
+                                if retired_total > 0 {
+                                    break Some(BlockExit::Checkpoint(entry));
+                                }
+                                break Some(exit);
+                            }
+                            break Some(exit);
+                        }
+                    }
+                    retired_total += step_instructions;
+                    blocks += 1;
+                    ctx.settle_count_write_turn();
 
-            let ext_now = crate::external_rdram_writer_epoch();
-            let wrote = crate::guest_write_epoch() != write_before;
-            if wrote {
-                deferred_writes = true;
-            }
-            if ext_now != ext_before {
-                external_writer_changed = true;
-                needs_reconcile = true;
-                break Some(run.exit);
-            }
-            if wrote && !can_continue_writes() {
-                needs_reconcile = true;
-                break Some(run.exit);
-            }
-            let next_target = match run.exit {
-                BlockExit::ResolveTransfer {
-                    source_bank,
-                    target_pc,
-                } => Some((source_bank, target_pc)),
-                BlockExit::ResolveCall {
-                    source_bank,
-                    target_pc,
-                    ..
-                } if !has_active_hosts => Some((source_bank, target_pc)),
-                _ => None,
-            };
-            let Some((source_bank, target_pc)) = next_target else {
-                break Some(run.exit);
-            };
-            let pc_raw = target_pc.get();
-            if run.instructions == 0
-                || !ctx.in_kernel_mode()
-                || !(0x8000_0000..0xc000_0000).contains(&pc_raw)
-                || (pc_raw & 3) != 0
-                || static_pc_bounds.is_some_and(|(lo, hi)| pc_raw >= lo && pc_raw < hi)
-            {
-                break Some(run.exit);
-            }
-            entry = ExecutionKey::new(source_bank, target_pc);
-            source_is_dynamic = true;
+                    let ext_now = execution.external_rdram_writer_epoch();
+                    let wrote = execution.guest_write_epoch() != write_before;
+                    if wrote {
+                        deferred_writes = true;
+                        recent_blocks = [None; 4];
+                    } else if ext_now != ext_before {
+                        recent_blocks = [None; 4];
+                    } else if source_is_dynamic {
+                        recent_blocks[cache_slot] = Some((entry, status_before, index));
+                    }
+                    if ext_now != ext_before {
+                        external_writer_changed = true;
+                        needs_reconcile = true;
+                        break Some(slow_exit.unwrap_or_else(|| BlockExit::ResolveTransfer {
+                            source_bank: block.bank,
+                            target_pc: GuestPc::new(fast_next_pc.expect("fast next pc")),
+                        }));
+                    }
+                    if wrote && !can_continue_writes() {
+                        needs_reconcile = true;
+                        break Some(slow_exit.unwrap_or_else(|| BlockExit::ResolveTransfer {
+                            source_bank: block.bank,
+                            target_pc: GuestPc::new(fast_next_pc.expect("fast next pc")),
+                        }));
+                    }
+                    let Some(pc_raw) = fast_next_pc else {
+                        break Some(slow_exit.expect("slow exit present when fast_next_pc is None"));
+                    };
+                    if step_instructions == 0
+                        || !ctx.in_kernel_mode()
+                        || !(0x8000_0000..0xc000_0000).contains(&pc_raw)
+                        || (pc_raw & 3) != 0
+                        || static_pc_bounds.is_some_and(|(lo, hi)| pc_raw >= lo && pc_raw < hi)
+                    {
+                        break Some(BlockExit::ResolveTransfer {
+                            source_bank: block.bank,
+                            target_pc: GuestPc::new(pc_raw),
+                        });
+                    }
+                    entry = ExecutionKey::new(block.bank, GuestPc::new(pc_raw));
+                    source_is_dynamic = true;
+                }
+            })
         });
 
         let exit = final_exit?;
@@ -1235,6 +1327,31 @@ impl DynamicMappedUnitCatalogV1 {
         mem: &Rdram<'_>,
         reserved_by_static_program: &mut impl FnMut(BankId) -> bool,
     ) -> Option<UnitIndex> {
+        crate::runtime::with_execution(|execution| {
+            self.proven_direct_block_with_source_exec(
+                execution,
+                entry,
+                source_is_dynamic,
+                revision,
+                ctx,
+                mem,
+                reserved_by_static_program,
+            )
+        })
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn proven_direct_block_with_source_exec(
+        &mut self,
+        execution: &crate::runtime::ExecutionState,
+        entry: ExecutionKey,
+        source_is_dynamic: bool,
+        revision: StaticCatalogRevision,
+        ctx: &RecompContext,
+        mem: &Rdram<'_>,
+        reserved_by_static_program: &mut impl FnMut(BankId) -> bool,
+    ) -> Option<UnitIndex> {
         // Both address widths route sign-extended kernel KSEG0/1 directly
         // (RecompContext::classify_data_address). A wide PC never enters here.
         if !ctx.in_kernel_mode() || !(0x8000_0000..0xc000_0000).contains(&entry.pc.get()) {
@@ -1259,13 +1376,12 @@ impl DynamicMappedUnitCatalogV1 {
         {
             return None;
         }
-        let block = self.block_store.get(index)?;
-        let bytes = 4 * block.instrs.len() as u32;
+        let (first_pa, bytes) = self.block_store.block_span_header(index)?;
         let page_off = pa.get() & 0xfff;
-        if block.instrs[0].pa != pa || page_off + bytes > 4096 {
+        if first_pa != pa || page_off + bytes > 4096 {
             return None;
         }
-        let stamp = mem.code_page_stamp(pa.get())?;
+        let stamp = mem.code_page_stamp_with(execution, pa.get())?;
         let previous = proof.words?;
         if previous == stamp {
             return Some(index);
@@ -1289,6 +1405,7 @@ impl DynamicMappedUnitCatalogV1 {
                     }
                     return None;
                 }
+                let block = self.block_store.get(index)?;
                 if !direct_block_words_match(mem, pa.get(), block.instrs, end) {
                     return None;
                 }
@@ -1353,6 +1470,7 @@ impl DynamicMappedUnitCatalogV1 {
                     }
                     return None;
                 }
+                let block = self.block_store.get(index)?;
                 if !direct_block_words_match(mem, pa.get(), block.instrs, end) {
                     return None;
                 }
@@ -1375,6 +1493,7 @@ impl DynamicMappedUnitCatalogV1 {
         }
         // First refresh at this stamp (or small test buffer < 4 KiB): check
         // only this block's contiguous words directly against RDRAM.
+        let block = self.block_store.get(index)?;
         if !direct_block_words_match(mem, pa.get(), block.instrs, end) {
             return None;
         }

@@ -130,7 +130,7 @@ fn context_from_evidence_for_test(
         wide_pc: snapshot.wide_pc.and_then(crate::WidePc::new),
         os_interrupt_mask: snapshot.os_interrupt_mask,
         thread_return_pc: snapshot.thread_return_pc.and_then(core::num::NonZeroU32::new),
-        indirect_transfers: std::collections::VecDeque::new(),
+        indirect_transfers: Default::default(),
         provenance: Default::default(),
         function_exception: None,
     }
@@ -2861,4 +2861,104 @@ fn merge_word_bus_reads_and_sp_writes_use_one_aligned_transaction() {
     );
     super::set_mmio_hooks(old.0, old.1);
     assert_eq!(mem.try_store_wl(0xa400_0000, 42), Err(0xa400_0000));
+}
+
+#[test]
+fn indirect_transfer_ring_wraparound_preserves_order_and_snapshots() {
+    let mut ctx = RecompContext::new();
+    for step in 1..=195u32 {
+        ctx.r[4] = u64::from(step);
+        ctx.hi = u64::from(step) * 3;
+        ctx.lo = u64::from(step) * 5;
+        ctx.record_indirect_transfer(
+            u64::from(step),
+            0x8000_0000 + step * 4,
+            31,
+            0x8001_0000 + step * 4,
+            (step % 2 == 0).then_some(0x8000_0008 + step * 4),
+        );
+        if matches!(step, 1 | 63 | 64 | 65 | 127 | 128 | 130 | 192 | 195) {
+            let expected_len = (step as usize).min(64);
+            let first = step + 1 - expected_len as u32;
+            let fwd: Vec<u32> = ctx
+                .recent_indirect_transfers()
+                .map(|obs| obs.gprs[4] as u32)
+                .collect();
+            let rev: Vec<u32> = ctx
+                .recent_indirect_transfers()
+                .rev()
+                .map(|obs| obs.gprs[4] as u32)
+                .collect();
+            let expected: Vec<u32> = (first..=step).collect();
+            assert_eq!(ctx.recent_indirect_transfers().len(), expected_len);
+            assert_eq!(fwd, expected);
+            assert_eq!(rev, expected.iter().copied().rev().collect::<Vec<_>>());
+            if matches!(step, 65 | 130 | 195) {
+                let slice: Vec<u32> = ctx
+                    .indirect_transfer_observations()
+                    .iter()
+                    .map(|obs| obs.gprs[4] as u32)
+                    .collect();
+                assert_eq!(slice, expected);
+            }
+        }
+    }
+}
+
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+#[test]
+fn mark_external_rdram_pages_only_invalidates_touched_pages() {
+    let mut storage = vec![0u8; 0x8000];
+    let mem = Rdram::new(&mut storage);
+    let stamp_p0 = mem.code_page_stamp(0x0000).unwrap();
+    let stamp_p1 = mem.code_page_stamp(0x1000).unwrap();
+    let stamp_p2 = mem.code_page_stamp(0x2000).unwrap();
+    let stamp_p3 = mem.code_page_stamp(0x3000).unwrap();
+    let ext_before = super::external_rdram_writer_epoch();
+
+    // Mark a range spanning pages 1 and 2 (0x1f80..0x2080).
+    super::mark_external_rdram_pages(0x1f80, 0x100);
+
+    assert_eq!(super::external_rdram_writer_epoch(), ext_before);
+    assert_eq!(mem.code_page_stamp(0x0000).unwrap(), stamp_p0);
+    assert_ne!(mem.code_page_stamp(0x1000).unwrap(), stamp_p1);
+    assert_ne!(mem.code_page_stamp(0x2000).unwrap(), stamp_p2);
+    assert_eq!(mem.code_page_stamp(0x3000).unwrap(), stamp_p3);
+}
+
+#[test]
+fn guest_write_boundary_bounds_filters_outside_and_resets_on_observer_change() {
+    use std::cell::Cell;
+    thread_local! {
+        static CALLS: Cell<u32> = const { Cell::new(0) };
+    }
+    fn count_boundary(_event: super::GuestWriteEvent) -> super::GuestWriteBoundary {
+        CALLS.with(|c| c.set(c.get() + 1));
+        super::GuestWriteBoundary::Continue
+    }
+    CALLS.with(|c| c.set(0));
+    let prev = super::set_guest_write_boundary_observer(Some(count_boundary));
+    super::enable_guest_write_boundary_bounds(0x1000, 0x2000);
+
+    let mut storage = vec![0u8; 0x4000];
+    let mut mem = Rdram::new(&mut storage);
+    mem.store_w(0xffff_ffff_8000_0400, 1);
+    mem.store_w(0xffff_ffff_8000_2000, 2);
+    assert_eq!(CALLS.with(Cell::get), 0);
+
+    mem.store_w(0xffff_ffff_8000_1ffc, 3);
+    assert_eq!(CALLS.with(Cell::get), 1);
+
+    super::update_guest_write_boundary_bounds(0x2000, 0x3000);
+    mem.store_w(0xffff_ffff_8000_1ffc, 4);
+    assert_eq!(CALLS.with(Cell::get), 1);
+    mem.store_w(0xffff_ffff_8000_2000, 5);
+    assert_eq!(CALLS.with(Cell::get), 2);
+
+    // Reinstalling observer clears bounded narrowing so all stores call again.
+    super::set_guest_write_boundary_observer(Some(count_boundary));
+    mem.store_w(0xffff_ffff_8000_0400, 6);
+    assert_eq!(CALLS.with(Cell::get), 3);
+
+    super::set_guest_write_boundary_observer(prev);
 }

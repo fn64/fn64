@@ -204,7 +204,38 @@ pub struct DynamicBasicBlockRef<'a> {
     pub lines_spanned: &'a [u8],
 }
 
+/// Compact execution-only view of a pre-decoded dynamic basic block, omitting
+/// `index`, `key`, and the 32-byte `identity` that block execution never reads.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DynamicExecBlockRef<'a> {
+    pub bank: BankId,
+    pub instrs: &'a [DecodedDynamicInstr],
+    pub terminator: BlockTerminatorKind,
+    pub static_stalls: &'a [u32],
+    pub icache_lines: &'a [crate::cpi::ICacheLine],
+    pub lines_spanned: &'a [u8],
+}
+
+impl<'a> DynamicExecBlockRef<'a> {
+    #[inline(always)]
+    pub(crate) fn turn(&self, entry: GuestPc) -> crate::cpi::TurnStart<'a> {
+        crate::cpi::TurnStart::block(entry.get(), self.icache_lines, self.lines_spanned)
+    }
+}
+
 impl<'a> DynamicBasicBlockRef<'a> {
+    #[inline(always)]
+    pub(crate) fn as_exec_ref(&self) -> DynamicExecBlockRef<'a> {
+        DynamicExecBlockRef {
+            bank: self.bank,
+            instrs: self.instrs,
+            terminator: self.terminator,
+            static_stalls: self.static_stalls,
+            icache_lines: self.icache_lines,
+            lines_spanned: self.lines_spanned,
+        }
+    }
+
     /// The turn that enters the block at `entry`.
     pub(crate) fn turn(&self, entry: GuestPc) -> crate::cpi::TurnStart<'a> {
         crate::cpi::TurnStart::block(entry.get(), self.icache_lines, self.lines_spanned)
@@ -425,9 +456,36 @@ impl SlabDynamicUnitStore {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn validation(&self, index: UnitIndex) -> (BlockValidation, BlockEnd) {
         self.validations[index.as_usize()].expect("admitted block has a decode boundary")
+    }
+
+    /// Lightweight `(first_pa, byte_len)` check without constructing a full
+    /// [`DynamicBasicBlockRef`] (which copies the 32-byte unit identity).
+    #[inline(always)]
+    pub(crate) fn block_span_header(&self, index: UnitIndex) -> Option<(PhysicalWordAddr, u32)> {
+        let header = self.headers.get(index.as_usize())?;
+        let first_pa = self.instr_slab[header.slab_offset as usize].pa;
+        Some((first_pa, 4 * u32::from(header.len)))
+    }
+
+    /// Compact execution-only view of one admitted block, avoiding copying
+    /// `key`/`identity` on every dynamic basic block transition.
+    #[inline(always)]
+    pub(crate) fn get_exec(&self, index: UnitIndex) -> Option<DynamicExecBlockRef<'_>> {
+        let header = self.headers.get(index.as_usize())?;
+        let start = header.slab_offset as usize;
+        let end = start + header.len as usize;
+        let lines = header.line_offset as usize;
+        Some(DynamicExecBlockRef {
+            bank: header.bank,
+            instrs: &self.instr_slab[start..end],
+            terminator: header.terminator,
+            static_stalls: &self.stall_slab[start..end],
+            lines_spanned: &self.span_slab[start..end],
+            icache_lines: &self.line_slab[lines..lines + header.line_len as usize],
+        })
     }
 
     #[inline]
@@ -447,7 +505,7 @@ impl SlabDynamicUnitStore {
 }
 
 impl DynamicUnitStore for SlabDynamicUnitStore {
-    #[inline]
+    #[inline(always)]
     fn lookup_l1(&self, pa0: PhysicalWordAddr) -> Option<UnitIndex> {
         self.l1_by_pa0[pa0.l1_slot()]
     }
@@ -462,7 +520,7 @@ impl DynamicUnitStore for SlabDynamicUnitStore {
         self.l2_by_key.get(&key).copied()
     }
 
-    #[inline]
+    #[inline(always)]
     fn get(&self, index: UnitIndex) -> Option<DynamicBasicBlockRef<'_>> {
         let header = *self.headers.get(index.as_usize())?;
         let start = header.slab_offset as usize;

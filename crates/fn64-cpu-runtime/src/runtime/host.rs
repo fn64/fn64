@@ -197,20 +197,25 @@ pub(super) fn pre_store_page_watched(page: usize) -> bool {
 /// and stores into unwatched pages between disjoint render targets stay off
 /// the slow path.
 #[inline(always)]
-pub(super) fn pre_store_guest_write(storage: &mut [u8], physical: u32, len: u32) {
-    let hit = EXECUTION.with(|execution| {
-        if physical >= execution.pre_store_hi.get()
-            || physical.saturating_add(len) <= execution.pre_store_lo.get()
-        {
-            return false;
-        }
+pub(super) fn pre_store_guest_write_with(
+    execution: &ExecutionState,
+    storage: &mut [u8],
+    physical: u32,
+    len: u32,
+) {
+    let hit = if physical >= execution.pre_store_hi.get()
+        || physical.saturating_add(len) <= execution.pre_store_lo.get()
+    {
+        false
+    } else {
         let first_page = (physical as usize) >> 12;
         let last_page = (physical.saturating_add(len.saturating_sub(1)) as usize) >> 12;
         if first_page == last_page {
             if first_page >= RDRAM_PAGES {
-                return true;
+                true
+            } else {
+                (execution.pre_store_pages[first_page >> 6].get() >> (first_page & 63)) & 1 != 0
             }
-            (execution.pre_store_pages[first_page >> 6].get() >> (first_page & 63)) & 1 != 0
         } else if last_page >= RDRAM_PAGES {
             true
         } else {
@@ -218,10 +223,14 @@ pub(super) fn pre_store_guest_write(storage: &mut [u8], physical: u32, len: u32)
                 (execution.pre_store_pages[page >> 6].get() >> (page & 63)) & 1 != 0
             })
         }
-    });
+    };
     if hit {
         super::write_watch::pre_cpu_store(storage, physical, len);
     }
+}
+
+pub(super) fn pre_store_guest_write(storage: &mut [u8], physical: u32, len: u32) {
+    EXECUTION.with(|execution| pre_store_guest_write_with(execution, storage, physical, len));
 }
 
 #[inline]
@@ -737,9 +746,52 @@ impl ExecutionState {
         (self.retired_before_turn.get(), self.retired_in_turn.get())
     }
 
-    fn set_retired(&self, (before, within): (u32, u32)) {
+    #[inline(always)]
+    pub(crate) fn set_retired(&self, (before, within): (u32, u32)) {
         self.retired_before_turn.set(before);
         self.retired_in_turn.set(within);
+    }
+
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    #[inline(always)]
+    pub(crate) fn set_retired_in_turn(&self, retired: u32) {
+        self.retired_in_turn.set(retired);
+    }
+
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    #[inline(always)]
+    pub(crate) fn retire_straight_instruction(&self, retired: u32) -> bool {
+        self.retired_in_turn.set(retired);
+        self.boundaries.get() == 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn post_instruction_boundaries_pending(&self) -> bool {
+        self.boundaries.get() != 0
+    }
+
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    #[inline(always)]
+    pub(crate) fn take_interrupt_window_boundary(&self) -> bool {
+        let bits = self.boundaries.get();
+        if bits & PostInstructionBoundaries::INTERRUPT_WINDOW == 0 {
+            return false;
+        }
+        self.boundaries
+            .set(bits & !PostInstructionBoundaries::INTERRUPT_WINDOW);
+        true
+    }
+
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    #[inline(always)]
+    pub(crate) fn guest_write_epoch(&self) -> u64 {
+        self.guest_writes.epoch.get()
+    }
+
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    #[inline(always)]
+    pub(crate) fn external_rdram_writer_epoch(&self) -> u64 {
+        self.guest_writes.external_writers.get()
     }
 }
 
@@ -751,6 +803,9 @@ impl ExecutionState {
 struct GuestWriteState {
     write_observer: std::cell::Cell<Option<WriteObserver>>,
     boundary_observer: std::cell::Cell<Option<GuestWriteBoundaryObserver>>,
+    boundary_bounded: std::cell::Cell<bool>,
+    boundary_lo: std::cell::Cell<u32>,
+    boundary_hi: std::cell::Cell<u32>,
     epoch: std::cell::Cell<u64>,
     external_writers: std::cell::Cell<u64>,
     page_epochs: [std::cell::Cell<u64>; RDRAM_PAGES],
@@ -761,10 +816,25 @@ impl GuestWriteState {
         Self {
             write_observer: std::cell::Cell::new(None),
             boundary_observer: std::cell::Cell::new(None),
+            boundary_bounded: std::cell::Cell::new(false),
+            boundary_lo: std::cell::Cell::new(0),
+            boundary_hi: std::cell::Cell::new(0),
             epoch: std::cell::Cell::new(0),
             external_writers: std::cell::Cell::new(0),
             page_epochs: [const { std::cell::Cell::new(0) }; RDRAM_PAGES],
         }
+    }
+
+    #[inline(always)]
+    fn boundary_observer_for(&self, offset: u32, len: u32) -> Option<GuestWriteBoundaryObserver> {
+        let obs = self.boundary_observer.get()?;
+        if self.boundary_bounded.get()
+            && (offset >= self.boundary_hi.get()
+                || offset.saturating_add(len) <= self.boundary_lo.get())
+        {
+            return None;
+        }
+        Some(obs)
     }
 
     #[inline]
@@ -978,13 +1048,6 @@ pub(crate) fn mmio_turn_base() -> u32 {
     EXECUTION.with(|execution| execution.retired().0)
 }
 
-/// Update the enclosing turn base without tearing down [`with_mmio_turn`].
-#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
-#[inline]
-pub(crate) fn set_mmio_turn_base(base: u32) {
-    EXECUTION.with(|execution| execution.set_retired((base, 0)));
-}
-
 /// Publish the turn-local offset before the next access. The block clock
 /// uses retired instructions. Issue timing adds unbooked prefix stalls and
 /// gives an executed slot its own offset one cycle after the branch.
@@ -1101,8 +1164,34 @@ pub fn set_guest_write_boundary_observer(
         for slot in &state.page_epochs {
             slot.set(session_start);
         }
+        state.boundary_bounded.set(false);
         state.boundary_observer.replace(observer)
     })
+}
+
+/// Narrow the active boundary observer to writes overlapping `[lo, hi)`.
+/// Writes strictly outside `[lo, hi)` are guaranteed to return
+/// `GuestWriteBoundary::Continue` and skip the indirect callback.
+/// Cleared automatically whenever [`set_guest_write_boundary_observer`] is called.
+pub fn enable_guest_write_boundary_bounds(lo: u32, hi: u32) {
+    EXECUTION.with(|execution| {
+        let state = &execution.guest_writes;
+        state.boundary_lo.set(lo);
+        state.boundary_hi.set(hi);
+        state.boundary_bounded.set(true);
+    });
+}
+
+/// Update `[lo, hi)` if bounded filtering is currently enabled on the active
+/// boundary observer.
+pub fn update_guest_write_boundary_bounds(lo: u32, hi: u32) {
+    EXECUTION.with(|execution| {
+        let state = &execution.guest_writes;
+        if state.boundary_bounded.get() {
+            state.boundary_lo.set(lo);
+            state.boundary_hi.set(hi);
+        }
+    });
 }
 
 /// Last-write token for a physical RDRAM range. It moves only for declared
@@ -1175,6 +1264,35 @@ pub fn note_external_rdram_writer() {
     });
 }
 
+/// Mark the exact 4 KiB physical RDRAM pages written by an external writer
+/// whose modified physical byte range `[offset, offset + len)` is completely
+/// known (such as validated T4 raw-DPC guest write copyback). Untouched code
+/// pages retain their cached `CodePageStamp` while any overlapping code page
+/// is immediately invalidated and `guest_write_epoch` advances for SMC checks.
+#[inline]
+pub fn mark_external_rdram_pages(offset: u32, len: u32) {
+    if len == 0 {
+        return;
+    }
+    let first_page = (offset as usize) >> 12;
+    let last_page = (offset as usize)
+        .checked_add(len as usize)
+        .and_then(|end| end.checked_sub(1))
+        .map_or(usize::MAX, |last| last >> 12);
+    EXECUTION.with(|execution| {
+        let state = &execution.guest_writes;
+        if last_page >= state.page_epochs.len() {
+            let writers = &state.external_writers;
+            writers.set(writers.get() + 1);
+            return;
+        }
+        let next = state.advance_epoch();
+        for slot in &state.page_epochs[first_page..=last_page] {
+            slot.set(next);
+        }
+    });
+}
+
 /// Monotonic counter bumped whenever an unattributed external writer may have
 /// modified RDRAM. Callers can sample it across a dynamic turn in O(1) to tell
 /// whether an MMIO callback or raw writer ran during the turn.
@@ -1208,6 +1326,12 @@ impl GuestWriteMark {
             external_writers: state.external_writers.get(),
             _not_send: std::marker::PhantomData,
         }
+    }
+
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    #[inline(always)]
+    pub(crate) fn capture_with(execution: &ExecutionState) -> Self {
+        Self::capture(&execution.guest_writes)
     }
 
     #[inline]
@@ -1551,7 +1675,10 @@ fn notify_cpu_instruction_store_aligned(offset: u32, len: u32) {
     let (write_observer, boundary_observer) = EXECUTION.with(|execution| {
         let state = &execution.guest_writes;
         state.mark_single_page(offset);
-        (state.write_observer.get(), state.boundary_observer.get())
+        (
+            state.write_observer.get(),
+            state.boundary_observer_for(offset, len),
+        )
     });
     if write_observer.is_some() || boundary_observer.is_some() {
         dispatch_write_observers(
@@ -1574,7 +1701,10 @@ fn notify_attributed_guest_write(channel: WriterChannel, offset: u32, len: u32) 
         let (write_observer, boundary_observer) = EXECUTION.with(|execution| {
             let state = &execution.guest_writes;
             state.mark_pages(offset, len);
-            (state.write_observer.get(), state.boundary_observer.get())
+            (
+                state.write_observer.get(),
+                state.boundary_observer_for(offset, len),
+            )
         });
         if matches!(
             channel,
@@ -1651,7 +1781,10 @@ fn notify_cpu_instruction_store16(logical_offset: u32, value: u16) {
     let (write_observer, boundary_observer) = EXECUTION.with(|execution| {
         let state = &execution.guest_writes;
         state.mark_single_page(logical_offset);
-        (state.write_observer.get(), state.boundary_observer.get())
+        (
+            state.write_observer.get(),
+            state.boundary_observer_for(logical_offset, 2),
+        )
     });
     if write_observer.is_some() || boundary_observer.is_some() {
         dispatch_write_observers(
@@ -1734,16 +1867,24 @@ impl<'a> Rdram<'a> {
 
     /// `None` for a page outside RDRAM, whose bytes no epoch tracks.
     #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+    #[inline(always)]
+    pub(crate) fn code_page_stamp_with(
+        &self,
+        execution: &ExecutionState,
+        physical: u32,
+    ) -> Option<CodePageStamp> {
+        let state = &execution.guest_writes;
+        Some(CodePageStamp {
+            view: self.id,
+            page_epoch: state.page_epochs.get(physical as usize >> 12)?.get(),
+            external_writers: state.external_writers.get(),
+        })
+    }
+
+    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
     #[inline]
     pub fn code_page_stamp(&self, physical: u32) -> Option<CodePageStamp> {
-        EXECUTION.with(|execution| {
-            let state = &execution.guest_writes;
-            Some(CodePageStamp {
-                view: self.id,
-                page_epoch: state.page_epochs.get(physical as usize >> 12)?.get(),
-                external_writers: state.external_writers.get(),
-            })
-        })
+        EXECUTION.with(|execution| self.code_page_stamp_with(execution, physical))
     }
 
     /// C stores publish to the same page journal before the next instruction.
@@ -3108,7 +3249,8 @@ impl<'a> Rdram<'a> {
     }
 
     #[inline(always)]
-    fn finish_direct_kseg_load(
+    fn finish_direct_kseg_load_with(
+        execution: &ExecutionState,
         ctx: &RecompContext,
         vaddr: u64,
         pa: u32,
@@ -3116,25 +3258,66 @@ impl<'a> Rdram<'a> {
         elapsed: Option<u32>,
     ) {
         let cached = vaddr & (1 << 29) == 0 && (ctx.cop0_config.raw() & 0b111) != 2;
-        let observer = EXECUTION.with(|execution| {
-            if let Some(elapsed) = elapsed {
-                execution.retired_in_turn.set(elapsed);
-            }
-            if cached {
-                crate::primary_cache::access(
-                    &execution.clock.dcache,
-                    vaddr,
-                    pa,
-                    DataAccessKind::Load,
-                );
-            }
-            execution.read_observer.get()
-        });
-        if let Some(observer) = observer {
+        if let Some(elapsed) = elapsed {
+            execution.retired_in_turn.set(elapsed);
+        }
+        if cached {
+            crate::primary_cache::access(
+                &execution.clock.dcache,
+                vaddr,
+                pa,
+                DataAccessKind::Load,
+            );
+        }
+        if let Some(observer) = execution.read_observer.get() {
             observer(GuestReadEvent {
                 physical_offset: pa,
                 len,
             });
+        }
+    }
+
+    #[inline(always)]
+    fn finish_direct_kseg_load(
+        ctx: &RecompContext,
+        vaddr: u64,
+        pa: u32,
+        len: u32,
+        elapsed: Option<u32>,
+    ) {
+        EXECUTION.with(|execution| {
+            Self::finish_direct_kseg_load_with(execution, ctx, vaddr, pa, len, elapsed);
+        });
+    }
+
+    #[inline(always)]
+    fn finish_direct_kseg_store_with(
+        execution: &ExecutionState,
+        ctx: &RecompContext,
+        vaddr: u64,
+        pa: u32,
+        event: GuestWriteEvent,
+        elapsed: Option<u32>,
+    ) {
+        let cached = vaddr & (1 << 29) == 0 && (ctx.cop0_config.raw() & 0b111) != 2;
+        if let Some(elapsed) = elapsed {
+            execution.retired_in_turn.set(elapsed);
+        }
+        let state = &execution.guest_writes;
+        state.mark_single_page(pa);
+        if cached {
+            crate::primary_cache::access(
+                &execution.clock.dcache,
+                vaddr,
+                pa,
+                DataAccessKind::Store,
+            );
+        }
+        let write_observer = state.write_observer.get();
+        let (_, len) = event.range();
+        let boundary_observer = state.boundary_observer_for(pa, len);
+        if write_observer.is_some() || boundary_observer.is_some() {
+            dispatch_write_observers(write_observer, boundary_observer, event);
         }
     }
 
@@ -3146,32 +3329,16 @@ impl<'a> Rdram<'a> {
         event: GuestWriteEvent,
         elapsed: Option<u32>,
     ) {
-        let cached = vaddr & (1 << 29) == 0 && (ctx.cop0_config.raw() & 0b111) != 2;
-        let (write_observer, boundary_observer) = EXECUTION.with(|execution| {
-            if let Some(elapsed) = elapsed {
-                execution.retired_in_turn.set(elapsed);
-            }
-            let state = &execution.guest_writes;
-            state.mark_single_page(pa);
-            if cached {
-                crate::primary_cache::access(
-                    &execution.clock.dcache,
-                    vaddr,
-                    pa,
-                    DataAccessKind::Store,
-                );
-            }
-            (state.write_observer.get(), state.boundary_observer.get())
+        EXECUTION.with(|execution| {
+            Self::finish_direct_kseg_store_with(execution, ctx, vaddr, pa, event, elapsed);
         });
-        if write_observer.is_some() || boundary_observer.is_some() {
-            dispatch_write_observers(write_observer, boundary_observer, event);
-        }
     }
 
     #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
     #[inline(always)]
-    pub(crate) fn direct_kseg_load_w(
+    pub(crate) fn direct_kseg_load_w_with(
         &self,
+        execution: &ExecutionState,
         ctx: &RecompContext,
         vaddr: u64,
         pa: u32,
@@ -3180,14 +3347,15 @@ impl<'a> Rdram<'a> {
         let p = pa as usize;
         let bytes = self.mem.get(p..p + 4)?;
         let word = i32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        Self::finish_direct_kseg_load(ctx, vaddr, pa, 4, Some(elapsed));
+        Self::finish_direct_kseg_load_with(execution, ctx, vaddr, pa, 4, Some(elapsed));
         Some(word)
     }
 
     #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
     #[inline(always)]
-    pub(crate) fn direct_kseg_load_d(
+    pub(crate) fn direct_kseg_load_d_with(
         &self,
+        execution: &ExecutionState,
         ctx: &RecompContext,
         vaddr: u64,
         pa: u32,
@@ -3197,14 +3365,15 @@ impl<'a> Rdram<'a> {
         let bytes = self.mem.get(p..p + 8)?;
         let hi = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
         let lo = u32::from_ne_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as u64;
-        Self::finish_direct_kseg_load(ctx, vaddr, pa, 8, Some(elapsed));
+        Self::finish_direct_kseg_load_with(execution, ctx, vaddr, pa, 8, Some(elapsed));
         Some((hi << 32) | lo)
     }
 
     #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
     #[inline(always)]
-    pub(crate) fn direct_kseg_load_h(
+    pub(crate) fn direct_kseg_load_h_with(
         &self,
+        execution: &ExecutionState,
         ctx: &RecompContext,
         vaddr: u64,
         pa: u32,
@@ -3213,14 +3382,15 @@ impl<'a> Rdram<'a> {
         let p = (pa as usize) ^ 2;
         let bytes = self.mem.get(p..p + 2)?;
         let val = i16::from_ne_bytes([bytes[0], bytes[1]]);
-        Self::finish_direct_kseg_load(ctx, vaddr, pa, 2, Some(elapsed));
+        Self::finish_direct_kseg_load_with(execution, ctx, vaddr, pa, 2, Some(elapsed));
         Some(val)
     }
 
     #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
     #[inline(always)]
-    pub(crate) fn direct_kseg_load_b(
+    pub(crate) fn direct_kseg_load_b_with(
         &self,
+        execution: &ExecutionState,
         ctx: &RecompContext,
         vaddr: u64,
         pa: u32,
@@ -3228,14 +3398,15 @@ impl<'a> Rdram<'a> {
     ) -> Option<i8> {
         let p = (pa as usize) ^ 3;
         let byte = *self.mem.get(p)? as i8;
-        Self::finish_direct_kseg_load(ctx, vaddr, pa, 1, Some(elapsed));
+        Self::finish_direct_kseg_load_with(execution, ctx, vaddr, pa, 1, Some(elapsed));
         Some(byte)
     }
 
     #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
     #[inline(always)]
-    pub(crate) fn direct_kseg_store_w(
+    pub(crate) fn direct_kseg_store_w_with(
         &mut self,
+        execution: &ExecutionState,
         ctx: &RecompContext,
         vaddr: u64,
         pa: u32,
@@ -3247,17 +3418,18 @@ impl<'a> Rdram<'a> {
             return false;
         }
         if vaddr & (1 << 29) != 0 {
-            set_mmio_turn_retired(elapsed);
+            execution.retired_in_turn.set(elapsed);
             if self.repeat_word(vaddr, val) {
                 return true;
             }
         } else if (ctx.cop0_config.raw() & 0b111) == 2 {
             return false;
         }
-        pre_store_guest_write(self.mem, pa, 4);
+        pre_store_guest_write_with(execution, self.mem, pa, 4);
         self.mem[p..p + 4].copy_from_slice(&val.to_ne_bytes());
         watch_guest_store(self.mem, pa, 4, u64::from(val), "store_backed_word");
-        Self::finish_direct_kseg_store(
+        Self::finish_direct_kseg_store_with(
+            execution,
             ctx,
             vaddr,
             pa,
@@ -3273,8 +3445,9 @@ impl<'a> Rdram<'a> {
 
     #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
     #[inline(always)]
-    pub(crate) fn direct_kseg_store_d(
+    pub(crate) fn direct_kseg_store_d_with(
         &mut self,
+        execution: &ExecutionState,
         ctx: &RecompContext,
         vaddr: u64,
         pa: u32,
@@ -3286,18 +3459,19 @@ impl<'a> Rdram<'a> {
             return false;
         }
         if vaddr & (1 << 29) != 0 {
-            set_mmio_turn_retired(elapsed);
+            execution.retired_in_turn.set(elapsed);
             if self.repeat_store(vaddr, val) {
                 return true;
             }
         } else if (ctx.cop0_config.raw() & 0b111) == 2 {
             return false;
         }
-        pre_store_guest_write(self.mem, pa, 8);
+        pre_store_guest_write_with(execution, self.mem, pa, 8);
         self.mem[p + 4..p + 8].copy_from_slice(&(val as u32).to_ne_bytes());
         self.mem[p..p + 4].copy_from_slice(&((val >> 32) as u32).to_ne_bytes());
         watch_guest_store(self.mem, pa, 8, val, "store_d");
-        Self::finish_direct_kseg_store(
+        Self::finish_direct_kseg_store_with(
+            execution,
             ctx,
             vaddr,
             pa,
@@ -3313,8 +3487,9 @@ impl<'a> Rdram<'a> {
 
     #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
     #[inline(always)]
-    pub(crate) fn direct_kseg_store_h(
+    pub(crate) fn direct_kseg_store_h_with(
         &mut self,
+        execution: &ExecutionState,
         ctx: &RecompContext,
         vaddr: u64,
         pa: u32,
@@ -3327,17 +3502,18 @@ impl<'a> Rdram<'a> {
             return false;
         }
         if vaddr & (1 << 29) != 0 {
-            set_mmio_turn_retired(elapsed);
+            execution.retired_in_turn.set(elapsed);
             if self.repeat_word(vaddr, rt << Self::lane_shift(vaddr, 2)) {
                 return true;
             }
         } else if (ctx.cop0_config.raw() & 0b111) == 2 {
             return false;
         }
-        pre_store_guest_write(self.mem, pa, 2);
+        pre_store_guest_write_with(execution, self.mem, pa, 2);
         self.mem[p..p + 2].copy_from_slice(&val.to_ne_bytes());
         watch_guest_store(self.mem, pa, 2, u64::from(val), "store_h");
-        Self::finish_direct_kseg_store(
+        Self::finish_direct_kseg_store_with(
+            execution,
             ctx,
             vaddr,
             pa,
@@ -3353,8 +3529,9 @@ impl<'a> Rdram<'a> {
 
     #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
     #[inline(always)]
-    pub(crate) fn direct_kseg_store_b(
+    pub(crate) fn direct_kseg_store_b_with(
         &mut self,
+        execution: &ExecutionState,
         ctx: &RecompContext,
         vaddr: u64,
         pa: u32,
@@ -3367,17 +3544,18 @@ impl<'a> Rdram<'a> {
             return false;
         }
         if vaddr & (1 << 29) != 0 {
-            set_mmio_turn_retired(elapsed);
+            execution.retired_in_turn.set(elapsed);
             if self.repeat_word(vaddr, rt << Self::lane_shift(vaddr, 1)) {
                 return true;
             }
         } else if (ctx.cop0_config.raw() & 0b111) == 2 {
             return false;
         }
-        pre_store_guest_write(self.mem, pa, 1);
+        pre_store_guest_write_with(execution, self.mem, pa, 1);
         self.mem[p] = val;
         watch_guest_store(self.mem, pa, 1, u64::from(val), "store_b");
-        Self::finish_direct_kseg_store(
+        Self::finish_direct_kseg_store_with(
+            execution,
             ctx,
             vaddr,
             pa,

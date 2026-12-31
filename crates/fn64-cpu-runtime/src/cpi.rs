@@ -475,37 +475,41 @@ fn fetch_row(tags: &[Cell<u32>; ICACHE_LINES], va: u32, lines: &[ICacheLine]) ->
 /// Combined I-cache fetch and CPU stall charge for one completed block-clock
 /// dynamic block, sharing one `EXECUTION` TLS access.
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
-#[inline]
-pub(crate) fn charge_direct_block_exit(
+#[inline(always)]
+pub(crate) fn charge_direct_block_exit_with(
+    execution: &crate::runtime::ExecutionState,
     va: u32,
     lines: &[ICacheLine],
     spanned: &[u8],
     words: NonZeroU32,
     static_stall: u32,
 ) {
-    crate::runtime::with_execution(|execution| {
-        let fetch_stall = if fetch_is_uncached(va) {
-            words.get() * UNCACHED_FETCH_EXTRA_CYCLES
-        } else {
-            let clock = &execution.clock;
-            let ahead = clock.ahead.take();
-            if ahead.words == 0 {
-                fetch_row(&clock.icache, va, spanned_lines(lines, spanned, words))
+    let fetch_stall = if fetch_is_uncached(va) {
+        words.get() * UNCACHED_FETCH_EXTRA_CYCLES
+    } else {
+        let clock = &execution.clock;
+        let ahead = clock.ahead.take();
+        if ahead.words == 0 {
+            let row = spanned_lines(lines, spanned, words);
+            if row.len() == 1 {
+                fetch_line(&clock.icache, va, row[0])
             } else {
-                assert_eq!(ahead.words, words.get(), "CACHE ends a dynamic block");
-                ahead.stall
+                fetch_row(&clock.icache, va, row)
             }
-        };
-        let owed = static_stall + fetch_stall;
-        if owed != 0 {
-            execution
-                .stall_cycles
-                .set(execution.stall_cycles.get().saturating_add(owed));
-            execution
-                .cpu_stall_cycles
-                .set(execution.cpu_stall_cycles.get().saturating_add(owed));
+        } else {
+            assert_eq!(ahead.words, words.get(), "CACHE ends a dynamic block");
+            ahead.stall
         }
-    });
+    };
+    let owed = static_stall + fetch_stall;
+    if owed != 0 {
+        execution
+            .stall_cycles
+            .set(execution.stall_cycles.get().saturating_add(owed));
+        execution
+            .cpu_stall_cycles
+            .set(execution.cpu_stall_cycles.get().saturating_add(owed));
+    }
 }
 
 /// The fetch cost at its exit of the words that `turn` ran.

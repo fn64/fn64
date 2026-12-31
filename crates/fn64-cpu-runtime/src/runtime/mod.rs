@@ -725,20 +725,81 @@ pub struct RecompContext {
     /// Bounded diagnostic history. It never participates in guest execution,
     /// pack identity, or generation selection.
     ///
-    /// `VecDeque`, not `Vec`: this is pushed on every indirect branch/call
-    /// the recompiled code executes, and a `Vec` here meant dropping the
-    /// oldest entry via `remove(0)` -- an O(n) shift of the remaining
-    /// (up to `INDIRECT_TRANSFER_HISTORY_LIMIT`-1) ~300-byte entries on
-    /// every push once the history fills, which it does almost immediately.
-    /// `push_back`/`pop_front` are O(1). `make_contiguous()` is called right
-    /// after each push so the existing `&[T]` accessor keeps working with no
-    /// change to its callers.
-    indirect_transfers: std::collections::VecDeque<IndirectTransferObservation>,
+    /// Fixed-cap power-of-two ring buffer overwriting the oldest slot in place
+    /// on every indirect branch/call once full (O(1), zero shifts). The rare
+    /// diagnostic slice accessor rotates at most once when inspected.
+    indirect_transfers: IndirectTransferRing,
     /// Run identity prevents an earlier measurement leaking into a later one.
     pub(crate) provenance: crate::run_evidence::Provenance,
     /// Transient return value of the whole-function ABI, propagated through
     /// generated callers until the host takes the exception vector.
     function_exception: Option<crate::GuestPc>,
+}
+
+/// Fixed-capacity ring buffer for [`IndirectTransferObservation`].
+///
+/// Avoids `VecDeque::rotate_left(1)` (which shifts `len - 1` entries when
+/// `len < capacity`) by overwriting the oldest slot at `head` in place once
+/// `entries.len() == RecompContext::INDIRECT_TRANSFER_HISTORY_LIMIT`.
+#[derive(Clone, Debug, Default)]
+pub(super) struct IndirectTransferRing {
+    entries: Vec<IndirectTransferObservation>,
+    head: usize,
+}
+
+struct IndirectTransferIter<'a> {
+    first: std::slice::Iter<'a, IndirectTransferObservation>,
+    second: std::slice::Iter<'a, IndirectTransferObservation>,
+}
+
+impl<'a> Iterator for IndirectTransferIter<'a> {
+    type Item = &'a IndirectTransferObservation;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.first.next().or_else(|| self.second.next())
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.first.len() + self.second.len();
+        (len, Some(len))
+    }
+}
+
+impl DoubleEndedIterator for IndirectTransferIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.second.next_back().or_else(|| self.first.next_back())
+    }
+}
+
+impl ExactSizeIterator for IndirectTransferIter<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.first.len() + self.second.len()
+    }
+}
+
+impl IndirectTransferRing {
+    const LIMIT: usize = RecompContext::INDIRECT_TRANSFER_HISTORY_LIMIT;
+
+    #[inline]
+    fn iter(&self) -> IndirectTransferIter<'_> {
+        let (older, newer) = self.entries.split_at(self.head);
+        IndirectTransferIter {
+            first: newer.iter(),
+            second: older.iter(),
+        }
+    }
+
+    fn make_contiguous(&mut self) -> &[IndirectTransferObservation] {
+        if self.head != 0 {
+            self.entries.rotate_left(self.head);
+            self.head = 0;
+        }
+        &self.entries
+    }
 }
 
 /// How many values Random takes. It counts down from 31 to Wired, and passes
@@ -1251,31 +1312,41 @@ impl RecompContext {
             } else {
                 crate::run_evidence::issued(target_pc)
             };
-        let gprs = self.gprs();
-        let observation = IndirectTransferObservation {
-            source_bank,
-            source_pc,
-            source_register,
-            target_pc,
-            link_pc,
-            gprs,
-            hi: self.hi,
-            lo: self.lo,
-            cop0_status: self.cop0_status,
-            cop0_cause: self.cop0_cause,
-            cop0_epc: self.cop0_epc as u32,
-        };
-        if self.indirect_transfers.len() < Self::INDIRECT_TRANSFER_HISTORY_LIMIT {
-            self.indirect_transfers.push_back(observation);
+        if self.indirect_transfers.entries.len() < IndirectTransferRing::LIMIT {
+            if self.indirect_transfers.entries.is_empty() {
+                self.indirect_transfers
+                    .entries
+                    .reserve_exact(IndirectTransferRing::LIMIT);
+            }
+            self.indirect_transfers.entries.push(IndirectTransferObservation {
+                source_bank,
+                source_pc,
+                source_register,
+                target_pc,
+                link_pc,
+                gprs: self.r,
+                hi: self.hi,
+                lo: self.lo,
+                cop0_status: self.cop0_status,
+                cop0_cause: self.cop0_cause,
+                cop0_epc: self.cop0_epc as u32,
+            });
             return;
         }
-        // Rotating a full ring only moves its head, so the oldest entry is
-        // overwritten where it lies.
-        self.indirect_transfers.rotate_left(1);
-        *self
-            .indirect_transfers
-            .back_mut()
-            .expect("a full history is nonempty") = observation;
+        let head = self.indirect_transfers.head;
+        let slot = &mut self.indirect_transfers.entries[head];
+        slot.source_bank = source_bank;
+        slot.source_pc = source_pc;
+        slot.source_register = source_register;
+        slot.target_pc = target_pc;
+        slot.link_pc = link_pc;
+        slot.gprs = self.r;
+        slot.hi = self.hi;
+        slot.lo = self.lo;
+        slot.cop0_status = self.cop0_status;
+        slot.cop0_cause = self.cop0_cause;
+        slot.cop0_epc = self.cop0_epc as u32;
+        self.indirect_transfers.head = (head + 1) & (IndirectTransferRing::LIMIT - 1);
     }
 
     /// [`Self::indirect_transfer_observations`] for a reader that must leave
@@ -1288,11 +1359,10 @@ impl RecompContext {
 
     /// Exact retained order, oldest to newest.
     ///
-    /// `&mut self`: a ring-buffered `VecDeque` is not contiguous once it has
-    /// wrapped, so producing a real `&[T]` needs `make_contiguous()`. That
-    /// cost lands here, on this rare diagnostic read, rather than on every
-    /// push in [`Self::record_indirect_transfer`] -- the hot path this type
-    /// changed from `Vec` to avoid paying an O(n) shift on.
+    /// `&mut self`: the ring buffer is not contiguous once it has wrapped, so
+    /// producing a real `&[T]` rotates it in place here on this rare
+    /// diagnostic read rather than on every push in
+    /// [`Self::record_indirect_transfer`].
     pub fn indirect_transfer_observations(&mut self) -> &[IndirectTransferObservation] {
         self.indirect_transfers.make_contiguous()
     }

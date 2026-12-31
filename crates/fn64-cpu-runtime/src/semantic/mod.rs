@@ -994,6 +994,7 @@ fn is_plain_pair(
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 #[inline]
 fn direct_word(
+    execution: &crate::runtime::ExecutionState,
     instr: Instruction,
     ctx: &mut RecompContext,
     mem: &mut Rdram<'_>,
@@ -1013,7 +1014,7 @@ fn direct_word(
             {
                 return false;
             }
-            let Some(word) = mem.direct_kseg_load_w(ctx, va, pa, elapsed) else {
+            let Some(word) = mem.direct_kseg_load_w_with(execution, ctx, va, pa, elapsed) else {
                 return false;
             };
             crate::fetch::histogram(|h| h.loads[2] += 1);
@@ -1029,7 +1030,7 @@ fn direct_word(
             {
                 return false;
             }
-            let Some(word) = mem.direct_kseg_load_w(ctx, va, pa, elapsed) else {
+            let Some(word) = mem.direct_kseg_load_w_with(execution, ctx, va, pa, elapsed) else {
                 return false;
             };
             crate::fetch::histogram(|h| h.loads[2] += 1);
@@ -1045,7 +1046,7 @@ fn direct_word(
             {
                 return false;
             }
-            let Some(dword) = mem.direct_kseg_load_d(ctx, va, pa, elapsed) else {
+            let Some(dword) = mem.direct_kseg_load_d_with(execution, ctx, va, pa, elapsed) else {
                 return false;
             };
             crate::fetch::histogram(|h| h.loads[3] += 1);
@@ -1060,7 +1061,7 @@ fn direct_word(
             {
                 return false;
             }
-            let Some(byte) = mem.direct_kseg_load_b(ctx, va, pa, elapsed) else {
+            let Some(byte) = mem.direct_kseg_load_b_with(execution, ctx, va, pa, elapsed) else {
                 return false;
             };
             crate::fetch::histogram(|h| h.loads[0] += 1);
@@ -1075,7 +1076,7 @@ fn direct_word(
             {
                 return false;
             }
-            let Some(byte) = mem.direct_kseg_load_b(ctx, va, pa, elapsed) else {
+            let Some(byte) = mem.direct_kseg_load_b_with(execution, ctx, va, pa, elapsed) else {
                 return false;
             };
             crate::fetch::histogram(|h| h.loads[0] += 1);
@@ -1091,7 +1092,7 @@ fn direct_word(
             {
                 return false;
             }
-            let Some(half) = mem.direct_kseg_load_h(ctx, va, pa, elapsed) else {
+            let Some(half) = mem.direct_kseg_load_h_with(execution, ctx, va, pa, elapsed) else {
                 return false;
             };
             crate::fetch::histogram(|h| h.loads[1] += 1);
@@ -1107,7 +1108,7 @@ fn direct_word(
             {
                 return false;
             }
-            let Some(half) = mem.direct_kseg_load_h(ctx, va, pa, elapsed) else {
+            let Some(half) = mem.direct_kseg_load_h_with(execution, ctx, va, pa, elapsed) else {
                 return false;
             };
             crate::fetch::histogram(|h| h.loads[1] += 1);
@@ -1126,7 +1127,7 @@ fn direct_word(
             {
                 return false;
             }
-            let Some(word) = mem.direct_kseg_load_w(ctx, va, pa, elapsed) else {
+            let Some(word) = mem.direct_kseg_load_w_with(execution, ctx, va, pa, elapsed) else {
                 return false;
             };
             crate::fetch::histogram(|h| h.loads[2] += 1);
@@ -1145,7 +1146,7 @@ fn direct_word(
             {
                 return false;
             }
-            let Some(dword) = mem.direct_kseg_load_d(ctx, va, pa, elapsed) else {
+            let Some(dword) = mem.direct_kseg_load_d_with(execution, ctx, va, pa, elapsed) else {
                 return false;
             };
             crate::fetch::histogram(|h| h.loads[3] += 1);
@@ -1161,7 +1162,7 @@ fn direct_word(
             {
                 return false;
             }
-            if !mem.direct_kseg_store_w(ctx, va, pa, ctx.r_u32(rt), elapsed) {
+            if !mem.direct_kseg_store_w_with(execution, ctx, va, pa, ctx.r_u32(rt), elapsed) {
                 return false;
             }
             crate::fetch::histogram(|h| h.stores[2] += 1);
@@ -1176,7 +1177,7 @@ fn direct_word(
             {
                 return false;
             }
-            if !mem.direct_kseg_store_d(ctx, va, pa, ctx.r(rt), elapsed) {
+            if !mem.direct_kseg_store_d_with(execution, ctx, va, pa, ctx.r(rt), elapsed) {
                 return false;
             }
             crate::fetch::histogram(|h| h.stores[3] += 1);
@@ -1190,7 +1191,7 @@ fn direct_word(
             {
                 return false;
             }
-            if !mem.direct_kseg_store_b(ctx, va, pa, ctx.r_u32(rt), elapsed) {
+            if !mem.direct_kseg_store_b_with(execution, ctx, va, pa, ctx.r_u32(rt), elapsed) {
                 return false;
             }
             crate::fetch::histogram(|h| h.stores[0] += 1);
@@ -1205,7 +1206,7 @@ fn direct_word(
             {
                 return false;
             }
-            if !mem.direct_kseg_store_h(ctx, va, pa, ctx.r_u32(rt), elapsed) {
+            if !mem.direct_kseg_store_h_with(execution, ctx, va, pa, ctx.r_u32(rt), elapsed) {
                 return false;
             }
             crate::fetch::histogram(|h| h.stores[1] += 1);
@@ -1223,7 +1224,7 @@ fn direct_word(
             {
                 return false;
             }
-            if !mem.direct_kseg_store_w(ctx, va, pa, ctx.f_bits(ft), elapsed) {
+            if !mem.direct_kseg_store_w_with(execution, ctx, va, pa, ctx.f_bits(ft), elapsed) {
                 return false;
             }
             crate::fetch::histogram(|h| h.stores[2] += 1);
@@ -1241,10 +1242,99 @@ fn direct_word(
             {
                 return false;
             }
-            if !mem.direct_kseg_store_d(ctx, va, pa, ctx.d_transfer_bits(ft), elapsed) {
+            if !mem.direct_kseg_store_d_with(
+                execution,
+                ctx,
+                va,
+                pa,
+                ctx.d_transfer_bits(ft),
+                elapsed,
+            ) {
                 return false;
             }
             crate::fetch::histogram(|h| h.stores[3] += 1);
+            true
+        }
+        Instruction::Mfc0 { rt, cop0d } => {
+            execution.set_retired_in_turn(elapsed);
+            ctx.set_r32(rt, read_cop0(ctx, cop0d, elapsed) as i32);
+            true
+        }
+        Instruction::Mtc0 { rt, cop0d } => {
+            execution.set_retired_in_turn(elapsed);
+            ctx.write_cop0_64_interior(cop0d, ctx.r(rt), elapsed);
+            true
+        }
+        // 64-bit non-trapping ALU/shift/mult/div: safe only in kernel mode
+        // (guaranteed by `in_kernel_mode()` above, which implies
+        // `!ctx.reserves_64_bit_operations()`). User/supervisor modes fall
+        // through to `Interp::straight` for `ReservedInstruction` checks.
+        Instruction::Daddiu { rt, rs, imm } => {
+            ctx.set_r(rt, ctx.r_u64(rs).wrapping_add(imm as i64 as u64));
+            true
+        }
+        Instruction::Daddu { rd, rs, rt } => {
+            ctx.set_r(rd, ctx.r_u64(rs).wrapping_add(ctx.r_u64(rt)));
+            true
+        }
+        Instruction::Dsubu { rd, rs, rt } => {
+            ctx.set_r(rd, ctx.r_u64(rs).wrapping_sub(ctx.r_u64(rt)));
+            true
+        }
+        Instruction::Dsll { rd, rt, sa } => {
+            ctx.set_r(rd, ctx.r_u64(rt) << sa);
+            true
+        }
+        Instruction::Dsrl { rd, rt, sa } => {
+            ctx.set_r(rd, ctx.r_u64(rt) >> sa);
+            true
+        }
+        Instruction::Dsra { rd, rt, sa } => {
+            ctx.set_r(rd, (ctx.r_s64(rt) >> sa) as u64);
+            true
+        }
+        Instruction::Dsll32 { rd, rt, sa } => {
+            ctx.set_r(rd, ctx.r_u64(rt) << (sa as u32 + 32));
+            true
+        }
+        Instruction::Dsrl32 { rd, rt, sa } => {
+            ctx.set_r(rd, ctx.r_u64(rt) >> (sa as u32 + 32));
+            true
+        }
+        Instruction::Dsra32 { rd, rt, sa } => {
+            ctx.set_r(rd, (ctx.r_s64(rt) >> (sa as u32 + 32)) as u64);
+            true
+        }
+        Instruction::Dsllv { rd, rt, rs } => {
+            ctx.set_r(rd, ctx.r_u64(rt) << (ctx.r_u64(rs) & 63));
+            true
+        }
+        Instruction::Dsrlv { rd, rt, rs } => {
+            ctx.set_r(rd, ctx.r_u64(rt) >> (ctx.r_u64(rs) & 63));
+            true
+        }
+        Instruction::Dsrav { rd, rt, rs } => {
+            ctx.set_r(rd, (ctx.r_s64(rt) >> (ctx.r_u64(rs) & 63)) as u64);
+            true
+        }
+        Instruction::Dmult { rs, rt } => {
+            let p = (ctx.r_s64(rs) as i128) * (ctx.r_s64(rt) as i128);
+            ctx.lo = p as u64;
+            ctx.hi = (p >> 64) as u64;
+            true
+        }
+        Instruction::Dmultu { rs, rt } => {
+            let p = (ctx.r_u64(rs) as u128) * (ctx.r_u64(rt) as u128);
+            ctx.lo = p as u64;
+            ctx.hi = (p >> 64) as u64;
+            true
+        }
+        Instruction::Ddiv { rs, rt } => {
+            ctx.div_s64(ctx.r_s64(rs), ctx.r_s64(rt));
+            true
+        }
+        Instruction::Ddivu { rs, rt } => {
+            ctx.div_u64(ctx.r_u64(rs), ctx.r_u64(rt));
             true
         }
         _ => false,
@@ -1254,6 +1344,7 @@ fn direct_word(
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 #[inline(always)]
 fn exec_fast_delay(
+    execution: &crate::runtime::ExecutionState,
     delay: &crate::dynamic_store::DecodedDynamicInstr,
     injected_port: bool,
     ctx: &mut RecompContext,
@@ -1261,13 +1352,100 @@ fn exec_fast_delay(
     slot_offset: u32,
 ) -> bool {
     if delay.register_only {
-        crate::runtime::set_mmio_turn_retired(slot_offset);
+        execution.set_retired_in_turn(slot_offset);
         exec_register_only(delay.instr, ctx);
         true
     } else if !injected_port {
-        direct_word(delay.instr, ctx, mem, slot_offset)
+        direct_word(execution, delay.instr, ctx, mem, slot_offset)
     } else {
         false
+    }
+}
+
+/// Compact 16-byte register-passed outcome of one pre-decoded dynamic basic
+/// block. Avoids constructing and unpacking a 112-byte `Result<BlockRun,
+/// UnsupportedOp>` on the stack for the common `ResolveTransfer` /
+/// `ResolveCall` exits.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+pub(crate) enum DirectChainStep {
+    ResolveTransfer {
+        target_pc: u32,
+        retired: u32,
+    },
+    ResolveCall {
+        target_pc: u32,
+        fallthrough: u32,
+        retired: u32,
+    },
+    Other(Box<BlockRun>),
+    Unsupported(Box<UnsupportedOp>),
+}
+
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+const _: () = assert!(core::mem::size_of::<DirectChainStep>() <= 16);
+
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+impl DirectChainStep {
+    #[cold]
+    #[inline(never)]
+    fn box_other(run: BlockRun) -> Self {
+        Self::Other(Box::new(run))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn box_unsupported(op: UnsupportedOp) -> Self {
+        Self::Unsupported(Box::new(op))
+    }
+
+    #[inline(always)]
+    fn from_block_run(bank: BankId, run: BlockRun) -> Self {
+        match run.exit {
+            BlockExit::ResolveTransfer {
+                source_bank,
+                target_pc,
+            } if source_bank == bank => Self::ResolveTransfer {
+                target_pc: target_pc.get(),
+                retired: run.instructions,
+            },
+            BlockExit::ResolveCall {
+                source_bank,
+                target_pc,
+                resume,
+            } if source_bank == bank && resume.bank == bank => Self::ResolveCall {
+                target_pc: target_pc.get(),
+                fallthrough: resume.pc.get(),
+                retired: run.instructions,
+            },
+            _ => Self::box_other(run),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_result(self, bank: BankId) -> Result<BlockRun, UnsupportedOp> {
+        match self {
+            Self::ResolveTransfer { target_pc, retired } => Ok(BlockRun::new(
+                BlockExit::ResolveTransfer {
+                    source_bank: bank,
+                    target_pc: GuestPc::new(target_pc),
+                },
+                retired,
+            )),
+            Self::ResolveCall {
+                target_pc,
+                fallthrough,
+                retired,
+            } => Ok(BlockRun::new(
+                BlockExit::ResolveCall {
+                    source_bank: bank,
+                    target_pc: GuestPc::new(target_pc),
+                    resume: ExecutionKey::new(bank, GuestPc::new(fallthrough)),
+                },
+                retired,
+            )),
+            Self::Other(run) => Ok(*run),
+            Self::Unsupported(op) => Err(*op),
+        }
     }
 }
 
@@ -1276,8 +1454,7 @@ fn exec_fast_delay(
 /// storage, with zero heap allocation and full SMC/budget/fault parity with
 /// single-unit stepping.
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
-// Keep the two clock variants out of each monomorphized catalog dispatcher.
-#[inline(never)]
+#[inline]
 pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
     block: &crate::dynamic_store::DynamicBasicBlockRef<'_>,
     entry: GuestPc,
@@ -1287,12 +1464,34 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
     mem: &mut Rdram<'_>,
     port: &mut MemoryPort<'_>,
 ) -> Result<BlockRun, UnsupportedOp> {
+    let exec_ref = block.as_exec_ref();
+    crate::runtime::with_execution(|execution| {
+        run_predecoded_basic_block_with_execution::<ISSUE>(
+            execution, &exec_ref, entry, prefix, budget, ctx, mem, port,
+        )
+    })
+    .into_result(block.bank)
+}
+
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_predecoded_basic_block_with_execution<const ISSUE: bool>(
+    execution: &crate::runtime::ExecutionState,
+    block: &crate::dynamic_store::DynamicExecBlockRef<'_>,
+    entry: GuestPc,
+    prefix: &mut IssuePrefix<'_>,
+    budget: InstructionBudget,
+    ctx: &mut RecompContext,
+    mem: &mut Rdram<'_>,
+    port: &mut MemoryPort<'_>,
+) -> DirectChainStep {
     let bank = block.bank;
     let instrs = block.instrs;
     let terminator = block.terminator;
     let mut timing = ISSUE.then_some(prefix);
     if !entry.is_instruction_aligned() {
-        return Ok(BlockRun::new(
+        return DirectChainStep::box_other(BlockRun::new(
             BlockExit::Fault(CpuFault {
                 at: ExecutionKey::new(bank, entry),
                 kind: CpuFaultKind::UnalignedPc,
@@ -1338,18 +1537,27 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
     let mut retired: u32 = 0;
     let span = timing.as_deref().is_some_and(|clock| clock.span);
     let stop_before = |pc, retired| {
-        Ok(BlockRun::new(
+        DirectChainStep::box_other(BlockRun::new(
             BlockExit::Checkpoint(interp.key(pc)),
             retired,
         ))
     };
 
+    let mut pending_random: u32 = 0;
     for i in 0..straight_count {
         if retired >= budget.get() {
+            if pending_random != 0 {
+                ctx.advance_cop0_random(pending_random);
+                execution.set_retired_in_turn(retired);
+            }
             return stop_before(pc, retired);
         }
         let item = &instrs[i];
         if span && !is_plain(item, ctx, mem) {
+            if pending_random != 0 {
+                ctx.advance_cop0_random(pending_random);
+                execution.set_retired_in_turn(retired);
+            }
             return stop_before(pc, retired);
         }
         if let Some(clock) = timing.as_deref_mut() {
@@ -1357,27 +1565,45 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
         }
         if item.register_only {
             exec_register_only(item.instr, ctx);
-            ctx.advance_cop0_random(1);
             retired += 1;
             pc = pc.wrapping_add(4);
+            if !ISSUE && !execution.post_instruction_boundaries_pending() {
+                pending_random += 1;
+                continue;
+            }
+            ctx.advance_cop0_random(pending_random + 1);
+            pending_random = 0;
             // A request that predates the block is still owed here.
-            if crate::runtime::retire_straight_instruction(retired) {
+            if execution.retire_straight_instruction(retired) {
                 continue;
             }
             // This instruction stores nothing: a held store is an older one.
-            if let Some(run) = serve_block_boundary(&interp, pc, retired, i + 1 < instrs.len(), || {
-                crate::StoreSite::Unattributed
-            }) {
-                return Ok(run);
+            if let Some(run) = serve_block_boundary_with(
+                execution,
+                &interp,
+                pc,
+                retired,
+                i + 1 < instrs.len(),
+                || crate::StoreSite::Unattributed,
+            ) {
+                return DirectChainStep::box_other(run);
             }
             continue;
         }
-        let writes = crate::runtime::GuestWriteMark::now();
+        if pending_random != 0 {
+            ctx.advance_cop0_random(pending_random);
+            pending_random = 0;
+            execution.set_retired_in_turn(retired);
+        }
+        let writes = crate::runtime::GuestWriteMark::capture_with(execution);
         let before = span.then(|| ctx.before_attempt(0));
         let elapsed = timing
             .as_deref()
             .map_or(retired, |clock| offset(clock, retired, i));
-        let step = if !ISSUE && !port.injected && direct_word(item.instr, ctx, mem, elapsed) {
+        let step = if !ISSUE
+            && !port.injected
+            && direct_word(execution, item.instr, ctx, mem, elapsed)
+        {
             ctx.advance_cop0_random(1);
             Ok(Step::Fallthrough {
                 next: pc.wrapping_add(4),
@@ -1401,29 +1627,31 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
             }) => {
                 retired = retired.saturating_add(step_retired);
                 pc = next;
-                if let Some(run) =
-                    serve_block_boundary(&interp, pc, retired, i + 1 < instrs.len(), || {
-                        crate::execution::retired_before(GuestPc::new(pc))
-                    })
-                {
-                    return Ok(run);
+                if let Some(run) = serve_block_boundary_with(
+                    execution,
+                    &interp,
+                    pc,
+                    retired,
+                    i + 1 < instrs.len(),
+                    || crate::execution::retired_before(GuestPc::new(pc)),
+                ) {
+                    return DirectChainStep::box_other(run);
                 }
                 // SMC guard: a device callback can also replace code during a load.
                 // Revalidate the ENTIRE remaining suffix of this block (including
                 // PC+8 and any trailing delay slot) against live RDRAM before
                 // continuing.
-                if i + 1 < instrs.len() && crate::runtime::GuestWriteMark::now() != writes {
+                if i + 1 < instrs.len()
+                    && crate::runtime::GuestWriteMark::capture_with(execution) != writes
+                {
                     let suffix_intact = instrs[i + 1..]
                         .iter()
                         .all(|rem| mem.try_load_physical_w(rem.pa.get()) == Some(rem.word));
                     if !suffix_intact {
-                        return Ok(BlockRun::new(
-                            BlockExit::ResolveTransfer {
-                                source_bank: bank,
-                                target_pc: GuestPc::new(pc),
-                            },
+                        return DirectChainStep::ResolveTransfer {
+                            target_pc: pc,
                             retired,
-                        ));
+                        };
                     }
                 }
             }
@@ -1431,10 +1659,13 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
                 exit,
                 retired: step_retired,
             }) => {
-                return Ok(BlockRun::new(
-                    crate::execution::finalize_executable_write_exit(bank, exit),
-                    retired.saturating_add(step_retired),
-                ));
+                return DirectChainStep::from_block_run(
+                    bank,
+                    BlockRun::new(
+                        crate::execution::finalize_executable_write_exit(bank, exit),
+                        retired.saturating_add(step_retired),
+                    ),
+                );
             }
             Err(_) if span => {
                 if let (Some(clock), Some(before)) = (timing, before) {
@@ -1448,7 +1679,7 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
                     clock.extra = fetch.rollback();
                 }
                 report_memory_fault(ctx, fault, item.instr, None);
-                return Ok(BlockRun::new(
+                return DirectChainStep::box_other(BlockRun::new(
                     BlockExit::Fault(fault),
                     retired.saturating_add(attempted),
                 ));
@@ -1458,15 +1689,20 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
                     clock.extra = fetch.rollback();
                 }
                 return if retired > 0 {
-                    Ok(BlockRun::new(
+                    DirectChainStep::box_other(BlockRun::new(
                         BlockExit::Fault(op.into_cpu_fault()),
                         retired,
                     ))
                 } else {
-                    Err(op)
+                    DirectChainStep::box_unsupported(op)
                 };
             }
         }
+    }
+
+    if pending_random != 0 {
+        ctx.advance_cop0_random(pending_random);
+        execution.set_retired_in_turn(retired);
     }
 
     if terminator == crate::dynamic_store::BlockTerminatorKind::BranchWithDelaySlot {
@@ -1500,10 +1736,15 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
         // and targets BEFORE the slot mutates operands, keeping self-pause and
         // prohibited delay slots on the general path.
         if !ISSUE && !delay.instr.is_prohibited_in_delay_slot() {
+            #[derive(Clone, Copy)]
+            enum FastExit {
+                Transfer(u32),
+                Call { target: u32, fallthrough: u32 },
+            }
             const STATUS_CU1: u32 = 1 << 29;
             let fallthrough = delay_pc.wrapping_add(4);
             let injected = port.injected;
-            let fast_exit: Option<BlockExit> = match branch.instr {
+            let fast_exit: Option<FastExit> = match branch.instr {
                 Instruction::Beq { .. }
                 | Instruction::Bne { .. }
                 | Instruction::Blez { .. }
@@ -1518,14 +1759,8 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
                     } else {
                         fallthrough
                     };
-                    if exec_fast_delay(&delay, injected, ctx, mem, slot_offset) {
-                        Some(BlockExit::ResolveTransfer {
-                            source_bank: bank,
-                            target_pc: GuestPc::new(target),
-                        })
-                    } else {
-                        None
-                    }
+                    exec_fast_delay(execution, &delay, injected, ctx, mem, slot_offset)
+                        .then_some(FastExit::Transfer(target))
                 }
                 Instruction::Beql { .. }
                 | Instruction::Bnel { .. }
@@ -1537,20 +1772,11 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
                 {
                     let taken = branch_condition(&branch.instr, ctx).expect("likely condition");
                     if !taken {
-                        Some(BlockExit::ResolveTransfer {
-                            source_bank: bank,
-                            target_pc: GuestPc::new(fallthrough),
-                        })
+                        Some(FastExit::Transfer(fallthrough))
                     } else {
                         let target = branch_target(&branch.instr, pc).expect("relative target");
-                        if exec_fast_delay(&delay, injected, ctx, mem, slot_offset) {
-                            Some(BlockExit::ResolveTransfer {
-                                source_bank: bank,
-                                target_pc: GuestPc::new(target),
-                            })
-                        } else {
-                            None
-                        }
+                        exec_fast_delay(execution, &delay, injected, ctx, mem, slot_offset)
+                            .then_some(FastExit::Transfer(target))
                     }
                 }
                 Instruction::Bc1t { .. } | Instruction::Bc1f { .. }
@@ -1563,14 +1789,8 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
                     } else {
                         fallthrough
                     };
-                    if exec_fast_delay(&delay, injected, ctx, mem, slot_offset) {
-                        Some(BlockExit::ResolveTransfer {
-                            source_bank: bank,
-                            target_pc: GuestPc::new(target),
-                        })
-                    } else {
-                        None
-                    }
+                    exec_fast_delay(execution, &delay, injected, ctx, mem, slot_offset)
+                        .then_some(FastExit::Transfer(target))
                 }
                 Instruction::Bc1tl { .. } | Instruction::Bc1fl { .. }
                     if ctx.cop0_status & STATUS_CU1 != 0
@@ -1578,44 +1798,28 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
                 {
                     let taken = branch_condition(&branch.instr, ctx).expect("fpu condition");
                     if !taken {
-                        Some(BlockExit::ResolveTransfer {
-                            source_bank: bank,
-                            target_pc: GuestPc::new(fallthrough),
-                        })
+                        Some(FastExit::Transfer(fallthrough))
                     } else {
                         let target = branch_target(&branch.instr, pc).expect("relative target");
-                        if exec_fast_delay(&delay, injected, ctx, mem, slot_offset) {
-                            Some(BlockExit::ResolveTransfer {
-                                source_bank: bank,
-                                target_pc: GuestPc::new(target),
-                            })
-                        } else {
-                            None
-                        }
+                        exec_fast_delay(execution, &delay, injected, ctx, mem, slot_offset)
+                            .then_some(FastExit::Transfer(target))
                     }
                 }
                 Instruction::J { target }
                     if !crate::idle_spin::is_self_pause(&branch.instr, pc) =>
                 {
                     let dest = (delay_pc & 0xF000_0000) | (target << 2);
-                    if exec_fast_delay(&delay, injected, ctx, mem, slot_offset) {
-                        Some(BlockExit::ResolveTransfer {
-                            source_bank: bank,
-                            target_pc: GuestPc::new(dest),
-                        })
-                    } else {
-                        None
-                    }
+                    exec_fast_delay(execution, &delay, injected, ctx, mem, slot_offset)
+                        .then_some(FastExit::Transfer(dest))
                 }
                 Instruction::Jal { target } => {
                     let dest = (delay_pc & 0xF000_0000) | (target << 2);
                     let old_ra = ctx.r(31);
                     ctx.set_r32(31, fallthrough as i32);
-                    if exec_fast_delay(&delay, injected, ctx, mem, slot_offset) {
-                        Some(BlockExit::ResolveCall {
-                            source_bank: bank,
-                            target_pc: GuestPc::new(dest),
-                            resume: ExecutionKey::new(bank, GuestPc::new(fallthrough)),
+                    if exec_fast_delay(execution, &delay, injected, ctx, mem, slot_offset) {
+                        Some(FastExit::Call {
+                            target: dest,
+                            fallthrough,
                         })
                     } else {
                         ctx.set_r(31, old_ra);
@@ -1627,13 +1831,10 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
                     if WidePc::new(ctx.r(rs)).is_none()
                         && (dest & 3) == 0
                         && !ctx.is_thread_return(dest)
-                        && exec_fast_delay(&delay, injected, ctx, mem, slot_offset)
+                        && exec_fast_delay(execution, &delay, injected, ctx, mem, slot_offset)
                     {
                         ctx.record_indirect_transfer(bank.get(), pc, rs, dest, None);
-                        Some(BlockExit::ResolveTransfer {
-                            source_bank: bank,
-                            target_pc: GuestPc::new(dest),
-                        })
+                        Some(FastExit::Transfer(dest))
                     } else {
                         None
                     }
@@ -1643,7 +1844,7 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
                     if WidePc::new(ctx.r(rs)).is_none() && (dest & 3) == 0 {
                         let old_rd = ctx.r(rd);
                         ctx.set_r32(rd, fallthrough as i32);
-                        if exec_fast_delay(&delay, injected, ctx, mem, slot_offset) {
+                        if exec_fast_delay(execution, &delay, injected, ctx, mem, slot_offset) {
                             ctx.record_indirect_transfer(
                                 bank.get(),
                                 pc,
@@ -1651,10 +1852,9 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
                                 dest,
                                 Some(fallthrough),
                             );
-                            Some(BlockExit::ResolveCall {
-                                source_bank: bank,
-                                target_pc: GuestPc::new(dest),
-                                resume: ExecutionKey::new(bank, GuestPc::new(fallthrough)),
+                            Some(FastExit::Call {
+                                target: dest,
+                                fallthrough,
                             })
                         } else {
                             ctx.set_r(rd, old_rd);
@@ -1668,12 +1868,48 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
             };
             if let Some(exit) = fast_exit {
                 ctx.advance_cop0_random(2);
-                return Ok(BlockRun::new(
-                    crate::execution::finalize_executable_write_exit_after(bank, exit, || {
-                        crate::StoreSite::Exact(GuestPc::new(delay_pc))
-                    }),
-                    retired + 2,
-                ));
+                let total_retired = retired + 2;
+                if !execution.block_exit_request_pending() {
+                    return match exit {
+                        FastExit::Transfer(target_pc) => DirectChainStep::ResolveTransfer {
+                            target_pc,
+                            retired: total_retired,
+                        },
+                        FastExit::Call {
+                            target,
+                            fallthrough,
+                        } => DirectChainStep::ResolveCall {
+                            target_pc: target,
+                            fallthrough,
+                            retired: total_retired,
+                        },
+                    };
+                }
+                let block_exit = match exit {
+                    FastExit::Transfer(target_pc) => BlockExit::ResolveTransfer {
+                        source_bank: bank,
+                        target_pc: GuestPc::new(target_pc),
+                    },
+                    FastExit::Call {
+                        target,
+                        fallthrough,
+                    } => BlockExit::ResolveCall {
+                        source_bank: bank,
+                        target_pc: GuestPc::new(target),
+                        resume: ExecutionKey::new(bank, GuestPc::new(fallthrough)),
+                    },
+                };
+                return DirectChainStep::from_block_run(
+                    bank,
+                    BlockRun::new(
+                        crate::execution::finalize_executable_write_exit_after(
+                            bank,
+                            block_exit,
+                            || crate::StoreSite::Exact(GuestPc::new(delay_pc)),
+                        ),
+                        total_retired,
+                    ),
+                );
             }
         }
         return match interp.control_transfer(
@@ -1698,14 +1934,17 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
                     }
                     crate::cpi::retire_transfer(if annulled { branch.word } else { delay.word });
                 }
-                Ok(BlockRun::new(
-                    crate::execution::finalize_executable_write_exit_after(
-                        bank,
-                        exit,
-                        || crate::StoreSite::Exact(GuestPc::new(delay_pc)),
+                DirectChainStep::from_block_run(
+                    bank,
+                    BlockRun::new(
+                        crate::execution::finalize_executable_write_exit_after(
+                            bank,
+                            exit,
+                            || crate::StoreSite::Exact(GuestPc::new(delay_pc)),
+                        ),
+                        retired.saturating_add(step_retired),
                     ),
-                    retired.saturating_add(step_retired),
-                ))
+                )
             }
             Ok(Step::Fallthrough { .. }) => {
                 unreachable!("a control transfer never falls through")
@@ -1722,7 +1961,7 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
                     clock.extra = fetch.rollback();
                 }
                 report_memory_fault(ctx, fault, delay.instr, Some(pc));
-                Ok(BlockRun::new(
+                DirectChainStep::box_other(BlockRun::new(
                     crate::execution::finalize_executable_write_exit(
                         bank,
                         BlockExit::Fault(fault),
@@ -1735,37 +1974,35 @@ pub(crate) fn run_predecoded_basic_block_with_memory_port<const ISSUE: bool>(
                     clock.extra = fetch.rollback();
                 }
                 if retired > 0 {
-                    Ok(BlockRun::new(
+                    DirectChainStep::box_other(BlockRun::new(
                         BlockExit::Fault(op.into_cpu_fault()),
                         retired,
                     ))
                 } else {
-                    Err(op)
+                    DirectChainStep::box_unsupported(op)
                 }
             }
         };
     }
 
-    Ok(BlockRun::new(
-        BlockExit::ResolveTransfer {
-            source_bank: bank,
-            target_pc: GuestPc::new(pc),
-        },
+    DirectChainStep::ResolveTransfer {
+        target_pc: pc,
         retired,
-    ))
+    }
 }
 
 /// Serve a boundary request after one straight instruction of a block retired,
 /// or `None` to run on to `pc`.
-#[inline]
-fn serve_block_boundary(
+#[inline(always)]
+fn serve_block_boundary_with(
+    execution: &crate::runtime::ExecutionState,
     interp: &Interp<'_>,
     pc: u32,
     retired: u32,
     more_in_block: bool,
     site: impl FnOnce() -> crate::StoreSite,
 ) -> Option<BlockRun> {
-    if !crate::runtime::post_instruction_boundaries_pending() {
+    if !execution.post_instruction_boundaries_pending() {
         return None;
     }
     serve_pending_block_boundary(interp, pc, retired, more_in_block, site())

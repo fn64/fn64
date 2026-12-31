@@ -738,6 +738,15 @@ pub(crate) fn track_rdp_renderer_mutation<R>(
     super::recompiled::track_rdp_renderer_mutation(rdram, operation)
 }
 
+#[cfg(feature = "recomp-rs")]
+pub(crate) fn track_rdp_renderer_mutation_ranges<R>(
+    rdram: &mut [u8],
+    ranges: impl IntoIterator<Item = (u32, u32)>,
+    operation: impl FnOnce(&mut [u8]) -> R,
+) -> R {
+    super::recompiled::track_rdp_renderer_mutation_ranges(rdram, ranges, operation)
+}
+
 /// Name the renderer as the writer of whatever watched bytes `commit` changes
 /// in `rdram`, for a copyback the mutation tracker does not cover.
 pub(crate) fn attribute_renderer_write<R>(
@@ -776,6 +785,15 @@ pub(crate) fn track_rsp_execution_or_hle_mutation<R>(
 #[cfg(not(feature = "recomp-rs"))]
 pub(crate) fn track_rdp_renderer_mutation<R>(
     rdram: &mut [u8],
+    operation: impl FnOnce(&mut [u8]) -> R,
+) -> R {
+    operation(rdram)
+}
+
+#[cfg(not(feature = "recomp-rs"))]
+pub(crate) fn track_rdp_renderer_mutation_ranges<R>(
+    rdram: &mut [u8],
+    _ranges: impl IntoIterator<Item = (u32, u32)>,
     operation: impl FnOnce(&mut [u8]) -> R,
 ) -> R {
     operation(rdram)
