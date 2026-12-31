@@ -2,10 +2,17 @@
   <!--
     App-icon treatment of the fn64 controller-port mark published at
     https://fn64.github.io/favicon.svg (retrieved 2026-08-23). The mark's
-    geometry is unchanged; only its scale and contrasting tile are new.
+    geometry is unchanged; scaled to 86% of the tile (+35% larger) on an
+    obsidian squircle with a subtle machined rim for Dock and Taskbar legibility.
   -->
-  <rect x="32" y="32" width="960" height="960" rx="220" fill="#0c0c0d"/>
-  <g transform="translate(192 192) scale(10)" fill="#f7f5ef">
+  <defs>
+    <linearGradient id="bgA" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#191a1f"/>
+      <stop offset="100%" stop-color="#0a0a0c"/>
+    </linearGradient>
+  </defs>
+  <rect x="32" y="32" width="960" height="960" rx="220" fill="url(#bgA)" stroke="#2c2f38" stroke-width="6"/>
+  <g transform="translate(80.00 80.00) scale(13.500)" fill="#f7f5ef">
     <path fill-rule="evenodd" d="M32 1.333a30.667 30.667 0 1 0 0 61.334a30.667 30.667 0 1 0 0-61.334Z M12.305 41.918A2.345 2.345 0 0 1 10.116 40.414A23.446 23.446 0 1 1 53.884 40.414A2.345 2.345 0 0 1 51.695 41.918Z"/>
     <circle cx="17.464" cy="32" r="5.627"/>
     <circle cx="32" cy="32" r="5.627"/>

@@ -161,11 +161,14 @@ mod tests {
     fn classic_port_stamp_uses_only_the_bezel_and_pins_as_ink() {
         let pixels = ICON_RGBA.chunks_exact(4);
         let count = pixels.len();
-        let ink = pixels.filter(|pixel| pixel[0] > 12).count();
-        assert_eq!((ink * 1000 + count / 2) / count, 196);
-        let is_ink = |x: usize| ICON_RGBA[(128 * 256 + x) * 4] > 12;
-        assert!([92, 128, 164].into_iter().all(is_ink));
-        assert!([30, 110, 146, 226].into_iter().all(|x| !is_ink(x)));
+        // Threshold cleanly separates warm-white port mark (#f7f5ef) from the
+        // obsidian squircle gradient (#191a1f..#0a0a0c) and machined rim (#2c2f38).
+        let ink = pixels.filter(|pixel| pixel[0] > 128).count();
+        assert_eq!((ink * 1000 + count / 2) / count, 338);
+        assert_eq!(&ICON_RGBA[..4], &[0, 0, 0, 0]);
+        let is_ink = |x: usize| ICON_RGBA[(128 * 256 + x) * 4] > 128;
+        assert!([36, 79, 128, 177, 219].into_iter().all(is_ink));
+        assert!([16, 54, 103, 152, 201, 239].into_iter().all(|x| !is_ink(x)));
     }
 
     #[test]
