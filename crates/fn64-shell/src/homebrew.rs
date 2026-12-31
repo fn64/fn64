@@ -18,7 +18,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use fn64_net::{
     https_get_stream_with_policy, https_get_with_policy, validate_url_with_policy, HttpGetError,
@@ -36,6 +36,9 @@ pub const MAX_CATALOG_ENTRIES: usize = 32;
 pub const CATALOG_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(90);
 pub const COVER_TIMEOUT: Duration = Duration::from_secs(10);
+const DOWNLOAD_MAX_ATTEMPTS: usize = 2;
+const DOWNLOAD_RETRY_BACKOFF: Duration = Duration::from_millis(300);
+const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
 pub const STAGING_PREFIX: &str = ".fn64-homebrew-tmp-";
 pub const COVER_STAGING_PREFIX: &str = ".fn64-homebrew-cover-tmp-";
 pub const COVER_STAGING_STALE_AGE: Duration = Duration::from_secs(600);
@@ -695,13 +698,60 @@ where
     result
 }
 
+fn is_transient_download_error(err: &HttpGetError) -> bool {
+    matches!(
+        err,
+        HttpGetError::Io(_) | HttpGetError::Timeout | HttpGetError::Status(500..=599)
+    )
+}
+
+fn sleep_cancelable(duration: Duration, cancel: &AtomicBool) -> bool {
+    let deadline = Instant::now() + duration;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
+    !cancel.load(Ordering::Relaxed)
+}
+
 fn install_entry_inner<P, V>(
     entry: &HomebrewEntry,
     roms_dir: &Path,
     download_policy: HttpPolicy<'_>,
     cancel: Arc<AtomicBool>,
     on_progress: P,
+    on_verifying: V,
+) -> Result<InstalledHomebrew, HomebrewError>
+where
+    P: FnMut(u64, u64) + Send + 'static,
+    V: FnMut(),
+{
+    install_entry_inner_with_timeouts(
+        entry,
+        roms_dir,
+        download_policy,
+        cancel,
+        on_progress,
+        on_verifying,
+        DOWNLOAD_TIMEOUT,
+        DOWNLOAD_TOTAL_TIMEOUT,
+        DOWNLOAD_RETRY_BACKOFF,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_entry_inner_with_timeouts<P, V>(
+    entry: &HomebrewEntry,
+    roms_dir: &Path,
+    download_policy: HttpPolicy<'_>,
+    cancel: Arc<AtomicBool>,
+    on_progress: P,
     mut on_verifying: V,
+    attempt_timeout: Duration,
+    total_timeout: Duration,
+    retry_backoff: Duration,
 ) -> Result<InstalledHomebrew, HomebrewError>
 where
     P: FnMut(u64, u64) + Send + 'static,
@@ -733,54 +783,107 @@ where
     fs::create_dir_all(roms_dir)?;
     sweep_stale_staging_files(roms_dir);
 
-    let sink = Arc::new(Mutex::new(StreamSink::new(
-        roms_dir.to_path_buf(),
-        entry.bytes,
-        on_progress,
-    )));
-    let sink_writer = Arc::clone(&sink);
+    let host = crate::runtime_log::sanitize_relay_host(&entry.url);
     let max_bytes = (entry.bytes as usize).min(MAX_DOWNLOAD_BYTES);
-
-    let stream_res = https_get_stream_with_policy(
-        &entry.url,
-        max_bytes,
-        DOWNLOAD_TIMEOUT,
-        download_policy,
-        Arc::clone(&cancel),
-        move |chunk, content_len| {
-            let mut guard = sink_writer.lock().unwrap_or_else(|e| e.into_inner());
-            guard.write_chunk(chunk, content_len)
-        },
-    );
-
-    if let Err(err) = stream_res {
-        // Close the race where the HTTP worker thread returns `Finished(Err)`
-        // before unwinding `on_chunk`: mark closed and synchronously unlink
-        // any staging file so late chunks cannot recreate it and callers
-        // immediately observe zero partial files.
-        let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
-        guard.close_and_drop_temp();
-        return Err(match err {
-            HttpGetError::Cancelled => HomebrewError::Cancelled,
-            other => HomebrewError::Http(other),
-        });
-    }
-    if cancel.load(Ordering::Relaxed) {
-        let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
-        guard.close_and_drop_temp();
-        return Err(HomebrewError::Cancelled);
-    }
+    let shared_progress = Arc::new(Mutex::new(on_progress));
+    let total_deadline = Instant::now() + total_timeout;
 
     let (temp, received, wire_digest) = {
-        let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
-        let (temp, received, digest) = guard.finish();
-        let Some(temp) = temp else {
-            return Err(HomebrewError::LengthMismatch {
-                expected: entry.bytes,
-                actual: received,
-            });
-        };
-        (temp, received, digest)
+        let mut completed = None;
+        for attempt in 1..=DOWNLOAD_MAX_ATTEMPTS {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(HomebrewError::Cancelled);
+            }
+            let Some(remaining) = total_deadline.checked_duration_since(Instant::now()) else {
+                return Err(HomebrewError::Http(HttpGetError::Timeout));
+            };
+            let this_timeout = remaining.min(attempt_timeout);
+
+            // Each attempt gets an isolated `StreamSink` so a late HTTP worker
+            // thread from an earlier timed-out attempt cannot write into the
+            // retry's staging file or corrupt its streaming SHA-256.
+            let attempt_progress = Arc::clone(&shared_progress);
+            let sink = Arc::new(Mutex::new(StreamSink::new(
+                roms_dir.to_path_buf(),
+                entry.bytes,
+                move |got, total| {
+                    let mut cb = attempt_progress
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    cb(got, total);
+                },
+            )));
+            let sink_writer = Arc::clone(&sink);
+
+            let stream_res = https_get_stream_with_policy(
+                &entry.url,
+                max_bytes,
+                this_timeout,
+                download_policy,
+                Arc::clone(&cancel),
+                move |chunk, content_len| {
+                    let mut guard = sink_writer.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.write_chunk(chunk, content_len)
+                },
+            );
+
+            match stream_res {
+                Ok(_) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.close_and_drop_temp();
+                        return Err(HomebrewError::Cancelled);
+                    }
+                    let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                    let (temp, received, digest) = guard.finish();
+                    let Some(temp) = temp else {
+                        return Err(HomebrewError::LengthMismatch {
+                            expected: entry.bytes,
+                            actual: received,
+                        });
+                    };
+                    completed = Some((temp, received, digest));
+                    break;
+                }
+                Err(err) => {
+                    // Close the race where the HTTP worker thread returns `Finished(Err)`
+                    // before unwinding `on_chunk`: mark closed and synchronously unlink
+                    // any staging file so late chunks cannot recreate it and retries
+                    // start from zero partial files.
+                    {
+                        let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.close_and_drop_temp();
+                    }
+                    if matches!(err, HttpGetError::Cancelled) || cancel.load(Ordering::Relaxed) {
+                        return Err(HomebrewError::Cancelled);
+                    }
+                    if attempt < DOWNLOAD_MAX_ATTEMPTS && is_transient_download_error(&err) {
+                        let Some(rem) = total_deadline.checked_duration_since(Instant::now())
+                        else {
+                            return Err(HomebrewError::Http(err));
+                        };
+                        let sleep_dur = retry_backoff.min(rem);
+                        crate::runtime_log::warn(
+                            "homebrew",
+                            format!(
+                                "install_retry id={} attempt={} max_attempts={} backoff_ms={} host={host} {}",
+                                entry.id,
+                                attempt + 1,
+                                DOWNLOAD_MAX_ATTEMPTS,
+                                sleep_dur.as_millis(),
+                                format_error_chain(&HomebrewError::Http(err)),
+                            ),
+                        );
+                        if !sleep_cancelable(sleep_dur, &cancel) {
+                            return Err(HomebrewError::Cancelled);
+                        }
+                        continue;
+                    }
+                    return Err(HomebrewError::Http(err));
+                }
+            }
+        }
+        completed.expect("retry loop always breaks on success or returns on error")
     };
 
     if received != entry.bytes {
@@ -2193,6 +2296,283 @@ mod tests {
                 "https://fn64.app/homebrew/covers/future-game.png",
                 cover_sha.as_str()
             ))
+        );
+    }
+
+    #[test]
+    fn install_retries_once_on_transient_io_and_5xx_and_verifies_sha256() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::profile_paths::ProfilePaths::resolve(Some(dir.path()));
+        crate::runtime_log::init(&paths);
+
+        // 1. Attempt 1 truncates mid-body (HttpGetError::Io(UnexpectedEof)) after
+        //    staging partial bytes; attempt 2 succeeds with exact SHA-256.
+        let rom_io = synthetic_z64(0xA1, 8192);
+        let sha_io = sha256_hex(&rom_io);
+        let truncated_resp = {
+            let mut resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                rom_io.len()
+            )
+            .into_bytes();
+            resp.extend_from_slice(&rom_io[..1024]);
+            resp
+        };
+        let (port_io, server_io) = spawn_mock_server(vec![truncated_resp, http_200(&rom_io)]);
+        let entry_io = HomebrewEntry {
+            id: "retry-io".into(),
+            title: "Retry Io".into(),
+            author: "dev".into(),
+            genre: "Racing".into(),
+            summary: None,
+            license: "MIT".into(),
+            license_url: format!("http://127.0.0.1:{port_io}/license"),
+            source_url: format!("http://127.0.0.1:{port_io}/source"),
+            url: format!("http://127.0.0.1:{port_io}/retry-io.z64"),
+            bytes: rom_io.len() as u64,
+            sha256: sha_io.clone(),
+            rom_sha256: None,
+            format: HomebrewFormat::Z64,
+            enabled: true,
+            cover_url: None,
+            cover_sha256: None,
+        };
+        let roms_dir = dir.path().join("roms");
+        let installed_io = install_entry_inner_with_timeouts(
+            &entry_io,
+            &roms_dir,
+            local_policy(),
+            Arc::new(AtomicBool::new(false)),
+            |_, _| {},
+            || {},
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            Duration::from_millis(10),
+        )
+        .unwrap();
+        server_io.join().unwrap();
+        assert_eq!(installed_io.rom_sha256, sha_io);
+        assert_eq!(
+            fn64_rom_intake::ingest_rom_file(&installed_io.path)
+                .unwrap()
+                .sha256,
+            sha_io
+        );
+
+        // 2. Attempt 1 returns HTTP 503; attempt 2 succeeds with exact SHA-256.
+        let rom_503 = synthetic_z64(0xB2, 8192);
+        let sha_503 = sha256_hex(&rom_503);
+        let (port_503, server_503) = spawn_mock_server(vec![
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            http_200(&rom_503),
+        ]);
+        let entry_503 = HomebrewEntry {
+            id: "retry-503".into(),
+            title: "Retry 503".into(),
+            author: "dev".into(),
+            genre: "Puzzle".into(),
+            summary: None,
+            license: "MIT".into(),
+            license_url: format!("http://127.0.0.1:{port_503}/license"),
+            source_url: format!("http://127.0.0.1:{port_503}/source"),
+            url: format!("http://127.0.0.1:{port_503}/retry-503.z64"),
+            bytes: rom_503.len() as u64,
+            sha256: sha_503.clone(),
+            rom_sha256: None,
+            format: HomebrewFormat::Z64,
+            enabled: true,
+            cover_url: None,
+            cover_sha256: None,
+        };
+        let installed_503 = install_entry_inner_with_timeouts(
+            &entry_503,
+            &roms_dir,
+            local_policy(),
+            Arc::new(AtomicBool::new(false)),
+            |_, _| {},
+            || {},
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            Duration::from_millis(10),
+        )
+        .unwrap();
+        server_503.join().unwrap();
+        assert_eq!(installed_503.rom_sha256, sha_503);
+
+        // Zero leftover staging files after both retried installs.
+        let staging_left: Vec<_> = fs::read_dir(&roms_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(STAGING_PREFIX))
+            .collect();
+        assert!(staging_left.is_empty());
+
+        // Verify `install_retry` was logged cleanly to fn64.log.
+        let log = fs::read_to_string(crate::runtime_log::log_path(&paths)).unwrap();
+        assert!(
+            log.contains("[WARN] [homebrew] install_retry id=retry-io attempt=2 max_attempts=2"),
+            "expected install_retry for retry-io in log:\n{log}"
+        );
+        assert!(
+            log.contains("[WARN] [homebrew] install_retry id=retry-503 attempt=2 max_attempts=2")
+                && log.contains("HTTP status 503"),
+            "expected install_retry for retry-503 in log:\n{log}"
+        );
+
+        // 3. Permanent HTTP 404 must NEVER retry (exactly 1 request observed).
+        let listener_404 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_404 = listener_404.local_addr().unwrap().port();
+        listener_404.set_nonblocking(false).unwrap();
+        let hits_404 = Arc::new(AtomicUsize::new(0));
+        let hits_404_srv = Arc::clone(&hits_404);
+        let (done_404_tx, done_404_rx) = mpsc::channel::<()>();
+        let server_404 = thread::spawn(move || {
+            listener_404.set_nonblocking(true).unwrap();
+            loop {
+                match listener_404.accept() {
+                    Ok((mut stream, _)) => {
+                        hits_404_srv.fetch_add(1, Ordering::Relaxed);
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        let mut reader = BufReader::new(&stream);
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                            line.clear();
+                        }
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        if done_404_rx.try_recv().is_ok() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let entry_404 = HomebrewEntry {
+            id: "no-retry-404".into(),
+            title: "No Retry 404".into(),
+            author: "dev".into(),
+            genre: "Puzzle".into(),
+            summary: None,
+            license: "MIT".into(),
+            license_url: format!("http://127.0.0.1:{port_404}/license"),
+            source_url: format!("http://127.0.0.1:{port_404}/source"),
+            url: format!("http://127.0.0.1:{port_404}/missing.z64"),
+            bytes: 4096,
+            sha256: "c".repeat(64),
+            rom_sha256: None,
+            format: HomebrewFormat::Z64,
+            enabled: true,
+            cover_url: None,
+            cover_sha256: None,
+        };
+        let err_404 = install_entry_inner_with_timeouts(
+            &entry_404,
+            &roms_dir,
+            local_policy(),
+            Arc::new(AtomicBool::new(false)),
+            |_, _| {},
+            || {},
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        let _ = done_404_tx.send(());
+        server_404.join().unwrap();
+        assert!(
+            matches!(err_404, HomebrewError::Http(HttpGetError::Status(404))),
+            "expected Status(404), got {err_404:?}"
+        );
+        assert_eq!(hits_404.load(Ordering::Relaxed), 1, "404 must never retry");
+
+        // 4. Cancelled install during retry backoff must NOT retry and must return Cancelled.
+        let listener_cancel = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_cancel = listener_cancel.local_addr().unwrap().port();
+        let hits_cancel = Arc::new(AtomicUsize::new(0));
+        let hits_cancel_srv = Arc::clone(&hits_cancel);
+        let cancel_token = Arc::new(AtomicBool::new(false));
+        let cancel_after_first = Arc::clone(&cancel_token);
+        let (done_cancel_tx, done_cancel_rx) = mpsc::channel::<()>();
+        let server_cancel = thread::spawn(move || {
+            listener_cancel.set_nonblocking(true).unwrap();
+            loop {
+                match listener_cancel.accept() {
+                    Ok((mut stream, _)) => {
+                        hits_cancel_srv.fetch_add(1, Ordering::Relaxed);
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        let mut reader = BufReader::new(&stream);
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                            line.clear();
+                        }
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        // Trigger cancel immediately after attempt 1 fails with transient 503.
+                        cancel_after_first.store(true, Ordering::Relaxed);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        if done_cancel_rx.try_recv().is_ok() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let entry_cancel = HomebrewEntry {
+            id: "no-retry-cancel".into(),
+            title: "No Retry Cancel".into(),
+            author: "dev".into(),
+            genre: "Puzzle".into(),
+            summary: None,
+            license: "MIT".into(),
+            license_url: format!("http://127.0.0.1:{port_cancel}/license"),
+            source_url: format!("http://127.0.0.1:{port_cancel}/source"),
+            url: format!("http://127.0.0.1:{port_cancel}/cancel.z64"),
+            bytes: 4096,
+            sha256: "d".repeat(64),
+            rom_sha256: None,
+            format: HomebrewFormat::Z64,
+            enabled: true,
+            cover_url: None,
+            cover_sha256: None,
+        };
+        let err_cancel = install_entry_inner_with_timeouts(
+            &entry_cancel,
+            &roms_dir,
+            local_policy(),
+            cancel_token,
+            |_, _| {},
+            || {},
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            Duration::from_millis(250),
+        )
+        .unwrap_err();
+        let _ = done_cancel_tx.send(());
+        server_cancel.join().unwrap();
+        assert!(
+            matches!(err_cancel, HomebrewError::Cancelled),
+            "expected Cancelled, got {err_cancel:?}"
+        );
+        assert_eq!(
+            hits_cancel.load(Ordering::Relaxed),
+            1,
+            "cancelled install must never retry"
         );
     }
 }

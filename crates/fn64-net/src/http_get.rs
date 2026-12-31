@@ -312,10 +312,34 @@ pub fn https_get_stream_with_policy<F>(
     timeout: Duration,
     policy: HttpPolicy<'_>,
     cancel: Arc<AtomicBool>,
+    on_chunk: F,
+) -> Result<usize, HttpGetError>
+where
+    F: FnMut(&[u8], Option<usize>) -> io::Result<()> + Send + 'static,
+{
+    https_get_stream_with_tls_connector(
+        url,
+        max_bytes,
+        timeout,
+        policy,
+        cancel,
+        |socket, host| RelayStream::tls(socket, host, system_tls_config()?),
+        on_chunk,
+    )
+}
+
+fn https_get_stream_with_tls_connector<F, C>(
+    url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+    policy: HttpPolicy<'_>,
+    cancel: Arc<AtomicBool>,
+    connect_tls: C,
     mut on_chunk: F,
 ) -> Result<usize, HttpGetError>
 where
     F: FnMut(&[u8], Option<usize>) -> io::Result<()> + Send + 'static,
+    C: Fn(TcpStream, &str) -> io::Result<RelayStream> + Send + 'static,
 {
     if cancel.load(Ordering::Relaxed) {
         return Err(Cancelled);
@@ -338,6 +362,7 @@ where
                 &owned_policy,
                 &worker_cancel,
                 &tx,
+                &connect_tls,
                 &mut on_chunk,
             );
             let _ = tx.send(Progress::Finished(result));
@@ -376,6 +401,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch_stream(
     mut url: String,
     max: usize,
@@ -383,6 +409,7 @@ fn fetch_stream(
     policy: &OwnedHttpPolicy,
     cancel: &AtomicBool,
     progress: &mpsc::Sender<Progress<usize>>,
+    connect_tls: &(impl Fn(TcpStream, &str) -> io::Result<RelayStream> + ?Sized),
     on_chunk: &mut (impl FnMut(&[u8], Option<usize>) -> io::Result<()> + ?Sized),
 ) -> Result<usize, HttpGetError> {
     let remaining = || {
@@ -441,7 +468,7 @@ fn fetch_stream(
                 }
             })?;
         let stream = if endpoint.tls {
-            RelayStream::tls(socket, endpoint.host, system_tls_config()?)?
+            connect_tls(socket, endpoint.host)?
         } else {
             RelayStream::Plain(socket)
         };
@@ -949,5 +976,164 @@ mod tests {
             per_address_connect_timeout(Duration::from_secs(3), 2),
             Duration::from_millis(1500)
         );
+    }
+
+    fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(body.len() + 5);
+        out.push(tag);
+        let len = body.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else if len <= 0xFF {
+            out.push(0x81);
+            out.push(len as u8);
+        } else {
+            out.push(0x82);
+            out.push((len >> 8) as u8);
+            out.push((len & 0xFF) as u8);
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn der_seq(parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for part in parts {
+            body.extend_from_slice(part);
+        }
+        der_tlv(0x30, &body)
+    }
+
+    fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(bytes.len() + 1);
+        body.push(0);
+        body.extend_from_slice(bytes);
+        der_tlv(0x03, &body)
+    }
+
+    /// Generate a fresh self-signed Ed25519 X.509 v3 certificate for `localhost`
+    /// using `aws-lc-rs` so loopback HTTPS tests need no extra dependencies.
+    fn generate_localhost_test_cert() -> (Vec<u8>, Vec<u8>) {
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&aws_lc_rs::rand::SystemRandom::new()).unwrap();
+        let key_pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+
+        // OID 1.3.101.112 (id-Ed25519)
+        let alg_id = der_seq(&[der_tlv(0x06, &[0x2B, 0x65, 0x70])]);
+        // CN=localhost
+        let cn_attr = der_seq(&[
+            der_tlv(0x06, &[0x55, 0x04, 0x03]),
+            der_tlv(0x0C, b"localhost"),
+        ]);
+        let name = der_seq(&[der_tlv(0x31, &cn_attr)]);
+        let validity = der_seq(&[
+            der_tlv(0x17, b"200101000000Z"),
+            der_tlv(0x18, b"20991231235959Z"),
+        ]);
+        let spki = der_seq(&[alg_id.clone(), der_bit_string(key_pair.public_key().as_ref())]);
+        // SubjectAltName: DNS:localhost (end-entity self-signed cert; omitting
+        // BasicConstraints cA=TRUE satisfies rustls-webpki's CaUsedAsEndEntity check).
+        let san_ext = der_seq(&[
+            der_tlv(0x06, &[0x55, 0x1D, 0x11]),
+            der_tlv(0x04, &der_seq(&[der_tlv(0x82, b"localhost")])),
+        ]);
+        let extensions = der_tlv(0xA3, &der_seq(&[san_ext]));
+        let tbs = der_seq(&[
+            der_tlv(0xA0, &der_tlv(0x02, &[0x02])), // v3
+            der_tlv(0x02, &[0x01]),                 // serial 1
+            alg_id.clone(),
+            name.clone(),
+            validity,
+            name,
+            spki,
+            extensions,
+        ]);
+        let sig = key_pair.sign(&tbs);
+        let cert_der = der_seq(&[tbs, alg_id, der_bit_string(sig.as_ref())]);
+        (cert_der, pkcs8.as_ref().to_vec())
+    }
+
+    #[test]
+    fn https_stream_over_loopback_tls_handles_over_2_mib_with_16kib_records() {
+        use fn64_relay_local::stream::{tls_config_from_der_root, TlsServerStream};
+
+        let (cert_der, key_der) = generate_localhost_test_cert();
+        let client_cfg = tls_config_from_der_root(&cert_der).unwrap();
+
+        let mut payload = Vec::with_capacity(2 * 1024 * 1024 + 7_777);
+        let mut state: u32 = 0xCAFE_BABE;
+        for _ in 0..payload.capacity() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            payload.push((state >> 24) as u8);
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server_payload = payload.clone();
+        let server = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let _ = sock.set_nodelay(true);
+            sock.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut tls = TlsServerStream::accept(sock, cert_der, key_der).unwrap();
+            // Read the HTTP/1.1 request line and headers.
+            let mut req_buf = Vec::new();
+            let mut byte = [0u8; 1];
+            while !req_buf.ends_with(b"\r\n\r\n") {
+                tls.read_exact(&mut byte).unwrap();
+                req_buf.push(byte[0]);
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                server_payload.len()
+            );
+            tls.write_all(header.as_bytes()).unwrap();
+            tls.flush().unwrap();
+
+            // Write max-size 16 KiB TLS records interleaved with smaller records
+            // to reproduce the exact received_plaintext boundary condition.
+            let record_plan: &[usize] = &[16_384, 512, 16_384, 1_369, 16_384, 16_384];
+            let mut offset = 0usize;
+            let mut step = 0usize;
+            while offset < server_payload.len() {
+                let take =
+                    record_plan[step % record_plan.len()].min(server_payload.len() - offset);
+                tls.write_all(&server_payload[offset..offset + take])
+                    .unwrap();
+                tls.flush().unwrap();
+                offset += take;
+                step += 1;
+            }
+            tls.send_close_notify().unwrap();
+        });
+
+        let policy = HttpPolicy {
+            allowed_hosts: &["localhost"],
+            max_redirects: 0,
+            allow_loopback_http: true,
+            require_standard_https_port: false,
+        };
+        let received = Arc::new(std::sync::Mutex::new(Vec::with_capacity(payload.len())));
+        let sink = Arc::clone(&received);
+        let total = https_get_stream_with_tls_connector(
+            &format!("https://localhost:{port}/driving-strikers.z64"),
+            payload.len() + 1024,
+            Duration::from_secs(15),
+            policy,
+            Arc::new(AtomicBool::new(false)),
+            move |socket, host| RelayStream::tls(socket, host, Arc::clone(&client_cfg)),
+            move |chunk, _| {
+                sink.lock().unwrap().extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        server.join().unwrap();
+        let received = received.lock().unwrap();
+        assert_eq!(total, payload.len());
+        assert_eq!(received.as_slice(), payload.as_slice());
     }
 }
