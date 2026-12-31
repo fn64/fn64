@@ -58,7 +58,8 @@ use std::collections::HashMap;
 /// Version 22 records Rumble identification and paused AI progress.
 /// Version 23 retains the PI transfer buffer for misaligned writes to SRAM.
 /// Version 24 records the PI bus, SI word registers and diagnostic memories.
-pub const FORMAT_VERSION: u32 = 24;
+/// Version 25 tracks completed ROM-to-RDRAM PI DMAs and deferred save-chip probe eligibility.
+pub const FORMAT_VERSION: u32 = 25;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SaveStateError {
@@ -307,6 +308,9 @@ struct SavedSiCompletion {
 }
 state_struct!(SavedSiCompletion { request, owner });
 
+use crate::pi::DeferredSaveProbeProgress;
+state_struct!(DeferredSaveProbeProgress { last_rom_dma_generation, last_scan_at, scans });
+
 /// Guest-visible [`HostState`] above the device fabric.
 struct SavedHost {
     pending_pi_completions: Vec<SavedPiCompletion>,
@@ -329,6 +333,8 @@ struct SavedHost {
     rdram_regs: pi::RdramChipRegisterFile,
     guest_running_thread_global: Option<RdramAddr>,
     guest_running_thread_global_mapped: Option<u32>,
+    deferred_dom2_probe: DeferredSaveProbeProgress,
+    deferred_eeprom_probe: DeferredSaveProbeProgress,
 }
 state_struct!(SavedHost {
     pending_pi_completions,
@@ -351,6 +357,8 @@ state_struct!(SavedHost {
     rdram_regs,
     guest_running_thread_global,
     guest_running_thread_global_mapped,
+    deferred_dom2_probe,
+    deferred_eeprom_probe,
 });
 
 impl SavedHost {
@@ -409,6 +417,8 @@ impl SavedHost {
             rdram_regs: host.rdram_regs.clone(),
             guest_running_thread_global: host.guest_running_thread_global,
             guest_running_thread_global_mapped: host.guest_running_thread_global_mapped,
+            deferred_dom2_probe: host.deferred_dom2_probe,
+            deferred_eeprom_probe: crate::si::deferred_eeprom_probe_progress(),
         })
     }
 
@@ -456,6 +466,8 @@ impl SavedHost {
         host.rdram_regs = self.rdram_regs;
         host.guest_running_thread_global = self.guest_running_thread_global;
         host.guest_running_thread_global_mapped = self.guest_running_thread_global_mapped;
+        host.deferred_dom2_probe = self.deferred_dom2_probe;
+        crate::si::restore_deferred_eeprom_probe_progress(self.deferred_eeprom_probe);
         #[cfg(feature = "dynamic-mapped-runtime")]
         crate::host::note_mapped_running_thread_global_pending(
             host.guest_running_thread_global_mapped.is_some()
@@ -949,7 +961,7 @@ mod tests {
     /// The versions since shapes are pinned, with the first bytes of the SHA-256
     /// of each. Append to it: an entry that changes is a version with two
     /// encodings.
-    const SHAPES: [(u32, &str); 12] = [
+    const SHAPES: [(u32, &str); 13] = [
         (13, "04eefa8e3c4d748e80fd36ef2a25b448"),
         (14, "9b472917790bd23bafceb9e2a2d97237"),
         (15, "b3b32e1e1cbb99a4fd4c68b4687f9d19"),
@@ -962,6 +974,7 @@ mod tests {
         (22, "2d83e0b9469a5ff350320aaf163ea84a"),
         (23, "3e5ec22b70584d1aa1f2ba27fa118a51"),
         (24, "e1fdb1b5880d8acb251befdc53438580"),
+        (25, "761b93b7bebd94d06ffc29cfa5a6eb76"),
     ];
 
     #[test]

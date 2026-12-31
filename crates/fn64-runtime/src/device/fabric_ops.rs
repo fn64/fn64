@@ -1632,6 +1632,12 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                         }
                     };
                     self.pending_pi = None;
+                    if completion.direction == DmaDirection::ToRdram
+                        && matches!(completion.device, PiDeviceAddress::RomOffset(_))
+                    {
+                        self.completed_rom_to_rdram_dmas =
+                            self.completed_rom_to_rdram_dmas.wrapping_add(1);
+                    }
                     // A length write alone continues from the admitted addresses
                     // (n64brew "Followup transfers", nemu64-test cart_memory/dma.rs).
                     let physical = physical_pi_device_range(request.device, request.len)?;

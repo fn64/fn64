@@ -52,6 +52,11 @@ pub struct DeviceFabric<R: RomStorage, T: PiTimingModel> {
     pub(crate) pi_domain1: PiDomainTiming,
     pub(crate) pi_domain2: PiDomainTiming,
     pub(crate) pending_pi: Option<PendingPi>,
+    /// Monotonic count of completed cartridge-ROM-to-RDRAM PI DMAs.
+    /// Simulation-owned and serialized in save states so deferred runtime
+    /// save-chip discovery rescans only after real ROM bytes land in RDRAM,
+    /// never on Domain-2 transfers or failed starts.
+    pub(crate) completed_rom_to_rdram_dmas: u64,
     pub(crate) ai_dram_addr: RdramAddr,
     pub(crate) ai_control: u32,
     pub(crate) ai_dacrate: u32,
@@ -129,6 +134,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             pi_domain1: PiDomainTiming::default(),
             pi_domain2: PiDomainTiming::default(),
             pending_pi: None,
+            completed_rom_to_rdram_dmas: 0,
             ai_dram_addr: RdramAddr::from_offset(0),
             ai_control: 0,
             ai_dacrate: 0,
@@ -2139,6 +2145,12 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     /// (`0x0800_0000..0x1000_0000`, cartridge SRAM / FlashRAM window).
     pub const fn pi_cart_addr_is_dom2(&self) -> bool {
         self.pi_cart_addr >= PI_DOM2_ADDR2_START && self.pi_cart_addr < PI_DOM2_ADDR2_END
+    }
+
+    /// Monotonic count of completed cartridge-ROM-to-RDRAM PI DMAs in this
+    /// simulation timeline.
+    pub const fn completed_rom_to_rdram_dmas(&self) -> u64 {
+        self.completed_rom_to_rdram_dmas
     }
 
     /// Start the transfer a length-register write asks for. A read from the

@@ -209,6 +209,7 @@ fn load_rom_with_pi_timing(bytes: Vec<u8>, timing: crate::LivePiTiming) {
         host.rom_installed = true;
         host.installed_rom = Some(installed_rom);
         host.cartridge_save = CartridgeSaveEvidenceSnapshot::Unidentified;
+        host.deferred_dom2_probe = DeferredSaveProbeProgress::default();
         host.pending_pi_completions.clear();
         fn64_runtime::device_history::forget_early_pi_copies();
         host.pending_host_interrupt_routes.clear();
@@ -636,6 +637,7 @@ pub fn set_save(save: Box<dyn fn64_runtime::SaveStorage>) {
             .extend(host.device_fabric.pi_dma_mut().take_save_operations());
         host.device_fabric.pi_dma_mut().set_save(save);
         host.cartridge_save = CartridgeSaveEvidenceSnapshot::Unidentified;
+        host.deferred_dom2_probe = DeferredSaveProbeProgress::default();
         crate::si::clear_deferred_eeprom_resolver();
         clear_deferred_dom2_save_resolver();
     });
@@ -661,6 +663,7 @@ pub fn set_cartridge_save(save_type: CartridgeSaveType, save: Box<dyn fn64_runti
             .extend(host.device_fabric.pi_dma_mut().take_save_operations());
         host.device_fabric.pi_dma_mut().set_save(save);
         host.cartridge_save = CartridgeSaveEvidenceSnapshot::Configured(save_type);
+        host.deferred_dom2_probe = DeferredSaveProbeProgress::default();
         crate::si::clear_deferred_eeprom_resolver();
         clear_deferred_dom2_save_resolver();
     });
@@ -684,24 +687,49 @@ pub fn configure_no_cartridge_save() {
             "configure_no_cartridge_save cannot relabel installed save storage"
         );
         host.cartridge_save = CartridgeSaveEvidenceSnapshot::NoCartridgeSave;
+        host.deferred_dom2_probe = DeferredSaveProbeProgress::default();
         crate::si::clear_deferred_eeprom_resolver();
         clear_deferred_dom2_save_resolver();
     });
+}
+
+/// Simulation-owned eligibility state for deferred runtime save-chip probing.
+///
+/// Serialized in save states alongside `DeviceFabric::completed_rom_to_rdram_dmas`
+/// so a capture -> probe -> restore cycle never retains future probe history.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DeferredSaveProbeProgress {
+    pub(crate) last_rom_dma_generation: Option<u64>,
+    pub(crate) last_scan_at: Option<Cycles>,
+    pub(crate) scans: u8,
+}
+
+impl DeferredSaveProbeProgress {
+    pub(crate) const MAX_TIME_SCANS: u8 = 4;
+
+    pub(crate) fn should_scan(self, now: Cycles, rom_dma_generation: u64) -> bool {
+        if self.last_rom_dma_generation != Some(rom_dma_generation) {
+            return true;
+        }
+        self.scans < Self::MAX_TIME_SCANS
+            && self
+                .last_scan_at
+                .is_some_and(|t| now.get().saturating_sub(t.get()) >= fn64_runtime::CPU_CLOCK_HZ)
+    }
+
+    pub(crate) fn record_scan(&mut self, now: Cycles, rom_dma_generation: u64) {
+        self.last_rom_dma_generation = Some(rom_dma_generation);
+        self.last_scan_at = Some(now);
+        self.scans = self.scans.saturating_add(1);
+    }
 }
 
 type DeferredDom2SaveResolverFn = Box<
     dyn FnMut(&[u32]) -> Option<(CartridgeSaveType, Box<dyn fn64_runtime::SaveStorage>)>,
 >;
 
-struct DeferredDom2SaveResolverState {
-    resolver: DeferredDom2SaveResolverFn,
-    last_pi_dma_epoch: Option<u64>,
-    last_scan_at: Option<Cycles>,
-    scans: u8,
-}
-
 thread_local! {
-    static DEFERRED_DOM2_SAVE_RESOLVER: std::cell::RefCell<Option<DeferredDom2SaveResolverState>> =
+    static DEFERRED_DOM2_SAVE_RESOLVER: std::cell::RefCell<Option<DeferredDom2SaveResolverFn>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -720,13 +748,9 @@ pub fn set_deferred_dom2_save_resolver(
         + 'static,
 ) {
     DEFERRED_DOM2_SAVE_RESOLVER.with_borrow_mut(|slot| {
-        *slot = Some(DeferredDom2SaveResolverState {
-            resolver: Box::new(resolver),
-            last_pi_dma_epoch: None,
-            last_scan_at: None,
-            scans: 0,
-        });
+        *slot = Some(Box::new(resolver));
     });
+    with_host(|host| host.deferred_dom2_probe = DeferredSaveProbeProgress::default());
 }
 
 pub(crate) fn clear_deferred_dom2_save_resolver() {
@@ -739,7 +763,6 @@ pub(crate) fn has_deferred_dom2_save_resolver() -> bool {
 }
 
 pub(crate) fn try_resolve_deferred_dom2_save(rdram_override: Option<(*const u8, usize)>) {
-    const MAX_DEFERRED_TIME_SCANS: u8 = 4;
     if !has_deferred_dom2_save_resolver() {
         return;
     }
@@ -750,48 +773,35 @@ pub(crate) fn try_resolve_deferred_dom2_save(rdram_override: Option<(*const u8, 
         {
             return None;
         }
+        let now = Cycles::new(host.device_fabric.now().get());
+        let rom_dma_generation = host.device_fabric.completed_rom_to_rdram_dmas();
+        if !host.deferred_dom2_probe.should_scan(now, rom_dma_generation) {
+            return None;
+        }
         let rdram = (!host.runtime_rdram.is_null() && host.runtime_rdram_len >= 4)
             .then_some((host.runtime_rdram as *const u8, host.runtime_rdram_len))
             .or_else(|| rdram_override.filter(|(ptr, len)| !ptr.is_null() && *len >= 4))?;
-        Some((
-            rdram,
-            Cycles::new(host.device_fabric.now().get()),
-            host.device_fabric.trace_summary().pi_dma_started,
-        ))
+        Some((rdram, now, rom_dma_generation))
     });
-    let Some(((rdram_ptr, rdram_len), now, pi_dma_epoch)) = probe else {
+    let Some(((rdram_ptr, rdram_len), now, rom_dma_generation)) = probe else {
         return;
     };
-    let should_scan = DEFERRED_DOM2_SAVE_RESOLVER.with_borrow(|slot| {
-        let Some(state) = slot.as_ref() else {
-            return false;
-        };
-        if state.last_pi_dma_epoch != Some(pi_dma_epoch) {
-            return true;
-        }
-        state.scans < MAX_DEFERRED_TIME_SCANS
-            && state
-                .last_scan_at
-                .is_some_and(|t| now.get().saturating_sub(t.get()) >= fn64_runtime::CPU_CLOCK_HZ)
-    });
-    if !should_scan {
-        return;
-    }
 
     // SAFETY: `rdram_ptr` comes from live guest RDRAM on the single emulation
     // thread while guest execution is paused inside the PI/MMIO handler.
     let words = unsafe { crate::si::read_populated_rdram_words(rdram_ptr, rdram_len) };
 
     let resolved = DEFERRED_DOM2_SAVE_RESOLVER.with_borrow_mut(|slot| {
-        let state = slot.as_mut()?;
-        state.last_pi_dma_epoch = Some(pi_dma_epoch);
-        state.last_scan_at = Some(now);
-        state.scans = state.scans.saturating_add(1);
-        let outcome = (state.resolver)(&words);
+        let resolver = slot.as_mut()?;
+        let outcome = resolver(&words);
         if outcome.is_some() {
             *slot = None;
         }
         outcome
+    });
+
+    with_host(|host| {
+        host.deferred_dom2_probe.record_scan(now, rom_dma_generation);
     });
 
     if let Some((save_type, storage)) = resolved {

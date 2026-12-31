@@ -75,6 +75,7 @@ state_owner! {
             pi_domain1: PiDomainTiming,
             pi_domain2: PiDomainTiming,
             pending_pi: Option<PendingPi>,
+            completed_rom_to_rdram_dmas: u64,
             ai_dram_addr: RdramAddr,
             ai_control: u32,
             ai_dacrate: u32,

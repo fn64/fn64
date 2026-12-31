@@ -512,3 +512,130 @@ fn exact_repeat_resumes_with_stale_code_and_a_dirty_victim() {
     assert!(after == replay);
     fn64_cpu_runtime::primary_cache::select_exact(false);
 }
+
+#[test]
+fn s2_deferred_save_probe_history_is_restored_across_save_state_roundtrip() {
+    use fn64_runtime::SaveStorage as _;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    const SENTINEL_ADDR: u32 = 0x8000_6000;
+    const SENTINEL_WORD_INDEX: usize = 0x6000 / 4;
+    const SENTINEL_WORD: u32 = 0x3c03_a800;
+
+    // 1. Deferred PI Domain-2 save resolver: capture -> overwrite & fail probes
+    //    (exhausting time-gated scans) -> restore -> probe must match
+    //    uninterrupted execution and mount SRAM identically.
+    let program = program!(XSAVE, xsave, xsave_sparse, xsave_fixed);
+    let guest = Guest::boot(Lane::Dynamic, &program, &Setup::default()).unwrap();
+    crate::configure_no_cartridge_save();
+
+    let calls = Rc::new(Cell::new(0u32));
+    let calls_cb = Rc::clone(&calls);
+    crate::set_deferred_dom2_save_resolver(move |words| {
+        calls_cb.set(calls_cb.get() + 1);
+        if words.get(SENTINEL_WORD_INDEX).copied() == Some(SENTINEL_WORD) {
+            let mut storage = fn64_runtime::InMemorySaveStorage::for_device(
+                fn64_runtime::SaveType::SramBanked,
+            );
+            storage.write_from(0, &0x1357_2468u32.to_be_bytes());
+            Some((crate::CartridgeSaveType::SramBanked, Box::new(storage)))
+        } else {
+            None
+        }
+    });
+
+    guest.put(SENTINEL_ADDR, SENTINEL_WORD);
+    assert!(crate::run_one_step());
+    let saved = capture().expect("savable boundary before any Domain-2 probe");
+
+    // Divergent future timeline: wipe sentinel and exhaust all 4 time-gated
+    // scans at the same completed ROM-to-RDRAM DMA generation.
+    guest.put(SENTINEL_ADDR, 0);
+    let mut now = crate::sim_time();
+    for step in 0..5u64 {
+        if step > 0 {
+            now += fn64_runtime::CPU_CLOCK_HZ;
+            crate::advance_virtual_time(now);
+        }
+        assert_eq!(crate::pi::read_raw_mmio_word(0xffff_ffff_a800_0000), Some(0));
+    }
+    assert_eq!(calls.get(), 4, "divergent future timeline must exhaust all 4 scans");
+
+    // Restoring the capture must erase future probe history so the very next
+    // Domain-2 probe rescans RDRAM and mounts SRAM identically to uninterrupted execution.
+    LoadableState::decode(&saved).unwrap().restore().unwrap();
+    assert_eq!(guest.get(SENTINEL_ADDR), SENTINEL_WORD);
+    assert_eq!(
+        crate::pi::read_raw_mmio_word(0xffff_ffff_a800_0000),
+        Some(0x1357_2468),
+        "restored timeline must not retain future failed probe history",
+    );
+    assert_eq!(calls.get(), 5);
+
+    // 2. Deferred EEPROM resolver: same capture -> fail probes -> restore ->
+    //    channel-4 probe must restore probe eligibility and mount EEPROM.
+    let guest2 = Guest::boot(Lane::Dynamic, &program, &Setup::default()).unwrap();
+    crate::configure_no_cartridge_save();
+
+    let eep_calls = Rc::new(Cell::new(0u32));
+    let eep_cb = Rc::clone(&eep_calls);
+    crate::set_deferred_eeprom_resolver(move |words| {
+        eep_cb.set(eep_cb.get() + 1);
+        if words.get(SENTINEL_WORD_INDEX).copied() == Some(0x3042_8000) {
+            Some((
+                crate::CartridgeSaveType::Eeprom4k,
+                Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+                    fn64_runtime::SaveType::Eeprom4k,
+                )),
+            ))
+        } else {
+            None
+        }
+    });
+
+    guest2.put(SENTINEL_ADDR, 0x3042_8000);
+    assert!(crate::run_one_step());
+    let saved_eep = capture().expect("savable boundary before any EEPROM probe");
+
+    let probe_ch4 = || {
+        let mut pif = [0u8; 64];
+        pif[..10].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x01, 0x03, 0x00, 0, 0, 0]);
+        pif[10] = 0xFE;
+        let (rdram, rom_gen, at) = with_host(|host| {
+            (
+                (host.runtime_rdram as *const u8, host.runtime_rdram_len),
+                host.device_fabric.completed_rom_to_rdram_dmas(),
+                fn64_runtime::Cycles::new(host.device_fabric.now().get()),
+            )
+        });
+        let ctx = crate::si::DeferredEepromProbeContext {
+            rdram: Some(rdram),
+            pi_dma_epoch: rom_gen,
+        };
+        let obs = crate::pi::with_pi_dma("save-state-eep-probe", |dma| {
+            crate::si::try_execute_controller_pif(at, &mut pif, dma, ctx)
+        });
+        (pif, obs)
+    };
+
+    guest2.put(SENTINEL_ADDR, 0);
+    let mut now2 = crate::sim_time();
+    for step in 0..5u64 {
+        if step > 0 {
+            now2 += fn64_runtime::CPU_CLOCK_HZ;
+            crate::advance_virtual_time(now2);
+        }
+        let (pif, obs) = probe_ch4();
+        assert_eq!(obs.resolved_cartridge_save, None);
+        assert_eq!(pif[5], 0x83);
+    }
+    assert_eq!(eep_calls.get(), 4);
+
+    LoadableState::decode(&saved_eep).unwrap().restore().unwrap();
+    let (pif, obs) = probe_ch4();
+    assert_eq!(obs.resolved_cartridge_save, Some(crate::CartridgeSaveType::Eeprom4k));
+    assert_eq!(pif[5], 0x03);
+    assert_eq!(&pif[7..10], &[0x00, 0x80, 0x00]);
+    assert_eq!(eep_calls.get(), 5);
+}

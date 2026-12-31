@@ -1108,6 +1108,9 @@ struct HostState {
     /// Exact cartridge save identity supplied at the same boundary that
     /// installs its storage. This is separate from controller-port PFS state.
     cartridge_save: CartridgeSaveEvidenceSnapshot,
+    /// Simulation-owned eligibility state for deferred PI Domain-2 save-chip
+    /// discovery on `NoBootBankSaveDriver` sessions; serialized in save states.
+    deferred_dom2_probe: pi::DeferredSaveProbeProgress,
     /// OS-side requests accepted by the PI manager, in submission order.
     /// The front entry owns the hardware fabric's sole in-flight PI transfer;
     /// later entries are accepted manager work which has not reached the bus.
@@ -1319,6 +1322,7 @@ impl Default for HostState {
             rom_installed: false,
             installed_rom: None,
             cartridge_save: CartridgeSaveEvidenceSnapshot::Unidentified,
+            deferred_dom2_probe: pi::DeferredSaveProbeProgress::default(),
             pending_pi_completions: std::collections::VecDeque::new(),
             pending_si_completion: None,
             pending_host_interrupt_routes: std::collections::VecDeque::new(),
@@ -1583,6 +1587,7 @@ fn classify_host_evidence_fields(host: &HostState) {
         rom_installed: _,
         installed_rom: _,
         cartridge_save: _,
+        deferred_dom2_probe: _,
         pending_pi_completions: _,
         pending_si_completion: _,
         pending_host_interrupt_routes: _,

@@ -1287,9 +1287,7 @@ type DeferredEepromResolver = Box<
 
 struct DeferredEepromResolverState {
     resolver: DeferredEepromResolver,
-    last_pi_dma_epoch: Option<u64>,
-    last_scan_at: Option<Cycles>,
-    scans: u8,
+    progress: crate::pi::DeferredSaveProbeProgress,
 }
 
 thread_local! {
@@ -1316,15 +1314,30 @@ pub fn set_deferred_eeprom_resolver(
     DEFERRED_EEPROM_RESOLVER.with_borrow_mut(|slot| {
         *slot = Some(DeferredEepromResolverState {
             resolver: Box::new(resolver),
-            last_pi_dma_epoch: None,
-            last_scan_at: None,
-            scans: 0,
+            progress: crate::pi::DeferredSaveProbeProgress::default(),
         });
     });
 }
 
 pub(crate) fn clear_deferred_eeprom_resolver() {
     DEFERRED_EEPROM_RESOLVER.with_borrow_mut(|slot| *slot = None);
+}
+
+#[cfg(feature = "recomp-rs")]
+pub(crate) fn deferred_eeprom_probe_progress() -> crate::pi::DeferredSaveProbeProgress {
+    DEFERRED_EEPROM_RESOLVER
+        .with_borrow(|slot| slot.as_ref().map_or_default(|state| state.progress))
+}
+
+#[cfg(feature = "recomp-rs")]
+pub(crate) fn restore_deferred_eeprom_probe_progress(
+    progress: crate::pi::DeferredSaveProbeProgress,
+) {
+    DEFERRED_EEPROM_RESOLVER.with_borrow_mut(|slot| {
+        if let Some(state) = slot.as_mut() {
+            state.progress = progress;
+        }
+    });
 }
 
 /// Snapshot big-endian MIPS instruction words from populated live RDRAM
@@ -1365,7 +1378,6 @@ fn try_resolve_deferred_eeprom<R: fn64_runtime::RomStorage>(
     pi_dma: &mut fn64_runtime::PiDma<R>,
     observations: &mut PifExecutionObservations,
 ) {
-    const MAX_DEFERRED_TIME_SCANS: u8 = 4;
     let Some((rdram_ptr, rdram_len)) = ctx.rdram else {
         return;
     };
@@ -1373,13 +1385,7 @@ fn try_resolve_deferred_eeprom<R: fn64_runtime::RomStorage>(
         let Some(state) = slot.as_ref() else {
             return false;
         };
-        if state.last_pi_dma_epoch != Some(ctx.pi_dma_epoch) {
-            return true;
-        }
-        state.scans < MAX_DEFERRED_TIME_SCANS
-            && state
-                .last_scan_at
-                .is_some_and(|t| now.get().saturating_sub(t.get()) >= fn64_runtime::CPU_CLOCK_HZ)
+        state.progress.should_scan(now, ctx.pi_dma_epoch)
     });
     if !should_scan {
         return;
@@ -1392,9 +1398,7 @@ fn try_resolve_deferred_eeprom<R: fn64_runtime::RomStorage>(
 
     let resolved = DEFERRED_EEPROM_RESOLVER.with_borrow_mut(|slot| {
         let state = slot.as_mut()?;
-        state.last_pi_dma_epoch = Some(ctx.pi_dma_epoch);
-        state.last_scan_at = Some(now);
-        state.scans = state.scans.saturating_add(1);
+        state.progress.record_scan(now, ctx.pi_dma_epoch);
         let outcome = (state.resolver)(&words);
         if outcome.is_some() {
             *slot = None;

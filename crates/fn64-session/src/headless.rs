@@ -309,12 +309,18 @@ fn infer_deferred_dom2_save_from_rdram(
         0x8000_0000,
         &[],
     );
-    let (cart_ty, save_ty) = match inferred.chip {
-        fn64_discover_core::host_bindings::InferredCartridgeSave::SramBanked => (
+    let (cart_ty, save_ty) = match (inferred.chip, inferred.provenance) {
+        (
+            fn64_discover_core::host_bindings::InferredCartridgeSave::SramBanked,
+            fn64_discover_core::host_bindings::SaveChipInferenceProvenance::SramPiHandle,
+        ) => (
             fn64_abi::CartridgeSaveType::SramBanked,
             fn64_runtime::SaveType::SramBanked,
         ),
-        fn64_discover_core::host_bindings::InferredCartridgeSave::FlashRam => (
+        (
+            fn64_discover_core::host_bindings::InferredCartridgeSave::FlashRam,
+            fn64_discover_core::host_bindings::SaveChipInferenceProvenance::FlashPiHandle,
+        ) => (
             fn64_abi::CartridgeSaveType::FlashRam,
             fn64_runtime::SaveType::FlashRam,
         ),
@@ -487,5 +493,15 @@ mod tests {
             ))
         );
         assert_eq!(infer_deferred_eeprom_from_rdram(&rdram_flash), None);
+
+        // Bare Domain-2 KSEG1 loads/stores (`SramDirectPiDma`) without a real
+        // SRAM/Flash OSPiHandle driver must NOT trigger deferred Domain-2 save
+        // attachment.
+        let mut rdram_bare_probe = vec![0u32; 1024];
+        rdram_bare_probe[0x100..0x102].copy_from_slice(&[
+            0x3c08_a800, // lui $t0, 0xa800
+            0x8d09_0000, // lw  $t1, 0($t0)
+        ]);
+        assert_eq!(infer_deferred_dom2_save_from_rdram(&rdram_bare_probe), None);
     }
 }

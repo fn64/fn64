@@ -960,14 +960,18 @@ fn try_advance_device_time_step_inner(
             && host.runtime_rdram_len >= fn64_runtime::rdram::DEFAULT_RDRAM_SIZE)
             .then_some((host.runtime_rdram as *const u8, host.runtime_rdram_len));
         let pi_dma_epoch =
-            std::cell::Cell::new(host.device_fabric.trace_summary().pi_dma_started);
+            std::cell::Cell::new(host.device_fabric.completed_rom_to_rdram_dmas());
         let fabric = &mut host.device_fabric;
         let sections = &mut host.sections;
         let pending_pi_completions = &host.pending_pi_completions;
         let mut pi_complete_cursor = 0usize;
         let mut apply_pi_static_mirror =
             |completion: fn64_runtime::DmaCompletion, pi_dma: &fn64_runtime::PiDma<_>| {
-                pi_dma_epoch.set(pi_dma_epoch.get().wrapping_add(1));
+                if completion.direction == DmaDirection::ToRdram
+                    && matches!(completion.device, fn64_runtime::PiDeviceAddress::RomOffset(_))
+                {
+                    pi_dma_epoch.set(pi_dma_epoch.get().wrapping_add(1));
+                }
                 let pending = pending_pi_completions
                     .get(pi_complete_cursor)
                     .copied()

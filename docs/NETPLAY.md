@@ -653,8 +653,9 @@ Protocol 45 anchors in-slice raw MMIO DMA triggers (`PI_RD_LEN`/`PI_WR_LEN`,
 `slice_start + latency` so mid-slice transfers do not backdate their completion
 deadlines, and resolves deferred PI Domain-2 Address-2 (`0x0800_0000`) cartridge
 save chips (`SramBanked`/`FlashRam`) on inferred `NoBootBankSaveDriver` sessions
-when an overlay-loaded driver first accesses Domain 2. The save layout is
-unchanged.
+when an overlay-loaded driver first accesses Domain 2. Save-state format rises
+24 -> 25 to record completed ROM-to-RDRAM PI DMA generation and deferred
+save-chip probe eligibility state.
 
 ### Bridge
 

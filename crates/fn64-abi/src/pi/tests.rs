@@ -4440,3 +4440,101 @@ fn deferred_dom2_save_resolver_attaches_sram_and_flash_and_respects_epoch_and_cl
         "configure_no_cartridge_save must clear any armed deferred Domain-2 resolver",
     );
 }
+
+#[test]
+fn deferred_dom2_save_resolver_ignores_repeated_unresolved_dom2_dmas_until_rom_dma_completes() {
+    use fn64_runtime::SaveStorage as _;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    with_host(|host| *host = HostState::default());
+    load_rom_with_fixed_pi_latency(vec![0u8; 0x1000], 50);
+    configure_no_cartridge_save();
+
+    let rdram = crate::test_support::process_lifetime_rdram_with_len(0x4000);
+    unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+
+    let calls = Rc::new(Cell::new(0u32));
+    let calls_cb = Rc::clone(&calls);
+    set_deferred_dom2_save_resolver(move |words| {
+        calls_cb.set(calls_cb.get() + 1);
+        if words.get(0x400).copied() == Some(0x3c03_a800) {
+            let mut storage = fn64_runtime::InMemorySaveStorage::for_device(
+                fn64_runtime::SaveType::SramBanked,
+            );
+            storage.write_from(0, &0x55aa_1234u32.to_be_bytes());
+            Some((CartridgeSaveType::SramBanked, Box::new(storage)))
+        } else {
+            None
+        }
+    });
+
+    // Repeated unresolved Domain-2 DMAs (both ToRdram and FromRdram) must NOT
+    // advance the completed ROM-to-RDRAM DMA generation or trigger unbounded rescans.
+    let mut now = 0u64;
+    for i in 0..8u64 {
+        assert!(write_raw_mmio_word(0xffff_ffff_a460_0000, 0x2000));
+        assert!(write_raw_mmio_word(0xffff_ffff_a460_0004, 0x0800_0000));
+        let reg = if i % 2 == 0 { 0xffff_ffff_a460_000c } else { 0xffff_ffff_a460_0008 };
+        assert!(write_raw_mmio_word(reg, 7));
+        now += 60;
+        crate::advance_virtual_time(now);
+    }
+    assert_eq!(
+        with_host(|host| host.device_fabric.completed_rom_to_rdram_dmas()),
+        0,
+        "Domain-2 DMAs must never increment completed_rom_to_rdram_dmas",
+    );
+    assert_eq!(
+        calls.get(),
+        1,
+        "repeated unresolved Domain-2 DMAs within <1s must scan only once",
+    );
+
+    // Exhaust the 4 bounded 1-second time-gated retries across 6 seconds of
+    // unresolved Domain-2 DMAs: scan count must cap at MAX_TIME_SCANS (4).
+    for _ in 0..6 {
+        now += fn64_runtime::CPU_CLOCK_HZ;
+        crate::advance_virtual_time(now);
+        assert!(write_raw_mmio_word(0xffff_ffff_a460_0000, 0x2000));
+        assert!(write_raw_mmio_word(0xffff_ffff_a460_0004, 0x0800_0000));
+        assert!(write_raw_mmio_word(0xffff_ffff_a460_000c, 7));
+        now += 60;
+        crate::advance_virtual_time(now);
+    }
+    assert_eq!(
+        calls.get(),
+        4,
+        "unresolved Domain-2 DMAs must cap time-gated scans at MAX_TIME_SCANS (4)",
+    );
+
+    // Starting a ROM-to-RDRAM DMA without letting it complete must NOT trigger
+    // a rescan yet (bytes have not finished landing).
+    rdram[0x1000..0x1004].copy_from_slice(&0x3c03_a800u32.to_ne_bytes());
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_0000, 0x2000));
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_0004, 0x1000_0000));
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_000c, 7));
+    assert_eq!(
+        with_host(|host| host.device_fabric.completed_rom_to_rdram_dmas()),
+        0,
+        "in-flight ROM DMA must not advance completed_rom_to_rdram_dmas before completion",
+    );
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a800_0000), Some(0x0000_0000));
+    assert_eq!(
+        calls.get(),
+        4,
+        "must not rescan before the ROM-to-RDRAM DMA actually completes",
+    );
+
+    // Once the ROM-to-RDRAM DMA completes, the generation advances and the next
+    // Domain-2 access rescans once and mounts SRAM.
+    now += 60;
+    crate::advance_virtual_time(now);
+    assert_eq!(
+        with_host(|host| host.device_fabric.completed_rom_to_rdram_dmas()),
+        1,
+    );
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a800_0000), Some(0x55aa_1234));
+    assert_eq!(calls.get(), 5);
+}
