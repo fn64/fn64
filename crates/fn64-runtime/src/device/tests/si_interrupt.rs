@@ -1,6 +1,6 @@
 use super::*;
 
-const CONTROL_CYCLES: u64 = 4_616;
+const CONTROL_CYCLES: u64 = crate::device::si_timing::PIF_WORD_WRITE_CYCLES.get();
 const BASE_DMA_CYCLES: u64 = crate::device::si_timing::SI_DMA_BASE_CYCLES.get();
 const DMA: SiDmaRequest = SiDmaRequest {
     kind: SiDmaKind::PifToDram,
@@ -208,4 +208,26 @@ fn si_dma_on_a_pending_direct_level_preserves_the_exact_service_and_heap_order()
     fabric.commit_host_interrupt_service(service);
     assert_eq!(fabric.si_status(), 0);
     assert!(fabric.interrupt_pending(InterruptSource::Dp));
+}
+
+#[test]
+fn direct_pif_write_completes_at_hardware_wr4b_latency_and_clears_on_si_status_ack() {
+    assert_eq!(CONTROL_CYCLES, 3_225);
+    let mut fabric = fabric();
+    let mut rdram = Rdram::new(64);
+    fabric.pif_ram_cpu_write_w(60, 8).unwrap();
+    assert_eq!(fabric.next_deadline(), Some(at(3_225)));
+    assert!(fabric.advance_to(at(3_224), &mut rdram).unwrap().is_empty());
+    assert!(!fabric.interrupt_pending(InterruptSource::Si));
+    assert_eq!(
+        fabric.advance_to(at(3_225), &mut rdram).unwrap(),
+        [completion(control(at(3_225), 0))]
+    );
+    assert!(fabric.interrupt_pending(InterruptSource::Si));
+    assert_eq!(fabric.si_status(), 1 << 12);
+    // Guest acknowledges before unmasking MI_INTR_SI, leaving no spurious IRQ.
+    fabric.write_mmio(SI_STATUS_REG, 0).unwrap();
+    fabric.set_interrupt_mask(InterruptSource::Si, true);
+    assert!(!fabric.interrupt_pending(InterruptSource::Si));
+    assert!(!fabric.cpu_interrupt_pending());
 }

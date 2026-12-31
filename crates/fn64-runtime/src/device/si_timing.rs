@@ -44,6 +44,14 @@ const PIF_TX_LEN_MASK: u8 = 0x3F;
 /// (`4,000` RCP cycles at 62.5 MHz = `64 us` = `6,000` VR4300 master cycles).
 pub(crate) const SI_DMA_BASE_US: u64 = 64;
 
+/// Direct 4-byte SI <-> PIF word write (`WR4B` / direct CPU PIF RAM store)
+/// completion latency in VR4300 master cycles: `2,150` RCP cycles at 62.5 MHz
+/// = `3,225` VR4300 master cycles at 93.75 MHz (`34.4 us`), matching ISC
+/// `ares/ares/n64/si/io.cpp` (`Queue::SI_BUS_Write = 2150 * 3` at 187.5 MHz).
+/// Direct PIF writes raise `MI_INTR_SI` on completion (`n64brew.dev`
+/// `Serial_Interface`, ISC `ares` #1326, LibDragon commit `0d210b2101`).
+pub const PIF_WORD_WRITE_CYCLES: Cycles = Cycles::new(3_225);
+
 /// PIF-NUS MCU frame-scan and Joybus dispatch overhead on a PIF-executing read
 /// (approximation documented in `docs/HARDWARE-AMBIGUITY.md` #18).
 const PIF_JOYBUS_DISPATCH_US: u64 = 100;

@@ -158,11 +158,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             si_dma_error: false,
             pending_si: None,
             si_latency_override: None,
-            // Ten aligned black-box reference runs retained 4,616 R4300
-            // master cycles for the direct terminate-boot transaction. This
-            // is a deterministic compatibility policy, not a silicon-timing
-            // claim; it remains independent from the SI DMA policy.
-            pif_control_latency: Cycles::new(4_616),
+            // Hardware 4-byte WR4B direct PIF write latency: 2,150 RCP cycles
+            // at 62.5 MHz = 3,225 VR4300 master cycles at 93.75 MHz (ISC ares
+            // `n64/si/io.cpp` `Queue::SI_BUS_Write = 2150 * 3`).
+            pif_control_latency: super::si_timing::PIF_WORD_WRITE_CYCLES,
             pif_ram: [0; 64],
             pif_latch: PifDmaLatch::default(),
             rsp_memory: RspMemory::new(),

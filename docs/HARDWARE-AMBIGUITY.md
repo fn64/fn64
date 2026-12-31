@@ -2490,9 +2490,13 @@ that path.
   a final word with command zero. A direct CPU PIF RAM read drains a posted
   data word before sampling RAM. It removes that word's scheduled completion,
   releases SI and raises or coalesces MI-SI at the read instant. Reads leave
-  SI DMA and terminate-boot alone. Without a read, the 4,616-cycle deadline
-  still applies and a second store during busy sets DMA_ERROR and drops the
-  second word.
+  SI DMA and terminate-boot alone. Without a read, the 3,225-cycle hardware
+  deadline (`2,150` RCP clocks at 62.5 MHz, matching ISC `ares/n64/si/io.cpp`
+  `Queue::SI_BUS_Write = 2150 * 3`, updated in Protocol 42 from the earlier
+  4,616-cycle Mupen64Plus trace figure) still applies, raises `MI_INTR_SI` on
+  completion (per `n64brew` `Serial_Interface`, ISC `ares` #1326, and LibDragon
+  commit `0d210b2101`), and a second store during busy sets DMA_ERROR and drops
+  the second word.
   A raw EEPROM read
   during programming sets the RX timeout flag. The pending write and the
   EEPROM Manager's 15 ms wait are unchanged. SI DMA 64-byte writes also admit

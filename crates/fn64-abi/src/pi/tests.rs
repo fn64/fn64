@@ -367,7 +367,7 @@ fn raw_pif_terminate_boot_retains_exact_occurrence_until_cpu_acceptance() {
 fn raw_si_status_matches_the_exact_occurrence_even_when_masked() {
     load_rom(vec![0; 0x100]);
     assert!(write_raw_mmio_word(0xBFC0_07FC, 8));
-    advance_virtual_time(sim_time() + 4616);
+    advance_virtual_time(sim_time() + 3_225);
 
     // A sentinel with the same source and instant catches source-only or FIFO removal.
     let sentinel = with_host(|host| {
@@ -395,7 +395,7 @@ fn guest_kernel_raw_si_status_clears_ip2_without_host_work() {
     load_rom(vec![0; 0x100]);
     set_mi_interrupt_mask(fn64_runtime::InterruptSource::Si.bit());
     assert!(write_raw_mmio_word(0xBFC0_07FC, 8));
-    advance_virtual_time(sim_time() + 4616);
+    advance_virtual_time(sim_time() + 3_225);
     assert!(cpu_interrupt_pending());
     assert!(peripherals_evidence_snapshot()
         .pending_host_interrupt_routes
@@ -564,7 +564,7 @@ fn raw_si_status_retires_masked_direct_pif_before_second_boot_command() {
     // Writes post free and each SI_STATUS read stalls one RCP register read,
     // so a command issued at `t` completes at `t + PIF` and is first seen by
     // the poll read that ends on or after it.
-    const PIF: u64 = 4_616;
+    const PIF: u64 = 3_225;
     const ACCEPTED_SERVICE: u64 = 536;
     let read = u64::from(fn64_runtime::device::access_cost::RCP_REGISTER_READ_CYCLES);
     let seen_at =
