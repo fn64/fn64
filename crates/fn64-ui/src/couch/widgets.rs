@@ -107,6 +107,11 @@ pub(crate) fn form_primary_button(ui: &mut Ui, label: &str) -> egui::Response {
                 .min_size(Vec2::new(0.0, FORM_BUTTON_HEIGHT))
                 .corner_radius(CornerRadius::same(FORM_RADIUS_TRACK)),
         );
+        if response.gained_focus()
+            || (response.has_focus() && !ui.clip_rect().contains_rect(response.rect))
+        {
+            response.scroll_to_me(Some(egui::Align::Center));
+        }
         paint_focus_ring_with_radius(ui, &response, FORM_RADIUS_TRACK);
         response
     })
@@ -135,6 +140,11 @@ pub(crate) fn form_secondary_button(ui: &mut Ui, label: &str) -> egui::Response 
                 .min_size(Vec2::new(0.0, FORM_BUTTON_HEIGHT))
                 .corner_radius(CornerRadius::same(FORM_RADIUS_TRACK)),
         );
+        if response.gained_focus()
+            || (response.has_focus() && !ui.clip_rect().contains_rect(response.rect))
+        {
+            response.scroll_to_me(Some(egui::Align::Center));
+        }
         paint_focus_ring_with_radius(ui, &response, FORM_RADIUS_TRACK);
         response
     })
@@ -962,8 +972,10 @@ pub(crate) fn form_toggle_row(
             response = response.on_hover_text(reason);
         }
     }
-    if response.gained_focus() {
-        response.scroll_to_me(None);
+    if response.gained_focus()
+        || (response.has_focus() && !ui.clip_rect().contains_rect(rect))
+    {
+        response.scroll_to_me(Some(egui::Align::Center));
     }
     if let Some(z) = zone {
         z.register_enabled_with_rect(response.id, enabled, rect);
@@ -1916,8 +1928,10 @@ pub(crate) fn form_disclosure<R>(
             };
             let (hdr_rect, resp) =
                 ui.allocate_exact_size(Vec2::new(full_w, FORM_MENU_ROW_HEIGHT), hdr_sense);
-            if resp.gained_focus() {
-                resp.scroll_to_me(None);
+            if resp.gained_focus()
+                || (resp.has_focus() && !ui.clip_rect().contains_rect(hdr_rect))
+            {
+                resp.scroll_to_me(Some(egui::Align::Center));
             }
             if let Some(z) = &mut zone {
                 z.register_enabled_with_rect(resp.id, enabled, hdr_rect);
@@ -2140,8 +2154,10 @@ pub(crate) fn form_menu_row(
         })
         .inner;
 
-    if response.gained_focus() {
-        response.scroll_to_me(None);
+    if response.gained_focus()
+        || (response.has_focus() && !ui.clip_rect().contains_rect(rect))
+    {
+        response.scroll_to_me(Some(egui::Align::Center));
     }
     if let Some(z) = zone {
         z.register_enabled_with_rect(response.id, enabled, rect);

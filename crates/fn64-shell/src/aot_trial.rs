@@ -233,14 +233,14 @@ pub fn judge<E>(
                 flat: false,
                 native: false,
                 ..
-            } => undecided("it shows no picture where Instant Play does"),
-            _ => undecided("it shows no picture, and Instant Play could not be compared"),
+            } => undecided("it shows no picture where compatibility fallback does"),
+            _ => undecided("it shows no picture, and compatibility fallback could not be compared"),
         },
         Crashed { fields } => match dynamic()? {
             Reached { native: false, .. } => Ok(Verdict::Refused(format!(
-                "it crashed after {fields} fields, and Instant Play did not"
+                "it crashed after {fields} fields, and compatibility fallback did not"
             ))),
-            _ => undecided("it crashed, and Instant Play did not get far enough either"),
+            _ => undecided("it crashed, and compatibility fallback did not get far enough either"),
         },
         Stalled { fields } => Ok(Verdict::Undecided(format!(
             "it did not go on after {fields} fields"

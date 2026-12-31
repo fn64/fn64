@@ -606,10 +606,10 @@ impl CouchUi {
         if self.focus.active_scope() == Some(FocusViewScope::JoinModal) {
             self.focus.pop_modal_scope();
         }
-        let scope = if self.ftue_active {
-            FocusViewScope::Ftue
-        } else if self.launching {
+        let scope = if self.launching {
             FocusViewScope::HomeLaunch
+        } else if self.ftue_active {
+            FocusViewScope::Ftue
         } else if self.mod_preview_open {
             FocusViewScope::HomeModPreview
         } else if self.home.tab == HomeTab::Multiplayer && self.in_room_lobby {
@@ -950,7 +950,29 @@ impl CouchUi {
             return true;
         }
 
-        // 3. FTUE onboarding screen (never leaks to Home tabs behind it).
+        // 3. Waiting launch card on Home takes priority over FTUE onboarding
+        //    so dropping a ROM on first run keeps Cancel / Try Again / fallback actionable.
+        if self.view == View::Home && self.launching {
+            match event {
+                GamepadNavEvent::PrevTab | GamepadNavEvent::NextTab => return true,
+                GamepadNavEvent::Activate if !focused => return true,
+                GamepadNavEvent::Left | GamepadNavEvent::Up => {
+                    self.push_key(egui::Key::Tab, egui::Modifiers::SHIFT);
+                    return true;
+                }
+                GamepadNavEvent::Right | GamepadNavEvent::Down => {
+                    self.push_key(egui::Key::Tab, egui::Modifiers::NONE);
+                    return true;
+                }
+                GamepadNavEvent::Back => {
+                    self.pending.push(CouchCommand::CancelLaunch);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        // 4. FTUE onboarding screen (never leaks to Home tabs behind it).
         if self.view == View::Home && self.ftue_active {
             match event {
                 GamepadNavEvent::Options => return false,
@@ -975,27 +997,6 @@ impl CouchUi {
                 }
             }
             return true;
-        }
-
-        // 4. Waiting launch card on Home.
-        if self.view == View::Home && self.launching {
-            match event {
-                GamepadNavEvent::PrevTab | GamepadNavEvent::NextTab => return true,
-                GamepadNavEvent::Activate if !focused => return true,
-                GamepadNavEvent::Left | GamepadNavEvent::Up => {
-                    self.push_key(egui::Key::Tab, egui::Modifiers::SHIFT);
-                    return true;
-                }
-                GamepadNavEvent::Right | GamepadNavEvent::Down => {
-                    self.push_key(egui::Key::Tab, egui::Modifiers::NONE);
-                    return true;
-                }
-                GamepadNavEvent::Back => {
-                    self.pending.push(CouchCommand::CancelLaunch);
-                    return true;
-                }
-                _ => {}
-            }
         }
 
         // 5. Pre-launch mod profile preview modal on Home: drive focus strictly
@@ -1475,7 +1476,7 @@ impl CouchUi {
         &mut self,
         zone_id: FocusZoneId,
         layout: ZoneLayout,
-        bounds: Option<Rect>,
+        bounds: HarvestBounds,
         layer_filter: Option<egui::LayerId>,
         strict_modal: bool,
     ) {
@@ -1553,7 +1554,8 @@ impl CouchUi {
         }
         self.sync_host_glyph_set(snapshot.glyph_set);
         self.launching = snapshot.launch.is_some();
-        self.ftue_active = snapshot.ftue.as_ref().is_some_and(|ftue| ftue.visible);
+        self.ftue_active = !self.launching
+            && snapshot.ftue.as_ref().is_some_and(|ftue| ftue.visible);
         if self.join_modal_open && !snapshot.join_modal_open {
             self.home.join_modal.last_preflight_input.clear();
         }
@@ -1611,20 +1613,21 @@ impl CouchUi {
         let profile = &mut self.profile;
         let full_output = ctx.run_ui(raw, |ui| {
             let mut draw_base = |ui: &mut egui::Ui, commands: &mut Vec<CouchCommand>| {
-                let drew_ftue = snapshot
-                    .ftue
-                    .as_ref()
-                    .filter(|ftue| ftue.visible)
-                    .is_some_and(|ftue| {
-                        super::ftue::draw_with_games(
-                            ui,
-                            ftue,
-                            snapshot.games,
-                            hovering,
-                            ftue_view,
-                            commands,
-                        )
-                    });
+                let drew_ftue = snapshot.launch.is_none()
+                    && snapshot
+                        .ftue
+                        .as_ref()
+                        .filter(|ftue| ftue.visible)
+                        .is_some_and(|ftue| {
+                            super::ftue::draw_with_games(
+                                ui,
+                                ftue,
+                                snapshot.games,
+                                hovering,
+                                ftue_view,
+                                commands,
+                            )
+                        });
                 if drew_ftue {
                     if let Some(error) = snapshot.error.or(notice.as_deref()) {
                         ui.painter().text(
@@ -1744,7 +1747,7 @@ impl CouchUi {
                 (
                     FocusZoneId::FREE_GAMES_MODAL,
                     ZoneLayout::VerticalList,
-                    None,
+                    HarvestBounds::Any,
                     free_games_layer,
                     free_games_layer.is_some(),
                 )
@@ -1752,7 +1755,7 @@ impl CouchUi {
             (
                 FocusZoneId::JOIN_MODAL,
                 ZoneLayout::VerticalList,
-                None,
+                HarvestBounds::Any,
                 join_modal_layer,
                 true,
             )
@@ -1767,23 +1770,23 @@ impl CouchUi {
             (
                 FocusZoneId::MOD_PREVIEW,
                 ZoneLayout::HorizontalRow,
-                Some(body_rect),
+                HarvestBounds::Rect(body_rect),
                 None,
                 true,
-            )
-        } else if self.ftue_active {
-            (
-                FocusZoneId::FTUE_STEP_1,
-                ZoneLayout::VerticalList,
-                None,
-                None,
-                false,
             )
         } else if self.launching {
             (
                 FocusZoneId::HOME_LAUNCH,
                 ZoneLayout::HorizontalRow,
+                HarvestBounds::Any,
                 None,
+                false,
+            )
+        } else if self.ftue_active {
+            (
+                FocusZoneId::FTUE_STEP_1,
+                ZoneLayout::VerticalList,
+                HarvestBounds::Any,
                 None,
                 false,
             )
@@ -1795,7 +1798,7 @@ impl CouchUi {
                 HomeTab::Settings => FocusZoneId::HOME_SETTINGS,
                 HomeTab::AddRom => FocusZoneId::HOME_ADD_ROM,
             };
-            (zid, ZoneLayout::VerticalList, None, None, false)
+            (zid, ZoneLayout::VerticalList, HarvestBounds::Any, None, false)
         };
         self.sync_live_focus_graph(zone_id, layout, bounds, layer_filter, strict_modal);
 
@@ -1944,10 +1947,17 @@ impl CouchUi {
 
         if quick_open {
             let zone_id = quick_subview_zone_id(self.drawer.quick_subview);
+            // Keep vertically scrolled offscreen controls inside the Quick
+            // Drawer's horizontal column registered in the focus zone so D-pad
+            // Down can traverse into expanded disclosures and scroll them into
+            // view instead of clamping back to the header.
             self.sync_live_focus_graph(
                 zone_id,
                 ZoneLayout::VerticalList,
-                Some(rail_rect),
+                HarvestBounds::HorizontalSpan {
+                    left: rail_rect.left(),
+                    right: rail_rect.right(),
+                },
                 None,
                 true,
             );
@@ -2025,11 +2035,30 @@ impl CouchUi {
     }
 }
 
+#[derive(Clone, Copy)]
+enum HarvestBounds {
+    Any,
+    Rect(Rect),
+    /// Confines harvesting to a modal/drawer column horizontally while keeping
+    /// vertically scrolled offscreen controls eligible for focus traversal.
+    HorizontalSpan { left: f32, right: f32 },
+}
+
+impl HarvestBounds {
+    fn contains(self, pos: Pos2) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Rect(limit) => limit.contains(pos),
+            Self::HorizontalSpan { left, right } => pos.x >= left && pos.x <= right,
+        }
+    }
+}
+
 fn harvest_focus_zone_from_pass(
     ctx: &egui::Context,
     zone_id: FocusZoneId,
     layout: ZoneLayout,
-    bounds: Option<Rect>,
+    bounds: HarvestBounds,
     layer_filter: Option<egui::LayerId>,
 ) -> (FocusZone, Option<egui::Id>) {
     let mut zone = FocusZone::new(zone_id).with_layout(layout);
@@ -2048,10 +2077,8 @@ fn harvest_focus_zone_from_pass(
                 if !w.enabled || !w.sense.is_focusable() || !w.rect.is_positive() {
                     continue;
                 }
-                if let Some(limit) = bounds {
-                    if !limit.contains(w.rect.center()) {
-                        continue;
-                    }
+                if !bounds.contains(w.rect.center()) {
+                    continue;
                 }
                 let is_text = vp
                     .prev_pass

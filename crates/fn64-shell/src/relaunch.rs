@@ -307,6 +307,19 @@ pub const PLAYERS_GAME_FLAG: &str = "--players-game";
 /// The player does not wait for this game's native build. A restart of the
 /// same game keeps it; another game is another question.
 pub const NO_BUILD_FIRST_FLAG: &str = "--no-build-first";
+const BUILD_FIRST_FLAG: &str = "--build-first";
+const NO_LAUNCHER_FLAG: &str = "--no-launcher";
+
+fn apply_build_first_flag(argv: &mut Vec<OsString>, build_first: bool) {
+    if build_first {
+        argv.retain(|arg| arg != NO_BUILD_FIRST_FLAG && arg != NO_LAUNCHER_FLAG);
+    } else {
+        argv.retain(|arg| {
+            arg != BUILD_FIRST_FLAG && arg != NO_BUILD_FIRST_FLAG && arg != NO_LAUNCHER_FLAG
+        });
+        argv.push(NO_BUILD_FIRST_FLAG.into());
+    }
+}
 
 /// Suppress any `patch` configured in `fn64.toml` when launching an unpatched
 /// ROM (shelf pick, dropped ROM, or online room match).
@@ -446,10 +459,7 @@ pub fn build_patched_home_argv(
     build_first: bool,
 ) -> Vec<OsString> {
     let mut argv = build_patched_relaunch_argv(current_args, rom, patch);
-    argv.retain(|arg| arg != NO_BUILD_FIRST_FLAG);
-    if !build_first {
-        argv.push(NO_BUILD_FIRST_FLAG.into());
-    }
+    apply_build_first_flag(&mut argv, build_first);
     match started_by {
         StartedBy::Player => with_players_game_flag(argv),
         StartedBy::CommandLine => argv,
@@ -536,10 +546,7 @@ pub fn build_mod_profile_home_argv(
 ) -> Vec<OsString> {
     let mut argv =
         build_mod_profile_relaunch_argv(current_args, rom, profile, approved_receipt_hex);
-    argv.retain(|arg| arg != NO_BUILD_FIRST_FLAG);
-    if !build_first {
-        argv.push(NO_BUILD_FIRST_FLAG.into());
-    }
+    apply_build_first_flag(&mut argv, build_first);
     match started_by {
         StartedBy::Player => with_players_game_flag(argv),
         StartedBy::CommandLine => argv,
@@ -595,10 +602,7 @@ pub fn start_mod_profile_from_home(
 }
 
 fn home_argv(mut argv: Vec<OsString>, started_by: StartedBy, build_first: bool) -> Vec<OsString> {
-    argv.retain(|arg| arg != NO_BUILD_FIRST_FLAG);
-    if !build_first {
-        argv.push(NO_BUILD_FIRST_FLAG.into());
-    }
+    apply_build_first_flag(&mut argv, build_first);
     let argv = without_memory_rules(argv);
     let argv = without_mod_profile(argv);
     match started_by {
@@ -1259,5 +1263,75 @@ mod-profile = "/mods/profile.toml"
         assert!(knobs.check_launch_mode().is_ok());
         assert!(knobs.rom.is_none(), "Home return must not inherit configured/env ROM");
         assert_eq!(knobs.home_notice.as_deref(), Some(notice));
+    }
+
+    #[test]
+    fn compatibility_fallback_strips_explicit_build_first_across_unpatched_patched_and_mod_argv() {
+        use clap::Parser as _;
+        let receipt = "b".repeat(64);
+        let with_build_first = os(&[
+            "/app/fn64",
+            "--profile-dir",
+            "/tmp/profile",
+            "--build-first",
+            "--rom",
+            "/old.z64",
+        ]);
+
+        // Unpatched fallback (`build_first = false`) must strip `--build-first` so clap accepts it.
+        let unpatched = build_unpatched_home_argv(
+            &with_build_first,
+            Path::new("/games/a.z64"),
+            StartedBy::Player,
+            false,
+        );
+        assert!(!unpatched.iter().any(|a| a == BUILD_FIRST_FLAG), "{unpatched:?}");
+        assert!(unpatched.iter().any(|a| a == NO_BUILD_FIRST_FLAG), "{unpatched:?}");
+        let parsed_unpatched = crate::cli::Cli::try_parse_from(&unpatched)
+            .unwrap_or_else(|e| panic!("unpatched fallback argv rejected by clap: {e} ({unpatched:?})"));
+        assert!(parsed_unpatched.no_build_first);
+        assert!(!parsed_unpatched.build_first);
+
+        // Soft-patched fallback (`build_first = false`) must also strip `--build-first`.
+        let patched = build_patched_home_argv(
+            &with_build_first,
+            Path::new("/games/a.z64"),
+            Path::new("/patches/mod.bps"),
+            StartedBy::Player,
+            false,
+        );
+        assert!(!patched.iter().any(|a| a == BUILD_FIRST_FLAG), "{patched:?}");
+        assert!(patched.iter().any(|a| a == NO_BUILD_FIRST_FLAG), "{patched:?}");
+        let parsed_patched = crate::cli::Cli::try_parse_from(&patched)
+            .unwrap_or_else(|e| panic!("patched fallback argv rejected by clap: {e} ({patched:?})"));
+        assert!(parsed_patched.no_build_first);
+        assert!(!parsed_patched.build_first);
+
+        // Mod-profile fallback (`build_first = false`) strips `--build-first`, and `build_first = true`
+        // strips `--no-build-first` and `--no-launcher`.
+        let mod_fallback = build_mod_profile_home_argv(
+            &with_build_first,
+            Path::new("/games/a.z64"),
+            Path::new("/mods/profile.toml"),
+            &receipt,
+            StartedBy::Player,
+            false,
+        );
+        assert!(!mod_fallback.iter().any(|a| a == BUILD_FIRST_FLAG));
+        assert!(mod_fallback.iter().any(|a| a == NO_BUILD_FIRST_FLAG));
+        let parsed_mod = crate::cli::Cli::try_parse_from(&mod_fallback)
+            .unwrap_or_else(|e| panic!("mod fallback argv rejected by clap: {e} ({mod_fallback:?})"));
+        assert!(parsed_mod.no_build_first);
+
+        let with_no_launcher = os(&["/app/fn64", "--no-launcher", "--rom", "/old.z64"]);
+        let unpatched_wait = build_unpatched_home_argv(
+            &with_no_launcher,
+            Path::new("/games/a.z64"),
+            StartedBy::Player,
+            true,
+        );
+        assert!(!unpatched_wait.iter().any(|a| a == NO_LAUNCHER_FLAG || a == NO_BUILD_FIRST_FLAG));
+        let parsed_wait = crate::cli::Cli::try_parse_from(&unpatched_wait).unwrap();
+        assert!(!parsed_wait.no_build_first);
     }
 }

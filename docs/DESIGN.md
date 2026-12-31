@@ -1139,10 +1139,12 @@ on all platforms while redacting invite codes, host secrets, raw IPs, and user
 filesystem paths.
 ABI state and the event loop are once-per-process, so a
 choice, there or a drop on a running game, is vetted and then relaunches the
-process with `--rom`. **Settings → Advanced** holds automatic builds, play
-while building, batch compilation and the Build Center when available. The
-launch screen shows the game title and an indeterminate activity indicator.
-**Play Now** starts the compatibility engine without waiting for optimization.
+process with `--rom`. **Settings** holds automatic native builds, batch
+compilation, and the Build Center when available. On a cold launch, the
+Build-First waiting screen shows the game title, live progress, elapsed time,
+and **Cancel**, offering **Compatibility Fallback** only if a build genuinely
+fails (and per-game fallback stays tucked under **Per-Game Settings -> Advanced
+/ Compatibility Fallback**).
 
 The **F1** Quick Drawer uses the same look presets and widescreen availability
 checks as the display panel. Its Game Volume and Mute controls send

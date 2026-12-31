@@ -643,6 +643,12 @@ fn follow(
     waiting.follow(native).then(|| boot(waiting, saves, true))
 }
 
+/// Whether approving a mod profile from Home should preserve Build-First
+/// Native AOT (`true`) rather than injecting `--no-build-first` (`false`).
+fn mod_profile_boot_build_first(play_while_building: Option<bool>) -> bool {
+    play_while_building != Some(true)
+}
+
 fn boot(waiting: &Waiting, saves: &Path, build_first: bool) -> Result<Boot, String> {
     let rom = match &waiting.save_path {
         Some(save_path) => {
@@ -1100,9 +1106,7 @@ impl RomDropApp {
                     .err()
                     .map(|error| format!("cannot remember the added ROMs: {error}"));
                 self.refresh_shelf();
-                for rom in &roms {
-                    self.native.prewarm(rom.clone());
-                }
+                self.native.prewarm_batch(roms.clone());
                 self.status = Some(if roms.iter().any(|p| crate::rom_shelf::is_zip(p)) {
                     "Checking archives\u{2026}".into()
                 } else if self.native.may_build_automatically() {
@@ -1143,6 +1147,10 @@ impl RomDropApp {
     }
 
     fn refresh_shelf(&mut self) {
+        self.refresh_shelf_with_removed(Vec::new());
+    }
+
+    fn refresh_shelf_with_removed(&mut self, removed: Vec<PathBuf>) {
         self.art_generation = self.art_generation.wrapping_add(1);
         self.last_index_signature = crate::rom_shelf::shallow_folder_signature(&self.paths);
         self.user_added_folders = crate::rom_shelf::user_added_folders(&self.paths)
@@ -1153,7 +1161,12 @@ impl RomDropApp {
         self.shelf_ids = shelf_ids(&self.shelf);
         self.select_pending_installed_game();
         self.refresh_continue_playing();
-        self.native.shelve(crate::rom_shelf::build_candidates(&self.paths));
+        let candidates = crate::rom_shelf::build_candidates(&self.paths);
+        if removed.is_empty() {
+            self.native.shelve(candidates);
+        } else {
+            self.native.cancel_prewarm_and_shelve(removed, candidates);
+        }
         self.native.recheck_ready_soon();
         self.library_indexing = true;
         let proxy = std::sync::Mutex::new(self.proxy.clone());
@@ -1916,11 +1929,9 @@ impl RomDropApp {
             CouchCommand::RemoveLibraryFolder(path) => {
                 match crate::rom_shelf::remove_added(&self.paths, &path) {
                     Ok(()) => {
-                        for rom in crate::rom_shelf::roms_at(&path) {
-                            self.native.cancel_prewarm(&rom);
-                        }
+                        let removed = crate::rom_shelf::roms_at(&path);
                         self.status = Some(format!("Removed folder {}.", path.display()));
-                        self.refresh_shelf();
+                        self.refresh_shelf_with_removed(removed);
                     }
                     Err(error) => {
                         self.error = Some(format!("Cannot remove folder: {error}"));
@@ -2311,6 +2322,8 @@ impl RomDropApp {
                         &pending.canonical_receipt_bytes,
                     ) {
                         Ok(_) => {
+                            let build_first =
+                                mod_profile_boot_build_first(self.native.play_while_building());
                             let boot = Boot {
                                 source_sha256: pending.preview.source_sha256.to_hex(),
                                 rom: pending.preview.rom_path,
@@ -2320,7 +2333,7 @@ impl RomDropApp {
                                     pending.preview.receipt_sha256.to_hex(),
                                 )),
                                 started_by: StartedBy::Player,
-                                build_first: false,
+                                build_first,
                             };
                             self.finish(event_loop, Outcome::Boot(boot));
                         }
@@ -5401,5 +5414,15 @@ mod tests {
             ptt.on_key_event(&cfg, KeyCode::KeyV, true, true, false, false),
             (false, None)
         );
+    }
+
+    #[test]
+    fn mod_profile_approval_honors_build_first_default_and_play_while_building_opt_in() {
+        // Fresh default profile (`play_while_building = Some(false)`) and engine-unavailable
+        // (`None`) both keep `build_first = true` (no forced `--no-build-first`).
+        assert!(mod_profile_boot_build_first(Some(false)));
+        assert!(mod_profile_boot_build_first(None));
+        // Explicit opt-in `[native] play-while-building = true` skips build-first.
+        assert!(!mod_profile_boot_build_first(Some(true)));
     }
 }

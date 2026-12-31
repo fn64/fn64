@@ -159,7 +159,7 @@ pub(super) struct HomeState {
     settings_title_buf: String,
     settings_genre_buf: String,
     /// Whether the tucked-away Advanced / Compatibility Fallback section is expanded.
-    game_settings_advanced_open: bool,
+    pub(super) game_settings_advanced_open: bool,
     /// GPU texture cache for opt-in local custom cover images.
     pub cover_cache: CoverTextureCache,
     /// Animated focus ring glide state (`140 ms` `ease_out_cubic`).
@@ -491,18 +491,20 @@ pub(super) fn draw_home(
     commands: &mut Vec<CouchCommand>,
 ) -> HomeFrameOutcome {
     let mut outcome = HomeFrameOutcome::default();
-    if let Some(ftue_state) = &snapshot.ftue {
-        if ftue_state.visible
-            && ftue::draw_with_games(
-                ui,
-                ftue_state,
-                snapshot.games,
-                hovering_file,
-                &mut state.ftue,
-                commands,
-            )
-        {
-            return outcome;
+    if snapshot.launch.is_none() {
+        if let Some(ftue_state) = &snapshot.ftue {
+            if ftue_state.visible
+                && ftue::draw_with_games(
+                    ui,
+                    ftue_state,
+                    snapshot.games,
+                    hovering_file,
+                    &mut state.ftue,
+                    commands,
+                )
+            {
+                return outcome;
+            }
         }
     }
 
@@ -3814,11 +3816,14 @@ fn draw_game_settings_panel(
                 .with_chevron(true),
             Some(&mut zone),
         );
-        if adv_row.activated {
+        let just_expanded = if adv_row.activated {
             *advanced_open = !*advanced_open;
-        }
+            *advanced_open
+        } else {
+            false
+        };
         if *advanced_open {
-            egui::Frame::new()
+            let panel_resp = egui::Frame::new()
                 .fill(RAIL_CARD_BG)
                 .stroke(Stroke::new(1.0, HAIRLINE))
                 .corner_radius(CornerRadius::same(8))
@@ -3896,6 +3901,9 @@ fn draw_game_settings_panel(
                         });
                     }
                 });
+            if just_expanded {
+                panel_resp.response.scroll_to_me(Some(egui::Align::BOTTOM));
+            }
         }
     });
     focus.register_zone(zone);

@@ -31,7 +31,7 @@
 //! The executable contains code derived from the user's own ROM: these
 //! directories are private and nothing here may be distributed.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, TryLockError};
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
@@ -2353,6 +2353,12 @@ struct State {
     /// Targets whose background pre-warm was cancelled while an async scan was
     /// still hashing the ROM on disk; cleared by a fresh `prewarm_target`.
     cancelled_prewarms: HashSet<EffectiveRomSource>,
+    /// Bounded FIFO of unknown ROM targets awaiting a background pre-warm scan.
+    prewarm_scan_queue: VecDeque<EffectiveRomSource>,
+    /// O(1) deduplication set mirroring `prewarm_scan_queue`.
+    prewarm_scan_queued: HashSet<EffectiveRomSource>,
+    /// Active background pre-warm scan worker threads (<= MAX_PREWARM_SCAN_WORKERS).
+    prewarm_scan_workers: usize,
     /// The player's switch, as last read.
     automatic: bool,
     /// Persistent opt-in play-now preference (`[native] play-while-building`).
@@ -2450,6 +2456,10 @@ impl From<String> for Stop {
     }
 }
 
+/// Upper bound on concurrent background ROM-hashing threads spawned for
+/// newly imported or downloaded ROM pre-warms.
+const MAX_PREWARM_SCAN_WORKERS: usize = 2;
+
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
@@ -2461,6 +2471,12 @@ struct Shared {
     beside_game: BesideGame,
     worker_limit: usize,
     cores: usize,
+    #[cfg(test)]
+    prewarm_scan_active: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    prewarm_scan_peak: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    prewarm_scan_total: std::sync::atomic::AtomicUsize,
 }
 
 impl Shared {
@@ -2672,6 +2688,138 @@ impl Shared {
                 state.phases.insert(target.clone(), phase);
             }
         }
+    }
+
+    /// Bounded background ROM-hashing worker servicing `prewarm_scan_queue`.
+    /// Runs at most [`MAX_PREWARM_SCAN_WORKERS`] concurrent threads even on
+    /// large folder imports and deduplicates against concurrent shelf scans.
+    fn run_prewarm_scan_worker(self: &Arc<Self>, initial_playing: bool) {
+        if initial_playing {
+            aot_guard::run_thread_in_background();
+        }
+        #[cfg(test)]
+        {
+            let active = self
+                .prewarm_scan_active
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.prewarm_scan_peak
+                .fetch_max(active, std::sync::atomic::Ordering::SeqCst);
+        }
+        loop {
+            let next = {
+                let mut state = self.state();
+                let popped = loop {
+                    if state.closing {
+                        break None;
+                    }
+                    let Some(target) = state.prewarm_scan_queue.pop_front() else {
+                        break None;
+                    };
+                    state.prewarm_scan_queued.remove(&target);
+                    if state.cancelled_prewarms.remove(&target) || !state.automatic {
+                        continue;
+                    }
+                    let in_flight = state
+                        .running
+                        .iter()
+                        .any(|run| !run.cancelled && run.build.job.key == target)
+                        || state.waiting.iter().any(|job| job.key == target);
+                    if in_flight {
+                        continue;
+                    }
+                    if let Some(standing) = state.standings.get(&target).cloned() {
+                        if let Some((work, reason)) = Work::after(&standing)
+                            .zip(aot_policy::reason_to_build(Source::Added, &standing))
+                        {
+                            let order = (u64::MAX / 2).saturating_add(state.prewarm_seq);
+                            state.prewarm_seq = state.prewarm_seq.saturating_add(1);
+                            if !is_refresh_standing(&standing) {
+                                state.phases.insert(target.clone(), Phase::waiting_for(work));
+                            }
+                            state.waiting.push(Job {
+                                key: target,
+                                work,
+                                reason,
+                                order,
+                            });
+                            self.advance(&mut state);
+                        }
+                        continue;
+                    }
+                    break Some(target);
+                };
+                if popped.is_none() {
+                    state.prewarm_scan_workers -= 1;
+                    state.scans -= 1;
+                    self.changed.notify_all();
+                }
+                popped
+            };
+            let Some(target) = next else {
+                break;
+            };
+            #[cfg(test)]
+            self.prewarm_scan_total
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (standing, crashed_early, meta) =
+                match RomImage::read_target(&target, &self.outer_paths) {
+                    Ok(img) => {
+                        let (standing, crashed) = self.cache.scan_standing(&img.sha256);
+                        let meta = self.cache.inspect_meta(&img.sha256);
+                        (standing, crashed, meta)
+                    }
+                    Err(reason) => (
+                        Standing::Failed(reason.clone()),
+                        false,
+                        GameCacheMeta {
+                            failure_reason: Some(reason),
+                            ..GameCacheMeta::default()
+                        },
+                    ),
+                };
+            let mut state = self.state();
+            state
+                .phases
+                .entry(target.clone())
+                .or_insert_with(|| (&standing).into());
+            if crashed_early {
+                state.early_crashes.insert(target.clone());
+            } else {
+                state.early_crashes.remove(&target);
+            }
+            state.meta.insert(target.clone(), meta);
+            let known_standing = state.standings.entry(target.clone()).or_insert(standing).clone();
+            let cancelled = state.cancelled_prewarms.remove(&target);
+            let in_flight = state
+                .running
+                .iter()
+                .any(|run| !run.cancelled && run.build.job.key == target)
+                || state.waiting.iter().any(|job| job.key == target);
+            if !cancelled && !state.closing && state.automatic && !in_flight {
+                if let Some((work, reason)) = Work::after(&known_standing)
+                    .zip(aot_policy::reason_to_build(Source::Added, &known_standing))
+                {
+                    let order = (u64::MAX / 2).saturating_add(state.prewarm_seq);
+                    state.prewarm_seq = state.prewarm_seq.saturating_add(1);
+                    if !is_refresh_standing(&known_standing) {
+                        state.phases.insert(target.clone(), Phase::waiting_for(work));
+                    }
+                    state.waiting.push(Job {
+                        key: target,
+                        work,
+                        reason,
+                        order,
+                    });
+                }
+            }
+            self.advance(&mut state);
+            drop(state);
+            (self.notify)();
+        }
+        #[cfg(test)]
+        self.prewarm_scan_active
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Follow what other windows do, while there is work.
@@ -3778,6 +3926,12 @@ impl AotManager {
             beside_game,
             worker_limit,
             cores,
+            #[cfg(test)]
+            prewarm_scan_active: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            prewarm_scan_peak: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            prewarm_scan_total: std::sync::atomic::AtomicUsize::new(0),
         };
         let manager = Self {
             shared: Arc::new(shared),
@@ -4239,130 +4393,148 @@ impl AotManager {
     /// yields immediately to foreground `launch`/`request` builds, and skips
     /// ROMs that are already ready, declined, failed, or in flight.
     pub fn prewarm(&self, rom: PathBuf) {
-        self.prewarm_target(EffectiveRomSource::BaseRom(rom));
+        self.prewarm_targets([EffectiveRomSource::BaseRom(rom)]);
     }
 
-    /// [`Self::prewarm`] for any [`EffectiveRomSource`].
-    pub fn prewarm_target(&self, target: EffectiveRomSource) {
+    /// Schedule bounded, deduplicated background pre-warm scans/builds for a
+    /// batch of newly imported ROMs without spawning unbounded scan threads.
+    pub fn prewarm_batch(&self, roms: impl IntoIterator<Item = PathBuf>) {
+        self.prewarm_targets(roms.into_iter().map(EffectiveRomSource::BaseRom));
+    }
+
+    /// Batched, deduplicated [`Self::prewarm`] for any [`EffectiveRomSource`]
+    /// collection, using at most [`MAX_PREWARM_SCAN_WORKERS`] scan threads.
+    pub fn prewarm_targets(&self, targets: impl IntoIterator<Item = EffectiveRomSource>) {
         if self.unavailable().is_some() {
             return;
         }
-        let mut need_scan = false;
+        let mut workers_to_spawn = 0usize;
         let mut playing = false;
         self.update(|state| {
-            state.cancelled_prewarms.remove(&target);
             if state.closing || !state.automatic {
                 return;
             }
-            let in_flight = state
-                .running
-                .iter()
-                .any(|run| !run.cancelled && run.build.job.key == target)
-                || state.waiting.iter().any(|job| job.key == target);
-            if in_flight {
-                return;
-            }
-            if let Some(standing) = state.standings.get(&target).cloned() {
-                if let Some((work, reason)) = Work::after(&standing)
-                    .zip(aot_policy::reason_to_build(Source::Added, &standing))
-                {
-                    let order = (u64::MAX / 2).saturating_add(state.prewarm_seq);
-                    state.prewarm_seq = state.prewarm_seq.saturating_add(1);
-                    if !is_refresh_standing(&standing) {
-                        state.phases.insert(target.clone(), Phase::waiting_for(work));
-                    }
-                    state.waiting.push(Job {
-                        key: target.clone(),
-                        work,
-                        reason,
-                        order,
-                    });
+            let mut seen_in_call = HashSet::new();
+            for target in targets {
+                if !seen_in_call.insert(target.clone()) {
+                    continue;
                 }
-                return;
-            }
-            playing = state.play != Play::Nothing;
-            state.scans += 1;
-            need_scan = true;
-        });
-        if !need_scan {
-            return;
-        }
-        let shared = Arc::clone(&self.shared);
-        let scan = spawn("fn64-aot-prewarm-scan", move || {
-            if playing {
-                aot_guard::run_thread_in_background();
-            }
-            let (standing, crashed_early, meta) =
-                match RomImage::read_target(&target, &shared.outer_paths) {
-                    Ok(img) => {
-                        let (standing, crashed) = shared.cache.scan_standing(&img.sha256);
-                        let meta = shared.cache.inspect_meta(&img.sha256);
-                        (standing, crashed, meta)
+                state.cancelled_prewarms.remove(&target);
+                let in_flight = state
+                    .running
+                    .iter()
+                    .any(|run| !run.cancelled && run.build.job.key == target)
+                    || state.waiting.iter().any(|job| job.key == target);
+                if in_flight {
+                    continue;
+                }
+                if let Some(standing) = state.standings.get(&target).cloned() {
+                    if let Some((work, reason)) = Work::after(&standing)
+                        .zip(aot_policy::reason_to_build(Source::Added, &standing))
+                    {
+                        let order = (u64::MAX / 2).saturating_add(state.prewarm_seq);
+                        state.prewarm_seq = state.prewarm_seq.saturating_add(1);
+                        if !is_refresh_standing(&standing) {
+                            state.phases.insert(target.clone(), Phase::waiting_for(work));
+                        }
+                        state.waiting.push(Job {
+                            key: target,
+                            work,
+                            reason,
+                            order,
+                        });
                     }
-                    Err(reason) => (
-                        Standing::Failed(reason.clone()),
-                        false,
-                        GameCacheMeta {
-                            failure_reason: Some(reason),
-                            ..GameCacheMeta::default()
-                        },
-                    ),
-                };
-            let mut state = shared.state();
-            state
-                .phases
-                .entry(target.clone())
-                .or_insert_with(|| (&standing).into());
-            if crashed_early {
-                state.early_crashes.insert(target.clone());
-            } else {
-                state.early_crashes.remove(&target);
-            }
-            state.meta.insert(target.clone(), meta);
-            let known_standing = state.standings.entry(target.clone()).or_insert(standing).clone();
-            let cancelled = state.cancelled_prewarms.remove(&target);
-            let in_flight = state
-                .running
-                .iter()
-                .any(|run| !run.cancelled && run.build.job.key == target)
-                || state.waiting.iter().any(|job| job.key == target);
-            if !cancelled && !state.closing && state.automatic && !in_flight {
-                if let Some((work, reason)) = Work::after(&known_standing)
-                    .zip(aot_policy::reason_to_build(Source::Added, &known_standing))
-                {
-                    let order = (u64::MAX / 2).saturating_add(state.prewarm_seq);
-                    state.prewarm_seq = state.prewarm_seq.saturating_add(1);
-                    if !is_refresh_standing(&known_standing) {
-                        state.phases.insert(target.clone(), Phase::waiting_for(work));
-                    }
-                    state.waiting.push(Job {
-                        key: target,
-                        work,
-                        reason,
-                        order,
-                    });
+                    continue;
+                }
+                if state.prewarm_scan_queued.insert(target.clone()) {
+                    state.prewarm_scan_queue.push_back(target);
                 }
             }
-            state.scans -= 1;
-            shared.advance(&mut state);
-            drop(state);
-            (shared.notify)();
+            let wanted = state
+                .prewarm_scan_queue
+                .len()
+                .min(MAX_PREWARM_SCAN_WORKERS);
+            if wanted > state.prewarm_scan_workers {
+                workers_to_spawn = wanted - state.prewarm_scan_workers;
+                state.prewarm_scan_workers += workers_to_spawn;
+                state.scans += workers_to_spawn;
+                playing = state.play != Play::Nothing;
+            }
         });
-        if scan.is_err() {
-            self.shared.state().scans -= 1;
+        for _ in 0..workers_to_spawn {
+            let shared = Arc::clone(&self.shared);
+            let spawned = spawn("fn64-aot-prewarm-scan", move || {
+                shared.run_prewarm_scan_worker(playing);
+            });
+            if spawned.is_err() {
+                let mut state = self.shared.state();
+                state.prewarm_scan_workers -= 1;
+                state.scans -= 1;
+                self.shared.changed.notify_all();
+            }
         }
+    }
+
+    /// Atomically replace the shelf and cancel automatic/pre-warm builds (plus
+    /// queued pre-warm scans) for ROMs removed from the shelf, without
+    /// immediately requeuing them and without disturbing explicit foreground
+    /// `launch` or `request` builds.
+    pub fn cancel_prewarm_and_shelve(
+        &self,
+        removed: impl IntoIterator<Item = PathBuf>,
+        shelf: Vec<Shelved>,
+    ) {
+        let compiles = self.unavailable().is_none();
+        let remaining: HashSet<PathBuf> = shelf.iter().map(|game| game.path.clone()).collect();
+        self.update(|state| {
+            // Replace `state.shelf` before cancelling so `advance()` / `replan()`
+            // cannot immediately requeue the removed ROMs.
+            if compiles {
+                state.shelf = shelf.clone();
+            }
+            for rom in removed {
+                if remaining.contains(&rom) {
+                    continue;
+                }
+                let target = EffectiveRomSource::BaseRom(rom);
+                state.cancelled_prewarms.insert(target.clone());
+                if state.prewarm_scan_queued.remove(&target) {
+                    state.prewarm_scan_queue.retain(|queued| queued != &target);
+                }
+                let automatic_running = state
+                    .live(&target)
+                    .is_some_and(|run| run.build.job.reason.is_automatic());
+                let automatic_waiting = state
+                    .waiting
+                    .iter()
+                    .any(|job| job.key == target && job.reason.is_automatic());
+                if automatic_running || automatic_waiting {
+                    state.cancel(&target);
+                }
+            }
+        });
+        // Scan any still-unknown entries on the remaining shelf.
+        self.shelve(shelf);
     }
 
     /// Cancel an automatic background pre-warm for `rom` without disturbing an
     /// explicit foreground `launch` or `request` build.
+    #[cfg(test)]
     pub fn cancel_prewarm(&self, rom: &Path) {
         self.cancel_prewarm_target(&EffectiveRomSource::BaseRom(rom.to_path_buf()));
     }
 
     /// [`Self::cancel_prewarm`] for any [`EffectiveRomSource`].
+    #[cfg(test)]
     pub fn cancel_prewarm_target(&self, target: &EffectiveRomSource) {
         self.update(|state| {
             state.cancelled_prewarms.insert(target.clone());
+            if state.prewarm_scan_queued.remove(target) {
+                state.prewarm_scan_queue.retain(|queued| queued != target);
+            }
+            if let EffectiveRomSource::BaseRom(rom) = target {
+                state.shelf.retain(|game| &game.path != rom);
+            }
             let automatic_running = state
                 .live(target)
                 .is_some_and(|run| run.build.job.reason.is_automatic());
@@ -7306,7 +7478,7 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
             format!("echo '{}'; exit", progress.line())
         };
         let (native_flat, flat) = (says(true, 1), says(true, 0));
-        const CRASHED: &str = "Instant Play did not";
+        const CRASHED: &str = "compatibility fallback did not";
         for (plays, end) in [
             ("", Ok(false)),
             ("[ $NATIVE = yes ] && exit 101", Err((CRASHED, true))),
@@ -8630,6 +8802,107 @@ target_sha256 = "{derived_sha}"
         auto.cancel_prewarm(&rom);
         bench.touch("go");
         until("launch ready", || auto.phase(&rom) == Some(Phase::Ready));
+    }
+
+    #[test]
+    fn removing_folder_atomically_cancels_automatic_builds_without_requeuing_and_keeps_foreground() {
+        let bench = Bench::new(&format!(
+            "echo $$ >> $B/started\nwhile [ ! -e $B/go ]; do sleep 0.01; done\ngame native\n{BUILT}"
+        ));
+        let folder_rom = bench.rom("folder_auto.z64", 16);
+        let launched_rom = bench.rom("foreground_launch.z64", 17);
+
+        bench.profile().set_automatic(true).unwrap();
+        let manager = bench.automatic(REVISION);
+        // Shelve folder_rom as an added folder ROM; wait for its automatic build to start.
+        manager.shelve(vec![Shelved {
+            path: folder_rom.clone(),
+            source: Source::Added,
+        }]);
+        until("folder automatic build started", || bench.count("started") == 1);
+
+        // Remove the folder atomically: cancels the running automatic build and
+        // updates the shelf before `advance()`/`replan()`, so it must NOT requeue.
+        manager.cancel_prewarm_and_shelve([folder_rom.clone()], Vec::new());
+        until("folder build killed", || all_gone(&bench.pids()));
+        std::thread::sleep(3 * PLAY_POLL);
+        assert_eq!(
+            bench.count("started"),
+            1,
+            "removed folder ROM must not immediately requeue after cancel"
+        );
+        assert_eq!(manager.phase(&folder_rom), Some(Phase::InstantReady));
+
+        // Active foreground `Reason::Launch` must survive folder removal even if
+        // its ROM path was in the removed folder list.
+        manager.shelve(vec![Shelved {
+            path: launched_rom.clone(),
+            source: Source::Added,
+        }]);
+        manager.launch(launched_rom.clone(), false);
+        until("foreground launch started", || bench.count("started") == 2);
+        manager.cancel_prewarm_and_shelve([launched_rom.clone()], Vec::new());
+        bench.touch("go");
+        until("foreground launch finished", || {
+            manager.phase(&launched_rom) == Some(Phase::Ready)
+        });
+    }
+
+    #[test]
+    fn bulk_prewarm_bounds_scan_workers_and_deduplicates_unknown_roms() {
+        let bench = Bench::new(&format!("game native\n{BUILT}"));
+        let roms: Vec<PathBuf> = (0..32u8)
+            .map(|i| bench.rom(&format!("bulk_{i:02}.z64"), 40 + i))
+            .collect();
+
+        bench.profile().set_automatic(true).unwrap();
+        let manager = bench.automatic(REVISION);
+        // Hold builds with Play::Match so we isolate scan worker concurrency and
+        // deduplication cleanly without spinning up 32 compiler subprocesses.
+        manager.set_play(Play::Match);
+
+        // Submit each ROM twice across a single batch and a repeated batch.
+        let mut doubled = Vec::with_capacity(roms.len() * 2);
+        for rom in &roms {
+            doubled.push(rom.clone());
+            doubled.push(rom.clone());
+        }
+        manager.prewarm_batch(doubled);
+        manager.prewarm_batch(roms.clone());
+
+        until("all bulk prewarm scans settled", || {
+            let state = manager.shared.state();
+            state.prewarm_scan_workers == 0 && state.prewarm_scan_queue.is_empty()
+        });
+        let peak = manager
+            .shared
+            .prewarm_scan_peak
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let total = manager
+            .shared
+            .prewarm_scan_total
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            peak >= 1 && peak <= MAX_PREWARM_SCAN_WORKERS,
+            "prewarm scan worker concurrency exceeded bound: peak={peak}, max={MAX_PREWARM_SCAN_WORKERS}"
+        );
+        assert_eq!(
+            total,
+            roms.len(),
+            "duplicate bulk prewarm entries must be scanned at most once (total={total}, unique={})",
+            roms.len()
+        );
+        // Every unique ROM has a resolved standing queued for prewarm once match ends.
+        let state = manager.shared.state();
+        for rom in &roms {
+            assert!(
+                state
+                    .standings
+                    .contains_key(&EffectiveRomSource::BaseRom(rom.clone())),
+                "missing standing for {}",
+                rom.display()
+            );
+        }
     }
 
     /// Interleaving: a trial is cancelled or shut down right before process

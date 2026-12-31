@@ -7591,3 +7591,331 @@ fn build_first_native_aot_ui_hides_instant_play_and_fits_all_ui_scales_unclipped
         [CouchCommand::SetEngineMode(EngineMode::InstantPlay)]
     );
 }
+
+#[test]
+fn first_run_launch_card_takes_priority_over_ftue_onboarding() {
+    use crate::couch::FtueState;
+
+    let ftue = FtueState {
+        visible: true,
+        completed: false,
+        indexed_game_count: 0,
+        ..FtueState::default()
+    };
+
+    // 1. Fresh/empty shelf with pending Building launch shows progress & Cancel over FTUE.
+    let building_snap = CouchHomeSnapshot {
+        games: &[],
+        ftue: Some(ftue),
+        launch: Some(LaunchCard {
+            title: "Alpha Racer",
+            stage: LaunchStage::Building {
+                step: NativeStatus::Compiling,
+                elapsed: std::time::Duration::from_secs(7),
+            },
+        }),
+        ..home()
+    };
+    let mut ui = CouchUi::new();
+    let frame = home_frame(&mut ui, &building_snap);
+    assert!(label(&frame, "Alpha Racer").is_some());
+    assert!(label(&frame, "Compiling...").is_some());
+    assert!(label(&frame, "Cancel").is_some());
+    click(&mut ui, &frame, "Cancel");
+    assert_eq!(
+        home_frame(&mut ui, &building_snap).commands,
+        [CouchCommand::CancelLaunch]
+    );
+    // Gamepad Back must cancel the launch, never emit SkipFtue.
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+    assert_eq!(
+        home_frame(&mut ui, &building_snap).commands,
+        [CouchCommand::CancelLaunch]
+    );
+
+    // 2. Fresh/empty shelf with Stopped launch shows failure recovery over FTUE.
+    let stopped_snap = CouchHomeSnapshot {
+        games: &[],
+        ftue: Some(ftue),
+        launch: Some(LaunchCard {
+            title: "Alpha Racer",
+            stage: LaunchStage::Stopped {
+                reason: "unsupported instruction",
+            },
+        }),
+        ..home()
+    };
+    let mut stopped_ui = CouchUi::new();
+    let frame = home_frame(&mut stopped_ui, &stopped_snap);
+    assert!(label(&frame, "Native build could not finish for this game.").is_some());
+    for (btn, expected) in [
+        ("Try Again", CouchCommand::RetryLaunch),
+        ("Compatibility Fallback", CouchCommand::PlayOnDynamic),
+        ("Back", CouchCommand::CancelLaunch),
+    ] {
+        click(&mut stopped_ui, &frame, btn);
+        assert_eq!(home_frame(&mut stopped_ui, &stopped_snap).commands, [expected]);
+    }
+}
+
+#[test]
+fn per_game_fallback_scrolls_into_view_on_dpad_focus_at_720p_across_all_scales() {
+    use crate::couch::{GameSettingsModalState, SaveChipChoice, UiScaleMode};
+
+    let viewport = (1280u32, 720u32);
+    let snap = CouchHomeSnapshot {
+        game_settings: Some(GameSettingsModalState {
+            game_id: "a",
+            title: "Alpha Racer",
+            raw_title: Some("ALPHA_RACER"),
+            custom_title: None,
+            genre: Some("Racing"),
+            custom_genre: None,
+            rom_sha256: Some("01"),
+            save_chip: SaveChipChoice::Auto,
+            detected_save_chip: Some("EEPROM 4K"),
+            save_file_summary: "No save files yet",
+            in_room: false,
+            cheats: None,
+            notice: None,
+            native: NativeStatus::Failed {
+                reason: "compiler error",
+            },
+            engine_unavailable_note: None,
+        }),
+        glyph_set: InputGlyphSet::StandardAbxy,
+        ..home()
+    };
+
+    for mode in UiScaleMode::ALL {
+        let scale = mode.factor();
+        let logical_w = viewport.0 as f32 / scale;
+        let logical_h = viewport.1 as f32 / scale;
+        let tag = format!("per-game fallback scale={mode:?} ({logical_w:.1}x{logical_h:.1})");
+
+        let mut ui = CouchUi::new();
+        ui.context().global_style_mut(|s| {
+            s.animation_time = 0.0;
+            s.scroll_animation = egui::style::ScrollAnimation::none();
+        });
+        ui.set_ui_scale_mode(mode);
+
+        let step = |ui: &mut CouchUi| -> CouchFrame {
+            let mut f1 = ui.run_home(viewport, 1.0, &snap);
+            f1.full_output.textures_delta.clear();
+            let mut f2 = ui.run_home(viewport, 1.0, &snap);
+            f2.full_output.textures_delta.clear();
+            f2.commands.splice(0..0, f1.commands);
+            f2
+        };
+
+        // Initial paint, then step Down with D-pad until Advanced / Compatibility Fallback is expanded.
+        let _ = step(&mut ui);
+        let mut expanded = false;
+        let mut visited: Vec<String> = Vec::new();
+        for _ in 0..40 {
+            ui.handle_gamepad_nav(GamepadNavEvent::Down);
+            let frame = step(&mut ui);
+            let focused_label = ui.context().memory(|m| m.focused()).map(|fid| {
+                ui.context().viewport(|vp| {
+                    vp.prev_pass
+                        .widgets
+                        .info(fid)
+                        .and_then(|i| i.label.clone())
+                        .unwrap_or_else(|| format!("{fid:?}"))
+                })
+            });
+            if let Some(lbl) = &focused_label {
+                visited.push(lbl.clone());
+            }
+            let focused_adv = focused_label.as_deref() == Some("Advanced / Compatibility Fallback")
+                || ui.context().memory(|m| m.focused()).is_some_and(|fid| {
+                    find_unclipped_text_rect(&frame, "Advanced / Compatibility Fallback").is_some_and(
+                        |(text_rect, _)| {
+                            ui.context().viewport(|vp| {
+                                vp.prev_pass
+                                    .widgets
+                                    .get(fid)
+                                    .is_some_and(|w| w.rect.intersects(text_rect))
+                            })
+                        },
+                    )
+                });
+            if focused_adv {
+                ui.handle_gamepad_nav(GamepadNavEvent::Activate);
+                let _ = step(&mut ui);
+                expanded = ui.home.game_settings_advanced_open;
+                if expanded {
+                    break;
+                }
+            }
+        }
+        assert!(
+            expanded,
+            "{tag}: failed to expand Advanced / Compatibility Fallback via D-pad; texts={:?}, visited={visited:?}",
+            painted_text(&step(&mut ui))
+        );
+
+        // Press D-pad Down onto the one-time fallback button and verify it scrolls fully into view.
+        ui.handle_gamepad_nav(GamepadNavEvent::Down);
+        let frame = step(&mut ui);
+        let (unclipped, clip) =
+            find_unclipped_text_rect(&frame, "Launch Compatibility Fallback Once")
+                .unwrap_or_else(|| panic!("{tag}: missing fallback button text"));
+        assert!(
+            unclipped.left() >= -0.5
+                && unclipped.right() <= logical_w + 0.5
+                && unclipped.top() >= -0.5
+                && unclipped.bottom() <= logical_h + 0.5,
+            "{tag}: focused fallback button outside viewport ({logical_w}x{logical_h}): {unclipped:?}"
+        );
+        assert!(
+            unclipped.left() >= clip.left() - 0.5
+                && unclipped.right() <= clip.right() + 0.5
+                && unclipped.top() >= clip.top() - 0.5
+                && unclipped.bottom() <= clip.bottom() + 0.5,
+            "{tag}: focused fallback button clipped by scroll clip: unclipped={unclipped:?}, clip={clip:?}"
+        );
+
+        ui.handle_gamepad_nav(GamepadNavEvent::Activate);
+        let activated = step(&mut ui);
+        assert!(
+            activated
+                .commands
+                .contains(&CouchCommand::PlayDynamic { id: "a".to_owned() }),
+            "{tag}: activating focused fallback button must emit PlayDynamic; got {:?}",
+            activated.commands
+        );
+    }
+}
+
+#[test]
+fn in_game_advanced_fallback_reachable_by_dpad_down_at_couch_and_tv_scales() {
+    use crate::couch::UiScaleMode;
+
+    let viewport = (1280u32, 720u32);
+    let native_game = GameSnapshot {
+        engine: EngineMode::LocalNativeAot,
+        native: NativeStatus::Ready,
+        glyph_set: InputGlyphSet::StandardAbxy,
+        ..game()
+    };
+
+    for mode in [UiScaleMode::Couch, UiScaleMode::Tv] {
+        let scale = mode.factor();
+        let logical_w = viewport.0 as f32 / scale;
+        let logical_h = viewport.1 as f32 / scale;
+        let tag = format!("in-game drawer D-pad scale={mode:?} ({logical_w:.1}x{logical_h:.1})");
+
+        let mut ui = CouchUi::new();
+        ui.context().global_style_mut(|s| {
+            s.animation_time = 0.0;
+            s.scroll_animation = egui::style::ScrollAnimation::none();
+        });
+        ui.set_ui_scale_mode(mode);
+        ui.open_display_subview();
+        ui.drawer.quick_opened_at = None;
+
+        let step = |ui: &mut CouchUi| -> CouchFrame {
+            let mut f1 = ui.run_game(viewport, 1.0, &native_game);
+            f1.full_output.textures_delta.clear();
+            let mut f2 = ui.run_game(viewport, 1.0, &native_game);
+            f2.full_output.textures_delta.clear();
+            f2.commands.splice(0..0, f1.commands);
+            f2
+        };
+
+        let is_label_focused = |ui: &CouchUi, frame: &CouchFrame, needle: &str| -> bool {
+            let Some(fid) = ui.context().memory(|m| m.focused()) else {
+                return false;
+            };
+            let Some((text_rect, _)) = find_unclipped_text_rect(frame, needle) else {
+                return false;
+            };
+            ui.context().viewport(|vp| {
+                vp.prev_pass
+                    .widgets
+                    .get(fid)
+                    .is_some_and(|w| w.rect.intersects(text_rect))
+            })
+        };
+
+        let _ = step(&mut ui);
+        let mut opened_more = false;
+        let mut opened_adv = false;
+        let mut switched = false;
+        let mut visited: Vec<String> = Vec::new();
+
+        for _ in 0..80 {
+            ui.handle_gamepad_nav(GamepadNavEvent::Down);
+            let frame = step(&mut ui);
+            let focused_label = ui.context().memory(|m| m.focused()).map(|fid| {
+                ui.context().viewport(|vp| {
+                    vp.prev_pass
+                        .widgets
+                        .info(fid)
+                        .and_then(|i| i.label.clone())
+                        .unwrap_or_else(|| format!("{fid:?}"))
+                })
+            });
+            if let Some(lbl) = &focused_label {
+                visited.push(lbl.clone());
+            }
+
+            if !opened_more
+                && (focused_label.as_deref() == Some("More Display, Textures & Engine")
+                    || is_label_focused(&ui, &frame, "More Display, Textures & Engine"))
+            {
+                ui.handle_gamepad_nav(GamepadNavEvent::Activate);
+                let after = step(&mut ui);
+                opened_more = label(&after, "16x Anisotropic Filtering").is_some();
+                continue;
+            }
+            if opened_more
+                && !opened_adv
+                && (focused_label.as_deref() == Some("Advanced / Compatibility Fallback")
+                    || is_label_focused(&ui, &frame, "Advanced / Compatibility Fallback"))
+            {
+                ui.handle_gamepad_nav(GamepadNavEvent::Activate);
+                let _ = step(&mut ui);
+                opened_adv = ui.drawer.advanced_engine_open;
+                continue;
+            }
+            if opened_adv
+                && (focused_label.as_deref() == Some("Switch to Compatibility Fallback")
+                    || is_label_focused(&ui, &frame, "Switch to Compatibility Fallback"))
+            {
+                let (unclipped, clip) =
+                    find_unclipped_text_rect(&frame, "Switch to Compatibility Fallback")
+                        .unwrap_or_else(|| panic!("{tag}: missing Switch button rect"));
+                assert!(
+                    unclipped.top() >= -0.5
+                        && unclipped.bottom() <= logical_h + 0.5
+                        && unclipped.top() >= clip.top() - 0.5
+                        && unclipped.bottom() <= clip.bottom() + 0.5,
+                    "{tag}: focused Switch button clipped: unclipped={unclipped:?}, clip={clip:?}"
+                );
+                ui.handle_gamepad_nav(GamepadNavEvent::Activate);
+                let act = step(&mut ui);
+                switched = act
+                    .commands
+                    .contains(&CouchCommand::SetEngineMode(EngineMode::InstantPlay));
+                break;
+            }
+        }
+
+        assert!(
+            opened_more,
+            "{tag}: D-pad Down never reached More Display, Textures & Engine; texts={:?}, visited={visited:?}",
+            painted_text(&step(&mut ui))
+        );
+        assert!(
+            opened_adv,
+            "{tag}: D-pad Down never reached Advanced / Compatibility Fallback; visited={visited:?}"
+        );
+        assert!(
+            switched,
+            "{tag}: D-pad Down never reached & activated Switch to Compatibility Fallback; visited={visited:?}"
+        );
+    }
+}
