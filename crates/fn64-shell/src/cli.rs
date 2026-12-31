@@ -627,6 +627,10 @@ pub struct Cli {
     pub home_action: Option<HomeAction>,
     #[arg(long, hide = true)]
     pub home_notice: Option<String>,
+    #[arg(long, hide = true, value_name = "PATH")]
+    pub home_exe: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    pub return_to_home: bool,
 
     /// Print the fully resolved configuration as TOML and exit. Save the
     /// output as `fn64.toml` to make this run's settings the default.
@@ -1346,6 +1350,8 @@ pub struct Knobs {
     pub home_action: HomeAction,
     /// Calm notice displayed in Home after returning cleanly from a stopped game.
     pub home_notice: Option<String>,
+    /// Explicit return-to-Home relaunch (suppresses configured/env ROM boot).
+    pub return_to_home: bool,
     pub settings: bool,
     /// Content-free UI demo instead of a game boot.
     pub demo: bool,
@@ -1450,6 +1456,7 @@ impl PartialEq for Knobs {
             && self.players_game == other.players_game
             && self.home_action == other.home_action
             && self.home_notice == other.home_notice
+            && self.return_to_home == other.return_to_home
             && self.settings == other.settings
             && self.demo == other.demo
             && self.print_config == other.print_config
@@ -1824,6 +1831,7 @@ impl Default for Knobs {
             players_game: false,
             home_action: HomeAction::ColdBoot,
             home_notice: None,
+            return_to_home: false,
             settings: false,
             demo: false,
             print_config: false,
@@ -1945,7 +1953,7 @@ impl Knobs {
         // aborting a run that never asked for it.
         let env_str = |name: &str| env(name).filter(|value| !value.is_empty());
 
-        let returning_to_home = cli.home_notice.is_some();
+        let returning_to_home = cli.return_to_home || cli.home_notice.is_some();
 
         let cli_switches_configured_rom = cli
             .rom
@@ -2402,7 +2410,7 @@ impl Knobs {
             file.mod_profile
         };
 
-        let approved_mod_receipt = if cli.no_mod_profile {
+        let approved_mod_receipt = if returning_to_home || cli.no_mod_profile {
             None
         } else {
             cli.approved_mod_receipt
@@ -2537,6 +2545,7 @@ impl Knobs {
             players_game: cli.players_game || quick_launch == Some(true),
             home_action: cli.home_action.unwrap_or_default(),
             home_notice: cli.home_notice,
+            return_to_home: cli.return_to_home,
             settings: cli.settings,
             demo: cli.demo,
             print_config: cli.print_config,
@@ -2798,6 +2807,12 @@ impl Knobs {
     /// whose picture is not dumped for a comparison.
     pub fn is_players_own_game(&self) -> bool {
         self.players_game && !self.is_scripted()
+    }
+
+    /// Whether choosing "Quit to Library" during this session should reopen
+    /// the Home/Library window rather than simply exiting.
+    pub fn can_return_to_home(&self) -> bool {
+        !self.standalone && !self.is_scripted() && self.room_link.is_none() && !self.demo
     }
 
     pub fn quick_launch_allowed(&self) -> bool {
@@ -6530,5 +6545,46 @@ present-mode = "mailbox"
             cli_wins.video_for_game(&sha).widescreen_mode,
             Some(WidescreenMode::Classic)
         );
+    }
+
+    #[test]
+    fn can_return_to_home_allows_home_and_cli_solo_and_blocks_standalone_or_scripted() {
+        let resolve = |args: &[&str]| Knobs::resolve(Cli::parse_from(args), None, |_| None);
+
+        // Solo game launched from Home or CLI `--rom` can return to Library.
+        assert!(resolve(&["fn64", "--rom", "a.z64", "--players-game"]).can_return_to_home());
+        assert!(resolve(&["fn64", "--rom", "a.z64"]).can_return_to_home());
+
+        // Standalone, demo, online room/netplay, and scripted launches cannot.
+        assert!(!resolve(&["fn64", "--rom", "a.z64", "--standalone"]).can_return_to_home());
+        assert!(!resolve(&["fn64", "--demo"]).can_return_to_home());
+        let mut with_room_link = resolve(&["fn64", "--rom", "a.z64"]);
+        with_room_link.room_link = Some("127.0.0.1:9000".parse().expect("socket addr"));
+        assert!(!with_room_link.can_return_to_home());
+        let session = "0123456789abcdef0123456789abcdef";
+        assert!(!resolve(&[
+            "fn64",
+            "--rom",
+            "a.z64",
+            "--room-link",
+            "127.0.0.1:9000",
+            "--netplay-role",
+            "host",
+            "--netplay-bind",
+            "127.0.0.1:7000",
+            "--netplay-peer",
+            "127.0.0.1:7001",
+            "--netplay-session",
+            session,
+        ])
+        .can_return_to_home());
+        assert!(!resolve(&[
+            "fn64",
+            "--rom",
+            "a.z64",
+            "--frame-dump",
+            "/tmp/out.png"
+        ])
+        .can_return_to_home());
     }
 }

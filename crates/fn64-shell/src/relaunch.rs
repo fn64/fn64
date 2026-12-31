@@ -8,7 +8,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// A ROM that was checked: `rom_drop::vet_rom`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +33,15 @@ pub const APPROVED_MOD_RECEIPT_FLAG: &str = "--approved-mod-receipt";
 /// Internal calm notice passed when returning cleanly from a stopped game to Home.
 pub const HOME_NOTICE_FLAG: &str = "--home-notice";
 
+/// Internal parent `fn64` shell executable path passed to a native per-game
+/// child so returning to Home reopens the installed shell rather than the
+/// per-game binary.
+pub const HOME_EXE_FLAG: &str = "--home-exe";
+
+/// Internal marker passed when returning cleanly to Home so a ROM configured in
+/// `fn64.toml`, `FN64_ROM`, or `ROM` never immediately reboots a game.
+pub const RETURN_TO_HOME_FLAG: &str = "--return-to-home";
+
 /// Strip any `--memory-rules` argument (in either spelling) and ensure
 /// `--no-memory-rules` is present so `fn64.toml` rules cannot leak into this
 /// launch.
@@ -56,24 +65,31 @@ pub fn without_mod_profile(argv: Vec<OsString>) -> Vec<OsString> {
     args
 }
 
-/// Extract the last `--rom` argument value in `args`, if any.
-fn existing_rom_arg(args: &[OsString]) -> Option<OsString> {
+/// Extract the last value of `option` (in either `--opt val` or `--opt=val`
+/// spelling) in `args`, if any.
+fn existing_option_arg(args: &[OsString], option: &str) -> Option<OsString> {
+    let joined = format!("{option}=");
     let mut found = None;
     let mut i = 1;
     while i < args.len() {
         let arg = &args[i];
-        if arg == "--rom" {
+        if arg == option {
             if let Some(val) = args.get(i + 1) {
                 found = Some(val.clone());
                 i += 2;
                 continue;
             }
-        } else if let Some(s) = arg.to_str().and_then(|s| s.strip_prefix("--rom=")) {
+        } else if let Some(s) = arg.to_str().and_then(|s| s.strip_prefix(&joined)) {
             found = Some(OsString::from(s));
         }
         i += 1;
     }
     found
+}
+
+/// Extract the last `--rom` argument value in `args`, if any.
+fn existing_rom_arg(args: &[OsString]) -> Option<OsString> {
+    existing_option_arg(args, "--rom")
 }
 
 /// Construct the argv list for relaunching the current executable.
@@ -202,6 +218,7 @@ pub fn build_relaunch_argv(current_args: &[OsString], rom_override: Option<&Path
     if let Some(rom) = rom_override {
         out = without_option(&out, "--home-action");
         out = without_option(&out, HOME_NOTICE_FLAG);
+        out.retain(|arg| arg != RETURN_TO_HOME_FLAG);
         if rom_changed {
             out = without_option(&out, "--expected-rom-sha256");
         }
@@ -229,6 +246,7 @@ pub fn build_return_to_home_argv(
         APPROVED_MOD_RECEIPT_FLAG,
         "--home-action",
         HOME_NOTICE_FLAG,
+        HOME_EXE_FLAG,
         "--player-id",
         "--room-invite",
         "--room-link",
@@ -258,30 +276,231 @@ pub fn build_return_to_home_argv(
                     | "--standalone"
                     | "--finish-native-build"
                     | "--trial-start"
+                    | RETURN_TO_HOME_FLAG
             )
         ) && !crate::cli::is_room_deep_link_arg(arg)
     });
+    argv.push(OsString::from(RETURN_TO_HOME_FLAG));
     if let Some(text) = notice.map(str::trim).filter(|text| !text.is_empty()) {
         argv.push(OsString::from(format!("{HOME_NOTICE_FLAG}={text}")));
     }
     argv
 }
 
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    if let Some(s) = path.to_str() {
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            let b = rest.as_bytes();
+            if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+fn is_expected_home_exe_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        name.eq_ignore_ascii_case("fn64.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        name == "fn64"
+    }
+}
+
+/// Fail-closed validation for a parent `fn64` shell executable path passed via
+/// `--home-exe`: rejects relative or parent-traversal paths, NUL bytes,
+/// non-files, non-executable files (Unix), and any canonical target that is not
+/// the installed `fn64` shell binary (`fn64` / `fn64.exe`).
+pub(crate) fn validate_home_exe(candidate: &Path) -> io::Result<PathBuf> {
+    if candidate.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "home executable path is empty",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if candidate.as_os_str().as_bytes().contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "home executable path contains interior NUL byte",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        if candidate.as_os_str().encode_wide().any(|unit| unit == 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "home executable path contains interior NUL byte",
+            ));
+        }
+    }
+    if !candidate.is_absolute()
+        || candidate
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "home executable path must be an absolute normalized path: {}",
+                candidate.display()
+            ),
+        ));
+    }
+    let canonical = std::fs::canonicalize(candidate)?;
+    let meta = std::fs::metadata(&canonical)?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "home executable is not a regular file: {}",
+                canonical.display()
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("home executable is not executable: {}", canonical.display()),
+            ));
+        }
+    }
+    if !is_expected_home_exe_name(&canonical) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "home executable must be the fn64 shell binary: {}",
+                canonical.display()
+            ),
+        ));
+    }
+    #[cfg(windows)]
+    let canonical = strip_windows_verbatim_prefix(canonical);
+    Ok(canonical)
+}
+
+/// Resolve the `fn64` shell executable to relaunch when returning to Home.
+///
+/// When `--home-exe` was supplied, it is validated fail-closed (never silently
+/// ignored). When absent, unlinked/runtime-ROM shells fall back to
+/// `current_exe`, while statically linked single-title builds (`game_linked`)
+/// fail closed instead of re-launching themselves.
+pub(crate) fn resolve_home_exe_from_args(
+    current_args: &[OsString],
+    current_exe: Option<&Path>,
+    game_linked: bool,
+) -> io::Result<PathBuf> {
+    if let Some(raw) = existing_option_arg(current_args, HOME_EXE_FLAG) {
+        return validate_home_exe(Path::new(&raw));
+    }
+    if game_linked {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no parent fn64 shell executable was provided",
+        ));
+    }
+    current_exe.map(Path::to_path_buf).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "cannot locate current fn64 executable",
+        )
+    })
+}
+
+/// Whether the process received an explicit `--home-exe` handoff from a parent
+/// `fn64` shell.
+pub fn has_explicit_home_exe() -> bool {
+    let current_args: Vec<OsString> = std::env::args_os().collect();
+    existing_option_arg(&current_args, HOME_EXE_FLAG).is_some()
+}
+
+/// Preferred `fn64` shell executable for detached shell helpers (such as
+/// `--finish-native-build`): uses the validated parent shell when running inside
+/// a per-game native AOT binary, falling back to `current_exe`.
+#[cfg(not(fn64_game_linked))]
+pub fn preferred_shell_exe() -> io::Result<PathBuf> {
+    let current_args: Vec<OsString> = std::env::args_os().collect();
+    let current_exe = std::env::current_exe().ok();
+    resolve_home_exe_from_args(&current_args, current_exe.as_deref(), false)
+}
+
+fn is_native_game_binary() -> bool {
+    #[cfg(fn64_game_linked)]
+    {
+        true
+    }
+    #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+    {
+        crate::native_program::installed().is_some()
+    }
+    #[cfg(all(not(fn64_runtime_rom), not(fn64_game_linked)))]
+    {
+        false
+    }
+}
+
+/// Attach `--home-exe <parent>` when transitioning from the installed `fn64`
+/// shell to a different executable (such as a per-game native AOT binary),
+/// preserving any existing `--home-exe` across multi-hop native switches.
+fn attach_home_exe(
+    mut argv: Vec<OsString>,
+    current_exe: Option<&Path>,
+    target_exe: &Path,
+    is_native_game_binary: bool,
+) -> Vec<OsString> {
+    if existing_option_arg(&argv, HOME_EXE_FLAG).is_some() || is_native_game_binary {
+        return argv;
+    }
+    let Some(parent) = current_exe else {
+        return argv;
+    };
+    let Ok(valid_parent) = validate_home_exe(parent) else {
+        return argv;
+    };
+    let target_canonical = std::fs::canonicalize(target_exe).ok();
+    #[cfg(windows)]
+    let target_canonical = target_canonical.map(strip_windows_verbatim_prefix);
+    let same_target = target_canonical.as_deref().unwrap_or(target_exe) == valid_parent.as_path();
+    if !same_target {
+        argv.push(OsString::from(HOME_EXE_FLAG));
+        argv.push(valid_parent.into_os_string());
+    }
+    argv
+}
+
 /// Relaunch into the Home window with an optional calm notice banner.
 pub fn return_to_home(notice: Option<&str>) -> io::Error {
-    match std::env::current_exe() {
-        Ok(exe) => {
-            let current_args: Vec<OsString> = std::env::args_os().collect();
-            let mut argv = build_return_to_home_argv(&current_args, notice);
-            if argv.is_empty() {
-                argv.push(exe.as_os_str().to_os_string());
-            } else {
-                argv[0] = exe.as_os_str().to_os_string();
-            }
-            exec_args(&exe, argv)
-        }
-        Err(error) => error,
+    let current_args: Vec<OsString> = std::env::args_os().collect();
+    let current_exe = std::env::current_exe().ok();
+    let exe = match resolve_home_exe_from_args(
+        &current_args,
+        current_exe.as_deref(),
+        cfg!(fn64_game_linked),
+    ) {
+        Ok(exe) => exe,
+        Err(error) => return error,
+    };
+    let mut argv = build_return_to_home_argv(&current_args, notice);
+    if argv.is_empty() {
+        argv.push(exe.as_os_str().to_os_string());
+    } else {
+        argv[0] = exe.as_os_str().to_os_string();
     }
+    exec_args(&exe, argv)
 }
 
 /// `args` without `option` and its value, in either spelling.
@@ -553,13 +772,15 @@ pub fn build_mod_profile_home_argv(
     }
 }
 
-/// Exec into a native binary with `--approved-mod-receipt <receipt_hex>` pinned
-/// in argv (replacing any prior value) so the exec'd native runner verifies the
-/// exact approved mod-profile receipt before executing.
-#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
-pub fn exec_with_approved_mod_receipt(program: &Path, receipt_hex: &str) -> io::Error {
-    let current_args: Vec<OsString> = std::env::args_os().collect();
-    let mut argv = without_option(&current_args, APPROVED_MOD_RECEIPT_FLAG);
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+fn build_exec_with_approved_mod_receipt_argv(
+    current_args: &[OsString],
+    current_exe: Option<&Path>,
+    program: &Path,
+    is_native_game_binary: bool,
+    receipt_hex: &str,
+) -> Vec<OsString> {
+    let mut argv = without_option(current_args, APPROVED_MOD_RECEIPT_FLAG);
     if argv.is_empty() {
         argv.push(program.as_os_str().to_os_string());
     } else {
@@ -567,6 +788,23 @@ pub fn exec_with_approved_mod_receipt(program: &Path, receipt_hex: &str) -> io::
     }
     argv.push(OsString::from(APPROVED_MOD_RECEIPT_FLAG));
     argv.push(OsString::from(receipt_hex));
+    attach_home_exe(argv, current_exe, program, is_native_game_binary)
+}
+
+/// Exec into a native binary with `--approved-mod-receipt <receipt_hex>` pinned
+/// in argv (replacing any prior value) so the exec'd native runner verifies the
+/// exact approved mod-profile receipt before executing.
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+pub fn exec_with_approved_mod_receipt(program: &Path, receipt_hex: &str) -> io::Error {
+    let current_args: Vec<OsString> = std::env::args_os().collect();
+    let current_exe = std::env::current_exe().ok();
+    let argv = build_exec_with_approved_mod_receipt_argv(
+        &current_args,
+        current_exe.as_deref(),
+        program,
+        is_native_game_binary(),
+        receipt_hex,
+    );
     exec_args(program, argv)
 }
 
@@ -645,15 +883,32 @@ pub fn exec(exe: &Path, rom_override: Option<&Path>) -> io::Error {
     exec_args(exe, relaunch_args(exe, rom_override))
 }
 
-fn relaunch_args(exe: &Path, rom_override: Option<&Path>) -> Vec<OsString> {
-    let current_args = crate::cli::play_args(std::env::args_os().collect());
-    let mut argv = build_relaunch_argv(&current_args, rom_override);
+fn build_exec_argv(
+    current_args: &[OsString],
+    current_exe: Option<&Path>,
+    exe: &Path,
+    is_native_game_binary: bool,
+    rom_override: Option<&Path>,
+) -> Vec<OsString> {
+    let mut argv = build_relaunch_argv(current_args, rom_override);
     if argv.is_empty() {
         argv.push(exe.as_os_str().to_os_string());
     } else {
         argv[0] = exe.as_os_str().to_os_string();
     }
-    argv
+    attach_home_exe(argv, current_exe, exe, is_native_game_binary)
+}
+
+fn relaunch_args(exe: &Path, rom_override: Option<&Path>) -> Vec<OsString> {
+    let current_args = crate::cli::play_args(std::env::args_os().collect());
+    let current_exe = std::env::current_exe().ok();
+    build_exec_argv(
+        &current_args,
+        current_exe.as_deref(),
+        exe,
+        is_native_game_binary(),
+        rom_override,
+    )
 }
 
 fn exec_args(exe: &Path, argv: Vec<OsString>) -> io::Error {
@@ -1333,5 +1588,272 @@ mod-profile = "/mods/profile.toml"
         assert!(!unpatched_wait.iter().any(|a| a == NO_LAUNCHER_FLAG || a == NO_BUILD_FIRST_FLAG));
         let parsed_wait = crate::cli::Cli::try_parse_from(&unpatched_wait).unwrap();
         assert!(!parsed_wait.no_build_first);
+    }
+
+    fn make_test_exe(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, b"#!/bin/sh\nexit 0\n").expect("write fake exe");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake exe");
+        }
+        path
+    }
+
+    fn test_shell_exe_name() -> &'static str {
+        #[cfg(windows)]
+        {
+            "fn64.exe"
+        }
+        #[cfg(not(windows))]
+        {
+            "fn64"
+        }
+    }
+
+    #[test]
+    fn clean_return_to_home_strips_game_and_home_exe_flags_and_blocks_configured_rom() {
+        use clap::Parser as _;
+        let receipt = "b".repeat(64);
+        let raw = os(&[
+            "/profile/aot-cache/deadbeef/fn64-deadbeef",
+            "--profile-dir",
+            "/tmp/profile",
+            "--rom",
+            "/games/demo.z64",
+            "--patch",
+            "/patches/mod.bps",
+            "--memory-rules",
+            "/rules/cheats.gs",
+            "--mod-profile",
+            "/mods/profile.toml",
+            "--approved-mod-receipt",
+            &receipt,
+            "--players-game",
+            "--no-build-first",
+            "--player-id",
+            "player-1",
+            "--home-exe",
+            "/Applications/fn64.app/Contents/MacOS/fn64",
+        ]);
+        let argv = build_return_to_home_argv(&raw, None);
+        assert!(
+            !argv
+                .iter()
+                .any(|a| a.to_str().is_some_and(|s| s.starts_with(HOME_EXE_FLAG))),
+            "internal --home-exe must not leak into Home relaunch argv: {argv:?}"
+        );
+        assert!(
+            !argv
+                .iter()
+                .any(|a| a.to_str().is_some_and(|s| s.starts_with(HOME_NOTICE_FLAG))),
+            "clean Quit to Library must not attach a crash notice: {argv:?}"
+        );
+        assert_eq!(
+            argv.iter()
+                .filter(|arg| *arg == RETURN_TO_HOME_FLAG)
+                .count(),
+            1
+        );
+
+        let parsed = crate::cli::Cli::parse_from(&argv);
+        assert_eq!(parsed.rom, None);
+        assert_eq!(parsed.patch, None);
+        assert_eq!(parsed.memory_rules, None);
+        assert_eq!(parsed.mod_profile, None);
+        assert_eq!(parsed.approved_mod_receipt, None);
+        assert!(!parsed.players_game);
+        assert!(!parsed.no_build_first);
+        assert_eq!(parsed.home_exe, None);
+        assert_eq!(parsed.home_notice, None);
+        assert!(parsed.return_to_home);
+        assert_eq!(parsed.profile_dir.as_deref(), Some(Path::new("/tmp/profile")));
+
+        let file: crate::cli::FileConfig = toml::from_str(
+            r#"
+rom = "/games/configured.z64"
+quick-launch = true
+"#,
+        )
+        .expect("parse FileConfig");
+        let knobs = crate::cli::Knobs::resolve(parsed, Some(file), |key| match key {
+            "FN64_ROM" => Some("/games/env_fn64.z64".to_owned()),
+            "ROM" => Some("/games/env_rom.z64".to_owned()),
+            _ => None,
+        });
+        assert!(knobs.check_launch_mode().is_ok());
+        assert!(knobs.return_to_home);
+        assert!(
+            knobs.rom.is_none(),
+            "clean Quit to Library must not reboot configured/env ROM"
+        );
+
+        // Launching a new game from Home strips --return-to-home.
+        let next_game = build_relaunch_argv(&argv, Some(Path::new("/games/other.z64")));
+        let parsed_next = crate::cli::Cli::parse_from(&next_game);
+        assert!(!parsed_next.return_to_home);
+        assert_eq!(
+            parsed_next.rom.as_deref(),
+            Some(Path::new("/games/other.z64"))
+        );
+    }
+
+    #[test]
+    fn native_exec_attaches_and_preserves_parent_home_exe_and_return_to_home_resolves_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shell_exe = make_test_exe(dir.path(), test_shell_exe_name());
+        let expected_shell = validate_home_exe(&shell_exe).expect("valid shell exe");
+        let game_a = make_test_exe(dir.path(), &format!("fn64-{}", "a".repeat(64)));
+        let game_b = make_test_exe(dir.path(), &format!("fn64-{}", "b".repeat(64)));
+
+        // 1. Installed fn64 shell -> Start::Become(game_a) injects --home-exe <shell>.
+        let initial_args = os(&[
+            shell_exe.to_str().unwrap(),
+            "--profile-dir",
+            "/tmp/profile",
+            "--rom",
+            "/games/a.z64",
+            "--players-game",
+        ]);
+        let native_argv = build_exec_argv(
+            &initial_args,
+            Some(&shell_exe),
+            &game_a,
+            false,
+            None,
+        );
+        assert_eq!(native_argv[0], game_a.as_os_str());
+        assert_eq!(
+            existing_option_arg(&native_argv, HOME_EXE_FLAG),
+            Some(expected_shell.as_os_str().to_os_string())
+        );
+
+        // 2. Same-binary shell relaunch does NOT emit redundant --home-exe.
+        let same_shell_argv = build_exec_argv(
+            &initial_args,
+            Some(&shell_exe),
+            &shell_exe,
+            false,
+            None,
+        );
+        assert_eq!(existing_option_arg(&same_shell_argv, HOME_EXE_FLAG), None);
+
+        // 3. Mod-profile native handoff also injects --home-exe <shell>.
+        let receipt = "c".repeat(64);
+        let mod_native_argv = build_exec_with_approved_mod_receipt_argv(
+            &initial_args,
+            Some(&shell_exe),
+            &game_a,
+            false,
+            &receipt,
+        );
+        assert_eq!(
+            existing_option_arg(&mod_native_argv, HOME_EXE_FLAG),
+            Some(expected_shell.as_os_str().to_os_string())
+        );
+        assert_eq!(
+            existing_option_arg(&mod_native_argv, APPROVED_MOD_RECEIPT_FLAG),
+            Some(OsString::from(&receipt))
+        );
+
+        // 4. Multi-hop native game_a -> game_b preserves the original shell --home-exe.
+        let switched_argv = build_exec_argv(
+            &native_argv,
+            Some(&game_a),
+            &game_b,
+            true,
+            Some(Path::new("/games/b.z64")),
+        );
+        assert_eq!(
+            existing_option_arg(&switched_argv, HOME_EXE_FLAG),
+            Some(expected_shell.as_os_str().to_os_string())
+        );
+
+        // 5. Resolving return-to-home from native game_b (both unlinked AOT and
+        //    linked native builds) resolves back to the parent fn64 shell exe.
+        for linked in [false, true] {
+            let resolved = resolve_home_exe_from_args(&switched_argv, Some(&game_b), linked)
+                .expect("resolve parent shell exe");
+            assert_eq!(resolved, expected_shell);
+        }
+
+        // 6. `--home-exe=<path>` spelling also resolves cleanly.
+        let eq_args = vec![
+            game_b.as_os_str().to_os_string(),
+            OsString::from(format!("{HOME_EXE_FLAG}={}", shell_exe.display())),
+        ];
+        assert_eq!(
+            resolve_home_exe_from_args(&eq_args, Some(&game_b), true).unwrap(),
+            expected_shell
+        );
+    }
+
+    #[test]
+    fn return_to_home_rejects_invalid_non_file_and_untrusted_home_exe_paths_fail_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let game_exe = make_test_exe(dir.path(), &format!("fn64-{}", "d".repeat(64)));
+
+        // Nonexistent path fails closed.
+        let missing = dir.path().join("missing").join(test_shell_exe_name());
+        assert!(validate_home_exe(&missing).is_err());
+
+        // Directory named `fn64` fails closed.
+        let dir_named_fn64 = dir.path().join(test_shell_exe_name());
+        std::fs::create_dir(&dir_named_fn64).expect("mkdir");
+        assert!(validate_home_exe(&dir_named_fn64).is_err());
+
+        // Relative path and `..` parent traversal fail closed.
+        assert!(validate_home_exe(Path::new(test_shell_exe_name())).is_err());
+        let traversal = dir.path().join("sub").join("..").join(test_shell_exe_name());
+        assert!(validate_home_exe(&traversal).is_err());
+
+        // Arbitrary executable not named fn64 / fn64.exe fails closed.
+        let arbitrary = make_test_exe(dir.path(), "sh");
+        assert!(validate_home_exe(&arbitrary).is_err());
+
+        // Per-game AOT binary cannot impersonate the parent shell.
+        assert!(validate_home_exe(&game_exe).is_err());
+
+        // Non-executable regular file named `fn64` fails closed on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let non_exec_dir = dir.path().join("nonexec");
+            std::fs::create_dir(&non_exec_dir).expect("mkdir");
+            let non_exec = non_exec_dir.join("fn64");
+            std::fs::write(&non_exec, b"not executable").expect("write");
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 644");
+            assert!(validate_home_exe(&non_exec).is_err());
+
+            // Symlink named `fn64` pointing to an arbitrary non-fn64 binary fails closed.
+            let symlink_dir = dir.path().join("sym");
+            std::fs::create_dir(&symlink_dir).expect("mkdir");
+            let evil_link = symlink_dir.join("fn64");
+            std::os::unix::fs::symlink(&arbitrary, &evil_link).expect("symlink");
+            assert!(validate_home_exe(&evil_link).is_err());
+        }
+
+        // Invalid --home-exe in argv must fail closed even for unlinked builds
+        // (never silently fall back to current_exe).
+        let bad_args = vec![
+            game_exe.as_os_str().to_os_string(),
+            OsString::from(HOME_EXE_FLAG),
+            arbitrary.as_os_str().to_os_string(),
+        ];
+        assert!(resolve_home_exe_from_args(&bad_args, Some(&game_exe), false).is_err());
+        assert!(resolve_home_exe_from_args(&bad_args, Some(&game_exe), true).is_err());
+
+        // Linked single-title build without --home-exe fails closed rather than
+        // re-execing the single-title binary itself.
+        let no_home_args = vec![game_exe.as_os_str().to_os_string()];
+        assert!(resolve_home_exe_from_args(&no_home_args, Some(&game_exe), true).is_err());
+        // Unlinked runtime-ROM binary without --home-exe still resolves current_exe.
+        assert_eq!(
+            resolve_home_exe_from_args(&no_home_args, Some(&game_exe), false).unwrap(),
+            game_exe
+        );
     }
 }

@@ -1049,6 +1049,16 @@ impl WindowApp {
     /// The player closes the game. `fn64-emu` decides whether that loses
     /// anything they have not read about: see `Shell::may_leave`.
     pub(super) fn close(&mut self, path: &'static str) {
+        self.close_session(path, false);
+    }
+
+    /// The player chose Quit to Library. Standalone single-game launches have
+    /// no Library shell and simply close cleanly.
+    pub(super) fn return_to_library(&mut self, path: &'static str) {
+        self.close_session(path, !self.standalone);
+    }
+
+    fn close_session(&mut self, path: &'static str, reopen_library: bool) {
         let auto_save_blocked = self.netplay_active || self.recording_active();
         if AutoSaveScreenshotHook::on_exit(&mut self.auto_save_screenshot, auto_save_blocked)
             == AutoSaveScreenshotAction::TriggerAutoSave
@@ -1059,7 +1069,12 @@ impl WindowApp {
         {
             self.switching = None;
         }
-        if self.restart.close(path) {
+        let notify = if reopen_library {
+            self.restart.return_to_library(path)
+        } else {
+            self.restart.close(path)
+        };
+        if notify {
             self.leave(path);
         }
     }
@@ -1194,6 +1209,10 @@ impl WindowApp {
 
     pub(super) fn restart_requested(&self) -> bool {
         self.restart.requested()
+    }
+
+    pub(super) fn return_to_library_requested(&self) -> bool {
+        self.restart.return_to_library_requested()
     }
 
     pub(super) fn next_rom(&self) -> Option<&crate::relaunch::VettedRom> {
@@ -2599,7 +2618,7 @@ impl WindowApp {
             }
             CouchCommand::ReturnToLibrary => {
                 if !self.census_armed {
-                    self.close("return-to-library");
+                    self.return_to_library("return-to-library");
                 }
                 return;
             }
@@ -6034,4 +6053,145 @@ fn overwrite_requires_two_requests_for_the_same_revision_in_time() {
     assert!(!confirm.allow(StateSlot::Two, Some(saved), later));
     assert!(confirm.allow(StateSlot::Two, Some(saved), later));
     assert!(!confirm.allow(StateSlot::Two, Some(saved), later));
+}
+
+#[cfg(test)]
+mod return_to_library_tests {
+    use super::*;
+    use crate::emulation_session::CommandPoll;
+
+    fn test_window_app(
+        census_armed: bool,
+        netplay_active: bool,
+        standalone: bool,
+    ) -> (
+        WindowApp,
+        std::sync::mpsc::Receiver<&'static str>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_dir = dir.path().to_path_buf();
+        let (leave_tx, leave_rx) = std::sync::mpsc::channel();
+        let waker: crate::emulation_session::Waker = Arc::new(|_| {});
+        let screenshot_dir = config_dir.join("screenshots");
+        let session = EmuSession::spawn(waker, move |mut endpoint| {
+            endpoint.announce_ready(ReadyInfo {
+                #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+                recording: std::sync::Weak::new(),
+                title: "Test Game".to_owned(),
+                save_chip: "None".to_owned(),
+                save_states: SaveStateBoard::default(),
+                icon_rgba: Vec::new(),
+                video: crate::video_config::VideoConfig::default(),
+                audio: crate::audio_config::AudioConfig::default(),
+                config_dir_override: Some(config_dir),
+                title_settings: None,
+                audio_controls: None,
+                active_renderer: "reference",
+                engine: diagnostics_export::Engine::Dynamic,
+                screenshot_dir,
+                census_armed,
+                needs_every_presentation: false,
+                netplay_active,
+                debug_ui_enabled: false,
+                debug_telemetry: None,
+                netplay_relay_url: String::new(),
+                mod_profile_pinned: false,
+            });
+            loop {
+                match endpoint.wait_command() {
+                    CommandPoll::Command(EmuCommand::Leave { path, .. }) => {
+                        let _ = leave_tx.send(path);
+                    }
+                    CommandPoll::Command(EmuCommand::Shutdown { .. })
+                    | CommandPoll::Disconnected => break,
+                    CommandPoll::Command(_) | CommandPoll::Idle => {}
+                }
+            }
+            ExitReport {
+                exit_code: Some(0),
+                #[cfg(not(fn64_game_linked))]
+                observed_plan_updated: false,
+                guest_crash: None,
+                perf_summary: crate::runtime_log::SessionPerfSummary::default(),
+            }
+        })
+        .expect("spawn test session");
+        let ready = session.wait_ready().expect("ready");
+        let mut app = WindowApp::new(
+            session,
+            ready,
+            false,
+            None,
+            #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
+            None,
+        );
+        app.standalone = standalone;
+        (app, leave_rx, dir)
+    }
+
+    #[test]
+    fn couch_return_to_library_sets_relaunch_flag_and_ordinary_close_does_not() {
+        let (mut app, leave_rx, _dir) = test_window_app(false, false, false);
+        assert!(!app.return_to_library_requested());
+
+        app.apply_couch_command(CouchCommand::ReturnToLibrary);
+        assert!(app.return_to_library_requested());
+        assert!(!app.restart_requested());
+        assert_eq!(
+            leave_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("leave command"),
+            "return-to-library"
+        );
+
+        // If the game refuses to leave (unsaved progress), return-to-library is cleared.
+        app.show_why_the_game_stays();
+        assert!(!app.return_to_library_requested());
+
+        // Ordinary window close must NOT request return-to-library.
+        app.close("window-close");
+        assert!(!app.return_to_library_requested());
+        assert_eq!(
+            leave_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("window-close leave"),
+            "window-close"
+        );
+        let _ = app.finish();
+    }
+
+    #[test]
+    fn couch_return_to_library_does_not_reopen_home_when_census_standalone_or_online() {
+        // census_armed ignores Quit to Library completely.
+        let (mut census_app, census_rx, _dir1) = test_window_app(true, false, false);
+        census_app.apply_couch_command(CouchCommand::ReturnToLibrary);
+        assert!(!census_app.return_to_library_requested());
+        assert!(census_rx.try_recv().is_err());
+        let _ = census_app.finish();
+
+        // --standalone closes cleanly without reopening Home.
+        let (mut standalone_app, standalone_rx, _dir2) = test_window_app(false, false, true);
+        standalone_app.apply_couch_command(CouchCommand::ReturnToLibrary);
+        assert!(!standalone_app.return_to_library_requested());
+        assert_eq!(
+            standalone_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("standalone leave"),
+            "return-to-library"
+        );
+        let _ = standalone_app.finish();
+
+        // Active online matches close cleanly without opening a duplicate Home.
+        let (mut online_app, online_rx, _dir3) = test_window_app(false, true, false);
+        online_app.apply_couch_command(CouchCommand::ReturnToLibrary);
+        assert!(!online_app.return_to_library_requested());
+        assert_eq!(
+            online_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("online leave"),
+            "return-to-library"
+        );
+        let _ = online_app.finish();
+    }
 }

@@ -657,7 +657,7 @@ fn run_unlinked() {
         return;
     };
     log_startup_banner(&knobs);
-    if knobs.home_notice.is_some() {
+    if knobs.return_to_home || knobs.home_notice.is_some() {
         knobs.rom = None;
     }
     #[cfg(fn64_runtime_rom)]
@@ -6811,7 +6811,7 @@ mod game {
         };
 
         #[cfg(not(fn64_game_linked))]
-        let playing = crate::profile_state::play_begins(&effective_knobs);
+        let mut playing = crate::profile_state::play_begins(&effective_knobs);
         let event_loop = EventLoop::<SessionEvent>::with_user_event()
             .build()
             .expect("fn64-shell: failed to build winit event loop");
@@ -6936,9 +6936,12 @@ mod game {
         if let Some(crash) = guest_crash {
             let notice = format_guest_crash_home_notice(&display_title, crash);
             eprintln!("[fn64-shell] {notice}");
-            #[cfg(not(fn64_game_linked))]
-            if effective_knobs.is_players_own_game() && !effective_knobs.standalone {
-                drop(playing);
+            let can_return = effective_knobs.is_players_own_game()
+                && !effective_knobs.standalone
+                && (!cfg!(fn64_game_linked) || crate::relaunch::has_explicit_home_exe());
+            if can_return {
+                #[cfg(not(fn64_game_linked))]
+                drop(playing.take());
                 let err = crate::relaunch::return_to_home(Some(&notice));
                 eprintln!("[fn64-shell] FATAL: return to Home failed: {err}");
                 std::process::exit(1);
@@ -6949,6 +6952,8 @@ mod game {
             && effective_knobs.netplay.is_none()
             && (!cfg!(feature = "play-recording") || effective_knobs.debug.record_flight.is_none())
         {
+            #[cfg(not(fn64_game_linked))]
+            drop(playing.take());
             let err = match app.next_rom() {
                 Some(dropped) => crate::relaunch::start_players_game(dropped),
                 None => crate::relaunch::relaunch_process(effective_knobs.rom.as_deref()),
@@ -6956,10 +6961,34 @@ mod game {
             eprintln!("[fn64-shell] FATAL: clean restart failed: {err}");
             std::process::exit(1);
         }
+        if app.return_to_library_requested()
+            && exit_code == 0
+            && effective_knobs.can_return_to_home()
+            && (!cfg!(fn64_game_linked) || crate::relaunch::has_explicit_home_exe())
+        {
+            #[cfg(not(fn64_game_linked))]
+            {
+                // Release `playing.lock` before starting background finishing or
+                // reopening Home so neither sees this game as still running.
+                drop(playing.take());
+                if app.leaves_a_build() {
+                    if let Err(error) = crate::finishing::start() {
+                        eprintln!("[fn64-shell] cannot finish the native build: {error}");
+                    }
+                }
+            }
+            println!("[fn64-shell] returning to library.");
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            let err = crate::relaunch::return_to_home(None);
+            eprintln!("[fn64-shell] FATAL: return to Home failed: {err}");
+            std::process::exit(1);
+        }
         #[cfg(not(fn64_game_linked))]
         if exit_code == 0 && app.leaves_a_build() {
             // First, or the build would find this game still running.
-            drop(playing);
+            drop(playing.take());
             if let Err(error) = crate::finishing::start() {
                 eprintln!("[fn64-shell] cannot finish the native build: {error}");
             }

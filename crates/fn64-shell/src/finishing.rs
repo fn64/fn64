@@ -18,9 +18,11 @@ const OPTION: &str = "--finish-native-build";
 /// Leave the build of the game this process just closed to a new process with
 /// the same arguments, so the same profile, settings and ROM.
 pub fn start() -> io::Result<()> {
-    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    let exe = crate::relaunch::preferred_shell_exe()?;
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let mut args = crate::relaunch::without_option(&args, crate::relaunch::HOME_EXE_FLAG);
     args.push(OPTION.into());
-    detached(&std::env::current_exe()?, &args).spawn().map(drop)
+    detached(&exe, &args).spawn().map(drop)
 }
 
 /// A process that outlives this one and the terminal it was started from.

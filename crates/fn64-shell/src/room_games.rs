@@ -321,6 +321,7 @@ fn runner_args(
     // otherwise all peers run Dynamic via `--no-native`.
     args = crate::relaunch::without_memory_rules(args);
     args = crate::relaunch::without_mod_profile(args);
+    args = crate::relaunch::without_option(&args, crate::relaunch::HOME_EXE_FLAG);
     if spec.plan.cold_aot.is_none() {
         args.push("--no-native".into());
     }

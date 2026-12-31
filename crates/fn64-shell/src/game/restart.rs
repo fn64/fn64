@@ -3,13 +3,17 @@
 
 use crate::relaunch::VettedRom;
 
+enum AfterLeave {
+    Exit,
+    Restart(Option<VettedRom>),
+    ReturnToLibrary,
+}
+
 /// The only way to a restart, because one ends an online match for everyone
 /// in it.
 pub(super) struct Restart {
     in_match: bool,
-    requested: bool,
-    /// A vetted ROM dropped on the running game; the restart boots it.
-    next_rom: Option<VettedRom>,
+    after: AfterLeave,
     /// Why the game was last asked to end. Unanswered so far.
     leaving: Option<&'static str>,
 }
@@ -18,8 +22,7 @@ impl Restart {
     pub(super) fn new(in_match: bool) -> Self {
         Self {
             in_match,
-            requested: false,
-            next_rom: None,
+            after: AfterLeave::Exit,
             leaving: None,
         }
     }
@@ -41,14 +44,26 @@ impl Restart {
         next_rom: Option<VettedRom>,
     ) -> Result<bool, &'static str> {
         self.allowed()?;
-        (self.requested, self.next_rom) = (true, next_rom);
+        self.after = AfterLeave::Restart(next_rom);
         Ok(self.leaving.replace(why).is_none())
     }
 
-    /// Leave for good, even if a restart was asked for just before. Returns
-    /// whether to ask the game.
+    /// Leave and reopen the Library window once the game exits cleanly.
+    /// During an online match the parent Home window is already open, so
+    /// leaving exits the match runner without spawning a second Home window.
+    pub(super) fn return_to_library(&mut self, why: &'static str) -> bool {
+        self.after = if self.in_match {
+            AfterLeave::Exit
+        } else {
+            AfterLeave::ReturnToLibrary
+        };
+        self.leaving.replace(why).is_none()
+    }
+
+    /// Leave for good, even if a restart or return-to-library was asked for
+    /// just before. Returns whether to ask the game.
     pub(super) fn close(&mut self, why: &'static str) -> bool {
-        (self.requested, self.next_rom) = (false, None);
+        self.after = AfterLeave::Exit;
         self.leaving.replace(why).is_none()
     }
 
@@ -62,11 +77,18 @@ impl Restart {
     }
 
     pub(super) fn requested(&self) -> bool {
-        self.requested
+        matches!(self.after, AfterLeave::Restart(_))
+    }
+
+    pub(super) fn return_to_library_requested(&self) -> bool {
+        matches!(self.after, AfterLeave::ReturnToLibrary)
     }
 
     pub(super) fn next_rom(&self) -> Option<&VettedRom> {
-        self.next_rom.as_ref()
+        match &self.after {
+            AfterLeave::Restart(rom) => rom.as_ref(),
+            AfterLeave::Exit | AfterLeave::ReturnToLibrary => None,
+        }
     }
 }
 
@@ -127,5 +149,41 @@ mod tests {
         assert_eq!(restart.request("restart", None), Ok(false));
         assert!(restart.requested());
         assert_eq!(restart.leaving(), Some("restart"));
+    }
+
+    #[test]
+    fn return_to_library_reopens_home_for_solo_but_not_matches_or_close() {
+        let mut solo = Restart::new(false);
+        assert!(!solo.return_to_library_requested());
+        assert!(solo.return_to_library("return-to-library"));
+        assert!(solo.return_to_library_requested());
+        assert!(!solo.requested());
+        assert_eq!(solo.leaving(), Some("return-to-library"));
+
+        // Refused leave (unsaved warning) clears the return-to-library wish.
+        solo.stays();
+        assert!(!solo.return_to_library_requested());
+        assert_eq!(solo.leaving(), None);
+
+        // Ordinary window close clears any pending return-to-library wish.
+        assert!(solo.return_to_library("return-to-library"));
+        assert!(solo.return_to_library_requested());
+        assert!(!solo.close("window-close"));
+        assert!(!solo.return_to_library_requested());
+        assert_eq!(solo.leaving(), Some("window-close"));
+
+        // Restart overrides return-to-library.
+        assert!(!solo.return_to_library("return-to-library"));
+        assert!(solo.return_to_library_requested());
+        assert_eq!(solo.request("restart", None), Ok(false));
+        assert!(!solo.return_to_library_requested());
+        assert!(solo.requested());
+
+        // Online match runners already have Home open in the parent process.
+        let mut online = Restart::new(true);
+        assert!(online.return_to_library("return-to-library"));
+        assert!(!online.return_to_library_requested());
+        assert!(!online.requested());
+        assert_eq!(online.leaving(), Some("return-to-library"));
     }
 }
