@@ -4,7 +4,7 @@
 use super::overlay_banks::candidates::{capture_candidates, observed_candidates, CandidateRules};
 use super::overlay_banks::{self, OverlayPlan, OverlayPlanInput};
 use super::{
-    cargo_artifacts, compile_shards, driver_cache, link_driver, plan_compile_units_split,
+    cargo_artifacts, compile_shards, driver_cache, link_driver, plan_compile_units_for_field,
     prepare_rom_recompile, render_bank_dispatchers, update_len_prefixed, BankShard, BuildProfile,
     CompileUnit, MaterializedPackedBank, TempDirGuard, COMPILER_KILLED, MAX_ROM_BYTES,
 };
@@ -450,7 +450,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
     let preparation_secs = started.elapsed().as_secs_f64();
     let emit_start = Instant::now();
     let shards = plan.emit_with_backend(args.shard_backend)?;
-    let units = plan_compile_units_split(&shards, plan.first_unproven_bank_index());
+    let units = plan_compile_units_for_field(&shards, plan.first_unproven_bank_index());
     let flags = args.profile.flags();
     let emission_secs = emit_start.elapsed().as_secs_f64();
     if args.prep_timings {

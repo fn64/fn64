@@ -13,9 +13,10 @@ pub(in crate::commands) enum BuildProfile {
     PlayO3Thin,
     PlayO2Cgu4Thin,
     PlayO3Cgu4Thin,
-    /// The local desktop build: O2, single CGU, no LTO, tuned for this
+    /// The local desktop build: O1, single CGU, no LTO, tuned for this
     /// machine's CPU, so its output is not portable. The runtime must be built
-    /// with the same target CPU.
+    /// with the same target CPU. Single CGU preserves cross-helper inlining for
+    /// 60 FPS runtime parity while O1 trims LLVM compile latency.
     PlayNative,
 }
 
@@ -44,7 +45,7 @@ impl BuildProfile {
             PlayO3Thin => ("opt-level=3", 1, true),
             PlayO2Cgu4Thin => ("opt-level=2", 4, true),
             PlayO3Cgu4Thin => ("opt-level=3", 4, true),
-            PlayNative => ("opt-level=2", 1, false),
+            PlayNative => ("opt-level=1", 1, false),
         };
         // Preserve the original gate's argument order and its v1 cache keys.
         let mut driver = vec![
@@ -166,7 +167,7 @@ mod tests {
             [
                 "--edition=2021",
                 "-C",
-                "opt-level=2",
+                "opt-level=1",
                 "-C",
                 "debuginfo=0",
                 "-C",
@@ -185,7 +186,7 @@ mod tests {
             [
                 "--edition=2021",
                 "-C",
-                "opt-level=2",
+                "opt-level=1",
                 "-C",
                 "debuginfo=0",
                 "-C",

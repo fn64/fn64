@@ -1,7 +1,7 @@
 //! The first fields of a game without a window, for [`crate::aot_trial`].
 
 use super::{prepare_clean_exit, ControllerPortMask, PadLatch, RumbleLatch, Shell};
-use crate::aot_trial::{Progress, FIELDS, REPORT_EVERY};
+use crate::aot_trial::{Progress, TrialObserver, FIELDS, REPORT_EVERY};
 
 pub(super) fn run(knobs: &crate::cli::Knobs) {
     play(knobs, FIELDS);
@@ -16,6 +16,7 @@ pub(super) fn play(knobs: &crate::cli::Knobs, fields: u32) {
         RumbleLatch::default(),
     );
     let (mut flat, mut compiled) = (true, 0);
+    let mut observer = TrialObserver::default();
     for fields in (REPORT_EVERY..=fields).step_by(REPORT_EVERY as usize) {
         // What ran, not what is installed.
         let ((), ran) = fn64_cpu_runtime::measure_cpu_run(|| {
@@ -34,6 +35,9 @@ pub(super) fn play(knobs: &crate::cli::Knobs, fields: u32) {
             compiled,
         };
         println!("{}", progress.line());
+        if observer.observe(progress) {
+            break;
+        }
     }
     prepare_clean_exit(&mut shell, "trial-start", &mut abi);
 }

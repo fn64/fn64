@@ -309,6 +309,15 @@ fn child() {
             install_native(native_build().rom_digest);
             trial::play(&knobs, 20);
         }
+        "native early pass trial" => {
+            let rom_bytes = std::fs::read(dir.join("game.z64")).unwrap();
+            install_native_for_digest(sha2::Sha256::digest(&rom_bytes).into());
+            trial::play(&knobs, crate::aot_trial::FIELDS);
+        }
+        "flat native trial no early pass" => {
+            install_native(native_build().rom_digest);
+            trial::play(&knobs, 80);
+        }
         "trial of another game's build" => {
             install_native([0; 32]);
             trial::play(&knobs, 20);
@@ -1124,6 +1133,29 @@ fn a_trial_counts_the_compiled_code_that_ran() {
     ] {
         assert_eq!(trial_of(GAME, scene).compiled, compiled, "{scene}");
     }
+}
+
+#[test]
+fn a_healthy_native_trial_exits_early_instead_of_playing_all_600_fields() {
+    const BLACK: u16 = 0x0001;
+    let non_flat = Game {
+        colour: BLACK,
+        spot: Some(RED),
+        saves: None,
+    };
+    let progress = trial_of(non_flat, "native early pass trial");
+    assert_eq!(
+        progress.fields,
+        crate::aot_trial::REPORT_EVERY + crate::aot_trial::EARLY_PASS_STREAK
+    );
+    assert!(!progress.flat);
+    assert!(progress.compiled > 0);
+
+    // A flat native game must NOT early-exit; it plays to the full budget.
+    let flat_progress = trial_of(GAME, "flat native trial no early pass");
+    assert_eq!(flat_progress.fields, 80);
+    assert!(flat_progress.flat);
+    assert!(flat_progress.compiled > 0);
 }
 
 #[cfg(feature = "play-recording")]

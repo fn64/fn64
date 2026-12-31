@@ -2005,8 +2005,9 @@ impl Engine {
         observed_store: Option<&Path>,
         jobs: usize,
         pace: Pace,
+        foreground: bool,
     ) -> Command {
-        let command = command_with_pace(&self.discover_bin, pace);
+        let command = command_with_pace(&self.discover_bin, pace, foreground);
         self.configure(command, build, rom, out, scratch, observed_store, jobs)
     }
 
@@ -2053,14 +2054,16 @@ impl Engine {
     }
 }
 
-fn command_with_pace(program: &Path, pace: Pace) -> Command {
+fn command_with_pace(program: &Path, pace: Pace, foreground: bool) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
         const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
         const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
         let priority = match pace {
+            Pace::Full if foreground => NORMAL_PRIORITY_CLASS,
             Pace::Full => BELOW_NORMAL_PRIORITY_CLASS,
             Pace::Background => IDLE_PRIORITY_CLASS,
         };
@@ -2070,6 +2073,9 @@ fn command_with_pace(program: &Path, pace: Pace) -> Command {
     }
     #[cfg(not(windows))]
     {
+        if pace == Pace::Full && foreground {
+            return Command::new(program);
+        }
         // Both apply to everything the builder starts.
         let (launcher, yielding): (_, &[&str]) = match pace {
             Pace::Full => ("/usr/bin/nice", &["-n", "10"]),
@@ -2342,6 +2348,13 @@ struct State {
     running: Vec<Running>,
     /// Requests so far, which orders them.
     requests: u64,
+    /// Monotonic counter placing background pre-warms behind explicit shelf items.
+    #[allow(dead_code)] // Used by #1438 pre-warm hook (`AotManager::prewarm_target`).
+    prewarm_seq: u64,
+    /// Targets whose background pre-warm was cancelled while an async scan was
+    /// still hashing the ROM on disk; cleared by a fresh `prewarm_target`.
+    #[allow(dead_code)] // Used by #1438 pre-warm hook (`AotManager::cancel_prewarm_target`).
+    cancelled_prewarms: HashSet<EffectiveRomSource>,
     /// The player's switch, as last read.
     automatic: bool,
     /// Persistent opt-in play-now preference (`[native] play-while-building`).
@@ -3220,13 +3233,25 @@ impl Shared {
         save_trial(&record).map_err(io(WHAT))?;
         let log = dir.join("trial.log");
         let errors = new_file(&log).map_err(io("cannot create the trial log"))?;
+        let foreground = {
+            let mut state = self.state();
+            let reason = self.uninterrupted(&mut state, target)?.build.job.reason;
+            matches!(reason, Reason::Launch { .. })
+        };
         let play = |native| {
-            self.play_out_of_sight(engine, target, image, &executable, native, &errors)
+            self.play_out_of_sight(
+                engine,
+                target,
+                image,
+                &executable,
+                native,
+                foreground,
+                &errors,
+            )
         };
         let verdict = play(true).and_then(|native| aot_trial::judge(native, || play(false)));
         match verdict {
-            Ok(Verdict::Passed { flat }) => {
-                let fields = aot_trial::FIELDS;
+            Ok(Verdict::Passed { fields, flat }) => {
                 record.passed = Some(Passed { fields, flat });
                 let _ = std::fs::remove_file(log);
                 if is_refresh {
@@ -3301,6 +3326,7 @@ impl Shared {
         image: &RomImage,
         executable: &Path,
         native: bool,
+        foreground: bool,
         log: &File,
     ) -> Result<Outcome, Stop> {
         const WHAT: &str = "cannot prepare a trial";
@@ -3314,7 +3340,7 @@ impl Shared {
         let temporary = staging.0.join("tmp");
         std::fs::create_dir(&temporary).map_err(io(WHAT))?;
         let log = log.try_clone().map_err(io(WHAT))?;
-        let mut command = command_with_pace(executable, Pace::Full);
+        let mut command = command_with_pace(executable, Pace::Full, foreground);
         command
             .args(["--trial-start", "--no-audio", PLAYERS_GAME_FLAG])
             .arg("--profile-dir")
@@ -3334,14 +3360,16 @@ impl Shared {
         command.env("TMPDIR", &temporary);
         #[cfg(windows)]
         command.env("TEMP", &temporary).env("TMP", &temporary);
-        let mut last = None;
+        let mut observer = aot_trial::TrialObserver::default();
         let patience = Some(engine.trial_patience);
         let (status, stalled) = self.supervise(target, command, log, patience, |line| {
             let progress = Progress::parse(line);
-            last = progress.or(last);
+            if let Some(progress) = progress {
+                observer.observe(progress);
+            }
             progress.is_some()
         })?;
-        Ok(Outcome::new(last, how_it_ended(status, stalled)))
+        Ok(observer.finish(how_it_ended(status, stalled)))
     }
 
     fn compile(
@@ -3370,10 +3398,13 @@ impl Shared {
         let observed_store = (expected_identity.observed_plan_digest.0.is_some()
             && observed_dir.join("plan.json").is_file())
         .then_some(observed_dir.as_path());
-        let jobs = {
+        let (jobs, foreground) = {
             let mut state = self.state();
             let reason = self.uninterrupted(&mut state, target)?.build.job.reason;
-            aot_policy::compiler_jobs(self.cores, self.worker_limit, reason, pace)
+            (
+                aot_policy::compiler_jobs(self.cores, self.worker_limit, reason, pace),
+                matches!(reason, Reason::Launch { .. }),
+            )
         };
         let command = engine.command(
             &expected_identity,
@@ -3383,6 +3414,7 @@ impl Shared {
             observed_store,
             jobs,
             pace,
+            foreground,
         );
 
         let compile_started = Instant::now();
@@ -4196,6 +4228,154 @@ impl AotManager {
     /// [`Self::launch`] for any [`EffectiveRomSource`].
     pub fn launch_target(&self, target: EffectiveRomSource, again: bool) {
         self.enqueue([target], Reason::Launch { again });
+    }
+
+    /// Schedule a low-priority, cancelable background pre-warm build (or trial)
+    /// for a newly imported or downloaded ROM without blocking the caller.
+    ///
+    /// Respects the user's automatic-builds switch and gameplay yield policy,
+    /// yields immediately to foreground `launch`/`request` builds, and skips
+    /// ROMs that are already ready, declined, failed, or in flight.
+    #[allow(dead_code)] // Pre-warm hook ready for #1438 (ROM import / Free Game download).
+    pub fn prewarm(&self, rom: PathBuf) {
+        self.prewarm_target(EffectiveRomSource::BaseRom(rom));
+    }
+
+    /// [`Self::prewarm`] for any [`EffectiveRomSource`].
+    #[allow(dead_code)] // Pre-warm hook ready for #1438 (ROM import / Free Game download).
+    pub fn prewarm_target(&self, target: EffectiveRomSource) {
+        if self.unavailable().is_some() {
+            return;
+        }
+        let mut need_scan = false;
+        let mut playing = false;
+        self.update(|state| {
+            state.cancelled_prewarms.remove(&target);
+            if state.closing || !state.automatic {
+                return;
+            }
+            let in_flight = state
+                .running
+                .iter()
+                .any(|run| !run.cancelled && run.build.job.key == target)
+                || state.waiting.iter().any(|job| job.key == target);
+            if in_flight {
+                return;
+            }
+            if let Some(standing) = state.standings.get(&target).cloned() {
+                if let Some((work, reason)) = Work::after(&standing)
+                    .zip(aot_policy::reason_to_build(Source::Added, &standing))
+                {
+                    let order = (u64::MAX / 2).saturating_add(state.prewarm_seq);
+                    state.prewarm_seq = state.prewarm_seq.saturating_add(1);
+                    if !is_refresh_standing(&standing) {
+                        state.phases.insert(target.clone(), Phase::waiting_for(work));
+                    }
+                    state.waiting.push(Job {
+                        key: target.clone(),
+                        work,
+                        reason,
+                        order,
+                    });
+                }
+                return;
+            }
+            playing = state.play != Play::Nothing;
+            state.scans += 1;
+            need_scan = true;
+        });
+        if !need_scan {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        let scan = spawn("fn64-aot-prewarm-scan", move || {
+            if playing {
+                aot_guard::run_thread_in_background();
+            }
+            let (standing, crashed_early, meta) =
+                match RomImage::read_target(&target, &shared.outer_paths) {
+                    Ok(img) => {
+                        let (standing, crashed) = shared.cache.scan_standing(&img.sha256);
+                        let meta = shared.cache.inspect_meta(&img.sha256);
+                        (standing, crashed, meta)
+                    }
+                    Err(reason) => (
+                        Standing::Failed(reason.clone()),
+                        false,
+                        GameCacheMeta {
+                            failure_reason: Some(reason),
+                            ..GameCacheMeta::default()
+                        },
+                    ),
+                };
+            let mut state = shared.state();
+            state
+                .phases
+                .entry(target.clone())
+                .or_insert_with(|| (&standing).into());
+            if crashed_early {
+                state.early_crashes.insert(target.clone());
+            } else {
+                state.early_crashes.remove(&target);
+            }
+            state.meta.insert(target.clone(), meta);
+            let known_standing = state.standings.entry(target.clone()).or_insert(standing).clone();
+            let cancelled = state.cancelled_prewarms.remove(&target);
+            let in_flight = state
+                .running
+                .iter()
+                .any(|run| !run.cancelled && run.build.job.key == target)
+                || state.waiting.iter().any(|job| job.key == target);
+            if !cancelled && !state.closing && state.automatic && !in_flight {
+                if let Some((work, reason)) = Work::after(&known_standing)
+                    .zip(aot_policy::reason_to_build(Source::Added, &known_standing))
+                {
+                    let order = (u64::MAX / 2).saturating_add(state.prewarm_seq);
+                    state.prewarm_seq = state.prewarm_seq.saturating_add(1);
+                    if !is_refresh_standing(&known_standing) {
+                        state.phases.insert(target.clone(), Phase::waiting_for(work));
+                    }
+                    state.waiting.push(Job {
+                        key: target,
+                        work,
+                        reason,
+                        order,
+                    });
+                }
+            }
+            state.scans -= 1;
+            shared.advance(&mut state);
+            drop(state);
+            (shared.notify)();
+        });
+        if scan.is_err() {
+            self.shared.state().scans -= 1;
+        }
+    }
+
+    /// Cancel an automatic background pre-warm for `rom` without disturbing an
+    /// explicit foreground `launch` or `request` build.
+    #[allow(dead_code)] // Pre-warm hook ready for #1438 (ROM import / Free Game download).
+    pub fn cancel_prewarm(&self, rom: &Path) {
+        self.cancel_prewarm_target(&EffectiveRomSource::BaseRom(rom.to_path_buf()));
+    }
+
+    /// [`Self::cancel_prewarm`] for any [`EffectiveRomSource`].
+    #[allow(dead_code)] // Pre-warm hook ready for #1438 (ROM import / Free Game download).
+    pub fn cancel_prewarm_target(&self, target: &EffectiveRomSource) {
+        self.update(|state| {
+            state.cancelled_prewarms.insert(target.clone());
+            let automatic_running = state
+                .live(target)
+                .is_some_and(|run| run.build.job.reason.is_automatic());
+            let automatic_waiting = state
+                .waiting
+                .iter()
+                .any(|job| &job.key == target && job.reason.is_automatic());
+            if automatic_running || automatic_waiting {
+                state.cancel(target);
+            }
+        });
     }
 
     fn enqueue(&self, targets: impl IntoIterator<Item = EffectiveRomSource>, reason: Reason) {
@@ -8343,6 +8523,116 @@ target_sha256 = "{derived_sha}"
         assert!(timings.compile_secs.is_some());
         assert!(timings.total_secs.is_some());
     }
+
+    #[test]
+    fn early_pass_trial_passes_after_healthy_streak_and_records_actual_fields() {
+        let bench = Bench::new("");
+        bench.plays(
+            "for n in 10 20 30 40; do\n\
+             echo \"{\\\"schema\\\":\\\"fn64.trial-start.v1\\\",\\\"fields\\\":$n,\\\"flat\\\":false,\\\"compiled\\\":100}\"\n\
+             done\n\
+             exit 0",
+        );
+        let rom = bench.rom("fast.z64", 11);
+        let sha = bench.untried(&rom);
+        let cache = bench.cache(REVISION);
+        assert_eq!(try_once(&bench, &rom), Phase::Ready);
+        let build = cache.intact(&sha).unwrap();
+        let record = cache.trials(&sha, &build.executable_sha256);
+        assert_eq!(
+            record.passed,
+            Some(Passed {
+                fields: 40,
+                flat: false,
+            })
+        );
+        cache
+            .launch(&rom, None, Some(bench.dir.path()))
+            .expect("early-passed native build is offered")
+            .give_up();
+    }
+
+    #[test]
+    fn slow_booting_trial_flat_for_200_fields_then_healthy_still_passes() {
+        let bench = Bench::new("");
+        bench.plays(
+            "for n in 10 50 100 150 190; do\n\
+             echo \"{\\\"schema\\\":\\\"fn64.trial-start.v1\\\",\\\"fields\\\":$n,\\\"flat\\\":true,\\\"compiled\\\":50}\"\n\
+             done\n\
+             for n in 200 210 220 230; do\n\
+             echo \"{\\\"schema\\\":\\\"fn64.trial-start.v1\\\",\\\"fields\\\":$n,\\\"flat\\\":false,\\\"compiled\\\":500}\"\n\
+             done\n\
+             exit 0",
+        );
+        let rom = bench.rom("slow_boot.z64", 12);
+        let sha = bench.untried(&rom);
+        let cache = bench.cache(REVISION);
+        assert_eq!(try_once(&bench, &rom), Phase::Ready);
+        let build = cache.intact(&sha).unwrap();
+        let record = cache.trials(&sha, &build.executable_sha256);
+        assert_eq!(
+            record.passed,
+            Some(Passed {
+                fields: 230,
+                flat: false,
+            })
+        );
+    }
+
+    #[test]
+    fn premature_exit_before_early_pass_streak_is_still_rejected_as_crash() {
+        let bench = Bench::new("");
+        bench.plays(
+            "if [ $NATIVE = yes ]; then\n\
+             echo '{\"schema\":\"fn64.trial-start.v1\",\"fields\":10,\"flat\":false,\"compiled\":100}'\n\
+             echo '{\"schema\":\"fn64.trial-start.v1\",\"fields\":20,\"flat\":false,\"compiled\":200}'\n\
+             exit 0\n\
+             fi\n\
+             echo '{\"schema\":\"fn64.trial-start.v1\",\"fields\":600,\"flat\":false,\"compiled\":0}'\n\
+             exit 0",
+        );
+        let rom = bench.rom("premature.z64", 13);
+        let sha = bench.untried(&rom);
+        let cache = bench.cache(REVISION);
+        let phase = try_once(&bench, &rom);
+        assert!(
+            matches!(phase, Phase::Failed(ref reason) if reason.contains("crashed after 20 fields")),
+            "expected crash refusal, got {phase:?}"
+        );
+        assert!(cache.launch(&rom, None, Some(bench.dir.path())).is_none());
+        assert!(cache.failure(&sha).exists());
+    }
+
+    #[test]
+    fn prewarm_builds_in_background_respects_automatic_and_is_cancelable() {
+        let bench = Bench::new(&format!(
+            "echo $$ >> $B/started\nwhile [ ! -e $B/go ]; do sleep 0.01; done\ngame native\n{BUILT}"
+        ));
+        let rom = bench.rom("prewarm.z64", 14);
+
+        // With automatic builds disabled, prewarm is a no-op.
+        let manual = bench.manager();
+        manual.prewarm(rom.clone());
+        std::thread::sleep(2 * PLAY_POLL);
+        assert_eq!(bench.count("started"), 0);
+        drop(manual);
+
+        // Re-enable automatic builds; prewarm starts and can be cancelled cleanly.
+        bench.profile().set_automatic(true).unwrap();
+        let auto = bench.automatic(REVISION);
+        auto.prewarm(rom.clone());
+        until("prewarm started", || bench.count("started") == 1);
+        auto.cancel_prewarm(&rom);
+        until("prewarm cancelled", || all_gone(&bench.pids()));
+        assert_eq!(auto.phase(&rom), Some(Phase::InstantReady));
+
+        // Cancelling prewarm must never cancel an explicit foreground launch.
+        auto.launch(rom.clone(), false);
+        until("launch started", || bench.count("started") == 2);
+        auto.cancel_prewarm(&rom);
+        bench.touch("go");
+        until("launch ready", || auto.phase(&rom) == Some(Phase::Ready));
+    }
 }
 
 #[cfg(test)]
@@ -8461,6 +8751,7 @@ mod cross_platform_tests {
             None,
             2,
             Pace::Full,
+            false,
         );
         let envs: HashMap<_, _> = cmd
             .get_envs()
@@ -8539,5 +8830,14 @@ mod cross_platform_tests {
                 );
             }
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn foreground_launch_skips_nice_while_background_keeps_throttling() {
+        let fg = command_with_pace(Path::new("/bin/echo"), Pace::Full, true);
+        assert_eq!(fg.get_program(), std::ffi::OsStr::new("/bin/echo"));
+        let shelf = command_with_pace(Path::new("/bin/echo"), Pace::Full, false);
+        assert_eq!(shelf.get_program(), std::ffi::OsStr::new("/usr/bin/nice"));
     }
 }

@@ -1379,15 +1379,22 @@ write, lasts only until the process that saw it ends.
 succeed for a game that then panics or aborts at the start, so a finished build
 is offered only after a trial (`aot_trial.rs` judges, `aot_manager.rs` runs it,
 `game/trial.rs` is it). The trial is the finished executable with
-`--trial-start`: 600 fields, no window, no sound, no input. It exercises
-the start and the picture path, not play. In 57 games with a record of their
-first 600 fields, the first picture that is not one flat colour came by field
-178, so 600 is about three times the slowest.
+`--trial-start`: up to 600 fields, no window, no sound, no input. It exercises
+the start and the picture path, not play. Once compiled code has run and a
+non-flat picture has been rendered, the trial exits cleanly after a short
+stability streak (`EARLY_PASS_STREAK = 30` additional fields, monitored by
+`TrialObserver`) instead of burning the rest of the 600-field budget. In 57
+games with a record of their first 600 fields, the first picture that is not
+one flat colour came by field 178, so the 600-field ceiling still protects
+slow-booting intros without false failures.
 
 - **What decides.** Its compiled code has to run: the trial counts the compiled
   blocks the game entered (`measure_cpu_run`), and a build that plays without
-  any, for example one of another ROM, is refused. All fields played and a
-  picture seen: passed. A crash is held against the same executable with
+  any, for example one of another ROM, never triggers early pass and is refused
+  at the 600-field ceiling. Either a clean early pass after the non-flat native
+  stability streak or all 600 fields played with a picture seen passes. A
+  premature clean exit before the stability streak or ceiling counts as a
+  crash. A crash is held against the same executable with
   `--no-native`: if that plays, the build is refused and recorded like a
   compiler's failure; if not, nothing is decided. So is a trial that only ever
   showed one flat colour, black included, unless the dynamic engine shows no

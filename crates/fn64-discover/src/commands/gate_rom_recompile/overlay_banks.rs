@@ -32,8 +32,10 @@ pub(super) const MAX_OVERLAY_WORDS: usize = 512 * 1024;
 const MAX_CALLED_WORDS: usize = 64 * 1024;
 
 /// Shards grow until the first safe cut past this many words. LLVM time rises
-/// faster than linearly in the arms of one function.
-const SHARD_TARGET_WORDS: usize = 128;
+/// faster than linearly in the arms of one function; 64 words matches
+/// [`MAX_DYNAMIC_BLOCK_INSTRUCTIONS`] while shrinking per-function LLVM CFG
+/// work without losing native coverage.
+const SHARD_TARGET_WORDS: usize = 64;
 /// The most pages one digest covers. A store into any of them sends all of them
 /// to the dynamic lane, but every transfer searches the images one by one.
 pub(super) const MAX_IMAGE_PAGES: usize = 16;

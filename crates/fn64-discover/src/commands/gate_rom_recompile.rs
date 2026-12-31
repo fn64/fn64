@@ -2251,7 +2251,46 @@ fn plan_compile_units(shards: &[BankShard]) -> Vec<CompileUnit> {
 /// [`plan_compile_units`] starting a fresh compile unit at the first shard
 /// whose `bank_index >= split_bank_index`, so adding unproven banks never
 /// changes the unit boundaries or cached rlibs of earlier proven banks.
+/// Maximum emitted-code words per Rust compile unit for live field/shell AOT
+/// builds (`field_probe`). Finer units than Stage A's [`MAX_COMPILE_UNIT_WORDS`]
+/// keep multi-core CPUs saturated on medium ROMs and slash tail-wave latency on
+/// large ROMs without inflating link overhead.
+const FIELD_COMPILE_UNIT_WORDS: usize = 1_024;
+/// Maximum Rust shards grouped into one live field/shell compile unit so ROMs
+/// with many tiny non-contiguous blocks do not skew hundreds of functions onto
+/// one `rustc` worker.
+const MAX_FIELD_UNIT_SHARDS: usize = 64;
+
+/// [`plan_compile_units`] starting a fresh compile unit at the first shard
+/// whose `bank_index >= split_bank_index`, so adding unproven banks never
+/// changes the unit boundaries or cached rlibs of earlier proven banks.
 fn plan_compile_units_split(shards: &[BankShard], split_bank_index: usize) -> Vec<CompileUnit> {
+    plan_compile_units_with_limits(
+        shards,
+        split_bank_index,
+        MAX_COMPILE_UNIT_WORDS,
+        usize::MAX,
+    )
+}
+
+/// Live field/shell compile-unit planner using [`FIELD_COMPILE_UNIT_WORDS`] and
+/// [`MAX_FIELD_UNIT_SHARDS`] for Rust shards while preserving the unproven-bank
+/// cache-boundary split and C backend's 96-function cap.
+fn plan_compile_units_for_field(shards: &[BankShard], split_bank_index: usize) -> Vec<CompileUnit> {
+    plan_compile_units_with_limits(
+        shards,
+        split_bank_index,
+        FIELD_COMPILE_UNIT_WORDS,
+        MAX_FIELD_UNIT_SHARDS,
+    )
+}
+
+fn plan_compile_units_with_limits(
+    shards: &[BankShard],
+    split_bank_index: usize,
+    max_rust_words: usize,
+    max_rust_shards: usize,
+) -> Vec<CompileUnit> {
     let mut units = Vec::new();
     let mut current = Vec::new();
     let mut current_words = 0usize;
@@ -2264,14 +2303,24 @@ fn plan_compile_units_split(shards: &[BankShard], split_bank_index: usize) -> Ve
         }
         let changes_language =
             index > 0 && shards[index - 1].c_wrapper.is_some() != shard.c_wrapper.is_some();
+        let is_c = shard.c_wrapper.is_some();
+        let word_limit = if is_c {
+            MAX_COMPILE_UNIT_WORDS
+        } else {
+            max_rust_words
+        };
         // Tiny resident blocks otherwise put hundreds of functions on
-        // one clang worker while the other cores finish early.
-        let many_functions = shard.c_wrapper.is_some() && current.len() >= 96;
+        // one worker while the other cores finish early.
+        let many_functions = if is_c {
+            current.len() >= 96
+        } else {
+            current.len() >= max_rust_shards
+        };
         if !current.is_empty()
             && (crosses_split
                 || many_functions
                 || changes_language
-                || current_words + shard_words > MAX_COMPILE_UNIT_WORDS)
+                || current_words + shard_words > word_limit)
         {
             units.push(CompileUnit {
                 shard_indices: std::mem::take(&mut current),
@@ -3745,6 +3794,40 @@ mod tests {
         assert_eq!(units.len(), 2);
         assert_eq!(units[0].shard_indices, vec![0, 1]);
         assert_eq!(units[1].shard_indices, vec![2]);
+    }
+
+    #[test]
+    fn field_compile_units_split_finely_by_words_and_shard_count_and_preserve_unproven_boundary() {
+        let make_shard = |bank_index, shard_index, words: u32| BankShard {
+            bank_index,
+            shard_index,
+            start_va: 0x8000_0400 + shard_index as u32 * 0x1000,
+            end_va: 0x8000_0400 + shard_index as u32 * 0x1000 + words * 4,
+            c_wrapper: None,
+            source: String::new(),
+        };
+        // 32 shards * 64 words = 2,048 words -> 2 units of 1,024 words each.
+        let shards: Vec<_> = (0..32).map(|i| make_shard(0, i, 64)).collect();
+        let units = plan_compile_units_for_field(&shards, usize::MAX);
+        assert_eq!(units.len(), 2);
+        assert_eq!(units[0].shard_indices.len(), 16);
+        assert_eq!(units[1].shard_indices.len(), 16);
+
+        // 80 tiny 4-word shards (320 words < 1,024) still split at MAX_FIELD_UNIT_SHARDS (64).
+        let tiny: Vec<_> = (0..80).map(|i| make_shard(0, i, 4)).collect();
+        let tiny_units = plan_compile_units_for_field(&tiny, usize::MAX);
+        assert_eq!(tiny_units.len(), 2);
+        assert_eq!(tiny_units[0].shard_indices.len(), MAX_FIELD_UNIT_SHARDS);
+        assert_eq!(tiny_units[1].shard_indices.len(), 80 - MAX_FIELD_UNIT_SHARDS);
+
+        // Adding unproven bank_index >= 1 starts a fresh unit without altering proven units.
+        let mut with_unproven = vec![make_shard(0, 0, 64), make_shard(0, 1, 64)];
+        let proven_only = plan_compile_units_for_field(&with_unproven, 1);
+        with_unproven.push(make_shard(1, 0, 64));
+        let split_units = plan_compile_units_for_field(&with_unproven, 1);
+        assert_eq!(split_units.len(), 2);
+        assert_eq!(split_units[0].shard_indices, proven_only[0].shard_indices);
+        assert_eq!(split_units[1].shard_indices, vec![2]);
     }
 
     #[test]
