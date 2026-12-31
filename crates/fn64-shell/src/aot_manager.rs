@@ -2349,11 +2349,9 @@ struct State {
     /// Requests so far, which orders them.
     requests: u64,
     /// Monotonic counter placing background pre-warms behind explicit shelf items.
-    #[allow(dead_code)] // Used by #1438 pre-warm hook (`AotManager::prewarm_target`).
     prewarm_seq: u64,
     /// Targets whose background pre-warm was cancelled while an async scan was
     /// still hashing the ROM on disk; cleared by a fresh `prewarm_target`.
-    #[allow(dead_code)] // Used by #1438 pre-warm hook (`AotManager::cancel_prewarm_target`).
     cancelled_prewarms: HashSet<EffectiveRomSource>,
     /// The player's switch, as last read.
     automatic: bool,
@@ -3802,7 +3800,7 @@ impl AotManager {
         if engine_revision().is_none() {
             Some(fn64_ui::couch::PORTABLE_PREVIEW_ENGINE_NOTE)
         } else {
-            Some("Instant Play only on this machine (no native compiler bundled or found)")
+            Some("Compatibility fallback only on this machine (no native compiler bundled or found)")
         }
     }
 
@@ -4240,13 +4238,11 @@ impl AotManager {
     /// Respects the user's automatic-builds switch and gameplay yield policy,
     /// yields immediately to foreground `launch`/`request` builds, and skips
     /// ROMs that are already ready, declined, failed, or in flight.
-    #[allow(dead_code)] // Pre-warm hook ready for #1438 (ROM import / Free Game download).
     pub fn prewarm(&self, rom: PathBuf) {
         self.prewarm_target(EffectiveRomSource::BaseRom(rom));
     }
 
     /// [`Self::prewarm`] for any [`EffectiveRomSource`].
-    #[allow(dead_code)] // Pre-warm hook ready for #1438 (ROM import / Free Game download).
     pub fn prewarm_target(&self, target: EffectiveRomSource) {
         if self.unavailable().is_some() {
             return;
@@ -4359,13 +4355,11 @@ impl AotManager {
 
     /// Cancel an automatic background pre-warm for `rom` without disturbing an
     /// explicit foreground `launch` or `request` build.
-    #[allow(dead_code)] // Pre-warm hook ready for #1438 (ROM import / Free Game download).
     pub fn cancel_prewarm(&self, rom: &Path) {
         self.cancel_prewarm_target(&EffectiveRomSource::BaseRom(rom.to_path_buf()));
     }
 
     /// [`Self::cancel_prewarm`] for any [`EffectiveRomSource`].
-    #[allow(dead_code)] // Pre-warm hook ready for #1438 (ROM import / Free Game download).
     pub fn cancel_prewarm_target(&self, target: &EffectiveRomSource) {
         self.update(|state| {
             state.cancelled_prewarms.insert(target.clone());

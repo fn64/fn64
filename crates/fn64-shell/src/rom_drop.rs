@@ -1100,10 +1100,13 @@ impl RomDropApp {
                     .err()
                     .map(|error| format!("cannot remember the added ROMs: {error}"));
                 self.refresh_shelf();
+                for rom in &roms {
+                    self.native.prewarm(rom.clone());
+                }
                 self.status = Some(if roms.iter().any(|p| crate::rom_shelf::is_zip(p)) {
                     "Checking archives\u{2026}".into()
                 } else if self.native.may_build_automatically() {
-                    format!("Added {count} ROMs. Building their native versions in the background.")
+                    format!("Added {count} ROMs. Preparing native builds in the background.")
                 } else {
                     format!("Added {count} ROMs.")
                 });
@@ -1913,6 +1916,9 @@ impl RomDropApp {
             CouchCommand::RemoveLibraryFolder(path) => {
                 match crate::rom_shelf::remove_added(&self.paths, &path) {
                     Ok(()) => {
+                        for rom in crate::rom_shelf::roms_at(&path) {
+                            self.native.cancel_prewarm(&rom);
+                        }
                         self.status = Some(format!("Removed folder {}.", path.display()));
                         self.refresh_shelf();
                     }
@@ -3155,6 +3161,13 @@ impl RomDropApp {
                     .collect()
             })
             .unwrap_or_default();
+        let game_settings_phase = self.game_settings.as_ref().and_then(|panel| {
+            self.shelf_ids
+                .iter()
+                .zip(&phases)
+                .find_map(|(id, phase)| (id == &panel.game_id).then_some(phase.as_ref()))
+                .flatten()
+        });
         let game_settings_ui = self.game_settings.as_ref().map(|panel| {
             let in_room = self.room.is_some();
             let cheats = (!in_room && panel.rom_sha256.is_some()).then(|| {
@@ -3180,6 +3193,10 @@ impl RomDropApp {
                 in_room,
                 cheats,
                 notice: panel.notice.as_deref(),
+                native: game_settings_phase
+                    .map(Phase::to_ui)
+                    .unwrap_or_default(),
+                engine_unavailable_note,
             }
         });
         let default_roms_dir = self.paths.roms_dir().display().to_string();
@@ -3226,9 +3243,9 @@ impl RomDropApp {
             library_folders: &added_folder_refs,
             app_version: env!("CARGO_PKG_VERSION"),
             engine_summary: if automatic.is_some() {
-                "Instant Play + Native AOT"
+                "Native AOT"
             } else {
-                "Instant Play"
+                "Needs Native Setup"
             },
         });
         let ptt_key_label = self
@@ -3524,11 +3541,18 @@ impl ApplicationHandler<Wake> for RomDropApp {
                             }
                             self.homebrew_errors.remove(&id);
                             self.pending_select_sha = Some(installed.rom_sha256.clone());
-                            self.homebrew_notice =
-                                Some(format!("Installed {}. Ready to play.", installed.title));
+                            self.refresh_shelf();
+                            self.native.prewarm(installed.path.clone());
+                            self.homebrew_notice = Some(if self.native.may_build_automatically() {
+                                format!(
+                                    "Installed {}. Preparing native build in the background.",
+                                    installed.title
+                                )
+                            } else {
+                                format!("Installed {}. Ready to play.", installed.title)
+                            });
                             self.status =
                                 Some(format!("Installed {} to your library.", installed.title));
-                            self.refresh_shelf();
                         }
                         Err(error) => {
                             self.homebrew_errors.insert(id, error);
@@ -3567,6 +3591,7 @@ impl ApplicationHandler<Wake> for RomDropApp {
                     Ok(actual_sha) => {
                         let _ = crate::rom_shelf::remember(&self.paths, &path);
                         self.refresh_shelf();
+                        self.native.prewarm(path);
                         if expected_sha256.is_empty()
                             || actual_sha.eq_ignore_ascii_case(&expected_sha256)
                         {
@@ -4102,9 +4127,9 @@ fn build_center_rows(report: &BuildCenterReport, shelf: &[ShelfRom]) -> Vec<Owne
             });
             let time_to_input_label = match &game.phase {
                 Phase::Ready if !game.crashed_early => "Immediate (Cached Native)".to_owned(),
-                Phase::Ready => "Immediate (Instant Play after early crash)".to_owned(),
-                Phase::Declined => "Immediate (Instant Play)".to_owned(),
-                Phase::Failed(_) => "Immediate (Instant Play)".to_owned(),
+                Phase::Ready => "Immediate (Compatibility Fallback after early crash)".to_owned(),
+                Phase::Declined => "Immediate (Compatibility Fallback)".to_owned(),
+                Phase::Failed(_) => "Immediate (Compatibility Fallback)".to_owned(),
                 Phase::Queued
                 | Phase::Discovering
                 | Phase::Compiling
@@ -4113,7 +4138,7 @@ fn build_center_rows(report: &BuildCenterReport, shelf: &[ShelfRom]) -> Vec<Owne
                 | Phase::Trying
                 | Phase::InstantReady => {
                     if !report.engine.available || !auto_on || play_now {
-                        "Immediate (Instant Play)".to_owned()
+                        "Immediate (Compatibility Fallback)".to_owned()
                     } else if let Some(elapsed) = game.active_elapsed {
                         let secs = elapsed.as_secs();
                         format!("Waiting ({}:{:02})", secs / 60, secs % 60)

@@ -158,6 +158,8 @@ pub(super) struct HomeState {
     settings_edit_game_id: Option<String>,
     settings_title_buf: String,
     settings_genre_buf: String,
+    /// Whether the tucked-away Advanced / Compatibility Fallback section is expanded.
+    game_settings_advanced_open: bool,
     /// GPU texture cache for opt-in local custom cover images.
     pub cover_cache: CoverTextureCache,
     /// Animated focus ring glide state (`140 ms` `ease_out_cubic`).
@@ -274,6 +276,7 @@ impl HomeState {
                 .or(settings.genre)
                 .unwrap_or("")
                 .to_owned();
+            self.game_settings_advanced_open = false;
         }
     }
 
@@ -590,6 +593,7 @@ pub(super) fn draw_home(
                                 &mut state.settings_title_buf,
                                 &mut state.settings_genre_buf,
                                 &mut state.cheat_input,
+                                &mut state.game_settings_advanced_open,
                                 &mut state.focus,
                                 commands,
                             );
@@ -1703,7 +1707,7 @@ fn draw_launch_dock(
             EnginePillTone::Native => READY,
             EnginePillTone::Building => BUILDING,
             EnginePillTone::Failed => ALERT,
-            EnginePillTone::InstantPlay => BUILDING,
+            EnginePillTone::InstantPlay => TEXT_MUTED,
         }
     };
     let runtime_label = if !game.available {
@@ -2460,8 +2464,8 @@ fn draw_focused_game_options_popover(
                         close_popover = true;
                     }
 
-                    // Group 3: Engine
-                    section_divider(ui, "ENGINE");
+                    // Group 3: Native AOT
+                    section_divider(ui, "NATIVE AOT");
                     if let NativeStatus::Failed { reason } = game.native {
                         ui.label(
                             RichText::new(format!("Native build failed: {reason}"))
@@ -2475,24 +2479,6 @@ fn draw_focused_game_options_popover(
                                     .font(ui_regular(11.5))
                                     .color(TEXT_MUTED),
                             );
-                        }
-                    }
-                    if game.launch_route.can_play_dynamic_now() {
-                        let dyn_row = form_menu_row(
-                            ui,
-                            "opt-play-now",
-                            "Play Now",
-                            FormMenuRowOptions::default().with_hint(Some("Instant Play")),
-                            Some(&mut zone),
-                        );
-                        if dyn_row.response.hovered() || dyn_row.response.has_focus() {
-                            dyn_row.response.show_tooltip_text(
-                                "Play now without waiting for the build. Restart the game to use it once ready.",
-                            );
-                        }
-                        if dyn_row.activated {
-                            commands.push(CouchCommand::PlayDynamic { id: id.clone() });
-                            close_popover = true;
                         }
                     }
                     if game.native.can_compile() {
@@ -2521,27 +2507,18 @@ fn draw_focused_game_options_popover(
                             close_popover = true;
                         }
                     }
-                    let switch = match game.native {
-                        NativeStatus::Ready => {
-                            Some(("Switch to Instant Play", EngineMode::InstantPlay, Some(READY)))
-                        }
-                        NativeStatus::Declined => {
-                            Some(("Use Native", EngineMode::LocalNativeAot, Some(READY)))
-                        }
-                        _ => None,
-                    };
-                    if let Some((label, mode, dot)) = switch {
-                        let switch_row = form_menu_row(
+                    if matches!(game.native, NativeStatus::Declined) {
+                        let use_native_row = form_menu_row(
                             ui,
-                            "opt-switch-engine",
-                            label,
-                            FormMenuRowOptions::default().with_dot(dot),
+                            "opt-use-native",
+                            "Use Native",
+                            FormMenuRowOptions::default().with_dot(Some(READY)),
                             Some(&mut zone),
                         );
-                        if switch_row.activated {
+                        if use_native_row.activated {
                             commands.push(CouchCommand::ChooseEngine {
                                 id: id.clone(),
-                                mode,
+                                mode: EngineMode::LocalNativeAot,
                             });
                             close_popover = true;
                         }
@@ -3275,7 +3252,6 @@ fn draw_settings_native_section(
         .any(|game| game.available && game.native.can_compile());
     if snapshot.engine_unavailable_note.is_none()
         && snapshot.automatic_native.is_none()
-        && snapshot.play_while_building.is_none()
         && !can_compile_any
     {
         return;
@@ -3298,25 +3274,6 @@ fn draw_settings_native_section(
                 Some(zone),
             ) {
                 commands.push(CouchCommand::SetAutomaticNative(next));
-            }
-        }
-        if let Some(play_now) = snapshot.play_while_building {
-            if snapshot.automatic_native.is_some() {
-                settings_row_divider(ui);
-            }
-            if let Some(next) = form_toggle_row(
-                ui,
-                "settings-play-while-building",
-                "Play while building",
-                play_now,
-                FormToggleOptions::default()
-                    .with_subtitle(Some(
-                        "Launch on Instant Play immediately while Native compiles.",
-                    ))
-                    .with_fill(Some(SURFACE)),
-                Some(zone),
-            ) {
-                commands.push(CouchCommand::SetPlayWhileBuilding(next));
             }
         }
         if can_compile_any
@@ -3344,9 +3301,9 @@ fn draw_settings_about_section(
             .map(|s| s.engine_summary)
             .filter(|e| !e.is_empty())
             .unwrap_or(if snapshot.automatic_native.is_some() {
-                "Instant Play + Native AOT"
+                "Native AOT"
             } else {
-                "Instant Play"
+                "Needs Native Setup"
             });
         ui.horizontal_wrapped(|ui| {
             ui.label(
@@ -3571,12 +3528,14 @@ fn draw_mod_profile_preview(
     focus.register_zone(zone);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_game_settings_panel(
     ui: &mut Ui,
     settings: &GameSettingsModalState<'_>,
     title_buf: &mut String,
     genre_buf: &mut String,
     cheat_input: &mut String,
+    advanced_open: &mut bool,
     focus: &mut FocusGraph,
     commands: &mut Vec<CouchCommand>,
 ) {
@@ -3829,6 +3788,115 @@ fn draw_game_settings_panel(
                 );
             }
         }
+
+        ui.add_space(8.0);
+        let r = ui.available_rect_before_wrap();
+        hline(ui, r, ui.cursor().top());
+        ui.add_space(6.0);
+        let fallback_hint = match settings.native {
+            NativeStatus::Declined => "Fallback",
+            NativeStatus::Failed { .. } => "Failed",
+            NativeStatus::Unavailable => "Needs Setup",
+            NativeStatus::Ready => "Native AOT",
+            NativeStatus::Compiling => "Compiling...",
+            NativeStatus::Queued
+            | NativeStatus::Discovering
+            | NativeStatus::TrialQueued
+            | NativeStatus::Trying => "Preparing...",
+            NativeStatus::InstantReady | NativeStatus::Untried => "Native AOT",
+        };
+        let adv_row = form_menu_row(
+            ui,
+            "game-settings-advanced-fallback",
+            "Advanced / Compatibility Fallback",
+            FormMenuRowOptions::default()
+                .with_hint(Some(fallback_hint))
+                .with_chevron(true),
+            Some(&mut zone),
+        );
+        if adv_row.activated {
+            *advanced_open = !*advanced_open;
+        }
+        if *advanced_open {
+            egui::Frame::new()
+                .fill(RAIL_CARD_BG)
+                .stroke(Stroke::new(1.0, HAIRLINE))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    match settings.native {
+                        NativeStatus::Failed { reason } => {
+                            ui.label(
+                                RichText::new(format!("Native build failed: {reason}"))
+                                    .font(ui_regular(12.0))
+                                    .color(ALERT),
+                            );
+                        }
+                        NativeStatus::Unavailable => {
+                            let note = settings.engine_unavailable_note.unwrap_or(
+                                "Native compiler is not installed on this machine; compatibility fallback is active.",
+                            );
+                            ui.label(
+                                RichText::new(note)
+                                    .font(ui_regular(12.0))
+                                    .color(TEXT_SECONDARY),
+                            );
+                        }
+                        _ => {
+                            ui.label(
+                                RichText::new(
+                                    "Native AOT is the default for smooth gameplay. Only use Compatibility Fallback if this game cannot run natively.",
+                                )
+                                .font(ui_regular(12.0))
+                                .color(TEXT_MUTED),
+                            );
+                        }
+                    }
+                    if matches!(settings.native, NativeStatus::Ready | NativeStatus::Declined) {
+                        let use_fallback = matches!(settings.native, NativeStatus::Declined);
+                        if let Some(next) = form_toggle_row(
+                            ui,
+                            "game-settings-use-fallback",
+                            "Use Compatibility Fallback",
+                            use_fallback,
+                            FormToggleOptions::default()
+                                .with_subtitle(Some(
+                                    "Run this game on the slower dynamic engine instead of Native AOT.",
+                                ))
+                                .with_fill(Some(SURFACE)),
+                            Some(&mut zone),
+                        ) {
+                            commands.push(CouchCommand::ChooseEngine {
+                                id: game_id.clone(),
+                                mode: if next {
+                                    EngineMode::InstantPlay
+                                } else {
+                                    EngineMode::LocalNativeAot
+                                },
+                            });
+                        }
+                    }
+                    if !settings.in_room
+                        && !matches!(
+                            settings.native,
+                            NativeStatus::Ready | NativeStatus::Declined | NativeStatus::Unavailable
+                        )
+                    {
+                        ui.horizontal_wrapped(|ui| {
+                            let launch_btn =
+                                form_secondary_button(ui, "Launch Compatibility Fallback Once");
+                            zone.register_with_rect(launch_btn.id, launch_btn.rect);
+                            if launch_btn.clicked() {
+                                commands.push(CouchCommand::PlayDynamic {
+                                    id: game_id.clone(),
+                                });
+                            }
+                        });
+                    }
+                });
+        }
     });
     focus.register_zone(zone);
 }
@@ -3840,7 +3908,7 @@ fn format_build_elapsed(elapsed: std::time::Duration) -> String {
 
 fn draw_launch(ui: &mut Ui, launch: &LaunchCard<'_>, commands: &mut Vec<CouchCommand>) {
     let size = (ui.available_width() * 0.058).clamp(28.0, 68.0);
-    ui.add_space((ui.available_height() * 0.32).clamp(12.0, 290.0));
+    ui.add_space((ui.available_height() * 0.24).clamp(12.0, 220.0));
     ui.vertical_centered(|ui| {
         ui.add(
             egui::Label::new(
@@ -3854,12 +3922,10 @@ fn draw_launch(ui: &mut Ui, launch: &LaunchCard<'_>, commands: &mut Vec<CouchCom
         match launch.stage {
             LaunchStage::Building { step, elapsed } => {
                 let status = match step {
-                    NativeStatus::Queued => "Waiting to start...",
-                    NativeStatus::Discovering => "Reading the game...",
-                    NativeStatus::Compiling => "Building native version...",
-                    NativeStatus::TrialQueued => "Waiting to check...",
-                    NativeStatus::Trying => "Checking native version...",
-                    _ => "Preparing your game...",
+                    NativeStatus::Queued | NativeStatus::Discovering => "Preparing...",
+                    NativeStatus::Compiling => "Compiling...",
+                    NativeStatus::TrialQueued | NativeStatus::Trying => "Verifying native build...",
+                    _ => "Preparing...",
                 };
                 let (track, _) = ui.allocate_exact_size(
                     Vec2::new(ui.available_width().min(360.0), 4.0),
@@ -3882,35 +3948,43 @@ fn draw_launch(ui: &mut Ui, launch: &LaunchCard<'_>, commands: &mut Vec<CouchCom
                 );
                 ui.label(
                     RichText::new(
-                        "Play now to skip the wait. Optimizations apply on a later launch.",
+                        "Compiling Native AOT once for smooth gameplay. Future launches start immediately.",
                     )
                     .color(TEXT_SECONDARY),
                 );
             }
             LaunchStage::Stopped { reason } => {
-                ui.label(RichText::new("Couldn't finish preparing the game.").color(ALERT));
-                ui.label("You can still play with Instant Play.");
+                ui.label(
+                    RichText::new("Native build could not finish for this game.").color(ALERT),
+                );
+                ui.label("Try again or launch with Compatibility Fallback.");
                 ui.collapsing("Details", |ui| {
                     ui.label(reason);
                 });
             }
         }
         ui.add_space(16.0);
-        ui.horizontal(|ui| {
-            let stopped = matches!(launch.stage, LaunchStage::Stopped { .. });
-            ui.add_space(
-                ((ui.available_width() - if stopped { 260.0 } else { 166.0 }) * 0.5).max(0.0),
-            );
-            if secondary_button(ui, if stopped { "Back" } else { "Cancel" }).clicked() {
-                commands.push(CouchCommand::CancelLaunch);
+        match launch.stage {
+            LaunchStage::Building { .. } => {
+                if secondary_button(ui, "Cancel").clicked() {
+                    commands.push(CouchCommand::CancelLaunch);
+                }
             }
-            if stopped && secondary_button(ui, "Try Again").clicked() {
-                commands.push(CouchCommand::RetryLaunch);
+            LaunchStage::Stopped { .. } => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                    if secondary_button(ui, "Back").clicked() {
+                        commands.push(CouchCommand::CancelLaunch);
+                    }
+                    if primary_button(ui, "Try Again").clicked() {
+                        commands.push(CouchCommand::RetryLaunch);
+                    }
+                    if secondary_button(ui, "Compatibility Fallback").clicked() {
+                        commands.push(CouchCommand::PlayOnDynamic);
+                    }
+                });
             }
-            if primary_button(ui, "Play Now").clicked() {
-                commands.push(CouchCommand::PlayOnDynamic);
-            }
-        });
+        }
     });
 }
 
@@ -5398,7 +5472,7 @@ mod tests {
                 developer: Some("Harbor Works"),
                 players: Some("1-2P"),
                 summary: Some("Cozy lighthouse block-stacking puzzle across coastal stages."),
-                detail: Some("USA / Instant Play"),
+                detail: Some("USA / Native AOT"),
                 disambiguator: Some("usa.z64"),
                 content_hash: "11",
                 native: NativeStatus::Ready,
@@ -5470,7 +5544,8 @@ mod tests {
         assert!(find_label(&out, "usa.z64").is_none());
         assert!(find_label(&out, "Build Native").is_none());
         // Focused game's live engine status appears in the bottom launch dock
-        assert!(find_label(&out, "Building Native (compiling, 7s)").is_some());
+        assert!(find_label(&out, "Compiling...").is_some());
+        assert!(find_label(&out, "Instant Play").is_none());
 
         // Clicking a genre pill filters the grid
         let puzzle_pos = find_label(&out, "Puzzle").unwrap();
@@ -5484,7 +5559,7 @@ mod tests {
         let (filtered_out, _) =
             run_home_ui(&ctx, &snap, &mut state, Vec2::new(1280.0, 760.0), Vec::new());
         assert_eq!(state.active_id.as_deref(), Some("starlight"));
-        assert!(find_label(&filtered_out, "Native").is_some());
+        assert!(find_label(&filtered_out, "Ready").is_some());
         assert!(find_label(&filtered_out, "3 copies").is_some());
 
         // Couch TV 853x480 logical with Gamepad input switches to 3 columns and gamepad hints

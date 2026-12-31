@@ -879,11 +879,7 @@ fn visuals_and_export_controls_emit_commands() {
         game_frame_at(&mut ui, &snap, (1600, 2400)).commands.is_empty(),
         "export is disabled until the host says it is ready"
     );
-    click(&mut ui, &more, "Native Build");
-    assert_eq!(
-        game_frame_at(&mut ui, &snap, (1600, 2400)).commands,
-        [CouchCommand::SetEngineMode(EngineMode::LocalNativeAot)]
-    );
+    assert!(label(&more, "Instant Play").is_none());
     let ready = GameSnapshot {
         export: ExportStatus::Ready,
         ..snap
@@ -912,7 +908,8 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
         ..home()
     };
     let frame = open_home_menu(&mut ui, &idle, "Options");
-    assert!(label(&frame, "Instant Play").is_some());
+    assert!(label(&frame, "Needs Setup").is_some());
+    assert!(label(&frame, "Instant Play").is_none());
     assert!(label(&frame, "Build Native").is_some());
     assert!(label(&frame, "No Native Build").is_none());
     click(&mut ui, &frame, "Build Native");
@@ -933,7 +930,7 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
         ..home()
     };
     let frame = open_home_menu(&mut ui, &busy, "Options");
-    assert!(label(&frame, "Building Native (compiling, 0s)").is_some());
+    assert!(label(&frame, "Compiling...").is_some());
     assert!(label(&frame, "Play").is_some());
     assert!(label(&frame, "Build Native").is_none());
     click(&mut ui, &frame, "Stop Building");
@@ -958,47 +955,81 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
     assert!(label(&frame, "Stop Building").is_none());
     assert!(ui.select_game("b"));
     let ready_frame = home_frame(&mut ui, &done);
-    assert!(label(&ready_frame, "Native").is_some());
+    assert!(label(&ready_frame, "Ready").is_some());
 }
 
 #[test]
-fn the_shelf_switches_a_native_game_to_instant_play_and_back() {
+fn the_shelf_hides_instant_play_and_keeps_compatibility_fallback_in_per_game_settings() {
+    use crate::couch::{GameSettingsModalState, SaveChipChoice};
+
     let mut ui = CouchUi::new();
-    for (native, button, mode) in [
-        (
-            NativeStatus::Ready,
-            "Switch to Instant Play",
-            EngineMode::InstantPlay,
-        ),
-        (
-            NativeStatus::Declined,
-            "Use Native",
-            EngineMode::LocalNativeAot,
-        ),
+    // Options popover never shows "Switch to Instant Play"; Declined still offers 1-click "Use Native".
+    let ready_games = with_native([NativeStatus::Ready, NativeStatus::InstantReady]);
+    let ready_shelf = CouchHomeSnapshot {
+        games: &ready_games,
+        ..home()
+    };
+    let frame = open_home_menu(&mut ui, &ready_shelf, "Options");
+    assert!(label(&frame, "Switch to Instant Play").is_none());
+    assert!(label(&frame, "Instant Play").is_none());
+    assert!(label(&frame, "Use Native").is_none());
+
+    let declined_games = with_native([NativeStatus::Declined, NativeStatus::InstantReady]);
+    let declined_shelf = CouchHomeSnapshot {
+        games: &declined_games,
+        ..home()
+    };
+    let frame = open_home_menu(&mut ui, &declined_shelf, "Options");
+    click(&mut ui, &frame, "Use Native");
+    assert_eq!(
+        home_frame(&mut ui, &declined_shelf).commands,
+        [CouchCommand::ChooseEngine {
+            id: "a".into(),
+            mode: EngineMode::LocalNativeAot,
+        }]
+    );
+
+    // Per-Game Settings tucks Compatibility Fallback inside "Advanced / Compatibility Fallback".
+    for (native, expected_mode) in [
+        (NativeStatus::Ready, EngineMode::InstantPlay),
+        (NativeStatus::Declined, EngineMode::LocalNativeAot),
     ] {
-        let games = with_native([native, NativeStatus::InstantReady]);
-        let shelf = CouchHomeSnapshot {
-            games: &games,
+        let mut gs_ui = CouchUi::new();
+        let snap = CouchHomeSnapshot {
+            game_settings: Some(GameSettingsModalState {
+                game_id: "a",
+                title: "Alpha Racer",
+                raw_title: Some("ALPHA_RACER"),
+                custom_title: None,
+                genre: Some("Racing"),
+                custom_genre: None,
+                rom_sha256: Some("01"),
+                save_chip: SaveChipChoice::Auto,
+                detected_save_chip: None,
+                save_file_summary: "No save files yet",
+                in_room: false,
+                cheats: None,
+                notice: None,
+                native,
+                engine_unavailable_note: None,
+            }),
             ..home()
         };
-        let frame = open_home_menu(&mut ui, &shelf, "Options");
-        click(&mut ui, &frame, button);
-        let id = "a".into();
+        let collapsed = home_frame_at(&mut gs_ui, &snap, (1280, 1200));
+        assert!(label(&collapsed, "Advanced / Compatibility Fallback").is_some());
+        assert!(label(&collapsed, "Use Compatibility Fallback").is_none());
+        assert!(label(&collapsed, "Instant Play").is_none());
+        click(&mut gs_ui, &collapsed, "Advanced / Compatibility Fallback");
+        let expanded = home_frame_at(&mut gs_ui, &snap, (1280, 1200));
+        assert!(label(&expanded, "Use Compatibility Fallback").is_some());
+        click(&mut gs_ui, &expanded, "Use Compatibility Fallback");
         assert_eq!(
-            home_frame(&mut ui, &shelf).commands,
-            [CouchCommand::ChooseEngine { id, mode }]
+            home_frame_at(&mut gs_ui, &snap, (1280, 1200)).commands,
+            [CouchCommand::ChooseEngine {
+                id: "a".into(),
+                mode: expected_mode,
+            }]
         );
-    }
-    for native in [NativeStatus::InstantReady, NativeStatus::Untried] {
-        let games = with_native([native; 2]);
-        let shelf = CouchHomeSnapshot {
-            games: &games,
-            ..home()
-        };
-        let frame = open_home_menu(&mut ui, &shelf, "Options");
-        for button in ["Switch to Instant Play", "Use Native"] {
-            assert!(label(&frame, button).is_none(), "{native:?}: {button}");
-        }
     }
 }
 
@@ -1082,12 +1113,11 @@ fn a_ready_native_build_waits_until_the_match_is_left() {
     let frame = game_frame_at(&mut ui, &playing, (1600, 2400));
     assert!(label(&frame, "Restart in Native").is_none());
     assert!(label(&frame, "Leave the match to restart in native.").is_some());
-    click(&mut ui, &frame, "Native Build");
-    assert!(game_frame_at(&mut ui, &playing, (1600, 2400)).commands.is_empty());
+    assert!(label(&frame, "Instant Play").is_none());
 
     playing.in_match = false;
     let frame = game_frame_at(&mut ui, &playing, (1600, 2400));
-    click(&mut ui, &frame, "Native Build");
+    click(&mut ui, &frame, "Restart in Native");
     assert_eq!(
         game_frame_at(&mut ui, &playing, (1600, 2400)).commands,
         [CouchCommand::SetEngineMode(EngineMode::LocalNativeAot)]
@@ -1112,26 +1142,31 @@ fn building(step: NativeStatus<'static>) -> CouchHomeSnapshot<'static> {
 }
 
 #[test]
-fn a_waiting_game_shows_its_build_and_leaves_two_ways_out() {
+fn a_waiting_game_shows_its_build_and_fallback_only_on_failure() {
     let mut ui = CouchUi::new();
     let compiling = building(NativeStatus::Compiling);
     let frame = home_frame(&mut ui, &compiling);
-    for text in ["Alpha Racer", "Building native version...", "Elapsed 1:15"] {
+    for text in ["Alpha Racer", "Compiling...", "Elapsed 1:15"] {
         assert!(label(&frame, text).is_some(), "missing {text:?}");
     }
-    for hidden in ["Compile All Native", "LIBRARY", "Try Again"] {
+    for hidden in [
+        "Compile All Native",
+        "LIBRARY",
+        "Try Again",
+        "Play Now",
+        "Instant Play",
+        "Compatibility Fallback",
+    ] {
         assert!(
             label(&frame, hidden).is_none(),
             "{hidden:?} is out of place"
         );
     }
-    for (text, command) in [
-        ("Cancel", CouchCommand::CancelLaunch),
-        ("Play Now", CouchCommand::PlayOnDynamic),
-    ] {
-        click(&mut ui, &frame, text);
-        assert_eq!(home_frame(&mut ui, &compiling).commands, [command]);
-    }
+    click(&mut ui, &frame, "Cancel");
+    assert_eq!(
+        home_frame(&mut ui, &compiling).commands,
+        [CouchCommand::CancelLaunch]
+    );
 
     click(&mut ui, &frame, "Online");
     home_frame(&mut ui, &compiling);
@@ -1141,12 +1176,13 @@ fn a_waiting_game_shows_its_build_and_leaves_two_ways_out() {
         reason: "not supported yet",
     });
     let frame = home_frame(&mut ui, &stopped);
-    for text in ["Couldn't finish preparing the game.", "Details"] {
+    for text in ["Native build could not finish for this game.", "Details"] {
         assert!(label(&frame, text).is_some(), "missing {text:?}");
     }
+    assert!(label(&frame, "Instant Play").is_none());
     for (text, command) in [
         ("Try Again", CouchCommand::RetryLaunch),
-        ("Play Now", CouchCommand::PlayOnDynamic),
+        ("Compatibility Fallback", CouchCommand::PlayOnDynamic),
         ("Back", CouchCommand::CancelLaunch),
     ] {
         click(&mut ui, &frame, text);
@@ -1168,6 +1204,7 @@ fn a_gamepad_cannot_start_a_hidden_game_or_the_dynamic_engine_by_accident() {
     let commands = home_frame(&mut ui, &compiling).commands;
     assert_eq!(commands, [CouchCommand::CancelLaunch]);
 
+    // While compiling, gamepad navigation reaches Cancel and never triggers PlayOnDynamic.
     let mut reached = Vec::new();
     for _ in 0..8 {
         ui.handle_gamepad_nav(GamepadNavEvent::Right);
@@ -1176,10 +1213,29 @@ fn a_gamepad_cannot_start_a_hidden_game_or_the_dynamic_engine_by_accident() {
         reached.extend(home_frame(&mut ui, &compiling).commands);
     }
     assert!(
-        reached.contains(&CouchCommand::PlayOnDynamic),
+        reached.contains(&CouchCommand::CancelLaunch),
         "{reached:?}"
     );
+    assert!(!reached.contains(&CouchCommand::PlayOnDynamic));
     assert!(!reached.contains(&CouchCommand::Play { id: "a".into() }));
+
+    // When a build genuinely fails (Stopped), gamepad navigation can reach Compatibility Fallback.
+    let stopped = launch(LaunchStage::Stopped {
+        reason: "not supported yet",
+    });
+    let mut stopped_ui = CouchUi::new();
+    home_frame(&mut stopped_ui, &stopped);
+    let mut stopped_reached = Vec::new();
+    for _ in 0..8 {
+        stopped_ui.handle_gamepad_nav(GamepadNavEvent::Right);
+        home_frame(&mut stopped_ui, &stopped);
+        stopped_ui.handle_gamepad_nav(GamepadNavEvent::Activate);
+        stopped_reached.extend(home_frame(&mut stopped_ui, &stopped).commands);
+    }
+    assert!(
+        stopped_reached.contains(&CouchCommand::PlayOnDynamic),
+        "{stopped_reached:?}"
+    );
 }
 
 #[test]
@@ -1191,9 +1247,29 @@ fn small_windows_keep_the_launch_buttons_visible() {
     first.full_output.textures_delta.clear();
     let mut frame = ui.run_home(size, 1.0, &snapshot);
     frame.full_output.textures_delta.clear();
-    for text in ["Cancel", "Play Now"] {
-        let at = label(&frame, text).unwrap_or_else(|| panic!("missing {text:?}"));
-        assert!(at.x < 640.0 && at.y < 480.0 - 76.0, "{text:?} at {at:?}");
+    let at = label(&frame, "Cancel").expect("missing Cancel");
+    assert!(at.x < 640.0 && at.y < 480.0 - 76.0, "Cancel at {at:?}");
+    assert!(label(&frame, "Play Now").is_none());
+
+    let stopped = launch(LaunchStage::Stopped {
+        reason: "unsupported",
+    });
+    let mut stopped_ui = CouchUi::new();
+    let mut s1 = stopped_ui.run_home(size, 1.0, &stopped);
+    s1.full_output.textures_delta.clear();
+    let mut s_frame = stopped_ui.run_home(size, 1.0, &stopped);
+    s_frame.full_output.textures_delta.clear();
+    for text in ["Back", "Try Again", "Compatibility Fallback"] {
+        let (unclipped, clip) = find_unclipped_text_rect(&s_frame, text)
+            .unwrap_or_else(|| panic!("missing {text:?}"));
+        assert!(
+            unclipped.left() >= 0.0
+                && unclipped.right() <= 640.0
+                && unclipped.bottom() <= 480.0
+                && unclipped.left() >= clip.left() - 0.5
+                && unclipped.right() <= clip.right() + 0.5,
+            "{text:?} clipped on 640x480: unclipped={unclipped:?}, clip={clip:?}"
+        );
     }
 }
 
@@ -1775,8 +1851,9 @@ fn consumer_home_and_stats_keep_diagnostic_labels_out_of_view() {
             },
         );
         let texts = painted_text(&frame);
-        assert!(texts.contains(&"Native"));
+        assert!(texts.contains(&"Ready"));
         assert!(texts.iter().filter(|&&t| t == "Native Ready").count() == 0);
+        assert!(texts.iter().all(|&t| !t.contains("Instant Play")));
         ui.set_quick_drawer_open(true);
         ui.drawer.quick_opened_at = None;
         let stats = game_frame(
@@ -1823,10 +1900,7 @@ fn consumer_home_tooltips_explain_actions_without_developer_options() {
         games: &games,
         ..home()
     };
-    for (button, description) in [
-        ("Play Now", "Play now without waiting"),
-        ("Mod Profile...", "Preview your mods"),
-    ] {
+    for (button, description) in [("Mod Profile...", "Preview your mods")] {
         let mut ui = CouchUi::new();
         ui.context().all_styles_mut(|style| {
             style.interaction.tooltip_delay = 0.0;
@@ -2015,10 +2089,12 @@ fn drawer_surfaces_auto_scale_hd_coverage_and_latency_presets_honestly() {
 }
 
 #[test]
-fn shelf_hero_surfaces_launch_route_and_play_dynamic_shortcut_only_when_waiting() {
+fn shelf_hero_hides_play_dynamic_from_options_and_keeps_it_in_per_game_settings() {
+    use crate::couch::{GameSettingsModalState, SaveChipChoice};
+
     let mut ui = CouchUi::new();
 
-    // Cold build waiting route exposes explicit Play on Dynamic shortcut.
+    // Cold build waiting route does NOT expose a primary Play Now / Instant Play button in Options.
     let cold_games = [CouchGame {
         launch_route: LaunchRoute::BuildAndWait,
         ..GAMES[0]
@@ -2029,14 +2105,10 @@ fn shelf_hero_surfaces_launch_route_and_play_dynamic_shortcut_only_when_waiting(
         ..home()
     };
     let frame = open_home_menu(&mut ui, &cold_snap, "Options");
-    assert!(label(&frame, "Play Now").is_some());
-    click(&mut ui, &frame, "Play Now");
-    assert_eq!(
-        home_frame(&mut ui, &cold_snap).commands,
-        [CouchCommand::PlayDynamic { id: "a".into() }]
-    );
+    assert!(label(&frame, "Play Now").is_none());
+    assert!(label(&frame, "Instant Play").is_none());
 
-    // Cached native route launches directly with no Play on Dynamic shortcut.
+    // Cached native route shows Ready in the Launch Dock with no Play Now shortcut.
     let cached_games = [CouchGame {
         native: NativeStatus::Ready,
         launch_route: LaunchRoute::CachedNative,
@@ -2048,48 +2120,43 @@ fn shelf_hero_surfaces_launch_route_and_play_dynamic_shortcut_only_when_waiting(
         ..home()
     };
     let frame = open_home_menu(&mut ui, &cached_snap, "Options");
-    assert!(label(&frame, "Native").is_some());
+    assert!(label(&frame, "Ready").is_some());
     assert!(label(&frame, "Native Ready").is_none());
     assert!(label(&frame, "Play Now").is_none());
 
-    // Early-crash / dynamic fallback route surfaces reason honestly with no wait button.
-    let crash_games = [CouchGame {
-        native: NativeStatus::Ready,
-        launch_route: LaunchRoute::Dynamic {
-            reason: "Native build crashed early last time - next launch uses Dynamic, then tries Native again.",
-            background_note: None,
-        },
-        ..GAMES[0]
-    }];
-    let crash_snap = CouchHomeSnapshot {
-        games: &crash_games,
-        automatic_native: Some(true),
-        ..home()
-    };
-    let frame = open_home_menu(&mut ui, &crash_snap, "Options");
-    assert!(label(&frame, "Play Now").is_none());
-
-    // Failed build under automatic builds offers direct Play on Dynamic shortcut
-    // matching `--no-build-first`.
-    let failed_games = [CouchGame {
-        native: NativeStatus::Failed {
-            reason: "compiler error",
-        },
-        launch_route: LaunchRoute::FailedPrompt {
-            reason: "compiler error",
-        },
-        ..GAMES[0]
-    }];
+    // Failed build surfaces the failure reason honestly and offers Compatibility Fallback
+    // strictly inside Per-Game Settings -> Advanced / Compatibility Fallback.
     let failed_snap = CouchHomeSnapshot {
-        games: &failed_games,
+        game_settings: Some(GameSettingsModalState {
+            game_id: "a",
+            title: "Alpha Racer",
+            raw_title: Some("ALPHA_RACER"),
+            custom_title: None,
+            genre: Some("Racing"),
+            custom_genre: None,
+            rom_sha256: Some("01"),
+            save_chip: SaveChipChoice::Auto,
+            detected_save_chip: None,
+            save_file_summary: "No save files yet",
+            in_room: false,
+            cheats: None,
+            notice: None,
+            native: NativeStatus::Failed {
+                reason: "compiler error",
+            },
+            engine_unavailable_note: None,
+        }),
         automatic_native: Some(true),
         ..home()
     };
-    let frame = open_home_menu(&mut ui, &failed_snap, "Options");
-    assert!(label(&frame, "Play Now").is_some());
-    click(&mut ui, &frame, "Play Now");
+    let mut gs_ui = CouchUi::new();
+    let collapsed = home_frame_at(&mut gs_ui, &failed_snap, (1280, 1200));
+    click(&mut gs_ui, &collapsed, "Advanced / Compatibility Fallback");
+    let expanded = home_frame_at(&mut gs_ui, &failed_snap, (1280, 1200));
+    assert!(label(&expanded, "Native build failed: compiler error").is_some());
+    click(&mut gs_ui, &expanded, "Launch Compatibility Fallback Once");
     assert_eq!(
-        home_frame(&mut ui, &failed_snap).commands,
+        home_frame_at(&mut gs_ui, &failed_snap, (1280, 1200)).commands,
         [CouchCommand::PlayDynamic { id: "a".into() }]
     );
 
@@ -2549,12 +2616,9 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
     assert!(label(&frame, "2 copies").is_some());
     let frame = advanced_menu(&mut ui, &snap);
 
-    // Toggle Play while building preference in Settings tab.
-    click(&mut ui, &frame, "Play while building");
-    assert_eq!(
-        home_frame(&mut ui, &snap).commands,
-        [CouchCommand::SetPlayWhileBuilding(true)]
-    );
+    // Settings main section hides "Play while building" and "Instant Play" copy.
+    assert!(label(&frame, "Play while building").is_none());
+    assert!(label(&frame, "Instant Play").is_none());
 
     // Native Build Center renders cleanly inside Settings tab with Retry button.
     let bc_frame = home_frame(&mut ui, &snap);
@@ -3839,6 +3903,8 @@ fn home_game_settings_panel_renders_save_chip_show_files_and_offline_cheats_only
         in_room: false,
         cheats: Some(cheats),
         notice: None,
+        native: NativeStatus::Ready,
+        engine_unavailable_note: None,
     };
     let snap = CouchHomeSnapshot {
         game_settings: Some(modal),
@@ -4110,21 +4176,23 @@ fn home_engine_status_pills_cover_all_states_portable_preview_and_one_click_buil
         automatic_native: Some(true),
         ..home()
     };
-    // Focused game "a" shows Native in the bottom launch dock, with zero per-card badges.
+    // Focused game "a" shows Ready in the bottom launch dock, with zero per-card badges.
     let frame = home_frame(&mut ui, &snap);
-    assert!(label(&frame, "Native").is_some());
-    assert!(label(&frame, "Building Native (compiling, 42s)").is_none());
+    assert!(label(&frame, "Ready").is_some());
+    assert!(label(&frame, "Compiling...").is_none());
     assert!(label(&frame, "Build Native").is_none());
+    assert!(label(&frame, "Instant Play").is_none());
 
-    // Selecting "b" surfaces live Building Native status in the bottom launch dock.
+    // Selecting "b" surfaces live Compiling... status in the bottom launch dock.
     assert!(ui.select_game("b"));
     let frame_b = home_frame(&mut ui, &snap);
-    assert!(label(&frame_b, "Building Native (compiling, 42s)").is_some());
+    assert!(label(&frame_b, "Compiling...").is_some());
 
-    // Selecting "c" shows Instant Play in the dock and Build Native in Options.
+    // Selecting "c" shows Needs Setup in the dock and Build Native in Options.
     assert!(ui.select_game("c"));
     let frame_c = home_frame(&mut ui, &snap);
-    assert!(label(&frame_c, "Instant Play").is_some());
+    assert!(label(&frame_c, "Needs Setup").is_some());
+    assert!(label(&frame_c, "Instant Play").is_none());
     let opt_frame = open_home_menu(&mut ui, &snap, "Options");
     click(&mut ui, &opt_frame, "Build Native");
     assert_eq!(
@@ -4132,8 +4200,8 @@ fn home_engine_status_pills_cover_all_states_portable_preview_and_one_click_buil
         [CouchCommand::CompileNative { id: "c".into() }]
     );
 
-    // Portable preview build with no bundled native compiler shows honest 1-line note
-    // in Options and Settings and never offers a bogus Build Native button.
+    // Portable preview build with no bundled native compiler shows Needs Setup + honest 1-line note
+    // in Options and Settings and never offers a bogus Build Native button or Instant Play badge.
     let portable_games = [CouchGame {
         native: NativeStatus::Unavailable,
         native_elapsed: None,
@@ -4147,7 +4215,8 @@ fn home_engine_status_pills_cover_all_states_portable_preview_and_one_click_buil
     };
     let mut portable_ui = CouchUi::new();
     let frame = open_home_menu(&mut portable_ui, &portable, "Options");
-    assert!(label(&frame, "Instant Play").is_some());
+    assert!(label(&frame, "Needs Setup").is_some());
+    assert!(label(&frame, "Instant Play").is_none());
     assert!(label(&frame, PORTABLE_PREVIEW_ENGINE_NOTE).is_some());
     assert!(label(&frame, "Build Native").is_none());
 }
@@ -4172,7 +4241,7 @@ fn quick_drawer_engine_status_pills_cover_all_four_states_and_one_click_actions(
     assert!(label(&frame, "Build Native").is_none());
     assert!(label(&frame, "Restart in Native").is_none());
 
-    // 2. Building Native (<stage>, <elapsed>s) in background during Instant Play.
+    // 2. Compiling... in background during compatibility fallback.
     let building_snap = GameSnapshot {
         engine: EngineMode::InstantPlay,
         native: NativeStatus::Compiling,
@@ -4180,7 +4249,8 @@ fn quick_drawer_engine_status_pills_cover_all_four_states_and_one_click_actions(
         ..game()
     };
     let frame = game_frame(&mut ui, &building_snap);
-    assert!(label(&frame, "Building Native (compiling, 19s)").is_some());
+    assert!(label(&frame, "Compiling...").is_some());
+    assert!(label(&frame, "Instant Play").is_none());
     assert!(label(&frame, "Build Native").is_none());
     assert!(label(&frame, "Restart in Native").is_none());
 
@@ -4210,7 +4280,7 @@ fn quick_drawer_engine_status_pills_cover_all_four_states_and_one_click_actions(
     assert!(label(&frame, "Restart in Native").is_none());
     assert!(label(&frame, "Leave the match to restart in native.").is_some());
 
-    // 4a. Instant Play with native compiler available -> 1-click Build Native button.
+    // 4a. Compatibility fallback with native compiler available -> 1-click Build Native button.
     let instant_buildable = GameSnapshot {
         engine: EngineMode::InstantPlay,
         native: NativeStatus::InstantReady,
@@ -4218,7 +4288,8 @@ fn quick_drawer_engine_status_pills_cover_all_four_states_and_one_click_actions(
         ..game()
     };
     let frame = game_frame(&mut ui, &instant_buildable);
-    assert!(label(&frame, "Instant Play").is_some());
+    assert!(label(&frame, "Compatibility Fallback").is_some());
+    assert!(label(&frame, "Instant Play").is_none());
     assert!(label(&frame, "Build Native").is_some());
     click(&mut ui, &frame, "Build Native");
     assert_eq!(
@@ -4226,7 +4297,7 @@ fn quick_drawer_engine_status_pills_cover_all_four_states_and_one_click_actions(
         [CouchCommand::SetEngineMode(EngineMode::LocalNativeAot)]
     );
 
-    // 4b. Instant Play on portable preview build (no native compiler bundled).
+    // 4b. Portable preview build (no native compiler bundled) -> Needs Setup + honest note.
     let portable_snap = GameSnapshot {
         engine: EngineMode::InstantPlay,
         native: NativeStatus::Unavailable,
@@ -4235,7 +4306,8 @@ fn quick_drawer_engine_status_pills_cover_all_four_states_and_one_click_actions(
         ..game()
     };
     let frame = game_frame(&mut ui, &portable_snap);
-    assert!(label(&frame, "Instant Play").is_some());
+    assert!(label(&frame, "Needs Setup").is_some());
+    assert!(label(&frame, "Instant Play").is_none());
     assert!(label(&frame, PORTABLE_PREVIEW_ENGINE_NOTE).is_some());
     assert!(label(&frame, "Build Native").is_none());
     assert!(label(&frame, "Restart in Native").is_none());
@@ -4372,11 +4444,11 @@ fn b1_options_popover_fits_couch_tv_720p_and_exposes_native_controls() {
             },
         ),
         (
-            NativeStatus::Ready,
-            "Switch to Instant Play",
+            NativeStatus::Declined,
+            "Use Native",
             CouchCommand::ChooseEngine {
                 id: "a".to_owned(),
-                mode: EngineMode::InstantPlay,
+                mode: EngineMode::LocalNativeAot,
             },
         ),
         (
@@ -5097,7 +5169,7 @@ fn layer3_settings_view_emits_persisted_commands_and_fits_couch_tv_720p() {
         default_roms_dir: "/profile/roms",
         library_folders: &folders,
         app_version: "0.1.0",
-        engine_summary: "Instant Play + Native AOT",
+        engine_summary: "Native AOT",
     };
     let snap = CouchHomeSnapshot {
         home_settings: Some(hs),
@@ -6165,7 +6237,7 @@ fn fn64_1410_multi_scale_settings_unclipped_bounds_and_920pt_threshold() {
         default_roms_dir: "/profile/roms",
         library_folders: &folders,
         app_version: "0.1.0",
-        engine_summary: "Instant Play + Native AOT",
+        engine_summary: "Native AOT",
     };
     let snap = CouchHomeSnapshot {
         home_settings: Some(hs),
@@ -7278,4 +7350,244 @@ fn home_settings_volume_slider_locks_horizontal_arrows_across_repeated_presses()
             "focus must remain on Game Volume slider across idle frame after Keyboard ArrowRight"
         );
     }
+}
+
+#[test]
+fn build_first_native_aot_ui_hides_instant_play_and_fits_all_ui_scales_unclipped() {
+    use crate::couch::{
+        GameSettingsModalState, HomeSettingsUi, HomebrewCatalogState, HomebrewGameItem,
+        HomebrewInstallStatus, HomebrewShelfUi, SaveChipChoice, UiScaleMode,
+    };
+
+    let viewport = (1280u32, 720u32);
+    let run_scaled = |ui: &mut CouchUi, snap: &CouchHomeSnapshot<'_>| -> CouchFrame {
+        let mut f1 = ui.run_home(viewport, 1.0, snap);
+        f1.full_output.textures_delta.clear();
+        let mut f2 = ui.run_home(viewport, 1.0, snap);
+        f2.full_output.textures_delta.clear();
+        f2.commands.splice(0..0, f1.commands);
+        f2
+    };
+
+    for mode in UiScaleMode::ALL {
+        let scale = mode.factor();
+        let logical_w = viewport.0 as f32 / scale;
+        let logical_h = viewport.1 as f32 / scale;
+        let tag = format!("scale={mode:?} ({logical_w:.1}x{logical_h:.1})");
+
+        // 1. Launch Dock surfaces crisp Native AOT states across all four statuses with zero "Instant Play".
+        for (status, expected_label) in [
+            (NativeStatus::Ready, "Ready"),
+            (NativeStatus::Queued, "Preparing..."),
+            (NativeStatus::Compiling, "Compiling..."),
+            (NativeStatus::InstantReady, "Needs Setup"),
+            (NativeStatus::Unavailable, "Needs Setup"),
+        ] {
+            let games = [CouchGame {
+                native: status,
+                ..GAMES[0]
+            }];
+            let snap = CouchHomeSnapshot {
+                games: &games,
+                automatic_native: Some(true),
+                ..home()
+            };
+            let mut ui = CouchUi::new();
+            ui.set_ui_scale_mode(mode);
+            let frame = run_scaled(&mut ui, &snap);
+            let texts = painted_text(&frame);
+            assert!(
+                texts.contains(&expected_label),
+                "{tag} {status:?}: missing {expected_label:?} in {texts:?}"
+            );
+            assert!(
+                texts.iter().all(|t| !t.contains("Instant Play")),
+                "{tag} {status:?}: leaked Instant Play in {texts:?}"
+            );
+            let (unclipped, clip) = find_unclipped_text_rect(&frame, expected_label)
+                .unwrap_or_else(|| panic!("{tag} {status:?}: missing rect for {expected_label:?}"));
+            assert!(
+                unclipped.left() >= -0.5
+                    && unclipped.right() <= logical_w + 0.5
+                    && unclipped.top() >= -0.5
+                    && unclipped.bottom() <= logical_h + 0.5
+                    && unclipped.left() >= clip.left() - 0.5
+                    && unclipped.right() <= clip.right() + 0.5,
+                "{tag} {status:?}: dock status {expected_label:?} clipped: unclipped={unclipped:?}, clip={clip:?}"
+            );
+        }
+
+        // 2. Settings main section never exposes "Play while building" or "Instant Play".
+        let hs = HomeSettingsUi {
+            app_version: "0.1.0",
+            engine_summary: "Native AOT",
+            ..HomeSettingsUi::default()
+        };
+        let settings_snap = CouchHomeSnapshot {
+            home_settings: Some(hs),
+            automatic_native: Some(true),
+            play_while_building: Some(false),
+            ..home()
+        };
+        let mut settings_ui = CouchUi::new();
+        settings_ui.set_ui_scale_mode(mode);
+        settings_ui.select_home_tab(HomeTab::Settings);
+        let settings_frame = run_scaled(&mut settings_ui, &settings_snap);
+        let settings_texts = painted_text(&settings_frame);
+        assert!(
+            settings_texts.iter().all(|t| !t.contains("Instant Play") && !t.contains("Play while building")),
+            "{tag}: Settings leaked Instant Play / Play while building: {settings_texts:?}"
+        );
+
+        // 3. Free Games shelf cards never expose "Instant Play".
+        let hb_items = [HomebrewGameItem {
+            id: "demo-game",
+            title: "Demo Kart",
+            author: "Community",
+            genre: "Racing",
+            license: "MIT",
+            summary: Some("Open-source test racer."),
+            size_bytes: 1_048_576,
+            format: "z64",
+            status: HomebrewInstallStatus::Available,
+            cover: None,
+        }];
+        let hb_snap = CouchHomeSnapshot {
+            homebrew: Some(HomebrewShelfUi {
+                open: true,
+                catalog: HomebrewCatalogState::Ready,
+                entries: &hb_items,
+                busy_id: None,
+                notice: None,
+            }),
+            ..home()
+        };
+        let mut hb_ui = CouchUi::new();
+        hb_ui.set_ui_scale_mode(mode);
+        let hb_frame = run_scaled(&mut hb_ui, &hb_snap);
+        let hb_texts = painted_text(&hb_frame);
+        assert!(
+            hb_texts.iter().all(|t| !t.contains("Instant Play")),
+            "{tag}: Free Games leaked Instant Play: {hb_texts:?}"
+        );
+
+        // 4. Build-First waiting card (Building + Stopped) fits unclipped at every scale with no overlap.
+        for (stage, expected_buttons) in [
+            (
+                LaunchStage::Building {
+                    step: NativeStatus::Compiling,
+                    elapsed: std::time::Duration::from_secs(9),
+                },
+                vec!["Cancel"],
+            ),
+            (
+                LaunchStage::Stopped {
+                    reason: "unsupported instruction",
+                },
+                vec!["Back", "Try Again", "Compatibility Fallback"],
+            ),
+        ] {
+            let launch_snap = launch(stage);
+            let mut launch_ui = CouchUi::new();
+            launch_ui.set_ui_scale_mode(mode);
+            let frame = run_scaled(&mut launch_ui, &launch_snap);
+            assert_unclipped_horizontal_bounds(&frame, logical_w, &format!("{tag} launch"));
+            let mut rects = Vec::new();
+            for btn in expected_buttons {
+                let (unclipped, clip) = find_unclipped_text_rect(&frame, btn)
+                    .unwrap_or_else(|| panic!("{tag}: missing launch button {btn:?}"));
+                assert!(
+                    unclipped.left() >= -0.5
+                        && unclipped.right() <= logical_w + 0.5
+                        && unclipped.top() >= -0.5
+                        && unclipped.bottom() <= logical_h + 0.5
+                        && unclipped.left() >= clip.left() - 0.5
+                        && unclipped.right() <= clip.right() + 0.5,
+                    "{tag}: launch button {btn:?} clipped: unclipped={unclipped:?}, clip={clip:?}"
+                );
+                for (prev_name, prev_rect) in &rects {
+                    assert!(
+                        !unclipped.intersects(*prev_rect),
+                        "{tag}: launch buttons {prev_name:?} and {btn:?} overlap: {prev_rect:?} vs {unclipped:?}"
+                    );
+                }
+                rects.push((btn, unclipped));
+            }
+        }
+
+        // 5. Per-Game Settings tucked-away Advanced / Compatibility Fallback stays unclipped across all scales.
+        let gs_snap = CouchHomeSnapshot {
+            game_settings: Some(GameSettingsModalState {
+                game_id: "a",
+                title: "Alpha Racer",
+                raw_title: Some("ALPHA_RACER"),
+                custom_title: None,
+                genre: Some("Racing"),
+                custom_genre: None,
+                rom_sha256: Some("01"),
+                save_chip: SaveChipChoice::Auto,
+                detected_save_chip: Some("EEPROM 4K"),
+                save_file_summary: "No save files yet",
+                in_room: false,
+                cheats: None,
+                notice: None,
+                native: NativeStatus::Ready,
+                engine_unavailable_note: None,
+            }),
+            ..home()
+        };
+        let mut gs_ui = CouchUi::new();
+        gs_ui.context().global_style_mut(|s| {
+            s.animation_time = 0.0;
+            s.scroll_animation = egui::style::ScrollAnimation::none();
+        });
+        gs_ui.set_ui_scale_mode(mode);
+        // Use tall logical viewport for expansion check so ScrollArea doesn't hide bottom rows,
+        // while keeping exact scaled width matching Compact 1x / Couch 1.25x / TV 1.5x.
+        let tall_vp = (viewport.0, (1400.0 * scale).round() as u32);
+        let mut c1 = gs_ui.run_home(tall_vp, 1.0, &gs_snap);
+        c1.full_output.textures_delta.clear();
+        let mut collapsed = gs_ui.run_home(tall_vp, 1.0, &gs_snap);
+        collapsed.full_output.textures_delta.clear();
+        assert_unclipped_horizontal_bounds(&collapsed, logical_w, &format!("{tag} per-game collapsed"));
+        click(&mut gs_ui, &collapsed, "Advanced / Compatibility Fallback");
+        let mut e1 = gs_ui.run_home(tall_vp, 1.0, &gs_snap);
+        e1.full_output.textures_delta.clear();
+        let mut expanded = gs_ui.run_home(tall_vp, 1.0, &gs_snap);
+        expanded.full_output.textures_delta.clear();
+        assert_unclipped_horizontal_bounds(&expanded, logical_w, &format!("{tag} per-game expanded"));
+        let (toggle_rect, toggle_clip) =
+            find_unclipped_text_rect(&expanded, "Use Compatibility Fallback")
+                .unwrap_or_else(|| panic!("{tag}: missing Use Compatibility Fallback after expand"));
+        assert!(
+            toggle_rect.left() >= toggle_clip.left() - 0.5
+                && toggle_rect.right() <= toggle_clip.right() + 0.5
+                && toggle_rect.right() <= logical_w + 0.5,
+            "{tag}: Use Compatibility Fallback clipped: unclipped={toggle_rect:?}, clip={toggle_clip:?}"
+        );
+    }
+
+    // 6. In-game Quick Drawer tucks Switch to Compatibility Fallback behind Advanced disclosure.
+    let mut drawer_ui = CouchUi::new();
+    drawer_ui.context().global_style_mut(|s| s.animation_time = 0.0);
+    drawer_ui.open_display_subview();
+    drawer_ui.drawer.quick_opened_at = None;
+    let native_game = GameSnapshot {
+        engine: EngineMode::LocalNativeAot,
+        native: NativeStatus::Ready,
+        ..game()
+    };
+    let base = game_frame_at(&mut drawer_ui, &native_game, (1600, 2400));
+    click(&mut drawer_ui, &base, "More Display, Textures & Engine");
+    let more = game_frame_at(&mut drawer_ui, &native_game, (1600, 2400));
+    assert!(label(&more, "Native AOT active").is_some());
+    assert!(label(&more, "Instant Play").is_none());
+    assert!(label(&more, "Switch to Compatibility Fallback").is_none());
+    click(&mut drawer_ui, &more, "Advanced / Compatibility Fallback");
+    let expanded = game_frame_at(&mut drawer_ui, &native_game, (1600, 2400));
+    click(&mut drawer_ui, &expanded, "Switch to Compatibility Fallback");
+    assert_eq!(
+        game_frame_at(&mut drawer_ui, &native_game, (1600, 2400)).commands,
+        [CouchCommand::SetEngineMode(EngineMode::InstantPlay)]
+    );
 }

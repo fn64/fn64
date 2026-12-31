@@ -745,6 +745,17 @@ mod tests {
         let file:FileConfig=toml::from_str("[audio]\nvolume = 0.2\nmuted = false\n[video]\nframe-rate = '30hz'\ninstant-replay = true").unwrap();
         let knobs = Knobs::resolve(Cli::parse_from(args), Some(file), |_| None);
         assert!(knobs.quick_launch_allowed() && knobs.fullscreen && knobs.no_build_first);
+
+        // Plain `fn64 play <ROM>` defaults to Build-First Native AOT (no implicit `--no-build-first`).
+        let default_play = play_args(
+            ["fn64", "play", "input.v64"]
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        );
+        let default_knobs = Knobs::resolve(Cli::parse_from(default_play), None, |_| None);
+        assert!(!default_knobs.no_build_first);
+        assert!(!default_knobs.effective_play_while_building());
         let audio = knobs.session_audio_overrides(None);
         assert_eq!(audio.volume, Some(0.41));
         assert_eq!(audio.muted, Some(true));

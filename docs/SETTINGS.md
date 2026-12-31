@@ -12,17 +12,20 @@ after a [source install](../README.md#install-from-source) if `~/.local/bin` is 
 ```sh
 fn64                              # open the library
 fn64 --rom game.z64               # also accepts .n64, .v64 and single-game ZIPs
-fn64 --rom game.z64 --no-native   # use Instant Play once
+fn64 --rom game.z64 --no-native   # use compatibility fallback once
 fn64 --demo                       # try the window without a ROM
 fn64 --help                       # list flags for this build
 ```
 
-With the native engine installed, fn64 defaults to **play while building**
-(`play-while-building = true` under `[native]` in `fn64.toml`), starting
-immediately on Instant Play while compiling the native build in the background
-for a future launch. Turn off **Settings -> Advanced -> Play while building**
-or pass `--build-first` to wait for the build before starting. Use
-`--no-build-first` to force an immediate launch. A ready build takes effect at
+With the native engine installed, fn64 defaults to **build-first Native AOT**
+(`play-while-building = false` under `[native]` in `fn64.toml`): when a game
+does not have a cached native build yet, fn64 compiles and runs a short trial
+with live progress UI before launching straight into Native AOT. Newly imported
+ROMs and downloaded Free Games are also pre-warmed in the background when
+automatic native builds are enabled. Pass `--no-build-first` or set
+`play-while-building = true` under `[native]` in `fn64.toml` to launch on the
+dynamic fallback while compiling, or open **Per-Game Settings -> Advanced /
+Compatibility Fallback** for a single game. A ready build takes effect at
 launch. Switching engines during play requires a restart.
 
 To join an [online room](NETPLAY.md#entering-a-room), paste the complete invite
@@ -190,7 +193,7 @@ upscaling (45° and 2:1 directional AA with sharp 90° corners and exact tile-ed
 clamping) strictly to 2D texture-rectangle HUD, fonts, and sprites while leaving
 3D perspective geometry untouched, **Smooth** blends neighboring pixels, and
 **Off** keeps the console's square pixels. **MSAA** controls 4x hardware multisampling for 2x and 4x 3D geometry
-(**4x** by default on native builds, or **Off** for single-sample; Instant Play
+(**4x** by default on native builds, or **Off** for single-sample; compatibility
 dynamic fallback conservatively caps auto scale to 2x with MSAA Off unless
 explicitly overridden).
 **Anti-aliasing** defaults to **Off** so hardware MSAA is never stacked with

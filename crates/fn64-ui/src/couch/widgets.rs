@@ -310,8 +310,8 @@ pub(super) const BUILD_NATIVE: &str = "Build Native";
 pub(super) const RESTART_IN_NATIVE: &str = "Restart in Native";
 pub(super) const STOP_NATIVE: &str = "Stop Building";
 
-/// Crisp, scannable engine status pill (`Native`, `Building Native (<stage>, <elapsed>s)`,
-/// `Native Ready (Restart)`, or `Instant Play`).
+/// Crisp, scannable Native AOT status pill (`Ready`, `Preparing...`,
+/// `Compiling...`, `Needs Setup`, or `Native Ready (Restart)`).
 #[allow(dead_code)]
 pub(super) fn engine_status_pill(
     ui: &mut Ui,

@@ -36,11 +36,12 @@ use super::theme::{
 use super::theme::SURFACE_ELEVATED;
 use super::widgets::{
     automatic_native_switch, card_frame, child_at, compact_action_button, destructive_button,
-    form_compact_button, form_compact_button_enabled, form_disclosure, form_multiline_input,
-    form_primary_button, form_secondary_button, form_segmented, form_select_row, form_slider_row,
-    form_toggle_row, hline, native_status, paint_focus_ring, port_badge, port_status, status_dot,
-    FormSegmentedOptions, FormSliderOptions, FormTextInputOptions, FormToggleOptions, BUILD_NATIVE,
-    COMPILE_NATIVE, RESTART_IN_NATIVE,
+    form_compact_button, form_compact_button_enabled, form_disclosure, form_menu_row,
+    form_multiline_input, form_primary_button, form_secondary_button, form_segmented,
+    form_select_row, form_slider_row, form_toggle_row, hline, native_status, paint_focus_ring,
+    port_badge, port_status, status_dot, FormMenuRowOptions, FormSegmentedOptions,
+    FormSliderOptions, FormTextInputOptions, FormToggleOptions, BUILD_NATIVE, COMPILE_NATIVE,
+    RESTART_IN_NATIVE,
 };
 #[cfg(test)]
 use super::widgets::secondary_button;
@@ -71,6 +72,8 @@ pub(super) struct DrawerState {
     pub cheat_input: String,
     pub save_cards: SaveCardsState,
     pub volume_slider: Option<egui::Id>,
+    /// Whether the tucked-away Advanced / Compatibility Fallback section is expanded.
+    pub advanced_engine_open: bool,
 }
 
 impl DrawerState {
@@ -79,6 +82,7 @@ impl DrawerState {
         self.quick_opened_at = Some(Instant::now());
         self.focus_resume_next_frame = true;
         self.confirm_leave_match = false;
+        self.advanced_engine_open = false;
     }
 
     pub(super) fn open_subview(&mut self, subview: QuickSubview) {
@@ -86,12 +90,14 @@ impl DrawerState {
         self.quick_opened_at = Some(Instant::now());
         self.focus_resume_next_frame = subview == QuickSubview::Root;
         self.confirm_leave_match = false;
+        self.advanced_engine_open = false;
     }
 
     pub(super) fn return_to_quick_root(&mut self) {
         self.quick_subview = QuickSubview::Root;
         self.focus_resume_next_frame = true;
         self.confirm_leave_match = false;
+        self.advanced_engine_open = false;
     }
 
     pub(super) fn quick_wants_textures(&self) -> bool {
@@ -487,7 +493,15 @@ fn draw_subview(
         }
         QuickSubview::Display => {
             let mut zone = FocusZone::new(FocusZoneId::ENHANCEMENTS);
-            draw_display_subview(ui, snapshot, compact, &mut zone, commands, outcome);
+            draw_display_subview(
+                ui,
+                snapshot,
+                compact,
+                &mut state.advanced_engine_open,
+                &mut zone,
+                commands,
+                outcome,
+            );
             focus.register_zone(zone);
         }
         QuickSubview::Audio => {
@@ -1222,6 +1236,7 @@ fn draw_display_subview(
     ui: &mut Ui,
     snapshot: &GameSnapshot<'_>,
     compact: bool,
+    advanced_engine_open: &mut bool,
     zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
     outcome: &mut QuickDrawerOutcome,
@@ -1420,7 +1435,13 @@ fn draw_display_subview(
             ui.add_space(6.0);
             draw_textures_section(ui, snapshot, z.as_deref_mut(), commands);
             ui.add_space(6.0);
-            draw_export_tab(ui, snapshot, z.as_deref_mut(), commands);
+            draw_export_tab(
+                ui,
+                snapshot,
+                advanced_engine_open,
+                z.as_deref_mut(),
+                commands,
+            );
             if crate::overlay::diagnostic_action(ui, snapshot.diagnostics) {
                 commands.push(CouchCommand::ExportDiagnosticZip);
             }
@@ -2919,30 +2940,22 @@ pub(super) fn draw_offline_cheats_section(
 fn draw_export_tab(
     ui: &mut Ui,
     snapshot: &GameSnapshot<'_>,
+    advanced_engine_open: &mut bool,
     mut zone: Option<&mut FocusZone>,
     commands: &mut Vec<CouchCommand>,
 ) {
-    section(ui, "ENGINE MODE");
+    section(ui, "NATIVE ENGINE");
     let match_first = snapshot.in_match && snapshot.native.is_ready();
-    if let Some(value) = form_segmented(
-        ui,
-        "drawer-engine-mode",
-        snapshot.engine,
-        &[
-            (EngineMode::InstantPlay, EngineMode::InstantPlay.label()),
-            (
-                EngineMode::LocalNativeAot,
-                EngineMode::LocalNativeAot.label(),
-            ),
-        ],
-        FormSegmentedOptions::full_width()
-            .with_height(30.0)
-            .with_enabled(!match_first),
-        zone.as_deref_mut(),
-    ) {
-        commands.push(CouchCommand::SetEngineMode(value));
-    }
-    if snapshot.engine == EngineMode::InstantPlay {
+    if snapshot.engine == EngineMode::LocalNativeAot {
+        ui.horizontal(|ui| {
+            status_dot(ui, READY);
+            ui.label(
+                RichText::new("Native AOT active")
+                    .font(ui_medium(12.5))
+                    .color(TEXT),
+            );
+        });
+    } else {
         native_status(ui, snapshot.native, true);
         if snapshot.native.in_progress() {
             ui.label(
@@ -2970,6 +2983,41 @@ fn draw_export_tab(
         }
     }
     automatic_native_switch(ui, snapshot.automatic_native, commands);
+    if snapshot.engine == EngineMode::LocalNativeAot {
+        ui.add_space(6.0);
+        let row = form_menu_row(
+            ui,
+            "drawer-advanced-compatibility-fallback",
+            "Advanced / Compatibility Fallback",
+            FormMenuRowOptions::default().with_chevron(true),
+            zone.as_deref_mut(),
+        );
+        if row.activated {
+            *advanced_engine_open = !*advanced_engine_open;
+        }
+        if *advanced_engine_open {
+            ui.label(
+                RichText::new("Only needed if this game has an issue on Native AOT.")
+                    .font(ui_regular(11.5))
+                    .color(TEXT_MUTED),
+            );
+            if match_first {
+                ui.label(
+                    RichText::new("Leave the match to switch engines.")
+                        .font(ui_regular(11.5))
+                        .color(TEXT_MUTED),
+                );
+            } else {
+                let fallback_btn = form_secondary_button(ui, "Switch to Compatibility Fallback");
+                if let Some(z) = zone.as_deref_mut() {
+                    z.register_with_rect(fallback_btn.id, fallback_btn.rect);
+                }
+                if fallback_btn.clicked() {
+                    commands.push(CouchCommand::SetEngineMode(EngineMode::InstantPlay));
+                }
+            }
+        }
+    }
     ui.add_space(10.0);
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());

@@ -3271,7 +3271,7 @@ mod tests {
             default_roms_dir: "~/.local/share/fn64/roms",
             library_folders: &folders,
             app_version: env!("CARGO_PKG_VERSION"),
-            engine_summary: "Instant Play + Native AOT",
+            engine_summary: "Native AOT",
         };
 
         let render_home_shot = |file_name: &str,
@@ -3969,7 +3969,7 @@ mod tests {
             default_roms_dir: "/profile/roms",
             library_folders: &folders,
             app_version: env!("CARGO_PKG_VERSION"),
-            engine_summary: "Instant Play + Native AOT",
+            engine_summary: "Native AOT",
         };
 
         let render_home = |file_name: &str,
@@ -4680,6 +4680,8 @@ mod tests {
                         cheats_path: None,
                     }),
                     notice: None,
+                    native: fn64_ui::couch::NativeStatus::Ready,
+                    engine_unavailable_note: None,
                 }),
                 ..home_snap.clone()
             };

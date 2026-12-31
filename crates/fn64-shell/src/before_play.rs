@@ -171,12 +171,12 @@ pub fn plan_launch_with_policy(
     }
     match phase {
         Some(Phase::Ready) if crashed_early => LaunchPlan::Dynamic {
-            reason: "Native build crashed early last time - next launch uses Instant Play, then tries Native again.".to_owned(),
+            reason: "Native build crashed early last time - next launch uses compatibility fallback, then tries Native again.".to_owned(),
             background_note: None,
         },
         Some(Phase::Ready) => LaunchPlan::CachedNative,
         Some(Phase::Declined) => LaunchPlan::Dynamic {
-            reason: "Instant Play chosen for this game (cached native build kept ready).".to_owned(),
+            reason: "Compatibility fallback enabled for this game (cached native build kept ready).".to_owned(),
             background_note: Some("Use \"Use Native\" to launch natively next time.".to_owned()),
         },
         Some(Phase::Failed(reason)) => {
@@ -186,7 +186,7 @@ pub fn plan_launch_with_policy(
                 }
             } else {
                 LaunchPlan::Dynamic {
-                    reason: format!("Native build failed ({reason}) - starts immediately with Instant Play."),
+                    reason: format!("Native build failed ({reason}) - starts with compatibility fallback."),
                     background_note: engine_unavailable
                         .is_none()
                         .then(|| "Use Build Center or Compile Native to retry.".to_owned()),
@@ -195,7 +195,7 @@ pub fn plan_launch_with_policy(
         }
         _ if engine_unavailable.is_some() => LaunchPlan::Dynamic {
             reason: format!(
-                "Native engine unavailable ({}) - starts with Instant Play.",
+                "Native engine unavailable ({}) - starts with compatibility fallback.",
                 engine_unavailable.unwrap_or_default()
             ),
             background_note: None,
@@ -205,7 +205,7 @@ pub fn plan_launch_with_policy(
                 LaunchPlan::BuildingAndWait
             } else if play_while_building && automatic == Some(true) {
                 LaunchPlan::Dynamic {
-                    reason: "Play-now active: time to input is immediate with Instant Play while native compiles."
+                    reason: "Play-now active: time to input is immediate on compatibility fallback while native compiles."
                         .to_owned(),
                     background_note: Some(
                         "Native readiness applies after a restart once compiled and tested (never switched mid-session)."
@@ -214,7 +214,7 @@ pub fn plan_launch_with_policy(
                 }
             } else {
                 LaunchPlan::Dynamic {
-                    reason: "Native build in progress - starts with Instant Play now.".to_owned(),
+                    reason: "Native build in progress - starts with compatibility fallback now.".to_owned(),
                     background_note: Some(
                         "Applies after a restart once compiled and tested (never switched mid-session)."
                             .to_owned(),
@@ -227,7 +227,7 @@ pub fn plan_launch_with_policy(
                 LaunchPlan::TrialAndWait
             } else if play_while_building && automatic == Some(true) {
                 LaunchPlan::Dynamic {
-                    reason: "Play-now active: time to input is immediate with Instant Play; trial waits until play ends."
+                    reason: "Play-now active: time to input is immediate on compatibility fallback; trial waits until play ends."
                         .to_owned(),
                     background_note: Some(
                         "Native readiness applies after a restart once the trial passes.".to_owned(),
@@ -235,7 +235,7 @@ pub fn plan_launch_with_policy(
                 }
             } else {
                 LaunchPlan::Dynamic {
-                    reason: "Native build awaits testing - starts with Instant Play now.".to_owned(),
+                    reason: "Native build awaits testing - starts with compatibility fallback now.".to_owned(),
                     background_note: Some(
                         "Tests run when no game is playing; applies after a restart.".to_owned(),
                     ),
@@ -247,7 +247,7 @@ pub fn plan_launch_with_policy(
                 LaunchPlan::BuildAndWait
             } else if play_while_building && automatic == Some(true) {
                 LaunchPlan::Dynamic {
-                    reason: "Play-now active: time to input is immediate with Instant Play while native builds beside play."
+                    reason: "Play-now active: time to input is immediate on compatibility fallback while native builds beside play."
                         .to_owned(),
                     background_note: Some(
                         "Native readiness applies after a restart once compiled and tested (never switched mid-session)."
@@ -256,7 +256,7 @@ pub fn plan_launch_with_policy(
                 }
             } else {
                 LaunchPlan::Dynamic {
-                    reason: "Automatic native builds are off - starts immediately with Instant Play."
+                    reason: "Automatic native builds are off - starts with compatibility fallback."
                         .to_owned(),
                     background_note: Some(
                         "Use Compile Native to build for a future restart.".to_owned(),
@@ -398,24 +398,20 @@ mod tests {
 
     #[test]
     fn an_attended_start_builds_first_and_never_turns_dynamic_unnoticed() {
-        // Default play-while-building is true, so a cold launch starts on Instant Play immediately.
+        // Default play-while-building is false: a cold attended launch builds Native AOT first.
         let default = knobs(&[], "");
         assert_eq!(
             next(&default, &NotNative::NoBuild, Ok(())),
-            Next::Dynamic(None)
-        );
-        // Explicit --build-first (or play-while-building = false) waits for the build first.
-        let build_first = knobs(&["--build-first"], "");
-        assert_eq!(
-            next(&build_first, &NotNative::NoBuild, Ok(())),
             Next::BuildFirst
         );
         assert_eq!(
-            next(
-                &knobs(&["--players-game", "--build-first"], ""),
-                &NotNative::NoBuild,
-                Ok(())
-            ),
+            next(&knobs(&["--players-game"], ""), &NotNative::NoBuild, Ok(())),
+            Next::BuildFirst
+        );
+        // Explicit --build-first also waits for the build first.
+        let build_first = knobs(&["--build-first"], "");
+        assert_eq!(
+            next(&build_first, &NotNative::NoBuild, Ok(())),
             Next::BuildFirst
         );
         for (why, engine, said) in [
@@ -423,7 +419,7 @@ mod tests {
             (NotNative::CrashedEarly, Ok(()), "crashed early"),
             (NotNative::Unknown("denied".to_owned()), Ok(()), "denied"),
         ] {
-            let Next::Dynamic(Some(note)) = next(&build_first, &why, engine) else {
+            let Next::Dynamic(Some(note)) = next(&default, &why, engine) else {
                 panic!("{why:?} is not said");
             };
             assert!(note.contains(said), "{note}");
@@ -472,7 +468,7 @@ mod tests {
     fn only_a_player_who_did_not_wait_gets_a_build_beside_the_game() {
         let now = "--no-build-first";
         assert!(builds_beside(&knobs(&[now], "")));
-        assert!(builds_beside(&knobs(&[], "")));
+        assert!(!builds_beside(&knobs(&[], "")));
         assert!(!builds_beside(&knobs(&["--build-first"], "")));
         assert!(!builds_beside(&knobs(&[now, "--perf-report=/x"], "")));
         assert!(!builds_beside(&knobs(
@@ -484,15 +480,7 @@ mod tests {
         assert!(!builds_beside(&knobs(&[now, "--memory-rules", "r.gs"], "")));
         assert_eq!(
             next(
-                &knobs(&["--build-first", "--patch", "mod.bps"], ""),
-                &NotNative::NoBuild,
-                Ok(())
-            ),
-            Next::BuildFirst
-        );
-        assert_eq!(
-            next(
-                &knobs(&["--build-first", "--mod-profile", "p.toml"], ""),
+                &knobs(&["--patch", "mod.bps"], ""),
                 &NotNative::NoBuild,
                 Ok(())
             ),
@@ -501,6 +489,14 @@ mod tests {
         assert_eq!(
             next(
                 &knobs(&["--mod-profile", "p.toml"], ""),
+                &NotNative::NoBuild,
+                Ok(())
+            ),
+            Next::BuildFirst
+        );
+        assert_eq!(
+            next(
+                &knobs(&[now, "--mod-profile", "p.toml"], ""),
                 &NotNative::NoBuild,
                 Ok(())
             ),

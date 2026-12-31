@@ -65,11 +65,11 @@ impl LaunchRoute<'_> {
     pub const fn label(self) -> Option<&'static str> {
         match self {
             Self::Unknown => None,
-            Self::CachedNative => Some("Ready to Play"),
-            Self::BuildAndWait | Self::BuildingAndWait => Some("Preparing to Play"),
-            Self::TrialAndWait => Some("Checking Game"),
-            Self::FailedPrompt { .. } => Some("Try Again or Play Now"),
-            Self::Dynamic { .. } => Some("Ready to Play"),
+            Self::CachedNative => Some("Ready"),
+            Self::BuildAndWait | Self::BuildingAndWait => Some("Preparing..."),
+            Self::TrialAndWait => Some("Preparing..."),
+            Self::FailedPrompt { .. } => Some("Try Again or Compatibility Fallback"),
+            Self::Dynamic { .. } => Some("Compatibility Fallback"),
             Self::InRoom => Some("In Online Room"),
         }
     }
@@ -78,7 +78,7 @@ impl LaunchRoute<'_> {
         match self {
             Self::Unknown | Self::CachedNative => None,
             Self::BuildAndWait | Self::BuildingAndWait | Self::TrialAndWait => Some(
-                "Quick Launch waits for optimization. Choose Play Now in game actions to skip the wait.",
+                "Compiles Native AOT once for smooth gameplay before starting.",
             ),
             Self::FailedPrompt { reason } => Some(reason),
             Self::Dynamic { reason, .. } => Some(reason),
@@ -91,7 +91,7 @@ impl LaunchRoute<'_> {
     pub const fn background_note(&self) -> Option<&str> {
         match self {
             Self::FailedPrompt { .. } => {
-                Some("Quick Launch lets you retry or play now.")
+                Some("Try again or use Compatibility Fallback in Per-Game Settings.")
             }
             Self::Dynamic {
                 background_note, ..
@@ -280,7 +280,7 @@ pub enum NativeStatus<'a> {
 /// Plain-English explanation shown when a portable preview build ships without
 /// a bundled native AOT compiler.
 pub const PORTABLE_PREVIEW_ENGINE_NOTE: &str =
-    "Instant Play only in this portable preview build (no native compiler bundled)";
+    "Compatibility fallback only in this portable preview build (no native compiler bundled)";
 
 /// Visual semantic tone for [`EngineStatusPill`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,7 +301,7 @@ pub struct EngineStatusPill {
 }
 
 impl EngineStatusPill {
-    /// Classify a shelf game's engine status for Home cards and the launch strip.
+    /// Classify a shelf game's Native AOT status for Home cards and the launch strip.
     pub fn for_home(
         status: NativeStatus<'_>,
         elapsed: Option<Duration>,
@@ -309,42 +309,58 @@ impl EngineStatusPill {
     ) -> Self {
         match status {
             NativeStatus::Ready => Self {
-                label: "Native".to_owned(),
+                label: "Ready".to_owned(),
                 tone: EnginePillTone::Native,
                 detail: None,
             },
+            NativeStatus::Compiling => {
+                let detail = match elapsed {
+                    Some(d) => format!("Compiling Native AOT ({}s)", d.as_secs()),
+                    None => "Compiling Native AOT".to_owned(),
+                };
+                Self {
+                    label: "Compiling...".to_owned(),
+                    tone: EnginePillTone::Building,
+                    detail: Some(detail),
+                }
+            }
             NativeStatus::Queued
             | NativeStatus::Discovering
-            | NativeStatus::Compiling
             | NativeStatus::TrialQueued
             | NativeStatus::Trying => {
-                let stage = status.stage_name().unwrap_or("building");
-                let secs = elapsed.unwrap_or_default().as_secs();
+                let stage = status.stage_name().unwrap_or("preparing");
+                let detail = match elapsed {
+                    Some(d) => format!("Preparing Native AOT ({stage}, {}s)", d.as_secs()),
+                    None => format!("Preparing Native AOT ({stage})"),
+                };
                 Self {
-                    label: format!("Building Native ({stage}, {secs}s)"),
+                    label: "Preparing...".to_owned(),
                     tone: EnginePillTone::Building,
-                    detail: None,
+                    detail: Some(detail),
                 }
             }
             NativeStatus::Declined => Self {
-                label: "Instant Play".to_owned(),
+                label: "Compatibility Fallback".to_owned(),
                 tone: EnginePillTone::InstantPlay,
-                detail: Some("Cached native build ready on next launch if enabled.".to_owned()),
+                detail: Some(
+                    "Compatibility fallback enabled in Per-Game Settings (cached native build ready)."
+                        .to_owned(),
+                ),
             },
             NativeStatus::Failed { reason } => Self {
-                label: "Instant Play".to_owned(),
+                label: "Compatibility Fallback".to_owned(),
                 tone: EnginePillTone::Failed,
                 detail: Some(format!("Native build failed: {reason}")),
             },
             NativeStatus::Unavailable => Self {
-                label: "Instant Play".to_owned(),
+                label: "Needs Setup".to_owned(),
                 tone: EnginePillTone::InstantPlay,
                 detail: unavailable_note.map(str::to_owned),
             },
             NativeStatus::InstantReady | NativeStatus::Untried => Self {
-                label: "Instant Play".to_owned(),
+                label: "Needs Setup".to_owned(),
                 tone: EnginePillTone::InstantPlay,
-                detail: None,
+                detail: Some("Native AOT builds automatically on first launch.".to_owned()),
             },
         }
     }
@@ -364,13 +380,33 @@ impl EngineStatusPill {
                 detail: None,
             };
         }
-        if status.in_progress() {
-            let stage = status.stage_name().unwrap_or("building");
-            let secs = elapsed.unwrap_or_default().as_secs();
+        if status == NativeStatus::Compiling {
+            let detail = match elapsed {
+                Some(d) => format!(
+                    "Compiling Native AOT ({}s). Applies after a restart once testing passes.",
+                    d.as_secs()
+                ),
+                None => "Applies after a restart once testing passes.".to_owned(),
+            };
             return Self {
-                label: format!("Building Native ({stage}, {secs}s)"),
+                label: "Compiling...".to_owned(),
                 tone: EnginePillTone::Building,
-                detail: Some("Applies after a restart once testing passes.".to_owned()),
+                detail: Some(detail),
+            };
+        }
+        if status.in_progress() {
+            let stage = status.stage_name().unwrap_or("preparing");
+            let detail = match elapsed {
+                Some(d) => format!(
+                    "Preparing Native AOT ({stage}, {}s). Applies after a restart once testing passes.",
+                    d.as_secs()
+                ),
+                None => "Applies after a restart once testing passes.".to_owned(),
+            };
+            return Self {
+                label: "Preparing...".to_owned(),
+                tone: EnginePillTone::Building,
+                detail: Some(detail),
             };
         }
         if status.is_ready() {
@@ -382,17 +418,17 @@ impl EngineStatusPill {
         }
         match status {
             NativeStatus::Failed { reason } => Self {
-                label: "Instant Play".to_owned(),
+                label: "Compatibility Fallback".to_owned(),
                 tone: EnginePillTone::Failed,
                 detail: Some(format!("Native build failed: {reason}")),
             },
             NativeStatus::Unavailable => Self {
-                label: "Instant Play".to_owned(),
+                label: "Needs Setup".to_owned(),
                 tone: EnginePillTone::InstantPlay,
                 detail: unavailable_note.map(str::to_owned),
             },
             _ => Self {
-                label: "Instant Play".to_owned(),
+                label: "Compatibility Fallback".to_owned(),
                 tone: EnginePillTone::InstantPlay,
                 detail: None,
             },
@@ -414,16 +450,16 @@ impl NativeStatus<'_> {
 
     pub const fn label(self) -> Option<&'static str> {
         match self {
-            Self::Unavailable => None,
-            Self::InstantReady => Some("Ready"),
-            Self::Queued => Some("Waiting to build"),
-            Self::Discovering => Some("Reading the game..."),
-            Self::Compiling => Some("Building native version..."),
-            Self::Untried => Some("Pending Check"),
-            Self::TrialQueued => Some("Waiting to check"),
-            Self::Trying => Some("Checking native version..."),
-            Self::Ready => Some("Native Ready"),
-            Self::Declined => Some("Using Instant Play"),
+            Self::Unavailable => Some("Needs Setup"),
+            Self::InstantReady => Some("Needs Setup"),
+            Self::Queued => Some("Preparing..."),
+            Self::Discovering => Some("Preparing..."),
+            Self::Compiling => Some("Compiling..."),
+            Self::Untried => Some("Needs Setup"),
+            Self::TrialQueued => Some("Preparing..."),
+            Self::Trying => Some("Preparing..."),
+            Self::Ready => Some("Ready"),
+            Self::Declined => Some("Compatibility Fallback"),
             Self::Failed { .. } => Some("Native Unavailable"),
         }
     }
@@ -1085,6 +1121,10 @@ pub struct GameSettingsModalState<'a> {
     pub in_room: bool,
     pub cheats: Option<OfflineCheatsState<'a>>,
     pub notice: Option<&'a str>,
+    /// Native AOT status for the tucked-away Advanced / Compatibility Fallback section.
+    pub native: NativeStatus<'a>,
+    /// Optional host note when the local native compiler is unavailable.
+    pub engine_unavailable_note: Option<&'a str>,
 }
 
 /// Snapshot rendered by the Quick Drawer's Controllers & Paks studio panel.
@@ -1400,8 +1440,8 @@ pub enum EngineMode {
 impl EngineMode {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::InstantPlay => "Instant Play",
-            Self::LocalNativeAot => "Native Build",
+            Self::InstantPlay => "Compatibility Fallback",
+            Self::LocalNativeAot => "Native AOT",
         }
     }
 

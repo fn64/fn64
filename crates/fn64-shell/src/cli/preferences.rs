@@ -70,14 +70,6 @@ pub fn play_args(mut args: Vec<OsString>) -> Vec<OsString> {
         if !args.iter().any(|a| a == "--players-game") {
             args.push("--players-game".into());
         }
-        if !args.iter().any(|a| {
-            matches!(
-                a.to_str(),
-                Some("--build-first" | "--no-build-first" | "--no-launcher")
-            )
-        }) {
-            args.push("--no-build-first".into());
-        }
     }
     normalize_rom_argv(args)
 }

@@ -1125,10 +1125,11 @@ pub struct NativeKnobs {
     /// game they start before it starts.
     pub automatic: bool,
     pub beside_game: BesideGame,
-    /// Play-now preference: on an attended cold launch without a cached
-    /// native build, start immediately on Instant Play and compile in the
-    /// background instead of holding on the build-wait screen. Defaults to
-    /// `true`; pass `--build-first` or set `play-while-building = false` to wait.
+    /// Opt-in play-now preference: on an attended cold launch without a cached
+    /// native build, start immediately on the dynamic fallback engine and
+    /// compile in the background instead of holding on the build-wait screen.
+    /// Defaults to `false` (Build-First Native AOT); pass `--no-build-first`
+    /// or set `play-while-building = true` in `fn64.toml` to skip waiting.
     pub play_while_building: bool,
 }
 
@@ -1137,7 +1138,7 @@ impl Default for NativeKnobs {
         Self {
             automatic: true,
             beside_game: BesideGame::default(),
-            play_while_building: true,
+            play_while_building: false,
         }
     }
 }
@@ -5509,7 +5510,7 @@ session = "0123456789abcdef0123456789abcdef"
             NativeKnobs {
                 automatic: true,
                 beside_game: BesideGame::Hold,
-                play_while_building: true,
+                play_while_building: false,
             }
         );
         let dir = tempfile::tempdir().unwrap();
@@ -5539,10 +5540,11 @@ session = "0123456789abcdef0123456789abcdef"
             let argv = std::iter::once("fn64").chain(args.iter().copied());
             Knobs::resolve(Cli::parse_from(argv), Some(file), |_| None)
         };
-        // Default: play immediately while building on cold launch.
+        // Default: Build-First Native AOT (wait for cold build before launch).
         let default = knobs(&[], "");
-        assert!(default.native.play_while_building);
-        assert!(default.effective_play_while_building());
+        assert!(!default.native.play_while_building);
+        assert!(!default.effective_play_while_building());
+        assert!(knobs(&["--no-build-first"], "").effective_play_while_building());
         assert!(!knobs(&["--build-first"], "").effective_play_while_building());
 
         // Both kebab-case and snake_case keys deserialize cleanly from fn64.toml.

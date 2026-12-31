@@ -1281,20 +1281,22 @@ and `--rom`.
 - **Order.** The game waited for is built alone and with every core. All other
   builds of that window, requested ones included, give way and start over later.
 - **Leaving.** Cancel goes back to the library and stops the build. Closing the
-  window kills it, and the next home window goes on with it. Play on Dynamic
-  While Building starts the game with `--no-build-first`; the build then goes on
-  beside it under the system's background policy and is tried after the game. A
-  restart of that game keeps the flag, another game does not.
+  window kills it, and the next home window goes on with it. Launching with
+  `--no-build-first` (or `[native] play-while-building = true`) starts on the
+  dynamic engine while compiling beside play under the system's background
+  policy and runs the trial after play ends. A restart of that game keeps the
+  flag, another game does not.
 - **No build.** A build that fails, is refused or is stopped from another window
-  leaves the reason and three buttons: Try Again, Play on Dynamic, Back. Back
-  stops nothing, here or in another window, and the shelf keeps the reason. A
-  recorded failure is shown again on the next start, not built again.
+  leaves the reason and three buttons: Back, Try Again, Compatibility Fallback.
+  Back stops nothing, here or in another window, and the shelf keeps the reason.
+  A recorded failure is shown again on the next start, not built again.
 - **Dynamic at once, and said.** Three starts do not wait: the engine is not
   installed or fn64 is an ordinary `cargo` build, the native version crashed
   early last time (below), or the build could not be read. A message over the
   game names the cause.
 - **Dynamic at once, by choice.** `--no-native`, automatic builds switched off,
-  Instant Play chosen for the build that is there, and an online match.
+  Compatibility Fallback chosen in Per-Game Settings for the build that is
+  there, and an online match.
 - **Nobody waiting.** A launch that replays, records, traces, measures, dumps
   frames or exports keeps the engine it finds and opens no window of its own
   (`Knobs::is_attended`). A file that cannot boot, or a game another window
@@ -1420,37 +1422,42 @@ failures.
 - **Whose result it is.** `trial.json` names the executable by digest. A build
   from before trials existed has none and is tried like a new one.
 
-**The way back.** Instant Play in the drawer of a native game restarts it on the
-dynamic engine and writes the executable's digest to `declined`. The shelf has
-the same choice for a game that leaves no time to open its drawer. Several
-windows share the builds, so one looks again where a build stands when its drawer
-opens and once more before it closes the game to restart into it. It does so
-under the lock that launches and new builds take, so it never sees half of what
-they change. A build that is ruled out by then, replaced, gone or due to be
-skipped once after a crash leaves the game running and says why. As long as the
-two agree every launch of that game is dynamic; Restart in Native removes the
-file, and another build ends the choice. Both restarts are refused in a match
-by the check that also guards a dropped ROM (`game/restart.rs`), before anything
-is written. The emulation thread then ends the game between two fields, after
-storing its saves once more. If a Controller Pak cannot be stored, the first
-request only says where the copy is. If the cartridge save has no file, it says
-that the saves are only in memory. The choice is kept, the restart is not.
+**The way back.** Compatibility Fallback (tucked under Advanced / Compatibility
+Fallback in Per-Game Settings or the in-game engine drawer) restarts a native
+game on the dynamic engine and writes the executable's digest to `declined`.
+Per-Game Settings has the same choice for a game that leaves no time to open
+its drawer. Several windows share the builds, so one looks again where a build
+stands when its drawer opens and once more before it closes the game to restart
+into it. It does so under the lock that launches and new builds take, so it
+never sees half of what they change. A build that is ruled out by then,
+replaced, gone or due to be skipped once after a crash leaves the game running
+and says why. As long as the two agree every launch of that game is dynamic;
+Restart in Native removes the file, and another build ends the choice. Both
+restarts are refused in a match by the check that also guards a dropped ROM
+(`game/restart.rs`), before anything is written. The emulation thread then ends
+the game between two fields, after storing its saves once more. If a Controller
+Pak cannot be stored, the first request only says where the copy is. If the
+cartridge save has no file, it says that the saves are only in memory. The
+choice is kept, the restart is not.
 
 [Switching to a finished build during play](plans/switch-to-native-now.md) is
 only proposed.
 
-**Native Build Center and persistent play-now preference (F5).** The Home view
-exposes a collapsible Native Build Center backed by `AotManager::build_center_report`
-(`aot_manager.rs`, `before_play.rs`, `profile_state.rs`, `cli.rs`, `home.rs`).
-`[native] play-while-building` (also accepting `play_while_building` in
-`fn64.toml`, default `true`) persists the play-now preference synchronized
-across windows via `ProfileState`. Precedence is `--no-native` >
-`--no-build-first` > `--build-first` > `[native] play-while-building` > default
-(`true`). The Build Center surfaces the active build/trial queue, per-game
-`trial.json` outcome, failure reason, Retry and Stop actions, on-disk cache
-footprint under `aot-cache` (computed off the UI thread without following
-symlinks and without auto-deleting private builds), local engine/toolchain
-readiness requirements, and separate **time-to-input** vs
+**Build-First Native AOT default, background pre-warm, and Native Build Center (F5).**
+The Home view defaults to **Build-First Native AOT** (`[native]
+play-while-building` defaults to `false`; also accepting `play_while_building`
+in `fn64.toml` and synchronized across windows via `ProfileState`). Precedence
+is `--no-native` > `--no-build-first` > `--build-first` > `[native]
+play-while-building` > default (`false`). Newly imported ROMs and downloaded
+Free Games schedule cancelable background pre-warms via `AotManager::prewarm`
+(cancelled via `AotManager::cancel_prewarm` when a library folder is removed).
+The Home Settings tab exposes the Native Build Center backed by
+`AotManager::build_center_report` (`aot_manager.rs`, `before_play.rs`,
+`profile_state.rs`, `cli.rs`, `home.rs`), surfacing the active build/trial
+queue, per-game `trial.json` outcome, failure reason, Retry and Stop actions,
+on-disk cache footprint under `aot-cache` (computed off the UI thread without
+following symlinks and without auto-deleting private builds), local
+engine/toolchain readiness requirements, and separate **time-to-input** vs
 **time-to-native-readiness** readouts. Existing file locks (`build.lock`,
 `publish.lock`, `playing.lock`, `match.lock`), receipts, and match-time build
 pauses remain unchanged.

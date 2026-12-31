@@ -2,7 +2,7 @@
 
 [fn64.app](https://fn64.app) is live. For now, [build from source](../README.md#install-from-source)
 on macOS while Apple Developer ID signing and notarization are pending.
-The portable packages below provide Instant Play only. The [source installer](../scripts/install-desktop-app.sh)
+The portable packages below provide compatibility fallback only (no bundled native compiler). The [source installer](../scripts/install-desktop-app.sh)
 also builds the local Native engine and installs a standalone executable at
 `~/.local/bin/fn64`. It does not register a macOS URL handler.
 Paste invites into **Multiplayer → Join**.
@@ -107,7 +107,7 @@ Every desktop archive ships `THIRD-PARTY-NOTICES.txt` (generated and checked by
 [scripts/generate-third-party-notices.py](../scripts/generate-third-party-notices.py))
 alongside `LICENSE-MIT`, `LICENSE-APACHE`, `LICENSE-ares`, and the bundled UI
 font `OFL-*.txt` files. Generated release notes state that packaged previews
-provide Instant Play only (Native AOT currently requires a source install on
+provide compatibility fallback only (Native AOT currently requires a source install on
 macOS or Linux; Windows Native AOT and Path B JIT are in progress), explain
 macOS Gatekeeper and Windows SmartScreen first-run steps, state the Linux
 `glibc >= 2.35` floor, note that save states do not carry across versions while
@@ -143,7 +143,7 @@ distribution. To run an uploaded build, verify `fn64-windows-x64.zip` against
 `SHA256SUMS.txt` (`Get-FileHash fn64-windows-x64.zip -Algorithm SHA256`),
 extract all files, and open `fn64.exe`. If Windows Defender SmartScreen prompts
 on this unsigned preview, choose **More info -> Run anyway**. Choose a local
-image or drop it onto the home window. The unsigned build provides Instant Play
+image or drop it onto the home window. The unsigned build provides compatibility fallback
 only and includes no installer or game data.
 
 [The release build](../scripts/build-windows.py) uses `-Ctarget-feature=+crt-static`
@@ -188,7 +188,7 @@ The following sections cover the portable, content-free `fn64.app` and `.dmg` fo
 
 ## Boundary: Desktop App vs. Per-Game Bundles
 
-`fn64.app` is the content-free desktop shell (`CFBundleIdentifier`: `app.fn64.desktop`, default `runtime-rom` feature, Instant Play only, no linked title, no embedded ROM). Only linked builds support the scripted field-capture flag, environment variable and configuration key.
+`fn64.app` is the content-free desktop shell (`CFBundleIdentifier`: `app.fn64.desktop`, default `runtime-rom` feature, compatibility fallback only, no linked title, no embedded ROM). Only linked builds support the scripted field-capture flag, environment variable and configuration key.
 
 Per-game bundles are built separately by [`scripts/package-macos-game.py`](../scripts/package-macos-game.py) (`CFBundleIdentifier`: `org.fn64.game.<sha256>`). The two pipelines **never** share an output directory:
 
