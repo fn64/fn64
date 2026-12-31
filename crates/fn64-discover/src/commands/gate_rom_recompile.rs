@@ -2742,15 +2742,18 @@ impl ShardCacheContext {
             .map_err(|error| format!("writing shard {unit_index} source: {error}"))?;
         let staging_rlib_path = staging.path().join(&rlib_filename);
 
-        let mut command = generated_rustc(staging.path());
-        command
-            .args(shard_flags)
-            .arg("--crate-name")
-            .arg(&crate_name)
-            .args(runtime_link_args)
-            .arg("-o")
-            .arg(&staging_rlib_path)
-            .arg(&shard_source_path);
+        let mut args: Vec<std::ffi::OsString> = Vec::with_capacity(
+            shard_flags.len() + runtime_link_args.len() + 5,
+        );
+        args.extend(shard_flags.iter().map(std::ffi::OsString::from));
+        args.push("--crate-name".into());
+        args.push(crate_name.into());
+        args.extend(runtime_link_args.iter().cloned());
+        args.push("-o".into());
+        args.push(staging_rlib_path.as_os_str().to_os_string());
+        args.push(shard_source_path.as_os_str().to_os_string());
+        let mut command =
+            rustc_command_with_args(staging.path(), &staging.path().join("shard.rsp"), &args)?;
         let output = command
             .output()
             .map_err(|error| format!("invoking rustc on shard {unit_index}: {error}"))?;
@@ -3114,8 +3117,11 @@ fn link_driver(
     let binary = temp
         .path()
         .join(format!("generated_runner{}", std::env::consts::EXE_SUFFIX));
-    let mut command = generated_rustc(temp.path());
-    command.args(driver_flags).args(runtime_link_args);
+    let mut args: Vec<std::ffi::OsString> = Vec::with_capacity(
+        driver_flags.len() + runtime_link_args.len() + shard_rlibs.len() * 2 + 3,
+    );
+    args.extend(driver_flags.iter().map(std::ffi::OsString::from));
+    args.extend(runtime_link_args.iter().cloned());
     for (unit_index, shard_rlib_path) in shard_rlibs.iter().enumerate() {
         if shard_rlib_path
             .extension()
@@ -3123,14 +3129,20 @@ fn link_driver(
         {
             let mut arg = std::ffi::OsString::from("link-arg=");
             arg.push(shard_rlib_path);
-            command.arg("-C").arg(arg);
+            args.push("-C".into());
+            args.push(arg);
             continue;
         }
         let mut spec = std::ffi::OsString::from(format!("shard_{unit_index}="));
         spec.push(shard_rlib_path);
-        command.arg("--extern").arg(spec);
+        args.push("--extern".into());
+        args.push(spec);
     }
-    command.arg("-o").arg(&binary).arg(&driver_source_path);
+    args.push("-o".into());
+    args.push(binary.as_os_str().to_os_string());
+    args.push(driver_source_path.as_os_str().to_os_string());
+    let mut command =
+        rustc_command_with_args(temp.path(), &temp.path().join("driver.rsp"), &args)?;
     let output = command
         .output()
         .map_err(|error| format!("invoking rustc on the generated runner: {error}"))?;
@@ -3224,6 +3236,70 @@ fn parse_recompile_jobs(raw: &str) -> Result<usize, String> {
     }
 }
 
+/// Threshold above which `rustc` arguments are passed via `@<file>` on Unix.
+/// Windows `CreateProcessW` caps command lines at 32,767 UTF-16 code units, so
+/// Windows always uses a response file to avoid `os error 206` with per-crate
+/// Cargo artifact directories and large shard counts.
+const RUSTC_RESPONSE_FILE_THRESHOLD: usize = 16 * 1024;
+
+/// Serialize `rustc` arguments for `@<file>`: one literal UTF-8 argument per
+/// line, newline-delimited, with no shell quoting or backslash escaping.
+fn format_rustc_response_file(args: &[std::ffi::OsString]) -> Result<String, String> {
+    let mut body = String::new();
+    for arg in args {
+        let text = arg.to_str().ok_or_else(|| {
+            format!(
+                "rustc response-file argument is not valid UTF-8: `{}`",
+                arg.to_string_lossy()
+            )
+        })?;
+        if text.contains('\n') || text.contains('\r') {
+            return Err(format!(
+                "rustc response-file argument contains embedded newline: `{text:?}`"
+            ));
+        }
+        body.push_str(text);
+        body.push('\n');
+    }
+    Ok(body)
+}
+
+fn rustc_command_with_args(
+    source_dir: &Path,
+    response_file_path: &Path,
+    args: &[std::ffi::OsString],
+) -> Result<Command, String> {
+    let mut full_args = Vec::with_capacity(args.len() + 2);
+    // Rust panic locations and rlib metadata would otherwise embed the per-run directory.
+    let mut remap = source_dir.as_os_str().to_owned();
+    remap.push("=/fn64-generated");
+    full_args.push(std::ffi::OsString::from("--remap-path-prefix"));
+    full_args.push(remap);
+    full_args.extend(args.iter().cloned());
+
+    let total_bytes: usize = full_args
+        .iter()
+        .map(|arg| arg.as_encoded_bytes().len() + 3)
+        .sum();
+    let mut command = Command::new("rustc");
+    if cfg!(windows) || total_bytes > RUSTC_RESPONSE_FILE_THRESHOLD {
+        let body = format_rustc_response_file(&full_args)?;
+        std::fs::write(response_file_path, body).map_err(|error| {
+            format!(
+                "writing rustc response file {}: {error}",
+                response_file_path.display()
+            )
+        })?;
+        let mut at_arg = std::ffi::OsString::from("@");
+        at_arg.push(response_file_path);
+        command.arg(at_arg);
+    } else {
+        command.args(&full_args);
+    }
+    Ok(command)
+}
+
+#[cfg(test)]
 fn generated_rustc(source_dir: &Path) -> Command {
     // Rust panic locations and rlib metadata would otherwise embed the per-run directory.
     let mut remap = source_dir.as_os_str().to_owned();
@@ -6523,5 +6599,83 @@ mod tests {
             ),
             BOOT_BANK
         );
+    }
+
+    #[test]
+    fn rustc_response_file_preserves_windows_backslashes_spaces_and_rejects_newlines() {
+        let args: Vec<std::ffi::OsString> = [
+            "--edition=2021",
+            "--extern",
+            r"fn64_cpu_runtime=C:\Users\Player One\AppData\Roaming\fn64\aot-engine\rev\target\release\deps\libfn64_cpu_runtime.rlib",
+            "-L",
+            r"dependency=C:\Program Files\fn64\deps",
+            "-o",
+            r"C:\Users\Player One\GoldenEye 007\game.exe",
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+        let body = format_rustc_response_file(&args).unwrap();
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines.len(), args.len());
+        assert_eq!(
+            lines[2],
+            r"fn64_cpu_runtime=C:\Users\Player One\AppData\Roaming\fn64\aot-engine\rev\target\release\deps\libfn64_cpu_runtime.rlib"
+        );
+        assert_eq!(lines[4], r"dependency=C:\Program Files\fn64\deps");
+        assert_eq!(lines[6], r"C:\Users\Player One\GoldenEye 007\game.exe");
+
+        for bad in ["has\nnewline", "has\rcarriage"] {
+            let err = format_rustc_response_file(&[std::ffi::OsString::from(bad)]).unwrap_err();
+            assert!(err.contains("embedded newline"), "{err}");
+        }
+    }
+
+    #[test]
+    fn rustc_response_file_compiles_real_source_in_spaced_directory() {
+        let root = TempDirGuard::create(&std::env::temp_dir(), "fn64-rsp-test").unwrap();
+        let spaced = root.path().join("GoldenEye 007 build");
+        std::fs::create_dir(&spaced).unwrap();
+        let src = spaced.join("shard 0.rs");
+        std::fs::write(&src, "pub fn answer() -> u32 { 42 }\n").unwrap();
+        let out = spaced.join("libshard_rsp_test.rlib");
+        let rsp = spaced.join("shard.rsp");
+
+        // Push total arg bytes past RUSTC_RESPONSE_FILE_THRESHOLD so the `@<rsp>`
+        // path is exercised on Unix as well as Windows.
+        let mut args: Vec<std::ffi::OsString> = vec![
+            "--edition=2021".into(),
+            "--crate-type=rlib".into(),
+            "--crate-name".into(),
+            "shard_rsp_test".into(),
+        ];
+        for i in 0..240 {
+            args.push("-L".into());
+            args.push(
+                format!(
+                    "dependency={}/synthetic-dep-dir-{i:04}-padding-to-exceed-threshold",
+                    spaced.display()
+                )
+                .into(),
+            );
+        }
+        args.push("-o".into());
+        args.push(out.as_os_str().to_os_string());
+        args.push(src.as_os_str().to_os_string());
+
+        let mut command = rustc_command_with_args(&spaced, &rsp, &args).unwrap();
+        let argv: Vec<std::ffi::OsString> = command.get_args().map(ToOwned::to_owned).collect();
+        let mut expected_at = std::ffi::OsString::from("@");
+        expected_at.push(&rsp);
+        assert_eq!(argv, vec![expected_at]);
+        assert!(rsp.is_file());
+
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "rustc @rsp failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(out.is_file());
     }
 }
