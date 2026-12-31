@@ -1368,7 +1368,12 @@ mod tests {
                 // test then has to accept.
                 const SAMPLE: &str = include_str!("../../../../../docs/samples/aot-shell-driver.rs");
                 // `include!` takes no inner attributes.
-                let (attributes, rest) = driver.split_once('\n').expect("a driver has lines");
+                let (subsystem, rest) = driver.split_once('\n').expect("a driver has lines");
+                assert_eq!(
+                    subsystem,
+                    "#![cfg_attr(windows, windows_subsystem = \"windows\")]"
+                );
+                let (attributes, rest) = rest.split_once('\n').expect("a driver has lines");
                 assert_eq!(attributes, "#![allow(clippy::all, unused)]");
                 assert_eq!(rest, SAMPLE);
             }
