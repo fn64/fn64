@@ -3227,17 +3227,21 @@ impl Shared {
                 self.cache.record_trial(sha, record)
             }
         };
-        // Counted before it runs: a trial that takes this process or the whole
-        // computer down must not come back forever.
-        record.attempts += 1;
-        save_trial(&record).map_err(io(WHAT))?;
-        let log = dir.join("trial.log");
-        let errors = new_file(&log).map_err(io("cannot create the trial log"))?;
+        // Interleaving closed: resolve foreground priority and check for
+        // cancellation/shutdown before incrementing and persisting `attempts`
+        // so an early `Stop::Interrupted` never leaks a phantom attempt onto
+        // disk toward `ATTEMPTS`.
         let foreground = {
             let mut state = self.state();
             let reason = self.uninterrupted(&mut state, target)?.build.job.reason;
             matches!(reason, Reason::Launch { .. })
         };
+        let log = dir.join("trial.log");
+        let errors = new_file(&log).map_err(io("cannot create the trial log"))?;
+        // Counted before it runs: a trial that takes this process or the whole
+        // computer down must not come back forever.
+        record.attempts += 1;
+        save_trial(&record).map_err(io(WHAT))?;
         let play = |native| {
             self.play_out_of_sight(
                 engine,
@@ -8632,6 +8636,41 @@ target_sha256 = "{derived_sha}"
         auto.cancel_prewarm(&rom);
         bench.touch("go");
         until("launch ready", || auto.phase(&rom) == Some(Phase::Ready));
+    }
+
+    /// Interleaving: a trial is cancelled or shut down right before process
+    /// launch (`uninterrupted` returns `Stop::Interrupted`). Repeated
+    /// interruptions must never leak persisted `attempts` onto disk or push a
+    /// healthy build to `Standing::Failed`.
+    #[test]
+    fn interrupted_trial_before_launch_does_not_leak_attempts() {
+        let bench = Bench::new("");
+        let rom = bench.rom("interrupted_trial.z64", 15);
+        let sha = bench.untried(&rom);
+        let cache = bench.cache(REVISION);
+        let build = cache.intact(&sha).unwrap();
+        let manager = bench.automatic(REVISION);
+        let engine = manager.shared.engine.as_ref().expect("bench engine");
+        let target = EffectiveRomSource::BaseRom(rom.clone());
+        let image = RomImage::read(&rom).unwrap();
+
+        // With `target` not live (cancelled before launch), every `try_out`
+        // call hits `Stop::Interrupted` before spawning a child.
+        for _ in 0..=aot_trial::ATTEMPTS {
+            let res = manager.shared.try_out(engine, &target, &image, false);
+            assert!(
+                matches!(res, Err(Stop::Interrupted)),
+                "expected Stop::Interrupted, got {res:?}"
+            );
+            assert_eq!(
+                cache.trials(&sha, &build.executable_sha256).attempts,
+                0,
+                "interrupted trial must not persist an attempt"
+            );
+            assert_eq!(cache.standing(&sha), Standing::Untried);
+        }
+        assert!(!cache.trial_file(&sha).exists());
+        assert_eq!(try_once(&bench, &rom), Phase::Ready);
     }
 }
 

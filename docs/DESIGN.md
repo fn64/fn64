@@ -1380,13 +1380,14 @@ succeed for a game that then panics or aborts at the start, so a finished build
 is offered only after a trial (`aot_trial.rs` judges, `aot_manager.rs` runs it,
 `game/trial.rs` is it). The trial is the finished executable with
 `--trial-start`: up to 600 fields, no window, no sound, no input. It exercises
-the start and the picture path, not play. Once compiled code has run and a
-non-flat picture has been rendered, the trial exits cleanly after a short
-stability streak (`EARLY_PASS_STREAK = 30` additional fields, monitored by
-`TrialObserver`) instead of burning the rest of the 600-field budget. In 57
-games with a record of their first 600 fields, the first picture that is not
-one flat colour came by field 178, so the 600-field ceiling still protects
-slow-booting intros without false failures.
+the start and the picture path, not play. Once compiled native code has run
+(`compiled > 0`) and a non-flat picture has been rendered (`!flat`), the trial
+exits cleanly after staying up for `EARLY_PASS_STREAK = 30` additional fields
+across at least 3 monotonic reports (monitored by `TrialObserver`) instead of
+burning the rest of the 600-field budget. In 57 games with a record of their
+first 600 fields, the first picture that is not one flat colour came by field
+178, so the 600-field ceiling still protects slow-booting intros without false
+failures.
 
 - **What decides.** Its compiled code has to run: the trial counts the compiled
   blocks the game entered (`measure_cpu_run`), and a build that plays without

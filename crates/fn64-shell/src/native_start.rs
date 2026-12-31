@@ -19,11 +19,12 @@ use std::path::{Path, PathBuf};
 use crate::aot_manager::{exists, new_file, remove_children, remove_if_there};
 
 /// The fields a game plays before its start was a good one: a minute at 60 Hz.
-/// The trial has played the first ten seconds without input. A minute also
-/// covers what a player does first: leave the title screen, load a save, open
-/// the drawer. A build that breaks later leaves time to choose Instant Play,
-/// and a longer count would take more of the player's own forced quits for
-/// crashes.
+/// The trial plays up to 600 fields without input, passing early once a build
+/// stays up cleanly for 30 additional fields after producing its first non-flat
+/// native picture. A minute also covers what a player does first: leave the
+/// title screen, load a save, open the drawer. A build that breaks later leaves
+/// time to choose Instant Play, and a longer count would take more of the
+/// player's own forced quits for crashes.
 pub const EARLY_PLAY: u32 = 3_600;
 
 const STARTING: &str = "starting-";

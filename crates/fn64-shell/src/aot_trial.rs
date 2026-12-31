@@ -10,15 +10,19 @@ use serde::{Deserialize, Serialize};
 /// Maximum fields a trial plays, ten seconds of a 60 Hz game. In 57 games with
 /// a record of their first 600 fields, the first picture that is not one flat
 /// colour came by field 178 (median 32), so this ceiling gives slow-booting
-/// intros ample patience while healthy native builds pass early once they
-/// sustain [`EARLY_PASS_STREAK`] fields of non-flat native output.
+/// intros ample patience while healthy native builds pass early once they stay
+/// up cleanly for [`EARLY_PASS_STREAK`] additional fields across at least 3
+/// reports after first producing non-flat output and executing compiled code.
 pub const FIELDS: u32 = 600;
-/// Additional fields played after the first healthy (`!flat && compiled > 0`)
-/// progress report before a trial may exit early with [`Outcome::Reached`].
+/// Additional fields a trial must stay up cleanly across at least
+/// `EARLY_PASS_STREAK / REPORT_EVERY` (`>= 3`) monotonic progress reports
+/// after first observing both non-flat output (`!flat`) and compiled native
+/// execution (`compiled > 0`) before exiting early with [`Outcome::Reached`].
 ///
-/// Requires both native code execution and non-flat rendering to survive this
-/// stability window before passing early. Slow-booting, flat-only, and
-/// non-native builds still run up to the full [`FIELDS`] ceiling.
+/// Since `flat` is sticky-false and `compiled` is monotonic once observed,
+/// this window verifies the build stays alive without crashing or stalling
+/// after its first native picture. Slow-booting, flat-only, and non-native
+/// builds still run up to the full [`FIELDS`] ceiling.
 pub const EARLY_PASS_STREAK: u32 = 30;
 /// How often a trial says how far it is.
 pub const REPORT_EVERY: u32 = 10;

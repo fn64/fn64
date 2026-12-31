@@ -591,7 +591,7 @@ always uses four codegen units, except for `play-native`, which uses one and add
 | `play-o2-cgu4`, `play-o3-cgu4` | O2, O3 | 4 | off |
 | `play-o2-thin`, `play-o3-thin` | O2, O3 | 1 | ThinLTO |
 | `play-o2-cgu4-thin`, `play-o3-cgu4-thin` | O2, O3 | 4 | ThinLTO |
-| `play-native` | O2 | 1 | off |
+| `play-native` | O1 | 1 | off |
 
 Build the K10 runtime once with `scripts/build-aot-gate.sh --k10` and
 reuse its Cargo messages for every candidate. That build embeds LLVM
