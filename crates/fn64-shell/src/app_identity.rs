@@ -159,16 +159,54 @@ mod tests {
 
     #[test]
     fn classic_port_stamp_uses_only_the_bezel_and_pins_as_ink() {
-        let pixels = ICON_RGBA.chunks_exact(4);
-        let count = pixels.len();
-        // Threshold cleanly separates warm-white port mark (#f7f5ef) from the
-        // obsidian squircle gradient (#191a1f..#0a0a0c) and machined rim (#2c2f38).
-        let ink = pixels.filter(|pixel| pixel[0] > 128).count();
-        assert_eq!((ink * 1000 + count / 2) / count, 338);
+        let ink_at = |x: usize, y: usize| {
+            let off = (y * 256 + x) * 4;
+            crate::game_identity::port_stamp_ink([
+                ICON_RGBA[off],
+                ICON_RGBA[off + 1],
+                ICON_RGBA[off + 2],
+                ICON_RGBA[off + 3],
+            ])
+        };
+        let count = ICON_RGBA.len() / 4;
+        let ink = ICON_RGBA
+            .chunks_exact(4)
+            .filter(|px| crate::game_identity::port_stamp_ink([px[0], px[1], px[2], px[3]]) > 0)
+            .count();
+        assert_eq!((ink * 1000 + count / 2) / count, 345);
         assert_eq!(&ICON_RGBA[..4], &[0, 0, 0, 0]);
-        let is_ink = |x: usize| ICON_RGBA[(128 * 256 + x) * 4] > 128;
-        assert!([36, 79, 128, 177, 219].into_iter().all(is_ink));
-        assert!([16, 54, 103, 152, 201, 239].into_iter().all(|x| !is_ink(x)));
+        // Transparent corners, low-alpha squircle edge pixels, machined rim, and
+        // top/bottom obsidian gradient must all yield exact 0 stamp ink.
+        for (x, y) in [
+            (0, 0),
+            (255, 0),
+            (0, 255),
+            (255, 255),
+            (45, 9),
+            (128, 8),
+            (7, 128),
+            (128, 247),
+            (128, 16),
+            (128, 236),
+        ] {
+            assert_eq!(ink_at(x, y), 0, "expected zero stamp ink at ({x}, {y})");
+        }
+        // Centerline y=128 hits bezel and all three pins with full ink, while gaps
+        // and outer rim/background stay strictly at zero ink.
+        for x in [36, 79, 128, 177, 219] {
+            assert_eq!(ink_at(x, 128), 255, "expected full stamp ink at ({x}, 128)");
+        }
+        for x in [0, 8, 16, 54, 103, 152, 201, 239, 247, 255] {
+            assert_eq!(ink_at(x, 128), 0, "expected zero stamp ink at ({x}, 128)");
+        }
+        assert_eq!(ink_at(128, 32), 255);
+        assert_eq!(ink_at(128, 220), 255);
+        // Antialiased mark boundary preserves smooth intermediate ink.
+        let edge_ink = ink_at(24, 128);
+        assert!(
+            (1..255).contains(&edge_ink),
+            "expected antialiased stamp ink at (24, 128), got {edge_ink}"
+        );
     }
 
     #[test]

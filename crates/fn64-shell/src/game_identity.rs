@@ -401,7 +401,8 @@ impl GameIdentity {
         if (392..632).contains(&x) && (741..981).contains(&y) {
             let px = ((x - 392) * 256 / 240) as usize;
             let py = ((y - 741) * 256 / 240) as usize;
-            let ink = PORT[(py * 256 + px) * 4].saturating_sub(12);
+            let off = (py * 256 + px) * 4;
+            let ink = port_stamp_ink([PORT[off], PORT[off + 1], PORT[off + 2], PORT[off + 3]]);
             base = mix(base, [240, 231, 209], ink);
         }
         mix(
@@ -433,6 +434,21 @@ fn clean_title(value: &str) -> String {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Extract port-mark stamp ink (`0..=255`) from a straight-alpha RGBA pixel of
+/// `fn64-app-icon.rgba`. Premultiplying red by alpha zeroes low-alpha squircle
+/// edge quantization, and the floor (`48`) sits strictly above the obsidian
+/// gradient (`#191a1f..#0a0a0c`) and `#2c2f38` machined rim (`R <= 44`) while
+/// rescaling the `#f7f5ef` mark (`R = 247`) smoothly across `0..=255`.
+pub(crate) fn port_stamp_ink(rgba: [u8; 4]) -> u8 {
+    const FLOOR: u32 = 48;
+    const CEIL: u32 = 247;
+    let premult_r = (u32::from(rgba[0]) * u32::from(rgba[3])) / 255;
+    if premult_r <= FLOOR {
+        return 0;
+    }
+    (((premult_r - FLOOR) * 255 + (CEIL - FLOOR) / 2) / (CEIL - FLOOR)).min(255) as u8
 }
 
 fn mix(a: [u8; 3], b: [u8; 3], weight: u8) -> [u8; 3] {
@@ -607,6 +623,25 @@ mod tests {
             assert_eq!(&rgba[..4], &[0; 4]);
             assert!(rgba.chunks_exact(4).any(|p| p[3] == 255 && p[0] > 220));
         }
+    }
+
+    #[test]
+    fn cartridge_port_stamp_omits_obsidian_gradient_and_rim_halo() {
+        let rom = synthetic_rom(b"CLOUD CIRCUIT");
+        let game = GameIdentity::from_rom(&rom).unwrap();
+        let rgba = game.icon_rgba(1024);
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let off = (y * 1024 + x) * 4;
+            [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]
+        };
+        // Each pair shares the exact cartridge shell gradient coordinate (x + 2*y):
+        // left lands on rim/gradient inside the stamp rect, right sits just outside it.
+        assert_eq!(px(399, 861), px(389, 866), "left rim must not leave a halo");
+        assert_eq!(px(512, 756), px(388, 818), "top obsidian gradient must not leave a halo");
+        assert_eq!(px(512, 973), px(634, 912), "bottom rim must not leave a halo");
+        // Port ring and center pin stamp cleanly at full maker's-mark ink.
+        assert_eq!(px(512, 771), [240, 231, 209, 255]);
+        assert_eq!(px(512, 861), [240, 231, 209, 255]);
     }
 
     #[test]
