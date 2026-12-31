@@ -35,6 +35,11 @@ ROOT = Path(__file__).resolve().parent.parent
 UNIT_SEP = "\x1f"
 ENGINE_MANIFEST_SCHEMA_V2 = "fn64.aot-engine.v2"
 DEFAULT_RLIB_DIR = "target/release/deps"
+RLIB_DIR_CANDIDATES = (
+    DEFAULT_RLIB_DIR,
+    "target/release/build",
+    "target/release",
+)
 LINKED_PATH_PREFIXES = ("native=", "all=", "dependency=", "crate=", "framework=")
 
 SUPPORT_SCRIPTS = (
@@ -277,6 +282,120 @@ def find_generator_executable(jsonl_text: str) -> Path:
     return Path(found[-1])
 
 
+def _verify_contained_dir(engine_dir: Path, rel_path: str, field: str) -> Path:
+    base = engine_dir.resolve()
+    candidate = engine_dir / rel_path
+    if not candidate.is_dir():
+        raise RuntimeError(
+            f"native engine `{field}` directory missing at {candidate}"
+        )
+    resolved = candidate.resolve()
+    if resolved != base and base not in resolved.parents:
+        raise RuntimeError(
+            f"native engine `{field}` escapes engine_dir via link: {candidate}"
+        )
+    return resolved
+
+
+def _rlib_dir_bucket(rel_rlib_file: str) -> str | None:
+    parts = rel_rlib_file.split("/")[:-1]
+    if not parts:
+        return None
+    # Cargo 1.100+ writes crate rlibs under target/[<triple>/]<profile>/build/<crate>/<hash>/out/*.rlib;
+    # collapse per-crate subdirectories back to the shared build or deps directory.
+    for idx in range(len(parts) - 1):
+        if parts[idx] in ("release", "debug") and parts[idx + 1] in ("deps", "build"):
+            return "/".join(parts[: idx + 2])
+    return "/".join(parts)
+
+
+def _common_dir_prefix(rel_dirs: list[str]) -> str | None:
+    split_dirs = [entry.split("/") for entry in rel_dirs]
+    common: list[str] = []
+    for segs in zip(*split_dirs):
+        if len(set(segs)) != 1:
+            break
+        common.append(segs[0])
+    return "/".join(common) if common else None
+
+
+def detect_rlib_dir(
+    engine_dir: Path,
+    shell_jsonl: Path | None = None,
+) -> str:
+    """Detect the most specific existing engine-relative directory containing .rlib artifacts."""
+    jsonl_path = shell_jsonl if shell_jsonl is not None else (engine_dir / "shell.jsonl")
+    discovered: list[str] = []
+    if jsonl_path.is_file():
+        for line in jsonl_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                msg = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(msg, dict) or msg.get("reason") != "compiler-artifact":
+                continue
+            filenames = msg.get("filenames")
+            if not isinstance(filenames, list):
+                continue
+            for item in filenames:
+                if not isinstance(item, str) or not item.lower().endswith(".rlib"):
+                    continue
+                rel = _relativize_under(item, engine_dir)
+                candidate_rel = rel if rel is not None else item
+                try:
+                    norm_rel = _validate_relative_engine_field("rlib_dir", candidate_rel)
+                except ValueError:
+                    continue
+                bucket = _rlib_dir_bucket(norm_rel)
+                if bucket is None or bucket in discovered:
+                    continue
+                try:
+                    _verify_contained_dir(engine_dir, bucket, "rlib_dir")
+                except RuntimeError:
+                    continue
+                discovered.append(bucket)
+
+    if discovered:
+        for preferred in ("target/release/deps", "target/release/build"):
+            if preferred in discovered:
+                return preferred
+        # Drop strict ancestors (e.g. target/<triple>/release when
+        # target/<triple>/release/build is also present from the uplifted root rlib).
+        specific = [
+            entry
+            for entry in discovered
+            if not any(
+                other != entry and other.startswith(entry + "/")
+                for other in discovered
+            )
+        ]
+        if len(specific) == 1:
+            return specific[0]
+        common = _common_dir_prefix(specific)
+        if common is not None:
+            try:
+                _verify_contained_dir(engine_dir, common, "rlib_dir")
+                return common
+            except RuntimeError:
+                pass
+        return specific[0]
+
+    for candidate in RLIB_DIR_CANDIDATES:
+        try:
+            _verify_contained_dir(engine_dir, candidate, "rlib_dir")
+            return candidate
+        except RuntimeError:
+            continue
+
+    raise RuntimeError(
+        f"could not locate an existing native engine rlib_dir under {engine_dir} "
+        f"(checked {jsonl_path.name} and {', '.join(RLIB_DIR_CANDIDATES)})"
+    )
+
+
 def write_engine_manifest(
     engine_dir: Path,
     revision: str,
@@ -285,7 +404,7 @@ def write_engine_manifest(
     toolchain_root: Path | None = None,
     discover_bin: str | None = None,
     shell_jsonl: str = "shell.jsonl",
-    rlib_dir: str = DEFAULT_RLIB_DIR,
+    rlib_dir: str | None = None,
     platform: str | None = None,
 ) -> Path:
     rustc_name = f"rustc{exe_suffix(platform)}"
@@ -310,7 +429,13 @@ def write_engine_manifest(
         discover_bin if discover_bin is not None else f"fn64-discover{exe_suffix(platform)}",
     )
     rel_shell = _validate_relative_engine_field("shell_jsonl", shell_jsonl)
-    rel_rlib = _validate_relative_engine_field("rlib_dir", rlib_dir)
+    resolved_rlib = (
+        detect_rlib_dir(engine_dir, engine_dir / rel_shell)
+        if rlib_dir is None
+        else rlib_dir
+    )
+    rel_rlib = _validate_relative_engine_field("rlib_dir", resolved_rlib)
+    _verify_contained_dir(engine_dir, rel_rlib, "rlib_dir")
 
     manifest_obj: dict[str, object] = {
         "schema": ENGINE_MANIFEST_SCHEMA_V2,
@@ -495,12 +620,14 @@ def install_desktop_app(
         run_gate_to_file(root, ["--shell"], engine / "shell.jsonl", shell_env)
         relativize_shell_jsonl(engine / "shell.jsonl", engine, root)
 
+        rlib_dir = detect_rlib_dir(engine, engine / "shell.jsonl")
         toolchain_bin = query_toolchain_bin(root, env)
         write_engine_manifest(
             engine,
             revision,
             toolchain_bin,
             toolchain_root=toolchain_bin.parent,
+            rlib_dir=rlib_dir,
             platform=plat,
         )
 

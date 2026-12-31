@@ -61,11 +61,13 @@ repo_root = pathlib.Path(sys.argv[2])
 revision = sys.argv[3]
 sysroot = pathlib.Path(sys.argv[4])
 mod.relativize_shell_jsonl(engine_dir / "shell.jsonl", engine_dir, repo_root)
+rlib_dir = mod.detect_rlib_dir(engine_dir, engine_dir / "shell.jsonl")
 mod.write_engine_manifest(
     engine_dir,
     revision,
     sysroot / "bin",
     toolchain_root=sysroot,
+    rlib_dir=rlib_dir,
 )
 PY
 fi

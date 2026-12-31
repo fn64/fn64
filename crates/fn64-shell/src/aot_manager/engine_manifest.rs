@@ -14,6 +14,7 @@ use super::{native_executable_name, BUILDER, ENGINE_MANIFEST, HOST_RECORDS, INST
 
 pub(super) const ENGINE_MANIFEST_SCHEMA_V2: &str = "fn64.aot-engine.v2";
 const DEFAULT_RLIB_DIR_PARTS: [&str; 3] = ["target", "release", "deps"];
+const CARGO_1100_RLIB_DIR_PARTS: [&str; 3] = ["target", "release", "build"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ResolvedEngineManifest {
@@ -88,10 +89,23 @@ impl ResolvedEngineManifest {
             .toolchain_root
             .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
             .map(PathBuf::from);
+        let deps_dir = DEFAULT_RLIB_DIR_PARTS
+            .iter()
+            .collect::<PathBuf>()
+            .tap_under(dir);
+        let build_dir = CARGO_1100_RLIB_DIR_PARTS
+            .iter()
+            .collect::<PathBuf>()
+            .tap_under(dir);
+        let rlib_dir = if deps_dir.is_dir() || !build_dir.is_dir() {
+            deps_dir
+        } else {
+            build_dir
+        };
         Ok(Self {
             discover_bin: dir.join(BUILDER),
             shell_jsonl: dir.join(HOST_RECORDS),
-            rlib_dir: DEFAULT_RLIB_DIR_PARTS.iter().collect::<PathBuf>().tap_under(dir),
+            rlib_dir,
             toolchain_bin,
             toolchain_root,
         })
@@ -496,6 +510,89 @@ mod tests {
         );
         assert_eq!(loaded.toolchain_bin, tc_bin);
         assert_eq!(loaded.toolchain_root, None);
+    }
+
+    #[test]
+    fn v1_manifest_falls_back_to_target_release_build_when_deps_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("v1-cargo1100-engine");
+        let build_dir = engine_dir.join("target").join("release").join("build");
+        std::fs::create_dir_all(build_dir.join("fn64_shell_play").join("abc123").join("out"))
+            .unwrap();
+        let tc_bin = create_toolchain(&dir.path().join("sysroot"));
+        std::fs::write(
+            engine_dir.join(ENGINE_MANIFEST),
+            serde_json::to_vec(&serde_json::json!({
+                "revision": "11223344",
+                "toolchain_bin": tc_bin,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let loaded = ResolvedEngineManifest::load(&engine_dir, "11223344").unwrap();
+        assert_eq!(loaded.rlib_dir, build_dir);
+
+        // Once target/release/deps exists alongside build, deps takes precedence.
+        let deps_dir = engine_dir.join("target").join("release").join("deps");
+        std::fs::create_dir_all(&deps_dir).unwrap();
+        let loaded_with_deps = ResolvedEngineManifest::load(&engine_dir, "11223344").unwrap();
+        assert_eq!(loaded_with_deps.rlib_dir, deps_dir);
+    }
+
+    #[test]
+    fn v2_manifest_loads_cargo_1100_build_rlib_dir_and_rejects_missing_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("v2-cargo1100-engine");
+        let build_out = engine_dir
+            .join("target")
+            .join("release")
+            .join("build")
+            .join("fn64_shell_play")
+            .join("abc123")
+            .join("out");
+        std::fs::create_dir_all(&build_out).unwrap();
+        std::fs::write(build_out.join("libfn64_shell_play-abc123.rlib"), b"rlib").unwrap();
+        std::fs::write(engine_dir.join(BUILDER), b"discover-stub").unwrap();
+        std::fs::write(engine_dir.join(HOST_RECORDS), b"{}\n").unwrap();
+        let tc_bin = create_toolchain(&dir.path().join("tc"));
+
+        std::fs::write(
+            engine_dir.join(ENGINE_MANIFEST),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": ENGINE_MANIFEST_SCHEMA_V2,
+                "revision": "55667788",
+                "discover_bin": BUILDER,
+                "shell_jsonl": HOST_RECORDS,
+                "rlib_dir": "target/release/build",
+                "toolchain_bin": tc_bin,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let loaded = ResolvedEngineManifest::load(&engine_dir, "55667788").unwrap();
+        assert_eq!(
+            loaded.rlib_dir,
+            engine_dir.join("target").join("release").join("build")
+        );
+
+        // v2 remains strict: pointing rlib_dir at absent target/release/deps fails loudly.
+        std::fs::write(
+            engine_dir.join(ENGINE_MANIFEST),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": ENGINE_MANIFEST_SCHEMA_V2,
+                "revision": "55667788",
+                "discover_bin": BUILDER,
+                "shell_jsonl": HOST_RECORDS,
+                "rlib_dir": "target/release/deps",
+                "toolchain_bin": tc_bin,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err = ResolvedEngineManifest::load(&engine_dir, "55667788").unwrap_err();
+        assert!(err.contains("rlib_dir"), "{err}");
     }
 
     #[test]

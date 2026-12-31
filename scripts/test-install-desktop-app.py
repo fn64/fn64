@@ -219,7 +219,7 @@ class InstallDesktopAppTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             engine_dir = root / "engine"
-            engine_dir.mkdir()
+            (engine_dir / "target" / "release" / "deps").mkdir(parents=True)
             toolchain_root = root / "toolchain"
             toolchain_bin = toolchain_root / "bin"
             toolchain_bin.mkdir(parents=True)
@@ -269,6 +269,192 @@ class InstallDesktopAppTests(unittest.TestCase):
                         discover_bin=bad,
                         platform="darwin",
                     )
+
+    def test_detect_rlib_dir_and_manifest_cargo_1100_build_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            engine_dir = root / "engine"
+            abi_out = engine_dir / "target" / "release" / "build" / "fn64_abi" / "aaa111" / "out"
+            play_out = (
+                engine_dir
+                / "target"
+                / "release"
+                / "build"
+                / "fn64_shell_play"
+                / "bbb222"
+                / "out"
+            )
+            abi_out.mkdir(parents=True)
+            play_out.mkdir(parents=True)
+            (abi_out / "libfn64_abi-aaa111.rlib").write_bytes(b"rlib")
+            (play_out / "libfn64_shell_play-bbb222.rlib").write_bytes(b"rlib")
+            (engine_dir / "target" / "release" / "libfn64_shell_play.rlib").write_bytes(
+                b"rlib"
+            )
+            self.assertFalse((engine_dir / "target" / "release" / "deps").exists())
+
+            # Filesystem fallback (no shell.jsonl yet) detects target/release/build.
+            self.assertEqual(
+                installer.detect_rlib_dir(engine_dir), "target/release/build"
+            )
+
+            # Relativized Cargo 1.100.0 shell.jsonl (dependency build/<crate>/<hash>/out
+            # plus uplifted target/release/libfn64_shell_play.rlib) resolves to target/release/build.
+            shell_jsonl = engine_dir / "shell.jsonl"
+            records = [
+                {
+                    "reason": "compiler-artifact",
+                    "target": {"name": "fn64_abi", "kind": ["lib"]},
+                    "filenames": [
+                        "target/release/build/fn64_abi/aaa111/out/libfn64_abi-aaa111.rlib"
+                    ],
+                },
+                {
+                    "reason": "compiler-artifact",
+                    "target": {"name": "fn64_shell_play", "kind": ["lib"]},
+                    "filenames": [
+                        "target/release/libfn64_shell_play.rlib",
+                        "target/release/build/fn64_shell_play/bbb222/out/libfn64_shell_play-bbb222.rmeta",
+                    ],
+                },
+                {"reason": "build-finished", "success": True},
+            ]
+            shell_jsonl.write_text(
+                "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"
+            )
+            self.assertEqual(
+                installer.detect_rlib_dir(engine_dir, shell_jsonl),
+                "target/release/build",
+            )
+
+            # Single-crate Cargo 1.100.0 shell.jsonl also collapses to target/release/build.
+            single_jsonl = engine_dir / "single.jsonl"
+            single_jsonl.write_text(
+                json.dumps(
+                    {
+                        "reason": "compiler-artifact",
+                        "target": {"name": "fn64_abi", "kind": ["lib"]},
+                        "filenames": [
+                            "target/release/build/fn64_abi/aaa111/out/libfn64_abi-aaa111.rlib"
+                        ],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                installer.detect_rlib_dir(engine_dir, single_jsonl),
+                "target/release/build",
+            )
+
+            toolchain_bin = root / "toolchain" / "bin"
+            toolchain_bin.mkdir(parents=True)
+            (toolchain_bin / "rustc.exe").write_bytes(b"stub")
+            manifest = installer.write_engine_manifest(
+                engine_dir, "cafe1100", toolchain_bin, platform="win32"
+            )
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(data["rlib_dir"], "target/release/build")
+
+    def test_detect_rlib_dir_and_manifest_legacy_deps_and_release_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy_engine = root / "legacy"
+            deps_dir = legacy_engine / "target" / "release" / "deps"
+            deps_dir.mkdir(parents=True)
+            (deps_dir / "libfn64_shell_play-1.rlib").write_bytes(b"rlib")
+            (legacy_engine / "target" / "release" / "libfn64_shell_play.rlib").write_bytes(
+                b"rlib"
+            )
+            shell_jsonl = legacy_engine / "shell.jsonl"
+            shell_jsonl.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "reason": "compiler-artifact",
+                                "target": {"name": "fn64_abi", "kind": ["lib"]},
+                                "filenames": ["target/release/deps/libfn64_abi-1.rlib"],
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "reason": "compiler-artifact",
+                                "target": {"name": "fn64_shell_play", "kind": ["lib"]},
+                                "filenames": ["target/release/libfn64_shell_play.rlib"],
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                installer.detect_rlib_dir(legacy_engine, shell_jsonl),
+                "target/release/deps",
+            )
+            manifest = installer.write_engine_manifest(
+                legacy_engine, "deadbeef", None, platform="darwin"
+            )
+            self.assertEqual(
+                json.loads(manifest.read_text(encoding="utf-8"))["rlib_dir"],
+                "target/release/deps",
+            )
+
+            # Fallback to target/release when neither deps nor build exists.
+            release_only = root / "release-only"
+            (release_only / "target" / "release").mkdir(parents=True)
+            self.assertEqual(
+                installer.detect_rlib_dir(release_only),
+                "target/release",
+            )
+
+    def test_write_engine_manifest_rejects_missing_rlib_dir_without_writing_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            engine_dir = root / "empty-engine"
+            engine_dir.mkdir()
+            toolchain_bin = root / "toolchain" / "bin"
+            toolchain_bin.mkdir(parents=True)
+            (toolchain_bin / "rustc").write_bytes(b"stub")
+
+            with self.assertRaises(RuntimeError):
+                installer.write_engine_manifest(
+                    engine_dir, "0123abcd", toolchain_bin, platform="darwin"
+                )
+            self.assertFalse((engine_dir / "engine.json").exists())
+            self.assertFalse((engine_dir / "engine.json.tmp").exists())
+
+            # Explicit nonexistent rlib_dir also fails loudly without creating engine.json.
+            with self.assertRaises(RuntimeError):
+                installer.write_engine_manifest(
+                    engine_dir,
+                    "0123abcd",
+                    toolchain_bin,
+                    rlib_dir="target/release/deps",
+                    platform="darwin",
+                )
+            self.assertFalse((engine_dir / "engine.json").exists())
+            self.assertFalse((engine_dir / "engine.json.tmp").exists())
+
+            # Symlink escaping engine_dir is rejected as well.
+            outside = root / "outside-rlibs"
+            outside.mkdir()
+            (engine_dir / "target" / "release").mkdir(parents=True)
+            escape_link = engine_dir / "target" / "release" / "deps"
+            try:
+                escape_link.symlink_to(outside, target_is_directory=True)
+            except OSError:
+                return
+            with self.assertRaises(RuntimeError):
+                installer.write_engine_manifest(
+                    engine_dir,
+                    "0123abcd",
+                    toolchain_bin,
+                    rlib_dir="target/release/deps",
+                    platform="darwin",
+                )
+            self.assertFalse((engine_dir / "engine.json").exists())
 
     def test_shell_rlib_build_env_passes_embed_bitcode_no_preserving_rustflags(self) -> None:
         engine = Path("/data/aot-engine/rev")
@@ -464,7 +650,48 @@ class InstallDesktopAppTests(unittest.TestCase):
                         + "\n"
                     )
                 else:
-                    body = json.dumps({"reason": "build-finished", "success": True}) + "\n"
+                    rlib_out = (
+                        Path(env["CARGO_TARGET_DIR"])
+                        / "release"
+                        / "build"
+                        / "fn64_abi"
+                        / "abc123"
+                        / "out"
+                    )
+                    rlib_out.mkdir(parents=True, exist_ok=True)
+                    rlib_file = rlib_out / "libfn64_abi-abc123.rlib"
+                    rlib_file.write_bytes(b"rlib")
+                    root_rlib = (
+                        Path(env["CARGO_TARGET_DIR"])
+                        / "release"
+                        / "libfn64_shell_play.rlib"
+                    )
+                    root_rlib.write_bytes(b"rlib")
+                    body = (
+                        "\n".join(
+                            [
+                                json.dumps(
+                                    {
+                                        "reason": "compiler-artifact",
+                                        "target": {"name": "fn64_abi", "kind": ["lib"]},
+                                        "filenames": [str(rlib_file)],
+                                    }
+                                ),
+                                json.dumps(
+                                    {
+                                        "reason": "compiler-artifact",
+                                        "target": {
+                                            "name": "fn64_shell_play",
+                                            "kind": ["lib"],
+                                        },
+                                        "filenames": [str(root_rlib)],
+                                    }
+                                ),
+                                json.dumps({"reason": "build-finished", "success": True}),
+                            ]
+                        )
+                        + "\n"
+                    )
                 out_file.write_text(body, encoding="utf-8")
                 return body
 
@@ -516,7 +743,7 @@ class InstallDesktopAppTests(unittest.TestCase):
                     "revision": rev,
                     "discover_bin": "fn64-discover.exe",
                     "shell_jsonl": "shell.jsonl",
-                    "rlib_dir": "target/release/deps",
+                    "rlib_dir": "target/release/build",
                     "toolchain_root": str(toolchain_bin.parent),
                     "toolchain_bin": str(toolchain_bin),
                 },
