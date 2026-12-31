@@ -578,6 +578,15 @@ fn enter_native_build(knobs: &mut cli::Knobs) -> Option<before_play::HeldLaunch>
         Start::Dynamic(why) => (why, true),
         Start::Become(launch) => {
             println!("[fn64-shell] starting native build {}", launch.game.display());
+            if native_program::installed().is_none() {
+                if let Ok(current_exe) = std::env::current_exe() {
+                    if let Err(error) = relaunch::record_home_shell(&paths, &current_exe) {
+                        eprintln!(
+                            "[fn64-shell] cannot record parent shell for return-to-home: {error}"
+                        );
+                    }
+                }
+            }
             let error = match (&approved_mod_receipt, knobs.approved_mod_receipt.is_none()) {
                 (Some(receipt), true) => {
                     relaunch::exec_with_approved_mod_receipt(&launch.game, receipt)

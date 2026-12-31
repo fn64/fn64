@@ -7,7 +7,7 @@
 //! instead of tearing down and re-entering guest coroutines in place.
 
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// A ROM that was checked: `rom_drop::vet_rom`.
@@ -229,13 +229,13 @@ pub fn build_relaunch_argv(current_args: &[OsString], rom_override: Option<&Path
 }
 
 /// Construct the argv list for returning cleanly from a running game to Home,
-/// stripping game/match flags while preserving profile, config, and renderer
-/// flags, and optionally attaching a calm `--home-notice` banner.
+/// stripping game/match flags while preserving profile, player, config, and
+/// renderer flags, and optionally attaching a calm `--home-notice` banner.
 pub fn build_return_to_home_argv(
     current_args: &[OsString],
     notice: Option<&str>,
 ) -> Vec<OsString> {
-    let normalized = crate::cli::normalize_rom_argv(current_args.to_vec());
+    let normalized = crate::cli::play_args(current_args.to_vec());
     let mut argv = normalized;
     for opt in [
         "--rom",
@@ -247,7 +247,6 @@ pub fn build_return_to_home_argv(
         "--home-action",
         HOME_NOTICE_FLAG,
         HOME_EXE_FLAG,
-        "--player-id",
         "--room-invite",
         "--room-link",
         "--boot-context",
@@ -274,6 +273,8 @@ pub fn build_return_to_home_argv(
                     | "--no-native"
                     | "--no-launcher"
                     | "--standalone"
+                    | "--settings"
+                    | "--demo"
                     | "--finish-native-build"
                     | "--trial-start"
                     | RETURN_TO_HOME_FLAG
@@ -287,7 +288,24 @@ pub fn build_return_to_home_argv(
     argv
 }
 
-#[cfg(windows)]
+/// Compiled-in binary identity marker present in genuine `fn64` shell binaries
+/// so an unrelated executable or script renamed to `fn64` / `fn64.exe` cannot
+/// pass `--home-exe` validation.
+#[used]
+static HOME_SHELL_BINARY_MARKER: [u8; 32] = *b"fn64.shell.home-exe.trust.v1\0\0\0\0";
+
+const HOME_SHELL_RECORD_FILE: &str = "home-shell.json";
+const MAX_HOME_SHELL_RECORD_BYTES: u64 = 8 * 1024;
+const MAX_PE_HEADER_OFFSET: u64 = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct RecordedHomeShell {
+    path: PathBuf,
+    size: u64,
+    sha256: String,
+}
+
+#[cfg(any(windows, test))]
 fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     if let Some(s) = path.to_str() {
         if let Some(rest) = s.strip_prefix(r"\\?\") {
@@ -298,6 +316,17 @@ fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
         }
     }
     path
+}
+
+fn normalize_canonical_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        strip_windows_verbatim_prefix(path)
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
 }
 
 fn is_expected_home_exe_name(path: &Path) -> bool {
@@ -314,11 +343,265 @@ fn is_expected_home_exe_name(path: &Path) -> bool {
     }
 }
 
-/// Fail-closed validation for a parent `fn64` shell executable path passed via
-/// `--home-exe`: rejects relative or parent-traversal paths, NUL bytes,
-/// non-files, non-executable files (Unix), and any canonical target that is not
-/// the installed `fn64` shell binary (`fn64` / `fn64.exe`).
-pub(crate) fn validate_home_exe(candidate: &Path) -> io::Result<PathBuf> {
+#[cfg(any(target_os = "macos", test))]
+fn has_macho_magic(header: &[u8]) -> bool {
+    if header.len() < 4 {
+        return false;
+    }
+    matches!(
+        [header[0], header[1], header[2], header[3]],
+        [0xFE, 0xED, 0xFA, 0xCE]
+            | [0xCE, 0xFA, 0xED, 0xFE]
+            | [0xFE, 0xED, 0xFA, 0xCF]
+            | [0xCF, 0xFA, 0xED, 0xFE]
+            | [0xCA, 0xFE, 0xBA, 0xBE]
+            | [0xBE, 0xBA, 0xFE, 0xCA]
+            | [0xCA, 0xFE, 0xBA, 0xBF]
+            | [0xBF, 0xBA, 0xFE, 0xCA]
+    )
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn has_elf_magic(header: &[u8]) -> bool {
+    header.len() >= 4 && &header[..4] == b"\x7fELF"
+}
+
+#[cfg(any(windows, test))]
+fn has_pe_magic(file: &mut std::fs::File) -> io::Result<bool> {
+    use std::io::Seek as _;
+    let mut dos = [0u8; 64];
+    file.seek(io::SeekFrom::Start(0))?;
+    if file.read_exact(&mut dos).is_err() {
+        return Ok(false);
+    }
+    if &dos[..2] != b"MZ" {
+        return Ok(false);
+    }
+    let pe_offset = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
+    if pe_offset < 64 || pe_offset > MAX_PE_HEADER_OFFSET {
+        return Ok(false);
+    }
+    let mut pe_sig = [0u8; 4];
+    file.seek(io::SeekFrom::Start(pe_offset))?;
+    if file.read_exact(&mut pe_sig).is_err() {
+        return Ok(false);
+    }
+    Ok(&pe_sig == b"PE\0\0")
+}
+
+fn has_native_executable_magic(path: &Path) -> io::Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    #[cfg(windows)]
+    {
+        has_pe_magic(&mut file)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut header = [0u8; 4];
+        if file.read_exact(&mut header).is_err() {
+            return Ok(false);
+        }
+        Ok(has_macho_magic(&header))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut header = [0u8; 4];
+        if file.read_exact(&mut header).is_err() {
+            return Ok(false);
+        }
+        Ok(has_elf_magic(&header))
+    }
+}
+
+fn has_fn64_shell_marker(path: &Path) -> io::Result<bool> {
+    let needle = &HOME_SHELL_BINARY_MARKER[..28];
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let overlap = needle.len() - 1;
+    let mut carry = 0usize;
+    loop {
+        let n = file.read(&mut buf[carry..])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        let total = carry + n;
+        if buf[..total].windows(needle.len()).any(|w| w == needle) {
+            return Ok(true);
+        }
+        if total >= overlap {
+            buf.copy_within(total - overlap..total, 0);
+            carry = overlap;
+        } else {
+            carry = total;
+        }
+    }
+}
+
+fn sha256_file(path: &Path) -> io::Result<String> {
+    use sha2::Digest as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn household_data_dir_from_args(args: &[OsString]) -> Option<PathBuf> {
+    let profile_dir = existing_option_arg(args, "--profile-dir").map(PathBuf::from);
+    let paths = crate::profile_paths::ProfilePaths::resolve(profile_dir.as_deref());
+    paths.aot_cache_dir().parent().map(Path::to_path_buf)
+}
+
+/// Record the installed `fn64` shell binary in `<household_data_dir>/home-shell.json`
+/// before handing off execution to a per-game native AOT child so Return to
+/// Library can verify the parent shell against a profile-owned trust record.
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+pub fn record_home_shell(
+    paths: &crate::profile_paths::ProfilePaths,
+    current_exe: &Path,
+) -> io::Result<()> {
+    let canonical = validate_home_exe_binary(current_exe)?;
+    let meta = std::fs::metadata(&canonical)?;
+    let sha256 = sha256_file(&canonical)?;
+    let aot_cache_dir = paths.aot_cache_dir();
+    let data_dir = aot_cache_dir.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "cannot resolve household data directory for home-shell record",
+        )
+    })?;
+    std::fs::create_dir_all(data_dir)?;
+    let record = RecordedHomeShell {
+        path: canonical,
+        size: meta.len(),
+        sha256,
+    };
+    let bytes = serde_json::to_vec_pretty(&record).map_err(io::Error::other)?;
+    let mut temp = tempfile::NamedTempFile::new_in(data_dir)?;
+    temp.write_all(&bytes)?;
+    temp.flush()?;
+    let target = data_dir.join(HOME_SHELL_RECORD_FILE);
+    temp.persist(&target).map_err(|err| err.error)?;
+    Ok(())
+}
+
+fn matches_recorded_home_shell(
+    data_dir: &Path,
+    canonical: &Path,
+    meta: &std::fs::Metadata,
+) -> bool {
+    let record_path = data_dir.join(HOME_SHELL_RECORD_FILE);
+    let Ok(record_meta) = std::fs::symlink_metadata(&record_path) else {
+        return false;
+    };
+    if !record_meta.is_file() || record_meta.len() > MAX_HOME_SHELL_RECORD_BYTES {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(&record_path) else {
+        return false;
+    };
+    let Ok(recorded) = serde_json::from_slice::<RecordedHomeShell>(&bytes) else {
+        return false;
+    };
+    let Ok(recorded_canonical) = std::fs::canonicalize(&recorded.path) else {
+        return false;
+    };
+    let recorded_canonical = normalize_canonical_path(recorded_canonical);
+    if recorded_canonical != canonical || recorded.size != meta.len() {
+        return false;
+    }
+    sha256_file(canonical).is_ok_and(|actual| actual == recorded.sha256)
+}
+
+fn is_genuine_macos_app_bundle(canonical: &Path) -> bool {
+    let Some(macos_dir) = canonical.parent() else {
+        return false;
+    };
+    let Some(contents_dir) = macos_dir.parent() else {
+        return false;
+    };
+    let Some(app_dir) = contents_dir.parent() else {
+        return false;
+    };
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS")
+        || contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents")
+    {
+        return false;
+    }
+    if !app_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("fn64.app"))
+    {
+        return false;
+    }
+    let plist = contents_dir.join("Info.plist");
+    let Ok(meta) = std::fs::metadata(&plist) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > 256 * 1024 {
+        return false;
+    }
+    std::fs::read_to_string(&plist)
+        .is_ok_and(|text| text.contains("<string>fn64</string>"))
+}
+
+fn is_sibling_installation(canonical: &Path, current_exe: Option<&Path>) -> bool {
+    let Some(parent) = canonical.parent() else {
+        return false;
+    };
+    if let Some(exe) = current_exe {
+        if let Ok(exe_canonical) = std::fs::canonicalize(exe) {
+            let exe_canonical = normalize_canonical_path(exe_canonical);
+            if exe_canonical.parent() == Some(parent) {
+                return true;
+            }
+        }
+    }
+    if parent.join("aot-engine").is_dir() {
+        return true;
+    }
+    #[cfg(windows)]
+    let discover_name = "fn64-discover.exe";
+    #[cfg(not(windows))]
+    let discover_name = "fn64-discover";
+    parent.join(discover_name).is_file()
+}
+
+fn is_trusted_home_exe_origin(
+    canonical: &Path,
+    meta: &std::fs::Metadata,
+    current_exe: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> bool {
+    if let Some(exe) = current_exe {
+        if let Ok(exe_canonical) = std::fs::canonicalize(exe) {
+            if normalize_canonical_path(exe_canonical) == canonical {
+                return true;
+            }
+        }
+    }
+    if data_dir.is_some_and(|dir| matches_recorded_home_shell(dir, canonical, meta)) {
+        return true;
+    }
+    if is_genuine_macos_app_bundle(canonical) {
+        return true;
+    }
+    is_sibling_installation(canonical, current_exe)
+}
+
+/// Fail-closed binary validation for a parent `fn64` shell executable: checks
+/// path hygiene, regular file, executable permissions (Unix), canonical `fn64`
+/// / `fn64.exe` filename, host-native Mach-O/ELF/PE executable header magic
+/// (rejecting `#!` scripts), and fn64's compiled-in shell identity marker.
+fn validate_home_exe_binary(candidate: &Path) -> io::Result<PathBuf> {
     if candidate.as_os_str().is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -358,7 +641,7 @@ pub(crate) fn validate_home_exe(candidate: &Path) -> io::Result<PathBuf> {
             ),
         ));
     }
-    let canonical = std::fs::canonicalize(candidate)?;
+    let canonical = normalize_canonical_path(std::fs::canonicalize(candidate)?);
     let meta = std::fs::metadata(&canonical)?;
     if !meta.is_file() {
         return Err(io::Error::new(
@@ -372,10 +655,20 @@ pub(crate) fn validate_home_exe(candidate: &Path) -> io::Result<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o111 == 0 {
+        let mode = meta.permissions().mode();
+        if mode & 0o111 == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("home executable is not executable: {}", canonical.display()),
+            ));
+        }
+        if mode & 0o002 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "home executable must not be world-writable: {}",
+                    canonical.display()
+                ),
             ));
         }
     }
@@ -388,8 +681,47 @@ pub(crate) fn validate_home_exe(candidate: &Path) -> io::Result<PathBuf> {
             ),
         ));
     }
-    #[cfg(windows)]
-    let canonical = strip_windows_verbatim_prefix(canonical);
+    if !has_native_executable_magic(&canonical)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "home executable is not a native binary: {}",
+                canonical.display()
+            ),
+        ));
+    }
+    if !has_fn64_shell_marker(&canonical)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "home executable is not a recognized fn64 shell binary: {}",
+                canonical.display()
+            ),
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Fail-closed validation for a parent `fn64` shell executable path passed via
+/// `--home-exe`: requires a verified native `fn64` binary anchored to either
+/// `current_exe`, the profile's own `home-shell.json` record, a genuine
+/// `fn64.app` bundle, or a sibling `fn64` installation.
+pub(crate) fn validate_home_exe(
+    candidate: &Path,
+    current_exe: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> io::Result<PathBuf> {
+    let canonical = validate_home_exe_binary(candidate)?;
+    let meta = std::fs::metadata(&canonical)?;
+    if !is_trusted_home_exe_origin(&canonical, &meta, current_exe, data_dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "home executable is outside any trusted fn64 installation: {}",
+                canonical.display()
+            ),
+        ));
+    }
     Ok(canonical)
 }
 
@@ -404,8 +736,22 @@ pub(crate) fn resolve_home_exe_from_args(
     current_exe: Option<&Path>,
     game_linked: bool,
 ) -> io::Result<PathBuf> {
+    resolve_home_exe_from_args_in(
+        current_args,
+        current_exe,
+        household_data_dir_from_args(current_args).as_deref(),
+        game_linked,
+    )
+}
+
+pub(crate) fn resolve_home_exe_from_args_in(
+    current_args: &[OsString],
+    current_exe: Option<&Path>,
+    data_dir: Option<&Path>,
+    game_linked: bool,
+) -> io::Result<PathBuf> {
     if let Some(raw) = existing_option_arg(current_args, HOME_EXE_FLAG) {
-        return validate_home_exe(Path::new(&raw));
+        return validate_home_exe(Path::new(&raw), current_exe, data_dir);
     }
     if game_linked {
         return Err(io::Error::new(
@@ -468,18 +814,38 @@ fn attach_home_exe(
     let Some(parent) = current_exe else {
         return argv;
     };
-    let Ok(valid_parent) = validate_home_exe(parent) else {
+    let Ok(valid_parent) = validate_home_exe_binary(parent) else {
         return argv;
     };
-    let target_canonical = std::fs::canonicalize(target_exe).ok();
-    #[cfg(windows)]
-    let target_canonical = target_canonical.map(strip_windows_verbatim_prefix);
+    let target_canonical = std::fs::canonicalize(target_exe)
+        .ok()
+        .map(normalize_canonical_path);
     let same_target = target_canonical.as_deref().unwrap_or(target_exe) == valid_parent.as_path();
     if !same_target {
         argv.push(OsString::from(HOME_EXE_FLAG));
         argv.push(valid_parent.into_os_string());
     }
     argv
+}
+
+/// Relaunch Home after switching the active household player profile,
+/// stripping any prior `--player-id` so Home loads the newly selected player.
+#[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+pub fn switch_home_player() -> io::Error {
+    match std::env::current_exe() {
+        Ok(exe) => {
+            let current_args = crate::cli::play_args(std::env::args_os().collect());
+            let current_args = without_option(&current_args, "--player-id");
+            let mut argv = build_relaunch_argv(&current_args, None);
+            if argv.is_empty() {
+                argv.push(exe.as_os_str().to_os_string());
+            } else {
+                argv[0] = exe.as_os_str().to_os_string();
+            }
+            exec_args(&exe, argv)
+        }
+        Err(error) => error,
+    }
 }
 
 /// Relaunch into the Home window with an optional calm notice banner.
@@ -780,7 +1146,8 @@ fn build_exec_with_approved_mod_receipt_argv(
     is_native_game_binary: bool,
     receipt_hex: &str,
 ) -> Vec<OsString> {
-    let mut argv = without_option(current_args, APPROVED_MOD_RECEIPT_FLAG);
+    let normalized = crate::cli::play_args(current_args.to_vec());
+    let mut argv = without_option(&normalized, APPROVED_MOD_RECEIPT_FLAG);
     if argv.is_empty() {
         argv.push(program.as_os_str().to_os_string());
     } else {
@@ -1469,7 +1836,7 @@ mod tests {
         assert_eq!(parsed.expected_rom_sha256, None);
         assert!(!parsed.players_game);
         assert_eq!(parsed.home_action, None);
-        assert_eq!(parsed.player_id, None);
+        assert_eq!(parsed.player_id.as_deref(), Some("player-1"));
         assert_eq!(parsed.patch, None);
         assert_eq!(parsed.profile_dir.as_deref(), Some(Path::new("/tmp/profile")));
         assert_eq!(parsed.home_notice.as_deref(), Some(notice));
@@ -1590,16 +1957,74 @@ mod-profile = "/mods/profile.toml"
         assert!(!parsed_wait.no_build_first);
     }
 
-    fn make_test_exe(dir: &Path, name: &str) -> PathBuf {
-        let path = dir.join(name);
-        std::fs::write(&path, b"#!/bin/sh\nexit 0\n").expect("write fake exe");
+    fn minimal_pe_bytes(with_marker: bool) -> Vec<u8> {
+        let mut bytes = vec![0u8; 128];
+        bytes[0] = b'M';
+        bytes[1] = b'Z';
+        bytes[60..64].copy_from_slice(&64u32.to_le_bytes());
+        bytes[64..68].copy_from_slice(b"PE\0\0");
+        if with_marker {
+            bytes.extend_from_slice(&HOME_SHELL_BINARY_MARKER);
+        }
+        bytes
+    }
+
+    fn minimal_native_exe_bytes(with_marker: bool) -> Vec<u8> {
+        #[cfg(windows)]
+        {
+            minimal_pe_bytes(with_marker)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut bytes = vec![0xCF, 0xFA, 0xED, 0xFE, 0, 0, 0, 0];
+            if with_marker {
+                bytes.extend_from_slice(&HOME_SHELL_BINARY_MARKER);
+            }
+            bytes
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let mut bytes = b"\x7fELF\x02\x01\x01\x00".to_vec();
+            if with_marker {
+                bytes.extend_from_slice(&HOME_SHELL_BINARY_MARKER);
+            }
+            bytes
+        }
+    }
+
+    fn write_test_file(path: &Path, bytes: &[u8], executable: bool) -> PathBuf {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        std::fs::write(path, bytes).expect("write test file");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod fake exe");
+            let mode = if executable { 0o755 } else { 0o644 };
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                .expect("chmod test file");
         }
-        path
+        #[cfg(not(unix))]
+        let _ = executable;
+        path.to_path_buf()
+    }
+
+    fn make_fake_native_exe(dir: &Path, name: &str, with_marker: bool) -> PathBuf {
+        write_test_file(&dir.join(name), &minimal_native_exe_bytes(with_marker), true)
+    }
+
+    fn make_fake_macos_app_bundle(root: &Path, with_marker: bool) -> PathBuf {
+        let contents = root.join("fn64.app").join("Contents");
+        write_test_file(
+            &contents.join("Info.plist"),
+            b"<plist><dict><key>CFBundleExecutable</key><string>fn64</string></dict></plist>",
+            false,
+        );
+        write_test_file(
+            &contents.join("MacOS").join("fn64"),
+            &minimal_native_exe_bytes(with_marker),
+            true,
+        )
     }
 
     fn test_shell_exe_name() -> &'static str {
@@ -1614,13 +2039,14 @@ mod-profile = "/mods/profile.toml"
     }
 
     #[test]
-    fn clean_return_to_home_strips_game_and_home_exe_flags_and_blocks_configured_rom() {
+    fn clean_return_to_home_strips_game_settings_and_home_exe_and_preserves_player_id() {
         use clap::Parser as _;
         let receipt = "b".repeat(64);
         let raw = os(&[
             "/profile/aot-cache/deadbeef/fn64-deadbeef",
             "--profile-dir",
             "/tmp/profile",
+            "--settings",
             "--rom",
             "/games/demo.z64",
             "--patch",
@@ -1634,7 +2060,7 @@ mod-profile = "/mods/profile.toml"
             "--players-game",
             "--no-build-first",
             "--player-id",
-            "player-1",
+            "player-2",
             "--home-exe",
             "/Applications/fn64.app/Contents/MacOS/fn64",
         ]);
@@ -1651,6 +2077,7 @@ mod-profile = "/mods/profile.toml"
                 .any(|a| a.to_str().is_some_and(|s| s.starts_with(HOME_NOTICE_FLAG))),
             "clean Quit to Library must not attach a crash notice: {argv:?}"
         );
+        assert!(!argv.iter().any(|a| a == "--settings"));
         assert_eq!(
             argv.iter()
                 .filter(|arg| *arg == RETURN_TO_HOME_FLAG)
@@ -1660,6 +2087,7 @@ mod-profile = "/mods/profile.toml"
 
         let parsed = crate::cli::Cli::parse_from(&argv);
         assert_eq!(parsed.rom, None);
+        assert!(!parsed.settings, "returning to Home must not open standalone settings");
         assert_eq!(parsed.patch, None);
         assert_eq!(parsed.memory_rules, None);
         assert_eq!(parsed.mod_profile, None);
@@ -1670,6 +2098,7 @@ mod-profile = "/mods/profile.toml"
         assert_eq!(parsed.home_notice, None);
         assert!(parsed.return_to_home);
         assert_eq!(parsed.profile_dir.as_deref(), Some(Path::new("/tmp/profile")));
+        assert_eq!(parsed.player_id.as_deref(), Some("player-2"));
 
         let file: crate::cli::FileConfig = toml::from_str(
             r#"
@@ -1685,6 +2114,8 @@ quick-launch = true
         });
         assert!(knobs.check_launch_mode().is_ok());
         assert!(knobs.return_to_home);
+        assert!(!knobs.settings);
+        assert_eq!(knobs.player_id.as_deref(), Some("player-2"));
         assert!(
             knobs.rom.is_none(),
             "clean Quit to Library must not reboot configured/env ROM"
@@ -1701,18 +2132,79 @@ quick-launch = true
     }
 
     #[test]
+    fn return_to_home_from_play_subcommand_strips_play_and_rom_for_subsequent_launches() {
+        use clap::Parser as _;
+        let raw = os(&[
+            "/app/fn64",
+            "play",
+            "/games/foo.z64",
+            "--profile-dir",
+            "/tmp/profile",
+            "--settings",
+        ]);
+        let home_argv = build_return_to_home_argv(&raw, None);
+        assert!(
+            !home_argv.iter().any(|a| a == "play" || a == "/games/foo.z64"),
+            "play subcommand and positional ROM must be stripped: {home_argv:?}"
+        );
+        let parsed_home = crate::cli::Cli::try_parse_from(&home_argv).expect("Home argv parses");
+        assert_eq!(parsed_home.rom, None);
+        assert!(!parsed_home.settings);
+        assert!(parsed_home.return_to_home);
+        assert_eq!(
+            parsed_home.profile_dir.as_deref(),
+            Some(Path::new("/tmp/profile"))
+        );
+
+        // Subsequent game relaunch from Home parses cleanly with no duplicate --rom.
+        let next_game = build_relaunch_argv(&home_argv, Some(Path::new("/games/bar.z64")));
+        let parsed_next =
+            crate::cli::Cli::try_parse_from(&next_game).expect("subsequent game relaunch parses");
+        assert_eq!(
+            parsed_next.rom.as_deref(),
+            Some(Path::new("/games/bar.z64"))
+        );
+        assert!(!parsed_next.return_to_home);
+
+        // Subsequent online room runner argv built from Home's argv also parses cleanly.
+        let mut room_argv = build_relaunch_argv(&home_argv, Some(Path::new("/games/baz.z64")));
+        room_argv.extend(os(&[
+            "--netplay-role",
+            "host",
+            "--netplay-bind",
+            "127.0.0.1:7000",
+            "--netplay-peer",
+            "127.0.0.1:7001",
+            "--netplay-session",
+            "0123456789abcdef0123456789abcdef",
+        ]));
+        let parsed_room =
+            crate::cli::Cli::try_parse_from(&room_argv).expect("room runner relaunch parses");
+        assert_eq!(
+            parsed_room.rom.as_deref(),
+            Some(Path::new("/games/baz.z64"))
+        );
+    }
+
+    #[test]
     fn native_exec_attaches_and_preserves_parent_home_exe_and_return_to_home_resolves_it() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let shell_exe = make_test_exe(dir.path(), test_shell_exe_name());
-        let expected_shell = validate_home_exe(&shell_exe).expect("valid shell exe");
-        let game_a = make_test_exe(dir.path(), &format!("fn64-{}", "a".repeat(64)));
-        let game_b = make_test_exe(dir.path(), &format!("fn64-{}", "b".repeat(64)));
+        let profile_dir = dir.path().join("profile");
+        let paths = crate::profile_paths::ProfilePaths::resolve(Some(&profile_dir));
+        let shell_exe = make_fake_native_exe(&dir.path().join("install"), test_shell_exe_name(), true);
+        record_home_shell(&paths, &shell_exe).expect("record trusted parent shell");
+        let expected_shell = validate_home_exe(&shell_exe, None, Some(&profile_dir))
+            .expect("valid recorded shell exe");
+
+        let cache_dir = paths.aot_cache_dir();
+        let game_a = make_fake_native_exe(&cache_dir.join("a".repeat(64)), &format!("fn64-{}", "a".repeat(64)), true);
+        let game_b = make_fake_native_exe(&cache_dir.join("b".repeat(64)), &format!("fn64-{}", "b".repeat(64)), true);
 
         // 1. Installed fn64 shell -> Start::Become(game_a) injects --home-exe <shell>.
         let initial_args = os(&[
             shell_exe.to_str().unwrap(),
             "--profile-dir",
-            "/tmp/profile",
+            profile_dir.to_str().unwrap(),
             "--rom",
             "/games/a.z64",
             "--players-game",
@@ -1782,6 +2274,8 @@ quick-launch = true
         // 6. `--home-exe=<path>` spelling also resolves cleanly.
         let eq_args = vec![
             game_b.as_os_str().to_os_string(),
+            OsString::from("--profile-dir"),
+            profile_dir.as_os_str().to_os_string(),
             OsString::from(format!("{HOME_EXE_FLAG}={}", shell_exe.display())),
         ];
         assert_eq!(
@@ -1791,57 +2285,149 @@ quick-launch = true
     }
 
     #[test]
-    fn return_to_home_rejects_invalid_non_file_and_untrusted_home_exe_paths_fail_closed() {
+    fn return_to_home_trust_accepts_genuine_bundles_and_pe_and_rejects_scripts_and_untrusted_binaries() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let game_exe = make_test_exe(dir.path(), &format!("fn64-{}", "d".repeat(64)));
+        let profile_dir = dir.path().join("profile");
+        let game_exe = make_fake_native_exe(
+            &dir.path().join("aot-cache").join("d".repeat(64)),
+            &format!("fn64-{}", "d".repeat(64)),
+            true,
+        );
 
-        // Nonexistent path fails closed.
+        // The compiled test binary itself embeds HOME_SHELL_BINARY_MARKER.
+        assert!(
+            has_fn64_shell_marker(&std::env::current_exe().expect("current_exe"))
+                .expect("scan current_exe")
+        );
+
+        // Windows PE header + verbatim `\\?\` prefix stripping checks run on all hosts.
+        let pe_ok = write_test_file(&dir.path().join("pe-ok.exe"), &minimal_pe_bytes(true), false);
+        assert!(has_pe_magic(&mut std::fs::File::open(&pe_ok).unwrap()).unwrap());
+        let pe_script = write_test_file(&dir.path().join("pe-script.exe"), b"#!/bin/sh\nexit 0\n", false);
+        assert!(!has_pe_magic(&mut std::fs::File::open(&pe_script).unwrap()).unwrap());
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\jer\fn64\fn64.exe")),
+            PathBuf::from(r"C:\Users\jer\fn64\fn64.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\fn64.exe")),
+            PathBuf::from(r"\\?\UNC\server\share\fn64.exe")
+        );
+
+        // Genuine macOS fn64.app/Contents/MacOS/fn64 bundle passes on macOS.
+        #[cfg(target_os = "macos")]
+        {
+            let app_bin = make_fake_macos_app_bundle(&dir.path().join("Apps"), true);
+            let validated = validate_home_exe(&app_bin, Some(&game_exe), Some(&profile_dir))
+                .expect("genuine fn64.app bundle must pass");
+            assert_eq!(validated, std::fs::canonicalize(&app_bin).unwrap());
+        }
+
+        // Arbitrary `#!/bin/sh` script named `fn64` (even with the marker in a
+        // comment AND inside a fake fn64.app bundle) MUST be rejected!
+        let script_bundle = dir.path().join("ScriptApp");
+        let script_contents = script_bundle.join("fn64.app").join("Contents");
+        write_test_file(
+            &script_contents.join("Info.plist"),
+            b"<plist><dict><key>CFBundleExecutable</key><string>fn64</string></dict></plist>",
+            false,
+        );
+        let mut script_bytes = b"#!/bin/sh\n# ".to_vec();
+        script_bytes.extend_from_slice(&HOME_SHELL_BINARY_MARKER);
+        script_bytes.extend_from_slice(b"\nexit 0\n");
+        let script_fn64 = write_test_file(
+            &script_contents.join("MacOS").join(test_shell_exe_name()),
+            &script_bytes,
+            true,
+        );
+        assert!(
+            validate_home_exe(&script_fn64, Some(&game_exe), Some(&profile_dir)).is_err(),
+            "arbitrary #!/bin/sh script named fn64 must be rejected"
+        );
+
+        // Native binary WITHOUT fn64's compiled-in shell marker (e.g. a copied
+        // system binary like /bin/sh renamed to fn64 inside a fake bundle or
+        // sibling install dir) MUST be rejected!
+        let unmarked_bundle = make_fake_macos_app_bundle(&dir.path().join("UnmarkedApp"), false);
+        assert!(
+            validate_home_exe(&unmarked_bundle, Some(&game_exe), Some(&profile_dir)).is_err(),
+            "unmarked native binary renamed to fn64 must be rejected"
+        );
+        let unmarked_sibling_dir = dir.path().join("UnmarkedInstall");
+        std::fs::create_dir_all(unmarked_sibling_dir.join("aot-engine")).expect("mkdir aot-engine");
+        let unmarked_sibling = make_fake_native_exe(&unmarked_sibling_dir, test_shell_exe_name(), false);
+        assert!(
+            validate_home_exe(&unmarked_sibling, Some(&game_exe), Some(&profile_dir)).is_err(),
+            "unmarked native binary beside aot-engine must be rejected"
+        );
+
+        // Even a marked native binary in an untrusted standalone directory
+        // (not recorded in home-shell.json, not in fn64.app, no sibling install)
+        // MUST be rejected!
+        let untrusted_marked = make_fake_native_exe(
+            &dir.path().join("untrusted"),
+            test_shell_exe_name(),
+            true,
+        );
+        assert!(
+            validate_home_exe(&untrusted_marked, Some(&game_exe), Some(&profile_dir)).is_err(),
+            "unanchored binary outside any trusted installation must be rejected"
+        );
+
+        // Nonexistent path, directory, relative path, traversal, arbitrary name,
+        // and per-game AOT binary all fail closed.
         let missing = dir.path().join("missing").join(test_shell_exe_name());
-        assert!(validate_home_exe(&missing).is_err());
+        assert!(validate_home_exe(&missing, Some(&game_exe), Some(&profile_dir)).is_err());
 
-        // Directory named `fn64` fails closed.
-        let dir_named_fn64 = dir.path().join(test_shell_exe_name());
-        std::fs::create_dir(&dir_named_fn64).expect("mkdir");
-        assert!(validate_home_exe(&dir_named_fn64).is_err());
+        let dir_named_fn64 = dir.path().join("as_dir").join(test_shell_exe_name());
+        std::fs::create_dir_all(&dir_named_fn64).expect("mkdir");
+        assert!(validate_home_exe(&dir_named_fn64, Some(&game_exe), Some(&profile_dir)).is_err());
 
-        // Relative path and `..` parent traversal fail closed.
-        assert!(validate_home_exe(Path::new(test_shell_exe_name())).is_err());
+        assert!(validate_home_exe(
+            Path::new(test_shell_exe_name()),
+            Some(&game_exe),
+            Some(&profile_dir)
+        )
+        .is_err());
         let traversal = dir.path().join("sub").join("..").join(test_shell_exe_name());
-        assert!(validate_home_exe(&traversal).is_err());
+        assert!(validate_home_exe(&traversal, Some(&game_exe), Some(&profile_dir)).is_err());
 
-        // Arbitrary executable not named fn64 / fn64.exe fails closed.
-        let arbitrary = make_test_exe(dir.path(), "sh");
-        assert!(validate_home_exe(&arbitrary).is_err());
+        let arbitrary = make_fake_native_exe(&dir.path().join("other"), "sh", true);
+        assert!(validate_home_exe(&arbitrary, Some(&game_exe), Some(&profile_dir)).is_err());
+        assert!(validate_home_exe(&game_exe, Some(&game_exe), Some(&profile_dir)).is_err());
 
-        // Per-game AOT binary cannot impersonate the parent shell.
-        assert!(validate_home_exe(&game_exe).is_err());
-
-        // Non-executable regular file named `fn64` fails closed on Unix.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let non_exec_dir = dir.path().join("nonexec");
-            std::fs::create_dir(&non_exec_dir).expect("mkdir");
-            let non_exec = non_exec_dir.join("fn64");
-            std::fs::write(&non_exec, b"not executable").expect("write");
-            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644))
-                .expect("chmod 644");
-            assert!(validate_home_exe(&non_exec).is_err());
+            let non_exec = write_test_file(
+                &dir.path().join("nonexec").join("fn64"),
+                &minimal_native_exe_bytes(true),
+                false,
+            );
+            assert!(validate_home_exe(&non_exec, Some(&game_exe), Some(&profile_dir)).is_err());
+
+            // World-writable binary named `fn64` fails closed.
+            let ww = make_fake_native_exe(&dir.path().join("ww"), "fn64", true);
+            std::fs::set_permissions(&ww, std::fs::Permissions::from_mode(0o777))
+                .expect("chmod 777");
+            assert!(validate_home_exe(&ww, Some(&game_exe), Some(&profile_dir)).is_err());
 
             // Symlink named `fn64` pointing to an arbitrary non-fn64 binary fails closed.
             let symlink_dir = dir.path().join("sym");
             std::fs::create_dir(&symlink_dir).expect("mkdir");
             let evil_link = symlink_dir.join("fn64");
             std::os::unix::fs::symlink(&arbitrary, &evil_link).expect("symlink");
-            assert!(validate_home_exe(&evil_link).is_err());
+            assert!(validate_home_exe(&evil_link, Some(&game_exe), Some(&profile_dir)).is_err());
         }
 
         // Invalid --home-exe in argv must fail closed even for unlinked builds
         // (never silently fall back to current_exe).
         let bad_args = vec![
             game_exe.as_os_str().to_os_string(),
+            OsString::from("--profile-dir"),
+            profile_dir.as_os_str().to_os_string(),
             OsString::from(HOME_EXE_FLAG),
-            arbitrary.as_os_str().to_os_string(),
+            script_fn64.as_os_str().to_os_string(),
         ];
         assert!(resolve_home_exe_from_args(&bad_args, Some(&game_exe), false).is_err());
         assert!(resolve_home_exe_from_args(&bad_args, Some(&game_exe), true).is_err());

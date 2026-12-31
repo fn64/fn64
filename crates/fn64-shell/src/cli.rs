@@ -621,7 +621,7 @@ pub struct Cli {
     /// directory instead of the platform config/data directories.
     #[arg(long, global = true, value_name = "DIR")]
     pub profile_dir: Option<PathBuf>,
-    #[arg(long, hide = true, requires = "rom")]
+    #[arg(long, hide = true)]
     pub player_id: Option<String>,
     #[arg(long, hide = true, requires = "rom")]
     pub home_action: Option<HomeAction>,
@@ -1301,6 +1301,9 @@ pub struct Knobs {
     pub audio_cli_volume: Option<u8>,
     pub audio_cli_muted: Option<bool>,
     pub player_paths: Option<crate::profile_paths::ProfilePaths>,
+    /// Explicit household player id pinned on the command line (preserved across
+    /// Return to Library so Home reopens on the game's player).
+    pub player_id: Option<String>,
     /// ROM image to boot. `None` means "the `ROM` environment variable", which
     /// is what the build-time intake contract has always used.
     pub rom: Option<PathBuf>,
@@ -1467,6 +1470,7 @@ impl PartialEq for Knobs {
             && self.room_link == other.room_link
             && self.export_app_identity == other.export_app_identity
             && self.player_paths == other.player_paths
+            && self.player_id == other.player_id
             && self.profile_dir == other.profile_dir
             && self.games == other.games
     }
@@ -1740,6 +1744,7 @@ impl Default for Knobs {
             audio_cli_volume: None,
             audio_cli_muted: None,
             player_paths: None,
+            player_id: None,
             rom: None,
             patch: None,
             shard_root: None,
@@ -2426,6 +2431,7 @@ impl Knobs {
             audio_cli_volume: cli.volume,
             audio_cli_muted: cli.muted,
             player_paths: None,
+            player_id: cli.player_id,
             rom,
             patch,
             shard_root,
@@ -2944,14 +2950,26 @@ impl Knobs {
         };
         let mut cli = cli;
         let primary = crate::profile_paths::ProfilePaths::resolve(cli.profile_dir.as_deref());
-        let player_paths = cli.player_id.as_deref().map(|id| {
-            crate::user_profiles::UserProfileStore::load(&primary)
+        let returning_to_home = cli.return_to_home || cli.home_notice.is_some();
+        let player_paths = match cli.player_id.as_deref() {
+            Some(id) => match crate::user_profiles::UserProfileStore::load(&primary)
                 .and_then(|store| store.profile_paths(id))
-                .unwrap_or_else(|error| {
+            {
+                Ok(paths) => Some(paths),
+                Err(error) if returning_to_home => {
+                    eprintln!(
+                        "[fn64-shell] cannot restore player {id:?} on return to Home ({error}); using active profile"
+                    );
+                    cli.player_id = None;
+                    None
+                }
+                Err(error) => {
                     eprintln!("[fn64-shell] cannot open player: {error}");
                     std::process::exit(2);
-                })
-        });
+                }
+            },
+            None => None,
+        };
         if let Some(paths) = &player_paths {
             cli.profile_dir = paths
                 .is_isolated()

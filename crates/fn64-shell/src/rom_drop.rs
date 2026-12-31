@@ -4522,6 +4522,20 @@ mod macos_deep_link {
     }
 }
 
+/// Restore an explicit `--player-id` passed back into Home (e.g. from Quit to
+/// Library) when the household's persisted active player differs.
+fn apply_requested_home_player(players: &mut UserProfileStore, requested: Option<&str>) {
+    let Some(id) = requested else {
+        return;
+    };
+    if players.active_profile().id == id {
+        return;
+    }
+    if let Err(error) = players.switch_profile(id) {
+        eprintln!("[fn64-shell] cannot restore player {id:?} in Home: {error}");
+    }
+}
+
 /// Run the window, then relaunch into the chosen ROM or exit the process.
 /// `given` is the launch target of the command line, to be compiled first.
 pub fn run(
@@ -4535,10 +4549,14 @@ pub fn run(
     let proxy = event_loop.create_proxy();
     #[cfg(target_os = "macos")]
     let _deep_link_guard = macos_deep_link::install(proxy.clone());
-    let players = UserProfileStore::load(&knobs.profile_paths().household()).unwrap_or_else(|e| {
-        eprintln!("[fn64-shell] cannot load players: {e}");
-        std::process::exit(1);
-    });
+    let mut players =
+        UserProfileStore::load(&knobs.profile_paths().household()).unwrap_or_else(|e| {
+            eprintln!("[fn64-shell] cannot load players: {e}");
+            std::process::exit(1);
+        });
+    if given.is_none() {
+        apply_requested_home_player(&mut players, knobs.player_id.as_deref());
+    }
     let mut scoped = knobs.clone();
     if given.is_none() && players.active_profile().id != crate::user_profiles::DEFAULT_PROFILE_ID {
         let paths = players.active_paths().expect("validated active player");
@@ -4697,7 +4715,7 @@ pub fn run(
     match app.outcome.unwrap_or(Outcome::Quit) {
         Outcome::Quit => std::process::exit(0),
         Outcome::SwitchPlayer => {
-            let e = crate::relaunch::relaunch_process(None);
+            let e = crate::relaunch::switch_home_player();
             eprintln!("[fn64-shell] cannot switch player: {e}");
         }
         Outcome::Boot(boot) => {
@@ -5424,5 +5442,32 @@ mod tests {
         assert!(mod_profile_boot_build_first(None));
         // Explicit opt-in `[native] play-while-building = true` skips build-first.
         assert!(!mod_profile_boot_build_first(Some(true)));
+    }
+
+    #[test]
+    fn return_to_home_restores_explicit_player_id_even_if_household_active_changed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let household = crate::profile_paths::ProfilePaths::resolve(Some(dir.path()));
+        let mut store = UserProfileStore::load(&household).expect("load household store");
+        let second_id = store
+            .create_profile("Player 2", crate::user_profiles::ProfileAvatar::default())
+            .expect("create second player");
+        assert_eq!(
+            store.active_profile().id,
+            crate::user_profiles::DEFAULT_PROFILE_ID
+        );
+
+        // Returning from a game pinned to `second_id` restores that player as active in Home.
+        apply_requested_home_player(&mut store, Some(&second_id));
+        assert_eq!(store.active_profile().id, second_id);
+
+        // Reloading from disk reflects the restored player, and switching back to default works.
+        let mut reloaded = UserProfileStore::load(&household).expect("reload store");
+        assert_eq!(reloaded.active_profile().id, second_id);
+        apply_requested_home_player(&mut reloaded, Some(crate::user_profiles::DEFAULT_PROFILE_ID));
+        assert_eq!(
+            reloaded.active_profile().id,
+            crate::user_profiles::DEFAULT_PROFILE_ID
+        );
     }
 }
