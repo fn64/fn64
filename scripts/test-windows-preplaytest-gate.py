@@ -284,6 +284,14 @@ class PeIconAuditTests(unittest.TestCase):
         self.assertEqual(res.status, gate.CheckStatus.FAIL)
         self.assertIn("Executable not found", res.summary)
 
+    def test_audit_pe_icon_catches_struct_and_os_errors_cleanly(self):
+        self.exe.write_bytes(build_synthetic_pe())
+        pkg = gate.load_package_windows()
+        with patch.object(pkg, "check_pe_icon_resource", side_effect=struct.error("short unpack")):
+            res = gate.audit_pe_icon(self.exe)
+        self.assertEqual(res.status, gate.CheckStatus.FAIL)
+        self.assertIn("short unpack", res.summary)
+
     def test_local_dynamic_crt_passes_default_but_fails_strict_portable_pe(self):
         # Local install-desktop-app.py builds link dynamic CRT (VCRUNTIME140.dll).
         self.exe.write_bytes(build_synthetic_pe(dll=b"VCRUNTIME140.dll"))
@@ -561,7 +569,7 @@ class LiveBootAndLogHealthTests(unittest.TestCase):
             self.exe, self.rom, data_dir=self.data_dir, live_runner=fake_runner
         )
         self.assertEqual(res.status, gate.CheckStatus.FAIL)
-        self.assertIn("Native AOT lane not confirmed", res.summary)
+        self.assertIn("explicit rom_launch lane=Native AOT not confirmed", res.summary)
 
     def test_error_and_panic_lines_fail_gate(self):
         for label, extra, stderr, expected_msg in [
@@ -694,15 +702,102 @@ class LiveBootAndLogHealthTests(unittest.TestCase):
     def test_p95_with_ms_per_frame_unit_does_not_overwrite_avg_ms(self):
         analysis = gate.analyze_live_boot_log(
             [
-                "[2026-12-31T12:00:01Z] [INFO] [game] engine: native",
-                "[2026-12-31T12:00:05Z] [INFO] [perf] p95=11.4 ms/f p99=14.2 ms/f avg=6.3 ms/f underruns=0",
+                "[2026-12-31T12:00:01Z] [INFO] [game] rom_launch sha8=1234abcd lane=Native AOT renderer=wgpu netplay=false",
+                "[2026-12-31T12:00:05Z] [INFO] [perf] session_exit p95=11.4 ms/f p99=14.2 ms/f avg=6.3 ms/f underruns=0",
             ]
         )
+        self.assertTrue(analysis.rom_launch_seen)
+        self.assertTrue(analysis.session_exit_seen)
         self.assertTrue(analysis.native_lane_confirmed)
         self.assertAlmostEqual(analysis.p95_ms, 11.4)
         self.assertAlmostEqual(analysis.p99_ms, 14.2)
         self.assertAlmostEqual(analysis.avg_ms, 6.3)
         self.assertEqual(analysis.underruns, 0)
+
+    def test_startup_only_mode_native_without_rom_launch_fails(self):
+        def startup_only_runner(_cmd, _dur, _grace, _native):
+            self.log_path.write_text(
+                "[2026-12-31T12:00:00Z] [INFO] [startup] fn64 version=0.1.0 commit=53b52889c54e target=windows/x86_64 mode=native isolated=false\n"
+                '[2026-12-31T12:00:10Z] [INFO] [perf] session_exit exit_path=window-close fields=600 avg_ms=4.10 p95_ms=7.20 max_ms=9.00 over_budget=0 adapter="Synthetic GPU" device_type=DiscreteGpu backend=Dx12 render_scale=2x msaa=Off renderer=wgpu\n',
+                encoding="utf-8",
+            )
+            return gate.LiveSessionOutcome(0, "", "", 2.0, [])
+
+        res = gate.run_live_boot_check(
+            self.exe, self.rom, data_dir=self.data_dir, live_runner=startup_only_runner
+        )
+        self.assertEqual(res.status, gate.CheckStatus.FAIL)
+        self.assertFalse(res.metrics["rom_launch_seen"])
+        self.assertFalse(res.metrics["native_lane_confirmed"])
+        self.assertIn("rom_launch lane=Native AOT not confirmed", res.summary)
+
+    def test_forced_terminate_fails_live_boot_gate(self):
+        def hung_runner(_cmd, _dur, _grace, _native):
+            self.log_path.write_text(
+                "\n".join(healthy_live_log_lines(p95_ms=8.0)) + "\n",
+                encoding="utf-8",
+            )
+            return gate.LiveSessionOutcome(
+                0, "", "", 28.0, ["Sample Game 01"], forced_terminate=True
+            )
+
+        res = gate.run_live_boot_check(
+            self.exe, self.rom, data_dir=self.data_dir, live_runner=hung_runner
+        )
+        self.assertEqual(res.status, gate.CheckStatus.FAIL)
+        self.assertTrue(res.metrics["forced_terminate"])
+        self.assertIn("forced termination", res.summary)
+
+    def test_early_exit_fails_live_boot_gate(self):
+        def premature_runner(_cmd, _dur, _grace, _native):
+            self.log_path.write_text(
+                "\n".join(healthy_live_log_lines(p95_ms=8.0)) + "\n",
+                encoding="utf-8",
+            )
+            return gate.LiveSessionOutcome(
+                0, "", "", 1.2, ["Sample Game 01"], early_exit=True
+            )
+
+        res = gate.run_live_boot_check(
+            self.exe, self.rom, data_dir=self.data_dir, live_runner=premature_runner
+        )
+        self.assertEqual(res.status, gate.CheckStatus.FAIL)
+        self.assertTrue(res.metrics["early_exit"])
+        self.assertIn("exited prematurely", res.summary)
+
+    def test_missing_session_exit_or_p95_fails_live_boot_gate(self):
+        no_exit_lines = [
+            line for line in healthy_live_log_lines() if "session_exit" not in line
+        ]
+
+        def no_exit_runner(_cmd, _dur, _grace, _native):
+            self.log_path.write_text("\n".join(no_exit_lines) + "\n", encoding="utf-8")
+            return gate.LiveSessionOutcome(0, "", "", 2.0, ["Sample Game 01"])
+
+        res = gate.run_live_boot_check(
+            self.exe, self.rom, data_dir=self.data_dir, live_runner=no_exit_runner
+        )
+        self.assertEqual(res.status, gate.CheckStatus.FAIL)
+        self.assertFalse(res.metrics["session_exit_seen"])
+        self.assertIsNone(res.metrics["p95_ms"])
+        joined = "\n".join(res.details)
+        self.assertIn("missing session_exit", joined)
+        self.assertIn("missing p95_ms", joined)
+
+    def test_default_live_session_runner_handles_large_stdout_without_pipe_deadlock(self):
+        # Emit >256 KiB of stdout/stderr (larger than OS pipe buffers) to prove temp-file capture never deadlocks.
+        import sys as _sys
+
+        cmd = [
+            _sys.executable,
+            "-c",
+            "import sys, time; sys.stdout.write('X' * 300000); sys.stderr.write('Y' * 200000); sys.stdout.flush(); sys.stderr.flush(); time.sleep(0.3)",
+        ]
+        outcome = gate.default_live_session_runner(cmd, 0.15, 2.0, None)
+        self.assertLessEqual(len(outcome.stdout.encode("utf-8")), gate.MAX_CAPTURED_STDIO_BYTES)
+        self.assertLessEqual(len(outcome.stderr.encode("utf-8")), gate.MAX_CAPTURED_STDIO_BYTES)
+        self.assertTrue(outcome.stdout.endswith("X" * 100))
+        self.assertTrue(outcome.stderr.endswith("Y" * 100))
 
     def test_logs_subdir_fallback_and_unobservable_expect_title_fail_loudly(self):
         logs_subdir_log = self.data_dir / "logs" / "fn64.log"
@@ -849,7 +944,55 @@ class InAppAotHandoffTests(unittest.TestCase):
             live_runner=fallback_runner,
         )
         self.assertEqual(res.status, gate.CheckStatus.FAIL)
-        self.assertIn("did not hand off to lane=Native AOT", res.summary)
+        self.assertIn("did not hand off to explicit rom_launch lane=Native AOT", res.summary)
+
+    def test_play_relaunch_forced_terminate_early_exit_and_post_crashed_json_fail(self):
+        self._write_healthy_cache()
+
+        def hung_runner(_cmd, _dur, _grace, _native):
+            with self.log_path.open("a", encoding="utf-8") as fh:
+                for line in healthy_live_log_lines(lane="Native AOT"):
+                    fh.write(line + "\n")
+            return gate.LiveSessionOutcome(0, "", "", 10.0, [], forced_terminate=True)
+
+        res_hung = gate.run_inapp_aot_handoff_check(
+            self.exe,
+            self.rom,
+            expected_rev=self.rev[:12],
+            data_dir=self.data_dir,
+            live_runner=hung_runner,
+        )
+        self.assertEqual(res_hung.status, gate.CheckStatus.FAIL)
+        self.assertIn("forced termination", res_hung.summary)
+
+        def early_crash_runner(_cmd, _dur, _grace, _native):
+            with self.log_path.open("a", encoding="utf-8") as fh:
+                for line in healthy_live_log_lines(lane="Native AOT"):
+                    fh.write(line + "\n")
+            (self.cache_dir / "crashed.json").write_text(
+                json.dumps({
+                    "schema": "fn64.aot-crash.v1",
+                    "executable_sha256": "d" * 64,
+                    "timing_revision": "v1",
+                    "engine_revision": self.rev,
+                    "reason": "crashed twice early",
+                }),
+                encoding="utf-8",
+            )
+            return gate.LiveSessionOutcome(0, "", "", 0.5, [], early_exit=True)
+
+        res_early = gate.run_inapp_aot_handoff_check(
+            self.exe,
+            self.rom,
+            expected_rev=self.rev[:12],
+            data_dir=self.data_dir,
+            live_runner=early_crash_runner,
+        )
+        self.assertEqual(res_early.status, gate.CheckStatus.FAIL)
+        self.assertTrue(res_early.metrics["crashed_json_present"])
+        joined = "\n".join(res_early.details)
+        self.assertIn("exited prematurely", joined)
+        self.assertIn("crashed.json present", joined)
 
     def test_compute_rom_sha256_normalizes_v64_and_n64_to_z64(self):
         z64 = b"\x80\x37\x12\x40\x11\x22\x33\x44"

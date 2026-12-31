@@ -28,6 +28,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable
 
@@ -41,6 +42,7 @@ DEFAULT_CLOSE_GRACE_S = 8.0
 DEFAULT_COMPILE_TIMEOUT_S = 600.0
 DEFAULT_DOCTOR_TIMEOUT_S = 30.0
 DEFAULT_BUILD_LOG_TAIL_LINES = 20
+MAX_CAPTURED_STDIO_BYTES = 65_536
 RELAUNCH_HANDOFF_GRACE_S = 3.0
 
 RT_ICON = 3
@@ -177,6 +179,8 @@ class RecompileParsed:
 @dataclass(frozen=True)
 class LiveLogAnalysis:
     line_count: int
+    rom_launch_seen: bool
+    session_exit_seen: bool
     native_lane_confirmed: bool
     detected_lanes: list[str]
     detected_modes: list[str]
@@ -462,7 +466,7 @@ def audit_pe_icon(
         else:
             pkg.check_pe_icon_resource(blob, pe)
         frames, rt_icon_sizes = inspect_pe_icon_frames(blob, pe)
-    except (ValueError, RuntimeError) as err:
+    except (ValueError, RuntimeError, struct.error, OSError) as err:
         return CheckResult(
             check_id="pe_icon",
             target=target,
@@ -987,6 +991,8 @@ def read_new_log_lines(snapshot: LogSnapshot) -> tuple[list[str], Path]:
     return [], snapshot.primary_path
 
 
+_ROM_LAUNCH_RE = re.compile(r"\brom_launch\b")
+_SESSION_EXIT_RE = re.compile(r"\bsession_exit\b")
 _LANE_RE = re.compile(r"\blane=(.+?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|$)")
 _MODE_RE = re.compile(r"\b(?:mode|engine)\s*[:=]\s*([A-Za-z0-9_-]+)")
 _P95_RE = re.compile(r"\bp95(?:_ms)?\s*[:=]\s*(\d+(?:\.\d+)?)\s*(?:ms(?:/f)?)?\b", re.IGNORECASE)
@@ -1022,11 +1028,14 @@ def analyze_live_boot_log(
 ) -> LiveLogAnalysis:
     """Parse new fn64.log lines (and optional stderr) for lane, errors, perf, underruns, titles."""
     detected_lanes: list[str] = []
+    rom_launch_lanes: list[str] = []
     detected_modes: list[str] = []
     error_lines: list[str] = []
     panic_lines: list[str] = []
     logged_titles: list[str] = []
 
+    rom_launch_seen = False
+    session_exit_seen = False
     p95_ms: float | None = None
     p99_ms: float | None = None
     avg_ms: float | None = None
@@ -1045,11 +1054,19 @@ def analyze_live_boot_log(
         if _PANIC_RE.search(line):
             panic_lines.append(line)
 
+        is_rom_launch = bool(_ROM_LAUNCH_RE.search(line))
+        if is_rom_launch:
+            rom_launch_seen = True
+        if _SESSION_EXIT_RE.search(line):
+            session_exit_seen = True
+
         lane_match = _LANE_RE.search(line)
         if lane_match:
             lane_val = lane_match.group(1).strip()
             if lane_val not in detected_lanes:
                 detected_lanes.append(lane_val)
+            if is_rom_launch and lane_val not in rom_launch_lanes:
+                rom_launch_lanes.append(lane_val)
 
         for mode_match in _MODE_RE.finditer(line):
             mode_val = mode_match.group(1).strip()
@@ -1120,17 +1137,16 @@ def analyze_live_boot_log(
         if _ERROR_TAG_RE.search(err_line) and err_line not in error_lines:
             error_lines.append(err_line)
 
+    # Require an explicit `rom_launch ... lane=Native AOT` line; never fall back
+    # to startup banner `mode=native`, which only reflects binary build type.
     has_instant_play = any(lane.lower() == "instant play" for lane in detected_lanes)
-    has_native_lane = any(lane.lower() == "native aot" for lane in detected_lanes)
-    has_native_mode = any(
-        mode.lower() in ("native", "native-linked") for mode in detected_modes
-    )
-    native_lane_confirmed = (
-        has_native_lane or (not detected_lanes and has_native_mode)
-    ) and not has_instant_play
+    has_native_rom_launch = any(lane.lower() == "native aot" for lane in rom_launch_lanes)
+    native_lane_confirmed = has_native_rom_launch and not has_instant_play
 
     return LiveLogAnalysis(
         line_count=len(log_lines),
+        rom_launch_seen=rom_launch_seen,
+        session_exit_seen=session_exit_seen,
         native_lane_confirmed=native_lane_confirmed,
         detected_lanes=detected_lanes,
         detected_modes=detected_modes,
@@ -1361,9 +1377,19 @@ def _win32_enum_windows_for_pids(pids: set[int]) -> list[tuple[int, int, str, bo
     from ctypes import wintypes
 
     user32 = ctypes.windll.user32
-    results: list[tuple[int, int, str, bool]] = []
-
     WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = wintypes.INT
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, wintypes.INT]
+    user32.GetWindowTextW.restype = wintypes.INT
+
+    results: list[tuple[int, int, str, bool]] = []
 
     def callback(hwnd: int, _lparam: int) -> bool:
         proc_id = wintypes.DWORD(0)
@@ -1386,8 +1412,17 @@ def _win32_enum_windows_for_pids(pids: set[int]) -> list[tuple[int, int, str, bo
 
 def _win32_post_wm_close(hwnd: int) -> bool:
     import ctypes
+    from ctypes import wintypes
 
-    return bool(ctypes.windll.user32.PostMessageW(hwnd, WM_CLOSE, 0, 0))
+    user32 = ctypes.windll.user32
+    user32.PostMessageW.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+    ]
+    user32.PostMessageW.restype = wintypes.BOOL
+    return bool(user32.PostMessageW(hwnd, WM_CLOSE, 0, 0))
 
 
 def _win32_terminate_pid(pid: int) -> bool:
@@ -1396,6 +1431,13 @@ def _win32_terminate_pid(pid: int) -> bool:
 
     PROCESS_TERMINATE = 0x0001
     kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
     handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
     if not handle:
         return False
@@ -1403,6 +1445,17 @@ def _win32_terminate_pid(pid: int) -> bool:
         return bool(kernel32.TerminateProcess(handle, 1))
     finally:
         kernel32.CloseHandle(handle)
+
+
+def _read_bounded_temp_stream(handle: Any, max_bytes: int = MAX_CAPTURED_STDIO_BYTES) -> str:
+    handle.flush()
+    handle.seek(0, os.SEEK_END)
+    size = handle.tell()
+    if size > max_bytes:
+        handle.seek(size - max_bytes)
+    else:
+        handle.seek(0)
+    return handle.read().decode("utf-8", errors="replace")
 
 
 def default_live_session_runner(
@@ -1424,116 +1477,128 @@ def default_live_session_runner(
         else None
     )
 
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    # Redirect child stdout/stderr to temporary files rather than unread pipes
+    # so verbose runtime output can never fill the OS pipe buffer and deadlock.
+    with (
+        tempfile.TemporaryFile(mode="w+b") as stdout_file,
+        tempfile.TemporaryFile(mode="w+b") as stderr_file,
+    ):
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=stdout_file,
+            stderr=stderr_file,
+        )
 
-    tracked_pids: set[int] = {proc.pid}
-    observed_titles: list[str] = []
-    early_exit = False
-    forced_terminate = False
-    close_messages_sent = 0
+        tracked_pids: set[int] = {proc.pid}
+        observed_titles: list[str] = []
+        early_exit = False
+        forced_terminate = False
+        close_messages_sent = 0
 
-    def refresh_windows_and_children() -> tuple[set[int], list[tuple[int, int, str, bool]]]:
-        if not is_windows:
-            alive = {proc.pid} if proc.poll() is None else set()
-            return alive, []
-        snap = _win32_snapshot_processes()
-        live_map = {pid: (ppid, name) for pid, ppid, name in snap}
-        changed = True
-        while changed:
-            changed = False
-            for pid, (ppid, name) in live_map.items():
-                if pid in tracked_pids:
+        def refresh_windows_and_children() -> tuple[set[int], list[tuple[int, int, str, bool]]]:
+            if not is_windows:
+                alive = {proc.pid} if proc.poll() is None else set()
+                return alive, []
+            snap = _win32_snapshot_processes()
+            live_map = {pid: (ppid, name) for pid, ppid, name in snap}
+            changed = True
+            while changed:
+                changed = False
+                for pid, (ppid, name) in live_map.items():
+                    if pid in tracked_pids:
+                        continue
+                    if ppid in tracked_pids:
+                        tracked_pids.add(pid)
+                        changed = True
+                    elif pid not in preexisting_pids and _is_native_child_exe_name(name):
+                        img = _win32_process_image_path(pid)
+                        if img:
+                            img_norm = img.lower()
+                            if (
+                                expected_native_norm is not None
+                                and img_norm == expected_native_norm
+                            ) or (
+                                "aot-cache" in img_norm
+                                and (name == "game.exe" or name.startswith("fn64-"))
+                            ):
+                                tracked_pids.add(pid)
+                                changed = True
+            alive_pids = {pid for pid in tracked_pids if pid in live_map}
+            windows = _win32_enum_windows_for_pids(alive_pids) if alive_pids else []
+            for _, _, title, visible in windows:
+                if not visible:
                     continue
-                if ppid in tracked_pids:
-                    tracked_pids.add(pid)
-                    changed = True
-                elif pid not in preexisting_pids and _is_native_child_exe_name(name):
-                    img = _win32_process_image_path(pid)
-                    if img:
-                        img_norm = img.lower()
-                        if (
-                            expected_native_norm is not None
-                            and img_norm == expected_native_norm
-                        ) or (
-                            "aot-cache" in img_norm
-                            and (name == "game.exe" or name.startswith("fn64-"))
-                        ):
-                            tracked_pids.add(pid)
-                            changed = True
-        alive_pids = {pid for pid in tracked_pids if pid in live_map}
-        windows = _win32_enum_windows_for_pids(alive_pids) if alive_pids else []
-        for _, _, title, visible in windows:
-            if not visible:
-                continue
-            clean = title.strip()
-            if clean and clean not in observed_titles:
-                observed_titles.append(clean)
-        return alive_pids, windows
+                clean = title.strip()
+                if clean and clean not in observed_titles:
+                    observed_titles.append(clean)
+            return alive_pids, windows
 
-    deadline = started + max(0.0, duration_s)
-    handoff_deadline = started + min(duration_s, RELAUNCH_HANDOFF_GRACE_S)
-    while time.monotonic() < deadline:
-        alive_pids, _ = refresh_windows_and_children()
-        if not alive_pids:
-            rc = proc.poll()
-            if rc is not None and rc != 0:
-                early_exit = True
-                break
-            if time.monotonic() >= handoff_deadline:
-                early_exit = True
-                break
-        time.sleep(0.2)
-
-    alive_pids, windows = refresh_windows_and_children()
-    if alive_pids:
-        if is_windows:
-            close_targets = [w for w in windows if w[3]] or windows
-            for hwnd, _, _, _ in close_targets:
-                if _win32_post_wm_close(hwnd):
-                    close_messages_sent += 1
-        else:
-            try:
-                proc.terminate()
-                close_messages_sent = 1
-            except OSError:
-                pass
-
-        grace_deadline = time.monotonic() + max(0.5, close_grace_s)
-        while time.monotonic() < grace_deadline:
+        deadline = started + max(0.0, duration_s)
+        handoff_deadline = started + min(duration_s, RELAUNCH_HANDOFF_GRACE_S)
+        while time.monotonic() < deadline:
             alive_pids, _ = refresh_windows_and_children()
             if not alive_pids:
-                break
+                rc = proc.poll()
+                if rc is not None and rc != 0:
+                    early_exit = True
+                    break
+                if time.monotonic() >= handoff_deadline:
+                    early_exit = True
+                    break
             time.sleep(0.2)
 
-        alive_pids, _ = refresh_windows_and_children()
+        alive_pids, windows = refresh_windows_and_children()
         if alive_pids:
-            forced_terminate = True
             if is_windows:
-                for pid in sorted(alive_pids):
-                    _win32_terminate_pid(pid)
+                close_targets = [w for w in windows if w[3]] or windows
+                for hwnd, _, _, _ in close_targets:
+                    if _win32_post_wm_close(hwnd):
+                        close_messages_sent += 1
             else:
                 try:
-                    proc.kill()
+                    proc.terminate()
+                    close_messages_sent = 1
                 except OSError:
                     pass
 
-    try:
-        stdout_text, stderr_text = proc.communicate(timeout=3.0)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        stdout_text, stderr_text = proc.communicate(timeout=3.0)
-        forced_terminate = True
+            grace_deadline = time.monotonic() + max(0.5, close_grace_s)
+            while time.monotonic() < grace_deadline:
+                alive_pids, _ = refresh_windows_and_children()
+                if not alive_pids:
+                    break
+                time.sleep(0.2)
 
-    # Brief settle window so final session_exit line flushes to fn64.log.
-    time.sleep(0.2)
+            alive_pids, _ = refresh_windows_and_children()
+            if alive_pids:
+                forced_terminate = True
+                if is_windows:
+                    for pid in sorted(alive_pids):
+                        _win32_terminate_pid(pid)
+                else:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            forced_terminate = True
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+        # Brief settle window so final session_exit line flushes to fn64.log.
+        time.sleep(0.2)
+        stdout_text = _read_bounded_temp_stream(stdout_file)
+        stderr_text = _read_bounded_temp_stream(stderr_file)
+
     return LiveSessionOutcome(
         returncode=proc.returncode,
         stdout=stdout_text,
@@ -1630,6 +1695,8 @@ def run_live_boot_check(
     metrics: dict[str, Any] = {
         "log_path": str(active_log_path),
         "new_log_lines": analysis.line_count,
+        "rom_launch_seen": analysis.rom_launch_seen,
+        "session_exit_seen": analysis.session_exit_seen,
         "native_lane_confirmed": analysis.native_lane_confirmed,
         "detected_lanes": analysis.detected_lanes,
         "detected_modes": analysis.detected_modes,
@@ -1650,6 +1717,7 @@ def run_live_boot_check(
         "observed_window_titles": outcome.observed_window_titles,
         "manifest_title": manifest_title,
         "forced_terminate": outcome.forced_terminate,
+        "early_exit": outcome.early_exit,
         "returncode": outcome.returncode,
     }
 
@@ -1660,8 +1728,13 @@ def run_live_boot_check(
         lane_desc = ", ".join(analysis.detected_lanes) if analysis.detected_lanes else "none"
         mode_desc = ", ".join(analysis.detected_modes) if analysis.detected_modes else "none"
         failures.append(
-            f"Native AOT lane not confirmed (lanes=[{lane_desc}], modes=[{mode_desc}])"
+            "explicit rom_launch lane=Native AOT not confirmed "
+            f"(rom_launch_seen={analysis.rom_launch_seen}, lanes=[{lane_desc}], modes=[{mode_desc}])"
         )
+    if outcome.early_exit:
+        failures.append("session exited prematurely before the live run window completed")
+    if outcome.forced_terminate:
+        failures.append("session ignored WM_CLOSE and required forced termination")
     if analysis.error_lines:
         failures.append(
             f"{len(analysis.error_lines)} [ERROR] line(s) in fn64.log: "
@@ -1672,7 +1745,15 @@ def run_live_boot_check(
             f"{len(analysis.panic_lines)} panic line(s) detected: "
             f"{analysis.panic_lines[0][:200]}"
         )
-    if analysis.p95_ms is not None and analysis.p95_ms > max_p95_ms:
+    if not analysis.session_exit_seen:
+        failures.append(
+            "missing session_exit perf summary in fn64.log (clean window close telemetry not recorded)"
+        )
+    if analysis.p95_ms is None:
+        failures.append(
+            f"missing p95_ms metric in fn64.log (cannot verify p95_ms <= {max_p95_ms:.2f} ms gate)"
+        )
+    elif analysis.p95_ms > max_p95_ms:
         failures.append(
             f"p95 frame time {analysis.p95_ms:.2f} ms > limit {max_p95_ms:.2f} ms"
         )
@@ -1934,10 +2015,13 @@ def run_inapp_aot_handoff_check(
             metrics["relaunch_executed"] = True
             metrics["relaunch_returncode"] = outcome.returncode
             metrics["relaunch_forced_terminate"] = outcome.forced_terminate
+            metrics["relaunch_early_exit"] = outcome.early_exit
             new_lines, active_log = read_new_log_lines(snap)
             analysis = analyze_live_boot_log(new_lines, stderr_text=outcome.stderr)
             metrics["relaunch_log_path"] = str(active_log)
             metrics["relaunch_new_log_lines"] = analysis.line_count
+            metrics["relaunch_rom_launch_seen"] = analysis.rom_launch_seen
+            metrics["relaunch_session_exit_seen"] = analysis.session_exit_seen
             metrics["relaunch_native_lane_confirmed"] = analysis.native_lane_confirmed
             metrics["relaunch_detected_lanes"] = analysis.detected_lanes
             metrics["relaunch_error_count"] = len(analysis.error_lines)
@@ -1952,7 +2036,20 @@ def run_inapp_aot_handoff_check(
                     ", ".join(analysis.detected_lanes) if analysis.detected_lanes else "none"
                 )
                 failures.append(
-                    f"`fn64 play` did not hand off to lane=Native AOT (lanes=[{lane_desc}])"
+                    "`fn64 play` did not hand off to explicit rom_launch lane=Native AOT "
+                    f"(rom_launch_seen={analysis.rom_launch_seen}, lanes=[{lane_desc}])"
+                )
+            if outcome.early_exit:
+                failures.append(
+                    "`fn64 play` exited prematurely before the handoff run window completed"
+                )
+            if outcome.forced_terminate:
+                failures.append(
+                    "`fn64 play` ignored WM_CLOSE and required forced termination"
+                )
+            if not analysis.session_exit_seen:
+                failures.append(
+                    "`fn64 play` did not record session_exit in fn64.log"
                 )
             if analysis.error_lines:
                 failures.append(
@@ -1969,15 +2066,23 @@ def run_inapp_aot_handoff_check(
                     f"`fn64 play` exited non-zero: {outcome.returncode}"
                 )
 
-            # Re-check failed.json after relaunch in case a background build failed during play.
-            if not metrics["failed_json_present"] and (cache_dir / "failed.json").is_file():
+            # Re-check failed.json and crashed.json after relaunch.
+            post_failed = (
+                not metrics["failed_json_present"] and (cache_dir / "failed.json").is_file()
+            )
+            post_crashed = (
+                not metrics["crashed_json_present"] and (cache_dir / "crashed.json").is_file()
+            )
+            if post_failed or post_crashed:
                 post_failures, post_metrics = _inspect_aot_cache_dir(
                     cache_dir,
                     effective_sha,
                     expected_rev=expected_rev,
                 )
                 metrics.update(post_metrics)
-                failures.extend(post_failures)
+                for item in post_failures:
+                    if item not in failures:
+                        failures.append(item)
 
     elapsed_s = time.monotonic() - started
     if failures:
