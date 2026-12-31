@@ -1980,6 +1980,13 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         }
     }
 
+    /// Seed `PI_DRAM_ADDR` and `PI_CART_ADDR` with the measured post-IPL3
+    /// handoff state before cartridge entry executes.
+    pub fn install_ipl3_pi_exit(&mut self, exit: crate::Ipl3PiExit) {
+        self.pi_dram_addr = RdramAddr::from_offset(exit.dram_addr.offset() & 0x00ff_fffe);
+        self.pi_cart_addr = exit.cart_addr & !1;
+    }
+
     /// Shim entry path. Raw MMIO converges here after latching its registers.
     pub fn start_pi_dma(&mut self, request: PiDmaRequest) -> Result<(), DeviceFault> {
         let (physical, deadline) = self.preflight_pi_dma(request)?;

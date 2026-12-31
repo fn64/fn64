@@ -4236,3 +4236,18 @@ fn register_coverage_pi_unassigned_word_still_traps() {
     load_rom(vec![0; 64]);
     read_raw_mmio_word(0xa460_003c);
 }
+
+#[test]
+fn ipl3_pi_exit_seeds_hardware_registers_and_leaves_unrecognized_zero() {
+    load_rom(vec![0; 0x2000]);
+    assert!(!install_ipl3_pi_exit(&vec![0; 0x2000], 0x8000_1000));
+    assert_eq!(read_raw_mmio_word(0xa460_0000), Some(0));
+    assert_eq!(read_raw_mmio_word(0xa460_0004), Some(0));
+
+    let exit = fn64_runtime::Ipl3Build::Cic6102Or7101
+        .pi_exit(0x8000_1000)
+        .expect("CIC-6102 PI exit is measured");
+    with_host(|host| host.device_fabric.install_ipl3_pi_exit(exit));
+    assert_eq!(read_raw_mmio_word(0xa460_0000), Some(0x0010_1000));
+    assert_eq!(read_raw_mmio_word(0xa460_0004), Some(0x1000_000c));
+}

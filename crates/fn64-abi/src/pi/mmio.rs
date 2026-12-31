@@ -130,6 +130,17 @@ pub fn install_ipl3_sp_exit(rom: &[u8]) -> bool {
     true
 }
 
+/// Leave `PI_DRAM_ADDR` and `PI_CART_ADDR` as the ROM's IPL3 build leaves them
+/// ([`fn64_runtime::Ipl3Build::pi_exit`]). Call after [`load_rom`]. Returns
+/// whether the build's PI exit state is measured.
+pub fn install_ipl3_pi_exit(rom: &[u8], entry_pc: u32) -> bool {
+    let Some(exit) = fn64_runtime::Ipl3Build::identify(rom).pi_exit(entry_pc) else {
+        return false;
+    };
+    with_host(|host| host.device_fabric.install_ipl3_pi_exit(exit));
+    true
+}
+
 /// Leave SP DMEM as a loader other than a measured IPL3 leaves it. Call after
 /// [`load_rom`].
 pub fn install_sp_dmem(bank: &[u8; 0x1000]) {

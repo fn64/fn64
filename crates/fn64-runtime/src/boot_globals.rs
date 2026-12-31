@@ -280,6 +280,46 @@ impl Ipl3Build {
             | Self::Unrecognized => None,
         }
     }
+
+    /// `PI_DRAM_ADDR` and `PI_CART_ADDR` as this build's stage 2 leaves them
+    /// before jumping to `effective_entry`, read from the build's 1 MiB PI DMA
+    /// (`rom[0x4c0..0x510]`) and final ROM entry fetch (`rom[0x764..0x768]`:
+    /// `lw $t1, 8($t3)` from `0xB000_0008`, which advances `PI_CART_ADDR` to
+    /// `0x1000_000C` on real hardware; ISC ares `n64/pi/bus.hpp`).
+    ///
+    /// Returns `None` for builds whose PI exit registers remain unmeasured.
+    pub const fn pi_exit(self, effective_entry: u32) -> Option<Ipl3PiExit> {
+        match self {
+            Self::Cic6102Or7101 => {
+                let dram_start = effective_entry & 0x00ff_fffe;
+                let dram_end = (dram_start.wrapping_add(0x10_0000).wrapping_add(7) & !7)
+                    & 0x00ff_fffe;
+                Some(Ipl3PiExit {
+                    dram_addr: RdramAddr::from_offset(dram_end),
+                    cart_addr: 0x1000_000c,
+                })
+            }
+            Self::Cic6101
+            | Self::Cic6103Or7103
+            | Self::Cic6105Or7105
+            | Self::Cic6106Or7106
+            | Self::Cic7102
+            | Self::FlatHeader
+            | Self::Alternate6102
+            | Self::Alternate6103
+            | Self::PiStub
+            | Self::PiStubAlt
+            | Self::Unrecognized => None,
+        }
+    }
+}
+
+/// `PI_DRAM_ADDR` and `PI_CART_ADDR` as a measured IPL3 stage 2 leaves them
+/// when transferring control to the cartridge entry point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ipl3PiExit {
+    pub dram_addr: RdramAddr,
+    pub cart_addr: u32,
 }
 
 /// SP DMEM and IMEM as a build's stage 2 leaves them: every word `fill`, then
@@ -648,6 +688,25 @@ mod tests {
         assert!(dmem7102.iter().chain(imem7102.iter()).all(|&b| b == 0));
         assert_eq!(Ipl3Build::Cic6105Or7105.sp_exit(), None);
         assert_eq!(Ipl3Build::Unrecognized.sp_exit(), None);
+    }
+
+    #[test]
+    fn pi_exit_matches_measured_cic_6102_handoff() {
+        assert_eq!(
+            Ipl3Build::Cic6102Or7101.pi_exit(0x8000_1000),
+            Some(Ipl3PiExit {
+                dram_addr: RdramAddr::from_offset(0x0010_1000),
+                cart_addr: 0x1000_000c,
+            })
+        );
+        assert_eq!(
+            Ipl3Build::Cic6102Or7101.pi_exit(0x8000_0400),
+            Some(Ipl3PiExit {
+                dram_addr: RdramAddr::from_offset(0x0010_0400),
+                cart_addr: 0x1000_000c,
+            })
+        );
+        assert_eq!(Ipl3Build::Unrecognized.pi_exit(0x8000_1000), None);
     }
 
     #[test]

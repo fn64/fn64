@@ -223,6 +223,11 @@ impl InstalledRom {
             fn64_abi::install_sp_dmem(&elf.sp_dmem(tv_type));
             boot_context.gprs = [0; 32];
             boot_context.gprs[29] = ElfBoot::STACK;
+        } else {
+            let pi = fn64_abi::install_ipl3_pi_exit(&rom, entry_pc);
+            if diag_ipl3_stage2 {
+                log(format_args!("diag_ipl3_stage2 pi_exit={pi}"));
+            }
         }
 
         let with_static_entry = generated.is_some();
