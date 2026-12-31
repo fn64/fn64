@@ -1147,4 +1147,81 @@ mod tests {
         }
         assert_eq!(distinct_focused.len(), 18);
     }
+
+    #[test]
+    fn card_renders_decoded_cover_texture_and_falls_back_to_procedural_when_absent() {
+        let ctx = egui::Context::default();
+        apply_couch_theme(&ctx);
+        let mut state = FreeGamesModalState::default();
+        let snap = CouchHomeSnapshot::default();
+        let rgba = [32u8, 160, 240, 255].repeat(20 * 14);
+        let entries = [
+            HomebrewGameItem {
+                id: "with-cover",
+                title: "With Cover",
+                author: "dev-a",
+                genre: "Action",
+                license: "MIT",
+                summary: Some("Has a real sourced cover."),
+                size_bytes: 1024 * 1024,
+                format: "z64",
+                status: HomebrewInstallStatus::Available,
+                cover: Some(crate::couch::model::ThumbnailImage {
+                    id: 77,
+                    width: 20,
+                    height: 14,
+                    rgba: &rgba,
+                }),
+            },
+            HomebrewGameItem {
+                id: "without-cover",
+                title: "Without Cover",
+                author: "dev-b",
+                genre: "Puzzle",
+                license: "MIT",
+                summary: Some("Uses procedural fallback."),
+                size_bytes: 512 * 1024,
+                format: "z64",
+                status: HomebrewInstallStatus::Available,
+                cover: None,
+            },
+        ];
+        let hb = HomebrewShelfUi {
+            open: true,
+            catalog: HomebrewCatalogState::Ready,
+            entries: &entries,
+            busy_id: None,
+            notice: None,
+        };
+        let _ = run_modal(&ctx, &snap, &hb, &mut state, vec![]);
+        let (out, _, painted) = run_modal(&ctx, &snap, &hb, &mut state, vec![]);
+        assert!(painted);
+        fn collect_textured_rects(shape: &egui::Shape, acc: &mut Vec<Rect>) {
+            match shape {
+                egui::Shape::Rect(rect_shape) if rect_shape.brush.is_some() => {
+                    acc.push(rect_shape.rect);
+                }
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        collect_textured_rects(s, acc);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut textured_rects = Vec::new();
+        for clipped in &out.shapes {
+            collect_textured_rects(&clipped.shape, &mut textured_rects);
+        }
+        assert_eq!(
+            textured_rects.len(),
+            1,
+            "expected exactly 1 textured cover card for with-cover"
+        );
+        let aspect = textured_rects[0].aspect_ratio();
+        assert!(
+            (aspect - (10.0 / 7.0)).abs() < 0.05,
+            "expected ~10:7 cover aspect ratio, got {aspect}"
+        );
+    }
 }

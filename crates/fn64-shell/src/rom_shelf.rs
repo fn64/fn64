@@ -203,6 +203,8 @@ pub struct IndexedFile {
 pub struct HomebrewShelfMeta {
     pub title: String,
     pub genre: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -744,6 +746,9 @@ fn run_index_pass(
 
     let shelf = discover_with_index(paths, &merged_index);
     let mut covers = HashMap::new();
+    let household = paths.household();
+    let household_index = (household != *paths).then(|| load_index(&household));
+    let hb_covers_dir = crate::homebrew::homebrew_covers_cache_dir(paths);
     for rom in &shelf {
         if cancel.load(Ordering::Relaxed) {
             return None;
@@ -751,6 +756,18 @@ fn run_index_pass(
         if let Some(cover_path) = &rom.custom_cover_path {
             if let Ok(image) = crate::box_art::load_cover_image(cover_path) {
                 covers.insert(rom.preference_key(), image);
+                continue;
+            }
+        }
+        if let Some(sha) = rom.canonical_sha256.as_deref() {
+            let sha_lower = sha.to_ascii_lowercase();
+            if let Some(cover_sha) =
+                lookup_homebrew_meta(&merged_index, household_index.as_ref(), &sha_lower)
+                    .and_then(|meta| meta.cover_sha256.as_deref())
+            {
+                if let Some(image) = crate::homebrew::load_cached_cover(&hb_covers_dir, cover_sha) {
+                    covers.insert(rom.preference_key(), image);
+                }
             }
         }
     }
@@ -819,6 +836,7 @@ pub fn record_indexed_rom(
 
 /// Record a newly installed verified homebrew ROM along with its curated title
 /// and genre so the library shows both immediately offline.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn record_indexed_homebrew(
     paths: &ProfilePaths,
     rom_path: &Path,
@@ -826,11 +844,73 @@ pub fn record_indexed_homebrew(
     title: &str,
     genre: &str,
 ) -> std::io::Result<()> {
+    record_indexed_homebrew_with_cover(paths, rom_path, canonical_sha256, title, genre, None)
+}
+
+/// Record a newly installed verified homebrew ROM along with its curated title,
+/// genre, and optional verified cover SHA-256 so the Home shelf renders its
+/// cached cover immediately offline.
+pub fn record_indexed_homebrew_with_cover(
+    paths: &ProfilePaths,
+    rom_path: &Path,
+    canonical_sha256: &str,
+    title: &str,
+    genre: &str,
+    cover_sha256: Option<&str>,
+) -> std::io::Result<()> {
+    let cover_sha256 = cover_sha256
+        .map(str::trim)
+        .filter(|sha| fn64_boot_harness::is_valid_sha256_hex(sha))
+        .map(str::to_ascii_lowercase);
     let meta = HomebrewShelfMeta {
         title: title.trim().to_owned(),
         genre: genre.trim().to_owned(),
+        cover_sha256,
     };
     record_indexed_rom_with_homebrew_meta(paths, rom_path, canonical_sha256, Some(meta))
+}
+
+/// Backfill or update the verified `cover_sha256` on an already-installed
+/// homebrew ROM's shelf metadata so previously installed Free Games also pick
+/// up their cached cover on the Home shelf across restarts.
+pub fn record_homebrew_cover_sha(
+    paths: &ProfilePaths,
+    rom_sha256: &str,
+    title: &str,
+    genre: &str,
+    cover_sha256: &str,
+) -> std::io::Result<()> {
+    let rom_sha = rom_sha256.to_ascii_lowercase();
+    let cover_sha = cover_sha256.to_ascii_lowercase();
+    if !fn64_boot_harness::is_valid_sha256_hex(&rom_sha)
+        || !fn64_boot_harness::is_valid_sha256_hex(&cover_sha)
+    {
+        return Ok(());
+    }
+    let update = |target: &ProfilePaths| -> std::io::Result<()> {
+        with_index_lock(target, || {
+            let mut index = load_index(target);
+            let entry = index
+                .homebrew_metadata
+                .entry(rom_sha.clone())
+                .or_insert_with(|| HomebrewShelfMeta {
+                    title: title.trim().to_owned(),
+                    genre: genre.trim().to_owned(),
+                    cover_sha256: None,
+                });
+            if entry.cover_sha256.as_deref() == Some(cover_sha.as_str()) {
+                return Ok(());
+            }
+            entry.cover_sha256 = Some(cover_sha.clone());
+            save_index(target, &index)
+        })
+    };
+    update(paths)?;
+    let household = paths.household();
+    if household != *paths {
+        update(&household)?;
+    }
+    Ok(())
 }
 
 fn record_indexed_rom_with_homebrew_meta(
@@ -2204,5 +2284,74 @@ mod tests {
             curated_title_for_sha(&player2, &sha_a).as_deref(),
             Some("Junkrunner 64 DX")
         );
+    }
+
+    #[test]
+    fn installed_homebrew_loads_cached_cover_offline_and_respects_custom_cover_precedence() {
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(dir.path()));
+        std::fs::create_dir_all(paths.roms_dir()).unwrap();
+
+        let mut rom_bytes = vec![0x11u8; 4096];
+        rom_bytes[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        let rom_path = paths.roms_dir().join("Junkrunner 64.z64");
+        std::fs::write(&rom_path, &rom_bytes).unwrap();
+        let rom_sha = fn64_net::hex(&Sha256::digest(&rom_bytes));
+
+        let hb_pixels = [24u8, 120, 210, 255].repeat(20 * 14);
+        let hb_png =
+            fn64_render_wgpu::texture_pack::encode_rgba8_png(20, 14, &hb_pixels).unwrap();
+        let cover_sha = fn64_net::hex(&Sha256::digest(&hb_png));
+        let hb_cache_dir = crate::homebrew::homebrew_covers_cache_dir(&paths);
+        std::fs::create_dir_all(&hb_cache_dir).unwrap();
+        std::fs::write(
+            crate::homebrew::homebrew_cover_cache_path(&hb_cache_dir, &cover_sha).unwrap(),
+            &hb_png,
+        )
+        .unwrap();
+
+        record_indexed_homebrew_with_cover(
+            &paths,
+            &rom_path,
+            &rom_sha,
+            "Junkrunner 64",
+            "3D Action-Adventure",
+            Some(&cover_sha),
+        )
+        .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let snap = run_index_pass(&paths, 1, &cancel, || {}).expect("index pass");
+        let shelf_rom = snap
+            .shelf
+            .iter()
+            .find(|r| r.canonical_sha256.as_deref() == Some(rom_sha.as_str()))
+            .expect("indexed homebrew on shelf");
+        // Cached homebrew cover loads automatically offline without masquerading as a custom cover.
+        assert!(shelf_rom.custom_cover_path.is_none());
+        let loaded = snap
+            .covers
+            .get(&shelf_rom.preference_key())
+            .expect("cached homebrew cover loaded for Home shelf");
+        assert_eq!((loaded.width, loaded.height), (20, 14));
+        assert_eq!(&loaded.rgba[0..4], &[24, 120, 210, 255]);
+
+        // An explicit user custom cover takes precedence over the cached homebrew cover.
+        let custom_pixels = [230u8, 50, 40, 255].repeat(16 * 16);
+        let custom_png =
+            fn64_render_wgpu::texture_pack::encode_rgba8_png(16, 16, &custom_pixels).unwrap();
+        let custom_src = dir.path().join("custom.png");
+        std::fs::write(&custom_src, &custom_png).unwrap();
+        set_custom_cover(&paths, shelf_rom, &custom_src).unwrap();
+
+        let snap2 = run_index_pass(&paths, 2, &cancel, || {}).expect("index pass 2");
+        let loaded2 = snap2
+            .covers
+            .get(&shelf_rom.preference_key())
+            .expect("user custom cover loaded");
+        assert_eq!((loaded2.width, loaded2.height), (16, 16));
+        assert_eq!(&loaded2.rgba[0..4], &[230, 50, 40, 255]);
     }
 }

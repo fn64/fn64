@@ -14,7 +14,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,12 +31,16 @@ use tempfile::{NamedTempFile, PathPersistError, TempPath};
 pub const DEFAULT_CATALOG_URL: &str = "https://fn64.app/homebrew/index.json";
 pub const MAX_CATALOG_BYTES: usize = 64 * 1024;
 pub const MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_COVER_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_CATALOG_ENTRIES: usize = 32;
 pub const CATALOG_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(90);
+pub const COVER_TIMEOUT: Duration = Duration::from_secs(10);
 pub const STAGING_PREFIX: &str = ".fn64-homebrew-tmp-";
+pub const COVER_STAGING_PREFIX: &str = ".fn64-homebrew-cover-tmp-";
 
 pub const CATALOG_ALLOWED_HOSTS: &[&str] = &["fn64.app"];
+pub const COVER_ALLOWED_HOSTS: &[&str] = CATALOG_ALLOWED_HOSTS;
 pub const DOWNLOAD_ALLOWED_HOSTS: &[&str] = &[
     "github.com",
     "raw.githubusercontent.com",
@@ -47,6 +51,15 @@ pub const DOWNLOAD_ALLOWED_HOSTS: &[&str] = &[
 pub const fn production_catalog_policy() -> HttpPolicy<'static> {
     HttpPolicy {
         allowed_hosts: CATALOG_ALLOWED_HOSTS,
+        max_redirects: 0,
+        allow_loopback_http: false,
+        require_standard_https_port: true,
+    }
+}
+
+pub const fn production_cover_policy() -> HttpPolicy<'static> {
+    HttpPolicy {
+        allowed_hosts: COVER_ALLOWED_HOSTS,
         max_redirects: 0,
         allow_loopback_http: false,
         require_standard_https_port: true,
@@ -116,11 +129,26 @@ pub struct HomebrewEntry {
     pub format: HomebrewFormat,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Optional HTTPS cover art PNG URL (`https://fn64.app/homebrew/covers/<id>.png`).
+    /// Ignored unless paired with a valid 64-hex `cover_sha256`.
+    #[serde(default)]
+    pub cover_url: Option<String>,
+    /// Exact lowercase 64-char SHA-256 of the cover PNG bytes.
+    #[serde(default)]
+    pub cover_sha256: Option<String>,
 }
 
 impl HomebrewEntry {
     pub fn expected_rom_sha256(&self) -> &str {
         self.rom_sha256.as_deref().unwrap_or(&self.sha256)
+    }
+
+    /// Return the verified `(cover_url, cover_sha256)` pair only when both are
+    /// present and the digest is a valid lowercase 64-hex SHA-256.
+    pub fn validated_cover(&self) -> Option<(&str, &str)> {
+        let url = self.cover_url.as_deref()?;
+        let sha = self.cover_sha256.as_deref()?;
+        (!url.is_empty() && is_lowercase_sha256(sha)).then_some((url, sha))
     }
 }
 
@@ -150,6 +178,8 @@ pub enum HomebrewError {
     RomDigestMismatch { expected: String, actual: String },
     #[error("ROM validation failed: {0}")]
     Intake(#[from] fn64_rom_intake::RomIntakeError),
+    #[error("cover image decode failed: {0}")]
+    Cover(#[from] crate::box_art::BoxArtError),
     #[error("download cancelled")]
     Cancelled,
     #[error("filesystem error: {0}")]
@@ -220,12 +250,22 @@ pub fn parse_catalog(
         allow_loopback_http: download_policy.allow_loopback_http,
         require_standard_https_port: download_policy.require_standard_https_port,
     };
+    let cover_url_policy = HttpPolicy {
+        allowed_hosts: if download_policy.allow_loopback_http {
+            &[]
+        } else {
+            COVER_ALLOWED_HOSTS
+        },
+        max_redirects: 0,
+        allow_loopback_http: download_policy.allow_loopback_http,
+        require_standard_https_port: download_policy.require_standard_https_port,
+    };
     let mut seen_ids = HashSet::new();
     let mut seen_wire_hashes = HashSet::new();
     let mut seen_rom_hashes = HashSet::new();
     let mut enabled = Vec::new();
 
-    for entry in catalog.entries {
+    for mut entry in catalog.entries {
         if !is_valid_id(&entry.id) {
             return Err(HomebrewError::InvalidCatalog(format!(
                 "invalid game id {:?}",
@@ -300,6 +340,24 @@ pub fn parse_catalog(
                 entry.id
             )));
         }
+        // Fail closed on cover art metadata: both cover_url and a valid 64-hex
+        // cover_sha256 are required, and cover_url must pass the HTTPS/host
+        // policy. Invalid or unverified cover fields are cleared rather than
+        // blocking the game entry.
+        match (entry.cover_url.as_deref(), entry.cover_sha256.as_deref()) {
+            (None, None) => {}
+            (Some(url), Some(sha))
+                if is_lowercase_sha256(sha)
+                    && validate_url_with_policy(url, cover_url_policy).is_ok() => {}
+            _ => {
+                crate::runtime_log::warn(
+                    "homebrew",
+                    format!("cover_metadata_ignored id={}", entry.id),
+                );
+                entry.cover_url = None;
+                entry.cover_sha256 = None;
+            }
+        }
         if entry.enabled {
             enabled.push(entry);
         }
@@ -319,6 +377,7 @@ pub(crate) fn format_error_chain(err: &HomebrewError) -> String {
         HomebrewError::DigestMismatch { .. } => "digest_mismatch",
         HomebrewError::RomDigestMismatch { .. } => "rom_digest_mismatch",
         HomebrewError::Intake(_) => "intake",
+        HomebrewError::Cover(_) => "cover",
         HomebrewError::Cancelled => "cancelled",
         HomebrewError::Io(_) => "io",
     };
@@ -789,6 +848,175 @@ where
     })
 }
 
+/// Profile-shared cache directory for SHA-256-verified homebrew cover PNGs:
+/// `<cache_dir>/homebrew-covers/`.
+pub fn homebrew_covers_cache_dir(paths: &crate::profile_paths::ProfilePaths) -> PathBuf {
+    paths.roms_dir().with_file_name("cache").join("homebrew-covers")
+}
+
+/// Content-addressed disk cache path `<cache_dir>/<cover_sha256>.png`.
+/// Returns `None` if `cover_sha256` is not a valid lowercase 64-hex digest.
+pub fn homebrew_cover_cache_path(cache_dir: &Path, cover_sha256: &str) -> Option<PathBuf> {
+    is_lowercase_sha256(cover_sha256).then(|| cache_dir.join(format!("{cover_sha256}.png")))
+}
+
+/// Remove any leftover `.fn64-homebrew-cover-tmp-*` staging files in `cache_dir`.
+pub fn sweep_stale_cover_staging_files(cache_dir: &Path) {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(COVER_STAGING_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_file() {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn read_bounded_cover_file(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+    let file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > max_bytes as u64 {
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
+
+fn verify_and_decode_cached_cover(
+    path: &Path,
+    expected_sha256: &str,
+    max_bytes: usize,
+) -> Option<crate::game_identity::LocalCoverImage> {
+    let bytes = read_bounded_cover_file(path, max_bytes).ok().flatten()?;
+    let actual = fn64_net::hex(&Sha256::digest(&bytes));
+    if actual != expected_sha256 {
+        return None;
+    }
+    crate::box_art::load_cover_image(path).ok()
+}
+
+/// Offline-only load of a previously verified cached homebrew cover PNG from
+/// `<cache_dir>/<cover_sha256>.png`. Never performs network I/O and re-checks
+/// size and SHA-256 before decoding.
+pub fn load_cached_cover(
+    cache_dir: &Path,
+    cover_sha256: &str,
+) -> Option<crate::game_identity::LocalCoverImage> {
+    let path = homebrew_cover_cache_path(cache_dir, cover_sha256)?;
+    if !path.is_file() {
+        return None;
+    }
+    verify_and_decode_cached_cover(&path, cover_sha256, MAX_COVER_BYTES)
+}
+
+/// Load a verified homebrew cover from disk cache or fetch it over HTTPS with
+/// strict policy enforcement, 2 MiB size cap, SHA-256 verification, strict PNG
+/// decode via `box_art::load_cover_image`, and atomic temp-file persistence.
+pub fn fetch_or_load_cover(
+    cache_dir: &Path,
+    cover_url: &str,
+    cover_sha256: &str,
+    cover_policy: HttpPolicy<'_>,
+    cancel: Arc<AtomicBool>,
+) -> Result<crate::game_identity::LocalCoverImage, HomebrewError> {
+    fetch_or_load_cover_with_limit(
+        cache_dir,
+        cover_url,
+        cover_sha256,
+        cover_policy,
+        MAX_COVER_BYTES,
+        cancel,
+    )
+}
+
+fn fetch_or_load_cover_with_limit(
+    cache_dir: &Path,
+    cover_url: &str,
+    cover_sha256: &str,
+    cover_policy: HttpPolicy<'_>,
+    max_bytes: usize,
+    cancel: Arc<AtomicBool>,
+) -> Result<crate::game_identity::LocalCoverImage, HomebrewError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(HomebrewError::Cancelled);
+    }
+    if !is_lowercase_sha256(cover_sha256) {
+        return Err(HomebrewError::InvalidCatalog(
+            "invalid cover_sha256".to_owned(),
+        ));
+    }
+    validate_url_with_policy(cover_url, cover_policy)?;
+    let dest = homebrew_cover_cache_path(cache_dir, cover_sha256).ok_or_else(|| {
+        HomebrewError::InvalidCatalog("invalid cover_sha256".to_owned())
+    })?;
+    if dest.is_file() {
+        if let Some(image) = verify_and_decode_cached_cover(&dest, cover_sha256, max_bytes) {
+            return Ok(image);
+        }
+        let _ = fs::remove_file(&dest);
+    }
+
+    let bytes = https_get_with_policy(
+        cover_url,
+        max_bytes,
+        COVER_TIMEOUT,
+        cover_policy,
+        Arc::clone(&cancel),
+    )
+    .map_err(|err| match err {
+        HttpGetError::Cancelled => HomebrewError::Cancelled,
+        other => HomebrewError::Http(other),
+    })?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(HomebrewError::Cancelled);
+    }
+    if bytes.len() > max_bytes {
+        return Err(HomebrewError::Http(HttpGetError::TooLarge(max_bytes)));
+    }
+    let actual_sha = fn64_net::hex(&Sha256::digest(&bytes));
+    if actual_sha != cover_sha256 {
+        return Err(HomebrewError::DigestMismatch {
+            expected: cover_sha256.to_owned(),
+            actual: actual_sha,
+        });
+    }
+
+    fs::create_dir_all(cache_dir)?;
+    sweep_stale_cover_staging_files(cache_dir);
+
+    let mut temp = tempfile::Builder::new()
+        .prefix(COVER_STAGING_PREFIX)
+        .suffix(".png")
+        .tempfile_in(cache_dir)?;
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    // Close write handle before decode and persist for Windows compatibility.
+    let temp_path = temp.into_temp_path();
+
+    let image = crate::box_art::load_cover_image(&temp_path)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(HomebrewError::Cancelled);
+    }
+    match persist_noclobber_with_retry(temp_path, &dest) {
+        Ok(()) => {}
+        Err(persist_err) if persist_err.error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(persist_err) => return Err(HomebrewError::Io(persist_err.error)),
+    }
+    Ok(image)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1084,6 +1312,8 @@ mod tests {
             rom_sha256: None,
             format: HomebrewFormat::Z64,
             enabled: true,
+            cover_url: None,
+            cover_sha256: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let roms_dir = dir.path().join("roms");
@@ -1125,6 +1355,8 @@ mod tests {
             rom_sha256: None,
             format: HomebrewFormat::Z64,
             enabled: true,
+            cover_url: None,
+            cover_sha256: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let roms_dir = dir.path().join("roms");
@@ -1193,6 +1425,8 @@ mod tests {
             rom_sha256: None,
             format: HomebrewFormat::Z64,
             enabled: true,
+            cover_url: None,
+            cover_sha256: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let roms_dir = dir.path().join("roms");
@@ -1254,6 +1488,8 @@ mod tests {
             rom_sha256: None,
             format: HomebrewFormat::Z64,
             enabled: true,
+            cover_url: None,
+            cover_sha256: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let roms_dir = dir.path().join("roms");
@@ -1464,6 +1700,8 @@ mod tests {
             rom_sha256: None,
             format: HomebrewFormat::Z64,
             enabled: true,
+            cover_url: None,
+            cover_sha256: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let roms_dir = dir.path().join("roms");
@@ -1530,6 +1768,8 @@ mod tests {
             rom_sha256: None,
             format: HomebrewFormat::Z64,
             enabled: true,
+            cover_url: None,
+            cover_sha256: None,
         };
         let roms_dir = dir.path().join("roms");
         let inst_err = install_entry(
@@ -1561,5 +1801,271 @@ mod tests {
                 && log.contains("SHA-256 verification failed"),
             "expected install_failed with digest_mismatch chain in log:\n{log}"
         );
+    }
+
+    fn synthetic_cover_png(width: u32, height: u32, rgba_seed: [u8; 4]) -> Vec<u8> {
+        let pixels = rgba_seed.repeat((width * height) as usize);
+        fn64_render_wgpu::texture_pack::encode_rgba8_png(width, height, &pixels).unwrap()
+    }
+
+    #[test]
+    fn catalog_parsing_supports_optional_covers_and_fails_closed_on_unverified_metadata() {
+        let rom_sha = |ch: char| ch.to_string().repeat(64);
+        let cover_sha = "1".repeat(64);
+        let raw = format!(
+            r#"{{
+                "version": 1,
+                "entries": [
+                    {{
+                        "id": "no-cover",
+                        "title": "No Cover",
+                        "author": "dev",
+                        "genre": "Puzzle",
+                        "license": "MIT",
+                        "license_url": "https://github.com/a/b",
+                        "source_url": "https://github.com/a/b",
+                        "url": "https://github.com/a/b/releases/download/v1/a.z64",
+                        "bytes": 4096,
+                        "sha256": "{s1}",
+                        "format": "z64",
+                        "enabled": true
+                    }},
+                    {{
+                        "id": "valid-cover",
+                        "title": "Valid Cover",
+                        "author": "dev",
+                        "genre": "Racing",
+                        "license": "MIT",
+                        "license_url": "https://github.com/a/b",
+                        "source_url": "https://github.com/a/b",
+                        "url": "https://github.com/a/b/releases/download/v1/b.z64",
+                        "bytes": 4096,
+                        "sha256": "{s2}",
+                        "format": "z64",
+                        "enabled": true,
+                        "cover_url": "https://fn64.app/homebrew/covers/valid-cover.png",
+                        "cover_sha256": "{cover_sha}"
+                    }},
+                    {{
+                        "id": "missing-sha",
+                        "title": "Missing Sha",
+                        "author": "dev",
+                        "genre": "Action",
+                        "license": "MIT",
+                        "license_url": "https://github.com/a/b",
+                        "source_url": "https://github.com/a/b",
+                        "url": "https://github.com/a/b/releases/download/v1/c.z64",
+                        "bytes": 4096,
+                        "sha256": "{s3}",
+                        "format": "z64",
+                        "enabled": true,
+                        "cover_url": "https://fn64.app/homebrew/covers/missing-sha.png"
+                    }},
+                    {{
+                        "id": "bad-sha",
+                        "title": "Bad Sha",
+                        "author": "dev",
+                        "genre": "Action",
+                        "license": "MIT",
+                        "license_url": "https://github.com/a/b",
+                        "source_url": "https://github.com/a/b",
+                        "url": "https://github.com/a/b/releases/download/v1/d.z64",
+                        "bytes": 4096,
+                        "sha256": "{s4}",
+                        "format": "z64",
+                        "enabled": true,
+                        "cover_url": "https://fn64.app/homebrew/covers/bad-sha.png",
+                        "cover_sha256": "NOT-A-VALID-SHA"
+                    }},
+                    {{
+                        "id": "http-cover",
+                        "title": "Http Cover",
+                        "author": "dev",
+                        "genre": "Action",
+                        "license": "MIT",
+                        "license_url": "https://github.com/a/b",
+                        "source_url": "https://github.com/a/b",
+                        "url": "https://github.com/a/b/releases/download/v1/e.z64",
+                        "bytes": 4096,
+                        "sha256": "{s5}",
+                        "format": "z64",
+                        "enabled": true,
+                        "cover_url": "http://fn64.app/homebrew/covers/http-cover.png",
+                        "cover_sha256": "{cover_sha}"
+                    }},
+                    {{
+                        "id": "foreign-host-cover",
+                        "title": "Foreign Host",
+                        "author": "dev",
+                        "genre": "Action",
+                        "license": "MIT",
+                        "license_url": "https://github.com/a/b",
+                        "source_url": "https://github.com/a/b",
+                        "url": "https://github.com/a/b/releases/download/v1/f.z64",
+                        "bytes": 4096,
+                        "sha256": "{s6}",
+                        "format": "z64",
+                        "enabled": true,
+                        "cover_url": "https://evil.example/cover.png",
+                        "cover_sha256": "{cover_sha}"
+                    }}
+                ]
+            }}"#,
+            s1 = rom_sha('a'),
+            s2 = rom_sha('b'),
+            s3 = rom_sha('c'),
+            s4 = rom_sha('d'),
+            s5 = rom_sha('e'),
+            s6 = rom_sha('f'),
+        );
+
+        let entries = parse_catalog(raw.as_bytes(), production_download_policy()).unwrap();
+        assert_eq!(entries.len(), 6);
+        assert_eq!(entries[0].validated_cover(), None);
+        assert_eq!(
+            entries[1].validated_cover(),
+            Some((
+                "https://fn64.app/homebrew/covers/valid-cover.png",
+                cover_sha.as_str()
+            ))
+        );
+        // Unverified / invalid covers are stripped (fail closed) while keeping the game entry.
+        for ignored in &entries[2..] {
+            assert_eq!(ignored.cover_url, None, "expected None for {}", ignored.id);
+            assert_eq!(ignored.cover_sha256, None, "expected None for {}", ignored.id);
+            assert_eq!(ignored.validated_cover(), None);
+        }
+    }
+
+    #[test]
+    fn cover_fetch_verifies_sha256_persists_atomically_and_serves_disk_cache_without_network() {
+        let png = synthetic_cover_png(20, 14, [42, 160, 220, 255]);
+        let sha = sha256_hex(&png);
+        let (port, server) = spawn_mock_server(vec![http_200(&png)]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("homebrew-covers");
+        let url = format!("http://127.0.0.1:{port}/cover.png");
+
+        let img = fetch_or_load_cover(
+            &cache_dir,
+            &url,
+            &sha,
+            local_policy(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        assert_eq!((img.width, img.height), (20, 14));
+        let cached_file = homebrew_cover_cache_path(&cache_dir, &sha).unwrap();
+        assert!(cached_file.is_file());
+        // Zero staging files left behind.
+        let staging: Vec<_> = fs::read_dir(&cache_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(COVER_STAGING_PREFIX)
+            })
+            .collect();
+        assert!(staging.is_empty());
+
+        // Second load with dead port must hit disk cache with zero network requests.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let cached_img = fetch_or_load_cover(
+            &cache_dir,
+            &format!("http://127.0.0.1:{dead_port}/unreachable.png"),
+            &sha,
+            local_policy(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(cached_img.id, img.id);
+        assert_eq!((cached_img.width, cached_img.height), (20, 14));
+
+        // Offline helper loads the exact same cover without a URL.
+        let offline = load_cached_cover(&cache_dir, &sha).expect("offline cache hit");
+        assert_eq!(offline.id, img.id);
+    }
+
+    #[test]
+    fn cover_fetch_rejects_sha256_mismatch_size_cap_and_corrupt_png_with_zero_cached_files() {
+        let png = synthetic_cover_png(16, 12, [200, 80, 40, 255]);
+        let wrong_sha = "f".repeat(64);
+        let bad_png = b"not-a-valid-png-payload".to_vec();
+        let bad_png_sha = sha256_hex(&bad_png);
+        let oversized = vec![0xABu8; 4096];
+        let oversized_sha = sha256_hex(&oversized);
+
+        let (port, server) = spawn_mock_server(vec![
+            http_200(&png),
+            http_200(&oversized),
+            http_200(&bad_png),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("homebrew-covers");
+
+        // 1. SHA-256 mismatch rejected.
+        let err = fetch_or_load_cover(
+            &cache_dir,
+            &format!("http://127.0.0.1:{port}/mismatch.png"),
+            &wrong_sha,
+            local_policy(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap_err();
+        assert!(matches!(err, HomebrewError::DigestMismatch { .. }));
+
+        // 2. Size cap exceeded rejected.
+        let err = fetch_or_load_cover_with_limit(
+            &cache_dir,
+            &format!("http://127.0.0.1:{port}/oversized.png"),
+            &oversized_sha,
+            local_policy(),
+            1024,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap_err();
+        assert!(matches!(err, HomebrewError::Http(HttpGetError::TooLarge(1024))));
+
+        // 3. Matching SHA-256 but corrupt PNG rejected and temp unlinked.
+        let err = fetch_or_load_cover(
+            &cache_dir,
+            &format!("http://127.0.0.1:{port}/corrupt.png"),
+            &bad_png_sha,
+            local_policy(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap_err();
+        assert!(matches!(err, HomebrewError::Cover(_)));
+        server.join().unwrap();
+
+        let files: Vec<_> = fs::read_dir(&cache_dir)
+            .map(|rd| rd.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+        assert!(files.is_empty(), "rejected covers must leave 0 cached files: {files:?}");
+    }
+
+    #[test]
+    fn cover_fetch_honors_pre_cancelled_token_without_touching_network() {
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("homebrew-covers");
+        let err = fetch_or_load_cover(
+            &cache_dir,
+            &format!("http://127.0.0.1:{dead_port}/cover.png"),
+            &"a".repeat(64),
+            local_policy(),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap_err();
+        assert!(matches!(err, HomebrewError::Cancelled));
+        assert!(!cache_dir.exists());
     }
 }

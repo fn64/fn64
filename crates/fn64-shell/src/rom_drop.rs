@@ -590,6 +590,15 @@ enum Wake {
         seq: u64,
         result: Result<Vec<HomebrewEntry>, String>,
     },
+    /// Verified Free Open-Source Game cover art decoded off-thread.
+    HomebrewCoverLoaded {
+        seq: u64,
+        rom_sha256: String,
+        title: String,
+        genre: String,
+        cover_sha256: String,
+        image: LocalCoverImage,
+    },
     /// Streaming download / verification progress for one free open-source game.
     HomebrewDownloadProgress {
         seq: u64,
@@ -602,6 +611,7 @@ enum Wake {
     HomebrewInstalled {
         seq: u64,
         id: String,
+        cover_sha256: Option<String>,
         result: Result<InstalledHomebrew, String>,
     },
 }
@@ -856,6 +866,9 @@ struct RomDropApp {
     homebrew_catalog: HomebrewCatalogStatus,
     homebrew_catalog_seq: u64,
     homebrew_catalog_cancel: Option<Arc<AtomicBool>>,
+    homebrew_covers: HashMap<String, LocalCoverImage>,
+    homebrew_cover_seq: u64,
+    homebrew_cover_cancel: Option<Arc<AtomicBool>>,
     homebrew_download: Option<ActiveHomebrewDownload>,
     homebrew_download_seq: u64,
     homebrew_draining: Vec<std::sync::mpsc::Receiver<()>>,
@@ -1104,7 +1117,14 @@ impl RomDropApp {
         let games = self
             .shelf
             .iter()
-            .filter(|r| r.available && r.custom_cover_path.is_none())
+            .filter(|r| {
+                r.available
+                    && r.custom_cover_path.is_none()
+                    && !r
+                        .canonical_sha256
+                        .as_deref()
+                        .is_some_and(|sha| self.covers.contains_key(sha))
+            })
             .filter_map(|r| Some((r.canonical_sha256.clone()?, r.path.clone())))
             .collect();
         if self
@@ -1318,14 +1338,119 @@ impl RomDropApp {
             HomebrewCatalogStatus::Idle | HomebrewCatalogStatus::Error(_)
         ) {
             self.refresh_free_games();
+        } else {
+            self.start_homebrew_cover_fetches();
         }
     }
 
     fn close_free_games(&mut self) {
         self.homebrew_open = false;
+        self.cancel_homebrew_cover_fetches();
+    }
+
+    fn cancel_homebrew_cover_fetches(&mut self) {
+        if let Some(cancel) = self.homebrew_cover_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.homebrew_cover_seq = self.homebrew_cover_seq.wrapping_add(1);
+    }
+
+    fn start_homebrew_cover_fetches(&mut self) {
+        if !self.homebrew_open {
+            return;
+        }
+        let HomebrewCatalogStatus::Ready(entries) = &self.homebrew_catalog else {
+            return;
+        };
+        let mut jobs = std::collections::VecDeque::new();
+        let mut seen_cover_shas = HashSet::new();
+        for entry in entries {
+            let Some((cover_url, cover_sha)) = entry.validated_cover() else {
+                continue;
+            };
+            if self.homebrew_covers.contains_key(cover_sha)
+                || !seen_cover_shas.insert(cover_sha.to_owned())
+            {
+                continue;
+            }
+            jobs.push_back((
+                entry.expected_rom_sha256().to_owned(),
+                entry.title.clone(),
+                entry.genre.clone(),
+                cover_url.to_owned(),
+                cover_sha.to_owned(),
+            ));
+        }
+        if jobs.is_empty() {
+            return;
+        }
+
+        self.cancel_homebrew_cover_fetches();
+        let seq = self.homebrew_cover_seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.homebrew_cover_cancel = Some(Arc::clone(&cancel));
+        let worker_count = jobs.len().min(4);
+        let queue = Arc::new(std::sync::Mutex::new(jobs));
+        let cache_dir = homebrew::homebrew_covers_cache_dir(&self.paths);
+
+        for worker_idx in 0..worker_count {
+            let queue = Arc::clone(&queue);
+            let cancel = Arc::clone(&cancel);
+            let cache_dir = cache_dir.clone();
+            let proxy = self.proxy.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("fn64-homebrew-cover-{worker_idx}"))
+                .spawn(move || loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let next = {
+                        let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.pop_front()
+                    };
+                    let Some((rom_sha256, title, genre, cover_url, cover_sha256)) = next else {
+                        break;
+                    };
+                    match homebrew::fetch_or_load_cover(
+                        &cache_dir,
+                        &cover_url,
+                        &cover_sha256,
+                        homebrew::production_cover_policy(),
+                        Arc::clone(&cancel),
+                    ) {
+                        Ok(image) => {
+                            if proxy
+                                .send_event(Wake::HomebrewCoverLoaded {
+                                    seq,
+                                    rom_sha256,
+                                    title,
+                                    genre,
+                                    cover_sha256,
+                                    image,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(homebrew::HomebrewError::Cancelled) => break,
+                        Err(err) => {
+                            let sha8 = &cover_sha256[..8.min(cover_sha256.len())];
+                            crate::runtime_log::warn(
+                                "homebrew",
+                                format!(
+                                    "cover_fetch_failed sha8={sha8} {}",
+                                    homebrew::format_error_chain(&err)
+                                ),
+                            );
+                        }
+                    }
+                });
+        }
     }
 
     fn refresh_free_games(&mut self) {
+        self.cancel_homebrew_cover_fetches();
         if let Some(cancel) = self.homebrew_catalog_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -1378,10 +1503,15 @@ impl RomDropApp {
             done: done_rx,
         });
         let roms_dir = self.paths.roms_dir().to_path_buf();
+        let covers_cache_dir = homebrew::homebrew_covers_cache_dir(&self.paths);
+        let cover_meta = entry
+            .validated_cover()
+            .map(|(url, sha)| (url.to_owned(), sha.to_owned()));
         let proxy_progress = self.proxy.clone();
         let proxy_verify = self.proxy.clone();
         let id_progress = id.clone();
         let id_verify = id.clone();
+        let cancel_for_cover = Arc::clone(&cancel);
         self.spawn("fn64-homebrew-install", move || {
             let _done_guard = SignalOnDrop(Some(done_tx));
             let mut last_reported = 0u64;
@@ -1413,7 +1543,25 @@ impl RomDropApp {
                 },
             )
             .map_err(|err| err.to_string());
-            Wake::HomebrewInstalled { seq, id, result }
+            if result.is_ok() {
+                if let Some((cover_url, cover_sha)) = cover_meta.as_ref() {
+                    if !cancel_for_cover.load(Ordering::Relaxed) {
+                        let _ = homebrew::fetch_or_load_cover(
+                            &covers_cache_dir,
+                            cover_url,
+                            cover_sha,
+                            homebrew::production_cover_policy(),
+                            cancel_for_cover,
+                        );
+                    }
+                }
+            }
+            Wake::HomebrewInstalled {
+                seq,
+                id,
+                cover_sha256: cover_meta.map(|(_, sha)| sha),
+                result,
+            }
         });
     }
 
@@ -1443,6 +1591,7 @@ impl RomDropApp {
     /// in-flight install workers to finish unlinking their staging files before
     /// process exit or relaunch.
     fn shutdown_free_game(&mut self, grace: Duration) {
+        self.cancel_homebrew_cover_fetches();
         if let Some(cancel) = self.homebrew_catalog_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
             self.homebrew_catalog_seq = self.homebrew_catalog_seq.wrapping_add(1);
@@ -2931,12 +3080,16 @@ impl RomDropApp {
                     } else {
                         HomebrewInstallStatus::Available
                     };
-                    let cover = self.covers.get(expected_sha).map(|img| ThumbnailImage {
-                        id: img.id,
-                        width: img.width,
-                        height: img.height,
-                        rgba: &img.rgba,
-                    });
+                    let cover = entry
+                        .validated_cover()
+                        .and_then(|(_, cover_sha)| self.homebrew_covers.get(cover_sha))
+                        .or_else(|| self.covers.get(expected_sha))
+                        .map(|img| ThumbnailImage {
+                            id: img.id,
+                            width: img.width,
+                            height: img.height,
+                            rgba: &img.rgba,
+                        });
                     HomebrewGameItem {
                         id: &entry.id,
                         title: &entry.title,
@@ -3275,6 +3428,42 @@ impl ApplicationHandler<Wake> for RomDropApp {
                         Ok(entries) => HomebrewCatalogStatus::Ready(entries),
                         Err(error) => HomebrewCatalogStatus::Error(error),
                     };
+                    if self.homebrew_open {
+                        self.start_homebrew_cover_fetches();
+                    }
+                    self.request_redraw();
+                }
+            }
+            Wake::HomebrewCoverLoaded {
+                seq,
+                rom_sha256,
+                title,
+                genre,
+                cover_sha256,
+                image,
+            } => {
+                if seq == self.homebrew_cover_seq {
+                    self.homebrew_covers.insert(cover_sha256.clone(), image.clone());
+                    let matching_shelf: Vec<(String, bool)> = self
+                        .shelf
+                        .iter()
+                        .filter(|rom| rom.canonical_sha256.as_deref() == Some(rom_sha256.as_str()))
+                        .map(|rom| (rom.preference_key(), rom.custom_cover_path.is_some()))
+                        .collect();
+                    if !matching_shelf.is_empty() {
+                        let _ = crate::rom_shelf::record_homebrew_cover_sha(
+                            &self.paths,
+                            &rom_sha256,
+                            &title,
+                            &genre,
+                            &cover_sha256,
+                        );
+                        for (pref_key, has_custom) in matching_shelf {
+                            if !has_custom {
+                                self.covers.insert(pref_key, image.clone());
+                            }
+                        }
+                    }
                     self.request_redraw();
                 }
             }
@@ -3296,17 +3485,23 @@ impl ApplicationHandler<Wake> for RomDropApp {
                     self.request_redraw();
                 }
             }
-            Wake::HomebrewInstalled { seq, id, result } => {
+            Wake::HomebrewInstalled {
+                seq,
+                id,
+                cover_sha256,
+                result,
+            } => {
                 if seq == self.homebrew_download_seq {
                     self.homebrew_download = None;
                     match result {
                         Ok(installed) => {
-                            if let Err(err) = crate::rom_shelf::record_indexed_homebrew(
+                            if let Err(err) = crate::rom_shelf::record_indexed_homebrew_with_cover(
                                 &self.paths,
                                 &installed.path,
                                 &installed.rom_sha256,
                                 &installed.title,
                                 &installed.genre,
+                                cover_sha256.as_deref(),
                             ) {
                                 crate::runtime_log::warn(
                                     "homebrew",
@@ -4366,6 +4561,9 @@ pub fn run(
         homebrew_catalog: HomebrewCatalogStatus::Idle,
         homebrew_catalog_seq: 0,
         homebrew_catalog_cancel: None,
+        homebrew_covers: HashMap::new(),
+        homebrew_cover_seq: 0,
+        homebrew_cover_cancel: None,
         homebrew_download: None,
         homebrew_download_seq: 0,
         homebrew_draining: Vec::new(),
