@@ -46,6 +46,29 @@ pub const BUILDING: Color32 = Color32::from_rgb(0xE5, 0xA9, 0x3C);
 /// Semantic alert accent — errors, desync banners, and destructive actions.
 pub const ALERT: Color32 = Color32::from_rgb(0xE5, 0x6B, 0x6F);
 
+/// Shared Obsidian Cinema form tokens (recessed inputs, destructive tints,
+/// and unified control geometry shared across Settings, Modals, and Command Rail).
+#[allow(dead_code)]
+pub(crate) const INPUT_BG: Color32 = Color32::from_rgb(0x0A, 0x0C, 0x12);
+#[allow(dead_code)]
+pub(crate) const ALERT_BG_HOVER: Color32 = Color32::from_rgb(0x28, 0x18, 0x1D);
+#[allow(dead_code)]
+pub(crate) const ALERT_BORDER: Color32 = Color32::from_rgba_premultiplied(86, 40, 42, 96);
+#[allow(dead_code)]
+pub(crate) const FORM_RADIUS_PILL: u8 = 7;
+#[allow(dead_code)]
+pub(crate) const FORM_RADIUS_CONTROL: u8 = 8;
+#[allow(dead_code)]
+pub(crate) const FORM_RADIUS_TRACK: u8 = 9;
+#[allow(dead_code)]
+pub(crate) const FORM_BUTTON_HEIGHT: f32 = 36.0;
+#[allow(dead_code)]
+pub(crate) const FORM_INPUT_HEIGHT: f32 = 34.0;
+#[allow(dead_code)]
+pub(crate) const FORM_MENU_ROW_HEIGHT: f32 = 34.0;
+#[allow(dead_code)]
+pub(crate) const FORM_TOGGLE_MIN_HEIGHT: f32 = 38.0;
+
 /// Legacy token aliases preserved for callers outside `fn64-ui`.
 pub const AMBER: Color32 = BUILDING;
 pub const EMERALD: Color32 = READY;
