@@ -1052,7 +1052,6 @@ impl DynamicMappedUnitCatalogV1 {
         let final_exit = crate::with_mmio_turn(base_retired, || {
             crate::runtime::with_execution(|execution| {
                 let mut recent_blocks: [Option<(ExecutionKey, u32, UnitIndex)>; 4] = [None; 4];
-                ctx.provenance = Default::default();
                 loop {
                     let remaining = budget
                         .get()
@@ -1123,10 +1122,15 @@ impl DynamicMappedUnitCatalogV1 {
                     if retired_total != 0 {
                         execution.set_retired((base_retired + retired_total, 0));
                     }
-                    // `ctx.provenance` was cleared on entry to the loop; only
-                    // `indirect` can be populated inside the chain (by
-                    // `record_indirect_transfer` on `Jr`/`Jalr`).
-                    ctx.provenance.indirect = None;
+                    // Clear full `ctx.provenance` only after the first block is
+                    // proven (so an unproven `None` return preserves caller
+                    // run-evidence attribution); on subsequent chain turns only
+                    // `indirect` can have been populated by `Jr`/`Jalr`.
+                    if entries == 0 {
+                        ctx.provenance = Default::default();
+                    } else {
+                        ctx.provenance.indirect = None;
+                    }
                     entries += 1;
                     let status_before = ctx.cop0_status;
                     let write_before = execution.guest_write_epoch();
@@ -5780,5 +5784,90 @@ mod dynamic_mapped_tests {
         }
 
         crate::set_mmio_hooks(prev_mmio.0, prev_mmio.1);
+    }
+
+    #[test]
+    fn cop0_random_and_wired_in_delay_slot_match_single_unit_stepping() {
+        // 1. `j 0x8000_2100; mfc0 $2, $1` (Random): branch advances Random
+        //    before the delay slot reads it.
+        let mut bytes_fast = vec![0u8; 0x4000];
+        let mut bytes_block = vec![0u8; 0x4000];
+        let j_2100 = (0x02u32 << 26) | (0x0000_2100 >> 2);
+        let mfc0_r2_random = (0x10u32 << 26) | (2 << 16) | (1 << 11);
+        for buf in [&mut bytes_fast, &mut bytes_block] {
+            put_word(buf, 0x2000, j_2100);
+            put_word(buf, 0x2004, mfc0_r2_random);
+        }
+        let mut mem_fast = Rdram::new(&mut bytes_fast);
+        let mut mem_block = Rdram::new(&mut bytes_block);
+        let mut ctx_fast = RecompContext::new();
+        let mut ctx_block = RecompContext::new();
+        let entry = ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_2000));
+        let budget = InstructionBudget::new(16).unwrap();
+
+        let mut cat_fast = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let mut cat_block = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let fast_run = cat_fast
+            .activate_and_run_fast(entry, budget, &mut ctx_fast, &mut mem_fast, |_| false)
+            .unwrap();
+        let block_run = cat_block
+            .activate_and_run_basic_block_view_at_revision(
+                entry,
+                budget,
+                &mut ctx_block,
+                &mut mem_block,
+                StaticCatalogRevision::new(1),
+                |_| false,
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(block_run.run, fast_run.run);
+        assert_eq!(
+            ctx_block.r(2),
+            ctx_fast.r(2),
+            "mfc0 Random in delay slot must observe post-branch Random"
+        );
+        assert_eq!(
+            ctx_block.evidence_snapshot_v1(),
+            ctx_fast.evidence_snapshot_v1()
+        );
+
+        // 2. `j 0x8000_2100; mtc0 $3, $6` (Wired): writing Wired in the delay
+        //    slot resets Random to 31, then the delay slot retires and advances
+        //    Random by 1 to 30 (not 29 from a deferred advance_cop0_random(2)).
+        let mtc0_r3_wired = (0x10u32 << 26) | (0x04 << 21) | (3 << 16) | (6 << 11);
+        for buf in [mem_fast.as_mut_slice(), mem_block.as_mut_slice()] {
+            put_word(buf, 0x2200, j_2100);
+            put_word(buf, 0x2204, mtc0_r3_wired);
+        }
+        let mut ctx_fast = RecompContext::new();
+        let mut ctx_block = RecompContext::new();
+        ctx_fast.set_r(3, 4);
+        ctx_block.set_r(3, 4);
+        let entry_wired = ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_2200));
+        let fast_wired = cat_fast
+            .activate_and_run_fast(entry_wired, budget, &mut ctx_fast, &mut mem_fast, |_| false)
+            .unwrap();
+        let block_wired = cat_block
+            .activate_and_run_basic_block_view_at_revision(
+                entry_wired,
+                budget,
+                &mut ctx_block,
+                &mut mem_block,
+                StaticCatalogRevision::new(1),
+                |_| false,
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(block_wired.run, fast_wired.run);
+        assert_eq!(
+            ctx_block.cop0_random(),
+            ctx_fast.cop0_random(),
+            "mtc0 Wired in delay slot must match single-unit Random countdown"
+        );
+        assert_eq!(
+            ctx_block.evidence_snapshot_v1(),
+            ctx_fast.evidence_snapshot_v1()
+        );
     }
 }

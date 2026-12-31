@@ -667,6 +667,7 @@ pub(super) fn sync_gpu_resident_range_if_overlapping(
         .unwrap_or_else(|error| panic!("sync_gpu_resident_rdram_range: {error}"))
     });
     if synced {
+        fn64_cpu_runtime::mark_external_rdram_pages(range.start().get(), range.len());
         remove_gpu_resident_overlapping(range.start().get(), range.end());
     }
     outcome

@@ -1355,7 +1355,15 @@ fn exec_fast_delay(
         execution.set_retired_in_turn(slot_offset);
         exec_register_only(delay.instr, ctx);
         true
-    } else if !injected_port {
+    } else if !injected_port
+        && !matches!(
+            delay.instr,
+            Instruction::Mfc0 { .. } | Instruction::Mtc0 { .. }
+        )
+    {
+        // `Mfc0`/`Mtc0` in a delay slot must stay on `interp.control_transfer`
+        // so `advance_cop0_random(1)` runs between the branch and delay slot
+        // (observable by `mfc0 $rt, Random` and `mtc0 $rt, Wired`).
         direct_word(execution, delay.instr, ctx, mem, slot_offset)
     } else {
         false

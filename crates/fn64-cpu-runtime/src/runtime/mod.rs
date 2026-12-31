@@ -802,6 +802,8 @@ impl IndirectTransferRing {
     }
 }
 
+const _: () = assert!(IndirectTransferRing::LIMIT.is_power_of_two());
+
 /// How many values Random takes. It counts down from 31 to Wired, and passes
 /// from 0 to 63 on the way to a Wired above 31.
 const fn random_span(wired: u32) -> u32 {

@@ -6179,3 +6179,125 @@ fn thin_z_enabled_texrect_with_peers_matches_sequential_without_panic() {
         );
     }
 }
+
+#[test]
+fn resident_target_fill_under_off_by_one_scissor_preserves_unwritten_edges() {
+    const W: u32 = 16;
+    const H: u32 = 8;
+    const COLOR_ADDR: u32 = 0x2000;
+
+    let word = |op: u8, lo: u32| (u32::from(op) << 24) | (lo & 0x00ff_ffff);
+    let set_color_image = [word(0x3f, (2 << 19) | (W - 1)), COLOR_ADDR];
+    let set_other_fill = [word(0x2f, 3 << 20), 0];
+    let set_scissor = |lrx: u32, lry: u32| [word(0x2d, 0), ((lrx * 4) << 12) | (lry * 4)];
+    let fill_rect = |lrx: u32, lry: u32| [word(0x36, ((lrx * 4) << 12) | (lry * 4)), 0];
+
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    match backend.create_inner(&fn64_render::RenderConfig {
+        width: W,
+        height: H,
+        tv_type: fn64_runtime::TvType::default(),
+    }) {
+        Ok(()) => {}
+        Err(WgpuCreateError::NoAdapter(_)) => {
+            backend.disable_adapterless_gpu_diagnostic();
+        }
+        Err(error) => panic!("unexpected create_inner error: {error}"),
+    }
+    backend.rdp_raster_session = None;
+
+    let submit_and_publish = |backend: &mut WgpuBackend,
+                              session: &mut fn64_render::RawDpcAbiSession,
+                              seq: u64,
+                              words: Vec<u32>| {
+        let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(LAYOUT_BYTES).unwrap();
+        let end = 0x1000 + u32::try_from(words.len() * 4).unwrap();
+        let submission =
+            fn64_render::OwnedRawDpcSubmission::from_rdram_words(0x1000, end, words).unwrap();
+        let cap = fn64_render::OwnedRawDpcCapture::new(
+            submission,
+            layout,
+            seq,
+            fn64_render_ir::TemporalBoundary::new(seq, fn64_render_ir::DpInterruptState::Clear),
+        );
+        let planned = backend
+            .plan_raw_dpc(session.plan_request(cap))
+            .expect("fixture plans cleanly");
+        let read_capture = fn64_render_ir::DeferredGuestReadCapture::new(
+            planned
+                .guest_read_plan()
+                .reads()
+                .iter()
+                .map(|read| {
+                    fn64_render_ir::CapturedGuestRead::try_new(
+                        *read,
+                        vec![0u8; read.range().len() as usize],
+                    )
+                    .unwrap()
+                })
+                .collect(),
+        );
+        let bound = session.finalize_and_submit(planned, read_capture).unwrap();
+        let submission_id = bound.submission();
+        let prepared = backend.execute_raw_dpc(bound).unwrap();
+        let writes = backend.staged_guest_render_target_writes(submission_id);
+        let committed = session
+            .commit_guest_render_target_writes(prepared, writes)
+            .unwrap();
+        let mut fabric = admitted_fabric();
+        let token = fabric.pending_dpc_submission().unwrap().token;
+        let ready = fabric.prepare_dpc_commit(token).unwrap();
+        backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
+    };
+
+    // Submission 1: populate the full WxH resident target with green (0x07c1).
+    let mut sub1 = Vec::new();
+    sub1.extend(set_color_image);
+    sub1.extend(set_other_fill);
+    sub1.extend(set_scissor(W, H));
+    sub1.extend([word(0x37, 0), 0x07c1_07c1]);
+    sub1.extend(fill_rect(W - 1, H - 1));
+    submit_and_publish(&mut backend, &mut session, 1, sub1);
+
+    // Submission 2: fill under SetScissor(0, 0, W-1, H-1) (half-open
+    // ClippedPixelBounds `[0..W-1) x [0..H-1)`). Must seed from the resident
+    // predecessor so the untouched rightmost column and bottom row stay green
+    // rather than failing with MissingResidentBytes.
+    let mut sub2 = Vec::new();
+    sub2.extend(set_scissor(W - 1, H - 1));
+    sub2.extend([word(0x37, 0), 0xf801_f801]);
+    sub2.extend(fill_rect(W - 1, H - 1));
+    submit_and_publish(&mut backend, &mut session, 2, sub2);
+
+    let registry = backend.color_targets.as_ref().unwrap();
+    let color_key = crate::targets::ColorTargetKey::try_new(
+        fn64_render_ir::PhysicalMemoryLayout::try_new(LAYOUT_BYTES)
+            .unwrap()
+            .address(COLOR_ADDR)
+            .unwrap(),
+        crate::targets::ColorTargetExtent::try_new(W, H).unwrap(),
+        ColorTargetFormat::Rgba16,
+    )
+    .unwrap();
+    let resident = registry
+        .residents()
+        .iter()
+        .find(|r| r.key() == color_key)
+        .expect("color target published");
+    let bytes = resident.device_bytes().device_bytes();
+    for y in 0..H {
+        for x in 0..W {
+            let off = ((y * W + x) * 2) as usize;
+            let expected = if x < W - 1 && y < H - 1 {
+                [0xf8, 0x01]
+            } else {
+                [0x07, 0xc1]
+            };
+            assert_eq!(
+                &bytes[off..off + 2],
+                &expected,
+                "pixel ({x}, {y}) mismatch after scissored fill over resident target"
+            );
+        }
+    }
+}

@@ -931,39 +931,6 @@ pub(super) fn stage_color_commands(
         }
     }
 
-    let first_fill_overwrites_full_target = ordered_seed.is_none()
-        && prior_targets.is_empty()
-        && replacement.is_none()
-        && schedule.first().is_some_and(|&(_, kind)| {
-            let ColorCommandKind::Fill(index) = kind else {
-                return false;
-            };
-            let (_, fill, mode, scissor, ..) = &collector.plan.fills[index];
-            if mode.cycle_type() != CycleType::Fill || fill.seed_access_index.is_some() {
-                return false;
-            }
-            let rect = crate::FillRectangle::from_wire_fields(
-                fill.upper_left_x,
-                fill.upper_left_y,
-                fill.lower_right_x,
-                fill.lower_right_y,
-            );
-            matches!(
-                crate::targets::resolve_fill_bounds(
-                    rect,
-                    CycleType::Fill,
-                    *scissor,
-                    key.extent().width(),
-                    key.extent().height(),
-                ),
-                crate::PrimitiveClip::Visible(bounds)
-                    if bounds.left() == 0
-                        && bounds.top() == 0
-                        && bounds.right() + 1 == key.extent().width()
-                        && bounds.bottom() + 1 == key.extent().height()
-            )
-        });
-
     let (mut accumulated, mut ordered_coverage) = task_cpu_phase_census::timed(
         collector.task_cpu_phase_census.as_deref_mut(),
         cpu_phase_attributed,
@@ -974,9 +941,6 @@ pub(super) fn stage_color_commands(
                 .as_ref()
                 .expect("color_target_key populates the registry");
             let chained = || {
-                if first_fill_overwrites_full_target {
-                    return None;
-                }
                 chained_target_seed(
                     registry,
                     prior_runs.targets,
