@@ -2510,20 +2510,40 @@ fn draw_voice_input_device_picker(
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum MicChoice {
         Default,
+        SavedUnavailable,
         Device(usize),
         Refresh,
     }
 
-    let mut choices: Vec<(MicChoice, &str)> = Vec::with_capacity(voice.input_devices.len() + 2);
-    choices.push((MicChoice::Default, "Default mic"));
+    let mut choices: Vec<(MicChoice, String)> = Vec::with_capacity(voice.input_devices.len() + 3);
+    choices.push((MicChoice::Default, "Default mic".to_owned()));
     let mut current = MicChoice::Default;
+    let mut found_saved = false;
     for (idx, &device) in voice.input_devices.iter().enumerate() {
         if voice.input_device == Some(device) {
             current = MicChoice::Device(idx);
+            found_saved = true;
         }
-        choices.push((MicChoice::Device(idx), device));
+        choices.push((MicChoice::Device(idx), device.to_owned()));
     }
-    choices.push((MicChoice::Refresh, "Refresh microphones"));
+    if let Some(saved) = voice
+        .input_device
+        .filter(|s| !s.is_empty() && !found_saved)
+    {
+        current = MicChoice::SavedUnavailable;
+        choices.insert(
+            1,
+            (
+                MicChoice::SavedUnavailable,
+                format!("{saved} (unavailable)"),
+            ),
+        );
+    }
+    choices.push((MicChoice::Refresh, "Refresh microphones".to_owned()));
+    let choice_refs: Vec<(MicChoice, &str)> = choices
+        .iter()
+        .map(|(choice, label)| (*choice, label.as_str()))
+        .collect();
 
     let combo_id = ui.make_persistent_id("fn64-voice-input-device");
     let was_open_id = combo_id.with("was_open");
@@ -2538,7 +2558,7 @@ fn draw_voice_input_device_picker(
                     ui,
                     "fn64-voice-input-device",
                     current,
-                    &choices,
+                    &choice_refs,
                     true,
                     Some(zone),
                 )
@@ -2548,6 +2568,7 @@ fn draw_voice_input_device_picker(
     if let Some(choice) = picked {
         match choice {
             MicChoice::Default => commands.push(CouchCommand::SetVoiceInputDevice(None)),
+            MicChoice::SavedUnavailable => {}
             MicChoice::Device(idx) => {
                 if let Some(&device) = voice.input_devices.get(idx) {
                     commands.push(CouchCommand::SetVoiceInputDevice(Some(device.to_owned())));
@@ -3149,4 +3170,89 @@ pub(super) fn draw_quick_chat_overlay(
                 });
         });
     (close, area.response.rect)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::couch::theme::apply_couch_theme;
+
+    fn find_unclipped_text_center(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+    ) -> Option<Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == needle => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|c| walk(&c.shape, needle))
+    }
+
+    #[test]
+    fn voice_input_picker_shows_unplugged_saved_device_and_allows_switching_to_default() {
+        let ctx = egui::Context::default();
+        apply_couch_theme(&ctx);
+        let devices = ["Built-in Microphone"];
+        let voice = VoiceState {
+            input_device: Some("USB Podcast Mic"),
+            input_devices: &devices,
+            ..VoiceState::default()
+        };
+
+        let run_pass = |events: Vec<egui::Event>| -> (egui::FullOutput, Vec<CouchCommand>) {
+            let mut cmds = Vec::new();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut zone = FocusZone::new(FocusZoneId::QUICK_ROOM);
+                    draw_voice_input_device_picker(ui, voice, 280.0, &mut zone, &mut cmds);
+                });
+            });
+            out.textures_delta.clear();
+            (out, cmds)
+        };
+
+        let (initial, _) = run_pass(vec![]);
+        let saved_pos = find_unclipped_text_center(&initial.shapes, "USB Podcast Mic (unavailable)")
+            .expect("unplugged saved mic must display with (unavailable) instead of Default mic");
+
+        // Open the dropdown by clicking the closed select row.
+        let click = |pos: Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let (_, _) = run_pass(click(saved_pos));
+        let (opened, _) = run_pass(vec![]);
+        let default_pos = find_unclipped_text_center(&opened.shapes, "Default mic")
+            .expect("Default mic option must appear in open dropdown");
+
+        // Selecting Default mic from the unavailable saved device genuinely emits SetVoiceInputDevice(None).
+        let (_, cmds) = run_pass(click(default_pos));
+        assert!(
+            cmds.contains(&CouchCommand::SetVoiceInputDevice(None)),
+            "switching from an unavailable saved mic to Default mic must emit SetVoiceInputDevice(None), got {cmds:?}"
+        );
+    }
 }

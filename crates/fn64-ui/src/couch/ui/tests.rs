@@ -7147,3 +7147,135 @@ fn offline_cheats_clear_all_requires_confirmation_and_home_deadzone_matches_stud
         stepped.commands
     );
 }
+
+#[test]
+fn home_settings_volume_slider_locks_horizontal_arrows_across_repeated_presses() {
+    let mut ui = CouchUi::new();
+    ui.set_ui_scale_mode(UiScaleMode::Couch);
+    ui.select_home_tab(HomeTab::Settings);
+
+    let build_rows = [crate::couch::BuildQueueRow {
+        id: "a",
+        title: "Alpha Racer",
+        status: NativeStatus::InstantReady,
+        work_label: "Ready",
+        pace_label: None,
+        trial: crate::couch::BuildTrialUi::NotTested,
+        failure_reason: None,
+        time_to_input_label: "Instant",
+        native_readiness_label: "Not built",
+        cache_bytes: 0,
+        can_retry: false,
+        can_stop: false,
+    }];
+    let make_snap = |volume_percent: u8| CouchHomeSnapshot {
+        home_settings: Some(crate::couch::HomeSettingsUi {
+            volume_percent,
+            deadzone_percent: 12,
+            rumble_enabled: true,
+            ..crate::couch::HomeSettingsUi::default()
+        }),
+        build_center: Some(crate::couch::BuildCenterUi {
+            automatic: Some(true),
+            play_while_building: Some(true),
+            engine_ready: true,
+            engine_requirement: "Toolchain ready",
+            play_state_label: "Idle",
+            cache_total_bytes: 0,
+            cache_entry_count: 0,
+            active_count: 0,
+            rows: &build_rows,
+        }),
+        ..home()
+    };
+
+    // 1920x1080 @ Couch (1.25x) = 1536x864 logical -> two-column Settings layout with
+    // Game Volume in the left column and Native Build Center ("Compile All Native") in the right column.
+    let viewport = (1920, 1080);
+    let mut vol = 50u8;
+    let snap = make_snap(vol);
+    let _ = home_frame_at(&mut ui, &snap, viewport);
+    let slider_id = ui
+        .home
+        .volume_slider
+        .expect("Home Settings must register volume_slider id");
+
+    // Focus the Game Volume slider directly (matching keyboard Tab / D-pad Down onto the slider).
+    ui.context().memory_mut(|m| m.request_focus(slider_id));
+    let mut settle = ui.run_home(viewport, 1.0, &snap);
+    settle.full_output.textures_delta.clear();
+    assert!(
+        ui.context().memory(|m| m.has_focus(slider_id)),
+        "Game Volume slider must hold focus before pressing Right"
+    );
+
+    // Press Right 3 times via GamepadNavEvent::Right with an idle frame between each press
+    // (matching a 60 fps host), verifying all 3 emit SetGameVolumePercent and focus never jumps
+    // to the right column (e.g. "Compile All Native").
+    for expected in [51u8, 52, 53] {
+        let cur_snap = make_snap(vol);
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Right));
+        let mut pressed_frame = ui.run_home(viewport, 1.0, &cur_snap);
+        pressed_frame.full_output.textures_delta.clear();
+        assert!(
+            pressed_frame
+                .commands
+                .contains(&CouchCommand::GameAudio(crate::couch::GameAudioChange::Volume {
+                    percent: expected,
+                    commit: true,
+                })),
+            "Gamepad Right press must emit Volume({expected}), got {:?}",
+            pressed_frame.commands
+        );
+        assert!(
+            ui.context().memory(|m| m.has_focus(slider_id)),
+            "focus must stay locked on Game Volume slider after Gamepad Right press (expected {expected})"
+        );
+
+        // Idle frame at 60 fps after host applies the new volume.
+        vol = expected;
+        let next_snap = make_snap(vol);
+        let mut idle = ui.run_home(viewport, 1.0, &next_snap);
+        idle.full_output.textures_delta.clear();
+        assert!(
+            ui.context().memory(|m| m.has_focus(slider_id)),
+            "focus must remain on Game Volume slider across idle frame (vol={vol})"
+        );
+    }
+
+    // Also verify 3 consecutive raw keyboard ArrowRight presses with idle frames keep focus locked.
+    for expected in [54u8, 55, 56] {
+        let cur_snap = make_snap(vol);
+        ui.push_event(egui::Event::Key {
+            key: egui::Key::ArrowRight,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut pressed_frame = ui.run_home(viewport, 1.0, &cur_snap);
+        pressed_frame.full_output.textures_delta.clear();
+        assert!(
+            pressed_frame
+                .commands
+                .contains(&CouchCommand::GameAudio(crate::couch::GameAudioChange::Volume {
+                    percent: expected,
+                    commit: true,
+                })),
+            "Keyboard ArrowRight must emit Volume({expected}), got {:?}",
+            pressed_frame.commands
+        );
+        assert!(
+            ui.context().memory(|m| m.has_focus(slider_id)),
+            "focus must stay locked on Game Volume slider after Keyboard ArrowRight (expected {expected})"
+        );
+        vol = expected;
+        let next_snap = make_snap(vol);
+        let mut idle = ui.run_home(viewport, 1.0, &next_snap);
+        idle.full_output.textures_delta.clear();
+        assert!(
+            ui.context().memory(|m| m.has_focus(slider_id)),
+            "focus must remain on Game Volume slider across idle frame after Keyboard ArrowRight"
+        );
+    }
+}

@@ -640,10 +640,12 @@ pub(super) fn draw_saves_tab_with_focus(
     }
 }
 
-/// Render the full Save States drawer panel: pinned amber `AUTO-SAVE` card +
-/// `Auto-save every 5 min & on exit` toggle, 4 visual manual slot cards,
-/// persistent `Undo Load` bar, and single-device-pure footer hints, registering
-/// every interactive control into `zone` (`FocusZoneId::SAVES`).
+/// Render the full Save States drawer panel: pinned amber Auto-Save card +
+/// `Auto-save every 5 min & on exit` toggle, 4 visual manual slot cards
+/// (separating Active slot chrome from keyboard/gamepad focus), persistent
+/// `Undo`/`Redo` bar, battery save actions, and Save Chip selector, registering
+/// every interactive control into `zone` (`FocusZoneId::SAVES`). Footer hints
+/// are owned by the outer Quick Drawer rail so they are never duplicated.
 #[allow(dead_code)]
 pub(crate) fn draw_saves_manager_from_snapshot(
     ui: &mut Ui,

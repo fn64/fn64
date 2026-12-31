@@ -1212,7 +1212,6 @@ pub(crate) fn form_text_input(
 /// Variant of [`form_text_input`] with a custom `TextEdit` layouter (for secret
 /// masking in invite link fields while preserving shared Obsidian Cinema input
 /// framing, focus rings, and validation geometry).
-#[allow(dead_code)]
 pub(crate) fn form_text_input_with_layouter<'a>(
     ui: &mut Ui,
     id_salt: impl Hash + Debug,
@@ -1608,6 +1607,15 @@ pub(crate) fn form_slider_row_with_action<R>(
                         commit = true;
                     }
                     if response.has_focus() {
+                        ui.memory_mut(|m| {
+                            m.set_focus_lock_filter(
+                                response.id,
+                                egui::EventFilter {
+                                    horizontal_arrows: true,
+                                    ..Default::default()
+                                },
+                            );
+                        });
                         let key_target = ui.input(|i| {
                             if i.key_pressed(egui::Key::ArrowRight) {
                                 Some(snap(*value + step))
