@@ -368,11 +368,11 @@ fn vr4300_division_boundaries_and_zero_results() {
     let mut ctx = RecompContext::new();
     ctx.div_s32(7, 0);
     assert_eq!((ctx.lo, ctx.hi), (u64::MAX, 7));
-    ctx.div_s32(-7, 0);
+    ctx.div_s32((-7i64) as u64, 0);
     assert_eq!((ctx.lo, ctx.hi), (1, (-7i64) as u64));
     ctx.div_u32(0x8000_0001, 0);
     assert_eq!((ctx.lo, ctx.hi), (u64::MAX, 0xFFFF_FFFF_8000_0001));
-    ctx.div_s32(i32::MIN, -1);
+    ctx.div_s32(i32::MIN as i64 as u64, u64::MAX);
     assert_eq!((ctx.lo, ctx.hi), (0xFFFF_FFFF_8000_0000, 0));
     ctx.div_s64(i64::MIN, -1);
     assert_eq!((ctx.lo, ctx.hi), (0x8000_0000_0000_0000, 0));

@@ -2318,16 +2318,66 @@ impl RecompContext {
         self.hi = (product >> 32) as i32 as u64;
     }
 
-    /// Signed word division (`DIV`). The zero-divisor results are not the VR4300
-    /// manual's: `docs/HARDWARE-AMBIGUITY.md`, "Integer division by zero".
-    pub fn div_s32(&mut self, dividend: i32, divisor: i32) {
-        if divisor == 0 {
-            self.lo = if dividend < 0 { 1 } else { u64::MAX };
-            self.hi = dividend as i64 as u64;
-        } else {
-            self.lo = dividend.wrapping_div(divisor) as i64 as u64;
-            self.hi = dividend.wrapping_rem(divisor) as i64 as u64;
+    /// Signed word division (`DIV`). The zero-divisor results and the VR4300
+    /// r2.2 non-sign-extended divisor recurrence are recorded in
+    /// `docs/HARDWARE-AMBIGUITY.md` ("Integer division by zero" and entry 72).
+    #[inline]
+    pub fn div_s32(&mut self, rs: u64, rt: u64) {
+        let dividend = rs as i32;
+        let divisor = rt as i32;
+        if rt == divisor as i64 as u64 {
+            if divisor == 0 {
+                self.lo = if dividend < 0 { 1 } else { u64::MAX };
+                self.hi = dividend as i64 as u64;
+            } else {
+                self.lo = dividend.wrapping_div(divisor) as i64 as u64;
+                self.hi = dividend.wrapping_rem(divisor) as i64 as u64;
+            }
+            return;
         }
+        self.div_s32_non_sign_extended(dividend, rt);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn div_s32_non_sign_extended(&mut self, dividend: i32, rt: u64) {
+        const MASK_67: u128 = (1u128 << 67) - 1;
+        let rs_neg = dividend < 0;
+        let rt_neg = (rt as i32) < 0;
+        let mut q_shift = dividend.unsigned_abs();
+        let d64 = if rt_neg { rt.wrapping_neg() } else { rt } as i64;
+        let d = (d64 as i128 as u128) & MASK_67;
+        let inv_d = (!d) & MASK_67;
+
+        let mut rem: u128 = 0;
+        let mut quotient: u32 = 0;
+        let mut carry: u128 = 1;
+        for _ in 0..32 {
+            let bit = u128::from(q_shift >> 31);
+            q_shift <<= 1;
+            rem = ((rem << 1) | bit) & MASK_67;
+            let sum = if carry != 0 {
+                rem + inv_d + 1
+            } else {
+                rem + d
+            };
+            carry = (sum >> 67) & 1;
+            rem = sum & MASK_67;
+            quotient = (quotient << 1) | (carry as u32);
+        }
+        if carry == 0 {
+            rem = (rem + d) & MASK_67;
+        }
+        if rs_neg != rt_neg {
+            quotient = quotient.wrapping_neg();
+        }
+        let rem32 = if rs_neg {
+            (rem as u32).wrapping_neg()
+        } else {
+            rem as u32
+        };
+        self.lo = quotient as i32 as i64 as u64;
+        self.hi = rem32 as i32 as i64 as u64;
     }
 
     /// VR4300 unsigned word division. Word HI/LO results are sign-extended,

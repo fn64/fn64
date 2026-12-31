@@ -985,7 +985,7 @@ pub(super) fn emit_straight(
         ),
         Div { rs, rt } => line(
             out,
-            format!("ctx.div_s32({}, {});", rs32(rs), rs32(rt)),
+            format!("ctx.div_s32({}, {});", r(rs), r(rt)),
         ),
         Divu { rs, rt } => line(
             out,

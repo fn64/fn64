@@ -3107,7 +3107,7 @@ fn exec_register_only(instr: Instruction, ctx: &mut RecompContext) {
             ctx.lo = (p as i32) as i64 as u64;
             ctx.hi = ((p >> 32) as i32) as i64 as u64;
         }
-        Div { rs, rt } => ctx.div_s32(ctx.r_s32(rs), ctx.r_s32(rt)),
+        Div { rs, rt } => ctx.div_s32(ctx.r(rs), ctx.r(rt)),
         Divu { rs, rt } => ctx.div_u32(ctx.r_u32(rs), ctx.r_u32(rt)),
         Mfhi { rd } => ctx.set_r(rd, ctx.hi),
         Mflo { rd } => ctx.set_r(rd, ctx.lo),

@@ -2767,3 +2767,27 @@ that path.
   each DMA direction. Record SI status, data and IRQ around short packets.
   Compare self-test flags and test buffers before and after a known draw
   and scanout. Record color, depth and DP events across detach and rebind.
+
+## 72. DIV with a divisor that is not a sign-extended word
+
+- **Decision** (`RecompContext::div_s32` in
+  `crates/fn64-cpu-runtime/src/runtime/mod.rs`). When `rt` is a sign-extended
+  32-bit word (`rt == (rt as i32) as i64 as u64`), `DIV` executes standard
+  32-bit signed division (with the zero-divisor rule recorded under "Integer
+  division by zero"). Otherwise, the divider takes `abs(rs as i32)`,
+  conditionally negates the full 64-bit `rt` when bit 31 of `rt` is set,
+  sign-extends that 64-bit value to 67 bits, and runs the 32-step
+  non-restoring binary carry recurrence before applying the low-word operand
+  signs and sign-extending both 32-bit results into `LO` and `HI`. Both the
+  interpreter (`fn64-cpu-runtime`) and AOT codegen (`fn64-cpu-runtime-codegen`)
+  share `RecompContext::div_s32`.
+- **Sources.** The *VR4300 User's Manual* defines `DIV` only for sign-extended
+  32-bit operands. MIT `nemu64-test` 3.0.0
+  ([div.rs](https://github.com/thelemmy/nemu64-test/blob/c7fcb553/src/tests/arithmetic/div.rs),
+  `DIVVR4300R22Quirk`) specifies the 67-bit conditionally negated divisor carry
+  recurrence and 33 hardware vectors for VR4300 revision 2.2.
+- **Alternatives.** Truncate `rt` to `i32` before dividing (fn64's prior
+  behavior), which agrees for all sign-extended operands and fails all 26
+  anomalous-divisor checks in `nemu64-test` `c7fcb553`.
+- **Affected ROMs.** None known in retail; exercised by `nemu64-test` `c7fcb553`.
+- **Capture.** Run `DIVVR4300R22Quirk` on VR4300 r2.2 silicon.
