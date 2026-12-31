@@ -2,13 +2,13 @@ use egui::Pos2;
 use fn64_ui::couch::{
     CouchCommand, CouchFrame, CouchUi, GameSnapshot, SaveStateBindings, SaveStates,
     SaveStatesAvailability, SlotCardState, StateSlot, ThumbnailImage, UndoBanner, FOCUS_RING,
-    THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH,
+    HAIRLINE_STRONG, THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH,
 };
 use fn64_ui::GamepadNavEvent;
 
 /// Tall enough that the live preview, undo banner, and all four 160x120 slot
 /// cards sit inside the drawer's scroll viewport without clipping at default Couch (1.25x).
-const WINDOW: (u32, u32) = (1600, 1500);
+const WINDOW: (u32, u32) = (1600, 1800);
 const THUMB_BYTES: usize = (THUMBNAIL_WIDTH as usize) * (THUMBNAIL_HEIGHT as usize) * 4;
 
 fn thumb(id: u64, rgba: &[u8; THUMB_BYTES]) -> ThumbnailImage<'_> {
@@ -66,8 +66,9 @@ fn visit_rect_shapes<'a>(shape: &'a egui::Shape, f: &mut impl FnMut(&'a egui::ep
     }
 }
 
-/// True when the painted button at `pos` uses the primary gold fill.
+/// True when the painted button at `pos` uses the Obsidian Cinema titanium-ivory CTA fill.
 fn button_is_highlighted(frame: &CouchFrame, pos: Pos2) -> bool {
+    const CTA_BG: egui::Color32 = egui::Color32::from_rgb(0xF4, 0xF6, 0xFA);
     let mut best: Option<(f32, egui::Color32)> = None;
     for clipped in &frame.full_output.shapes {
         visit_rect_shapes(&clipped.shape, &mut |rect| {
@@ -79,21 +80,27 @@ fn button_is_highlighted(frame: &CouchFrame, pos: Pos2) -> bool {
             }
         });
     }
-    best.is_some_and(|(_, fill)| fill == fn64_ui::couch::profile_picker::Accent::Gold.color())
+    best.is_some_and(|(_, fill)| fill == CTA_BG)
 }
 
-/// True when the card enclosing `pos` carries the active titanium-ivory (`FOCUS_RING`) outline.
+/// True when the card enclosing `pos` carries the active slot `HAIRLINE_STRONG`
+/// outline (distinct from keyboard/gamepad `FOCUS_RING`).
 fn card_has_active_outline(frame: &CouchFrame, pos: Pos2) -> bool {
-    let mut found = false;
+    let mut has_active_border = false;
+    let mut has_focus_ring = false;
     for clipped in &frame.full_output.shapes {
         visit_rect_shapes(&clipped.shape, &mut |rect| {
-            if rect.rect.contains(pos) && rect.stroke.color == FOCUS_RING && rect.stroke.width >= 1.4
-            {
-                found = true;
+            if rect.rect.contains(pos) {
+                if rect.stroke.color == HAIRLINE_STRONG && rect.stroke.width >= 1.1 {
+                    has_active_border = true;
+                }
+                if rect.stroke.color == FOCUS_RING && rect.stroke.width >= 1.4 {
+                    has_focus_ring = true;
+                }
             }
         });
     }
-    found
+    has_active_border && !has_focus_ring
 }
 
 fn labels_matching(frame: &CouchFrame, expected: &str) -> Vec<Pos2> {
@@ -970,4 +977,109 @@ fn active_slot_thumbnail_actual_bindings_and_restrictions_surface_in_couch_and_s
     let restricted_frame = game_frame(&mut ui, &restricted);
     assert!(label(&restricted_frame, "Save states unavailable").is_some());
     assert!(label(&restricted_frame, netplay_reason).is_some());
+}
+
+#[test]
+fn save_slot_separates_active_from_focus_ring_and_stacks_equal_height_actions_narrow() {
+    fn unclipped_text_rects(
+        frame: &fn64_ui::couch::CouchFrame,
+        needle: &str,
+    ) -> Vec<egui::Rect> {
+        frame
+            .full_output
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == needle => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    let mut ui = CouchUi::new();
+    ui.open_saves_subview();
+    let snapshot = game_with_saves(Some(SaveStates {
+        availability: SaveStatesAvailability::Available,
+        active: StateSlot::One,
+        cards: [
+            SlotCardState::Filled {
+                thumbnail: None,
+                relative_time: "2 min ago",
+                absolute_time: "2026-12-31 12:00:00 UTC",
+                play_time: Some("04m 12s"),
+                loadable: true,
+            },
+            SlotCardState::Empty,
+            SlotCardState::Empty,
+            SlotCardState::Empty,
+        ],
+        ..SaveStates::default()
+    }));
+
+    // Narrow 1280x720 at default Couch 1.25x puts the Save States card inner width below 280pt.
+    let mut first = ui.run_game((1280, 720), 1.0, &snapshot);
+    first.full_output.textures_delta.clear();
+    let mut frame = ui.run_game((1280, 720), 1.0, &snapshot);
+    frame.full_output.textures_delta.clear();
+
+    // Active slot renders "Active" tag + HAIRLINE_STRONG border, NEVER FOCUS_RING when unfocused.
+    assert_eq!(
+        unclipped_text_rects(&frame, "Active").len(),
+        1,
+        "only the active slot should show the Active tag"
+    );
+    let slot1_pos = label(&frame, "Slot 1").expect("Slot 1 label");
+    assert!(
+        card_has_active_outline(&frame, slot1_pos),
+        "active slot card must paint HAIRLINE_STRONG outline"
+    );
+    let focus_ring_strokes = frame
+        .full_output
+        .shapes
+        .iter()
+        .filter(|c| match &c.shape {
+            egui::Shape::Rect(r) => {
+                r.stroke.color == FOCUS_RING && r.rect.contains(slot1_pos) && r.rect.width() >= 180.0
+            }
+            _ => false,
+        })
+        .count();
+    assert_eq!(
+        focus_ring_strokes, 0,
+        "active slot card must NOT reuse keyboard/gamepad FOCUS_RING stroke"
+    );
+
+    // No redundant "AUTO-SAVE" pill and no duplicate inner footer hint bar.
+    assert!(
+        unclipped_text_rects(&frame, "AUTO-SAVE").is_empty(),
+        "redundant AUTO-SAVE pill must be removed"
+    );
+
+    // Responsive narrow Save/Load buttons on Slot 1 sit on one equal-height horizontal row.
+    let save_pos = slot_action_pos(&frame, StateSlot::One, "Save");
+    let load_pos = slot_action_pos(&frame, StateSlot::One, "Load");
+    assert!(
+        (save_pos.y - load_pos.y).abs() < 2.0,
+        "Save ({save_pos:?}) and Load ({load_pos:?}) must share a horizontal row"
+    );
+    let find_btn_rect = |pos: Pos2| {
+        frame.full_output.shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Rect(r)
+                if r.rect.contains(pos) && r.rect.height() >= 30.0 && r.rect.height() <= 40.0 =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+    };
+    let save_box = find_btn_rect(save_pos).expect("Slot 2 Save button rect");
+    let load_box = find_btn_rect(load_pos).expect("Slot 2 Load button rect");
+    assert!(
+        (save_box.height() - load_box.height()).abs() < 1.0,
+        "Save ({save_box:?}) and Load ({load_box:?}) must have equal heights"
+    );
+    assert!(
+        (save_box.width() - load_box.width()).abs() < 2.0,
+        "narrow stacked Save ({save_box:?}) and Load ({load_box:?}) must split full width equally"
+    );
 }

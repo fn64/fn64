@@ -22,7 +22,10 @@ use super::theme::{
     BUILDING, CANVAS, CTA_BG, CTA_FG, EMERALD, HAIRLINE, HAIRLINE_STRONG, HOME_FOCUS_RING,
     RAIL_CARD_BG, RAIL_CARD_HOVER, READY, SURFACE_ELEVATED, TEXT, TEXT_MUTED, TEXT_SECONDARY,
 };
-use super::widgets::{paint_focus_ring, primary_button, secondary_button, status_dot};
+use super::widgets::{
+    form_compact_button, form_select_row_state, paint_focus_ring, primary_button, secondary_button,
+    status_dot,
+};
 
 pub(super) const QUICK_CHAT_PHRASES: [&str; 4] = ["Ready!", "One sec", "Good game", "Rematch?"];
 
@@ -796,32 +799,27 @@ pub(super) fn member_controls(
         return;
     }
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 5.0;
-        ui.spacing_mut().button_padding = Vec2::new(6.0, 4.0);
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
         let label = if member.chat_muted {
             "Unmute Room"
         } else {
             "Mute Room"
         };
-        let mute = room_button(
-            ui,
-            &mut zone,
-            true,
-            egui::Button::new(RichText::new(label).font(ui_medium(12.0))),
-        )
-        .on_hover_text("Control this member's chat and voice for everyone in the room");
+        let mute = form_compact_button(ui, label, 26.0, false)
+            .on_hover_text("Control this member's chat and voice for everyone in the room");
+        if let Some(z) = zone.as_deref_mut() {
+            z.register_with_rect(mute.id, mute.rect);
+        }
         if mute.clicked() {
             commands.push(CouchCommand::SetPeerChatMuted {
                 member: member.id,
                 muted: !member.chat_muted,
             });
         }
-        let kick = room_button(
-            ui,
-            &mut zone,
-            true,
-            egui::Button::new(RichText::new("Kick").font(ui_medium(12.0)).color(ALERT)),
-        );
+        let kick = form_compact_button(ui, "Kick", 26.0, true);
+        if let Some(z) = zone.as_deref_mut() {
+            z.register_with_rect(kick.id, kick.rect);
+        }
         if kick.clicked() {
             commands.push(CouchCommand::KickPeer { member: member.id });
         }
@@ -831,16 +829,10 @@ pub(super) fn member_controls(
             d.get_temp::<f64>(confirm_id)
                 .is_some_and(|until| now < until)
         });
-        let ban = room_button(
-            ui,
-            &mut zone,
-            true,
-            egui::Button::new(
-                RichText::new(if armed { "Confirm Ban" } else { "Ban" })
-                    .font(ui_medium(12.0))
-                    .color(ALERT),
-            ),
-        );
+        let ban = form_compact_button(ui, if armed { "Confirm Ban" } else { "Ban" }, 26.0, true);
+        if let Some(z) = zone {
+            z.register_with_rect(ban.id, ban.rect);
+        }
         if ban.clicked() && !armed {
             ui.data_mut(|d| d.insert_temp(confirm_id, now + 4.0));
             ui.ctx()
@@ -1712,8 +1704,8 @@ fn draw_staged_seat_card(
                                 .color(TEXT_MUTED),
                         );
                         for target in (1u8..=4).filter(|&p| member.seat != Some(p)) {
-                            let btn = ui.small_button(format!("P{target}"));
-                            zone.register(btn.id);
+                            let btn = form_compact_button(ui, &format!("P{target}"), 26.0, false);
+                            zone.register_with_rect(btn.id, btn.rect);
                             if btn.clicked() {
                                 commands.push(CouchCommand::AssignSeat {
                                     member: member.id,
@@ -1721,8 +1713,8 @@ fn draw_staged_seat_card(
                                 });
                             }
                         }
-                        let watch = ui.small_button("Watch");
-                        zone.register(watch.id);
+                        let watch = form_compact_button(ui, "Watch", 26.0, false);
+                        zone.register_with_rect(watch.id, watch.rect);
                         if watch.clicked() {
                             commands.push(CouchCommand::AssignSeat {
                                 member: member.id,
@@ -2515,34 +2507,55 @@ fn draw_voice_input_device_picker(
     zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
 ) {
-    let selected = voice.input_device.unwrap_or("Default mic");
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MicChoice {
+        Default,
+        Device(usize),
+        Refresh,
+    }
+
+    let mut choices: Vec<(MicChoice, &str)> = Vec::with_capacity(voice.input_devices.len() + 2);
+    choices.push((MicChoice::Default, "Default mic"));
+    let mut current = MicChoice::Default;
+    for (idx, &device) in voice.input_devices.iter().enumerate() {
+        if voice.input_device == Some(device) {
+            current = MicChoice::Device(idx);
+        }
+        choices.push((MicChoice::Device(idx), device));
+    }
+    choices.push((MicChoice::Refresh, "Refresh microphones"));
+
     let combo_id = ui.make_persistent_id("fn64-voice-input-device");
     let was_open_id = combo_id.with("was_open");
     let was_open = ui.data(|data| data.get_temp::<bool>(was_open_id).unwrap_or(false));
-    let mut is_open = false;
-    let device = egui::ComboBox::from_id_salt("fn64-voice-input-device")
-        .selected_text(selected)
-        .width(combo_w)
-        .show_ui(ui, |ui| {
-            is_open = true;
-            if ui
-                .selectable_label(voice.input_device.is_none(), "Default mic")
-                .clicked()
-            {
-                commands.push(CouchCommand::SetVoiceInputDevice(None));
-            }
-            for &device in voice.input_devices {
-                let is_selected = voice.input_device == Some(device);
-                if ui.selectable_label(is_selected, device).clicked() {
+    let (picked, is_open) = ui
+        .allocate_ui_with_layout(
+            Vec2::new(combo_w.max(120.0), 34.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(combo_w.max(120.0));
+                form_select_row_state(
+                    ui,
+                    "fn64-voice-input-device",
+                    current,
+                    &choices,
+                    true,
+                    Some(zone),
+                )
+            },
+        )
+        .inner;
+    if let Some(choice) = picked {
+        match choice {
+            MicChoice::Default => commands.push(CouchCommand::SetVoiceInputDevice(None)),
+            MicChoice::Device(idx) => {
+                if let Some(&device) = voice.input_devices.get(idx) {
                     commands.push(CouchCommand::SetVoiceInputDevice(Some(device.to_owned())));
                 }
             }
-            ui.separator();
-            if ui.selectable_label(false, "Refresh microphones").clicked() {
-                commands.push(CouchCommand::RefreshVoiceInputDevices);
-            }
-        });
-    zone.register(device.response.id);
+            MicChoice::Refresh => commands.push(CouchCommand::RefreshVoiceInputDevices),
+        }
+    }
     if is_open && !was_open {
         commands.push(CouchCommand::RefreshVoiceInputDevices);
     }

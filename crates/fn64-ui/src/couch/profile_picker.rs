@@ -10,12 +10,15 @@ use super::focus::{
     FocusActivation, FocusBackOutcome, FocusDirection, FocusGraph, FocusZone, FocusZoneId,
     ZoneLayout, SCROLL_INTO_VIEW_MARGIN_PT,
 };
+use super::icons::{paint_icon, Icon};
 use super::theme::{
-    display_font, ui_medium, ui_semibold, CANVAS, FOCUS_RING, HAIRLINE, HAIRLINE_STRONG, RAISED,
-    SURFACE_ELEVATED, TEXT, TEXT_MUTED, TEXT_SECONDARY,
+    display_font, ui_medium, ui_semibold, CANVAS, FORM_RADIUS_CONTROL, HAIRLINE, HAIRLINE_STRONG,
+    RAIL_CARD_HOVER, RAISED, SURFACE_ELEVATED, TEXT, TEXT_MUTED, TEXT_SECONDARY,
 };
 use super::widgets::{
-    destructive_button, form_primary_button, form_secondary_button, paint_focus_ring,
+    destructive_button, form_compact_button, form_primary_button, form_secondary_button,
+    form_text_input, form_text_input_id, paint_focus_ring, paint_focus_ring_with_radius,
+    FormTextInputOptions,
 };
 use crate::GamepadNavEvent;
 
@@ -352,15 +355,23 @@ impl Controls<'_> {
 
     fn name(&mut self, ui: &mut Ui, name: &mut String) {
         let mut zone = row("profiles.name");
-        let response = ui.add(
-            egui::TextEdit::singleline(name)
-                .desired_width(f32::INFINITY)
-                .margin(egui::Margin::symmetric(10, 9))
-                .char_limit(MAX_NAME_CHARS)
-                .font(ui_medium(16.0))
-                .hint_text("Display name"),
+        let trimmed = name.trim();
+        let valid = trimmed.chars().any(|c| !c.is_control() && !c.is_whitespace());
+        let input_id = form_text_input_id(ui, "profile-display-name");
+        let dpad_focused = self.graph.is_focused_visible(input_id);
+        let out = form_text_input(
+            ui,
+            "profile-display-name",
+            name,
+            FormTextInputOptions::default()
+                .with_placeholder("Display name")
+                .with_char_limit(MAX_NAME_CHARS)
+                .with_font_size(15.0)
+                .with_dpad_focused(dpad_focused)
+                .with_error((!valid).then_some("Enter a display name")),
+            Some(&mut zone),
         );
-        zone.register_text_edit_with_rect(response.id, true, response.rect);
+        let response = out.response;
         if response.hovered() {
             self.graph.on_pointer_hover(zone.id(), response.id);
         }
@@ -368,14 +379,6 @@ impl Controls<'_> {
             self.clicked = Some((zone.id(), response.id));
         } else if response.lost_focus() {
             self.graph.trap_guard_mut().clear();
-        }
-        if self.graph.is_focused_visible(response.id) && !response.has_focus() {
-            ui.painter().rect_stroke(
-                response.rect.expand(2.0),
-                8,
-                Stroke::new(1.5, FOCUS_RING),
-                StrokeKind::Outside,
-            );
         }
         self.graph.register_zone(zone);
     }
@@ -651,7 +654,38 @@ fn editor(
     ui.horizontal(|ui| {
         title(ui, "Your Profile");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if nav.button(&mut close, ui.button("×").on_hover_text("Close")) {
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::splat(28.0), Sense::CLICK | Sense::FOCUSABLE);
+            let fill = if resp.hovered() || resp.has_focus() {
+                RAIL_CARD_HOVER
+            } else {
+                SURFACE_ELEVATED
+            };
+            let stroke = if resp.hovered() {
+                Stroke::new(1.0, HAIRLINE_STRONG)
+            } else {
+                Stroke::new(1.0, HAIRLINE)
+            };
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(FORM_RADIUS_CONTROL),
+                fill,
+                stroke,
+                StrokeKind::Inside,
+            );
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(rect.center(), Vec2::splat(13.0)),
+                Icon::Close,
+                if resp.hovered() || resp.has_focus() {
+                    TEXT
+                } else {
+                    TEXT_SECONDARY
+                },
+            );
+            paint_focus_ring_with_radius(ui, &resp, FORM_RADIUS_CONTROL);
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close"));
+            if nav.button(&mut close, resp.on_hover_text("Close")) {
                 change = Some(Change::Back);
             }
         });
@@ -677,7 +711,11 @@ fn editor(
                     if !selected
                         && player.id != active
                         && player.id != DEFAULT_PROFILE_ID
-                        && nav.button(&mut players, ui.button("×").on_hover_text("Delete player…"))
+                        && nav.button(
+                            &mut players,
+                            form_compact_button(ui, "Delete", 28.0, true)
+                                .on_hover_text("Delete player"),
+                        )
                     {
                         change = Some(Change::ConfirmDelete(player.id.clone()));
                     }
@@ -908,6 +946,7 @@ pub fn draw_profile_modal(
 
 #[cfg(test)]
 mod tests {
+    use super::super::theme::FOCUS_RING;
     use super::*;
     use crate::couch::theme::apply_couch_theme;
     use egui::{Event, FullOutput, Modifiers, Pos2, RawInput};
@@ -1210,6 +1249,54 @@ mod tests {
         assert_eq!(
             picker.pad(Activate),
             Some(ProfilePickerAction::DeleteProfile("other".into()))
+        );
+    }
+
+    #[test]
+    fn profile_picker_distinguishes_icon_close_from_labeled_delete_and_hints_blank_name() {
+        let mut picker = Picker::new();
+        let unclipped_rect = |output: &egui::FullOutput, needle: &str| {
+            output.shapes.iter().find_map(|c| match &c.shape {
+                Shape::Text(t) if t.galley.text() == needle => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+        };
+
+        // Close button is an icon button (no boxy "x" text glyph), while Delete is a labeled
+        // destructive button in the profile row.
+        assert!(
+            unclipped_rect(&picker.output, "x").is_none()
+                && unclipped_rect(&picker.output, "\u{d7}").is_none(),
+            "Close and Delete must not both render boxy 'x' text buttons"
+        );
+        let delete_rect = unclipped_rect(&picker.output, "Delete")
+            .expect("inactive profile must expose a labeled Delete button");
+        let close_zone = picker.zone("profiles.close");
+        let close_rect = close_zone
+            .control_rect(close_zone.controls()[0].id)
+            .expect("Close button rect");
+        assert!(
+            !close_rect.intersects(delete_rect),
+            "Close icon ({close_rect:?}) and labeled Delete ({delete_rect:?}) must be distinct"
+        );
+
+        // Blank display name shows inline hint directly below the input and disables Save Profile.
+        picker.state.editor.as_mut().unwrap().name = "   ".into();
+        picker.settle();
+        let hint_rect = unclipped_rect(&picker.output, "Enter a display name")
+            .expect("blank display name must show inline 'Enter a display name' hint");
+        let name_zone = picker.zone("profiles.name");
+        let input_rect = name_zone
+            .control_rect(name_zone.controls()[0].id)
+            .expect("display name input rect");
+        assert!(
+            hint_rect.top() >= input_rect.bottom(),
+            "blank name hint ({hint_rect:?}) must sit directly beneath the input ({input_rect:?})"
+        );
+        let save_zone = picker.zone("profiles.save");
+        assert!(
+            !save_zone.controls()[0].enabled,
+            "Save Profile must be disabled when display name is blank"
         );
     }
 }

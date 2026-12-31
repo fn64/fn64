@@ -659,7 +659,7 @@ fn drawer_visuals_actions_and_disabled_reasons() {
     let frame = game_frame(&mut ui, &snapshot);
     for name in [
         "2 indexed overrides (1 loaded) / gen 3",
-        "Couldn’t load this pack. See Advanced for details.",
+        "Couldn't load this pack. See Advanced for details.",
         "Drop folder or .nrm archive to inspect/load textures",
         "Dumped: 5 tiles / 1 existing",
         "Dumps in /folder/dumps",
@@ -677,7 +677,7 @@ fn drawer_visuals_actions_and_disabled_reasons() {
             CouchCommand::Texture(TextureAction::SetOverridesEnabled(false)),
         ),
         (
-            "Choose Folder…",
+            "Choose Folder...",
             CouchCommand::Texture(TextureAction::ChooseFolder),
         ),
         (
@@ -711,13 +711,13 @@ fn drawer_visuals_actions_and_disabled_reasons() {
     snapshot.textures.as_mut().unwrap().busy = false;
     let tall_frame = game_frame(&mut ui, &snapshot);
     for name in [
-        "Last scan rejected — previous pack kept active.",
+        "Last scan rejected - previous pack kept active.",
         "Invalid files (1)",
-        "bad_key.png: bad key — expected 32 lowercase hex digits",
+        "bad_key.png: bad key - expected 32 lowercase hex digits",
         "Format conflicts (1)",
         "0123456789abcdef0123456789abcdef.ktx2 shadows 0123456789abcdef0123456789abcdef.png",
         "Matched keys (2)",
-        "0123456789ab… / KTX2 / 64×64",
+        "0123456789ab... - KTX2 - 64x64",
         "+1 more matched",
     ] {
         assert!(label(&tall_frame, name).is_some(), "{name}");
@@ -797,19 +797,19 @@ fn m3_texture_import_and_nrm_preview_controls_emit_nested_texture_actions() {
     }
     for (btn, cmd) in [
         (
-            "Import Pack…",
+            "Import Pack...",
             CouchCommand::Texture(TextureAction::Import(
                 TextureImportAction::ChooseSourceFolder,
             )),
         ),
         (
-            "Inspect .nrm…",
+            "Inspect .nrm...",
             CouchCommand::Texture(TextureAction::Import(
                 TextureImportAction::ChooseNrmArchive,
             )),
         ),
         (
-            "Pair Dump…",
+            "Pair Dump...",
             CouchCommand::Texture(TextureAction::Import(
                 TextureImportAction::ChooseManualPair,
             )),
@@ -3052,7 +3052,7 @@ fn visuals_tab_smooth_3d_motion_toggle_discloses_latency_and_truthful_inactive_r
     assert!(
         frame_off.full_output.shapes.iter().any(|c| matches!(
             &c.shape,
-            egui::Shape::Text(t) if t.galley.text().contains("17\u{2013}50 ms")
+            egui::Shape::Text(t) if t.galley.text().contains("17-50 ms") || t.galley.text().contains("17\u{2013}50 ms")
         )),
         "Display advanced panel must disclose the 17-50 ms visual latency"
     );
@@ -5183,7 +5183,7 @@ fn layer3_settings_view_emits_persisted_commands_and_fits_couch_tv_720p() {
         [CouchCommand::SetMuteOnUnfocus(true)]
     );
 
-    // Controllers: Classic 6-Btn, 20% deadzone, Rumble toggle.
+    // Controllers: Classic 6-Btn, 15% -> 16% deadzone stepper, Rumble toggle.
     click(&mut ui, &frame, "Classic 6-Btn");
     assert_eq!(
         home_frame_at(&mut ui, &snap, settings_vp).commands,
@@ -5191,10 +5191,10 @@ fn layer3_settings_view_emits_persisted_commands_and_fits_couch_tv_720p() {
             ControllerPreset::ClassicSixButton
         )]
     );
-    click(&mut ui, &frame, "20%");
+    click(&mut ui, &frame, "+");
     assert_eq!(
         home_frame_at(&mut ui, &snap, settings_vp).commands,
-        [CouchCommand::SetStickDeadzonePercent(20)]
+        [CouchCommand::SetStickDeadzonePercent(16)]
     );
     click(&mut ui, &frame, "Host haptic rumble");
     assert_eq!(
@@ -6694,4 +6694,456 @@ fn fn64_1410_multi_scale_pinned_modal_footers_and_esc_rail_breathing_room() {
             }
         }
     }
+}
+
+/// Find the UNCLIPPED visual bounding rect of the first painted text shape
+/// matching `needle` exactly (never intersects with `clip_rect`).
+fn unclipped_text_rect(frame: &CouchFrame, needle: &str) -> Option<Rect> {
+    fn walk(shape: &egui::Shape, needle: &str) -> Option<Rect> {
+        match shape {
+            egui::Shape::Text(s) if s.galley.text() == needle => Some(s.visual_bounding_rect()),
+            egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+            _ => None,
+        }
+    }
+    frame
+        .full_output
+        .shapes
+        .iter()
+        .find_map(|clipped| walk(&clipped.shape, needle))
+}
+
+/// Count painted text shapes matching `needle` exactly.
+fn count_exact_labels(frame: &CouchFrame, needle: &str) -> usize {
+    fn walk(shape: &egui::Shape, needle: &str) -> usize {
+        match shape {
+            egui::Shape::Text(s) if s.galley.text() == needle => 1,
+            egui::Shape::Vec(v) => v.iter().map(|s| walk(s, needle)).sum(),
+            _ => 0,
+        }
+    }
+    frame
+        .full_output
+        .shapes
+        .iter()
+        .map(|clipped| walk(&clipped.shape, needle))
+        .sum()
+}
+
+#[test]
+fn options_popover_esc_blurs_typing_first_save_stays_open_and_anchors_above_dock() {
+    let mut ui = CouchUi::new();
+    let snap = home();
+
+    let base = home_frame(&mut ui, &snap);
+    let play_rect = unclipped_text_rect(&base, "Play").expect("Launch Dock Play button");
+    click(&mut ui, &base, "Options");
+    let open = home_frame(&mut ui, &snap);
+    assert!(ui.home.options_open, "Options popover must open on click");
+    assert!(
+        ui.home
+            .focus
+            .zones()
+            .iter()
+            .any(|z| z.id() == FocusZoneId::HOME_OPTIONS),
+        "Options popover must register FocusZoneId::HOME_OPTIONS"
+    );
+
+    // Verify grouped menu rows and unclipped anchoring strictly above the Launch Dock Play CTA.
+    for row in ["Play Online", "Add to Favorites", "Manage Saves & Cheats"] {
+        let r = unclipped_text_rect(&open, row)
+            .unwrap_or_else(|| panic!("expected popover row {row:?}"));
+        assert!(
+            r.bottom() < play_rect.top(),
+            "popover row {row:?} ({r:?}) must anchor cleanly above Launch Dock Play ({play_rect:?})"
+        );
+    }
+
+    // Focus the Display Title input, edit it, and verify Save commits WITHOUT closing popover.
+    let title_label_rect = unclipped_text_rect(&open, "Display title").expect("Display title");
+    let input_pos = Pos2::new(title_label_rect.left() + 40.0, title_label_rect.bottom() + 18.0);
+    ui.push_event(egui::Event::PointerMoved(input_pos));
+    ui.push_event(button(input_pos, true));
+    ui.push_event(button(input_pos, false));
+    let _ = home_frame(&mut ui, &snap);
+    assert!(ui.wants_keyboard_input(), "Display title input must hold focus");
+    ui.push_event(egui::Event::Text(" X".into()));
+    let editing = home_frame(&mut ui, &snap);
+
+    // First Esc (via GamepadNavEvent::Back, which desktop Esc maps to) blurs typing ONLY.
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+    let blurred = home_frame(&mut ui, &snap);
+    assert!(
+        ui.home.options_open,
+        "first Esc while typing must blur the input without closing the Options popover"
+    );
+    assert!(
+        !ui.wants_keyboard_input(),
+        "first Esc must release keyboard focus from the text input"
+    );
+
+    // Clicking Save commits the title and keeps the Options popover open.
+    click(&mut ui, &blurred, "Save");
+    let saved = home_frame(&mut ui, &snap);
+    assert!(
+        saved.commands.iter().any(|c| matches!(
+            c,
+            CouchCommand::SetGameTitle { id, title }
+                if id == "a" && title.as_deref().is_some_and(|t| t.contains(" X"))
+        )),
+        "Save must emit SetGameTitle, got {:?}",
+        saved.commands
+    );
+    assert!(
+        ui.home.options_open,
+        "clicking Save must NOT close the Options popover"
+    );
+
+    // Second Esc (with no text field focused) closes the popover.
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+    let _ = home_frame(&mut ui, &snap);
+    assert!(
+        !ui.home.options_open,
+        "second Esc after blur must close the Options popover"
+    );
+    let _ = editing;
+}
+
+#[test]
+fn create_room_relay_url_commits_only_when_valid_with_inline_error_below_input() {
+    let mut ui = CouchUi::new();
+    let snap = home();
+    ui.select_home_tab(HomeTab::Multiplayer);
+    let mp = home_frame(&mut ui, &snap);
+    click(&mut ui, &mp, "+  Create Room");
+    let form = home_frame(&mut ui, &snap);
+
+    // Expand Custom Relay (Advanced) disclosure.
+    click(&mut ui, &form, "Custom Relay (Advanced)");
+    let expanded = home_frame(&mut ui, &snap);
+    let relay_label = unclipped_text_rect(&expanded, "Relay URL").expect("Relay URL label");
+
+    // Typing an invalid relay URL must NOT emit SetRelayUrl and must show an inline error
+    // strictly below the input rect (unclipped).
+    ui.home.relay_url = "not-a-relay".to_owned();
+    let invalid_frame = home_frame(&mut ui, &snap);
+    assert!(
+        !invalid_frame
+            .commands
+            .iter()
+            .any(|c| matches!(c, CouchCommand::SetRelayUrl(_))),
+        "invalid relay URL must never emit SetRelayUrl: {:?}",
+        invalid_frame.commands
+    );
+    let err_rect = unclipped_text_rect(
+        &invalid_frame,
+        "Must start with wss:// (or ws:// for localhost)",
+    )
+    .expect("inline relay validation error");
+    assert!(
+        err_rect.top() > relay_label.bottom() + 28.0,
+        "inline error ({err_rect:?}) must sit directly beneath the relay input below {relay_label:?}"
+    );
+
+    // Typing a valid relay URL into the input must NOT emit SetRelayUrl on keystroke,
+    // and MUST emit once on Enter.
+    ui.home.relay_url = "wss://relay.example.com".to_owned();
+    let typed = home_frame(&mut ui, &snap);
+    assert!(
+        !typed
+            .commands
+            .iter()
+            .any(|c| matches!(c, CouchCommand::SetRelayUrl(_))),
+        "valid relay URL must not emit SetRelayUrl before Enter/blur"
+    );
+    assert!(
+        unclipped_text_rect(
+            &typed,
+            "Must start with wss:// (or ws:// for localhost)"
+        )
+        .is_none(),
+        "valid relay URL must clear the inline error"
+    );
+
+    // Focus input directly via its rendered text rect and press Enter -> commits SetRelayUrl once.
+    let input_pos = unclipped_text_rect(&typed, "wss://relay.example.com")
+        .expect("relay URL text inside input")
+        .center();
+    ui.push_event(egui::Event::PointerMoved(input_pos));
+    ui.push_event(button(input_pos, true));
+    ui.push_event(button(input_pos, false));
+    let _ = home_frame(&mut ui, &snap);
+    ui.push_event(egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let committed = home_frame(&mut ui, &snap);
+    assert_eq!(
+        committed
+            .commands
+            .iter()
+            .filter(|c| matches!(c, CouchCommand::SetRelayUrl(u) if u == "wss://relay.example.com"))
+            .count(),
+        1,
+        "pressing Enter on a valid relay URL must commit SetRelayUrl once, got {:?}",
+        committed.commands
+    );
+}
+
+#[test]
+fn online_lobby_inline_join_validates_with_parse_preview_and_highlights_cta() {
+    let mut ui = CouchUi::new();
+    let snap = home();
+    ui.select_home_tab(HomeTab::Multiplayer);
+
+    // Invalid invite text shows inline parse_preview error and does not highlight Join to CTA_BG.
+    ui.home.join_code = "not-valid-code!!".to_owned();
+    let invalid = home_frame(&mut ui, &snap);
+    let join_rect = unclipped_text_rect(&invalid, "Join").expect("inline Join CTA");
+    let err_rect = unclipped_text_rect(
+        &invalid,
+        "Enter a 6-character room code or paste a valid fn64 invite link.",
+    )
+    .expect("inline Join parse_preview error");
+    assert!(
+        err_rect.top() > join_rect.bottom(),
+        "inline Join error ({err_rect:?}) must appear cleanly below the Join bar ({join_rect:?})"
+    );
+    let join_has_cta_bg = |frame: &CouchFrame, text_rect: Rect| {
+        frame.full_output.shapes.iter().any(|c| match &c.shape {
+            egui::Shape::Rect(r) => {
+                r.fill == crate::couch::theme::CTA_BG && r.rect.contains(text_rect.center())
+            }
+            _ => false,
+        })
+    };
+    assert!(
+        !join_has_cta_bg(&invalid, join_rect),
+        "disabled inline Join must not use CTA_BG ivory highlight"
+    );
+
+    // Valid 6-char room code clears the error, highlights Join to CTA_BG, and joins on click.
+    ui.home.join_code = "ABC234".to_owned();
+    let valid = home_frame(&mut ui, &snap);
+    let valid_join_rect = unclipped_text_rect(&valid, "Join").expect("valid inline Join CTA");
+    assert!(
+        unclipped_text_rect(
+            &valid,
+            "Enter a 6-character room code or paste a valid fn64 invite link."
+        )
+        .is_none(),
+        "valid 6-char code must clear the inline Join error"
+    );
+    assert!(
+        join_has_cta_bg(&valid, valid_join_rect),
+        "valid inline Join CTA must highlight to CTA_BG ivory"
+    );
+    click(&mut ui, &valid, "Join");
+    let joined = home_frame(&mut ui, &snap);
+    assert!(
+        joined.commands.iter().any(|c| matches!(
+            c,
+            CouchCommand::JoinRoom { code, .. } if code == "ABC234"
+        )),
+        "clicking valid inline Join must emit JoinRoom(ABC234), got {:?}",
+        joined.commands
+    );
+}
+
+#[test]
+fn quick_room_registers_focus_zone_and_solo_screen_crop_stays_unclipped() {
+    for mode in [UiScaleMode::Couch, UiScaleMode::Tv] {
+        let mut ui = CouchUi::new();
+        ui.set_ui_scale_mode(mode);
+        ui.set_quick_drawer_open(true);
+        ui.drawer.quick_opened_at = None;
+        let snap = GameSnapshot {
+            in_match: true,
+            visuals: crate::couch::VisualsState {
+                solo_screen_crop: crate::settings::SoloScreenCrop::QuadP1,
+                ..crate::couch::VisualsState::default()
+            },
+            room: Some(RoomInfo {
+                code: "K7M9P2",
+                is_host: true,
+                game: Some("Hamlet Kart"),
+                phase: RoomPhase::Playing,
+                ..RoomInfo::default()
+            }),
+            ..game()
+        };
+        let root = game_frame_at(&mut ui, &snap, (1280, 720));
+        click(&mut ui, &root, "Online Room");
+        let room_frame = game_frame_at(&mut ui, &snap, (1280, 720));
+
+        assert!(
+            ui.focus
+                .zones()
+                .iter()
+                .any(|z| z.id() == FocusZoneId::QUICK_ROOM),
+            "{mode:?}: Online Room subview must register FocusZoneId::QUICK_ROOM"
+        );
+        let title_rect =
+            unclipped_text_rect(&room_frame, "Solo Screen Crop").expect("Solo Screen Crop label");
+        let logical_w = 1280.0 / mode.factor();
+        let logical_h = 720.0 / mode.factor();
+        assert!(
+            title_rect.left() >= 0.0
+                && title_rect.right() <= logical_w
+                && title_rect.top() >= 0.0
+                && title_rect.bottom() <= logical_h,
+            "{mode:?}: Solo Screen Crop ({title_rect:?}) clipped outside {logical_w}x{logical_h}"
+        );
+    }
+}
+
+#[test]
+fn more_display_omits_duplicate_primary_controls_and_audio_mute_is_amber() {
+    let mut ui = CouchUi::new();
+    ui.set_quick_drawer_open(true);
+    ui.drawer.quick_opened_at = None;
+    let snap = GameSnapshot {
+        game_title: Some("Hamlet Kart"),
+        game_audio: Some(crate::couch::GameAudio {
+            volume_percent: 65,
+            muted: true,
+        }),
+        ..game()
+    };
+
+    // Open Display subview and expand "More Display, Textures & Engine" in a tall viewport
+    // so every section of the expanded disclosure is rendered and measurable.
+    let root = game_frame_at(&mut ui, &snap, (1600, 1600));
+    click(&mut ui, &root, "Display");
+    let display = game_frame_at(&mut ui, &snap, (1600, 1600));
+    click(&mut ui, &display, "More Display, Textures & Engine");
+    let expanded = game_frame_at(&mut ui, &snap, (1600, 1600));
+
+    // Primary Display controls appear once on the rail and are NOT duplicated inside More Display.
+    assert_eq!(
+        count_exact_labels(&expanded, "CRT Filter"),
+        1,
+        "CRT Filter must appear exactly once on the primary Display rail"
+    );
+    for omitted in [
+        "LOOK PRESET",
+        "INTERNAL RESOLUTION",
+        "True Widescreen",
+        "Studio Monitor CRT",
+    ] {
+        assert_eq!(
+            count_exact_labels(&expanded, omitted),
+            0,
+            "More Display must not duplicate primary control {omitted:?}"
+        );
+    }
+    // Advanced controls MUST still be present in More Display.
+    for advanced in ["CORE HD CLARITY", "Remaster Lighting", "2D HUD & SPRITES"] {
+        assert!(
+            unclipped_text_rect(&expanded, advanced).is_some(),
+            "expected advanced enhancement section {advanced:?} in More Display"
+        );
+    }
+
+    // Open Audio subview and verify Mute Game Audio uses amber (BUILDING) active tint, never green READY.
+    let mut audio_ui = CouchUi::new();
+    audio_ui.set_quick_drawer_open(true);
+    audio_ui.drawer.quick_opened_at = None;
+    let root2 = game_frame(&mut audio_ui, &snap);
+    click(&mut audio_ui, &root2, "Audio");
+    let audio = game_frame(&mut audio_ui, &snap);
+    let mute_rect = unclipped_text_rect(&audio, "Mute Game Audio").expect("Mute Game Audio");
+    let row_band = Rect::from_min_max(
+        Pos2::new(mute_rect.left() - 20.0, mute_rect.top() - 16.0),
+        Pos2::new(mute_rect.right() + 300.0, mute_rect.bottom() + 16.0),
+    );
+    let has_green_pill = audio.full_output.shapes.iter().any(|c| match &c.shape {
+        egui::Shape::Rect(r) => r.fill == crate::couch::READY && r.rect.intersects(row_band),
+        _ => false,
+    });
+    let has_amber_pill = audio.full_output.shapes.iter().any(|c| match &c.shape {
+        egui::Shape::Rect(r) => r.fill == crate::couch::BUILDING && r.rect.intersects(row_band),
+        _ => false,
+    });
+    assert!(
+        !has_green_pill && has_amber_pill,
+        "Mute Game Audio when muted must render amber BUILDING active tint, never green READY"
+    );
+}
+
+#[test]
+fn offline_cheats_clear_all_requires_confirmation_and_home_deadzone_matches_studio() {
+    // 1. Offline Cheats Clear All requires an inline confirm step before emitting ClearOfflineCheats.
+    let mut ui = CouchUi::new();
+    ui.set_quick_drawer_open(true);
+    ui.drawer.quick_opened_at = None;
+    let cheats = [crate::couch::CheatRuleItem {
+        label: "Infinite Turbo",
+        enabled: true,
+        line_count: 1,
+    }];
+    let snap = GameSnapshot {
+        room: None,
+        offline_cheats: Some(crate::couch::OfflineCheatsState {
+            entries: &cheats,
+            ..crate::couch::OfflineCheatsState::default()
+        }),
+        ..game()
+    };
+    let root = game_frame(&mut ui, &snap);
+    click(&mut ui, &root, "Cheats");
+    let cheats_frame = game_frame(&mut ui, &snap);
+    click(&mut ui, &cheats_frame, "Clear All");
+    let armed = game_frame(&mut ui, &snap);
+    assert!(
+        !armed
+            .commands
+            .iter()
+            .any(|c| matches!(c, CouchCommand::ClearOfflineCheats { .. })),
+        "first Clear All click must arm confirmation without clearing immediately"
+    );
+    assert!(
+        unclipped_text_rect(&armed, "Confirm Clear All").is_some(),
+        "arming Clear All must show Confirm Clear All"
+    );
+    click(&mut ui, &armed, "Confirm Clear All");
+    let cleared = game_frame(&mut ui, &snap);
+    assert!(
+        cleared
+            .commands
+            .iter()
+            .any(|c| matches!(c, CouchCommand::ClearOfflineCheats { .. })),
+        "Confirm Clear All must emit ClearOfflineCheats"
+    );
+
+    // 2. Home Settings Stick Deadzone renders exact 13% (aligned with Controller Studio) and steps by 1%.
+    let mut home_ui = CouchUi::new();
+    let home_snap = CouchHomeSnapshot {
+        home_settings: Some(crate::couch::HomeSettingsUi {
+            deadzone_percent: 13,
+            ..crate::couch::HomeSettingsUi::default()
+        }),
+        ..home()
+    };
+    home_ui.select_home_tab(HomeTab::Settings);
+    let settings = home_frame_at(&mut home_ui, &home_snap, (1600, 1600));
+    let pct_rect = unclipped_text_rect(&settings, "13%")
+        .expect("Home Settings must display exact 13% deadzone matching Controller Studio");
+    let plus_rect = unclipped_text_rect(&settings, "+").expect("Home Settings deadzone + button");
+    assert!(
+        (pct_rect.center().y - plus_rect.center().y).abs() < 4.0,
+        "deadzone percentage ({pct_rect:?}) and + button ({plus_rect:?}) must align horizontally"
+    );
+    click(&mut home_ui, &settings, "+");
+    let stepped = home_frame_at(&mut home_ui, &home_snap, (1600, 1600));
+    assert!(
+        stepped
+            .commands
+            .contains(&CouchCommand::SetStickDeadzonePercent(14)),
+        "clicking + on 13% deadzone must emit SetStickDeadzonePercent(14), got {:?}",
+        stepped.commands
+    );
 }

@@ -11,7 +11,9 @@ use super::free_games_modal::FreeGamesModalState;
 use super::ftue::{self, FtueViewState};
 use super::glyphs::UiAction;
 use super::icons::{paint_icon, Icon};
-use super::join_modal::{invite_layout, JoinModalState};
+use super::join_modal::{
+    invite_layout, parse_preview, preview_error_message, JoinModalState, PreviewResult,
+};
 use super::model::{
     BuildCenterUi, BuildTrialUi, ControllerPreset, CouchCommand, CouchGame, CouchHomeSnapshot,
     EngineMode, EnginePillTone, EngineStatusPill, GameAspect, GameAudioChange,
@@ -23,14 +25,17 @@ use super::profile_picker::{draw_compact_avatar_chip, UserProfile};
 use super::room::{draw_lobby, RoomStagingState};
 use super::theme::{
     display_font, mono_medium, mono_semibold, ui_medium, ui_regular, ui_semibold, UiScaleMode,
-    ALERT, BUILDING, CTA_BG, CTA_FG, DOCK_BG, HAIRLINE, HAIRLINE_STRONG, HOME_BG,
-    HOME_FOCUS_RING, RAIL_CARD_BG, RAIL_CARD_HOVER, RAISED, READY, SURFACE,
-    SURFACE_ELEVATED, TEXT, TEXT_MUTED, TEXT_SECONDARY, TOPBAR_BG,
+    ALERT, ALERT_BG_HOVER, BUILDING, CTA_BG, CTA_FG, DOCK_BG, FOCUS_RING, FORM_INPUT_HEIGHT,
+    FORM_RADIUS_CONTROL, HAIRLINE, HAIRLINE_STRONG, HOME_BG, HOME_FOCUS_RING, RAIL_CARD_BG,
+    RAISED, READY, SURFACE, SURFACE_ELEVATED, TEXT, TEXT_MUTED, TEXT_SECONDARY, TOPBAR_BG,
 };
 use super::widgets::{
-    card_frame, child_at, drop_zone, elevated_card_frame, form_segmented, form_toggle_row,
-    native_status, paint_focus_ring, primary_button, secondary_button, status_dot,
-    FormSegmentedOptions, FormToggleOptions, BUILD_NATIVE, STOP_NATIVE,
+    card_frame, child_at, drop_zone, elevated_card_frame, form_compact_button, form_disclosure,
+    form_menu_row, form_primary_button, form_secondary_button, form_segmented,
+    form_slider_row_with_action, form_text_input, form_text_input_id, form_toggle_row, hline,
+    native_status, paint_focus_ring, paint_focus_ring_with_radius, primary_button,
+    secondary_button, status_dot, FormMenuRowOptions, FormSegmentedOptions, FormSliderOptions,
+    FormTextInputOptions, FormToggleOptions, BUILD_NATIVE, STOP_NATIVE,
 };
 
 const TOP_BAR_DESKTOP: f32 = 56.0;
@@ -42,6 +47,9 @@ const DOCK_ZONE_COMPACT: f32 = 88.0;
 const COMPACT_WIDTH_THRESHOLD: f32 = 960.0;
 const SETTINGS_TWO_COL_THRESHOLD: f32 = 920.0;
 const LOBBY_WRAP_THRESHOLD: f32 = 720.0;
+const OVERLAY_CARD_MAX_WIDTH: f32 = 960.0;
+const DEADZONE_MIN_PERCENT: u8 = 5;
+const DEADZONE_MAX_PERCENT: u8 = 25;
 const FOCUS_GLIDE_SECS: f32 = 0.14;
 
 const SEARCH_CHAR_LIMIT: usize = 80;
@@ -177,6 +185,10 @@ pub(super) struct HomeState {
     pub chat_input: String,
     /// Multiline `.gs` cheat paste buffer for the Home per-game settings panel.
     pub cheat_input: String,
+    /// Settings Audio volume slider id for gamepad Left/Right stepping.
+    pub volume_slider: Option<egui::Id>,
+    /// Last relay URL committed via Enter, blur, or preset click.
+    last_committed_relay_url: String,
     /// Last `continue_game_id` automatically applied on initial launch (`#1257`).
     applied_continue_id: Option<String>,
     /// Persistent state for the welcome view (`#1272`).
@@ -492,6 +504,7 @@ pub(super) fn draw_home(
     }
 
     state.focus.begin_frame();
+    state.volume_slider = None;
     state.sync_available_genres(snapshot.games);
 
     let screen = ui.ctx().content_rect();
@@ -552,26 +565,37 @@ pub(super) fn draw_home(
         )
         .shrink2(Vec2::new(pad_x, 16.0));
         let mut body_ui = child_at(ui, body);
+        let overlay_w = body.width().min(OVERLAY_CARD_MAX_WIDTH);
+        let side_pad = ((body.width() - overlay_w) * 0.5).max(0.0);
         egui::ScrollArea::vertical()
             .id_salt("fn64-couch-home-overlay")
             .auto_shrink([false, false])
             .show(&mut body_ui, |ui| {
-                draw_notices(ui, snapshot.error.or(notice), snapshot.status);
-                if let Some(launch) = &snapshot.launch {
-                    draw_launch(ui, launch, commands);
-                } else if let Some(preview) = &snapshot.mod_profile_preview {
-                    draw_mod_profile_preview(ui, preview, commands);
-                } else if let Some(settings) = &snapshot.game_settings {
-                    state.sync_settings_buffers(settings);
-                    draw_game_settings_panel(
-                        ui,
-                        settings,
-                        &mut state.settings_title_buf,
-                        &mut state.settings_genre_buf,
-                        &mut state.cheat_input,
-                        commands,
-                    );
-                }
+                ui.horizontal(|ui| {
+                    if side_pad > 0.0 {
+                        ui.add_space(side_pad);
+                    }
+                    ui.vertical(|ui| {
+                        ui.set_width(overlay_w);
+                        draw_notices(ui, snapshot.error.or(notice), snapshot.status);
+                        if let Some(launch) = &snapshot.launch {
+                            draw_launch(ui, launch, commands);
+                        } else if let Some(preview) = &snapshot.mod_profile_preview {
+                            draw_mod_profile_preview(ui, preview, &mut state.focus, commands);
+                        } else if let Some(settings) = &snapshot.game_settings {
+                            state.sync_settings_buffers(settings);
+                            draw_game_settings_panel(
+                                ui,
+                                settings,
+                                &mut state.settings_title_buf,
+                                &mut state.settings_genre_buf,
+                                &mut state.cheat_input,
+                                &mut state.focus,
+                                commands,
+                            );
+                        }
+                    });
+                });
             });
         state.focus.ensure_valid_focus();
         return outcome;
@@ -2054,49 +2078,63 @@ fn draw_focused_game_options_popover(
     } else {
         TOP_BAR_DESKTOP
     };
-    let card_w = 344.0_f32.min(screen.width() - 32.0);
-    let top_limit = screen.top() + top_bar_h + 8.0;
-    let max_scroll_h = (screen.height() - top_bar_h - 48.0)
-        .min((screen.height() - 52.0).max(160.0))
-        .clamp(160.0, 580.0);
-    let est_popover_h = max_scroll_h + 28.0;
-    let pos_x = (anchor.right() - card_w).clamp(16.0, (screen.right() - card_w - 16.0).max(16.0));
-    let pos_y = (anchor.top() - est_popover_h - 8.0)
-        .clamp(top_limit, (screen.bottom() - est_popover_h - 8.0).max(top_limit));
+    let area_id = egui::Id::new("fn64-game-options-popover");
+    let card_w = 356.0_f32.min(screen.width() - 32.0);
+    let top_limit = screen.top() + top_bar_h + 6.0;
+    let anchor_bottom = (anchor.top() - 8.0).clamp(top_limit + 160.0, screen.bottom() - 8.0);
+    let anchor_right = anchor
+        .right()
+        .clamp(card_w + 16.0, (screen.right() - 16.0).max(card_w + 16.0));
+    let max_scroll_h = (anchor_bottom - top_limit - 16.0).clamp(160.0, 580.0);
     let id = game.id.to_owned();
 
     let mut close_popover = false;
-    let area_resp = egui::Area::new(egui::Id::new("fn64-game-options-popover"))
+    let mut editing_text_active_or_blurred = false;
+    let mut zone = FocusZone::new(FocusZoneId::HOME_OPTIONS);
+    let area_resp = egui::Area::new(area_id)
         .order(egui::Order::Foreground)
         .fade_in(false)
-        .fixed_pos(Pos2::new(pos_x, pos_y))
+        .pivot(Align2::RIGHT_BOTTOM)
+        .fixed_pos(Pos2::new(anchor_right, anchor_bottom))
         .show(ui.ctx(), |ui| {
             egui::Frame::new()
                 .fill(DOCK_BG)
                 .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
                 .corner_radius(CornerRadius::same(12))
-                .inner_margin(egui::Margin::same(14))
+                .inner_margin(egui::Margin::symmetric(12, 8))
                 .show(ui, |ui| {
-                    ui.set_width(card_w - 28.0);
+                    let inner_w = (card_w - 24.0).max(200.0);
+                    ui.set_width(inner_w);
                     egui::ScrollArea::vertical()
                         .id_salt("fn64-game-options-scroll")
                         .min_scrolled_height(max_scroll_h)
                         .max_height(max_scroll_h)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 7.0;
+                            ui.set_width(inner_w);
+                            ui.spacing_mut().item_spacing.y = 1.0;
 
                     ui.horizontal(|ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(game.title)
-                                    .font(ui_semibold(14.0))
-                                    .color(TEXT),
-                            )
-                            .truncate(),
+                        ui.set_width(inner_w);
+                        let close_reserve = 68.0;
+                        ui.allocate_ui_with_layout(
+                            Vec2::new((inner_w - close_reserve).max(90.0), 26.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(game.title)
+                                            .font(ui_semibold(14.0))
+                                            .color(TEXT),
+                                    )
+                                    .truncate(),
+                                );
+                            },
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Close").clicked() {
+                            let close_btn = form_compact_button(ui, "Close", 26.0, false);
+                            zone.register_with_rect(close_btn.id, close_btn.rect);
+                            if close_btn.clicked() {
                                 close_popover = true;
                             }
                         });
@@ -2109,7 +2147,7 @@ fn draw_focused_game_options_popover(
                         ui.add(
                             egui::Label::new(
                                 RichText::new(format!("ROM name: {raw}"))
-                                    .font(ui_regular(11.0))
+                                    .font(mono_medium(10.5))
                                     .color(TEXT_MUTED),
                             )
                             .truncate(),
@@ -2125,14 +2163,15 @@ fn draw_focused_game_options_popover(
                         || developer.is_some()
                         || summary.is_some()
                     {
+                        ui.add_space(2.0);
                         egui::Frame::new()
                             .fill(RAIL_CARD_BG)
                             .stroke(Stroke::new(1.0, HAIRLINE))
                             .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .inner_margin(egui::Margin::symmetric(10, 6))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.spacing_mut().item_spacing.y = 4.0;
+                                ui.spacing_mut().item_spacing.y = 3.0;
                                 if year.is_some() || players.is_some() || developer.is_some() {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -2184,80 +2223,120 @@ fn draw_focused_game_options_popover(
                             });
                     }
 
+                    let field_w = (inner_w - 118.0).max(110.0);
+
                     // Rename display title (persisted in fn64.toml)
+                    ui.add_space(2.0);
                     ui.label(
                         RichText::new("Display title")
-                            .font(ui_medium(11.5))
+                            .font(ui_medium(11.0))
                             .color(TEXT_SECONDARY),
                     );
                     ui.horizontal(|ui| {
-                        let edit = ui.add(
-                            egui::TextEdit::singleline(&mut state.options_title_buf)
-                                .hint_text("Custom display title")
-                                .desired_width((card_w - 146.0).max(110.0))
-                                .char_limit(TITLE_CHAR_LIMIT),
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let title_id = form_text_input_id(ui, "options-title");
+                        let title_out = form_text_input(
+                            ui,
+                            "options-title",
+                            &mut state.options_title_buf,
+                            FormTextInputOptions::default()
+                                .with_placeholder("Custom display title")
+                                .with_width(field_w)
+                                .with_char_limit(TITLE_CHAR_LIMIT)
+                                .with_dpad_focused(state.focus.is_focused_visible(title_id)),
+                            Some(&mut zone),
                         );
-                        let submit =
-                            edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if submit || ui.small_button("Save").clicked() {
+                        if title_out.response.has_focus() || title_out.response.lost_focus() {
+                            editing_text_active_or_blurred = true;
+                        }
+                        let save_btn = form_compact_button(ui, "Save", FORM_INPUT_HEIGHT, false);
+                        zone.register_with_rect(save_btn.id, save_btn.rect);
+                        if title_out.submitted || save_btn.clicked() {
                             let trimmed = state.options_title_buf.trim();
                             commands.push(CouchCommand::SetGameTitle {
                                 id: id.clone(),
                                 title: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
                             });
-                            close_popover = true;
                         }
-                        if ui.small_button("Reset").clicked() {
+                        let reset_btn = form_compact_button(ui, "Reset", FORM_INPUT_HEIGHT, false);
+                        zone.register_with_rect(reset_btn.id, reset_btn.rect);
+                        if reset_btn.clicked() {
                             commands.push(CouchCommand::SetGameTitle {
                                 id: id.clone(),
                                 title: None,
                             });
                             state.options_edit_game_id = None;
-                            close_popover = true;
                         }
                     });
 
                     // Genre metadata override (persisted in fn64.toml)
+                    ui.add_space(2.0);
                     ui.label(
                         RichText::new("Genre")
-                            .font(ui_medium(11.5))
+                            .font(ui_medium(11.0))
                             .color(TEXT_SECONDARY),
                     );
                     ui.horizontal(|ui| {
-                        let edit = ui.add(
-                            egui::TextEdit::singleline(&mut state.options_genre_buf)
-                                .hint_text("Racing, Sports, Action...")
-                                .desired_width((card_w - 146.0).max(110.0))
-                                .char_limit(GENRE_CHAR_LIMIT),
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let genre_id = form_text_input_id(ui, "options-genre");
+                        let genre_out = form_text_input(
+                            ui,
+                            "options-genre",
+                            &mut state.options_genre_buf,
+                            FormTextInputOptions::default()
+                                .with_placeholder("Racing, Sports, Action...")
+                                .with_width(field_w)
+                                .with_char_limit(GENRE_CHAR_LIMIT)
+                                .with_dpad_focused(state.focus.is_focused_visible(genre_id)),
+                            Some(&mut zone),
                         );
-                        let submit =
-                            edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if submit || ui.small_button("Save").clicked() {
+                        if genre_out.response.has_focus() || genre_out.response.lost_focus() {
+                            editing_text_active_or_blurred = true;
+                        }
+                        let save_btn = form_compact_button(ui, "Save", FORM_INPUT_HEIGHT, false);
+                        zone.register_with_rect(save_btn.id, save_btn.rect);
+                        if genre_out.submitted || save_btn.clicked() {
                             let trimmed = state.options_genre_buf.trim();
                             commands.push(CouchCommand::SetGameGenre {
                                 id: id.clone(),
                                 genre: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
                             });
-                            close_popover = true;
                         }
-                        if ui.small_button("Reset").clicked() {
+                        let reset_btn = form_compact_button(ui, "Reset", FORM_INPUT_HEIGHT, false);
+                        zone.register_with_rect(reset_btn.id, reset_btn.rect);
+                        if reset_btn.clicked() {
                             commands.push(CouchCommand::SetGameGenre {
                                 id: id.clone(),
                                 genre: None,
                             });
                             state.options_edit_game_id = None;
-                            close_popover = true;
                         }
                     });
 
-                    ui.separator();
+                    let section_divider = |ui: &mut Ui, _heading: &str| {
+                        ui.add_space(3.0);
+                        let r = ui.available_rect_before_wrap();
+                        hline(ui, r, ui.cursor().top());
+                        ui.add_space(3.0);
+                    };
 
+                    // Group 1: Play & Online
+                    section_divider(ui, "PLAY & ONLINE");
                     let online_label = if snapshot.room.is_some_and(|room| room.is_host) {
                         "Use in Online Room"
                     } else {
                         "Play Online"
                     };
-                    if ui.button(online_label).clicked() {
+                    let online_row = form_menu_row(
+                        ui,
+                        "opt-play-online",
+                        online_label,
+                        FormMenuRowOptions::default()
+                            .with_hint(Some("Host Room"))
+                            .with_chevron(true),
+                        Some(&mut zone),
+                    );
+                    if online_row.activated {
                         if snapshot.room.is_some_and(|room| room.is_host) {
                             commands.push(CouchCommand::HostOnline {
                                 id: id.clone(),
@@ -2268,69 +2347,121 @@ fn draw_focused_game_options_popover(
                         close_popover = true;
                     }
 
-                    let mut action = |ui: &mut Ui, label: &str, command: CouchCommand| {
-                        let resp = ui.button(label);
-                        if resp.clicked() {
-                            commands.push(command);
-                            close_popover = true;
-                        }
-                        resp
-                    };
-
-                    action(
+                    let fav_row = form_menu_row(
                         ui,
+                        "opt-favorite",
                         if game.favorite {
                             "Remove from Favorites"
                         } else {
                             "Add to Favorites"
                         },
-                        CouchCommand::ToggleFavorite { id: id.clone() },
+                        FormMenuRowOptions::default(),
+                        Some(&mut zone),
                     );
-                    action(
-                        ui,
-                        "Manage Saves & Cheats",
-                        CouchCommand::ManageSaves { id: id.clone() },
-                    );
-                    action(
-                        ui,
-                        "Show Save Files",
-                        CouchCommand::ShowSaveFiles {
-                            id: Some(id.clone()),
-                        },
-                    );
-                    if game.available {
-                        action(ui, "Cold Boot", CouchCommand::ColdBoot { id: id.clone() });
-                    } else {
-                        action(
-                            ui,
-                            "Locate / Relink ROM...",
-                            CouchCommand::RepairMissingRom { id: id.clone() },
-                        );
+                    if fav_row.activated {
+                        commands.push(CouchCommand::ToggleFavorite { id: id.clone() });
+                        close_popover = true;
                     }
-                    action(
-                        ui,
-                        "Change Cover Art...",
-                        CouchCommand::ChooseCustomCover { id: id.clone() },
-                    );
-                    ui.add_enabled_ui(game.has_custom_cover, |ui| {
-                        action(
+
+                    if game.available {
+                        let cold_row = form_menu_row(
                             ui,
-                            "Reset Cover",
-                            CouchCommand::ClearCustomCover { id: id.clone() },
+                            "opt-cold-boot",
+                            "Cold Boot",
+                            FormMenuRowOptions::default().with_hint(Some("Skip resume")),
+                            Some(&mut zone),
                         );
-                    });
-                    let mod_resp = action(
+                        if cold_row.activated {
+                            commands.push(CouchCommand::ColdBoot { id: id.clone() });
+                            close_popover = true;
+                        }
+                    } else {
+                        let repair_row = form_menu_row(
+                            ui,
+                            "opt-repair-rom",
+                            "Locate / Relink ROM...",
+                            FormMenuRowOptions::default().with_chevron(true),
+                            Some(&mut zone),
+                        );
+                        if repair_row.activated {
+                            commands.push(CouchCommand::RepairMissingRom { id: id.clone() });
+                            close_popover = true;
+                        }
+                    }
+
+                    // Group 2: Saves & Media
+                    section_divider(ui, "SAVES & MEDIA");
+                    let saves_row = form_menu_row(
                         ui,
-                        "Mod Profile...",
-                        CouchCommand::ChooseModProfile { id: id.clone() },
+                        "opt-manage-saves",
+                        "Manage Saves & Cheats",
+                        FormMenuRowOptions::default().with_chevron(true),
+                        Some(&mut zone),
                     );
-                    if mod_resp.hovered() || mod_resp.has_focus() {
-                        mod_resp.show_tooltip_text(
+                    if saves_row.activated {
+                        commands.push(CouchCommand::ManageSaves { id: id.clone() });
+                        close_popover = true;
+                    }
+
+                    let files_row = form_menu_row(
+                        ui,
+                        "opt-show-save-files",
+                        "Show Save Files",
+                        FormMenuRowOptions::default(),
+                        Some(&mut zone),
+                    );
+                    if files_row.activated {
+                        commands.push(CouchCommand::ShowSaveFiles {
+                            id: Some(id.clone()),
+                        });
+                        close_popover = true;
+                    }
+
+                    let cover_row = form_menu_row(
+                        ui,
+                        "opt-change-cover",
+                        "Change Cover Art...",
+                        FormMenuRowOptions::default(),
+                        Some(&mut zone),
+                    );
+                    if cover_row.activated {
+                        commands.push(CouchCommand::ChooseCustomCover { id: id.clone() });
+                        close_popover = true;
+                    }
+
+                    let reset_cover_row = form_menu_row(
+                        ui,
+                        "opt-reset-cover",
+                        "Reset Cover",
+                        FormMenuRowOptions::default().with_enabled(game.has_custom_cover),
+                        Some(&mut zone),
+                    );
+                    if reset_cover_row.activated {
+                        commands.push(CouchCommand::ClearCustomCover { id: id.clone() });
+                        close_popover = true;
+                    }
+
+                    let mod_row = form_menu_row(
+                        ui,
+                        "opt-mod-profile",
+                        "Mod Profile...",
+                        FormMenuRowOptions::default()
+                            .with_hint(Some("Offline"))
+                            .with_chevron(true),
+                        Some(&mut zone),
+                    );
+                    if mod_row.response.hovered() || mod_row.response.has_focus() {
+                        mod_row.response.show_tooltip_text(
                             "Preview your mods and play offline with separate saves.",
                         );
                     }
+                    if mod_row.activated {
+                        commands.push(CouchCommand::ChooseModProfile { id: id.clone() });
+                        close_popover = true;
+                    }
 
-                    ui.separator();
+                    // Group 3: Engine
+                    section_divider(ui, "ENGINE");
                     if let NativeStatus::Failed { reason } = game.native {
                         ui.label(
                             RichText::new(format!("Native build failed: {reason}"))
@@ -2347,51 +2478,90 @@ fn draw_focused_game_options_popover(
                         }
                     }
                     if game.launch_route.can_play_dynamic_now() {
-                        let dyn_resp =
-                            action(ui, "Play Now", CouchCommand::PlayDynamic { id: id.clone() });
-                        if dyn_resp.hovered() || dyn_resp.has_focus() {
-                            dyn_resp.show_tooltip_text(
+                        let dyn_row = form_menu_row(
+                            ui,
+                            "opt-play-now",
+                            "Play Now",
+                            FormMenuRowOptions::default().with_hint(Some("Instant Play")),
+                            Some(&mut zone),
+                        );
+                        if dyn_row.response.hovered() || dyn_row.response.has_focus() {
+                            dyn_row.response.show_tooltip_text(
                                 "Play now without waiting for the build. Restart the game to use it once ready.",
                             );
                         }
+                        if dyn_row.activated {
+                            commands.push(CouchCommand::PlayDynamic { id: id.clone() });
+                            close_popover = true;
+                        }
                     }
                     if game.native.can_compile() {
-                        action(
+                        let build_row = form_menu_row(
                             ui,
+                            "opt-build-native",
                             BUILD_NATIVE,
-                            CouchCommand::CompileNative { id: id.clone() },
+                            FormMenuRowOptions::default().with_dot(Some(BUILDING)),
+                            Some(&mut zone),
                         );
+                        if build_row.activated {
+                            commands.push(CouchCommand::CompileNative { id: id.clone() });
+                            close_popover = true;
+                        }
                     }
                     if game.native.in_progress() {
-                        action(
+                        let stop_row = form_menu_row(
                             ui,
+                            "opt-stop-native",
                             STOP_NATIVE,
-                            CouchCommand::StopNative { id: id.clone() },
+                            FormMenuRowOptions::default().with_dot(Some(BUILDING)),
+                            Some(&mut zone),
                         );
+                        if stop_row.activated {
+                            commands.push(CouchCommand::StopNative { id: id.clone() });
+                            close_popover = true;
+                        }
                     }
                     let switch = match game.native {
                         NativeStatus::Ready => {
-                            Some(("Switch to Instant Play", EngineMode::InstantPlay))
+                            Some(("Switch to Instant Play", EngineMode::InstantPlay, Some(READY)))
                         }
-                        NativeStatus::Declined => Some(("Use Native", EngineMode::LocalNativeAot)),
+                        NativeStatus::Declined => {
+                            Some(("Use Native", EngineMode::LocalNativeAot, Some(READY)))
+                        }
                         _ => None,
                     };
-                    if let Some((label, mode)) = switch {
-                        action(
+                    if let Some((label, mode, dot)) = switch {
+                        let switch_row = form_menu_row(
                             ui,
+                            "opt-switch-engine",
                             label,
-                            CouchCommand::ChooseEngine {
+                            FormMenuRowOptions::default().with_dot(dot),
+                            Some(&mut zone),
+                        );
+                        if switch_row.activated {
+                            commands.push(CouchCommand::ChooseEngine {
                                 id: id.clone(),
                                 mode,
-                            },
-                        );
+                            });
+                            close_popover = true;
+                        }
                     }
                         });
                 });
         });
 
+    state.focus.register_zone(zone);
+
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        close_popover = true;
+        if editing_text_active_or_blurred {
+            ui.ctx().memory_mut(|m| {
+                if let Some(focused) = m.focused() {
+                    m.surrender_focus(focused);
+                }
+            });
+        } else {
+            close_popover = true;
+        }
     }
     if ui.input(|i| i.pointer.any_pressed()) {
         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
@@ -2457,7 +2627,14 @@ fn draw_settings_tab(
                 );
                 if let Some(settings) = hs {
                     ui.add_space(section_gap);
-                    draw_settings_audio_section(ui, settings, compact, &mut settings_zone, commands);
+                    draw_settings_audio_section(
+                        ui,
+                        settings,
+                        compact,
+                        &mut state.volume_slider,
+                        &mut settings_zone,
+                        commands,
+                    );
                     ui.add_space(section_gap);
                     draw_settings_controllers_section(
                         ui,
@@ -2508,7 +2685,14 @@ fn draw_settings_tab(
         draw_settings_display_section(ui, hs, compact, scale_mode, &mut settings_zone, commands);
         if let Some(settings) = hs {
             ui.add_space(section_gap);
-            draw_settings_audio_section(ui, settings, compact, &mut settings_zone, commands);
+            draw_settings_audio_section(
+                ui,
+                settings,
+                compact,
+                &mut state.volume_slider,
+                &mut settings_zone,
+                commands,
+            );
             ui.add_space(section_gap);
             draw_settings_controllers_section(
                 ui,
@@ -2529,7 +2713,7 @@ fn draw_settings_tab(
 
     if let Some(center) = &snapshot.build_center {
         ui.add_space(section_gap);
-        draw_build_center(ui, center, commands);
+        draw_build_center(ui, center, &mut settings_zone, commands);
     }
 
     ui.add_space(12.0);
@@ -2555,21 +2739,10 @@ fn settings_section(ui: &mut Ui, title: &str, compact: bool, body: impl FnOnce(&
         });
 }
 
-fn settings_segmented<T: Copy + PartialEq>(
-    ui: &mut Ui,
-    id_salt: &str,
-    current: T,
-    choices: &[(T, &str)],
-    zone: &mut FocusZone,
-) -> Option<T> {
-    form_segmented(
-        ui,
-        id_salt,
-        current,
-        choices,
-        FormSegmentedOptions::inline().with_height(32.0),
-        Some(zone),
-    )
+fn settings_row_divider(ui: &mut Ui) {
+    let rect = ui.available_rect_before_wrap();
+    hline(ui, rect, ui.cursor().top());
+    ui.add_space(1.0);
 }
 
 fn measure_segmented_inline_width<T: Copy + PartialEq>(
@@ -2622,7 +2795,14 @@ fn draw_settings_segmented_row<T: Copy + PartialEq>(
                     .font(ui_medium(12.0))
                     .color(TEXT_SECONDARY),
             );
-            settings_segmented(ui, label, current, choices, zone)
+            form_segmented(
+                ui,
+                label,
+                current,
+                choices,
+                FormSegmentedOptions::inline().with_height(32.0),
+                Some(zone),
+            )
         })
         .inner
     } else {
@@ -2633,7 +2813,14 @@ fn draw_settings_segmented_row<T: Copy + PartialEq>(
                     .color(TEXT_SECONDARY),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                settings_segmented(ui, label, current, choices, zone)
+                form_segmented(
+                    ui,
+                    label,
+                    current,
+                    choices,
+                    FormSegmentedOptions::inline().with_height(32.0),
+                    Some(zone),
+                )
             })
             .inner
         })
@@ -2641,68 +2828,17 @@ fn draw_settings_segmented_row<T: Copy + PartialEq>(
     }
 }
 
-fn settings_toggle_row(
-    ui: &mut Ui,
-    label: &str,
-    subtitle: Option<&str>,
-    checked: bool,
-    _compact: bool,
-    zone: &mut FocusZone,
-) -> bool {
-    form_toggle_row(
-        ui,
-        label,
-        label,
-        checked,
-        FormToggleOptions::default().with_subtitle(subtitle),
-        Some(zone),
-    )
-    .is_some()
-}
-
 fn settings_action_button(
     ui: &mut Ui,
     label: &str,
-    compact: bool,
+    _compact: bool,
     zone: &mut FocusZone,
 ) -> egui::Response {
-    let height = 32.0;
-    let pad_x = if compact { 10.0 } else { 12.0 };
-    let font_size = if compact { 11.5 } else { 12.0 };
-    let fg = Color32::from_rgb(0xDF, 0xE4, 0xEE);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), ui_medium(font_size), fg);
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(galley.size().x + pad_x * 2.0, height),
-        Sense::CLICK | Sense::FOCUSABLE,
-    );
-    let fill = if response.hovered() {
-        RAIL_CARD_HOVER
-    } else {
-        SURFACE_ELEVATED
-    };
-    let stroke = if response.hovered() {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 52)
-    } else {
-        HAIRLINE_STRONG
-    };
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(7),
-        fill,
-        Stroke::new(1.0, stroke),
-        StrokeKind::Inside,
-    );
-    let pos = Align2::CENTER_CENTER.align_size_within_rect(galley.size(), rect);
-    ui.painter()
-        .galley(pos.min, galley, if response.hovered() { TEXT } else { fg });
-    paint_focus_ring(ui, &response);
+    let response = form_compact_button(ui, label, 32.0, false);
     if response.gained_focus() {
         response.scroll_to_me(None);
     }
-    zone.register_with_rect(response.id, rect);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    zone.register_with_rect(response.id, response.rect);
     response
 }
 
@@ -2736,6 +2872,7 @@ fn draw_settings_display_section(
             return;
         };
 
+        settings_row_divider(ui);
         let aspect_current = match settings.aspect {
             GameAspect::Wide16x9 => GameAspect::Wide16x9,
             GameAspect::Ultra21x9 => GameAspect::Ultra21x9,
@@ -2756,6 +2893,7 @@ fn draw_settings_display_section(
             commands.push(CouchCommand::SetAspect(picked));
         }
 
+        settings_row_divider(ui);
         if let Some(picked) = draw_settings_segmented_row(
             ui,
             "Anti-Aliasing",
@@ -2770,6 +2908,7 @@ fn draw_settings_display_section(
             commands.push(CouchCommand::SetMsaa(picked));
         }
 
+        settings_row_divider(ui);
         let filter_current = match settings.filter {
             ViewFilter::Clean => ViewFilter::Clean,
             ViewFilter::N64Blur => ViewFilter::N64Blur,
@@ -2798,56 +2937,54 @@ fn draw_settings_audio_section(
     ui: &mut Ui,
     settings: HomeSettingsUi<'_>,
     compact: bool,
+    volume_slider_slot: &mut Option<egui::Id>,
     zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
 ) {
     settings_section(ui, "AUDIO", compact, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Game Volume")
-                    .font(ui_medium(if compact { 11.5 } else { 12.5 }))
-                    .color(TEXT_SECONDARY),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let mut vol = f32::from(settings.volume_percent);
+        let readout = if settings.muted {
+            "Muted".to_owned()
+        } else {
+            format!("{}%", settings.volume_percent)
+        };
+        let (slider_out, mute_clicked) = form_slider_row_with_action(
+            ui,
+            "settings-game-volume",
+            "Game Volume",
+            &mut vol,
+            FormSliderOptions::range(0.0, 100.0)
+                .with_step(1.0)
+                .with_readout_width(48.0)
+                .with_readout(Some(&readout)),
+            Some(zone),
+            |ui, action_zone| {
                 let mute_label = if settings.muted { "Unmute" } else { "Mute" };
-                let mute = settings_action_button(ui, mute_label, compact, zone);
-                if mute.clicked() {
-                    commands.push(CouchCommand::GameAudio(GameAudioChange::Mute(
-                        !settings.muted,
-                    )));
+                let btn = form_compact_button(ui, mute_label, 32.0, false);
+                if btn.gained_focus() {
+                    btn.scroll_to_me(None);
                 }
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(if settings.muted {
-                        "Muted".to_owned()
-                    } else {
-                        format!("{}%", settings.volume_percent)
-                    })
-                    .font(mono_medium(if compact { 11.0 } else { 11.5 }))
-                    .color(TEXT_MUTED),
-                );
-            });
-        });
-
-        let mut vol = settings.volume_percent as i32;
-        ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(120.0);
-        let slider = ui.add(
-            egui::Slider::new(&mut vol, 0..=100)
-                .show_value(false)
-                .step_by(5.0),
+                if let Some(z) = action_zone {
+                    z.register_with_rect(btn.id, btn.rect);
+                }
+                btn.clicked()
+            },
         );
-        if slider.gained_focus() {
-            slider.scroll_to_me(None);
+        *volume_slider_slot = Some(slider_out.response.id);
+        if mute_clicked {
+            commands.push(CouchCommand::GameAudio(GameAudioChange::Mute(
+                !settings.muted,
+            )));
         }
-        zone.register_with_rect(slider.id, slider.rect);
-        let percent = vol.clamp(0, 100) as u8;
-        if slider.changed() || slider.drag_stopped() {
+        if slider_out.changed || slider_out.commit {
+            let percent = vol.round().clamp(0.0, 100.0) as u8;
             commands.push(CouchCommand::GameAudio(GameAudioChange::Volume {
                 percent,
-                commit: !slider.dragged(),
+                commit: slider_out.commit,
             }));
         }
 
+        settings_row_divider(ui);
         if let Some(picked) = draw_settings_segmented_row(
             ui,
             "Latency Preset",
@@ -2862,15 +2999,16 @@ fn draw_settings_audio_section(
             commands.push(CouchCommand::SetLatencyPreset(picked));
         }
 
-        if settings_toggle_row(
+        settings_row_divider(ui);
+        if let Some(next) = form_toggle_row(
             ui,
+            "settings-mute-unfocus",
             "Mute when unfocused",
-            None,
             settings.mute_on_unfocus,
-            compact,
-            zone,
+            FormToggleOptions::default().with_fill(Some(SURFACE)),
+            Some(zone),
         ) {
-            commands.push(CouchCommand::SetMuteOnUnfocus(!settings.mute_on_unfocus));
+            commands.push(CouchCommand::SetMuteOnUnfocus(next));
         }
     });
 }
@@ -2901,6 +3039,7 @@ fn draw_settings_controllers_section(
             );
         });
 
+        settings_row_divider(ui);
         if let Some(picked) = draw_settings_segmented_row(
             ui,
             "Layout Preset",
@@ -2916,33 +3055,76 @@ fn draw_settings_controllers_section(
             commands.push(CouchCommand::SelectControllerPreset(picked));
         }
 
-        let deadzone_bucket = if settings.deadzone_percent <= 12 {
-            10u8
-        } else if settings.deadzone_percent <= 17 {
-            15u8
-        } else {
-            20u8
-        };
-        if let Some(picked) = draw_settings_segmented_row(
-            ui,
-            "Stick Deadzone",
-            deadzone_bucket,
-            &[(10u8, "10%"), (15u8, "15%"), (20u8, "20%")],
-            compact,
-            zone,
-        ) {
-            commands.push(CouchCommand::SetStickDeadzonePercent(picked));
-        }
+        settings_row_divider(ui);
+        // Align Home deadzone with Controller Studio: exact 5%..=25% stepper
+        // with 32x32 +/- targets and a fixed 40 pt mono value reserve.
+        let dz = settings
+            .deadzone_percent
+            .clamp(DEADZONE_MIN_PERCENT, DEADZONE_MAX_PERCENT);
+        let can_dec = dz > DEADZONE_MIN_PERCENT;
+        let can_inc = dz < DEADZONE_MAX_PERCENT;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Stick Deadzone")
+                    .font(ui_medium(12.5))
+                    .color(TEXT_SECONDARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let plus = ui.add_enabled(
+                    can_inc,
+                    egui::Button::new(RichText::new("+").font(mono_medium(14.0)).color(TEXT))
+                        .fill(SURFACE_ELEVATED)
+                        .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                        .corner_radius(CornerRadius::same(FORM_RADIUS_CONTROL))
+                        .min_size(Vec2::splat(32.0)),
+                );
+                paint_focus_ring_with_radius(ui, &plus, FORM_RADIUS_CONTROL);
+                let (val_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(40.0, 32.0), Sense::hover());
+                ui.painter().text(
+                    val_rect.center(),
+                    Align2::CENTER_CENTER,
+                    format!("{dz}%"),
+                    mono_medium(12.5),
+                    TEXT,
+                );
+                let minus = ui.add_enabled(
+                    can_dec,
+                    egui::Button::new(RichText::new("-").font(mono_medium(14.0)).color(TEXT))
+                        .fill(SURFACE_ELEVATED)
+                        .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                        .corner_radius(CornerRadius::same(FORM_RADIUS_CONTROL))
+                        .min_size(Vec2::splat(32.0)),
+                );
+                paint_focus_ring_with_radius(ui, &minus, FORM_RADIUS_CONTROL);
+                zone.register_enabled_with_rect(minus.id, can_dec, minus.rect);
+                zone.register_enabled_with_rect(plus.id, can_inc, plus.rect);
+                if minus.clicked() {
+                    let next = dz.saturating_sub(1).max(DEADZONE_MIN_PERCENT);
+                    if next != dz {
+                        commands.push(CouchCommand::SetStickDeadzonePercent(next));
+                    }
+                }
+                if plus.clicked() {
+                    let next = dz.saturating_add(1).min(DEADZONE_MAX_PERCENT);
+                    if next != dz {
+                        commands.push(CouchCommand::SetStickDeadzonePercent(next));
+                    }
+                }
+            });
+        });
 
-        if settings_toggle_row(
+        settings_row_divider(ui);
+        if let Some(next) = form_toggle_row(
             ui,
+            "settings-host-rumble",
             "Host haptic rumble",
-            None,
             settings.rumble_enabled,
-            compact,
-            zone,
+            FormToggleOptions::default().with_fill(Some(SURFACE)),
+            Some(zone),
         ) {
-            commands.push(CouchCommand::SetRumbleEnabled(!settings.rumble_enabled));
+            commands.push(CouchCommand::SetRumbleEnabled(next));
         }
     });
 }
@@ -2956,25 +3138,37 @@ fn draw_settings_library_section(
     commands: &mut Vec<CouchCommand>,
 ) {
     settings_section(ui, "LIBRARY & ARTWORK", compact, |ui| {
-        if settings_toggle_row(
+        if let Some(next) = form_toggle_row(
             ui,
+            "settings-auto-fetch-art",
             "Fetch Box Art Automatically",
-            Some("Matches exact ROM hashes locally against fn64.app/art/index.json."),
             snapshot.auto_fetch_art,
-            compact,
-            zone,
+            FormToggleOptions::default()
+                .with_subtitle(Some(
+                    "Matches exact ROM hashes locally against fn64.app/art/index.json.",
+                ))
+                .with_fill(Some(SURFACE)),
+            Some(zone),
         ) {
-            commands.push(CouchCommand::SetAutoFetchArt(!snapshot.auto_fetch_art));
+            commands.push(CouchCommand::SetAutoFetchArt(next));
         }
 
         if let Some(save) = snapshot.ftue.as_ref().map(|f| f.auto_save_on_exit) {
-            if settings_toggle_row(ui, "Auto-save on exit", None, save, compact, zone) {
-                commands.push(CouchCommand::SetAutoSaveEnabled(!save));
+            settings_row_divider(ui);
+            if let Some(next) = form_toggle_row(
+                ui,
+                "settings-auto-save-exit",
+                "Auto-save on exit",
+                save,
+                FormToggleOptions::default().with_fill(Some(SURFACE)),
+                Some(zone),
+            ) {
+                commands.push(CouchCommand::SetAutoSaveEnabled(next));
             }
         }
 
         if let Some(settings) = hs {
-            ui.add_space(2.0);
+            settings_row_divider(ui);
             ui.label(
                 RichText::new("Library Folders")
                     .font(ui_medium(if compact { 11.5 } else { 12.0 }))
@@ -3020,7 +3214,11 @@ fn draw_settings_library_section(
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    let remove = settings_action_button(ui, "Remove", compact, zone);
+                                    let remove = form_compact_button(ui, "Remove", 32.0, true);
+                                    if remove.gained_focus() {
+                                        remove.scroll_to_me(None);
+                                    }
+                                    zone.register_with_rect(remove.id, remove.rect);
                                     if remove.clicked() {
                                         commands.push(CouchCommand::RemoveLibraryFolder(
                                             PathBuf::from(folder),
@@ -3091,27 +3289,34 @@ fn draw_settings_native_section(
             );
         }
         if let Some(on) = snapshot.automatic_native {
-            if settings_toggle_row(
+            if let Some(next) = form_toggle_row(
                 ui,
+                "settings-automatic-native",
                 "Build native versions automatically",
-                None,
                 on,
-                compact,
-                zone,
+                FormToggleOptions::default().with_fill(Some(SURFACE)),
+                Some(zone),
             ) {
-                commands.push(CouchCommand::SetAutomaticNative(!on));
+                commands.push(CouchCommand::SetAutomaticNative(next));
             }
         }
         if let Some(play_now) = snapshot.play_while_building {
-            if settings_toggle_row(
+            if snapshot.automatic_native.is_some() {
+                settings_row_divider(ui);
+            }
+            if let Some(next) = form_toggle_row(
                 ui,
+                "settings-play-while-building",
                 "Play while building",
-                Some("Launch on Instant Play immediately while Native compiles."),
                 play_now,
-                compact,
-                zone,
+                FormToggleOptions::default()
+                    .with_subtitle(Some(
+                        "Launch on Instant Play immediately while Native compiles.",
+                    ))
+                    .with_fill(Some(SURFACE)),
+                Some(zone),
             ) {
-                commands.push(CouchCommand::SetPlayWhileBuilding(!play_now));
+                commands.push(CouchCommand::SetPlayWhileBuilding(next));
             }
         }
         if can_compile_any
@@ -3169,76 +3374,201 @@ fn draw_settings_about_section(
 fn draw_mod_profile_preview(
     ui: &mut Ui,
     preview: &ModProfilePreviewUi<'_>,
+    focus: &mut FocusGraph,
     commands: &mut Vec<CouchCommand>,
 ) {
+    let mut zone = FocusZone::new(FocusZoneId::MOD_PREVIEW);
     card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
+        let avail_w = ui.available_width();
+        ui.set_width(avail_w);
+        ui.spacing_mut().item_spacing.y = 8.0;
+
         ui.label(
             RichText::new(format!("Mod Profile Preview - {}", preview.profile_id))
                 .font(display_font(22.0))
                 .color(TEXT),
         );
         ui.label(
-            RichText::new(format!(
-                "Receipt {} / Sim policy {} / Isolated offline dynamic runtime",
-                preview.receipt_prefix, preview.sim_policy_prefix
-            ))
-            .font(mono_medium(11.5))
-            .color(TEXT_MUTED),
-        );
-        ui.add_space(6.0);
-        ui.label(format!("Source ROM: {}", preview.source_summary));
-        ui.label(format!("Derived ROM: {}", preview.derived_summary));
-        ui.label(format!("Effects: {}", preview.effects_summary));
-        ui.label(format!("Permissions: {}", preview.permissions_summary));
-        if let Some(conflicts) = preview.conflicts_summary {
-            ui.label(RichText::new(format!("Conflicts: {conflicts}")).color(ALERT));
-        }
-        ui.label(
-            RichText::new(format!("Isolated save: {}", preview.save_location))
+            RichText::new("Isolated offline dynamic runtime")
                 .font(ui_regular(12.0))
                 .color(TEXT_MUTED),
         );
+
+        // Structured key-value spec grid (120 pt muted label column + value column).
+        let label_col_w = 120.0_f32.min(avail_w * 0.35);
+        let value_col_w = (avail_w - label_col_w - 32.0).max(120.0);
+        egui::Frame::new()
+            .fill(RAIL_CARD_BG)
+            .stroke(Stroke::new(1.0, HAIRLINE))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                let spec_rows = [
+                    ("Source ROM", preview.source_summary, false),
+                    ("Derived ROM", preview.derived_summary, false),
+                    ("Effects", preview.effects_summary, false),
+                    ("Permissions", preview.permissions_summary, false),
+                    ("Isolated save", preview.save_location, true),
+                ];
+                for (idx, (key, val, is_mono)) in spec_rows.into_iter().enumerate() {
+                    if idx > 0 {
+                        let r = ui.available_rect_before_wrap();
+                        hline(ui, r, ui.cursor().top());
+                        ui.add_space(2.0);
+                    }
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(label_col_w, 18.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(key)
+                                        .font(ui_medium(12.0))
+                                        .color(TEXT_MUTED),
+                                );
+                            },
+                        );
+                        ui.vertical(|ui| {
+                            ui.set_width(value_col_w);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(val)
+                                        .font(if is_mono {
+                                            mono_medium(11.5)
+                                        } else {
+                                            ui_regular(12.5)
+                                        })
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    });
+                }
+            });
+
+        if let Some(conflicts) = preview.conflicts_summary {
+            egui::Frame::new()
+                .fill(ALERT_BG_HOVER)
+                .stroke(Stroke::new(1.2, ALERT))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        status_dot(ui, ALERT);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                RichText::new("Conflicts")
+                                    .font(ui_semibold(12.5))
+                                    .color(ALERT),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(conflicts)
+                                        .font(ui_regular(12.0))
+                                        .color(TEXT),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    });
+                });
+        }
+
         if !preview.packages.is_empty() {
-            ui.add_space(6.0);
             ui.label(
-                RichText::new("Ordered Packages")
-                    .font(ui_semibold(12.5))
-                    .color(TEXT_SECONDARY),
+                RichText::new(format!("ORDERED PACKAGES ({})", preview.packages.len()))
+                    .font(mono_semibold(10.5))
+                    .color(TEXT_MUTED),
             );
-            for (idx, pkg) in preview.packages.iter().enumerate() {
+            egui::Frame::new()
+                .fill(SURFACE)
+                .stroke(Stroke::new(1.0, HAIRLINE))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .id_salt("fn64-mod-preview-packages")
+                        .max_height(180.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            for (idx, pkg) in preview.packages.iter().enumerate() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{}. {}@{} - {} [{}]",
+                                            idx + 1,
+                                            pkg.id,
+                                            pkg.version,
+                                            pkg.summary,
+                                            pkg.permissions
+                                        ))
+                                        .font(ui_regular(12.0))
+                                        .color(TEXT_SECONDARY),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
+                });
+        }
+
+        let _ = form_disclosure(
+            ui,
+            "mod-preview-verification",
+            "Verification & Policy Details",
+            Some(preview.receipt_prefix),
+            false,
+            Some(&mut zone),
+            |ui, _| {
                 ui.label(
                     RichText::new(format!(
-                        "{}. {}@{} - {} [{}]",
-                        idx + 1,
-                        pkg.id,
-                        pkg.version,
-                        pkg.summary,
-                        pkg.permissions
+                        "Receipt {} / Sim policy {}",
+                        preview.receipt_prefix, preview.sim_policy_prefix
                     ))
-                    .font(ui_regular(12.0))
+                    .font(mono_medium(11.5))
                     .color(TEXT_MUTED),
                 );
-            }
-        }
-        ui.add_space(10.0);
+            },
+        );
+
+        ui.add_space(4.0);
+        let r = ui.available_rect_before_wrap();
+        hline(ui, r, ui.cursor().top());
+        ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
             let approve_label = if preview.already_approved {
                 "Launch Approved Mod Profile"
             } else {
                 "Approve & Launch Mod Profile"
             };
-            if primary_button(ui, approve_label).clicked() {
+            let approve = form_primary_button(ui, approve_label);
+            zone.register_with_rect(approve.id, approve.rect);
+            if approve.clicked() {
                 commands.push(CouchCommand::ApproveAndLaunchModProfile);
             }
-            if secondary_button(ui, "Launch Unmodified").clicked() {
+            let unmod = form_secondary_button(ui, "Launch Unmodified");
+            zone.register_with_rect(unmod.id, unmod.rect);
+            if unmod.clicked() {
                 commands.push(CouchCommand::LaunchUnmodifiedFromModPreview);
             }
-            if secondary_button(ui, "Cancel").clicked() {
+            let cancel = form_secondary_button(ui, "Cancel");
+            zone.register_with_rect(cancel.id, cancel.rect);
+            if cancel.clicked() {
                 commands.push(CouchCommand::DismissModProfilePreview);
             }
         });
     });
+    focus.register_zone(zone);
 }
 
 fn draw_game_settings_panel(
@@ -3247,19 +3577,39 @@ fn draw_game_settings_panel(
     title_buf: &mut String,
     genre_buf: &mut String,
     cheat_input: &mut String,
+    focus: &mut FocusGraph,
     commands: &mut Vec<CouchCommand>,
 ) {
+    let mut zone = FocusZone::new(FocusZoneId::HOME_SETTINGS);
     let game_id = settings.game_id.to_owned();
     card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
+        let avail_w = ui.available_width();
+        ui.set_width(avail_w);
+        ui.spacing_mut().item_spacing.y = 6.0;
+
+        // Header row: truncated title left, "Back to Library" button right (zero collision).
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("Saves & Game Settings - {}", settings.title))
-                    .font(display_font(22.0))
-                    .color(TEXT),
+            ui.set_width(avail_w);
+            let back_reserve = 148.0;
+            let title_w = (avail_w - back_reserve).max(120.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(title_w, 36.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Saves & Game Settings - {}", settings.title))
+                                .font(display_font(21.0))
+                                .color(TEXT),
+                        )
+                        .truncate(),
+                    );
+                },
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if secondary_button(ui, "Back to Library").clicked() {
+                let back = form_secondary_button(ui, "Back to Library");
+                zone.register_with_rect(back.id, back.rect);
+                if back.clicked() {
                     commands.push(CouchCommand::CloseGameSettings);
                 }
             });
@@ -3269,115 +3619,163 @@ fn draw_game_settings_panel(
             ui.label(RichText::new(notice).font(ui_regular(12.0)).color(READY));
         }
 
-        ui.add_space(10.0);
+        ui.add_space(8.0);
         ui.label(
             RichText::new("TITLE & GENRE")
-                .font(ui_semibold(11.5))
+                .font(mono_semibold(10.5))
                 .color(TEXT_MUTED),
         );
-        ui.add_space(4.0);
         if let Some(raw) = settings
             .raw_title
             .filter(|r| !r.is_empty() && *r != settings.title)
         {
             ui.label(
                 RichText::new(format!("Original ROM title: {raw}"))
-                    .font(ui_regular(12.0))
+                    .font(mono_medium(11.0))
                     .color(TEXT_MUTED),
             );
         }
         let has_sha = settings.rom_sha256.is_some();
+        let label_col_w = 56.0;
+        let input_w = 260.0_f32.min((avail_w - label_col_w - 220.0).max(160.0));
         ui.add_enabled_ui(has_sha, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Title").font(ui_medium(12.5)).color(TEXT_SECONDARY));
-                let title_edit = ui.add(
-                    egui::TextEdit::singleline(title_buf)
-                        .desired_width(240.0)
-                        .char_limit(TITLE_CHAR_LIMIT),
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                let (lr, _) =
+                    ui.allocate_exact_size(Vec2::new(label_col_w, FORM_INPUT_HEIGHT), Sense::hover());
+                ui.painter().text(
+                    lr.left_center(),
+                    Align2::LEFT_CENTER,
+                    "Title",
+                    ui_medium(12.5),
+                    TEXT_SECONDARY,
                 );
-                let title_enter =
-                    title_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if title_enter || secondary_button(ui, "Save Title").clicked() {
+                let title_id = form_text_input_id(ui, "game-settings-title");
+                let title_out = form_text_input(
+                    ui,
+                    "game-settings-title",
+                    title_buf,
+                    FormTextInputOptions::default()
+                        .with_placeholder("Custom display title")
+                        .with_width(input_w)
+                        .with_char_limit(TITLE_CHAR_LIMIT)
+                        .with_enabled(has_sha)
+                        .with_dpad_focused(focus.is_focused_visible(title_id)),
+                    Some(&mut zone),
+                );
+                let save_btn = form_compact_button(ui, "Save Title", FORM_INPUT_HEIGHT, false);
+                zone.register_enabled_with_rect(save_btn.id, has_sha, save_btn.rect);
+                if title_out.submitted || save_btn.clicked() {
                     let trimmed = title_buf.trim();
                     commands.push(CouchCommand::SetGameTitle {
                         id: game_id.clone(),
                         title: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
                     });
                 }
-                if settings.custom_title.is_some() && secondary_button(ui, "Reset Title").clicked()
-                {
-                    commands.push(CouchCommand::SetGameTitle {
-                        id: game_id.clone(),
-                        title: None,
-                    });
+                if settings.custom_title.is_some() {
+                    let reset_btn =
+                        form_compact_button(ui, "Reset Title", FORM_INPUT_HEIGHT, false);
+                    zone.register_enabled_with_rect(reset_btn.id, has_sha, reset_btn.rect);
+                    if reset_btn.clicked() {
+                        commands.push(CouchCommand::SetGameTitle {
+                            id: game_id.clone(),
+                            title: None,
+                        });
+                    }
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Genre").font(ui_medium(12.5)).color(TEXT_SECONDARY));
-                let genre_edit = ui.add(
-                    egui::TextEdit::singleline(genre_buf)
-                        .hint_text("Racing, Sports, Action...")
-                        .desired_width(200.0)
-                        .char_limit(GENRE_CHAR_LIMIT),
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                let (lr, _) =
+                    ui.allocate_exact_size(Vec2::new(label_col_w, FORM_INPUT_HEIGHT), Sense::hover());
+                ui.painter().text(
+                    lr.left_center(),
+                    Align2::LEFT_CENTER,
+                    "Genre",
+                    ui_medium(12.5),
+                    TEXT_SECONDARY,
                 );
-                let genre_enter =
-                    genre_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if genre_enter || secondary_button(ui, "Save Genre").clicked() {
+                let genre_id = form_text_input_id(ui, "game-settings-genre");
+                let genre_out = form_text_input(
+                    ui,
+                    "game-settings-genre",
+                    genre_buf,
+                    FormTextInputOptions::default()
+                        .with_placeholder("Racing, Sports, Action...")
+                        .with_width(input_w)
+                        .with_char_limit(GENRE_CHAR_LIMIT)
+                        .with_enabled(has_sha)
+                        .with_dpad_focused(focus.is_focused_visible(genre_id)),
+                    Some(&mut zone),
+                );
+                let save_btn = form_compact_button(ui, "Save Genre", FORM_INPUT_HEIGHT, false);
+                zone.register_enabled_with_rect(save_btn.id, has_sha, save_btn.rect);
+                if genre_out.submitted || save_btn.clicked() {
                     let trimmed = genre_buf.trim();
                     commands.push(CouchCommand::SetGameGenre {
                         id: game_id.clone(),
                         genre: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
                     });
                 }
-                if settings.custom_genre.is_some() && secondary_button(ui, "Reset Genre").clicked()
-                {
-                    commands.push(CouchCommand::SetGameGenre {
-                        id: game_id.clone(),
-                        genre: None,
-                    });
+                if settings.custom_genre.is_some() {
+                    let reset_btn =
+                        form_compact_button(ui, "Reset Genre", FORM_INPUT_HEIGHT, false);
+                    zone.register_enabled_with_rect(reset_btn.id, has_sha, reset_btn.rect);
+                    if reset_btn.clicked() {
+                        commands.push(CouchCommand::SetGameGenre {
+                            id: game_id.clone(),
+                            genre: None,
+                        });
+                    }
                 }
             });
         });
 
-        ui.add_space(10.0);
+        ui.add_space(6.0);
+        let r = ui.available_rect_before_wrap();
+        hline(ui, r, ui.cursor().top());
+        ui.add_space(6.0);
         ui.label(
             RichText::new("SAVE FILES")
-                .font(ui_semibold(11.5))
+                .font(mono_semibold(10.5))
                 .color(TEXT_MUTED),
         );
-        ui.add_space(4.0);
         ui.label(
             RichText::new(settings.save_file_summary)
                 .font(ui_regular(12.5))
                 .color(TEXT_SECONDARY),
         );
-        ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            if primary_button(ui, "Show Save Files").clicked() {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            let show_files = form_primary_button(ui, "Show Save Files");
+            zone.register_with_rect(show_files.id, show_files.rect);
+            if show_files.clicked() {
                 commands.push(CouchCommand::ShowSaveFiles {
                     id: Some(game_id.clone()),
                 });
             }
-            if ui
+            let open_states = ui
                 .add_enabled_ui(!settings.in_room, |ui| {
-                    secondary_button(ui, "Open In-Game Save States")
+                    form_secondary_button(ui, "Open In-Game Save States")
                 })
-                .inner
-                .clicked()
-            {
+                .inner;
+            zone.register_enabled_with_rect(open_states.id, !settings.in_room, open_states.rect);
+            if open_states.clicked() {
                 commands.push(CouchCommand::BootToSaveManager {
                     id: game_id.clone(),
                 });
             }
         });
 
-        ui.add_space(12.0);
+        ui.add_space(6.0);
+        let r = ui.available_rect_before_wrap();
+        hline(ui, r, ui.cursor().top());
+        ui.add_space(6.0);
         ui.label(
             RichText::new("SAVE CHIP")
-                .font(ui_semibold(11.5))
+                .font(mono_semibold(10.5))
                 .color(TEXT_MUTED),
         );
-        ui.add_space(4.0);
         if let Some(detected) = settings.detected_save_chip.filter(|s| !s.is_empty()) {
             ui.label(
                 RichText::new(format!("Detected: {detected}"))
@@ -3385,19 +3783,25 @@ fn draw_game_settings_panel(
                     .color(TEXT_MUTED),
             );
         }
-        ui.add_enabled_ui(has_sha && !settings.in_room, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for chip in SaveChipChoice::ALL {
-                    let active = settings.save_chip == chip;
-                    if ui.selectable_label(active, chip.label()).clicked() && !active {
-                        commands.push(CouchCommand::SetGameSaveChip {
-                            id: Some(game_id.clone()),
-                            chip,
-                        });
-                    }
-                }
+        let chip_choices: Vec<(SaveChipChoice, &str)> = SaveChipChoice::ALL
+            .iter()
+            .map(|&chip| (chip, chip.label()))
+            .collect();
+        if let Some(chip) = form_segmented(
+            ui,
+            "game-settings-save-chip",
+            settings.save_chip,
+            &chip_choices,
+            FormSegmentedOptions::full_width()
+                .with_height(32.0)
+                .with_enabled(has_sha && !settings.in_room),
+            Some(&mut zone),
+        ) {
+            commands.push(CouchCommand::SetGameSaveChip {
+                id: Some(game_id.clone()),
+                chip,
             });
-        });
+        }
         if !has_sha {
             ui.label(
                 RichText::new("Launch this game once or let library indexing finish to save per-game overrides.")
@@ -3414,7 +3818,7 @@ fn draw_game_settings_panel(
 
         if !settings.in_room {
             if let Some(cheats) = settings.cheats {
-                ui.add_space(12.0);
+                ui.add_space(8.0);
                 super::drawer::draw_offline_cheats_section(
                     ui,
                     Some(settings.game_id),
@@ -3426,6 +3830,7 @@ fn draw_game_settings_panel(
             }
         }
     });
+    focus.register_zone(zone);
 }
 
 fn format_build_elapsed(elapsed: std::time::Duration) -> String {
@@ -3524,11 +3929,18 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn draw_build_center(ui: &mut Ui, center: &BuildCenterUi<'_>, commands: &mut Vec<CouchCommand>) {
+fn draw_build_center(
+    ui: &mut Ui,
+    center: &BuildCenterUi<'_>,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) {
     card_frame()
-        .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+        .fill(RAIL_CARD_BG)
+        .stroke(Stroke::new(1.0, HAIRLINE))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new("Native Build Center")
@@ -3543,6 +3955,7 @@ fn draw_build_center(ui: &mut Ui, center: &BuildCenterUi<'_>, commands: &mut Vec
                 );
             });
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let cache_text = format!(
                     "Cache footprint: {} across {} private build(s) (never auto-deleted)",
                     format_bytes(center.cache_total_bytes),
@@ -3550,13 +3963,13 @@ fn draw_build_center(ui: &mut Ui, center: &BuildCenterUi<'_>, commands: &mut Vec
                 );
                 ui.label(
                     RichText::new(cache_text)
-                        .font(ui_regular(12.0))
+                        .font(mono_medium(11.0))
                         .color(TEXT_MUTED),
                 );
-                ui.label(RichText::new("/").font(ui_regular(12.0)).color(TEXT_MUTED));
+                paint_meta_dot(ui);
                 ui.label(
                     RichText::new(center.play_state_label)
-                        .font(ui_regular(12.0))
+                        .font(mono_medium(11.0))
                         .color(TEXT_MUTED),
                 );
             });
@@ -3570,69 +3983,117 @@ fn draw_build_center(ui: &mut Ui, center: &BuildCenterUi<'_>, commands: &mut Vec
             }
             ui.add_space(4.0);
             for row in center.rows {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(row.title).font(ui_semibold(13.0)).color(TEXT));
-                    native_status(ui, row.status, false);
-                    if let Some(pace) = row.pace_label {
-                        ui.label(
-                            RichText::new(format!("{} / {pace}", row.work_label))
-                                .font(ui_regular(12.0))
-                                .color(TEXT_MUTED),
-                        );
-                    }
-                    let (trial_text, trial_color) = match row.trial {
-                        BuildTrialUi::NotTested => ("Trial: pending".to_owned(), TEXT_MUTED),
-                        BuildTrialUi::Passed {
-                            fields,
-                            flat: false,
-                        } => (format!("Trial: passed ({fields} fields)"), READY),
-                        BuildTrialUi::Passed { fields, flat: true } => {
-                            (format!("Trial: passed flat ({fields} fields)"), READY)
-                        }
-                        BuildTrialUi::Undecided {
-                            attempts,
-                            max_attempts,
-                        } => (
-                            format!("Trial: undecided ({attempts}/{max_attempts})"),
-                            TEXT_SECONDARY,
-                        ),
-                        BuildTrialUi::Refused { reason, attempts } => {
-                            (format!("Trial refused ({attempts}): {reason}"), ALERT)
-                        }
-                    };
-                    ui.label(
-                        RichText::new(trial_text)
-                            .font(ui_regular(12.0))
-                            .color(trial_color),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "Input: {} / Native: {} / {}",
-                            row.time_to_input_label,
-                            row.native_readiness_label,
-                            format_bytes(row.cache_bytes)
-                        ))
-                        .font(mono_medium(11.5))
-                        .color(TEXT_MUTED),
-                    );
-                    if row.can_retry && secondary_button(ui, "Retry").clicked() {
-                        commands.push(CouchCommand::RetryNativeBuild {
-                            id: row.id.to_owned(),
+                egui::Frame::new()
+                    .fill(SURFACE)
+                    .stroke(Stroke::new(1.0, HAIRLINE))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(12, 9))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 5.0;
+
+                        // Line 1: Title + status dot right beside it | compact 28 pt action buttons right.
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(
+                                RichText::new(row.title)
+                                    .font(ui_semibold(13.0))
+                                    .color(TEXT),
+                            );
+                            native_status(ui, row.status, false);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if row.can_stop {
+                                        let stop =
+                                            form_compact_button(ui, STOP_NATIVE, 28.0, true);
+                                        zone.register_with_rect(stop.id, stop.rect);
+                                        if stop.clicked() {
+                                            commands.push(CouchCommand::StopNative {
+                                                id: row.id.to_owned(),
+                                            });
+                                        }
+                                    }
+                                    if row.can_retry {
+                                        let retry = form_compact_button(ui, "Retry", 28.0, false);
+                                        zone.register_with_rect(retry.id, retry.rect);
+                                        if retry.clicked() {
+                                            commands.push(CouchCommand::RetryNativeBuild {
+                                                id: row.id.to_owned(),
+                                            });
+                                        }
+                                    }
+                                },
+                            );
                         });
-                    }
-                    if row.can_stop && secondary_button(ui, STOP_NATIVE).clicked() {
-                        commands.push(CouchCommand::StopNative {
-                            id: row.id.to_owned(),
+
+                        // Line 2: Muted mono telemetry separated by vector dots.
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                            if let Some(pace) = row.pace_label {
+                                ui.label(
+                                    RichText::new(format!("{} / {pace}", row.work_label))
+                                        .font(mono_medium(11.0))
+                                        .color(TEXT_MUTED),
+                                );
+                                paint_meta_dot(ui);
+                            }
+                            let (trial_text, trial_color) = match row.trial {
+                                BuildTrialUi::NotTested => {
+                                    ("Trial: pending".to_owned(), TEXT_MUTED)
+                                }
+                                BuildTrialUi::Passed {
+                                    fields,
+                                    flat: false,
+                                } => (format!("Trial: passed ({fields} fields)"), READY),
+                                BuildTrialUi::Passed { fields, flat: true } => {
+                                    (format!("Trial: passed flat ({fields} fields)"), READY)
+                                }
+                                BuildTrialUi::Undecided {
+                                    attempts,
+                                    max_attempts,
+                                } => (
+                                    format!("Trial: undecided ({attempts}/{max_attempts})"),
+                                    TEXT_SECONDARY,
+                                ),
+                                BuildTrialUi::Refused { reason, attempts } => {
+                                    (format!("Trial refused ({attempts}): {reason}"), ALERT)
+                                }
+                            };
+                            ui.label(
+                                RichText::new(trial_text)
+                                    .font(mono_medium(11.0))
+                                    .color(trial_color),
+                            );
+                            paint_meta_dot(ui);
+                            ui.label(
+                                RichText::new(format!("Input {}", row.time_to_input_label))
+                                    .font(mono_medium(11.0))
+                                    .color(TEXT_MUTED),
+                            );
+                            paint_meta_dot(ui);
+                            ui.label(
+                                RichText::new(format!("Native {}", row.native_readiness_label))
+                                    .font(mono_medium(11.0))
+                                    .color(TEXT_MUTED),
+                            );
+                            paint_meta_dot(ui);
+                            ui.label(
+                                RichText::new(format_bytes(row.cache_bytes))
+                                    .font(mono_medium(11.0))
+                                    .color(TEXT_MUTED),
+                            );
                         });
-                    }
-                });
-                if let Some(reason) = row.failure_reason {
-                    ui.label(
-                        RichText::new(format!("Failure: {reason}"))
-                            .font(ui_regular(12.0))
-                            .color(ALERT),
-                    );
-                }
+
+                        if let Some(reason) = row.failure_reason {
+                            ui.label(
+                                RichText::new(format!("Failure: {reason}"))
+                                    .font(ui_regular(11.5))
+                                    .color(ALERT),
+                            );
+                        }
+                    });
             }
         });
 }
@@ -3817,6 +4278,7 @@ fn draw_multiplayer(
     let mut mp_zone = FocusZone::new(FocusZoneId::HOME_MULTIPLAYER);
     if state.relay_url.is_empty() && !snapshot.relay_url.is_empty() {
         state.relay_url = snapshot.relay_url.to_owned();
+        state.last_committed_relay_url = snapshot.relay_url.trim().to_owned();
     }
 
     // Paste-anywhere auto-submit on the Online tab when no text field owns focus.
@@ -3839,39 +4301,60 @@ fn draw_multiplayer(
     // Below 720 pt logical width, wrap gracefully onto two rows so nothing clips off the right edge.
     let wrap_lobby_bar = ui.available_width() < LOBBY_WRAP_THRESHOLD;
     let create_h = if compact { 34.0 } else { 36.0 };
+    let default_relay = if snapshot.relay_url.trim().is_empty() {
+        PRODUCTION_RELAY_URL
+    } else {
+        snapshot.relay_url.trim()
+    };
+    let inline_preview = parse_preview(&state.join_code, default_relay);
+    let inline_error = preview_error_message(&inline_preview);
+    let inline_valid = matches!(inline_preview, PreviewResult::Valid(_));
 
     let mut draw_inline_join_bar = |ui: &mut Ui, field_w: f32, mp_zone: &mut FocusZone| {
         let code_trimmed = state.join_code.trim().to_owned();
-        let can_join = !code_trimmed.is_empty();
+        let can_join = inline_valid && !code_trimmed.is_empty();
         let mut submit_inline = false;
-        egui::Frame::new()
+        let field_id = ui.make_persistent_id("fn64-online-inline-join");
+        let dpad_focused = state.focus.is_focused_visible(field_id);
+        let mut field_focused = false;
+        let outer = egui::Frame::new()
             .fill(Color32::from_rgb(0x11, 0x15, 0x1E))
-            .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+            .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(9))
             .inner_margin(egui::Margin::symmetric(5, 3))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
+                    let (btn_fill, btn_stroke, btn_ink) = if can_join {
+                        (CTA_BG, Stroke::NONE, CTA_FG)
+                    } else {
+                        (
+                            SURFACE_ELEVATED,
+                            Stroke::new(1.0, HAIRLINE_STRONG),
+                            TEXT_SECONDARY.gamma_multiply(0.75),
+                        )
+                    };
                     let join_btn = ui.add_enabled(
                         can_join,
                         egui::Button::new(
                             RichText::new("Join")
-                                .font(ui_medium(if compact { 11.5 } else { 12.5 }))
-                                .color(if can_join { TEXT } else { TEXT_MUTED }),
+                                .font(ui_semibold(if compact { 11.5 } else { 12.5 }))
+                                .color(btn_ink),
                         )
-                        .fill(Color32::from_rgb(0x1A, 0x20, 0x2C))
-                        .stroke(Stroke::new(1.0, HAIRLINE))
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(Vec2::new(52.0, 32.0)),
+                        .fill(btn_fill)
+                        .stroke(btn_stroke)
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(Vec2::new(54.0, 32.0)),
                     );
-                    paint_focus_ring(ui, &join_btn);
-                    mp_zone.register_enabled(join_btn.id, can_join);
+                    paint_focus_ring_with_radius(ui, &join_btn, 7);
+                    mp_zone.register_enabled_with_rect(join_btn.id, can_join, join_btn.rect);
                     if join_btn.clicked() {
                         submit_inline = true;
                     }
 
                     let field = ui.add(
                         egui::TextEdit::singleline(&mut state.join_code)
+                            .id(field_id)
                             .layouter(&mut invite_layout)
                             .hint_text("Enter code or paste invite link...")
                             .frame(egui::Frame::NONE)
@@ -3879,13 +4362,28 @@ fn draw_multiplayer(
                             .desired_width(field_w)
                             .char_limit(JOIN_CHAR_LIMIT),
                     );
-                    mp_zone.register_text_edit(field.id, true);
+                    field_focused = field.has_focus();
+                    mp_zone.register_text_edit_with_rect(field.id, true, field.rect);
                     if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         submit_inline = true;
                     }
                 });
             });
-        if submit_inline && !code_trimmed.is_empty() {
+        let bar_rect = outer.response.rect;
+        let bar_stroke = if inline_error.is_some() {
+            Stroke::new(1.5, ALERT)
+        } else if field_focused || dpad_focused {
+            Stroke::new(1.5, FOCUS_RING)
+        } else {
+            Stroke::new(1.0, HAIRLINE_STRONG)
+        };
+        ui.painter().rect_stroke(
+            bar_rect,
+            CornerRadius::same(9),
+            bar_stroke,
+            StrokeKind::Inside,
+        );
+        if submit_inline && can_join {
             commands.push(CouchCommand::JoinRoom { code: code_trimmed });
         }
     };
@@ -3958,6 +4456,15 @@ fn draw_multiplayer(
                 let field_w = if compact { 160.0 } else { 244.0 };
                 draw_inline_join_bar(ui, field_w, &mut mp_zone);
             });
+        });
+    }
+
+    if let Some(err) = inline_error {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            status_dot(ui, ALERT);
+            ui.label(RichText::new(err).font(ui_regular(11.5)).color(ALERT));
         });
     }
 
@@ -4116,6 +4623,17 @@ fn draw_multiplayer(
     false
 }
 
+fn is_valid_relay_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("wss://")
+        .or_else(|| trimmed.strip_prefix("ws://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    !rest.is_empty() && !rest.bytes().any(|b| b.is_ascii_whitespace())
+}
+
 fn draw_create_room_panel(
     ui: &mut Ui,
     snapshot: &CouchHomeSnapshot<'_>,
@@ -4124,44 +4642,59 @@ fn draw_create_room_panel(
     commands: &mut Vec<CouchCommand>,
 ) {
     elevated_card_frame().inner_margin(18).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
+        let avail_w = ui.available_width();
+        ui.set_width(avail_w);
+        ui.spacing_mut().item_spacing.y = 8.0;
+
+        ui.horizontal(|ui| {
+            ui.set_width(avail_w);
             ui.label(
                 RichText::new("Create Online Room")
-                    .font(display_font(17.0))
+                    .font(display_font(17.5))
                     .color(TEXT),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let close = secondary_button(ui, "Close");
-                mp_zone.register(close.id);
+                let close = form_compact_button(ui, "Close", 32.0, false);
+                mp_zone.register_with_rect(close.id, close.rect);
                 if close.clicked() {
                     state.create_room_open = false;
                 }
             });
         });
-        ui.add_space(10.0);
 
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            ui.label(
-                RichText::new("Your name")
-                    .font(ui_medium(12.5))
-                    .color(TEXT_MUTED),
+        let label_col_w = 110.0_f32.min(avail_w * 0.32);
+        let control_w = (avail_w - label_col_w - 14.0).max(160.0);
+
+        // Row 1: Your Name (2-column aligned form row).
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.allocate_ui_with_layout(
+                Vec2::new(label_col_w, FORM_INPUT_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new("Your Name")
+                            .font(ui_medium(12.5))
+                            .color(TEXT_SECONDARY),
+                    );
+                },
             );
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut state.player_name)
-                    .hint_text("Player")
-                    .margin(egui::Margin::symmetric(10, 6))
-                    .desired_width(170.0)
-                    .char_limit(NAME_CHAR_LIMIT),
+            let name_id = form_text_input_id(ui, "create-room-name");
+            let name_out = form_text_input(
+                ui,
+                "create-room-name",
+                &mut state.player_name,
+                FormTextInputOptions::default()
+                    .with_placeholder("Player")
+                    .with_width(control_w)
+                    .with_char_limit(NAME_CHAR_LIMIT)
+                    .with_dpad_focused(state.focus.is_focused_visible(name_id)),
+                Some(mp_zone),
             );
-            mp_zone.register_text_edit(field.id, true);
-            if field.changed() {
+            if name_out.changed {
                 commands.push(CouchCommand::SetPlayerName(state.player_name.clone()));
             }
         });
-        ui.add_space(10.0);
 
         let selected_game = state
             .active_id
@@ -4171,51 +4704,196 @@ fn draw_create_room_panel(
             .or_else(|| snapshot.games.iter().find(|game| game.available));
 
         if let Some(game) = selected_game {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                let (art, _) = ui.allocate_exact_size(Vec2::new(68.0, 46.0), Sense::hover());
-                paint_game_cover_rounded(
-                    ui.ctx(),
-                    ui.painter(),
-                    art,
-                    &mut state.cover_cache,
-                    game.id,
-                    game.custom_cover,
-                    game.content_hash,
-                    "",
-                    6,
-                    Stroke::new(1.0, HAIRLINE_STRONG),
+            // Row 2: Selected Game.
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(label_col_w, 46.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            RichText::new("Selected Game")
+                                .font(ui_medium(12.5))
+                                .color(TEXT_SECONDARY),
+                        );
+                    },
                 );
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("Selected Game")
-                            .font(ui_regular(11.5))
-                            .color(TEXT_MUTED),
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let (art, _) = ui.allocate_exact_size(Vec2::new(64.0, 44.0), Sense::hover());
+                    paint_game_cover_rounded(
+                        ui.ctx(),
+                        ui.painter(),
+                        art,
+                        &mut state.cover_cache,
+                        game.id,
+                        game.custom_cover,
+                        game.content_hash,
+                        "",
+                        6,
+                        Stroke::new(1.0, HAIRLINE_STRONG),
                     );
-                    ui.label(
-                        RichText::new(game.title)
-                            .font(display_font(16.5))
-                            .color(TEXT),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(game.title)
+                                .font(display_font(16.0))
+                                .color(TEXT),
+                        )
+                        .truncate(),
                     );
                 });
             });
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                for (privacy, name) in [
-                    (RoomPrivacy::InviteOnly, "Invite Only"),
-                    (RoomPrivacy::Unlisted, "Unlisted"),
-                    (RoomPrivacy::Public, "Public"),
-                ] {
-                    let choice = library_filter_pill(ui, name, state.privacy == privacy, false);
-                    mp_zone.register(choice.id);
-                    if choice.clicked() {
-                        state.privacy = privacy;
+
+            // Row 3: Visibility (shared recessed form_segmented).
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(label_col_w, 38.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            RichText::new("Visibility")
+                                .font(ui_medium(12.5))
+                                .color(TEXT_SECONDARY),
+                        );
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    Vec2::new(control_w, 38.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        if let Some(picked) = form_segmented(
+                            ui,
+                            "create-room-privacy",
+                            state.privacy,
+                            &[
+                                (RoomPrivacy::InviteOnly, "Invite Only"),
+                                (RoomPrivacy::Unlisted, "Unlisted"),
+                                (RoomPrivacy::Public, "Public"),
+                            ],
+                            FormSegmentedOptions::full_width().with_height(32.0),
+                            Some(mp_zone),
+                        ) {
+                            state.privacy = picked;
+                        }
+                    },
+                );
+            });
+        } else {
+            ui.label(
+                RichText::new("Add a game to your Library to host an online room.")
+                    .font(ui_regular(12.5))
+                    .color(TEXT_MUTED),
+            );
+        }
+
+        // Row 4: Custom Relay (Advanced) using shared form_disclosure.
+        // Relay URL commits ONLY on Enter/blur when valid (or preset click),
+        // never on every keystroke, with inline error directly under the field.
+        let relay_host = relay_display_host(&state.relay_url).to_owned();
+        let _ = form_disclosure(
+            ui,
+            "create-room-custom-relay",
+            "Custom Relay (Advanced)",
+            Some(&relay_host),
+            false,
+            Some(mp_zone),
+            |ui, inner_zone| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                let mut zone_opt = inner_zone;
+                let is_prod = state.relay_url.trim() == PRODUCTION_RELAY_URL;
+                let is_local = state.relay_url.trim() == LOCAL_RELAY_URL;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Relay URL")
+                            .font(ui_medium(12.0))
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let local_resp = library_filter_pill(ui, "Local", is_local, false);
+                        if let Some(z) = zone_opt.as_deref_mut() {
+                            z.register_with_rect(local_resp.id, local_resp.rect);
+                        }
+                        if local_resp.clicked() && !is_local {
+                            state.relay_url = LOCAL_RELAY_URL.to_owned();
+                            state.last_committed_relay_url = LOCAL_RELAY_URL.to_owned();
+                            commands.push(CouchCommand::SetRelayUrl(LOCAL_RELAY_URL.to_owned()));
+                        }
+                        let prod_resp = library_filter_pill(ui, "Production", is_prod, false);
+                        if let Some(z) = zone_opt.as_deref_mut() {
+                            z.register_with_rect(prod_resp.id, prod_resp.rect);
+                        }
+                        if prod_resp.clicked() && !is_prod {
+                            state.relay_url = PRODUCTION_RELAY_URL.to_owned();
+                            state.last_committed_relay_url = PRODUCTION_RELAY_URL.to_owned();
+                            commands.push(CouchCommand::SetRelayUrl(
+                                PRODUCTION_RELAY_URL.to_owned(),
+                            ));
+                        }
+                    });
+                });
+
+                let trimmed_before = state.relay_url.trim().to_owned();
+                let relay_error = (!trimmed_before.is_empty()
+                    && !is_valid_relay_url(&trimmed_before))
+                .then_some("Must start with wss:// (or ws:// for localhost)");
+                let relay_id = form_text_input_id(ui, "create-room-relay-url");
+                let relay_out = form_text_input(
+                    ui,
+                    "create-room-relay-url",
+                    &mut state.relay_url,
+                    FormTextInputOptions::default()
+                        .with_placeholder(PRODUCTION_RELAY_URL)
+                        .with_mono(true)
+                        .with_char_limit(256)
+                        .with_error(relay_error)
+                        .with_dpad_focused(state.focus.is_focused_visible(relay_id)),
+                    zone_opt,
+                );
+                let commit_requested = relay_out.submitted || relay_out.response.lost_focus();
+                if commit_requested {
+                    let trimmed = state.relay_url.trim();
+                    if is_valid_relay_url(trimmed) && state.last_committed_relay_url != trimmed {
+                        state.last_committed_relay_url = trimmed.to_owned();
+                        commands.push(CouchCommand::SetRelayUrl(trimmed.to_owned()));
                     }
                 }
+            },
+        );
+
+        if let Some(game) = selected_game {
+            let r = ui.available_rect_before_wrap();
+            hline(ui, r, ui.cursor().top());
+            ui.add_space(4.0);
+            let description = match state.privacy {
+                RoomPrivacy::InviteOnly => "Only players with your private invite link can join.",
+                RoomPrivacy::Unlisted => {
+                    "6-char code - Hidden from public directory."
+                }
+                RoomPrivacy::Public => {
+                    "Listed in the hash-only public lobby so players with this ROM can join."
+                }
+            };
+            ui.horizontal(|ui| {
+                ui.set_width(avail_w);
+                ui.allocate_ui_with_layout(
+                    Vec2::new((avail_w - 140.0).max(120.0), 36.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(description)
+                                    .font(ui_regular(12.0))
+                                    .color(TEXT_MUTED),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let host = primary_button(ui, "Host Room");
-                    mp_zone.register(host.id);
+                    let host = form_primary_button(ui, "Host Room");
+                    mp_zone.register_with_rect(host.id, host.rect);
                     if host.clicked() {
                         let id = game.id.to_owned();
                         state.create_room_open = false;
@@ -4229,75 +4907,7 @@ fn draw_create_room_panel(
                     }
                 });
             });
-            let description = match state.privacy {
-                RoomPrivacy::InviteOnly => "Only players with your private invite link can join.",
-                RoomPrivacy::Unlisted => {
-                    "Anyone with the 6-character code can join. Stays off the public directory."
-                }
-                RoomPrivacy::Public => {
-                    "Listed in the hash-only public lobby so players with this ROM can join."
-                }
-            };
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(description)
-                    .font(ui_regular(12.0))
-                    .color(TEXT_MUTED),
-            );
-        } else {
-            ui.label(
-                RichText::new("Add a game to your Library to host an online room.")
-                    .font(ui_regular(12.5))
-                    .color(TEXT_MUTED),
-            );
         }
-
-        ui.add_space(10.0);
-        let relay = ui.collapsing("Custom Relay (Advanced)", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let relay_field = ui.add(
-                    egui::TextEdit::singleline(&mut state.relay_url)
-                        .hint_text(PRODUCTION_RELAY_URL)
-                        .margin(egui::Margin::symmetric(10, 6))
-                        .desired_width(230.0)
-                        .char_limit(256),
-                );
-                mp_zone.register_text_edit(relay_field.id, true);
-                if relay_field.changed() {
-                    let trimmed = state.relay_url.trim();
-                    if !trimmed.is_empty() {
-                        commands.push(CouchCommand::SetRelayUrl(trimmed.to_owned()));
-                    }
-                }
-                let is_prod = state.relay_url.trim() == PRODUCTION_RELAY_URL;
-                let is_local = state.relay_url.trim() == LOCAL_RELAY_URL;
-                let prod_resp = library_filter_pill(ui, "Production", is_prod, false);
-                mp_zone.register(prod_resp.id);
-                if prod_resp.clicked() && !is_prod {
-                    state.relay_url = PRODUCTION_RELAY_URL.to_owned();
-                    commands.push(CouchCommand::SetRelayUrl(PRODUCTION_RELAY_URL.to_owned()));
-                }
-                let local_resp = library_filter_pill(ui, "Local", is_local, false);
-                mp_zone.register(local_resp.id);
-                if local_resp.clicked() && !is_local {
-                    state.relay_url = LOCAL_RELAY_URL.to_owned();
-                    commands.push(CouchCommand::SetRelayUrl(LOCAL_RELAY_URL.to_owned()));
-                }
-                let current = state.relay_url.trim();
-                if !current.is_empty()
-                    && !current.starts_with("wss://")
-                    && !current.starts_with("ws://")
-                {
-                    ui.label(
-                        RichText::new("Use ws:// or wss://")
-                            .font(ui_regular(12.0))
-                            .color(ALERT),
-                    );
-                }
-            });
-        });
-        mp_zone.register(relay.header_response.id);
     });
 }
 

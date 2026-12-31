@@ -8,7 +8,6 @@ use egui::{
 use super::focus::FocusZone;
 #[cfg(test)]
 use super::focus::FocusZoneId;
-use super::glyphs::{draw_footer_hint_bar, UiAction, UiActionHint};
 use super::model::{CouchCommand, GameSnapshot, InputGlyphSet, SaveChipChoice, StateSlot};
 use super::save_model::{
     AutoSaveCard, SaveManagerView, SaveStateBindings, SaveStates, SaveStatesAvailability,
@@ -16,10 +15,14 @@ use super::save_model::{
     THUMBNAIL_WIDTH,
 };
 use super::theme::{
-    mono_medium, ui_medium, ui_regular, ui_semibold, BUILDING, CANVAS, FOCUS_RING, HAIRLINE,
-    HAIRLINE_STRONG, RAISED, READY, SURFACE, SURFACE_ELEVATED, TEXT, TEXT_MUTED, TEXT_SECONDARY,
+    mono_medium, ui_medium, ui_regular, ui_semibold, BUILDING, CANVAS, CTA_BG, CTA_FG,
+    FOCUS_RING, FORM_RADIUS_CONTROL, FORM_RADIUS_TRACK, HAIRLINE, HAIRLINE_STRONG, RAISED, READY,
+    SURFACE, SURFACE_ELEVATED, TEXT, TEXT_MUTED, TEXT_SECONDARY,
 };
-use super::widgets::{card_frame, primary_button, secondary_button, status_dot};
+use super::widgets::{
+    card_frame, form_compact_button, form_select_row, form_toggle_row, paint_focus_ring_with_radius,
+    secondary_button, status_dot, FormToggleOptions,
+};
 
 const DEFAULT_UNAVAILABLE_REASON: &str = "Save states are not available in this session.";
 
@@ -528,13 +531,15 @@ pub(super) fn draw_active_save_summary(
                                 (PrimaryAction::None, false, false)
                             }
                         };
-                        slot_actions(
+                        slot_actions_with_focus(
                             ui,
                             slot,
                             primary,
                             can_save,
                             can_load,
                             states.bindings,
+                            false,
+                            None,
                             commands,
                         );
                     });
@@ -746,6 +751,7 @@ fn draw_save_chip_picker(
     ui.add_space(4.0);
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 6.0;
         if let Some(active) = detected.filter(|s| !s.is_empty()) {
             ui.label(
                 RichText::new(format!("Active: {active}"))
@@ -753,20 +759,20 @@ fn draw_save_chip_picker(
                     .color(TEXT_MUTED),
             );
         }
-        let combo = ui.add_enabled_ui(!locked_in_match, |ui| {
-            egui::ComboBox::from_id_salt("fn64-drawer-save-chip")
-                .selected_text(current.label())
-                .show_ui(ui, |ui| {
-                    for chip in SaveChipChoice::ALL {
-                        if ui.selectable_label(chip == current, chip.label()).clicked()
-                            && chip != current
-                        {
-                            commands.push(CouchCommand::SetGameSaveChip { id: None, chip });
-                        }
-                    }
-                })
-        });
-        zone.register_enabled(combo.inner.response.id, !locked_in_match);
+        let chip_choices: Vec<(SaveChipChoice, &str)> = SaveChipChoice::ALL
+            .iter()
+            .map(|&chip| (chip, chip.label()))
+            .collect();
+        if let Some(chip) = form_select_row(
+            ui,
+            "fn64-drawer-save-chip",
+            current,
+            &chip_choices,
+            !locked_in_match,
+            Some(zone),
+        ) {
+            commands.push(CouchCommand::SetGameSaveChip { id: None, chip });
+        }
         if locked_in_match {
             ui.label(
                 RichText::new("Leave the online match to change the save chip.")
@@ -780,8 +786,8 @@ fn draw_save_chip_picker(
                         .font(ui_regular(11.5))
                         .color(BUILDING),
                 );
-                let restart = secondary_button(ui, "Restart Now");
-                zone.register(restart.id);
+                let restart = form_compact_button(ui, "Restart Now", 30.0, false);
+                zone.register_with_rect(restart.id, restart.rect);
                 if restart.clicked() {
                     commands.push(CouchCommand::RestartForAccessory);
                 }
@@ -880,17 +886,6 @@ pub(crate) fn draw_saves_manager(
         );
         ui.add_space(6.0);
     }
-
-    // 4. Single-device-pure footer hint bar.
-    draw_footer_hint_bar(
-        ui,
-        view.glyph_set,
-        &[
-            UiActionHint::new(UiAction::Navigate, "Slot"),
-            UiActionHint::new(UiAction::Select, "Load"),
-            UiActionHint::new(UiAction::Screenshot, "Capture"),
-        ],
-    );
 }
 
 fn draw_pinned_auto_save_card(
@@ -954,42 +949,11 @@ fn draw_pinned_auto_save_card(
 
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Auto-Save")
-                                    .font(ui_semibold(13.5))
-                                    .color(TEXT),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let pill_fill = Color32::from_rgba_unmultiplied(
-                                        BUILDING.r(),
-                                        BUILDING.g(),
-                                        BUILDING.b(),
-                                        34,
-                                    );
-                                    let pill_stroke = Color32::from_rgba_unmultiplied(
-                                        BUILDING.r(),
-                                        BUILDING.g(),
-                                        BUILDING.b(),
-                                        115,
-                                    );
-                                    egui::Frame::new()
-                                        .fill(pill_fill)
-                                        .stroke(Stroke::new(1.0, pill_stroke))
-                                        .corner_radius(CornerRadius::same(5))
-                                        .inner_margin(egui::Margin::symmetric(6, 2))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new("AUTO-SAVE")
-                                                    .font(mono_medium(10.0))
-                                                    .color(BUILDING),
-                                            );
-                                        });
-                                },
-                            );
-                        });
+                        ui.label(
+                            RichText::new("Auto-Save")
+                                .font(ui_semibold(13.5))
+                                .color(TEXT),
+                        );
 
                         match auto_save.slot {
                             SlotCardState::Empty => {
@@ -1048,18 +1012,19 @@ fn draw_pinned_auto_save_card(
                             egui::Button::new(
                                 RichText::new("Load Auto-Save")
                                     .font(ui_semibold(12.5))
-                                    .color(if can_load { CANVAS } else { TEXT_MUTED }),
+                                    .color(if can_load { CTA_FG } else { TEXT_MUTED }),
                             )
-                            .fill(if can_load { FOCUS_RING } else { SURFACE })
+                            .fill(if can_load { CTA_BG } else { SURFACE })
                             .stroke(if can_load {
                                 Stroke::NONE
                             } else {
                                 Stroke::new(1.0, HAIRLINE)
                             })
-                            .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(ui.available_width(), 28.0)),
+                            .corner_radius(CornerRadius::same(FORM_RADIUS_TRACK))
+                            .min_size(Vec2::new(ui.available_width(), 32.0)),
                         );
-                        zone.register_enabled(load_resp.id, can_load);
+                        paint_focus_ring_with_radius(ui, &load_resp, FORM_RADIUS_TRACK);
+                        zone.register_enabled_with_rect(load_resp.id, can_load, load_resp.rect);
                         if load_resp.clicked() && can_load {
                             commands.push(CouchCommand::LoadAutoSave);
                         }
@@ -1075,73 +1040,24 @@ fn draw_pinned_auto_save_card(
                 );
                 ui.add_space(7.0);
 
-                // Inline "Auto-save every 5 min & on exit" toggle.
-                ui.horizontal(|ui| {
-                    let toggle_label = format!(
-                        "Auto-save every {} min & on exit",
-                        auto_save.interval_minutes.max(1)
-                    );
-                    ui.label(
-                        RichText::new(toggle_label)
-                            .font(ui_regular(12.0))
-                            .color(if available { TEXT_SECONDARY } else { TEXT_MUTED }),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let sense = if available {
-                            Sense::CLICK | Sense::FOCUSABLE
-                        } else {
-                            Sense::hover()
-                        };
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(34.0, 18.0), sense);
-                        zone.register_enabled(resp.id, available);
-                        let effective_on = available && auto_save.enabled;
-                        let track_fill = if !available {
-                            SURFACE
-                        } else if effective_on {
-                            BUILDING
-                        } else {
-                            RAISED
-                        };
-                        let track_stroke = if available && resp.has_focus() {
-                            Stroke::new(1.5, FOCUS_RING)
-                        } else if available && resp.hovered() {
-                            Stroke::new(1.0, HAIRLINE_STRONG)
-                        } else {
-                            Stroke::new(1.0, HAIRLINE)
-                        };
-                        ui.painter().rect(
-                            rect,
-                            CornerRadius::same(9),
-                            track_fill,
-                            track_stroke,
-                            StrokeKind::Inside,
-                        );
-                        let knob_x = if effective_on {
-                            rect.right() - 9.0
-                        } else {
-                            rect.left() + 9.0
-                        };
-                        let knob_color = if !available {
-                            TEXT_MUTED
-                        } else if effective_on {
-                            CANVAS
-                        } else {
-                            TEXT_SECONDARY
-                        };
-                        ui.painter()
-                            .circle_filled(Pos2::new(knob_x, rect.center().y), 6.0, knob_color);
-                        let activated = available
-                            && (resp.clicked()
-                                || (resp.has_focus()
-                                    && ui.input(|i| {
-                                        i.key_pressed(egui::Key::Space)
-                                            || i.key_pressed(egui::Key::Enter)
-                                    })));
-                        if activated {
-                            commands.push(CouchCommand::SetAutoSaveEnabled(!auto_save.enabled));
-                        }
-                    });
-                });
+                // Inline "Auto-save every 5 min & on exit" toggle via shared form_toggle_row.
+                let toggle_label = format!(
+                    "Auto-save every {} min & on exit",
+                    auto_save.interval_minutes.max(1)
+                );
+                if let Some(next) = form_toggle_row(
+                    ui,
+                    "fn64-auto-save-toggle",
+                    &toggle_label,
+                    available && auto_save.enabled,
+                    FormToggleOptions::default()
+                        .with_enabled(available)
+                        .with_disabled_reason(auto_save.availability.reason())
+                        .with_fill(Some(SURFACE)),
+                    Some(zone),
+                ) {
+                    commands.push(CouchCommand::SetAutoSaveEnabled(next));
+                }
 
                 if let Some(reason) = auto_save.availability.reason() {
                     ui.add_space(4.0);
@@ -1284,11 +1200,13 @@ fn draw_undo_banner(
                                         .color(FOCUS_RING),
                                 )
                                 .fill(RAISED)
-                                .stroke(Stroke::new(1.0, HAIRLINE_STRONG)),
+                                .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                                .corner_radius(CornerRadius::same(FORM_RADIUS_CONTROL)),
                             )
                             .on_hover_text(hover);
+                        paint_focus_ring_with_radius(ui, &button, FORM_RADIUS_CONTROL);
                         if let Some(z) = zone.as_deref_mut() {
-                            z.register_enabled(button.id, !banner.busy);
+                            z.register_enabled_with_rect(button.id, !banner.busy, button.rect);
                         }
                         if button.clicked() {
                             commands.push(CouchCommand::UndoLoad);
@@ -1311,11 +1229,13 @@ fn draw_undo_banner(
                                         .color(TEXT),
                                 )
                                 .fill(RAISED)
-                                .stroke(Stroke::new(1.0, HAIRLINE)),
+                                .stroke(Stroke::new(1.0, HAIRLINE))
+                                .corner_radius(CornerRadius::same(FORM_RADIUS_CONTROL)),
                             )
                             .on_hover_text(hover);
+                        paint_focus_ring_with_radius(ui, &button, FORM_RADIUS_CONTROL);
                         if let Some(z) = zone {
-                            z.register_enabled(button.id, !banner.busy);
+                            z.register_enabled_with_rect(button.id, !banner.busy, button.rect);
                         }
                         if button.clicked() {
                             commands.push(CouchCommand::RedoLoad);
@@ -1353,8 +1273,10 @@ fn draw_slot_card(
     let tex_name = format!("fn64-save-slot-{}", slot.label());
     let thumb_id = sync_texture(ui.ctx(), cached_tex, &tex_name, thumb, uploads);
 
+    // Separate Active slot identity (READY dot + "Active" tag + HAIRLINE_STRONG)
+    // from keyboard/gamepad FOCUS_RING so focus is never confused with selection.
     let stroke = if active {
-        Stroke::new(2.0, FOCUS_RING)
+        Stroke::new(1.2, HAIRLINE_STRONG)
     } else {
         Stroke::new(1.0, HAIRLINE)
     };
@@ -1366,23 +1288,27 @@ fn draw_slot_card(
             .corner_radius(CornerRadius::same(10))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                let card_inner_w = ui.available_width();
+                ui.set_width(card_inner_w);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if active {
+                        status_dot(ui, READY);
+                    }
                     let title = format!("Slot {}", slot.label());
-                    let title_color = if active { FOCUS_RING } else { TEXT };
                     let pick = ui.add(
-                        egui::Button::new(
-                            RichText::new(title)
-                                .font(ui_semibold(13.0))
-                                .color(title_color),
-                        )
-                        .frame(false),
+                        egui::Button::new(RichText::new(title).font(ui_semibold(13.0)).color(TEXT))
+                            .frame(false),
                     );
+                    paint_focus_ring_with_radius(ui, &pick, 6);
                     if let Some(z) = zone.as_deref_mut() {
-                        z.register(pick.id);
+                        z.register_with_rect(pick.id, pick.rect);
                     }
                     if pick.clicked() && !active {
                         commands.push(CouchCommand::SelectStateSlot(slot));
+                    }
+                    if active {
+                        ui.label(RichText::new("Active").font(mono_medium(10.5)).color(READY));
                     }
                     if active && show_keyboard_hotkeys {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1396,7 +1322,24 @@ fn draw_slot_card(
                     }
                 });
                 ui.add_space(6.0);
-                let thumb_size = card_thumb_size(ui.available_width());
+                let stack_actions = card_inner_w < 280.0;
+                let thumb_size = card_thumb_size(card_inner_w);
+                let (action_primary, can_save, can_load) = match card {
+                    SlotCardState::Empty => (PrimaryAction::Save, true, false),
+                    SlotCardState::Filled { loadable, .. } => (
+                        if loadable {
+                            PrimaryAction::Load
+                        } else {
+                            PrimaryAction::None
+                        },
+                        true,
+                        !transition_busy,
+                    ),
+                    SlotCardState::Loading { .. } | SlotCardState::Unavailable { .. } => {
+                        (PrimaryAction::None, false, false)
+                    }
+                };
+
                 ui.horizontal(|ui| {
                     let (placeholder, dimmed) = match card {
                         SlotCardState::Empty => ("Empty", false),
@@ -1410,16 +1353,6 @@ fn draw_slot_card(
                         match card {
                             SlotCardState::Empty => {
                                 ui.label(RichText::new("Empty").color(TEXT_MUTED));
-                                slot_actions_with_focus(
-                                    ui,
-                                    slot,
-                                    PrimaryAction::Save,
-                                    true,
-                                    false,
-                                    bindings,
-                                    zone.as_deref_mut(),
-                                    commands,
-                                );
                             }
                             SlotCardState::Filled {
                                 relative_time,
@@ -1448,21 +1381,6 @@ fn draw_slot_card(
                                             .color(BUILDING),
                                     );
                                 }
-                                let primary = if loadable {
-                                    PrimaryAction::Load
-                                } else {
-                                    PrimaryAction::None
-                                };
-                                slot_actions_with_focus(
-                                    ui,
-                                    slot,
-                                    primary,
-                                    true,
-                                    !transition_busy,
-                                    bindings,
-                                    zone.as_deref_mut(),
-                                    commands,
-                                );
                             }
                             SlotCardState::Loading { status, .. } => {
                                 ui.horizontal(|ui| {
@@ -1473,16 +1391,6 @@ fn draw_slot_card(
                                             .color(TEXT_SECONDARY),
                                     );
                                 });
-                                slot_actions_with_focus(
-                                    ui,
-                                    slot,
-                                    PrimaryAction::None,
-                                    false,
-                                    false,
-                                    bindings,
-                                    zone.as_deref_mut(),
-                                    commands,
-                                );
                             }
                             SlotCardState::Unavailable { reason } => {
                                 ui.label(
@@ -1495,20 +1403,37 @@ fn draw_slot_card(
                                         .font(ui_regular(11.5))
                                         .color(TEXT_MUTED),
                                 );
-                                slot_actions_with_focus(
-                                    ui,
-                                    slot,
-                                    PrimaryAction::None,
-                                    false,
-                                    false,
-                                    bindings,
-                                    zone,
-                                    commands,
-                                );
                             }
+                        }
+                        if !stack_actions {
+                            slot_actions_with_focus(
+                                ui,
+                                slot,
+                                action_primary,
+                                can_save,
+                                can_load,
+                                bindings,
+                                false,
+                                zone.as_deref_mut(),
+                                commands,
+                            );
                         }
                     });
                 });
+                if stack_actions {
+                    ui.add_space(8.0);
+                    slot_actions_with_focus(
+                        ui,
+                        slot,
+                        action_primary,
+                        can_save,
+                        can_load,
+                        bindings,
+                        true,
+                        zone,
+                        commands,
+                    );
+                }
             });
     });
 }
@@ -1520,28 +1445,6 @@ enum PrimaryAction {
     Load,
 }
 
-#[allow(dead_code)]
-fn slot_actions(
-    ui: &mut Ui,
-    slot: StateSlot,
-    primary: PrimaryAction,
-    can_save: bool,
-    can_load: bool,
-    bindings: SaveStateBindings<'_>,
-    commands: &mut Vec<CouchCommand>,
-) {
-    slot_actions_with_focus(
-        ui,
-        slot,
-        primary,
-        can_save,
-        can_load,
-        bindings,
-        None,
-        commands,
-    );
-}
-
 #[allow(clippy::too_many_arguments)]
 fn slot_actions_with_focus(
     ui: &mut Ui,
@@ -1550,42 +1453,60 @@ fn slot_actions_with_focus(
     can_save: bool,
     can_load: bool,
     bindings: SaveStateBindings<'_>,
+    full_width_row: bool,
     mut zone: Option<&mut FocusZone>,
     commands: &mut Vec<CouchCommand>,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().button_padding = Vec2::new(10.0, 4.0);
-        let save = ui
-            .add_enabled_ui(can_save, |ui| {
-                if primary == PrimaryAction::Save {
-                    primary_button(ui, "Save")
-                } else {
-                    secondary_button(ui, "Save")
-                }
-            })
-            .inner;
+    let gap = 6.0;
+    let btn_h = 34.0;
+    let btn_w = if full_width_row {
+        ((ui.available_width() - gap) * 0.5).floor().max(64.0)
+    } else {
+        0.0
+    };
+    let draw_btn = |ui: &mut Ui, label: &str, is_primary: bool, enabled: bool| -> egui::Response {
+        let (fill, stroke, ink) = if !enabled {
+            (SURFACE, Stroke::new(1.0, HAIRLINE), TEXT_MUTED)
+        } else if is_primary {
+            (CTA_BG, Stroke::NONE, CTA_FG)
+        } else {
+            (SURFACE_ELEVATED, Stroke::new(1.0, HAIRLINE_STRONG), TEXT)
+        };
+        let resp = ui.add_enabled(
+            enabled,
+            egui::Button::new(RichText::new(label).font(ui_semibold(12.5)).color(ink))
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(CornerRadius::same(FORM_RADIUS_TRACK))
+                .min_size(Vec2::new(btn_w, btn_h)),
+        );
+        paint_focus_ring_with_radius(ui, &resp, FORM_RADIUS_TRACK);
+        resp
+    };
+
+    let render = |ui: &mut Ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let save = draw_btn(ui, "Save", primary == PrimaryAction::Save, can_save);
         if let Some(z) = zone.as_deref_mut() {
-            z.register_enabled(save.id, can_save);
+            z.register_enabled_with_rect(save.id, can_save, save.rect);
         }
         if save.on_hover_text(save_hotkey_tooltip(bindings)).clicked() {
             commands.push(CouchCommand::SaveState(slot));
         }
-        let load = ui
-            .add_enabled_ui(can_load, |ui| {
-                if primary == PrimaryAction::Load {
-                    primary_button(ui, "Load")
-                } else {
-                    secondary_button(ui, "Load")
-                }
-            })
-            .inner;
+        let load = draw_btn(ui, "Load", primary == PrimaryAction::Load, can_load);
         if let Some(z) = zone {
-            z.register_enabled(load.id, can_load);
+            z.register_enabled_with_rect(load.id, can_load, load.rect);
         }
         if load.on_hover_text(load_hotkey_tooltip(bindings)).clicked() {
             commands.push(CouchCommand::LoadState(slot));
         }
-    });
+    };
+
+    if full_width_row {
+        ui.horizontal(render);
+    } else {
+        ui.horizontal_wrapped(render);
+    }
 }
 
 fn card_thumb_size(available_width: f32) -> Vec2 {
@@ -1850,19 +1771,22 @@ mod tests {
 
         let has = |needle: &str| texts.iter().any(|(t, _)| t == needle);
         assert!(has("Auto-Save"));
-        assert!(has("AUTO-SAVE"));
+        assert!(
+            !has("AUTO-SAVE"),
+            "redundant right-hand AUTO-SAVE pill must be omitted"
+        );
         assert!(has("AUTO"));
         assert!(has("Load Auto-Save"));
         assert!(has("Auto-save every 5 min & on exit"));
         assert!(has("MANUAL SLOTS"));
         assert!(has("Slot 1"));
+        assert!(has("Active"));
         assert!(has("Slot 4"));
         assert!(has("Loaded slot 1"));
         assert!(has("Undo"));
-        // Single-device-pure keyboard footer hints.
-        assert!(has("Arrows"));
-        assert!(has("Enter"));
-        assert!(has("F12"));
+        // Inner duplicate footer hint bar must NOT be rendered inside scroll body.
+        assert!(!has("Arrows"));
+        assert!(!has("F12"));
         assert!(!has("D-Pad"), "keyboard view must not mix gamepad glyphs");
 
         // FocusZone contains enabled controls and FocusGraph traverses cleanly.
@@ -1947,17 +1871,7 @@ mod tests {
         assert!(texts
             .iter()
             .any(|(t, _)| t == "Auto-save is disabled during online matches."));
-        // Single-device-pure ClassicSixButton footer hints (vector glyphs + action labels, zero keyboard caps).
-        assert_eq!(
-            InputGlyphSet::ClassicSixButton.cap_label(UiAction::Navigate),
-            "D-Pad"
-        );
-        assert_eq!(
-            InputGlyphSet::ClassicSixButton.cap_label(UiAction::Screenshot),
-            "Capture"
-        );
-        assert!(texts.iter().any(|(t, _)| t == "Slot"));
-        assert!(texts.iter().any(|(t, _)| t == "Capture"));
+        // Inner duplicate footer hint bar is omitted; drawer pins the single footer.
         assert!(!texts.iter().any(|(t, _)| t == "F12"));
         assert!(!texts.iter().any(|(t, _)| t == "Arrows"));
         assert!(

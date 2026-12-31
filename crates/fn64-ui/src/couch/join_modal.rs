@@ -28,7 +28,8 @@ use super::theme::{
     TEXT_SECONDARY,
 };
 use super::widgets::{
-    child_at, form_primary_button, form_secondary_button, hline, paint_focus_ring, status_dot,
+    child_at, form_primary_button, form_secondary_button, form_text_input_id,
+    form_text_input_with_layouter, hline, paint_focus_ring, status_dot, FormTextInputOptions,
 };
 
 const MAX_INVITE_BYTES: usize = 512;
@@ -60,21 +61,37 @@ enum InvitePrivacy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedPreview {
-    code: String,
+pub(super) struct ParsedPreview {
+    pub(super) code: String,
     privacy: InvitePrivacy,
-    relay_host: Option<String>,
-    is_custom_relay: bool,
+    pub(super) relay_host: Option<String>,
+    pub(super) is_custom_relay: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum PreviewResult {
+pub(super) enum PreviewResult {
     Empty,
     Valid(ParsedPreview),
     TooLong,
     QueryKeyRejected,
     UnsafeRelay,
     Unrecognized,
+}
+
+pub(super) fn preview_error_message(preview: &PreviewResult) -> Option<&'static str> {
+    match preview {
+        PreviewResult::Empty | PreviewResult::Valid(_) => None,
+        PreviewResult::TooLong => Some("Invite is too long. Try the 6-char room code."),
+        PreviewResult::QueryKeyRejected => {
+            Some("Link exposes a private key in query params. Ask host for a new link.")
+        }
+        PreviewResult::UnsafeRelay => {
+            Some("Unsafe relay address. Use wss:// or localhost ws://.")
+        }
+        PreviewResult::Unrecognized => {
+            Some("Enter a 6-character room code or paste a valid fn64 invite link.")
+        }
+    }
 }
 
 // Mask even rejected or incomplete links. One bullet per character keeps egui's
@@ -131,6 +148,19 @@ pub(super) fn invite_layout(
     let job = egui::text::LayoutJob::simple_singleline(
         masked_invite(buffer.as_str()),
         egui::FontSelection::default().resolve(ui.style()),
+        Color32::PLACEHOLDER,
+    );
+    ui.painter().layout_job(job)
+}
+
+pub(super) fn invite_layout_mono(
+    ui: &Ui,
+    buffer: &dyn egui::TextBuffer,
+    _width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let job = egui::text::LayoutJob::simple_singleline(
+        masked_invite(buffer.as_str()),
+        mono_medium(12.5),
         Color32::PLACEHOLDER,
     );
     ui.painter().layout_job(job)
@@ -284,16 +314,22 @@ pub fn draw(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let input_w = (ui.available_width() - 96.0).max(180.0);
-                        let field = ui.add(
-                            egui::TextEdit::singleline(&mut state.input)
-                                .layouter(&mut invite_layout)
-                                .hint_text("Room code or invite link")
-                                .margin(egui::Margin::symmetric(12, 9))
-                                .desired_width(input_w)
-                                .char_limit(MAX_INVITE_BYTES + 16),
+                        let input_id = form_text_input_id(ui, "join-modal-invite");
+                        let dpad_focused = state.focus.is_focused_visible(input_id);
+                        let out = form_text_input_with_layouter(
+                            ui,
+                            "join-modal-invite",
+                            &mut state.input,
+                            FormTextInputOptions::default()
+                                .with_placeholder("Room code or invite link")
+                                .with_width(input_w)
+                                .with_mono(true)
+                                .with_char_limit(MAX_INVITE_BYTES + 16)
+                                .with_dpad_focused(dpad_focused),
+                            &mut invite_layout_mono,
+                            Some(&mut zone),
                         );
-                        zone.register_text_edit(field.id, true);
-                        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if out.submitted {
                             enter_pressed = true;
                         }
                         let check_enabled = !state.input.trim().is_empty();
@@ -782,7 +818,7 @@ fn draw_open_rooms_section(
 /// `fn64_net::room::Invite::parse` (512B cap, strict RFC 3986 percent-decoding,
 /// key validation, `#key=` fragment privacy, `wss://`/loopback `ws://` allowlist,
 /// and zero bare-word prose scraping).
-fn parse_preview(raw: &str, default_relay_url: &str) -> PreviewResult {
+pub(super) fn parse_preview(raw: &str, default_relay_url: &str) -> PreviewResult {
     if raw.len() > MAX_INVITE_BYTES {
         return PreviewResult::TooLong;
     }

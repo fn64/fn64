@@ -1738,6 +1738,10 @@ mod tests {
         }
     }
 
+    fn proof_dir_from_env() -> Option<std::path::PathBuf> {
+        std::env::var_os("FN64_UI_PROOF_DIR").map(std::path::PathBuf::from)
+    }
+
     /// Headless wgpu visual proof rendering real compiled `CouchUi` views
     /// (Home Library, Floating `F1` Quick Drawer, `F1` + `Tab` Coexistence,
     /// the profile editor, first run and the online room) to PNG files.
@@ -1759,7 +1763,7 @@ mod tests {
 
         let (width, height) = (1920u32, 1080u32);
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-        let out_dir = std::env::var("FN64_UI_PROOF_DIR").ok();
+        let out_dir = proof_dir_from_env();
         if let Some(dir) = &out_dir {
             std::fs::create_dir_all(dir).expect("create proof dir");
         }
@@ -4283,6 +4287,603 @@ mod tests {
                 .expect("readback esc rail proof");
             fn64_render_reference::png_dump::write_png(&out_dir.join(file_name), width, height, &rgba)
                 .expect("write esc rail proof png");
+        }
+    }
+
+    /// Headless wgpu proof PNG suite for #1411 (Screen-by-Screen Form Polish Sweep)
+    /// rendered at `1280x720` across both `Couch (1.25x)` and `TV (1.5x)`.
+    #[test]
+    #[ignore = "requires a host graphics adapter"]
+    fn render_1411_form_polish_proof_pngs() {
+        use fn64_ui::couch::profile_picker::{Accent, BuiltInAvatar, ProfileAvatar, UserProfile};
+        use fn64_ui::couch::{
+            AccessoriesState, BuildCenterUi, BuildQueueRow, BuildTrialUi, CheatRuleItem,
+            ControllerFamily, ControllerPreset, ControllerStudioState, ControlsState, CouchGame,
+            CouchHomeSnapshot, GameAudio, GameSettingsModalState, HomeSettingsUi, HomeTab,
+            InputGlyphSet, LaunchRoute, LivePadPreview, MemberGame, P1AccessoryChoice,
+            PortAccessoryStatus, PortHapticCapability, RemapListeningState, RoomInfo, RoomMember,
+            RoomPhase, SaveChipChoice, SaveStates, SaveStatesAvailability, SlotCardState,
+            StateSlot, StickCalibrationUiState, UiScaleMode, VisualsState,
+        };
+        use fn64_ui::model::N64Button;
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            crate::present::pollster_block_on(instance.request_adapter(&Default::default()))
+                .expect("host graphics adapter");
+        let (device, queue) =
+            crate::present::pollster_block_on(adapter.request_device(&Default::default()))
+                .expect("host graphics device");
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+        let out_dir = proof_dir_from_env()
+            .unwrap_or_else(|| std::env::temp_dir().join("fn64-proofs-1411"));
+        std::fs::create_dir_all(&out_dir).expect("create 1411 proof dir");
+
+        let (width, height) = (1280u32, 720u32);
+
+        let mut game_backdrop = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height {
+            let fy = y as f32 / height as f32;
+            for x in 0..width {
+                let fx = x as f32 / width as f32;
+                let idx = ((y * width + x) * 4) as usize;
+                let r = (20.0 + fy * 46.0) as u8;
+                let g = (30.0 + fx * 38.0 + fy * 24.0) as u8;
+                let b = (52.0 + (1.0 - fy) * 42.0) as u8;
+                game_backdrop[idx..idx + 4].copy_from_slice(&[r, g, b, 255]);
+            }
+        }
+
+        let make_target = |label: &str| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+
+        let find_label = |shapes: &[egui::epaint::ClippedShape], needle: &str| -> Option<egui::Pos2> {
+            fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == needle => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|c| walk(&c.shape, needle))
+        };
+
+        let click_at = |ui: &mut CouchUi, pos: egui::Pos2| {
+            ui.push_event(egui::Event::PointerMoved(pos));
+            ui.push_event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            ui.push_event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        };
+
+        let click_label_home = |ui: &mut CouchUi, snap: &CouchHomeSnapshot<'_>, needle: &str| {
+            let mut target = None;
+            for _ in 0..2 {
+                let frame = ui.run_home((width, height), 1.0, snap);
+                target = find_label(&frame.full_output.shapes, needle);
+                let prepared = ui.prepare_gpu_frame(
+                    &device,
+                    &queue,
+                    format,
+                    frame.full_output,
+                    (width, height),
+                );
+                ui.finish_gpu_frame(prepared);
+            }
+            if let Some(pos) = target {
+                click_at(ui, pos);
+            }
+        };
+
+        let click_label_game = |ui: &mut CouchUi, snap: &GameSnapshot<'_>, needle: &str| {
+            let mut target = None;
+            for _ in 0..2 {
+                let frame = ui.run_game((width, height), 1.0, snap);
+                target = find_label(&frame.full_output.shapes, needle);
+                let prepared = ui.prepare_gpu_frame(
+                    &device,
+                    &queue,
+                    format,
+                    frame.full_output,
+                    (width, height),
+                );
+                ui.finish_gpu_frame(prepared);
+            }
+            if let Some(pos) = target {
+                click_at(ui, pos);
+            }
+        };
+
+        let render_home_png = |name: &str, ui: &mut CouchUi, snap: &CouchHomeSnapshot<'_>| {
+            let (tex, view) = make_target(name);
+            for _ in 0..4 {
+                let frame = ui.run_home((width, height), 1.0, snap);
+                let prepared = ui.prepare_gpu_frame(
+                    &device,
+                    &queue,
+                    format,
+                    frame.full_output,
+                    (width, height),
+                );
+                let mut encoder = device.create_command_encoder(&Default::default());
+                ui.encode_gpu_frame(&device, &queue, &mut encoder, &view, &prepared);
+                queue.submit(std::iter::once(encoder.finish()));
+                ui.finish_gpu_frame(prepared);
+            }
+            let rgba = crate::present::read_texture_rgba8(&device, &queue, &tex, width, height)
+                .expect("readback home proof");
+            fn64_render_reference::png_dump::write_png(&out_dir.join(name), width, height, &rgba)
+                .expect("write home proof png");
+        };
+
+        let render_game_png = |name: &str, ui: &mut CouchUi, snap: &GameSnapshot<'_>| {
+            let (tex, view) = make_target(name);
+            for _ in 0..4 {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &game_backdrop,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width * 4),
+                        rows_per_image: Some(height),
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let frame = ui.run_game((width, height), 1.0, snap);
+                let prepared = ui.prepare_gpu_frame(
+                    &device,
+                    &queue,
+                    format,
+                    frame.full_output,
+                    (width, height),
+                );
+                let mut encoder = device.create_command_encoder(&Default::default());
+                ui.encode_gpu_frame(&device, &queue, &mut encoder, &view, &prepared);
+                queue.submit(std::iter::once(encoder.finish()));
+                ui.finish_gpu_frame(prepared);
+            }
+            let rgba = crate::present::read_texture_rgba8(&device, &queue, &tex, width, height)
+                .expect("readback game proof");
+            fn64_render_reference::png_dump::write_png(&out_dir.join(name), width, height, &rgba)
+                .expect("write game proof png");
+        };
+
+        let games = [
+            CouchGame {
+                id: "alpenglow",
+                title: "Alpenglow GP",
+                raw_title: Some("ALPENGLOW_GP_U"),
+                genre: Some("Racing"),
+                year: Some(1999),
+                developer: Some("Alpine Works"),
+                players: Some("1-4P"),
+                summary: Some("High-speed mountain circuit racer with 4-player split-screen."),
+                detail: Some("USA / EEPROM 16K"),
+                disambiguator: None,
+                content_hash: "alpenglow-gp-1411",
+                native: NativeStatus::Ready,
+                native_elapsed: None,
+                recent: true,
+                available: true,
+                launch_route: LaunchRoute::CachedNative,
+                favorite: true,
+                duplicate_count: 0,
+                custom_cover: None,
+                has_custom_cover: false,
+            },
+            CouchGame {
+                id: "cinder",
+                title: "Cinder Vale",
+                raw_title: None,
+                genre: Some("Adventure"),
+                year: Some(1998),
+                developer: Some("Hearth Studio"),
+                players: Some("1P"),
+                summary: None,
+                detail: Some("USA / FlashRAM"),
+                disambiguator: None,
+                content_hash: "cinder-vale-1411",
+                native: NativeStatus::Compiling,
+                native_elapsed: Some(Duration::from_secs(11)),
+                recent: true,
+                available: true,
+                launch_route: LaunchRoute::BuildingAndWait,
+                favorite: false,
+                duplicate_count: 0,
+                custom_cover: None,
+                has_custom_cover: false,
+            },
+        ];
+
+        let players = [
+            UserProfile {
+                id: "default".into(),
+                name: "River".into(),
+                avatar: ProfileAvatar::BuiltIn {
+                    icon: BuiltInAvatar::ControllerPort,
+                },
+                accent: Accent::Gold,
+                created_at_epoch_s: 1,
+            },
+            UserProfile {
+                id: "other".into(),
+                name: "Sky".into(),
+                avatar: ProfileAvatar::BuiltIn {
+                    icon: BuiltInAvatar::Fox,
+                },
+                accent: Accent::Cobalt,
+                created_at_epoch_s: 2,
+            },
+        ];
+
+        let folders = ["/Users/sample/ROMs/N64", "/Volumes/Retro/Classics"];
+        let build_rows = [
+            BuildQueueRow {
+                id: "alpenglow",
+                title: "Alpenglow GP",
+                status: NativeStatus::Ready,
+                work_label: "Cached native binary",
+                pace_label: None,
+                trial: BuildTrialUi::Passed {
+                    fields: 180,
+                    flat: false,
+                },
+                failure_reason: None,
+                time_to_input_label: "0.4s",
+                native_readiness_label: "Ready",
+                cache_bytes: 18 * 1024 * 1024,
+                can_retry: false,
+                can_stop: false,
+            },
+            BuildQueueRow {
+                id: "cinder",
+                title: "Cinder Vale",
+                status: NativeStatus::Compiling,
+                work_label: "Compiling block 42/80",
+                pace_label: Some("11s elapsed"),
+                trial: BuildTrialUi::NotTested,
+                failure_reason: None,
+                time_to_input_label: "Instant",
+                native_readiness_label: "Building",
+                cache_bytes: 6 * 1024 * 1024,
+                can_retry: false,
+                can_stop: true,
+            },
+        ];
+
+        let cheats = [
+            CheatRuleItem {
+                label: "Infinite Boost",
+                enabled: true,
+                line_count: 2,
+            },
+            CheatRuleItem {
+                label: "Unlock All Tracks",
+                enabled: false,
+                line_count: 1,
+            },
+        ];
+
+        let bindings = [
+            (N64Button::A, "A / South"),
+            (N64Button::B, "B / East"),
+            (N64Button::Z, "L2 / Trigger"),
+            (N64Button::Start, "Start"),
+            (N64Button::L, "L1"),
+            (N64Button::R, "R1"),
+            (N64Button::CUp, "RS Up"),
+            (N64Button::CDown, "RS Down"),
+            (N64Button::CLeft, "RS Left"),
+            (N64Button::CRight, "RS Right"),
+        ];
+
+        let room_members = [
+            RoomMember {
+                id: 0,
+                name: "River",
+                seat: Some(1),
+                game: MemberGame::Ready,
+                ping_ms: None,
+                me: true,
+                chat_muted: false,
+                host: true,
+                ready: true,
+                region: None,
+            },
+            RoomMember {
+                id: 1,
+                name: "Sky",
+                seat: Some(2),
+                game: MemberGame::Ready,
+                ping_ms: Some(19),
+                me: false,
+                chat_muted: false,
+                host: false,
+                ready: true,
+                region: Some("US-East"),
+            },
+        ];
+
+        for (tag, mode) in [("couch", UiScaleMode::Couch), ("tv", UiScaleMode::Tv)] {
+            // 1. Game Options Popover anchored above Launch Dock.
+            let home_snap = CouchHomeSnapshot {
+                games: &games,
+                profiles: &players,
+                active_player: Some("default"),
+                controller: Some("Wireless Controller"),
+                auto_fetch_art: true,
+                relay_url: "wss://relay.fn64.app",
+                ..CouchHomeSnapshot::default()
+            };
+            let mut ui = CouchUi::new();
+            ui.set_ui_scale_mode(mode);
+            click_label_home(&mut ui, &home_snap, "Options");
+            render_home_png(&format!("01-options-popover-{tag}.png"), &mut ui, &home_snap);
+
+            // 2. Per-Game Settings + Offline Cheats.
+            let gs_snap = CouchHomeSnapshot {
+                game_settings: Some(GameSettingsModalState {
+                    game_id: "alpenglow",
+                    title: "Alpenglow GP",
+                    raw_title: Some("ALPENGLOW_GP_U"),
+                    custom_title: Some("Alpenglow GP"),
+                    genre: Some("Racing"),
+                    custom_genre: Some("Racing"),
+                    rom_sha256: Some("abc123def456"),
+                    save_chip: SaveChipChoice::Eeprom16k,
+                    detected_save_chip: Some("EEPROM 16K"),
+                    save_file_summary: "EEPROM 16K (2 KiB) - Updated 12 min ago",
+                    in_room: false,
+                    cheats: Some(fn64_ui::couch::OfflineCheatsState {
+                        entries: &cheats,
+                        status: None,
+                        status_is_error: false,
+                        restart_required: false,
+                        cheats_path: None,
+                    }),
+                    notice: None,
+                }),
+                ..home_snap.clone()
+            };
+            let mut ui = CouchUi::new();
+            ui.set_ui_scale_mode(mode);
+            render_home_png(&format!("02-per-game-settings-{tag}.png"), &mut ui, &gs_snap);
+
+            // 3. Settings & Native Build Center.
+            let settings_snap = CouchHomeSnapshot {
+                home_settings: Some(HomeSettingsUi {
+                    volume_percent: 80,
+                    deadzone_percent: 13,
+                    rumble_enabled: true,
+                    default_roms_dir: "/Users/sample/Games",
+                    library_folders: &folders,
+                    app_version: "0.1.0-dev",
+                    engine_summary: "Native AOT + Dynamic Interpreter",
+                    ..HomeSettingsUi::default()
+                }),
+                build_center: Some(BuildCenterUi {
+                    automatic: Some(true),
+                    play_while_building: Some(true),
+                    engine_ready: true,
+                    engine_requirement: "Toolchain ready",
+                    play_state_label: "1 active build",
+                    cache_total_bytes: 24 * 1024 * 1024,
+                    cache_entry_count: 2,
+                    active_count: 1,
+                    rows: &build_rows,
+                }),
+                ..home_snap.clone()
+            };
+            let mut ui = CouchUi::new();
+            ui.set_ui_scale_mode(mode);
+            ui.select_home_tab(HomeTab::Settings);
+            render_home_png(
+                &format!("03-settings-build-center-{tag}.png"),
+                &mut ui,
+                &settings_snap,
+            );
+
+            // 4. Online Lobby + Create Online Room + Custom Relay expanded.
+            let mut ui = CouchUi::new();
+            ui.set_ui_scale_mode(mode);
+            ui.select_home_tab(HomeTab::Multiplayer);
+            click_label_home(&mut ui, &home_snap, "+  Create Room");
+            click_label_home(&mut ui, &home_snap, "Custom Relay (Advanced)");
+            render_home_png(&format!("04-create-room-{tag}.png"), &mut ui, &home_snap);
+
+            // 5. Profile Picker (distinct Icon Close vs labeled destructive Delete).
+            let mut ui = CouchUi::new();
+            ui.set_ui_scale_mode(mode);
+            click_label_home(&mut ui, &home_snap, "R");
+            render_home_png(&format!("05-profile-picker-{tag}.png"), &mut ui, &home_snap);
+
+            // 6. Esc -> Save States (Active vs Focus separation, narrow equal-height Save/Load).
+            let game_snap = GameSnapshot {
+                game_title: Some("Alpenglow GP"),
+                engine: EngineMode::LocalNativeAot,
+                native: NativeStatus::Ready,
+                fps: Some(60.0),
+                glyph_set: InputGlyphSet::StandardAbxy,
+                game_audio: Some(GameAudio {
+                    volume_percent: 72,
+                    muted: true,
+                }),
+                visuals: VisualsState {
+                    solo_screen_crop: fn64_ui::settings::SoloScreenCrop::QuadP1,
+                    ..VisualsState::default()
+                },
+                save_states: Some(SaveStates {
+                    availability: SaveStatesAvailability::Available,
+                    active: StateSlot::One,
+                    cards: [
+                        SlotCardState::Filled {
+                            thumbnail: None,
+                            relative_time: "2 min ago",
+                            absolute_time: "2026-12-31 12:00:00 UTC",
+                            play_time: Some("04m 12s"),
+                            loadable: true,
+                        },
+                        SlotCardState::Empty,
+                        SlotCardState::Empty,
+                        SlotCardState::Empty,
+                    ],
+                    ..SaveStates::default()
+                }),
+                controller_studio: Some(ControllerStudioState {
+                    selected_port: 1,
+                    pad_preview: LivePadPreview {
+                        device_name: "Wireless Controller",
+                        family: ControllerFamily::StandardAbxy,
+                        connected: true,
+                        preset: ControllerPreset::ClassicSixButton,
+                        raw_stick_x: 0.52,
+                        raw_stick_y: -0.22,
+                        n64_stick_x: 42,
+                        n64_stick_y: -18,
+                        buttons_mask: N64Button::A.bit(),
+                    },
+                    active_preset: ControllerPreset::ClassicSixButton,
+                    deadzone_percent: 13,
+                    calibration: StickCalibrationUiState::Idle,
+                    has_custom_calibration: true,
+                    remap_listening: Some(RemapListeningState {
+                        button: N64Button::Z,
+                        remaining_secs: 4,
+                    }),
+                    bindings: &bindings,
+                    rumble_enabled: true,
+                    ptt_key_label: "V",
+                    ptt_gamepad_label: "L3",
+                    ptt_listening_keyboard: false,
+                    ptt_listening_gamepad: false,
+                    glyph_set: InputGlyphSet::StandardAbxy,
+                }),
+                accessories: Some(AccessoriesState {
+                    ports: [
+                        PortAccessoryStatus {
+                            port: 1,
+                            device_name: Some("Wireless Controller"),
+                            gamepad_connected: true,
+                            guest_connected: true,
+                            host_haptics: PortHapticCapability::Supported,
+                            ..Default::default()
+                        },
+                        PortAccessoryStatus::default(),
+                        PortAccessoryStatus::default(),
+                        PortAccessoryStatus::default(),
+                    ],
+                    active_p1: P1AccessoryChoice::RumblePak,
+                    saved_p1: P1AccessoryChoice::RumblePak,
+                    ..Default::default()
+                }),
+                controls: Some(ControlsState {
+                    per_game_profile: false,
+                    can_use_per_game: true,
+                    right_stick_threshold: 0.5,
+                    right_stick_hysteresis: 0.1,
+                    ptt_key_label: "V",
+                    ptt_gamepad_label: "L3",
+                    ..Default::default()
+                }),
+                ..GameSnapshot::default()
+            };
+
+            let mut ui = CouchUi::new();
+            ui.set_ui_scale_mode(mode);
+            ui.open_saves_subview();
+            std::thread::sleep(Duration::from_millis(160));
+            render_game_png(&format!("06-save-states-{tag}.png"), &mut ui, &game_snap);
+
+            // 7. Esc -> Display with "More Display, Textures & Engine" expanded.
+            let mut ui = CouchUi::new();
+            ui.set_ui_scale_mode(mode);
+            ui.set_quick_drawer_open(true);
+            std::thread::sleep(Duration::from_millis(160));
+            click_label_game(&mut ui, &game_snap, "Display");
+            click_label_game(&mut ui, &game_snap, "More Display, Textures & Engine");
+            render_game_png(&format!("07-display-more-{tag}.png"), &mut ui, &game_snap);
+
+            // 8. Esc -> Controller Studio (remap listening without reflow + 32x32 deadzone).
+            let mut ui = CouchUi::new();
+            ui.set_ui_scale_mode(mode);
+            ui.set_quick_drawer_open(true);
+            std::thread::sleep(Duration::from_millis(160));
+            click_label_game(&mut ui, &game_snap, "Controls");
+            render_game_png(
+                &format!("08-controller-studio-{tag}.png"),
+                &mut ui,
+                &game_snap,
+            );
+
+            // 9. Esc -> Audio (muted amber polarity + shared volume slider).
+            let mut ui = CouchUi::new();
+            ui.set_ui_scale_mode(mode);
+            ui.set_quick_drawer_open(true);
+            std::thread::sleep(Duration::from_millis(160));
+            click_label_game(&mut ui, &game_snap, "Audio");
+            render_game_png(&format!("09-audio-muted-{tag}.png"), &mut ui, &game_snap);
+
+            // 10. Esc -> Online Room (QUICK_ROOM focus + Solo Screen Crop unclipped + peers).
+            let room_game_snap = GameSnapshot {
+                in_match: true,
+                room: Some(RoomInfo {
+                    code: "K7M9P2",
+                    is_host: true,
+                    game: Some("Alpenglow GP"),
+                    phase: RoomPhase::Playing,
+                    members: &room_members,
+                    ..RoomInfo::default()
+                }),
+                ..game_snap
+            };
+            let mut ui = CouchUi::new();
+            ui.set_ui_scale_mode(mode);
+            ui.set_quick_drawer_open(true);
+            std::thread::sleep(Duration::from_millis(160));
+            click_label_game(&mut ui, &room_game_snap, "Online Room");
+            render_game_png(
+                &format!("10-online-room-{tag}.png"),
+                &mut ui,
+                &room_game_snap,
+            );
         }
     }
 }

@@ -7,9 +7,7 @@
 //! display an honest reason. Every interactive control registers with
 //! [`FocusZoneId::ENHANCEMENTS`]. The drawer pins the hints below the panel.
 
-use egui::{
-    Align2, Color32, CornerRadius, Id, Pos2, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
-};
+use egui::{Color32, CornerRadius, RichText, Stroke, Ui};
 
 use super::focus::FocusZone;
 #[cfg(test)]
@@ -20,16 +18,33 @@ use super::model::{
     WidescreenMode,
 };
 use super::theme::{
-    mono_medium, ui_medium, ui_regular, ui_semibold, BUILDING, CANVAS, FOCUS_RING, HAIRLINE,
-    HAIRLINE_STRONG, RAISED, READY, SURFACE, SURFACE_ELEVATED, TEXT, TEXT_MUTED, TEXT_SECONDARY,
+    mono_medium, ui_regular, ui_semibold, BUILDING, HAIRLINE, READY, SURFACE, SURFACE_ELEVATED,
+    TEXT_MUTED, TEXT_SECONDARY,
 };
-use super::widgets::{secondary_button, status_dot};
+use super::widgets::{
+    form_disclosure, form_secondary_button, form_segmented, form_toggle_row, hline, status_dot,
+    FormSegmentedOptions, FormToggleOptions,
+};
 
 pub(super) const SAVE_CLIP: &str = "Save Last 15s Clip";
 const MATCH_LOCK_REASON: &str = "Locked during online matches";
 
-/// Render the Video Enhancements sub-view while registering every control into
-/// `zone` (`FocusZoneId::ENHANCEMENTS`) for dual-input traversal.
+/// Render only the advanced Display controls that are NOT already shown in the
+/// primary `Esc -> Display` rail (omitting Look Preset, Internal Resolution,
+/// True Widescreen, and Studio Monitor CRT to prevent duplicate controls).
+pub fn draw_advanced_with_focus(
+    ui: &mut Ui,
+    snapshot: &GameSnapshot<'_>,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let enh = effective_enhancements(snapshot);
+    draw_advanced_sections(ui, snapshot, &enh, false, zone, commands);
+}
+
+/// Render the full Video Enhancements sub-view while registering every control
+/// into `zone` (`FocusZoneId::ENHANCEMENTS`) for dual-input traversal.
+#[allow(dead_code)]
 pub fn draw_with_focus(
     ui: &mut Ui,
     snapshot: &GameSnapshot<'_>,
@@ -41,17 +56,15 @@ pub fn draw_with_focus(
     draw_summary_strip(ui, snapshot, &enh);
     ui.add_space(10.0);
 
-    // 1. Look Preset (3-up segmented; reuses CouchCommand::ApplyPreset).
-    // Gate Studio Monitor CRT on its live FeatureAvailability so an
-    // unavailable/locked CRT backend cannot emit ApplyPreset(Crt).
+    // 1. Look Preset (reuses CouchCommand::ApplyPreset).
     section_header(ui, "LOOK PRESET");
     draw_look_presets(ui, snapshot, &enh, zone, commands);
     if snapshot.can_restore || snapshot.preset_message.is_some() {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if snapshot.can_restore {
-                let restore = secondary_button(ui, "Restore Previous");
-                zone.register(restore.id);
+                let restore = form_secondary_button(ui, "Restore Previous");
+                zone.register_with_rect(restore.id, restore.rect);
                 if restore.clicked() {
                     commands.push(CouchCommand::RestorePreset);
                 }
@@ -66,18 +79,18 @@ pub fn draw_with_focus(
 
     // 2. Internal Resolution (4-up segmented; reuses CouchCommand::SetResolution).
     section_header(ui, "INTERNAL RESOLUTION");
-    if let Some(res) = fullwidth_segmented(
+    if let Some(res) = form_segmented(
         ui,
         "internal-resolution",
         snapshot.visuals.resolution,
         &[
-            (InternalResolution::Original, "1×"),
-            (InternalResolution::Double, "2× HD"),
-            (InternalResolution::Quadruple, "4× HD"),
+            (InternalResolution::Original, "1x"),
+            (InternalResolution::Double, "2x HD"),
+            (InternalResolution::Quadruple, "4x HD"),
             (InternalResolution::Auto, "Auto"),
         ],
-        true,
-        zone,
+        FormSegmentedOptions::full_width().with_height(30.0),
+        Some(zone),
     ) {
         commands.push(CouchCommand::SetResolution(res));
     }
@@ -89,7 +102,7 @@ pub fn draw_with_focus(
     // 3. True Widescreen (#1258; reuses CouchCommand::SetAspect, strictly gated).
     section_header(ui, "TRUE WIDESCREEN");
     let widescreen_avail = enh.widescreen;
-    if let Some(mode) = fullwidth_segmented(
+    if let Some(mode) = form_segmented(
         ui,
         "true-widescreen",
         enh.widescreen_mode,
@@ -98,8 +111,11 @@ pub fn draw_with_focus(
             (WidescreenMode::Wide16x9, WidescreenMode::Wide16x9.label()),
             (WidescreenMode::Ultra21x9, WidescreenMode::Ultra21x9.label()),
         ],
-        widescreen_avail.is_available(),
-        zone,
+        FormSegmentedOptions::full_width()
+            .with_height(30.0)
+            .with_enabled(widescreen_avail.is_available())
+            .with_disabled_reason(widescreen_avail.reason()),
+        Some(zone),
     ) {
         if widescreen_avail.is_available() {
             commands.push(CouchCommand::SetAspect(mode.to_aspect()));
@@ -109,29 +125,59 @@ pub fn draw_with_focus(
     draw_availability_caption(
         ui,
         widescreen_avail,
-        "Expands 3D camera field of view cleanly — HUD stays unstretched.",
+        "Expands 3D camera field of view cleanly - HUD stays unstretched.",
     );
 
     ui.add_space(12.0);
+    draw_advanced_sections(ui, snapshot, &enh, true, zone, commands);
+}
 
-    // 4. Core HD Clarity (#1268): 3 inline toggles inside one card.
-    section_header(ui, "CORE HD CLARITY");
+fn draw_advanced_sections(
+    ui: &mut Ui,
+    snapshot: &GameSnapshot<'_>,
+    enh: &EnhancementsState<'_>,
+    include_crt: bool,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) {
+    // Core HD Clarity (#1268): 3 toggles using shared form_toggle_row.
+    let hd_pct = snapshot
+        .live_stats
+        .and_then(|s| s.hd_coverage)
+        .and_then(|cov| cov.hd_share_percent());
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("CORE HD CLARITY")
+                .font(ui_semibold(11.0))
+                .color(TEXT_MUTED),
+        );
+        if let Some(pct) = hd_pct {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{pct}% HD"))
+                        .font(mono_medium(11.0))
+                        .color(READY),
+                );
+            });
+        }
+    });
+    ui.add_space(4.0);
     draw_grouped_toggle_card(ui, "core-hd-clarity", |ui| {
-        if let Some(next) = enhancement_toggle_row(
+        if let Some(next) = draw_enh_toggle(
             ui,
             "anisotropic-16x",
-            "16× Anisotropic Filtering",
+            "16x Anisotropic Filtering",
             "Keeps angled roads and floors sharp at distance.",
             None,
             enh.anisotropic_16x,
             enh.anisotropic_16x_availability,
-            false,
+            None,
             zone,
         ) {
             commands.push(CouchCommand::SetAnisotropic16x(next));
         }
         draw_card_divider(ui);
-        if let Some(next) = enhancement_toggle_row(
+        if let Some(next) = draw_enh_toggle(
             ui,
             "deband-32bit",
             "32-Bit Color Debanding",
@@ -139,13 +185,13 @@ pub fn draw_with_focus(
             None,
             enh.deband_32bit,
             enh.deband_32bit_availability,
-            false,
+            None,
             zone,
         ) {
             commands.push(CouchCommand::SetDeband32Bit(next));
         }
         draw_card_divider(ui);
-        if let Some(next) = enhancement_toggle_row(
+        if let Some(next) = draw_enh_toggle(
             ui,
             "float-precision",
             "High-Precision Geometry",
@@ -153,7 +199,7 @@ pub fn draw_with_focus(
             None,
             enh.float_precision,
             enh.float_precision_availability,
-            false,
+            None,
             zone,
         ) {
             commands.push(CouchCommand::SetFloatPrecision(next));
@@ -162,17 +208,17 @@ pub fn draw_with_focus(
 
     ui.add_space(10.0);
 
-    // 5. Remaster Lighting (#1269): Optional toggle card with amber badge.
+    // Remaster Lighting (#1269): Optional toggle card.
     draw_grouped_toggle_card(ui, "remaster-lighting-card", |ui| {
-        if let Some(next) = enhancement_toggle_row(
+        if let Some(next) = draw_enh_toggle(
             ui,
             "remaster-lighting",
             "Remaster Lighting",
             "Contact Shadows add depth. Bright areas glow softly.",
-            Some(PillBadge::amber("Optional")),
+            Some("Optional"),
             enh.remaster_lighting,
             enh.remaster_lighting_availability,
-            true,
+            Some(BUILDING),
             zone,
         ) {
             commands.push(CouchCommand::SetRemasterLighting(next));
@@ -181,10 +227,10 @@ pub fn draw_with_focus(
 
     ui.add_space(12.0);
 
-    // 6. 2D HUD & Sprites (#1270): 3-up segmented bar.
+    // 2D HUD & Sprites (#1270): shared form_segmented bar.
     section_header(ui, "2D HUD & SPRITES");
     let hud_avail = enh.hud_upscale_availability;
-    if let Some(mode) = fullwidth_segmented(
+    if let Some(mode) = form_segmented(
         ui,
         "hud-sprites",
         enh.hud_upscale,
@@ -193,8 +239,11 @@ pub fn draw_with_focus(
             (HudUpscaleMode::Sharp, HudUpscaleMode::Sharp.label()),
             (HudUpscaleMode::Smart2D, HudUpscaleMode::Smart2D.label()),
         ],
-        hud_avail.is_available(),
-        zone,
+        FormSegmentedOptions::full_width()
+            .with_height(30.0)
+            .with_enabled(hud_avail.is_available())
+            .with_disabled_reason(hud_avail.reason()),
+        Some(zone),
     ) {
         if hud_avail.is_available() {
             commands.push(CouchCommand::SetHudSpriteUpscale(mode));
@@ -209,7 +258,7 @@ pub fn draw_with_focus(
 
     ui.add_space(10.0);
 
-    // 7 & 8. Studio Monitor CRT (#1271) + 120 Hz Smooth 3D Motion (#1246).
+    // Studio Monitor CRT (full panel only) + 120 Hz Smooth 3D Motion (#1246).
     let crt_on = enh.studio_monitor_crt;
     let smooth_enabled = snapshot.smooth_motion.is_some_and(|sm| sm.enabled);
     let smooth_active = snapshot
@@ -219,30 +268,32 @@ pub fn draw_with_focus(
         .smooth_motion
         .filter(|sm| sm.enabled && !sm.active)
         .and_then(|sm| sm.inactive_reason)
-        .unwrap_or("Smooth 3D camera motion adds 17–50 ms of visual latency.");
-    let smooth_badge = smooth_active.then_some(PillBadge::ready("Active"));
+        .unwrap_or("Smooth 3D camera motion adds 17-50 ms of visual latency.");
+    let smooth_badge = smooth_active.then_some("Active");
 
     draw_grouped_toggle_card(ui, "crt-and-motion-card", |ui| {
-        if let Some(next) = enhancement_toggle_row(
-            ui,
-            "studio-monitor-crt",
-            "Studio Monitor CRT",
-            "Reference aperture grille & soft scanlines.",
-            None,
-            crt_on,
-            enh.studio_monitor_crt_availability,
-            false,
-            zone,
-        ) {
-            let filter = if next {
-                ViewFilter::StudioMonitorCrt
-            } else {
-                ViewFilter::Clean
-            };
-            commands.push(CouchCommand::SetFilter(filter));
+        if include_crt {
+            if let Some(next) = draw_enh_toggle(
+                ui,
+                "studio-monitor-crt",
+                "Studio Monitor CRT",
+                "Reference aperture grille & soft scanlines.",
+                None,
+                crt_on,
+                enh.studio_monitor_crt_availability,
+                None,
+                zone,
+            ) {
+                let filter = if next {
+                    ViewFilter::StudioMonitorCrt
+                } else {
+                    ViewFilter::Clean
+                };
+                commands.push(CouchCommand::SetFilter(filter));
+            }
+            draw_card_divider(ui);
         }
-        draw_card_divider(ui);
-        if let Some(next) = enhancement_toggle_row(
+        if let Some(next) = draw_enh_toggle(
             ui,
             "smooth-3d-motion",
             "120 Hz Smooth 3D Motion",
@@ -250,7 +301,7 @@ pub fn draw_with_focus(
             smooth_badge,
             smooth_enabled,
             enh.smooth_motion_availability,
-            false,
+            None,
             zone,
         ) {
             commands.push(CouchCommand::SetSmoothMotion(next));
@@ -261,7 +312,7 @@ pub fn draw_with_focus(
 
     draw_grouped_toggle_card(ui, "instant-replay-card", |ui| {
         let enabled = snapshot.visuals.instant_replay;
-        if let Some(next) = enhancement_toggle_row(
+        if let Some(next) = draw_enh_toggle(
             ui,
             "instant-replay",
             "Instant Replay",
@@ -269,14 +320,15 @@ pub fn draw_with_focus(
             None,
             enabled,
             FeatureAvailability::Available,
-            false,
+            None,
             zone,
         ) {
             commands.push(CouchCommand::SetInstantReplay(next));
         }
         if enabled {
-            let save = secondary_button(ui, SAVE_CLIP);
-            zone.register(save.id);
+            ui.add_space(4.0);
+            let save = form_secondary_button(ui, SAVE_CLIP);
+            zone.register_with_rect(save.id, save.rect);
             if save.clicked() {
                 commands.push(CouchCommand::SaveInstantReplay);
             }
@@ -284,10 +336,11 @@ pub fn draw_with_focus(
     });
     ui.add_space(10.0);
 
-    // 9. Collapsed Sync & Latency disclosure row.
+    // Collapsed Sync & Latency disclosure row using shared form_disclosure.
     draw_sync_and_latency_disclosure(ui, snapshot, zone, commands);
 }
 
+#[allow(dead_code)]
 pub(super) fn draw_look_presets(
     ui: &mut Ui,
     snapshot: &GameSnapshot<'_>,
@@ -296,24 +349,23 @@ pub(super) fn draw_look_presets(
     commands: &mut Vec<CouchCommand>,
 ) {
     let active_preset = inferred_visual_preset(snapshot, enh);
-    if let Some(preset) = fullwidth_segmented_gated(
+    let crt_ok = enh.studio_monitor_crt_availability.is_available();
+    if let Some(preset) = form_segmented(
         ui,
         "look-preset",
         active_preset,
         &[
-            (VisualPreset::Original, "Original", true, None),
-            (VisualPreset::CrispHd, "Crisp HD", true, None),
-            (VisualPreset::Remaster, "Remaster", true, None),
-            (
-                VisualPreset::Crt,
-                "Studio CRT",
-                enh.studio_monitor_crt_availability.is_available(),
-                enh.studio_monitor_crt_availability.reason(),
-            ),
+            (VisualPreset::Original, "Original"),
+            (VisualPreset::CrispHd, "Crisp HD"),
+            (VisualPreset::Remaster, "Remaster"),
+            (VisualPreset::Crt, "Studio CRT"),
         ],
-        zone,
+        FormSegmentedOptions::full_width().with_height(30.0),
+        Some(zone),
     ) {
-        commands.push(CouchCommand::ApplyPreset(preset));
+        if preset != VisualPreset::Crt || crt_ok {
+            commands.push(CouchCommand::ApplyPreset(preset));
+        }
     }
 }
 
@@ -446,119 +498,13 @@ fn draw_availability_caption(ui: &mut Ui, availability: FeatureAvailability<'_>,
     }
 }
 
-fn fullwidth_segmented<T: Copy + PartialEq>(
-    ui: &mut Ui,
-    id_salt: &str,
-    current: T,
-    choices: &[(T, &str)],
-    enabled: bool,
-    zone: &mut FocusZone,
-) -> Option<T> {
-    let gated: Vec<(T, &str, bool, Option<&str>)> = choices
-        .iter()
-        .map(|&(value, label)| (value, label, enabled, None))
-        .collect();
-    fullwidth_segmented_gated(ui, id_salt, current, &gated, zone)
-}
-
-fn fullwidth_segmented_gated<T: Copy + PartialEq>(
-    ui: &mut Ui,
-    id_salt: &str,
-    current: T,
-    choices: &[(T, &str, bool, Option<&str>)],
-    zone: &mut FocusZone,
-) -> Option<T> {
-    let mut picked = None;
-    let any_enabled = choices.iter().any(|(_, _, en, _)| *en);
-    let fill = if any_enabled { SURFACE_ELEVATED } else { SURFACE };
-    ui.push_id(("fn64-enh-seg", id_salt), |ui| {
-        egui::Frame::new()
-            .fill(fill)
-            .stroke(Stroke::new(1.0, HAIRLINE))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(egui::Margin::same(3))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let count = choices.len().max(1) as f32;
-                let spacing = 4.0;
-                let w = ((ui.available_width() - spacing * (count - 1.0)) / count).max(48.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = spacing;
-                    for &(value, label, opt_enabled, disabled_reason) in choices {
-                        let active = value == current;
-                        let sense = if opt_enabled {
-                            Sense::CLICK | Sense::FOCUSABLE
-                        } else {
-                            Sense::hover()
-                        };
-                        let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), sense);
-                        if !opt_enabled {
-                            if let Some(reason) = disabled_reason {
-                                resp = resp.on_hover_text(reason);
-                            }
-                        }
-                        zone.register_enabled(resp.id, opt_enabled);
-                        let seg_fill = if active {
-                            RAISED
-                        } else if opt_enabled && resp.hovered() {
-                            SURFACE
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        let seg_stroke = if opt_enabled && resp.has_focus() {
-                            Stroke::new(1.5, FOCUS_RING)
-                        } else if active {
-                            Stroke::new(1.0, HAIRLINE_STRONG)
-                        } else {
-                            Stroke::NONE
-                        };
-                        ui.painter().rect(
-                            rect,
-                            CornerRadius::same(7),
-                            seg_fill,
-                            seg_stroke,
-                            StrokeKind::Inside,
-                        );
-                        let text_color = match (opt_enabled, active) {
-                            (true, true) => TEXT,
-                            (false, false) => TEXT_MUTED,
-                            _ => TEXT_SECONDARY,
-                        };
-                        ui.painter().text(
-                            rect.center(),
-                            Align2::CENTER_CENTER,
-                            label,
-                            if active {
-                                ui_semibold(12.0)
-                            } else {
-                                ui_medium(12.0)
-                            },
-                            text_color,
-                        );
-                        let activated = opt_enabled
-                            && (resp.clicked()
-                                || (resp.has_focus()
-                                    && ui.input(|i| {
-                                        i.key_pressed(egui::Key::Space)
-                                            || i.key_pressed(egui::Key::Enter)
-                                    })));
-                        if activated && !active {
-                            picked = Some(value);
-                        }
-                    }
-                });
-            });
-    });
-    picked
-}
-
 fn draw_grouped_toggle_card(ui: &mut Ui, id_salt: &str, body: impl FnOnce(&mut Ui)) {
     ui.push_id(("fn64-enh-card", id_salt), |ui| {
         egui::Frame::new()
             .fill(SURFACE_ELEVATED)
             .stroke(Stroke::new(1.0, HAIRLINE))
             .corner_radius(CornerRadius::same(11))
-            .inner_margin(egui::Margin::symmetric(12, 6))
+            .inner_margin(egui::Margin::symmetric(8, 6))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 4.0;
@@ -569,158 +515,63 @@ fn draw_grouped_toggle_card(ui: &mut Ui, id_salt: &str, body: impl FnOnce(&mut U
 
 fn draw_card_divider(ui: &mut Ui) {
     let rect = ui.available_rect_before_wrap();
-    let y = ui.cursor().top() + 2.0;
-    ui.painter().line_segment(
-        [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
-        Stroke::new(1.0, HAIRLINE),
-    );
+    hline(ui, rect, ui.cursor().top() + 2.0);
     ui.add_space(5.0);
 }
 
-#[derive(Clone, Copy)]
-struct PillBadge<'a> {
-    label: &'a str,
-    accent: Color32,
-}
-
-impl<'a> PillBadge<'a> {
-    const fn amber(label: &'a str) -> Self {
-        Self {
-            label,
-            accent: BUILDING,
-        }
-    }
-
-    const fn ready(label: &'a str) -> Self {
-        Self {
-            label,
-            accent: READY,
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
-fn enhancement_toggle_row(
+fn draw_enh_toggle(
     ui: &mut Ui,
     id_salt: &str,
     title: &str,
     subtitle: &str,
-    badge: Option<PillBadge<'_>>,
+    status_badge: Option<&str>,
     checked: bool,
     availability: FeatureAvailability<'_>,
-    warm_accent: bool,
+    active_tint: Option<Color32>,
     zone: &mut FocusZone,
 ) -> Option<bool> {
     let enabled = availability.is_available();
-    let locked = availability.is_locked_in_match();
-    let mut toggled = None;
     // Only Unavailable forces the switch visual to OFF; LockedInMatch
     // preserves the real checked state while staying non-interactive.
     let effective_checked = match availability {
         FeatureAvailability::Available | FeatureAvailability::LockedInMatch { .. } => checked,
         FeatureAvailability::Unavailable { .. } => false,
     };
+    let effective_subtitle = match availability {
+        FeatureAvailability::Unavailable { reason } => reason,
+        FeatureAvailability::Available | FeatureAvailability::LockedInMatch { .. } => subtitle,
+    };
+    let out = form_toggle_row(
+        ui,
+        ("fn64-enh-toggle", id_salt),
+        title,
+        effective_checked,
+        FormToggleOptions::default()
+            .with_subtitle(Some(effective_subtitle))
+            .with_status_text(status_badge)
+            .with_enabled(enabled)
+            .with_disabled_reason(availability.reason())
+            .with_active_tint(active_tint)
+            .with_fill(Some(SURFACE)),
+        Some(zone),
+    );
+    if let FeatureAvailability::LockedInMatch { reason } = availability {
+        paint_pill_badge(
+            ui,
+            PillBadge {
+                label: reason,
+                accent: TEXT_SECONDARY,
+            },
+        );
+    }
+    out
+}
 
-    ui.push_id(("fn64-enh-toggle", id_salt), |ui| {
-        ui.horizontal(|ui| {
-            let switch_w = 38.0;
-            let text_w = (ui.available_width() - switch_w - 8.0).max(120.0);
-            ui.vertical(|ui| {
-                ui.set_max_width(text_w);
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(
-                        RichText::new(title)
-                            .font(ui_medium(13.0))
-                            .color(if enabled {
-                                TEXT
-                            } else if locked {
-                                TEXT_SECONDARY
-                            } else {
-                                TEXT_MUTED
-                            }),
-                    );
-                    if let Some(pill) = badge {
-                        paint_pill_badge(ui, pill);
-                    }
-                });
-                draw_availability_caption(ui, availability, subtitle);
-            });
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let sense = if enabled {
-                    Sense::CLICK | Sense::FOCUSABLE
-                } else {
-                    Sense::hover()
-                };
-                let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(36.0, 20.0), sense);
-                if let Some(reason) = availability.reason() {
-                    resp = resp.on_hover_text(reason);
-                }
-                zone.register_enabled(resp.id, enabled);
-
-                let track_fill = if locked {
-                    if effective_checked {
-                        TEXT_SECONDARY
-                    } else {
-                        SURFACE
-                    }
-                } else if !enabled {
-                    SURFACE
-                } else if effective_checked {
-                    if warm_accent {
-                        BUILDING
-                    } else {
-                        FOCUS_RING
-                    }
-                } else {
-                    RAISED
-                };
-                let track_stroke = if enabled && resp.has_focus() {
-                    Stroke::new(1.5, FOCUS_RING)
-                } else if locked || (enabled && resp.hovered()) {
-                    Stroke::new(1.0, HAIRLINE_STRONG)
-                } else {
-                    Stroke::new(1.0, HAIRLINE)
-                };
-                ui.painter().rect(
-                    rect,
-                    CornerRadius::same(10),
-                    track_fill,
-                    track_stroke,
-                    StrokeKind::Inside,
-                );
-                let knob_x = if effective_checked {
-                    rect.right() - 10.0
-                } else {
-                    rect.left() + 10.0
-                };
-                let knob_color = if effective_checked {
-                    CANVAS
-                } else if enabled {
-                    TEXT_SECONDARY
-                } else {
-                    TEXT_MUTED
-                };
-                ui.painter()
-                    .circle_filled(Pos2::new(knob_x, rect.center().y), 6.5, knob_color);
-
-                let activated = enabled
-                    && (resp.clicked()
-                        || (resp.has_focus()
-                            && ui.input(|i| {
-                                i.key_pressed(egui::Key::Space)
-                                    || i.key_pressed(egui::Key::Enter)
-                            })));
-                if activated {
-                    toggled = Some(!checked);
-                }
-            });
-        });
-    });
-
-    toggled
+#[derive(Clone, Copy)]
+struct PillBadge<'a> {
+    label: &'a str,
+    accent: Color32,
 }
 
 fn paint_pill_badge(ui: &mut Ui, pill: PillBadge<'_>) {
@@ -746,79 +597,32 @@ fn draw_sync_and_latency_disclosure(
     zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
 ) {
-    let state_id = Id::new("fn64-enh-sync-latency-open");
-    let mut open = ui.ctx().data_mut(|d| d.get_temp::<bool>(state_id).unwrap_or(false));
-
     let summary = match snapshot.latency {
         Some(lat) => format!(
-            "Sync & Latency / {} {} ms / {}",
+            "{} {} ms / {}",
             lat.preset.label(),
             lat.audio_target_ms,
             PresentModeOption::negotiated_label(lat.negotiated_present_mode)
         ),
-        None => format!(
-            "Sync & Latency / V-Sync {}",
-            if snapshot.visuals.vsync { "On" } else { "Off" }
-        ),
+        None => format!("V-Sync {}", if snapshot.visuals.vsync { "On" } else { "Off" }),
     };
 
-    egui::Frame::new()
-        .fill(SURFACE_ELEVATED)
-        .stroke(Stroke::new(1.0, HAIRLINE))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let (rect, resp) = ui.allocate_exact_size(
-                Vec2::new(ui.available_width(), 22.0),
-                Sense::CLICK | Sense::FOCUSABLE,
-            );
-            zone.register(resp.id);
-            if resp.has_focus() {
-                ui.painter().rect_stroke(
-                    rect.expand(2.0),
-                    CornerRadius::same(6),
-                    Stroke::new(1.5, FOCUS_RING),
-                    StrokeKind::Outside,
-                );
-            }
-            ui.painter().text(
-                Pos2::new(rect.left(), rect.center().y),
-                Align2::LEFT_CENTER,
-                &summary,
-                mono_medium(11.5),
-                TEXT_SECONDARY,
-            );
-            let center = Pos2::new(rect.right() - 6.0, rect.center().y);
-            let triangle = if open {
-                [(-4.0, -2.5), (4.0, -2.5), (0.0, 3.0)]
-            } else {
-                [(-2.5, -4.0), (-2.5, 4.0), (3.0, 0.0)]
+    let _ = form_disclosure(
+        ui,
+        "fn64-enh-sync-latency-open",
+        "Sync & Latency",
+        Some(&summary),
+        false,
+        Some(zone),
+        |ui, inner_zone| {
+            let mut z = inner_zone;
+            ui.spacing_mut().item_spacing.y = 6.0;
+            let vsync_avail = match snapshot.visuals.vsync_locked {
+                Some(reason) => FeatureAvailability::Unavailable { reason },
+                None => FeatureAvailability::Available,
             };
-            ui.painter().add(egui::Shape::convex_polygon(
-                triangle.map(|(x, y)| center + Vec2::new(x, y)).to_vec(),
-                TEXT_MUTED,
-                Stroke::NONE,
-            ));
-            let toggle = resp.clicked()
-                || (resp.has_focus()
-                    && ui.input(|i| {
-                        i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)
-                    }));
-            if toggle {
-                open = !open;
-                ui.ctx().data_mut(|d| d.insert_temp(state_id, open));
-            }
-
-            if open {
-                ui.add_space(8.0);
-                draw_card_divider(ui);
-
-                let vsync_avail = match snapshot.visuals.vsync_locked {
-                    Some(reason) => FeatureAvailability::Unavailable { reason },
-                    None => FeatureAvailability::Available,
-                };
-                if let Some(next) = enhancement_toggle_row(
+            if let Some(z_ref) = z.as_deref_mut() {
+                if let Some(next) = draw_enh_toggle(
                     ui,
                     "vsync-toggle",
                     "V-Sync",
@@ -826,70 +630,69 @@ fn draw_sync_and_latency_disclosure(
                     None,
                     snapshot.visuals.vsync,
                     vsync_avail,
-                    false,
-                    zone,
+                    None,
+                    z_ref,
                 ) {
                     commands.push(CouchCommand::SetVsync(next));
                 }
+            }
 
-                if let Some(latency) = snapshot.latency {
-                    ui.add_space(6.0);
+            if let Some(latency) = snapshot.latency {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("LATENCY PRESET")
+                        .font(ui_semibold(10.5))
+                        .color(TEXT_MUTED),
+                );
+                if let Some(picked) = form_segmented(
+                    ui,
+                    "latency-preset",
+                    latency.preset,
+                    &[
+                        (LatencyPresetChoice::Safe, "Safe (80 ms)"),
+                        (LatencyPresetChoice::Low, "Low (40 ms)"),
+                    ],
+                    FormSegmentedOptions::full_width().with_height(30.0),
+                    z.as_deref_mut(),
+                ) {
+                    commands.push(CouchCommand::SetLatencyPreset(picked));
+                }
+
+                if latency.supported_present_modes.len() > 1 {
+                    ui.add_space(4.0);
                     ui.label(
-                        RichText::new("LATENCY PRESET")
+                        RichText::new("PRESENT MODE")
                             .font(ui_semibold(10.5))
                             .color(TEXT_MUTED),
                     );
-                    ui.add_space(3.0);
-                    if let Some(picked) = fullwidth_segmented(
-                        ui,
-                        "latency-preset",
-                        latency.preset,
-                        &[
-                            (LatencyPresetChoice::Safe, "Safe (80 ms)"),
-                            (LatencyPresetChoice::Low, "Low (40 ms)"),
-                        ],
-                        true,
-                        zone,
-                    ) {
-                        commands.push(CouchCommand::SetLatencyPreset(picked));
+                    let mut options =
+                        Vec::with_capacity(latency.supported_present_modes.len() + 1);
+                    options.push((PresentModeOption::Auto, PresentModeOption::Auto.label()));
+                    for &mode in latency.supported_present_modes {
+                        if mode != PresentModeOption::Auto {
+                            options.push((mode, mode.label()));
+                        }
                     }
-
-                    if latency.supported_present_modes.len() > 1 {
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new("PRESENT MODE")
-                                .font(ui_semibold(10.5))
-                                .color(TEXT_MUTED),
-                        );
-                        ui.add_space(3.0);
-                        let mut options =
-                            Vec::with_capacity(latency.supported_present_modes.len() + 1);
-                        options.push((PresentModeOption::Auto, PresentModeOption::Auto.label()));
-                        for &mode in latency.supported_present_modes {
-                            if mode != PresentModeOption::Auto {
-                                options.push((mode, mode.label()));
-                            }
-                        }
-                        if let Some(picked) = fullwidth_segmented(
-                            ui,
-                            "present-mode",
-                            latency.selected_present_mode,
-                            &options,
-                            true,
-                            zone,
-                        ) {
-                            commands.push(CouchCommand::SetPresentMode(picked));
-                        }
+                    if let Some(picked) = form_segmented(
+                        ui,
+                        "present-mode",
+                        latency.selected_present_mode,
+                        &options,
+                        FormSegmentedOptions::full_width().with_height(30.0),
+                        z,
+                    ) {
+                        commands.push(CouchCommand::SetPresentMode(picked));
                     }
                 }
             }
-        });
+        },
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::Rect;
+    use egui::{Pos2, Rect, Vec2};
     use crate::couch::focus::{FocusDirection, FocusGraph};
     use crate::couch::model::{
         HdCoverageStats, InputGlyphSet, LatencyState, LiveStats, SmoothMotionState, VisualsState,
@@ -1122,7 +925,7 @@ mod tests {
         assert!(has("INTERNAL RESOLUTION"));
         assert!(has("TRUE WIDESCREEN"));
         assert!(has("CORE HD CLARITY"));
-        assert!(has("16× Anisotropic Filtering"));
+        assert!(has("16x Anisotropic Filtering"));
         assert!(has("32-Bit Color Debanding"));
         assert!(has("High-Precision Geometry"));
         for term in [
@@ -1156,8 +959,8 @@ mod tests {
             vec![CouchCommand::ApplyPreset(VisualPreset::Original)]
         );
 
-        // Clicking Internal Resolution -> 2× HD reuses CouchCommand::SetResolution.
-        let pos = texts.iter().find(|(t, _)| t == "2× HD").unwrap().1;
+        // Clicking Internal Resolution -> 2x HD reuses CouchCommand::SetResolution.
+        let pos = texts.iter().find(|(t, _)| t == "2x HD").unwrap().1;
         assert_eq!(
             click_at(&ctx, pos, &snap),
             vec![CouchCommand::SetResolution(InternalResolution::Double)]
@@ -1172,7 +975,7 @@ mod tests {
 
         for (title, expected) in [
             (
-                "16× Anisotropic Filtering",
+                "16x Anisotropic Filtering",
                 CouchCommand::SetAnisotropic16x(false),
             ),
             (
@@ -1230,9 +1033,13 @@ mod tests {
         let ctx = egui::Context::default();
         super::super::theme::apply_couch_theme(&ctx);
         for open in [false, true] {
-            ctx.data_mut(|data| data.insert_temp(Id::new("fn64-enh-sync-latency-open"), open));
             let mut output = ctx.run_ui(base_input(), |ui| {
                 ui.set_width(300.0);
+                let state_id = ui.make_persistent_id((
+                    "fn64-form-disclosure",
+                    "fn64-enh-sync-latency-open",
+                ));
+                ui.ctx().data_mut(|data| data.insert_temp(state_id, open));
                 draw_sync_and_latency_disclosure(
                     ui,
                     &GameSnapshot::default(),
@@ -1245,13 +1052,14 @@ mod tests {
                 .shapes
                 .iter()
                 .find_map(|shape| match &shape.shape {
-                    egui::Shape::Path(path) if path.closed && path.points.len() == 3 => {
+                    egui::Shape::Path(path) if !path.closed && path.points.len() == 3 => {
                         Some(&path.points)
                     }
                     _ => None,
                 })
-                .expect("painted disclosure");
-            assert_eq!(points[0].y == points[1].y, open);
+                .expect("painted disclosure chevron");
+            // ChevronDown has endpoints at equal y (horizontal top); ChevronRight has equal x (vertical left).
+            assert_eq!((points[0].y - points[2].y).abs() < 0.5, open);
         }
     }
 
@@ -1333,7 +1141,7 @@ mod tests {
 
         // Clicking every unavailable/locked toggle switch emits ZERO commands.
         for label in [
-            "16× Anisotropic Filtering",
+            "16x Anisotropic Filtering",
             "32-Bit Color Debanding",
             "High-Precision Geometry",
             "Remaster Lighting",
@@ -1393,7 +1201,7 @@ mod tests {
         fn collect_knobs(shapes: &[egui::epaint::ClippedShape]) -> Vec<Pos2> {
             fn visit(shape: &egui::Shape, out: &mut Vec<Pos2>) {
                 match shape {
-                    egui::Shape::Circle(c) if (c.radius - 6.5).abs() < 0.2 => out.push(c.center),
+                    egui::Shape::Circle(c) if (6.0..=7.5).contains(&c.radius) => out.push(c.center),
                     egui::Shape::Vec(v) => {
                         for s in v {
                             visit(s, out);

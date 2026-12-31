@@ -50,47 +50,6 @@ pub(super) fn tab(ui: &mut Ui, label: &str, selected: bool) -> bool {
     response.clicked()
 }
 
-/// One-of-N choice row styled as a clean segmented control; returns a
-/// newly picked value.
-pub(super) fn segmented<T: Copy + PartialEq>(
-    ui: &mut Ui,
-    current: T,
-    choices: &[(T, &str)],
-) -> Option<T> {
-    let mut picked = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for &(value, label) in choices {
-            let active = value == current;
-            let fill = if active {
-                Color32::from_rgb(0x28, 0x2E, 0x3E)
-            } else {
-                SURFACE_ELEVATED
-            };
-            let stroke = if active {
-                Stroke::new(1.0, HAIRLINE_STRONG)
-            } else {
-                Stroke::new(1.0, HAIRLINE)
-            };
-            let text_color = if active { TEXT } else { TEXT_MUTED };
-            let btn = egui::Button::new(
-                RichText::new(label)
-                    .font(if active { ui_semibold(12.5) } else { ui_medium(12.5) })
-                    .color(text_color),
-            )
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(7));
-            let response = ui.add(btn);
-            paint_focus_ring(ui, &response);
-            if response.clicked() && !active {
-                picked = Some(value);
-            }
-        }
-    });
-    picked
-}
-
 /// Paint a radius-aware outer focus ring directly around `rect`.
 ///
 /// The ring expands `rect` by 2.0 pt and rounds corners to
@@ -144,6 +103,7 @@ pub(crate) fn form_primary_button(ui: &mut Ui, label: &str) -> egui::Response {
         let ink = if ui.is_enabled() { CTA_FG } else { TEXT_MUTED };
         let response = ui.add(
             egui::Button::new(RichText::new(label).font(ui_semibold(13.5)).color(ink))
+                .wrap_mode(egui::TextWrapMode::Extend)
                 .min_size(Vec2::new(0.0, FORM_BUTTON_HEIGHT))
                 .corner_radius(CornerRadius::same(FORM_RADIUS_TRACK)),
         );
@@ -171,6 +131,7 @@ pub(crate) fn form_secondary_button(ui: &mut Ui, label: &str) -> egui::Response 
         let ink = if ui.is_enabled() { TEXT } else { TEXT_MUTED };
         let response = ui.add(
             egui::Button::new(RichText::new(label).font(ui_semibold(13.5)).color(ink))
+                .wrap_mode(egui::TextWrapMode::Extend)
                 .min_size(Vec2::new(0.0, FORM_BUTTON_HEIGHT))
                 .corner_radius(CornerRadius::same(FORM_RADIUS_TRACK)),
         );
@@ -198,6 +159,7 @@ pub(crate) fn destructive_button(ui: &mut Ui, label: &str) -> egui::Response {
         let ink = if ui.is_enabled() { ALERT } else { TEXT_MUTED };
         let response = ui.add(
             egui::Button::new(RichText::new(label).font(ui_semibold(13.5)).color(ink))
+                .wrap_mode(egui::TextWrapMode::Extend)
                 .min_size(Vec2::new(0.0, FORM_BUTTON_HEIGHT))
                 .corner_radius(CornerRadius::same(FORM_RADIUS_TRACK)),
         );
@@ -207,37 +169,75 @@ pub(crate) fn destructive_button(ui: &mut Ui, label: &str) -> egui::Response {
     .inner
 }
 
+/// Compact Obsidian Cinema inline action button (32 pt default height, 8 px
+/// radius, radius-matched outer focus ring). Use `destructive = true` for
+/// subtle `ALERT` hover-tinted actions (`Remove`, `Clear`, `Kick`, `Ban`).
+pub(crate) fn form_compact_button(
+    ui: &mut Ui,
+    label: &str,
+    height: f32,
+    destructive: bool,
+) -> egui::Response {
+    form_compact_button_enabled(ui, label, height, destructive, true)
+}
+
+/// Enabled-aware variant of [`form_compact_button`] that adds a single direct
+/// widget without nested `Ui` wrappers so `ui.horizontal_wrapped` line-wrapping
+/// measures and wraps every button accurately.
+pub(crate) fn form_compact_button_enabled(
+    ui: &mut Ui,
+    label: &str,
+    height: f32,
+    destructive: bool,
+    enabled: bool,
+) -> egui::Response {
+    let h = height.max(26.0);
+    let active_enabled = enabled && ui.is_enabled();
+    let (fill, stroke, ink) = if !active_enabled {
+        (SURFACE, Stroke::new(1.0, HAIRLINE), TEXT_MUTED)
+    } else if destructive {
+        (SURFACE_ELEVATED, Stroke::new(1.0, ALERT_BORDER), ALERT)
+    } else {
+        (SURFACE_ELEVATED, Stroke::new(1.0, HAIRLINE_STRONG), TEXT)
+    };
+    let response = ui.add_enabled(
+        active_enabled,
+        egui::Button::new(RichText::new(label).font(ui_medium(12.0)).color(ink))
+            .wrap_mode(egui::TextWrapMode::Extend)
+            .fill(fill)
+            .stroke(stroke)
+            .min_size(Vec2::new(0.0, h))
+            .corner_radius(CornerRadius::same(FORM_RADIUS_CONTROL)),
+    );
+    if active_enabled && response.hovered() {
+        let hover_stroke = if destructive {
+            Stroke::new(1.0, ALERT)
+        } else {
+            Stroke::new(1.0, HAIRLINE_STRONG)
+        };
+        let hover_tint = if destructive {
+            Color32::from_rgba_unmultiplied(ALERT.r(), ALERT.g(), ALERT.b(), 28)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+        };
+        ui.painter().rect(
+            response.rect,
+            CornerRadius::same(FORM_RADIUS_CONTROL),
+            hover_tint,
+            hover_stroke,
+            StrokeKind::Inside,
+        );
+    }
+    paint_focus_ring_with_radius(ui, &response, FORM_RADIUS_CONTROL);
+    response
+}
+
 pub(super) fn primary_button(ui: &mut Ui, label: &str) -> egui::Response {
-    action_button(ui, label, true)
+    form_primary_button(ui, label)
 }
 
 pub(super) fn secondary_button(ui: &mut Ui, label: &str) -> egui::Response {
-    action_button(ui, label, false)
-}
-
-fn action_button(ui: &mut Ui, label: &str, primary: bool) -> egui::Response {
-    let (fill, stroke, ink) = if primary {
-        (
-            super::profile_picker::Accent::Gold.color(),
-            Stroke::NONE,
-            CANVAS,
-        )
-    } else {
-        (SURFACE_ELEVATED, Stroke::new(1., HAIRLINE_STRONG), TEXT)
-    };
-    let response = ui.add(
-        egui::Button::new(
-            RichText::new(label)
-                .font(ui_semibold(if primary { 14.5 } else { 13.5 }))
-                .color(ink),
-        )
-        .min_size(Vec2::new(0., if primary { 40. } else { 34. }))
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(24),
-    );
-    paint_focus_ring(ui, &response);
-    response
+    form_secondary_button(ui, label)
 }
 
 /// Quiet 7 px status indicator dot.
@@ -290,14 +290,18 @@ pub(super) fn automatic_native_switch(
     automatic: Option<bool>,
     commands: &mut Vec<CouchCommand>,
 ) {
-    let Some(mut on) = automatic else {
+    let Some(on) = automatic else {
         return;
     };
-    let label = RichText::new("Build native versions automatically")
-        .font(ui_regular(12.0))
-        .color(TEXT_MUTED);
-    if ui.checkbox(&mut on, label).changed() {
-        commands.push(CouchCommand::SetAutomaticNative(on));
+    if let Some(next) = form_toggle_row(
+        ui,
+        "automatic-native-switch",
+        "Build native versions automatically",
+        on,
+        FormToggleOptions::default(),
+        None,
+    ) {
+        commands.push(CouchCommand::SetAutomaticNative(next));
     }
 }
 
@@ -1024,7 +1028,11 @@ pub(crate) fn form_toggle_row(
     }
 
     let track_fill = if !enabled {
-        SURFACE
+        if checked {
+            TEXT_SECONDARY
+        } else {
+            SURFACE
+        }
     } else if checked {
         active_tint
     } else {
@@ -1198,7 +1206,22 @@ pub(crate) fn form_text_input(
     options: FormTextInputOptions<'_>,
     zone: Option<&mut FocusZone>,
 ) -> FormTextOutput {
-    draw_form_text_input(ui, id_salt, value, options, false, zone)
+    draw_form_text_input(ui, id_salt, value, options, false, None, zone)
+}
+
+/// Variant of [`form_text_input`] with a custom `TextEdit` layouter (for secret
+/// masking in invite link fields while preserving shared Obsidian Cinema input
+/// framing, focus rings, and validation geometry).
+#[allow(dead_code)]
+pub(crate) fn form_text_input_with_layouter<'a>(
+    ui: &mut Ui,
+    id_salt: impl Hash + Debug,
+    value: &mut String,
+    options: FormTextInputOptions<'_>,
+    layouter: &'a mut dyn FnMut(&Ui, &dyn egui::TextBuffer, f32) -> Arc<egui::Galley>,
+    zone: Option<&mut FocusZone>,
+) -> FormTextOutput {
+    draw_form_text_input(ui, id_salt, value, options, false, Some(layouter), zone)
 }
 
 /// Shared Obsidian Cinema multiline text input (for GameShark hex codes and
@@ -1211,15 +1234,16 @@ pub(crate) fn form_multiline_input(
     options: FormTextInputOptions<'_>,
     zone: Option<&mut FocusZone>,
 ) -> FormTextOutput {
-    draw_form_text_input(ui, id_salt, value, options, true, zone)
+    draw_form_text_input(ui, id_salt, value, options, true, None, zone)
 }
 
-fn draw_form_text_input(
+fn draw_form_text_input<'a>(
     ui: &mut Ui,
     id_salt: impl Hash + Debug,
     value: &mut String,
     options: FormTextInputOptions<'_>,
     multiline: bool,
+    mut layouter: Option<&'a mut dyn FnMut(&Ui, &dyn egui::TextBuffer, f32) -> Arc<egui::Galley>>,
     zone: Option<&mut FocusZone>,
 ) -> FormTextOutput {
     let enabled = options.enabled && ui.is_enabled();
@@ -1236,7 +1260,7 @@ fn draw_form_text_input(
         .width
         .unwrap_or_else(|| ui.available_width())
         .max(60.0);
-    let pad_x = 10.0;
+    let pad_x = if options.mono { 12.0 } else { 10.0 };
     let pad_y = 8.0;
     let inner_w = (outer_w - pad_x * 2.0).max(24.0);
     let min_inner_h = if multiline {
@@ -1272,6 +1296,9 @@ fn draw_form_text_input(
                             .font(font.clone())
                             .text_color(if enabled { TEXT } else { TEXT_MUTED })
                             .interactive(enabled);
+                        if let Some(layout_fn) = layouter.as_deref_mut() {
+                            edit = edit.layouter(layout_fn);
+                        }
                         if !options.placeholder.is_empty() {
                             edit = edit.hint_text(
                                 RichText::new(options.placeholder)
@@ -1669,12 +1696,27 @@ pub(crate) fn form_select_row<T: Copy + PartialEq>(
     enabled: bool,
     zone: Option<&mut FocusZone>,
 ) -> Option<T> {
+    form_select_row_state(ui, id_salt, current, choices, enabled, zone).0
+}
+
+/// Variant of [`form_select_row`] that also reports whether the option popup
+/// is currently open so callers (e.g. microphone device pickers) can refresh
+/// dynamic lists on open.
+pub(crate) fn form_select_row_state<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    id_salt: impl Hash + Debug,
+    current: T,
+    choices: &[(T, &str)],
+    enabled: bool,
+    zone: Option<&mut FocusZone>,
+) -> (Option<T>, bool) {
     let enabled = enabled && ui.is_enabled();
     let selected_label = choices
         .iter()
         .find(|&&(v, _)| v == current)
         .map_or("", |&(_, label)| label);
     let mut picked = None;
+    let mut popup_open = false;
 
     ui.push_id(("fn64-form-select", id_salt), |ui| {
         let width = ui.available_width().max(80.0);
@@ -1754,6 +1796,7 @@ pub(crate) fn form_select_row<T: Copy + PartialEq>(
                 .id(popup_id)
                 .open_memory(toggle_open.then_some(egui::SetOpenCommand::Toggle))
                 .show(|ui| {
+                    popup_open = true;
                     ui.set_min_width((width - 8.0).max(120.0));
                     ui.spacing_mut().item_spacing.y = 2.0;
                     for &(value, label) in choices {
@@ -1813,7 +1856,7 @@ pub(crate) fn form_select_row<T: Copy + PartialEq>(
         }
     });
 
-    picked
+    (picked, popup_open)
 }
 
 /// Output of [`form_disclosure`].

@@ -8,7 +8,7 @@
 //! single-device-pure glyph hints.
 
 use egui::{
-    Align2, Color32, CornerRadius, Id, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui,
+    Align2, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui,
     Vec2,
 };
 
@@ -21,11 +21,16 @@ use super::model::{
     PortHapticCapability, RemapListeningState, StickCalibrationUiState,
 };
 use super::theme::{
-    mono_medium, mono_semibold, ui_medium, ui_regular, ui_semibold, BUILDING, CANVAS, FOCUS_RING,
-    HAIRLINE, HAIRLINE_STRONG, RAISED, READY, SURFACE, SURFACE_ELEVATED, TEXT, TEXT_MUTED,
-    TEXT_SECONDARY,
+    mono_medium, mono_semibold, ui_medium, ui_regular, ui_semibold, BUILDING, CANVAS, CTA_BG,
+    CTA_FG, FOCUS_RING, FORM_RADIUS_CONTROL, FORM_RADIUS_PILL, FORM_RADIUS_TRACK, HAIRLINE,
+    HAIRLINE_STRONG, RAIL_CARD_BG, RAIL_CARD_HOVER, RAISED, READY, SURFACE, SURFACE_ELEVATED,
+    TEXT, TEXT_MUTED, TEXT_SECONDARY,
 };
-use super::widgets::{card_frame, paint_focus_ring, secondary_button, status_dot};
+use super::widgets::{
+    card_frame, form_compact_button, form_disclosure, form_segmented, form_toggle_row, hline,
+    paint_focus_ring, paint_focus_ring_with_radius, status_dot, FormSegmentedOptions,
+    FormToggleOptions,
+};
 use crate::input_visualizer::{N64_OCTAGON_DIAGONAL_RATIO, N64_STICK_VISUAL_SCALE};
 use crate::model::N64Button;
 
@@ -131,15 +136,18 @@ fn draw_inner(
     let glyph_set = studio.glyph_set;
     let active_port = studio.active_port();
 
-    // 0. Port 1..4 Selector so players can inspect and rebind every port.
+    // 0. Unified Port 1..4 Selector with inline connection & rumble status dots
+    // (replaces the old redundant bottom P1-P4 status bar).
     section_heading(ui, "CONTROLLER PORT");
-    draw_fullwidth_segmented(
+    let default_acc = AccessoriesState::default();
+    let accessories = snapshot.accessories.as_ref().unwrap_or(&default_acc);
+    draw_port_selector(
         ui,
+        &accessories.ports,
         active_port,
-        &[(1u8, "Port 1"), (2u8, "Port 2"), (3u8, "Port 3"), (4u8, "Port 4")],
-        true,
+        studio.pad_preview.connected,
+        commands,
         zone,
-        |port| commands.push(CouchCommand::SelectControllerPort(port)),
     );
     ui.add_space(10.0);
 
@@ -282,6 +290,121 @@ fn preset_compact_label(preset: ControllerPreset) -> &'static str {
     }
 }
 
+fn draw_port_selector(
+    ui: &mut Ui,
+    ports: &[PortAccessoryStatus<'_>; 4],
+    selected_port: u8,
+    selected_studio_connected: bool,
+    commands: &mut Vec<CouchCommand>,
+    zone: &mut FocusZone,
+) {
+    let gap = 4.0;
+    let inset = 3.0;
+    let pill_h = 30.0;
+    egui::Frame::new()
+        .fill(RAIL_CARD_BG)
+        .stroke(Stroke::new(1.0, HAIRLINE))
+        .corner_radius(CornerRadius::same(FORM_RADIUS_TRACK))
+        .inner_margin(egui::Margin::same(inset as i8))
+        .show(ui, |ui| {
+            let inner_w = (ui.available_width() - 2.0).max(160.0);
+            ui.set_width(inner_w);
+            let cell_w = ((inner_w - gap * 3.0) * 0.25).floor().max(40.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (idx, port) in ports.iter().enumerate() {
+                    let port_num = (idx + 1) as u8;
+                    let active = port_num == selected_port;
+                    let connected = if active {
+                        port.gamepad_connected || port.guest_connected || selected_studio_connected
+                    } else {
+                        port.gamepad_connected || port.guest_connected
+                    };
+                    let (rect, resp) = ui.allocate_exact_size(
+                        Vec2::new(cell_w, pill_h),
+                        Sense::CLICK | Sense::FOCUSABLE,
+                    );
+                    if resp.gained_focus() {
+                        resp.scroll_to_me(None);
+                    }
+                    zone.register_with_rect(resp.id, rect);
+
+                    let fill = if active {
+                        CTA_BG
+                    } else if resp.hovered() {
+                        RAIL_CARD_HOVER
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(FORM_RADIUS_PILL), fill);
+                    paint_focus_ring_with_radius(ui, &resp, FORM_RADIUS_PILL);
+
+                    let label = format!("Port {port_num}");
+                    let text_color = if active {
+                        CTA_FG
+                    } else if connected {
+                        TEXT_SECONDARY
+                    } else {
+                        TEXT_MUTED
+                    };
+                    let font = if active {
+                        ui_semibold(11.5)
+                    } else {
+                        ui_medium(11.5)
+                    };
+                    let galley = ui.painter().layout_no_wrap(label, font, text_color);
+                    let dot_r = 2.8;
+                    let dot_gap = 5.0;
+                    let total_w = galley.size().x + dot_gap + dot_r * 2.0;
+                    let start_x = (rect.center().x - total_w * 0.5).max(rect.left() + 4.0);
+                    let dot_color = if port.guest_motor_active {
+                        BUILDING
+                    } else if connected {
+                        READY
+                    } else if active {
+                        Color32::from_rgb(0x6C, 0x73, 0x84)
+                    } else {
+                        TEXT_MUTED
+                    };
+                    ui.painter().circle_filled(
+                        Pos2::new(start_x + dot_r, rect.center().y),
+                        dot_r,
+                        dot_color,
+                    );
+                    ui.painter().galley(
+                        Pos2::new(
+                            start_x + dot_r * 2.0 + dot_gap,
+                            rect.center().y - galley.size().y * 0.5,
+                        ),
+                        galley,
+                        text_color,
+                    );
+
+                    let tip = match port.device_name {
+                        Some(name) => {
+                            format!("Port {port_num}: {name} ({})", port.host_haptics.label())
+                        }
+                        None if connected => format!("Port {port_num}: Connected"),
+                        None => format!(
+                            "Port {port_num}: Disconnected ({})",
+                            PortHapticCapability::NoGamepad.label()
+                        ),
+                    };
+                    let activated = resp.clicked()
+                        || (resp.has_focus()
+                            && ui.input(|i| {
+                                i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)
+                            }));
+                    let _ = resp.on_hover_text(tip);
+                    if activated && !active {
+                        commands.push(CouchCommand::SelectControllerPort(port_num));
+                    }
+                }
+            });
+        });
+}
+
 fn draw_preset_picker(
     ui: &mut Ui,
     active_preset: ControllerPreset,
@@ -289,75 +412,29 @@ fn draw_preset_picker(
     zone: &mut FocusZone,
 ) {
     let choices = [
-        ControllerPreset::ClassicSixButton,
-        ControllerPreset::ModernDualStick,
-        ControllerPreset::Keyboard,
+        (
+            ControllerPreset::ClassicSixButton,
+            preset_compact_label(ControllerPreset::ClassicSixButton),
+        ),
+        (
+            ControllerPreset::ModernDualStick,
+            preset_compact_label(ControllerPreset::ModernDualStick),
+        ),
+        (
+            ControllerPreset::Keyboard,
+            preset_compact_label(ControllerPreset::Keyboard),
+        ),
     ];
-    draw_fullwidth_segmented(
+    if let Some(picked) = form_segmented(
         ui,
+        "ctrl-layout-preset",
         active_preset,
-        &choices.map(|p| (p, preset_compact_label(p))),
-        true,
-        zone,
-        |picked| commands.push(CouchCommand::SelectControllerPreset(picked)),
-    );
-}
-
-fn draw_fullwidth_segmented<T: Copy + PartialEq>(
-    ui: &mut Ui,
-    current: T,
-    choices: &[(T, &str)],
-    enabled: bool,
-    zone: &mut FocusZone,
-    mut on_pick: impl FnMut(T),
-) {
-    egui::Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, HAIRLINE))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(3))
-        .show(ui, |ui| {
-            let inner_w = ui.available_width();
-            ui.set_width(inner_w);
-            ui.set_max_width(inner_w);
-            let gap = 4.0;
-            let count = choices.len().max(1) as f32;
-            let cell_w = ((inner_w - gap * (count - 1.0)) / count).floor().max(52.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.spacing_mut().button_padding = Vec2::new(4.0, 4.0);
-                for &(value, label) in choices {
-                    let active = value == current;
-                    let fill = if active { RAISED } else { Color32::TRANSPARENT };
-                    let stroke = if active {
-                        Stroke::new(1.0, HAIRLINE_STRONG)
-                    } else {
-                        Stroke::NONE
-                    };
-                    let text_color = if !enabled {
-                        TEXT_MUTED
-                    } else if active {
-                        TEXT
-                    } else {
-                        TEXT_SECONDARY
-                    };
-                    let btn = egui::Button::new(
-                        RichText::new(label)
-                            .font(if active { ui_semibold(11.0) } else { ui_medium(11.0) })
-                            .color(text_color),
-                    )
-                    .fill(fill)
-                    .stroke(stroke)
-                    .corner_radius(CornerRadius::same(7));
-                    let resp = ui.add_enabled(enabled, btn.min_size(Vec2::new(cell_w, 28.0)));
-                    paint_focus_ring(ui, &resp);
-                    zone.register_enabled(resp.id, enabled);
-                    if resp.clicked() && !active {
-                        on_pick(value);
-                    }
-                }
-            });
-        });
+        &choices,
+        FormSegmentedOptions::full_width().with_height(30.0),
+        Some(zone),
+    ) {
+        commands.push(CouchCommand::SelectControllerPreset(picked));
+    }
 }
 
 fn draw_stick_calibration_card(
@@ -424,15 +501,37 @@ fn draw_stick_calibration_card(
                     };
                     let cal_enabled = matches!(studio.calibration, StickCalibrationUiState::Idle);
                     let cal_resp = ui
-                        .add_enabled_ui(cal_enabled, |ui| secondary_button(ui, cal_label))
+                        .add_enabled_ui(cal_enabled, |ui| {
+                            ui.add(
+                                egui::Button::new(
+                                    RichText::new(cal_label)
+                                        .font(ui_medium(12.0))
+                                        .color(if cal_enabled { TEXT } else { TEXT_MUTED }),
+                                )
+                                .fill(SURFACE_ELEVATED)
+                                .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                                .corner_radius(CornerRadius::same(FORM_RADIUS_CONTROL))
+                                .min_size(Vec2::new(right_w, 30.0)),
+                            )
+                        })
                         .inner;
-                    zone.register_enabled(cal_resp.id, cal_enabled);
+                    paint_focus_ring_with_radius(ui, &cal_resp, FORM_RADIUS_CONTROL);
+                    zone.register_enabled_with_rect(cal_resp.id, cal_enabled, cal_resp.rect);
                     if cal_resp.clicked() {
                         commands.push(CouchCommand::BeginStickCalibration);
                     }
 
-                    let reset_resp = secondary_button(ui, "Reset");
-                    zone.register(reset_resp.id);
+                    let reset_resp = ui.add(
+                        egui::Button::new(
+                            RichText::new("Reset").font(ui_medium(12.0)).color(TEXT),
+                        )
+                        .fill(SURFACE_ELEVATED)
+                        .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                        .corner_radius(CornerRadius::same(FORM_RADIUS_CONTROL))
+                        .min_size(Vec2::new(right_w, 30.0)),
+                    );
+                    paint_focus_ring_with_radius(ui, &reset_resp, FORM_RADIUS_CONTROL);
+                    zone.register_with_rect(reset_resp.id, reset_resp.rect);
                     if reset_resp.clicked() {
                         commands.push(CouchCommand::ResetStickCalibration);
                     }
@@ -448,44 +547,51 @@ fn draw_stick_calibration_card(
             .fill(SURFACE_ELEVATED)
             .stroke(Stroke::new(1.0, HAIRLINE))
             .corner_radius(CornerRadius::same(10))
-            .inner_margin(egui::Margin::symmetric(12, 8))
+            .inner_margin(egui::Margin::symmetric(12, 7))
             .show(ui, |ui| {
                 let row_w = ui.available_width();
                 ui.set_width(row_w);
                 ui.set_max_width(row_w);
                 ui.allocate_ui_with_layout(
-                    Vec2::new(row_w, 24.0),
+                    Vec2::new(row_w, 32.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         ui.label(RichText::new("Deadzone").font(ui_medium(13.0)).color(TEXT));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
                             let plus = ui.add_enabled(
                                 can_inc,
                                 egui::Button::new(
-                                    RichText::new("+").font(mono_medium(13.0)).color(TEXT),
+                                    RichText::new("+").font(mono_medium(14.0)).color(TEXT),
                                 )
                                 .fill(RAISED)
                                 .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
-                                .corner_radius(CornerRadius::same(6))
-                                .min_size(Vec2::new(26.0, 24.0)),
+                                .corner_radius(CornerRadius::same(FORM_RADIUS_CONTROL))
+                                .min_size(Vec2::splat(32.0)),
                             );
-                            ui.label(RichText::new(&dz_label).font(mono_medium(12.5)).color(TEXT));
+                            let (val_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(40.0, 32.0), Sense::hover());
+                            ui.painter().text(
+                                val_rect.center(),
+                                Align2::CENTER_CENTER,
+                                &dz_label,
+                                mono_medium(12.5),
+                                TEXT,
+                            );
                             let minus = ui.add_enabled(
                                 can_dec,
                                 egui::Button::new(
-                                    RichText::new("-").font(mono_medium(13.0)).color(TEXT),
+                                    RichText::new("-").font(mono_medium(14.0)).color(TEXT),
                                 )
                                 .fill(RAISED)
                                 .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
-                                .corner_radius(CornerRadius::same(6))
-                                .min_size(Vec2::new(26.0, 24.0)),
+                                .corner_radius(CornerRadius::same(FORM_RADIUS_CONTROL))
+                                .min_size(Vec2::splat(32.0)),
                             );
-                            paint_focus_ring(ui, &minus);
-                            paint_focus_ring(ui, &plus);
-                            zone.register_enabled(minus.id, can_dec);
-                            zone.register_enabled(plus.id, can_inc);
+                            paint_focus_ring_with_radius(ui, &minus, FORM_RADIUS_CONTROL);
+                            paint_focus_ring_with_radius(ui, &plus, FORM_RADIUS_CONTROL);
+                            zone.register_enabled_with_rect(minus.id, can_dec, minus.rect);
+                            zone.register_enabled_with_rect(plus.id, can_inc, plus.rect);
                             if minus.clicked() {
                                 let next = dz.saturating_sub(1).max(DEADZONE_MIN_PERCENT);
                                 if next != dz {
@@ -641,22 +747,24 @@ fn draw_button_remapper(
     );
 
     ui.add_space(6.0);
-    let disclosure = egui::CollapsingHeader::new(
-        RichText::new("All 14 bindings & Mouse routing")
-            .font(ui_medium(12.0))
-            .color(TEXT_MUTED),
-    )
-    .id_salt(Id::new("fn64-ctrl-all-bindings"))
-    .default_open(false)
-    .show(ui, |ui| {
-        ui.add_space(4.0);
-        draw_remap_grid(ui, &DPAD_REMAP_BUTTONS, studio, glyph_set, commands, zone);
-        if let Some(controls) = snapshot.controls {
-            ui.add_space(8.0);
-            super::drawer::draw_controls_body(ui, controls, glyph_set, commands);
-        }
-    });
-    zone.register(disclosure.header_response.id);
+    let _ = form_disclosure(
+        ui,
+        "fn64-ctrl-all-bindings",
+        "All 14 bindings & Mouse routing",
+        None,
+        false,
+        Some(zone),
+        |ui, inner_zone| {
+            let mut z = inner_zone;
+            if let Some(z_ref) = z.as_deref_mut() {
+                draw_remap_grid(ui, &DPAD_REMAP_BUTTONS, studio, glyph_set, commands, z_ref);
+            }
+            if let Some(controls) = snapshot.controls {
+                ui.add_space(8.0);
+                super::drawer::draw_controls_body(ui, controls, glyph_set, z, commands);
+            }
+        },
+    );
 }
 
 fn draw_remap_grid(
@@ -668,41 +776,63 @@ fn draw_remap_grid(
     zone: &mut FocusZone,
 ) {
     let listening = studio.remap_listening;
-    let mut i = 0;
-    while i < buttons.len() {
-        let left = buttons[i];
-        if listening.is_some_and(|l| l.button == left) {
-            draw_listening_row(ui, listening.unwrap(), commands, zone);
-            i += 1;
-            continue;
-        }
-        if i + 1 < buttons.len() {
-            let right = buttons[i + 1];
-            if listening.is_some_and(|l| l.button == right) {
-                draw_remap_cell(ui, left, binding_for(studio, left), glyph_set, ui.available_width(), commands, zone);
-                draw_listening_row(ui, listening.unwrap(), commands, zone);
-                i += 2;
-                continue;
-            }
-            let gap = 6.0;
-            let cell_w = ((ui.available_width() - gap) * 0.5).floor().max(80.0);
+    let gap = 6.0;
+    for pair in buttons.chunks(2) {
+        let cell_w = ((ui.available_width() - gap) * 0.5).floor().max(80.0);
+        let row_listening = listening.filter(|l| pair.contains(&l.button));
+        if pair.len() == 2 {
+            let left = pair[0];
+            let right = pair[1];
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                draw_remap_cell(ui, left, binding_for(studio, left), glyph_set, cell_w, commands, zone);
-                draw_remap_cell(ui, right, binding_for(studio, right), glyph_set, cell_w, commands, zone);
+                draw_remap_cell(
+                    ui,
+                    left,
+                    binding_for(studio, left),
+                    listening.is_some_and(|l| l.button == left),
+                    glyph_set,
+                    cell_w,
+                    commands,
+                    zone,
+                );
+                draw_remap_cell(
+                    ui,
+                    right,
+                    binding_for(studio, right),
+                    listening.is_some_and(|l| l.button == right),
+                    glyph_set,
+                    cell_w,
+                    commands,
+                    zone,
+                );
             });
-            i += 2;
         } else {
-            draw_remap_cell(ui, left, binding_for(studio, left), glyph_set, ui.available_width(), commands, zone);
-            i += 1;
+            let only = pair[0];
+            draw_remap_cell(
+                ui,
+                only,
+                binding_for(studio, only),
+                listening.is_some_and(|l| l.button == only),
+                glyph_set,
+                ui.available_width(),
+                commands,
+                zone,
+            );
+        }
+        // Keep the 2-column row pairing fixed while listening; render listening
+        // prompt + Cancel cleanly underneath the row so neighbors never shift.
+        if let Some(active_listen) = row_listening {
+            draw_listening_row(ui, active_listen, commands, zone);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_remap_cell(
     ui: &mut Ui,
     button: N64Button,
     bound_label: &str,
+    is_listening: bool,
     glyph_set: InputGlyphSet,
     width: f32,
     commands: &mut Vec<CouchCommand>,
@@ -710,15 +840,17 @@ fn draw_remap_cell(
 ) {
     let size = Vec2::new(width, 32.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::CLICK | Sense::FOCUSABLE);
-    zone.register(resp.id);
+    zone.register_with_rect(resp.id, rect);
 
-    let fill = if resp.hovered() {
+    let fill = if is_listening {
+        Color32::from_rgba_unmultiplied(BUILDING.r(), BUILDING.g(), BUILDING.b(), 26)
+    } else if resp.hovered() {
         RAISED
     } else {
         SURFACE_ELEVATED
     };
-    let stroke = if resp.has_focus() {
-        Stroke::new(1.5, FOCUS_RING)
+    let stroke = if is_listening {
+        Stroke::new(1.5, BUILDING)
     } else if resp.hovered() {
         Stroke::new(1.0, HAIRLINE_STRONG)
     } else {
@@ -726,13 +858,14 @@ fn draw_remap_cell(
     };
     ui.painter()
         .rect(rect, CornerRadius::same(8), fill, stroke, StrokeKind::Inside);
+    paint_focus_ring_with_radius(ui, &resp, 8);
 
     ui.painter().text(
         Pos2::new(rect.left() + 10.0, rect.center().y),
         Align2::LEFT_CENTER,
         button.label(),
         ui_medium(12.5),
-        TEXT,
+        if is_listening { BUILDING } else { TEXT },
     );
 
     // Device-pure cap on the right: rounded pill for gamepad, keycap for keyboard.
@@ -744,10 +877,14 @@ fn draw_remap_cell(
     );
     let max_cap_w = (width - btn_galley.size().x - 26.0).max(32.0);
     let cap_pad = if glyph_set.is_gamepad() { 7.0 } else { 5.0 };
-    let bound_label = bound_label.replace("R-Stick ", "RS ");
+    let bound_label = if is_listening {
+        "...".to_owned()
+    } else {
+        bound_label.replace("R-Stick ", "RS ")
+    };
     let mut cap_galley = ui
         .painter()
-        .layout_no_wrap(bound_label.to_owned(), mono_medium(10.5), TEXT_SECONDARY);
+        .layout_no_wrap(bound_label.clone(), mono_medium(10.5), TEXT_SECONDARY);
     if cap_galley.size().x + cap_pad * 2.0 > max_cap_w {
         let compact = bound_label
             .split_once(" (")
@@ -769,11 +906,15 @@ fn draw_remap_cell(
         cap_rect,
         CornerRadius::same(cap_radius),
         RAISED,
-        Stroke::new(1.0, HAIRLINE_STRONG),
+        Stroke::new(1.0, if is_listening { BUILDING } else { HAIRLINE_STRONG }),
         StrokeKind::Inside,
     );
     let text_rect = Align2::CENTER_CENTER.align_size_within_rect(cap_galley.size(), cap_rect);
-    ui.painter().galley(text_rect.min, cap_galley, TEXT_SECONDARY);
+    ui.painter().galley(
+        text_rect.min,
+        cap_galley,
+        if is_listening { BUILDING } else { TEXT_SECONDARY },
+    );
 
     if resp.clicked() {
         commands.push(CouchCommand::BeginButtonRemap(button));
@@ -857,45 +998,105 @@ fn draw_ptt_binding_card(
             ("Keyboard Key", key_label, studio.ptt_listening_keyboard, false),
             ("Gamepad Button", pad_label, studio.ptt_listening_gamepad, true),
         ] {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(label).font(ui_medium(12.5)).color(TEXT));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if listening {
-                        let cancel = secondary_button(ui, "Cancel");
-                        zone.register(cancel.id);
-                        if cancel.clicked() {
-                            commands.push(CouchCommand::CancelButtonRemap);
-                        }
-                        ui.label(
-                            RichText::new(if is_gamepad {
-                                "Press button..."
-                            } else {
-                                "Press key..."
-                            })
-                            .font(mono_medium(11.0))
-                            .color(BUILDING),
-                        );
-                    } else {
-                        if current != "Off" {
-                            let clear = secondary_button(ui, "Clear");
-                            zone.register(clear.id);
-                            if clear.clicked() {
-                                commands.push(CouchCommand::ClearPttBinding {
-                                    gamepad: is_gamepad,
-                                });
-                            }
-                        }
-                        let rebind = secondary_button(ui, current);
-                        zone.register(rebind.id);
-                        if rebind.clicked() {
-                            commands.push(CouchCommand::BeginPttRemap {
-                                gamepad: is_gamepad,
-                            });
-                        }
-                    }
+            let row_w = ui.available_width();
+            let row_fill = if listening {
+                Color32::from_rgba_unmultiplied(BUILDING.r(), BUILDING.g(), BUILDING.b(), 24)
+            } else {
+                SURFACE_ELEVATED
+            };
+            let row_stroke = if listening {
+                Stroke::new(1.2, BUILDING)
+            } else {
+                Stroke::new(1.0, HAIRLINE)
+            };
+            egui::Frame::new()
+                .fill(row_fill)
+                .stroke(row_stroke)
+                .corner_radius(CornerRadius::same(FORM_RADIUS_CONTROL))
+                .inner_margin(egui::Margin::symmetric(10, 4))
+                .show(ui, |ui| {
+                    ui.set_width((row_w - 22.0).max(120.0));
+                    ui.allocate_ui_with_layout(
+                        Vec2::new((row_w - 22.0).max(120.0), 26.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new(label)
+                                    .font(ui_medium(12.5))
+                                    .color(if listening { BUILDING } else { TEXT }),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if listening {
+                                        let cancel =
+                                            form_compact_button(ui, "Cancel", 26.0, false);
+                                        zone.register_with_rect(cancel.id, cancel.rect);
+                                        if cancel.clicked() {
+                                            commands.push(CouchCommand::CancelButtonRemap);
+                                        }
+                                        ui.label(
+                                            RichText::new(if is_gamepad {
+                                                "Press button..."
+                                            } else {
+                                                "Press key..."
+                                            })
+                                            .font(mono_medium(11.0))
+                                            .color(BUILDING),
+                                        );
+                                    } else {
+                                        if current != "Off" {
+                                            let clear = ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("x")
+                                                            .font(mono_medium(11.0))
+                                                            .color(TEXT_MUTED),
+                                                    )
+                                                    .fill(SURFACE)
+                                                    .stroke(Stroke::new(1.0, HAIRLINE))
+                                                    .corner_radius(CornerRadius::same(5))
+                                                    .min_size(Vec2::new(22.0, 22.0)),
+                                                )
+                                                .on_hover_text("Clear binding");
+                                            paint_focus_ring_with_radius(ui, &clear, 5);
+                                            zone.register_with_rect(clear.id, clear.rect);
+                                            if clear.clicked() {
+                                                commands.push(CouchCommand::ClearPttBinding {
+                                                    gamepad: is_gamepad,
+                                                });
+                                            }
+                                        }
+                                        let cap_radius = if is_gamepad { 10 } else { 5 };
+                                        let rebind = ui.add(
+                                            egui::Button::new(
+                                                RichText::new(current)
+                                                    .font(mono_medium(11.0))
+                                                    .color(if current == "Off" {
+                                                        TEXT_MUTED
+                                                    } else {
+                                                        TEXT
+                                                    }),
+                                            )
+                                            .fill(RAISED)
+                                            .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                                            .corner_radius(CornerRadius::same(cap_radius))
+                                            .min_size(Vec2::new(34.0, 22.0)),
+                                        );
+                                        paint_focus_ring_with_radius(ui, &rebind, cap_radius);
+                                        zone.register_with_rect(rebind.id, rebind.rect);
+                                        if rebind.clicked() {
+                                            commands.push(CouchCommand::BeginPttRemap {
+                                                gamepad: is_gamepad,
+                                            });
+                                        }
+                                    }
+                                },
+                            );
+                        },
+                    );
                 });
-            });
         }
     });
 }
@@ -911,8 +1112,9 @@ fn draw_pak_and_rumble(
     let accessories = snapshot.accessories.as_ref().unwrap_or(&default_acc);
     let locked = accessories.p1_locked_reason.is_some();
 
-    draw_fullwidth_segmented(
+    if let Some(choice) = form_segmented(
         ui,
+        "ctrl-p1-pak",
         accessories.saved_p1,
         &[
             (
@@ -925,10 +1127,14 @@ fn draw_pak_and_rumble(
             ),
             (P1AccessoryChoice::None, P1AccessoryChoice::None.label()),
         ],
-        !locked,
-        zone,
-        |choice| commands.push(CouchCommand::SetP1Accessory(choice)),
-    );
+        FormSegmentedOptions::full_width()
+            .with_height(30.0)
+            .with_enabled(!locked)
+            .with_disabled_reason(accessories.p1_locked_reason),
+        Some(zone),
+    ) {
+        commands.push(CouchCommand::SetP1Accessory(choice));
+    }
 
     if let Some(reason) = accessories.p1_locked_reason {
         ui.add_space(4.0);
@@ -958,8 +1164,8 @@ fn draw_pak_and_rumble(
                         .font(ui_regular(11.5))
                         .color(BUILDING),
                     );
-                    let restart_resp = secondary_button(ui, "Restart Now");
-                    zone.register(restart_resp.id);
+                    let restart_resp = form_compact_button(ui, "Restart Now", 28.0, false);
+                    zone.register_with_rect(restart_resp.id, restart_resp.rect);
                     if restart_resp.clicked() {
                         commands.push(CouchCommand::RestartForAccessory);
                     }
@@ -967,6 +1173,8 @@ fn draw_pak_and_rumble(
             });
     }
 
+    // Deduplicated Host Haptics card: toggle row + inline Test Rumble footer
+    // without repeating the haptics status line twice.
     ui.add_space(8.0);
     let active_port = studio.active_port();
     let selected_idx = usize::from(active_port.saturating_sub(1)).min(3);
@@ -976,245 +1184,141 @@ fn draw_pak_and_rumble(
     } else {
         "Motor idle"
     };
-    let haptics_sub = format!("Port {active_port} / {} / {motor_text}", active_pad.host_haptics.label());
+    let haptics_sub = if studio.rumble_enabled {
+        format!(
+            "Port {active_port} / {} / {motor_text}",
+            active_pad.host_haptics.label()
+        )
+    } else {
+        format!("Port {active_port} / Host haptics muted")
+    };
+    let can_test = studio.rumble_enabled
+        && active_pad.host_haptics.can_test()
+        && !active_pad.test_rumble_active;
+
     egui::Frame::new()
-        .fill(SURFACE_ELEVATED)
+        .fill(RAIL_CARD_BG)
         .stroke(Stroke::new(1.0, HAIRLINE))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(12, 9))
+        .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            if let Some(next) = form_toggle_row(
+                ui,
+                "ctrl-host-haptics",
+                "Host Haptics",
+                studio.rumble_enabled,
+                FormToggleOptions::default()
+                    .with_subtitle(Some(&haptics_sub))
+                    .with_fill(Some(SURFACE)),
+                Some(zone),
+            ) {
+                commands.push(CouchCommand::SetRumbleEnabled(next));
+            }
+            let r = ui.available_rect_before_wrap();
+            hline(ui, r, ui.cursor().top());
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(
-                        RichText::new("Host Haptics")
-                            .font(ui_medium(13.0))
-                            .color(TEXT),
-                    );
-                    ui.label(
-                        RichText::new(&haptics_sub)
-                            .font(ui_regular(11.5))
-                            .color(TEXT_MUTED),
-                    );
-                });
+                let test_label = if active_pad.test_rumble_active {
+                    "Testing..."
+                } else {
+                    "Test Rumble"
+                };
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (rect, response) =
-                        ui.allocate_exact_size(Vec2::new(34.0, 18.0), Sense::CLICK | Sense::FOCUSABLE);
-                    let track_fill = if studio.rumble_enabled { READY } else { RAISED };
-                    let track_stroke = if response.has_focus() {
-                        Stroke::new(1.5, FOCUS_RING)
-                    } else if response.hovered() {
-                        Stroke::new(1.0, HAIRLINE_STRONG)
-                    } else {
-                        Stroke::new(1.0, HAIRLINE)
-                    };
-                    ui.painter().rect(
-                        rect,
-                        CornerRadius::same(9),
-                        track_fill,
-                        track_stroke,
-                        StrokeKind::Inside,
-                    );
-                    let knob_x = if studio.rumble_enabled {
-                        rect.right() - 9.0
-                    } else {
-                        rect.left() + 9.0
-                    };
-                    let knob_color = if studio.rumble_enabled {
-                        CANVAS
-                    } else {
-                        TEXT_SECONDARY
-                    };
-                    ui.painter()
-                        .circle_filled(Pos2::new(knob_x, rect.center().y), 6.0, knob_color);
-                    zone.register(response.id);
-                    if response.clicked() {
-                        commands.push(CouchCommand::SetRumbleEnabled(!studio.rumble_enabled));
+                    let test_resp = ui
+                        .add_enabled_ui(can_test, |ui| {
+                            form_compact_button(ui, test_label, 30.0, false)
+                        })
+                        .inner;
+                    zone.register_enabled_with_rect(test_resp.id, can_test, test_resp.rect);
+                    if test_resp.clicked() {
+                        commands.push(CouchCommand::TestPortRumble { port: active_port });
                     }
                 });
             });
         });
 
-    ui.add_space(6.0);
-    let can_test = studio.rumble_enabled
-        && active_pad.host_haptics.can_test()
-        && !active_pad.test_rumble_active;
-    ui.horizontal(|ui| {
-        let status_color = if studio.rumble_enabled && active_pad.host_haptics.can_test() {
-            READY
-        } else {
-            TEXT_MUTED
-        };
-        status_dot(ui, status_color);
-        ui.label(
-            RichText::new(if studio.rumble_enabled {
-                active_pad.host_haptics.label()
-            } else {
-                "Host haptics muted"
-            })
-            .font(ui_regular(11.5))
-            .color(TEXT_MUTED),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let test_label = if active_pad.test_rumble_active {
-                "Testing..."
-            } else {
-                "Test Rumble"
-            };
-            let test_resp = ui
-                .add_enabled_ui(can_test, |ui| secondary_button(ui, test_label))
-                .inner;
-            zone.register_enabled(test_resp.id, can_test);
-            if test_resp.clicked() {
-                commands.push(CouchCommand::TestPortRumble { port: active_port });
-            }
-        });
-    });
-
-    ui.add_space(8.0);
-    draw_port_status_bar(
-        ui,
-        &accessories.ports,
-        active_port,
-        studio.pad_preview.connected,
-        commands,
-        zone,
-    );
-
     if snapshot.accessories.is_some() {
-        ui.add_space(6.0);
-        let backups_disclosure = egui::CollapsingHeader::new(
-            RichText::new("Controller Pak Backups")
-                .font(ui_medium(12.0))
-                .color(TEXT_MUTED),
-        )
-        .id_salt(Id::new("fn64-ctrl-pak-backups"))
-        .default_open(false)
-        .show(ui, |ui| {
-            let refresh_resp = ui.add_enabled(
-                !accessories.pak_restore_busy,
-                egui::Button::new("Refresh").small(),
-            );
-            zone.register_enabled(refresh_resp.id, !accessories.pak_restore_busy);
-            if refresh_resp.clicked() {
-                commands.push(CouchCommand::RefreshPakBackups);
-            }
-            if accessories.pak_backups.is_empty() {
-                ui.label(
-                    RichText::new("No Controller Pak recovery copies found for this game yet.")
-                        .font(ui_regular(11.5))
-                        .color(TEXT_MUTED),
-                );
-            } else {
-                for item in accessories.pak_backups {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("{} ({} KiB)", item.label, item.size_kib))
-                                .font(ui_regular(12.0))
-                                .color(TEXT_SECONDARY),
-                        );
-                        let restore_enabled = !accessories.pak_restore_busy && !locked;
-                        let restore_resp = ui.add_enabled(
-                            restore_enabled,
-                            egui::Button::new("Restore").small(),
-                        );
-                        zone.register_enabled(restore_resp.id, restore_enabled);
-                        if restore_resp.clicked() {
-                            commands.push(CouchCommand::RestorePakBackup {
-                                file_name: item.file_name.to_owned(),
-                            });
-                        }
-                    });
+        ui.add_space(8.0);
+        let _ = form_disclosure(
+            ui,
+            "fn64-ctrl-pak-backups",
+            "Controller Pak Backups",
+            None,
+            false,
+            Some(zone),
+            |ui, inner_zone| {
+                let mut z = inner_zone;
+                ui.spacing_mut().item_spacing.y = 6.0;
+                let refresh_resp = ui
+                    .add_enabled_ui(!accessories.pak_restore_busy, |ui| {
+                        form_compact_button(ui, "Refresh", 28.0, false)
+                    })
+                    .inner;
+                if let Some(zr) = z.as_deref_mut() {
+                    zr.register_enabled_with_rect(
+                        refresh_resp.id,
+                        !accessories.pak_restore_busy,
+                        refresh_resp.rect,
+                    );
                 }
-            }
-            if let Some(status) = accessories.pak_status {
-                ui.label(
-                    RichText::new(status)
-                        .font(ui_regular(11.5))
-                        .color(TEXT_MUTED),
-                );
-            }
-        });
-        zone.register(backups_disclosure.header_response.id);
+                if refresh_resp.clicked() {
+                    commands.push(CouchCommand::RefreshPakBackups);
+                }
+                if accessories.pak_backups.is_empty() {
+                    ui.label(
+                        RichText::new("No Controller Pak recovery copies found for this game yet.")
+                            .font(ui_regular(11.5))
+                            .color(TEXT_MUTED),
+                    );
+                } else {
+                    for item in accessories.pak_backups {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{} ({} KiB)", item.label, item.size_kib))
+                                        .font(ui_regular(12.0))
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let restore_enabled = !accessories.pak_restore_busy && !locked;
+                                    let restore_resp = ui
+                                        .add_enabled_ui(restore_enabled, |ui| {
+                                            form_compact_button(ui, "Restore", 28.0, false)
+                                        })
+                                        .inner;
+                                    if let Some(zr) = z.as_deref_mut() {
+                                        zr.register_enabled_with_rect(
+                                            restore_resp.id,
+                                            restore_enabled,
+                                            restore_resp.rect,
+                                        );
+                                    }
+                                    if restore_resp.clicked() {
+                                        commands.push(CouchCommand::RestorePakBackup {
+                                            file_name: item.file_name.to_owned(),
+                                        });
+                                    }
+                                },
+                            );
+                        });
+                    }
+                }
+                if let Some(status) = accessories.pak_status {
+                    ui.label(
+                        RichText::new(status)
+                            .font(ui_regular(11.5))
+                            .color(TEXT_MUTED),
+                    );
+                }
+            },
+        );
     }
-}
-
-fn draw_port_status_bar(
-    ui: &mut Ui,
-    ports: &[PortAccessoryStatus<'_>; 4],
-    selected_port: u8,
-    selected_studio_connected: bool,
-    commands: &mut Vec<CouchCommand>,
-    zone: &mut FocusZone,
-) {
-    let gap = 6.0;
-    let pill_w = ((ui.available_width() - gap * 3.0) * 0.25).max(52.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        for (idx, port) in ports.iter().enumerate() {
-            let port_num = (idx + 1) as u8;
-            let is_selected = port_num == selected_port;
-            let connected = if is_selected {
-                port.gamepad_connected || port.guest_connected || selected_studio_connected
-            } else {
-                port.gamepad_connected || port.guest_connected
-            };
-            let (rect, resp) =
-                ui.allocate_exact_size(Vec2::new(pill_w, 26.0), Sense::CLICK | Sense::FOCUSABLE);
-            zone.register(resp.id);
-            let fill = if is_selected {
-                RAISED
-            } else if connected {
-                SURFACE_ELEVATED
-            } else {
-                SURFACE
-            };
-            let stroke = if resp.has_focus() || is_selected {
-                Stroke::new(1.5, FOCUS_RING)
-            } else if connected {
-                Stroke::new(1.0, HAIRLINE_STRONG)
-            } else {
-                Stroke::new(1.0, HAIRLINE)
-            };
-            ui.painter()
-                .rect(rect, CornerRadius::same(7), fill, stroke, StrokeKind::Inside);
-
-            ui.painter().text(
-                Pos2::new(rect.left() + 9.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                format!("P{port_num}"),
-                mono_medium(11.0),
-                if is_selected || connected { TEXT } else { TEXT_MUTED },
-            );
-            let dot_color = if port.guest_motor_active {
-                BUILDING
-            } else if connected {
-                READY
-            } else {
-                TEXT_MUTED
-            };
-            ui.painter().circle_filled(
-                Pos2::new(rect.right() - 10.0, rect.center().y),
-                3.5,
-                dot_color,
-            );
-
-            let tip = match port.device_name {
-                Some(name) => format!("P{port_num}: {name} ({})", port.host_haptics.label()),
-                None if connected => format!("P{port_num}: Connected"),
-                None => format!(
-                    "P{port_num}: Disconnected ({})",
-                    PortHapticCapability::NoGamepad.label()
-                ),
-            };
-            let clicked = resp.clicked();
-            resp.on_hover_text(tip);
-            if clicked && !is_selected {
-                commands.push(CouchCommand::SelectControllerPort(port_num));
-            }
-        }
-    });
 }
 
 #[cfg(test)]
@@ -1713,5 +1817,111 @@ mod tests {
         assert!(!pad_texts.iter().any(|t| t == "Esc"));
         assert!(!pad_texts.iter().any(|t| t == "Arrows"));
         assert!(!pad_texts.iter().any(|t| t == "Enter"));
+    }
+
+    #[test]
+    fn remap_grid_preserves_pairing_while_listening_and_deadzone_stepper_is_32pt() {
+        fn unclipped_text_rect(
+            shapes: &[egui::epaint::ClippedShape],
+            needle: &str,
+        ) -> Option<Rect> {
+            fn walk(shape: &egui::epaint::Shape, needle: &str) -> Option<Rect> {
+                match shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == needle => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|c| walk(&c.shape, needle))
+        }
+
+        let ctx = egui::Context::default();
+        apply_couch_theme(&ctx);
+        let bindings = sample_bindings();
+        let idle_snap = sample_snapshot(&bindings, &[], None, InputGlyphSet::ClassicSixButton);
+        let (idle_shapes, _) = layout_pass(&ctx, &idle_snap);
+
+        // Deadzone +/- buttons must be at least 32x32 and 12% value label unclipped.
+        let minus_rect = unclipped_text_rect(&idle_shapes, "-").expect("deadzone -");
+        let plus_rect = unclipped_text_rect(&idle_shapes, "+").expect("deadzone +");
+        let pct_rect = unclipped_text_rect(&idle_shapes, "12%").expect("deadzone 12%");
+        let stepper_btn_rect = |center: Pos2| {
+            idle_shapes.iter().find_map(|c| match &c.shape {
+                egui::epaint::Shape::Rect(r)
+                    if r.rect.contains(center) && r.rect.width() <= 40.0 && r.rect.height() >= 30.0 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+        };
+        let minus_box = stepper_btn_rect(minus_rect.center()).expect("deadzone - button box");
+        let plus_box = stepper_btn_rect(plus_rect.center()).expect("deadzone + button box");
+        assert!(
+            minus_box.width() >= 31.5 && minus_box.height() >= 31.5,
+            "deadzone - button must be 32x32, got {minus_box:?}"
+        );
+        assert!(
+            plus_box.width() >= 31.5 && plus_box.height() >= 31.5,
+            "deadzone + button must be 32x32, got {plus_box:?}"
+        );
+        assert!(
+            pct_rect.left() >= minus_box.right() && pct_rect.right() <= plus_box.left(),
+            "deadzone value ({pct_rect:?}) must sit cleanly between - ({minus_box:?}) and + ({plus_box:?})"
+        );
+
+        let idle_z = unclipped_text_rect(&idle_shapes, "Z").expect("idle Z");
+        let idle_start = unclipped_text_rect(&idle_shapes, "Start").expect("idle Start");
+        let idle_l = unclipped_text_rect(&idle_shapes, "L").expect("idle L");
+        let idle_r = unclipped_text_rect(&idle_shapes, "R").expect("idle R");
+        assert!(
+            (idle_z.center().y - idle_start.center().y).abs() < 2.0,
+            "idle Z and Start must share a row"
+        );
+        assert!(
+            (idle_l.center().y - idle_r.center().y).abs() < 2.0,
+            "idle L and R must share a row"
+        );
+
+        // Entering listening state on Z must keep Z/Start paired on the same row and L/R paired
+        // identically without reflowing columns, placing the listening prompt + Cancel cleanly below Z/Start.
+        let listening_snap = sample_snapshot(
+            &bindings,
+            &[],
+            Some(RemapListeningState {
+                button: N64Button::Z,
+                remaining_secs: 4,
+            }),
+            InputGlyphSet::ClassicSixButton,
+        );
+        let (listening_shapes, _) = layout_pass(&ctx, &listening_snap);
+        let list_z = unclipped_text_rect(&listening_shapes, "Z").expect("listening Z");
+        let list_start = unclipped_text_rect(&listening_shapes, "Start").expect("listening Start");
+        let list_l = unclipped_text_rect(&listening_shapes, "L").expect("listening L");
+        let list_r = unclipped_text_rect(&listening_shapes, "R").expect("listening R");
+        let cancel_rect =
+            unclipped_text_rect(&listening_shapes, "Cancel").expect("listening Cancel");
+
+        assert!(
+            (list_z.center().y - list_start.center().y).abs() < 2.0,
+            "listening on Z must keep Z ({list_z:?}) and Start ({list_start:?}) on the same row"
+        );
+        assert!(
+            (list_z.left() - idle_z.left()).abs() < 2.0
+                && (list_start.left() - idle_start.left()).abs() < 2.0
+                && (list_l.left() - idle_l.left()).abs() < 2.0
+                && (list_r.left() - idle_r.left()).abs() < 2.0,
+            "listening must not reflow remap grid columns"
+        );
+        assert!(
+            (list_l.center().y - list_r.center().y).abs() < 2.0,
+            "L ({list_l:?}) and R ({list_r:?}) must stay paired on the same row"
+        );
+        assert!(
+            cancel_rect.top() > list_z.bottom() && cancel_rect.bottom() < list_l.top(),
+            "listening prompt + Cancel ({cancel_rect:?}) must appear cleanly between Z/Start ({list_z:?}) and L/R ({list_l:?})"
+        );
     }
 }

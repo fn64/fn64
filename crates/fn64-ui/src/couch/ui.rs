@@ -799,12 +799,19 @@ impl CouchUi {
             return true;
         }
 
-        if self.quick_drawer_open
-            && matches!(event, GamepadNavEvent::Left | GamepadNavEvent::Right)
+        let focused_volume_slider = (self.quick_drawer_open
             && self
                 .drawer
                 .volume_slider
-                .is_some_and(|id| self.context().memory(|m| m.has_focus(id)))
+                .is_some_and(|id| self.context().memory(|m| m.has_focus(id))))
+            || (self.view == View::Home
+                && self.home.tab == HomeTab::Settings
+                && self
+                    .home
+                    .volume_slider
+                    .is_some_and(|id| self.context().memory(|m| m.has_focus(id))));
+        if focused_volume_slider
+            && matches!(event, GamepadNavEvent::Left | GamepadNavEvent::Right)
         {
             let key = if event == GamepadNavEvent::Right {
                 egui::Key::ArrowRight
@@ -1170,10 +1177,12 @@ impl CouchUi {
                 }
             }
             GamepadNavEvent::Back => {
-                if self.view == View::Home && self.home.options_open {
+                if self.wants_keyboard_input() {
+                    self.release_focus();
+                } else if self.view == View::Home && self.home.options_open {
                     self.home.options_open = false;
                     self.release_focus();
-                } else if self.wants_keyboard_input() || focused {
+                } else if focused {
                     self.release_focus();
                 } else if self.view == View::Game && self.quick_drawer_open {
                     self.set_quick_drawer_open(false);

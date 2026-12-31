@@ -19,6 +19,7 @@ pub(crate) enum Icon {
     Volume,
     VolumeMuted,
     Check,
+    Close,
 }
 
 /// Paint `icon` centered inside `rect` using `color`.
@@ -176,6 +177,10 @@ pub(crate) fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color
                 vec![at(0.20, 0.54), at(0.42, 0.76), at(0.82, 0.26)],
                 stroke,
             ));
+        }
+        Icon::Close => {
+            painter.line_segment([at(0.24, 0.24), at(0.76, 0.76)], stroke);
+            painter.line_segment([at(0.76, 0.24), at(0.24, 0.76)], stroke);
         }
     }
 }
