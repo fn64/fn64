@@ -254,6 +254,38 @@ struct RegionScan {
 /// One linear decode pass. Mapping-independent by construction: everything
 /// collected is either an absolute instruction field, a region-relative
 /// offset, or a delta-invariant statistic.
+/// True if `word` is an inert no-op instruction (writes only `$zero` with no
+/// trap or side effect, e.g. `nop` / `sll $zero, $zero, 1` padding `0x00000040`).
+fn is_inert_nop(word: u32) -> bool {
+    if word == 0 {
+        return true;
+    }
+    matches!(
+        decode(word),
+        Instruction::Nop
+            | Instruction::Sll { rd: 0, .. }
+            | Instruction::Srl { rd: 0, .. }
+            | Instruction::Sra { rd: 0, .. }
+            | Instruction::Dsll { rd: 0, .. }
+            | Instruction::Dsrl { rd: 0, .. }
+            | Instruction::Dsra { rd: 0, .. }
+            | Instruction::Dsll32 { rd: 0, .. }
+            | Instruction::Dsrl32 { rd: 0, .. }
+            | Instruction::Dsra32 { rd: 0, .. }
+            | Instruction::Addu { rd: 0, .. }
+            | Instruction::Subu { rd: 0, .. }
+            | Instruction::Or { rd: 0, .. }
+            | Instruction::And { rd: 0, .. }
+            | Instruction::Xor { rd: 0, .. }
+            | Instruction::Nor { rd: 0, .. }
+            | Instruction::Addiu { rt: 0, .. }
+            | Instruction::Ori { rt: 0, .. }
+            | Instruction::Andi { rt: 0, .. }
+            | Instruction::Xori { rt: 0, .. }
+            | Instruction::Lui { rt: 0, .. }
+    )
+}
+
 fn scan_region(region_bytes: &[u8]) -> RegionScan {
     let len = region_bytes.len() as u64;
     let mut scan = RegionScan {
@@ -273,6 +305,25 @@ fn scan_region(region_bytes: &[u8]) -> RegionScan {
         .map(|chunk| u32::from_be_bytes(chunk.try_into().expect("four-byte chunk")))
         .collect();
 
+    // Pre-mark intra-region relative branch targets as control-flow entry
+    // boundaries so delayed-prologue anchoring never walks backward across an
+    // incoming branch target.
+    let mut branch_targets = vec![false; words.len()];
+    for (index, &word) in words.iter().enumerate() {
+        let off = (index as u32) * 4;
+        match classify_control(word) {
+            ControlOp::UnconditionalBranch { target }
+            | ControlOp::Branch { target, .. }
+            | ControlOp::BranchLikely { target, .. } => {
+                let target_off = off.wrapping_add(4).wrapping_add(target.wrapping_shl(2));
+                if (target_off as u64) < len && target_off.is_multiple_of(4) {
+                    branch_targets[(target_off / 4) as usize] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
     let mut hilo_set: BTreeSet<u32> = BTreeSet::new();
     let mut regs: [Option<HiLoState>; 32] = [None; 32];
     let mut clear_after_this_word = false;
@@ -291,6 +342,10 @@ fn scan_region(region_bytes: &[u8]) -> RegionScan {
         clear_after_this_word = false;
         let this_is_return_delay = after_return_delay;
         after_return_delay = false;
+        if branch_targets[index] {
+            awaiting_post_return_entry = false;
+            recent_entry_idx = None;
+        }
         // `jr $ra` -- a function return. Counted before the control match so it
         // is tallied regardless of how that match classifies an indirect jump.
         if word == 0x03e0_0008 {
@@ -372,7 +427,7 @@ fn scan_region(region_bytes: &[u8]) -> RegionScan {
             ControlOp::Plain => {
                 if !this_is_delay_slot {
                     if awaiting_post_return_entry {
-                        if word == 0 {
+                        if is_inert_nop(word) {
                             post_return_nops = post_return_nops.saturating_add(1);
                             if post_return_nops > 3 {
                                 awaiting_post_return_entry = false;
@@ -388,13 +443,15 @@ fn scan_region(region_bytes: &[u8]) -> RegionScan {
                     }
                 }
                 if is_classic_prologue(word) {
-                    let vote_off = match recent_entry_idx {
-                        Some(entry_idx) if !this_is_delay_slot && index > entry_idx => {
-                            (entry_idx as u32) * 4
+                    // Always retain the classic `addiu $sp` offset so an
+                    // ambiguous earlier candidate competes rather than silently
+                    // shifting the inferred delta.
+                    scan.prologue_offsets.push(off);
+                    if let Some(entry_idx) = recent_entry_idx {
+                        if !this_is_delay_slot && index > entry_idx {
+                            scan.prologue_offsets.push((entry_idx as u32) * 4);
                         }
-                        _ => off,
-                    };
-                    scan.prologue_offsets.push(vote_off);
+                    }
                     recent_entry_idx = None;
                 }
                 match decode(word) {
@@ -908,12 +965,12 @@ mod tests {
         let lw_t0 = 0x8d08_0000u32; // lw $t0, 0($t0)
         let mut words = vec![NOP; 0x140 / 4];
 
-        // Function 0 at +0x00 calls functions 1 (+0x40), 2 (+0x70), 3 (+0xb8)
-        // at non-periodic offsets so no shifted delta can accidentally align all 3.
+        // Function 0 at +0x00 calls functions 1 (+0x40), 2 (+0x74), 3 (+0xc0)
+        // at non-colliding offsets so no shifted delta accumulates >= 2 votes.
         words[0x00 / 4] = PROLOGUE;
         words[0x04 / 4] = jal(va + 0x40);
-        words[0x0c / 4] = jal(va + 0x70);
-        words[0x14 / 4] = jal(va + 0xb8);
+        words[0x0c / 4] = jal(va + 0x74);
+        words[0x14 / 4] = jal(va + 0xc0);
         words[0x1c / 4] = LUI_8010;
         words[0x20 / 4] = LUI_8010;
         words[0x24 / 4] = LUI_8010;
@@ -928,23 +985,23 @@ mod tests {
         words[0x4c / 4] = jr_ra;
         words[0x50 / 4] = NOP;
 
-        // Function 2 (+0x70): 1 Plain instruction before `addiu $sp, $sp, -0x20`.
-        words[0x64 / 4] = jr_ra;
-        words[0x68 / 4] = NOP;
-        words[0x70 / 4] = LUI_8010;
-        words[0x74 / 4] = PROLOGUE;
-        words[0x78 / 4] = jr_ra;
-        words[0x7c / 4] = NOP;
+        // Function 2 (+0x74): 1 Plain instruction before `addiu $sp, $sp, -0x20`.
+        words[0x68 / 4] = jr_ra;
+        words[0x6c / 4] = NOP;
+        words[0x74 / 4] = LUI_8010;
+        words[0x78 / 4] = PROLOGUE;
+        words[0x7c / 4] = jr_ra;
+        words[0x80 / 4] = NOP;
 
-        // Function 3 (+0xb8): 3 Plain instructions before `addiu $sp, $sp, -0x20`.
-        words[0xac / 4] = jr_ra;
-        words[0xb0 / 4] = NOP;
-        words[0xb8 / 4] = LUI_8010;
-        words[0xbc / 4] = lw_t0;
+        // Function 3 (+0xc0): 3 Plain instructions before `addiu $sp, $sp, -0x20`.
+        words[0xb4 / 4] = jr_ra;
+        words[0xb8 / 4] = NOP;
         words[0xc0 / 4] = LUI_8010;
-        words[0xc4 / 4] = PROLOGUE;
-        words[0xc8 / 4] = jr_ra;
-        words[0xcc / 4] = NOP;
+        words[0xc4 / 4] = lw_t0;
+        words[0xc8 / 4] = LUI_8010;
+        words[0xcc / 4] = PROLOGUE;
+        words[0xd0 / 4] = jr_ra;
+        words[0xd4 / 4] = NOP;
 
         let bytes = assemble(&words);
         let result = infer_region_delta(&bytes, 0x1000, &[], &DeltaVoteConfig::default());
@@ -954,6 +1011,107 @@ mod tests {
                 delta: 0x800f_f000,
                 va_start: va,
             }
+        );
+    }
+
+    #[test]
+    fn inert_nop_padding_and_branch_targets_never_shift_prologue_delta() {
+        // Inert non-zero NOP (`0x0000_0040` = `sll $zero, $zero, 1`) and
+        // incoming branch targets before real prologues at 0x40/0x70/0xb8 must
+        // NEVER shift the inferred delta by +4 bytes.
+        let va = 0x8010_0000u32;
+        let jr_ra = 0x03e0_0008u32;
+        let inert_nop = 0x0000_0040u32; // sll $zero, $zero, 1
+        let beq_to = |from_off: u32, to_off: u32| -> u32 {
+            let disp = ((to_off as i32 - (from_off as i32 + 4)) >> 2) as i16 as u16;
+            (0x04u32 << 26) | u32::from(disp)
+        };
+
+        // Case 1: `0x0000_0040` padding + incoming branch to real prologues.
+        let mut words = vec![NOP; 0x140 / 4];
+        words[0x00 / 4] = PROLOGUE;
+        words[0x04 / 4] = jal(va + 0x40);
+        words[0x0c / 4] = jal(va + 0x70);
+        words[0x14 / 4] = jal(va + 0xb8);
+        words[0x1c / 4] = LUI_8010;
+        words[0x20 / 4] = LUI_8010;
+        words[0x24 / 4] = LUI_8010;
+        words[0x28 / 4] = LUI_8010;
+        words[0x2c / 4] = beq_to(0x2c, 0x40);
+        words[0x34 / 4] = jr_ra;
+        words[0x38 / 4] = NOP;
+        words[0x3c / 4] = inert_nop;
+        words[0x40 / 4] = PROLOGUE;
+        words[0x44 / 4] = jr_ra;
+        words[0x48 / 4] = NOP;
+        words[0x60 / 4] = beq_to(0x60, 0x70);
+        words[0x64 / 4] = jr_ra;
+        words[0x68 / 4] = NOP;
+        words[0x6c / 4] = inert_nop;
+        words[0x70 / 4] = PROLOGUE;
+        words[0x74 / 4] = jr_ra;
+        words[0x78 / 4] = NOP;
+        words[0xa8 / 4] = beq_to(0xa8, 0xb8);
+        words[0xac / 4] = jr_ra;
+        words[0xb0 / 4] = NOP;
+        words[0xb4 / 4] = inert_nop;
+        words[0xb8 / 4] = PROLOGUE;
+        words[0xbc / 4] = jr_ra;
+        words[0xc0 / 4] = NOP;
+
+        let bytes = assemble(&words);
+        let result = infer_region_delta(&bytes, 0x1000, &[], &DeltaVoteConfig::default());
+        assert_eq!(
+            result.outcome,
+            DeltaVoteOutcome::Admitted {
+                delta: 0x800f_f000,
+                va_start: va,
+            }
+        );
+
+        // Case 2: Even when a non-NOP Plain instruction sits immediately before
+        // every real prologue with no incoming branch, retaining the classic
+        // prologue offset prevents a wrong +4-shifted admission (fails closed
+        // as NearTie instead of admitting va + 4).
+        let mut ambiguous = vec![NOP; 0x140 / 4];
+        ambiguous[0x00 / 4] = PROLOGUE;
+        ambiguous[0x04 / 4] = jal(va + 0x40);
+        ambiguous[0x0c / 4] = jal(va + 0x70);
+        ambiguous[0x14 / 4] = jal(va + 0xb8);
+        ambiguous[0x1c / 4] = LUI_8010;
+        ambiguous[0x20 / 4] = LUI_8010;
+        ambiguous[0x24 / 4] = LUI_8010;
+        ambiguous[0x28 / 4] = LUI_8010;
+        ambiguous[0x34 / 4] = jr_ra;
+        ambiguous[0x38 / 4] = NOP;
+        ambiguous[0x3c / 4] = LUI_8010;
+        ambiguous[0x40 / 4] = PROLOGUE;
+        ambiguous[0x44 / 4] = jr_ra;
+        ambiguous[0x64 / 4] = jr_ra;
+        ambiguous[0x68 / 4] = NOP;
+        ambiguous[0x6c / 4] = LUI_8010;
+        ambiguous[0x70 / 4] = PROLOGUE;
+        ambiguous[0x74 / 4] = jr_ra;
+        ambiguous[0xac / 4] = jr_ra;
+        ambiguous[0xb0 / 4] = NOP;
+        ambiguous[0xb4 / 4] = LUI_8010;
+        ambiguous[0xb8 / 4] = PROLOGUE;
+        ambiguous[0xbc / 4] = jr_ra;
+        let amb_result = infer_region_delta(
+            &assemble(&ambiguous),
+            0x1000,
+            &[],
+            &DeltaVoteConfig::default(),
+        );
+        assert!(
+            matches!(
+                amb_result.outcome,
+                DeltaVoteOutcome::Open {
+                    reason: OpenReason::NearTie { .. }
+                }
+            ),
+            "ambiguous uniform prefix before classic prologues must fail closed, got {:?}",
+            amb_result.outcome
         );
     }
 }

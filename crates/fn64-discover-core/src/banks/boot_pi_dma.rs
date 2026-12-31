@@ -1361,123 +1361,161 @@ fn try_admit_boot_shared_slot_overlays(
         return None;
     }
 
-    let mut outgoing_targets = BTreeSet::new();
-    collect_authoritative_outgoing_targets(
-        &scan.cfg,
-        scan.boot_va_start,
-        scan.boot_va_end,
-        &mut outgoing_targets,
-    );
+    // Bounded fixed-point corroboration with poisoning & restart: if a later
+    // round introduces a new unique target into an already-accepted candidate
+    // that fails clean CFG decode, poison that candidate and restart from
+    // `boot` so no downstream candidate inherits authority from it.
+    let mut poisoned_indices = BTreeSet::new();
+    let corroborated_map = 'restart: {
+        for _restart in 0..=eligible.len() {
+            let mut outgoing_targets = BTreeSet::new();
+            collect_authoritative_outgoing_targets(
+                &scan.cfg,
+                scan.boot_va_start,
+                scan.boot_va_end,
+                &mut outgoing_targets,
+            );
+            let mut corroborated_map: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
+            let mut needs_restart = false;
+            let mut converged = false;
 
-    let mut corroborated_map: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
-    let mut converged = false;
-    for _round in 0..MAX_CORROBORATION_ROUNDS {
-        let mut changed = false;
-        for (idx, candidate) in eligible.iter().enumerate() {
-            if !corroborated_map.contains_key(&idx)
-                && corroborated_map.len() >= MAX_BOOT_PI_DMA_BANKS
-            {
-                continue;
-            }
-            let Some(bank_bytes) = rom
-                .bytes
-                .get(candidate.key.rom_start as usize..candidate.key.rom_end as usize)
-            else {
-                continue;
-            };
-            let in_range: Vec<u32> = outgoing_targets
-                .range(candidate.key.va_start..candidate.key.va_end)
-                .copied()
-                .collect();
-            if in_range.is_empty() {
-                continue;
-            }
-            let mut unique_targets = Vec::new();
-            let mut shared_targets = Vec::new();
-            for target in in_range {
-                let covered_by_other = eligible.iter().enumerate().any(|(other_idx, other)| {
-                    other_idx != idx
-                        && other.key.va_start <= target
-                        && target < other.key.va_end
-                });
-                if covered_by_other {
-                    shared_targets.push(target);
-                } else {
-                    unique_targets.push(target);
-                }
-            }
-            let mut accepted_seeds = BTreeSet::new();
-            let mut new_outgoing = BTreeSet::new();
-            if !unique_targets.is_empty() {
-                let closure = build_cfg_value_set_closed(
-                    &format!("boot_pidma_shared_probe_{idx}"),
-                    bank_bytes,
-                    candidate.key.va_start,
-                    &unique_targets,
-                );
-                if !cfg_blocks_decode_cleanly(&closure.cfg, bank_bytes, candidate.key.va_start)
-                    || !unique_targets.iter().any(|&t| {
-                        entry_block_has_nonzero_word(
+            for _round in 0..MAX_CORROBORATION_ROUNDS {
+                let mut changed = false;
+                for (idx, candidate) in eligible.iter().enumerate() {
+                    if poisoned_indices.contains(&idx) {
+                        continue;
+                    }
+                    if !corroborated_map.contains_key(&idx)
+                        && corroborated_map.len() >= MAX_BOOT_PI_DMA_BANKS
+                    {
+                        continue;
+                    }
+                    let Some(bank_bytes) = rom
+                        .bytes
+                        .get(candidate.key.rom_start as usize..candidate.key.rom_end as usize)
+                    else {
+                        poisoned_indices.insert(idx);
+                        if corroborated_map.contains_key(&idx) {
+                            needs_restart = true;
+                            break;
+                        }
+                        continue;
+                    };
+                    let in_range: Vec<u32> = outgoing_targets
+                        .range(candidate.key.va_start..candidate.key.va_end)
+                        .copied()
+                        .collect();
+                    if in_range.is_empty() {
+                        continue;
+                    }
+                    let mut unique_targets = Vec::new();
+                    let mut shared_targets = Vec::new();
+                    for target in in_range {
+                        let covered_by_other =
+                            eligible.iter().enumerate().any(|(other_idx, other)| {
+                                other_idx != idx
+                                    && other.key.va_start <= target
+                                    && target < other.key.va_end
+                            });
+                        if covered_by_other {
+                            shared_targets.push(target);
+                        } else {
+                            unique_targets.push(target);
+                        }
+                    }
+                    let mut accepted_seeds = BTreeSet::new();
+                    let mut new_outgoing = BTreeSet::new();
+                    if !unique_targets.is_empty() {
+                        let closure = build_cfg_value_set_closed(
+                            &format!("boot_pidma_shared_probe_{idx}"),
+                            bank_bytes,
+                            candidate.key.va_start,
+                            &unique_targets,
+                        );
+                        if !cfg_blocks_decode_cleanly(
                             &closure.cfg,
                             bank_bytes,
                             candidate.key.va_start,
-                            t,
-                        )
-                    })
-                {
-                    continue;
+                        ) || !unique_targets.iter().any(|&t| {
+                            entry_block_has_nonzero_word(
+                                &closure.cfg,
+                                bank_bytes,
+                                candidate.key.va_start,
+                                t,
+                            )
+                        }) {
+                            poisoned_indices.insert(idx);
+                            if corroborated_map.contains_key(&idx) {
+                                needs_restart = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        collect_authoritative_outgoing_targets(
+                            &closure.cfg,
+                            candidate.key.va_start,
+                            candidate.key.va_end,
+                            &mut new_outgoing,
+                        );
+                        accepted_seeds.extend(unique_targets);
+                    }
+                    for target in shared_targets {
+                        let closure = build_cfg_value_set_closed(
+                            &format!("boot_pidma_shared_single_probe_{idx}"),
+                            bank_bytes,
+                            candidate.key.va_start,
+                            &[target],
+                        );
+                        if cfg_blocks_decode_cleanly(&closure.cfg, bank_bytes, candidate.key.va_start)
+                            && entry_block_has_nonzero_word(
+                                &closure.cfg,
+                                bank_bytes,
+                                candidate.key.va_start,
+                                target,
+                            )
+                        {
+                            collect_authoritative_outgoing_targets(
+                                &closure.cfg,
+                                candidate.key.va_start,
+                                candidate.key.va_end,
+                                &mut new_outgoing,
+                            );
+                            accepted_seeds.insert(target);
+                        }
+                    }
+                    if accepted_seeds.is_empty() {
+                        continue;
+                    }
+                    if corroborated_map.get(&idx) != Some(&accepted_seeds) {
+                        corroborated_map.insert(idx, accepted_seeds);
+                        changed = true;
+                    }
+                    for target in new_outgoing {
+                        if outgoing_targets.insert(target) {
+                            changed = true;
+                        }
+                    }
                 }
-                collect_authoritative_outgoing_targets(
-                    &closure.cfg,
-                    candidate.key.va_start,
-                    candidate.key.va_end,
-                    &mut new_outgoing,
-                );
-                accepted_seeds.extend(unique_targets);
-            }
-            for target in shared_targets {
-                let closure = build_cfg_value_set_closed(
-                    &format!("boot_pidma_shared_single_probe_{idx}"),
-                    bank_bytes,
-                    candidate.key.va_start,
-                    &[target],
-                );
-                if cfg_blocks_decode_cleanly(&closure.cfg, bank_bytes, candidate.key.va_start)
-                    && entry_block_has_nonzero_word(
-                        &closure.cfg,
-                        bank_bytes,
-                        candidate.key.va_start,
-                        target,
-                    )
-                {
-                    collect_authoritative_outgoing_targets(
-                        &closure.cfg,
-                        candidate.key.va_start,
-                        candidate.key.va_end,
-                        &mut new_outgoing,
-                    );
-                    accepted_seeds.insert(target);
+                if needs_restart {
+                    break;
+                }
+                if !changed {
+                    converged = true;
+                    break;
                 }
             }
-            if accepted_seeds.is_empty() {
+            if needs_restart {
                 continue;
             }
-            if corroborated_map.get(&idx) != Some(&accepted_seeds) {
-                corroborated_map.insert(idx, accepted_seeds);
-                changed = true;
-            }
-            for target in new_outgoing {
-                if outgoing_targets.insert(target) {
-                    changed = true;
-                }
-            }
+            break 'restart if converged {
+                corroborated_map
+            } else {
+                BTreeMap::new()
+            };
         }
-        if !changed {
-            converged = true;
-            break;
-        }
-    }
-    if !converged || corroborated_map.is_empty() {
+        BTreeMap::new()
+    };
+    if corroborated_map.is_empty() {
         return None;
     }
 

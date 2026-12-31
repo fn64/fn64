@@ -158,7 +158,7 @@ const ROM_RECOMPILE_RESIDENT_TAIL_IDENTITY_DOMAIN_V1: &[u8] =
 type TextExtents = BTreeMap<String, std::ops::Range<u32>>;
 
 struct PhysicalBank {
-    decoded: Option<std::sync::Arc<fn64_discover::elf_boot::Lz4RomBlock>>,
+    decoded: Option<std::sync::Arc<[u8]>>,
     bank: String,
     rom_start: u32,
     rom_end: u32,
@@ -170,7 +170,7 @@ impl PhysicalBank {
     /// Only direct copies have an affine cartridge offset for every PC.
     fn bytes<'a>(&'a self, rom: &'a fn64_discover::NormalizedRom) -> Option<&'a [u8]> {
         let bytes = match &self.decoded {
-            Some(block) => block.bytes(),
+            Some(bytes) => bytes.as_ref(),
             None => rom
                 .bytes
                 .get(self.rom_start as usize..self.rom_end as usize)?,
@@ -775,7 +775,10 @@ fn prepare_rom_recompile(
             .executable_segments()
             .map(|(bank, load)| PhysicalBank {
                 bank,
-                decoded: load.decoded.clone(),
+                decoded: load
+                    .decoded
+                    .as_ref()
+                    .map(|block| std::sync::Arc::<[u8]>::from(block.bytes())),
                 rom_start: load.rom_start,
                 rom_end: load.rom_end,
                 va_start: load.va_start,
@@ -1048,7 +1051,7 @@ fn prepare_rom_recompile(
         requires_catalog_capture && !admitted_capture_banks.is_empty();
     let compose_start = std::time::Instant::now();
     let mut overlay_evaluated = Vec::new();
-    let (composed, overlay_text, overlay_recovery_secs, overlay_recovery_reused) =
+    let (composed, mut overlay_text, overlay_recovery_secs, overlay_recovery_reused) =
         if let (Some(recovery), true) = (overlay_recovery.as_deref(), has_overlay_banks) {
             let (composed, text, secs, reused, admitted_bss) =
                 compose_catalog_bound_overlay_snapshots(
@@ -1143,6 +1146,32 @@ fn prepare_rom_recompile(
     let pack_and_materialize_secs = pack_start.elapsed().as_secs_f64();
 
     let composed_bank_count = inputs.len();
+    // Register admitted evaluated overlays (e.g. cold boot stage-2, RNC1,
+    // self-materialized `.bss`) in `physical` and `overlay_text` so native
+    // overlay planning (`--overlays native`) resolves their bytes and `.text`
+    // bounds identically to ROM-backed overlays.
+    for stage in evaluated.iter().chain(overlay_evaluated.iter()) {
+        let stage_input = stage.input();
+        let stage_len = u32::try_from(stage_input.bytes.len())
+            .map_err(|_| format!("evaluated bank {} exceeds u32 length", stage.bank()))?;
+        let va_end = stage
+            .start()
+            .checked_add(stage_len)
+            .ok_or_else(|| format!("evaluated bank {} VA span overflow", stage.bank()))?;
+        if !physical.iter().any(|existing| existing.bank == stage.bank()) {
+            physical.push(PhysicalBank {
+                decoded: Some(std::sync::Arc::<[u8]>::from(stage_input.bytes)),
+                bank: stage.bank().to_owned(),
+                rom_start: 0,
+                rom_end: 0,
+                va_start: stage.start(),
+                va_end,
+            });
+        }
+        overlay_text
+            .entry(stage.bank().to_owned())
+            .or_insert(stage.start()..stage.text_end());
+    }
     Ok(PreparedRomRecompile {
         resident,
         physical,
@@ -6872,5 +6901,137 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn boot_stage2_evaluated_bank_plans_native_overlay_end_to_end() {
+        use fn64_discover::facts::{
+            function_entry_subject, BankAddr, CandidateDetector, Fact, FactDb,
+            FunctionEntryEvidence, ProofState, RomAddressSpace,
+        };
+
+        const BOOT_START: u32 = 0x8030_0000;
+        const STAGE2_START: u32 = 0x8000_0400;
+        const STAGE2_ROM: u32 = 0x0010_2000;
+        const NOP: u32 = 0x0000_0000;
+        const JR_RA: u32 = 0x03e0_0008;
+
+        let i_type = |op: u32, rs: u32, rt: u32, imm: i16| -> u32 {
+            (op << 26) | (rs << 21) | (rt << 16) | (imm as u16 as u32)
+        };
+        let r_type = |rs: u32, rt: u32, rd: u32, funct: u32| -> u32 {
+            (rs << 21) | (rt << 16) | (rd << 11) | funct
+        };
+        let emit_const = |out: &mut Vec<u32>, reg: u32, val: u32| {
+            out.push(i_type(0x0f, 0, reg, (val >> 16) as i16));
+            out.push(i_type(0x0d, reg, reg, (val & 0xffff) as i16));
+        };
+
+        // Boot stub copies 0x400 bytes of stage-2 from ROM 0x10_2000 to
+        // 0x8000_0400 via raw PI_WR_LEN DMA and transfers via `jalr $t9`.
+        let mut boot = Vec::new();
+        emit_const(&mut boot, 8, 0xa460_0000);
+        emit_const(&mut boot, 9, 0x0000_0400);
+        boot.push(i_type(0x2b, 8, 9, 0x00));
+        emit_const(&mut boot, 9, 0x1000_0000 + STAGE2_ROM);
+        boot.push(i_type(0x2b, 8, 9, 0x04));
+        boot.push(i_type(0x0d, 0, 9, 0x03ff)); // 0x400 bytes
+        boot.push(i_type(0x2b, 8, 9, 0x0c)); // PI_WR_LEN
+        emit_const(&mut boot, 25, STAGE2_START);
+        boot.push(r_type(25, 0, 31, 0x09)); // jalr $ra, $t9
+        boot.push(NOP);
+        boot.push(JR_RA);
+        boot.push(NOP);
+
+        // Stage-2: enough valid functions/transfers to pass native overlay code-page planning.
+        let mut stage2 = vec![NOP; 0x100];
+        for func in 0..8usize {
+            let base = func * 16;
+            stage2[base] = i_type(0x09, 2, 0, (func as i16) + 1);
+            stage2[base + 1] = JR_RA;
+            stage2[base + 2] = NOP;
+        }
+        // Entry at STAGE2_START calls func 1 then returns.
+        stage2[0] = (0x03u32 << 26) | (((STAGE2_START + 0x40) >> 2) & 0x03ff_ffff);
+        stage2[1] = NOP;
+        stage2[2] = JR_RA;
+        stage2[3] = NOP;
+
+        let mut raw = vec![0u8; 0x0010_4000];
+        raw[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        raw[8..12].copy_from_slice(&BOOT_START.to_be_bytes());
+        for (idx, &w) in boot.iter().enumerate() {
+            let off = 0x1000 + idx * 4;
+            raw[off..off + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        for (idx, &w) in stage2.iter().enumerate() {
+            let off = STAGE2_ROM as usize + idx * 4;
+            raw[off..off + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let rom = fn64_discover::normalize(&raw).unwrap();
+
+        let mut facts = FactDb::new();
+        let mapping = facts.insert(Fact::RomMapping {
+            bank: BOOT_BANK.to_owned(),
+            rom_space: RomAddressSpace::Physical,
+            rom_start: 0x1000,
+            rom_end: 0x0010_1000,
+            va_start: BOOT_START,
+            va_end: BOOT_START + 0x0010_0000,
+        });
+        facts
+            .conclude(
+                format!("bank:{BOOT_BANK}"),
+                ProofState::Proven,
+                vec![mapping],
+                "synthetic_boot",
+            )
+            .unwrap();
+        let entry = BankAddr::new(BOOT_BANK, BOOT_START);
+        let claim = facts.insert(Fact::FunctionEntryClaim {
+            target: entry.clone(),
+            detector: CandidateDetector::HardwareEntrypoint,
+            evidence: FunctionEntryEvidence::RomHeaderEntrypoint,
+            proposed_state: ProofState::Proven,
+        });
+        facts
+            .conclude(
+                function_entry_subject(&entry),
+                ProofState::Proven,
+                vec![mapping, claim],
+                "synthetic_boot_entry",
+            )
+            .unwrap();
+
+        let prepared = prepare_rom_recompile(
+            &rom,
+            fn64_discover::DiscoveryOutcome::BootBankOnly { facts },
+            None,
+        )
+        .expect("cold stage-2 prepare must succeed");
+        assert_eq!(prepared.blocking_unsupported, 0);
+        assert_eq!(prepared.materialized.len(), 2);
+
+        let resident = prepared
+            .materialized
+            .iter()
+            .find(|bank| bank.bank == prepared.resident)
+            .expect("resident bank");
+        let plan = overlay_banks::plan(&overlay_banks::OverlayPlanInput {
+            rom: &rom,
+            physical: &prepared.physical,
+            resident,
+            materialized: &prepared.materialized,
+            text: &prepared.overlay_text,
+        })
+        .expect("native overlay planning must accept evaluated stage-2 banks");
+        assert!(
+            !plan.images.is_empty(),
+            "native overlay plan must emit at least one stage-2 image"
+        );
+        assert!(plan
+            .images
+            .iter()
+            .all(|image| image.bank.bank.starts_with("evaluated_boot_stage2_")));
     }
 }

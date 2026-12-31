@@ -10,15 +10,21 @@
 //! ROM bytes with zero external capture receipts and zero runtime shortcuts:
 //! - Runs only when `boot`'s own authority CFG already contains an outgoing
 //!   transfer targeting a 4-byte-aligned KSEG0 address outside `boot`.
-//! - Executes two completely isolated runs from `boot`'s proven entry point
-//!   with contrasting uninitialized RDRAM and GPR fills (`0x00` vs `0x5a`),
-//!   allowing only immutable `boot` bytes, hardware-fixed IPL3 boot globals,
-//!   read-only cartridge ROM reads (direct uncached words and synchronous
-//!   PI-DMA `ToRdram`), and write-only RCP initialization registers (failing
-//!   closed on timers, VI scanline polling, interrupts, or unknown MMIO reads).
+//! - Tracks byte-level initialized RDRAM (`IplBootGlobals::cold`, the IPL3
+//!   `boot` image, optional CIC-6105 RSP writeback, and initialized CPU/PI
+//!   writes) plus per-register initializedness taint (failing closed whenever
+//!   uninitialized memory or registers reach addresses, branch/jump targets,
+//!   MMIO stores, or any materialized output byte), backed by two contrasting
+//!   runs with bitwise-complement uninitialized fills (`0x55` vs `0xaa`).
+//! - Emulates synchronous read-only cartridge `PI_WR_LEN` transfers using
+//!   `fn64_runtime::PiBlocks` transfer geometry and `PI_DRAM_ADDR`/`PI_CART_ADDR`
+//!   latch progression under strict cumulative DMA byte and transfer caps,
+//!   failing closed on `PI_RD_LEN`, cartridge stores, VI polling, or unmodeled
+//!   MMIO reads.
 //! - Both runs must reach the exact same `transfer_pc` and `target_va` inside
-//!   a newly written contiguous RDRAM span with byte-for-byte identical bytes
-//!   and without modifying any executed `boot` instruction word.
+//!   a newly written, fully initialized contiguous RDRAM span with
+//!   byte-for-byte identical bytes and without fetching any modified `boot`
+//!   instruction word.
 //! - Admits the proven image as a live-SHA-256-verified, write-watched
 //!   [`EvaluatedOverlayV1`] via
 //!   [`MaterializationEvaluatorV1::BootStage2SelfMaterializeV1`].
@@ -42,11 +48,13 @@ use crate::{
     NormalizedRom,
 };
 use fn64_cpu_runtime::{
-    decode, set_write_observer, AlignedDirectWordAddress, BankId, BlockExit, CartridgeReadOutcome,
-    CartridgeStoreOutcome, CartridgeWordPort, DynamicMappedUnitCatalogV1, ExecutionKey, GuestPc,
-    GuestWriteEvent, InstructionBudget, MemoryPort, MmioOutcome, MmioPort, Rdram,
-    RecompContext, WriteObserver, WriterChannel, RDRAM_LEN,
+    decode, set_read_observer, set_write_observer, AlignedDirectWordAddress, BankId, BlockExit,
+    CartridgeReadOutcome, CartridgeStoreOutcome, CartridgeWordPort, DynamicMappedUnitCatalogV1,
+    ExecutionKey, GuestPc, GuestReadEvent, GuestWriteEvent, Instruction, InstructionBudget,
+    MemoryPort, MmioOutcome, MmioPort, Rdram, ReadObserver, RecompContext, WriteObserver,
+    WriterChannel, RDRAM_LEN,
 };
+use fn64_runtime::pi_blocks::PiBlocks;
 use fn64_runtime::{Ipl3Build, IplBootGlobals, TvType};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
@@ -56,8 +64,20 @@ const RDRAM_KSEG0_START: u32 = 0x8000_0000;
 const RDRAM_KSEG0_END: u32 = 0x8080_0000;
 const MAX_STAGE2_BOOT_INSNS: u64 = 80_000_000;
 const MAX_STAGE2_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STAGE2_DMA_TRANSFERS: u32 = 4_096;
+const MAX_STAGE2_DMA_BYTES: u64 = 16 * 1024 * 1024;
+const PI_ROM_WINDOW: std::ops::Range<u32> = 0x1000_0000..0x1fc0_0000;
 const BOOT_INITIAL_COP0_STATUS: u32 = 0x3400_0000;
 const SENTINEL_RETURN_PC: u32 = 0x807f_fffc;
+const FULL_INIT_MASK: u8 = 0xff;
+
+fn decode_cart_rom_transfer(cart_addr: u32, len: u32) -> Option<u32> {
+    if !PI_ROM_WINDOW.contains(&cart_addr) {
+        return None;
+    }
+    let end = cart_addr.checked_add(len)?;
+    (end <= PI_ROM_WINDOW.end).then_some(cart_addr - PI_ROM_WINDOW.start)
+}
 
 /// Result of bounded cold `boot` stage-2 self-materialization admission.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,19 +107,20 @@ pub(crate) struct BootStage2SelfMaterializeParams {
 }
 
 struct Stage2ThreadState {
-    rom_ptr: *const u8,
-    rom_len: usize,
     written_mask: Vec<u8>,
+    init_mask: Vec<u8>,
     pif_ram: [u32; 16],
     pi_dram_addr: u32,
     pi_cart_addr: u32,
     pending_pi_dma: Option<(u32, u32, u32)>,
+    step_store_value_init: bool,
+    step_read_uninit: bool,
     active: bool,
     violation: bool,
 }
 
 impl Stage2ThreadState {
-    fn mark_written_range(&mut self, phys_start: u32, len: u32) -> bool {
+    fn mark_init_range(&mut self, phys_start: u32, len: u32, initialized: bool) -> bool {
         let Some(end) = phys_start.checked_add(len) else {
             self.violation = true;
             return false;
@@ -109,45 +130,76 @@ impl Stage2ThreadState {
             return false;
         }
         for byte_idx in phys_start as usize..end as usize {
-            self.written_mask[byte_idx >> 3] |= 1u8 << (byte_idx & 7);
+            let slot = &mut self.init_mask[byte_idx >> 3];
+            let bit = 1u8 << (byte_idx & 7);
+            if initialized {
+                *slot |= bit;
+            } else {
+                *slot &= !bit;
+            }
         }
         true
+    }
+
+    fn mark_written_range(&mut self, phys_start: u32, len: u32, initialized: bool) -> bool {
+        let Some(end) = phys_start.checked_add(len) else {
+            self.violation = true;
+            return false;
+        };
+        if end as usize > RDRAM_LEN {
+            self.violation = true;
+            return false;
+        }
+        for byte_idx in phys_start as usize..end as usize {
+            let bit = 1u8 << (byte_idx & 7);
+            self.written_mask[byte_idx >> 3] |= bit;
+            if initialized {
+                self.init_mask[byte_idx >> 3] |= bit;
+            } else {
+                self.init_mask[byte_idx >> 3] &= !bit;
+            }
+        }
+        true
+    }
+
+    fn range_all_initialized(&self, phys_start: u32, len: u32) -> bool {
+        let Some(end) = phys_start.checked_add(len) else {
+            return false;
+        };
+        if end as usize > RDRAM_LEN {
+            return false;
+        }
+        (phys_start as usize..end as usize).all(|byte_idx| byte_bit(&self.init_mask, byte_idx))
     }
 
     fn word_was_written(&self, pa: u32) -> bool {
         for byte_off in 0..4usize {
             let idx = (pa as usize).saturating_add(byte_off);
-            if self
-                .written_mask
-                .get(idx >> 3)
-                .is_some_and(|&b| (b & (1u8 << (idx & 7))) != 0)
-            {
+            if byte_bit(&self.written_mask, idx) {
                 return true;
             }
         }
         false
     }
-
-    fn read_cart_word(&self, rom_offset: u32) -> Option<u32> {
-        let off = rom_offset as usize;
-        let end = off.checked_add(4)?;
-        if end > self.rom_len {
-            return None;
-        }
-        // SAFETY: `Stage2StateGuard` is held for the lifetime of the thread
-        // execution and outlived by the borrowed `&[u8]` slice in `rom.bytes`.
-        let bytes = unsafe { std::slice::from_raw_parts(self.rom_ptr, self.rom_len) };
-        Some(u32::from_be_bytes([
-            bytes[off],
-            bytes[off + 1],
-            bytes[off + 2],
-            bytes[off + 3],
-        ]))
-    }
 }
 
 thread_local! {
     static STAGE2_STATE: RefCell<Option<Stage2ThreadState>> = const { RefCell::new(None) };
+}
+
+fn stage2_observe_read(event: GuestReadEvent) {
+    STAGE2_STATE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(state) = borrow.as_mut() else {
+            return;
+        };
+        if !state.active {
+            return;
+        }
+        if !state.range_all_initialized(event.physical_offset, event.len) {
+            state.step_read_uninit = true;
+        }
+    });
 }
 
 fn stage2_observe_write(event: GuestWriteEvent) {
@@ -164,11 +216,13 @@ fn stage2_observe_write(event: GuestWriteEvent) {
             return;
         }
         let (off, width) = event.range();
-        state.mark_written_range(off, width);
+        let initialized = state.step_store_value_init;
+        state.mark_written_range(off, width, initialized);
     });
 }
 
 struct Stage2StateGuard {
+    prev_read: Option<ReadObserver>,
     prev_write: Option<WriteObserver>,
 }
 
@@ -186,6 +240,7 @@ impl Stage2StateGuard {
             return None;
         }
         Some(Self {
+            prev_read: set_read_observer(Some(stage2_observe_read)),
             prev_write: set_write_observer(Some(stage2_observe_write)),
         })
     }
@@ -196,6 +251,23 @@ impl Stage2StateGuard {
                 state.active = active;
             }
         });
+    }
+
+    fn prepare_step(&self, store_value_init: bool) {
+        STAGE2_STATE.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                state.step_store_value_init = store_value_init;
+                state.step_read_uninit = false;
+            }
+        });
+    }
+
+    fn step_read_uninit(&self) -> bool {
+        STAGE2_STATE.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_none_or(|state| state.step_read_uninit)
+        })
     }
 
     fn word_was_written(&self, pa: u32) -> bool {
@@ -218,27 +290,41 @@ impl Stage2StateGuard {
         STAGE2_STATE.with(|cell| {
             cell.borrow_mut()
                 .as_mut()
-                .is_some_and(|state| state.mark_written_range(dram_pa, len))
+                .is_some_and(|state| state.mark_written_range(dram_pa, len, true))
         })
+    }
+
+    fn update_pi_latches(&self, dram: u32, cart: u32) {
+        STAGE2_STATE.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                state.pi_dram_addr = dram;
+                state.pi_cart_addr = cart;
+            }
+        });
     }
 
     fn had_violation(&self) -> bool {
         STAGE2_STATE.with(|cell| cell.borrow().as_ref().is_none_or(|s| s.violation))
     }
 
-    fn finish(&self) -> (bool, Vec<u8>) {
+    fn finish(&self) -> (bool, Vec<u8>, Vec<u8>) {
         STAGE2_STATE.with(|cell| match cell.borrow_mut().as_mut() {
             Some(state) => {
                 state.active = false;
-                (state.violation, state.written_mask.clone())
+                (
+                    state.violation,
+                    state.written_mask.clone(),
+                    state.init_mask.clone(),
+                )
             }
-            None => (true, Vec::new()),
+            None => (true, Vec::new(), Vec::new()),
         })
     }
 }
 
 impl Drop for Stage2StateGuard {
     fn drop(&mut self) {
+        set_read_observer(self.prev_read);
         set_write_observer(self.prev_write);
         STAGE2_STATE.with(|cell| *cell.borrow_mut() = None);
     }
@@ -320,7 +406,12 @@ impl MmioPort for Stage2MmioPort {
         };
         let phys = low & 0x1fff_ffff;
         if (0x1000_0000..0x1fc0_0000).contains(&phys) {
-            return MmioOutcome::Handled(());
+            STAGE2_STATE.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    state.violation = true;
+                }
+            });
+            return MmioOutcome::Fault { addr: vaddr };
         }
         if !is_stage2_mmio_phys(phys) {
             return MmioOutcome::NotMmio;
@@ -330,6 +421,10 @@ impl MmioPort for Stage2MmioPort {
             let Some(state) = borrow.as_mut() else {
                 return MmioOutcome::Fault { addr: vaddr };
             };
+            if !state.step_store_value_init {
+                state.violation = true;
+                return MmioOutcome::Fault { addr: vaddr };
+            }
             if (0x1fc0_07c0..0x1fc0_0800).contains(&phys) {
                 let idx = ((phys - 0x1fc0_07c0) >> 2) as usize;
                 state.pif_ram[idx] = value;
@@ -341,7 +436,7 @@ impl MmioPort for Stage2MmioPort {
                     MmioOutcome::Handled(())
                 }
                 0x0460_0004 => {
-                    state.pi_cart_addr = value & 0x1fff_fffe;
+                    state.pi_cart_addr = value & 0xffff_fffe;
                     MmioOutcome::Handled(())
                 }
                 0x0460_000c => {
@@ -349,23 +444,8 @@ impl MmioPort for Stage2MmioPort {
                         state.violation = true;
                         return MmioOutcome::Fault { addr: vaddr };
                     }
-                    let Some(len) = (value & 0x00ff_ffff).checked_add(1) else {
-                        state.violation = true;
-                        return MmioOutcome::Fault { addr: vaddr };
-                    };
-                    let Some(rom_off) = state.pi_cart_addr.checked_sub(0x1000_0000) else {
-                        state.violation = true;
-                        return MmioOutcome::Fault { addr: vaddr };
-                    };
-                    let rom_end = (rom_off as usize).checked_add(len as usize);
-                    let dram_end = state.pi_dram_addr.checked_add(len);
-                    if rom_end.is_none_or(|e| e > state.rom_len)
-                        || dram_end.is_none_or(|e| e as usize > RDRAM_LEN)
-                    {
-                        state.violation = true;
-                        return MmioOutcome::Fault { addr: vaddr };
-                    }
-                    state.pending_pi_dma = Some((state.pi_dram_addr, rom_off, len));
+                    let len = (value & 0x00ff_ffff) + 1;
+                    state.pending_pi_dma = Some((state.pi_dram_addr, state.pi_cart_addr, len));
                     MmioOutcome::Handled(())
                 }
                 0x0460_0008 => {
@@ -379,9 +459,11 @@ impl MmioPort for Stage2MmioPort {
     }
 }
 
-struct Stage2CartridgePort;
+struct Stage2CartridgePort<'a> {
+    rom_bytes: &'a [u8],
+}
 
-impl CartridgeWordPort for Stage2CartridgePort {
+impl CartridgeWordPort for Stage2CartridgePort<'_> {
     fn read_w(&mut self, address: AlignedDirectWordAddress) -> CartridgeReadOutcome {
         let low = address.get() as u32;
         if !((0x9000_0000..0x9fc0_0000).contains(&low)
@@ -389,11 +471,11 @@ impl CartridgeWordPort for Stage2CartridgePort {
         {
             return CartridgeReadOutcome::NotCartridge;
         }
-        let rom_offset = (low & 0x1fff_ffff) - 0x1000_0000;
-        STAGE2_STATE.with(|cell| match cell.borrow().as_ref().and_then(|s| s.read_cart_word(rom_offset)) {
+        let rom_offset = ((low & 0x1fff_ffff) - 0x1000_0000) as usize;
+        match read_u32_be(self.rom_bytes, rom_offset) {
             Some(word) => CartridgeReadOutcome::Handled(word),
             None => CartridgeReadOutcome::Fault,
-        })
+        }
     }
 
     fn classify_store_w(&mut self, address: AlignedDirectWordAddress) -> CartridgeStoreOutcome {
@@ -406,9 +488,321 @@ impl CartridgeWordPort for Stage2CartridgePort {
     }
 }
 
-fn byte_written(mask: &[u8], pa: usize) -> bool {
+fn byte_bit(mask: &[u8], pa: usize) -> bool {
     mask.get(pa >> 3)
         .is_some_and(|&byte| (byte & (1u8 << (pa & 7))) != 0)
+}
+
+#[derive(Clone, Copy)]
+struct Stage2RegTaint {
+    gpr: [u8; 32],
+    hi: bool,
+    lo: bool,
+    fgr: [bool; 32],
+    fp_cond: bool,
+}
+
+impl Stage2RegTaint {
+    fn new() -> Self {
+        let mut gpr = [0u8; 32];
+        gpr[0] = FULL_INIT_MASK;
+        gpr[31] = FULL_INIT_MASK;
+        Self {
+            gpr,
+            hi: false,
+            lo: false,
+            fgr: [false; 32],
+            fp_cond: false,
+        }
+    }
+
+    fn gpr_init(&self, r: u8) -> bool {
+        r == 0 || self.gpr[r as usize] == FULL_INIT_MASK
+    }
+
+    fn set_gpr(&mut self, r: u8, init: bool) {
+        if r != 0 {
+            self.gpr[r as usize] = if init { FULL_INIT_MASK } else { 0 };
+        }
+    }
+
+    fn store_value_init(&self, insn: Instruction) -> bool {
+        match insn {
+            Instruction::Sb { rt, .. }
+            | Instruction::Sh { rt, .. }
+            | Instruction::Sw { rt, .. }
+            | Instruction::Sd { rt, .. }
+            | Instruction::Swl { rt, .. }
+            | Instruction::Swr { rt, .. }
+            | Instruction::Sdl { rt, .. }
+            | Instruction::Sdr { rt, .. }
+            | Instruction::Sc { rt, .. }
+            | Instruction::Scd { rt, .. } => self.gpr_init(rt),
+            Instruction::Swc1 { ft, .. } | Instruction::Sdc1 { ft, .. } => self.fgr[ft as usize],
+            _ => true,
+        }
+    }
+
+    fn step_insn(
+        &mut self,
+        insn: Instruction,
+        ctx_before: &RecompContext,
+        read_uninit: bool,
+    ) -> Result<(), &'static str> {
+        let load_init = !read_uninit;
+        match insn {
+            Instruction::Nop | Instruction::Sync => {}
+            Instruction::Lui { rt, .. } => self.set_gpr(rt, true),
+            Instruction::Addi { rt, rs, .. }
+            | Instruction::Addiu { rt, rs, .. }
+            | Instruction::Daddi { rt, rs, .. }
+            | Instruction::Daddiu { rt, rs, .. }
+            | Instruction::Slti { rt, rs, .. }
+            | Instruction::Sltiu { rt, rs, .. }
+            | Instruction::Ori { rt, rs, .. }
+            | Instruction::Xori { rt, rs, .. } => {
+                self.set_gpr(rt, self.gpr_init(rs));
+            }
+            Instruction::Andi { rt, rs, imm } => {
+                self.set_gpr(rt, imm == 0 || self.gpr_init(rs));
+            }
+            Instruction::Add { rd, rs, rt }
+            | Instruction::Addu { rd, rs, rt }
+            | Instruction::Dadd { rd, rs, rt }
+            | Instruction::Daddu { rd, rs, rt }
+            | Instruction::Or { rd, rs, rt }
+            | Instruction::Nor { rd, rs, rt } => {
+                self.set_gpr(rd, self.gpr_init(rs) && self.gpr_init(rt));
+            }
+            Instruction::And { rd, rs, rt } => {
+                self.set_gpr(rd, rs == 0 || rt == 0 || (self.gpr_init(rs) && self.gpr_init(rt)));
+            }
+            Instruction::Sub { rd, rs, rt }
+            | Instruction::Subu { rd, rs, rt }
+            | Instruction::Dsub { rd, rs, rt }
+            | Instruction::Dsubu { rd, rs, rt }
+            | Instruction::Xor { rd, rs, rt }
+            | Instruction::Slt { rd, rs, rt }
+            | Instruction::Sltu { rd, rs, rt } => {
+                self.set_gpr(rd, rs == rt || (self.gpr_init(rs) && self.gpr_init(rt)));
+            }
+            Instruction::Sll { rd, rt, .. }
+            | Instruction::Srl { rd, rt, .. }
+            | Instruction::Sra { rd, rt, .. }
+            | Instruction::Dsll { rd, rt, .. }
+            | Instruction::Dsrl { rd, rt, .. }
+            | Instruction::Dsra { rd, rt, .. }
+            | Instruction::Dsll32 { rd, rt, .. }
+            | Instruction::Dsrl32 { rd, rt, .. }
+            | Instruction::Dsra32 { rd, rt, .. } => {
+                self.set_gpr(rd, self.gpr_init(rt));
+            }
+            Instruction::Sllv { rd, rt, rs }
+            | Instruction::Srlv { rd, rt, rs }
+            | Instruction::Srav { rd, rt, rs }
+            | Instruction::Dsllv { rd, rt, rs }
+            | Instruction::Dsrlv { rd, rt, rs }
+            | Instruction::Dsrav { rd, rt, rs } => {
+                self.set_gpr(rd, self.gpr_init(rt) && self.gpr_init(rs));
+            }
+            Instruction::Mult { rs, rt }
+            | Instruction::Multu { rs, rt }
+            | Instruction::Div { rs, rt }
+            | Instruction::Divu { rs, rt }
+            | Instruction::Dmult { rs, rt }
+            | Instruction::Dmultu { rs, rt }
+            | Instruction::Ddiv { rs, rt }
+            | Instruction::Ddivu { rs, rt } => {
+                let ok = self.gpr_init(rs) && self.gpr_init(rt);
+                self.hi = ok;
+                self.lo = ok;
+            }
+            Instruction::Mfhi { rd } => self.set_gpr(rd, self.hi),
+            Instruction::Mflo { rd } => self.set_gpr(rd, self.lo),
+            Instruction::Mthi { rs } => self.hi = self.gpr_init(rs),
+            Instruction::Mtlo { rs } => self.lo = self.gpr_init(rs),
+            Instruction::Lb { rt, base, .. }
+            | Instruction::Lbu { rt, base, .. }
+            | Instruction::Lh { rt, base, .. }
+            | Instruction::Lhu { rt, base, .. }
+            | Instruction::Lw { rt, base, .. }
+            | Instruction::Lwu { rt, base, .. }
+            | Instruction::Ld { rt, base, .. }
+            | Instruction::Ll { rt, base, .. }
+            | Instruction::Lld { rt, base, .. } => {
+                if !self.gpr_init(base) {
+                    return Err("load base register uninitialized");
+                }
+                self.set_gpr(rt, load_init);
+            }
+            Instruction::Lwl { rt, base, off } => {
+                if !self.gpr_init(base) {
+                    return Err("lwl base register uninitialized");
+                }
+                if rt != 0 {
+                    let addr = (ctx_before.r(base).wrapping_add(i64::from(off) as u64)) as u32;
+                    let rem = addr & 3;
+                    let lane_mask = ((1u8 << (4 - rem)) - 1) << rem;
+                    if load_init {
+                        self.gpr[rt as usize] |= lane_mask;
+                        if (self.gpr[rt as usize] & 0x0f) == 0x0f {
+                            self.gpr[rt as usize] = FULL_INIT_MASK;
+                        }
+                    } else {
+                        self.gpr[rt as usize] &= !lane_mask;
+                    }
+                }
+            }
+            Instruction::Lwr { rt, base, off } => {
+                if !self.gpr_init(base) {
+                    return Err("lwr base register uninitialized");
+                }
+                if rt != 0 {
+                    let addr = (ctx_before.r(base).wrapping_add(i64::from(off) as u64)) as u32;
+                    let rem = addr & 3;
+                    let lane_mask = (1u8 << (rem + 1)) - 1;
+                    if load_init {
+                        self.gpr[rt as usize] |= lane_mask;
+                        if (self.gpr[rt as usize] & 0x0f) == 0x0f {
+                            self.gpr[rt as usize] = FULL_INIT_MASK;
+                        }
+                    } else {
+                        self.gpr[rt as usize] &= !lane_mask;
+                    }
+                }
+            }
+            Instruction::Ldl { rt, base, .. } | Instruction::Ldr { rt, base, .. } => {
+                if !self.gpr_init(base) {
+                    return Err("ldl/ldr base register uninitialized");
+                }
+                self.set_gpr(rt, self.gpr_init(rt) && load_init);
+            }
+            Instruction::Sb { base, .. }
+            | Instruction::Sh { base, .. }
+            | Instruction::Sw { base, .. }
+            | Instruction::Sd { base, .. }
+            | Instruction::Swl { base, .. }
+            | Instruction::Swr { base, .. }
+            | Instruction::Sdl { base, .. }
+            | Instruction::Sdr { base, .. }
+            | Instruction::Swc1 { base, .. }
+            | Instruction::Sdc1 { base, .. } => {
+                if !self.gpr_init(base) {
+                    return Err("store base register uninitialized");
+                }
+            }
+            Instruction::Sc { rt, base, .. } | Instruction::Scd { rt, base, .. } => {
+                if !self.gpr_init(base) {
+                    return Err("sc/scd base register uninitialized");
+                }
+                self.set_gpr(rt, true);
+            }
+            Instruction::Lwc1 { ft, base, .. } | Instruction::Ldc1 { ft, base, .. } => {
+                if !self.gpr_init(base) {
+                    return Err("fpu load base register uninitialized");
+                }
+                self.fgr[ft as usize] = load_init;
+            }
+            Instruction::Mfc1 { rt, fs } | Instruction::Dmfc1 { rt, fs } => {
+                self.set_gpr(rt, self.fgr[fs as usize]);
+            }
+            Instruction::Mtc1 { rt, fs } | Instruction::Dmtc1 { rt, fs } => {
+                self.fgr[fs as usize] = self.gpr_init(rt);
+            }
+            Instruction::Cfc1 { rt, .. } => self.set_gpr(rt, true),
+            Instruction::Ctc1 { rt, .. } => {
+                if !self.gpr_init(rt) {
+                    return Err("ctc1 source register uninitialized");
+                }
+            }
+            Instruction::Beq { rs, rt, .. }
+            | Instruction::Bne { rs, rt, .. }
+            | Instruction::Beql { rs, rt, .. }
+            | Instruction::Bnel { rs, rt, .. } => {
+                if rs != rt && (!self.gpr_init(rs) || !self.gpr_init(rt)) {
+                    return Err("branch condition register uninitialized");
+                }
+            }
+            Instruction::Blez { rs, .. }
+            | Instruction::Bgtz { rs, .. }
+            | Instruction::Bltz { rs, .. }
+            | Instruction::Bgez { rs, .. }
+            | Instruction::Blezl { rs, .. }
+            | Instruction::Bgtzl { rs, .. }
+            | Instruction::Bltzl { rs, .. }
+            | Instruction::Bgezl { rs, .. } => {
+                if !self.gpr_init(rs) {
+                    return Err("branch condition register uninitialized");
+                }
+            }
+            Instruction::Bltzal { rs, .. }
+            | Instruction::Bgezal { rs, .. }
+            | Instruction::Bltzall { rs, .. }
+            | Instruction::Bgezall { rs, .. } => {
+                if !self.gpr_init(rs) {
+                    return Err("branch-and-link condition register uninitialized");
+                }
+                self.set_gpr(31, true);
+            }
+            Instruction::Bc1t { .. }
+            | Instruction::Bc1f { .. }
+            | Instruction::Bc1tl { .. }
+            | Instruction::Bc1fl { .. } => {
+                if !self.fp_cond {
+                    return Err("fpu branch condition uninitialized");
+                }
+            }
+            Instruction::J { .. } => {}
+            Instruction::Jal { .. } => self.set_gpr(31, true),
+            Instruction::Jr { rs } => {
+                if !self.gpr_init(rs) {
+                    return Err("jr target register uninitialized");
+                }
+            }
+            Instruction::Jalr { rd, rs } => {
+                if !self.gpr_init(rs) {
+                    return Err("jalr target register uninitialized");
+                }
+                self.set_gpr(rd, true);
+            }
+            Instruction::Mfc0 { rt, cop0d } | Instruction::Dmfc0 { rt, cop0d } => {
+                // Count (9) and Random (1) are timing/nondeterministic; other
+                // cold-reset COP0 registers are deterministic.
+                self.set_gpr(rt, cop0d != 1 && cop0d != 9);
+            }
+            Instruction::Mtc0 { rt, .. } | Instruction::Dmtc0 { rt, .. } => {
+                if !self.gpr_init(rt) {
+                    return Err("mtc0 source register uninitialized");
+                }
+            }
+            Instruction::Cache { base, .. } => {
+                if !self.gpr_init(base) {
+                    return Err("cache base register uninitialized");
+                }
+            }
+            Instruction::Tlbwi | Instruction::Tlbwr | Instruction::Tlbp | Instruction::Tlbr => {}
+            _ => return Err("unmodeled instruction for boot stage-2 taint proof"),
+        }
+        Ok(())
+    }
+}
+
+fn is_branch_likely(insn: Instruction) -> bool {
+    matches!(
+        insn,
+        Instruction::Beql { .. }
+            | Instruction::Bnel { .. }
+            | Instruction::Blezl { .. }
+            | Instruction::Bgtzl { .. }
+            | Instruction::Bltzl { .. }
+            | Instruction::Bgezl { .. }
+            | Instruction::Bltzall { .. }
+            | Instruction::Bgezall { .. }
+            | Instruction::Bc1tl { .. }
+            | Instruction::Bc1fl { .. }
+            | Instruction::Bc0tl { .. }
+            | Instruction::Bc0fl { .. }
+    )
 }
 
 fn resolve_rom_tv_type(rom_bytes: &[u8]) -> TvType {
@@ -459,12 +853,27 @@ fn run_single_boot_stage2(
     let fill_word = u32::from_be_bytes([fill_byte; 4]);
     let mut rdram_backing = vec![fill_byte; RDRAM_LEN];
 
+    let mut state = Stage2ThreadState {
+        written_mask: vec![0u8; RDRAM_LEN.div_ceil(8)],
+        init_mask: vec![0u8; RDRAM_LEN.div_ceil(8)],
+        pif_ram: [0u32; 16],
+        pi_dram_addr: 0,
+        pi_cart_addr: 0,
+        pending_pi_dma: None,
+        step_store_value_init: true,
+        step_read_uninit: false,
+        active: false,
+        violation: false,
+    };
+
     let ipl3 = Ipl3Build::identify(&rom.bytes);
     let tv_type = resolve_rom_tv_type(&rom.bytes);
     {
         let mut setup_mem = Rdram::new(&mut rdram_backing);
         for (address, value) in IplBootGlobals::cold(tv_type, ipl3).words() {
-            setup_mem.store_w(0xffff_ffff_8000_0000 | u64::from(address.offset()), value);
+            let off = address.offset();
+            setup_mem.store_w(0xffff_ffff_8000_0000 | u64::from(off), value);
+            state.mark_init_range(off, 4, true);
         }
         for (offset, &byte) in boot_bytes.iter().enumerate() {
             setup_mem.store_b(
@@ -472,6 +881,7 @@ fn run_single_boot_stage2(
                 u32::from(byte),
             );
         }
+        state.mark_init_range(boot_phys.start, boot_len as u32, true);
     }
     if let Some(writeback) = fn64_abi::Ipl3RspWriteback::from_rom(&rom.bytes) {
         if writeback
@@ -479,20 +889,19 @@ fn run_single_boot_stage2(
             .is_none()
         {
             writeback.install(&mut rdram_backing);
+            let mut probe0 = vec![0x00u8; RDRAM_LEN];
+            let mut probe1 = vec![0xffu8; RDRAM_LEN];
+            writeback.install(&mut probe0);
+            writeback.install(&mut probe1);
+            for (raw_idx, (&b0, &b1)) in probe0.iter().zip(probe1.iter()).enumerate() {
+                if b0 == b1 {
+                    let phys = (raw_idx ^ 3) as u32;
+                    state.mark_init_range(phys, 1, true);
+                }
+            }
         }
     }
 
-    let state = Stage2ThreadState {
-        rom_ptr: rom.bytes.as_ptr(),
-        rom_len: rom.bytes.len(),
-        written_mask: vec![0u8; RDRAM_LEN.div_ceil(8)],
-        pif_ram: [0u32; 16],
-        pi_dram_addr: 0,
-        pi_cart_addr: 0,
-        pending_pi_dma: None,
-        active: false,
-        violation: false,
-    };
     let guard = Stage2StateGuard::install(state)
         .ok_or_else(|| "boot stage-2 observer already active".to_owned())?;
 
@@ -505,15 +914,20 @@ fn run_single_boot_stage2(
     ctx.set_r32(31, SENTINEL_RETURN_PC as i32);
     ctx.set_thread_return_pc(Some(SENTINEL_RETURN_PC));
 
+    let mut taint = Stage2RegTaint::new();
     let mut catalog = DynamicMappedUnitCatalogV1::new_linked();
     let mut mmio_port = Stage2MmioPort;
-    let mut cartridge_port = Stage2CartridgePort;
+    let mut cartridge_port = Stage2CartridgePort {
+        rom_bytes: &rom.bytes,
+    };
 
     guard.set_active(true);
     let exec_result: Result<(u32, u32), String> = {
         let mut mem = Rdram::new(&mut rdram_backing);
         let mut pc = entry_pc;
         let mut total_insns = 0u64;
+        let mut dma_transfers = 0u32;
+        let mut dma_bytes = 0u64;
 
         loop {
             if guard.had_violation() {
@@ -530,15 +944,46 @@ fn run_single_boot_stage2(
             let Some(word) = read_u32_be(boot_bytes, rel) else {
                 break Err(format!("pc 0x{pc:08x} unreadable"));
             };
-            if decode(word).has_delay_slot() {
+            let insn = decode(word);
+            let delay_insn = if insn.has_delay_slot() {
                 if pc.checked_add(4).is_none_or(|delay| delay >= boot_va_end) {
                     break Err(format!("delay slot at 0x{pc:08x} outside boot"));
                 }
                 if guard.word_was_written(pc_pa + 4) {
-                    break Err(format!("self-modifying boot delay-slot fetch at 0x{:08x}", pc + 4));
+                    break Err(format!(
+                        "self-modifying boot delay-slot fetch at 0x{:08x}",
+                        pc + 4
+                    ));
                 }
+                let Some(delay_word) = read_u32_be(boot_bytes, rel + 4) else {
+                    break Err(format!("delay slot at 0x{:08x} unreadable", pc + 4));
+                };
+                Some(decode(delay_word))
+            } else {
+                None
+            };
+
+            // Determine whether the memory store (if any) in this 1-2 insn unit
+            // carries an initialized value. If the delay slot is a store after
+            // a link instruction (`jal`/`jalr`/`*al`), `$ra`/`rd` is already
+            // initialized before the delay slot runs.
+            let mut preview_taint = taint;
+            if let Some(d_insn) = delay_insn {
+                match insn {
+                    Instruction::Jal { .. }
+                    | Instruction::Bltzal { .. }
+                    | Instruction::Bgezal { .. }
+                    | Instruction::Bltzall { .. }
+                    | Instruction::Bgezall { .. } => preview_taint.set_gpr(31, true),
+                    Instruction::Jalr { rd, .. } => preview_taint.set_gpr(rd, true),
+                    _ => {}
+                }
+                guard.prepare_step(preview_taint.store_value_init(d_insn));
+            } else {
+                guard.prepare_step(taint.store_value_init(insn));
             }
 
+            let ctx_before = ctx.clone();
             let step_budget = InstructionBudget::new(2).expect("nonzero budget");
             let mut port = MemoryPort::new(&mut mmio_port, &mut cartridge_port);
             let fast_run = match catalog.activate_and_run_fast_with_memory_port(
@@ -554,34 +999,7 @@ fn run_single_boot_stage2(
             };
             drop(port);
 
-            if let Some((dram_pa, rom_off, len)) = guard.take_pending_dma() {
-                guard.set_active(false);
-                let src = &rom.bytes[rom_off as usize..(rom_off as usize + len as usize)];
-                for (offset, &byte) in src.iter().enumerate() {
-                    mem.store_b(
-                        0xffff_ffff_8000_0000 | u64::from(dram_pa + offset as u32),
-                        u32::from(byte),
-                    );
-                }
-                guard.set_active(true);
-                if !guard.record_dma_written(dram_pa, len) {
-                    break Err(format!(
-                        "PI DMA to 0x{dram_pa:08x}..0x{:08x} overwrote executed boot code",
-                        dram_pa + len
-                    ));
-                }
-            }
-
-            total_insns = total_insns.saturating_add(u64::from(fast_run.run.instructions));
-            if total_insns > MAX_STAGE2_BOOT_INSNS {
-                break Err(format!(
-                    "exceeded {MAX_STAGE2_BOOT_INSNS}-instruction boot stage-2 limit (last pc=0x{pc:08x})"
-                ));
-            }
-            if guard.had_violation() {
-                break Err(format!("boot stage-2 violation at 0x{pc:08x}"));
-            }
-
+            let read_uninit = guard.step_read_uninit();
             let next_pc = match fast_run.run.exit {
                 BlockExit::Transfer(next)
                 | BlockExit::Checkpoint(next)
@@ -601,6 +1019,96 @@ fn run_single_boot_stage2(
                 other => break Err(format!("unexpected exit at 0x{pc:08x}: {other:?}")),
             };
 
+            if let Some(d_insn) = delay_insn {
+                if let Err(reason) = taint.step_insn(insn, &ctx_before, false) {
+                    break Err(format!("taint violation at 0x{pc:08x}: {reason}"));
+                }
+                let delay_executed = !is_branch_likely(insn) || next_pc != pc.wrapping_add(8);
+                if delay_executed {
+                    if let Err(reason) = taint.step_insn(d_insn, &ctx_before, read_uninit) {
+                        break Err(format!(
+                            "delay-slot taint violation at 0x{:08x}: {reason}",
+                            pc + 4
+                        ));
+                    }
+                }
+            } else if let Err(reason) = taint.step_insn(insn, &ctx_before, read_uninit) {
+                break Err(format!("taint violation at 0x{pc:08x}: {reason}"));
+            }
+
+            if let Some((dram_phys, cart_addr, len)) = guard.take_pending_dma() {
+                let blocks = PiBlocks::new(dram_phys, len);
+                let dram_end = blocks.written_end().unwrap_or(dram_phys);
+                if dram_end as usize > RDRAM_LEN {
+                    break Err(format!(
+                        "PI DMA destination end 0x{dram_end:08x} exceeds 8 MiB RDRAM"
+                    ));
+                }
+                let fetched_len = blocks.fetched();
+                dma_transfers = dma_transfers.saturating_add(1);
+                dma_bytes = dma_bytes.saturating_add(u64::from(fetched_len));
+                if dma_transfers > MAX_STAGE2_DMA_TRANSFERS {
+                    break Err(format!(
+                        "exceeded {MAX_STAGE2_DMA_TRANSFERS}-transfer boot stage-2 PI DMA limit"
+                    ));
+                }
+                if dma_bytes > MAX_STAGE2_DMA_BYTES {
+                    break Err(format!(
+                        "exceeded {MAX_STAGE2_DMA_BYTES}-byte cumulative boot stage-2 PI DMA limit"
+                    ));
+                }
+                let Some(rom_start) = decode_cart_rom_transfer(cart_addr, fetched_len) else {
+                    break Err(format!(
+                        "unsupported PI DMA source cart=0x{cart_addr:08x} fetched=0x{fetched_len:x}"
+                    ));
+                };
+                let Some(rom_end) = (rom_start as usize).checked_add(fetched_len as usize) else {
+                    break Err("PI DMA ROM end overflow".to_owned());
+                };
+                let Some(fetched) = rom.bytes.get(rom_start as usize..rom_end) else {
+                    break Err(format!(
+                        "PI DMA ROM range [0x{rom_start:x},0x{rom_end:x}) out of bounds"
+                    ));
+                };
+                total_insns =
+                    total_insns.saturating_add(u64::from(fetched_len).div_ceil(4).max(1));
+                if total_insns > MAX_STAGE2_BOOT_INSNS {
+                    break Err(format!(
+                        "exceeded {MAX_STAGE2_BOOT_INSNS}-instruction boot stage-2 limit during PI DMA"
+                    ));
+                }
+                guard.set_active(false);
+                for run in blocks.runs() {
+                    let bytes = &fetched[run.fetched as usize..][..run.len as usize];
+                    for (offset, &byte) in bytes.iter().enumerate() {
+                        mem.store_b(
+                            0xffff_ffff_8000_0000 | u64::from(run.dram + offset as u32),
+                            u32::from(byte),
+                        );
+                    }
+                    if !guard.record_dma_written(run.dram, run.len) {
+                        guard.set_active(true);
+                        break;
+                    }
+                }
+                guard.set_active(true);
+                let next = blocks.addresses(cart_addr);
+                guard.update_pi_latches(next.dram, next.cart);
+                if guard.had_violation() {
+                    break Err(format!("PI DMA recording violation at 0x{pc:08x}"));
+                }
+            }
+
+            total_insns = total_insns.saturating_add(u64::from(fast_run.run.instructions));
+            if total_insns > MAX_STAGE2_BOOT_INSNS {
+                break Err(format!(
+                    "exceeded {MAX_STAGE2_BOOT_INSNS}-instruction boot stage-2 limit (last pc=0x{pc:08x})"
+                ));
+            }
+            if guard.had_violation() {
+                break Err(format!("boot stage-2 violation at 0x{pc:08x}"));
+            }
+
             let leaves_boot = next_pc < boot_va_start || next_pc >= boot_va_end;
             if leaves_boot {
                 if let Some((exp_pc, exp_tgt)) = expected_transfer {
@@ -616,7 +1124,7 @@ fn run_single_boot_stage2(
         }
     };
 
-    let (violation, written_mask) = guard.finish();
+    let (violation, written_mask, init_mask) = guard.finish();
     let (transfer_pc, target_va) = exec_result?;
     if violation {
         return Err("boot stage-2 violation".to_owned());
@@ -627,9 +1135,9 @@ fn run_single_boot_stage2(
         ));
     }
     let target_pa = (target_va - RDRAM_KSEG0_START) as usize;
-    if !byte_written(&written_mask, target_pa) {
+    if !byte_bit(&written_mask, target_pa) || !byte_bit(&init_mask, target_pa) {
         return Err(format!(
-            "boot stage-2 target 0x{target_va:08x} was not written during boot"
+            "boot stage-2 target 0x{target_va:08x} was not deterministically written during boot"
         ));
     }
 
@@ -637,11 +1145,11 @@ fn run_single_boot_stage2(
     // clamped inward to 4-byte boundaries and disjoint from `boot` when
     // `target_pa` itself lies outside `boot`.
     let mut start_pa = target_pa;
-    while start_pa > 0 && byte_written(&written_mask, start_pa - 1) {
+    while start_pa > 0 && byte_bit(&written_mask, start_pa - 1) {
         start_pa -= 1;
     }
     let mut end_pa = target_pa;
-    while end_pa < RDRAM_LEN && byte_written(&written_mask, end_pa) {
+    while end_pa < RDRAM_LEN && byte_bit(&written_mask, end_pa) {
         end_pa += 1;
     }
     if target_pa < boot_phys.start as usize && end_pa > boot_phys.start as usize {
@@ -660,6 +1168,10 @@ fn run_single_boot_stage2(
         return Err(format!(
             "materialized boot stage-2 span {output_len} exceeds {MAX_STAGE2_OUTPUT_BYTES}-byte cap"
         ));
+    }
+    // Every single materialized byte must be proved initialized (un-tainted).
+    if !(aligned_start_pa..aligned_end_pa).all(|pa| byte_bit(&init_mask, pa)) {
+        return Err("materialized boot stage-2 span contains uninitialized/tainted bytes".to_owned());
     }
 
     let read_mem = Rdram::new(&mut rdram_backing);
@@ -686,29 +1198,29 @@ fn run_two_contrast_boot_stage2(
     std::thread::scope(|scope| {
         match scope
             .spawn(|| {
-                let run_zero = run_single_boot_stage2(
+                let run_a = run_single_boot_stage2(
                     rom,
                     boot_va_start,
                     boot_va_end,
                     entry_pc,
                     expected_transfer,
-                    0x00,
+                    0x55,
                 )?;
-                let run_alt = run_single_boot_stage2(
+                let run_b = run_single_boot_stage2(
                     rom,
                     boot_va_start,
                     boot_va_end,
                     entry_pc,
-                    Some((run_zero.transfer_pc, run_zero.target_va)),
-                    0x5a,
+                    Some((run_a.transfer_pc, run_a.target_va)),
+                    0xaa,
                 )?;
-                if run_zero != run_alt {
+                if run_a != run_b {
                     return Err(
                         "boot stage-2 self-materialization depended on uninitialized register or RDRAM state"
                             .to_owned(),
                     );
                 }
-                Ok(run_zero)
+                Ok(run_a)
             })
             .join()
         {
@@ -1289,6 +1801,138 @@ mod tests {
             let admission =
                 admit_boot_stage2_evaluated_overlays_v1(&rom, &mut db, boot_span, None).unwrap();
             assert!(admission.stages.is_empty());
+        }
+
+        // 5. Masked uninitialized RDRAM read (`lw uninit; andi 1; or`) fails closed
+        //    even though fills with matching low bit would otherwise agree.
+        {
+            let mut boot = Vec::new();
+            emit_const(&mut boot, 8, 0x8008_0000);
+            boot.push(i_type(0x23, 8, 9, 0)); // lw $t1, 0($t0) (uninitialized RDRAM)
+            boot.push(i_type(0x0c, 9, 9, 1)); // andi $t1, $t1, 1
+            emit_const(&mut boot, 11, 0x2402_002a); // addiu $v0, $zero, 42
+            boot.push(r_type(11, 9, 11, 0, 0x25)); // or $t3, $t3, $t1 (taints $t3)
+            emit_const(&mut boot, 10, STAGE2_VA);
+            boot.push(i_type(0x2b, 10, 11, 0)); // sw $t3, 0($t2)
+            emit_const(&mut boot, 12, JR_RA);
+            boot.push(i_type(0x2b, 10, 12, 4)); // sw jr $ra, 4($t2)
+            boot.push(i_type(0x2b, 10, 0, 8)); // sw nop, 8($t2)
+            boot.push(r_type(10, 0, 31, 0, 0x09)); // jalr $t2
+            boot.push(NOP);
+            let (rom, mut db, boot_span) = build_synthetic_rom(&boot, &[]);
+            let admission =
+                admit_boot_stage2_evaluated_overlays_v1(&rom, &mut db, boot_span, None).unwrap();
+            assert!(
+                admission.stages.is_empty(),
+                "masked uninitialized RDRAM read must fail closed"
+            );
+        }
+
+        // 6. Cartridge ROM store fails closed.
+        {
+            let mut boot = Vec::new();
+            emit_const(&mut boot, 8, 0xb000_1000);
+            boot.push(i_type(0x2b, 8, 0, 0)); // sw $zero, 0(cart) -> fault
+            emit_const(&mut boot, 25, STAGE2_VA);
+            boot.push(r_type(25, 0, 31, 0, 0x09));
+            boot.push(NOP);
+            let (rom, mut db, boot_span) = build_synthetic_rom(&boot, &[]);
+            let admission =
+                admit_boot_stage2_evaluated_overlays_v1(&rom, &mut db, boot_span, None).unwrap();
+            assert!(admission.stages.is_empty());
+        }
+    }
+
+    #[test]
+    fn consecutive_pi_wr_len_advances_latches_and_dma_spam_loop_hits_cumulative_cap() {
+        // 1. Two consecutive `PI_WR_LEN` writes without rewriting `PI_DRAM_ADDR`
+        //    or `PI_CART_ADDR` advance latches via `PiBlocks::addresses` so the
+        //    second transfer appends the next 32 bytes right after the first 32.
+        {
+            let mut boot = Vec::new();
+            emit_const(&mut boot, 8, 0xa460_0000);
+            emit_const(&mut boot, 9, 0x0000_0400);
+            boot.push(i_type(0x2b, 8, 9, 0x00)); // PI_DRAM_ADDR = 0x400
+            emit_const(&mut boot, 9, 0x1000_0000 + STAGE2_ROM_OFF);
+            boot.push(i_type(0x2b, 8, 9, 0x04)); // PI_CART_ADDR = cart + STAGE2_ROM_OFF
+            boot.push(ori(9, 0, 0x001f)); // 32 bytes
+            boot.push(i_type(0x2b, 8, 9, 0x0c)); // 1st PI_WR_LEN -> [0x400, 0x420)
+            boot.push(i_type(0x2b, 8, 9, 0x0c)); // 2nd PI_WR_LEN -> [0x420, 0x440)
+            emit_const(&mut boot, 25, STAGE2_VA);
+            boot.push(r_type(25, 0, 31, 0, 0x09));
+            boot.push(NOP);
+
+            let mut stage2 = vec![NOP; 16];
+            stage2[0] = j_type(0x03, STAGE2_VA + 0x20); // calls into 2nd chunk
+            stage2[1] = NOP;
+            stage2[2] = JR_RA;
+            stage2[8] = i_type(0x09, 0, 2, 77); // sits in 2nd 32-byte chunk (0x420)
+            stage2[9] = JR_RA;
+            let (rom, mut db, boot_span) = build_synthetic_rom(&boot, &stage2);
+            let admission =
+                admit_boot_stage2_evaluated_overlays_v1(&rom, &mut db, boot_span, None).unwrap();
+            assert_eq!(admission.stages.len(), 1);
+            let out = admission.stages[0].image.bytes();
+            assert_eq!(out.len(), 64);
+            assert_eq!(
+                read_u32_be(out, 0x20),
+                Some(i_type(0x09, 0, 2, 77)),
+                "second PI_WR_LEN must advance PI latches to the next 32 bytes"
+            );
+        }
+
+        // 2. Misaligned PI_DRAM_ADDR (`0x402`, dram & 7 == 2) follows `PiBlocks`
+        //    geometry (drops first 2 bytes at 0x402..0x404 so 0x400..0x404 is
+        //    not written/initialized) rather than blindly copying at 0x402.
+        {
+            let mut boot = Vec::new();
+            emit_const(&mut boot, 8, 0xa460_0000);
+            emit_const(&mut boot, 9, 0x0000_0402); // misaligned dram & 7 == 2
+            boot.push(i_type(0x2b, 8, 9, 0x00));
+            emit_const(&mut boot, 9, 0x1000_0000 + STAGE2_ROM_OFF);
+            boot.push(i_type(0x2b, 8, 9, 0x04));
+            boot.push(ori(9, 0, 0x000f)); // 16 bytes -> PiBlocks writes 14 bytes at 0x402..0x410
+            boot.push(i_type(0x2b, 8, 9, 0x0c));
+            emit_const(&mut boot, 25, STAGE2_VA); // 0x8000_0400 was NOT written
+            boot.push(r_type(25, 0, 31, 0, 0x09));
+            boot.push(NOP);
+            let stage2 = vec![i_type(0x09, 0, 2, 1), JR_RA, NOP, NOP];
+            let (rom, mut db, boot_span) = build_synthetic_rom(&boot, &stage2);
+            let admission =
+                admit_boot_stage2_evaluated_overlays_v1(&rom, &mut db, boot_span, None).unwrap();
+            assert!(admission.stages.is_empty());
+        }
+
+        // 3. Tight DMA-spam loop issuing repeated 1 MiB PI_WR_LEN transfers hits
+        //    the cumulative DMA-byte cap immediately without excessive work.
+        {
+            let mut boot = Vec::new();
+            emit_const(&mut boot, 8, 0xa460_0000);
+            emit_const(&mut boot, 10, 0x000f_ffff); // 1 MiB - 1
+            emit_const(&mut boot, 11, 0x0000_0400);
+            emit_const(&mut boot, 12, 0x1000_1000);
+            // Loop forever issuing 1 MiB DMAs (must fail after 16 transfers = 16 MiB).
+            let loop_idx = boot.len();
+            boot.push(i_type(0x2b, 8, 11, 0x00)); // PI_DRAM_ADDR
+            boot.push(i_type(0x2b, 8, 12, 0x04)); // PI_CART_ADDR
+            boot.push(i_type(0x2b, 8, 10, 0x0c)); // PI_WR_LEN (1 MiB)
+            let back = (loop_idx as i32 - (boot.len() as i32 + 1)) as i16;
+            boot.push(i_type(0x04, 0, 0, back)); // beq $zero, $zero, loop
+            boot.push(NOP);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &[]);
+            let err = run_single_boot_stage2(
+                &rom,
+                boot_span.va_start,
+                boot_span.va_end,
+                BOOT_VA,
+                None,
+                0x55,
+            )
+            .expect_err("DMA-spam loop must hit cumulative DMA cap");
+            assert!(
+                err.contains("cumulative boot stage-2 PI DMA limit"),
+                "unexpected error: {err}"
+            );
         }
     }
 }

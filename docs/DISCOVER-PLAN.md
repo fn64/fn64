@@ -2623,33 +2623,44 @@ guarded catalog and recipe boundaries without per-ROM branching:
 
 - **Cold boot stage-2 self-materialization (`MaterializationEvaluatorV1::BootStage2SelfMaterializeV1`,
   `crates/fn64-discover-core/src/evaluated_overlay/boot_stage2.rs`):** when a
-  single-bank cold `boot` image contains an authoritative outgoing transfer to
-  an aligned KSEG0 address outside `boot` and no RNC1 loader admits, the
-  evaluator runs two isolated guest executions from `boot`'s effective entry
-  point with contrasting uninitialized RDRAM and GPR fills (`0x00` vs `0x5a`),
-  permitting only immutable `boot` reads, `IplBootGlobals::cold`, read-only
-  cartridge ROM reads (direct uncached words and synchronous `PI_WR_LEN`
-  `ToRdram` DMA), PIF RAM (`0x1FC0_07C0..0x1FC0_0800`), and write-only RCP
-  initialization registers while failing closed on fetch-time self-modifying
-  boot code, RDRAM-to-cartridge DMA, VI polling, or unknown MMIO reads. Both
-  runs must reach the exact same corroborated `(transfer_pc, target_va)` and
-  materialize byte-identical KSEG0 bytes whose entry block decodes cleanly; the
-  proven image is admitted through `GenerationTopologyV1` and
-  `BackedPrecompiledGenerationCatalogV1` with live-SHA-256 verification over
-  `[output_va_start, text_end)` (bounded by `compute_single_blob_text_end` and
-  the stage-2 CFG's `ProvenCode` words) and write-watch invalidation across the
-  full materialized span.
+  single-bank cold `boot` image (`boot_capture_receipt.is_none()`) contains an
+  authoritative outgoing transfer to an aligned KSEG0 address outside `boot`
+  and no RNC1 loader admits, the evaluator runs two isolated guest executions
+  from `boot`'s effective entry point with bitwise-complement uninitialized
+  RDRAM and GPR fills (`0x55` vs `0xaa`) plus byte-level initialized-RDRAM
+  (`IplBootGlobals::cold`, the IPL3 `boot` copy, optional CIC-6105 RSP
+  writeback, and initialized CPU/PI writes) and per-register initializedness
+  taint tracking. It permits read-only cartridge ROM reads (direct uncached
+  words and synchronous `PI_WR_LEN` `ToRdram` DMA modeled via
+  `fn64_runtime::PiBlocks` with `PI_DRAM_ADDR`/`PI_CART_ADDR` latch progression
+  under hard cumulative caps of `4,096` transfers and `16 MiB` charged against
+  the instruction budget), PIF RAM (`0x1FC0_07C0..0x1FC0_0800`), deterministic
+  idle/reset status reads (`PI`/`SI`/`SP`/`DPC`/`MI`/`AI`/`RDRAM`), and
+  write-only RCP initialization writes, while failing closed on uninitialized
+  reads affecting addresses/branches/jumps/MMIO/materialized bytes, fetch-time
+  self-modifying boot code, cartridge stores, `PI_RD_LEN`, VI polling, or
+  unmodeled MMIO reads. Both runs must reach the exact same uniquely
+  corroborated `(transfer_pc, target_va)` (with no other `boot` transfer site
+  targeting the same materialized span) and produce byte-identical, fully
+  initialized KSEG0 bytes whose entry block decodes cleanly; the proven image
+  is admitted through `GenerationTopologyV1`,
+  `BackedPrecompiledGenerationCatalogV1`, and native overlay planning
+  (`--overlays native`) with live-SHA-256 verification over `[output_va_start,
+  text_end)` (bounded by `compute_single_blob_text_end` and the stage-2 CFG's
+  `ProvenCode` words) and write-watch invalidation across the full materialized
+  span.
 - **Catalog-bound disjoint shared-slot `BootPiDma` overlays
   (`crates/fn64-discover-core/src/banks/boot_pi_dma.rs`):** when
   `scan_boot_pi_dma_banks_with_tail_overlays` finds multiple eligible constant
   `ToRdram` candidates that are disjoint from `boot` and from every ineligible
   `ToRdram` write but overlap each other in physical RDRAM within the same
   KSEG (cross-KSEG aliases fail closed), `try_admit_boot_shared_slot_overlays`
-  corroborates them via bounded fixed-point CFG checks, deduplicates identical
-  `(va_start, va_end, sha256)` images, assigns each connected physical overlap
-  arena its conservative union `bss_end`, and emits catalog-bound overlay
-  recipes without trimming `boot` (leaving the non-catalog
-  `scan_boot_pi_dma_banks` path unchanged).
+  corroborates them via bounded fixed-point CFG checks (poisoning and
+  restarting if a later round adds a failing unique target), deduplicates
+  identical `(va_start, va_end, sha256)` images, assigns each connected
+  physical overlap arena its conservative union `bss_end`, and emits
+  catalog-bound overlay recipes without trimming `boot` (leaving the
+  non-catalog `scan_boot_pi_dma_banks` path unchanged).
 - **Layout-3 nine-word section recipes and delayed-prologue `delta_vote`
   (`crates/fn64-discover-core/src/overlay_recipe.rs`,
   `crates/fn64-discover-core/src/delta_vote.rs`):**
@@ -2657,10 +2668,11 @@ guarded catalog and recipe boundaries without per-ROM branching:
   (`record_stride >= 36`) discovered via layout 3 (`field_vram_dest ==
   field_rom_start + 12`, where `text_start == load_start`), enforcing all nine
   section equations identically to layout 1. In `delta_vote::scan_region`,
-  post-return function boundaries (`jr $ra` + valid delay slot + `0..=3` NOPs)
-  anchor compiler-scheduled delayed prologues (`1..=3` straight-line `Plain`
-  instructions ahead of `addiu $sp, $sp, -N`) at the true function entry so
-  `jal` votes do not drift by `-4..-12` bytes.
+  post-return function boundaries (`jr $ra` + valid delay slot + `0..=3` inert
+  NOPs) record candidate delayed-prologue entries (`1..=3` straight-line
+  `Plain` instructions ahead of `addiu $sp, $sp, -N`, never crossing incoming
+  branch targets) alongside the classic `addiu $sp` offset so ambiguous uniform
+  prefixes compete and fail closed rather than shifting the inferred delta.
 
 #### Transfers into memory that holds no code
 
