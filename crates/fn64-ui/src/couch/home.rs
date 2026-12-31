@@ -15,11 +15,11 @@ use super::join_modal::{
     invite_layout, parse_preview, preview_error_message, JoinModalState, PreviewResult,
 };
 use super::model::{
-    BuildCenterUi, BuildTrialUi, ControllerPreset, CouchCommand, CouchGame, CouchHomeSnapshot,
-    EngineMode, EnginePillTone, EngineStatusPill, GameAspect, GameAudioChange,
-    GameSettingsModalState, HomeSettingsUi, HomeTab, InputGlyphSet, LatencyPresetChoice,
-    LaunchCard, LaunchStage, ModProfilePreviewUi, NativeStatus, OpenRoomItem, OpenRoomStatus,
-    SaveChipChoice, ViewFilter, LOCAL_RELAY_URL, PRODUCTION_RELAY_URL,
+    BuildCenterUi, BuildConcurrency, BuildQueueUi, BuildTrialUi, ControllerPreset, CouchCommand,
+    CouchGame, CouchHomeSnapshot, EngineMode, EnginePillTone, EngineStatusPill, GameAspect,
+    GameAudioChange, GameSettingsModalState, HomeSettingsUi, HomeTab, InputGlyphSet,
+    LatencyPresetChoice, LaunchCard, LaunchStage, ModProfilePreviewUi, NativeStatus, OpenRoomItem,
+    OpenRoomStatus, SaveChipChoice, ViewFilter, LOCAL_RELAY_URL, PRODUCTION_RELAY_URL,
 };
 use super::profile_picker::{draw_compact_avatar_chip, UserProfile};
 use super::room::{draw_lobby, RoomStagingState};
@@ -30,12 +30,13 @@ use super::theme::{
     RAISED, READY, SURFACE, SURFACE_ELEVATED, TEXT, TEXT_MUTED, TEXT_SECONDARY, TOPBAR_BG,
 };
 use super::widgets::{
-    card_frame, child_at, drop_zone, elevated_card_frame, form_compact_button, form_disclosure,
-    form_menu_row, form_primary_button, form_secondary_button, form_segmented,
-    form_slider_row_with_action, form_text_input, form_text_input_id, form_toggle_row, hline,
-    native_status, paint_focus_ring, paint_focus_ring_with_radius, primary_button,
-    secondary_button, status_dot, FormMenuRowOptions, FormSegmentedOptions, FormSliderOptions,
-    FormTextInputOptions, FormToggleOptions, BUILD_NATIVE, STOP_NATIVE,
+    build_progress_bar, card_frame, child_at, drop_zone, elevated_card_frame, form_compact_button,
+    form_compact_button_enabled, form_disclosure, form_menu_row, form_primary_button,
+    form_secondary_button, form_segmented, form_slider_row_with_action, form_text_input,
+    form_text_input_id, form_toggle_row, hline, native_status, paint_focus_ring,
+    paint_focus_ring_with_radius, primary_button, secondary_button, status_dot,
+    FormMenuRowOptions, FormSegmentedOptions, FormSliderOptions, FormTextInputOptions,
+    FormToggleOptions, BUILD_NATIVE, STOP_NATIVE,
 };
 
 const TOP_BAR_DESKTOP: f32 = 56.0;
@@ -150,6 +151,8 @@ pub(super) struct HomeState {
     pub last_grid_columns: usize,
     /// Whether the focused game's Options popover is open.
     pub options_open: bool,
+    /// Whether the top-down Native Build Queue drawer/panel is open.
+    pub build_queue_open: bool,
     /// Tracks which game id the inline rename/genre edit buffers belong to.
     options_edit_game_id: Option<String>,
     options_title_buf: String,
@@ -561,7 +564,8 @@ pub(super) fn draw_home(
 
     let showing_overlay_card = snapshot.launch.is_some()
         || snapshot.mod_profile_preview.is_some()
-        || snapshot.game_settings.is_some();
+        || snapshot.game_settings.is_some()
+        || state.build_queue_open;
 
     if showing_overlay_card {
         let body = Rect::from_min_max(
@@ -599,6 +603,21 @@ pub(super) fn draw_home(
                                 &mut state.focus,
                                 commands,
                             );
+                        } else if state.build_queue_open {
+                            let queue = snapshot.build_queue.unwrap_or_default();
+                            let mut queue_zone = FocusZone::new(FocusZoneId::HOME_BUILD_QUEUE);
+                            let closed = draw_build_queue_card(
+                                ui,
+                                &queue,
+                                compact,
+                                true,
+                                &mut queue_zone,
+                                commands,
+                            );
+                            state.focus.register_zone(queue_zone);
+                            if closed {
+                                state.build_queue_open = false;
+                            }
                         }
                     });
                 });
@@ -933,6 +952,7 @@ fn draw_top_bar(
 
         if nav_enabled && resp.clicked() {
             state.options_open = false;
+            state.build_queue_open = false;
             match label {
                 "Library" => {
                     if free_games_open {
@@ -1163,9 +1183,23 @@ fn draw_filter_row(
             changed = true;
         }
 
+        let queue_pill_label = snapshot
+            .build_queue
+            .filter(|q| q.has_items())
+            .map(|q| q.pill_label());
+        let queue_pill_reserve = queue_pill_label.as_ref().map_or(0.0, |label| {
+            let font = ui_medium(if compact { 11.5 } else { 12.5 });
+            let w = ui
+                .painter()
+                .layout_no_wrap(label.clone(), font, TEXT)
+                .size()
+                .x;
+            w + if compact { 44.0 } else { 52.0 }
+        });
+
         let genres = state.available_genres.clone();
-        // Reserve space for the right-aligned Sort dropdown (plus RB hint).
-        let reserve_right = if compact { 126.0 } else { 160.0 };
+        // Reserve space for the right-aligned Sort dropdown + Build Queue pill (plus RB hint).
+        let reserve_right = (if compact { 126.0 } else { 160.0 }) + queue_pill_reserve;
         for genre in genres {
             if ui.available_width() < reserve_right + 56.0 {
                 break;
@@ -1194,8 +1228,9 @@ fn draw_filter_row(
             }
         }
 
-        // Right side: quiet `Sort: Recent v` dropdown
+        // Right side: quiet `Sort: Recent v` dropdown and compact Build Queue pill when active/queued.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = if compact { 6.0 } else { 8.0 };
             let sort_resp = draw_sort_button(ui, state.sort, compact);
             zone.register_with_rect(sort_resp.id, sort_resp.rect);
             egui::Popup::menu(&sort_resp).show(|ui| {
@@ -1210,6 +1245,15 @@ fn draw_filter_row(
                     }
                 }
             });
+
+            if let Some(pill_label) = &queue_pill_label {
+                let pill_resp = build_queue_header_pill(ui, pill_label, compact);
+                zone.register_with_rect(pill_resp.id, pill_resp.rect);
+                if pill_resp.clicked() {
+                    state.options_open = false;
+                    state.build_queue_open = true;
+                }
+            }
         });
     });
 
@@ -1274,6 +1318,51 @@ fn library_filter_pill(ui: &mut Ui, label: &str, active: bool, compact: bool) ->
     let pos = Align2::CENTER_CENTER.align_size_within_rect(galley.size(), rect);
     ui.painter().galley(pos.min, galley, fg);
     paint_focus_ring(ui, &response);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    response
+}
+
+fn build_queue_header_pill(ui: &mut Ui, label: &str, compact: bool) -> egui::Response {
+    let height = 32.0;
+    let pad_x = if compact { 10.0 } else { 12.0 };
+    let dot_d = 7.0;
+    let dot_gap = 6.0;
+    let radius = 14;
+    let font_size = if compact { 11.5 } else { 12.5 };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), ui_semibold(font_size), TEXT);
+    let size = Vec2::new(pad_x + dot_d + dot_gap + galley.size().x + pad_x, height);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+
+    let fill = if response.hovered() {
+        Color32::from_rgb(0x23, 0x26, 0x33)
+    } else {
+        Color32::from_rgb(0x18, 0x1B, 0x26)
+    };
+    let stroke = if response.hovered() {
+        Stroke::new(1.0, BUILDING)
+    } else {
+        Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(BUILDING.r(), BUILDING.g(), BUILDING.b(), 120),
+        )
+    };
+    ui.painter()
+        .rect(rect, CornerRadius::same(radius), fill, stroke, StrokeKind::Inside);
+    let dot_center = Pos2::new(rect.left() + pad_x + dot_d * 0.5, rect.center().y);
+    ui.painter().circle_filled(dot_center, dot_d * 0.5, BUILDING);
+    let text_pos = Pos2::new(
+        rect.left() + pad_x + dot_d + dot_gap,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    ui.painter().galley(text_pos, galley, TEXT);
+    if response.gained_focus()
+        || (response.has_focus() && !ui.clip_rect().contains_rect(response.rect))
+    {
+        response.scroll_to_me(Some(egui::Align::Center));
+    }
+    paint_focus_ring_with_radius(ui, &response, radius);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     response
 }
@@ -2644,6 +2733,7 @@ fn draw_settings_tab(
                     ui,
                     snapshot,
                     compact,
+                    &mut state.build_queue_open,
                     &mut settings_zone,
                     commands,
                 );
@@ -2685,9 +2775,21 @@ fn draw_settings_tab(
         ui.add_space(section_gap);
         draw_settings_library_section(ui, snapshot, hs, compact, &mut settings_zone, commands);
         ui.add_space(section_gap);
-        draw_settings_native_section(ui, snapshot, compact, &mut settings_zone, commands);
+        draw_settings_native_section(
+            ui,
+            snapshot,
+            compact,
+            &mut state.build_queue_open,
+            &mut settings_zone,
+            commands,
+        );
         ui.add_space(section_gap);
         draw_settings_about_section(ui, snapshot, hs, compact, &mut settings_zone, commands);
+    }
+
+    if let Some(queue) = snapshot.build_queue.filter(|q| q.has_items()) {
+        ui.add_space(section_gap);
+        let _ = draw_build_queue_card(ui, &queue, compact, false, &mut settings_zone, commands);
     }
 
     if let Some(center) = &snapshot.build_center {
@@ -3245,16 +3347,20 @@ fn draw_settings_native_section(
     ui: &mut Ui,
     snapshot: &CouchHomeSnapshot<'_>,
     compact: bool,
+    build_queue_open: &mut bool,
     zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
 ) {
-    let can_compile_any = snapshot
+    let unbuilt_count = snapshot
         .games
         .iter()
-        .any(|game| game.available && game.native.can_compile());
+        .filter(|game| game.available && game.native.can_compile())
+        .count();
+    let has_queue_items = snapshot.build_queue.is_some_and(|q| q.has_items());
     if snapshot.engine_unavailable_note.is_none()
         && snapshot.automatic_native.is_none()
-        && !can_compile_any
+        && unbuilt_count == 0
+        && !has_queue_items
     {
         return;
     }
@@ -3278,10 +3384,50 @@ fn draw_settings_native_section(
                 commands.push(CouchCommand::SetAutomaticNative(next));
             }
         }
-        if can_compile_any
-            && settings_action_button(ui, "Compile All Native", compact, zone).clicked()
-        {
-            commands.push(CouchCommand::CompileAllNative);
+        if let Some(queue) = snapshot.build_queue {
+            let choices: [(BuildConcurrency, &str); 3] = [
+                (BuildConcurrency::Auto, "Auto"),
+                (BuildConcurrency::One, "1"),
+                (BuildConcurrency::Two, "2"),
+            ];
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                ui.label(
+                    RichText::new("Build concurrency")
+                        .font(ui_medium(if compact { 12.0 } else { 13.0 }))
+                        .color(TEXT),
+                );
+                if let Some(next) = form_segmented(
+                    ui,
+                    "settings-build-concurrency",
+                    queue.concurrency,
+                    &choices,
+                    FormSegmentedOptions {
+                        height: 32.0,
+                        ..FormSegmentedOptions::inline()
+                    },
+                    Some(zone),
+                ) {
+                    commands.push(CouchCommand::SetBuildConcurrency(next));
+                }
+            });
+        }
+        if unbuilt_count > 0 || has_queue_items {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                if unbuilt_count > 0 {
+                    let label = format!("Compile All ({unbuilt_count})");
+                    if settings_action_button(ui, &label, compact, zone).clicked() {
+                        *build_queue_open = true;
+                        commands.push(CouchCommand::CompileAllNative);
+                    }
+                }
+                if has_queue_items
+                    && settings_action_button(ui, "Open Build Queue", compact, zone).clicked()
+                {
+                    *build_queue_open = true;
+                }
+            });
         }
     });
 }
@@ -3801,6 +3947,7 @@ fn draw_game_settings_panel(
             NativeStatus::Unavailable => "Needs Setup",
             NativeStatus::Ready => "Native AOT",
             NativeStatus::Compiling => "Compiling...",
+            NativeStatus::Linking => "Linking...",
             NativeStatus::Queued
             | NativeStatus::Discovering
             | NativeStatus::TrialQueued
@@ -3932,6 +4079,7 @@ fn draw_launch(ui: &mut Ui, launch: &LaunchCard<'_>, commands: &mut Vec<CouchCom
                 let status = match step {
                     NativeStatus::Queued | NativeStatus::Discovering => "Preparing...",
                     NativeStatus::Compiling => "Compiling...",
+                    NativeStatus::Linking => "Linking...",
                     NativeStatus::TrialQueued | NativeStatus::Trying => "Verifying native build...",
                     _ => "Preparing...",
                 };
@@ -4009,6 +4157,391 @@ fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+fn draw_build_queue_card(
+    ui: &mut Ui,
+    queue: &BuildQueueUi<'_>,
+    compact: bool,
+    show_close: bool,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) -> bool {
+    let mut close_clicked = false;
+    let margin = if compact { 12i8 } else { 16i8 };
+    card_frame()
+        .fill(RAIL_CARD_BG)
+        .stroke(Stroke::new(1.0, HAIRLINE))
+        .inner_margin(egui::Margin::same(margin))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = if compact { 8.0 } else { 10.0 };
+
+            // Header: live count + core budget, Concurrency (Auto / 1 / 2), Cancel All, Close.
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                ui.label(
+                    RichText::new("Build Queue")
+                        .font(display_font(if compact { 16.5 } else { 19.0 }))
+                        .color(TEXT),
+                );
+                status_dot(ui, if queue.has_items() { BUILDING } else { TEXT_MUTED });
+                ui.label(
+                    RichText::new(queue.header_summary())
+                        .font(ui_semibold(if compact { 12.0 } else { 13.0 }))
+                        .color(if queue.has_items() { TEXT } else { TEXT_MUTED }),
+                );
+                if queue.effective_slots > 0 && queue.per_slot_core_budget > 0 {
+                    paint_meta_dot(ui);
+                    let slot_word = if queue.effective_slots == 1 {
+                        "slot"
+                    } else {
+                        "slots"
+                    };
+                    let budget_text = format!(
+                        "{} {slot_word} \u{00B7} {} jobs/build",
+                        queue.effective_slots, queue.per_slot_core_budget
+                    );
+                    ui.label(
+                        RichText::new(budget_text)
+                            .font(mono_medium(if compact { 10.5 } else { 11.5 }))
+                            .color(TEXT_MUTED),
+                    );
+                }
+            });
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                ui.label(
+                    RichText::new("Concurrency")
+                        .font(ui_medium(if compact { 11.5 } else { 12.5 }))
+                        .color(TEXT_SECONDARY),
+                );
+                let choices: [(BuildConcurrency, &str); 3] = [
+                    (BuildConcurrency::Auto, "Auto"),
+                    (BuildConcurrency::One, "1"),
+                    (BuildConcurrency::Two, "2"),
+                ];
+                if let Some(next) = form_segmented(
+                    ui,
+                    if show_close {
+                        "build-queue-drawer-concurrency"
+                    } else {
+                        "build-queue-inline-concurrency"
+                    },
+                    queue.concurrency,
+                    &choices,
+                    FormSegmentedOptions {
+                        height: 32.0,
+                        ..FormSegmentedOptions::inline()
+                    },
+                    Some(zone),
+                ) {
+                    commands.push(CouchCommand::SetBuildConcurrency(next));
+                }
+
+                let cancel_all_enabled = queue.has_cancellable_items();
+                let cancel_all = form_compact_button_enabled(
+                    ui,
+                    "Cancel All",
+                    32.0,
+                    true,
+                    cancel_all_enabled,
+                );
+                zone.register_enabled_with_rect(cancel_all.id, cancel_all_enabled, cancel_all.rect);
+                if cancel_all.clicked() {
+                    commands.push(CouchCommand::CancelAllNativeBuilds);
+                }
+
+                if show_close {
+                    let close_btn = form_compact_button_enabled(ui, "Close", 32.0, false, true);
+                    zone.register_with_rect(close_btn.id, close_btn.rect);
+                    if close_btn.clicked() {
+                        close_clicked = true;
+                    }
+                }
+            });
+
+            if !queue.has_items() {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("No native builds are active or queued right now.")
+                        .font(ui_regular(12.5))
+                        .color(TEXT_MUTED),
+                );
+                return;
+            }
+
+            // Section 1: Active Now (top section).
+            if !queue.active.is_empty() {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("ACTIVE NOW")
+                        .font(mono_semibold(if compact { 10.0 } else { 10.5 }))
+                        .color(TEXT_MUTED),
+                );
+                for item in queue.active {
+                    ui.push_id(("bq-active", item.id), |ui| {
+                        egui::Frame::new()
+                            .fill(SURFACE)
+                            .stroke(Stroke::new(1.0, HAIRLINE))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 6.0;
+
+                                let row_w = ui.available_width();
+                                let right_reserve = 148.0_f32;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new((row_w - right_reserve).max(120.0), 32.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(item.title)
+                                                        .font(ui_semibold(if compact {
+                                                            12.5
+                                                        } else {
+                                                            13.5
+                                                        }))
+                                                        .color(TEXT),
+                                                )
+                                                .truncate(),
+                                            );
+                                            status_dot(ui, BUILDING);
+                                            ui.label(
+                                                RichText::new(item.stage.label())
+                                                    .font(ui_medium(if compact {
+                                                        11.5
+                                                    } else {
+                                                        12.0
+                                                    }))
+                                                    .color(TEXT_SECONDARY),
+                                            );
+                                        },
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            let cancel = form_compact_button_enabled(
+                                                ui, "Cancel", 32.0, true, true,
+                                            );
+                                            zone.register_with_rect(cancel.id, cancel.rect);
+                                            if cancel.clicked() {
+                                                commands.push(CouchCommand::StopNative {
+                                                    id: item.id.to_owned(),
+                                                });
+                                            }
+                                            ui.label(
+                                                RichText::new(format_build_elapsed(item.elapsed))
+                                                    .font(mono_medium(11.5))
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        },
+                                    );
+                                });
+
+                                build_progress_bar(ui, item.progress_percent, 8.0);
+
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                    ui.label(
+                                        RichText::new(format!("{}%", item.progress_percent))
+                                            .font(mono_medium(11.0))
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                    if item.compiler_jobs > 0 {
+                                        paint_meta_dot(ui);
+                                        ui.label(
+                                            RichText::new(format!("{} jobs", item.compiler_jobs))
+                                                .font(mono_medium(11.0))
+                                                .color(TEXT_MUTED),
+                                        );
+                                    }
+                                    if item.foreground {
+                                        paint_meta_dot(ui);
+                                        ui.label(
+                                            RichText::new("Priority launch")
+                                                .font(mono_medium(11.0))
+                                                .color(BUILDING),
+                                        );
+                                    }
+                                });
+                            });
+                    });
+                }
+            }
+
+            // Section 2: Up Next (ordered top-down list).
+            if !queue.waiting.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("UP NEXT ({})", queue.waiting.len()))
+                        .font(mono_semibold(if compact { 10.0 } else { 10.5 }))
+                        .color(TEXT_MUTED),
+                );
+                let total_waiting = queue.waiting.len();
+                for (idx, item) in queue.waiting.iter().enumerate() {
+                    let can_move_up = item.can_reorder
+                        && idx > 0
+                        && queue.waiting[idx - 1].can_reorder;
+                    let can_move_down = item.can_reorder && idx + 1 < total_waiting;
+                    ui.push_id(("bq-waiting", item.id), |ui| {
+                        egui::Frame::new()
+                            .fill(SURFACE)
+                            .stroke(Stroke::new(1.0, HAIRLINE))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let row_w = ui.available_width();
+                                let render_actions =
+                                    |ui: &mut Ui, zone: &mut FocusZone, cmds: &mut Vec<CouchCommand>| {
+                                        let top_btn = form_compact_button_enabled(
+                                            ui,
+                                            "Top",
+                                            32.0,
+                                            false,
+                                            can_move_up,
+                                        );
+                                        zone.register_enabled_with_rect(
+                                            top_btn.id,
+                                            can_move_up,
+                                            top_btn.rect,
+                                        );
+                                        if top_btn.clicked() {
+                                            cmds.push(CouchCommand::BuildQueueMoveTop {
+                                                id: item.id.to_owned(),
+                                            });
+                                        }
+
+                                        let up_btn = form_compact_button_enabled(
+                                            ui,
+                                            "Up",
+                                            32.0,
+                                            false,
+                                            can_move_up,
+                                        );
+                                        zone.register_enabled_with_rect(
+                                            up_btn.id,
+                                            can_move_up,
+                                            up_btn.rect,
+                                        );
+                                        if up_btn.clicked() {
+                                            cmds.push(CouchCommand::BuildQueueMoveUp {
+                                                id: item.id.to_owned(),
+                                            });
+                                        }
+
+                                        let down_btn = form_compact_button_enabled(
+                                            ui,
+                                            "Down",
+                                            32.0,
+                                            false,
+                                            can_move_down,
+                                        );
+                                        zone.register_enabled_with_rect(
+                                            down_btn.id,
+                                            can_move_down,
+                                            down_btn.rect,
+                                        );
+                                        if down_btn.clicked() {
+                                            cmds.push(CouchCommand::BuildQueueMoveDown {
+                                                id: item.id.to_owned(),
+                                            });
+                                        }
+
+                                        let remove_btn = form_compact_button_enabled(
+                                            ui, "Remove", 32.0, true, true,
+                                        );
+                                        zone.register_with_rect(remove_btn.id, remove_btn.rect);
+                                        if remove_btn.clicked() {
+                                            cmds.push(CouchCommand::StopNative {
+                                                id: item.id.to_owned(),
+                                            });
+                                        }
+                                    };
+
+                                if row_w >= 470.0 {
+                                    let actions_reserve = 256.0_f32;
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new((row_w - actions_reserve).max(150.0), 32.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                ui.label(
+                                                    RichText::new(format!("#{}", item.position))
+                                                        .font(mono_semibold(11.5))
+                                                        .color(TEXT_MUTED),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(item.title)
+                                                            .font(ui_medium(if compact {
+                                                                12.5
+                                                            } else {
+                                                                13.0
+                                                            }))
+                                                            .color(TEXT),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                if !item.work_label.is_empty()
+                                                    && item.work_label != "Build"
+                                                {
+                                                    ui.label(
+                                                        RichText::new(item.work_label)
+                                                            .font(mono_medium(10.5))
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(actions_reserve - 6.0, 32.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                render_actions(ui, zone, commands);
+                                            },
+                                        );
+                                    });
+                                } else {
+                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.label(
+                                            RichText::new(format!("#{}", item.position))
+                                                .font(mono_semibold(11.5))
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(item.title)
+                                                    .font(ui_medium(12.5))
+                                                    .color(TEXT),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                        render_actions(ui, zone, commands);
+                                    });
+                                }
+                            });
+                    });
+                }
+            }
+        });
+    close_clicked
 }
 
 fn draw_build_center(

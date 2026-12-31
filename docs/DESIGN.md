@@ -1454,12 +1454,26 @@ play-while-building` > default (`false`). Newly imported ROMs and downloaded
 Free Games schedule cancelable background pre-warms via `AotManager::prewarm`
 (cancelled via `AotManager::cancel_prewarm` when a library folder is removed).
 The Home Settings tab exposes the Native Build Center backed by
-`AotManager::build_center_report` (`aot_manager.rs`, `before_play.rs`,
-`profile_state.rs`, `cli.rs`, `home.rs`), surfacing the active build/trial
-queue, per-game `trial.json` outcome, failure reason, Retry and Stop actions,
-on-disk cache footprint under `aot-cache` (computed off the UI thread without
-following symlinks and without auto-deleting private builds), local
-engine/toolchain readiness requirements, and separate **time-to-input** vs
+`AotManager::build_center_report` and the reorderable top-down **Build Queue**
+panel/drawer backed by `AotManager::build_queue_snapshot` (`aot_manager.rs`,
+`before_play.rs`, `profile_state.rs`, `cli.rs`, `home.rs`), reachable both from
+a compact Library header pill (`Building N · M queued`) whenever builds are
+active or queued and immediately upon clicking **Compile All (N)** in Settings.
+The Build Queue displays **Active Now** (live stage `Discovering` / `Compiling`
+/ `Linking` / `Verifying`, progress bar, elapsed timer, and per-item Cancel)
+above **Up Next** in exact execution order with **Top**, **Up**, **Down**, and
+**Remove** actions, **Cancel All** (atomically clearing waiting jobs, pending
+pre-warm scans, and non-launch background builds without requeuing), and a
+persisted `[native] concurrency` control (`Auto` = 2 slots on `>= 8` cores / 1
+slot on `< 8` cores, or explicit `1` / `2`) that splits
+`default_shard_compile_jobs` across active slots (`max(2, total / slots)`) while
+foreground `Reason::Launch` builds preempt to #1 with full cores. Off-lock
+pre-warm scan workers wrap in-flight and worker accounting in RAII `Drop` guards
+so panic unwinds never leak `prewarm_scan_in_flight` or worker counts. The Build
+Center also surfaces per-game `trial.json` outcome, failure reason, Retry and
+Stop actions, on-disk cache footprint under `aot-cache` (computed off the UI
+thread without following symlinks and without auto-deleting private builds),
+local engine/toolchain readiness requirements, and separate **time-to-input** vs
 **time-to-native-readiness** readouts. Existing file locks (`build.lock`,
 `publish.lock`, `playing.lock`, `match.lock`), receipts, and match-time build
 pauses remain unchanged.

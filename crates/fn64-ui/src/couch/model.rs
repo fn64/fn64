@@ -147,6 +147,194 @@ pub struct CouchGame<'a> {
     pub has_custom_cover: bool,
 }
 
+/// Bounded concurrent native build slots preference (`Auto` / `1` / `2`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum BuildConcurrency {
+    #[default]
+    Auto,
+    One,
+    Two,
+}
+
+impl BuildConcurrency {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::One, Self::Two];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::One => "1",
+            Self::Two => "2",
+        }
+    }
+
+    pub const fn toml_token(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::One => "1",
+            Self::Two => "2",
+        }
+    }
+
+    pub fn from_toml_token(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "1" | "one" => Some(Self::One),
+            "2" | "two" => Some(Self::Two),
+            _ => None,
+        }
+    }
+
+    /// Resolve effective concurrent build slots for `logical_cores`:
+    /// `Auto` runs `2` concurrent builds on `>= 8` logical cores and `1` on `< 8` cores.
+    pub const fn resolved_slots(self, logical_cores: usize) -> usize {
+        match self {
+            Self::Auto => {
+                if logical_cores >= 8 {
+                    2
+                } else {
+                    1
+                }
+            }
+            Self::One => 1,
+            Self::Two => 2,
+        }
+    }
+}
+
+impl serde::Serialize for BuildConcurrency {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.toml_token())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for BuildConcurrency {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = BuildConcurrency;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("build concurrency \"auto\", \"1\", or \"2\" (or integer 1 or 2)")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                BuildConcurrency::from_toml_token(value)
+                    .ok_or_else(|| E::invalid_value(serde::de::Unexpected::Str(value), &self))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                match value {
+                    1 => Ok(BuildConcurrency::One),
+                    2 => Ok(BuildConcurrency::Two),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Unsigned(value), &self)),
+                }
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                match value {
+                    1 => Ok(BuildConcurrency::One),
+                    2 => Ok(BuildConcurrency::Two),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Signed(value), &self)),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// Live stage displayed for an actively running build in the Build Queue panel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BuildQueueStage {
+    #[default]
+    Discovering,
+    Compiling,
+    Linking,
+    Verifying,
+}
+
+impl BuildQueueStage {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Discovering => "Discovering",
+            Self::Compiling => "Compiling",
+            Self::Linking => "Linking",
+            Self::Verifying => "Verifying",
+        }
+    }
+}
+
+/// One actively building game in the top-down Build Queue panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildQueueActiveItem<'a> {
+    pub id: &'a str,
+    pub title: &'a str,
+    pub stage: BuildQueueStage,
+    /// Stage + elapsed progress fill in `0..=100`.
+    pub progress_percent: u8,
+    pub elapsed: Duration,
+    /// True when this build is a foreground Launch preempting background slots.
+    pub foreground: bool,
+    /// Compiler worker jobs (`FN64_RECOMPILE_JOBS`) granted to this slot.
+    pub compiler_jobs: usize,
+}
+
+/// One waiting game in the ordered Up Next section of the Build Queue panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildQueueWaitingItem<'a> {
+    pub id: &'a str,
+    pub title: &'a str,
+    /// 1-based queue position within the Up Next list.
+    pub position: usize,
+    /// Short work label (`"Build"` or `"Verify"`).
+    pub work_label: &'a str,
+    /// False for pinned foreground Launch entries that cannot be reordered.
+    pub can_reorder: bool,
+}
+
+/// Top-down Build Queue snapshot surfaced in the Build Queue panel/drawer and
+/// the compact Library header pill whenever native builds are active or queued.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BuildQueueUi<'a> {
+    pub active: &'a [BuildQueueActiveItem<'a>],
+    pub waiting: &'a [BuildQueueWaitingItem<'a>],
+    pub concurrency: BuildConcurrency,
+    pub effective_slots: usize,
+    pub total_core_budget: usize,
+    pub per_slot_core_budget: usize,
+}
+
+impl BuildQueueUi<'_> {
+    pub const fn has_items(&self) -> bool {
+        !self.active.is_empty() || !self.waiting.is_empty()
+    }
+
+    pub fn has_cancellable_items(&self) -> bool {
+        !self.waiting.is_empty() || self.active.iter().any(|item| !item.foreground)
+    }
+
+    /// Compact Library header pill text (for example `"Building 2 - 14 queued"` with middle dot).
+    pub fn pill_label(&self) -> String {
+        match (self.active.len(), self.waiting.len()) {
+            (0, 0) => "Build Queue".to_owned(),
+            (a, 0) => format!("Building {a}"),
+            (0, w) => format!("{w} queued"),
+            (a, w) => format!("Building {a} \u{00B7} {w} queued"),
+        }
+    }
+
+    /// Build Queue header summary (for example `"2 building - 14 queued"` with middle dot).
+    pub fn header_summary(&self) -> String {
+        match (self.active.len(), self.waiting.len()) {
+            (0, 0) => "Idle".to_owned(),
+            (a, 0) => format!("{a} building"),
+            (0, w) => format!("{w} queued"),
+            (a, w) => format!("{a} building \u{00B7} {w} queued"),
+        }
+    }
+}
+
 /// Out-of-sight native trial outcome surfaced in the Native Build Center.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum BuildTrialUi<'a> {
@@ -264,6 +452,7 @@ pub enum NativeStatus<'a> {
     Queued,
     Discovering,
     Compiling,
+    Linking,
     /// Built, and to be tested before it is offered. Nothing is about to.
     Untried,
     /// The same, and it is tested as soon as no game runs.
@@ -320,6 +509,17 @@ impl EngineStatusPill {
                 };
                 Self {
                     label: "Compiling...".to_owned(),
+                    tone: EnginePillTone::Building,
+                    detail: Some(detail),
+                }
+            }
+            NativeStatus::Linking => {
+                let detail = match elapsed {
+                    Some(d) => format!("Linking Native AOT ({}s)", d.as_secs()),
+                    None => "Linking Native AOT".to_owned(),
+                };
+                Self {
+                    label: "Linking...".to_owned(),
                     tone: EnginePillTone::Building,
                     detail: Some(detail),
                 }
@@ -394,6 +594,20 @@ impl EngineStatusPill {
                 detail: Some(detail),
             };
         }
+        if status == NativeStatus::Linking {
+            let detail = match elapsed {
+                Some(d) => format!(
+                    "Linking Native AOT ({}s). Applies after a restart once testing passes.",
+                    d.as_secs()
+                ),
+                None => "Applies after a restart once testing passes.".to_owned(),
+            };
+            return Self {
+                label: "Linking...".to_owned(),
+                tone: EnginePillTone::Building,
+                detail: Some(detail),
+            };
+        }
         if status.in_progress() {
             let stage = status.stage_name().unwrap_or("preparing");
             let detail = match elapsed {
@@ -442,6 +656,7 @@ impl NativeStatus<'_> {
             Self::Queued => Some("queued"),
             Self::Discovering => Some("discovering"),
             Self::Compiling => Some("compiling"),
+            Self::Linking => Some("linking"),
             Self::TrialQueued => Some("trial queued"),
             Self::Trying => Some("testing"),
             _ => None,
@@ -455,6 +670,7 @@ impl NativeStatus<'_> {
             Self::Queued => Some("Preparing..."),
             Self::Discovering => Some("Preparing..."),
             Self::Compiling => Some("Compiling..."),
+            Self::Linking => Some("Linking..."),
             Self::Untried => Some("Needs Setup"),
             Self::TrialQueued => Some("Preparing..."),
             Self::Trying => Some("Preparing..."),
@@ -475,7 +691,12 @@ impl NativeStatus<'_> {
     pub const fn in_progress(self) -> bool {
         matches!(
             self,
-            Self::Queued | Self::Discovering | Self::Compiling | Self::TrialQueued | Self::Trying
+            Self::Queued
+                | Self::Discovering
+                | Self::Compiling
+                | Self::Linking
+                | Self::TrialQueued
+                | Self::Trying
         )
     }
 
@@ -1274,6 +1495,8 @@ pub struct CouchHomeSnapshot<'a> {
     pub play_while_building: Option<bool>,
     /// Native Build Center snapshot (queue, trials, cache footprint, engine requirements).
     pub build_center: Option<BuildCenterUi<'a>>,
+    /// Ordered top-down Build Queue snapshot (active builds + waiting order + concurrency).
+    pub build_queue: Option<BuildQueueUi<'a>>,
     /// Honest plain-English 1-line note when no native compiler is bundled/available.
     pub engine_unavailable_note: Option<&'a str>,
     /// True while the background library folder indexer is actively scanning.
@@ -2025,6 +2248,22 @@ pub enum CouchCommand {
     },
     /// Compile every listed game that has no native code yet.
     CompileAllNative,
+    /// Move a waiting native build to the top of the Build Queue.
+    BuildQueueMoveTop {
+        id: String,
+    },
+    /// Move a waiting native build up one position in the Build Queue.
+    BuildQueueMoveUp {
+        id: String,
+    },
+    /// Move a waiting native build down one position in the Build Queue.
+    BuildQueueMoveDown {
+        id: String,
+    },
+    /// Cancel all waiting builds and non-launch active background builds atomically.
+    CancelAllNativeBuilds,
+    /// Persist bounded native build queue concurrency (`Auto` / `1` / `2`).
+    SetBuildConcurrency(BuildConcurrency),
     /// Compile games without being asked, or stop doing so.
     SetAutomaticNative(bool),
     /// Persist opt-in play-now preference (`[native] play-while-building`).

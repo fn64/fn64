@@ -32,6 +32,7 @@ impl FocusZoneId {
     pub const HOME_MULTIPLAYER: Self = Self("home.multiplayer");
     pub const HOME_ROOM: Self = Self("home.room");
     pub const HOME_SETTINGS: Self = Self("home.settings");
+    pub const HOME_BUILD_QUEUE: Self = Self("home.build_queue");
     pub const HOME_OPTIONS: Self = Self("home.options");
     pub const HOME_ADD_ROM: Self = Self("home.add_rom");
     pub const HOME_LAUNCH: Self = Self("home.launch");
@@ -62,6 +63,7 @@ pub enum FocusViewScope {
     HomeMultiplayer,
     HomeRoomLobby,
     HomeSettings,
+    HomeBuildQueue,
     HomeAddRom,
     HomeLaunch,
     HomeModPreview,

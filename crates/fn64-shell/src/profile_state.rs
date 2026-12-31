@@ -147,6 +147,53 @@ impl ProfileState {
         crate::cli::save_play_while_building(self.config_file.as_ref().ok_or_else(none)?, on)
     }
 
+    /// Persistent bounded build queue concurrency (`[native] concurrency`:
+    /// `"auto"`, `"1"`, or `"2"`).
+    pub fn build_concurrency(&self) -> io::Result<fn64_ui::couch::BuildConcurrency> {
+        let text = match self.config_file.as_ref().map(std::fs::read_to_string) {
+            Some(Err(error)) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            Some(Ok(text)) => text,
+            _ => String::new(),
+        };
+        let root: toml::Table = toml::from_str(&text).map_err(io::Error::other)?;
+        let Some(saved) = root.get("native").and_then(|table| table.get("concurrency")) else {
+            return Ok(crate::cli::NativeKnobs::default().concurrency);
+        };
+        if let Some(raw) = saved.as_str() {
+            return fn64_ui::couch::BuildConcurrency::from_toml_token(raw).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid [native] concurrency {raw:?}"),
+                )
+            });
+        }
+        if let Some(num) = saved.as_integer() {
+            return match num {
+                1 => Ok(fn64_ui::couch::BuildConcurrency::One),
+                2 => Ok(fn64_ui::couch::BuildConcurrency::Two),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid [native] concurrency {num}"),
+                )),
+            };
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid [native] concurrency value",
+        ))
+    }
+
+    pub fn set_build_concurrency(
+        &self,
+        concurrency: fn64_ui::couch::BuildConcurrency,
+    ) -> io::Result<()> {
+        let none = || io::Error::other("this system has no settings folder");
+        crate::cli::save_build_concurrency(
+            self.config_file.as_ref().ok_or_else(none)?,
+            concurrency,
+        )
+    }
+
     /// Read persistent FTUE onboarding state (`#1272`). Defaults to incomplete
     /// with `auto_save_on_exit = true` on a fresh or corrupt profile file so
     /// subsequent writes self-heal cleanly.
@@ -394,6 +441,38 @@ mod tests {
         assert!(!win_a.play_while_building().unwrap());
         assert!(ProfileState::new(&paths, None)
             .set_play_while_building(true)
+            .is_err());
+    }
+
+    #[test]
+    fn build_concurrency_syncs_across_two_windows_of_one_profile() {
+        use fn64_ui::couch::BuildConcurrency;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fn64.toml");
+        let paths = ProfilePaths::resolve(Some(dir.path()));
+        let [win_a, win_b] = [(); 2].map(|()| ProfileState::new(&paths, Some(file.clone())));
+        assert_eq!(win_a.build_concurrency().unwrap(), BuildConcurrency::Auto);
+
+        for mode in [
+            BuildConcurrency::One,
+            BuildConcurrency::Two,
+            BuildConcurrency::Auto,
+        ] {
+            win_a.set_build_concurrency(mode).unwrap();
+            assert_eq!(win_b.build_concurrency().unwrap(), mode);
+        }
+
+        // Integer shorthand written manually to fn64.toml is also accepted.
+        std::fs::write(&file, "[native]\nconcurrency = 2\n").unwrap();
+        assert_eq!(win_b.build_concurrency().unwrap(), BuildConcurrency::Two);
+
+        // Invalid values return an error instead of silently clobbering.
+        std::fs::write(&file, "[native]\nconcurrency = 9\n").unwrap();
+        assert!(win_b.build_concurrency().is_err());
+
+        assert!(ProfileState::new(&paths, None)
+            .set_build_concurrency(BuildConcurrency::One)
             .is_err());
     }
 

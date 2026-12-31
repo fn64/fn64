@@ -318,6 +318,7 @@ impl CouchUi {
             || self.free_games_modal_open
             || self.mod_preview_open
             || self.game_settings_open
+            || self.home.build_queue_open
             || self.wants_keyboard_input()
             || self.focus.trap_guard().is_editing()
     }
@@ -335,8 +336,21 @@ impl CouchUi {
     }
 
     pub fn select_home_tab(&mut self, tab: HomeTab) {
+        self.home.build_queue_open = false;
         if self.home.tab != tab {
             self.home.tab = tab;
+            self.release_focus();
+            self.sync_home_scope();
+        }
+    }
+
+    pub fn build_queue_open(&self) -> bool {
+        self.home.build_queue_open
+    }
+
+    pub fn set_build_queue_open(&mut self, open: bool) {
+        if self.home.build_queue_open != open {
+            self.home.build_queue_open = open;
             self.release_focus();
             self.sync_home_scope();
         }
@@ -612,6 +626,8 @@ impl CouchUi {
             FocusViewScope::Ftue
         } else if self.mod_preview_open {
             FocusViewScope::HomeModPreview
+        } else if self.home.build_queue_open {
+            FocusViewScope::HomeBuildQueue
         } else if self.home.tab == HomeTab::Multiplayer && self.in_room_lobby {
             FocusViewScope::HomeRoomLobby
         } else {
@@ -1030,6 +1046,36 @@ impl CouchUi {
             return true;
         }
 
+        // 5b. Native Build Queue panel/drawer on Home: keep D-pad/keyboard focus
+        //     strictly inside FocusZoneId::HOME_BUILD_QUEUE and unwind cleanly on Back.
+        if self.view == View::Home && self.home.build_queue_open && !self.game_settings_open {
+            match event {
+                GamepadNavEvent::PrevTab | GamepadNavEvent::NextTab => return true,
+                GamepadNavEvent::Up | GamepadNavEvent::Left => {
+                    self.push_key(egui::Key::Tab, egui::Modifiers::SHIFT);
+                }
+                GamepadNavEvent::Down | GamepadNavEvent::Right => {
+                    self.push_key(egui::Key::Tab, egui::Modifiers::NONE);
+                }
+                GamepadNavEvent::Activate => {
+                    if self.context().memory(|m| m.focused()).is_none() {
+                        let _ = self.focus.ensure_valid_focus();
+                        self.focus.sync_egui_focus(self.context());
+                    }
+                    if !self.wants_keyboard_input() {
+                        self.push_key(egui::Key::Space, egui::Modifiers::NONE);
+                    }
+                }
+                GamepadNavEvent::Back => {
+                    self.home.build_queue_open = false;
+                    self.release_focus();
+                    self.sync_home_scope();
+                }
+                GamepadNavEvent::ToggleOverlay | GamepadNavEvent::Options => return false,
+            }
+            return true;
+        }
+
         // 6. Standard Home tabs (Library / Online & Room Lobby / Settings / Add ROM)
         //    and Tab Docked Drawer.
         match event {
@@ -1354,7 +1400,8 @@ impl CouchUi {
                         && !self.free_games_modal_open
                         && !self.launching
                         && !self.mod_preview_open
-                        && !self.game_settings_open;
+                        && !self.game_settings_open
+                        && !self.home.build_queue_open;
                     if online_shortcuts_ok && !key.repeat && no_shortcut_mods {
                         if let Key::Character(ch) = &key.logical_key {
                             if !self.in_room_lobby {
@@ -1383,7 +1430,8 @@ impl CouchUi {
                         && !self.free_games_modal_open
                         && !self.launching
                         && !self.mod_preview_open
-                        && !self.game_settings_open;
+                        && !self.game_settings_open
+                        && !self.home.build_queue_open;
                     if library_shortcuts_ok && !key.repeat && no_shortcut_mods {
                         if let Key::Character(ch) = &key.logical_key {
                             if ch.eq_ignore_ascii_case("s") {
@@ -1421,6 +1469,7 @@ impl CouchUi {
                                 || self.launching
                                 || self.mod_preview_open
                                 || self.game_settings_open
+                                || self.home.build_queue_open
                                 || focused
                                 || self.home.tab != HomeTab::Library
                                 || (self.home.tab == HomeTab::Library
@@ -1782,6 +1831,23 @@ impl CouchUi {
                 None,
                 false,
             )
+        } else if self.home.build_queue_open && !self.game_settings_open {
+            let top_h = if screen_rect.width() < 960.0 {
+                46.0
+            } else {
+                HOME_TOP_BAR_PT
+            };
+            let body_rect = Rect::from_min_max(
+                Pos2::new(screen_rect.left(), screen_rect.top() + top_h),
+                Pos2::new(screen_rect.right(), f32::INFINITY),
+            );
+            (
+                FocusZoneId::HOME_BUILD_QUEUE,
+                ZoneLayout::VerticalList,
+                HarvestBounds::Rect(body_rect),
+                None,
+                true,
+            )
         } else if self.ftue_active {
             (
                 FocusZoneId::FTUE_STEP_1,
@@ -1817,6 +1883,9 @@ impl CouchUi {
                 (game.id.to_owned(), game.available)
             })
             .collect();
+        if snapshot.build_queue.is_some_and(|q| !q.active.is_empty()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
         finish(full_output, commands)
     }
 

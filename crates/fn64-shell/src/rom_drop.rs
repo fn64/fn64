@@ -29,9 +29,10 @@ use fn64_net::room::{
 };
 use fn64_ui::couch::profile_picker::ProfilePickerAction;
 use fn64_ui::couch::{
-    BuildCenterUi, BuildQueueRow, BuildTrialUi, ControllerFamily, CouchCommand, CouchGame,
-    CouchHomeSnapshot, CouchPort, CouchUi, FtueState, GameAspect, GameAudioChange, HomeSettingsUi,
-    HomeTab, HomebrewCatalogState, HomebrewGameItem, HomebrewInstallStatus, HomebrewShelfUi,
+    BuildCenterUi, BuildQueueActiveItem, BuildQueueRow, BuildQueueUi, BuildQueueWaitingItem,
+    BuildTrialUi, ControllerFamily, CouchCommand, CouchGame, CouchHomeSnapshot, CouchPort,
+    CouchUi, FtueState, GameAspect, GameAudioChange, HomeSettingsUi, HomeTab,
+    HomebrewCatalogState, HomebrewGameItem, HomebrewInstallStatus, HomebrewShelfUi,
     InvitePreflightUi, LatencyPresetChoice, LivePadPreview, ModProfilePackageUi,
     ModProfilePreviewUi, PortOccupant, PreflightCheckRow, PreflightCheckStatus, ThumbnailImage,
     ViewFilter,
@@ -43,8 +44,10 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-use crate::aot_manager::{AotManager, BuildCenterReport, Phase, TrialSummary};
-use crate::aot_policy::{Pace, Play, Work};
+use crate::aot_manager::{
+    AotManager, BuildCenterReport, BuildQueueSnapshot, Phase, TrialSummary,
+};
+use crate::aot_policy::{Pace, Play, Reason, Work};
 use crate::before_play::{plan_launch_with_policy, LaunchPlan, VettedRom, Waiting};
 use crate::box_art::{BoxArtSettings, CoverScan};
 use crate::cli::{ConfigLocation, Knobs};
@@ -1858,9 +1861,11 @@ impl RomDropApp {
                 }
             }
             CouchCommand::StopNative { id } => {
-                if let Some(rom) = self.shelf_entry(&id).map(|rom| rom.path.clone()) {
-                    self.native.stop(&rom);
-                }
+                let rom = self
+                    .shelf_entry(&id)
+                    .map(|rom| rom.path.clone())
+                    .unwrap_or_else(|| PathBuf::from(&id));
+                self.native.stop(&rom);
             }
             CouchCommand::ChooseEngine { id, mode } => {
                 if let Some(rom) = self.available_shelf_path(&id) {
@@ -1875,9 +1880,45 @@ impl RomDropApp {
                     .iter()
                     .filter(|rom| rom.available)
                     .map(|rom| rom.path.clone())
-                    .filter(|rom| self.native.phase(rom) == Some(Phase::InstantReady))
+                    .filter(|rom| {
+                        self.native
+                            .phase(rom)
+                            .is_some_and(|phase| phase.to_ui().can_compile())
+                    })
                     .collect();
                 self.compile(roms);
+            }
+            CouchCommand::BuildQueueMoveTop { id } => {
+                let rom = self
+                    .shelf_entry(&id)
+                    .map(|rom| rom.path.clone())
+                    .unwrap_or_else(|| PathBuf::from(&id));
+                self.native.move_rom_to_top(&rom);
+            }
+            CouchCommand::BuildQueueMoveUp { id } => {
+                let rom = self
+                    .shelf_entry(&id)
+                    .map(|rom| rom.path.clone())
+                    .unwrap_or_else(|| PathBuf::from(&id));
+                self.native.move_rom_up(&rom);
+            }
+            CouchCommand::BuildQueueMoveDown { id } => {
+                let rom = self
+                    .shelf_entry(&id)
+                    .map(|rom| rom.path.clone())
+                    .unwrap_or_else(|| PathBuf::from(&id));
+                self.native.move_rom_down(&rom);
+            }
+            CouchCommand::CancelAllNativeBuilds => {
+                let cancelled = self.native.cancel_all();
+                if cancelled > 0 {
+                    self.status = Some(format!("Cancelled {cancelled} native build(s)."));
+                }
+            }
+            CouchCommand::SetBuildConcurrency(concurrency) => {
+                if let Err(error) = self.native.set_concurrency(concurrency) {
+                    self.error = Some(format!("Cannot save build concurrency: {error}"));
+                }
             }
             CouchCommand::SetAutomaticNative(on) => self.set_automatic_native(on),
             CouchCommand::SetPlayWhileBuilding(on) => self.set_play_while_building(on),
@@ -2900,6 +2941,28 @@ impl RomDropApp {
             })
             .collect();
         let center_report = self.native.build_center_report();
+        let queue_snapshot = self.native.build_queue_snapshot();
+        let (owned_queue_active, owned_queue_waiting) =
+            build_queue_items(&queue_snapshot, &self.shelf);
+        let ui_queue_active: Vec<BuildQueueActiveItem<'_>> = owned_queue_active
+            .iter()
+            .map(OwnedQueueActive::as_ui)
+            .collect();
+        let ui_queue_waiting: Vec<BuildQueueWaitingItem<'_>> = owned_queue_waiting
+            .iter()
+            .map(OwnedQueueWaiting::as_ui)
+            .collect();
+        let build_queue = (self.native.unavailable().is_none()
+            || !ui_queue_active.is_empty()
+            || !ui_queue_waiting.is_empty())
+        .then_some(BuildQueueUi {
+            active: &ui_queue_active,
+            waiting: &ui_queue_waiting,
+            concurrency: queue_snapshot.concurrency,
+            effective_slots: queue_snapshot.effective_slots,
+            total_core_budget: queue_snapshot.total_core_budget,
+            per_slot_core_budget: queue_snapshot.per_slot_core_budget,
+        });
         let owned_rows = build_center_rows(&center_report, &self.shelf);
         let ui_rows: Vec<BuildQueueRow<'_>> = owned_rows
             .iter()
@@ -3288,6 +3351,7 @@ impl RomDropApp {
             automatic_native: automatic,
             play_while_building,
             build_center,
+            build_queue,
             engine_unavailable_note,
             library_indexing: self.library_indexing,
             invite_preflight,
@@ -4146,6 +4210,7 @@ fn build_center_rows(report: &BuildCenterReport, shelf: &[ShelfRom]) -> Vec<Owne
                 Phase::Queued
                 | Phase::Discovering
                 | Phase::Compiling
+                | Phase::Linking
                 | Phase::Untried
                 | Phase::TrialQueued
                 | Phase::Trying
@@ -4166,12 +4231,12 @@ fn build_center_rows(report: &BuildCenterReport, shelf: &[ShelfRom]) -> Vec<Owne
                     None => "Ready (cached)".to_owned(),
                 },
                 Phase::Queued => "Queued".to_owned(),
-                Phase::Discovering | Phase::Compiling => match game.active_elapsed {
+                Phase::Discovering | Phase::Compiling | Phase::Linking => match game.active_elapsed {
                     Some(elapsed) => {
                         let secs = elapsed.as_secs();
                         format!("Building {}:{:02}", secs / 60, secs % 60)
                     }
-                    None => "Building…".to_owned(),
+                    None => "Building...".to_owned(),
                 },
                 Phase::Untried | Phase::TrialQueued => "Awaiting trial (after play)".to_owned(),
                 Phase::Trying => match game.active_elapsed {
@@ -4208,6 +4273,92 @@ fn build_center_rows(report: &BuildCenterReport, shelf: &[ShelfRom]) -> Vec<Owne
             }
         })
         .collect()
+}
+
+struct OwnedQueueActive {
+    id: String,
+    title: String,
+    stage: fn64_ui::couch::BuildQueueStage,
+    progress_percent: u8,
+    elapsed: Duration,
+    foreground: bool,
+    compiler_jobs: usize,
+}
+
+impl OwnedQueueActive {
+    fn as_ui(&self) -> BuildQueueActiveItem<'_> {
+        BuildQueueActiveItem {
+            id: &self.id,
+            title: &self.title,
+            stage: self.stage,
+            progress_percent: self.progress_percent,
+            elapsed: self.elapsed,
+            foreground: self.foreground,
+            compiler_jobs: self.compiler_jobs,
+        }
+    }
+}
+
+struct OwnedQueueWaiting {
+    id: String,
+    title: String,
+    position: usize,
+    work_label: &'static str,
+    can_reorder: bool,
+}
+
+impl OwnedQueueWaiting {
+    fn as_ui(&self) -> BuildQueueWaitingItem<'_> {
+        BuildQueueWaitingItem {
+            id: &self.id,
+            title: &self.title,
+            position: self.position,
+            work_label: self.work_label,
+            can_reorder: self.can_reorder,
+        }
+    }
+}
+
+fn shelf_title_for_path(shelf: &[ShelfRom], path: &Path) -> String {
+    shelf
+        .iter()
+        .find(|rom| rom.path == path || rom.duplicate_paths.iter().any(|dup| dup == path))
+        .map(|rom| rom.title.clone())
+        .unwrap_or_else(|| title_from_path(path))
+}
+
+fn build_queue_items(
+    snapshot: &BuildQueueSnapshot,
+    shelf: &[ShelfRom],
+) -> (Vec<OwnedQueueActive>, Vec<OwnedQueueWaiting>) {
+    let active = snapshot
+        .active
+        .iter()
+        .map(|item| OwnedQueueActive {
+            id: item.path.to_string_lossy().into_owned(),
+            title: shelf_title_for_path(shelf, &item.path),
+            stage: item.stage,
+            progress_percent: item.progress_percent,
+            elapsed: item.elapsed,
+            foreground: matches!(item.reason, Reason::Launch { .. }),
+            compiler_jobs: item.compiler_jobs,
+        })
+        .collect();
+    let waiting = snapshot
+        .waiting
+        .iter()
+        .map(|item| OwnedQueueWaiting {
+            id: item.path.to_string_lossy().into_owned(),
+            title: shelf_title_for_path(shelf, &item.path),
+            position: item.position,
+            work_label: match item.work {
+                Work::Build => "Build",
+                Work::Trial => "Verify",
+            },
+            can_reorder: item.can_reorder,
+        })
+        .collect();
+    (active, waiting)
 }
 
 fn native_builds(

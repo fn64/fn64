@@ -3442,6 +3442,11 @@ impl WindowApp {
             | CouchCommand::StopNative { .. }
             | CouchCommand::ChooseEngine { .. }
             | CouchCommand::CompileAllNative
+            | CouchCommand::BuildQueueMoveTop { .. }
+            | CouchCommand::BuildQueueMoveUp { .. }
+            | CouchCommand::BuildQueueMoveDown { .. }
+            | CouchCommand::CancelAllNativeBuilds
+            | CouchCommand::SetBuildConcurrency(_)
             | CouchCommand::SetPlayWhileBuilding(_)
             | CouchCommand::RetryNativeBuild { .. }
             | CouchCommand::ToggleFavorite { .. }

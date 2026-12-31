@@ -257,7 +257,10 @@ def render_doc(occurrences: dict[str, Occurrence], knobs: dict[str, dict[str, st
         "The `[native]` table has no flags. `automatic` (default `true`) compiles games "
         "the player added or played without being asked. `beside-game` (default `hold`) says "
         "what those builds do while a solo game runs: `hold` stops them, `background` runs "
-        "one at a time under the system's background policy. See "
+        "one at a time under the system's background policy. `concurrency` (default `\"auto\"`) "
+        "sets bounded parallel build slots (`\"auto\"` = 2 on >=8 logical cores, 1 on <8 cores; "
+        "or explicit `\"1\"` / `\"2\"`) and splits `default_shard_compile_jobs` across active "
+        "slots while foreground Launch builds preempt to #1 with full cores. See "
         "Automatic native builds in [DESIGN](DESIGN.md).",
         "",
         "## Environment variables",

@@ -238,8 +238,34 @@ pub(crate) fn form_compact_button_enabled(
             StrokeKind::Inside,
         );
     }
+    if response.gained_focus()
+        || (response.has_focus() && !ui.clip_rect().contains_rect(response.rect))
+    {
+        response.scroll_to_me(Some(egui::Align::Center));
+    }
     paint_focus_ring_with_radius(ui, &response, FORM_RADIUS_CONTROL);
     response
+}
+
+/// Horizontal progress bar used in the Build Queue panel for active native builds.
+pub(super) fn build_progress_bar(ui: &mut Ui, progress_percent: u8, height: f32) {
+    let h = height.max(6.0);
+    let w = ui.available_width().max(64.0);
+    let (track, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let radius = CornerRadius::same(((h * 0.5).ceil() as u8).max(3));
+    ui.painter().rect(
+        track,
+        radius,
+        SURFACE_ELEVATED,
+        Stroke::new(1.0, HAIRLINE),
+        StrokeKind::Inside,
+    );
+    let clamped = progress_percent.min(100);
+    if clamped > 0 {
+        let fill_w = ((track.width() * f32::from(clamped) / 100.0).max(h)).min(track.width());
+        let fill_rect = Rect::from_min_size(track.min, Vec2::new(fill_w, track.height()));
+        ui.painter().rect_filled(fill_rect, radius, BUILDING);
+    }
 }
 
 pub(super) fn primary_button(ui: &mut Ui, label: &str) -> egui::Response {

@@ -200,7 +200,7 @@ pub fn plan_launch_with_policy(
             ),
             background_note: None,
         },
-        Some(Phase::Queued | Phase::Discovering | Phase::Compiling) => {
+        Some(Phase::Queued | Phase::Discovering | Phase::Compiling | Phase::Linking) => {
             if automatic == Some(true) && !play_while_building {
                 LaunchPlan::BuildingAndWait
             } else if play_while_building && automatic == Some(true) {

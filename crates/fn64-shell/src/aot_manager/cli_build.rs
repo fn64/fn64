@@ -354,6 +354,10 @@ impl Compiler {
                     compiling_started.get_or_insert_with(Instant::now);
                     progress("Compiling native code");
                 }
+                Some(BuildLine::Linking) => {
+                    compiling_started.get_or_insert_with(Instant::now);
+                    progress("Linking native binary");
+                }
                 Some(BuildLine::Finished(record)) => {
                     let data: serde_json::Value = serde_json::from_str(&line)?;
                     summary.functions = data["functions"].as_u64();

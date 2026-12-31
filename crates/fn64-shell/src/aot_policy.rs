@@ -98,7 +98,7 @@ impl Reason {
         }
     }
 
-    fn rank(self) -> u8 {
+    pub(crate) fn rank(self) -> u8 {
         match self {
             Self::Launch { .. } => 0,
             Self::Requested | Self::Resumed => 1,
@@ -170,19 +170,39 @@ pub enum Pace {
     Background,
 }
 
+/// Default total shard compile job budget for a host with `cores` logical
+/// CPUs, matching `fn64-discover`'s `default_shard_compile_jobs`: use all
+/// available cores up to 8, and reserve 2 cores above 8 so high-core hosts
+/// stay responsive.
+pub fn default_shard_compile_jobs(cores: usize) -> usize {
+    if cores <= 8 {
+        cores.max(1)
+    } else {
+        cores.saturating_sub(2).max(8)
+    }
+}
+
 /// Cap compiler job concurrency (`FN64_RECOMPILE_JOBS`) for one build.
 ///
 /// During active gameplay ([`Pace::Background`]), cap compiler parallelism at
 /// `min(2, max(1, cores / 2))` so background builds never starve gameplay
-/// audio or frame pacing. When idle or waiting before launch ([`Pace::Full`]),
-/// keep full parallelism.
-pub fn compiler_jobs(cores: usize, worker_limit: usize, reason: Reason, pace: Pace) -> usize {
+/// audio or frame pacing. When idle ([`Pace::Full`]), foreground
+/// [`Reason::Launch`] builds preempt to #1 and get full `cores`, while
+/// background/batch builds split [`default_shard_compile_jobs`] across
+/// `active_slots` with a floor of `2` (clamped by the total budget) so
+/// concurrent builds overlap single-threaded discovery/linking/trial without
+/// CPU/RAM thrashing.
+pub fn compiler_jobs(cores: usize, active_slots: usize, reason: Reason, pace: Pace) -> usize {
     let cores = cores.max(1);
+    let total_jobs = default_shard_compile_jobs(cores);
     match pace {
         Pace::Background => (cores / 2).clamp(1, 2),
         Pace::Full => match reason {
             Reason::Launch { .. } => cores,
-            _ => (cores / worker_limit.max(1)).max(1),
+            _ => {
+                let slots = active_slots.max(1);
+                (total_jobs / slots).max(2).min(total_jobs)
+            }
         },
     }
 }
@@ -644,10 +664,16 @@ mod tests {
             }
         }
         assert_eq!(
-            compiler_jobs(16, 4, Reason::Launch { again: false }, Pace::Full),
+            compiler_jobs(16, 2, Reason::Launch { again: false }, Pace::Full),
             16
         );
-        assert_eq!(compiler_jobs(16, 4, Reason::Played, Pace::Full), 4);
+        // 16 cores -> default_shard_compile_jobs(16) == 14; split across 2 slots -> 7 each.
+        assert_eq!(compiler_jobs(16, 2, Reason::Played, Pace::Full), 7);
+        assert_eq!(compiler_jobs(16, 1, Reason::Played, Pace::Full), 14);
+        assert_eq!(compiler_jobs(12, 2, Reason::Requested, Pace::Full), 5);
         assert_eq!(compiler_jobs(8, 2, Reason::Requested, Pace::Full), 4);
+        assert_eq!(compiler_jobs(4, 2, Reason::Requested, Pace::Full), 2);
+        assert_eq!(compiler_jobs(2, 2, Reason::Requested, Pace::Full), 2);
+        assert_eq!(compiler_jobs(1, 2, Reason::Requested, Pace::Full), 1);
     }
 }

@@ -45,7 +45,8 @@ pub use layout::{
 };
 pub use logo::{paint_app_mark, paint_controller_port};
 pub use model::{
-    AccessoriesState, BuildCenterUi, BuildQueueRow, BuildTrialUi, ChatLine, CheatRuleItem,
+    AccessoriesState, BuildCenterUi, BuildConcurrency, BuildQueueActiveItem, BuildQueueRow,
+    BuildQueueStage, BuildQueueUi, BuildQueueWaitingItem, BuildTrialUi, ChatLine, CheatRuleItem,
     ControllerFamily, ControllerPreset, ControllerStudioState, ControlsState, CouchCommand,
     CouchGame, CouchHomeSnapshot, CouchPort, DrawerTab, EngineMode, EnginePillTone,
     EngineStatusPill, EnhancementsState,

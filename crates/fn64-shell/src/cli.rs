@@ -1119,10 +1119,12 @@ pub struct FileNative {
     pub beside_game: Option<BesideGame>,
     #[serde(default, alias = "play_while_building")]
     pub play_while_building: Option<bool>,
+    #[serde(default)]
+    pub concurrency: Option<fn64_ui::couch::BuildConcurrency>,
 }
 
 /// When games are compiled to native code. Set in `fn64.toml`; the app exposes
-/// switches for `automatic` and `play-while-building`.
+/// switches for `automatic`, `play-while-building`, and `concurrency`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeKnobs {
     /// Compile games the player added or played, without being asked, and a
@@ -1135,6 +1137,9 @@ pub struct NativeKnobs {
     /// Defaults to `false` (Build-First Native AOT); pass `--no-build-first`
     /// or set `play-while-building = true` in `fn64.toml` to skip waiting.
     pub play_while_building: bool,
+    /// Bounded concurrent build slots (`Auto` = 2 on >=8 cores, 1 on <8 cores;
+    /// or explicit `1` / `2`).
+    pub concurrency: fn64_ui::couch::BuildConcurrency,
 }
 
 impl Default for NativeKnobs {
@@ -1143,15 +1148,16 @@ impl Default for NativeKnobs {
             automatic: true,
             beside_game: BesideGame::default(),
             play_while_building: false,
+            concurrency: fn64_ui::couch::BuildConcurrency::Auto,
         }
     }
 }
 
-fn save_native_bool(
+fn save_native_value(
     file: &Path,
     key: &str,
     remove_alias: Option<&str>,
-    on: bool,
+    value: toml::Value,
 ) -> std::io::Result<()> {
     let malformed = |error: &dyn std::fmt::Display| {
         std::io::Error::new(
@@ -1172,9 +1178,18 @@ fn save_native_bool(
     if let Some(alias) = remove_alias {
         table.remove(alias);
     }
-    table.insert(key.into(), on.into());
+    table.insert(key.into(), value);
     let text = toml::to_string_pretty(&root).expect("serialize fn64.toml");
     crate::video_config::write_atomic(file, &text)
+}
+
+fn save_native_bool(
+    file: &Path,
+    key: &str,
+    remove_alias: Option<&str>,
+    on: bool,
+) -> std::io::Result<()> {
+    save_native_value(file, key, remove_alias, on.into())
 }
 
 /// Save `[native] automatic` in the `fn64.toml` at `file`, keeping the rest.
@@ -1190,6 +1205,20 @@ pub fn save_play_while_building(file: &Path, on: bool) -> std::io::Result<()> {
         "play-while-building",
         Some("play_while_building"),
         on,
+    )
+}
+
+/// Save `[native] concurrency` (`"auto"`, `"1"`, or `"2"`) in the `fn64.toml`
+/// at `file`, keeping all unrelated settings intact.
+pub fn save_build_concurrency(
+    file: &Path,
+    concurrency: fn64_ui::couch::BuildConcurrency,
+) -> std::io::Result<()> {
+    save_native_value(
+        file,
+        "concurrency",
+        None,
+        toml::Value::String(concurrency.toml_token().to_owned()),
     )
 }
 
@@ -2540,6 +2569,7 @@ impl Knobs {
                     .native
                     .play_while_building
                     .unwrap_or(default.native.play_while_building),
+                concurrency: file.native.concurrency.unwrap_or(default.native.concurrency),
             },
             no_native: cli.no_native,
             explicit_no_native: cli.no_native,
@@ -3471,6 +3501,10 @@ impl Knobs {
         out.push_str(&format!(
             "play-while-building = {}\n",
             self.native.play_while_building
+        ));
+        out.push_str(&format!(
+            "concurrency = {:?}\n",
+            self.native.concurrency.toml_token()
         ));
 
         out.push_str("\n[diagnostics]\n");
@@ -5544,6 +5578,7 @@ session = "0123456789abcdef0123456789abcdef"
                 automatic: true,
                 beside_game: BesideGame::Hold,
                 play_while_building: false,
+                concurrency: fn64_ui::couch::BuildConcurrency::Auto,
             }
         );
         let dir = tempfile::tempdir().unwrap();
@@ -5629,6 +5664,55 @@ session = "0123456789abcdef0123456789abcdef"
         std::fs::write(&file, "native = [").unwrap();
         assert!(save_play_while_building(&file, true).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "native = [");
+    }
+
+    #[test]
+    fn build_concurrency_persists_in_fn64_toml_and_accepts_string_or_integer() {
+        use fn64_ui::couch::BuildConcurrency;
+
+        let knobs = |text: &str| {
+            let file: FileConfig = toml::from_str(text).unwrap();
+            Knobs::resolve(Cli::parse_from(["fn64"]), Some(file), |_| None)
+        };
+        assert_eq!(knobs("").native.concurrency, BuildConcurrency::Auto);
+
+        for (snippet, expected) in [
+            ("[native]\nconcurrency = \"auto\"\n", BuildConcurrency::Auto),
+            ("[native]\nconcurrency = \"1\"\n", BuildConcurrency::One),
+            ("[native]\nconcurrency = \"2\"\n", BuildConcurrency::Two),
+            ("[native]\nconcurrency = 1\n", BuildConcurrency::One),
+            ("[native]\nconcurrency = 2\n", BuildConcurrency::Two),
+        ] {
+            let parsed = knobs(snippet);
+            assert_eq!(parsed.native.concurrency, expected, "{snippet}");
+            assert_eq!(knobs(&parsed.to_toml()).native.concurrency, expected);
+        }
+
+        for bad in [
+            "[native]\nconcurrency = \"3\"\n",
+            "[native]\nconcurrency = 0\n",
+            "[native]\nconcurrency = 4\n",
+        ] {
+            assert!(toml::from_str::<FileConfig>(bad).is_err(), "{bad}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fn64.toml");
+        std::fs::write(
+            &file,
+            "[native]\nautomatic = false\nbeside-game = \"background\"\n[audio]\nmuted = true\n",
+        )
+        .unwrap();
+        for mode in BuildConcurrency::ALL {
+            save_build_concurrency(&file, mode).unwrap();
+            let reloaded = knobs(&std::fs::read_to_string(&file).unwrap());
+            assert_eq!(reloaded.native.concurrency, mode);
+            assert!(!reloaded.native.automatic);
+            assert_eq!(reloaded.native.beside_game, BesideGame::Background);
+            assert_eq!(reloaded.audio.muted, Some(true));
+        }
+        std::fs::write(&file, "native = [").unwrap();
+        assert!(save_build_concurrency(&file, BuildConcurrency::Two).is_err());
     }
 
     #[test]

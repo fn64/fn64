@@ -918,11 +918,12 @@ fn the_shelf_shows_native_progress_and_offers_builds() {
         [CouchCommand::CompileNative { id: "a".into() }]
     );
     let frame = advanced_menu(&mut ui, &idle);
-    click(&mut ui, &frame, "Compile All Native");
+    click(&mut ui, &frame, "Compile All (2)");
     assert_eq!(
         home_frame(&mut ui, &idle).commands,
         [CouchCommand::CompileAllNative]
     );
+    assert!(ui.build_queue_open());
 
     let games = with_native([NativeStatus::Compiling, NativeStatus::Queued]);
     let busy = CouchHomeSnapshot {
@@ -7916,6 +7917,317 @@ fn in_game_advanced_fallback_reachable_by_dpad_down_at_couch_and_tv_scales() {
         assert!(
             switched,
             "{tag}: D-pad Down never reached & activated Switch to Compatibility Fallback; visited={visited:?}"
+        );
+    }
+}
+
+#[test]
+fn build_queue_renders_top_down_and_emits_reorder_cancel_all_and_concurrency() {
+    use crate::couch::{
+        BuildConcurrency, BuildQueueActiveItem, BuildQueueStage, BuildQueueUi,
+        BuildQueueWaitingItem,
+    };
+
+    let active = [
+        BuildQueueActiveItem {
+            id: "act-1",
+            title: "Alpenglow GP",
+            stage: BuildQueueStage::Compiling,
+            progress_percent: 52,
+            elapsed: std::time::Duration::from_secs(24),
+            foreground: false,
+            compiler_jobs: 5,
+        },
+        BuildQueueActiveItem {
+            id: "act-2",
+            title: "Cinder Vale",
+            stage: BuildQueueStage::Linking,
+            progress_percent: 84,
+            elapsed: std::time::Duration::from_secs(75),
+            foreground: false,
+            compiler_jobs: 5,
+        },
+    ];
+    let waiting = [
+        BuildQueueWaitingItem {
+            id: "wait-1",
+            title: "Starlight Harbor",
+            position: 1,
+            work_label: "Build",
+            can_reorder: true,
+        },
+        BuildQueueWaitingItem {
+            id: "wait-2",
+            title: "Obsidian Drift",
+            position: 2,
+            work_label: "Build",
+            can_reorder: true,
+        },
+        BuildQueueWaitingItem {
+            id: "wait-3",
+            title: "Cobalt Canyon",
+            position: 3,
+            work_label: "Verify",
+            can_reorder: true,
+        },
+    ];
+    let games = with_native([NativeStatus::InstantReady, NativeStatus::InstantReady]);
+    let snap = CouchHomeSnapshot {
+        games: &games,
+        automatic_native: Some(true),
+        build_queue: Some(BuildQueueUi {
+            active: &active,
+            waiting: &waiting,
+            concurrency: BuildConcurrency::Auto,
+            effective_slots: 2,
+            total_core_budget: 10,
+            per_slot_core_budget: 5,
+        }),
+        ..home()
+    };
+
+    let mut ui = CouchUi::new();
+    let lib_frame = home_frame(&mut ui, &snap);
+    let pill_text = "Building 2 \u{00B7} 3 queued";
+    assert!(
+        label(&lib_frame, pill_text).is_some(),
+        "Library header pill missing; painted={:?}",
+        painted_text(&lib_frame)
+    );
+
+    // Clicking the Library header pill opens the Build Queue panel.
+    click(&mut ui, &lib_frame, pill_text);
+    let q_frame = home_frame(&mut ui, &snap);
+    assert!(ui.build_queue_open());
+    assert!(label(&q_frame, "2 building \u{00B7} 3 queued").is_some());
+    assert!(label(&q_frame, "ACTIVE NOW").is_some());
+    assert!(label(&q_frame, "UP NEXT (3)").is_some());
+    assert!(label(&q_frame, "Compiling").is_some());
+    assert!(label(&q_frame, "Linking").is_some());
+
+    // Strict top-down order: Active Now above Up Next, and #1 < #2 < #3.
+    let y_active_1 = label(&q_frame, "Alpenglow GP").expect("active 1").y;
+    let y_active_2 = label(&q_frame, "Cinder Vale").expect("active 2").y;
+    let y_wait_1 = label(&q_frame, "Starlight Harbor").expect("wait 1").y;
+    let y_wait_2 = label(&q_frame, "Obsidian Drift").expect("wait 2").y;
+    let y_wait_3 = label(&q_frame, "Cobalt Canyon").expect("wait 3").y;
+    assert!(y_active_1 < y_active_2);
+    assert!(y_active_2 < y_wait_1);
+    assert!(y_wait_1 < y_wait_2);
+    assert!(y_wait_2 < y_wait_3);
+
+    // Collect button centers sorted top-to-bottom by label.
+    let positions_for = |frame: &CouchFrame, text: &str| -> Vec<Pos2> {
+        let mut pts: Vec<Pos2> = frame
+            .full_output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == text => {
+                    Some(shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .collect();
+        pts.sort_by(|a, b| a.y.total_cmp(&b.y));
+        pts
+    };
+
+    let click_at = |ui: &mut CouchUi, pos: Pos2| {
+        ui.push_event(egui::Event::PointerMoved(pos));
+        ui.push_event(button(pos, true));
+        ui.push_event(button(pos, false));
+    };
+
+    // Row 2 ("Obsidian Drift") -> Top / Up / Down / Remove emit exact commands.
+    let tops = positions_for(&q_frame, "Top");
+    assert_eq!(tops.len(), 3);
+    click_at(&mut ui, tops[1]);
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::BuildQueueMoveTop {
+            id: "wait-2".into()
+        }]
+    );
+
+    let ups = positions_for(&q_frame, "Up");
+    click_at(&mut ui, ups[2]);
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::BuildQueueMoveUp {
+            id: "wait-3".into()
+        }]
+    );
+
+    let downs = positions_for(&q_frame, "Down");
+    click_at(&mut ui, downs[0]);
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::BuildQueueMoveDown {
+            id: "wait-1".into()
+        }]
+    );
+
+    let removes = positions_for(&q_frame, "Remove");
+    click_at(&mut ui, removes[1]);
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::StopNative {
+            id: "wait-2".into()
+        }]
+    );
+
+    // Active Cancel button emits StopNative for the active build.
+    let cancels = positions_for(&q_frame, "Cancel");
+    assert_eq!(cancels.len(), 2);
+    click_at(&mut ui, cancels[0]);
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::StopNative {
+            id: "act-1".into()
+        }]
+    );
+
+    // Concurrency selector emits SetBuildConcurrency.
+    click(&mut ui, &q_frame, "1");
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::SetBuildConcurrency(BuildConcurrency::One)]
+    );
+
+    // Cancel All emits CancelAllNativeBuilds.
+    click(&mut ui, &q_frame, "Cancel All");
+    assert_eq!(
+        home_frame(&mut ui, &snap).commands,
+        [CouchCommand::CancelAllNativeBuilds]
+    );
+
+    // Back closes the Build Queue cleanly.
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+    let _ = home_frame(&mut ui, &snap);
+    assert!(!ui.build_queue_open());
+}
+
+#[test]
+fn build_queue_dpad_focus_containment_scroll_and_unclipped_across_scales() {
+    use crate::couch::focus::FocusZoneId;
+    use crate::couch::{
+        BuildConcurrency, BuildQueueActiveItem, BuildQueueStage, BuildQueueUi,
+        BuildQueueWaitingItem,
+    };
+
+    let active = [
+        BuildQueueActiveItem {
+            id: "act-1",
+            title: "Alpenglow Grand Prix Championship Edition",
+            stage: BuildQueueStage::Discovering,
+            progress_percent: 18,
+            elapsed: std::time::Duration::from_secs(9),
+            foreground: false,
+            compiler_jobs: 4,
+        },
+        BuildQueueActiveItem {
+            id: "act-2",
+            title: "Cinder Vale Expedition",
+            stage: BuildQueueStage::Verifying,
+            progress_percent: 94,
+            elapsed: std::time::Duration::from_secs(62),
+            foreground: false,
+            compiler_jobs: 4,
+        },
+    ];
+    let waiting_titles: Vec<String> = (1..=10).map(|i| format!("Queue Game {i:02}")).collect();
+    let waiting_ids: Vec<String> = (1..=10).map(|i| format!("wait-{i:02}")).collect();
+    let waiting: Vec<BuildQueueWaitingItem<'_>> = (0..10)
+        .map(|i| BuildQueueWaitingItem {
+            id: &waiting_ids[i],
+            title: &waiting_titles[i],
+            position: i + 1,
+            work_label: "Build",
+            can_reorder: true,
+        })
+        .collect();
+    let snap = CouchHomeSnapshot {
+        automatic_native: Some(true),
+        build_queue: Some(BuildQueueUi {
+            active: &active,
+            waiting: &waiting,
+            concurrency: BuildConcurrency::Auto,
+            effective_slots: 2,
+            total_core_budget: 8,
+            per_slot_core_budget: 4,
+        }),
+        ..home()
+    };
+
+    for (tag, mode, viewport) in [
+        ("compact-720p", UiScaleMode::Compact, (1280, 720)),
+        ("couch-720p", UiScaleMode::Couch, (1280, 720)),
+        ("tv-720p", UiScaleMode::Tv, (1280, 720)),
+        ("compact-1080p", UiScaleMode::Compact, (1920, 1080)),
+        ("couch-1080p", UiScaleMode::Couch, (1920, 1080)),
+        ("tv-1080p", UiScaleMode::Tv, (1920, 1080)),
+    ] {
+        let mut ui = CouchUi::new();
+        ui.set_ui_scale_mode(mode);
+        ui.set_build_queue_open(true);
+        let _ = home_frame_at(&mut ui, &snap, viewport);
+
+        let scale = mode.factor();
+        let logical_w = viewport.0 as f32 / scale;
+        let zone = ui
+            .focus_graph()
+            .zones()
+            .iter()
+            .find(|z| z.id() == FocusZoneId::HOME_BUILD_QUEUE)
+            .unwrap_or_else(|| panic!("{tag}: HOME_BUILD_QUEUE zone missing"));
+        assert!(
+            zone.enabled_controls().count() >= 10,
+            "{tag}: expected rich focusable controls in Build Queue"
+        );
+        for ctrl in zone.enabled_controls() {
+            let rect = zone
+                .control_rect(ctrl.id)
+                .unwrap_or_else(|| panic!("{tag}: missing rect for control {:?}", ctrl.id));
+            assert!(
+                rect.height() >= 31.5,
+                "{tag}: control {:?} height {:.1}pt < 32pt",
+                ctrl.id,
+                rect.height()
+            );
+            assert!(
+                rect.left() >= -0.5 && rect.right() <= logical_w + 1.0,
+                "{tag}: control {:?} horizontally clipped: rect={rect:?}, logical_w={logical_w}",
+                ctrl.id
+            );
+        }
+
+        // PrevTab / NextTab stay contained inside Build Queue and never switch tabs.
+        let initial_tab = ui.home_tab();
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
+        let _ = home_frame_at(&mut ui, &snap, viewport);
+        assert_eq!(ui.home_tab(), initial_tab, "{tag}: NextTab leaked out");
+        assert!(ui.build_queue_open(), "{tag}: Build Queue closed unexpectedly");
+
+        // D-pad Down traverses deep into the waiting list while staying strictly inside
+        // FocusZoneId::HOME_BUILD_QUEUE and scrolling focused controls into the viewport.
+        let mut seen_ids = std::collections::HashSet::new();
+        for _ in 0..24 {
+            assert!(ui.handle_gamepad_nav(GamepadNavEvent::Down));
+            let _ = home_frame_at(&mut ui, &snap, viewport);
+            assert_eq!(
+                ui.focus_graph().active_zone(),
+                Some(FocusZoneId::HOME_BUILD_QUEUE),
+                "{tag}: focus escaped HOME_BUILD_QUEUE"
+            );
+            if let Some(fid) = ui.context().memory(|m| m.focused()) {
+                seen_ids.insert(fid);
+            }
+        }
+        assert!(
+            seen_ids.len() >= 10,
+            "{tag}: expected D-pad Down to traverse >= 10 Build Queue controls, saw {}",
+            seen_ids.len()
         );
     }
 }

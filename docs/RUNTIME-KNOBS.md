@@ -51,7 +51,7 @@ These options resolve from the CLI, then `fn64.toml`, then defaults. They have n
 
 A `[netplay]` table containing only `relay-url` configures the lobby without starting a loopback session. See [Interactive shell](NETPLAY.md#interactive-shell).
 
-The `[native]` table has no flags. `automatic` (default `true`) compiles games the player added or played without being asked. `beside-game` (default `hold`) says what those builds do while a solo game runs: `hold` stops them, `background` runs one at a time under the system's background policy. See Automatic native builds in [DESIGN](DESIGN.md).
+The `[native]` table has no flags. `automatic` (default `true`) compiles games the player added or played without being asked. `beside-game` (default `hold`) says what those builds do while a solo game runs: `hold` stops them, `background` runs one at a time under the system's background policy. `concurrency` (default `"auto"`) sets bounded parallel build slots (`"auto"` = 2 on >=8 logical cores, 1 on <8 cores; or explicit `"1"` / `"2"`) and splits `default_shard_compile_jobs` across active slots while foreground Launch builds preempt to #1 with full cores. See Automatic native builds in [DESIGN](DESIGN.md).
 
 ## Environment variables
 
@@ -209,7 +209,7 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 | fn64-discover | `FN64_REBUILD_DUMP_ASM_DIR` | `crates/fn64-discover/src/commands/gate_rom_rebuild.rs` | 2 | runtime | test-only | gate_rom_rebuild: output directory for disassembly dumps. |
 | fn64-discover | `FN64_REBUILD_OUT` | `crates/fn64-discover/src/commands/gate_rom_rebuild.rs` | 2 | runtime | test-only | gate_rom_rebuild: output path for the rebuilt ROM. |
 | fn64-discover | `FN64_REBUILD_REPORT` | `crates/fn64-discover/src/commands/gate_rom_rebuild.rs` | 2 | runtime | test-only | gate_rom_rebuild: output path for the rebuild report. |
-| fn64-discover | `FN64_RECOMPILE_JOBS` | `crates/fn64-discover/src/commands/gate_rom_recompile/field_probe.rs` | 16 | runtime | user | Cap on concurrent generated-shard compiler processes for fn64 recompile, fn64 pack, and recompile gates when --jobs is not passed (default: automatic host parallelism, reserving 2 cores above 8). |
+| fn64-discover | `FN64_RECOMPILE_JOBS` | `crates/fn64-discover/src/commands/gate_rom_recompile/field_probe.rs` | 20 | runtime | user | Cap on concurrent generated-shard compiler processes for fn64 recompile, fn64 pack, and recompile gates when --jobs is not passed (default: automatic host parallelism, reserving 2 cores above 8). |
 | fn64-discover | `FN64_RECOMPILE_REPORT` | `crates/fn64-discover/src/commands/gate_rom_recompile.rs` | 3 | runtime | test-only | Recompile gate: output path for the recompilation report. |
 | fn64-discover | `FN64_SHARD_BACKEND` | `crates/fn64-discover/src/commands/build_aot_probe.rs` | 14 | runtime | user | Generated CPU shard compiler backend for build-aot-probe and fn64 recompile when --shard-backend is omitted: auto (default; prefers C99 shards when a verified host C compiler is present and falls back to Rust shards otherwise), c, or rust. |
 | fn64-discover-core | `FN64_BLOCK_PACK_ROM_SHA256` | `crates/fn64-discover-core/src/block_pack/mod.rs` | 1 | unknown | test-only | block_pack manifest field: content hash of the source ROM, consumed by discovery gate binaries. |

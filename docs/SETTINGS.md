@@ -22,7 +22,12 @@ With the native engine installed, fn64 defaults to **build-first Native AOT**
 does not have a cached native build yet, fn64 compiles and runs a short trial
 with live progress UI before launching straight into Native AOT. Newly imported
 ROMs and downloaded Free Games are also pre-warmed in the background when
-automatic native builds are enabled. Pass `--no-build-first` or set
+automatic native builds are enabled. Set `concurrency = "auto"` (default: 2
+concurrent builds on 8+ logical cores, 1 on fewer than 8 cores), `"1"`, or `"2"`
+under `[native]` in `fn64.toml` (or from the **Build Queue** / **Settings ->
+Native Engine** concurrency selector) to bound parallel batch builds while
+splitting shard compiler jobs across active slots; foreground Play launches
+always preempt to #1 with full cores. Pass `--no-build-first` or set
 `play-while-building = true` under `[native]` in `fn64.toml` to launch on the
 dynamic fallback while compiling, or open **Per-Game Settings -> Advanced /
 Compatibility Fallback** for a single game. A ready build takes effect at
