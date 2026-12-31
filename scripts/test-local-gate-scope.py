@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """Unit and integration tests for diff-aware `--full` gating, deduplication,
 fail-closed triggers, `--exhaustive`, parallel light steps, and HMAC receipt
-compatibility in `scripts/local-gate.sh` + `scripts/gate-light.py`."""
+compatibility in `scripts/local-gate.sh`, `scripts/gate-light.py`,
+`scripts/land-train.py`, and `scripts/main-watch.py`."""
 from __future__ import annotations
 
 import importlib.util
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 GATE_LIGHT = ROOT / "scripts" / "gate-light.py"
@@ -21,6 +24,7 @@ LOCAL_GATE = ROOT / "scripts" / "local-gate.sh"
 CI_STEPS = ROOT / "scripts" / "pipeline-ci-steps.py"
 FEATURE_LANES = ROOT / "scripts" / "ci-feature-lanes.py"
 LAND_TRAIN = ROOT / "scripts" / "land-train.py"
+MAIN_WATCH = ROOT / "scripts" / "main-watch.py"
 
 GATE_ENV_KEYS = (
     "FN64_GATE_TIMINGS",
@@ -40,6 +44,7 @@ def load_module(name: str, path: Path):
 
 gl = load_module("gate_light_mod", GATE_LIGHT)
 lanes_mod = load_module("ci_feature_lanes_mod", FEATURE_LANES)
+mw_mod = load_module("main_watch_mod", MAIN_WATCH)
 
 
 def load_real_workspace_graph():
@@ -50,9 +55,9 @@ def load_real_workspace_graph():
             text=True,
         )
     )
-    crate_dirs, nb_deps, dev_deps, pkg_defaults, unified = gl.workspace_graph_from_metadata(meta, root=ROOT)
+    crate_dirs, nb_deps, dev_deps, pkg_defaults, pkg_graph = gl.workspace_graph_from_metadata(meta, root=ROOT)
     manifests = gl.inspect_standalone_manifests(crate_dirs, root=ROOT)
-    return crate_dirs, nb_deps, dev_deps, pkg_defaults, unified, manifests
+    return crate_dirs, nb_deps, dev_deps, pkg_defaults, pkg_graph, manifests
 
 
 def load_all_real_steps():
@@ -84,6 +89,8 @@ def simulate_full_gate(plan: dict, nonlight, light, lane_cmds):
     ran_ci = []
     skipped_ci = []
     ws_nextest_ran = False
+    ran_standalone: set[str] = set()
+    pkg_defaults = plan.get("pkg_default_features", {})
     for fam, cmd in nonlight:
         act, rew, reason = gl.decide_command(
             cmd,
@@ -91,11 +98,17 @@ def simulate_full_gate(plan: dict, nonlight, light, lane_cmds):
             family=fam,
             workspace_nextest_ran=ws_nextest_ran,
             workspace_build_planned=True,
+            ran_standalone_defaults=ran_standalone,
         )
         if act == "run" and rew:
             ran_ci.append((fam, rew, reason))
             if rew == "cargo nextest run --workspace":
                 ws_nextest_ran = True
+            toks = shlex.split(rew)
+            if toks[:2] == ["cargo", "nextest"]:
+                skey = gl.standalone_default_key(gl.parse_cargo_command(toks), pkg_defaults)
+                if skey is not None:
+                    ran_standalone.add(skey)
         else:
             skipped_ci.append((fam, cmd, reason))
 
@@ -117,9 +130,15 @@ def simulate_full_gate(plan: dict, nonlight, light, lane_cmds):
             family="lane",
             workspace_nextest_ran=ws_nextest_ran,
             workspace_build_planned=True,
+            ran_standalone_defaults=ran_standalone,
         )
         if act == "run" and rew:
             ran_lanes.append((lname, rew, reason))
+            toks = shlex.split(rew)
+            if toks[:2] == ["cargo", "nextest"]:
+                skey = gl.standalone_default_key(gl.parse_cargo_command(toks), pkg_defaults)
+                if skey is not None:
+                    ran_standalone.add(skey)
         else:
             skipped_lanes.append((lname, cmd, reason))
 
@@ -143,7 +162,7 @@ class RealWorkspaceScopeTests(unittest.TestCase):
             cls.nb_deps,
             cls.dev_deps,
             cls.pkg_defaults,
-            cls.unified,
+            cls.pkg_graph,
             cls.manifests,
         ) = load_real_workspace_graph()
         cls.nonlight, cls.light, cls.lane_cmds = load_all_real_steps()
@@ -155,16 +174,24 @@ class RealWorkspaceScopeTests(unittest.TestCase):
             self.nb_deps,
             self.dev_deps,
             self.pkg_defaults,
-            self.unified,
+            self.pkg_graph,
             self.manifests,
             **kw,
         )
 
-    def test_ui_only_change_skips_heavy_unrelated_suites_and_scopes_hack(self):
+    def test_ui_only_change_sound_dep_closure_and_skips(self):
+        """UI change affects fn64-ui + fn64-shell (nb) and fn64-abi (dev).
+        - Runs always-on workspace checks + fn64-ui/fn64-shell/fn64-abi affected targets
+          (including fn64-shell feature lanes per B3, fn64-abi --all-targets per B4,
+          and non-unified standalone passes per B5).
+        - Deduplicates the exact duplicate `-p fn64-ui` lane pass after desktop ran it.
+        - Skips untouched suites (tools/stage-d, hardware-suite, cpu-runtime, render-wgpu,
+          boot/release-harness, discover, heavy Python self-tests, and 32/35 cargo hack crates)."""
         plan = self.plan_for(["crates/fn64-ui/src/lib.rs"])
         self.assertFalse(plan["exhaustive"])
         self.assertEqual(plan["seeds"], ["fn64-ui"])
         self.assertEqual(plan["affected_nb"], ["fn64-shell", "fn64-ui"])
+        self.assertEqual(plan["affected_dev"], ["fn64-abi"])
 
         sim = simulate_full_gate(plan, self.nonlight, self.light, self.lane_cmds)
         ran_ci_cmds = [c for _, c, _ in sim["ran_ci"]]
@@ -190,34 +217,79 @@ class RealWorkspaceScopeTests(unittest.TestCase):
             ran_ci_cmds,
         )
 
+        # B3: fn64-shell is a real transitive dependent of fn64-ui -> its feature lanes MUST run
+        self.assertTrue(any("motion-qualification" in c for c in ran_lane_cmds))
+        self.assertTrue(any("wasm-extensions" in c for c in ran_lane_cmds))
+        self.assertTrue(any("field-costs" in c for c in ran_lane_cmds))
+
+        # B4: fn64-abi dev-depends on fn64-ui -> ABI --all-targets clippy & cargo hack MUST run
+        self.assertTrue(any("clippy -p fn64-abi --all-targets --features recomp-rs" in c for c in ran_ci_cmds))
+        self.assertTrue(any("clippy -p fn64-abi --all-targets --features dynamic-mapped-runtime" in c for c in ran_ci_cmds))
+        hack_cmds = [c for c in ran_lane_cmds if c.startswith("cargo hack ")]
+        self.assertTrue(any("-p fn64-abi " in c for c in hack_cmds), hack_cmds)
+        self.assertTrue(any("-p fn64-shell -p fn64-ui" in c for c in hack_cmds), hack_cmds)
+        self.assertFalse(any("--workspace" in c for c in hack_cmds), hack_cmds)
+        self.assertFalse(any("fn64-cpu-runtime" in c for c in hack_cmds), hack_cmds)
+
+        # B5: affected packages whose resolved feature graph differs from --workspace stay kept,
+        # while the exact duplicate second `-p fn64-ui` lane pass IS deduplicated
+        self.assertIn("cargo nextest run -p fn64-ui", ran_ci_cmds)
+        self.assertIn("cargo nextest run -p fn64-shell", ran_ci_cmds)
+        self.assertIn("cargo build -p fn64-shell -p fn64-app", ran_ci_cmds)
+        self.assertIn("cargo nextest run --profile ci -p fn64-ui", skipped_lane_cmds)
+
         # Untouched heavy suites MUST be skipped
         self.assertTrue(any("tools/stage-d/Cargo.toml" in c for c in skipped_ci_cmds))
         self.assertTrue(any("hardware-suite.py" in c for c in skipped_ci_cmds))
-        self.assertTrue(any("wasm-extensions" in c for c in skipped_lane_cmds))
-        self.assertTrue(any("motion-qualification" in c for c in skipped_lane_cmds))
-        self.assertTrue(any("field-costs" in c for c in skipped_lane_cmds))
+        self.assertTrue(any("fn64-render-wgpu --features host-gpu-tests" in c for c in skipped_ci_cmds))
+        self.assertTrue(any("fn64-cpu-runtime" in c for c in skipped_lane_cmds))
+        self.assertTrue(any("fn64-boot-harness" in c for c in skipped_lane_cmds))
+        self.assertTrue(any("fn64-discover-core" in c for c in skipped_lane_cmds))
         self.assertTrue(any("test_runtime_*.py" in c for c in skipped_light_cmds))
         self.assertTrue(any("test-gate-self-test-timings.py" in c for c in skipped_light_cmds))
         self.assertTrue(any("land-train.py --self-test" in c for c in skipped_light_cmds))
 
-        # Strictly redundant default-feature nextest reruns MUST be deduplicated
-        self.assertIn("cargo nextest run -p fn64-shell", skipped_ci_cmds)
-        self.assertIn("cargo nextest run -p fn64-ui", skipped_ci_cmds)
-        self.assertIn("cargo build -p fn64-shell -p fn64-app", skipped_ci_cmds)
-        self.assertTrue(any("fn64-shell/runtime-rom" in c for c in skipped_lane_cmds))
+    def test_isolated_leaf_crate_skips_shell_feature_lanes(self):
+        """A leaf crate outside fn64-shell's dep graph (fn64-certification) skips motion-qualification,
+        wasm-extensions, field-costs, tools/stage-d, hardware-suite, and 34/35 cargo hack crates."""
+        plan = self.plan_for(["crates/fn64-certification/src/lib.rs"])
+        self.assertFalse(plan["exhaustive"])
+        self.assertEqual(plan["affected_nb"], ["fn64-certification"])
+        self.assertEqual(plan["affected_dev"], [])
+        sim = simulate_full_gate(plan, self.nonlight, self.light, self.lane_cmds)
+        skipped_lanes = [c for _, c, _ in sim["skipped_lanes"]]
+        skipped_ci = [c for _, c, _ in sim["skipped_ci"]]
+        self.assertTrue(any("motion-qualification" in c for c in skipped_lanes))
+        self.assertTrue(any("wasm-extensions" in c for c in skipped_lanes))
+        self.assertTrue(any("field-costs" in c for c in skipped_lanes))
+        self.assertTrue(any("tools/stage-d/Cargo.toml" in c for c in skipped_ci))
+        self.assertTrue(any("hardware-suite.py" in c for c in skipped_ci))
 
-        # fn64-ui feature combinations MUST still run
-        self.assertTrue(any("-p fn64-ui --no-default-features" in c for c in ran_lane_cmds))
-        self.assertTrue(any("-p fn64-ui --no-default-features --features winit" in c for c in ran_lane_cmds))
-        self.assertTrue(any("-p fn64-ui --no-default-features --features wgpu-renderer" in c for c in ran_lane_cmds))
+    def test_b4_render_reference_edit_triggers_render_wgpu_dev_tests(self):
+        """B4: fn64-render-wgpu dev-depends on fn64-render-reference; editing fn64-render-reference
+        MUST trigger fn64-render-wgpu's GPU nextest and --all-targets cargo hack (while skipping
+        --lib-only clippy on fn64-render-wgpu since it's a dev-only edge)."""
+        plan = self.plan_for(["crates/fn64-render-reference/src/lib.rs"])
+        self.assertIn("fn64-render-wgpu", plan["affected_dev"])
+        self.assertNotIn("fn64-render-wgpu", plan["affected_nb"])
+        sim = simulate_full_gate(plan, self.nonlight, self.light, self.lane_cmds)
+        ran_ci = [c for _, c, _ in sim["ran_ci"]]
+        skipped_ci = [c for _, c, _ in sim["skipped_ci"]]
+        ran_lanes = [c for _, c, _ in sim["ran_lanes"]]
+        self.assertTrue(any("fn64-render-wgpu --features host-gpu-tests" in c for c in ran_ci), ran_ci)
+        self.assertTrue(any("cargo hack" in c and "-p fn64-render-wgpu" in c for c in ran_lanes), ran_lanes)
+        # Strictly --lib clippy on fn64-render-wgpu is NOT triggered by a dev-only edge
+        self.assertTrue(any("clippy -p fn64-render-wgpu --lib -- " in c for c in skipped_ci), skipped_ci)
 
-        # cargo hack MUST be scoped strictly to fn64-shell + fn64-ui (NOT --workspace, NOT fn64-abi/fn64-cpu-runtime)
-        hack_cmds = [c for c in ran_lane_cmds if c.startswith("cargo hack ")]
-        self.assertEqual(len(hack_cmds), 1, hack_cmds)
-        self.assertNotIn("--workspace", hack_cmds[0])
-        self.assertIn("-p fn64-shell -p fn64-ui", hack_cmds[0])
-        self.assertNotIn("fn64-abi", hack_cmds[0])
-        self.assertNotIn("fn64-cpu-runtime", hack_cmds[0])
+    def test_b5_certification_edit_keeps_non_unified_default_nextest(self):
+        """B5: fn64-certification's resolved dependency feature graph differs from --workspace;
+        editing fn64-certification MUST still run `cargo nextest run --profile ci -p fn64-certification`."""
+        plan = self.plan_for(["crates/fn64-certification/src/lib.rs"])
+        self.assertFalse(plan["exhaustive"])
+        self.assertEqual(plan["affected_nb"], ["fn64-certification"])
+        sim = simulate_full_gate(plan, self.nonlight, self.light, self.lane_cmds)
+        ran_lanes = [c for _, c, _ in sim["ran_lanes"]]
+        self.assertIn("cargo nextest run --profile ci -p fn64-certification", ran_lanes)
 
     def test_abi_change_keeps_stage_d_recomp_rs_dynamic_mapped_and_rdeps(self):
         plan = self.plan_for(["crates/fn64-abi/src/lib.rs"])
@@ -239,7 +311,6 @@ class RealWorkspaceScopeTests(unittest.TestCase):
         ran_lane_cmds = [c for _, c, _ in sim["ran_lanes"]]
         skipped_lane_cmds = [c for _, c, _ in sim["skipped_lanes"]]
 
-        # Core ABI downstream suites MUST run
         self.assertTrue(any("tools/stage-d/Cargo.toml" in c for c in ran_ci_cmds))
         self.assertTrue(any("hardware-suite.py" in c for c in ran_ci_cmds))
         self.assertTrue(any("fn64-abi" in c and "recomp-rs" in c for c in ran_ci_cmds))
@@ -251,36 +322,12 @@ class RealWorkspaceScopeTests(unittest.TestCase):
         self.assertTrue(any("fn64-discover" in c and "--all-features" in c for c in ran_lane_cmds))
         self.assertTrue(any("motion-qualification" in c for c in ran_lane_cmds))
         self.assertTrue(any("field-costs" in c for c in ran_lane_cmds))
+        # B3: fn64-shell depends on fn64-abi -> wasm-extensions (which names -p fn64-shell) MUST run!
+        self.assertTrue(any("wasm-extensions" in c for c in ran_lane_cmds))
 
-        # cargo hack runs for fn64-abi and its reverse deps, NOT fn64-cpu-runtime or fn64-ui
-        hack_cmds = [c for c in ran_lane_cmds if c.startswith("cargo hack ")]
-        self.assertEqual(len(hack_cmds), 2, hack_cmds)
-        self.assertTrue(any("-p fn64-abi " in c for c in hack_cmds))
-        self.assertTrue(any("-p fn64-boot-harness" in c and "-p fn64-shell" in c for c in hack_cmds))
-        self.assertFalse(any("fn64-ui" in c for c in hack_cmds))
-        self.assertFalse(any("-p fn64-cpu-runtime " in c for c in hack_cmds))
-
-        # Unrelated suites still skipped
-        self.assertTrue(any("wasm-extensions" in c for c in skipped_lane_cmds))
+        # Unrelated feature suites still skipped
         self.assertTrue(any("-p fn64-ui --no-default-features" in c for c in skipped_lane_cmds))
-
-    def test_targeted_extension_and_motion_triggers(self):
-        ext_plan = self.plan_for(["crates/fn64-extension-host/src/lib.rs"])
-        ext_sim = simulate_full_gate(ext_plan, self.nonlight, self.light, self.lane_cmds)
-        ext_ran = [c for _, c, _ in ext_sim["ran_lanes"]]
-        ext_skip = [c for _, c, _ in ext_sim["skipped_lanes"]]
-        self.assertTrue(any("wasm-extensions" in c for c in ext_ran))
-        self.assertTrue(any("motion-qualification" in c for c in ext_skip))
-
-        mod_plan = self.plan_for(["crates/fn64-shell/src/mod_profile/extension.rs"])
-        mod_sim = simulate_full_gate(mod_plan, self.nonlight, self.light, self.lane_cmds)
-        self.assertTrue(any("wasm-extensions" in c for _, c, _ in mod_sim["ran_lanes"]))
-
-        mot_plan = self.plan_for(["crates/fn64-shell/src/game/motion_qualification.rs"])
-        mot_sim = simulate_full_gate(mot_plan, self.nonlight, self.light, self.lane_cmds)
-        self.assertTrue(any("motion-qualification" in c for _, c, _ in mot_sim["ran_lanes"]))
-        self.assertTrue(any("test-qualify-motion.py" in c for _, c, _ in mot_sim["ran_ci"]))
-        self.assertTrue(any("wasm-extensions" in c for _, c, _ in mot_sim["skipped_lanes"]))
+        self.assertTrue(any("-p fn64-cpu-runtime --no-default-features" in c for c in skipped_lane_cmds))
 
     def test_scripts_change_runs_heavy_python_self_tests(self):
         plan = self.plan_for(["scripts/runtime_receipt.py"])
@@ -332,8 +379,29 @@ class RealWorkspaceScopeTests(unittest.TestCase):
         self.assertTrue(plan["exhaustive"])
         self.assertIn("empty diff", plan["reason"])
 
+    def test_tomllib_manifest_parser_handles_single_quotes_targets_and_ignores_lib_path(self):
+        """Astra Note #2: standalone manifest parser uses tomllib, handles single quotes and
+        [target.*.dependencies], ignores [lib] path, and fails closed on invalid TOML."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "crates" / "alpha").mkdir(parents=True)
+            (root / "crates" / "beta").mkdir(parents=True)
+            (root / "tools" / "good").mkdir(parents=True)
+            (root / "tools" / "broken").mkdir(parents=True)
+            (root / "tools" / "good" / "Cargo.toml").write_text(
+                "[package]\nname = 'good'\nversion = '0.1.0'\n"
+                "[lib]\npath = '../../crates/not-a-dep/lib.rs'\n"
+                "[dependencies]\nalpha = { path = '../../crates/alpha' }\n"
+                "[target.'cfg(unix)'.dev-dependencies]\nbeta = { path = '../../crates/beta' }\n"
+            )
+            (root / "tools" / "broken" / "Cargo.toml").write_text("not valid = [toml\n")
+            cdirs = {"crates/alpha": "alpha", "crates/beta": "beta"}
+            found = gl.inspect_standalone_manifests(cdirs, root=root)
+            self.assertEqual(found["tools/good/Cargo.toml"], ["alpha", "beta"])
+            self.assertEqual(found["tools/broken/Cargo.toml"], ["*"])
 
-class GitFailClosedAndReceiptTests(unittest.TestCase):
+
+class GitFailClosedReceiptAndSoundnessTests(unittest.TestCase):
     def setUp(self):
         for k in GATE_ENV_KEYS:
             os.environ.pop(k, None)
@@ -349,7 +417,6 @@ class GitFailClosedAndReceiptTests(unittest.TestCase):
         }
 
     def tearDown(self):
-        import shutil
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def git(self, cwd: Path, *args: str) -> str:
@@ -368,6 +435,35 @@ class GitFailClosedAndReceiptTests(unittest.TestCase):
         self.assertTrue(plan["exhaustive"])
         self.assertIn("origin/main unavailable", plan["reason"])
 
+    def test_b6_git_grep_error_128_fails_closed_to_exhaustive(self):
+        """B6: git grep returning exit 128 must raise and force exhaustive mode."""
+        bare = self.tmp / "grep-origin.git"
+        self.git(self.tmp, "init", "-q", "--bare", "-b", "main", str(bare))
+        repo = self.tmp / "grep-work"
+        self.git(self.tmp, "clone", "-q", str(bare), str(repo))
+        (repo / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/a"]\nresolver = "2"\n')
+        (repo / "crates" / "a" / "src").mkdir(parents=True)
+        (repo / "crates" / "a" / "Cargo.toml").write_text('[package]\nname = "a"\nversion = "0.1.0"\nedition = "2021"\n')
+        (repo / "crates" / "a" / "src" / "lib.rs").write_text("pub fn f() {}\n")
+        (repo / "scripts").mkdir()
+        (repo / "scripts" / "helper.sh").write_text("#!/bin/sh\necho hi\n")
+        self.git(repo, "add", ".")
+        self.git(repo, "commit", "-qm", "base")
+        self.git(repo, "push", "-q", "origin", "main")
+        (repo / "scripts" / "helper.sh").write_text("#!/bin/sh\necho hi2\n")
+
+        real_run = subprocess.run
+
+        def fail_grep(cmd, *a, **kw):
+            if isinstance(cmd, list) and len(cmd) >= 2 and cmd[0] == "git" and cmd[1] == "grep":
+                return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="fatal: simulated grep failure")
+            return real_run(cmd, *a, **kw)
+
+        with mock.patch.object(gl.subprocess, "run", side_effect=fail_grep):
+            plan = gl.compute_full_plan(base=None, root=repo)
+        self.assertTrue(plan["exhaustive"], plan)
+        self.assertIn("git grep failed (128)", plan["reason"])
+
     def test_staged_unstaged_and_untracked_files_included_in_diff(self):
         bare = self.tmp / "origin.git"
         self.git(self.tmp, "init", "-q", "--bare", "-b", "main", str(bare))
@@ -383,15 +479,13 @@ class GitFailClosedAndReceiptTests(unittest.TestCase):
         self.git(repo, "commit", "-qm", "base")
         self.git(repo, "push", "-q", "origin", "main")
 
-        # Empty diff right on origin/main fails closed
         clean_plan = gl.compute_full_plan(base=None, root=repo)
         self.assertTrue(clean_plan["exhaustive"])
 
-        # Committed + staged + unstaged + untracked changes are ALL collected
         (repo / "crates" / "a" / "src" / "lib.rs").write_text("pub fn f() -> u32 { 1 }\n")
         self.git(repo, "add", "crates/a/src/lib.rs")
         self.git(repo, "commit", "-qm", "committed")
-        (repo / "docs" / "a.md").write_text("b\n")  # unstaged
+        (repo / "docs" / "a.md").write_text("b\n")
         (repo / "docs" / "staged.md").write_text("s\n")
         self.git(repo, "add", "docs/staged.md")
         (repo / "docs" / "untracked.md").write_text("u\n")
@@ -404,13 +498,18 @@ class GitFailClosedAndReceiptTests(unittest.TestCase):
         )
         self.assertEqual(plan["seeds"], ["a"])
 
-    def test_scoped_full_receipt_accepted_by_land_train_with_and_without_full_flag(self):
+    def test_b2_scoped_receipt_accepted_by_land_but_rejected_by_main_watch(self):
+        """B2: Real Watch.receipt_for() must reject a diff-scoped `--full` receipt (`exhaustive: false`)
+        while land.sh/land-train.py accepts it for landings, and Watch.receipt_for() must accept an
+        exhaustive receipt (`exhaustive: true`)."""
         bare = self.tmp / "receipt-origin.git"
         self.git(self.tmp, "init", "-q", "--bare", "-b", "main", str(bare))
         repo = self.tmp / "receipt-work"
         self.git(self.tmp, "clone", "-q", str(bare), str(repo))
+        (repo / "scripts").mkdir()
+        shutil.copy2(LAND_TRAIN, repo / "scripts" / "land-train.py")
         (repo / "file.txt").write_text("base\n")
-        self.git(repo, "add", "file.txt")
+        self.git(repo, "add", ".")
         self.git(repo, "commit", "-qm", "base")
         self.git(repo, "push", "-q", "origin", "main")
         (repo / "file.txt").write_text("change\n")
@@ -421,40 +520,43 @@ class GitFailClosedAndReceiptTests(unittest.TestCase):
         log_file = self.tmp / "gate.log"
         log_file.write_text("== local gate PASS\n")
 
-        rec = subprocess.run(
-            [
-                sys.executable,
-                str(LAND_TRAIN),
-                "record-receipt",
-                "--tree",
-                tree,
-                "--head",
-                head,
-                "--steps",
-                "42",
-                "--holder",
-                "test-holder",
-                "--run-id",
-                "20261231T000000-1",
-                "--log",
-                str(log_file),
-                "--scope",
-                "full",
-                "--crates",
-                "",
-                "--skipped-lanes=",
-            ],
-            cwd=repo,
-            env=self.git_env,
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(rec.returncode, 0, rec.stderr)
+        # 1. Record a SCOPED `--full` receipt (`--scope full --scoped`)
+        base_rr = [
+            sys.executable,
+            str(repo / "scripts" / "land-train.py"),
+            "record-receipt",
+            "--tree",
+            tree,
+            "--head",
+            head,
+            "--steps",
+            "60",
+            "--holder",
+            "test-holder",
+            "--run-id",
+            "20261231T000000-1",
+            "--log",
+            str(log_file),
+            "--scope",
+            "full",
+            "--crates",
+            "",
+            "--skipped-lanes=",
+        ]
+        r_scoped = subprocess.run([*base_rr, "--scoped"], cwd=repo, env=self.git_env, capture_output=True, text=True)
+        self.assertEqual(r_scoped.returncode, 0, r_scoped.stderr)
 
-        # Accepted by both normal `has-receipt` and `has-receipt --full`
+        receipt_path = repo / ".git" / "fn64-gate-receipts" / tree
+        doc = json.loads(receipt_path.read_text())
+        self.assertEqual(doc["schema"], "fn64.gate-receipt.v3")
+        self.assertEqual(doc["mode"], "full")
+        self.assertIs(doc["exhaustive"], False)
+        self.assertEqual(len(doc["mac"]), 64)
+
+        # Accepted by land.sh / land-train.py (`has-receipt` and `has-receipt --full`)
         for extra in ([], ["--full"]):
             chk = subprocess.run(
-                [sys.executable, str(LAND_TRAIN), "has-receipt", "--sha", head, *extra],
+                [sys.executable, str(repo / "scripts" / "land-train.py"), "has-receipt", "--sha", head, *extra],
                 cwd=repo,
                 env=self.git_env,
                 capture_output=True,
@@ -462,36 +564,90 @@ class GitFailClosedAndReceiptTests(unittest.TestCase):
             )
             self.assertEqual(chk.returncode, 0, (extra, chk.stderr))
 
-        # Verify v3 HMAC schema on disk
-        receipt_path = repo / ".git" / "fn64-gate-receipts" / tree
-        doc = json.loads(receipt_path.read_text())
-        self.assertEqual(doc["schema"], "fn64.gate-receipt.v3")
-        self.assertEqual(doc["mode"], "full")
-        self.assertEqual(doc["exit"], 0)
-        self.assertEqual(len(doc["mac"]), 64)
-        self.assertNotIn("skipped_lanes", doc)
+        # REJECTED by `has-receipt --exhaustive` AND real `Watch.receipt_for()`!
+        chk_ex = subprocess.run(
+            [sys.executable, str(repo / "scripts" / "land-train.py"), "has-receipt", "--full", "--exhaustive", "--sha", head],
+            cwd=repo,
+            env=self.git_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(chk_ex.returncode, 0, "scoped receipt must NOT satisfy --exhaustive")
+        watcher = mw_mod.Watch(repo)
+        self.assertFalse(watcher.receipt_for(head), "real Watch.receipt_for() must NOT skip on a scoped receipt")
 
-    def test_local_gate_cli_validation(self):
-        # --fast + --exhaustive must fail loudly with exit 2
+        # Tampering `exhaustive` from False -> True MUST fail HMAC!
+        tampered = dict(doc, exhaustive=True)
+        receipt_path.write_text(json.dumps(tampered, indent=1) + "\n")
+        self.assertFalse(watcher.receipt_for(head), "tampered exhaustive flag must fail HMAC")
+
+        # 2. Record an EXHAUSTIVE `--full` receipt (no `--scoped`)
+        r_ex = subprocess.run(base_rr, cwd=repo, env=self.git_env, capture_output=True, text=True)
+        self.assertEqual(r_ex.returncode, 0, r_ex.stderr)
+        doc_ex = json.loads(receipt_path.read_text())
+        self.assertIs(doc_ex["exhaustive"], True)
+        self.assertTrue(watcher.receipt_for(head), "real Watch.receipt_for() MUST accept an exhaustive receipt")
+
+    def test_b7_local_gate_cli_and_watcher_exhaustive_conflicts(self):
+        """B7: All exhaustive triggers (CLI, env, and all 3 watcher triggers) reject `--fast` and
+        `FN64_GATE_PLAN` with exit 2."""
+        cases = [
+            (["--fast", "--exhaustive"], {}, "cannot be combined"),
+            (["--fast"], {"FN64_GATE_EXHAUSTIVE": "1"}, "cannot be combined"),
+            (["--fast"], {"FN64_MAIN_WATCH": "1"}, "cannot be combined"),
+            (["--fast"], {"FN64_GATE_CLASS": "watch"}, "cannot be combined"),
+            (["--fast", "--holder", "main-watch"], {}, "cannot be combined"),
+            (["--exhaustive"], {"FN64_GATE_PLAN": "/tmp/fake-plan.json"}, "cannot be combined"),
+            (["--full"], {"FN64_MAIN_WATCH": "1", "FN64_GATE_PLAN": "/tmp/fake-plan.json"}, "cannot be combined"),
+            (["--full"], {"FN64_GATE_EXHAUSTIVE": "maybe"}, "invalid FN64_GATE_EXHAUSTIVE"),
+        ]
+        for args, extra_env, needle in cases:
+            with self.subTest(args=args, extra_env=extra_env):
+                env = {k: v for k, v in os.environ.items() if k not in ("FN64_GATE_EXHAUSTIVE", "FN64_MAIN_WATCH", "FN64_GATE_CLASS", "FN64_GATE_PLAN")}
+                env.update(extra_env)
+                r = subprocess.run(["bash", str(LOCAL_GATE), *args], cwd=ROOT, env=env, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 2, (r.returncode, r.stderr))
+                self.assertIn(needle, r.stderr)
+
+    def test_b8_unstaged_whitespace_check_fails_under_set_e(self):
+        """B8: local-gate.sh runs `git diff --check` and `git diff --cached --check` on separate lines
+        so `set -e` catches unstaged whitespace/conflict-marker errors."""
+        gate_text = LOCAL_GATE.read_text()
+        self.assertNotIn("git diff --check && git diff --cached --check", gate_text)
+        self.assertIn("  git diff --check\n  git diff --cached --check\n", gate_text)
+
+        repo = self.tmp / "ws-repo"
+        repo.mkdir()
+        self.git(repo, "init", "-q", "-b", "main")
+        (repo / "a.txt").write_text("clean\n")
+        self.git(repo, "add", "a.txt")
+        self.git(repo, "commit", "-qm", "init")
+        (repo / "a.txt").write_text("trailing   \n")  # unstaged whitespace error
+
         r = subprocess.run(
-            ["bash", str(LOCAL_GATE), "--fast", "--exhaustive"],
-            cwd=ROOT,
+            ["bash", "-euo", "pipefail", "-c", "git diff --check\ngit diff --cached --check\n"],
+            cwd=repo,
+            env=self.git_env,
             capture_output=True,
             text=True,
         )
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("cannot be combined", r.stderr)
+        self.assertNotEqual(r.returncode, 0, "unstaged whitespace error must fail under set -e")
 
-        # Invalid FN64_GATE_EXHAUSTIVE must fail loudly with exit 2
-        r2 = subprocess.run(
-            ["bash", str(LOCAL_GATE), "--full"],
-            cwd=ROOT,
-            env={**os.environ, "FN64_GATE_EXHAUSTIVE": "maybe"},
-            capture_output=True,
-            text=True,
+    def test_b1_parallel_worker_exception_fails_closed_never_silent_pass(self):
+        """B1: If a parallel worker raises (e.g. unwritable log destination) alongside a failing
+        command, stream() MUST exit non-zero and NEVER write an empty passing verdict."""
+        bad_log_dir = self.tmp / "log-is-a-directory"
+        bad_log_dir.mkdir()
+        rc = self.tmp / "b1.rc"
+        code = gl.stream(
+            ["python3 -c 'import sys; sys.exit(5)'", "true", "true"],
+            bad_log_dir,
+            rc,
+            jobs=2,
         )
-        self.assertEqual(r2.returncode, 2)
-        self.assertIn("invalid FN64_GATE_EXHAUSTIVE", r2.stderr)
+        self.assertNotEqual(code, 0)
+        self.assertTrue(rc.exists())
+        self.assertNotEqual(rc.read_text().strip(), "", "worker exception must NEVER produce empty PASS verdict")
 
     def test_parallel_light_stream_speed_and_isolation(self):
         log = self.tmp / "parallel.log"
@@ -507,7 +663,6 @@ class GitFailClosedAndReceiptTests(unittest.TestCase):
         for i in range(3):
             self.assertIn(f"done-{i}", text)
 
-        # Fail-fast stops sibling slow worker promptly
         log2 = self.tmp / "failfast.log"
         rc2 = self.tmp / "failfast.rc"
         cmds2 = [
@@ -536,12 +691,15 @@ class GitFailClosedAndReceiptTests(unittest.TestCase):
             )
             p.chmod(0o755)
 
-        crate_dirs, nb_deps, dev_deps, pkg_defaults, unified, manifests = load_real_workspace_graph()
-        ui_plan = gl.build_full_plan_from_data(
-            ["crates/fn64-ui/src/lib.rs"], crate_dirs, nb_deps, dev_deps, pkg_defaults, unified, manifests
+        crate_dirs, nb_deps, dev_deps, pkg_defaults, pkg_graph, manifests = load_real_workspace_graph()
+        # Isolated leaf crate `fn64-certification`: skips motion-qualification, wasm-extensions,
+        # field-costs, cpu-runtime, abi, harness, discover, ui; runs fn64-certification non-unified
+        # default + workspace build + scoped cargo hack -p fn64-certification!
+        leaf_plan = gl.build_full_plan_from_data(
+            ["crates/fn64-certification/src/lib.rs"], crate_dirs, nb_deps, dev_deps, pkg_defaults, pkg_graph, manifests
         )
-        plan_file = self.tmp / "ui-plan.json"
-        plan_file.write_text(json.dumps(ui_plan))
+        plan_file = self.tmp / "leaf-plan.json"
+        plan_file.write_text(json.dumps(leaf_plan))
         timings_file = self.tmp / "timings.jsonl"
         count_file = self.tmp / "count.txt"
         env = {
@@ -570,17 +728,17 @@ class GitFailClosedAndReceiptTests(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         calls = calls_file.read_text().splitlines()
-        # Only fn64-ui feature combos (3) + workspace build (1) + scoped cargo hack (1) = 5 calls
         self.assertEqual(int(count_file.read_text().strip()), len(calls))
-        self.assertEqual(len(calls), 5, calls)
-        self.assertTrue(any("-p fn64-ui --no-default-features" in c for c in calls))
+        # fn64-certification non-unified default (1) + workspace build (1) + scoped cargo hack -p fn64-certification (1) = 3 calls
+        self.assertEqual(len(calls), 3, calls)
+        self.assertTrue(any("-p fn64-certification" in c and "nextest" in c for c in calls))
         self.assertTrue(any("build --workspace --all-targets" in c for c in calls))
-        self.assertTrue(any("hack check" in c and "-p fn64-shell -p fn64-ui" in c for c in calls))
+        self.assertTrue(any("hack check" in c and "-p fn64-certification" in c for c in calls))
         self.assertFalse(any("motion-qualification" in c for c in calls))
         self.assertFalse(any("wasm-extensions" in c for c in calls))
         self.assertFalse(any("recomp-rs" in c for c in calls))
         recs = [json.loads(line) for line in timings_file.read_text().splitlines() if line.strip()]
-        self.assertEqual(len(recs), 5)
+        self.assertEqual(len(recs), 3)
         self.assertTrue(all(rec["exit"] == 0 and rec["run"] == "test-run-1" for rec in recs))
 
 

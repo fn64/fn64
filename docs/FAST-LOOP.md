@@ -1899,33 +1899,43 @@ only. Coordinate the window with other replay owners before running.
 `scripts/local-gate.sh --full` keeps every workspace-wide safety invariant on
 every landing while skipping strictly redundant or untouched heavy suites:
 
-- **Always runs on every `--full` pass:** `git diff --check`, all fast
-  hygiene/policy lints (`scripts/lint-docs.py`, `scripts/lint-per-rom.py`,
+- **Always runs on every `--full` pass:** `git diff --check`,
+  `git diff --cached --check`, all fast hygiene/policy lints
+  (`scripts/lint-docs.py`, `scripts/lint-per-rom.py`,
   `scripts/lint-clean-room-names.py`, `scripts/knob-registry.py`,
   `cargo deny check`, and the light policy checks),
   `cargo clippy --workspace --all-targets -- -D warnings -A clippy::all`,
   `cargo nextest run --workspace`, the no-op rebuild check,
   `cargo build --workspace --all-targets`, and the Windows MSVC cross-check.
-- **Deduplicated:** default-feature crate `nextest` passes already executed
-  identically by `cargo nextest run --workspace` (no extra features and no
-  workspace feature-unification delta) and `cargo build -p fn64-shell -p fn64-app`
-  (covered by `cargo build --workspace --all-targets`).
-- **Conservatively path-gated (`scripts/gate-light.py`):** heavy optional suites
-  (`motion-qualification`, `wasm-extensions`, `field-costs`/`play-recording`,
-  `tools/stage-d`, `scripts/hardware-suite.py`, per-crate optional feature
-  matrices, standalone tool workspaces, `cargo hack --each-feature`, and heavy
-  Python script self-tests) run only when their owning paths or transitive
-  normal/build reverse dependencies were touched.
+- **Sound deduplication:** default-feature package-specific `nextest` / `build`
+  passes are deduplicated against `--workspace` only when the package's
+  complete resolved dependency feature graph (both workspace crates and
+  external dependencies) is provably identical to `--workspace` or the package
+  is untouched (`affected_nb | affected_dev`). Exact duplicate standalone
+  passes of the same package set in the same gate are also deduplicated.
+- **Conservatively path- and dependency-gated (`scripts/gate-light.py`):**
+  optional feature suites (`motion-qualification`, `wasm-extensions`,
+  `field-costs`/`play-recording`, `tools/stage-d`, `scripts/hardware-suite.py`,
+  per-crate optional feature matrices, standalone tool workspaces parsed via
+  `tomllib`, `cargo hack --each-feature`, and heavy Python script self-tests)
+  run whenever any selected package is in `affected_nb | affected_dev` (with
+  `affected_nb` reserved strictly for `--lib`-only checks) plus additive path
+  triggers.
 - **Fail-closed to exhaustive:** any workspace-wide trigger (`Cargo.toml`,
   `Cargo.lock`, `rust-toolchain.toml`, `.github/workflows/**`, gate/landing
   scripts, `vendor/**`, or any unclassified path), a missing `origin/main`, a
-  git/cargo error, an empty diff, `main-watch` (`FN64_MAIN_WATCH=1`),
-  `--exhaustive`, or `FN64_GATE_EXHAUSTIVE=1` forces every step unconditionally.
+  git/cargo/`git grep` error, an empty diff, `main-watch` (`FN64_MAIN_WATCH=1`,
+  `FN64_GATE_CLASS=watch`, or `--holder main-watch`), `--exhaustive`, or
+  `FN64_GATE_EXHAUSTIVE=1` forces every step unconditionally and rejects
+  `--fast` or `FN64_GATE_PLAN`.
 - **Light stream concurrency:** `scripts/local-gate.sh` runs independent
   `# local-gate: light` checks in `scripts/gate-light.py` with bounded
   parallelism (`FN64_GATE_LIGHT_JOBS`, default `3`, while `gate-light.py stream`
-  defaults to `1` when invoked directly).
-- **Receipts:** passing `--full` runs record the same signed
-  `fn64.gate-receipt.v3` HMAC receipt accepted by `scripts/land.sh` and
-  `scripts/land-train.py`. Verify the path-gating and fail-closed rules with
+  defaults to `1` when invoked directly). Any worker exception fails closed and
+  never emits a passing verdict.
+- **Receipts:** diff-scoped `--full` runs record an HMAC-signed
+  `fn64.gate-receipt.v3` receipt with `exhaustive: false` (`--scoped`), which
+  `scripts/land.sh` and `scripts/land-train.py` accept for landings while
+  `scripts/main-watch.py` (`has-receipt --full --exhaustive`) still runs its
+  post-land exhaustive gate. Verify the scoping and receipt rules with
   `python3 scripts/test-local-gate-scope.py`.

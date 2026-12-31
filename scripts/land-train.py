@@ -585,27 +585,35 @@ class Train:
         return subprocess.run([sys.executable, "-I", "-", "alive"], input=r.stdout, text=True, cwd=self.cwd,
                               capture_output=True).returncode == 0
 
-    def full_receipt(self, tree, require_full_scope=False):
+    def full_receipt(self, tree, require_full_scope=False, require_exhaustive=False):
         """A receipt counts only if the gate wrote it: it parses, names this tree, records a
         passing full run whose log exists, and carries a valid HMAC. A hand-typed file fails the
         MAC. The previous `full v2` format counts until RECEIPT_V2_ACCEPT_UNTIL; the empty
         files older scripts wrote (some from --fast passes) are not trusted. `scope` is "full" or
         "affected" (scripts/pipeline-affected.py); a receipt without one is full. A caller that
-        wants the whole workspace gated passes require_full_scope. An affected-scope receipt
-        also needs a live main-watch (watcher_alive) and the toolchain it was gated with.
-        `skipped_lanes` names feature lanes the gate skipped (`affected_gate: skip`); main-watch's
-        full gate owes them, so only an affected-scope receipt may carry them."""
+        wants the whole workspace gated passes require_full_scope. A diff-scoped `--full` run
+        records `exhaustive: false` under the HMAC: `land.sh` and the train accept it, while
+        `main-watch` passes require_exhaustive=True so a scoped receipt never suppresses the
+        post-land exhaustive gate. An affected-scope receipt also needs a live main-watch
+        (watcher_alive) and the toolchain it was gated with. `skipped_lanes` names feature lanes
+        the gate skipped (`affected_gate: skip`); main-watch's full gate owes them, so only an
+        affected-scope receipt may carry them."""
         path = self.receipts / tree
         try:
             text = path.read_text()
             if text.strip() == "full v2":
-                return time.time() < self.v2_until
+                return (not require_exhaustive) and time.time() < self.v2_until
             doc = json.loads(text)
             key = (self.receipts / ".key").read_bytes()
             scope = doc.get("scope", "full")
+            exhaustive = doc.get("exhaustive", True)
+            if not isinstance(exhaustive, bool):
+                return False
             if doc.get("skipped_lanes") and scope == "full":
                 return False
             if scope != "full" and not (doc.get("rustc") == rustc_version() and self.watcher_alive()):
+                return False
+            if require_exhaustive and not (scope == "full" and exhaustive):
                 return False
             return (
                 doc.get("schema") == RECEIPT_SCHEMA
@@ -632,6 +640,10 @@ class Train:
             doc["rustc"] = rustc_version()
             if not doc["rustc"]:
                 raise SystemExit("land-train: cannot read `rustc -V`, so an affected-scope receipt cannot name its toolchain")
+        elif meta.get("scoped"):
+            doc["exhaustive"] = False
+        else:
+            doc["exhaustive"] = True
         if meta.get("skipped_lanes"):
             if meta.get("scope", "full") == "full":
                 raise SystemExit(f"land-train: a full-scope gate skipped lanes {meta['skipped_lanes']}; it is not full")
@@ -734,11 +746,13 @@ class Train:
             return None
         return f"patch receipt: the same change passed the full gate on {doc['base'][:12]} ({doc['log']})"
 
-    def landable(self, sha, require_full_scope=False):
+    def landable(self, sha, require_full_scope=False, require_exhaustive=False):
         """SHA's gate evidence for enqueue, land.sh and the train's claim: its own tree's receipt,
-        or a patch receipt (always full scope)."""
-        if self.full_receipt(git("rev-parse", f"{sha}^{{tree}}", cwd=self.cwd), require_full_scope):
+        or a patch receipt (always full exhaustive scope; patch receipts never satisfy require_exhaustive)."""
+        if self.full_receipt(git("rev-parse", f"{sha}^{{tree}}", cwd=self.cwd), require_full_scope, require_exhaustive):
             return "receipt"
+        if require_exhaustive:
+            return None
         return self.patch_receipt(sha)
 
     def write_json(self, path, obj):
@@ -3321,6 +3335,7 @@ def main(argv):
     hr = sub.add_parser("has-receipt")
     hr.add_argument("--sha", required=True)
     hr.add_argument("--full", action="store_true", help="only a receipt whose gate covered the whole workspace")
+    hr.add_argument("--exhaustive", action="store_true", help="only an exhaustive full receipt (for main-watch)")
     rr = sub.add_parser("record-receipt")
     rr.add_argument("--tree", required=True)
     rr.add_argument("--head", required=True)
@@ -3329,6 +3344,7 @@ def main(argv):
     rr.add_argument("--run-id", required=True)
     rr.add_argument("--log", required=True)
     rr.add_argument("--scope", choices=["full", "affected"], default="full")
+    rr.add_argument("--scoped", action="store_true", help="mark a full-scope receipt as diff-scoped (not exhaustive)")
     rr.add_argument("--crates", default="")
     rr.add_argument("--skipped-lanes", default="", help="comma-separated lanes the gate skipped (affected scope only)")
     for name in ("run", "run-main", "withdraw", "status"):
@@ -3364,17 +3380,18 @@ def main(argv):
             return 1
         return 0
     if ns.cmd == "has-receipt":
-        return 0 if t.landable(ns.sha, ns.full) else 1
+        return 0 if t.landable(ns.sha, ns.full or ns.exhaustive, ns.exhaustive) else 1
     if ns.cmd == "record-receipt":
         if not re.fullmatch(r"[0-9a-f]{40,64}", ns.tree):
             raise SystemExit(f"land-train: not a tree id: {ns.tree!r}")
         if not Path(ns.log).is_file():
             raise SystemExit(f"land-train: gate log not found: {ns.log}")
         meta = dict(head=ns.head, steps=ns.steps, holder=ns.holder, run_id=ns.run_id, log=str(Path(ns.log).resolve()),
-                    scope=ns.scope, crates=ns.crates, skipped_lanes=[x for x in ns.skipped_lanes.split(",") if x],
+                    scope=ns.scope, scoped=ns.scoped, crates=ns.crates,
+                    skipped_lanes=[x for x in ns.skipped_lanes.split(",") if x],
                     allow_revert=allowed_reverts(t.cwd, ns.head) if re.fullmatch(r"[0-9a-f]{40,64}", ns.head) else [])
         t.record_receipt(ns.tree, meta)
-        if ns.scope == "full":
+        if ns.scope == "full" and not ns.scoped:
             t.record_patch_receipt(ns.tree, ns.head, meta)
         return 0
     if ns.cmd == "withdraw":

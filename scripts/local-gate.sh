@@ -58,15 +58,20 @@ case "${FN64_GATE_EXHAUSTIVE:-0}" in
   *) echo "local-gate: invalid FN64_GATE_EXHAUSTIVE=${FN64_GATE_EXHAUSTIVE} (expected 0/1/true/false)" >&2; exit 2 ;;
 esac
 
-if [[ $fast -eq 1 && $exhaustive -eq 1 ]]; then
-  echo "local-gate: --fast and --exhaustive cannot be combined" >&2
-  exit 2
-fi
-
 if [[ "$holder" == "main-watch" || "${FN64_MAIN_WATCH:-0}" == "1" || "${FN64_GATE_CLASS:-}" == "watch" ]]; then
   exhaustive=1
   force_full=1
   [[ -z "$exhaustive_reason" ]] && exhaustive_reason="main-watch post-land full gate"
+fi
+
+if [[ $fast -eq 1 && $exhaustive -eq 1 ]]; then
+  echo "local-gate: --fast and exhaustive mode ($exhaustive_reason) cannot be combined" >&2
+  exit 2
+fi
+
+if [[ $exhaustive -eq 1 && -n "${FN64_GATE_PLAN:-}" ]]; then
+  echo "local-gate: FN64_GATE_PLAN and exhaustive mode ($exhaustive_reason) cannot be combined" >&2
+  exit 2
 fi
 
 if [[ -z "${PM_SLOT_CLASS:-}" ]]; then
@@ -148,6 +153,7 @@ gate_started=$(date +%s)
 gate_passed=0
 light_pid="" light_log="" light_rc="" light_steps=0
 affected_plan="" full_scope_plan="" skipped_lanes_file="" step_reason_file="" lane_count_file=""
+ran_standalone_file="" step_standalone_file=""
 gate_report() {
   local rc=$? verdict=pass
   set +e
@@ -156,6 +162,8 @@ gate_report() {
   [[ -n "$skipped_lanes_file" ]] && rm -f "$skipped_lanes_file"
   [[ -n "$step_reason_file" ]] && rm -f "$step_reason_file"
   [[ -n "$lane_count_file" ]] && rm -f "$lane_count_file"
+  [[ -n "$ran_standalone_file" ]] && rm -f "$ran_standalone_file"
+  [[ -n "$step_standalone_file" ]] && rm -f "$step_standalone_file"
   trap '' PIPE
   # The light stream ends its own process group, what its steps started included; the gate
   # only asks, by file, and never signals it by pid (kill -0 is a probe). The stream exits
@@ -279,15 +287,20 @@ fi
 
 count=0
 # Fast working-tree hygiene check (conflict markers / trailing whitespace in uncommitted edits).
+# Separate lines so `set -e` enforces both checks independently.
 if [[ $fast -eq 0 ]]; then
-  git diff --check && git diff --cached --check
+  git diff --check
+  git diff --cached --check
 fi
 
 workspace_nextest_ran=0
 step_reason_file="$(mktemp "${TMPDIR:-/tmp}/fn64-step-reason.XXXXXX")"
+ran_standalone_file="$(mktemp "${TMPDIR:-/tmp}/fn64-standalone.XXXXXX")"
+step_standalone_file="$(mktemp "${TMPDIR:-/tmp}/fn64-step-standalone.XXXXXX")"
 while IFS=$'\t' read -r family ci_cmd; do
+  : > "$step_standalone_file"
   if [[ $use_full_scope -eq 1 ]]; then
-    filter_args=(filter-step --plan "$full_scope_plan" --family "$family" --reason-out "$step_reason_file" --workspace-build-planned)
+    filter_args=(filter-step --plan "$full_scope_plan" --family "$family" --reason-out "$step_reason_file" --ran-standalone-file "$ran_standalone_file" --record-standalone-out "$step_standalone_file" --workspace-build-planned)
     [[ $workspace_nextest_ran -eq 1 ]] && filter_args+=(--workspace-nextest-ran)
     cmd="$(python3 scripts/gate-light.py "${filter_args[@]}" -- "$ci_cmd")"
     if [[ -z "$cmd" ]]; then
@@ -303,6 +316,9 @@ while IFS=$'\t' read -r family ci_cmd; do
   step "$cmd" bash -c "$cmd" </dev/null
   if [[ "$cmd" == "cargo nextest run --workspace" ]]; then
     workspace_nextest_ran=1
+  fi
+  if [[ -s "$step_standalone_file" ]]; then
+    cat "$step_standalone_file" >> "$ran_standalone_file"
   fi
   count=$((count + 1))
   light_poll
@@ -331,7 +347,7 @@ skipped_lanes_file="$(mktemp "${TMPDIR:-/tmp}/fn64-gate-skipped.XXXXXX")"
 if [[ $use_full_scope -eq 1 ]]; then
   : > "$skipped_lanes_file"
   lane_count_file="$(mktemp "${TMPDIR:-/tmp}/fn64-lane-count.XXXXXX")"
-  run_lane_args=(run-lanes --plan "$full_scope_plan" --count-out "$lane_count_file")
+  run_lane_args=(run-lanes --plan "$full_scope_plan" --ran-standalone-file "$ran_standalone_file" --count-out "$lane_count_file")
   [[ $workspace_nextest_ran -eq 1 ]] && run_lane_args+=(--workspace-nextest-ran)
   refresh_jobs
   printf '\n== python3 scripts/gate-light.py %s\n' "${run_lane_args[*]}"
@@ -405,9 +421,11 @@ if [[ -n "$gate_tree" && "$(git rev-parse 'HEAD^{tree}')" == "$gate_tree" \
   [[ -n "$gate_log" ]] || { echo "local-gate: no gate log, so no receipt can be recorded" >&2; exit 1; }
   skipped_lanes="$(cat "$skipped_lanes_file")" \
     || { echo "local-gate: cannot read the skipped lanes, so no receipt can be recorded" >&2; exit 1; }
-  python3 scripts/land-train.py record-receipt --tree "$gate_tree" --head "$(git rev-parse HEAD)" \
-    --steps "$count" --holder "$holder" --run-id "$FN64_GATE_RUN_ID" --log "$gate_log" \
-    --scope "${gate_scope%%:*}" --crates "$gate_crates" --skipped-lanes="$skipped_lanes" \
+  receipt_cmd=(python3 scripts/land-train.py record-receipt --tree "$gate_tree" --head "$(git rev-parse HEAD)"
+    --steps "$count" --holder "$holder" --run-id "$FN64_GATE_RUN_ID" --log "$gate_log"
+    --scope "${gate_scope%%:*}" --crates "$gate_crates" --skipped-lanes="$skipped_lanes")
+  [[ $use_full_scope -eq 1 ]] && receipt_cmd+=(--scoped)
+  "${receipt_cmd[@]}" \
     || { echo "local-gate: could not record the receipt" >&2; exit 1; }
   printf '== receipt recorded for tree %s\n' "$gate_tree"
 fi

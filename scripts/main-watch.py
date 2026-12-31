@@ -289,7 +289,7 @@ class Watch:
             return TIMED_OUT
 
     def receipt_for(self, sha):
-        r = subprocess.run(["python3", "scripts/land-train.py", "has-receipt", "--full", "--sha", sha],
+        r = subprocess.run(["python3", "scripts/land-train.py", "has-receipt", "--full", "--exhaustive", "--sha", sha],
                            cwd=self.cwd, capture_output=True, text=True)
         return r.returncode == 0
 

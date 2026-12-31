@@ -200,12 +200,12 @@ class SlotClass(unittest.TestCase):
         self.assertEqual(got_land["flag"], "land")
         self.assertEqual(got_land["env"], "land")
 
-        got_watch_holder = self.run_json(["bash", gate, "--fast", "--holder", "main-watch"], **common)
+        got_watch_holder = self.run_json(["bash", gate, "--stale-ok", "--holder", "main-watch"], **common)
         self.assertEqual(got_watch_holder["flag"], "ci")
         self.assertEqual(got_watch_holder["env"], "ci")
 
         got_watch_env = self.run_json(
-            ["bash", gate, "--fast", "--holder", "custom-watch"], FN64_MAIN_WATCH="1", **common
+            ["bash", gate, "--stale-ok", "--holder", "custom-watch"], FN64_MAIN_WATCH="1", **common
         )
         self.assertEqual(got_watch_env["flag"], "ci")
         self.assertEqual(got_watch_env["env"], "ci")
