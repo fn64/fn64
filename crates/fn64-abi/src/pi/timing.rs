@@ -953,12 +953,19 @@ fn try_advance_device_time_step_inner(
         let mut raw_controller_operations = Vec::new();
         let mut raw_committed_polls = Vec::new();
         let mut raw_pif_fault: Option<String> = None;
+        let mut resolved_cartridge_save: Option<CartridgeSaveType> = None;
+        let runtime_rdram = (!host.runtime_rdram.is_null()
+            && host.runtime_rdram_len >= fn64_runtime::rdram::DEFAULT_RDRAM_SIZE)
+            .then_some((host.runtime_rdram as *const u8, host.runtime_rdram_len));
+        let pi_dma_epoch =
+            std::cell::Cell::new(host.device_fabric.trace_summary().pi_dma_started);
         let fabric = &mut host.device_fabric;
         let sections = &mut host.sections;
         let pending_pi_completions = &host.pending_pi_completions;
         let mut pi_complete_cursor = 0usize;
         let mut apply_pi_static_mirror =
             |completion: fn64_runtime::DmaCompletion, pi_dma: &fn64_runtime::PiDma<_>| {
+                pi_dma_epoch.set(pi_dma_epoch.get().wrapping_add(1));
                 let pending = pending_pi_completions
                     .get(pi_complete_cursor)
                     .copied()
@@ -1017,9 +1024,16 @@ fn try_advance_device_time_step_inner(
                             Cycles::new(device_time.get()),
                             pif_ram,
                             pi_dma,
+                            crate::si::DeferredEepromProbeContext {
+                                rdram: runtime_rdram,
+                                pi_dma_epoch: pi_dma_epoch.get(),
+                            },
                         );
                         if raw_pif_fault.is_none() {
                             raw_pif_fault = observations.fault;
+                        }
+                        if let Some(save_type) = observations.resolved_cartridge_save {
+                            resolved_cartridge_save = Some(save_type);
                         }
                         raw_save_operations.extend(observations.save_operations);
                         raw_controller_operations.extend(observations.controller_operations);
@@ -1044,9 +1058,16 @@ fn try_advance_device_time_step_inner(
                             Cycles::new(device_time.get()),
                             pif_ram,
                             pi_dma,
+                            crate::si::DeferredEepromProbeContext {
+                                rdram: runtime_rdram,
+                                pi_dma_epoch: pi_dma_epoch.get(),
+                            },
                         );
                         if raw_pif_fault.is_none() {
                             raw_pif_fault = observations.fault;
+                        }
+                        if let Some(save_type) = observations.resolved_cartridge_save {
+                            resolved_cartridge_save = Some(save_type);
                         }
                         raw_save_operations.extend(observations.save_operations);
                         raw_controller_operations.extend(observations.controller_operations);
@@ -1063,7 +1084,10 @@ fn try_advance_device_time_step_inner(
             return Err(message);
         }
 
-        raw_save_operations.extend(fabric.pi_dma_mut().take_save_operations());
+        if let Some(save_type) = resolved_cartridge_save {
+            host.cartridge_save = CartridgeSaveEvidenceSnapshot::Configured(save_type);
+        }
+        raw_save_operations.extend(host.device_fabric.pi_dma_mut().take_save_operations());
         host.save_operations.extend(raw_save_operations);
         host.controller_operations.extend(raw_controller_operations);
         let mut events = Vec::new();

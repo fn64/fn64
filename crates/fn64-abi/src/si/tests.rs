@@ -2646,3 +2646,145 @@ fn hw2b_accessory_probes() {
         transfer(addr, Some(0), false);
     }
 }
+
+#[test]
+fn deferred_eeprom_resolver_attaches_and_answers_first_channel_4_probe() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    reset_controller_manager();
+    load_rom(vec![0; 0x100]);
+    configure_no_cartridge_save();
+
+    let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+    // Write a sentinel MIPS word into RDRAM at offset 0x1000 so we verify
+    // native-word readout from live guest RDRAM.
+    let sentinel: u32 = 0x3042_C000;
+    rdram[0x1000..0x1004].copy_from_slice(&sentinel.to_ne_bytes());
+
+    let calls = Rc::new(Cell::new(0u32));
+    let calls_cb = Rc::clone(&calls);
+    set_deferred_eeprom_resolver(move |words| {
+        calls_cb.set(calls_cb.get() + 1);
+        assert!(words.len() > 0x400);
+        assert_eq!(words[0x400], sentinel);
+        let storage = Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+            fn64_runtime::SaveType::Eeprom16k,
+        ));
+        Some((CartridgeSaveType::Eeprom16k, storage))
+    });
+
+    // Channel 4 identify command (skip channels 0..3 via four 0x00 bytes).
+    let mut pif = [0u8; 64];
+    pif[..10].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x01, 0x03, 0x00, 0, 0, 0]);
+    pif[10] = 0xFE;
+
+    let ctx = DeferredEepromProbeContext {
+        rdram: Some((rdram.as_ptr(), rdram.len())),
+        pi_dma_epoch: 1,
+    };
+    let obs = crate::pi::with_pi_dma("deferred-probe-1", |dma| {
+        try_execute_controller_pif(Cycles::new(1000), &mut pif, dma, ctx)
+    });
+    assert_eq!(calls.get(), 1, "resolver must run on first channel-4 probe");
+    assert_eq!(
+        obs.resolved_cartridge_save,
+        Some(CartridgeSaveType::Eeprom16k)
+    );
+    assert_eq!(pif[5], 0x03, "no error flags on resolved EEPROM identify");
+    assert_eq!(
+        &pif[7..10],
+        &[0x00, 0xC0, 0x00],
+        "first channel-4 identify must immediately return 16K EEPROM ID"
+    );
+
+    // A second channel-4 probe must NOT re-invoke the disarmed resolver.
+    let mut pif2 = [0u8; 64];
+    pif2[..10].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x01, 0x03, 0xFF, 0, 0, 0]);
+    pif2[10] = 0xFE;
+    let obs2 = crate::pi::with_pi_dma("deferred-probe-2", |dma| {
+        try_execute_controller_pif(Cycles::new(2000), &mut pif2, dma, ctx)
+    });
+    assert_eq!(calls.get(), 1, "resolver must remain disarmed after attach");
+    assert_eq!(obs2.resolved_cartridge_save, None);
+    assert_eq!(&pif2[7..10], &[0x00, 0xC0, 0x00]);
+}
+
+#[test]
+fn deferred_eeprom_resolver_respects_pi_dma_epoch_and_explicit_clear() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    reset_controller_manager();
+    load_rom(vec![0; 0x100]);
+    configure_no_cartridge_save();
+
+    let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+    let calls = Rc::new(Cell::new(0u32));
+    let calls_cb = Rc::clone(&calls);
+    set_deferred_eeprom_resolver(move |words| {
+        calls_cb.set(calls_cb.get() + 1);
+        if words.get(0x400).copied() == Some(0x3042_8000) {
+            let storage = Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+                fn64_runtime::SaveType::Eeprom4k,
+            ));
+            Some((CartridgeSaveType::Eeprom4k, storage))
+        } else {
+            None
+        }
+    });
+
+    let probe_ch4 = |rdram: &[u8], epoch: u64, at: u64| {
+        let mut pif = [0u8; 64];
+        pif[..10].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x01, 0x03, 0x00, 0, 0, 0]);
+        pif[10] = 0xFE;
+        let ctx = DeferredEepromProbeContext {
+            rdram: Some((rdram.as_ptr(), rdram.len())),
+            pi_dma_epoch: epoch,
+        };
+        let obs = crate::pi::with_pi_dma("deferred-epoch", |dma| {
+            try_execute_controller_pif(Cycles::new(at), &mut pif, dma, ctx)
+        });
+        (pif, obs)
+    };
+
+    // Before overlay load: returns NO_RESPONSE and records epoch 1.
+    let (pif1, obs1) = probe_ch4(&rdram, 1, 1_000);
+    assert_eq!(calls.get(), 1);
+    assert_eq!(obs1.resolved_cartridge_save, None);
+    assert_eq!(pif1[5], 0x83, "unresolved channel-4 probe reports NO_RESPONSE");
+
+    // Same epoch and < 1s later: must NOT rescan.
+    let (pif2, _) = probe_ch4(&rdram, 1, 2_000);
+    assert_eq!(calls.get(), 1, "must not rescan within same PI DMA epoch");
+    assert_eq!(pif2[5], 0x83);
+
+    // Overlay arrives via PI DMA (epoch advances to 2) -> rescans and attaches 4K EEPROM.
+    rdram[0x1000..0x1004].copy_from_slice(&0x3042_8000u32.to_ne_bytes());
+    let (pif3, obs3) = probe_ch4(&rdram, 2, 3_000);
+    assert_eq!(calls.get(), 2, "must rescan once PI DMA epoch advances");
+    assert_eq!(
+        obs3.resolved_cartridge_save,
+        Some(CartridgeSaveType::Eeprom4k)
+    );
+    assert_eq!(pif3[5], 0x03);
+    assert_eq!(&pif3[7..10], &[0x00, 0x80, 0x00]);
+
+    // Explicit configure_no_cartridge_save() clears any armed resolver.
+    reset_controller_manager();
+    load_rom(vec![0; 0x100]);
+    let cleared_calls = Rc::new(Cell::new(0u32));
+    let cleared_cb = Rc::clone(&cleared_calls);
+    set_deferred_eeprom_resolver(move |_| {
+        cleared_cb.set(cleared_cb.get() + 1);
+        None
+    });
+    configure_no_cartridge_save();
+    let (pif4, _) = probe_ch4(&rdram, 1, 1_000);
+    assert_eq!(
+        cleared_calls.get(),
+        0,
+        "configure_no_cartridge_save must clear any armed deferred resolver"
+    );
+    assert_eq!(pif4[5], 0x83);
+}

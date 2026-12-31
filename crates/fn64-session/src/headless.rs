@@ -193,6 +193,26 @@ pub fn boot_prepared(
         }
         None => {
             fn64_abi::configure_no_cartridge_save();
+            if options.save_type == SaveTypeChoice::Inferred
+                && inference.provenance
+                    == fn64_discover_core::host_bindings::SaveChipInferenceProvenance::NoBootBankSaveDriver
+            {
+                let mut save_storage = options.save_storage;
+                let rom_sha256_hex = info.rom_sha256_hex.clone();
+                let log_tag = options.log_tag;
+                fn64_abi::set_deferred_eeprom_resolver(move |rdram_words| {
+                    let (cart_ty, save_ty, provenance) =
+                        infer_deferred_eeprom_from_rdram(rdram_words)?;
+                    eprintln!(
+                        "[{log_tag}] deferred_eeprom_chip={save_ty:?} provenance={provenance:?}"
+                    );
+                    let storage = match save_storage.take() {
+                        Some(open) => open(save_ty, &rom_sha256_hex),
+                        None => Box::new(fn64_runtime::InMemorySaveStorage::for_device(save_ty)),
+                    };
+                    Some((cart_ty, storage))
+                });
+            }
         }
     }
     installed.bind_flash_handle();
@@ -234,4 +254,122 @@ pub fn boot_prepared(
         })
         .unwrap_or_else(|error| panic!("{error}"));
     info
+}
+
+fn infer_deferred_eeprom_from_rdram(
+    rdram_words: &[u32],
+) -> Option<(
+    fn64_abi::CartridgeSaveType,
+    fn64_runtime::SaveType,
+    fn64_discover_core::host_bindings::SaveChipInferenceProvenance,
+)> {
+    let inferred = fn64_discover_core::host_bindings::infer_cartridge_save_chip(
+        rdram_words,
+        0x8000_0000,
+        &[],
+    );
+    let (cart_ty, save_ty) = match inferred.chip {
+        fn64_discover_core::host_bindings::InferredCartridgeSave::Eeprom4k => (
+            fn64_abi::CartridgeSaveType::Eeprom4k,
+            fn64_runtime::SaveType::Eeprom4k,
+        ),
+        fn64_discover_core::host_bindings::InferredCartridgeSave::Eeprom16k => (
+            fn64_abi::CartridgeSaveType::Eeprom16k,
+            fn64_runtime::SaveType::Eeprom16k,
+        ),
+        _ => return None,
+    };
+    Some((cart_ty, save_ty, inferred.provenance))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fn64_discover_core::host_bindings::SaveChipInferenceProvenance;
+
+    fn jal_to(vram: u32) -> u32 {
+        (0x03u32 << 26) | ((vram & 0x0fff_ffff) >> 2)
+    }
+
+    fn synthetic_eep_status_body() -> Vec<u32> {
+        vec![
+            0x27bd_ffe0, // addiu $sp, $sp, -32
+            0x2402_0001, // addiu $v0, $zero, 1 (tx=1)
+            0x2403_0003, // addiu $v1, $zero, 3 (rx=3)
+            0x2404_00fe, // addiu $a0, $zero, 0xFE (end)
+            0xa0a2_0000, // sb $v0, 0($a1)
+            0xa0a3_0001, // sb $v1, 1($a1)
+            0xa0a4_0002, // sb $a0, 2($a1)
+            0xa0a2_0003, // sb $v0, 3($a1)
+            jal_to(0x8000_0100),
+            0x0000_0000,
+            jal_to(0x8000_0120),
+            0x0000_0000,
+            0x03e0_0008, // jr $ra
+            0x27bd_0020, // addiu $sp, $sp, 32
+        ]
+    }
+
+    #[test]
+    fn deferred_rdram_eeprom_inference_detects_4k_and_16k_and_ignores_empty_or_sram() {
+        assert_eq!(infer_deferred_eeprom_from_rdram(&[]), None);
+        assert_eq!(infer_deferred_eeprom_from_rdram(&[0u32; 512]), None);
+
+        // Build a synthetic decompressed RDRAM image at 0x8000_0000 with
+        // `__osEepStatus` at 0x8000_0400 and 16K-capable `osEepromProbe` at 0x8000_0500.
+        let mut rdram_16k = vec![0u32; 1024];
+        let status_body = synthetic_eep_status_body();
+        rdram_16k[0x100..0x100 + status_body.len()].copy_from_slice(&status_body);
+        let probe_16k = [
+            0x27bd_ffe0, // addiu $sp, $sp, -32
+            jal_to(0x8000_0080),
+            0x0000_0000,
+            jal_to(0x8000_0400), // __osEepStatus
+            0x0000_0000,
+            0x9443_0000, // lhu $v1, 0($v0)
+            0x3064_c000, // andi $a0, $v1, 0xc000
+            0x3405_8000, // ori $a1, $zero, 0x8000
+            0x3406_c000, // ori $a2, $zero, 0xc000
+            jal_to(0x8000_00c0),
+            0x0000_0000,
+            0x03e0_0008, // jr $ra
+            0x27bd_0020,
+        ];
+        rdram_16k[0x140..0x140 + probe_16k.len()].copy_from_slice(&probe_16k);
+        assert_eq!(
+            infer_deferred_eeprom_from_rdram(&rdram_16k),
+            Some((
+                fn64_abi::CartridgeSaveType::Eeprom16k,
+                fn64_runtime::SaveType::Eeprom16k,
+                SaveChipInferenceProvenance::Eeprom16kSdkDefault,
+            ))
+        );
+
+        // Pre-16K `osEepromProbe` (checks 0x8000 only, returns 1) resolves to 4K EEPROM.
+        let mut rdram_4k = vec![0u32; 1024];
+        rdram_4k[0x100..0x100 + status_body.len()].copy_from_slice(&status_body);
+        let probe_4k = [
+            0x27bd_ffe0, // addiu $sp, $sp, -32
+            jal_to(0x8000_0080),
+            0x0000_0000,
+            jal_to(0x8000_0400), // __osEepStatus
+            0x0000_0000,
+            0x9443_0000, // lhu $v1, 0($v0)
+            0x3064_8000, // andi $a0, $v1, 0x8000
+            0x2402_0001, // addiu $v0, $zero, 1
+            jal_to(0x8000_00c0),
+            0x0000_0000,
+            0x03e0_0008, // jr $ra
+            0x27bd_0020,
+        ];
+        rdram_4k[0x140..0x140 + probe_4k.len()].copy_from_slice(&probe_4k);
+        assert_eq!(
+            infer_deferred_eeprom_from_rdram(&rdram_4k),
+            Some((
+                fn64_abi::CartridgeSaveType::Eeprom4k,
+                fn64_runtime::SaveType::Eeprom4k,
+                SaveChipInferenceProvenance::Eeprom4kOnlySdk,
+            ))
+        );
+    }
 }

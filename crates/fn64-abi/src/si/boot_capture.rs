@@ -129,6 +129,7 @@ impl BootCapturePif {
             &mut self.pi,
             &mut PifExecutionObservations::default(),
             input,
+            DeferredEepromProbeContext::default(),
         );
         for op in self.pi.take_save_operations() {
             if op.operation == SaveOperationKind::Read {

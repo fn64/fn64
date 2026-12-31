@@ -190,7 +190,17 @@ pub(crate) struct PifExecutionObservations {
     pub(crate) save_operations: Vec<fn64_runtime::SaveOperationEvent>,
     pub(crate) controller_operations: Vec<fn64_runtime::ControllerOperationEvent>,
     pub(crate) committed_polls: Vec<CommittedControllerPollObservation>,
+    pub(crate) resolved_cartridge_save: Option<CartridgeSaveType>,
     pub(crate) fault: Option<String>,
+}
+
+/// Read-only live RDRAM snapshot metadata passed into PIF execution so an
+/// unresolved (`NoBootBankSaveDriver`) inferred boot can inspect decompressed
+/// guest code on its first Joybus channel-4 EEPROM command.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DeferredEepromProbeContext {
+    pub(crate) rdram: Option<(*const u8, usize)>,
+    pub(crate) pi_dma_epoch: u64,
 }
 
 impl PifExecutionObservations {
@@ -550,6 +560,7 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
     pi_dma: &mut fn64_runtime::PiDma<R>,
     observations: &mut PifExecutionObservations,
     input: PifInput,
+    deferred_probe: DeferredEepromProbeContext,
 ) {
     executor.advance_transfer_paks_to(now);
     if pif_ram[PIF_CONTROLLER_CONTROL] & PIF_CONTROL_CIC6105_CHALLENGE != 0 {
@@ -625,6 +636,13 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                 port += 1;
                 continue;
             }
+        }
+        if !input.is_boot_capture()
+            && port == EEPROM_CHANNEL
+            && matches!(command, 0x00 | 0xFF | 0x04 | 0x05)
+            && pi_dma.eeprom_status(now).is_none()
+        {
+            try_resolve_deferred_eeprom(now, deferred_probe, pi_dma, observations);
         }
         match command {
             0x00 | 0xFF if port < EEPROM_CHANNEL => {
@@ -1090,10 +1108,19 @@ pub(crate) fn try_execute_controller_pif<R: fn64_runtime::RomStorage>(
     now: Cycles,
     pif_ram: &mut [u8; 64],
     pi_dma: &mut fn64_runtime::PiDma<R>,
+    deferred_probe: DeferredEepromProbeContext,
 ) -> PifExecutionObservations {
     let mut observations = PifExecutionObservations::default();
     with_executor(|executor| {
-        execute_pif_commands(now, pif_ram, executor, pi_dma, &mut observations, PifInput::Live)
+        execute_pif_commands(
+            now,
+            pif_ram,
+            executor,
+            pi_dma,
+            &mut observations,
+            PifInput::Live,
+            deferred_probe,
+        )
     });
     observations
 }
@@ -1104,7 +1131,12 @@ pub(crate) fn execute_controller_pif<R: fn64_runtime::RomStorage>(
     pif_ram: &mut [u8; 64],
     pi_dma: &mut fn64_runtime::PiDma<R>,
 ) -> PifExecutionObservations {
-    let observations = try_execute_controller_pif(now, pif_ram, pi_dma);
+    let observations = try_execute_controller_pif(
+        now,
+        pif_ram,
+        pi_dma,
+        DeferredEepromProbeContext::default(),
+    );
     if let Some(fault) = observations.fault {
         panic!("{fault}");
     }
@@ -1249,11 +1281,132 @@ pub unsafe extern "C" fn __osSiRawStartDma_recomp(rdram: *mut u8, ctx: *mut Reco
 }
 
 type ControllerReadSource = Box<dyn FnMut(fn64_runtime::ControllerPort) -> fn64_runtime::ContInput>;
+type DeferredEepromResolver = Box<
+    dyn FnMut(&[u32]) -> Option<(CartridgeSaveType, Box<dyn fn64_runtime::SaveStorage>)>,
+>;
+
+struct DeferredEepromResolverState {
+    resolver: DeferredEepromResolver,
+    last_pi_dma_epoch: Option<u64>,
+    last_scan_at: Option<Cycles>,
+    scans: u8,
+}
 
 thread_local! {
     static SESSION_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static CONTROLLER_READ_SOURCE: std::cell::RefCell<Option<ControllerReadSource>> =
         const { std::cell::RefCell::new(None) };
+    static DEFERRED_EEPROM_RESOLVER: std::cell::RefCell<Option<DeferredEepromResolverState>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Register a deterministic runtime EEPROM resolver for boots whose static
+/// boot bank contained no save driver (`NoBootBankSaveDriver`, e.g. compressed
+/// or overlay-loaded engines).
+///
+/// The callback runs only on a Joybus channel-4 EEPROM command while no EEPROM
+/// is mounted, receives big-endian MIPS words from populated live RDRAM
+/// starting at physical `0x0000_0000` (`0x8000_0000`), and is disarmed once an
+/// `Eeprom4k` or `Eeprom16k` chip is attached or when the session resets.
+/// Explicit `None` overrides and Advanced Homebrew headers never install this.
+pub fn set_deferred_eeprom_resolver(
+    resolver: impl FnMut(&[u32]) -> Option<(CartridgeSaveType, Box<dyn fn64_runtime::SaveStorage>)>
+        + 'static,
+) {
+    DEFERRED_EEPROM_RESOLVER.with_borrow_mut(|slot| {
+        *slot = Some(DeferredEepromResolverState {
+            resolver: Box::new(resolver),
+            last_pi_dma_epoch: None,
+            last_scan_at: None,
+            scans: 0,
+        });
+    });
+}
+
+pub(crate) fn clear_deferred_eeprom_resolver() {
+    DEFERRED_EEPROM_RESOLVER.with_borrow_mut(|slot| *slot = None);
+}
+
+fn try_resolve_deferred_eeprom<R: fn64_runtime::RomStorage>(
+    now: Cycles,
+    ctx: DeferredEepromProbeContext,
+    pi_dma: &mut fn64_runtime::PiDma<R>,
+    observations: &mut PifExecutionObservations,
+) {
+    const MAX_DEFERRED_TIME_SCANS: u8 = 4;
+    const PAGE_WORDS: usize = 1024;
+    let Some((rdram_ptr, rdram_len)) = ctx.rdram else {
+        return;
+    };
+    let should_scan = DEFERRED_EEPROM_RESOLVER.with_borrow(|slot| {
+        let Some(state) = slot.as_ref() else {
+            return false;
+        };
+        if state.last_pi_dma_epoch != Some(ctx.pi_dma_epoch) {
+            return true;
+        }
+        state.scans < MAX_DEFERRED_TIME_SCANS
+            && state
+                .last_scan_at
+                .is_some_and(|t| now.get().saturating_sub(t.get()) >= fn64_runtime::CPU_CLOCK_HZ)
+    });
+    if !should_scan {
+        return;
+    }
+
+    let word_count = rdram_len.min(fn64_runtime::rdram::DEFAULT_RDRAM_SIZE) / 4;
+    let mut words = Vec::with_capacity(word_count);
+    let mut last_nonzero_page = 0usize;
+    // SAFETY: `ctx.rdram` comes from `host.runtime_rdram` inside a live device
+    // advance on the single emulation thread; no guest coroutine runs during
+    // device execution. Native-endian word reads match `PhysicalRdramRead::read_u32`.
+    let word_ptr = rdram_ptr as *const u32;
+    for page_start in (0..word_count).step_by(PAGE_WORDS) {
+        let page_end = (page_start + PAGE_WORDS).min(word_count);
+        let mut page_nonzero = false;
+        for idx in page_start..page_end {
+            let word = unsafe { word_ptr.add(idx).read_unaligned() };
+            if word != 0 {
+                page_nonzero = true;
+            }
+            words.push(word);
+        }
+        if page_nonzero {
+            last_nonzero_page = page_end;
+        }
+    }
+    words.truncate(last_nonzero_page);
+
+    let resolved = DEFERRED_EEPROM_RESOLVER.with_borrow_mut(|slot| {
+        let state = slot.as_mut()?;
+        state.last_pi_dma_epoch = Some(ctx.pi_dma_epoch);
+        state.last_scan_at = Some(now);
+        state.scans = state.scans.saturating_add(1);
+        let outcome = (state.resolver)(&words);
+        if outcome.is_some() {
+            *slot = None;
+        }
+        outcome
+    });
+
+    if let Some((save_type, storage)) = resolved {
+        // host-invariant: deferred Joybus channel-4 resolver only constructs EEPROM storage
+        assert!(
+            matches!(
+                save_type,
+                CartridgeSaveType::Eeprom4k | CartridgeSaveType::Eeprom16k
+            ),
+            "deferred EEPROM resolver returned non-EEPROM save type {save_type:?}"
+        );
+        // host-invariant: deferred EEPROM storage is created with exact device capacity
+        assert_eq!(
+            storage.len(),
+            save_type.byte_len(),
+            "deferred EEPROM storage length does not match {save_type:?}"
+        );
+        pi_dma.set_save(storage);
+        observations.resolved_cartridge_save = Some(save_type);
+    }
 }
 
 pub(crate) fn reset_for_session() {
@@ -1266,6 +1419,7 @@ pub(crate) fn reset_for_session() {
         );
     });
     CONTROLLER_READ_SOURCE.with_borrow_mut(|source| *source = None);
+    DEFERRED_EEPROM_RESOLVER.with_borrow_mut(|slot| *slot = None);
     AUTHORITATIVE_POLLS.with_borrow_mut(|state| *state = None);
     HELD_TIME_TARGET.set(None);
 }

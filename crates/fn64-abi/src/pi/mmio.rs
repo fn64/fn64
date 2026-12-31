@@ -636,6 +636,7 @@ pub fn set_save(save: Box<dyn fn64_runtime::SaveStorage>) {
             .extend(host.device_fabric.pi_dma_mut().take_save_operations());
         host.device_fabric.pi_dma_mut().set_save(save);
         host.cartridge_save = CartridgeSaveEvidenceSnapshot::Unidentified;
+        crate::si::clear_deferred_eeprom_resolver();
     });
 }
 
@@ -659,6 +660,7 @@ pub fn set_cartridge_save(save_type: CartridgeSaveType, save: Box<dyn fn64_runti
             .extend(host.device_fabric.pi_dma_mut().take_save_operations());
         host.device_fabric.pi_dma_mut().set_save(save);
         host.cartridge_save = CartridgeSaveEvidenceSnapshot::Configured(save_type);
+        crate::si::clear_deferred_eeprom_resolver();
     });
 }
 
@@ -680,6 +682,7 @@ pub fn configure_no_cartridge_save() {
             "configure_no_cartridge_save cannot relabel installed save storage"
         );
         host.cartridge_save = CartridgeSaveEvidenceSnapshot::NoCartridgeSave;
+        crate::si::clear_deferred_eeprom_resolver();
     });
 }
 

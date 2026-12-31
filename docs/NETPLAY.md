@@ -641,6 +641,12 @@ seeds measured CIC-6102 post-IPL3 `PI_DRAM_ADDR` and `PI_CART_ADDR` (`0x1000000C
 at cartridge boot handoff. The save layout is unchanged. See
 [DIV with a divisor that is not a sign-extended word](HARDWARE-AMBIGUITY.md#72-div-with-a-divisor-that-is-not-a-sign-extended-word).
 
+Protocol 44 resolves deferred Joybus channel-4 EEPROM (`4K`/`16K`) hardware on
+inferred `NoBootBankSaveDriver` sessions when the guest issues a channel-4
+EEPROM command after decompressing or overlay-loading its libultra EEPROM driver
+into RDRAM, leaving explicit `None` and Advanced Homebrew ROM Header
+declarations untouched. The save layout is unchanged.
+
 ### Bridge
 
 `fn64-net-bridge` stands between two runners. Each runner still speaks the
