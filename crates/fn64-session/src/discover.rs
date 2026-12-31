@@ -416,7 +416,7 @@ impl PreparedRom {
             kernel,
             flash_handle_vram,
             save_inference,
-        } = discover_bindings(&boot_words, bank.va_start, host_kernel);
+        } = discover_bindings(&rom, &boot_words, bank.va_start, host_kernel);
         let thread_globals = discover_guest_thread_globals(&boot_words, bank.va_start);
         let tv_type = tv_type_of(&rom);
         if let Some(tag) = log_tag {
@@ -772,5 +772,127 @@ mod tests {
         ]);
         let eep16k = prepared_from_words(&eep16k_words);
         assert_eq!(eep16k.inferred_save_type(), Some(SaveType::Eeprom16k));
+    }
+
+    #[test]
+    fn prepared_rom_infers_advanced_homebrew_rom_header_across_save_types() {
+        for (byte_3f, expected_save, expected_chip) in [
+            (0x00, None, InferredCartridgeSave::None),
+            (0x02, None, InferredCartridgeSave::None),
+            (0x10, Some(SaveType::Eeprom4k), InferredCartridgeSave::Eeprom4k),
+            (0x12, Some(SaveType::Eeprom4k), InferredCartridgeSave::Eeprom4k),
+            (0x20, Some(SaveType::Eeprom16k), InferredCartridgeSave::Eeprom16k),
+            (0x32, Some(SaveType::SramBanked), InferredCartridgeSave::SramBanked),
+            (0x50, Some(SaveType::FlashRam), InferredCartridgeSave::FlashRam),
+        ] {
+            let mut rom = vec![0u8; 0x1080];
+            rom[0..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+            rom[0x3b..0x3f].copy_from_slice(b"NED\0");
+            rom[0x3f] = byte_3f;
+            let prepared = PreparedRom::from_boot_bank_for_test(
+                rom,
+                0x1000,
+                0x1080,
+                VA,
+                DiscoverOptions::default(),
+            );
+            assert_eq!(prepared.inferred_save_type(), expected_save, "byte_3f={byte_3f:#04x}");
+            assert_eq!(prepared.inferred_save_chip(), expected_chip, "byte_3f={byte_3f:#04x}");
+            assert_eq!(
+                prepared.save_inference().provenance,
+                SaveChipInferenceProvenance::HomebrewRomHeader,
+                "byte_3f={byte_3f:#04x}"
+            );
+        }
+    }
+
+    fn build_uncompressed_elf_rom(
+        header_magic: [u8; 2],
+        byte_3f: u8,
+        code_words: &[u32],
+    ) -> Vec<u8> {
+        const ELF_AT: usize = 0x1000;
+        const PAYLOAD_OFF: u32 = 0x80;
+        let payload_len = (code_words.len() * 4) as u32;
+        let mut rom = vec![0u8; ELF_AT + PAYLOAD_OFF as usize + payload_len as usize];
+        rom[0..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        rom[0x3b] = b'N';
+        rom[0x3c..0x3e].copy_from_slice(&header_magic);
+        rom[0x3f] = byte_3f;
+        let elf = &mut rom[ELF_AT..];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 1; // ELF32
+        elf[5] = 2; // big-endian
+        elf[0x10..0x12].copy_from_slice(&2u16.to_be_bytes()); // ET_EXEC
+        elf[0x12..0x14].copy_from_slice(&8u16.to_be_bytes()); // EM_MIPS
+        elf[0x18..0x1c].copy_from_slice(&VA.to_be_bytes());
+        elf[0x1c..0x20].copy_from_slice(&0x34u32.to_be_bytes());
+        elf[0x2a..0x2c].copy_from_slice(&0x20u16.to_be_bytes());
+        elf[0x2c..0x2e].copy_from_slice(&1u16.to_be_bytes());
+        let ph = &mut elf[0x34..0x54];
+        ph[0..4].copy_from_slice(&1u32.to_be_bytes()); // PT_LOAD
+        ph[4..8].copy_from_slice(&PAYLOAD_OFF.to_be_bytes());
+        ph[8..12].copy_from_slice(&VA.to_be_bytes());
+        ph[12..16].copy_from_slice(&VA.to_be_bytes());
+        ph[16..20].copy_from_slice(&payload_len.to_be_bytes());
+        ph[20..24].copy_from_slice(&payload_len.to_be_bytes());
+        ph[24..28].copy_from_slice(&5u32.to_be_bytes()); // PF_R | PF_X
+        for (idx, word) in code_words.iter().enumerate() {
+            let at = PAYLOAD_OFF as usize + idx * 4;
+            elf[at..at + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        rom
+    }
+
+    #[test]
+    fn prepared_rom_discover_normalizes_byte_order_before_homebrew_header_and_libdragon_probe() {
+        let nop_code = [0u32; 16];
+        let z64 = build_uncompressed_elf_rom(*b"ED", 0x12, &nop_code);
+        let mut v64 = Vec::with_capacity(z64.len());
+        for pair in z64.chunks_exact(2) {
+            v64.extend_from_slice(&[pair[1], pair[0]]);
+        }
+        let mut n64 = Vec::with_capacity(z64.len());
+        for word in z64.chunks_exact(4) {
+            n64.extend_from_slice(&[word[3], word[2], word[1], word[0]]);
+        }
+        for (label, raw) in [("z64", &z64), ("v64", &v64), ("n64", &n64)] {
+            let prepared = PreparedRom::discover(raw, DiscoverOptions::default()).unwrap();
+            assert_eq!(prepared.inferred_save_type(), Some(SaveType::Eeprom4k), "{label}");
+            assert_eq!(
+                prepared.save_inference().provenance,
+                SaveChipInferenceProvenance::HomebrewRomHeader,
+                "{label}"
+            );
+        }
+
+        // ELF ROM without "ED" header falls back to libdragon `eeprom_present()`.
+        let libdragon_probe = [
+            addiu(29, 29, -168),
+            addiu(2, 0, 0x0103),
+            i_op(0x29, 29, 2, 100), // sh
+            addiu(2, 0, -2),
+            sb(2, 106, 29),
+            addiu(2, 0, 1),
+            sb(2, 159, 29),
+            jal(VA),
+            0,
+            i_op(0x24, 29, 3, 39), // lbu
+            i_op(0x24, 29, 2, 40), // lbu
+            addiu(3, 0, 0x0080),
+            beq(2, 3, 4),
+            0,
+            i_op(0x0e, 2, 2, 0x00c0), // xori
+            i_op(0x0b, 2, 2, 1),      // sltiu
+            JR_RA,
+            addiu(29, 29, 168),
+        ];
+        let no_ed_rom = build_uncompressed_elf_rom([0, 0], 0x00, &libdragon_probe);
+        let fallback = PreparedRom::discover(&no_ed_rom, DiscoverOptions::default()).unwrap();
+        assert_eq!(fallback.inferred_save_type(), Some(SaveType::Eeprom16k));
+        assert_eq!(
+            fallback.save_inference().provenance,
+            SaveChipInferenceProvenance::LibdragonEepromProbe
+        );
     }
 }

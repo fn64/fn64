@@ -1,17 +1,21 @@
-//! Clean-room static inference of cartridge save hardware from boot-bank MIPS
-//! code, using only public libultra API semantics and public N64 hardware
-//! constants (Joybus channel-4 EEPROM commands, PI Domain 2 Address 2 SRAM
-//! handles/DMA, and FlashRAM host bindings).
+//! Clean-room static inference of cartridge save hardware from the N64
+//! Advanced Homebrew ROM Header (`0x3C..=0x3D == "ED"`, `0x3F` upper nibble)
+//! and boot-bank MIPS code, using only public hardware/homebrew header
+//! specifications, public libultra API semantics, public Unlicense libdragon
+//! Joybus EEPROM probe semantics, and public N64 hardware constants (Joybus
+//! channel-4 EEPROM commands, PI Domain 2 Address 2 SRAM handles/DMA, and
+//! FlashRAM host bindings).
 //!
 //! For message-mediated libultra `osEepromProbe` calls, follow the SI request
 //! tag and stack reply to the caller. An equality branch to a permanent loop
 //! excludes that probe type. Explicit large transfers still take precedence.
 //!
 //! No per-ROM digest, game code, or title lookup table is used anywhere here.
-//! When the boot bank carries no recognizable save driver (for example, a
-//! Controller-Pak-only title, a save-free cartridge, or a compressed loader
-//! stub), inference returns [`InferredCartridgeSave::None`] rather than
-//! assuming writable banked SRAM.
+//! When neither the standardized Advanced Homebrew ROM Header nor the boot
+//! bank declares a recognizable save driver (for example, a Controller-Pak-only
+//! title, a save-free cartridge, or a compressed loader stub), inference
+//! returns [`InferredCartridgeSave::None`] rather than assuming writable
+//! banked SRAM.
 
 use super::core::{imm, is_addiu, is_jr_ra, jal_field, op, rd, rs, rt, HostBinding, HostBindingSymbol};
 use fn64_runtime::SaveType;
@@ -45,9 +49,13 @@ impl InferredCartridgeSave {
     }
 }
 
-/// Which static boot-bank evidence established an [`InferredCartridgeSave`].
+/// Which static ROM header or boot-bank evidence established an
+/// [`InferredCartridgeSave`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveChipInferenceProvenance {
+    /// Public N64 Advanced Homebrew ROM Header (`0x3C..=0x3D == "ED"`,
+    /// `0x3F` bits `4..=7` save type nibble).
+    HomebrewRomHeader,
     /// `osFlash*` bindings discovered in the boot bank.
     FlashBindings,
     /// Public libultra FlashRAM `OSPiHandle` (`baseAddress = 0xA800_0000`,
@@ -67,6 +75,10 @@ pub enum SaveChipInferenceProvenance {
     /// 16K-capable libultra `osEepromProbe` (`0x8000 -> 1`, `0xC000 -> 2`)
     /// with no 4K-restricting boot-bank callers (e.g. compressed game code).
     Eeprom16kSdkDefault,
+    /// Public libdragon `eeprom_present()` Joybus channel-4 Identify probe
+    /// (`0x0080` / `0x00C0` or legacy swapped `0x8000` / `0xC000`) when no
+    /// Advanced Homebrew ROM Header is present.
+    LibdragonEepromProbe,
     /// Public libultra SRAM `OSPiHandle` initializer on PI Domain 2 Address 2.
     SramPiHandle,
     /// Direct PI DMA targeting `PI_CART_ADDR` (`0xA460_0004`) in PI Domain 2
@@ -81,6 +93,53 @@ pub enum SaveChipInferenceProvenance {
 pub struct CartridgeSaveInference {
     pub chip: InferredCartridgeSave,
     pub provenance: SaveChipInferenceProvenance,
+}
+
+/// Decode the public N64 Advanced Homebrew ROM Header save-type field from a
+/// normalized big-endian `.z64` ROM header (`>= 0x40` bytes).
+///
+/// Per the public N64brew ROM Header specification (cross-checked with ISC
+/// `ares` `mia/medium/nintendo-64.cpp`), bytes `0x3C..=0x3D` equal ASCII
+/// `"ED"` and byte `0x3F` bits `4..=7` carry the save type:
+/// `0` = None, `1` = 4K EEPROM, `2` = 16K EEPROM, `3` = 256K SRAM,
+/// `5` = FlashRAM. Values `4` (768K banked SRAM), `6` (1M SRAM), and reserved
+/// values `7..=15` return `None` rather than silently mis-sizing into 32 KiB
+/// SRAM.
+pub fn infer_homebrew_rom_header_save_chip(rom_header: &[u8]) -> Option<CartridgeSaveInference> {
+    const MAGIC_OFFSET: usize = 0x3c;
+    const SAVETYPE_OFFSET: usize = 0x3f;
+    const MAGIC: [u8; 2] = *b"ED";
+
+    if rom_header.len() < 0x40 || rom_header.get(MAGIC_OFFSET..MAGIC_OFFSET + 2) != Some(&MAGIC) {
+        return None;
+    }
+    let chip = match rom_header[SAVETYPE_OFFSET] >> 4 {
+        0 => InferredCartridgeSave::None,
+        1 => InferredCartridgeSave::Eeprom4k,
+        2 => InferredCartridgeSave::Eeprom16k,
+        3 => InferredCartridgeSave::SramBanked,
+        5 => InferredCartridgeSave::FlashRam,
+        _ => return None,
+    };
+    Some(CartridgeSaveInference {
+        chip,
+        provenance: SaveChipInferenceProvenance::HomebrewRomHeader,
+    })
+}
+
+/// Infer the cartridge save chip from the normalized `.z64` ROM header (when
+/// the standardized Advanced Homebrew ROM Header is present) and otherwise
+/// from normalized boot-bank MIPS words and FlashRAM host bindings.
+pub fn infer_cartridge_save_chip_with_header(
+    rom_header: &[u8],
+    boot_words: &[u32],
+    va_start: u32,
+    flash_bindings: &[HostBinding],
+) -> CartridgeSaveInference {
+    if let Some(inferred) = infer_homebrew_rom_header_save_chip(rom_header) {
+        return inferred;
+    }
+    infer_cartridge_save_chip(boot_words, va_start, flash_bindings)
 }
 
 /// Infer the cartridge save chip from normalized boot-bank MIPS words and
@@ -377,7 +436,70 @@ fn detect_eeprom_inference(
         });
     }
 
+    if detect_libdragon_eeprom_probe(words) {
+        return Some(CartridgeSaveInference {
+            chip: InferredCartridgeSave::Eeprom16k,
+            provenance: SaveChipInferenceProvenance::LibdragonEepromProbe,
+        });
+    }
+
     None
+}
+
+/// Recognize public Unlicense libdragon `eeprom_present()` (`src/joybus/eeprom.c`)
+/// in decompressed boot-bank code when no Advanced Homebrew ROM Header is set.
+///
+/// Both modern libdragon (big-endian `joybus_identifier_t`: packed `0x0103`
+/// `tx=1/rx=3`, `0xFE` end marker, `jal`, `lbu` identifier pair compared
+/// against `0x0080` and `0x00C0`) and older libdragon (64-bit `sd` PIF frame
+/// fill with `lui 0xFE00`, `ori 0xFEFE`, `jal`, `lbu` pair compared against
+/// `0x8000` and `0xC000`) are matched.
+fn detect_libdragon_eeprom_probe(words: &[u32]) -> bool {
+    for i in 0..words.len().saturating_sub(6) {
+        if !is_frame_prologue(words[i]) {
+            continue;
+        }
+        let Some(end) = func_end(words, i, 80) else {
+            continue;
+        };
+        // Include up to 8 hoisted pre-prologue words for GCC instruction scheduling.
+        let body = &words[i.saturating_sub(8)..end];
+        if !body.iter().any(|&w| jal_field(w).is_some()) {
+            continue;
+        }
+        let lbu_count = body.iter().filter(|&&w| op(w) == 0x24).count();
+        if lbu_count < 2 {
+            continue;
+        }
+
+        // Modern libdragon (`tx=1, rx=3` as `0x0103`, end `0xFE`, IDs `0x0080` / `0x00C0`).
+        let has_103 = body.iter().any(|&w| is_zero_imm(w, 0x0103));
+        let has_fe = body
+            .iter()
+            .any(|&w| is_zero_imm(w, 0x00fe) || is_zero_imm(w, 0xfffe));
+        let has_80 = body
+            .iter()
+            .any(|&w| matches!(op(w), 0x09 | 0x0d | 0x0e) && (w as u16) == 0x0080);
+        let has_c0 = body
+            .iter()
+            .any(|&w| matches!(op(w), 0x09 | 0x0d | 0x0e) && (w as u16) == 0x00c0);
+        if has_103 && has_fe && has_80 && has_c0 {
+            return true;
+        }
+
+        // Legacy libdragon (`sd` PIF frame, `lui 0xFE00`, `ori 0xFEFE`, IDs `0x8000` / `0xC000`).
+        let sd_count = body.iter().filter(|&&w| op(w) == 0x3f).count();
+        let has_lui_fe00 = body.iter().any(|&w| is_lui_imm(w, 0xfe00));
+        let has_ori_fefe = body.iter().any(|&w| op(w) == 0x0d && (w as u16) == 0xfefe);
+        let has_8000 = body.iter().any(|&w| op(w) == 0x0d && rs(w) == 0 && (w as u16) == 0x8000);
+        let has_c000 = body
+            .iter()
+            .any(|&w| matches!(op(w), 0x0d | 0x0e) && (w as u16) == 0xc000);
+        if sd_count >= 6 && has_lui_fe00 && has_ori_fefe && has_8000 && has_c000 {
+            return true;
+        }
+    }
+    false
 }
 
 fn step_const_reg(regs: &mut [Option<u32>; 32], word: u32, clear_on_jal: bool) {
@@ -2271,5 +2393,180 @@ mod tests {
         let result = infer_cartridge_save_chip(&words, VA_START, &[]);
         assert_eq!(result.chip, InferredCartridgeSave::SramBanked);
         assert_eq!(result.provenance, SaveChipInferenceProvenance::SramPiHandle);
+    }
+
+    fn xori(rt: u32, rs: u32, imm: u16) -> u32 {
+        i_type(0x0e, rs, rt, imm)
+    }
+
+    fn lbu(rt: u32, off: i16, rs: u32) -> u32 {
+        i_type(0x24, rs, rt, off as u16)
+    }
+
+    fn sh(rt: u32, off: i16, rs: u32) -> u32 {
+        i_type(0x29, rs, rt, off as u16)
+    }
+
+    fn sd(rt: u32, off: i16, rs: u32) -> u32 {
+        i_type(0x3f, rs, rt, off as u16)
+    }
+
+    fn sltiu(rt: u32, rs: u32, imm: u16) -> u32 {
+        i_type(0x0b, rs, rt, imm)
+    }
+
+    fn homebrew_header(magic: [u8; 2], savetype_byte: u8) -> [u8; 0x40] {
+        let mut hdr = [0u8; 0x40];
+        hdr[0..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        hdr[0x3b] = b'N';
+        hdr[0x3c..0x3e].copy_from_slice(&magic);
+        hdr[0x3f] = savetype_byte;
+        hdr
+    }
+
+    #[test]
+    fn advanced_homebrew_rom_header_decodes_all_supported_save_types() {
+        let empty_boot = vec![NOP; 32];
+        for (byte_3f, expected_chip) in [
+            (0x00, InferredCartridgeSave::None),
+            (0x02, InferredCartridgeSave::None), // region-free bit set, save=0
+            (0x0e, InferredCartridgeSave::None), // region-free + exp-pak required, save=0
+            (0x10, InferredCartridgeSave::Eeprom4k),
+            (0x12, InferredCartridgeSave::Eeprom4k), // region-free + EEPROM 4K
+            (0x16, InferredCartridgeSave::Eeprom4k), // flags + EEPROM 4K
+            (0x20, InferredCartridgeSave::Eeprom16k),
+            (0x23, InferredCartridgeSave::Eeprom16k), // RTC + region-free + EEPROM 16K
+            (0x30, InferredCartridgeSave::SramBanked),
+            (0x32, InferredCartridgeSave::SramBanked),
+            (0x50, InferredCartridgeSave::FlashRam),
+            (0x52, InferredCartridgeSave::FlashRam),
+        ] {
+            let hdr = homebrew_header(*b"ED", byte_3f);
+            let result = infer_cartridge_save_chip_with_header(&hdr, &empty_boot, VA_START, &[]);
+            assert_eq!(result.chip, expected_chip, "byte_3f={byte_3f:#04x}");
+            assert_eq!(
+                result.provenance,
+                SaveChipInferenceProvenance::HomebrewRomHeader,
+                "byte_3f={byte_3f:#04x}"
+            );
+        }
+    }
+
+    #[test]
+    fn advanced_homebrew_rom_header_ignores_non_ed_and_unsupported_nibbles() {
+        let empty_boot = vec![NOP; 32];
+        // Commercial header with non-zero revision byte must never match "ED".
+        for (magic, byte_3f) in [
+            (*b"TS", 0x10),
+            (*b"SM", 0x20),
+            (*b"ZL", 0x30),
+            (*b"E ", 0x50),
+            ([0, 0], 0x10),
+        ] {
+            let hdr = homebrew_header(magic, byte_3f);
+            assert_eq!(infer_homebrew_rom_header_save_chip(&hdr), None);
+            let result = infer_cartridge_save_chip_with_header(&hdr, &empty_boot, VA_START, &[]);
+            assert_eq!(result.chip, InferredCartridgeSave::None);
+            assert_eq!(
+                result.provenance,
+                SaveChipInferenceProvenance::NoBootBankSaveDriver
+            );
+        }
+        // Short header returns None cleanly.
+        assert_eq!(infer_homebrew_rom_header_save_chip(&[0u8; 0x3f]), None);
+
+        // Unsupported SRAM sizes (4 = 768K, 6 = 1M) and reserved nibbles (7..=15)
+        // do not silently mis-size into 32 KiB SramBanked; they fall through.
+        for nibble in [4u8, 6, 7, 15] {
+            let hdr = homebrew_header(*b"ED", nibble << 4);
+            assert_eq!(
+                infer_homebrew_rom_header_save_chip(&hdr),
+                None,
+                "nibble={nibble}"
+            );
+        }
+    }
+
+    #[test]
+    fn libdragon_modern_and_legacy_eeprom_probe_fallback_and_header_precedence() {
+        let helper = VA_START;
+        let modern_probe = vec![
+            addiu(29, 29, -168),
+            addiu(2, 0, 0x0103),
+            sh(2, 100, 29),
+            addiu(2, 0, -2),
+            sb(2, 106, 29),
+            addiu(2, 0, 1),
+            sb(2, 159, 29),
+            jal(helper),
+            NOP,
+            lbu(3, 39, 29),
+            lbu(2, 40, 29),
+            addiu(3, 0, 0x0080),
+            beq(2, 3, 4),
+            NOP,
+            xori(2, 2, 0x00c0),
+            sltiu(2, 2, 1),
+            JR_RA,
+            addiu(29, 29, 168),
+        ];
+
+        let legacy_probe = vec![
+            addiu(29, 29, -168),
+            lui(3, 0xfe00),
+            ori(2, 2, 0xfefe),
+            sd(3, 96, 29),
+            sd(3, 104, 29),
+            sd(2, 32, 29),
+            sd(2, 40, 29),
+            sd(2, 48, 29),
+            sd(2, 56, 29),
+            jal(helper),
+            NOP,
+            lbu(2, 41, 29),
+            lbu(3, 40, 29),
+            ori(3, 0, 0x8000),
+            beq(2, 3, 4),
+            NOP,
+            xori(2, 2, 0xc000),
+            sltiu(2, 2, 1),
+            JR_RA,
+            addiu(29, 29, 168),
+        ];
+
+        for (label, words) in [("modern", &modern_probe), ("legacy", &legacy_probe)] {
+            // Without an "ED" header, libdragon's 4K/16K-capable `eeprom_present()`
+            // infers 16K EEPROM via `LibdragonEepromProbe`.
+            let no_ed = homebrew_header(*b"\0\0", 0x00);
+            let fallback = infer_cartridge_save_chip_with_header(&no_ed, words, VA_START, &[]);
+            assert_eq!(fallback.chip, InferredCartridgeSave::Eeprom16k, "{label}");
+            assert_eq!(
+                fallback.provenance,
+                SaveChipInferenceProvenance::LibdragonEepromProbe,
+                "{label}"
+            );
+
+            // With an explicit "ED" 4K header (0x10), the header takes precedence
+            // and narrows to exact 4K EEPROM.
+            let ed_4k = homebrew_header(*b"ED", 0x10);
+            let from_header = infer_cartridge_save_chip_with_header(&ed_4k, words, VA_START, &[]);
+            assert_eq!(from_header.chip, InferredCartridgeSave::Eeprom4k, "{label}");
+            assert_eq!(
+                from_header.provenance,
+                SaveChipInferenceProvenance::HomebrewRomHeader,
+                "{label}"
+            );
+
+            // Explicit "ED" None header (0x02) also takes precedence.
+            let ed_none = homebrew_header(*b"ED", 0x02);
+            let explicit_none =
+                infer_cartridge_save_chip_with_header(&ed_none, words, VA_START, &[]);
+            assert_eq!(explicit_none.chip, InferredCartridgeSave::None, "{label}");
+            assert_eq!(
+                explicit_none.provenance,
+                SaveChipInferenceProvenance::HomebrewRomHeader,
+                "{label}"
+            );
+        }
     }
 }

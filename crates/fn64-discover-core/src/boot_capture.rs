@@ -2466,10 +2466,18 @@ struct PendingPiDma {
 }
 
 /// The neutral device profile: the save device inferred from the boot bank's drivers.
+#[cfg(test)]
 fn boot_device_profile(boot: &[u8], start: u32) -> BootDeviceProfile {
+    boot_device_profile_with_header(&[], boot, start)
+}
+
+/// The neutral device profile: the save device inferred from the normalized ROM
+/// header (when the Advanced Homebrew ROM Header is present) or the boot bank's
+/// drivers.
+fn boot_device_profile_with_header(rom_header: &[u8], boot: &[u8], start: u32) -> BootDeviceProfile {
     use crate::host_bindings::{
         discover_flash_host_bindings, discover_programmed_io_host_bindings,
-        infer_cartridge_save_chip,
+        infer_cartridge_save_chip_with_header,
     };
 
     let words: Vec<_> = boot
@@ -2480,7 +2488,7 @@ fn boot_device_profile(boot: &[u8], start: u32) -> BootDeviceProfile {
         .collect();
     let pio = discover_programmed_io_host_bindings(&words, start);
     let flash = discover_flash_host_bindings(&words, start, &pio);
-    let inferred = infer_cartridge_save_chip(&words, start, &flash);
+    let inferred = infer_cartridge_save_chip_with_header(rom_header, &words, start, &flash);
     BootDeviceProfile::for_cartridge_save(inferred.chip.save_type())
 }
 
@@ -2815,7 +2823,8 @@ impl CaptureThreadState {
     fn device_profile(&mut self) -> BootDeviceProfile {
         let start = BOOT_COPY_ROM_START as usize;
         *self.device_profile.get_or_insert_with(|| {
-            boot_device_profile(
+            boot_device_profile_with_header(
+                &self.rom_bytes,
                 &self.rom_bytes[start..start + self.boot_copy_len as usize],
                 self.boot_va_start,
             )

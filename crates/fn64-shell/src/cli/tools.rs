@@ -305,19 +305,23 @@ fn inspect(
     let word = |at| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
     let cic = fn64_runtime::Ipl3Build::identify(bytes);
     #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
-    let (save, ready, cached) = {
+    let (save, save_provenance, ready, cached) = {
         let prepared = fn64_session::PreparedRom::discover(bytes, Default::default());
         (
             prepared
                 .as_ref()
                 .ok()
                 .map(|rom| format!("{:?}", rom.inferred_save_chip())),
+            prepared
+                .as_ref()
+                .ok()
+                .map(|rom| format!("{:?}", rom.save_inference().provenance)),
             prepared.is_ok(),
             crate::aot_manager::cli_build::status(paths, &image.sha256),
         )
     };
     #[cfg(not(all(fn64_runtime_rom, not(fn64_game_linked))))]
-    let (save, ready, cached) = (None::<String>, false, "unavailable");
+    let (save, save_provenance, ready, cached) = (None::<String>, None::<String>, false, "unavailable");
     let engine_available = engine(paths).is_ok();
     let mut out = json!({
         "sha256": image.sha256, "byte_order": image.source_order.to_string(),
@@ -325,6 +329,7 @@ fn inspect(
         "entry_pc": format!("0x{:08x}",word(8)), "crc1": format!("{:08x}",word(16)),
         "crc2": format!("{:08x}",word(20)), "destination_code": bytes[62], "revision": bytes[63],
         "cic": format!("{cic:?}"), "save_chip": save.as_deref().unwrap_or("unknown"),
+        "save_chip_provenance": save_provenance.as_deref().unwrap_or("unknown"),
         "boot_ready": ready, "cached_aot": cached, "engine_available": engine_available,
         "recompile_ready": ready && engine_available,
         "hd_texture_key_prefix": image.sha256, "texture_directory": paths.textures_dir().join(&image.sha256).to_string_lossy()

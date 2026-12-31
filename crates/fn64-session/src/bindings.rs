@@ -4,7 +4,8 @@ use fn64_abi::recompiled::{AbiHostShimBindingV1 as Binding, AbiHostShimV1 as Shi
 use fn64_discover_core::host_bindings::{
     choose_kernel_authority, discover_flash_host_bindings, discover_pi_start_dma_host_binding,
     discover_programmed_io_host_bindings, discover_stop_thread_host_binding,
-    extract_flash_handle_vram, infer_cartridge_save_chip, probe_wm_block_runtime_host_bindings,
+    extract_flash_handle_vram, infer_cartridge_save_chip_with_header,
+    probe_wm_block_runtime_host_bindings,
     stop_timer_beside_host_set_timer, CartridgeSaveInference, GuestKernelReason,
     HostBindingProbeOutcome, HostBindingSymbol, KernelAuthorityChoice, StopTimerBesideHostSetTimer,
 };
@@ -59,6 +60,7 @@ fn map_symbol(symbol: HostBindingSymbol) -> Option<Shim> {
 }
 
 pub(crate) fn discover_bindings(
+    rom_header: &[u8],
     boot_words: &[u32],
     va_start: u32,
     host_kernel: bool,
@@ -154,7 +156,8 @@ pub(crate) fn discover_bindings(
         },
         None => KernelPlan::Host { bindings },
     };
-    let save_inference = infer_cartridge_save_chip(boot_words, va_start, &flash);
+    let save_inference =
+        infer_cartridge_save_chip_with_header(rom_header, boot_words, va_start, &flash);
     DiscoveredBindings {
         kernel,
         flash_handle_vram,

@@ -103,7 +103,8 @@ pub use mesg::classify_os_pi_start_dma_candidate;
 pub(crate) use mesg::spills_read_arguments;
 pub use probe::{probe_wm_block_runtime_host_bindings, HostBindingProbeOutcome};
 pub use save_chip::{
-    infer_cartridge_save_chip, CartridgeSaveInference, InferredCartridgeSave,
+    infer_cartridge_save_chip, infer_cartridge_save_chip_with_header,
+    infer_homebrew_rom_header_save_chip, CartridgeSaveInference, InferredCartridgeSave,
     SaveChipInferenceProvenance,
 };
 

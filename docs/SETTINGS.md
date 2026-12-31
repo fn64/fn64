@@ -85,8 +85,10 @@ codes (`88` and `89`) depend on local input and are refused. See
 ## Cartridge saves
 
 The desktop app [detects the save chip](../crates/fn64-discover-core/src/host_bindings/save_chip.rs)
-from the cartridge's boot code. Standard EEPROM, SRAM and FlashRAM drivers normally need
-no configuration. The separate [embedded accessory table](../crates/fn64-shell/src/cartridge_accessories.rs)
+from the N64 Advanced Homebrew ROM Header (`"ED"` at `0x3C..=0x3D`) when present,
+or from the cartridge's boot code (libultra and libdragon EEPROM, SRAM and FlashRAM
+drivers). Standard drivers normally need no configuration. The separate
+[embedded accessory table](../crates/fn64-shell/src/cartridge_accessories.rs)
 helps select a controller accessory.
 
 If the driver is hidden in compressed code, detection can miss it. Open
