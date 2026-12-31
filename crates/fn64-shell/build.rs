@@ -391,8 +391,9 @@ fn emit_app_title() {
 /// Embed the canonical multi-size Windows icon (`RT_ICON` + `RT_GROUP_ICON`)
 /// into `fn64.exe` when building for Windows, with zero external crates.
 fn emit_windows_app_icon_resource() {
-    let manifest_dir =
-        PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("Cargo must provide CARGO_MANIFEST_DIR"));
+    let manifest_dir = PathBuf::from(
+        env::var("CARGO_MANIFEST_DIR").expect("Cargo must provide CARGO_MANIFEST_DIR"),
+    );
     let rel_ico = if manifest_dir.join("assets/fn64-app-icon.ico").is_file() {
         "assets/fn64-app-icon.ico"
     } else if manifest_dir.join("../assets/fn64-app-icon.ico").is_file() {
@@ -405,7 +406,13 @@ fn emit_windows_app_icon_resource() {
     };
     println!("cargo:rerun-if-changed={rel_ico}");
 
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+        || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
+        || !matches!(
+            env::var("CARGO_PKG_NAME").as_deref(),
+            Ok("fn64-shell" | "fn64-shell-rs")
+        )
+    {
         return;
     }
 

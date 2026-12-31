@@ -14,8 +14,10 @@ pub const RT_ICON: u16 = 3;
 pub const RT_GROUP_ICON: u16 = 14;
 pub const ICON_GROUP_ID: u16 = 1;
 pub const LANG_EN_US: u16 = 0x0409;
-/// `MOVEABLE | PURE | DISCARDABLE` (standard `rc.exe` icon resource flags).
-pub const RES_MEMORY_FLAGS: u16 = 0x1030;
+/// `MOVEABLE | DISCARDABLE` (standard `rc.exe` / `llvm-rc` `RT_ICON` flags).
+pub const RT_ICON_MEMORY_FLAGS: u16 = 0x1010;
+/// `MOVEABLE | PURE | DISCARDABLE` (standard `rc.exe` / `llvm-rc` `RT_GROUP_ICON` flags).
+pub const RT_GROUP_ICON_MEMORY_FLAGS: u16 = 0x1030;
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
 const RES_ORDINAL_HEADER_SIZE: u32 = 32;
@@ -222,6 +224,7 @@ fn write_res_entry(
     out: &mut Vec<u8>,
     type_id: u16,
     name_id: u16,
+    memory_flags: u16,
     data: &[u8],
 ) -> Result<(), String> {
     assert_eq!(
@@ -229,8 +232,12 @@ fn write_res_entry(
         0,
         "Win32 .res resource entries must begin on a DWORD boundary"
     );
-    let data_size = u32::try_from(data.len())
-        .map_err(|_| format!("resource payload too large for 32-bit .res: {} bytes", data.len()))?;
+    let data_size = u32::try_from(data.len()).map_err(|_| {
+        format!(
+            "resource payload too large for 32-bit .res: {} bytes",
+            data.len()
+        )
+    })?;
 
     out.extend_from_slice(&data_size.to_le_bytes());
     out.extend_from_slice(&RES_ORDINAL_HEADER_SIZE.to_le_bytes());
@@ -240,7 +247,7 @@ fn write_res_entry(
     out.extend_from_slice(&0xFFFFu16.to_le_bytes());
     out.extend_from_slice(&name_id.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes()); // DataVersion
-    out.extend_from_slice(&RES_MEMORY_FLAGS.to_le_bytes());
+    out.extend_from_slice(&memory_flags.to_le_bytes());
     out.extend_from_slice(&LANG_EN_US.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes()); // Version
     out.extend_from_slice(&0u32.to_le_bytes()); // Characteristics
@@ -267,9 +274,9 @@ pub fn encode_ico_to_res(ico: &[u8]) -> Result<Vec<u8>, String> {
     group.extend_from_slice(&count.to_le_bytes());
 
     for (index, frame) in frames.iter().enumerate() {
-        let icon_id = u16::try_from(index + 1)
-            .map_err(|_| "RT_ICON resource ID overflow".to_owned())?;
-        write_res_entry(&mut out, RT_ICON, icon_id, frame.data)?;
+        let icon_id =
+            u16::try_from(index + 1).map_err(|_| "RT_ICON resource ID overflow".to_owned())?;
+        write_res_entry(&mut out, RT_ICON, icon_id, RT_ICON_MEMORY_FLAGS, frame.data)?;
 
         let bytes_in_res = u32::try_from(frame.data.len())
             .map_err(|_| format!("ICO frame {index} exceeds u32::MAX bytes"))?;
@@ -283,7 +290,13 @@ pub fn encode_ico_to_res(ico: &[u8]) -> Result<Vec<u8>, String> {
         group.extend_from_slice(&icon_id.to_le_bytes());
     }
 
-    write_res_entry(&mut out, RT_GROUP_ICON, ICON_GROUP_ID, &group)?;
+    write_res_entry(
+        &mut out,
+        RT_GROUP_ICON,
+        ICON_GROUP_ID,
+        RT_GROUP_ICON_MEMORY_FLAGS,
+        &group,
+    )?;
     Ok(out)
 }
 
@@ -321,7 +334,10 @@ mod tests {
             return Err("RES missing canonical 32-byte empty header".to_owned());
         }
         if res.len() % 4 != 0 {
-            return Err(format!("RES total length {} is not DWORD-aligned", res.len()));
+            return Err(format!(
+                "RES total length {} is not DWORD-aligned",
+                res.len()
+            ));
         }
 
         let mut entries = Vec::new();
@@ -352,7 +368,9 @@ mod tests {
             let version = read_u32_le(res, pos + 24)?;
             let characteristics = read_u32_le(res, pos + 28)?;
             if data_version != 0 || version != 0 || characteristics != 0 {
-                return Err(format!("unexpected nonzero version/characteristics at {pos}"));
+                return Err(format!(
+                    "unexpected nonzero version/characteristics at {pos}"
+                ));
             }
 
             let data_start = pos + 32;
@@ -488,7 +506,7 @@ mod tests {
         for (index, (frame, entry)) in frames.iter().zip(&entries[..frames.len()]).enumerate() {
             assert_eq!(entry.type_id, RT_ICON);
             assert_eq!(entry.name_id, (index + 1) as u16);
-            assert_eq!(entry.memory_flags, RES_MEMORY_FLAGS);
+            assert_eq!(entry.memory_flags, RT_ICON_MEMORY_FLAGS);
             assert_eq!(entry.language_id, LANG_EN_US);
             assert_eq!(entry.data, frame.data);
         }
@@ -496,7 +514,7 @@ mod tests {
         let group_entry = entries.last().unwrap();
         assert_eq!(group_entry.type_id, RT_GROUP_ICON);
         assert_eq!(group_entry.name_id, ICON_GROUP_ID);
-        assert_eq!(group_entry.memory_flags, RES_MEMORY_FLAGS);
+        assert_eq!(group_entry.memory_flags, RT_GROUP_ICON_MEMORY_FLAGS);
         assert_eq!(group_entry.language_id, LANG_EN_US);
 
         let group = parse_group_icon(group_entry.data).expect("parse RT_GROUP_ICON payload");
