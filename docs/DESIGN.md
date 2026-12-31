@@ -1133,9 +1133,10 @@ keeps the DX12 Auto compiler's local DXC and system FXC routes available.
 The persistent runtime observability log (`fn64.log`, rotating to `fn64.log.1`
 at 1 MiB under the profile data directory or `--profile-dir`) records
 UTC-timestamped startup, GPU adapter/video, Free Games catalog/installer,
-audio, gameplay/exit perf, multiplayer, ROM rejection, and panic events while
-redacting invite codes, host secrets, raw IPs, and user home paths. On Windows,
-`windows_startup::install_log` shares this logger and omits panic payloads.
+audio, gameplay/exit perf, multiplayer, ROM rejection, and location-only panic
+records (file basename and line number, omitting panic payloads and full paths)
+on all platforms while redacting invite codes, host secrets, raw IPs, and user
+filesystem paths.
 ABI state and the event loop are once-per-process, so a
 choice, there or a drop on a running game, is vetted and then relaunches the
 process with `--rom`. **Settings → Advanced** holds automatic builds, play

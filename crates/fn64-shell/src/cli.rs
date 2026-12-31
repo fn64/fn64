@@ -2938,8 +2938,13 @@ impl Knobs {
             || cli.print_build_info
             || cli.export_app_identity.is_some();
         if !is_print_only {
-            crate::runtime_log::init(profile_paths);
-            crate::runtime_log::install_panic_hook();
+            #[cfg(windows)]
+            crate::windows_startup::install_log(profile_paths);
+            #[cfg(not(windows))]
+            {
+                crate::runtime_log::init(profile_paths);
+                crate::runtime_log::install_panic_hook();
+            }
         }
         // The shard root the config search uses must come from the flag or the
         // env directly: it is what tells us WHERE to look, so it cannot itself

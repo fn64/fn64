@@ -30,14 +30,13 @@ pub fn launch_dir() -> &'static Path {
         .expect("Windows startup must precede relaunch")
 }
 
-#[allow(dead_code)]
 pub fn install_log(paths: &ProfilePaths) {
     crate::runtime_log::init(paths);
-    crate::runtime_log::install_location_only_panic_hook();
+    crate::runtime_log::install_panic_hook();
 }
 
-#[allow(dead_code)]
-pub fn rom_rejected() {
+#[cfg(test)]
+fn rom_rejected() {
     crate::runtime_log::warn("intake", "ROM rejected");
 }
 

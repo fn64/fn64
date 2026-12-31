@@ -671,7 +671,6 @@ fn run_unlinked() {
     #[cfg(fn64_runtime_rom)]
     if let (Some(expected), Some(path)) = (&knobs.expected_rom_sha256, &knobs.rom) {
         if let Err(error) = rom_drop::verify_relaunch(path, expected) {
-            runtime_log::warn("intake", format!("ROM rejected (relaunch): {error}"));
             eprintln!("[fn64-shell] {error}");
             knobs.expected_rom_sha256 = None;
             knobs.rom = None;
@@ -1574,7 +1573,10 @@ mod game {
             })
             .unwrap_or_else(|e| {
                 if crate::stack::RUNTIME_ROM {
-                    crate::runtime_log::warn("intake", format!("ROM rejected: {e}"));
+                    crate::runtime_log::warn(
+                        "intake",
+                        format!("ROM rejected kind={}", crate::runtime_log::intake_error_kind(&e)),
+                    );
                     eprintln!("[fn64-shell] cannot load {}: {e}", rom_path.display());
                     std::process::exit(1);
                 }
@@ -1757,7 +1759,13 @@ mod game {
                     Some("fn64-shell"),
                 )
                 .unwrap_or_else(|error| {
-                    crate::runtime_log::warn("intake", format!("ROM rejected (mod_profile): {error}"));
+                    crate::runtime_log::warn(
+                        "intake",
+                        format!(
+                            "ROM rejected (mod_profile) kind={}",
+                            crate::runtime_log::mod_profile_error_kind(&error)
+                        ),
+                    );
                     eprintln!(
                         "[fn64-shell] mod profile {} rejected: {error}",
                         profile_path.display()
@@ -1874,7 +1882,13 @@ mod game {
                         })
                         .unwrap_or_else(|e| {
                             if crate::stack::RUNTIME_ROM {
-                                crate::runtime_log::warn("intake", format!("ROM rejected (soft_patch): {e}"));
+                                crate::runtime_log::warn(
+                                    "intake",
+                                    format!(
+                                        "ROM rejected (soft_patch) kind={}",
+                                        crate::runtime_log::patch_error_kind(&e)
+                                    ),
+                                );
                                 eprintln!(
                                     "[fn64-shell] cannot apply soft-patch {} to {}: {e}",
                                     patch_path.display(),
@@ -2033,7 +2047,13 @@ mod game {
                     },
                 )
                 .unwrap_or_else(|error| {
-                    crate::runtime_log::warn("intake", format!("ROM rejected (discover): {error}"));
+                    crate::runtime_log::warn(
+                        "intake",
+                        format!(
+                            "ROM rejected (discover) kind={}",
+                            crate::runtime_log::session_error_kind(&error)
+                        ),
+                    );
                     eprintln!("[fn64-shell] cannot boot {}: {error}", rom_path.display());
                     std::process::exit(1)
                 });

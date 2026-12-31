@@ -13,13 +13,18 @@ const MAX_HEADERS: usize = 16 * 1024;
 const MAX_REDIRECTS: usize = 3;
 const STREAM_CHUNK: usize = 64 * 1024;
 const PER_ADDRESS_CONNECT_CAP: Duration = Duration::from_secs(10);
+const PER_ADDRESS_CONNECT_FLOOR: Duration = Duration::from_millis(250);
 
 /// When DNS returns multiple addresses (e.g., IPv6 + IPv4 where IPv6 is
-/// blackholed), cap each individual connect attempt so one unreachable address
-/// cannot burn the full transfer deadline before failover to the next address.
-fn per_address_connect_timeout(remaining: Duration, total_addrs: usize) -> Duration {
-    if total_addrs > 1 {
-        remaining.min(PER_ADDRESS_CONNECT_CAP)
+/// blackholed), divide the remaining deadline across the remaining addresses
+/// (capped at `PER_ADDRESS_CONNECT_CAP`) so one unreachable address cannot burn
+/// the entire 10 s catalog timeout or 90 s download budget before failover.
+fn per_address_connect_timeout(remaining: Duration, addrs_left: usize) -> Duration {
+    if addrs_left > 1 {
+        let share = remaining / (addrs_left as u32);
+        share
+            .min(PER_ADDRESS_CONNECT_CAP)
+            .max(PER_ADDRESS_CONNECT_FLOOR.min(remaining))
     } else {
         remaining
     }
@@ -406,11 +411,12 @@ fn fetch_stream(
         ));
         let addrs: Vec<_> = (host, endpoint.port).to_socket_addrs()?.collect();
         let total_addrs = addrs.len();
-        for address in addrs {
+        for (idx, address) in addrs.into_iter().enumerate() {
             if address.ip().to_canonical().is_loopback() && !endpoint.loopback() {
                 return Err(InvalidUrl);
             }
-            let connect_budget = per_address_connect_timeout(remaining()?, total_addrs);
+            let addrs_left = total_addrs - idx;
+            let connect_budget = per_address_connect_timeout(remaining()?, addrs_left);
             connected = TcpStream::connect_timeout(&address, connect_budget);
             if connected.is_ok() {
                 break;
@@ -930,9 +936,18 @@ mod tests {
             per_address_connect_timeout(Duration::from_secs(90), 2),
             PER_ADDRESS_CONNECT_CAP
         );
+        // Catalog 10s budget with IPv6 + IPv4 must leave time for the second address.
+        assert_eq!(
+            per_address_connect_timeout(Duration::from_secs(10), 2),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            per_address_connect_timeout(Duration::from_secs(10), 1),
+            Duration::from_secs(10)
+        );
         assert_eq!(
             per_address_connect_timeout(Duration::from_secs(3), 2),
-            Duration::from_secs(3)
+            Duration::from_millis(1500)
         );
     }
 }

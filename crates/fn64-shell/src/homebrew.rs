@@ -322,6 +322,12 @@ pub(crate) fn format_error_chain(err: &HomebrewError) -> String {
         HomebrewError::Cancelled => "cancelled",
         HomebrewError::Io(_) => "io",
     };
+    if let HomebrewError::Intake(inner) = err {
+        return format!(
+            "kind=intake detail={}",
+            crate::runtime_log::intake_error_kind(inner)
+        );
+    }
     let mut out = format!("kind={kind} msg={err}");
     let mut source = err.source();
     while let Some(cause) = source {
@@ -510,8 +516,17 @@ const PERSIST_RETRY_DELAYS_MS: &[u64] = &[25, 50, 100, 200, 400];
 /// `MoveFileExW` inside `persist_noclobber` to return `ERROR_SHARING_VIOLATION`
 /// (32) or `ERROR_ACCESS_DENIED` (5 / `PermissionDenied`).
 fn is_transient_persist_error(err: &io::Error) -> bool {
-    err.kind() == io::ErrorKind::PermissionDenied
-        || matches!(err.raw_os_error(), Some(5 | 32))
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        matches!(err.raw_os_error(), Some(5 | 32))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 fn persist_with_retry_attempts<T, F, S>(
@@ -1420,6 +1435,13 @@ mod tests {
         assert_eq!(err.0, "staging");
         assert_eq!(err.1.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(exhaust_sleeps, vec![10, 20]);
+
+        // On Unix, raw errno 5 (EIO) and 32 (EPIPE) must NOT be retried as Windows sharing errors.
+        #[cfg(not(windows))]
+        {
+            assert!(!is_transient_persist_error(&io::Error::from_raw_os_error(5)));
+            assert!(!is_transient_persist_error(&io::Error::from_raw_os_error(32)));
+        }
     }
 
     #[test]

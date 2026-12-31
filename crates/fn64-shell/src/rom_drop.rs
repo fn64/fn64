@@ -197,9 +197,19 @@ pub const SOURCE_CHANGED: &str = "Game changed after validation. Open the update
 
 pub fn verify_relaunch(path: &Path, expected: &str) -> Result<(), String> {
     let fp = fn64_rom_intake::fingerprint_rom_file(path, || false)
-        .map_err(|error| format!("{}: {error}", path.display()))?
+        .map_err(|error| {
+            crate::runtime_log::warn(
+                "intake",
+                format!(
+                    "ROM rejected (relaunch) kind={}",
+                    crate::runtime_log::intake_error_kind(&error)
+                ),
+            );
+            format!("{}: {error}", path.display())
+        })?
         .expect("uncancelled");
     if fp.sha256 != expected {
+        crate::runtime_log::warn("intake", "ROM rejected (relaunch) kind=source_changed");
         return Err(SOURCE_CHANGED.into());
     }
     Ok(())
@@ -207,14 +217,24 @@ pub fn verify_relaunch(path: &Path, expected: &str) -> Result<(), String> {
 
 /// Check that `path` holds a ROM this build can boot.
 pub fn vet_rom(path: &Path) -> Result<VettedRom, String> {
-    let describe = |error: &dyn std::fmt::Display| {
+    let describe = |stage: &str, kind: String, error: &dyn std::fmt::Display| {
         crate::diagnostics_export::record(crate::diagnostics_export::Event::RomRejected);
+        crate::runtime_log::warn("intake", format!("ROM rejected stage={stage} kind={kind}"));
         format!("{}: {error}", path.display())
     };
-    let image = fn64_rom_intake::ingest_rom_file(path).map_err(|error| describe(&error))?;
-    fn64_session::PreparedRom::discover(&image.bytes, Default::default())
-        .map_err(|error| describe(&error))?;
-    let path = std::path::absolute(path).map_err(|error| describe(&error))?;
+    let image = fn64_rom_intake::ingest_rom_file(path).map_err(|error| {
+        describe("intake", crate::runtime_log::intake_error_kind(&error), &error)
+    })?;
+    fn64_session::PreparedRom::discover(&image.bytes, Default::default()).map_err(|error| {
+        describe(
+            "discover",
+            crate::runtime_log::session_error_kind(&error),
+            &error,
+        )
+    })?;
+    let path = std::path::absolute(path).map_err(|error| {
+        describe("path", format!("io({:?})", error.kind()), &error)
+    })?;
     Ok(VettedRom {
         path,
         sha256: image.sha256,
@@ -3200,7 +3220,6 @@ impl ApplicationHandler<Wake> for RomDropApp {
                 }
             }
             Wake::Vetted(Err(error)) => {
-                crate::runtime_log::warn("intake", format!("ROM rejected: {error}"));
                 eprintln!("[fn64-shell] ROM rejected: {error}");
                 self.vetting = None;
                 self.error = Some(error);

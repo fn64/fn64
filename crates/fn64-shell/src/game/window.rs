@@ -1283,7 +1283,7 @@ impl WindowApp {
             }
             Ok(rom) => self.restart("dropped-rom", Some(rom)),
             Err(error) => {
-                crate::runtime_log::warn("intake", format!("ROM rejected (switch): {error}"));
+                crate::runtime_log::warn("intake", "ROM rejected (switch)");
                 self.couch_note(&error);
                 eprintln!("[fn64-shell] dropped file rejected, game continues: {error}");
             }

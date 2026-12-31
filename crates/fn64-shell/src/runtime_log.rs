@@ -19,6 +19,10 @@ pub const MAX_LOG_BYTES: u64 = 1_048_576;
 /// Maximum bytes for any single log line (including the trailing `\n`).
 pub const MAX_LINE_BYTES: usize = 2048;
 
+/// Bound raw message length after ASCII normalization before running redaction
+/// so pathological inputs cannot trigger excessive work.
+const MAX_SANITIZE_INPUT_BYTES: usize = MAX_LINE_BYTES * 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
     Info,
@@ -158,31 +162,21 @@ pub fn log_fmt(level: Level, subsystem: &str, args: fmt::Arguments<'_>) {
     }
 }
 
-/// Install a process-wide panic hook that logs sanitized panic location and
-/// message through the runtime log before chaining to the previous hook.
+/// Install a process-wide location-only panic hook (source file basename and
+/// line number, omitting panic payloads and directory paths) before chaining
+/// to the previous hook.
 pub fn install_panic_hook() {
-    install_panic_hook_inner(true);
-}
-
-/// Install a location-only panic hook (basename + line, omitting payload text)
-/// for `windows_startup::install_log` compatibility.
-#[cfg(any(windows, test))]
-pub fn install_location_only_panic_hook() {
-    install_panic_hook_inner(false);
-}
-
-fn install_panic_hook_inner(include_message: bool) {
     PANIC_HOOK_INSTALLED.get_or_init(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let line = format_panic_record(info, include_message);
+            let line = format_panic_record(info);
             error("panic", line);
             previous(info);
         }));
     });
 }
 
-fn format_panic_record(info: &std::panic::PanicHookInfo<'_>, include_message: bool) -> String {
+fn format_panic_record(info: &std::panic::PanicHookInfo<'_>) -> String {
     let (file, line) = info.location().map_or(("unknown", 0), |site| {
         let file = Path::new(site.file())
             .file_name()
@@ -190,22 +184,7 @@ fn format_panic_record(info: &std::panic::PanicHookInfo<'_>, include_message: bo
             .unwrap_or("unknown");
         (file, site.line())
     });
-    if !include_message {
-        return format!("panic ({file}:{line})");
-    }
-    let payload = if let Some(msg) = info.payload().downcast_ref::<&str>() {
-        *msg
-    } else if let Some(msg) = info.payload().downcast_ref::<String>() {
-        msg.as_str()
-    } else {
-        "non-string panic payload"
-    };
-    let clean = sanitize_panic_message(payload);
-    if clean.is_empty() {
-        format!("panic ({file}:{line})")
-    } else {
-        format!("panic ({file}:{line}): {clean}")
-    }
+    format!("panic ({file}:{line})")
 }
 
 /// Format Unix seconds as `YYYY-MM-DDTHH:MM:SSZ` in pure safe Rust.
@@ -254,9 +233,12 @@ fn sanitize_subsystem(raw: &str) -> String {
 
 /// Sanitize a log message into single-line printable ASCII with privacy redaction.
 pub fn sanitize_message(raw: &str) -> String {
-    let mut ascii = String::with_capacity(raw.len().min(MAX_LINE_BYTES));
+    let mut ascii = String::with_capacity(raw.len().min(MAX_SANITIZE_INPUT_BYTES));
     let mut prev_space = false;
     for ch in raw.chars() {
+        if ascii.len() >= MAX_SANITIZE_INPUT_BYTES {
+            break;
+        }
         let mapped = match ch {
             '\r' | '\n' | '\t' => ' ',
             ' '..='~' => ch,
@@ -278,9 +260,101 @@ pub fn sanitize_message(raw: &str) -> String {
     redact_sensitive_text(&ascii)
 }
 
-/// Sanitize a panic payload so it never leaks secrets, IPs, or path separators.
-pub fn sanitize_panic_message(raw: &str) -> String {
-    sanitize_message(raw).replace(['/', '\\'], "_")
+/// Path-free classification for [`fn64_rom_intake::RomIntakeError`].
+pub fn intake_error_kind(err: &fn64_rom_intake::RomIntakeError) -> String {
+    use fn64_rom_intake::RomIntakeError;
+    match err {
+        RomIntakeError::Io { source, .. } => format!("io({:?})", source.kind()),
+        RomIntakeError::NotRegularFile { .. } => "not_regular_file".to_owned(),
+        RomIntakeError::ExceedsSizeLimit { limit_bytes, .. } => {
+            format!("exceeds_size_limit({limit_bytes})")
+        }
+        RomIntakeError::TooSmall { len } => format!("too_small({len})"),
+        RomIntakeError::NotWordAligned { len } => format!("not_word_aligned({len})"),
+        RomIntakeError::UnknownMagic { .. } => "unknown_magic".to_owned(),
+        RomIntakeError::ArchiveEmpty => "archive_empty".to_owned(),
+        RomIntakeError::AmbiguousArchive { entries } => {
+            format!("ambiguous_archive({})", entries.len())
+        }
+        RomIntakeError::ArchiveCorrupt(_) => "archive_corrupt".to_owned(),
+        RomIntakeError::UnsupportedArchiveFormat { format, .. } => {
+            format!("unsupported_archive({format})")
+        }
+        RomIntakeError::ManifestRejected(_) => "manifest_rejected".to_owned(),
+        RomIntakeError::CachedRomCorrupt { .. } => "cached_rom_corrupt".to_owned(),
+    }
+}
+
+/// Path-free classification for [`fn64_rom_intake::PatchError`].
+pub fn patch_error_kind(err: &fn64_rom_intake::PatchError) -> String {
+    use fn64_rom_intake::PatchError;
+    match err {
+        PatchError::Io { source, .. } => format!("io({:?})", source.kind()),
+        PatchError::NotRegularFile { .. } => "not_regular_file".to_owned(),
+        PatchError::PatchFileTooLarge { limit_bytes, .. } => {
+            format!("patch_too_large({limit_bytes})")
+        }
+        PatchError::SourceRomIntake(inner) => {
+            format!("source_intake({})", intake_error_kind(inner))
+        }
+        PatchError::UnsupportedFormat { format, .. } => format!("unsupported_format({format})"),
+        PatchError::CorruptPatchChecksum { .. } => "corrupt_patch_checksum".to_owned(),
+        PatchError::SourceSizeMismatch { .. } => "source_size_mismatch".to_owned(),
+        PatchError::SourceChecksumMismatch { .. } => "source_checksum_mismatch".to_owned(),
+        PatchError::TargetChecksumMismatch { .. } => "target_checksum_mismatch".to_owned(),
+        PatchError::OutputExceedsLimit { .. } => "output_exceeds_limit".to_owned(),
+        PatchError::MalformedPatch { .. } => "malformed_patch".to_owned(),
+        PatchError::Vcdiff(_) => "vcdiff_decode_failed".to_owned(),
+        PatchError::VcdiffRequiresProfile => "vcdiff_requires_profile".to_owned(),
+        PatchError::InvalidDerivedRom { source } => {
+            format!("invalid_derived_rom({})", intake_error_kind(source))
+        }
+        PatchError::NoOpPatch { .. } => "no_op_patch".to_owned(),
+    }
+}
+
+/// Path-free classification for [`crate::mod_profile::ModProfileError`].
+pub fn mod_profile_error_kind(err: &crate::mod_profile::ModProfileError) -> String {
+    use crate::mod_profile::ModProfileError;
+    match err {
+        ModProfileError::Manifest(_) => "manifest".to_owned(),
+        ModProfileError::RomIntake(inner) => format!("rom_intake({})", intake_error_kind(inner)),
+        ModProfileError::PatchStack(_) => "patch_stack".to_owned(),
+        ModProfileError::Discovery(_) => "discovery".to_owned(),
+        ModProfileError::Setting { .. } => "setting".to_owned(),
+        ModProfileError::MemoryRules { .. } => "memory_rules".to_owned(),
+        ModProfileError::MemoryRuleWriterOverlap { .. } => "memory_rule_writer_overlap".to_owned(),
+        ModProfileError::TexturePack { .. } => "texture_pack".to_owned(),
+        ModProfileError::TexturePackRequiresWgpu { .. } => "texture_pack_requires_wgpu".to_owned(),
+        ModProfileError::WasmExtensionsFeatureDisabled => "wasm_extensions_disabled".to_owned(),
+        ModProfileError::Extension { .. } => "extension".to_owned(),
+        ModProfileError::PermissionMismatch { .. } => "permission_mismatch".to_owned(),
+        ModProfileError::ApprovalRequired { .. } => "approval_required".to_owned(),
+        ModProfileError::ApprovedReceiptPinMismatch { .. } => {
+            "approved_receipt_pin_mismatch".to_owned()
+        }
+        ModProfileError::CorruptStoredArtifact { .. } => "corrupt_stored_artifact".to_owned(),
+        ModProfileError::StorageIo { source, .. } => format!("storage_io({:?})", source.kind()),
+    }
+}
+
+/// Path-free classification for [`fn64_session::SessionError`].
+#[cfg(fn64_runtime_rom)]
+pub fn session_error_kind(err: &fn64_session::SessionError) -> String {
+    use fn64_session::SessionError;
+    match err {
+        SessionError::RomTooLarge(_) => "rom_too_large".to_owned(),
+        SessionError::Rom(_) => "rom_rejected".to_owned(),
+        SessionError::Patch(inner) => format!("patch({})", patch_error_kind(inner)),
+        SessionError::BootBankOpen(_) => "boot_bank_open".to_owned(),
+        SessionError::Elf(_) => "elf_boot_failed".to_owned(),
+        SessionError::GeneratedProgramMismatch => "generated_program_mismatch".to_owned(),
+        SessionError::GeneratedProvenanceMismatch(_) => "generated_provenance_mismatch".to_owned(),
+        SessionError::InvalidProfileProvenance(_) => "invalid_profile_provenance".to_owned(),
+        SessionError::GeneratedClockMismatch { .. } => "generated_clock_mismatch".to_owned(),
+        SessionError::ExactCachesNeedSteps(_) => "exact_caches_need_steps".to_owned(),
+        SessionError::Bootstrap { stage, .. } => format!("bootstrap({stage})"),
+    }
 }
 
 /// Extract a privacy-safe relay hostname from a relay URL without credentials,
@@ -359,52 +433,184 @@ fn redact_sensitive_text(input: &str) -> String {
             prev_bearer = true;
             continue;
         }
-        out.push_str(&redact_token(raw_token));
+        let (redacted, swallow_rest) = redact_token(raw_token);
+        out.push_str(&redacted);
+        if swallow_rest {
+            // Fail closed after any detected filesystem path so spaces inside
+            // user folder or filenames can never leak in subsequent tokens.
+            break;
+        }
     }
     out
 }
 
-fn redact_token(token: &str) -> String {
-    let leading_len = token
-        .bytes()
-        .take_while(|b| matches!(b, b'(' | b'[' | b'"' | b'\'' | b'<'))
-        .count();
-    let trailing_len = token[leading_len..]
-        .bytes()
-        .rev()
-        .take_while(|b| matches!(b, b')' | b']' | b'"' | b'\'' | b',' | b';' | b'>'))
-        .count();
-    // Keep bracketed IPv6 tokens like `[2001:db8::9]:1234` intact for IP check.
-    let (prefix, core, suffix) = if token.starts_with('[') && token.contains(']') {
-        ("", token, "")
-    } else {
-        let end = token.len().saturating_sub(trailing_len);
-        (&token[..leading_len], &token[leading_len..end], &token[end..])
-    };
-
-    let redacted = redact_core(core);
-    format!("{prefix}{redacted}{suffix}")
+fn is_leading_wrapper(b: u8) -> bool {
+    matches!(b, b'(' | b'"' | b'\'' | b'<' | b'`')
 }
 
-fn redact_core(core: &str) -> String {
-    if core.is_empty() {
+fn is_trailing_wrapper(b: u8) -> bool {
+    matches!(b, b')' | b'"' | b'\'' | b',' | b';' | b'>' | b'`' | b':' | b'.')
+}
+
+fn redact_token(token: &str) -> (String, bool) {
+    let mut start = token
+        .bytes()
+        .take_while(|b| is_leading_wrapper(*b))
+        .count();
+    let mut end = token.len()
+        - token[start..]
+            .bytes()
+            .rev()
+            .take_while(|b| is_trailing_wrapper(*b))
+            .count();
+
+    // Strip `[` / `]` wrappers too unless the inner slice is a bracketed IPv6 literal.
+    while start < end && token.as_bytes()[start] == b'[' {
+        let candidate = &token[start..end];
+        if is_bracketed_ipv6_token(candidate) {
+            break;
+        }
+        start += 1;
+        while start < end && is_leading_wrapper(token.as_bytes()[start]) {
+            start += 1;
+        }
+    }
+    while start < end && token.as_bytes()[end - 1] == b']' {
+        let candidate = &token[start..end];
+        if is_bracketed_ipv6_token(candidate) {
+            break;
+        }
+        end -= 1;
+        while start < end && is_trailing_wrapper(token.as_bytes()[end - 1]) {
+            end -= 1;
+        }
+    }
+
+    let prefix = &token[..start];
+    let core = &token[start..end];
+    let suffix = &token[end..];
+
+    let (redacted, swallow_rest) = redact_core(core);
+    if swallow_rest {
+        (format!("{prefix}{redacted}"), true)
+    } else {
+        (format!("{prefix}{redacted}{suffix}"), false)
+    }
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    let key_lower = key.trim_start_matches(['#', '?', '&']).to_ascii_lowercase();
+    matches!(
+        key_lower.as_str(),
+        "key"
+            | "psk"
+            | "secret"
+            | "host_secret"
+            | "token"
+            | "access_token"
+            | "api_key"
+            | "invite"
+            | "invite_code"
+            | "join_code"
+            | "room_code"
+            | "code"
+            | "room"
+            | "password"
+            | "auth"
+    )
+}
+
+fn is_sensitive_url(core: &str) -> bool {
+    let Some((scheme, after_scheme)) = core.split_once("://") else {
+        return false;
+    };
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return false;
+    }
+    if scheme.eq_ignore_ascii_case("fn64") {
+        return true;
+    }
+    let lower = core.to_ascii_lowercase();
+    if lower.contains('#')
+        || lower.contains('?')
+        || lower.contains('@')
+        || lower.contains("/room/")
+        || lower.contains("/join/")
+    {
+        return true;
+    }
+    // Redact any URL whose authority host is a raw IPv4 or IPv6 literal.
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, after)| after);
+    is_ip_address_token(host_port)
+}
+
+fn redact_value_once(val: &str) -> String {
+    if val.is_empty() {
         return String::new();
+    }
+    let lower = val.to_ascii_lowercase();
+    if is_sensitive_url(val) {
+        return "<redacted-url>".to_owned();
+    }
+    if lower.starts_with("#key=")
+        || lower.starts_with("#psk=")
+        || lower.starts_with("%23key%3d")
+        || lower.starts_with("%23psk%3d")
+    {
+        return "<redacted>".to_owned();
+    }
+    if is_sensitive_path(val) {
+        return "<path>".to_owned();
+    }
+    if is_ip_address_token(val) {
+        return "<ip>".to_owned();
+    }
+    val.to_owned()
+}
+
+fn redact_query_params(core: &str) -> String {
+    let mut out = String::with_capacity(core.len());
+    let mut rest = core;
+    if let Some(after_q) = rest.strip_prefix('?') {
+        out.push('?');
+        rest = after_q;
+    }
+    for (idx, part) in rest.split('&').enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        if let Some((k, v)) = part.split_once('=') {
+            if is_sensitive_key(k) {
+                out.push_str(k);
+                out.push_str("=<redacted>");
+            } else {
+                out.push_str(k);
+                out.push('=');
+                out.push_str(&redact_value_once(v));
+            }
+        } else {
+            out.push_str(&redact_value_once(part));
+        }
+    }
+    out
+}
+
+fn redact_core(core: &str) -> (String, bool) {
+    if core.is_empty() {
+        return (String::new(), false);
     }
     let lower = core.to_ascii_lowercase();
 
-    // 1. Invite URLs, room links, or URLs carrying credentials/secrets/fragments.
-    if lower.starts_with("fn64://")
-        || ((lower.starts_with("http://")
-            || lower.starts_with("https://")
-            || lower.starts_with("ws://")
-            || lower.starts_with("wss://"))
-            && (lower.contains('#')
-                || lower.contains('?')
-                || lower.contains('@')
-                || lower.contains("/room/")
-                || lower.contains("/join/")))
-    {
-        return "<redacted-url>".to_owned();
+    // 1. Fail-closed full filesystem paths (swallows remainder of line).
+    if is_sensitive_path(core) {
+        return ("<path>".to_owned(), true);
     }
 
     // 2. Fragment or encoded secret markers (`#key=...`, `#psk=...`, `%23psk%3D...`).
@@ -413,51 +619,58 @@ fn redact_core(core: &str) -> String {
         || lower.starts_with("%23key%3d")
         || lower.starts_with("%23psk%3d")
     {
-        return "<redacted>".to_owned();
+        return ("<redacted>".to_owned(), false);
     }
 
-    // 3. Key=value pairs whose key names a secret/invite or whose value is sensitive.
-    if let Some((key, val)) = core.split_once('=') {
-        let key_lower = key.trim_start_matches(['#', '?', '&']).to_ascii_lowercase();
-        if matches!(
-            key_lower.as_str(),
-            "key"
-                | "psk"
-                | "secret"
-                | "host_secret"
-                | "token"
-                | "invite"
-                | "room_code"
-                | "code"
-                | "room"
-                | "password"
-                | "auth"
-        ) {
-            return format!("{key}=<redacted>");
+    // 3. Bare URLs containing `://` before any `=` key assignment.
+    if let Some(scheme_pos) = core.find("://") {
+        let eq_pos = core.find('=');
+        if eq_pos.is_none_or(|eq| scheme_pos < eq) {
+            if is_sensitive_url(core) {
+                return ("<redacted-url>".to_owned(), false);
+            }
+            return (core.to_owned(), false);
         }
-        let redacted_val = redact_core(val);
-        return format!("{key}={redacted_val}");
     }
 
-    // 4. Full local home / Windows drive / UNC filesystem paths.
-    if is_sensitive_path(core) {
-        return "<path>".to_owned();
+    // 4. Query-string / `&`-delimited key=value pairs (`?x=1&token=...`).
+    if (core.starts_with('?') || core.contains('&')) && core.contains('=') {
+        return (redact_query_params(core), false);
     }
 
-    // 5. Raw IPv4 or IPv6 addresses (with optional :port).
+    // 5. Single `key=value` pair (non-recursive).
+    if let Some((key, val)) = core.split_once('=') {
+        if !key.contains('/') && !key.contains('\\') {
+            if is_sensitive_key(key) {
+                return (format!("{key}=<redacted>"), false);
+            }
+            if is_sensitive_path(val) {
+                return (format!("{key}=<path>"), true);
+            }
+            let redacted_val = redact_value_once(val);
+            return (format!("{key}={redacted_val}"), false);
+        }
+    }
+
+    // 6. Raw IPv4 or IPv6 addresses (with optional :port).
     if is_ip_address_token(core) {
-        return "<ip>".to_owned();
+        return ("<ip>".to_owned(), false);
     }
 
-    core.to_owned()
+    (core.to_owned(), false)
 }
 
 fn is_sensitive_path(token: &str) -> bool {
     let lower = token.to_ascii_lowercase();
     if lower.starts_with("/users/")
         || lower.starts_with("/home/")
-        || lower.starts_with("/var/folders/")
-        || lower.starts_with("/private/var/folders/")
+        || lower.starts_with("/var/")
+        || lower.starts_with("/tmp/")
+        || lower.starts_with("/private/")
+        || lower.starts_with("/media/")
+        || lower.starts_with("/run/media/")
+        || lower.starts_with("/volumes/")
+        || lower.starts_with("/mnt/")
         || token.starts_with("\\\\")
     {
         return true;
@@ -469,20 +682,25 @@ fn is_sensitive_path(token: &str) -> bool {
         && matches!(bytes[2], b'\\' | b'/')
 }
 
+fn is_bracketed_ipv6_token(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix('[') else {
+        return false;
+    };
+    let Some((inside, after)) = rest.split_once(']') else {
+        return false;
+    };
+    let addr_part = inside.split('%').next().unwrap_or(inside);
+    addr_part.parse::<std::net::Ipv6Addr>().is_ok()
+        && (after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())))
+}
+
 fn is_ip_address_token(token: &str) -> bool {
     // Bracketed IPv6 with optional :port, e.g. `[2001:db8::9]:1234` or `[::1]`.
-    if let Some(rest) = token.strip_prefix('[') {
-        if let Some((inside, after)) = rest.split_once(']') {
-            let addr_part = inside.split('%').next().unwrap_or(inside);
-            if addr_part.parse::<std::net::Ipv6Addr>().is_ok()
-                && (after.is_empty()
-                    || after
-                        .strip_prefix(':')
-                        .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())))
-            {
-                return true;
-            }
-        }
+    if is_bracketed_ipv6_token(token) {
+        return true;
     }
 
     // Bare IPv6 with optional `%zone` (e.g. `fe80::8123%4` or `2001:db8::1`).
@@ -491,7 +709,7 @@ fn is_ip_address_token(token: &str) -> bool {
         return true;
     }
 
-    // Bare IPv4 with optional `:port` (e.g. `192.0.2.7` or `192.0.2.7:4200`).
+    // Bare IPv4 with optional `:port` (e.g. `192.0.2.7` or `192.0.2.7:4200` or `203.0.113.9:99999`).
     let ipv4_candidate = match token.rsplit_once(':') {
         Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
         _ => token,
@@ -752,6 +970,17 @@ mod tests {
         let benign = "version=0.1.0 avg_ms=4.12 p95_ms=8.40 status=503 host=github.com sha8=e6b72eb1 adapter=\"NVIDIA GeForce RTX 5070\" exit_code=0";
         assert_eq!(sanitize_message(benign), benign);
 
+        // Extended secret parameter names and query strings (N2).
+        let extended = "invite_code=ABC123 join_code=DEF456 access_token=tok99 api_key=key99 ?x=1&token=qsecret&psk=qpsk";
+        let clean_ext = sanitize_message(extended);
+        for forbidden in ["ABC123", "DEF456", "tok99", "key99", "qsecret", "qpsk"] {
+            assert!(
+                !clean_ext.contains(forbidden),
+                "leaked {forbidden} in: {clean_ext}"
+            );
+        }
+        assert!(clean_ext.contains("?x=1&token=<redacted>&psk=<redacted>"));
+
         // Relay host extraction strips credentials, paths, queries, fragments, and IPs.
         assert_eq!(
             sanitize_relay_host("wss://user:pass@relay.fn64.app:443/v1?auth=1#psk=2"),
@@ -760,6 +989,55 @@ mod tests {
         assert_eq!(sanitize_relay_host("ws://127.0.0.1:4200/room"), "<ip>");
         assert_eq!(sanitize_relay_host("ws://[::1]:4200/room"), "<ip>");
         assert_eq!(sanitize_relay_host("ws://localhost:4200/room"), "localhost");
+    }
+
+    #[test]
+    fn path_redaction_fails_closed_across_spaces_and_mount_prefixes() {
+        let win_spaces = sanitize_message(
+            r"C:\Users\John Smith\Downloads\Family Photos 2024.zip: bad header",
+        );
+        assert_eq!(win_spaces, "<path>");
+
+        let mac_spaces = sanitize_message(
+            "load failed: /Users/alice/Downloads/My Game (USA).z64",
+        );
+        assert_eq!(mac_spaces, "load failed: <path>");
+
+        for sample in [
+            "/media/alice/USB/game.z64",
+            "/run/media/alice/USB/game.z64",
+            "/Volumes/AliceDrive/My Rom.z64",
+            "/mnt/user/private/game.z64",
+            "/tmp/user-drop/secret.zip",
+            "/var/tmp/secret.zip",
+        ] {
+            let clean = sanitize_message(sample);
+            assert_eq!(clean, "<path>", "failed to redact {sample}: got {clean}");
+        }
+    }
+
+    #[test]
+    fn backtick_wrapped_urls_and_punctuated_ips_are_redacted() {
+        let cred_url = sanitize_message(
+            "invalid relay URL `wss://user:pass@relay.example/ws?token=xyz`",
+        );
+        assert_eq!(cred_url, "invalid relay URL `<redacted-url>`");
+
+        let ip_url = sanitize_message("invalid relay URL `ws://203.0.113.9:99999`");
+        assert_eq!(ip_url, "invalid relay URL `<redacted-url>`");
+
+        assert_eq!(sanitize_message("ws://203.0.113.9/ws"), "<redacted-url>");
+        assert_eq!(
+            sanitize_message("https://[2001:db8::9]:8443/path"),
+            "<redacted-url>"
+        );
+        assert_eq!(sanitize_message("203.0.113.9:4200:"), "<ip>:");
+        assert_eq!(sanitize_message("203.0.113.9."), "<ip>.");
+
+        // Pathological repeated '=' input stays bounded and linear (N4).
+        let repeated_eq = "=".repeat(10_000);
+        let line = format_line("2026-12-30T20:00:00Z", Level::Info, "test", &repeated_eq);
+        assert_eq!(line.len(), MAX_LINE_BYTES);
     }
 
     #[test]
@@ -789,36 +1067,24 @@ mod tests {
     }
 
     #[test]
-    fn panic_hook_logs_sanitized_location_and_message_through_global_logger() {
+    fn panic_hook_logs_location_only_and_excludes_payloads_and_paths() {
         let dir = tempfile::tempdir().unwrap();
         let paths = ProfilePaths::resolve(Some(dir.path()));
         init(&paths);
         assert!(is_initialized());
         install_panic_hook();
         let _ = std::panic::catch_unwind(|| {
-            panic!("boom /Users/alice/secret.z64 fn64://room/ABCD12#key=secret")
+            panic!("private marker /Users/alice/secret.z64 fn64://room/ABCD12#key=secret")
         });
-        let text = fs::read_to_string(log_path(&paths)).unwrap();
-        assert!(text.contains("[ERROR] [panic] panic (runtime_log.rs:"));
-        assert!(text.contains("boom"));
-        assert!(!text.contains("alice"));
-        assert!(!text.contains("ABCD12"));
-        assert!(!text.contains("secret"));
-    }
-
-    #[test]
-    fn location_only_panic_hook_matches_windows_startup_privacy_contract() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = ProfilePaths::resolve(Some(dir.path()));
-        init(&paths);
-        install_location_only_panic_hook();
-        let _ = std::panic::catch_unwind(|| panic!("private marker"));
         warn("intake", "ROM rejected");
         let log = fs::read_to_string(log_path(&paths)).unwrap();
-        assert!(log.contains("panic (runtime_log.rs:"));
+        assert!(log.contains("[ERROR] [panic] panic (runtime_log.rs:"));
         assert!(!log.contains(['/', '\\']));
         assert!(log.contains("ROM rejected"));
         assert!(!log.contains("private marker"));
+        assert!(!log.contains("alice"));
+        assert!(!log.contains("ABCD12"));
+        assert!(!log.contains("secret"));
         assert!(!log.contains(dir.path().to_str().unwrap()));
     }
 }
