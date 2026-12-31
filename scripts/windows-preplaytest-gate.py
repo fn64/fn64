@@ -36,9 +36,11 @@ DEFAULT_EXPECTED_ICON_FRAMES = 7
 DEFAULT_MIN_NATIVE_PCT = 75.0
 DEFAULT_MAX_P95_MS = 16.67
 DEFAULT_DURATION_S = 20.0
+DEFAULT_HANDOFF_DURATION_S = 10.0
 DEFAULT_CLOSE_GRACE_S = 8.0
 DEFAULT_COMPILE_TIMEOUT_S = 600.0
 DEFAULT_DOCTOR_TIMEOUT_S = 30.0
+DEFAULT_BUILD_LOG_TAIL_LINES = 20
 RELAUNCH_HANDOFF_GRACE_S = 3.0
 
 RT_ICON = 3
@@ -418,9 +420,16 @@ def audit_pe_icon(
     exe_path: Path,
     *,
     expected_frames: int = DEFAULT_EXPECTED_ICON_FRAMES,
+    strict_portable_pe: bool = False,
     package_windows_mod: Any | None = None,
 ) -> CheckResult:
-    """Gate 1: PE icon resource audit reusing package-windows.py::check_pe_icon_resource."""
+    """Gate 1: PE icon resource audit reusing package-windows.py::check_pe_icon_resource.
+
+    For local install-desktop-app.py builds (default, strict_portable_pe=False),
+    calls check_pe_icon_resource(blob, pe) directly so dynamic CRT imports do not
+    cause false failures. Pass --strict-portable-pe for packaged release zips to
+    enforce full package-windows.py::check_pe(blob) (static CRT + GUI subsystem).
+    """
     started = time.monotonic()
     target = exe_path.name
     if not exe_path.is_file():
@@ -448,7 +457,10 @@ def audit_pe_icon(
     try:
         pe = _pe_header_offset(blob)
         pkg = package_windows_mod if package_windows_mod is not None else load_package_windows()
-        pkg.check_pe_icon_resource(blob, pe)
+        if strict_portable_pe:
+            pkg.check_pe(blob)
+        else:
+            pkg.check_pe_icon_resource(blob, pe)
         frames, rt_icon_sizes = inspect_pe_icon_frames(blob, pe)
     except (ValueError, RuntimeError) as err:
         return CheckResult(
@@ -457,6 +469,7 @@ def audit_pe_icon(
             status=CheckStatus.FAIL,
             summary=f"PE icon resource check failed: {err}",
             elapsed_s=time.monotonic() - started,
+            metrics={"strict_portable_pe": strict_portable_pe},
             details=[str(err)],
         )
 
@@ -470,6 +483,7 @@ def audit_pe_icon(
         "rt_icon_ids": sorted(rt_icon_sizes.keys()),
         "group_referenced_ids": referenced_ids,
         "dimensions": dimensions,
+        "strict_portable_pe": strict_portable_pe,
     }
 
     failures: list[str] = []
@@ -497,13 +511,14 @@ def audit_pe_icon(
             details=failures,
         )
 
+    mode_note = " + strict portable PE" if strict_portable_pe else ""
     return CheckResult(
         check_id="pe_icon",
         target=target,
         status=CheckStatus.PASS,
         summary=(
             f"Embedded RT_GROUP_ICON + RT_ICON 1..{expected_frames} "
-            f"({', '.join(dimensions)})"
+            f"({', '.join(dimensions)}){mode_note}"
         ),
         elapsed_s=elapsed_s,
         metrics=metrics,
@@ -1201,15 +1216,63 @@ def lookup_manifest_title(
 
 
 def compute_rom_sha256(rom_path: Path) -> str | None:
-    """Compute SHA-256 of a ROM file on disk (best-effort for manifest lookup)."""
+    """Compute normalized big-endian (.z64) SHA-256 of an N64 ROM file on disk."""
     try:
-        digest = hashlib.sha256()
-        with rom_path.open("rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
+        data = rom_path.read_bytes()
     except OSError:
         return None
+    if len(data) >= 4 and len(data) % 4 == 0:
+        magic = data[:4]
+        if magic == b"\x37\x80\x40\x12":
+            # Byte-swapped .v64 -> big-endian .z64.
+            buf = bytearray(data)
+            buf[0::2], buf[1::2] = buf[1::2], buf[0::2]
+            data = bytes(buf)
+        elif magic == b"\x40\x12\x37\x80":
+            # Little-endian word-swapped .n64 -> big-endian .z64.
+            buf = bytearray(data)
+            buf[0::4], buf[1::4], buf[2::4], buf[3::4] = (
+                buf[3::4],
+                buf[2::4],
+                buf[1::4],
+                buf[0::4],
+            )
+            data = bytes(buf)
+    return hashlib.sha256(data).hexdigest()
+
+
+def resolve_aot_cache_dir(
+    rom_sha256: str,
+    *,
+    profile_dir: Path | None = None,
+    data_dir: Path | None = None,
+    env: dict[str, str] | None = None,
+    platform: str | None = None,
+    home: Path | None = None,
+) -> Path:
+    """Return `<root>/aot-cache/<rom_sha256>` matching crates/fn64-shell/src/profile_paths.rs."""
+    root = profile_dir if profile_dir is not None else (
+        data_dir if data_dir is not None else default_data_dir(env, platform=platform, home=home)
+    )
+    return root / "aot-cache" / rom_sha256.strip().lower()
+
+
+def _read_tail_lines(path: Path, max_lines: int = DEFAULT_BUILD_LOG_TAIL_LINES) -> list[str]:
+    if not path.is_file():
+        return []
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+    return lines[-max_lines:] if len(lines) > max_lines else lines
+
+
+def _is_native_child_exe_name(name_lower: str) -> bool:
+    return (
+        name_lower in ("game.exe", "fn64.exe")
+        or (name_lower.startswith("fn64-") and name_lower.endswith(".exe"))
+    )
 
 
 def _win32_snapshot_processes() -> list[tuple[int, int, str]]:
@@ -1392,14 +1455,17 @@ def default_live_session_runner(
                 if ppid in tracked_pids:
                     tracked_pids.add(pid)
                     changed = True
-                elif pid not in preexisting_pids and name in ("game.exe", "fn64.exe"):
+                elif pid not in preexisting_pids and _is_native_child_exe_name(name):
                     img = _win32_process_image_path(pid)
                     if img:
                         img_norm = img.lower()
                         if (
                             expected_native_norm is not None
                             and img_norm == expected_native_norm
-                        ) or ("aot-cache" in img_norm and name == "game.exe"):
+                        ) or (
+                            "aot-cache" in img_norm
+                            and (name == "game.exe" or name.startswith("fn64-"))
+                        ):
                             tracked_pids.add(pid)
                             changed = True
         alive_pids = {pid for pid in tracked_pids if pid in live_map}
@@ -1665,6 +1731,284 @@ def run_live_boot_check(
     )
 
 
+def _inspect_aot_cache_dir(
+    cache_dir: Path,
+    rom_sha256: str,
+    *,
+    expected_rev: str | None,
+) -> tuple[list[str], dict[str, Any]]:
+    """Audit `<data_dir>/aot-cache/<rom_sha>/` for failed.json, crashed.json, and receipt."""
+    failures: list[str] = []
+    sha_lower = rom_sha256.strip().lower()
+    failed_path = cache_dir / "failed.json"
+    crashed_path = cache_dir / "crashed.json"
+    build_log_path = cache_dir / "build.log"
+    receipt_path = cache_dir / f"fn64-{sha_lower}.json"
+    exe_win = cache_dir / f"fn64-{sha_lower}.exe"
+    exe_unix = cache_dir / f"fn64-{sha_lower}"
+    cached_exe = exe_win if exe_win.is_file() else (exe_unix if exe_unix.is_file() else None)
+
+    metrics: dict[str, Any] = {
+        "cache_dir": str(cache_dir),
+        "rom_sha256": sha_lower,
+        "failed_json_present": failed_path.is_file(),
+        "failed_reason": None,
+        "crashed_json_present": crashed_path.is_file(),
+        "crashed_reason": None,
+        "build_log_path": str(build_log_path) if build_log_path.is_file() else None,
+        "build_log_tail": [],
+        "receipt_path": str(receipt_path),
+        "receipt_present": receipt_path.is_file(),
+        "receipt_engine_revision": None,
+        "cached_native_exe": str(cached_exe) if cached_exe is not None else None,
+    }
+
+    if failed_path.is_file():
+        reason = "unknown (could not parse failed.json)"
+        failed_rev = None
+        try:
+            doc = json.loads(failed_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                if isinstance(doc.get("reason"), str) and doc["reason"].strip():
+                    reason = doc["reason"].strip()
+                if isinstance(doc.get("engine_revision"), str):
+                    failed_rev = doc["engine_revision"].strip()
+        except (OSError, ValueError) as err:
+            reason = f"unreadable failed.json: {err}"
+        metrics["failed_reason"] = reason
+        if failed_rev is not None:
+            metrics["failed_engine_revision"] = failed_rev
+        tail = _read_tail_lines(build_log_path)
+        metrics["build_log_tail"] = tail
+        msg = f"failed.json present in {cache_dir}: reason={reason!r}"
+        if failed_rev:
+            msg += f" (engine_revision={failed_rev})"
+        failures.append(msg)
+        if tail:
+            failures.append(
+                f"build.log tail ({len(tail)} line(s) from {build_log_path}):\n"
+                + "\n".join(f"        {line}" for line in tail)
+            )
+        else:
+            failures.append(f"build.log not present or empty at {build_log_path}")
+
+    if crashed_path.is_file():
+        crash_reason = "unknown"
+        try:
+            doc = json.loads(crashed_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and isinstance(doc.get("reason"), str):
+                crash_reason = doc["reason"].strip()
+        except (OSError, ValueError) as err:
+            crash_reason = f"unreadable crashed.json: {err}"
+        metrics["crashed_reason"] = crash_reason
+        failures.append(f"crashed.json present in {cache_dir}: reason={crash_reason!r}")
+
+    if not receipt_path.is_file():
+        failures.append(f"missing AOT receipt {receipt_path.name} in {cache_dir}")
+    else:
+        try:
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as err:
+            failures.append(f"invalid AOT receipt {receipt_path.name}: {err}")
+        else:
+            if not isinstance(receipt, dict):
+                failures.append(f"AOT receipt {receipt_path.name} root must be a JSON object")
+            else:
+                rec_rev = receipt.get("engine_revision")
+                metrics["receipt_engine_revision"] = rec_rev
+                metrics["receipt_schema"] = receipt.get("schema")
+                metrics["receipt_build_secs"] = receipt.get("build_secs")
+                if not isinstance(rec_rev, str) or not rec_rev.strip():
+                    failures.append(
+                        f"AOT receipt {receipt_path.name} missing engine_revision"
+                    )
+                elif expected_rev is not None and not revision_matches(rec_rev, expected_rev):
+                    failures.append(
+                        f"AOT receipt {receipt_path.name} engine_revision {rec_rev!r} "
+                        f"does not match expected revision {expected_rev!r}"
+                    )
+
+    if cached_exe is None:
+        failures.append(
+            f"missing cached native executable fn64-{sha_lower}[.exe] in {cache_dir}"
+        )
+
+    return failures, metrics
+
+
+def run_inapp_aot_handoff_check(
+    exe_path: Path,
+    rom_path: Path,
+    *,
+    expected_rev: str | None = None,
+    rom_sha256: str | None = None,
+    handoff_duration_s: float = DEFAULT_HANDOFF_DURATION_S,
+    close_grace_s: float = DEFAULT_CLOSE_GRACE_S,
+    skip_relaunch: bool = False,
+    profile_dir: Path | None = None,
+    data_dir: Path | None = None,
+    log_path: Path | None = None,
+    live_runner: LiveSessionRunner | None = None,
+    env: dict[str, str] | None = None,
+    platform: str | None = None,
+    home: Path | None = None,
+) -> CheckResult:
+    """Gate 4b: Verify `%APPDATA%\\fn64\\aot-cache\\<rom_sha>\\` health and `fn64.exe play` handoff.
+
+    Catches silent in-app background build failures (such as Windows MAX_PATH LNK1104
+    writing `failed.json` and causing fallback to `lane=Instant Play`):
+      1. Fails loudly if `failed.json` (or `crashed.json`) exists, reporting its `reason`
+         and the tail of `build.log`.
+      2. Asserts `fn64-<rom_sha>.json` receipt exists and matches `--expected-rev`.
+      3. Unless `skip_relaunch=True`, relaunches `fn64.exe play <rom>` and asserts
+         new `fn64.log` lines report `lane=Native AOT` (never `lane=Instant Play`)
+         with zero `[ERROR]`/panic lines.
+    """
+    started = time.monotonic()
+    target = rom_path.name
+    if not rom_path.is_file():
+        return CheckResult(
+            check_id="inapp_aot_handoff",
+            target=target,
+            status=CheckStatus.FAIL,
+            summary=f"ROM file not found: {rom_path}",
+            elapsed_s=time.monotonic() - started,
+            details=[f"Missing literal ROM path: {rom_path}"],
+        )
+
+    effective_sha = rom_sha256 or compute_rom_sha256(rom_path)
+    if not effective_sha:
+        return CheckResult(
+            check_id="inapp_aot_handoff",
+            target=target,
+            status=CheckStatus.FAIL,
+            summary=f"Could not compute ROM SHA-256 for {rom_path}",
+            elapsed_s=time.monotonic() - started,
+            details=[f"Failed to read ROM bytes from {rom_path}"],
+        )
+
+    cache_dir = resolve_aot_cache_dir(
+        effective_sha,
+        profile_dir=profile_dir,
+        data_dir=data_dir,
+        env=env,
+        platform=platform,
+        home=home,
+    )
+    failures, metrics = _inspect_aot_cache_dir(
+        cache_dir,
+        effective_sha,
+        expected_rev=expected_rev,
+    )
+    metrics["relaunch_executed"] = False
+
+    if not skip_relaunch:
+        effective_live_runner = (
+            live_runner if live_runner is not None else default_live_session_runner
+        )
+        primary_log, fallback_log = resolve_log_paths(
+            log_path=log_path,
+            profile_dir=profile_dir,
+            data_dir=data_dir,
+            env=env,
+            platform=platform,
+            home=home,
+        )
+        snap = snapshot_log(primary_log, fallback_log)
+
+        cmd = [str(exe_path)]
+        if profile_dir is not None:
+            cmd.extend(["--profile-dir", str(profile_dir)])
+        cmd.extend(["play", str(rom_path)])
+
+        cached_exe_str = metrics.get("cached_native_exe")
+        expected_native_exe = Path(cached_exe_str) if isinstance(cached_exe_str, str) else None
+
+        try:
+            outcome = effective_live_runner(
+                cmd, handoff_duration_s, close_grace_s, expected_native_exe
+            )
+        except OSError as err:
+            failures.append(f"failed to launch `fn64 play` handoff check: {err}")
+        else:
+            metrics["relaunch_executed"] = True
+            metrics["relaunch_returncode"] = outcome.returncode
+            metrics["relaunch_forced_terminate"] = outcome.forced_terminate
+            new_lines, active_log = read_new_log_lines(snap)
+            analysis = analyze_live_boot_log(new_lines, stderr_text=outcome.stderr)
+            metrics["relaunch_log_path"] = str(active_log)
+            metrics["relaunch_new_log_lines"] = analysis.line_count
+            metrics["relaunch_native_lane_confirmed"] = analysis.native_lane_confirmed
+            metrics["relaunch_detected_lanes"] = analysis.detected_lanes
+            metrics["relaunch_error_count"] = len(analysis.error_lines)
+            metrics["relaunch_panic_count"] = len(analysis.panic_lines)
+
+            if analysis.line_count == 0:
+                failures.append(
+                    f"`fn64 play` produced no new fn64.log lines at {active_log}"
+                )
+            if not analysis.native_lane_confirmed:
+                lane_desc = (
+                    ", ".join(analysis.detected_lanes) if analysis.detected_lanes else "none"
+                )
+                failures.append(
+                    f"`fn64 play` did not hand off to lane=Native AOT (lanes=[{lane_desc}])"
+                )
+            if analysis.error_lines:
+                failures.append(
+                    f"`fn64 play` logged {len(analysis.error_lines)} [ERROR] line(s): "
+                    f"{analysis.error_lines[0][:200]}"
+                )
+            if analysis.panic_lines:
+                failures.append(
+                    f"`fn64 play` logged {len(analysis.panic_lines)} panic line(s): "
+                    f"{analysis.panic_lines[0][:200]}"
+                )
+            if outcome.returncode not in (0, None) and not outcome.forced_terminate:
+                failures.append(
+                    f"`fn64 play` exited non-zero: {outcome.returncode}"
+                )
+
+            # Re-check failed.json after relaunch in case a background build failed during play.
+            if not metrics["failed_json_present"] and (cache_dir / "failed.json").is_file():
+                post_failures, post_metrics = _inspect_aot_cache_dir(
+                    cache_dir,
+                    effective_sha,
+                    expected_rev=expected_rev,
+                )
+                metrics.update(post_metrics)
+                failures.extend(post_failures)
+
+    elapsed_s = time.monotonic() - started
+    if failures:
+        first_line = failures[0].splitlines()[0]
+        return CheckResult(
+            check_id="inapp_aot_handoff",
+            target=target,
+            status=CheckStatus.FAIL,
+            summary=first_line if len(failures) == 1 else f"{first_line} (+{len(failures) - 1} more)",
+            elapsed_s=elapsed_s,
+            metrics=metrics,
+            details=failures,
+        )
+
+    rec_rev = metrics.get("receipt_engine_revision") or "unknown"
+    short_rev = rec_rev[:12] if isinstance(rec_rev, str) else "unknown"
+    relaunch_note = (
+        "fn64 play -> lane=Native AOT"
+        if metrics["relaunch_executed"]
+        else "relaunch skipped (--skip-live-boot)"
+    )
+    return CheckResult(
+        check_id="inapp_aot_handoff",
+        target=target,
+        status=CheckStatus.PASS,
+        summary=f"no failed.json, receipt rev={short_rev}, {relaunch_note}",
+        elapsed_s=elapsed_s,
+        metrics=metrics,
+    )
+
+
 def resolve_rom_list(
     roms: list[str] | None,
     roms_dir: Path | None,
@@ -1867,6 +2211,15 @@ def build_arg_parser(
         help=f"Live-GPU boot duration in seconds before WM_CLOSE (default: {DEFAULT_DURATION_S}).",
     )
     parser.add_argument(
+        "--handoff-duration-s",
+        type=float,
+        default=DEFAULT_HANDOFF_DURATION_S,
+        help=(
+            "Duration in seconds for Check 4b `fn64.exe play <rom>` relaunch "
+            f"(default: {DEFAULT_HANDOFF_DURATION_S})."
+        ),
+    )
+    parser.add_argument(
         "--close-grace-s",
         type=float,
         default=DEFAULT_CLOSE_GRACE_S,
@@ -1919,6 +2272,14 @@ def build_arg_parser(
         type=int,
         default=DEFAULT_EXPECTED_ICON_FRAMES,
         help=f"Expected canonical PE icon frame count (default: {DEFAULT_EXPECTED_ICON_FRAMES}).",
+    )
+    parser.add_argument(
+        "--strict-portable-pe",
+        action="store_true",
+        help=(
+            "Run full package-windows.py::check_pe(blob) (static CRT + GUI subsystem) "
+            "for packaged release zips instead of icon-only PE check for local installs."
+        ),
     )
     parser.add_argument(
         "--skip-pe-icon",
@@ -1978,18 +2339,22 @@ def run_gate(
             audit_pe_icon(
                 args.exe,
                 expected_frames=args.expected_icon_frames,
+                strict_portable_pe=args.strict_portable_pe,
                 package_windows_mod=package_windows_mod,
             )
         )
 
-    checks.append(
-        run_doctor_check(
-            args.exe,
-            expected_rev=args.expected_rev,
-            profile_dir=args.profile_dir,
-            timeout_s=args.doctor_timeout_s,
-            runner=command_runner,
-        )
+    doctor_res = run_doctor_check(
+        args.exe,
+        expected_rev=args.expected_rev,
+        profile_dir=args.profile_dir,
+        timeout_s=args.doctor_timeout_s,
+        runner=command_runner,
+    )
+    checks.append(doctor_res)
+    doctor_installed_rev = doctor_res.metrics.get("installed_revision")
+    effective_expected_rev = args.expected_rev or (
+        doctor_installed_rev if isinstance(doctor_installed_rev, str) else None
     )
 
     if not roms:
@@ -2009,6 +2374,13 @@ def run_gate(
                     if args.skip_live_boot
                     else "No ROMs specified"
                 ),
+            )
+        )
+        checks.append(
+            CheckResult(
+                check_id="inapp_aot_handoff",
+                status=CheckStatus.SKIP,
+                summary="No ROMs specified",
             )
         )
     else:
@@ -2036,6 +2408,12 @@ def run_gate(
             checks.append(res)
 
         for rom_path in roms:
+            comp = compile_results[str(rom_path)]
+            raw_out = comp.metrics.get("output_path")
+            expected_native_exe = Path(raw_out) if isinstance(raw_out, str) and raw_out else None
+            rom_sha = comp.metrics.get("sha256")
+            rom_sha_str = rom_sha if isinstance(rom_sha, str) else None
+
             if args.skip_live_boot:
                 checks.append(
                     CheckResult(
@@ -2045,9 +2423,7 @@ def run_gate(
                         summary="Skipped by --skip-live-boot",
                     )
                 )
-                continue
-            comp = compile_results[str(rom_path)]
-            if comp.status == CheckStatus.FAIL:
+            elif comp.status == CheckStatus.FAIL:
                 checks.append(
                     CheckResult(
                         check_id="live_boot",
@@ -2056,30 +2432,64 @@ def run_gate(
                         summary="Skipped because native_compile failed for this ROM",
                     )
                 )
-                continue
-
-            raw_out = comp.metrics.get("output_path")
-            expected_native_exe = Path(raw_out) if isinstance(raw_out, str) and raw_out else None
-            rom_sha = comp.metrics.get("sha256")
-            checks.append(
-                run_live_boot_check(
-                    args.exe,
-                    rom_path,
-                    duration_s=args.duration_s,
-                    close_grace_s=args.close_grace_s,
-                    max_p95_ms=args.max_p95_ms,
-                    expect_title=expected_titles.get(str(rom_path)),
-                    expected_native_exe=expected_native_exe,
-                    rom_sha256=rom_sha if isinstance(rom_sha, str) else None,
-                    profile_dir=args.profile_dir,
-                    data_dir=args.data_dir,
-                    log_path=args.log_path,
-                    live_runner=live_runner,
-                    env=env,
-                    platform=platform,
-                    home=home,
+            else:
+                checks.append(
+                    run_live_boot_check(
+                        args.exe,
+                        rom_path,
+                        duration_s=args.duration_s,
+                        close_grace_s=args.close_grace_s,
+                        max_p95_ms=args.max_p95_ms,
+                        expect_title=expected_titles.get(str(rom_path)),
+                        expected_native_exe=expected_native_exe,
+                        rom_sha256=rom_sha_str,
+                        profile_dir=args.profile_dir,
+                        data_dir=args.data_dir,
+                        log_path=args.log_path,
+                        live_runner=live_runner,
+                        env=env,
+                        platform=platform,
+                        home=home,
+                    )
                 )
-            )
+
+            if args.recompile_out is not None:
+                checks.append(
+                    CheckResult(
+                        check_id="inapp_aot_handoff",
+                        target=rom_path.name,
+                        status=CheckStatus.SKIP,
+                        summary="Skipped because --recompile-out bypassed app aot-cache",
+                    )
+                )
+            elif comp.status == CheckStatus.FAIL:
+                checks.append(
+                    CheckResult(
+                        check_id="inapp_aot_handoff",
+                        target=rom_path.name,
+                        status=CheckStatus.SKIP,
+                        summary="Skipped because native_compile failed for this ROM",
+                    )
+                )
+            else:
+                checks.append(
+                    run_inapp_aot_handoff_check(
+                        args.exe,
+                        rom_path,
+                        expected_rev=effective_expected_rev,
+                        rom_sha256=rom_sha_str,
+                        handoff_duration_s=args.handoff_duration_s,
+                        close_grace_s=args.close_grace_s,
+                        skip_relaunch=args.skip_live_boot,
+                        profile_dir=args.profile_dir,
+                        data_dir=args.data_dir,
+                        log_path=args.log_path,
+                        live_runner=live_runner,
+                        env=env,
+                        platform=platform,
+                        home=home,
+                    )
+                )
 
     return GateReport(
         exe=str(args.exe),
@@ -2102,6 +2512,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--max-p95-ms must be positive")
     if args.duration_s < 0.0:
         parser.error("--duration-s must be non-negative")
+    if args.handoff_duration_s < 0.0:
+        parser.error("--handoff-duration-s must be non-negative")
 
     try:
         report = run_gate(args)

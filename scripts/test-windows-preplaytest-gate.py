@@ -126,6 +126,7 @@ def build_synthetic_rsrc(
 
 def build_synthetic_pe(
     *,
+    dll: bytes = b"KERNEL32.dll",
     with_rsrc: bool = True,
     rsrc_bytes: bytes | None = None,
 ) -> bytes:
@@ -148,7 +149,6 @@ def build_synthetic_pe(
     struct.pack_into("<II", image, 152 + 112 + 8, 4096, 40)
     struct.pack_into("<8sIIII", image, 392, b".rdata", 512, 4096, 512, 512)
     struct.pack_into("<I", image, 512 + 12, 4096 + 128)
-    dll = b"KERNEL32.dll"
     image[640:640 + len(dll)] = dll
     if with_rsrc:
         rsrc_rva = 8192
@@ -283,6 +283,27 @@ class PeIconAuditTests(unittest.TestCase):
         res = gate.audit_pe_icon(self.root / "missing.exe")
         self.assertEqual(res.status, gate.CheckStatus.FAIL)
         self.assertIn("Executable not found", res.summary)
+
+    def test_local_dynamic_crt_passes_default_but_fails_strict_portable_pe(self):
+        # Local install-desktop-app.py builds link dynamic CRT (VCRUNTIME140.dll).
+        self.exe.write_bytes(build_synthetic_pe(dll=b"VCRUNTIME140.dll"))
+        res_local = gate.audit_pe_icon(self.exe, strict_portable_pe=False)
+        self.assertEqual(res_local.status, gate.CheckStatus.PASS, res_local.summary)
+        self.assertFalse(res_local.metrics["strict_portable_pe"])
+
+        res_strict = gate.audit_pe_icon(self.exe, strict_portable_pe=True)
+        self.assertEqual(res_strict.status, gate.CheckStatus.FAIL)
+        self.assertIn("Visual C++ runtime", res_strict.summary)
+        self.assertTrue(res_strict.metrics["strict_portable_pe"])
+
+        # Static-CRT release zip binary passes --strict-portable-pe and invokes check_pe.
+        self.exe.write_bytes(build_synthetic_pe(dll=b"KERNEL32.dll"))
+        pkg = gate.load_package_windows()
+        with patch.object(pkg, "check_pe", wraps=pkg.check_pe) as spy:
+            res_release = gate.audit_pe_icon(self.exe, strict_portable_pe=True)
+        spy.assert_called_once()
+        self.assertEqual(res_release.status, gate.CheckStatus.PASS, res_release.summary)
+        self.assertIn("strict portable PE", res_release.summary)
 
 
 class DoctorCheckTests(unittest.TestCase):
@@ -714,6 +735,138 @@ class LiveBootAndLogHealthTests(unittest.TestCase):
         self.assertIn("could not be observed", res_missing_title.summary)
 
 
+class InAppAotHandoffTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.exe = self.root / "fn64.exe"
+        self.exe.write_bytes(build_synthetic_pe())
+        self.rom = self.root / "Sample Game 01 (USA) [!].z64"
+        self.rom.write_bytes(b"\x80\x37\x12\x40" + b"\x42" * 60)
+        self.rom_sha = hashlib.sha256(self.rom.read_bytes()).hexdigest()
+        self.data_dir = self.root / "data"
+        self.data_dir.mkdir()
+        self.log_path = self.data_dir / "fn64.log"
+        self.cache_dir = self.data_dir / "aot-cache" / self.rom_sha
+        self.cache_dir.mkdir(parents=True)
+        self.rev = "53b52889c54ef4df11b0f464cf95624d7428c5d9"
+
+    def _write_healthy_cache(self, rev: str | None = None) -> None:
+        effective_rev = rev if rev is not None else self.rev
+        (self.cache_dir / f"fn64-{self.rom_sha}.exe").write_bytes(b"MZ")
+        (self.cache_dir / f"fn64-{self.rom_sha}.json").write_text(
+            json.dumps({
+                "schema": "fn64.aot-receipt.v1",
+                "timing_revision": "v1",
+                "engine_revision": effective_rev,
+                "executable_sha256": "d" * 64,
+                "build_secs": 5.2,
+            }),
+            encoding="utf-8",
+        )
+
+    def test_healthy_cache_and_play_relaunch_handoff_pass(self):
+        self._write_healthy_cache()
+        captured_cmd: list[str] = []
+
+        def fake_play_runner(cmd, _dur, _grace, _native):
+            captured_cmd.extend(cmd)
+            with self.log_path.open("a", encoding="utf-8") as fh:
+                for line in healthy_live_log_lines(lane="Native AOT"):
+                    fh.write(line + "\n")
+            return gate.LiveSessionOutcome(0, "", "", 1.1, ["Sample Game 01"])
+
+        res = gate.run_inapp_aot_handoff_check(
+            self.exe,
+            self.rom,
+            expected_rev=self.rev[:12],
+            data_dir=self.data_dir,
+            live_runner=fake_play_runner,
+        )
+        self.assertEqual(res.status, gate.CheckStatus.PASS, res.summary)
+        self.assertEqual(captured_cmd, [str(self.exe), "play", str(self.rom)])
+        self.assertFalse(res.metrics["failed_json_present"])
+        self.assertTrue(res.metrics["relaunch_native_lane_confirmed"])
+
+    def test_failed_json_with_lnk1104_build_log_fails_loudly(self):
+        # Reproduce the live Windows MAX_PATH LNK1104 failure in aot-cache/<rom_sha>/.
+        (self.cache_dir / "failed.json").write_text(
+            json.dumps({
+                "schema": "fn64.aot-failure.v1",
+                "timing_revision": "v1",
+                "engine_revision": self.rev,
+                "reason": "compiler exited non-zero (LNK1104)",
+            }),
+            encoding="utf-8",
+        )
+        (self.cache_dir / "build.log").write_text(
+            "Compiling generated shard...\n"
+            "LINK : fatal error LNK1104: cannot open file 'C:\\...\\long_path.exe'\n",
+            encoding="utf-8",
+        )
+
+        res = gate.run_inapp_aot_handoff_check(
+            self.exe,
+            self.rom,
+            expected_rev=self.rev[:12],
+            skip_relaunch=True,
+            data_dir=self.data_dir,
+        )
+        self.assertEqual(res.status, gate.CheckStatus.FAIL)
+        self.assertTrue(res.metrics["failed_json_present"])
+        self.assertIn("LNK1104", res.metrics["failed_reason"])
+        joined_details = "\n".join(res.details)
+        self.assertIn("failed.json present", joined_details)
+        self.assertIn("fatal error LNK1104", joined_details)
+
+    def test_receipt_revision_mismatch_fails_loudly(self):
+        self._write_healthy_cache(rev="1111111222222233333334444444555555566666")
+        res = gate.run_inapp_aot_handoff_check(
+            self.exe,
+            self.rom,
+            expected_rev=self.rev[:12],
+            skip_relaunch=True,
+            data_dir=self.data_dir,
+        )
+        self.assertEqual(res.status, gate.CheckStatus.FAIL)
+        self.assertIn("does not match expected revision", res.summary)
+
+    def test_play_relaunch_instant_play_fallback_fails_loudly(self):
+        self._write_healthy_cache()
+
+        def fallback_runner(_cmd, _dur, _grace, _native):
+            with self.log_path.open("a", encoding="utf-8") as fh:
+                for line in healthy_live_log_lines(lane="Instant Play"):
+                    fh.write(line + "\n")
+            return gate.LiveSessionOutcome(0, "", "", 1.0, [])
+
+        res = gate.run_inapp_aot_handoff_check(
+            self.exe,
+            self.rom,
+            expected_rev=self.rev[:12],
+            data_dir=self.data_dir,
+            live_runner=fallback_runner,
+        )
+        self.assertEqual(res.status, gate.CheckStatus.FAIL)
+        self.assertIn("did not hand off to lane=Native AOT", res.summary)
+
+    def test_compute_rom_sha256_normalizes_v64_and_n64_to_z64(self):
+        z64 = b"\x80\x37\x12\x40\x11\x22\x33\x44"
+        v64 = b"\x37\x80\x40\x12\x22\x11\x44\x33"
+        n64 = b"\x40\x12\x37\x80\x44\x33\x22\x11"
+        p_z64 = self.root / "norm.z64"
+        p_v64 = self.root / "norm.v64"
+        p_n64 = self.root / "norm.n64"
+        p_z64.write_bytes(z64)
+        p_v64.write_bytes(v64)
+        p_n64.write_bytes(n64)
+        expected = hashlib.sha256(z64).hexdigest()
+        self.assertEqual(gate.compute_rom_sha256(p_z64), expected)
+        self.assertEqual(gate.compute_rom_sha256(p_v64), expected)
+        self.assertEqual(gate.compute_rom_sha256(p_n64), expected)
+
+
 class EndToEndGateOrchestrationTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -729,6 +882,24 @@ class EndToEndGateOrchestrationTests(unittest.TestCase):
         self.data_dir.mkdir()
         self.log_path = self.data_dir / "fn64.log"
 
+    def _seed_aot_cache(self, rom_path: Path, rev: str) -> tuple[str, Path]:
+        sha = hashlib.sha256(rom_path.read_bytes()).hexdigest()
+        cdir = self.data_dir / "aot-cache" / sha
+        cdir.mkdir(parents=True, exist_ok=True)
+        exe_out = cdir / f"fn64-{sha}.exe"
+        exe_out.write_bytes(b"MZ")
+        (cdir / f"fn64-{sha}.json").write_text(
+            json.dumps({
+                "schema": "fn64.aot-receipt.v1",
+                "timing_revision": "v1",
+                "engine_revision": rev,
+                "executable_sha256": "e" * 64,
+                "build_secs": 5.5,
+            }),
+            encoding="utf-8",
+        )
+        return sha, exe_out
+
     def test_full_gate_passes_and_writes_json_report(self):
         full_rev = "53b52889c54ef4df11b0f464cf95624d7428c5d9"
         report_file = self.root / "out" / "gate-report.json"
@@ -739,7 +910,8 @@ class EndToEndGateOrchestrationTests(unittest.TestCase):
                     0, json.dumps(healthy_doctor_payload(full_rev)), "", 0.08
                 )
             if "recompile" in cmd:
-                rom_arg = cmd[cmd.index("recompile") + 1]
+                rom_arg = Path(cmd[cmd.index("recompile") + 1])
+                sha, exe_out = self._seed_aot_cache(rom_arg, full_rev)
                 return gate.CommandResult(
                     0,
                     json.dumps({
@@ -750,11 +922,11 @@ class EndToEndGateOrchestrationTests(unittest.TestCase):
                         "results": [
                             {
                                 "status": "built",
-                                "output": str(self.root / "game.exe"),
+                                "output": str(exe_out),
                                 "functions": 250,
                                 "native_percent": 91.0,
-                                "sha256": "c" * 64,
-                                "source": rom_arg,
+                                "sha256": sha,
+                                "source": str(rom_arg),
                             }
                         ],
                     }),
@@ -764,7 +936,11 @@ class EndToEndGateOrchestrationTests(unittest.TestCase):
             raise AssertionError(f"unexpected cmd: {cmd}")
 
         def live_runner(cmd, _dur, _grace, _native):
-            rom_arg = cmd[cmd.index("--rom") + 1]
+            rom_arg = (
+                cmd[cmd.index("--rom") + 1]
+                if "--rom" in cmd
+                else cmd[cmd.index("play") + 1]
+            )
             title = (
                 "Sample Game 01"
                 if Path(rom_arg).name == self.rom_a.name
@@ -785,6 +961,7 @@ class EndToEndGateOrchestrationTests(unittest.TestCase):
             "--expect-title", f"{self.rom_b.stem}=Sample Game 02",
             "--data-dir", str(self.data_dir),
             "--duration-s", "1",
+            "--handoff-duration-s", "1",
             "--json",
             "--report-out", str(report_file),
         ])
@@ -794,13 +971,14 @@ class EndToEndGateOrchestrationTests(unittest.TestCase):
             live_runner=live_runner,
         )
         self.assertEqual(report.overall, gate.CheckStatus.PASS)
-        self.assertEqual(report.counts, {"pass": 6, "fail": 0, "skip": 0, "total": 6})
+        self.assertEqual(report.counts, {"pass": 8, "fail": 0, "skip": 0, "total": 8})
         human = gate.format_human_report(report)
         self.assertIn("PASS", human)
         self.assertIn("pe_icon", human)
         self.assertIn("doctor", human)
         self.assertIn("native_compile", human)
         self.assertIn("live_boot", human)
+        self.assertIn("inapp_aot_handoff", human)
 
         # Also test main() CLI exit code 0 and --report-out creation.
         stdout_buf = io.StringIO()
@@ -831,6 +1009,8 @@ class EndToEndGateOrchestrationTests(unittest.TestCase):
                 return gate.CommandResult(
                     0, json.dumps(healthy_doctor_payload(full_rev)), "", 0.05
                 )
+            rom_arg = Path(cmd[cmd.index("recompile") + 1])
+            sha, exe_out = self._seed_aot_cache(rom_arg, full_rev)
             return gate.CommandResult(
                 0,
                 json.dumps({
@@ -838,7 +1018,15 @@ class EndToEndGateOrchestrationTests(unittest.TestCase):
                     "resumed": 0,
                     "duplicates": 0,
                     "failed": 0,
-                    "results": [{"status": "built", "functions": 100, "native_percent": 82.0}],
+                    "results": [
+                        {
+                            "status": "built",
+                            "output": str(exe_out),
+                            "functions": 100,
+                            "native_percent": 82.0,
+                            "sha256": sha,
+                        }
+                    ],
                 }),
                 "",
                 2.0,
@@ -848,13 +1036,16 @@ class EndToEndGateOrchestrationTests(unittest.TestCase):
         args = parser.parse_args([
             "--exe", str(self.exe),
             "--rom", str(self.rom_a),
+            "--data-dir", str(self.data_dir),
             "--skip-live-boot",
         ])
         report = gate.run_gate(args, command_runner=cmd_runner)
         self.assertEqual(report.overall, gate.CheckStatus.PASS)
         self.assertEqual(report.counts["skip"], 1)
-        self.assertEqual(report.checks[-1].check_id, "live_boot")
-        self.assertEqual(report.checks[-1].status, gate.CheckStatus.SKIP)
+        by_id = {c.check_id: c for c in report.checks}
+        self.assertEqual(by_id["live_boot"].status, gate.CheckStatus.SKIP)
+        self.assertEqual(by_id["inapp_aot_handoff"].status, gate.CheckStatus.PASS)
+        self.assertFalse(by_id["inapp_aot_handoff"].metrics["relaunch_executed"])
 
         # Verify non-zero exit when any check fails (e.g. wrong expected-rev).
         stdout_buf = io.StringIO()
@@ -866,6 +1057,7 @@ class EndToEndGateOrchestrationTests(unittest.TestCase):
                 "--exe", str(self.exe),
                 "--expected-rev", "deadbeef1234",
                 "--rom", str(self.rom_a),
+                "--data-dir", str(self.data_dir),
                 "--skip-live-boot",
             ])
         self.assertEqual(rc, 1)
@@ -892,11 +1084,12 @@ class EndToEndGateOrchestrationTests(unittest.TestCase):
                 return gate.CommandResult(
                     0, json.dumps(healthy_doctor_payload(full_rev)), "", 0.05
                 )
-            rom_arg = cmd[cmd.index("recompile") + 1]
-            if Path(rom_arg).name == self.rom_a.name:
+            rom_arg = Path(cmd[cmd.index("recompile") + 1])
+            if rom_arg.name == self.rom_a.name:
                 return gate.CommandResult(
                     1, json.dumps({"error": "failed rom a"}), "", 1.0
                 )
+            sha, exe_out = self._seed_aot_cache(rom_arg, full_rev)
             return gate.CommandResult(
                 0,
                 json.dumps({
@@ -904,14 +1097,26 @@ class EndToEndGateOrchestrationTests(unittest.TestCase):
                     "resumed": 0,
                     "duplicates": 0,
                     "failed": 0,
-                    "results": [{"status": "built", "functions": 200, "native_percent": 90.0}],
+                    "results": [
+                        {
+                            "status": "built",
+                            "output": str(exe_out),
+                            "functions": 200,
+                            "native_percent": 90.0,
+                            "sha256": sha,
+                        }
+                    ],
                 }),
                 "",
                 2.0,
             )
 
         def live_runner(cmd, _dur, _grace, _native):
-            rom_arg = cmd[cmd.index("--rom") + 1]
+            rom_arg = (
+                cmd[cmd.index("--rom") + 1]
+                if "--rom" in cmd
+                else cmd[cmd.index("play") + 1]
+            )
             booted_roms.append(Path(rom_arg).name)
             with self.log_path.open("a", encoding="utf-8") as fh:
                 for line in healthy_live_log_lines(p95_ms=7.0):
@@ -927,10 +1132,13 @@ class EndToEndGateOrchestrationTests(unittest.TestCase):
         ])
         report = gate.run_gate(args, command_runner=cmd_runner, live_runner=live_runner)
         self.assertEqual(report.overall, gate.CheckStatus.FAIL)
-        self.assertEqual(booted_roms, [self.rom_b.name])
+        self.assertEqual(booted_roms, [self.rom_b.name, self.rom_b.name])
         live_checks = [c for c in report.checks if c.check_id == "live_boot"]
         self.assertEqual(live_checks[0].status, gate.CheckStatus.SKIP)
         self.assertEqual(live_checks[1].status, gate.CheckStatus.PASS)
+        handoff_checks = [c for c in report.checks if c.check_id == "inapp_aot_handoff"]
+        self.assertEqual(handoff_checks[0].status, gate.CheckStatus.SKIP)
+        self.assertEqual(handoff_checks[1].status, gate.CheckStatus.PASS)
 
 
 if __name__ == "__main__":
