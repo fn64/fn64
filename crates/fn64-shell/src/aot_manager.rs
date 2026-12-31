@@ -17,7 +17,7 @@
 //! aot-cache/<rom sha256>/trial.json               how often it was tried, and whether it passed
 //! aot-cache/<rom sha256>/declined                 the build the player left for Instant Play
 //! aot-cache/<rom sha256>/{starting,crashed}-*     see [`crate::native_start`]
-//! aot-cache/<rom sha256>/scratch/<revision>/      an unfinished build's shards
+//! aot-cache/<rom sha256>/s/<rev10>/               an unfinished build's shards
 //! ```
 //!
 //! What to do and when is decided by [`crate::aot_policy`]; this module
@@ -82,7 +82,8 @@ const TRIAL_SCHEMA: &str = "fn64.native-game-trial.v1";
 /// longest wait is the first: the game is read and analysed before it plays.
 /// Ten fields take a slow computer a few seconds.
 const TRIAL_PATIENCE: Duration = Duration::from_secs(60);
-const STAGING_PREFIX: &str = ".build-";
+const STAGING_PREFIX: &str = ".b-";
+const LEGACY_STAGING_PREFIX: &str = ".build-";
 /// Held while building or cleaning up a game. Empty, or it asks its holder,
 /// and whoever waits for it by then, to stop.
 const BUILD_LOCK: &str = "build.lock";
@@ -98,7 +99,26 @@ const OVERLAYS: &str = "native";
 const PROFILE: &str = "play-native";
 /// The builder's folder of finished shards inside its `TMPDIR`. A shard is
 /// renamed into it whole and checked on every use, so it survives a kill.
-const SHARD_CACHE: &str = "fn64-rom-recompile-rlib-cache-v1";
+const SHARD_CACHE: &str = "r1";
+const SCRATCH_DIR: &str = "s";
+const LEGACY_SCRATCH_DIR: &str = "scratch";
+/// Sanitized prefix length of `engine_revision` used for `s/<rev10>` so Windows
+/// MSVC `link.exe` shard paths stay well under `MAX_PATH` (260 chars). Full
+/// revision validation remains enforced by `engine.json` and cache receipts.
+const SCRATCH_REVISION_PREFIX_LEN: usize = 10;
+
+fn scratch_revision_dir(revision: &str) -> String {
+    let sanitized: String = revision
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+        .take(SCRATCH_REVISION_PREFIX_LEN)
+        .collect();
+    if sanitized.is_empty() {
+        "none".to_owned()
+    } else {
+        sanitized
+    }
+}
 /// No build starts with less than this many bytes free. A shard averages 6 MB
 /// (820 in a development cache) and the largest games have around 100, so a
 /// build with its final link may take 1 GB. Up to four run at once, which
@@ -679,7 +699,16 @@ impl Cache {
 
     /// Unfinished work on `sha`, one folder per engine revision.
     fn scratch(&self, sha: &str) -> PathBuf {
-        self.dir(sha).join("scratch")
+        self.dir(sha).join(SCRATCH_DIR)
+    }
+
+    /// Legacy per-game scratch folder swept on cleanup after migration to `s/`.
+    fn legacy_scratch(&self, sha: &str) -> PathBuf {
+        self.dir(sha).join(LEGACY_SCRATCH_DIR)
+    }
+
+    fn scratch_for_revision(&self, sha: &str) -> PathBuf {
+        self.scratch(sha).join(scratch_revision_dir(&self.revision))
     }
 
     /// Private runtime-observed code store for `sha`.
@@ -1078,20 +1107,27 @@ impl Cache {
     /// The builder's `TMPDIR` for `sha`, holding only shards this engine
     /// finished in an interrupted build. Needs the build lock.
     fn prepare_scratch(&self, sha: &str) -> std::io::Result<PathBuf> {
-        let current = self.scratch(sha).join(&self.revision);
+        let current = self.scratch_for_revision(sha);
         self.own(&current)?;
         self.prune_scratch(sha)?;
         Ok(current)
     }
 
-    /// Leave only finished shards of this engine in `sha`'s scratch folder.
+    /// Leave only finished shards of this engine in `sha`'s scratch folder,
+    /// sweeping any legacy `scratch/` folder left by older builds.
     fn prune_scratch(&self, sha: &str) -> std::io::Result<()> {
+        if exists(&self.legacy_scratch(sha))? {
+            let dir = self.dir(sha);
+            self.own(&dir)?;
+            remove_children(&dir, |name, _| name == LEGACY_SCRATCH_DIR)?;
+        }
         let all = self.scratch(sha);
-        let current = all.join(&self.revision);
+        let rev_dir = scratch_revision_dir(&self.revision);
+        let current = all.join(&rev_dir);
         let shards = current.join(SHARD_CACHE);
         if exists(&all)? {
             self.own(&all)?;
-            remove_children(&all, |name, _| name != self.revision.as_str())?;
+            remove_children(&all, |name, _| name != rev_dir.as_str())?;
         }
         if exists(&current)? {
             self.own(&current)?;
@@ -1113,7 +1149,7 @@ impl Cache {
         }
         self.own(&self.root)?;
         // Older versions shared one scratch folder between all games.
-        remove_children(&self.root, |name, _| name == "scratch")?;
+        remove_children(&self.root, |name, _| name == LEGACY_SCRATCH_DIR)?;
         for game in std::fs::read_dir(&self.root)? {
             let name = game?.file_name();
             let Some(sha) = name.to_str().filter(|name| is_sha256(name)) else {
@@ -1685,8 +1721,9 @@ fn is_sha256(name: &str) -> bool {
 
 fn remove_stagings(game: &Path) -> std::io::Result<()> {
     remove_children(game, |name, _| {
-        name.to_str()
-            .is_some_and(|name| name.starts_with(STAGING_PREFIX))
+        name.to_str().is_some_and(|name| {
+            name.starts_with(STAGING_PREFIX) || name.starts_with(LEGACY_STAGING_PREFIX)
+        })
     })
 }
 
@@ -4798,7 +4835,8 @@ pub(crate) mod tests {
             .unwrap()
             .filter(|item| {
                 let name = item.as_ref().unwrap().file_name();
-                name.to_string_lossy().starts_with(".build-")
+                let name = name.to_string_lossy();
+                name.starts_with(STAGING_PREFIX) || name.starts_with(LEGACY_STAGING_PREFIX)
             })
             .count();
         assert_eq!(leftovers, 0);
@@ -6533,7 +6571,7 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
     fn tidying_removes_only_dead_builds_leftovers_inside_the_cache() {
         let bench = Bench::new("");
         let cache = bench.cache(REVISION);
-        let [dead, busy, link] = ["a", "b", "c"].map(|digit| digit.repeat(64));
+        let [dead, busy, link, link_legacy] = ["a", "b", "c", "d"].map(|digit| digit.repeat(64));
         let outside = bench.dir.path().join("saves");
         let folder = |path: PathBuf| {
             std::fs::create_dir_all(&path).unwrap();
@@ -6541,20 +6579,31 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
             path
         };
         let kept = [
+            folder(cache.dir(&busy).join(".b-1-0")),
             folder(cache.dir(&busy).join(".build-1-0")),
-            folder(cache.scratch(&dead).join(REVISION).join(SHARD_CACHE)),
-            folder(cache.dir("not a digest").join(".build-1-0")),
-            folder(outside.join(".build-1-0")),
+            folder(cache.scratch_for_revision(&dead).join(SHARD_CACHE)),
+            folder(cache.dir("not a digest").join(".b-1-0")),
+            folder(outside.join(".b-1-0")),
         ];
         let removed = [
+            folder(cache.dir(&dead).join(".b-1-0")),
             folder(cache.dir(&dead).join(".build-1-0")),
+            // Legacy per-game `scratch/` folder from older builds is swept cleanly.
+            folder(
+                cache
+                    .legacy_scratch(&dead)
+                    .join(REVISION)
+                    .join("fn64-rom-recompile-rlib-cache-v1"),
+            ),
             // Nobody may ever build this game again.
             folder(cache.scratch(&dead).join("old engine")),
-            folder(cache.scratch(&dead).join(REVISION).join("half-linked")),
+            folder(cache.scratch_for_revision(&dead).join("half-linked")),
             folder(cache.root.join("scratch")),
         ];
+        std::fs::create_dir_all(cache.dir(&link_legacy)).unwrap();
         symlink(&outside, cache.dir(&link)).unwrap();
-        symlink(&outside, cache.dir(&dead).join(".build-2-0")).unwrap();
+        symlink(&outside, cache.dir(&dead).join(".b-2-0")).unwrap();
+        symlink(&outside, cache.legacy_scratch(&link_legacy)).unwrap();
         let lock = cache.lock_file(&busy, BUILD_LOCK).unwrap();
         lock.try_lock().unwrap();
         cache.sweep().unwrap();
@@ -6564,6 +6613,7 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
         for path in removed {
             assert!(!path.exists(), "{}", path.display());
         }
+        assert!(!exists(&cache.legacy_scratch(&link_legacy)).unwrap());
         // Without a cache there is nothing to do.
         let absent = bench.dir.path().join("absent");
         Cache::new(absent, "").sweep().unwrap();
@@ -6580,10 +6630,10 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
             let sha = rom_sha256(&rom).unwrap();
             let cache = bench.cache(REVISION);
             let outside = bench.dir.path().join("saves");
-            let scratch = cache.scratch(&sha).join(REVISION);
+            let scratch = cache.scratch_for_revision(&sha);
             let (link, victim, followed) = match level {
                 "root" => (cache.root.clone(), "scratch/data", false),
-                "game" => (cache.dir(&sha), ".build-old/data", false),
+                "game" => (cache.dir(&sha), ".b-old/data", false),
                 "scratch" => (cache.scratch(&sha), "slot/data", false),
                 "revision" => (scratch, "slot/data", false),
                 "shards" => (scratch.join(SHARD_CACHE), "slot/data", false),
@@ -8407,5 +8457,68 @@ mod cross_platform_tests {
         let path_entries: Vec<PathBuf> =
             std::env::split_paths(envs.get("PATH").expect("PATH set")).collect();
         assert_eq!(path_entries.first(), Some(&toolchain_bin));
+    }
+
+    #[test]
+    fn scratch_revision_dir_sanitizes_and_caps_prefix() {
+        assert_eq!(
+            scratch_revision_dir("53b52889c54ef4df11b0f464cf95624d7428c5d9"),
+            "53b52889c5"
+        );
+        assert_eq!(scratch_revision_dir("0123abcd"), "0123abcd");
+        assert_eq!(scratch_revision_dir("../bad/rev.1"), "badrev1");
+        assert_eq!(scratch_revision_dir(""), "none");
+        assert_eq!(scratch_revision_dir(".../\\"), "none");
+    }
+
+    #[test]
+    fn windows_aot_paths_stay_strictly_below_max_path_guard() {
+        let rom_sha = "a".repeat(64);
+        let revision = "b".repeat(40);
+        let shard_hash = "c".repeat(64);
+        let rev_dir = scratch_revision_dir(&revision);
+        let shard_rlib = format!("libfn64_s_{}.rlib", &shard_hash[..24]);
+
+        for appdata_root in [
+            r"C:\Users\very_long_windows_user_name\AppData\Roaming\fn64",
+            r"C:\Users\very_long_windows_user_name_01\AppData\Roaming\fn64",
+        ] {
+            let old_shard_rlib = format!(
+                r"{appdata_root}\aot-cache\{rom_sha}\scratch\{revision}\fn64-rom-recompile-rlib-cache-v1\libfn64_shard_{shard_hash}.rlib"
+            );
+            let new_shard_rlib = format!(
+                r"{appdata_root}\aot-cache\{rom_sha}\{SCRATCH_DIR}\{rev_dir}\{SHARD_CACHE}\{shard_rlib}"
+            );
+            let new_shard_sidecar = format!("{new_shard_rlib}.sha256");
+            let new_staged_rlib = format!(
+                r"{appdata_root}\aot-cache\{rom_sha}\{SCRATCH_DIR}\{rev_dir}\{SHARD_CACHE}\.s-999999-99\{shard_rlib}"
+            );
+            let driver_natvis = format!(
+                r"{appdata_root}\aot-cache\{rom_sha}\{STAGING_PREFIX}999999-99\fp-999999-99\generated_runner-0.natvis"
+            );
+            let driver_exe = format!(
+                r"{appdata_root}\aot-cache\{rom_sha}\{STAGING_PREFIX}999999-99\fp-999999-99\generated_runner.exe"
+            );
+
+            assert!(
+                old_shard_rlib.len() - new_shard_rlib.len() >= 110,
+                "expected >= 110 char reduction, got {} -> {}",
+                old_shard_rlib.len(),
+                new_shard_rlib.len()
+            );
+            for (label, path) in [
+                ("shard .rlib", &new_shard_rlib),
+                ("shard .rlib.sha256", &new_shard_sidecar),
+                ("staged shard .rlib", &new_staged_rlib),
+                ("driver .natvis", &driver_natvis),
+                ("driver .exe", &driver_exe),
+            ] {
+                assert!(
+                    path.len() < 220,
+                    "{label} exceeded 220-char Windows MAX_PATH guard ({} chars): {path}",
+                    path.len()
+                );
+            }
+        }
     }
 }

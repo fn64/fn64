@@ -2558,8 +2558,25 @@ fn render_driver_source(
     source
 }
 
-const RLIB_CACHE_DIR_NAME: &str = "fn64-rom-recompile-rlib-cache-v1";
+const RLIB_CACHE_DIR_NAME: &str = "r1";
 const RLIB_CACHE_KEY_DOMAIN: &[u8] = b"fn64-rom-recompile-rlib-cache-v1\0";
+/// 24 hex chars (96 bits) of the SHA-256 shard key keeps Windows MSVC `link.exe`
+/// paths well below `MAX_PATH` (260 chars). The full 64-hex key is still stored
+/// and verified in the `.rlib.sha256` sidecar on every cache hit.
+const SHARD_KEY_PREFIX_LEN: usize = 24;
+const SHARD_STAGING_PREFIX: &str = ".s";
+
+fn shard_crate_name(key: &str) -> String {
+    assert!(
+        key.len() >= SHARD_KEY_PREFIX_LEN,
+        "shard cache key must be at least {SHARD_KEY_PREFIX_LEN} hex chars"
+    );
+    format!("fn64_s_{}", &key[..SHARD_KEY_PREFIX_LEN])
+}
+
+fn shard_rlib_filename(key: &str) -> String {
+    format!("lib{}.rlib", shard_crate_name(key))
+}
 
 static TEMP_DIR_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -2711,7 +2728,7 @@ impl ShardCacheContext {
     }
 
     fn cached_shard(&self, key: &str) -> Option<PathBuf> {
-        let path = self.cache_dir.join(format!("libfn64_shard_{key}.rlib"));
+        let path = self.cache_dir.join(shard_rlib_filename(key));
         validate_cached_artifact(&path, &path.with_extension("rlib.sha256"), key).then_some(path)
     }
 
@@ -2726,17 +2743,17 @@ impl ShardCacheContext {
         if let Some(path) = self.cached_shard(&key) {
             return Ok((path, CacheDisposition::Hit));
         }
-        let crate_name = format!("fn64_shard_{}", &key[..16]);
-        let rlib_filename = format!("libfn64_shard_{key}.rlib");
+        let crate_name = shard_crate_name(&key);
+        let rlib_filename = shard_rlib_filename(&key);
         let digest_filename = format!("{rlib_filename}.sha256");
         let cached_rlib_path = self.cache_dir.join(&rlib_filename);
         let cached_digest_path = self.cache_dir.join(&digest_filename);
 
         // Stage inside `cache_dir` (same filesystem for atomic `rename`) under
-        // fixed `shard.rs` / `libfn64_shard_<key>.rlib` basenames so `.rmeta`
+        // fixed `shard.rs` / `libfn64_s_<24-hex>.rlib` basenames so `.rmeta`
         // source maps and archive member headers stay independent of `unit_index`
         // and staging path.
-        let staging = TempDirGuard::create(&self.cache_dir, ".staging")?;
+        let staging = TempDirGuard::create(&self.cache_dir, SHARD_STAGING_PREFIX)?;
         let shard_source_path = staging.path().join("shard.rs");
         std::fs::write(&shard_source_path, shard_source)
             .map_err(|error| format!("writing shard {unit_index} source: {error}"))?;
@@ -3805,10 +3822,7 @@ mod tests {
 
     #[test]
     fn content_hashed_rlib_cache_hits_and_invalidates_when_source_or_dep_changes() {
-        assert_eq!(
-            default_rlib_cache_dir(),
-            std::env::temp_dir().join("fn64-rom-recompile-rlib-cache-v1")
-        );
+        assert_eq!(default_rlib_cache_dir(), std::env::temp_dir().join("r1"));
 
         let root = TempDirGuard::create(&std::env::temp_dir(), "fn64-rlib-cache-test").unwrap();
         let cache_dir = root.path().join("cache");
@@ -3895,12 +3909,41 @@ mod tests {
         assert!(rlib_miss.is_file());
         let first_bytes = std::fs::read(&rlib_miss).unwrap();
 
+        let key_v1 = cache_v1.cache_key(&flags.shard, source_v1);
+        assert_eq!(
+            rlib_miss.file_name().unwrap().to_str().unwrap(),
+            format!("libfn64_s_{}.rlib", &key_v1[..24])
+        );
+
+        // A different full 64-hex key sharing the same 24-hex filename prefix
+        // must NEVER hit because the `.sha256` sidecar binds the full key.
+        let mut colliding_prefix_key = key_v1.clone();
+        let flipped = if colliding_prefix_key.ends_with('0') {
+            '1'
+        } else {
+            '0'
+        };
+        colliding_prefix_key.pop();
+        colliding_prefix_key.push(flipped);
+        assert_eq!(
+            shard_rlib_filename(&key_v1),
+            shard_rlib_filename(&colliding_prefix_key)
+        );
+        assert!(cache_v1.cached_shard(&key_v1).is_some());
+        assert!(
+            cache_v1.cached_shard(&colliding_prefix_key).is_none(),
+            "24-hex prefix collision must be rejected by full 64-hex sidecar check"
+        );
+
         // Staging directories must never linger inside `cache_dir`.
         for entry in std::fs::read_dir(&cache_dir).unwrap() {
-            let name = entry.unwrap().file_name();
+            let entry = entry.unwrap();
+            let name = entry.file_name();
             let name = name.to_string_lossy();
             assert!(
-                !name.starts_with(".staging-"),
+                !entry.file_type().unwrap().is_dir()
+                    && !name.starts_with(".s-")
+                    && !name.starts_with(".staging-"),
                 "leaked staging directory {name}"
             );
         }
@@ -6677,5 +6720,57 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(out.is_file());
+    }
+
+    #[test]
+    fn windows_shard_and_driver_paths_stay_strictly_below_max_path_guard() {
+        let rom_sha = "a".repeat(64);
+        let revision = "b".repeat(40);
+        let rev_dir = &revision[..10];
+        let shard_hash = "c".repeat(64);
+        let rlib = shard_rlib_filename(&shard_hash);
+        let fp = field_probe::FIELD_PROBE_TEMP_PREFIX;
+
+        for appdata_root in [
+            r"C:\Users\very_long_windows_user_name\AppData\Roaming\fn64",
+            r"C:\Users\very_long_windows_user_name_01\AppData\Roaming\fn64",
+        ] {
+            let old_shard_rlib = format!(
+                r"{appdata_root}\aot-cache\{rom_sha}\scratch\{revision}\fn64-rom-recompile-rlib-cache-v1\libfn64_shard_{shard_hash}.rlib"
+            );
+            let new_shard_rlib = format!(
+                r"{appdata_root}\aot-cache\{rom_sha}\s\{rev_dir}\{RLIB_CACHE_DIR_NAME}\{rlib}"
+            );
+            let new_shard_sidecar = format!("{new_shard_rlib}.sha256");
+            let new_staged_rlib = format!(
+                r"{appdata_root}\aot-cache\{rom_sha}\s\{rev_dir}\{RLIB_CACHE_DIR_NAME}\{SHARD_STAGING_PREFIX}-999999-99\{rlib}"
+            );
+            let driver_natvis = format!(
+                r"{appdata_root}\aot-cache\{rom_sha}\.b-999999-99\{fp}-999999-99\generated_runner-0.natvis"
+            );
+            let driver_exe = format!(
+                r"{appdata_root}\aot-cache\{rom_sha}\.b-999999-99\{fp}-999999-99\generated_runner.exe"
+            );
+
+            assert!(
+                old_shard_rlib.len() - new_shard_rlib.len() >= 110,
+                "expected >= 110 char reduction, got {} -> {}",
+                old_shard_rlib.len(),
+                new_shard_rlib.len()
+            );
+            for (label, path) in [
+                ("shard .rlib", &new_shard_rlib),
+                ("shard .rlib.sha256", &new_shard_sidecar),
+                ("staged shard .rlib", &new_staged_rlib),
+                ("driver .natvis", &driver_natvis),
+                ("driver .exe", &driver_exe),
+            ] {
+                assert!(
+                    path.len() < 220,
+                    "{label} exceeded 220-char Windows MAX_PATH guard ({} chars): {path}",
+                    path.len()
+                );
+            }
+        }
     }
 }

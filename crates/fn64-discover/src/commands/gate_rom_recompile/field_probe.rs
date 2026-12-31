@@ -24,6 +24,7 @@ use crate::commands::build_aot_probe::{Args, Host, OverlayPolicy, ShardBackend};
 
 const BUILD_SCHEMA: &str = "fn64.aot-probe.build.v1";
 const STAGE_SCHEMA: &str = "fn64.aot-probe.stage.v1";
+pub(super) const FIELD_PROBE_TEMP_PREFIX: &str = "fp";
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
@@ -479,7 +480,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
             "fn64_sha": revision, "dirty": dirty, "profile": args.profile.name(),
         })
     };
-    let temp = TempDirGuard::create(&parent, "fn64-field-probe")?;
+    let temp = TempDirGuard::create(&parent, FIELD_PROBE_TEMP_PREFIX)?;
     let compiled = if args.cache_only {
         let cache = super::ShardCacheContext::new(super::default_rlib_cache_dir(), &link.runtime)?;
         let mut rlibs = Vec::with_capacity(units.len());

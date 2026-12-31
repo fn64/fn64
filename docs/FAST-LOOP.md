@@ -77,7 +77,7 @@ target because it hosts generated sources under Cargo's `OUT_DIR`. Use the
 executable recorded in the Cargo messages even when the slot sets the
 target directory only for its own children.
 
-The shared cache lives under `$TMPDIR/fn64-rom-recompile-rlib-cache-v1`.
+The shared cache lives under `$TMPDIR/r1`.
 On Unix the gate creates new cache and staging directories with mode 0700.
 It leaves existing permissions unchanged. Avoid a shared system temporary
 directory.
