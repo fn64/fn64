@@ -231,6 +231,21 @@ pub enum MaterializationEvaluatorV1 {
         output_va_end: u32,
         cache_leaf_vas: Vec<u32>,
     },
+    /// Pure, two-run contrast-fill-independent deterministic execution of the
+    /// IPL3 `boot` image from `entry_pc` to `transfer_pc -> target_va`,
+    /// extracting a newly materialized contiguous KSEG0 stage-2 image
+    /// `[output_va_start, output_va_end)` produced solely from immutable ROM
+    /// bytes and hardware-fixed IPL3 boot globals.
+    #[serde(rename = "boot_stage2_self_materialize_v1")]
+    BootStage2SelfMaterializeV1 {
+        boot_va_start: u32,
+        boot_va_end: u32,
+        entry_pc: u32,
+        transfer_pc: u32,
+        target_va: u32,
+        output_va_start: u32,
+        output_va_end: u32,
+    },
     /// Deterministic two-run guest-CPU boot capture under `instruction_budget`,
     /// extracting `[physical_start, physical_start + byte_len)` for
     /// `generation` from RDRAM.
@@ -403,6 +418,28 @@ pub fn evaluated_image_receipt_sha256_v1(receipt: &EvaluatedImageReceiptV1) -> S
             }
             for &va in cache_leaf_vas {
                 hash_u32(&mut hasher, va);
+            }
+        }
+        MaterializationEvaluatorV1::BootStage2SelfMaterializeV1 {
+            boot_va_start,
+            boot_va_end,
+            entry_pc,
+            transfer_pc,
+            target_va,
+            output_va_start,
+            output_va_end,
+        } => {
+            hasher.update([17]);
+            for &word in &[
+                *boot_va_start,
+                *boot_va_end,
+                *entry_pc,
+                *transfer_pc,
+                *target_va,
+                *output_va_start,
+                *output_va_end,
+            ] {
+                hash_u32(&mut hasher, word);
             }
         }
         MaterializationEvaluatorV1::DeterministicBootCaptureV1 {

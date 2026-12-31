@@ -402,35 +402,60 @@ fn multiply_owned_authority_direct_transfers(
         }
         if !topology.evaluated.is_empty() {
             for block in &bank.authority_closure.cfg.blocks {
-                let BlockTerminator::ResolvedIndirect {
-                    targets,
-                    via_call: true,
-                } = &block.terminator
+                let BlockTerminator::ResolvedIndirect { targets, via_call } = &block.terminator
                 else {
                     continue;
                 };
-                let Some(source_pc) = exhaustive_authority_call_site(&bank.authority_closure, block)
-                else {
+                let Some(source_pc) = (if *via_call {
+                    exhaustive_authority_call_site(&bank.authority_closure, block)
+                } else if block.end_va >= block.start_va.saturating_add(8) {
+                    let site_pc = block.end_va - 8;
+                    let cfg = &bank.authority_closure.cfg;
+                    let exhaustive = bank
+                        .authority_closure
+                        .indirect
+                        .iter()
+                        .find(|res| res.site_pc == site_pc)
+                        .is_some_and(|res| {
+                            res.state == crate::resolve::IndirectProofState::Exhaustive
+                        });
+                    (exhaustive
+                        && cfg.word_class.get(&site_pc) == Some(&WordClass::ProvenCode)
+                        && cfg.word_class.get(&(site_pc + 4)) == Some(&WordClass::ProvenCode))
+                    .then_some(site_pc)
+                } else {
+                    None
+                }) else {
                     continue;
+                };
+                let kind = if *via_call {
+                    ExactTransferKindV1::Call
+                } else {
+                    ExactTransferKindV1::Jump
                 };
                 for &target_pc in targets {
                     if !(bank.input.va_start <= target_pc && target_pc < bank.input.va_end)
                         && topology.evaluated.iter().any(|e| {
                             e.caller == bank.input.bank
-                                && matches!(
-                                    e.image.receipt().evaluator,
+                                && match e.image.receipt().evaluator {
                                     crate::facts::MaterializationEvaluatorV1::OverlayBssSelfMaterializeV1 {
                                         transfer_pc,
                                         output_va_start,
                                         ..
-                                    } if transfer_pc == source_pc && output_va_start == target_pc
-                                )
+                                    } => *via_call && transfer_pc == source_pc && output_va_start == target_pc,
+                                    crate::facts::MaterializationEvaluatorV1::BootStage2SelfMaterializeV1 {
+                                        transfer_pc,
+                                        target_va,
+                                        ..
+                                    } => transfer_pc == source_pc && target_va == target_pc,
+                                    _ => false,
+                                }
                         })
                     {
                         requests.insert(ExactTransferRequestV1 {
                             source_bank: bank.input.bank.clone(),
                             source_pc,
-                            kind: ExactTransferKindV1::Call,
+                            kind,
                             target_pc,
                         });
                     }

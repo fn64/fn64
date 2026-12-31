@@ -1446,7 +1446,25 @@ fn verify_catalog_bound_exact_transfer_prevalidated_v1(
             .ok_or(CatalogBoundExactTransferErrorV1::MissingDelayWord)?;
         let control = u32::from_be_bytes([control[0], control[1], control[2], control[3]]);
         let delay = u32::from_be_bytes([delay[0], delay[1], delay[2], delay[3]]);
-        if !direct_transfer_matches(control, request.source_pc, &request) {
+        let is_boot_stage2_transfer = topology.evaluated.iter().any(|stage| {
+            stage.caller == resident.name
+                && stage.caller_digest == resident.loaded_sha256
+                && matches!(
+                    stage.image.receipt().evaluator,
+                    crate::facts::MaterializationEvaluatorV1::BootStage2SelfMaterializeV1 {
+                        transfer_pc,
+                        target_va,
+                        ..
+                    } if transfer_pc == request.source_pc && target_va == request.target_pc
+                )
+        });
+        let control_ok = direct_transfer_matches(control, request.source_pc, &request)
+            || (is_boot_stage2_transfer
+                && match request.kind {
+                    ExactTransferKindV1::Call => matches!(decode(control), Instruction::Jalr { .. }),
+                    ExactTransferKindV1::Jump => matches!(decode(control), Instruction::Jr { .. }),
+                });
+        if !control_ok {
             return Err(CatalogBoundExactTransferErrorV1::TransferEncodingMismatch);
         }
         // Guarded calls from the immutable resident prefix always emit
@@ -1475,9 +1493,24 @@ fn verify_catalog_bound_exact_transfer_prevalidated_v1(
             {
                 continue;
             }
+            let kind_ok = match &stage.image.receipt().evaluator {
+                crate::facts::MaterializationEvaluatorV1::BootStage2SelfMaterializeV1 {
+                    transfer_pc,
+                    target_va,
+                    ..
+                } => {
+                    *transfer_pc == request.source_pc
+                        && *target_va == request.target_pc
+                        && matches!(
+                            request.kind,
+                            ExactTransferKindV1::Call | ExactTransferKindV1::Jump
+                        )
+                }
+                _ => request.kind == ExactTransferKindV1::Call,
+            };
             if stage.caller != resident.name
                 || stage.caller_digest != resident.loaded_sha256
-                || request.kind != ExactTransferKindV1::Call
+                || !kind_ok
             {
                 continue;
             }

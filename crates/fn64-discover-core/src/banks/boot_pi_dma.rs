@@ -1032,6 +1032,17 @@ fn flat_overlay_recipe_for_candidate(
     rom: &NormalizedRom,
     key: CandidateKey,
 ) -> Option<OverlayLoadRecipeV1> {
+    flat_overlay_recipe_for_candidate_with_bss_end(rom, key, key.va_end)
+}
+
+fn flat_overlay_recipe_for_candidate_with_bss_end(
+    rom: &NormalizedRom,
+    key: CandidateKey,
+    bss_end: u32,
+) -> Option<OverlayLoadRecipeV1> {
+    if bss_end < key.va_end {
+        return None;
+    }
     let bytes = rom
         .bytes
         .get(key.rom_start as usize..key.rom_end as usize)?;
@@ -1047,7 +1058,7 @@ fn flat_overlay_recipe_for_candidate(
         data_start: key.va_end,
         data_end: key.va_end,
         bss_start: key.va_end,
-        bss_end: key.va_end,
+        bss_end,
         loaded_sha256: sha.clone(),
         text_sha256: sha,
     })
@@ -1305,9 +1316,262 @@ fn try_admit_boot_tail_overlays(
     None
 }
 
+/// Attempt to recover constant `boot_pi_dma` shared-slot overlays disjoint
+/// from `boot` (and from every ineligible `ToRdram` write) for guarded
+/// composition through `GenerationTopologyV1` +
+/// `BackedPrecompiledGenerationCatalogV1`.
+///
+/// Only activates when at least two eligible constant `ToRdram` loads overlap
+/// in physical RDRAM (so purely non-overlapping ROMs keep the direct resident
+/// `admit_non_overlapping_boot_pi_dma_banks` path unchanged). Each connected
+/// physical overlap arena receives the conservative union `bss_end` across its
+/// corroborated members, and cross-KSEG physical aliases fail closed.
+fn try_admit_boot_shared_slot_overlays(
+    rom: &NormalizedRom,
+    db: &mut FactDb,
+    scan: &BootScan,
+) -> Option<(BootPiDmaReport, BootPiDmaTailOverlays)> {
+    let eligible: Vec<CandidateLoad> = scan
+        .all_candidates
+        .iter()
+        .filter(|c| {
+            !scan
+                .ineligible
+                .iter()
+                .any(|other| spans_overlap(c.phys_start, c.phys_end, other.phys_start, other.phys_end))
+        })
+        .cloned()
+        .collect();
+    if eligible.len() < 2 {
+        return None;
+    }
+
+    let mut has_physical_overlap = false;
+    for (i, a) in eligible.iter().enumerate() {
+        for b in &eligible[i + 1..] {
+            if spans_overlap(a.phys_start, a.phys_end, b.phys_start, b.phys_end) {
+                if (a.key.va_start & 0xe000_0000) != (b.key.va_start & 0xe000_0000) {
+                    return None;
+                }
+                has_physical_overlap = true;
+            }
+        }
+    }
+    if !has_physical_overlap {
+        return None;
+    }
+
+    let mut outgoing_targets = BTreeSet::new();
+    collect_authoritative_outgoing_targets(
+        &scan.cfg,
+        scan.boot_va_start,
+        scan.boot_va_end,
+        &mut outgoing_targets,
+    );
+
+    let mut corroborated_map: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
+    let mut converged = false;
+    for _round in 0..MAX_CORROBORATION_ROUNDS {
+        let mut changed = false;
+        for (idx, candidate) in eligible.iter().enumerate() {
+            if !corroborated_map.contains_key(&idx)
+                && corroborated_map.len() >= MAX_BOOT_PI_DMA_BANKS
+            {
+                continue;
+            }
+            let Some(bank_bytes) = rom
+                .bytes
+                .get(candidate.key.rom_start as usize..candidate.key.rom_end as usize)
+            else {
+                continue;
+            };
+            let in_range: Vec<u32> = outgoing_targets
+                .range(candidate.key.va_start..candidate.key.va_end)
+                .copied()
+                .collect();
+            if in_range.is_empty() {
+                continue;
+            }
+            let mut unique_targets = Vec::new();
+            let mut shared_targets = Vec::new();
+            for target in in_range {
+                let covered_by_other = eligible.iter().enumerate().any(|(other_idx, other)| {
+                    other_idx != idx
+                        && other.key.va_start <= target
+                        && target < other.key.va_end
+                });
+                if covered_by_other {
+                    shared_targets.push(target);
+                } else {
+                    unique_targets.push(target);
+                }
+            }
+            let mut accepted_seeds = BTreeSet::new();
+            let mut new_outgoing = BTreeSet::new();
+            if !unique_targets.is_empty() {
+                let closure = build_cfg_value_set_closed(
+                    &format!("boot_pidma_shared_probe_{idx}"),
+                    bank_bytes,
+                    candidate.key.va_start,
+                    &unique_targets,
+                );
+                if !cfg_blocks_decode_cleanly(&closure.cfg, bank_bytes, candidate.key.va_start)
+                    || !unique_targets.iter().any(|&t| {
+                        entry_block_has_nonzero_word(
+                            &closure.cfg,
+                            bank_bytes,
+                            candidate.key.va_start,
+                            t,
+                        )
+                    })
+                {
+                    continue;
+                }
+                collect_authoritative_outgoing_targets(
+                    &closure.cfg,
+                    candidate.key.va_start,
+                    candidate.key.va_end,
+                    &mut new_outgoing,
+                );
+                accepted_seeds.extend(unique_targets);
+            }
+            for target in shared_targets {
+                let closure = build_cfg_value_set_closed(
+                    &format!("boot_pidma_shared_single_probe_{idx}"),
+                    bank_bytes,
+                    candidate.key.va_start,
+                    &[target],
+                );
+                if cfg_blocks_decode_cleanly(&closure.cfg, bank_bytes, candidate.key.va_start)
+                    && entry_block_has_nonzero_word(
+                        &closure.cfg,
+                        bank_bytes,
+                        candidate.key.va_start,
+                        target,
+                    )
+                {
+                    collect_authoritative_outgoing_targets(
+                        &closure.cfg,
+                        candidate.key.va_start,
+                        candidate.key.va_end,
+                        &mut new_outgoing,
+                    );
+                    accepted_seeds.insert(target);
+                }
+            }
+            if accepted_seeds.is_empty() {
+                continue;
+            }
+            if corroborated_map.get(&idx) != Some(&accepted_seeds) {
+                corroborated_map.insert(idx, accepted_seeds);
+                changed = true;
+            }
+            for target in new_outgoing {
+                if outgoing_targets.insert(target) {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+    if !converged || corroborated_map.is_empty() {
+        return None;
+    }
+
+    // Deduplicate corroborated candidates with identical `(va_start, va_end, sha256)`
+    // so duplicate ROM copies do not collide in generation topology.
+    let mut deduped: Vec<(usize, BTreeSet<u32>)> = Vec::with_capacity(corroborated_map.len());
+    let mut seen_images: BTreeSet<(u32, u32, [u8; 32])> = BTreeSet::new();
+    for (idx, seeds) in corroborated_map {
+        let candidate = &eligible[idx];
+        let bytes = rom
+            .bytes
+            .get(candidate.key.rom_start as usize..candidate.key.rom_end as usize)?;
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        if seen_images.insert((candidate.key.va_start, candidate.key.va_end, digest)) {
+            deduped.push((idx, seeds));
+        }
+    }
+    if deduped.is_empty() {
+        return None;
+    }
+
+    // Compute conservative connected-arena `bss_end` across overlapping
+    // corroborated candidates so swapping any member invalidates the full
+    // shared physical arena.
+    let n = deduped.len();
+    let mut visited = vec![false; n];
+    let mut arena_bss_end = vec![0u32; n];
+    for start in 0..n {
+        if visited[start] {
+            continue;
+        }
+        let mut stack = vec![start];
+        let mut component = Vec::new();
+        visited[start] = true;
+        while let Some(cur) = stack.pop() {
+            component.push(cur);
+            let a = &eligible[deduped[cur].0];
+            for next in 0..n {
+                if visited[next] {
+                    continue;
+                }
+                let b = &eligible[deduped[next].0];
+                if spans_overlap(a.phys_start, a.phys_end, b.phys_start, b.phys_end) {
+                    visited[next] = true;
+                    stack.push(next);
+                }
+            }
+        }
+        let kseg = eligible[deduped[component[0]].0].key.va_start & 0xe000_0000;
+        let mut max_va_end = 0u32;
+        for &member in &component {
+            let key = eligible[deduped[member].0].key;
+            if (key.va_start & 0xe000_0000) != kseg {
+                return None;
+            }
+            max_va_end = max_va_end.max(key.va_end);
+        }
+        for &member in &component {
+            let key = eligible[deduped[member].0].key;
+            let phys = direct_mapped_physical_span(key.va_start, max_va_end)?;
+            if phys.end > RDRAM_WINDOW_BYTES {
+                return None;
+            }
+            arena_bss_end[member] = max_va_end;
+        }
+    }
+
+    let mut report = scan.report.clone();
+    report.candidate_loads = eligible.len();
+    let mut recipes = Vec::with_capacity(deduped.len());
+    for (bank_ordinal, (idx, seeds)) in deduped.into_iter().enumerate() {
+        let candidate = &eligible[idx];
+        let recipe = flat_overlay_recipe_for_candidate_with_bss_end(
+            rom,
+            candidate.key,
+            arena_bss_end[bank_ordinal],
+        )?;
+        let bank_name = publish_admitted_boot_pi_dma_bank(db, bank_ordinal, candidate, &seeds);
+        recipes.push((bank_name, recipe));
+        report.admitted_banks += 1;
+    }
+
+    Some((
+        report,
+        BootPiDmaTailOverlays {
+            boot_trim_va_end: scan.boot_va_end,
+            recipes,
+        },
+    ))
+}
+
 /// Recover constant `boot_pi_dma` physical code banks, admitting either
-/// non-overlapping resident banks or guarded in-boot-tail overlays (which trim
-/// `boot`'s unexecuted stale tail and compose through `GenerationTopologyV1` +
+/// non-overlapping resident banks or guarded catalog-bound overlays (in-boot-tail
+/// or disjoint shared-slot, composed through `GenerationTopologyV1` +
 /// `BackedPrecompiledGenerationCatalogV1`).
 pub fn scan_boot_pi_dma_banks_with_tail_overlays(
     rom: &NormalizedRom,
@@ -1318,6 +1582,9 @@ pub fn scan_boot_pi_dma_banks_with_tail_overlays(
     };
     if let Some((report, tail_overlays)) = try_admit_boot_tail_overlays(rom, db, &scan) {
         return (report, Some(tail_overlays));
+    }
+    if let Some((report, shared_overlays)) = try_admit_boot_shared_slot_overlays(rom, db, &scan) {
+        return (report, Some(shared_overlays));
     }
     (admit_non_overlapping_boot_pi_dma_banks(rom, db, scan), None)
 }
@@ -2915,5 +3182,88 @@ mod tests {
             discover_cart_rom_init_binding(&dup_cart, BOOT_VA),
             Err(crate::host_bindings::CartRomInitDiscoveryError::NonUniqueCartRomInit { .. })
         ));
+    }
+
+    #[test]
+    fn catalog_shared_slot_overlays_admit_disjoint_overlap_arena_and_reject_cross_kseg() {
+        let pi_off = 0x200usize;
+        let pi_va = BOOT_VA + (pi_off as u32) * 4;
+        let pi_callee_va = pi_va + 0x100;
+
+        let build_rom = |second_va: u32| {
+            let mut boot = vec![NOP; BOOT_LEN / 4];
+            let mut entry = Vec::new();
+            entry.push(i_type(0x09, 29, 29, -0x30));
+
+            // Overlay A: 0x8020_0000..0x8020_1000 from ROM 0x0010_0000
+            emit_const32(&mut entry, 6, 0);
+            emit_const32(&mut entry, 7, 0x0010_0000);
+            emit_const32(&mut entry, 8, 0x8020_0000);
+            entry.push(i_type(0x2b, 29, 8, 0x10));
+            emit_const32(&mut entry, 9, 0x1000);
+            entry.push(i_type(0x2b, 29, 9, 0x14));
+            entry.push(jal(pi_va));
+            entry.push(NOP);
+
+            // Overlay B: overlaps A in physical RDRAM, larger extent 0x1800
+            emit_const32(&mut entry, 6, 0);
+            emit_const32(&mut entry, 7, 0x0010_2000);
+            emit_const32(&mut entry, 8, second_va);
+            entry.push(i_type(0x2b, 29, 8, 0x10));
+            emit_const32(&mut entry, 9, 0x1800);
+            entry.push(i_type(0x2b, 29, 9, 0x14));
+            entry.push(jal(pi_va));
+            entry.push(NOP);
+
+            entry.push(jal(0x8020_0000));
+            entry.push(NOP);
+            entry.push(jal(0x8020_1200));
+            entry.push(NOP);
+            entry.push(JR_RA);
+            entry.push(i_type(0x09, 29, 29, 0x30));
+
+            boot[..entry.len()].copy_from_slice(&entry);
+            let pi_body = pi_start_dma_body(pi_callee_va);
+            boot[pi_off..pi_off + pi_body.len()].copy_from_slice(&pi_body);
+            boot[pi_off + 0x40] = JR_RA;
+
+            let mut ov_a = vec![NOP; 0x1000 / 4];
+            ov_a[0] = i_type(0x09, 2, 0, 1); // addiu $v0, $zero, 1
+            ov_a[1] = JR_RA;
+
+            let mut ov_b = vec![NOP; 0x1800 / 4];
+            ov_b[0] = i_type(0x09, 2, 0, 2); // addiu $v0, $zero, 2
+            ov_b[1] = JR_RA;
+            ov_b[0x1200 / 4] = i_type(0x09, 2, 0, 3);
+            ov_b[0x1200 / 4 + 1] = JR_RA;
+
+            build_rom_with_proven_boot(&boot, &[(0x10_0000, &ov_a), (0x10_2000, &ov_b)])
+        };
+
+        // Positive: same-KSEG0 shared-slot overlays are withheld by the
+        // non-catalog scanner but admitted by the catalog-bound scanner with
+        // conservative connected-arena `bss_end == 0x8020_1800` and untrimmed boot.
+        let (rom, mut non_catalog_db) = build_rom(0x8020_0000);
+        let non_catalog_report = scan_boot_pi_dma_banks(&rom, &mut non_catalog_db);
+        assert_eq!(non_catalog_report.admitted_banks, 0);
+        assert_eq!(non_catalog_report.overlapping_candidates_withheld, 2);
+
+        let (rom, mut catalog_db) = build_rom(0x8020_0000);
+        let (report, overlays) = scan_boot_pi_dma_banks_with_tail_overlays(&rom, &mut catalog_db);
+        assert_eq!(report.admitted_banks, 2);
+        let overlays = overlays.expect("shared-slot overlays must admit via catalog");
+        assert_eq!(overlays.boot_trim_va_end, BOOT_VA + BOOT_LEN as u32);
+        assert_eq!(overlays.recipes.len(), 2);
+        for (_, recipe) in &overlays.recipes {
+            assert_eq!(recipe.load_start, 0x8020_0000);
+            assert_eq!(recipe.bss_end, 0x8020_1800);
+        }
+
+        // Negative: cross-KSEG physical alias (KSEG0 vs KSEG1) fails closed.
+        let (cross_kseg_rom, mut cross_db) = build_rom(0xa020_0000);
+        let (cross_report, cross_overlays) =
+            scan_boot_pi_dma_banks_with_tail_overlays(&cross_kseg_rom, &mut cross_db);
+        assert_eq!(cross_report.admitted_banks, 0);
+        assert!(cross_overlays.is_none());
     }
 }

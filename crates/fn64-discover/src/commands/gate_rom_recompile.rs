@@ -945,6 +945,23 @@ fn prepare_rom_recompile(
                 }
             }
             admitted = rnc1.stages;
+            if admitted.is_empty() && boot_capture_receipt.is_none() {
+                let stage2 =
+                    fn64_discover::evaluated_overlay::admit_boot_stage2_evaluated_overlays_v1(
+                        rom,
+                        &mut facts,
+                        boot_span,
+                        capture_boot_executed_max_pa,
+                    )?;
+                if let Some(trim_end) = stage2.boot_trim_va_end {
+                    if physical[0].va_start < trim_end && trim_end < physical[0].va_end {
+                        let trimmed_len = trim_end - physical[0].va_start;
+                        physical[0].va_end = trim_end;
+                        physical[0].rom_end = physical[0].rom_start + trimmed_len;
+                    }
+                }
+                admitted = stage2.stages;
+            }
         }
         admitted
     } else {

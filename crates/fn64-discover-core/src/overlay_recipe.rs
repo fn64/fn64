@@ -139,9 +139,15 @@ pub fn parse_overlay_load_recipes_v1(
     table: &CandidateTable,
 ) -> Result<Vec<OverlayLoadRecipeV1>, OverlayRecipeError> {
     let compact = table.record_stride == 8 * 4;
+    // Nine-word section records store `load_start == text_start` at `+8` and
+    // `+12`, so a layout-3 candidate table (`field_vram_dest == +12`) refers
+    // to the same record; all nine range equations below still enforce
+    // `load_start == text_start == candidate.vram_dest`.
+    let vram_field_matches = table.field_rom_start.checked_add(8) == Some(table.field_vram_dest)
+        || (!compact && table.field_rom_start.checked_add(12) == Some(table.field_vram_dest));
     if (!compact && table.record_stride < 9 * 4)
         || table.field_rom_start.checked_add(4) != Some(table.field_rom_end)
-        || table.field_rom_start.checked_add(8) != Some(table.field_vram_dest)
+        || !vram_field_matches
         || table.source_end_field != SourceEndSemantics::ExclusiveEnd
     {
         return Err(OverlayRecipeError::InvalidRangeRelations { record: 0 });
@@ -634,5 +640,134 @@ mod tests {
                 refusal: AdmittedLayoutRefusal::ConflictingSectionBounds,
             }),
         );
+    }
+
+    #[test]
+    fn layout_3_nine_word_section_records_parse_and_fail_closed_when_inconsistent() {
+        let mut rom = vec![0u8; 0x3000];
+        let a = (0x2000u32, 0x8004_0000u32, 0x8004_0100u32);
+        let b = (0x2040u32, 0x8004_0100u32, 0x8004_0200u32);
+        let write_nine_word = |buf: &mut [u8], off: usize, src: u32, load: u32, text: u32, bss: u32| {
+            let words = [
+                src,
+                src + 0x40,
+                load,
+                text,
+                text + 0x20,
+                text + 0x20,
+                load + 0x40,
+                load + 0x40,
+                bss,
+            ];
+            for (field, value) in words.into_iter().enumerate() {
+                put(buf, off + field * 4, value);
+            }
+        };
+
+        // Table 1: Layout 1 (field_vram_dest == +8).
+        write_nine_word(&mut rom, 0x100, a.0, a.1, a.1, a.2);
+        let layout1 = CandidateTable {
+            table_rom_offset: 0x100,
+            record_stride: 0x24,
+            field_rom_start: 0,
+            field_rom_end: 4,
+            field_vram_dest: 8,
+            source_end_field: SourceEndSemantics::ExclusiveEnd,
+            destination_field: DestinationFieldSemantics::Start,
+            records: vec![CandidateRecord {
+                rom_start: a.0,
+                rom_end: a.0 + 0x40,
+                vram_dest: a.1,
+            }],
+        };
+
+        // Table 2: Layout 3 (field_vram_dest == +12, text_start == load_start).
+        write_nine_word(&mut rom, 0x200, b.0, b.1, b.1, b.2);
+        let layout3_valid = CandidateTable {
+            table_rom_offset: 0x200,
+            record_stride: 0x24,
+            field_rom_start: 0,
+            field_rom_end: 4,
+            field_vram_dest: 12,
+            source_end_field: SourceEndSemantics::ExclusiveEnd,
+            destination_field: DestinationFieldSemantics::Start,
+            records: vec![CandidateRecord {
+                rom_start: b.0,
+                rom_end: b.0 + 0x40,
+                vram_dest: b.1,
+            }],
+        };
+
+        let make_recovery = |tables: Vec<CandidateTable>| OverlayRecovery {
+            config: SearchConfig::aki_family(),
+            delta_config: Default::default(),
+            min_mapped_regions: 1,
+            candidate_tables: tables.clone(),
+            admissions: tables
+                .into_iter()
+                .map(|table| TableAdmission {
+                    mapped_regions: table.records.len() as u32,
+                    region_deltas: table
+                        .records
+                        .iter()
+                        .map(|r| Some((r.vram_dest.wrapping_sub(r.rom_start), r.vram_dest)))
+                        .collect(),
+                    table,
+                    admitted: true,
+                })
+                .collect(),
+        };
+
+        // Layout-1 and Layout-3 9-word section tables reconcile cleanly without MixedNonRecipeTable.
+        let recipes =
+            admitted_overlay_load_recipes_v1(&rom, &make_recovery(vec![layout1.clone(), layout3_valid]))
+                .expect("layout-1 + layout-3 9-word tables must reconcile");
+        assert_eq!(recipes.len(), 2);
+        assert_eq!(recipes[0].rom_start, a.0);
+        assert_eq!(recipes[1].rom_start, b.0);
+        assert_eq!(recipes[1].load_start, b.1);
+        assert_eq!(recipes[1].text_start, b.1);
+        assert_eq!(recipes[1].bss_end, b.2);
+
+        // Fail closed: Layout-3 record where load_start (+8) != text_start (+12).
+        write_nine_word(&mut rom, 0x300, b.0, b.1 - 4, b.1, b.2);
+        let layout3_mismatch = CandidateTable {
+            table_rom_offset: 0x300,
+            record_stride: 0x24,
+            field_rom_start: 0,
+            field_rom_end: 4,
+            field_vram_dest: 12,
+            source_end_field: SourceEndSemantics::ExclusiveEnd,
+            destination_field: DestinationFieldSemantics::Start,
+            records: vec![CandidateRecord {
+                rom_start: b.0,
+                rom_end: b.0 + 0x40,
+                vram_dest: b.1,
+            }],
+        };
+        assert!(matches!(
+            parse_overlay_load_recipes_v1(&rom, &layout3_mismatch),
+            Err(OverlayRecipeError::SourceFieldsChanged { record: 0 })
+        ));
+
+        // Fail closed: compact 8-word record must not accept field_vram_dest == +12.
+        let compact_layout3 = CandidateTable {
+            table_rom_offset: 0x200,
+            record_stride: 8 * 4,
+            field_rom_start: 0,
+            field_rom_end: 4,
+            field_vram_dest: 12,
+            source_end_field: SourceEndSemantics::ExclusiveEnd,
+            destination_field: DestinationFieldSemantics::Start,
+            records: vec![CandidateRecord {
+                rom_start: b.0,
+                rom_end: b.0 + 0x40,
+                vram_dest: b.1,
+            }],
+        };
+        assert!(matches!(
+            parse_overlay_load_recipes_v1(&rom, &compact_layout3),
+            Err(OverlayRecipeError::InvalidRangeRelations { record: 0 })
+        ));
     }
 }

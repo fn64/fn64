@@ -276,20 +276,35 @@ fn scan_region(region_bytes: &[u8]) -> RegionScan {
     let mut hilo_set: BTreeSet<u32> = BTreeSet::new();
     let mut regs: [Option<HiLoState>; 32] = [None; 32];
     let mut clear_after_this_word = false;
+    // Track a post-return function boundary so compiler-scheduled prologues
+    // (1..=3 straight-line Plain instructions before `addiu $sp, $sp, -N`,
+    // common in IDO/GCC output) vote at the true function entry rather than
+    // shifting the inferred delta by -4..-12 bytes.
+    let mut after_return_delay = false;
+    let mut awaiting_post_return_entry = true;
+    let mut post_return_nops: u8 = 0;
+    let mut recent_entry_idx: Option<usize> = None;
 
     for (index, &word) in words.iter().enumerate() {
         let off = (index as u32) * 4;
         let this_is_delay_slot = clear_after_this_word;
         clear_after_this_word = false;
+        let this_is_return_delay = after_return_delay;
+        after_return_delay = false;
         // `jr $ra` -- a function return. Counted before the control match so it
         // is tallied regardless of how that match classifies an indirect jump.
         if word == 0x03e0_0008 {
             scan.return_sites += 1;
+            after_return_delay = true;
+            awaiting_post_return_entry = false;
+            recent_entry_idx = None;
         }
         let control = classify_control(word);
 
         match control {
             ControlOp::Jal { target } => {
+                awaiting_post_return_entry = false;
+                recent_entry_idx = None;
                 // A `jal` only votes if its architecturally required delay
                 // slot decodes: a data word that happens to look like `jal`
                 // rarely precedes decodable code.
@@ -305,15 +320,21 @@ fn scan_region(region_bytes: &[u8]) -> RegionScan {
                 regs[31] = None;
             }
             ControlOp::J { .. } | ControlOp::Jr { .. } => {
+                awaiting_post_return_entry = false;
+                recent_entry_idx = None;
                 clear_after_this_word = true;
             }
             ControlOp::Jalr { rd, .. } => {
+                awaiting_post_return_entry = false;
+                recent_entry_idx = None;
                 clear_after_this_word = true;
                 if rd != 0 {
                     regs[rd as usize] = None;
                 }
             }
             ControlOp::UnconditionalBranch { target } => {
+                awaiting_post_return_entry = false;
+                recent_entry_idx = None;
                 scan.branch_sites += 1;
                 let target_off = off.wrapping_add(4).wrapping_add(target.wrapping_shl(2));
                 if (target_off as u64) < len {
@@ -322,6 +343,8 @@ fn scan_region(region_bytes: &[u8]) -> RegionScan {
                 clear_after_this_word = true;
             }
             ControlOp::UntakenBranch { link, .. } => {
+                awaiting_post_return_entry = false;
+                recent_entry_idx = None;
                 scan.branch_sites += 1;
                 clear_after_this_word = true;
                 if link {
@@ -329,6 +352,8 @@ fn scan_region(region_bytes: &[u8]) -> RegionScan {
                 }
             }
             ControlOp::Branch { target, link } | ControlOp::BranchLikely { target, link } => {
+                awaiting_post_return_entry = false;
+                recent_entry_idx = None;
                 scan.branch_sites += 1;
                 let target_off = off.wrapping_add(4).wrapping_add(target.wrapping_shl(2));
                 if (target_off as u64) < len {
@@ -340,11 +365,37 @@ fn scan_region(region_bytes: &[u8]) -> RegionScan {
                 }
             }
             ControlOp::Eret | ControlOp::Trap | ControlOp::Invalid { .. } => {
+                awaiting_post_return_entry = false;
+                recent_entry_idx = None;
                 regs = [None; 32];
             }
             ControlOp::Plain => {
+                if !this_is_delay_slot {
+                    if awaiting_post_return_entry {
+                        if word == 0 {
+                            post_return_nops = post_return_nops.saturating_add(1);
+                            if post_return_nops > 3 {
+                                awaiting_post_return_entry = false;
+                            }
+                        } else {
+                            awaiting_post_return_entry = false;
+                            recent_entry_idx = Some(index);
+                        }
+                    } else if let Some(entry_idx) = recent_entry_idx {
+                        if index - entry_idx > 3 {
+                            recent_entry_idx = None;
+                        }
+                    }
+                }
                 if is_classic_prologue(word) {
-                    scan.prologue_offsets.push(off);
+                    let vote_off = match recent_entry_idx {
+                        Some(entry_idx) if !this_is_delay_slot && index > entry_idx => {
+                            (entry_idx as u32) * 4
+                        }
+                        _ => off,
+                    };
+                    scan.prologue_offsets.push(vote_off);
+                    recent_entry_idx = None;
                 }
                 match decode(word) {
                     Instruction::Lui { rt, imm } => {
@@ -423,6 +474,10 @@ fn scan_region(region_bytes: &[u8]) -> RegionScan {
 
         if this_is_delay_slot {
             regs = [None; 32];
+        }
+        if this_is_return_delay && !matches!(control, ControlOp::Invalid { .. }) {
+            awaiting_post_return_entry = true;
+            post_return_nops = 0;
         }
     }
     scan.hilo_addresses = hilo_set.into_iter().collect();
@@ -839,6 +894,66 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&first).unwrap(),
             serde_json::to_string(&second).unwrap()
+        );
+    }
+
+    #[test]
+    fn delayed_prologue_after_return_votes_at_true_function_entry() {
+        // IDO/GCC routinely schedule 1..=3 straight-line Plain instructions
+        // (`lui`, `lw`) ahead of `addiu $sp, $sp, -N` right after the previous
+        // function's `jr $ra; nop`. Voting must anchor on the true post-return
+        // entry rather than shifting the inferred delta by -8 bytes.
+        let va = 0x8010_0000u32;
+        let jr_ra = 0x03e0_0008u32;
+        let lw_t0 = 0x8d08_0000u32; // lw $t0, 0($t0)
+        let mut words = vec![NOP; 0x140 / 4];
+
+        // Function 0 at +0x00 calls functions 1 (+0x40), 2 (+0x70), 3 (+0xb8)
+        // at non-periodic offsets so no shifted delta can accidentally align all 3.
+        words[0x00 / 4] = PROLOGUE;
+        words[0x04 / 4] = jal(va + 0x40);
+        words[0x0c / 4] = jal(va + 0x70);
+        words[0x14 / 4] = jal(va + 0xb8);
+        words[0x1c / 4] = LUI_8010;
+        words[0x20 / 4] = LUI_8010;
+        words[0x24 / 4] = LUI_8010;
+        words[0x28 / 4] = LUI_8010;
+        words[0x34 / 4] = jr_ra;
+        words[0x38 / 4] = NOP;
+
+        // Function 1 (+0x40): 2 Plain instructions before `addiu $sp, $sp, -0x20`.
+        words[0x40 / 4] = LUI_8010;
+        words[0x44 / 4] = lw_t0;
+        words[0x48 / 4] = PROLOGUE;
+        words[0x4c / 4] = jr_ra;
+        words[0x50 / 4] = NOP;
+
+        // Function 2 (+0x70): 1 Plain instruction before `addiu $sp, $sp, -0x20`.
+        words[0x64 / 4] = jr_ra;
+        words[0x68 / 4] = NOP;
+        words[0x70 / 4] = LUI_8010;
+        words[0x74 / 4] = PROLOGUE;
+        words[0x78 / 4] = jr_ra;
+        words[0x7c / 4] = NOP;
+
+        // Function 3 (+0xb8): 3 Plain instructions before `addiu $sp, $sp, -0x20`.
+        words[0xac / 4] = jr_ra;
+        words[0xb0 / 4] = NOP;
+        words[0xb8 / 4] = LUI_8010;
+        words[0xbc / 4] = lw_t0;
+        words[0xc0 / 4] = LUI_8010;
+        words[0xc4 / 4] = PROLOGUE;
+        words[0xc8 / 4] = jr_ra;
+        words[0xcc / 4] = NOP;
+
+        let bytes = assemble(&words);
+        let result = infer_region_delta(&bytes, 0x1000, &[], &DeltaVoteConfig::default());
+        assert_eq!(
+            result.outcome,
+            DeltaVoteOutcome::Admitted {
+                delta: 0x800f_f000,
+                va_start: va,
+            }
         );
     }
 }

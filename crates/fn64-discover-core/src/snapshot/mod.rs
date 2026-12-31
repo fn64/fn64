@@ -232,7 +232,8 @@ impl ProgramSnapshotV1 {
                         | MaterializationEvaluatorV1::RawLz4CodeV1 { .. }
                         | MaterializationEvaluatorV1::RawAplibCodeV1 { .. }
                         | MaterializationEvaluatorV1::RawShrinklerCodeV1 { .. }
-                        | MaterializationEvaluatorV1::OverlayBssSelfMaterializeV1 { .. } => {
+                        | MaterializationEvaluatorV1::OverlayBssSelfMaterializeV1 { .. }
+                        | MaterializationEvaluatorV1::BootStage2SelfMaterializeV1 { .. } => {
                             if receipt.output_len > 0 {
                                 if let Some(span) =
                                     crate::hardware_address::direct_mapped_physical_span(

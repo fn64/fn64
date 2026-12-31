@@ -107,6 +107,10 @@ pub enum MaterializedImageErrorV1 {
     OverlayBssSelfMaterialize {
         reason: String,
     },
+    #[error("boot stage-2 self-materialization evaluator failed: {reason}")]
+    BootStage2SelfMaterialize {
+        reason: String,
+    },
     #[error("{field} value {value} exceeds u32")]
     FieldExceedsU32 {
         field: &'static str,
@@ -531,6 +535,91 @@ pub(crate) fn evaluate_materialized_image_with_cache_v1(
             }
             let source_len = narrow("overlay BSS source length", materialized.bytes.len())?;
             let output_len = narrow("overlay BSS output length", output_bytes.len())?;
+            let source_sha256 = sha256(&materialized.bytes);
+            let output_sha256 = sha256(&output_bytes);
+            let source_range = MaterializedByteRangeV1 {
+                start: 0,
+                end: source_len,
+            };
+            let output_range = MaterializedByteRangeV1 {
+                start: 0,
+                end: output_len,
+            };
+            let stream = MaterializedImageStreamV1 {
+                source_range,
+                encoded_range: source_range,
+                output_range,
+                declared_output_len: output_len,
+                source_sha256: source_sha256.clone(),
+                output_sha256: output_sha256.clone(),
+            };
+            let trailing_suffix = MaterializedImageSuffixV1 {
+                offset: source_len_u32,
+                len: 0,
+                sha256: sha256(&[]),
+            };
+            let receipt = EvaluatedImageReceiptV1 {
+                evaluator: evaluator.clone(),
+                source: source.clone(),
+                source_sha256,
+                output_len,
+                output_sha256,
+                streams: vec![stream],
+                trailing_suffix,
+            };
+            return Ok(MaterializedImageEvaluationV1 {
+                receipt,
+                bytes: output_bytes,
+                source_backing_evidence: materialized.backing_evidence,
+            });
+        }
+        MaterializationEvaluatorV1::BootStage2SelfMaterializeV1 {
+            boot_va_start,
+            boot_va_end,
+            entry_pc,
+            transfer_pc,
+            target_va,
+            output_va_start,
+            output_va_end,
+        } => {
+            if source.rom_space != RomAddressSpace::Physical
+                || source_cursor != 0
+                || source.rom_start != 0
+                || source.rom_end as usize != rom.bytes.len()
+                || materialized.bytes.is_empty()
+            {
+                return Err(MaterializedImageErrorV1::BootStage2SelfMaterialize {
+                    reason: format!(
+                        "boot stage-2 self-materialization requires full physical ROM source, cursor=0 (got {:?} [0x{:x},0x{:x}) cursor=0x{:x})",
+                        source.rom_space, source.rom_start, source.rom_end, source.cursor
+                    ),
+                });
+            }
+            let output_bytes =
+                crate::evaluated_overlay::boot_stage2::evaluate_boot_stage2_self_materialize_v1(
+                    rom,
+                    crate::evaluated_overlay::boot_stage2::BootStage2SelfMaterializeParams {
+                        boot_va_start: *boot_va_start,
+                        boot_va_end: *boot_va_end,
+                        entry_pc: *entry_pc,
+                        transfer_pc: *transfer_pc,
+                        target_va: *target_va,
+                        output_va_start: *output_va_start,
+                        output_va_end: *output_va_end,
+                    },
+                )
+                .map_err(|reason| MaterializedImageErrorV1::BootStage2SelfMaterialize { reason })?;
+            let max_output = limits
+                .max_stream_output_bytes
+                .min(limits.max_aggregate_output_bytes);
+            if output_bytes.len() > max_output {
+                return Err(MaterializedImageErrorV1::SourceExtentLimitExceeded {
+                    bytes: output_bytes.len(),
+                    limit: max_output,
+                });
+            }
+            let source_len = narrow("boot stage-2 source length", materialized.bytes.len())?;
+            let output_len = narrow("boot stage-2 output length", output_bytes.len())?;
             let source_sha256 = sha256(&materialized.bytes);
             let output_sha256 = sha256(&output_bytes);
             let source_range = MaterializedByteRangeV1 {

@@ -14,6 +14,7 @@
 //!   evaluation of a physical section-recipe overlay that materializes
 //!   executable code into its own `.bss` and invokes it after cache maintenance.
 
+pub(crate) mod boot_stage2;
 mod captured_pi_dma;
 mod paired_section;
 mod rnc1_loader;
@@ -23,6 +24,7 @@ use crate::boot_capture::BootCaptureBankV1;
 use crate::materialized_image::MaterializedImageEvaluationV1;
 use crate::{FactDb, NormalizedRom};
 
+pub use boot_stage2::{admit_boot_stage2_evaluated_overlays_v1, BootStage2AdmissionV1};
 pub use rnc1_loader::{admit_boot_rnc1_evaluated_overlays_v1, BootRnc1AdmissionV1};
 pub use self_materialize_bss::admit_overlay_bss_self_materialized_overlays_v1;
 
