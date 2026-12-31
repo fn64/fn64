@@ -1333,6 +1333,30 @@ pub fn room_command(command: &CouchCommand) -> Option<RoomCommand> {
     })
 }
 
+/// Log protocol mismatch or relay reachability failures from an invite
+/// preflight report without ever logging invite codes, URLs, or secrets.
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+#[allow(dead_code)]
+pub fn log_preflight_failures(report: &InvitePreflightReport) {
+    for check in &report.checks {
+        if check.status != PreflightStatus::Fail {
+            continue;
+        }
+        let kind = match check.kind {
+            PreflightCheckKind::BuildProtocol => "protocol_mismatch",
+            PreflightCheckKind::RelayLatency => "relay_unreachable",
+            PreflightCheckKind::LocalRom => "rom_mismatch",
+            PreflightCheckKind::SimulationSettings => "settings_mismatch",
+            PreflightCheckKind::PortAvailability => "room_full",
+            PreflightCheckKind::HostSavePolicy => "save_policy",
+        };
+        crate::runtime_log::warn(
+            "multiplayer",
+            format!("room_preflight_failed kind={kind} summary={}", check.summary),
+        );
+    }
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -2186,6 +2210,38 @@ pub mod tests {
         .unwrap();
         assert!(missing.headline.contains("Starlight Harbor"));
         assert!(missing.explanation.contains("Add your own"));
+    }
+
+    #[test]
+    fn preflight_failure_logging_records_protocol_mismatch_without_room_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::profile_paths::ProfilePaths::resolve(Some(dir.path()));
+        crate::runtime_log::init(&paths);
+
+        let report = InvitePreflightReport {
+            invite_code: "SECRET99".to_owned(),
+            relay_url: "wss://user:pass@relay.example/ws?token=abc".to_owned(),
+            rom_bytes_transmitted: false,
+            host_save_disclosure: String::new(),
+            checks: vec![
+                PreflightCheck::fail(
+                    PreflightCheckKind::BuildProtocol,
+                    "Build version mismatch",
+                    "Update fn64 to match host protocol.",
+                ),
+                PreflightCheck::fail(
+                    PreflightCheckKind::RelayLatency,
+                    "Relay unreachable",
+                    "Check connection.",
+                ),
+            ],
+        };
+        log_preflight_failures(&report);
+
+        let log = std::fs::read_to_string(crate::runtime_log::log_path(&paths)).unwrap();
+        assert!(log.contains("[WARN] [multiplayer] room_preflight_failed kind=protocol_mismatch"));
+        assert!(log.contains("[WARN] [multiplayer] room_preflight_failed kind=relay_unreachable"));
+        assert!(!log.contains("SECRET99"));
     }
 }
 

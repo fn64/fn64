@@ -307,6 +307,31 @@ pub fn parse_catalog(
     Ok(enabled)
 }
 
+/// Render a full diagnostic error chain for `HomebrewError` (category + display
+/// + std::error::Error source chain) suitable for `fn64.log`.
+pub(crate) fn format_error_chain(err: &HomebrewError) -> String {
+    use std::error::Error as _;
+    let kind = match err {
+        HomebrewError::Http(_) => "http",
+        HomebrewError::Json(_) => "json",
+        HomebrewError::InvalidCatalog(_) => "invalid_catalog",
+        HomebrewError::LengthMismatch { .. } => "length_mismatch",
+        HomebrewError::DigestMismatch { .. } => "digest_mismatch",
+        HomebrewError::RomDigestMismatch { .. } => "rom_digest_mismatch",
+        HomebrewError::Intake(_) => "intake",
+        HomebrewError::Cancelled => "cancelled",
+        HomebrewError::Io(_) => "io",
+    };
+    let mut out = format!("kind={kind} msg={err}");
+    let mut source = err.source();
+    while let Some(cause) = source {
+        out.push_str(" caused_by=");
+        out.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    out
+}
+
 /// Fetch and validate the curated homebrew catalog on explicit user request.
 pub fn fetch_catalog(
     catalog_url: &str,
@@ -314,7 +339,8 @@ pub fn fetch_catalog(
     download_policy: HttpPolicy<'_>,
     cancel: Arc<AtomicBool>,
 ) -> Result<Vec<HomebrewEntry>, HomebrewError> {
-    let raw = https_get_with_policy(
+    let host = crate::runtime_log::sanitize_relay_host(catalog_url);
+    let result = https_get_with_policy(
         catalog_url,
         MAX_CATALOG_BYTES,
         CATALOG_TIMEOUT,
@@ -324,8 +350,25 @@ pub fn fetch_catalog(
     .map_err(|err| match err {
         HttpGetError::Cancelled => HomebrewError::Cancelled,
         other => HomebrewError::Http(other),
-    })?;
-    parse_catalog(&raw, download_policy)
+    })
+    .and_then(|raw| parse_catalog(&raw, download_policy));
+    match &result {
+        Ok(entries) => crate::runtime_log::info(
+            "homebrew",
+            format!("catalog_fetch_ok host={host} entries={}", entries.len()),
+        ),
+        Err(HomebrewError::Cancelled) => {
+            crate::runtime_log::warn("homebrew", format!("catalog_fetch_cancelled host={host}"));
+        }
+        Err(err) => crate::runtime_log::error(
+            "homebrew",
+            format!(
+                "catalog_fetch_failed host={host} {}",
+                format_error_chain(err)
+            ),
+        ),
+    }
+    result
 }
 
 /// Derive a safe local filename inside `roms_dir` from catalog metadata only
@@ -515,6 +558,71 @@ fn persist_noclobber_with_retry(temp_path: TempPath, dest: &Path) -> Result<(), 
 /// a temporary file in `roms_dir`, validate `.z64`/`.zip` ROM integrity, and
 /// atomically move it into `roms_dir` (zero partial files on any failure or cancel).
 pub fn install_entry<P, V>(
+    entry: &HomebrewEntry,
+    roms_dir: &Path,
+    download_policy: HttpPolicy<'_>,
+    cancel: Arc<AtomicBool>,
+    on_progress: P,
+    on_verifying: V,
+) -> Result<InstalledHomebrew, HomebrewError>
+where
+    P: FnMut(u64, u64) + Send + 'static,
+    V: FnMut(),
+{
+    let host = crate::runtime_log::sanitize_relay_host(&entry.url);
+    crate::runtime_log::info(
+        "homebrew",
+        format!(
+            "install_start id={} bytes={} format={} host={host}",
+            entry.id,
+            entry.bytes,
+            entry.format.as_str(),
+        ),
+    );
+    let result = install_entry_inner(
+        entry,
+        roms_dir,
+        download_policy,
+        cancel,
+        on_progress,
+        on_verifying,
+    );
+    match &result {
+        Ok(installed) => {
+            let file_name = installed
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown");
+            let sha8 = &installed.rom_sha256[..8.min(installed.rom_sha256.len())];
+            crate::runtime_log::info(
+                "homebrew",
+                format!(
+                    "install_ok id={} bytes={} sha8={sha8} file={file_name}",
+                    installed.id, installed.bytes
+                ),
+            );
+        }
+        Err(HomebrewError::Cancelled) => {
+            crate::runtime_log::warn("homebrew", format!("install_cancelled id={}", entry.id));
+        }
+        Err(err) => {
+            crate::runtime_log::error(
+                "homebrew",
+                format!(
+                    "install_failed id={} bytes={} format={} host={host} {}",
+                    entry.id,
+                    entry.bytes,
+                    entry.format.as_str(),
+                    format_error_chain(err),
+                ),
+            );
+        }
+    }
+    result
+}
+
+fn install_entry_inner<P, V>(
     entry: &HomebrewEntry,
     roms_dir: &Path,
     download_policy: HttpPolicy<'_>,
@@ -1363,5 +1471,73 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(STAGING_PREFIX))
             .collect();
         assert!(staging_left.is_empty());
+    }
+
+    #[test]
+    fn homebrew_error_chain_logs_exact_failure_details_into_runtime_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::profile_paths::ProfilePaths::resolve(Some(dir.path()));
+        crate::runtime_log::init(&paths);
+
+        let (port, server) = spawn_mock_server(vec![
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            http_200(&synthetic_z64(0x99, 4096)),
+        ]);
+
+        let cat_err = fetch_catalog(
+            &format!("http://127.0.0.1:{port}/index.json"),
+            local_policy(),
+            local_policy(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap_err();
+        assert!(matches!(cat_err, HomebrewError::Http(HttpGetError::Status(503))));
+
+        let bad_entry = HomebrewEntry {
+            id: "broken-digest".into(),
+            title: "Broken Digest".into(),
+            author: "dev".into(),
+            genre: "Action".into(),
+            summary: None,
+            license: "MIT".into(),
+            license_url: format!("http://127.0.0.1:{port}/license"),
+            source_url: format!("http://127.0.0.1:{port}/source"),
+            url: format!("http://127.0.0.1:{port}/rom.z64"),
+            bytes: 4096,
+            sha256: "0".repeat(64),
+            rom_sha256: None,
+            format: HomebrewFormat::Z64,
+            enabled: true,
+        };
+        let roms_dir = dir.path().join("roms");
+        let inst_err = install_entry(
+            &bad_entry,
+            &roms_dir,
+            local_policy(),
+            Arc::new(AtomicBool::new(false)),
+            |_, _| {},
+            || {},
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(inst_err, HomebrewError::DigestMismatch { .. }));
+
+        let log = fs::read_to_string(crate::runtime_log::log_path(&paths)).unwrap();
+        assert!(
+            log.contains("[ERROR] [homebrew] catalog_fetch_failed")
+                && log.contains("kind=http")
+                && log.contains("HTTP status 503"),
+            "expected catalog_fetch_failed with HTTP status 503 in log:\n{log}"
+        );
+        assert!(
+            log.contains("[INFO] [homebrew] install_start id=broken-digest bytes=4096 format=z64"),
+            "expected install_start in log:\n{log}"
+        );
+        assert!(
+            log.contains("[ERROR] [homebrew] install_failed id=broken-digest")
+                && log.contains("kind=digest_mismatch")
+                && log.contains("SHA-256 verification failed"),
+            "expected install_failed with digest_mismatch chain in log:\n{log}"
+        );
     }
 }

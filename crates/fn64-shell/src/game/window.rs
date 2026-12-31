@@ -1071,6 +1071,10 @@ impl WindowApp {
         error: crate::present::PresentError,
     ) {
         diagnostics_export::record(DiagnosticEvent::RendererFailed);
+        crate::runtime_log::error(
+            "video",
+            format!("presentation_failed reason={path} error={error}"),
+        );
         eprintln!("[fn64-shell] {path}: {error}");
         self.shutdown(event_loop, path, Some(1));
     }
@@ -1134,6 +1138,37 @@ impl WindowApp {
         self.join_session();
         match self.joined.take()? {
             Ok(report) => {
+                let perf = report.perf_summary;
+                let (adapter_name, device_type, backend) = self
+                    .presenter
+                    .as_ref()
+                    .map(|p| {
+                        let info = p.adapter_info();
+                        (
+                            info.name.as_str(),
+                            format!("{:?}", info.device_type),
+                            format!("{:?}", info.backend),
+                        )
+                    })
+                    .unwrap_or(("none", "None".to_owned(), "None".to_owned()));
+                crate::runtime_log::info(
+                    "perf",
+                    format!(
+                        "session_exit exit_path={} fields={} avg_ms={:.2} p95_ms={:.2} max_ms={:.2} over_budget={} adapter={:?} device_type={} backend={} render_scale={}x msaa={:?} renderer={}",
+                        self.exit_path,
+                        perf.fields_run,
+                        perf.avg_ms,
+                        perf.p95_ms,
+                        perf.max_ms,
+                        perf.over_budget_fields,
+                        adapter_name,
+                        device_type,
+                        backend,
+                        self.video.effective_scale_factor(),
+                        self.video.effective_msaa(),
+                        self.active_renderer,
+                    ),
+                );
                 #[cfg(not(fn64_game_linked))]
                 {
                     self.leaves_a_build = clean_close
@@ -1248,8 +1283,7 @@ impl WindowApp {
             }
             Ok(rom) => self.restart("dropped-rom", Some(rom)),
             Err(error) => {
-                #[cfg(windows)]
-                crate::windows_startup::rom_rejected();
+                crate::runtime_log::warn("intake", format!("ROM rejected (switch): {error}"));
                 self.couch_note(&error);
                 eprintln!("[fn64-shell] dropped file rejected, game continues: {error}");
             }
@@ -3602,6 +3636,24 @@ impl WindowApp {
                 }
                 self.window = Some(window);
                 self.commit_auto_scale_now();
+                if let Some(px) = self.presenter.as_ref() {
+                    let info = px.adapter_info();
+                    crate::runtime_log::info(
+                        "video",
+                        format!(
+                            "game_window_open adapter={:?} device_type={:?} backend={:?} render_scale={}x msaa={:?} present_mode={:?} renderer={} size={}x{}",
+                            info.name,
+                            info.device_type,
+                            info.backend,
+                            self.video.effective_scale_factor(),
+                            self.video.effective_msaa(),
+                            px.negotiated_present_mode(),
+                            self.active_renderer,
+                            win_size.width,
+                            win_size.height,
+                        ),
+                    );
+                }
                 self.begin_game(event_loop);
             }
             Err(e) => {

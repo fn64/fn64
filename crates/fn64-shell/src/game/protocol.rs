@@ -192,6 +192,8 @@ pub(super) struct ExitReport {
     /// Recoverable guest fault that stopped the session cleanly without
     /// panicking the host process, when any occurred.
     pub guest_crash: Option<fn64_abi::GuestCrashReport>,
+    /// Session-wide field timing summary for the persistent exit perf log.
+    pub perf_summary: crate::runtime_log::SessionPerfSummary,
 }
 
 /// The window-owned settings of [`VideoConfig`] the emulation side reads.

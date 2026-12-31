@@ -246,6 +246,9 @@ mod rom_linker;
 mod room_games;
 /// Room state and commands in the Couch UI's terms.
 mod room_ui;
+/// Cross-platform bounded rolling runtime error and observability log (`#1393`).
+#[allow(dead_code)]
+mod runtime_log;
 /// Built-in online room voice host bridging `fn64-audio::voice` to `RoomClient`.
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
 mod room_voice;
@@ -599,6 +602,37 @@ fn enter_native_build(knobs: &mut cli::Knobs) -> Option<before_play::HeldLaunch>
     held
 }
 
+fn log_startup_banner(knobs: &cli::Knobs) {
+    let paths = knobs.profile_paths();
+    runtime_log::init(&paths);
+    runtime_log::install_panic_hook();
+    let commit = cli::build_commit()
+        .map(|s| &s[..12.min(s.len())])
+        .unwrap_or("unknown");
+    #[cfg(fn64_game_linked)]
+    let mode = "native-linked";
+    #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+    let mode = if native_program::installed().is_some() {
+        "native"
+    } else {
+        "portable"
+    };
+    #[cfg(all(not(fn64_runtime_rom), not(fn64_game_linked)))]
+    let mode = "portable";
+    runtime_log::info(
+        "startup",
+        format!(
+            "fn64 version={} commit={} target={}/{} mode={} isolated={}",
+            env!("CARGO_PKG_VERSION"),
+            commit,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            mode,
+            paths.is_isolated(),
+        ),
+    );
+}
+
 #[cfg(not(fn64_game_linked))]
 #[allow(dead_code)] // Natively compiled games enter through `run_native`.
 fn main() {
@@ -621,6 +655,7 @@ fn run_unlinked() {
     let Some(mut knobs) = launch_knobs() else {
         return;
     };
+    log_startup_banner(&knobs);
     if knobs.home_notice.is_some() {
         knobs.rom = None;
     }
@@ -636,6 +671,7 @@ fn run_unlinked() {
     #[cfg(fn64_runtime_rom)]
     if let (Some(expected), Some(path)) = (&knobs.expected_rom_sha256, &knobs.rom) {
         if let Err(error) = rom_drop::verify_relaunch(path, expected) {
+            runtime_log::warn("intake", format!("ROM rejected (relaunch): {error}"));
             eprintln!("[fn64-shell] {error}");
             knobs.expected_rom_sha256 = None;
             knobs.rom = None;
@@ -727,6 +763,7 @@ fn main() {
     let Some(knobs) = launch_knobs() else {
         return;
     };
+    log_startup_banner(&knobs);
     if knobs.patch.is_some() {
         eprintln!(
             "[fn64-shell] --patch is only supported on the runtime dynamic engine \
@@ -1364,6 +1401,7 @@ mod game {
         /// cannot report *how many* frames breached, only where the ranks fell.
         pumps_over_budget: usize,
         pump_times: TimingWindow,
+        session_perf: crate::runtime_log::SessionPerfTracker,
         present_times: TimingWindow,
         pump_steps_total: u64,
         pump_steps_max: u64,
@@ -1536,8 +1574,7 @@ mod game {
             })
             .unwrap_or_else(|e| {
                 if crate::stack::RUNTIME_ROM {
-                    #[cfg(windows)]
-                    crate::windows_startup::rom_rejected();
+                    crate::runtime_log::warn("intake", format!("ROM rejected: {e}"));
                     eprintln!("[fn64-shell] cannot load {}: {e}", rom_path.display());
                     std::process::exit(1);
                 }
@@ -1720,8 +1757,7 @@ mod game {
                     Some("fn64-shell"),
                 )
                 .unwrap_or_else(|error| {
-                    #[cfg(windows)]
-                    crate::windows_startup::rom_rejected();
+                    crate::runtime_log::warn("intake", format!("ROM rejected (mod_profile): {error}"));
                     eprintln!(
                         "[fn64-shell] mod profile {} rejected: {error}",
                         profile_path.display()
@@ -1838,8 +1874,7 @@ mod game {
                         })
                         .unwrap_or_else(|e| {
                             if crate::stack::RUNTIME_ROM {
-                                #[cfg(windows)]
-                                crate::windows_startup::rom_rejected();
+                                crate::runtime_log::warn("intake", format!("ROM rejected (soft_patch): {e}"));
                                 eprintln!(
                                     "[fn64-shell] cannot apply soft-patch {} to {}: {e}",
                                     patch_path.display(),
@@ -1998,8 +2033,7 @@ mod game {
                     },
                 )
                 .unwrap_or_else(|error| {
-                    #[cfg(windows)]
-                    crate::windows_startup::rom_rejected();
+                    crate::runtime_log::warn("intake", format!("ROM rejected (discover): {error}"));
                     eprintln!("[fn64-shell] cannot boot {}: {error}", rom_path.display());
                     std::process::exit(1)
                 });
@@ -2728,7 +2762,29 @@ mod game {
             }
             if active_renderer == "reference-fallback" {
                 crate::diagnostics_export::record(crate::diagnostics_export::Event::RendererFailed);
+                crate::runtime_log::warn(
+                    "video",
+                    format!(
+                        "renderer_fallback requested={} active={active_renderer}",
+                        knobs.render.backend.as_str()
+                    ),
+                );
             }
+            let sha8 = &identity.id()[..8.min(identity.id().len())];
+            let launch_lane = if cfg!(fn64_game_linked) {
+                "Native AOT"
+            } else if initial_dynamic_fallback {
+                "Instant Play"
+            } else {
+                "Native AOT"
+            };
+            crate::runtime_log::info(
+                "game",
+                format!(
+                    "rom_launch sha8={sha8} lane={launch_lane} renderer={active_renderer} netplay={}",
+                    knobs.netplay.is_some()
+                ),
+            );
             println!("[fn64-shell] render backend registered ({active_renderer}, 320x240)");
             // The banner again, now that the renderer is a RESOLVED fact
             // rather than a request -- this is the copy that answers "what am
@@ -3494,6 +3550,7 @@ mod game {
                 frame_intervals: TimingWindow::default(),
                 pumps_over_budget: 0,
                 pump_times: TimingWindow::default(),
+                session_perf: crate::runtime_log::SessionPerfTracker::new(),
                 present_times: TimingWindow::default(),
                 pump_steps_total: 0,
                 pump_steps_max: 0,
@@ -5374,6 +5431,7 @@ mod game {
         }
 
         fn exit_netplay(&mut self, error: NetplayError) -> Flow {
+            crate::runtime_log::error("netplay", format!("netplay_session_failed error={error}"));
             eprintln!("[fn64-netplay] session failed: {error}");
             if let Some(netplay) = &mut self.netplay {
                 netplay.shutdown(error.disconnect_reason());
@@ -5384,6 +5442,7 @@ mod game {
         }
 
         fn exit_guest_crash(&mut self, report: fn64_abi::GuestCrashReport) -> Flow {
+            crate::runtime_log::error("game", format!("guest_crash {report}"));
             eprintln!("[fn64-shell] guest stopped: {report}");
             if let Some(netplay) = &mut self.netplay {
                 netplay.shutdown(DisconnectReason::ProtocolError);
@@ -5639,6 +5698,7 @@ mod game {
                 self.pumps_over_budget += 1;
             }
             self.pump_times.record(pump_wall);
+            self.session_perf.record(pump_wall, following_field);
             if let Some(interval) = hud_interval {
                 self.hud_timing.record(interval, pump_wall);
             }
@@ -6452,6 +6512,7 @@ mod game {
             #[cfg(not(fn64_game_linked))]
             observed_plan_updated: shell.observed_plan_updated,
             guest_crash: shell.guest_crash.take(),
+            perf_summary: shell.session_perf.summary(),
         }
     }
 
@@ -6755,6 +6816,10 @@ mod game {
                 .map(|(address, config)| {
                     fn64_net::room::RoomLinkClient::connect_for_match(address, config.session())
                         .unwrap_or_else(|error| {
+                            crate::runtime_log::error(
+                                "netplay",
+                                format!("room_link_connect_failed error={error}"),
+                            );
                             eprintln!("[fn64-shell] cannot verify the room policy: {error}");
                             std::process::exit(1);
                         })
@@ -7541,6 +7606,7 @@ mod game {
         Option<FastForwardAudioControl>,
     ) {
         if !enabled {
+            crate::runtime_log::info("audio", "audio_disabled reason=no_audio_flag");
             println!("[fn64-shell] --no-audio -- audio output disabled");
             return (None, None);
         }
@@ -7580,6 +7646,13 @@ mod game {
                 } else {
                     ""
                 };
+                crate::runtime_log::info(
+                    "audio",
+                    format!(
+                        "audio_init_ok backend=cpal guest_hz={N64_BOOT_AI_RATE_HZ} stream_hz={stream_rate} muted={}",
+                        saved_audio.muted
+                    ),
+                );
                 println!(
                     "[fn64-shell] audio output wired and host stream preactivated (cpal, guest \
                      {N64_BOOT_AI_RATE_HZ} Hz -> stream {stream_rate} Hz stereo, volume {:.0}%){mute_note}",
@@ -7588,6 +7661,10 @@ mod game {
                 (Some(controls), Some(ff_audio))
             }
             Err(e) => {
+                crate::runtime_log::warn(
+                    "audio",
+                    format!("audio_init_fallback_silent error={e}"),
+                );
                 eprintln!(
                     "[fn64-shell] audio output unavailable ({e}) -- continuing SILENT \
                      (window/input unaffected). Set FN64_NO_AUDIO to silence this."

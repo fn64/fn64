@@ -655,6 +655,8 @@ struct Room {
     host_cheats: Option<Result<fn64_net::room::HostSyncedCheats, String>>,
     /// The game last searched for, so each is searched for once.
     searched: Option<[u8; 32]>,
+    relay_host: String,
+    logged_connected: bool,
 }
 
 #[cfg(any(test, windows))]
@@ -2433,11 +2435,25 @@ impl RomDropApp {
     fn enter_room(&mut self, target: RoomTarget) {
         self.error = None;
         self.status = None;
+        let action = match &target {
+            RoomTarget::Create { .. } => "host",
+            RoomTarget::Join(_) => "join",
+            RoomTarget::Preview(_) => "preview",
+        };
+        let relay_host = crate::runtime_log::sanitize_relay_host(&self.relay_url);
+        crate::runtime_log::info(
+            "multiplayer",
+            format!("room_connect_start action={action} relay_host={relay_host}"),
+        );
         let config =
             crate::room_ui::player_room_config(self.relay_url.clone(), target, &self.players);
         let games = match ShellGames::new(&self.players, self.config.clone(), self.known.clone()) {
             Ok(games) => games,
             Err(error) => {
+                crate::runtime_log::error(
+                    "multiplayer",
+                    format!("room_connect_failed action={action} relay_host={relay_host} error={error}"),
+                );
                 self.error = Some(format!("Cannot open player saves: {error}"));
                 return;
             }
@@ -2456,10 +2472,18 @@ impl RomDropApp {
                     client,
                     searched: None,
                     host_cheats: None,
+                    relay_host,
+                    logged_connected: false,
                 });
                 self.couch.select_home_tab(HomeTab::Multiplayer);
             }
-            Err(error) => self.error = Some(format!("cannot open a room: {error}")),
+            Err(error) => {
+                crate::runtime_log::error(
+                    "multiplayer",
+                    format!("room_connect_failed action={action} relay_host={relay_host} error={error}"),
+                );
+                self.error = Some(format!("cannot open a room: {error}"));
+            }
         }
     }
 
@@ -2501,7 +2525,25 @@ impl RomDropApp {
             return;
         };
         let view = room.client.view();
+        if view.status == RoomStatus::Open && !room.logged_connected {
+            room.logged_connected = true;
+            crate::runtime_log::info(
+                "multiplayer",
+                format!(
+                    "room_connected relay_host={} members={}",
+                    room.relay_host,
+                    view.members.len()
+                ),
+            );
+        }
         if let RoomStatus::Closed(reason) = &view.status {
+            crate::runtime_log::warn(
+                "multiplayer",
+                format!(
+                    "room_disconnected relay_host={} reason={reason}",
+                    room.relay_host
+                ),
+            );
             self.error = Some(reason.clone());
             self.room = None;
             let _ = self.staging_ptt.clear();
@@ -3096,6 +3138,15 @@ impl RomDropApp {
         crate::app_identity::install_platform_application_icon();
         let presenter = Presenter::new(Arc::clone(&window), 320, 240)
             .map_err(|error| format!("cannot create the presentation surface: {error}"))?;
+        let win_size = window.inner_size();
+        let info = presenter.adapter_info();
+        crate::runtime_log::info(
+            "video",
+            format!(
+                "home_window_open adapter={:?} device_type={:?} backend={:?} size={}x{}",
+                info.name, info.device_type, info.backend, win_size.width, win_size.height
+            ),
+        );
         window.request_redraw();
         match &self.waiting {
             Some(waiting) => println!(
@@ -3116,6 +3167,7 @@ impl ApplicationHandler<Wake> for RomDropApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
             if let Err(error) = self.open_window(event_loop) {
+                crate::runtime_log::error("video", format!("home_window_open_failed: {error}"));
                 self.finish(event_loop, Outcome::Failed(error));
             }
         }
@@ -3148,8 +3200,7 @@ impl ApplicationHandler<Wake> for RomDropApp {
                 }
             }
             Wake::Vetted(Err(error)) => {
-                #[cfg(windows)]
-                crate::windows_startup::rom_rejected();
+                crate::runtime_log::warn("intake", format!("ROM rejected: {error}"));
                 eprintln!("[fn64-shell] ROM rejected: {error}");
                 self.vetting = None;
                 self.error = Some(error);
@@ -3222,6 +3273,10 @@ impl ApplicationHandler<Wake> for RomDropApp {
                                 &installed.title,
                                 &installed.genre,
                             ) {
+                                crate::runtime_log::warn(
+                                    "homebrew",
+                                    format!("install_index_failed id={id} error={err}"),
+                                );
                                 eprintln!(
                                     "[fn64-shell] cannot pre-index installed free game {}: {err}",
                                     installed.path.display()
@@ -3250,7 +3305,14 @@ impl ApplicationHandler<Wake> for RomDropApp {
                             self.relay_rtt_ms = Some(rtt_ms);
                             self.open_rooms_status = None;
                         }
-                        Err(error) => self.open_rooms_status = Some(error),
+                        Err(error) => {
+                            let relay_host = crate::runtime_log::sanitize_relay_host(&self.relay_url);
+                            crate::runtime_log::warn(
+                                "multiplayer",
+                                format!("relay_lobby_failed relay_host={relay_host} error={error}"),
+                            );
+                            self.open_rooms_status = Some(error);
+                        }
                     }
                     self.request_redraw();
                 }
@@ -3351,6 +3413,7 @@ impl ApplicationHandler<Wake> for RomDropApp {
                     self.preflight_seq,
                     self.invite_preflight.is_some(),
                 ) {
+                    crate::room_ui::log_preflight_failures(&report);
                     self.invite_preflight = Some(PreflightUiState::Ready { raw_code, report });
                     self.request_redraw();
                 }

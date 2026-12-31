@@ -2933,8 +2933,14 @@ impl Knobs {
                 .then(|| paths.saves_dir().parent().unwrap().to_owned());
         }
         let profile_paths = player_paths.as_ref().unwrap_or(&primary);
-        #[cfg(windows)]
-        crate::windows_startup::install_log(&profile_paths);
+        let is_print_only = export.is_some()
+            || cli.print_config
+            || cli.print_build_info
+            || cli.export_app_identity.is_some();
+        if !is_print_only {
+            crate::runtime_log::init(profile_paths);
+            crate::runtime_log::install_panic_hook();
+        }
         // The shard root the config search uses must come from the flag or the
         // env directly: it is what tells us WHERE to look, so it cannot itself
         // wait on the file we have not read yet.

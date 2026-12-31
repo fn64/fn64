@@ -1130,9 +1130,12 @@ and netplay match runners start in the initial directory. Before loading
 backends, [SetDefaultDllDirectories](https://learn.microsoft.com/windows/win32/api/libloaderapi/nf-libloaderapi-setdefaultdlldirectories)
 limits bare DLL searches to the application directory and System32. This
 keeps the DX12 Auto compiler's local DXC and system FXC routes available.
-The Windows profile log (`fn64.log`) records timestamps, panic source file
-basenames and line numbers, and ROM rejection events. It omits panic
-payloads, directories and titles.
+The persistent runtime observability log (`fn64.log`, rotating to `fn64.log.1`
+at 1 MiB under the profile data directory or `--profile-dir`) records
+UTC-timestamped startup, GPU adapter/video, Free Games catalog/installer,
+audio, gameplay/exit perf, multiplayer, ROM rejection, and panic events while
+redacting invite codes, host secrets, raw IPs, and user home paths. On Windows,
+`windows_startup::install_log` shares this logger and omits panic payloads.
 ABI state and the event loop are once-per-process, so a
 choice, there or a drop on a running game, is vetted and then relaunches the
 process with `--rom`. **Settings → Advanced** holds automatic builds, play

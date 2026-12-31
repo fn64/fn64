@@ -548,16 +548,22 @@ impl Presenter {
             backends: wgpu::Backends::METAL | wgpu::Backends::VULKAN | wgpu::Backends::DX12,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
-        let surface = instance
-            .create_surface(window)
-            .map_err(|e| PresentError::Setup(format!("create_surface: {e}")))?;
+        let surface = instance.create_surface(window).map_err(|e| {
+            let msg = format!("create_surface: {e}");
+            crate::runtime_log::error("gpu", format!("presenter_setup_failed {msg}"));
+            PresentError::Setup(msg)
+        })?;
         let adapter = pollster_block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::default(),
             force_fallback_adapter: false,
             compatible_surface: Some(&surface),
             apply_limit_buckets: false,
         }))
-        .map_err(|e| PresentError::Setup(format!("request_adapter: {e}")))?;
+        .map_err(|e| {
+            let msg = format!("request_adapter: {e}");
+            crate::runtime_log::error("gpu", format!("presenter_setup_failed {msg}"));
+            PresentError::Setup(msg)
+        })?;
         // Presentation geometry composes on this device when the adapter can
         // carry it; otherwise geometry keeps its own device and is read back.
         let (geometry_features, geometry_limits) =
@@ -577,7 +583,11 @@ impl Presenter {
             memory_hints: wgpu::MemoryHints::default(),
             trace: wgpu::Trace::Off,
         }))
-        .map_err(|e| PresentError::Setup(format!("request_device: {e}")))?;
+        .map_err(|e| {
+            let msg = format!("request_device: {e}");
+            crate::runtime_log::error("gpu", format!("presenter_setup_failed {msg}"));
+            PresentError::Setup(msg)
+        })?;
 
         let capabilities = surface.get_capabilities(&adapter);
         let initial_hdr_mode = fn64_render_wgpu::PresentationHdrMode::Off;
@@ -615,13 +625,26 @@ impl Presenter {
         );
         let (width, height) = (width.max(1), height.max(1));
         let texture = Self::make_texture(&device, width, height);
+        let adapter_info = adapter.get_info();
+        crate::runtime_log::info(
+            "gpu",
+            format!(
+                "adapter_selected name={:?} device_type={:?} backend={:?} vendor=0x{:04x} device=0x{:04x} surface_format={surface_format:?} hdr={} geometry_shared={geometry_device}",
+                adapter_info.name,
+                adapter_info.device_type,
+                adapter_info.backend,
+                adapter_info.vendor,
+                adapter_info.device,
+                selected.hdr_active,
+            ),
+        );
         let mut presenter = Self {
             surface: SurfaceAccess::Blocking {
                 surface: std::sync::Arc::new(surface),
                 needs_reconfigure: true,
             },
-            backend: adapter.get_info().backend,
-            adapter_info: adapter.get_info(),
+            backend: adapter_info.backend,
+            adapter_info,
             adapter_downlevel: adapter.get_downlevel_capabilities(),
             geometry_device,
             dock: None,
@@ -867,6 +890,10 @@ impl Presenter {
     /// The transfer encoding matching the active swapchain color space.
     pub fn output_encoding(&self) -> fn64_render_wgpu::PostOutputEncoding {
         self.output_encoding
+    }
+
+    pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
+        &self.adapter_info
     }
 
     pub(crate) fn diagnostic_adapter(&self) -> crate::diagnostics_export::Adapter {

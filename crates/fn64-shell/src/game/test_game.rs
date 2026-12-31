@@ -349,6 +349,7 @@ fn child() {
                     exit_code: None,
                     observed_plan_updated: false,
                     guest_crash: None,
+                    perf_summary: Default::default(),
                 }
             })
             .unwrap();
@@ -591,6 +592,7 @@ fn leave_during_a_pak_write(knobs: Knobs) {
             exit_code: None,
             observed_plan_updated: false,
             guest_crash: None,
+            perf_summary: Default::default(),
         }
     })
     .unwrap();
@@ -799,6 +801,7 @@ fn saved_game(knobs: Knobs, disk: Disk) -> (EmuSession, Receiver<SessionEvent>, 
             exit_code: None,
             observed_plan_updated: false,
             guest_crash: None,
+            perf_summary: Default::default(),
         }
     })
     .unwrap();
