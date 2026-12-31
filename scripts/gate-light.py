@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Run the gate's `# local-gate: light` steps one after another, away from the cargo steps.
+"""Run light gate steps away from cargo, and plan diff-aware `--full` gate runs.
 
-    gate-light.py stream --log FILE --rc FILE --parent PID --stop-file FILE
+    gate-light.py stream --log FILE --rc FILE --parent PID --stop-file FILE [--jobs N]
                                                      read one command per line from stdin
     gate-light.py verdict --rc FILE                  exit 0 only for a stream that passed
+    gate-light.py plan-full [--base REF] [--exhaustive] [--reason TEXT] --out FILE
+    gate-light.py describe-full --plan FILE
+    gate-light.py filter-step --plan FILE --family FAM [--workspace-nextest-ran] [--workspace-build-planned] -- CMD
+    gate-light.py filter-light --plan FILE           filter light commands from stdin (prints run/skip log to stderr)
+    gate-light.py run-lanes --plan FILE [--workspace-nextest-ran] [--count-out FILE]
     gate-light.py --self-test
 
-local-gate.sh starts the stream in the background and keeps running cargo steps; a light step
-is a Python check that uses almost no CPU, so it costs the gate nothing while a build holds
+local-gate.sh starts the light stream in the background and keeps running cargo steps; a light
+step is a Python check that uses almost no CPU, so it costs the gate nothing while a build holds
 the slot. Each step goes through gate-timings.py like any other step. The stream stops at the
 first failure and writes `<exit code> <command>` to the rc file, empty meaning every step passed.
 A missing rc file means the stream never reached a verdict, which is not a pass.
@@ -24,9 +29,35 @@ survives its own group's SIGTERM, so it is still there to send the SIGKILL, and 
 never signals the stream by pid. The stream exits only once its group is swept (its last
 SIGKILL takes the stream along), and a missing rc file is a failed gate. A step that starts
 a new session or process group of its own is outside this sweep.
+
+In `--full` mode (when not `--exhaustive`), `plan-full` computes a conservative, fail-closed
+diff-aware plan against `origin/main` (or `--base REF`):
+- Fast hygiene/policy lints, `cargo clippy --workspace --all-targets`,
+  `cargo nextest run --workspace`, `no-op rebuild check`, `cargo build --workspace --all-targets`,
+  and the Windows MSVC cross-check ALWAYS run.
+- Strictly redundant default-feature crate `nextest` passes already executed identically by
+  `cargo nextest run --workspace` (no extra features, no workspace feature-unification delta)
+  are deduplicated.
+- Heavy optional suites (`motion-qualification`, `wasm-extensions`, `field-costs`,
+  `tools/stage-d`, `hardware-suite`, per-crate optional feature matrices, `cargo hack`, and
+  heavy Python script self-tests) run only when their owning paths or transitive normal/build
+  reverse dependencies were touched.
+- Any workspace-wide trigger, unclassified file, empty diff, missing `origin/main`, or git/cargo
+  error fails closed to `exhaustive=True` (all steps run unconditionally).
 """
+from __future__ import annotations
+
 import argparse
+import collections
+import contextlib
+import importlib.util
+import io
+import json
 import os
+import re
+import resource
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -46,21 +77,231 @@ POLL_S = 0.1
 SCAN_TIMEOUT_S = 1.0  # a hung scan counts as failed; the trap's 8 s wait covers scan + grace + scan
 HINT = "a `# local-gate: light` step started a build; remove its marker in .github/workflows/ci.yml"
 
+# Workspace-wide triggers that force exhaustive mode (fail closed) on `local-gate.sh --full`.
+EXHAUSTIVE_TRIGGERS = (
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    "deny.toml",
+    ".cargo/**",
+    ".config/**",
+    ".github/workflows/**",
+    ".github/ci/feature-lanes.json",
+    ".github/ci/affected-rules.json",
+    "scripts/local-gate.sh",
+    "scripts/gate-light.py",
+    "scripts/land*.sh",
+    "scripts/land*.py",
+    "scripts/pipeline-*.py",
+    "scripts/pipeline-*.sh",
+    "scripts/ci-*.py",
+    "scripts/gate-*.py",
+    "scripts/gate-*.sh",
+    "scripts/gate_*.py",
+    "scripts/check-tool-workspaces.sh",
+    "scripts/hardware-suite.py",
+    "vendor/**",
+    "examples/**",
+    "docs/rt64/**",
+    "docs/compat.toml",
+)
+
+# Known top-level non-crate path globs that do NOT force exhaustive by themselves.
+# Anything outside workspace crate dirs and these globs fails closed to exhaustive.
+CLASSIFIED_NON_CRATE = (
+    "docs/**",
+    "tools/**",
+    "scripts/**",
+    ".github/ci/clean-room-names-*.json",
+    ".github/ci/per-rom-allowlist.json",
+    ".github/ci/mbp-poll.json",
+    ".github/ci/lane-watch.json",
+    ".github/ci/guest-panics-baseline.json",
+    ".github/ci/tracked/**",
+    "*.md",
+    ".gitignore",
+)
+
+MOTION_SHELL_PATTERNS = (
+    "crates/fn64-shell/Cargo.toml",
+    "crates/fn64-shell/build.rs",
+    "crates/fn64-shell/src/main.rs",
+    "crates/fn64-shell/src/cli.rs",
+    "crates/fn64-shell/src/game/motion_qualification*",
+    "crates/fn64-shell/src/game/window/**",
+    "crates/fn64-shell/src/game/window.rs",
+    "crates/fn64-shell/src/game/frame_capture*",
+    "crates/fn64-shell/src/present/**",
+    "crates/fn64-shell/src/present.rs",
+    "crates/fn64-shell/src/present_policy.rs",
+    "crates/fn64-shell/src/presentation_trace.rs",
+    "crates/fn64-shell/src/video_config/**",
+    "crates/fn64-shell/src/video_config.rs",
+    "crates/fn64-shell/src/frame_trip.rs",
+    "crates/fn64-shell/src/framebuffer.rs",
+    "crates/fn64-shell/src/widescreen.rs",
+    "crates/fn64-shell/src/zoom_fill.rs",
+    "tools/motion-metal/**",
+    "scripts/*motion*",
+)
+
+MOTION_CRATES = frozenset({
+    "fn64-abi",
+    "fn64-runtime",
+    "fn64-render",
+    "fn64-render-ir",
+    "fn64-render-reference",
+    "fn64-render-wgpu",
+    "fn64-render-rt64",
+    "fn64-render-conformance",
+})
+
+WASM_SHELL_PATTERNS = (
+    "crates/fn64-shell/Cargo.toml",
+    "crates/fn64-shell/build.rs",
+    "crates/fn64-shell/src/main.rs",
+    "crates/fn64-shell/src/mod_profile/**",
+)
+
+FIELD_COSTS_SHELL_PATTERNS = (
+    "crates/fn64-shell/Cargo.toml",
+    "crates/fn64-shell/build.rs",
+    "crates/fn64-shell/src/main.rs",
+    "crates/fn64-shell/src/cli.rs",
+    "crates/fn64-shell/src/game/recording*",
+    "crates/fn64-shell/src/perf/**",
+    "crates/fn64-shell/src/perf.rs",
+    "crates/fn64-shell/src/pump_census/**",
+    "crates/fn64-shell/src/pump_census.rs",
+    "crates/fn64-shell/src/present/**",
+    "crates/fn64-shell/src/present.rs",
+)
+
+FIELD_COSTS_CRATES = frozenset({
+    "fn64-runtime",
+    "fn64-abi",
+    "fn64-audio",
+    "fn64-render-wgpu",
+})
+
+STAGE_D_CRATES = frozenset({
+    "fn64-abi",
+    "fn64-session",
+    "fn64-runtime",
+    "fn64-audio",
+    "fn64-boot-harness",
+    "fn64-cpu-runtime",
+    "fn64-diag",
+    "fn64-discover-core",
+    "fn64-render",
+    "fn64-render-wgpu",
+})
+
+# Heavy Python self-tests that are safe to gate by touched paths on `--full`
+# (fast policy/hygiene lints like lint-docs.py, lint-per-rom.py, lint-clean-room-names.py,
+# knob-registry.py, etc. are NEVER listed here and always run).
+HEAVY_SCRIPT_TEST_RULES = (
+    (
+        "test_runtime_*.py",
+        ("scripts/**", "docs/PIPELINE.md", "docs/FAST-LOOP.md", "docs/CI.md"),
+        frozenset(),
+    ),
+    (
+        "scripts/test-gate-self-test-timings.py",
+        ("scripts/**",),
+        frozenset(),
+    ),
+    (
+        "scripts/land-train.py --self-test",
+        ("scripts/**",),
+        frozenset(),
+    ),
+    (
+        "scripts/main-watch.py --self-test",
+        ("scripts/**",),
+        frozenset(),
+    ),
+    (
+        "scripts/test-probe-at-main.py",
+        ("scripts/**", "tools/**", "docs/PIPELINE.md", "docs/FAST-LOOP.md"),
+        frozenset(),
+    ),
+    (
+        "scripts/test-sync-main.py",
+        ("scripts/**",),
+        frozenset(),
+    ),
+    (
+        "scripts/test-gate-light-stop.py",
+        ("scripts/**",),
+        frozenset(),
+    ),
+    (
+        "artifact-paths.py",
+        ("scripts/**",),
+        frozenset(),
+    ),
+    (
+        "tools/corpus-ledger/test_ledger.py",
+        ("tools/**", "scripts/**", "docs/CORPUS-LEDGER.md"),
+        frozenset(),
+    ),
+    (
+        "tools/corpus-ledger/test_nightly.py",
+        ("tools/**", "scripts/**", "docs/CORPUS-LEDGER.md"),
+        frozenset(),
+    ),
+    (
+        "-s tools/corpus-reel",
+        ("tools/**", "scripts/**"),
+        frozenset(),
+    ),
+    (
+        "-s tools/stage-d",
+        ("tools/**", "scripts/**", "docs/STAGE-D.md"),
+        frozenset({"fn64-abi", "fn64-session", "fn64-runtime"}),
+    ),
+)
+
+STANDALONE_MANIFEST_GLOBS = ("tools/*/Cargo.toml", "crates/fn64-shell/play/Cargo.toml")
+PATH_DEP_RE = re.compile(r'path\s*=\s*"([^"]+)"')
+
+
+def glob_match(path: str, pattern: str) -> bool:
+    regex = re.escape(pattern).replace(r"\*\*", "\0").replace(r"\*", "[^/]*").replace("\0", ".*")
+    return re.fullmatch(regex, path) is not None
+
+
+def any_path_matches(paths: list[str], patterns: tuple[str, ...]) -> str | None:
+    for path in paths:
+        for pat in patterns:
+            if glob_match(path, pat):
+                return f"{path} matches {pat}"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Light-stream runner (parallel-capable, process-group owned, build-stubbed)
+# ---------------------------------------------------------------------------
 
 def make_shim(directory, violations):
-    """Write the failing stand-ins into `directory`; return the env that puts them first."""
+    """Write the failing stand-ins into `directory`; return the env that puts them first.
+    Stubs read $FN64_LIGHT_VIOLATIONS so concurrent steps record violations independently."""
     for name in STUBBED:
         stub = Path(directory) / name
         stub.write_text(
             "#!/bin/sh\n"
-            f'echo "gate-light: $0 $*" >> "{violations}"\n'
+            'vfile="${FN64_LIGHT_VIOLATIONS:-' + str(violations) + '}"\n'
+            'echo "gate-light: $0 $*" >> "$vfile"\n'
             f'echo "gate-light: {HINT}: ran \'{name} $*\'" >&2\n'
             f"exit {VIOLATION_EXIT}\n"
         )
         stub.chmod(0o755)
     slot = Path(directory) / "build-slot.mjs"
     slot.write_text(
-        f'import fs from "node:fs";\nfs.appendFileSync({str(violations)!r}, "gate-light: build-slot " + process.argv.slice(2).join(" ") + "\\n");\n'
+        'import fs from "node:fs";\n'
+        f'const vfile = process.env.FN64_LIGHT_VIOLATIONS || {str(violations)!r};\n'
+        'fs.appendFileSync(vfile, "gate-light: build-slot " + process.argv.slice(2).join(" ") + "\\n");\n'
         f'console.error({HINT!r} + ": took a build slot");\nprocess.exit({VIOLATION_EXIT});\n'
     )
     return {
@@ -70,7 +311,7 @@ def make_shim(directory, violations):
     }
 
 
-def run_one(command, env, log, launch=None):
+def run_one(command, env, log, launch=None, on_proc=None):
     """The step's exit code, or None when LAUNCH refused to start it."""
     timings = [sys.executable, str(ROOT / "scripts" / "gate-timings.py"), "run", "--step", command, "--", "bash", "-c", command]
     with open(log, "ab") as fh:
@@ -81,7 +322,15 @@ def run_one(command, env, log, launch=None):
             return subprocess.Popen(timings, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT)
 
         proc = launch(start) if launch else start()
-        return None if proc is None else proc.wait()
+        if proc is None:
+            return None
+        if on_proc is not None:
+            on_proc(proc, True)
+        try:
+            return proc.wait()
+        finally:
+            if on_proc is not None:
+                on_proc(proc, False)
 
 
 def write_verdict(rc_file, text):
@@ -169,22 +418,88 @@ class LightGroup:
                     os.killpg(os.getpid(), signal.SIGKILL)
 
 
-def stream(commands, log, rc_file, group=None):
+def stream(commands, log, rc_file, group=None, jobs=1):
     finish = group.finish if group else (lambda text: Path(rc_file).write_text(text))
+    jobs = max(1, int(jobs))
     with tempfile.TemporaryDirectory(prefix="gate-light-") as tmp:
         violations = Path(tmp) / "violations"
-        env = {k: v for k, v in os.environ.items() if k not in HELD_ENV}
-        env.update(make_shim(tmp, violations))
-        for command in commands:
-            code = run_one(command, env, log, group.launch if group else None)
-            if code is None:  # a stop has begun, and it ends this process
-                threading.Event().wait()
-            ran_build = violations.exists() and violations.read_text().strip()
-            if ran_build and code == 0:
-                code = VIOLATION_EXIT
-            if code != 0:
-                finish(f"{code} {command}\n")
-                return code
+        base_env = {k: v for k, v in os.environ.items() if k not in HELD_ENV}
+        base_env.update(make_shim(tmp, violations))
+        if jobs == 1 or len(commands) <= 1:
+            for command in commands:
+                code = run_one(command, base_env, log, group.launch if group else None)
+                if code is None:  # a stop has begun, and it ends this process
+                    threading.Event().wait()
+                ran_build = violations.exists() and violations.read_text().strip()
+                if ran_build and code == 0:
+                    code = VIOLATION_EXIT
+                if code != 0:
+                    finish(f"{code} {command}\n")
+                    return code
+            finish("")
+            return 0
+
+        # Bounded parallel workers: each step buffers output into its own temp log and
+        # flushes atomically under log_lock on completion so output lines never interleave.
+        queue = collections.deque(enumerate(commands))
+        q_lock = threading.Lock()
+        log_lock = threading.Lock()
+        fail_event = threading.Event()
+        first_fail: list[tuple[int, str]] = []
+        stopped_event = threading.Event()
+        active_procs: set[subprocess.Popen] = set()
+
+        def track_proc(proc, started):
+            with q_lock:
+                if started:
+                    active_procs.add(proc)
+                    if fail_event.is_set():
+                        with contextlib.suppress(OSError):
+                            proc.terminate()
+                else:
+                    active_procs.discard(proc)
+
+        def worker():
+            while not fail_event.is_set() and not stopped_event.is_set():
+                with q_lock:
+                    if not queue or fail_event.is_set():
+                        return
+                    idx, command = queue.popleft()
+                step_log = Path(tmp) / f"step-{idx}.log"
+                step_viol = Path(tmp) / f"violations-{idx}"
+                step_env = dict(base_env, FN64_LIGHT_VIOLATIONS=str(step_viol))
+                code = run_one(command, step_env, step_log, group.launch if group else None, on_proc=track_proc)
+                if code is None:
+                    stopped_event.set()
+                    return
+                ran_build = step_viol.exists() and step_viol.read_text().strip()
+                if ran_build and code == 0:
+                    code = VIOLATION_EXIT
+                data = step_log.read_bytes() if step_log.exists() else b""
+                with log_lock:
+                    with open(log, "ab") as fh:
+                        fh.write(data)
+                if code != 0:
+                    with q_lock:
+                        if not first_fail:
+                            first_fail.append((code, command))
+                        fail_event.set()
+                        for other in list(active_procs):
+                            with contextlib.suppress(OSError):
+                                other.terminate()
+                    return
+
+        workers = [threading.Thread(target=worker, daemon=True) for _ in range(min(jobs, len(commands)))]
+        for t in workers:
+            t.start()
+        for t in workers:
+            t.join()
+        if stopped_event.is_set():
+            threading.Event().wait()
+        if first_fail:
+            code, command = first_fail[0]
+            finish(f"{code} {command}\n")
+            return code
     finish("")
     return 0
 
@@ -201,10 +516,659 @@ def verdict(rc_file):
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Diff-aware `--full` gate planner, deduplicator, and scoped lane executor
+# ---------------------------------------------------------------------------
+
+def workspace_graph_from_metadata(meta: dict, root: Path = ROOT) -> tuple[dict[str, str], dict[str, set[str]], dict[str, set[str]], dict[str, set[str]], set[str]]:
+    """Return (crate_dirs, nb_deps, dev_deps, pkg_default_features, unified_under_workspace).
+
+    - crate_dirs: {relative_dir: pkg_name}
+    - nb_deps[a]: workspace crates `a` depends on via normal or build path deps (transitive).
+    - dev_deps[a]: workspace crates `a` depends on via dev path deps (1-hop, non-transitive).
+    - pkg_default_features[p]: same-package features implied by `default` on `p`.
+    - unified_under_workspace: workspace crates that receive at least one extra optional feature
+      from another workspace crate's dependency edge under `--workspace` feature unification.
+    """
+    pkgs = {p["name"]: p for p in meta["packages"]}
+    crate_dirs: dict[str, str] = {}
+    nb_deps: dict[str, set[str]] = {}
+    dev_deps: dict[str, set[str]] = {}
+    pkg_default_features: dict[str, set[str]] = {}
+    unified_extra: dict[str, set[str]] = {n: set() for n in pkgs}
+
+    for p in meta["packages"]:
+        name = p["name"]
+        try:
+            rel_dir = str(Path(p["manifest_path"]).resolve().parent.relative_to(root.resolve()))
+        except ValueError:
+            rel_dir = str(Path(p["manifest_path"]).parent)
+        crate_dirs[rel_dir] = name
+
+        # Same-package default feature closure
+        defaults: set[str] = set()
+        stack = ["default"]
+        while stack:
+            f = stack.pop()
+            if f in defaults or f not in p["features"]:
+                continue
+            defaults.add(f)
+            for edge in p["features"][f]:
+                if "/" not in edge and not edge.startswith("dep:"):
+                    stack.append(edge)
+        pkg_default_features[name] = defaults - {"default"}
+
+        nb: set[str] = set()
+        dv: set[str] = set()
+        for d in p["dependencies"]:
+            dn = d["name"]
+            if dn not in pkgs or not d.get("path"):
+                continue
+            if d.get("kind") == "dev":
+                dv.add(dn)
+            else:
+                nb.add(dn)
+            for feat in d.get("features") or []:
+                unified_extra[dn].add(feat)
+        nb_deps[name] = nb
+        dev_deps[name] = dv
+
+    unified_under_workspace = {
+        name for name, feats in unified_extra.items()
+        if feats - pkg_default_features.get(name, set())
+    }
+    return crate_dirs, nb_deps, dev_deps, pkg_default_features, unified_under_workspace
+
+
+def transitive_nb_closure(nb_deps: dict[str, set[str]], seeds: set[str]) -> set[str]:
+    """Transitive reverse-dependency closure over normal + build path dependencies."""
+    out = set(seeds)
+    changed = True
+    while changed:
+        changed = False
+        for name, needs in nb_deps.items():
+            if name not in out and needs & out:
+                out.add(name)
+                changed = True
+    return out
+
+
+def referenced_by_crates(path: str, crate_dirs: dict[str, str], root: Path = ROOT) -> set[str]:
+    """Crates whose tracked files literally name `path` (or its directory below top level)."""
+    parts = path.split("/")
+    needles = ["/".join(parts[:n]) for n in range(2, len(parts) + 1)]
+    found: set[str] = set()
+    if not needles or not crate_dirs:
+        return found
+    for needle in needles:
+        probe = subprocess.run(
+            ["git", "grep", "-l", "-F", "--", needle, "--", *[d + "/" for d in crate_dirs]],
+            cwd=root, capture_output=True, text=True,
+        )
+        if probe.returncode not in (0, 1):
+            continue
+        for hit in probe.stdout.split():
+            for directory, name in crate_dirs.items():
+                if hit.startswith(directory + "/"):
+                    found.add(name)
+    return found
+
+
+def inspect_standalone_manifests(crate_dirs: dict[str, str], root: Path = ROOT) -> dict[str, list[str]]:
+    """Map standalone tool manifest path (relative to root) -> workspace crates it depends on.
+    A value of ['*'] means parsing failed and the manifest must always be checked (fail closed)."""
+    result: dict[str, list[str]] = {}
+    manifests: list[Path] = []
+    for pat in STANDALONE_MANIFEST_GLOBS:
+        manifests.extend(sorted(root.glob(pat)))
+    seen: set[Path] = set()
+    for m in manifests:
+        if not m.is_file() or m in seen:
+            continue
+        seen.add(m)
+        rel = str(m.relative_to(root))
+        deps: set[str] = set()
+        if rel == "crates/fn64-shell/play/Cargo.toml":
+            deps.add("fn64-shell")
+        try:
+            text = m.read_text(encoding="utf-8")
+            for raw_path in PATH_DEP_RE.findall(text):
+                resolved = (m.parent / raw_path).resolve()
+                try:
+                    rel_dep = str(resolved.relative_to(root.resolve()))
+                except ValueError:
+                    continue
+                if rel_dep in crate_dirs:
+                    deps.add(crate_dirs[rel_dep])
+        except OSError:
+            result[rel] = ["*"]
+            continue
+        result[rel] = sorted(deps)
+    return result
+
+
+def build_full_plan_from_data(
+    files: list[str],
+    crate_dirs: dict[str, str],
+    nb_deps: dict[str, set[str]],
+    dev_deps: dict[str, set[str]],
+    pkg_default_features: dict[str, set[str]],
+    unified_under_workspace: set[str],
+    standalone_manifests: dict[str, list[str]],
+    *,
+    force_exhaustive: bool = False,
+    exhaustive_reason: str = "",
+    base: str = "",
+    refs=None,
+) -> dict:
+    """Pure, testable planner for `local-gate.sh --full`."""
+    common = {
+        "base": base,
+        "changed_files": sorted(files),
+        "pkg_default_features": {k: sorted(v) for k, v in sorted(pkg_default_features.items())},
+        "unified_under_workspace": sorted(unified_under_workspace),
+        "standalone_manifests": standalone_manifests,
+    }
+    if force_exhaustive:
+        return {
+            **common,
+            "exhaustive": True,
+            "reason": exhaustive_reason or "--exhaustive",
+            "seeds": [],
+            "affected_nb": [],
+            "affected_dev": [],
+            "flags": {},
+        }
+    if not files:
+        return {
+            **common,
+            "exhaustive": True,
+            "reason": "empty diff against base (fail-closed to exhaustive)",
+            "seeds": [],
+            "affected_nb": [],
+            "affected_dev": [],
+            "flags": {},
+        }
+
+    seeds: set[str] = set()
+    for path in files:
+        for pat in EXHAUSTIVE_TRIGGERS:
+            if glob_match(path, pat):
+                return {
+                    **common,
+                    "exhaustive": True,
+                    "reason": f"workspace-wide trigger: {path} matches {pat}",
+                    "seeds": [],
+                    "affected_nb": [],
+                    "affected_dev": [],
+                    "flags": {},
+                }
+        matched_crate = None
+        for directory, name in crate_dirs.items():
+            if path.startswith(directory + "/"):
+                matched_crate = name
+                break
+        if matched_crate is not None:
+            seeds.add(matched_crate)
+            continue
+        if any(glob_match(path, pat) for pat in CLASSIFIED_NON_CRATE):
+            if not path.endswith(".md") and refs is not None:
+                seeds.update(refs(path, crate_dirs))
+            continue
+        return {
+            **common,
+            "exhaustive": True,
+            "reason": f"unclassified path (fail-closed): {path}",
+            "seeds": [],
+            "affected_nb": [],
+            "affected_dev": [],
+            "flags": {},
+        }
+
+    affected_nb = transitive_nb_closure(nb_deps, seeds)
+    affected_dev = {n for n, ds in dev_deps.items() if n not in affected_nb and ds & affected_nb}
+
+    motion_hit = any_path_matches(files, MOTION_SHELL_PATTERNS)
+    if not motion_hit and (affected_nb & MOTION_CRATES):
+        motion_hit = f"affected crates {sorted(affected_nb & MOTION_CRATES)}"
+
+    wasm_hit = any_path_matches(files, WASM_SHELL_PATTERNS)
+    if not wasm_hit and "fn64-extension-host" in affected_nb:
+        wasm_hit = "affected crate fn64-extension-host"
+
+    field_costs_hit = any_path_matches(files, FIELD_COSTS_SHELL_PATTERNS)
+    if not field_costs_hit and (affected_nb & FIELD_COSTS_CRATES):
+        field_costs_hit = f"affected crates {sorted(affected_nb & FIELD_COSTS_CRATES)}"
+
+    stage_d_hit = any_path_matches(files, ("tools/**",))
+    if not stage_d_hit and (affected_nb & STAGE_D_CRATES):
+        stage_d_hit = f"affected crates {sorted(affected_nb & STAGE_D_CRATES)}"
+
+    return {
+        **common,
+        "exhaustive": False,
+        "reason": "",
+        "seeds": sorted(seeds),
+        "affected_nb": sorted(affected_nb),
+        "affected_dev": sorted(affected_dev),
+        "flags": {
+            "motion_qualification": motion_hit or "",
+            "wasm_extensions": wasm_hit or "",
+            "field_costs": field_costs_hit or "",
+            "stage_d": stage_d_hit or "",
+            "scripts_touched": bool(any_path_matches(files, ("scripts/**",))),
+            "tools_touched": bool(any_path_matches(files, ("tools/**",))),
+        },
+    }
+
+
+def compute_full_plan(base: str | None = None, force_exhaustive: bool = False, exhaustive_reason: str = "", root: Path = ROOT) -> dict:
+    """Compute a live diff-aware full-gate plan from git + cargo metadata. Fails closed on any error."""
+    if force_exhaustive:
+        return build_full_plan_from_data(
+            [], {}, {}, {}, {}, set(), {},
+            force_exhaustive=True, exhaustive_reason=exhaustive_reason or "--exhaustive",
+        )
+
+    try:
+        if base:
+            probe = subprocess.run(["git", "rev-parse", "--verify", f"{base}^{{commit}}"], cwd=root, capture_output=True, text=True)
+            if probe.returncode != 0:
+                return build_full_plan_from_data(
+                    [], {}, {}, {}, {}, set(), {},
+                    force_exhaustive=True, exhaustive_reason=f"base ref {base!r} unavailable (fail-closed)",
+                )
+            resolved_base = probe.stdout.strip()
+        else:
+            probe = subprocess.run(["git", "merge-base", "HEAD", "origin/main"], cwd=root, capture_output=True, text=True)
+            if probe.returncode != 0 or not probe.stdout.strip():
+                return build_full_plan_from_data(
+                    [], {}, {}, {}, {}, set(), {},
+                    force_exhaustive=True, exhaustive_reason="origin/main unavailable (fail-closed)",
+                )
+            resolved_base = probe.stdout.strip()
+
+        diff_proc = subprocess.run(["git", "diff", "--name-only", "--no-renames", resolved_base], cwd=root, capture_output=True, text=True)
+        untracked_proc = subprocess.run(["git", "ls-files", "--others", "--exclude-standard"], cwd=root, capture_output=True, text=True)
+        if diff_proc.returncode != 0 or untracked_proc.returncode != 0:
+            return build_full_plan_from_data(
+                [], {}, {}, {}, {}, set(), {},
+                force_exhaustive=True, exhaustive_reason="git diff failed (fail-closed)",
+            )
+        files = sorted({p for p in diff_proc.stdout.splitlines() + untracked_proc.stdout.splitlines() if p})
+
+        meta_proc = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=root, capture_output=True, text=True)
+        if meta_proc.returncode != 0:
+            return build_full_plan_from_data(
+                files, {}, {}, {}, {}, set(), {},
+                force_exhaustive=True, exhaustive_reason="cargo metadata failed (fail-closed)", base=resolved_base,
+            )
+        meta = json.loads(meta_proc.stdout)
+        crate_dirs, nb_deps, dev_deps, pkg_default_features, unified = workspace_graph_from_metadata(meta, root=root)
+        standalone = inspect_standalone_manifests(crate_dirs, root=root)
+        return build_full_plan_from_data(
+            files, crate_dirs, nb_deps, dev_deps, pkg_default_features, unified, standalone,
+            base=resolved_base, refs=lambda p, dirs: referenced_by_crates(p, dirs, root=root),
+        )
+    except Exception as err:  # noqa: BLE001 -- fail closed on any unexpected error
+        return build_full_plan_from_data(
+            [], {}, {}, {}, {}, set(), {},
+            force_exhaustive=True, exhaustive_reason=f"plan error ({type(err).__name__}: {err}; fail-closed)",
+        )
+
+
+def parse_cargo_command(tokens: list[str]) -> dict:
+    """Parse key flags from a cargo command token list."""
+    packages: list[str] = []
+    excluded: list[str] = []
+    features: list[str] = []
+    no_default_features = False
+    all_features = False
+    workspace = False
+    manifest_path = None
+    has_test_filter = False
+
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "--":
+            break
+        if t in ("-p", "--package") and i + 1 < len(tokens):
+            packages.append(tokens[i + 1]); i += 2; continue
+        if t.startswith("--package="):
+            packages.append(t.split("=", 1)[1]); i += 1; continue
+        if t == "--exclude" and i + 1 < len(tokens):
+            excluded.append(tokens[i + 1]); i += 2; continue
+        if t.startswith("--exclude="):
+            excluded.append(t.split("=", 1)[1]); i += 1; continue
+        if t in ("--features", "-F") and i + 1 < len(tokens):
+            features.extend(f for f in re.split(r"[,\s]+", tokens[i + 1]) if f); i += 2; continue
+        if t.startswith("--features="):
+            features.extend(f for f in re.split(r"[,\s]+", t.split("=", 1)[1]) if f); i += 1; continue
+        if t == "--no-default-features":
+            no_default_features = True
+        elif t == "--all-features":
+            all_features = True
+        elif t == "--workspace":
+            workspace = True
+        elif t == "--manifest-path" and i + 1 < len(tokens):
+            manifest_path = tokens[i + 1]; i += 2; continue
+        elif t.startswith("--manifest-path="):
+            manifest_path = t.split("=", 1)[1]; i += 1; continue
+        elif t in ("-E", "--test"):
+            has_test_filter = True
+        i += 1
+    return {
+        "packages": packages,
+        "excluded": excluded,
+        "features": features,
+        "no_default_features": no_default_features,
+        "all_features": all_features,
+        "workspace": workspace,
+        "manifest_path": manifest_path,
+        "has_test_filter": has_test_filter,
+    }
+
+
+def has_non_default_features(parsed: dict, pkg_default_features: dict[str, list[str]]) -> bool:
+    """True when the command enables/disables any feature outside each package's default features."""
+    if parsed["no_default_features"] or parsed["all_features"]:
+        return True
+    if not parsed["features"]:
+        return False
+    pkgs = parsed["packages"]
+    for feat in parsed["features"]:
+        if "/" in feat:
+            pkg, fname = feat.split("/", 1)
+            if fname not in pkg_default_features.get(pkg, []):
+                return True
+        else:
+            if not pkgs or any(feat not in pkg_default_features.get(p, []) for p in pkgs):
+                return True
+    return False
+
+
+def decide_command(
+    command: str,
+    full_plan: dict,
+    *,
+    family: str = "",
+    workspace_nextest_ran: bool = False,
+    workspace_build_planned: bool = False,
+) -> tuple[str, str | None, str]:
+    """Decide what a scoped `--full` gate does with COMMAND.
+
+    Returns (action, rewritten_command_or_None, reason) where action is 'run' or 'skip'.
+    """
+    if full_plan.get("exhaustive"):
+        return "run", command, "exhaustive"
+
+    tokens = shlex.split(command)
+    if not tokens:
+        return "run", command, "always"
+
+    changed_files: list[str] = full_plan.get("changed_files", [])
+    affected_nb: set[str] = set(full_plan.get("affected_nb", []))
+    pkg_defaults: dict[str, list[str]] = full_plan.get("pkg_default_features", {})
+    unified: set[str] = set(full_plan.get("unified_under_workspace", []))
+    flags: dict = full_plan.get("flags", {})
+
+    # 1. Non-cargo steps: check-tool-workspaces.sh, hardware-suite.py, heavy Python self-tests
+    if tokens[0] != "cargo":
+        if command.strip() == "scripts/check-tool-workspaces.sh":
+            manifests: dict[str, list[str]] = full_plan.get("standalone_manifests", {})
+            if not manifests:
+                return "run", command, "standalone manifests unknown (fail-closed)"
+            needed: list[str] = []
+            for rel, deps in sorted(manifests.items()):
+                parent = str(Path(rel).parent) + "/"
+                if "*" in deps or any(f.startswith(parent) for f in changed_files) or (set(deps) & affected_nb):
+                    needed.append(rel)
+            if not needed:
+                return "skip", None, "no standalone tool workspace or its crate deps changed"
+            if len(needed) == len(manifests):
+                return "run", command, "all standalone tool workspaces affected"
+            parts = [f"cargo check --locked --manifest-path {shlex.quote(m)}" for m in needed]
+            return "run", " && ".join(parts), f"scoped tool workspaces: {', '.join(needed)}"
+
+        if "scripts/hardware-suite.py" in command and "--self-test" not in command:
+            named = {name for flag, name in zip(tokens, tokens[1:]) if flag == "--package"}
+            named |= {tok.split("=", 1)[1] for tok in tokens if tok.startswith("--package=")}
+            if any_path_matches(changed_files, ("scripts/hardware-suite*", "docs/HARDWARE*")):
+                return "run", command, "hardware-suite script/docs changed"
+            if named and not (named & affected_nb):
+                return "skip", None, f"hardware-suite packages {sorted(named)} untouched"
+            return "run", command, f"affected packages {sorted(named & affected_nb)}"
+
+        if "scripts/test-qualify-motion.py" in command:
+            if flags.get("motion_qualification") or flags.get("scripts_touched"):
+                return "run", command, flags.get("motion_qualification") or "scripts changed"
+            return "skip", None, "motion-qualification paths untouched"
+
+        for needle, path_pats, crate_triggers in HEAVY_SCRIPT_TEST_RULES:
+            if needle in command:
+                hit = any_path_matches(changed_files, path_pats)
+                if hit:
+                    return "run", command, hit
+                if crate_triggers and (affected_nb & crate_triggers):
+                    return "run", command, f"affected crates {sorted(affected_nb & crate_triggers)}"
+                return "skip", None, "heavy script/tool self-test paths untouched"
+
+        # Fast hygiene/policy lints ALWAYS run!
+        return "run", command, "always-run hygiene/policy lint"
+
+    # 2. Cargo steps
+    sub = tokens[1] if len(tokens) > 1 else ""
+    parsed = parse_cargo_command(tokens)
+    pkgs = set(parsed["packages"])
+
+    # Always-run workspace commands (except cargo hack, which is scoped below)
+    if sub == "deny":
+        return "run", command, "always-run policy lint"
+
+    if sub == "clippy":
+        if parsed["workspace"]:
+            return "run", command, "always-run workspace clippy"
+        if pkgs and not (pkgs & affected_nb):
+            return "skip", None, f"crate-scoped clippy packages {sorted(pkgs)} untouched"
+        return "run", command, f"affected crates {sorted(pkgs & affected_nb)}"
+
+    if sub == "build":
+        if parsed["workspace"]:
+            return "run", command, "always-run workspace build"
+        # `cargo build -p fn64-shell -p fn64-app` is strictly covered by `cargo build --workspace --all-targets`.
+        if workspace_build_planned and pkgs and not has_non_default_features(parsed, pkg_defaults) and not parsed["manifest_path"]:
+            return "skip", None, f"redundant with cargo build --workspace --all-targets ({', '.join(sorted(pkgs))})"
+        if pkgs and not (pkgs & affected_nb):
+            return "skip", None, f"packages {sorted(pkgs)} untouched"
+        return "run", command, "build target affected"
+
+    if sub == "check":
+        if parsed["workspace"]:
+            return "run", command, "always-run workspace check"
+        if pkgs and not (pkgs & affected_nb):
+            return "skip", None, f"packages {sorted(pkgs)} untouched"
+        return "run", command, "check target affected"
+
+    if sub == "hack":
+        if parsed["workspace"]:
+            excluded = set(parsed["excluded"])
+            targets = sorted(affected_nb - excluded)
+            if not targets:
+                return "skip", None, "no touched workspace crates for cargo hack"
+            rest: list[str] = []
+            i = 0
+            while i < len(tokens):
+                if tokens[i] == "--exclude" and i + 1 < len(tokens):
+                    i += 2; continue
+                if tokens[i].startswith("--exclude="):
+                    i += 1; continue
+                rest.append(tokens[i]); i += 1
+            at = rest.index("--workspace")
+            rewritten = rest[:at] + [x for name in targets for x in ("-p", name)] + rest[at + 1:]
+            return "run", shlex.join(rewritten), f"scoped cargo hack to touched/rdep crates: {', '.join(targets)}"
+        if pkgs:
+            targets = sorted(pkgs & affected_nb)
+            if not targets:
+                return "skip", None, f"cargo hack packages {sorted(pkgs)} untouched"
+            return "run", command, f"cargo hack for touched/rdep crates: {', '.join(targets)}"
+        return "run", command, "cargo hack"
+
+    if sub == "nextest":
+        # Always run `cargo nextest run --workspace`
+        if parsed["workspace"]:
+            return "run", command, "always-run workspace nextest"
+
+        # External standalone tool workspaces (`--manifest-path tools/...`)
+        if parsed["manifest_path"]:
+            mp = parsed["manifest_path"]
+            if mp == "tools/stage-d/Cargo.toml":
+                if flags.get("stage_d"):
+                    return "run", command, f"stage-d triggered ({flags['stage_d']})"
+                return "skip", None, "tools/stage-d and its crate deps untouched"
+            if mp == "tools/motion-metal/Cargo.toml":
+                if flags.get("motion_qualification"):
+                    return "run", command, f"motion-qualification triggered ({flags['motion_qualification']})"
+                return "skip", None, "tools/motion-metal and motion paths untouched"
+            # Unknown manifest path -> fail closed!
+            return "run", command, f"unknown standalone manifest {mp} (fail-closed)"
+
+        # Heavy feature-gated optional suites with finer path triggers
+        feat_set = set(parsed["features"])
+        if "fn64-shell/motion-qualification" in feat_set or "motion-qualification" in feat_set:
+            if flags.get("motion_qualification"):
+                return "run", command, f"motion-qualification triggered ({flags['motion_qualification']})"
+            return "skip", None, "motion-qualification paths/crates untouched"
+
+        if "fn64-shell/wasm-extensions" in feat_set or "wasm-extensions" in feat_set:
+            if flags.get("wasm_extensions"):
+                return "run", command, f"wasm-extensions triggered ({flags['wasm_extensions']})"
+            return "skip", None, "wasm-extensions paths/crates untouched"
+
+        if "field-costs" in feat_set or "fn64-shell/play-recording" in feat_set:
+            if flags.get("field_costs"):
+                return "run", command, f"field-costs/play-recording triggered ({flags['field_costs']})"
+            return "skip", None, "field-costs/play-recording paths/crates untouched"
+
+        # Strictly redundant default-feature nextest passes already run by `cargo nextest run --workspace`
+        if workspace_nextest_ran and pkgs and not has_non_default_features(parsed, pkg_defaults):
+            # Subset test filter on fn64-abi (desktop-platforms `session_teardown` + `c_smoke`)
+            # is already covered by `--workspace` (when fn64-abi untouched) AND by the `abi`
+            # default-feature lane (when fn64-abi is touched).
+            if family == "desktop" and pkgs == {"fn64-abi"} and parsed["has_test_filter"]:
+                return "skip", None, "redundant default-feature subset (covered by --workspace / abi lane)"
+            # Packages with zero workspace feature-unification delta are 100% identical to `--workspace`.
+            if not (pkgs & unified):
+                return "skip", None, f"redundant default-feature nextest (already ran in --workspace: {', '.join(sorted(pkgs))})"
+            # Packages that DO get extra unified features under `--workspace`: only re-run
+            # non-unified default-feature pass when one of those crates or its deps changed.
+            if not (pkgs & affected_nb):
+                return "skip", None, f"default-feature nextest packages {sorted(pkgs)} untouched (ran in --workspace)"
+            return "run", command, f"non-unified default-feature pass for affected {sorted(pkgs & affected_nb)}"
+
+        # Feature-gated crate nextest pass (`--features`, `--no-default-features`, `--all-features`)
+        if pkgs and not (pkgs & affected_nb):
+            return "skip", None, f"feature-gated nextest packages {sorted(pkgs)} untouched"
+        return "run", command, f"feature-gated nextest for affected {sorted(pkgs & affected_nb)}"
+
+    return "run", command, "default run"
+
+
+def describe_full_plan(full_plan: dict) -> str:
+    if full_plan.get("exhaustive"):
+        return f"full (exhaustive: {full_plan.get('reason') or 'all steps'})"
+    seeds = full_plan.get("seeds", [])
+    nb = full_plan.get("affected_nb", [])
+    changed = len(full_plan.get("changed_files", []))
+    seed_str = ", ".join(seeds) if seeds else "no crates"
+    return f"full (diff-scoped: {changed} changed files -> seeds [{seed_str}], {len(nb)} normal/build rdeps)"
+
+
+def refresh_jobs_env(env: dict[str, str], nextest_default: str = "6", trial_flag: Path | None = None) -> dict[str, str]:
+    """Mirror local-gate.sh's refresh_jobs before each cargo command inside run-lanes."""
+    if env.get("FN64_BUILD_JOBS_AUTO") != "1" or not env.get("FN64_BUILD_JOBS_CLI"):
+        return env
+    out = dict(env)
+    out["NEXTEST_TEST_THREADS"] = nextest_default
+    picked = subprocess.run(
+        [str(ROOT / "scripts" / "pipeline-slot-jobs.sh"), env["FN64_BUILD_JOBS_CLI"], "--pick"],
+        cwd=ROOT, capture_output=True, text=True,
+    )
+    if picked.returncode == 0 and picked.stdout.strip().isdigit():
+        val = picked.stdout.strip()
+        out["CARGO_BUILD_JOBS"] = val
+        if trial_flag is not None and trial_flag.is_file():
+            out["NEXTEST_TEST_THREADS"] = val
+    return out
+
+
+def run_scoped_lanes(plan_path: str, workspace_nextest_ran: bool = True, count_out: str | None = None) -> int:
+    """Execute `.github/ci/feature-lanes.json` under a scoped `--full` plan with clear run/skip logging."""
+    full_plan = json.loads(Path(plan_path).read_text())
+    spec = importlib.util.spec_from_file_location("ci_feature_lanes", ROOT / "scripts" / "ci-feature-lanes.py")
+    lanes_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lanes_mod)
+
+    data = lanes_mod.load()
+    failed: list[str] = []
+    ran_count = 0
+    skipped_log: list[tuple[str, str]] = []
+    nextest_default = os.environ.get("NEXTEST_TEST_THREADS", "6")
+    common_dir = subprocess.run(
+        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        cwd=ROOT, capture_output=True, text=True,
+    )
+    trial_flag = Path(common_dir.stdout.strip()) / "fn64-gate-runs" / "trial-nextest-match" if common_dir.returncode == 0 else None
+
+    for lane in data["lanes"]:
+        if lane.get("local", "full") == "never":
+            continue
+        for command in lane["commands"]:
+            for argv in lanes_mod.plan_command(command, "local", False, "1/1"):
+                cmd_str = shlex.join(["cargo", *argv])
+                action, rewritten, reason = decide_command(
+                    cmd_str,
+                    full_plan,
+                    family="lane",
+                    workspace_nextest_ran=workspace_nextest_ran,
+                    workspace_build_planned=True,
+                )
+                if action == "skip" or not rewritten:
+                    print(f"\n== skipped ({reason}): {cmd_str}", flush=True)
+                    skipped_log.append((lane["name"], f"{cmd_str} [{reason}]"))
+                    continue
+                run_argv = shlex.split(rewritten)
+                if run_argv[1:2] == ["hack"] and shutil.which("cargo-hack") is None:
+                    failed.append(f"{lane['name']}: cargo-hack is not installed (cargo install cargo-hack --locked): {rewritten}")
+                    continue
+                print(f"\n== [lane {lane['name']}: {reason}] {rewritten}", flush=True)
+                env = refresh_jobs_env(dict(os.environ), nextest_default=nextest_default, trial_flag=trial_flag)
+                start = time.monotonic()
+                cpu0 = lanes_mod.children_cpu_s()
+                code = subprocess.run(run_argv, cwd=ROOT, env=env).returncode
+                wall = time.monotonic() - start
+                lanes_mod.record_timing(" ".join(run_argv), wall, code, run_argv, lanes_mod.children_cpu_s() - cpu0)
+                ran_count += 1
+                if code != 0:
+                    failed.append(f"{lane['name']}: {rewritten}")
+
+    if skipped_log:
+        print(f"\n== scoped full-gate lane summary: ran {ran_count} commands, skipped {len(skipped_log)} untouched/redundant commands", flush=True)
+    if count_out:
+        Path(count_out).write_text(f"{ran_count}\n")
+    for f in failed:
+        print(f"gate-light run-lanes: FAILED {f}", file=sys.stderr)
+    return 1 if failed else 0
+
+
+# ---------------------------------------------------------------------------
+# Self-test (never touches live FN64_GATE_TIMINGS / FN64_GATE_EVENTS!)
+# ---------------------------------------------------------------------------
+
 def self_test():
-    # The gate runs this with its own timings file in the environment; the fixture steps below,
-    # two of them failing on purpose, must not land there as the gate's own step records.
-    for name in ("FN64_GATE_TIMINGS", "FN64_GATE_RUN_ID", "FN64_GATE_MODE"):
+    # The gate runs this with its own timings/events files in the environment; the fixture steps
+    # below, two of them failing on purpose, must not land there as the gate's own records.
+    for name in ("FN64_GATE_TIMINGS", "FN64_GATE_RUN_ID", "FN64_GATE_MODE", "FN64_GATE_EVENTS", "FN64_GATE_KEY"):
         os.environ.pop(name, None)
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -212,10 +1176,15 @@ def self_test():
         assert stream(["python3 -c 'print(1)'", "true"], log, rc) == 0 and rc.read_text() == ""
         assert stream(["true", "python3 -c 'import sys; sys.exit(4)'", "echo not-reached"], log, rc) == 4
         assert rc.read_text().startswith("4 python3 -c") and "not-reached" not in log.read_text()
+        # parallel --jobs 3 succeeds, catches cargo violations independently, and fails fast
+        plog, prc = tmp / "plog", tmp / "prc"
+        assert stream(["python3 -c 'print(\"a\")'", "python3 -c 'print(\"b\")'", "python3 -c 'print(\"c\")'"], plog, prc, jobs=3) == 0
+        assert prc.read_text() == ""
         # a step that starts cargo fails the stream, even when it swallows the exit status
         swallow = "python3 -c \"import subprocess; subprocess.run(['cargo', '--version'])\""
         assert stream([swallow], log, rc) == VIOLATION_EXIT, rc.read_text()
         assert "started a build" in log.read_text()
+        assert stream(["true", swallow, "true"], plog, prc, jobs=3) == VIOLATION_EXIT, prc.read_text()
         # ... and so does one that goes through the build-slot wrapper
         slotted = f"bash {ROOT}/scripts/pipeline-slot.sh -- true"
         os.environ["FN64_BUILD_SLOT_HELD"] = "1"  # as inside a gate
@@ -224,35 +1193,133 @@ def self_test():
         timings = tmp / "t.jsonl"
         os.environ.update(FN64_GATE_TIMINGS=str(timings), FN64_GATE_RUN_ID="r", FN64_GATE_MODE="full")
         assert stream(["true"], log, rc) == 0 and '"step": "true"' in timings.read_text()
+        os.environ.pop("FN64_GATE_TIMINGS", None)
+
+    # Pure unit checks for diff-aware full-gate scoping
+    dirs = {"crates/fn64-ui": "fn64-ui", "crates/fn64-shell": "fn64-shell", "crates/fn64-abi": "fn64-abi"}
+    nb = {"fn64-ui": set(), "fn64-shell": {"fn64-ui", "fn64-abi"}, "fn64-abi": set()}
+    dev = {"fn64-ui": set(), "fn64-shell": set(), "fn64-abi": {"fn64-ui"}}
+    defaults = {"fn64-ui": {"winit", "wgpu-renderer"}, "fn64-shell": {"runtime-rom"}, "fn64-abi": set()}
+    unified = {"fn64-abi"}
+    manifests = {"tools/stage-d/Cargo.toml": ["fn64-abi"], "crates/fn64-shell/play/Cargo.toml": ["fn64-shell", "fn64-ui"]}
+
+    ui_plan = build_full_plan_from_data(["crates/fn64-ui/src/lib.rs"], dirs, nb, dev, defaults, unified, manifests)
+    assert not ui_plan["exhaustive"] and ui_plan["affected_nb"] == ["fn64-shell", "fn64-ui"]
+    assert decide_command("cargo nextest run --workspace", ui_plan)[0] == "run"
+    assert decide_command("cargo nextest run -p fn64-shell", ui_plan, workspace_nextest_ran=True)[0] == "skip"
+    assert decide_command("cargo nextest run --locked --manifest-path tools/stage-d/Cargo.toml", ui_plan)[0] == "skip"
+    act, rew, _ = decide_command("cargo hack check --each-feature --workspace --exclude fn64-abi", ui_plan)
+    assert act == "run" and rew == "cargo hack check --each-feature -p fn64-shell -p fn64-ui", (act, rew)
+
+    trig_plan = build_full_plan_from_data(["Cargo.toml"], dirs, nb, dev, defaults, unified, manifests)
+    assert trig_plan["exhaustive"]
+    empty_plan = build_full_plan_from_data([], dirs, nb, dev, defaults, unified, manifests)
+    assert empty_plan["exhaustive"]
+
     print("gate-light self-test ok")
     return 0
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("cmd", nargs="?", choices=["stream", "verdict"])
-    parser.add_argument("--log")
-    parser.add_argument("--rc")
-    parser.add_argument("--parent", type=int)
-    parser.add_argument("--stop-file")
     parser.add_argument("--self-test", action="store_true")
+    sub = parser.add_subparsers(dest="cmd")
+
+    s = sub.add_parser("stream")
+    s.add_argument("--log", required=True)
+    s.add_argument("--rc", required=True)
+    s.add_argument("--parent", type=int, required=True)
+    s.add_argument("--stop-file", required=True)
+    s.add_argument("--jobs", type=int, default=1)
+
+    v = sub.add_parser("verdict")
+    v.add_argument("--rc", required=True)
+
+    pf = sub.add_parser("plan-full")
+    pf.add_argument("--base", default=None)
+    pf.add_argument("--exhaustive", action="store_true")
+    pf.add_argument("--reason", default="")
+    pf.add_argument("--out", required=True)
+
+    df = sub.add_parser("describe-full")
+    df.add_argument("--plan", required=True)
+
+    fs = sub.add_parser("filter-step")
+    fs.add_argument("--plan", required=True)
+    fs.add_argument("--family", default="")
+    fs.add_argument("--workspace-nextest-ran", action="store_true")
+    fs.add_argument("--workspace-build-planned", action="store_true")
+    fs.add_argument("--reason-out", default=None)
+    fs.add_argument("command", nargs="+")
+
+    fl = sub.add_parser("filter-light")
+    fl.add_argument("--plan", required=True)
+
+    rl = sub.add_parser("run-lanes")
+    rl.add_argument("--plan", required=True)
+    rl.add_argument("--workspace-nextest-ran", action="store_true")
+    rl.add_argument("--count-out", default=None)
+
     args = parser.parse_args()
     if args.self_test:
         return self_test()
     if args.cmd == "verdict":
-        if not args.rc:
-            parser.error("verdict needs --rc")
         return verdict(args.rc)
-    if args.cmd != "stream" or not (args.log and args.rc and args.stop_file) or not args.parent or args.parent <= 1:
-        parser.error("stream needs --log, --rc, --stop-file and --parent (the gate shell's pid)")
-    commands = [line.strip() for line in sys.stdin if line.strip()]
-    group = LightGroup(args.parent, args.stop_file, args.rc, args.log)
-    group.lead()
-    try:
-        return stream(commands, args.log, args.rc, group)
-    except BaseException as err:  # a failure between steps still ends what the steps started
-        group.stop(f"the stream failed: {type(err).__name__}: {err}")
-        raise
+    if args.cmd == "plan-full":
+        pl = compute_full_plan(base=args.base, force_exhaustive=args.exhaustive, exhaustive_reason=args.reason)
+        Path(args.out).write_text(json.dumps(pl, indent=1) + "\n")
+        return 0
+    if args.cmd == "describe-full":
+        pl = json.loads(Path(args.plan).read_text())
+        print(describe_full_plan(pl))
+        return 0
+    if args.cmd == "filter-step":
+        pl = json.loads(Path(args.plan).read_text())
+        cmd_str = shlex.join(args.command) if len(args.command) > 1 else args.command[0]
+        action, rewritten, reason = decide_command(
+            cmd_str,
+            pl,
+            family=args.family,
+            workspace_nextest_ran=args.workspace_nextest_ran,
+            workspace_build_planned=args.workspace_build_planned,
+        )
+        if args.reason_out:
+            Path(args.reason_out).write_text(reason)
+        if action == "run" and rewritten:
+            print(rewritten)
+        return 0
+    if args.cmd == "filter-light":
+        pl = json.loads(Path(args.plan).read_text())
+        skipped = []
+        for raw in sys.stdin:
+            line = raw.strip()
+            if not line:
+                continue
+            action, rewritten, reason = decide_command(line, pl, family="light")
+            if action == "run" and rewritten:
+                print(rewritten)
+            else:
+                skipped.append((line, reason))
+        if skipped:
+            print(f"== skipped {len(skipped)} heavy light self-tests (untouched paths):", file=sys.stderr)
+            for cmd, reason in skipped:
+                print(f"   - {cmd} ({reason})", file=sys.stderr)
+        return 0
+    if args.cmd == "run-lanes":
+        return run_scoped_lanes(args.plan, workspace_nextest_ran=args.workspace_nextest_ran, count_out=args.count_out)
+    if args.cmd == "stream":
+        if args.parent <= 1:
+            parser.error("stream needs --parent > 1 (the gate shell's pid)")
+        commands = [line.strip() for line in sys.stdin if line.strip()]
+        group = LightGroup(args.parent, args.stop_file, args.rc, args.log)
+        group.lead()
+        try:
+            return stream(commands, args.log, args.rc, group, jobs=args.jobs)
+        except BaseException as err:  # a failure between steps still ends what the steps started
+            group.stop(f"the stream failed: {type(err).__name__}: {err}")
+            raise
+    parser.print_help()
+    return 2
 
 
 if __name__ == "__main__":
