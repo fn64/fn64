@@ -2357,6 +2357,11 @@ struct State {
     prewarm_scan_queue: VecDeque<EffectiveRomSource>,
     /// O(1) deduplication set mirroring `prewarm_scan_queue`.
     prewarm_scan_queued: HashSet<EffectiveRomSource>,
+    /// Targets currently being hashed off-lock by a pre-warm scan worker.
+    /// Kept owned until scan completion under the state lock so overlapping
+    /// `prewarm_batch` calls cannot schedule a duplicate scan whose completion
+    /// outlives a single `cancelled_prewarms` marker.
+    prewarm_scan_in_flight: HashSet<EffectiveRomSource>,
     /// Active background pre-warm scan worker threads (<= MAX_PREWARM_SCAN_WORKERS).
     prewarm_scan_workers: usize,
     /// The player's switch, as last read.
@@ -2477,6 +2482,8 @@ struct Shared {
     prewarm_scan_peak: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     prewarm_scan_total: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    prewarm_scan_hook: Mutex<Option<Arc<dyn Fn(&EffectiveRomSource) + Send + Sync>>>,
 }
 
 impl Shared {
@@ -2747,6 +2754,11 @@ impl Shared {
                         }
                         continue;
                     }
+                    // Interleaving closed: keep `target` in `prewarm_scan_in_flight`
+                    // from pop until scan completion under `state` so an overlapping
+                    // `prewarm_batch` + `cancel_prewarm_and_shelve` cannot run a
+                    // second concurrent scan that survives the single cancel marker.
+                    state.prewarm_scan_in_flight.insert(target.clone());
                     break Some(target);
                 };
                 if popped.is_none() {
@@ -2762,6 +2774,15 @@ impl Shared {
             #[cfg(test)]
             self.prewarm_scan_total
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            #[cfg(test)]
+            if let Some(hook) = self
+                .prewarm_scan_hook
+                .lock()
+                .expect("prewarm_scan_hook poisoned")
+                .clone()
+            {
+                hook(&target);
+            }
             let (standing, crashed_early, meta) =
                 match RomImage::read_target(&target, &self.outer_paths) {
                     Ok(img) => {
@@ -2779,6 +2800,7 @@ impl Shared {
                     ),
                 };
             let mut state = self.state();
+            state.prewarm_scan_in_flight.remove(&target);
             state
                 .phases
                 .entry(target.clone())
@@ -3932,6 +3954,8 @@ impl AotManager {
             prewarm_scan_peak: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             prewarm_scan_total: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            prewarm_scan_hook: Mutex::new(None),
         };
         let manager = Self {
             shared: Arc::new(shared),
@@ -4444,6 +4468,9 @@ impl AotManager {
                             order,
                         });
                     }
+                    continue;
+                }
+                if state.prewarm_scan_in_flight.contains(&target) {
                     continue;
                 }
                 if state.prewarm_scan_queued.insert(target.clone()) {
@@ -8903,6 +8930,87 @@ target_sha256 = "{derived_sha}"
                 rom.display()
             );
         }
+    }
+
+    /// Forces the exact interleaving where an overlapping `prewarm` /
+    /// `prewarm_batch` and a folder removal (`cancel_prewarm_and_shelve`) both
+    /// arrive while a pre-warm scan worker is actively hashing `rom` off-lock.
+    #[test]
+    fn overlapping_prewarm_during_in_flight_scan_deduplicates_and_honors_cancel() {
+        use std::sync::Barrier;
+
+        let bench = Bench::new(&format!(
+            "echo $$ >> $B/started\ngame native\n{BUILT}"
+        ));
+        let rom = bench.rom("in_flight_dedup.z64", 77);
+
+        bench.profile().set_automatic(true).unwrap();
+        let manager = bench.automatic(REVISION);
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let hook_entered = Arc::clone(&entered);
+        let hook_release = Arc::clone(&release);
+        let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook_calls_clone = Arc::clone(&hook_calls);
+        *manager
+            .shared
+            .prewarm_scan_hook
+            .lock()
+            .expect("hook lock") = Some(Arc::new(move |_| {
+            if hook_calls_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                hook_entered.wait();
+                hook_release.wait();
+            }
+        }));
+
+        // Start first scan and pause it deterministically while hashing off-lock.
+        manager.prewarm(rom.clone());
+        entered.wait();
+
+        // Overlapping prewarm calls for the in-flight target must deduplicate.
+        manager.prewarm(rom.clone());
+        manager.prewarm_batch([rom.clone(), rom.clone()]);
+        {
+            let state = manager.shared.state();
+            let key = EffectiveRomSource::BaseRom(rom.clone());
+            assert!(state.prewarm_scan_in_flight.contains(&key));
+            assert!(
+                state.prewarm_scan_queue.is_empty(),
+                "overlapping prewarm must not requeue an in-flight scan target"
+            );
+            assert!(!state.prewarm_scan_queued.contains(&key));
+        }
+
+        // Remove the folder while the single scan is still paused at the barrier.
+        manager.cancel_prewarm_and_shelve([rom.clone()], Vec::new());
+
+        // Release the worker and wait for all scan activity to settle.
+        release.wait();
+        until("in-flight prewarm scan settled", || {
+            let state = manager.shared.state();
+            state.prewarm_scan_workers == 0 && state.prewarm_scan_in_flight.is_empty()
+        });
+        std::thread::sleep(2 * PLAY_POLL);
+
+        assert_eq!(
+            manager
+                .shared
+                .prewarm_scan_total
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "overlapping prewarm must never run a second scan"
+        );
+        assert_eq!(
+            hook_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            bench.count("started"),
+            0,
+            "cancelled in-flight scan must not enqueue or start a build"
+        );
+        assert_eq!(manager.phase(&rom), Some(Phase::InstantReady));
     }
 
     /// Interleaving: a trial is cancelled or shut down right before process
