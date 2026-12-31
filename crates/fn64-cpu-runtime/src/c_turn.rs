@@ -23,6 +23,8 @@ pub struct Hot {
     len: u32,
     lo: u32,
     hi: u32,
+    pre_store_lo: u32,
+    pre_store_hi: u32,
     cond: u32,
     stores: u32,
     pc: u32,
@@ -211,6 +213,8 @@ impl Shard<'_> {
                     len,
                     lo: range.start,
                     hi: if chain { range.end } else { 0 },
+                    pre_store_lo: e.pre_store_lo.get(),
+                    pre_store_hi: e.pre_store_hi.get(),
                     cond: u32::from(ctx.fpu_cond)
                         | (u32::from(ctx.cop0_cond) << 1)
                         | (u32::from(ctx.cop0_status & (1 << 29) != 0) << 2),

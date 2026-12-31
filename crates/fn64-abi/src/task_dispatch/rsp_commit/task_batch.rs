@@ -1179,10 +1179,14 @@ impl JoinedRawDpcTaskBatch {
         self.census_command_words.as_deref().unwrap_or(&[])
     }
 
-    /// Flush all pending RDP writes whose target range overlaps the upcoming
-    /// CPU store `[physical, physical + len)` into `real` BEFORE the CPU store
-    /// lands, preserving `DpcPublish` and `DpcRetire` deadlines and returning
-    /// any remaining unflushed write ranges.
+    /// Flush the wire-order prefix of pending RDP writes up to and including
+    /// the last write overlapping the upcoming CPU store `[physical, physical + len)`
+    /// into `real` BEFORE the CPU store lands, preserving `DpcPublish` and
+    /// `DpcRetire` deadlines and returning any remaining unflushed write ranges.
+    ///
+    /// Flushing the entire prefix (rather than only directly overlapping
+    /// entries) guarantees an earlier write that overlaps a flushed later write
+    /// cannot remain queued and overwrite the newer pixels at `DpcRetire`.
     #[cfg(feature = "recomp-rs")]
     pub(crate) fn flush_overlapping_for_cpu_store(
         &mut self,
@@ -1195,26 +1199,33 @@ impl JoinedRawDpcTaskBatch {
             physical < range.end() && range.start().get() < write_end
         };
         let mut to_flush = Vec::new();
-        for group in &mut self.remaining_early_groups {
-            let mut keep = Vec::with_capacity(group.writes.len());
-            for write in core::mem::take(&mut group.writes) {
-                if overlaps(write.range) {
-                    to_flush.push(write);
-                } else {
-                    keep.push(write);
-                }
+        if let Some(last_final_idx) = self.final_writes.iter().rposition(|w| overlaps(w.range)) {
+            for group in &mut self.remaining_early_groups {
+                to_flush.append(&mut group.writes);
             }
-            group.writes = keep;
-        }
-        let mut keep_final = Vec::with_capacity(self.final_writes.len());
-        for write in core::mem::take(&mut self.final_writes) {
-            if overlaps(write.range) {
-                to_flush.push(write);
-            } else {
-                keep_final.push(write);
+            to_flush.extend(self.final_writes.drain(..=last_final_idx));
+        } else if let Some((last_group_idx, last_write_idx)) = self
+            .remaining_early_groups
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(group_idx, group)| {
+                group
+                    .writes
+                    .iter()
+                    .rposition(|w| overlaps(w.range))
+                    .map(|write_idx| (group_idx, write_idx))
+            })
+        {
+            for group in self.remaining_early_groups.iter_mut().take(last_group_idx) {
+                to_flush.append(&mut group.writes);
             }
+            to_flush.extend(
+                self.remaining_early_groups[last_group_idx]
+                    .writes
+                    .drain(..=last_write_idx),
+            );
         }
-        self.final_writes = keep_final;
         if !to_flush.is_empty() {
             let observation_started = self
                 .render_observation

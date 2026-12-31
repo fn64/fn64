@@ -52,7 +52,6 @@ const WATCH_UNINIT: u64 = 0;
 const WATCH_DISABLED: u64 = 1;
 const WATCH_ACTIVE_BIT: u64 = 1 << 32;
 const WATCH_RANGES_BIT: u64 = 1 << 33;
-const WATCH_PRE_STORE_BIT: u64 = 1 << 34;
 
 static WATCH_FAST: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(WATCH_UNINIT);
@@ -138,33 +137,28 @@ pub(super) fn count_watching_thread(watching: bool) {
     }
 }
 
-/// Threads with a pre-store coherence hook installed. Shares `WATCH_FAST`
-/// so C-turn fast stores automatically yield to Rust while armed.
-static PRE_STORE_WATCHING_THREADS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
-
-/// Count the calling thread in or out of pre-store coherence watching.
-pub(super) fn count_pre_store_watching_thread(watching: bool) {
-    watch_guest_store(&[], 0, 0, 0, "arm");
-    // Closes `thread A counts down to zero -> thread B counts in and sets the
-    // bit -> A clears it`: count and bit update under one lock.
-    let mut threads = PRE_STORE_WATCHING_THREADS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if watching {
-        *threads += 1;
-        WATCH_FAST.fetch_or(WATCH_PRE_STORE_BIT, std::sync::atomic::Ordering::Relaxed);
-    } else {
-        *threads -= 1;
-        if *threads == 0 {
-            WATCH_FAST.fetch_and(!WATCH_PRE_STORE_BIT, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
+/// Update the current thread's inline pre-store coherence bounding box
+/// `[lo, hi)`. Disarmed state is `(u32::MAX, 0)`. Uses `try_with` so
+/// teardown during TLS destruction never panics.
+pub(super) fn set_pre_store_bounds(lo: u32, hi: u32) {
+    let _ = EXECUTION.try_with(|execution| {
+        execution.pre_store_lo.set(lo);
+        execution.pre_store_hi.set(hi);
+    });
 }
 
 /// Run any armed pre-store coherence hook BEFORE writing guest bytes to `storage`.
+///
+/// Checks the thread-local `[pre_store_lo, pre_store_hi)` bounding box inline
+/// on `EXECUTION` (already hot on every store) so disarmed and non-overlapping
+/// stores never touch `WATCH_FAST` or enter the slow path.
 #[inline(always)]
 pub(super) fn pre_store_guest_write(storage: &mut [u8], physical: u32, len: u32) {
-    if (WATCH_FAST.load(std::sync::atomic::Ordering::Relaxed) & WATCH_PRE_STORE_BIT) != 0 {
+    let hit = EXECUTION.with(|execution| {
+        physical < execution.pre_store_hi.get()
+            && physical.saturating_add(len) > execution.pre_store_lo.get()
+    });
+    if hit {
         super::write_watch::pre_cpu_store(storage, physical, len);
     }
 }
@@ -626,6 +620,10 @@ pub(crate) struct ExecutionState {
     native_image_written: std::cell::Cell<bool>,
     pub(crate) clock: crate::cpi::ClockState,
     read_observer: std::cell::Cell<Option<ReadObserver>>,
+    /// Half-open physical bounding box `[pre_store_lo, pre_store_hi)` for
+    /// pre-store coherence flushing (`u32::MAX, 0` when disarmed).
+    pub(crate) pre_store_lo: std::cell::Cell<u32>,
+    pub(crate) pre_store_hi: std::cell::Cell<u32>,
     guest_writes: GuestWriteState,
 }
 
@@ -749,6 +747,8 @@ thread_local! {
             native_image_written: std::cell::Cell::new(false),
             clock: crate::cpi::ClockState::new(),
             read_observer: std::cell::Cell::new(None),
+            pre_store_lo: std::cell::Cell::new(u32::MAX),
+            pre_store_hi: std::cell::Cell::new(0),
             guest_writes: GuestWriteState::new(),
         }
     };
@@ -2601,6 +2601,9 @@ impl<'a> Rdram<'a> {
         if self.repeat_word(vaddr, bus_word) {
             return;
         }
+        if let Some(offset) = Self::physical_rdram_offset(word_addr) {
+            pre_store_guest_write(self.mem, offset, 4);
+        }
         let initial = self.load_w(word_addr) as u32;
         let masked = initial & !(0xFFFF_FFFFu32 >> (misalign * 8));
         let shifted = (val as u32) >> (misalign * 8);
@@ -2631,6 +2634,9 @@ impl<'a> Rdram<'a> {
         let shifted = val << (24 - misalign * 8);
         if self.repeat_word(word_addr, shifted) {
             return;
+        }
+        if let Some(offset) = Self::physical_rdram_offset(word_addr) {
+            pre_store_guest_write(self.mem, offset, 4);
         }
         let initial = self.load_w(word_addr) as u32;
         let masked = initial & !(0xFFFF_FFFFu32 << (24 - misalign * 8));
@@ -2791,6 +2797,9 @@ impl<'a> Rdram<'a> {
         if repeated {
             return;
         }
+        if let Some(offset) = Self::physical_rdram_offset(dword_addr) {
+            pre_store_guest_write(self.mem, offset, 8);
+        }
         let initial = self.load_d(dword_addr);
         let masked = initial & !(0xFFFF_FFFF_FFFF_FFFFu64 >> (misalign * 8));
         let shifted = val >> (misalign * 8);
@@ -2822,6 +2831,9 @@ impl<'a> Rdram<'a> {
         };
         if repeated {
             return;
+        }
+        if let Some(offset) = Self::physical_rdram_offset(dword_addr) {
+            pre_store_guest_write(self.mem, offset, 8);
         }
         let initial = self.load_d(dword_addr);
         let masked = initial & !(0xFFFF_FFFF_FFFF_FFFFu64 << (56 - misalign * 8));

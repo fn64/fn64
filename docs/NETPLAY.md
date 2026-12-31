@@ -211,11 +211,13 @@ scheduled OS timers, and the executor's representable thread, interrupt, and
 message-queue state. It binds MI, SI/PIF, PI, VI, AI, SP, and DP registers,
 RSP memory and exposed interpreter registers, queued device events and
 deadlines, PI/SI manager completion latches, cartridge save bytes, pending
-EEPROM writes, and the FlashRAM command sequencer. When a raw-DPC batch has
-been handed to the renderer worker, the digest binds the batch's command range
-and retirement deadline. The worker's RDRAM writes are published only when the
-batch joins, at an instant fixed by guest time, so its progress cannot change a
-digest; its pixels are compared at the first poll after it retires.
+EEPROM writes, and the FlashRAM command sequencer. When a raw-DPC batch has been handed to the renderer worker, the digest binds
+the batch's command range and retirement deadline. The worker's RDRAM writes are
+published only at deterministic guest-time instants -- when the batch joins at
+`DpcPublish`/`DpcRetire`, or when an overlapping guest CPU store triggers early
+wire-order prefix publication before the store commits -- so host worker
+progress cannot change a digest; any remaining writes are compared at the first
+poll after it retires.
 Controller identities, rumble, Controller Pak memory, Transfer Pak state, VRU
 state, and the last committed bundle and read ordinals also enter the digest.
 The poll gate contributes its session, fixed port set, poll counts, and next

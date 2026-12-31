@@ -2019,6 +2019,116 @@ fn c_turn_raw_exits_match_rust_shards() {
     raw_exits(true);
 }
 
+#[test]
+fn c_turn_pre_store_watch_flushes_overlapping_store_before_commit() {
+    let words = [
+        LW_T0,       // lw t0, 0(sp)
+        ADDU_T1,     // addu t1, t0, t0
+        0xafa9_0004, // sw t1, 4(sp)
+        JR_RA,
+        NOP,
+    ];
+    let p = Program::new("pre_store_c", 0x8000_1000, &words, 0..words.len());
+    let mut c_source = String::new();
+    let shards = p.fixed_shards(128, Some(&mut c_source));
+    let mut driver = String::from("use fn64_cpu_runtime::*;\n");
+    for (_, wrapper) in &shards {
+        driver.push_str(wrapper);
+    }
+    writeln!(driver, "const WORDS: &[u32] = &{words:?};").unwrap();
+    driver.push_str(
+        r#"
+fn main() {
+    const BANK: BankId = BankId::new(1);
+    const DATA_VA: u32 = 0x8000_6000;
+    let direct = |va: u32| va as i32 as u64;
+    let mut bytes = vec![0u8; 0x8000];
+    let mut mem = Rdram::new(&mut bytes);
+    let mut ctx = RecompContext::new();
+    ctx.set_r(29, direct(DATA_VA));
+    ctx.set_r(31, direct(0x8000_2000));
+    mem.store_w(direct(DATA_VA), 0x1234_5678);
+    for (i, w) in WORDS.iter().enumerate() {
+        mem.store_w(direct(0x8000_1000 + i as u32 * 4), *w);
+    }
+    let budget = InstructionBudget::new(64).unwrap();
+    let entry = ExecutionKey::new(BANK, GuestPc::new(0x8000_1000));
+
+    // Warm d-cache on 0x6000..0x6010 so access_kseg0 takes the C fast-store path.
+    let run = pre_store_c_0(entry, budget, &mut ctx, &mut mem);
+    assert_eq!(run.instructions, 5);
+    assert_eq!(mem.load_w(direct(0x8000_6004)) as u32, 0x2468_ACF0);
+
+    // 1. Disjoint armed pre-store watch must NOT fire on C fast store to 0x6004.
+    fn panic_hook(_s: &mut [u8], _p: u32, _l: u32) {
+        panic!("disjoint pre-store hook must not fire");
+    }
+    set_pre_store_watch(&[(0x0010_0000, 0x0014_B000)], Some(panic_hook));
+    mem.store_w(direct(DATA_VA), 0x0000_0010);
+    let run = pre_store_c_0(entry, budget, &mut ctx, &mut mem);
+    assert_eq!(run.instructions, 5);
+    assert_eq!(mem.load_w(direct(0x8000_6004)) as u32, 0x0000_0020);
+
+    // 2. Overlapping armed pre-store watch must exit COLD from C, flush RDP
+    // bytes BEFORE the SW commits, and land the CPU store on top.
+    static HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    fn flush_hook(storage: &mut [u8], physical: u32, len: u32) {
+        HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(physical, 0x6004);
+        assert_eq!(len, 4);
+        for off in (0x6000..0x6010).step_by(4) {
+            storage[off..off + 4].copy_from_slice(&0xDEAD_BEEFu32.to_ne_bytes());
+        }
+        set_pre_store_watch(&[], None);
+    }
+    mem.store_w(direct(DATA_VA), 0x0000_0100);
+    set_pre_store_watch(&[(0x6000, 0x6010)], Some(flush_hook));
+    let run = pre_store_c_0(entry, budget, &mut ctx, &mut mem);
+    assert_eq!(run.instructions, 5);
+    assert_eq!(HITS.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(mem.load_w(direct(0x8000_6004)) as u32, 0x0000_0200);
+    assert_eq!(mem.load_w(direct(0x8000_6008)) as u32, 0xDEAD_BEEF);
+    set_pre_store_watch(&[], None);
+}
+"#,
+    );
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let stem = "fn64_c_pre_store_watch";
+    let c_path = dir.join(format!("{stem}.c"));
+    let obj_path = dir.join(format!("{stem}.o"));
+    let rs_path = dir.join(format!("{stem}.rs"));
+    let bin_path = dir.join(stem);
+    std::fs::write(&c_path, c_source).unwrap();
+    std::fs::write(&rs_path, driver).unwrap();
+    assert!(Command::new("clang")
+        .current_dir(&dir)
+        .args(fn64_cpu_runtime_codegen::turns::c::C_FLAGS)
+        .args([c_path.to_str().unwrap(), "-o", obj_path.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    let mut rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+    current_dev_interpreter_link_spec().apply_to_rustc(&mut rustc);
+    assert!(rustc
+        .current_dir(&dir)
+        .args([
+            "--edition=2021",
+            "-Copt-level=2",
+            "-Ccodegen-units=1",
+            "-Clto=off",
+            "-Cembed-bitcode=no",
+            "-Awarnings",
+            &format!("-Clink-arg={}", obj_path.to_str().unwrap()),
+            rs_path.to_str().unwrap(),
+            "-o",
+            bin_path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(&bin_path).status().unwrap().success());
+}
+
 fn raw_exits(resident: bool) {
     let words = [
         0x4008_0800, // mfc0 t0, Random

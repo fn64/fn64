@@ -8,7 +8,7 @@ typedef struct {
     uint64_t *epoch, *pages;
     uint32_t (*publish)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
     fn64_effect exit;
-    uint32_t len, lo, hi, cond, stores, pc, budget, completed, turns, stalls, prefix;
+    uint32_t len, lo, hi, pre_store_lo, pre_store_hi, cond, stores, pc, budget, completed, turns, stalls, prefix;
 } fn64_hot;
 
 typedef fn64_effect (*fn64_op)(uint32_t, uint64_t *, uint32_t, uint32_t);
@@ -62,6 +62,10 @@ static inline __attribute__((always_inline)) int access_kseg0(fn64_hot *h, uint3
     case 39: x = live_word(h->ram, p); break;
     case 40: case 41: case 43: case 63:
         if (!h->stores) return COLD;
+        {
+            uint32_t width = op == 63 ? 8 : (op & 3) + 1;
+            if (p < h->pre_store_hi && p + width > h->pre_store_lo) return COLD;
+        }
         value = (uint32_t)reg(h->regs, rt);
         if (op == 63) {
             if ((p & 7) || p + 8 > h->len) return COLD;

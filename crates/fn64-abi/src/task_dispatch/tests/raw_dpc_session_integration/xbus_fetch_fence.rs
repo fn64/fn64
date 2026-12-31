@@ -993,3 +993,81 @@ fn cpu_rdram_store_into_parked_xbus_target_flushes_before_store_and_survives_ret
         teardown();
     });
 }
+
+#[cfg(feature = "recomp-rs")]
+#[test]
+fn cpu_rdram_store_into_later_overlapping_member_flushes_wire_order_prefix_and_preserves_newer_pixels()
+{
+    if !xbus_batch_requested() {
+        return;
+    }
+    const MEMBER1_FILL_COLOR: u32 = 0x627a_1f35;
+    on_fresh_emulation_thread(|| {
+        crate::load_rom(Vec::new());
+        let mut rdram = rdram_with_texture_source();
+        let _poison = poison_fill_target(&mut rdram);
+        let gate = register_gated_threaded_backend(rdram.len());
+        with_host(|host| {
+            host.runtime_rdram = rdram.as_mut_ptr();
+            host.runtime_rdram_len = rdram.len();
+        });
+        // Member 0 fills x=4..=11, y=2..=4 in OVERLAP_FILL_COLOR.
+        // Member 1 fills x=8..=15, y=2..=4 in MEMBER1_FILL_COLOR, then FullSync.
+        let mut member1 = one_load_block_words();
+        member1.extend(fill_cycle_other_mode());
+        member1.extend(set_color_image_rgba16());
+        member1.extend(set_fill_color(MEMBER1_FILL_COLOR));
+        member1.extend(fill_rectangle(8, RECT_Y.0, 15, RECT_Y.1));
+        member1.extend([0x2900_0000, 0]); // Sync_Full
+        stage_members(&[overlap_member0_words(), member1]);
+
+        let parked = dispatch_and_park_gated_task(&mut rdram, &gate, SP_RSP_CYCLES);
+        gate.release.send(()).unwrap();
+        wait_for_batch_body(&gate);
+
+        // CPU stores a halfword at (15, 2), which overlaps ONLY member 1.
+        // Wire-order prefix flush must commit member 0 BEFORE member 1 so
+        // member 0 is not left queued to overwrite member 1 on x=8..=11 at DpcRetire.
+        let cpu_pixel: u16 = 0x7A09;
+        let cpu_offset = FILL_TARGET_ADDR + pixel_offset(15, 2) as u32;
+        {
+            let mut cpu_mem = fn64_cpu_runtime::Rdram::new(&mut rdram);
+            cpu_mem.store_h(0xFFFF_FFFF_A000_0000 | u64::from(cpu_offset), cpu_pixel as u32);
+        }
+
+        assert!(crate::task_dispatch::async_lle_render_pending());
+        assert!(!dp_pending());
+
+        crate::advance_virtual_time(parked.deadline);
+        assert!(!crate::task_dispatch::async_lle_render_pending());
+        assert!(dp_pending());
+
+        let after_retire = read_fill_target_logical(&rdram);
+        assert_eq!(
+            halfword_at(&after_retire, 15, 2),
+            cpu_pixel,
+            "CPU pixel at (15, 2) must survive retirement"
+        );
+        for y in RECT_Y.0..=RECT_Y.1 {
+            for x in 4..8 {
+                assert_eq!(
+                    halfword_at(&after_retire, x, y),
+                    expected_fill_halfword(OVERLAP_FILL_COLOR, x),
+                    "member 0 pixel at ({x}, {y}) must be preserved"
+                );
+            }
+            for x in 8..16 {
+                if x == 15 && y == 2 {
+                    continue;
+                }
+                assert_eq!(
+                    halfword_at(&after_retire, x, y),
+                    expected_fill_halfword(MEMBER1_FILL_COLOR, x),
+                    "member 1 must win over member 0 at ({x}, {y}) after retirement"
+                );
+            }
+        }
+        drop(gate);
+        teardown();
+    });
+}

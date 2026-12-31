@@ -70,12 +70,22 @@ thread_local! {
 /// pending writes into RDRAM without aliasing UB or clobbering the CPU store.
 /// Uses `try_with` so Drop/teardown during TLS destruction never panics.
 pub fn set_pre_store_watch(ranges: &[(u32, u32)], hook: Option<fn(&mut [u8], u32, u32)>) {
-    let active = hook.is_some() && !ranges.is_empty();
-    let effective_hook = active.then_some(hook).flatten();
-    let replaced = match PRE_STORE_HOOK.try_with(|slot| slot.replace(None)) {
-        Ok(prev) => prev,
-        Err(_) => return,
+    let (lo, hi) = if hook.is_some() {
+        ranges
+            .iter()
+            .copied()
+            .filter(|&(start, end)| start < end)
+            .fold((u32::MAX, 0u32), |(lo, hi), (start, end)| {
+                (lo.min(start), hi.max(end))
+            })
+    } else {
+        (u32::MAX, 0)
     };
+    let active = hook.is_some() && lo < hi;
+    let effective_hook = active.then_some(hook).flatten();
+    if PRE_STORE_HOOK.try_with(|slot| slot.set(None)).is_err() {
+        return;
+    }
     let _ = PRE_STORE_RANGES.try_with(|watched| {
         if active {
             *watched.borrow_mut() = ranges.to_vec();
@@ -83,9 +93,7 @@ pub fn set_pre_store_watch(ranges: &[(u32, u32)], hook: Option<fn(&mut [u8], u32
             watched.borrow_mut().clear();
         }
     });
-    if replaced.is_some() != effective_hook.is_some() {
-        super::host::count_pre_store_watching_thread(effective_hook.is_some());
-    }
+    super::host::set_pre_store_bounds(lo, hi);
     let _ = PRE_STORE_HOOK.try_with(|slot| slot.set(effective_hook));
 }
 
@@ -452,6 +460,69 @@ mod tests {
         assert_eq!(mem.load_w(RDRAM_VBASE | 0x104) as u32, 0xCAFE_BABE);
         assert_eq!(mem.load_w(RDRAM_VBASE | 0x108) as u32, 0xDEAD_BEEF);
         assert_eq!(mem.load_w(RDRAM_VBASE | 0x10C) as u32, 0x0000_00FF);
+        set_pre_store_watch(&[], None);
+    }
+
+    #[test]
+    fn pre_store_watch_preserves_c_store_fast_path_and_flushes_before_merge_loads() {
+        fn flush_rdp(storage: &mut [u8], _physical: u32, _len: u32) {
+            for offset in (0x100..0x120).step_by(4) {
+                storage[offset..offset + 4].copy_from_slice(&0x1122_3344u32.to_ne_bytes());
+            }
+            set_pre_store_watch(&[], None);
+        }
+        // Keep WATCH_FAST resolved and untouched while pre-store watch is armed.
+        crate::runtime::host::watch_guest_store(&[], 0, 0, 0, "init");
+        let c_store_before = crate::runtime::host::c_store_allowed();
+        set_pre_store_watch(&[(0x100, 0x120)], Some(flush_rdp));
+        assert_eq!(
+            crate::runtime::host::c_store_allowed(),
+            c_store_before,
+            "pre-store watch must not disable C-turn fast stores"
+        );
+        assert!(
+            !crate::runtime::host::write_watch_armed(),
+            "pre-store watch must not arm WATCH_RANGES_BIT"
+        );
+
+        // SWL at +2 writes low two bytes (offsets +2,+3) and must preserve
+        // freshly flushed RDP bytes at +0,+1 rather than stale zeroes.
+        let mut bytes = vec![0u8; 0x200];
+        {
+            let mut mem = Rdram::new(&mut bytes);
+            mem.store_wl(RDRAM_VBASE | 0x102, 0xAABB_CCDD);
+            assert_eq!(mem.load_w(RDRAM_VBASE | 0x100) as u32, 0x1122_AABB);
+        }
+
+        // SWR at +1 writes high two bytes (offsets +0,+1) and must preserve
+        // freshly flushed RDP bytes at +2,+3.
+        bytes.fill(0);
+        set_pre_store_watch(&[(0x100, 0x120)], Some(flush_rdp));
+        {
+            let mut mem = Rdram::new(&mut bytes);
+            mem.store_wr(RDRAM_VBASE | 0x101, 0xAABB_CCDD);
+            assert_eq!(mem.load_w(RDRAM_VBASE | 0x100) as u32, 0xCCDD_3344);
+        }
+
+        // SDL at +4 writes the low word (+4..+8) and must preserve freshly
+        // flushed RDP bytes in the high word (+0..+4).
+        bytes.fill(0);
+        set_pre_store_watch(&[(0x100, 0x120)], Some(flush_rdp));
+        {
+            let mut mem = Rdram::new(&mut bytes);
+            mem.store_dl(RDRAM_VBASE | 0x10C, 0xDEAD_BEEF_0000_0000);
+            assert_eq!(mem.load_d(RDRAM_VBASE | 0x108), 0x1122_3344_DEAD_BEEF);
+        }
+
+        // SDR at +3 writes the high word (+0..+4) and must preserve freshly
+        // flushed RDP bytes in the low word (+4..+8).
+        bytes.fill(0);
+        set_pre_store_watch(&[(0x100, 0x120)], Some(flush_rdp));
+        {
+            let mut mem = Rdram::new(&mut bytes);
+            mem.store_dr(RDRAM_VBASE | 0x113, 0x0000_0000_CAFE_BABE);
+            assert_eq!(mem.load_d(RDRAM_VBASE | 0x110), 0xCAFE_BABE_1122_3344);
+        }
         set_pre_store_watch(&[], None);
     }
 }
