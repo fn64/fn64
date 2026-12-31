@@ -5,7 +5,7 @@ Cross-platform / Windows-first counterpart to scripts/install-desktop-app.sh
 with zero bash dependency.
 
 Usage:
-  python scripts/install-desktop-app.py [--app PATH] [--data-dir PATH] [--allow-dirty]
+  python scripts/install-desktop-app.py [--app PATH] [--data-dir PATH]
   python scripts/install-desktop-app.py [PATH]
 
 Defaults:
@@ -114,11 +114,6 @@ def parse_args(
         "--data-dir",
         help="Override the fn64 data directory (defaults to FN64_DATA_DIR or OS data dir).",
     )
-    parser.add_argument(
-        "--allow-dirty",
-        action="store_true",
-        help="Allow building from a dirty working tree (disables clean cache revision stamping).",
-    )
     ns = parser.parse_args(argv)
     if ns.positional_app and ns.flag_app:
         parser.error("specify either positional APP or --app, not both")
@@ -211,7 +206,7 @@ def install_binary(
             raise
         # Windows blocks overwriting a running .exe in place, but NTFS allows
         # renaming the running image aside before moving the new binary in.
-        aside = dst.with_name(f"{dst.name}.old")
+        aside = dst.with_name(f"{dst.name}.old.{os.getpid()}")
         if aside.exists():
             try:
                 aside.unlink()
@@ -237,17 +232,23 @@ def copy_support_files(root: Path, engine_dir: Path) -> None:
 
     for rel in SUPPORT_SCRIPTS:
         src = root / rel
-        if src.is_file():
-            shutil.copy2(src, scripts_dst / src.name)
+        if not src.is_file():
+            raise RuntimeError(f"missing required support file: {src}")
+        shutil.copy2(src, scripts_dst / src.name)
 
     src_licenses = root / FONT_LICENSES_DIR
-    if src_licenses.is_dir():
-        for entry in sorted(src_licenses.glob("OFL-*.txt")):
-            if entry.is_file():
-                shutil.copy2(entry, licenses_dst / entry.name)
+    if not src_licenses.is_dir():
+        raise RuntimeError(f"missing required font licenses directory: {src_licenses}")
+    license_files = [
+        entry for entry in sorted(src_licenses.glob("OFL-*.txt")) if entry.is_file()
+    ]
+    if not license_files:
+        raise RuntimeError(f"no OFL-*.txt license files found in {src_licenses}")
+    for entry in license_files:
+        shutil.copy2(entry, licenses_dst / entry.name)
 
 
-def check_git_revision(root: Path, *, allow_dirty: bool) -> tuple[str, bool]:
+def check_git_revision(root: Path) -> str:
     status = subprocess.run(
         ["git", "status", "--porcelain"],
         cwd=root,
@@ -255,8 +256,7 @@ def check_git_revision(root: Path, *, allow_dirty: bool) -> tuple[str, bool]:
         text=True,
         check=True,
     )
-    dirty = bool(status.stdout.strip())
-    if dirty and not allow_dirty:
+    if status.stdout.strip():
         raise SystemExit(
             "install-desktop-app: commit first; native games are bound to a clean revision"
         )
@@ -267,12 +267,13 @@ def check_git_revision(root: Path, *, allow_dirty: bool) -> tuple[str, bool]:
         text=True,
         check=True,
     ).stdout.strip()
-    return rev, dirty
+    return rev
 
 
-def query_toolchain_bin(env: dict[str, str]) -> Path:
+def query_toolchain_bin(root: Path, env: dict[str, str]) -> Path:
     sysroot = subprocess.run(
         ["rustc", "--print", "sysroot"],
+        cwd=root,
         env=env,
         capture_output=True,
         text=True,
@@ -308,13 +309,12 @@ def desktop_app_build_env(
     *,
     root: Path,
     revision: str,
-    dirty: bool,
 ) -> tuple[dict[str, str], Path]:
     target_root = Path(base_env.get("CARGO_TARGET_DIR") or (root / "target"))
     desktop_target = target_root / "desktop-app"
     env = append_rustflags(base_env, ["-Ctarget-cpu=native"])
     env["FN64_BUILD_SHA"] = revision
-    env["FN64_AOT_CACHE_REVISION"] = "" if dirty else revision
+    env["FN64_AOT_CACHE_REVISION"] = revision
     env["CARGO_TARGET_DIR"] = str(desktop_target)
     return env, desktop_target
 
@@ -324,7 +324,6 @@ def install_desktop_app(
     app: Path,
     data_dir: Path,
     *,
-    allow_dirty: bool = False,
     base_env: dict[str, str] | None = None,
     platform: str | None = None,
 ) -> tuple[Path, Path]:
@@ -333,7 +332,7 @@ def install_desktop_app(
     env = dict(base_env if base_env is not None else os.environ)
     env.setdefault("FN64_BUILD_SLOT", "off")
 
-    revision, dirty = check_git_revision(root, allow_dirty=allow_dirty)
+    revision = check_git_revision(root)
 
     engine_root = data_dir / "aot-engine"
     engine_root.mkdir(parents=True, exist_ok=True)
@@ -356,13 +355,13 @@ def install_desktop_app(
         shell_env["CARGO_TARGET_DIR"] = str(engine / "target")
         run_gate_to_file(root, ["--shell"], engine / "shell.jsonl", shell_env)
 
-        toolchain_bin = query_toolchain_bin(env)
+        toolchain_bin = query_toolchain_bin(root, env)
         write_engine_manifest(engine, revision, toolchain_bin, platform=plat)
 
     copy_support_files(root, engine)
 
     app_env, desktop_target = desktop_app_build_env(
-        env, root=root, revision=revision, dirty=dirty
+        env, root=root, revision=revision
     )
     subprocess.run(
         [
@@ -391,7 +390,6 @@ def main(argv: list[str]) -> int:
             ROOT,
             args.app,
             args.data_dir,
-            allow_dirty=args.allow_dirty,
         )
     except SystemExit as err:
         if isinstance(err.code, str):

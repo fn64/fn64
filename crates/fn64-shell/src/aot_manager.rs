@@ -3,12 +3,14 @@
 //! A native game is this shell linked with one ROM's generated code
 //! ([`crate::native_program`]). The builder is `fn64-discover build-aot-probe
 //! --host shell`, run as a disposable subprocess from a prebuilt *engine*
-//! directory that `scripts/install-desktop-app.sh` publishes per revision, so
-//! compiling a game needs `rustc` and a linker but neither Cargo nor a checkout.
+//! directory that `scripts/install-desktop-app.sh` (Unix) or
+//! `scripts/install-desktop-app.py` (Windows x86_64 MSVC / cross-platform)
+//! publishes per revision, so compiling a game needs `rustc` and the host
+//! linker (MSVC Build Tools on Windows) but neither Cargo nor a checkout.
 //!
 //! ```text
-//! aot-engine/<revision>/{fn64-discover, shell.jsonl, engine.json, target/}
-//! aot-cache/<rom sha256>/fn64-<rom sha256>        the native game
+//! aot-engine/<revision>/{fn64-discover[.exe], shell.jsonl, engine.json, target/}
+//! aot-cache/<rom sha256>/fn64-<rom sha256>[.exe]  the native game
 //! aot-cache/<rom sha256>/fn64-<rom sha256>.json   its receipt, written last
 //! aot-cache/<rom sha256>/failed.json              why a build/trial identity was rejected
 //! aot-cache/<rom sha256>/crashed.json             whether the active build crashed twice early

@@ -166,19 +166,20 @@ class InstallDesktopAppTests(unittest.TestCase):
             default_ns.data_dir,
             Path(r"C:\Users\Dev\AppData\Roaming") / "fn64",
         )
-        self.assertFalse(default_ns.allow_dirty)
 
         flag_ns = installer.parse_args(
-            ["--app", r"D:\Games\fn64.exe", "--data-dir", r"D:\Data", "--allow-dirty"],
+            ["--app", r"D:\Games\fn64.exe", "--data-dir", r"D:\Data"],
             win_env,
             platform="win32",
         )
         self.assertEqual(flag_ns.app, Path(r"D:\Games\fn64.exe"))
         self.assertEqual(flag_ns.data_dir, Path(r"D:\Data"))
-        self.assertTrue(flag_ns.allow_dirty)
 
         pos_ns = installer.parse_args([r"D:\Bin\fn64.exe"], win_env, platform="win32")
         self.assertEqual(pos_ns.app, Path(r"D:\Bin\fn64.exe"))
+
+        with self.assertRaises(SystemExit):
+            installer.parse_args(["--allow-dirty"], win_env, platform="win32")
 
         with self.assertRaises(SystemExit):
             installer.parse_args(
@@ -239,6 +240,76 @@ class InstallDesktopAppTests(unittest.TestCase):
                 {"revision": "0123abcd", "toolchain_bin": str(toolchain_bin)},
             )
 
+    def test_query_toolchain_bin_passes_repo_root_as_cwd(self) -> None:
+        root = Path("/repo/root")
+        env = {"PATH": r"C:\Users\Dev\.cargo\bin"}
+        completed = mock.Mock(stdout=r"C:\Users\Dev\.rustup\toolchains\1.100.0" + "\n")
+        with mock.patch.object(
+            installer.subprocess, "run", return_value=completed
+        ) as run_mock:
+            result = installer.query_toolchain_bin(root, env)
+        self.assertEqual(
+            result, Path(r"C:\Users\Dev\.rustup\toolchains\1.100.0") / "bin"
+        )
+        run_mock.assert_called_once_with(
+            ["rustc", "--print", "sysroot"],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+    def test_check_git_revision_refuses_dirty_tree(self) -> None:
+        with mock.patch.object(
+            installer.subprocess,
+            "run",
+            return_value=mock.Mock(stdout=" M crates/fn64-shell/src/aot_manager.rs\n"),
+        ):
+            with self.assertRaises(SystemExit):
+                installer.check_git_revision(Path("/repo"))
+
+    def test_copy_support_files_fails_loudly_when_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            engine = Path(tmp) / "engine"
+            (root / "scripts").mkdir(parents=True)
+            with self.assertRaises(RuntimeError):
+                installer.copy_support_files(root, engine)
+
+            for rel in installer.SUPPORT_SCRIPTS:
+                (root / rel).write_text("# support\n", encoding="utf-8")
+            (root / installer.FONT_LICENSES_DIR).mkdir(parents=True)
+            with self.assertRaises(RuntimeError):
+                installer.copy_support_files(root, engine)
+
+    def test_install_binary_windows_permission_error_uses_pid_aside(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "new.exe"
+            dst = root / "fn64.exe"
+            src.write_bytes(b"new-binary")
+            dst.write_bytes(b"running-binary")
+            real_replace = os.replace
+            seen_targets: list[tuple[Path, Path]] = []
+
+            def flaky_replace(a, b):
+                pa, pb = Path(a), Path(b)
+                seen_targets.append((pa, pb))
+                if len(seen_targets) == 1:
+                    raise PermissionError("running exe locked")
+                return real_replace(a, b)
+
+            with mock.patch.object(installer.os, "replace", side_effect=flaky_replace):
+                installer.install_binary(src, dst, platform="win32")
+
+            self.assertEqual(dst.read_bytes(), b"new-binary")
+            expected_aside = dst.with_name(f"fn64.exe.old.{os.getpid()}")
+            self.assertEqual(seen_targets[1], (dst, expected_aside))
+            self.assertFalse(expected_aside.exists())
+
     def test_desktop_app_build_env_sets_native_flags_and_revision_stamps(self) -> None:
         root = Path("/repo")
         rev = "f" * 40
@@ -246,7 +317,6 @@ class InstallDesktopAppTests(unittest.TestCase):
             {"RUSTFLAGS": "-Cdebuginfo=0"},
             root=root,
             revision=rev,
-            dirty=False,
         )
         self.assertEqual(desktop_target, root / "target" / "desktop-app")
         self.assertEqual(env["CARGO_TARGET_DIR"], str(desktop_target))
@@ -254,15 +324,14 @@ class InstallDesktopAppTests(unittest.TestCase):
         self.assertEqual(env["FN64_AOT_CACHE_REVISION"], rev)
         self.assertEqual(env["RUSTFLAGS"], "-Cdebuginfo=0 -Ctarget-cpu=native")
 
-        dirty_env, _ = installer.desktop_app_build_env(
+        encoded_env, _ = installer.desktop_app_build_env(
             {"CARGO_ENCODED_RUSTFLAGS": "-Copt-level=2"},
             root=root,
             revision=rev,
-            dirty=True,
         )
-        self.assertEqual(dirty_env["FN64_AOT_CACHE_REVISION"], "")
+        self.assertEqual(encoded_env["FN64_AOT_CACHE_REVISION"], rev)
         self.assertEqual(
-            dirty_env["CARGO_ENCODED_RUSTFLAGS"],
+            encoded_env["CARGO_ENCODED_RUSTFLAGS"],
             "-Copt-level=2\x1f-Ctarget-cpu=native",
         )
 
@@ -318,14 +387,14 @@ class InstallDesktopAppTests(unittest.TestCase):
 
             with (
                 mock.patch.object(
-                    installer, "check_git_revision", return_value=(rev, False)
+                    installer, "check_git_revision", return_value=rev
                 ),
                 mock.patch.object(
                     installer, "run_gate_to_file", side_effect=fake_run_gate
                 ),
                 mock.patch.object(
                     installer, "query_toolchain_bin", return_value=toolchain_bin
-                ),
+                ) as query_mock,
                 mock.patch.object(
                     installer.subprocess, "run", side_effect=fake_subprocess_run
                 ),
@@ -337,6 +406,7 @@ class InstallDesktopAppTests(unittest.TestCase):
                     base_env={"CARGO_TARGET_DIR": str(Path(tmp) / "cargo-target")},
                     platform="win32",
                 )
+            self.assertEqual(query_mock.call_args.args[0], root)
 
             self.assertEqual(installed_app, app_dst)
             self.assertEqual(app_dst.read_bytes(), b"fn64-desktop-exe")

@@ -214,6 +214,32 @@ fn failure_record(profile: BuildProfile, error: BuildError) -> (Value, String) {
     (report, message)
 }
 
+/// Strip Windows `\\?\` verbatim prefixes emitted by `Path::canonicalize` so
+/// downstream `rustc` (`-o`, `--remap-path-prefix`) and MSVC `link.exe` never
+/// see extended-length paths they mishandle.
+fn strip_windows_verbatim_prefix(path: std::path::PathBuf) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(text) = path.to_str() {
+            if let Some(stripped) = strip_verbatim_prefix_str(text) {
+                return std::path::PathBuf::from(stripped);
+            }
+        }
+    }
+    path
+}
+
+#[cfg(any(windows, test))]
+fn strip_verbatim_prefix_str(text: &str) -> Option<String> {
+    if let Some(unc) = text
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| text.strip_prefix(r"\\?\unc\"))
+    {
+        return Some(format!(r"\\{unc}"));
+    }
+    text.strip_prefix(r"\\?\").map(str::to_owned)
+}
+
 pub(in crate::commands) fn build(args: Args) -> Result<(), String> {
     match build_impl(&args) {
         Ok(report) => {
@@ -251,10 +277,11 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         .unwrap_or(Path::new("."));
     let parent = parent
         .canonicalize()
+        .map(strip_windows_verbatim_prefix)
         .map_err(|e| format!("probe output directory: {e}"))?;
     // A build may outlive the checkout it came from; then nothing can be in it.
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let root = root.canonicalize().unwrap_or(root);
+    let root = strip_windows_verbatim_prefix(root.canonicalize().unwrap_or(root));
     if parent.starts_with(&root) || args.out.exists() {
         return Err(BuildError::Failed(
             "choose a new field probe output outside the checkout".into(),
@@ -1084,6 +1111,20 @@ mod tests {
                 driver.starts_with("#![cfg_attr(windows, windows_subsystem = \"windows\")]\n");
             assert_eq!(has_win_subsystem, host == Host::Shell, "{host:?}");
         }
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_handles_drive_unc_and_regular_paths() {
+        assert_eq!(
+            strip_verbatim_prefix_str(r"\\?\C:\Users\dev\aot-cache\staging").as_deref(),
+            Some(r"C:\Users\dev\aot-cache\staging")
+        );
+        assert_eq!(
+            strip_verbatim_prefix_str(r"\\?\UNC\server\share\fn64").as_deref(),
+            Some(r"\\server\share\fn64")
+        );
+        assert_eq!(strip_verbatim_prefix_str(r"C:\Users\dev\fn64"), None);
+        assert_eq!(strip_verbatim_prefix_str("/tmp/fn64"), None);
     }
 
     #[test]
