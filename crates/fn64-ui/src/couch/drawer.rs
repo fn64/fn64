@@ -123,6 +123,7 @@ pub(super) fn draw_quick_drawer(
     state.volume_slider = None;
     let glyph_set = snapshot.glyph_set;
     let compact = target_rect.height() <= 620.0;
+    let tight = target_rect.height() <= 500.0;
 
     // Short tactile slide-in when opened.
     let progress = match state.quick_opened_at {
@@ -152,8 +153,24 @@ pub(super) fn draw_quick_drawer(
     ui.painter()
         .vline(rect.left() + 0.5, rect.y_range(), Stroke::new(1.0, border));
 
-    let pad_y = if compact { 10.0 } else { 16.0 };
-    let inner = rect.shrink2(Vec2::new(14.0, pad_y));
+    let pad_top = if tight {
+        6.0
+    } else if compact {
+        10.0
+    } else {
+        16.0
+    };
+    let pad_bottom = if tight {
+        8.0
+    } else if compact {
+        10.0
+    } else {
+        16.0
+    };
+    let inner = Rect::from_min_max(
+        Pos2::new(rect.left() + 14.0, rect.top() + pad_top),
+        Pos2::new(rect.right() - 14.0, rect.bottom() - pad_bottom),
+    );
     let mut rail = child_at(ui, inner);
     let ui = &mut rail;
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
@@ -173,7 +190,7 @@ pub(super) fn draw_quick_drawer(
     let mut body = child_at(ui, body_rect);
     scroll(&mut body, "fn64-esc-rail-root", |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        ui.add_space(2.0);
+        ui.add_space(if tight { 0.0 } else { 2.0 });
         ui.horizontal(|ui| {
             ui.add_space(2.0);
             ui.add(
@@ -185,18 +202,30 @@ pub(super) fn draw_quick_drawer(
                 .truncate(),
             );
         });
-        ui.add_space(if compact { 4.0 } else { 6.0 });
+        ui.add_space(if tight {
+            2.0
+        } else if compact {
+            4.0
+        } else {
+            6.0
+        });
         draw_rail_engine_strip(ui, snapshot, commands);
         if let Some(room) = &snapshot.room {
             if !room.cheat_labels.is_empty() {
-                ui.add_space(6.0);
+                ui.add_space(if tight { 3.0 } else { 6.0 });
                 super::room::draw_cheats(ui, room);
             }
         }
-        ui.add_space(if compact { 9.0 } else { 14.0 });
+        ui.add_space(if tight {
+            5.0
+        } else if compact {
+            9.0
+        } else {
+            14.0
+        });
 
         let focus_resume = std::mem::take(&mut state.focus_resume_next_frame);
-        if draw_resume_button(ui, focus_resume, glyph_set, compact) {
+        if draw_resume_button(ui, focus_resume, glyph_set, compact, tight) {
             outcome.close_quick = true;
         }
 
@@ -229,10 +258,22 @@ pub(super) fn draw_quick_drawer(
                 });
         }
 
-        ui.add_space(if compact { 8.0 } else { 14.0 });
+        ui.add_space(if tight {
+            5.0
+        } else if compact {
+            8.0
+        } else {
+            14.0
+        });
 
         let mut zone = FocusZone::new(FocusZoneId::QUICK_ROOT);
-        let row_gap = if compact { 5.0 } else { 8.0 };
+        let row_gap = if tight {
+            3.0
+        } else if compact {
+            5.0
+        } else {
+            8.0
+        };
 
         if snapshot.room.is_some() {
             let (room_preview, room_dot) = root_room_preview_parts(snapshot);
@@ -243,6 +284,7 @@ pub(super) fn draw_quick_drawer(
                 room_dot,
                 true,
                 compact,
+                tight,
                 &mut zone,
             ) {
                 state.quick_subview = QuickSubview::OnlineRoom;
@@ -251,41 +293,63 @@ pub(super) fn draw_quick_drawer(
         }
 
         let save_preview = root_save_preview_parts(snapshot);
-        if draw_rail_menu_row(ui, "Save States", &save_preview, None, compact, &mut zone) {
+        if draw_rail_menu_row(ui, "Save States", &save_preview, None, compact, tight, &mut zone) {
             state.quick_subview = QuickSubview::SaveStates;
         }
         ui.add_space(row_gap);
 
         let display_preview = root_display_preview_parts(snapshot);
-        if draw_rail_menu_row(ui, "Display", &display_preview, None, compact, &mut zone) {
+        if draw_rail_menu_row(ui, "Display", &display_preview, None, compact, tight, &mut zone) {
             state.quick_subview = QuickSubview::Display;
         }
         ui.add_space(row_gap);
 
         let audio_preview = [root_audio_preview(snapshot)];
-        if draw_rail_menu_row(ui, "Audio", &audio_preview, None, compact, &mut zone) {
+        if draw_rail_menu_row(ui, "Audio", &audio_preview, None, compact, tight, &mut zone) {
             state.quick_subview = QuickSubview::Audio;
         }
         ui.add_space(row_gap);
 
         let controls_preview = [root_controls_preview(snapshot)];
-        if draw_rail_menu_row(ui, "Controls", &controls_preview, None, compact, &mut zone) {
+        if draw_rail_menu_row(
+            ui,
+            "Controls",
+            &controls_preview,
+            None,
+            compact,
+            tight,
+            &mut zone,
+        ) {
             state.quick_subview = QuickSubview::Controls;
         }
         ui.add_space(row_gap);
 
         let cheats_preview = [root_cheats_preview(snapshot)];
-        if draw_rail_menu_row(ui, "Cheats", &cheats_preview, None, compact, &mut zone) {
+        if draw_rail_menu_row(ui, "Cheats", &cheats_preview, None, compact, tight, &mut zone) {
             state.quick_subview = QuickSubview::Cheats;
         }
         if snapshot.room.is_none() {
             ui.add_space(row_gap);
             let (room_preview, room_dot) = root_room_preview_parts(snapshot);
-            if draw_rail_menu_row(ui, "Online Room", &room_preview, room_dot, compact, &mut zone) {
+            if draw_rail_menu_row(
+                ui,
+                "Online Room",
+                &room_preview,
+                room_dot,
+                compact,
+                tight,
+                &mut zone,
+            ) {
                 state.quick_subview = QuickSubview::OnlineRoom;
             }
         } else {
-            ui.add_space(if compact { 7.0 } else { 10.0 });
+            ui.add_space(if tight {
+                4.0
+            } else if compact {
+                7.0
+            } else {
+                10.0
+            });
             outcome.ptt_held |= draw_rail_voice_strip(ui, snapshot, compact, &mut zone, commands);
         }
 
@@ -759,10 +823,21 @@ fn draw_resume_button(
     request_focus: bool,
     glyph_set: InputGlyphSet,
     compact: bool,
+    tight: bool,
 ) -> bool {
-    let height = if compact { 34.0 } else { 42.0 };
-    let (outer, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height + 4.0), Sense::hover());
-    let rect = outer.shrink2(Vec2::new(2.0, 2.0));
+    let height = if tight {
+        32.0
+    } else if compact {
+        34.0
+    } else {
+        42.0
+    };
+    let outer_pad = if tight { 1.0 } else { 2.0 };
+    let (outer, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), height + outer_pad * 2.0),
+        Sense::hover(),
+    );
+    let rect = outer.shrink2(Vec2::new(2.0, outer_pad));
     let response = ui.interact(
         rect,
         ui.make_persistent_id("fn64-esc-rail-resume"),
@@ -823,9 +898,10 @@ fn draw_rail_menu_row(
     preview_parts: &[String],
     dot: Option<Color32>,
     compact: bool,
+    tight: bool,
     zone: &mut FocusZone,
 ) -> bool {
-    draw_rail_menu_row_accent(ui, title, preview_parts, dot, false, compact, zone)
+    draw_rail_menu_row_accent(ui, title, preview_parts, dot, false, compact, tight, zone)
 }
 
 fn draw_rail_menu_row_accent(
@@ -835,9 +911,16 @@ fn draw_rail_menu_row_accent(
     dot: Option<Color32>,
     emerald_accent: bool,
     compact: bool,
+    tight: bool,
     zone: &mut FocusZone,
 ) -> bool {
-    let height = if compact { 34.0 } else { 44.0 };
+    let height = if tight {
+        32.0
+    } else if compact {
+        34.0
+    } else {
+        44.0
+    };
     let (outer, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
     let rect = outer.shrink2(Vec2::new(2.0, 0.0));
     let response = ui.interact(

@@ -603,7 +603,7 @@ pub(super) fn draw_rail_voice_strip(
         .fill(RAIL_CARD_BG)
         .stroke(Stroke::new(1.0, HAIRLINE))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(10, if compact { 7 } else { 9 }))
+        .inner_margin(egui::Margin::symmetric(10, if compact { 5 } else { 9 }))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -643,7 +643,7 @@ pub(super) fn draw_rail_voice_strip(
                     });
                 }
             });
-            ui.add_space(if compact { 5.0 } else { 7.0 });
+            ui.add_space(if compact { 4.0 } else { 7.0 });
             let avail = ui.available_width();
             let gap = 5.0;
             let btn_w = ((avail - gap * 3.0) / 4.0).floor().max(48.0);
@@ -1017,7 +1017,7 @@ pub(super) fn draw_lobby(
             draw_spectators_strip(ui, room, &spectators, zone, commands);
         }
 
-        ui.add_space(if narrow { 10.0 } else { 18.0 });
+        ui.add_space(if narrow { 8.0 } else { 18.0 });
         draw_staging_left_footer(
             ui,
             left_w,
@@ -1898,10 +1898,84 @@ fn draw_staging_left_footer(
         ui.add_space(6.0);
     }
 
+    let secondary_h = 36.0;
+    let mut draw_secondary_controls =
+        |ui: &mut Ui, zone: &mut FocusZone, commands: &mut Vec<CouchCommand>| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if room.is_host && room.phase == RoomPhase::Lobby {
+            let change = ui.add(
+                egui::Button::new(
+                    RichText::new("Change Game")
+                        .font(ui_medium(12.5))
+                        .color(TEXT),
+                )
+                .fill(RAIL_CARD_BG)
+                .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(108.0, secondary_h)),
+            );
+            paint_focus_ring(ui, &change);
+            if change.gained_focus() {
+                change.scroll_to_me(None);
+            }
+            zone.register_with_rect(change.id, change.rect);
+            if change.clicked() {
+                *switch_to_library = true;
+            }
+        }
+
+        // Single Host Cheats control at bottom of left column (never duplicated in header).
+        let cheats_active = !room.cheat_labels.is_empty();
+        let cheats_label = if cheats_active {
+            format!("Host Cheats: On ({})", room.cheat_labels.len())
+        } else {
+            "Host Cheats: Off".to_owned()
+        };
+        let can_toggle_cheats = room.is_host
+            && room.phase == RoomPhase::Lobby
+            && (cheats_active || matches!(room.host_cheats, Some(Ok(_))));
+        let cheats_btn = ui.add_enabled(
+            can_toggle_cheats,
+            egui::Button::new(
+                RichText::new(cheats_label)
+                    .font(ui_medium(12.5))
+                    .color(if cheats_active { AMBER } else { TEXT_SECONDARY }),
+            )
+            .fill(if cheats_active {
+                Color32::from_rgba_unmultiplied(229, 169, 60, 24)
+            } else {
+                RAIL_CARD_BG
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if cheats_active {
+                    Color32::from_rgba_unmultiplied(229, 169, 60, 110)
+                } else {
+                    HAIRLINE
+                },
+            ))
+            .corner_radius(CornerRadius::same(8))
+            .min_size(Vec2::new(124.0, secondary_h)),
+        );
+        paint_focus_ring(ui, &cheats_btn);
+        if cheats_btn.gained_focus() {
+            cheats_btn.scroll_to_me(None);
+        }
+        zone.register_enabled_with_rect(cheats_btn.id, can_toggle_cheats, cheats_btn.rect);
+        if cheats_btn.clicked() {
+            commands.push(CouchCommand::SetHostCheats(!cheats_active));
+        }
+    };
+
     if gamepad {
-        // Gamepad input adaptation: full-width ivory Start Match (host) or Ready toggle (guest).
+        // Gamepad input adaptation: keep host Change Game + Host Cheats reachable
+        // above the full-width Start Match (host) or Ready toggle (guest).
         match room.phase {
             RoomPhase::Lobby if room.is_host => {
+                ui.horizontal_wrapped(|ui| {
+                    draw_secondary_controls(ui, zone, commands);
+                });
+                ui.add_space(6.0);
                 let can_start = room.start_block.is_none();
                 let label = format!("Start Match ({seated_count} Players)");
                 let (btn_rect, btn_resp) = ui.allocate_exact_size(
@@ -2006,68 +2080,6 @@ fn draw_staging_left_footer(
     // Keyboard/Mouse footer: ALWAYS keep Change Game + Host Cheats + Start Match accessible;
     // stack cleanly onto two rows when left_w is narrow so nothing clips horizontally.
     let stack_footer = narrow || left_w < 480.0;
-    let secondary_h = 36.0;
-    let mut draw_secondary_controls =
-        |ui: &mut Ui, zone: &mut FocusZone, commands: &mut Vec<CouchCommand>| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        if room.is_host && room.phase == RoomPhase::Lobby {
-            let change = ui.add(
-                egui::Button::new(
-                    RichText::new("Change Game")
-                        .font(ui_medium(12.5))
-                        .color(TEXT),
-                )
-                .fill(RAIL_CARD_BG)
-                .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
-                .corner_radius(CornerRadius::same(8))
-                .min_size(Vec2::new(108.0, secondary_h)),
-            );
-            paint_focus_ring(ui, &change);
-            zone.register(change.id);
-            if change.clicked() {
-                *switch_to_library = true;
-            }
-        }
-
-        // Single Host Cheats control at bottom of left column (never duplicated in header).
-        let cheats_active = !room.cheat_labels.is_empty();
-        let cheats_label = if cheats_active {
-            format!("Host Cheats: On ({})", room.cheat_labels.len())
-        } else {
-            "Host Cheats: Off".to_owned()
-        };
-        let can_toggle_cheats = room.is_host
-            && room.phase == RoomPhase::Lobby
-            && (cheats_active || matches!(room.host_cheats, Some(Ok(_))));
-        let cheats_btn = ui.add_enabled(
-            can_toggle_cheats,
-            egui::Button::new(
-                RichText::new(cheats_label)
-                    .font(ui_medium(12.5))
-                    .color(if cheats_active { AMBER } else { TEXT_SECONDARY }),
-            )
-            .fill(if cheats_active {
-                Color32::from_rgba_unmultiplied(229, 169, 60, 24)
-            } else {
-                RAIL_CARD_BG
-            })
-            .stroke(Stroke::new(
-                1.0,
-                if cheats_active {
-                    Color32::from_rgba_unmultiplied(229, 169, 60, 110)
-                } else {
-                    HAIRLINE
-                },
-            ))
-            .corner_radius(CornerRadius::same(8))
-            .min_size(Vec2::new(124.0, secondary_h)),
-        );
-        paint_focus_ring(ui, &cheats_btn);
-        zone.register_enabled(cheats_btn.id, can_toggle_cheats);
-        if cheats_btn.clicked() {
-            commands.push(CouchCommand::SetHostCheats(!cheats_active));
-        }
-    };
 
     let draw_primary_cta =
         |ui: &mut Ui, full_width: bool, zone: &mut FocusZone, commands: &mut Vec<CouchCommand>| {

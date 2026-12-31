@@ -1598,17 +1598,15 @@ fn draw_launch_dock(
         }
         actions_left_x = actions_left_x.min(opt_resp.rect.left());
 
-        if !snapshot.glyph_set.is_gamepad() {
-            let saves_resp = dock_secondary_button(ui, "Saves", btn_h, btn_radius, compact);
-            zone.register_with_rect(saves_resp.id, saves_resp.rect);
-            if saves_resp.clicked() {
-                state.options_open = false;
-                commands.push(CouchCommand::ManageSaves {
-                    id: game.id.to_owned(),
-                });
-            }
-            actions_left_x = actions_left_x.min(saves_resp.rect.left());
+        let saves_resp = dock_secondary_button(ui, "Saves", btn_h, btn_radius, compact);
+        zone.register_with_rect(saves_resp.id, saves_resp.rect);
+        if saves_resp.clicked() {
+            state.options_open = false;
+            commands.push(CouchCommand::ManageSaves {
+                id: game.id.to_owned(),
+            });
         }
+        actions_left_x = actions_left_x.min(saves_resp.rect.left());
 
         let play_resp = if game.available {
             dock_play_button(ui, "Play", btn_h, btn_radius, compact)
@@ -3864,7 +3862,7 @@ fn draw_multiplayer(
                         .fill(Color32::from_rgb(0x1A, 0x20, 0x2C))
                         .stroke(Stroke::new(1.0, HAIRLINE))
                         .corner_radius(CornerRadius::same(6))
-                        .min_size(Vec2::new(52.0, 30.0)),
+                        .min_size(Vec2::new(52.0, 32.0)),
                     );
                     paint_focus_ring(ui, &join_btn);
                     mp_zone.register_enabled(join_btn.id, can_join);
@@ -4892,6 +4890,17 @@ mod tests {
         assert!(find_label(&gp_out, "RB").is_some());
         assert!(find_label(&gp_out, "Genre").is_some());
         assert!(find_label(&gp_out, "Enter").is_none());
-        assert_eq!(text_occurrences(&gp_out, "Saves"), 0);
+        // Saves stays visible and focusable on the Launch Dock for gamepad users too.
+        assert_eq!(text_occurrences(&gp_out, "Saves"), 1);
+        let saves_pos = find_label(&gp_out, "Saves").expect("gamepad dock must show Saves");
+        assert!(
+            state.focus.zones().iter().any(|z| {
+                z.enabled_controls().any(|c| {
+                    z.control_rect(c.id)
+                        .is_some_and(|rect| rect.contains(saves_pos))
+                })
+            }),
+            "gamepad Launch Dock Saves button must be registered in FocusZone"
+        );
     }
 }

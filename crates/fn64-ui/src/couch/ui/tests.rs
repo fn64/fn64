@@ -6022,12 +6022,14 @@ fn multiplayer_1380_staging_ptt_label_and_lb_rb_gating() {
         ready: true,
         region: None,
     }];
+    let cheat_names = [String::from("Turbo Boost")];
     let room = RoomInfo {
         code: "K7M9P2",
         is_host: true,
         game: Some("Hamlet Kart"),
         members: &members,
         phase: RoomPhase::Lobby,
+        host_cheats: Some(Ok(&cheat_names)),
         voice: Some(VoiceState {
             mode: VoiceModeChoice::PushToTalk,
             ..Default::default()
@@ -6289,12 +6291,14 @@ fn fn64_1410_multi_scale_room_lobby_and_staging_unclipped_and_decoupled() {
         muted: false,
         volume_pct: 100,
     }];
+    let cheat_names = [String::from("Turbo Boost")];
     let room = RoomInfo {
         code: "K7M9P2",
         is_host: true,
         game: Some("Hamlet Kart"),
         members: &members,
         phase: RoomPhase::Lobby,
+        host_cheats: Some(Ok(&cheat_names)),
         voice: Some(VoiceState {
             mode: VoiceModeChoice::PushToTalk,
             muted: false,
@@ -6356,8 +6360,19 @@ fn fn64_1410_multi_scale_room_lobby_and_staging_unclipped_and_decoupled() {
                     .0;
                 assert!(!r_muted.intersects(r_open), "{ctx}: Muted overlaps Open Mic");
 
+                // Host secondary controls (Change Game + Host Cheats) stay visible & unclipped
+                // for BOTH keyboard/mouse and controller hosts at every resolution & scale.
+                for host_ctrl in ["Change Game", "Host Cheats: Off"] {
+                    let (rect, clip) = find_unclipped_text_rect(&frame, host_ctrl)
+                        .unwrap_or_else(|| panic!("{ctx}: missing host control {host_ctrl:?}"));
+                    assert!(
+                        rect.left() >= clip.left() - 1.0 && rect.right() <= clip.right() + 1.0,
+                        "{ctx}: host control {host_ctrl:?} clipped horizontally: {rect:?} vs {clip:?}"
+                    );
+                }
+
                 if !glyph_set.is_gamepad() {
-                    for ctrl in ["Leave", "Change Game", "Host Cheats: Off", "Invite", "Send"] {
+                    for ctrl in ["Leave", "Invite", "Send"] {
                         assert!(
                             label(&frame, ctrl).is_some(),
                             "{ctx}: KB/mouse missing {ctrl:?}"
@@ -6366,6 +6381,53 @@ fn fn64_1410_multi_scale_room_lobby_and_staging_unclipped_and_decoupled() {
                 }
             }
         }
+    }
+
+    // Regression (R1 B1): controller-only host navigates with D-pad + A to Host Cheats
+    // and emits CouchCommand::SetHostCheats(true) at both 1280x720 TV (1.5x) and 1920x1080 Couch (1.25x).
+    for (viewport, mode) in [((1280, 720), UiScaleMode::Tv), ((1920, 1080), UiScaleMode::Couch)] {
+        let gp_snap = CouchHomeSnapshot {
+            room: Some(room),
+            chat: &chat,
+            glyph_set: InputGlyphSet::StandardAbxy,
+            ..home()
+        };
+        let mut gp_ui = multiplayer_tab();
+        gp_ui.set_ui_scale_mode(mode);
+        let _ = home_frame_at(&mut gp_ui, &gp_snap, viewport);
+        let initial = home_frame_at(&mut gp_ui, &gp_snap, viewport);
+        let cheats_rect = find_unclipped_text_rect(&initial, "Host Cheats: Off")
+            .unwrap_or_else(|| panic!("{viewport:?} @ {mode:?}: missing Host Cheats: Off"))
+            .0;
+        assert!(
+            find_unclipped_text_rect(&initial, "Change Game").is_some(),
+            "{viewport:?} @ {mode:?}: controller host missing Change Game"
+        );
+
+        let mut activated_cheats = false;
+        for _ in 0..24 {
+            assert!(gp_ui.handle_gamepad_nav(GamepadNavEvent::Down));
+            let _ = home_frame_at(&mut gp_ui, &gp_snap, viewport);
+            if let Some(focused_id) = gp_ui.context().memory(|m| m.focused()) {
+                if let Some(resp) = gp_ui.context().read_response(focused_id) {
+                    if resp.rect.contains(cheats_rect.center()) {
+                        assert!(gp_ui.handle_gamepad_nav(GamepadNavEvent::Activate));
+                        let out = home_frame_at(&mut gp_ui, &gp_snap, viewport);
+                        assert_eq!(
+                            out.commands,
+                            [CouchCommand::SetHostCheats(true)],
+                            "{viewport:?} @ {mode:?}: D-pad + A on Host Cheats must emit SetHostCheats(true)"
+                        );
+                        activated_cheats = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            activated_cheats,
+            "{viewport:?} @ {mode:?}: D-pad navigation never reached Host Cheats control"
+        );
     }
 
     // Online Lobby top action bar wraps cleanly below 720pt (e.g. 960x720 @ TV 1.5x -> 640pt).
@@ -6573,6 +6635,63 @@ fn fn64_1410_multi_scale_pinned_modal_footers_and_esc_rail_breathing_room() {
                 "{rail_ctx}: bottom breathing room < 10pt (bottom={}, logical_h={logical_h})",
                 legend_rect.bottom()
             );
+
+            // 4. Esc Command Rail in an active Online Room at 1280x720 TV (1.5x):
+            //    all 4 voice strip buttons (Muted / PTT / Open / Deafen) stay strictly
+            //    unclipped above the pinned footer line.
+            if viewport == (1280, 720) && mode == UiScaleMode::Tv {
+                let mut room_rail_ui = CouchUi::new();
+                room_rail_ui.set_ui_scale_mode(mode);
+                room_rail_ui.set_quick_drawer_open(true);
+                room_rail_ui.drawer.quick_opened_at = None;
+                let room_rail_snap = GameSnapshot {
+                    game_title: Some("Hamlet Kart"),
+                    engine: EngineMode::LocalNativeAot,
+                    native: NativeStatus::Ready,
+                    fps: Some(60.0),
+                    in_match: true,
+                    glyph_set: InputGlyphSet::StandardAbxy,
+                    game_audio: Some(GameAudio {
+                        volume_percent: 80,
+                        muted: false,
+                    }),
+                    room: Some(RoomInfo {
+                        code: "K7M9P2",
+                        is_host: true,
+                        game: Some("Hamlet Kart"),
+                        phase: RoomPhase::Playing,
+                        voice: Some(crate::couch::VoiceState {
+                            mode: crate::couch::VoiceModeChoice::PushToTalk,
+                            ..Default::default()
+                        }),
+                        ..RoomInfo::default()
+                    }),
+                    ..game()
+                };
+                let _ = game_frame_at(&mut room_rail_ui, &room_rail_snap, viewport);
+                let room_rail_frame = game_frame_at(&mut room_rail_ui, &room_rail_snap, viewport);
+                let room_ctx = "EscRail(InRoom) (1280, 720) @ Tv";
+                let end_rect = assert_pinned_label_fully_visible(
+                    &room_rail_frame,
+                    "End Match",
+                    logical_w,
+                    logical_h,
+                    room_ctx,
+                );
+                for voice_label in ["Muted", "PTT", "Open", "Deafen"] {
+                    let vrect = assert_pinned_label_fully_visible(
+                        &room_rail_frame,
+                        voice_label,
+                        logical_w,
+                        logical_h,
+                        room_ctx,
+                    );
+                    assert!(
+                        vrect.bottom() < end_rect.top(),
+                        "{room_ctx}: voice button {voice_label:?} ({vrect:?}) overlaps or sits behind footer ({end_rect:?})"
+                    );
+                }
+            }
         }
     }
 }
