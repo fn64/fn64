@@ -543,6 +543,11 @@ mod tests {
             "echo $FN64_RECOMPILE_JOBS >> $B/jobs\n{WAIT}game native\n{BUILT}"
         ));
         let native = bench.without_a_game();
+        // Auto resolves to 1 slot on <8-core hosts (e.g. ubuntu-latest); pin 2
+        // slots so both background builds run concurrently before launch preemption.
+        native
+            .set_concurrency(fn64_ui::couch::BuildConcurrency::Two)
+            .unwrap();
         let others = [1, 2].map(|fill| bench.rom(&format!("{fill}.z64"), fill));
         native.request(others.clone());
         until("others", || bench.count("started") == 4);

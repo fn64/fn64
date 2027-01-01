@@ -7493,6 +7493,12 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
     fn the_switch_ends_automatic_builds_in_every_window() {
         let bench = Bench::new(&format!("{WAIT}game native\n{BUILT}"));
         let [auto, asked] = [("a", 1), ("b", 2)].map(|(name, fill)| bench.rom(name, fill));
+        // Auto resolves to 1 slot on <8-core hosts (e.g. ubuntu-latest), which
+        // would let `asked` preempt and kill `auto` before `one.set_automatic(false)`.
+        bench
+            .profile()
+            .set_build_concurrency(BuildConcurrency::Two)
+            .unwrap();
         let one = bench.automatic(REVISION);
         let other = bench.automatic(REVISION);
         other.shelve(shelf(&[(&auto, Source::Played)]));
@@ -7500,6 +7506,10 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
         let automatic = bench.pids();
         other.request([asked.clone()]);
         until("both started", || bench.count("started") == 4);
+        assert!(
+            !all_gone(&automatic),
+            "automatic build must still be running alongside the requested build"
+        );
         one.set_automatic(false).unwrap();
         until("killed", || all_gone(&automatic));
         assert_eq!(other.automatic(), Some(false));
@@ -7519,6 +7529,56 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
         until("scan", || !one.shared.state().working());
         std::thread::sleep(2 * PLAY_POLL);
         assert_eq!(one.phase(&auto), Some(Phase::InstantReady));
+        assert_eq!(bench.count("started"), 4);
+    }
+
+    #[test]
+    fn the_switch_cancels_queued_automatic_builds_on_four_core_auto_hosts() {
+        let bench = Bench::new(&format!("{WAIT}game native\n{BUILT}"));
+        let [auto, asked] = [("a", 1), ("b", 2)].map(|(name, fill)| bench.rom(name, fill));
+        let make_4_core = || {
+            let root = bench.dir.path();
+            let engine_dir = bench.engine_dir();
+            let engine = Engine {
+                discover_bin: engine_dir.join(BUILDER),
+                shell_jsonl: engine_dir.join(HOST_RECORDS),
+                rlib_dir: engine_dir.join("target").join("release").join("deps"),
+                dir: engine_dir,
+                toolchain_bin: PathBuf::from("/usr/bin"),
+                free_space_floor: 1,
+                free_space: |_| Ok(1),
+                trial_patience: Duration::from_secs(3600),
+                _in_use_lock: None,
+            };
+            AotManager::with_engine_paths_and_cores(
+                bench.cache(REVISION),
+                ProfilePaths::resolve(Some(root)),
+                Ok(engine),
+                bench.profile(),
+                BesideGame::Hold,
+                Play::Nothing,
+                4,
+                || {},
+            )
+        };
+        let one = make_4_core();
+        let other = make_4_core();
+        assert_eq!(other.effective_concurrency(), 1);
+        other.shelve(shelf(&[(&auto, Source::Played)]));
+        until("auto started", || bench.count("started") == 2);
+        let automatic = bench.pids();
+        other.request([asked.clone()]);
+        until("asked preempted auto", || {
+            bench.count("started") == 4
+                && all_gone(&automatic)
+                && other.phase(&auto) == Some(Phase::Queued)
+        });
+        one.set_automatic(false).unwrap();
+        until("other observed switch off", || {
+            other.automatic() == Some(false) && other.phase(&auto) == Some(Phase::InstantReady)
+        });
+        bench.touch("go");
+        until("request finished", || other.phase(&asked) == Some(Phase::Ready));
         assert_eq!(bench.count("started"), 4);
     }
 
