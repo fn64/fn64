@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/fn64-diag",
+    "crates/fn64-save-format",
     "crates/fn64-runtime",
     "crates/fn64-abi",
     "crates/fn64-abi/tests/clock-code",
@@ -40,6 +41,7 @@ members = [
 # include it.
 default-members = [
     "crates/fn64-diag",
+    "crates/fn64-save-format",
     "crates/fn64-runtime",
     "crates/fn64-abi",
     "crates/fn64-abi/tests/clock-code",

@@ -1,0 +1,564 @@
+fn64-machine-schema v1
+header: magic=FN64MACH(8 bytes), format=u32le(26)
+root: struct Machine
+  timing: struct TimingSection
+    clock: ascii[len=u32le, 1..=64, 0x21..=0x7e] [ascii_id; clock_name]
+    rdp_policy: ascii[len=u32le, 1..=96, 0x21..=0x7e] [ascii_id; rdp_policy_name]
+    predecessor: option<tag=u8(0|1), u32le> [unit=mips_word]
+    icache_tags: array[512; u32le] [len=512; unit=cache_tag]
+    dcache_tags: array[512; u32le] [len=512; unit=cache_tag]
+  cpu: struct CpuSection
+    pc: u32le [unit=vaddr32]
+    wide_pc: option<tag=u8(0|1), u64le> [unit=vaddr64]
+    gprs: array[32; u64le] [len=32; gpr0=0]
+    hi: u64le
+    lo: u64le
+    physical_fgrs: array[32; u64le] [len=32; post_980_fr0_packing]
+    fcsr: u32le [bit23=fpu_cond]
+    ll_bit: bool(u8: 0|1)
+    cop0_cond: bool(u8: 0|1)
+    cop0_status: u32le
+    cop0_cause: u32le
+    cop0_epc: u64le
+    cop0_error_epc: u64le
+    cop0_badvaddr: u64le
+    cop0_context: u64le
+    cop0_xcontext: u64le
+    cop0_index: u32le
+    cop0_entry_lo0: u32le
+    cop0_entry_lo1: u32le
+    cop0_page_mask: u32le
+    cop0_wired: u32le [range=0..=31]
+    cop0_entry_hi: u64le
+    cop0_random_phase: u32le
+    cop0_watch_lo: u32le
+    cop0_watch_hi: u32le
+    cop0_config: u32le
+    cop0_tag_lo: u32le
+    cop0_ll_addr: u32le
+    cop0_perr: u32le
+    cop0_write_latch: u64le
+    cop2_latch: u64le
+    tlb_entries: array[32; struct TlbEntry] [len=32]
+      page_mask: u32le [mask=0x01ff_e000]
+      entry_hi: u64le [bits=64]
+      entry_lo0: u32le [bits=32]
+      entry_lo1: u32le [bits=32]
+  clocks: struct ClocksSection
+    sim_time: u64le [unit=master_cycles]
+    cp0_count: u32le [unit=half_rate_ticks]
+    cp0_count_phase: u8 [range=0..=1]
+    cp0_compare: u32le [unit=half_rate_ticks]
+    cp0_timer_pending: bool(u8: 0|1)
+  rcp: struct RcpSection
+    pi_dram_addr: u32le [unit=rdram_offset]
+    pi_cart_addr: u32le
+    pi_status: u32le
+    pi_domain1: struct PiDomainTiming
+      latency: u8
+      pulse_width: u8
+      page_size: u8
+      release: u8
+    pi_domain2: struct PiDomainTiming
+      latency: u8
+      pulse_width: u8
+      page_size: u8
+      release: u8
+    pi_buffer: fixed_bytes[128] [len=128]
+    pi_bus_latch: u32le
+    mi_pending: u32le
+    mi_mask: u32le
+    ai_dram_addr: u32le [unit=rdram_offset]
+    ai_control: u32le
+    ai_dacrate: u32le
+    ai_bitrate: u32le
+    ai_dma_address_carry: bool(u8: 0|1)
+    current_ai: option<tag=u8(0|1), struct PendingAi>
+      paused_remaining: option<tag=u8(0|1), u32le> [unit=master_cycles]
+      id: u64le
+      token: u64le
+      request: struct AiDmaRequest
+        dram_addr: u32le [unit=rdram_offset]
+        len: u32le [unit=bytes]
+        sample_rate_hz: u32le [unit=hz]
+      started_at: u64le [unit=master_cycles]
+      deadline: u64le [unit=master_cycles]
+    queued_ai: option<tag=u8(0|1), struct QueuedAi>
+      id: u64le
+      request: struct AiDmaRequest
+        dram_addr: u32le [unit=rdram_offset]
+        len: u32le [unit=bytes]
+        sample_rate_hz: u32le [unit=hz]
+    vi_registers: array[14; u32le] [len=14]
+    tv_type: option<tag=u8(0|1), enum TvType(tag=u8)>
+      tag 0 => Pal
+      tag 1 => Ntsc
+      tag 2 => Mpal
+    vi_field_interval: option<tag=u8(0|1), u64le> [unit=master_cycles]
+    vi_epoch: u64le [unit=master_cycles]
+    si_dram_addr: u32le [unit=rdram_offset]
+    si_word_addr: u16le
+    si_word_data: u32le
+    si_dma_error: bool(u8: 0|1)
+    pif_ram: array[64; u8] [len=64]
+    joybus_frame_configured: bool(u8: 0|1)
+    rdram_chips: array[4; struct RdramChip] [len=4]
+      device_type: u32le
+      device_id_reg: u32le
+      device_id: u16le
+      delay: u32le
+      mode: u32le
+      refresh_interval: u32le
+      refresh_row: u32le
+      ras_interval: u32le
+      min_interval: u32le
+      address_select: u32le
+      device_manufacturer: u32le
+      row: u32le
+    diagnostics: struct DiagnosticRegisters
+      ibist: u32le
+      tbist: u32le
+      span_test: bool(u8: 0|1)
+      span_addr: u8
+      spans: array[128; u32le] [len=128]
+      line_addr: u8
+      lines: array[128; u32le] [len=128]
+    dmem: fixed_bytes[4096] [len=4096; device_order]
+    imem: fixed_bytes[4096] [len=4096; device_order]
+    sp_mem_addr: u16le [mask=0x1fff]
+    sp_dram_addr: u32le [unit=rdram_offset]
+    sp_dma_readback: struct SpDmaReadback
+      mem_addr: u16le [mask=0x1fff]
+      dram_addr: u32le [unit=rdram_offset]
+      length: u32le
+    sp_status: u32le
+    sp_pc: u32le [mask=0x0fff]
+    sp_semaphore: bool(u8: 0|1)
+    dpc: struct DpcRegisters
+      start: u32le
+      end: u32le
+      current: u32le
+      status: u32le
+      clock: u32le [range=0..=0x00ff_ffff; width=24bit]
+      busy: u32le [range=0..=0x00ff_ffff; width=24bit]
+      pipe_busy: u32le [range=0..=0x00ff_ffff; width=24bit]
+      tmem_busy: u32le [range=0..=0x00ff_ffff; width=24bit]
+  rsp: struct RspSection
+    interpreter: enum RspInterpreter(tag=u8)
+      tag 0 => Reset
+      tag 1 => Exact
+        registers: struct RspRegisters
+          gprs: array[32; u32le] [len=32]
+          dma_dram_address: u32le
+          dma_mem_address: u32le
+          dma_current_dram_address: u32le
+          dma_current_mem_address: u32le
+          dma_current_length: u32le
+          jump_target: u32le
+          vu: struct VuState
+            regs: array[32; array[8; i16le]] [len=32x8]
+            acc_hi_mid: array[8; i32le] [len=8]
+            acc_lo: array[8; u16le] [len=8]
+            vco: u16le
+            vcc: u16le
+            vce: u8
+            div_in: u16le
+            div_in_loaded: bool(u8: 0|1)
+            div_out: u16le
+      tag 2 => HleCompatibility
+        registers: struct RspRegisters
+          gprs: array[32; u32le] [len=32]
+          dma_dram_address: u32le
+          dma_mem_address: u32le
+          dma_current_dram_address: u32le
+          dma_current_mem_address: u32le
+          dma_current_length: u32le
+          jump_target: u32le
+          vu: struct VuState
+            regs: array[32; array[8; i16le]] [len=32x8]
+            acc_hi_mid: array[8; i32le] [len=8]
+            acc_lo: array[8; u16le] [len=8]
+            vco: u16le
+            vcc: u16le
+            vce: u8
+            div_in: u16le
+            div_in_loaded: bool(u8: 0|1)
+            div_out: u16le
+  rdp: struct RdpSection
+    work_drawing: array[4; option<tag=u8(0|1), array[2; u32le]>] [len=4; order=other_modes,scissor,color_image,texture_image]
+    renderer_present: bool(u8: 0|1)
+    renderer: option<tag=u8(0|1), struct RdpRendererState>
+      other_mode_high: u32le
+      other_mode_low: u32le
+      color_image: option<tag=u8(0|1), struct ColorImage>
+        format: enum ImageFormat(tag=u8)
+          tag 0 => Rgba
+          tag 1 => Yuv
+          tag 2 => ColorIndex
+          tag 3 => IntensityAlpha
+          tag 4 => Intensity
+          tag 5 => Reserved5
+          tag 6 => Reserved6
+          tag 7 => Reserved7
+        size: enum PixelSize(tag=u8)
+          tag 0 => Bits4
+          tag 1 => Bits8
+          tag 2 => Bits16
+          tag 3 => Bits32
+        width: u32le [unit=pixels]
+        address: struct PhysicalAddress
+          layout_bytes: u32le [unit=bytes; nonzero]
+          address: u32le [range=0..layout_bytes]
+      z_image: option<tag=u8(0|1), struct ZImage>
+        address: struct PhysicalAddress
+          layout_bytes: u32le [unit=bytes; nonzero]
+          address: u32le [range=0..layout_bytes]
+      fill_color: option<tag=u8(0|1), u32le>
+      env_color: u32le
+      prim_color: struct PrimColor
+        lod_frac: u8
+        lod_min: u8
+        color: u32le
+      blend_color: u32le
+      fog_color: u32le
+      convert: option<tag=u8(0|1), struct SetConvertState>
+        k0: u16le
+        k1: u16le
+        k2: u16le
+        k3: u16le
+        k4: u16le
+        k5: u16le
+      key_r: option<tag=u8(0|1), struct SetKeyRState>
+        width_r: u16le
+        center_r: u8
+        scale_r: u8
+      key_gb: option<tag=u8(0|1), struct SetKeyGbState>
+        width_g: u16le
+        width_b: u16le
+        center_g: u8
+        scale_g: u8
+        center_b: u8
+        scale_b: u8
+      prim_depth: option<tag=u8(0|1), struct PrimDepth>
+        z: u16le
+        dz: u16le
+      combine_low: u32le
+      combine_high: u32le
+      scissor: option<tag=u8(0|1), struct RdpScissorRect>
+        upper_left_x: u16le [unit=quarter_pixels]
+        upper_left_y: u16le [unit=quarter_pixels]
+        lower_right_x: u16le [unit=quarter_pixels]
+        lower_right_y: u16le [unit=quarter_pixels]
+        mode: u8 [range=0..=3]
+      texture_image: option<tag=u8(0|1), struct TextureImage>
+        format: enum ImageFormat(tag=u8)
+          tag 0 => Rgba
+          tag 1 => Yuv
+          tag 2 => ColorIndex
+          tag 3 => IntensityAlpha
+          tag 4 => Intensity
+          tag 5 => Reserved5
+          tag 6 => Reserved6
+          tag 7 => Reserved7
+        size: enum PixelSize(tag=u8)
+          tag 0 => Bits4
+          tag 1 => Bits8
+          tag 2 => Bits16
+          tag 3 => Bits32
+        width: u16le [unit=texels]
+        address: struct PhysicalAddress
+          layout_bytes: u32le [unit=bytes; nonzero]
+          address: u32le [range=0..layout_bytes]
+        packet_layout_bytes: u32le [unit=bytes; nonzero]
+      tiles: array[8; struct TileKeptState] [len=8]
+        descriptor: option<tag=u8(0|1), struct TileDescriptor>
+          format: enum ImageFormat(tag=u8)
+            tag 0 => Rgba
+            tag 1 => Yuv
+            tag 2 => ColorIndex
+            tag 3 => IntensityAlpha
+            tag 4 => Intensity
+            tag 5 => Reserved5
+            tag 6 => Reserved6
+            tag 7 => Reserved7
+          size: enum PixelSize(tag=u8)
+            tag 0 => Bits4
+            tag 1 => Bits8
+            tag 2 => Bits16
+            tag 3 => Bits32
+          line_words: u16le
+          tmem_word: u16le [range=0..=511]
+          palette: u8 [range=0..=15]
+          t: struct TileAddressMode
+            mirror: bool(u8: 0|1)
+            clamp: bool(u8: 0|1)
+          mask_t: u8 [range=0..=15]
+          shift_t: u8 [range=0..=15]
+          s: struct TileAddressMode
+            mirror: bool(u8: 0|1)
+            clamp: bool(u8: 0|1)
+          mask_s: u8 [range=0..=15]
+          shift_s: u8 [range=0..=15]
+        size: option<tag=u8(0|1), struct TileSize>
+          low_s: u16le [range=0..=4095; unit=quarter_texels]
+          low_t: u16le [range=0..=4095; unit=quarter_texels]
+          high_s: u16le [range=0..=4095; unit=quarter_texels]
+          high_t: u16le [range=0..=4095; unit=quarter_texels]
+      tmem_bytes: fixed_bytes[4096] [len=4096]
+  cart: struct CartSection
+    chip_kind: enum CartridgeChipKind(tag=u8)
+      tag 0 => None
+      tag 1 => Eeprom4k
+      tag 2 => Eeprom16k
+      tag 3 => Sram256k
+      tag 4 => Flash1m
+    flash: struct FlashRegisters
+      write_buffer: option<tag=u8(0|1), fixed_bytes[128]> [len=128]
+      erase_complete: bool(u8: 0|1)
+      status: u8
+      flash_type: u32le
+      flash_maker: u32le
+      mode: enum FlashMode(tag=u8)
+        tag 0 => ReadArray
+        tag 1 => Status
+        tag 2 => SiliconId
+        tag 3 => LoadBytePage
+      erase_setup: enum FlashEraseSetup(tag=u8)
+        tag 0 => None
+        tag 1 => Chip
+        tag 2 => Sector
+          sector: u8
+  ports: struct PortsSection
+    ports: array[4; struct PortEntry] [len=4; ports=1..=4]
+      accessory: struct PortAccessory
+        state: enum PortState(tag=u8)
+          tag 0 => StandardControllerNoPak
+          tag 1 => StandardControllerControllerPak
+          tag 2 => StandardControllerRumblePak
+          tag 3 => Absent
+        link: enum AccessoryLink(tag=u8)
+          tag 0 => Wired
+          tag 1 => Removed
+            insert: enum SwapAccessory(tag=u8)
+              tag 0 => ControllerPak
+              tag 1 => RumblePak
+            since: u64le [unit=master_cycles]
+          tag 2 => Unidentified
+          tag 3 => Identified
+            motor_ready: bool(u8: 0|1)
+        unlocked: bool(u8: 0|1)
+        motor_on: bool(u8: 0|1)
+      pak: option<tag=u8(0|1), struct ControllerPakMeta>
+        bank_count: u8 [set=1|2|4|8|16]
+        active_bank: u8 [range=0..bank_count]
+  rdram: struct RdramSection
+    bytes: fixed_bytes[8388608] [len=8388608; guest_byte_order]
+  hidden: struct HiddenSection
+    memory_present: bool(u8: 0|1)
+    memory: option<tag=u8(0|1), struct HiddenRdpMemory>
+      layout_bytes: u32le [unit=bytes; nonzero]
+      coverage_pages: list[len=u32le, max=1024; struct HiddenCoveragePage] [max=1024]
+        page_index: u32le [range=0..1024; unique_sorted]
+        slots: array[4096; u32le] [len=4096]
+  residual: struct ResidualSection
+    cpu_context_count: u32le
+    cpu_context_compare: u32le
+    shared_tlb: option<tag=u8(0|1), array[32; struct TlbEntry]>
+      page_mask: u32le [mask=0x01ff_e000]
+      entry_hi: u64le [bits=64]
+      entry_lo0: u32le [bits=32]
+      entry_lo1: u32le [bits=32]
+    os_interrupt_mask: u32le
+    thread_return_pc: option<tag=u8(0|1), u32le>
+    os_time_bias: u64le
+    continuing: enum SoleThreadRef(tag=u8)
+      tag 0 => None
+      tag 1 => SoleThread
+    continuing_interrupts_masked: bool(u8: 0|1)
+    last_resumed_thread: enum SoleThreadRef(tag=u8)
+      tag 0 => None
+      tag 1 => SoleThread
+    rcp_interrupt_mask: u8 [range=0..=0x3f]
+    retrace: option<tag=u8(0|1), struct RetraceSchedule>
+      interval: u64le [unit=master_cycles]
+      next_due: u64le [unit=master_cycles]
+    vi_manager: struct ViManagerState
+      mode_ptr: option<tag=u8(0|1), u32le>
+      next_mode_ptr: option<tag=u8(0|1), u32le>
+      next_mode_resets_overrides: bool(u8: 0|1)
+      special_features: option<tag=u8(0|1), u32le>
+      next_special_features: option<tag=u8(0|1), u32le>
+      x_scale_bits: option<tag=u8(0|1), u32le> [encoding=f32_bits_le]
+      y_scale_bits: option<tag=u8(0|1), u32le> [encoding=f32_bits_le]
+      next_x_scale_bits: option<tag=u8(0|1), u32le> [encoding=f32_bits_le]
+      next_y_scale_bits: option<tag=u8(0|1), u32le> [encoding=f32_bits_le]
+      blanked: bool(u8: 0|1)
+      next_blanked: option<tag=u8(0|1), bool(u8: 0|1)>
+      fade: option<tag=u8(0|1), u16le>
+      next_fade: option<tag=u8(0|1), option<tag=u8(0|1), u16le>>
+      repeat_line: bool(u8: 0|1)
+      next_repeat_line: option<tag=u8(0|1), bool(u8: 0|1)>
+      current_framebuffer: option<tag=u8(0|1), u32le> [unit=rdram_offset]
+      next_framebuffer: option<tag=u8(0|1), u32le> [unit=rdram_offset]
+      swap_count: u64le
+      retrace_target: option<tag=u8(0|1), tuple(u32le, u32le)>
+      retrace_count: u32le
+      retrace_phase: u32le
+    mi_interrupt_occurrences: array[6; option<tag=u8(0|1), struct InterruptOccurrence>] [len=6]
+      source: enum InterruptSource(tag=u8)
+        tag 0 => Sp
+        tag 1 => Si
+        tag 2 => Ai
+        tag 3 => Vi
+        tag 4 => Pi
+        tag 5 => Dp
+      at: u64le [unit=master_cycles]
+      event_sequence: u64le
+    next_ai_dma_id: u64le
+    pending_vi: option<tag=u8(0|1), u64le>
+    events: list[len=u32le, max=8; struct ScheduledEventEntry] [max=8; q_ev_only_ai_vi]
+      at: u64le [unit=master_cycles]
+      sequence: u64le
+      event: enum QuietDeviceEvent(tag=u8)
+        tag 0 => Ai
+          token: u64le
+        tag 1 => Vi
+          token: u64le
+    next_event_sequence: u64le
+    imem_generation: u64le
+    completed_rom_to_rdram_dmas: u64le
+    deferred_dom2_probe: struct DeferredSaveProbeProgress
+      last_rom_dma_generation: option<tag=u8(0|1), u64le>
+      last_scan_at: option<tag=u8(0|1), u64le> [unit=master_cycles]
+      scans: u8
+    deferred_eeprom_probe: struct DeferredSaveProbeProgress
+      last_rom_dma_generation: option<tag=u8(0|1), u64le>
+      last_scan_at: option<tag=u8(0|1), u64le> [unit=master_cycles]
+      scans: u8
+    sp_yield_response: enum SpYieldResponse(tag=u8)
+      tag 0 => RunsToCompletion
+      tag 1 => FinishEarly
+        delay_cycles: u64le [unit=master_cycles]
+    sp_full_sync: option<tag=u8(0|1), u64le>
+    flash_initialized: bool(u8: 0|1)
+    controller_manager: struct ControllerManagerState
+      initialized: bool(u8: 0|1)
+      channels: u8
+    ai_next_buffer_bug_flag: bool(u8: 0|1)
+    pending_vi_mode: option<tag=u8(0|1), struct PendingViMode>
+      registers: array[14; u32le] [len=14]
+      fields: array[2; array[5; u32le]] [len=2x5]
+    active_vi_mode: option<tag=u8(0|1), struct PendingViMode>
+      registers: array[14; u32le] [len=14]
+      fields: array[2; array[5; u32le]] [len=2x5]
+    pending_vi_control: option<tag=u8(0|1), u32le>
+    pending_vi_x_scale_bits: option<tag=u8(0|1), u32le> [encoding=f32_bits_le]
+    pending_vi_y_scale_bits: option<tag=u8(0|1), u32le> [encoding=f32_bits_le]
+    active_vi_x_scale_bits: u32le [encoding=f32_bits_le]
+    active_vi_y_scale_bits: u32le [encoding=f32_bits_le]
+    guest_running_thread_global: option<tag=u8(0|1), u32le> [unit=rdram_offset]
+    guest_running_thread_global_mapped: option<tag=u8(0|1), u32le> [unit=vaddr32]
+    separate_fpc_csr: option<tag=u8(0|1), u32le>
+    legacy_mmio: struct LegacyMmioMirror
+      ai_dram_addr: u32le
+      ai_len: u32le
+      ai_control: u32le
+      ai_dacrate: u32le
+      ai_bitrate: u32le
+      ai_dma_pending: bool(u8: 0|1)
+      vi_current_line: u32le
+      vi_status: u32le
+      pi_dram_addr: u32le
+      pi_cart_addr: u32le
+      pi_status: u32le
+      si_status: u32le
+      dp_start: u32le
+      dp_end: u32le
+      dp_current: u32le
+      dp_status: u32le
+      mi_intr_mask: u32le
+      mi_intr: u32le
+      mi_mode: u32le
+    rsp_boot_images: list[len=u32le, max=64; struct RspBootImageEntry] [max=64]
+      key: u32le [sorted_unique]
+      bytes: bytes[len=u32le, max=4096] [max=4096]
+    loaded_rsp_task: option<tag=u8(0|1), struct LoadedRspTask>
+      task_addr: u32le
+      admission_generation: u64le
+      header: struct OsTaskHeader
+        task_type: u32le
+        flags: u32le
+        ucode_boot: u32le
+        ucode_boot_size: u32le
+        ucode: u32le
+        ucode_size: u32le
+        ucode_data: u32le
+        ucode_data_size: u32le
+        dram_stack: u32le
+        dram_stack_size: u32le
+        output_buff: u32le
+        output_buff_size: u32le
+        data_ptr: u32le
+        data_size: u32le
+        yield_data_ptr: u32le
+        yield_data_size: u32le
+      resumed_data_identity: option<tag=u8(0|1), struct TaskMicrocodeDataIdentity>
+        addr: u32le
+        size: u32le
+        sha256: array[32; u8] [len=32]
+    next_rsp_task_admission_generation: u64le
+    rsp_task_lineages: list[len=u32le, max=64; struct RspTaskLineageEntry] [max=64]
+      key: u32le [sorted_unique]
+      admission_generation: u64le
+      original_header: struct OsTaskHeader
+        task_type: u32le
+        flags: u32le
+        ucode_boot: u32le
+        ucode_boot_size: u32le
+        ucode: u32le
+        ucode_size: u32le
+        ucode_data: u32le
+        ucode_data_size: u32le
+        dram_stack: u32le
+        dram_stack_size: u32le
+        output_buff: u32le
+        output_buff_size: u32le
+        data_ptr: u32le
+        data_size: u32le
+        yield_data_ptr: u32le
+        yield_data_size: u32le
+      data_identity: option<tag=u8(0|1), struct TaskMicrocodeDataIdentity>
+        addr: u32le
+        size: u32le
+        sha256: array[32; u8] [len=32]
+      phase: enum RspTaskLineagePhase(tag=u8)
+        tag 0 => Running
+        tag 1 => ResumeAuthorized
+        tag 2 => ResumeLoaded
+    rsp_rdram_read_epoch: option<tag=u8(0|1), u64le>
+    rsp_overlay_registers: option<tag=u8(0|1), struct RspOverlayRegisters>
+      sp_status: u32le
+      sp_semaphore: bool(u8: 0|1)
+      dma_read_length: u32le
+      dma_write_length: u32le
+      dp_start: u32le
+      dp_end: u32le
+      dp_current: u32le
+      dp_status: u32le
+      dp_clock: u32le
+      dp_busy: u32le
+      dp_pipe_busy: u32le
+      dp_tmem_busy: u32le
+    renderer_residual: option<tag=u8(0|1), struct RendererResidual>
+      tile_last_load_epochs: array[8; option<tag=u8(0|1), u64le>] [len=8]
+      tmem_next_load_epoch: u64le
+      tmem_armed_load_sync: option<tag=u8(0|1), u64le>
+      tmem_valid: fixed_bools[4096; u8(0|1)] [len=4096]
+      tmem_last_load_epoch: option<tag=u8(0|1), u64le>
+      target_rows: list[len=u32le, max=8; tuple(u32le, u32le, u32le)] [max=8]
+      depth_surfaces: list[len=u32le, max=64; struct DepthSurface] [max=64; agg_pixels<=4194304]
+        address: u32le [unit=rdram_offset]
+        width: u32le [nonzero]
+        height: u32le [nonzero]
+        packed_cells: list[len=u32le, max=4194304; u32le] [len=width*height; bitpack=z:18|dz:4|source(0..=2):2]
+      host_target_height: option<tag=u8(0|1), u32le>

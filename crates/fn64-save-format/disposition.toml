@@ -1,0 +1,946 @@
+# Exhaustive field disposition mapping from v25 (`origin/main` ea58d5163aca) to F26.
+# Verified by `tests/save_format.rs::disposition_covers_every_v25_field_exactly_once`.
+#
+# Allowed dispositions (Spec R3 §6 & Spec R4 §5.3):
+# - "keep"     : explicit kept field in `v26::Machine` or container `media/*`
+# - "residual" : typed residual field in `v26::Machine::residual` (includes every R3 `rebuild*`)
+# - "exclude"  : excluded at capture; MUST name its quiet predicate / eligibility / derived rule
+
+[meta]
+baseline_version = 25
+target_version = 26
+baseline_commit = "ea58d5163aca"
+
+# ---- runner (SavedRunner) ----
+
+[[fields]]
+v25_path = "runner.cpu.tlb_entries"
+disposition = "keep"
+v26_target = "cpu.tlb_entries"
+
+[[fields]]
+v25_path = "runner.cpu.gprs"
+disposition = "keep"
+v26_target = "cpu.gprs"
+
+[[fields]]
+v25_path = "runner.cpu.hi"
+disposition = "keep"
+v26_target = "cpu.hi"
+
+[[fields]]
+v25_path = "runner.cpu.lo"
+disposition = "keep"
+v26_target = "cpu.lo"
+
+[[fields]]
+v25_path = "runner.cpu.physical_fgrs"
+disposition = "keep"
+v26_target = "cpu.physical_fgrs"
+
+[[fields]]
+v25_path = "runner.cpu.fpu_cond"
+disposition = "keep"
+v26_target = "cpu.fcsr"
+notes = "Composed into architectural FCSR bit 23 and split back on install (R3 §6.1)."
+
+[[fields]]
+v25_path = "runner.cpu.fcsr"
+disposition = "keep"
+v26_target = "cpu.fcsr"
+
+[[fields]]
+v25_path = "runner.cpu.ll_bit"
+disposition = "keep"
+v26_target = "cpu.ll_bit"
+
+[[fields]]
+v25_path = "runner.cpu.cop0_count"
+disposition = "residual"
+v26_target = "residual.cpu_context_count"
+notes = "R3 rebuild* promoted to residual in F26 (R4 §5.3); executor holds authority in clocks.cp0_count."
+
+[[fields]]
+v25_path = "runner.cpu.cop0_compare"
+disposition = "residual"
+v26_target = "residual.cpu_context_compare"
+notes = "R3 rebuild* promoted to residual in F26 (R4 §5.3); executor holds authority in clocks.cp0_compare."
+
+[[fields]]
+v25_path = "runner.cpu.cop0_count_write"
+disposition = "exclude"
+predicate = "Q-CPU"
+notes = "Consumed before parking at a capture cut (R3 §6.1)."
+
+[[fields]]
+v25_path = "runner.cpu.cop0_compare_write"
+disposition = "exclude"
+predicate = "Q-CPU"
+notes = "Consumed before parking at a capture cut (R3 §6.1)."
+
+[[fields]]
+v25_path = "runner.cpu.cop0_cond"
+disposition = "keep"
+v26_target = "cpu.cop0_cond"
+
+[[fields]]
+v25_path = "runner.cpu.cop0_status"
+disposition = "keep"
+v26_target = "cpu.cop0_status"
+
+[[fields]]
+v25_path = "runner.cpu.cop0_cause"
+disposition = "keep"
+v26_target = "cpu.cop0_cause"
+
+[[fields]]
+v25_path = "runner.cpu.cop0_epc"
+disposition = "keep"
+v26_target = "cpu.cop0_epc"
+
+[[fields]]
+v25_path = "runner.cpu.cop0_error_epc"
+disposition = "keep"
+v26_target = "cpu.cop0_error_epc"
+
+[[fields]]
+v25_path = "runner.cpu.cop0_badvaddr"
+disposition = "keep"
+v26_target = "cpu.cop0_badvaddr"
+
+[[fields]]
+v25_path = "runner.cpu.cop0_context"
+disposition = "keep"
+v26_target = "cpu.cop0_context"
+
+[[fields]]
+v25_path = "runner.cpu.cop0_xcontext"
+disposition = "keep"
+v26_target = "cpu.cop0_xcontext"
+
+[[fields]]
+v25_path = "runner.cpu.cop0_index"
+disposition = "keep"
+v26_target = "cpu.cop0_index"
+
+[[fields]]
+v25_path = "runner.cpu.cop0_entry_lo0"
+disposition = "keep"
+v26_target = "cpu.cop0_entry_lo0"
+
+[[fields]]
+v25_path = "runner.cpu.cop0_entry_lo1"
+disposition = "keep"
+v26_target = "cpu.cop0_entry_lo1"
+
+[[fields]]
+v25_path = "runner.cpu.cop0_page_mask"
+disposition = "keep"
+v26_target = "cpu.cop0_page_mask"
+
+[[fields]]
+v25_path = "runner.cpu.cop0_wired"
+disposition = "keep"
+v26_target = "cpu.cop0_wired"
+
+[[fields]]
+v25_path = "runner.cpu.cop0_entry_hi"
+disposition = "keep"
+v26_target = "cpu.cop0_entry_hi"
+
+[[fields]]
+v25_path = "runner.cpu.cop0_random_phase"
+disposition = "keep"
+v26_target = "cpu.cop0_random_phase"
+
+[[fields]]
+v25_path = "runner.cpu.cop0_watch_lo"
+disposition = "keep"
+v26_target = "cpu.cop0_watch_lo"
+
+[[fields]]
+v25_path = "runner.cpu.cop0_watch_hi"
+disposition = "keep"
+v26_target = "cpu.cop0_watch_hi"
+
+[[fields]]
+v25_path = "runner.cpu.cop0_config"
+disposition = "keep"
+v26_target = "cpu.cop0_config"
+
+[[fields]]
+v25_path = "runner.cpu.cop0_tag_lo"
+disposition = "keep"
+v26_target = "cpu.cop0_tag_lo"
+
+[[fields]]
+v25_path = "runner.cpu.cop0_ll_addr"
+disposition = "keep"
+v26_target = "cpu.cop0_ll_addr"
+
+[[fields]]
+v25_path = "runner.cpu.cop0_perr"
+disposition = "keep"
+v26_target = "cpu.cop0_perr"
+
+[[fields]]
+v25_path = "runner.cpu.cop0_write_latch"
+disposition = "keep"
+v26_target = "cpu.cop0_write_latch"
+
+[[fields]]
+v25_path = "runner.cpu.cop2_latch"
+disposition = "keep"
+v26_target = "cpu.cop2_latch"
+
+[[fields]]
+v25_path = "runner.cpu.wide_pc"
+disposition = "keep"
+v26_target = "cpu.wide_pc"
+
+[[fields]]
+v25_path = "runner.cpu.os_interrupt_mask"
+disposition = "residual"
+v26_target = "residual.os_interrupt_mask"
+
+[[fields]]
+v25_path = "runner.cpu.thread_return_pc"
+disposition = "residual"
+v26_target = "residual.thread_return_pc"
+
+[[fields]]
+v25_path = "runner.pc"
+disposition = "keep"
+v26_target = "cpu.pc"
+
+[[fields]]
+v25_path = "runner.shared_tlb"
+disposition = "residual"
+v26_target = "residual.shared_tlb"
+
+[[fields]]
+v25_path = "runner.clock"
+disposition = "keep"
+v26_target = "timing.clock"
+notes = "Recorded by name in timing section; decoupled from refusal per R4 §5.4."
+
+[[fields]]
+v25_path = "runner.icache_tags"
+disposition = "keep"
+v26_target = "timing.icache_tags"
+
+[[fields]]
+v25_path = "runner.dcache_tags"
+disposition = "keep"
+v26_target = "timing.dcache_tags"
+
+[[fields]]
+v25_path = "runner.predecessor"
+disposition = "keep"
+v26_target = "timing.predecessor"
+
+[[fields]]
+v25_path = "runner.exact_caches"
+disposition = "exclude"
+predicate = "eligibility"
+notes = "Diagnostic mode; sessions using exact primary caches cannot be saved (R4 §5.3)."
+
+# ---- executor (ExecutorState) ----
+
+[[fields]]
+v25_path = "executor.clocks.continuing"
+disposition = "residual"
+v26_target = "residual.continuing"
+
+[[fields]]
+v25_path = "executor.clocks.continuing_interrupts_masked"
+disposition = "residual"
+v26_target = "residual.continuing_interrupts_masked"
+
+[[fields]]
+v25_path = "executor.clocks.last_resumed_thread"
+disposition = "residual"
+v26_target = "residual.last_resumed_thread"
+
+[[fields]]
+v25_path = "executor.clocks.sim_time"
+disposition = "keep"
+v26_target = "clocks.sim_time"
+
+[[fields]]
+v25_path = "executor.clocks.os_time_bias"
+disposition = "residual"
+v26_target = "residual.os_time_bias"
+
+[[fields]]
+v25_path = "executor.clocks.cp0_count"
+disposition = "keep"
+v26_target = "clocks.cp0_count"
+
+[[fields]]
+v25_path = "executor.clocks.cp0_count_phase"
+disposition = "keep"
+v26_target = "clocks.cp0_count_phase"
+
+[[fields]]
+v25_path = "executor.clocks.cp0_compare"
+disposition = "keep"
+v26_target = "clocks.cp0_compare"
+
+[[fields]]
+v25_path = "executor.clocks.cp0_timer_pending"
+disposition = "keep"
+v26_target = "clocks.cp0_timer_pending"
+
+[[fields]]
+v25_path = "executor.thread"
+disposition = "exclude"
+predicate = "eligibility"
+notes = "Rebuilt on install by binding to the live sole guest-kernel host thread (R3 §6.1)."
+
+[[fields]]
+v25_path = "executor.rcp_interrupt_mask"
+disposition = "residual"
+v26_target = "residual.rcp_interrupt_mask"
+
+[[fields]]
+v25_path = "executor.peripherals.vi"
+disposition = "residual"
+v26_target = "residual.vi_manager"
+
+[[fields]]
+v25_path = "executor.peripherals.retrace"
+disposition = "residual"
+v26_target = "residual.retrace"
+
+[[fields]]
+v25_path = "executor.peripherals.accessories"
+disposition = "keep"
+v26_target = "ports.ports.accessory"
+
+[[fields]]
+v25_path = "executor.peripherals.controller_paks"
+disposition = "keep"
+v26_target = "ports.ports.pak + media/pak{1..4}.mpk"
+notes = "Metadata in ports.ports; raw bank bytes in container media/pak{1..4}.mpk (R4 §5.5)."
+
+# ---- fabric (DeviceFabricState) ----
+
+[[fields]]
+v25_path = "fabric.registers.now"
+disposition = "exclude"
+predicate = "Q-CLOCK"
+notes = "Q-CLOCK proves fabric.now == executor.sim_time, stored once in clocks.sim_time."
+
+[[fields]]
+v25_path = "fabric.registers.pi_dram_addr"
+disposition = "keep"
+v26_target = "rcp.pi_dram_addr"
+
+[[fields]]
+v25_path = "fabric.registers.pi_cart_addr"
+disposition = "keep"
+v26_target = "rcp.pi_cart_addr"
+
+[[fields]]
+v25_path = "fabric.registers.pi_status"
+disposition = "keep"
+v26_target = "rcp.pi_status"
+
+[[fields]]
+v25_path = "fabric.registers.cart_write"
+disposition = "exclude"
+predicate = "Q-PI"
+
+[[fields]]
+v25_path = "fabric.registers.mi_pending"
+disposition = "keep"
+v26_target = "rcp.mi_pending"
+
+[[fields]]
+v25_path = "fabric.registers.mi_mask"
+disposition = "keep"
+v26_target = "rcp.mi_mask"
+
+[[fields]]
+v25_path = "fabric.registers.mi_interrupt_occurrences"
+disposition = "residual"
+v26_target = "residual.mi_interrupt_occurrences"
+
+[[fields]]
+v25_path = "fabric.registers.pi_domain1"
+disposition = "keep"
+v26_target = "rcp.pi_domain1"
+
+[[fields]]
+v25_path = "fabric.registers.pi_domain2"
+disposition = "keep"
+v26_target = "rcp.pi_domain2"
+
+[[fields]]
+v25_path = "fabric.registers.pending_pi"
+disposition = "exclude"
+predicate = "Q-PI"
+
+[[fields]]
+v25_path = "fabric.registers.completed_rom_to_rdram_dmas"
+disposition = "residual"
+v26_target = "residual.completed_rom_to_rdram_dmas"
+
+[[fields]]
+v25_path = "fabric.registers.ai_dram_addr"
+disposition = "keep"
+v26_target = "rcp.ai_dram_addr"
+
+[[fields]]
+v25_path = "fabric.registers.ai_control"
+disposition = "keep"
+v26_target = "rcp.ai_control"
+
+[[fields]]
+v25_path = "fabric.registers.ai_dacrate"
+disposition = "keep"
+v26_target = "rcp.ai_dacrate"
+
+[[fields]]
+v25_path = "fabric.registers.ai_bitrate"
+disposition = "keep"
+v26_target = "rcp.ai_bitrate"
+
+[[fields]]
+v25_path = "fabric.registers.current_ai"
+disposition = "keep"
+v26_target = "rcp.current_ai"
+
+[[fields]]
+v25_path = "fabric.registers.queued_ai"
+disposition = "keep"
+v26_target = "rcp.queued_ai"
+
+[[fields]]
+v25_path = "fabric.registers.ai_dma_address_carry"
+disposition = "keep"
+v26_target = "rcp.ai_dma_address_carry"
+
+[[fields]]
+v25_path = "fabric.registers.next_ai_dma_id"
+disposition = "residual"
+v26_target = "residual.next_ai_dma_id"
+
+[[fields]]
+v25_path = "fabric.registers.dpc"
+disposition = "keep"
+v26_target = "rcp.dpc"
+
+[[fields]]
+v25_path = "fabric.registers.stalled_dpc"
+disposition = "exclude"
+predicate = "Q-DP"
+
+[[fields]]
+v25_path = "fabric.registers.pending_dpc_retirements"
+disposition = "exclude"
+predicate = "Q-DP"
+
+[[fields]]
+v25_path = "fabric.registers.pending_dpc_publications"
+disposition = "exclude"
+predicate = "Q-DP"
+notes = "Q-DP requires pending_dpc_publications empty, redeemed entries included (R4 §5.3)."
+
+[[fields]]
+v25_path = "fabric.registers.si_dram_addr"
+disposition = "keep"
+v26_target = "rcp.si_dram_addr"
+
+[[fields]]
+v25_path = "fabric.registers.diagnostics"
+disposition = "keep"
+v26_target = "rcp.diagnostics"
+
+[[fields]]
+v25_path = "fabric.registers.si_word_addr"
+disposition = "keep"
+v26_target = "rcp.si_word_addr"
+
+[[fields]]
+v25_path = "fabric.registers.si_word_data"
+disposition = "keep"
+v26_target = "rcp.si_word_data"
+
+[[fields]]
+v25_path = "fabric.registers.si_dma_error"
+disposition = "keep"
+v26_target = "rcp.si_dma_error"
+
+[[fields]]
+v25_path = "fabric.registers.pending_si"
+disposition = "exclude"
+predicate = "Q-SI"
+
+[[fields]]
+v25_path = "fabric.registers.pif_ram"
+disposition = "keep"
+v26_target = "rcp.pif_ram"
+
+[[fields]]
+v25_path = "fabric.registers.pif_latch"
+disposition = "keep"
+v26_target = "rcp.joybus_frame_configured"
+
+[[fields]]
+v25_path = "fabric.registers.rsp_memory.dmem"
+disposition = "keep"
+v26_target = "rcp.dmem"
+
+[[fields]]
+v25_path = "fabric.registers.rsp_memory.imem"
+disposition = "keep"
+v26_target = "rcp.imem"
+
+[[fields]]
+v25_path = "fabric.registers.rsp_memory.imem_generation"
+disposition = "residual"
+v26_target = "residual.imem_generation"
+
+[[fields]]
+v25_path = "fabric.registers.sp_mem_addr"
+disposition = "keep"
+v26_target = "rcp.sp_mem_addr"
+
+[[fields]]
+v25_path = "fabric.registers.sp_dram_addr"
+disposition = "keep"
+v26_target = "rcp.sp_dram_addr"
+
+[[fields]]
+v25_path = "fabric.registers.sp_dma_readback"
+disposition = "keep"
+v26_target = "rcp.sp_dma_readback"
+
+[[fields]]
+v25_path = "fabric.registers.sp_status"
+disposition = "keep"
+v26_target = "rcp.sp_status"
+
+[[fields]]
+v25_path = "fabric.registers.sp_pc"
+disposition = "keep"
+v26_target = "rcp.sp_pc"
+
+[[fields]]
+v25_path = "fabric.registers.sp_semaphore"
+disposition = "keep"
+v26_target = "rcp.sp_semaphore"
+
+[[fields]]
+v25_path = "fabric.registers.active_sp_dma"
+disposition = "exclude"
+predicate = "Q-SP"
+
+[[fields]]
+v25_path = "fabric.registers.queued_sp_dma"
+disposition = "exclude"
+predicate = "Q-SP"
+
+[[fields]]
+v25_path = "fabric.registers.vi_registers"
+disposition = "keep"
+v26_target = "rcp.vi_registers"
+
+[[fields]]
+v25_path = "fabric.registers.tv_type"
+disposition = "keep"
+v26_target = "rcp.tv_type"
+
+[[fields]]
+v25_path = "fabric.registers.vi_field_interval"
+disposition = "keep"
+v26_target = "rcp.vi_field_interval"
+
+[[fields]]
+v25_path = "fabric.registers.vi_epoch"
+disposition = "keep"
+v26_target = "rcp.vi_epoch"
+
+[[fields]]
+v25_path = "fabric.registers.pending_vi"
+disposition = "residual"
+v26_target = "residual.pending_vi"
+
+[[fields]]
+v25_path = "fabric.registers.pending_sp"
+disposition = "exclude"
+predicate = "Q-SP"
+
+[[fields]]
+v25_path = "fabric.registers.sp_yield_response"
+disposition = "residual"
+v26_target = "residual.sp_yield_response"
+
+[[fields]]
+v25_path = "fabric.registers.sp_full_sync"
+disposition = "residual"
+v26_target = "residual.sp_full_sync"
+
+[[fields]]
+v25_path = "fabric.registers.pending_dp"
+disposition = "exclude"
+predicate = "Q-DP"
+
+[[fields]]
+v25_path = "fabric.registers.events"
+disposition = "residual"
+v26_target = "residual.events"
+notes = "Q-EV restricts wire enum to Ai and Vi variants only."
+
+[[fields]]
+v25_path = "fabric.registers.next_event_sequence"
+disposition = "residual"
+v26_target = "residual.next_event_sequence"
+
+[[fields]]
+v25_path = "fabric.cartridge.bytes"
+disposition = "keep"
+v26_target = "cart.chip_kind + media/cart.{eep,sra,fla}"
+notes = "Chip identity in cart.chip_kind; raw bytes sit outside machine.bin in container media/ (R4 §5.5)."
+
+[[fields]]
+v25_path = "fabric.cartridge.pi_buffer"
+disposition = "keep"
+v26_target = "rcp.pi_buffer"
+
+[[fields]]
+v25_path = "fabric.cartridge.pi_bus_latch"
+disposition = "keep"
+v26_target = "rcp.pi_bus_latch"
+
+[[fields]]
+v25_path = "fabric.cartridge.pending_eeprom_write"
+disposition = "exclude"
+predicate = "Q-SAVE"
+
+# ---- host (SavedHost) ----
+
+[[fields]]
+v25_path = "host.pending_pi_completions"
+disposition = "exclude"
+predicate = "Q-PI"
+
+[[fields]]
+v25_path = "host.pending_si_completion"
+disposition = "exclude"
+predicate = "Q-SI"
+
+[[fields]]
+v25_path = "host.controller_manager"
+disposition = "residual"
+v26_target = "residual.controller_manager"
+
+[[fields]]
+v25_path = "host.ai_next_buffer_bug_flag"
+disposition = "residual"
+v26_target = "residual.ai_next_buffer_bug_flag"
+
+[[fields]]
+v25_path = "host.pending_vi_mode"
+disposition = "residual"
+v26_target = "residual.pending_vi_mode"
+
+[[fields]]
+v25_path = "host.active_vi_mode"
+disposition = "residual"
+v26_target = "residual.active_vi_mode"
+
+[[fields]]
+v25_path = "host.pending_vi_control"
+disposition = "residual"
+v26_target = "residual.pending_vi_control"
+
+[[fields]]
+v25_path = "host.pending_vi_x_scale"
+disposition = "residual"
+v26_target = "residual.pending_vi_x_scale_bits"
+
+[[fields]]
+v25_path = "host.pending_vi_y_scale"
+disposition = "residual"
+v26_target = "residual.pending_vi_y_scale_bits"
+
+[[fields]]
+v25_path = "host.active_vi_x_scale"
+disposition = "residual"
+v26_target = "residual.active_vi_x_scale_bits"
+
+[[fields]]
+v25_path = "host.active_vi_y_scale"
+disposition = "residual"
+v26_target = "residual.active_vi_y_scale_bits"
+
+[[fields]]
+v25_path = "host.rsp_boot_images"
+disposition = "residual"
+v26_target = "residual.rsp_boot_images"
+
+[[fields]]
+v25_path = "host.loaded_rsp_task"
+disposition = "residual"
+v26_target = "residual.loaded_rsp_task"
+
+[[fields]]
+v25_path = "host.next_rsp_task_admission_generation"
+disposition = "residual"
+v26_target = "residual.next_rsp_task_admission_generation"
+
+[[fields]]
+v25_path = "host.rsp_task_lineages"
+disposition = "residual"
+v26_target = "residual.rsp_task_lineages"
+
+[[fields]]
+v25_path = "host.rsp_interpreter"
+disposition = "keep"
+v26_target = "rsp.interpreter + residual.rsp_rdram_read_epoch + residual.rsp_overlay_registers"
+notes = "Reset/Exact/HleCompatibility kept; Unavailable/InFlight/resume_address/resume_delay excluded by Q-SP."
+
+[[fields]]
+v25_path = "host.flash.write_buffer"
+disposition = "keep"
+v26_target = "cart.flash.write_buffer"
+
+[[fields]]
+v25_path = "host.flash.erase_complete"
+disposition = "keep"
+v26_target = "cart.flash.erase_complete"
+
+[[fields]]
+v25_path = "host.flash.status"
+disposition = "keep"
+v26_target = "cart.flash.status"
+
+[[fields]]
+v25_path = "host.flash.identity"
+disposition = "keep"
+v26_target = "cart.flash.flash_type + cart.flash.flash_maker"
+
+[[fields]]
+v25_path = "host.flash.initialized"
+disposition = "residual"
+v26_target = "residual.flash_initialized"
+
+[[fields]]
+v25_path = "host.flash.pending"
+disposition = "exclude"
+predicate = "Q-SAVE"
+
+[[fields]]
+v25_path = "host.flash.mode"
+disposition = "keep"
+v26_target = "cart.flash.mode"
+
+[[fields]]
+v25_path = "host.flash.erase_setup"
+disposition = "keep"
+v26_target = "cart.flash.erase_setup"
+
+[[fields]]
+v25_path = "host.rdram_regs"
+disposition = "keep"
+v26_target = "rcp.rdram_chips"
+
+[[fields]]
+v25_path = "host.guest_running_thread_global"
+disposition = "residual"
+v26_target = "residual.guest_running_thread_global"
+
+[[fields]]
+v25_path = "host.guest_running_thread_global_mapped"
+disposition = "residual"
+v26_target = "residual.guest_running_thread_global_mapped"
+
+[[fields]]
+v25_path = "host.deferred_dom2_probe"
+disposition = "residual"
+v26_target = "residual.deferred_dom2_probe"
+
+[[fields]]
+v25_path = "host.deferred_eeprom_probe"
+disposition = "residual"
+v26_target = "residual.deferred_eeprom_probe"
+
+# ---- top-level SessionState tail ----
+
+[[fields]]
+v25_path = "rsp_phase"
+disposition = "exclude"
+predicate = "Q-SP"
+notes = "Suspended polling task (and carried DPC work / counted wait) excluded by Q-SP (R3 §6.3, R4 §5.3)."
+
+[[fields]]
+v25_path = "rdp_work.policy"
+disposition = "keep"
+v26_target = "timing.rdp_policy"
+notes = "Recorded by name in timing section; decoupled from refusal per R4 §5.4."
+
+[[fields]]
+v25_path = "rdp_work.drawing"
+disposition = "keep"
+v26_target = "rdp.work_drawing"
+
+[[fields]]
+v25_path = "mmio"
+disposition = "residual"
+v26_target = "residual.legacy_mmio"
+
+[[fields]]
+v25_path = "renderer"
+disposition = "keep"
+v26_target = "rdp.renderer_present + rdp.renderer + hidden + residual.renderer_residual"
+
+[[fields]]
+v25_path = "rdram"
+disposition = "keep"
+v26_target = "rdram.bytes"
+
+# ---- SavedRenderer (nested renderer payload) ----
+
+[[fields]]
+v25_path = "renderer.format"
+disposition = "exclude"
+predicate = "derived"
+notes = "Implied by machine format version 26 (R3 §6.4)."
+
+[[fields]]
+v25_path = "renderer.registers.other_mode"
+disposition = "keep"
+v26_target = "rdp.renderer.other_mode_high + rdp.renderer.other_mode_low"
+
+[[fields]]
+v25_path = "renderer.registers.color_image"
+disposition = "keep"
+v26_target = "rdp.renderer.color_image"
+
+[[fields]]
+v25_path = "renderer.registers.z_image"
+disposition = "keep"
+v26_target = "rdp.renderer.z_image"
+
+[[fields]]
+v25_path = "renderer.registers.fill_color"
+disposition = "keep"
+v26_target = "rdp.renderer.fill_color"
+
+[[fields]]
+v25_path = "renderer.registers.env_color"
+disposition = "keep"
+v26_target = "rdp.renderer.env_color"
+
+[[fields]]
+v25_path = "renderer.registers.prim_color"
+disposition = "keep"
+v26_target = "rdp.renderer.prim_color"
+
+[[fields]]
+v25_path = "renderer.registers.blend_color"
+disposition = "keep"
+v26_target = "rdp.renderer.blend_color"
+
+[[fields]]
+v25_path = "renderer.registers.fog_color"
+disposition = "keep"
+v26_target = "rdp.renderer.fog_color"
+
+[[fields]]
+v25_path = "renderer.registers.convert"
+disposition = "keep"
+v26_target = "rdp.renderer.convert"
+
+[[fields]]
+v25_path = "renderer.registers.key_r"
+disposition = "keep"
+v26_target = "rdp.renderer.key_r"
+
+[[fields]]
+v25_path = "renderer.registers.key_gb"
+disposition = "keep"
+v26_target = "rdp.renderer.key_gb"
+
+[[fields]]
+v25_path = "renderer.registers.prim_depth"
+disposition = "keep"
+v26_target = "rdp.renderer.prim_depth"
+
+[[fields]]
+v25_path = "renderer.registers.combine"
+disposition = "keep"
+v26_target = "rdp.renderer.combine_low + rdp.renderer.combine_high"
+
+[[fields]]
+v25_path = "renderer.registers.scissor"
+disposition = "keep"
+v26_target = "rdp.renderer.scissor"
+
+[[fields]]
+v25_path = "renderer.registers.tmem.texture_image"
+disposition = "keep"
+v26_target = "rdp.renderer.texture_image"
+
+[[fields]]
+v25_path = "renderer.registers.tmem.tiles.descriptor"
+disposition = "keep"
+v26_target = "rdp.renderer.tiles.descriptor"
+
+[[fields]]
+v25_path = "renderer.registers.tmem.tiles.size"
+disposition = "keep"
+v26_target = "rdp.renderer.tiles.size"
+
+[[fields]]
+v25_path = "renderer.registers.tmem.tiles.last_load_epoch"
+disposition = "residual"
+v26_target = "residual.renderer_residual.tile_last_load_epochs"
+
+[[fields]]
+v25_path = "renderer.registers.tmem.next_load_epoch"
+disposition = "residual"
+v26_target = "residual.renderer_residual.tmem_next_load_epoch"
+
+[[fields]]
+v25_path = "renderer.registers.tmem.armed_load_sync"
+disposition = "residual"
+v26_target = "residual.renderer_residual.tmem_armed_load_sync"
+
+[[fields]]
+v25_path = "renderer.registers.target_rows"
+disposition = "residual"
+v26_target = "residual.renderer_residual.target_rows"
+
+[[fields]]
+v25_path = "renderer.tmem.bytes"
+disposition = "keep"
+v26_target = "rdp.renderer.tmem_bytes"
+
+[[fields]]
+v25_path = "renderer.tmem.valid"
+disposition = "residual"
+v26_target = "residual.renderer_residual.tmem_valid"
+
+[[fields]]
+v25_path = "renderer.tmem.last_load_epoch"
+disposition = "residual"
+v26_target = "residual.renderer_residual.tmem_last_load_epoch"
+
+[[fields]]
+v25_path = "renderer.memory.layout"
+disposition = "keep"
+v26_target = "hidden.memory.layout_bytes"
+
+[[fields]]
+v25_path = "renderer.memory.coverage"
+disposition = "keep"
+v26_target = "hidden.memory.coverage_pages"
+
+[[fields]]
+v25_path = "renderer.memory.depth"
+disposition = "residual"
+v26_target = "residual.renderer_residual.depth_surfaces"

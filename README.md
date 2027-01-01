@@ -159,6 +159,7 @@ explain how the project fits together and what remains open.
 | Area | Crates |
 | --- | --- |
 | Desktop, library and input | `fn64-shell`, `fn64-app`, `fn64-ui`, `fn64-title`, `fn64-rom-intake`, `fn64-extension-host` |
+| Save format | `fn64-save-format` |
 | ROM discovery and recompilation | `fn64-discover`, `fn64-discover-core`, `fn64-cpu-runtime-codegen`, `fn64-recomp` |
 | Execution and audio | `fn64-session`, `fn64-boot-harness`, `fn64-abi`, `fn64-runtime`, `fn64-cpu-runtime`, `fn64-audio` |
 | Rendering | `fn64-render`, `fn64-render-ir`, `fn64-render-wgpu`, `fn64-render-reference`, `fn64-render-rt64` |

@@ -216,6 +216,12 @@ jobs:
       - run: python3 scripts/lint-toolchain-pin.py --self-test
       # local-gate: light
       - run: python3 scripts/lint-toolchain-pin.py
+      # Save-format release & migration discipline: frozen released schemas/fixtures,
+      # explicit migrator steps (no Default::default or ..), and timing rules (#1013).
+      # local-gate: light
+      - run: python3 scripts/check-save-format.py --self-test
+      # local-gate: light
+      - run: python3 scripts/check-save-format.py
       # Which CARGO_TARGET_DIR a worktree gets (External volume; a migrated worktree's
       # ./target symlink must resolve to its physical path or the release harness
       # rejects the executable path).
