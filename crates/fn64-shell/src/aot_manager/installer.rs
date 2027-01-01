@@ -1631,6 +1631,24 @@ fn verify_staged_layer2(
     })?;
     verify_exact_rustc_in_bin(bin_dir, probe).map_err(InstallerError::VerificationFailed)?;
 
+    let lld_candidates = [
+        extract_dir
+            .join("lib")
+            .join("rustlib")
+            .join(&artifact.target_triple)
+            .join("bin")
+            .join("rust-lld.exe"),
+        extract_dir.join("bin").join("rust-lld.exe"),
+        extract_dir.join("bin").join("lld.exe"),
+        extract_dir
+            .join("lib")
+            .join("rustlib")
+            .join(&artifact.target_triple)
+            .join("bin")
+            .join("gcc-ld")
+            .join("ld.lld.exe"),
+    ];
+
     if artifact.abi_lane == AbiLane::WindowsGnullvm.as_str() {
         if !artifact.bundles_linker {
             return Err(InstallerError::VerificationFailed(
@@ -1643,18 +1661,18 @@ fn verify_staged_layer2(
                 "windows-gnullvm Layer 2 pack missing bin/rustc.exe".to_owned(),
             ));
         }
-        let rustlib_target = extract_dir
-            .join("lib")
-            .join("rustlib")
-            .join(&artifact.target_triple);
-        let rust_lld = rustlib_target.join("bin").join("rust-lld.exe");
-        if !rust_lld.is_file() {
+        if !lld_candidates.iter().any(|p| p.is_file()) {
             return Err(InstallerError::VerificationFailed(format!(
-                "windows-gnullvm Layer 2 pack missing lib/rustlib/{}/bin/rust-lld.exe",
-                artifact.target_triple
+                "windows-gnullvm Layer 2 pack missing bundled lld executable (checked lib/rustlib/{}/bin/rust-lld.exe, bin/rust-lld.exe, bin/lld.exe, lib/rustlib/{}/bin/gcc-ld/ld.lld.exe)",
+                artifact.target_triple, artifact.target_triple
             )));
         }
-        let self_contained_dir = rustlib_target.join("lib").join("self-contained");
+        let self_contained_dir = extract_dir
+            .join("lib")
+            .join("rustlib")
+            .join(&artifact.target_triple)
+            .join("lib")
+            .join("self-contained");
         let crt2 = self_contained_dir.join("crt2.o");
         if !crt2.is_file() {
             return Err(InstallerError::VerificationFailed(format!(
@@ -1675,29 +1693,10 @@ fn verify_staged_layer2(
                 missing_stubs[0]
             )));
         }
-    } else if artifact.bundles_linker {
-        let lld_candidates = [
-            extract_dir.join("bin").join("rust-lld.exe"),
-            extract_dir.join("bin").join("lld.exe"),
-            extract_dir
-                .join("lib")
-                .join("rustlib")
-                .join(&artifact.target_triple)
-                .join("bin")
-                .join("rust-lld.exe"),
-            extract_dir
-                .join("lib")
-                .join("rustlib")
-                .join(&artifact.target_triple)
-                .join("bin")
-                .join("gcc-ld")
-                .join("ld.lld.exe"),
-        ];
-        if !lld_candidates.iter().any(|p| p.is_file()) {
-            return Err(InstallerError::VerificationFailed(
-                "bundled linker flag set on Layer 2 pack, but lld executable is missing".to_owned(),
-            ));
-        }
+    } else if artifact.bundles_linker && !lld_candidates.iter().any(|p| p.is_file()) {
+        return Err(InstallerError::VerificationFailed(
+            "bundled linker flag set on Layer 2 pack, but lld executable is missing".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -3516,31 +3515,79 @@ mod tests {
             );
         }
 
-        // Part 1B: On disk, a Windows toolchain missing even 1 of the 27 stubs is NOT
+        // Part 1B: On disk, a Windows toolchain missing stubs (both 26/27 and 1/27) is NOT
         // accepted as `Ready` or `NeedsLayer1` by `setup_plan::probe_native_setup_with`.
-        let incomplete_data = tempfile::tempdir().unwrap();
-        seed_complete_cached_layer2(incomplete_data.path(), os, target_triple);
-        let removed_stub = incomplete_data
+        let win_probe = RealFsMockToolProbe::new(os, arch, MockProbe::new(os, arch));
+        for keep_count in [WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS.len() - 1, 1] {
+            let incomplete_data = tempfile::tempdir().unwrap();
+            seed_complete_cached_layer2(incomplete_data.path(), os, target_triple);
+            let sc_dir = incomplete_data
+                .path()
+                .join("toolchains")
+                .join(cached_toolchain_dir_name(target_triple))
+                .join("lib")
+                .join("rustlib")
+                .join(target_triple)
+                .join("lib")
+                .join("self-contained");
+            for stub in &WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS[keep_count..] {
+                fs::remove_file(sc_dir.join(stub)).unwrap();
+            }
+            let incomplete_plan =
+                probe_native_setup_with(&win_probe, incomplete_data.path(), None, Some(TEST_REV));
+            assert_ne!(incomplete_plan.status, SetupStatus::Ready);
+            assert_ne!(incomplete_plan.status, SetupStatus::NeedsLayer1);
+            assert!(incomplete_plan.detected_tools.linker.is_none());
+            assert!(incomplete_plan
+                .missing_layers
+                .iter()
+                .any(|l| l.id == LayerId::WindowsGnullvmStubs));
+        }
+
+        // Part 1C: Alternate valid linker location (`bin/rust-lld.exe` without
+        // `lib/rustlib/<triple>/bin/rust-lld.exe`, plus `crt2.o` and all 27 stubs)
+        // passes `verify_staged_layer2` and is rediscovered by `setup_plan`.
+        let alt_lld_data = tempfile::tempdir().unwrap();
+        seed_complete_cached_layer2(alt_lld_data.path(), os, target_triple);
+        let alt_tc_root = alt_lld_data
             .path()
             .join("toolchains")
-            .join(cached_toolchain_dir_name(target_triple))
-            .join("lib")
-            .join("rustlib")
-            .join(target_triple)
-            .join("lib")
-            .join("self-contained")
-            .join(WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS[WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS.len() - 1]);
-        fs::remove_file(&removed_stub).unwrap();
-        let win_probe = RealFsMockToolProbe::new(os, arch, MockProbe::new(os, arch));
-        let incomplete_plan =
-            probe_native_setup_with(&win_probe, incomplete_data.path(), None, Some(TEST_REV));
-        assert_ne!(incomplete_plan.status, SetupStatus::Ready);
-        assert_ne!(incomplete_plan.status, SetupStatus::NeedsLayer1);
-        assert!(incomplete_plan.detected_tools.linker.is_none());
-        assert!(incomplete_plan
-            .missing_layers
-            .iter()
-            .any(|l| l.id == LayerId::WindowsGnullvmStubs));
+            .join(cached_toolchain_dir_name(target_triple));
+        fs::remove_file(
+            alt_tc_root
+                .join("lib")
+                .join("rustlib")
+                .join(target_triple)
+                .join("bin")
+                .join("rust-lld.exe"),
+        )
+        .unwrap();
+        fs::write(alt_tc_root.join("bin").join("rust-lld.exe"), b"lld").unwrap();
+        let alt_artifact = ToolchainPackArtifact {
+            pack_id: pack_id.to_owned(),
+            abi_lane: abi_lane.to_owned(),
+            target_triple: target_triple.to_owned(),
+            os: "windows".to_owned(),
+            arch: "x86_64".to_owned(),
+            filename: l2_file.clone(),
+            sha256: "0".repeat(64),
+            size_bytes: 1,
+            uncompressed_bytes: 1,
+            file_count: 1,
+            extract_subdir: format!("toolchains/{}", cached_toolchain_dir_name(target_triple)),
+            rustc_relpath: rustc_relpath.to_owned(),
+            bundles_linker: true,
+            url: None,
+        };
+        verify_staged_layer2(&alt_tc_root, &alt_artifact, &win_probe)
+            .expect("bin/rust-lld.exe alternate linker path must pass verify_staged_layer2");
+        let alt_plan =
+            probe_native_setup_with(&win_probe, alt_lld_data.path(), None, Some(TEST_REV));
+        assert_eq!(alt_plan.status, SetupStatus::NeedsLayer1);
+        assert_eq!(
+            alt_plan.detected_tools.linker.as_ref().map(|l| l.kind),
+            Some(LinkerKind::WindowsGnullvmBundled)
+        );
 
         // Part 2: Complete Windows Layer 2 archive (rust-lld.exe + crt2.o + all 27 stubs)
         // passes staging verification, is rediscovered as `NeedsLayer1` before Layer 1,
