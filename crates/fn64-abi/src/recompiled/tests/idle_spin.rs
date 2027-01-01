@@ -128,6 +128,7 @@ fn steps_to_timer_deadline(delay: u32, budget: u32) -> (u32, u64) {
 fn an_inert_idle_spin_reaches_the_next_deadline_in_one_step() {
     let (steps, reached) = steps_to_timer_deadline(NOP, 4096);
     assert_eq!(steps, 1, "one checkpoint, not one per iteration");
+    assert_eq!(batched_idle_instructions(), reached - 2);
     assert_eq!(
         reached, FIRST_ITERATION_AT_OR_PAST_DEADLINE,
         "the batch ends where the per-iteration run first crosses the deadline"
@@ -157,6 +158,7 @@ fn an_inert_idle_spin_batch_stops_at_the_slice_budget() {
 fn a_spin_whose_delay_slot_has_an_effect_runs_every_iteration() {
     let (steps, reached) = steps_to_timer_deadline(ADDIU_T0_T0_1, 4096);
     assert_eq!(u64::from(steps), FIRST_ITERATION_AT_OR_PAST_DEADLINE / 2);
+    assert_eq!(batched_idle_instructions(), 0);
     assert_eq!(reached, FIRST_ITERATION_AT_OR_PAST_DEADLINE);
 }
 

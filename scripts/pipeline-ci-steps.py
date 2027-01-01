@@ -9,6 +9,7 @@ command per line, in gate order:
   deny     `uses: EmbarkStudios/cargo-deny-action` -> `cargo deny check`
   clippy   `cargo clippy ...` steps of the lint job
   test     `cargo nextest run --workspace` and the hardware suite of the test job
+  flagship private play scenes, including fast train gates on engine paths
   desktop  `cargo build|nextest ...` steps of desktop-platforms (the macOS leg)
   full     any step whose line above is `# local-gate: full-only` (slow Metal suites,
            the merge train's self-test): skipped by `local-gate.sh --fast`
@@ -30,15 +31,16 @@ import sys
 from pathlib import Path
 
 CI = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml"
-ORDER = ["python", "deny", "clippy", "test", "desktop", "full", "light", "lightfull"]
+ORDER = ["python", "deny", "clippy", "test", "flagship", "desktop", "full", "light", "lightfull"]
 # Placement the fast gate depends on: the generated-docs map check stays in every gate (two
 # lanes can break it together), and the slow fixture reruns stay on full gates only.
 REQUIRED = [
+    ("flagship", "python3 scripts/flagship-card.py"),
     ("light", "python3 scripts/land-train.py --check-map"),
     ("lightfull", "python3 scripts/land-train.py --self-test"),
     ("lightfull", "python3 scripts/test-gate-self-test-timings.py"),
 ]
-OPTIONAL = {"full", "light", "lightfull"}
+OPTIONAL = {"flagship", "full", "light", "lightfull"}
 JOB_FAMILY = {"docs": "python", "lint": "clippy", "test": "test", "desktop-platforms": "desktop"}
 USES_MAPPED = {"EmbarkStudios/cargo-deny-action": ("deny", "cargo deny check")}
 USES_IGNORED = (
@@ -108,6 +110,9 @@ def commands(text):
         if value.startswith("sudo apt-get"):
             continue
         if family is None:
+            continue
+        if family == "test" and value == "python3 scripts/flagship-card.py":
+            out["flagship"].append(value)
             continue
         if not value.startswith(RUN_PREFIX[family]):
             raise SystemExit(f"ci.yml: unrecognised `run: {value}` in job {job!r}; teach pipeline-ci-steps.py")

@@ -1047,6 +1047,8 @@ def decide_command(
             parts = [f"cargo check --locked --manifest-path {shlex.quote(m)}" for m in needed]
             return "run", " && ".join(parts), f"scoped tool workspaces: {', '.join(needed)}"
 
+        if "scripts/flagship-card.py" in tokens:
+            return "run", command, "explicit full gate includes private play"
         if "scripts/hardware-suite.py" in command and "--self-test" not in command:
             named = {name for flag, name in zip(tokens, tokens[1:]) if flag == "--package"}
             named |= {tok.split("=", 1)[1] for tok in tokens if tok.startswith("--package=")}

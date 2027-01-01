@@ -37,6 +37,7 @@ import argparse
 import fnmatch
 import json
 import re
+import runpy
 import shlex
 import subprocess
 import sys
@@ -262,14 +263,18 @@ def plan(base: str | None, force_full: bool, head: str | None = None) -> dict:
     meta = json.loads(subprocess.run(
         ["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=ROOT, capture_output=True, text=True, check=True).stdout)
     crate_dirs, deps = workspace_graph(meta)
-    result = make_plan(changed_files(base, head), json.loads(RULES.read_text()), crate_dirs, deps,
+    paths = changed_files(base, head)
+    result = make_plan(paths, json.loads(RULES.read_text()), crate_dirs, deps,
                        full_only=full_only_test_crates(json.loads(LANES.read_text())))
+    result["flagship"] = runpy.run_path(str(ROOT / "scripts/land-train.py"))["flagship_paths"](paths)
     result["base"] = base
     return result
 
 
 def rewrite_tokens(tokens: list[str], pl: dict, family: str = "") -> list[str] | None:
     """The command to run, or None to skip it."""
+    if "scripts/flagship-card.py" in tokens:
+        return tokens if pl.get("flagship", pl["mode"] != "non-rust") else None
     if pl["mode"] == "full":
         return tokens
     if pl["mode"] == "non-rust":

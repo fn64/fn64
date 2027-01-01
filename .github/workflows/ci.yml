@@ -91,6 +91,9 @@ jobs:
       # The hardware test ROM against its committed baseline. The ROM is private, so this
       # skips with a notice on hosted runners and fails closed on the Studio (docs/CI.md).
       - run: python3 scripts/hardware-suite.py --package fn64-boot-harness --package fn64-session
+      # Hosted runners have no private panel. Studio always requests a receipt.
+      - run: python3 scripts/flagship-card.py
+        if: runner.environment != 'github-hosted'
 
   lint:
     name: clippy (workspace, -D warnings)
@@ -308,6 +311,8 @@ jobs:
       # gate-canaries.py: loud failure on a missing or malformed canary set.
       # local-gate: light
       - run: python3 scripts/test-gate-canaries.py
+      # local-gate: light
+      - run: python3 scripts/test-flagship-card.py
       # compare-aot-fields.py: which K10 records it compares, and the verdict it gives (#1139).
       # local-gate: light
       - run: python3 scripts/test-compare-aot-fields.py

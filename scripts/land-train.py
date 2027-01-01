@@ -811,6 +811,34 @@ def describe_reverts(cwd, sha, found):
                  " ".join(f'--trailer "Allow-Revert: {c} <reason>"' for c in undone))
     return "\n".join(lines)
 
+# This runner also executes from a standalone copy of origin/main.
+FLAGSHIP_PREFIXES = tuple("crates/fn64-" + name + "/" for name in (
+    "abi", "app", "audio", "boot-harness", "cpu-runtime", "cpu-runtime-codegen",
+    "diag", "discover", "discover-core", "extension-host", "net", "recomp", "rom-intake",
+    "runtime", "session", "shell", "timing-trace", "title", "ui",
+)) + ("crates/fn64-render", "vendor/", ".cargo/", "tools/k10-probe/")
+
+
+def flagship_paths(paths):
+    return any(p.startswith(FLAGSHIP_PREFIXES) or p in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
+               for p in paths)
+
+
+def valid_flagship(card, head, run_id):
+    if (not isinstance(card, dict) or card.get("engine_sha") != head or card.get("run_id") != run_id
+            or not re.fullmatch(r"[a-f0-9]{40}", head) or type(card.get("exit")) is not int or card["exit"] != 0
+            or not isinstance(card.get("failures"), list)
+            or not all(re.fullmatch(r"[a-f0-9]{64}", str(card.get(k, "")))
+                       for k in ("panel_sha256", "baseline_sha256", "card_sha256"))):
+        return False
+    if not card["failures"]:
+        return "waiver" not in card
+    w = card.get("waiver")
+    return (isinstance(w, dict) and all(isinstance(w.get(k), str) and w[k].strip() for k in ("card", "reason"))
+            and type(w.get("issued")) is int and w.get("expires") == w["issued"] + 7 * 86400
+            and w["issued"] <= time.time() < w["expires"])
+
+
 class Train:
     # Eviction's view of the host and its one way to act on it; the self-test swaps in fakes.
     process_table = staticmethod(process_table)
@@ -958,6 +986,34 @@ class Train:
         return subprocess.run([sys.executable, "-I", "-", "alive"], input=r.stdout, text=True, cwd=self.cwd,
                               capture_output=True).returncode == 0
 
+    def needs_flagship(self, tree, head):
+        base = git("merge-base", MAIN_REF, head, cwd=self.cwd, check=False).stdout.strip() or MAIN_REF
+        diff = git("diff", "--no-renames", "--name-only", "-z", base, tree, cwd=self.cwd, check=False)
+        return diff.returncode != 0 or flagship_paths(diff.stdout.split("\0"))
+
+    def flagship_ok(self, doc):
+        card = doc.get("flagship")
+        if card is None:
+            return not self.needs_flagship(doc["tree"], doc["head"])
+        return (valid_flagship(card, doc["head"], doc["run_id"])
+                and git("rev-parse", "--verify", doc["head"] + "^{tree}", cwd=self.cwd,
+                        check=False).stdout.strip() == doc["tree"])
+
+    def train_receipt(self, tree, tip):
+        path = self.train_receipts / tree
+        if not path.is_file():
+            return False
+        if not self.needs_flagship(tree, tip):
+            return True
+        try:
+            doc = json.loads(path.read_bytes())
+            key = (self.receipts / ".key").read_bytes()
+            return (doc["tree"] == tree and doc["head"] == tip and doc["mode"] == "train"
+                    and hmac.compare_digest(doc["mac"], self.receipt_mac(key, doc))
+                    and self.flagship_ok(doc))
+        except (OSError, KeyError, TypeError, ValueError):
+            return False
+
     def full_receipt(self, tree, require_full_scope=False, require_exhaustive=False):
         """A receipt counts only if the gate wrote it: it parses, names this tree, records a
         passing full run whose log exists, and carries a valid HMAC. A hand-typed file fails the
@@ -975,7 +1031,7 @@ class Train:
         try:
             text = path.read_text()
             if text.strip() == "full v2":
-                return (not require_exhaustive) and time.time() < self.v2_until
+                return (not require_exhaustive) and time.time() < self.v2_until and not self.needs_flagship(tree, tree)
             doc = json.loads(text)
             key = (self.receipts / ".key").read_bytes()
             scope = doc.get("scope", "full")
@@ -1000,8 +1056,9 @@ class Train:
                 and isinstance(doc.get("log"), str)
                 and Path(doc["log"]).is_file()
                 and hmac.compare_digest(str(doc.get("mac", "")), self.receipt_mac(key, doc))
+                and self.flagship_ok(doc)
             )
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, KeyError):
             return False
 
     def stage_receipt(self, tree, tag, meta):
@@ -1010,6 +1067,12 @@ class Train:
             "head": meta["head"], "steps": meta["steps"], "holder": meta["holder"],
             "run_id": meta["run_id"], "log": meta["log"], "recorded": int(time.time()),
         }
+        if meta.get("train"):
+            doc["mode"] = "train"
+        if "flagship" in meta:
+            doc["flagship"] = meta["flagship"]
+        if not self.flagship_ok(doc):
+            raise SystemExit("land-train: required flagship evidence is missing, invalid or expired")
         if meta.get("scope", "full") != "full":
             doc["scope"] = meta["scope"]
             doc["crates"] = meta.get("crates", "")
@@ -1038,7 +1101,8 @@ class Train:
         # Two full gates on one tree (two worktrees at the same commit) both stage and then
         # rename; a shared temp name lets the first rename take the second writer's file, so
         # the second rename fails and a passing gate exits 1. The tag keeps them apart.
-        os.replace(self.stage_receipt(tree, os.getpid() if tag is None else tag, meta), self.receipts / tree)
+        dest = self.train_receipts if meta.get("train") else self.receipts
+        os.replace(self.stage_receipt(tree, os.getpid() if tag is None else tag, meta), dest / tree)
 
     def linear_lane(self, sha):
         """SHA's merge base with main, if no merge commit lies between them, else None. A patch
@@ -1079,6 +1143,8 @@ class Train:
         receipt head), merged onto SHA's own merge base with main, must give exactly SHA's tree.
         The receipt's base must be behind that base and fresh enough for check-base-fresh.sh,
         and main-watch must be alive (docs/CI.md, "Patch receipts")."""
+        if self.needs_flagship(git("rev-parse", f"{sha}^{{tree}}", cwd=self.cwd), sha):
+            return None
         base = self.linear_lane(sha)
         key = patch_key(self.cwd, base, sha) if base else None
         if key is None:
@@ -1281,7 +1347,7 @@ class Train:
 
     def gated(self, tip, receipts=True):
         tree = git("rev-parse", f"{tip}^{{tree}}", cwd=self.wt)
-        if receipts and (self.full_receipt(tree) or (self.train_receipts / tree).is_file()):
+        if receipts and (self.full_receipt(tree) or self.train_receipt(tree, tip)):
             log(f"tip {tip[:12]}: tree {tree[:12]} already has a receipt; no gate")
             return True
         if tree in self.gate_memo:
@@ -1293,6 +1359,8 @@ class Train:
         self.checkout(tip)
         log(f"gating {tip[:12]} in {self.wt}: {self.gate}")
         ok = self.run_gate() == 0
+        if ok and self.needs_flagship(tree, tip):
+            ok = self.train_receipt(tree, tip)
         self.checkpoint()  # a gate stopped by our own signal did not fail
         self.gate_memo[tree] = ok
         if ok:
@@ -1821,6 +1889,9 @@ class Train:
                         continue
                     tip = tips[good - 1][1]
                 # runtime gate
+                tree = git("rev-parse", f"{tip}^{{tree}}", cwd=self.wt)
+                if self.needs_flagship(tree, tip) and not (self.full_receipt(tree) or self.train_receipt(tree, tip)):
+                    raise RuntimeError("missing or expired flagship evidence at push")
                 self.write_json(self.inflight, {"tip": tip, "base": base, "at": time.time(), "entries": [
                     dict(e, landed=landed, pairs=self.pairs.get(e["key"], [])) for e, landed in tips[:good]]})
                 self.push_err = ""
@@ -2705,7 +2776,7 @@ def self_test():
 
         # Two receipt writers on one tree, forced to interleave stage A, stage B, rename A,
         # rename B: both renames succeed with distinct tags; a shared tag loses B's file.
-        tree = "f" * 40
+        tree = git("rev-parse", "origin/main^{tree}", cwd=main)
         a, b = t.stage_receipt(tree, "a", meta(tree)), t.stage_receipt(tree, "b", meta(tree))
         os.replace(a, t.receipts / tree); os.replace(b, t.receipts / tree)
         assert t.full_receipt(tree)
@@ -3724,6 +3795,8 @@ def main(argv):
     hr.add_argument("--full", action="store_true", help="only a receipt whose gate covered the whole workspace")
     hr.add_argument("--exhaustive", action="store_true", help="only an exhaustive full receipt (for main-watch)")
     rr = sub.add_parser("record-receipt")
+    rr.add_argument("--flagship", type=Path)
+    rr.add_argument("--train", action="store_true")
     rr.add_argument("--tree", required=True)
     rr.add_argument("--head", required=True)
     rr.add_argument("--steps", type=int, required=True)
@@ -3798,8 +3871,11 @@ def main(argv):
                     scope=ns.scope, scoped=ns.scoped, non_rust=ns.non_rust, crates=ns.crates,
                     skipped_lanes=[x for x in ns.skipped_lanes.split(",") if x],
                     allow_revert=allowed_reverts(t.cwd, ns.head) if re.fullmatch(r"[0-9a-f]{40,64}", ns.head) else [])
+        if ns.flagship:
+            meta["flagship"] = json.loads(ns.flagship.read_bytes())
+        meta["train"] = ns.train
         t.record_receipt(ns.tree, meta)
-        if ns.scope == "full" and not ns.scoped and not ns.non_rust:
+        if not ns.train and ns.scope == "full" and not ns.scoped and not ns.non_rust:
             t.record_patch_receipt(ns.tree, ns.head, meta)
         return 0
     if ns.cmd == "withdraw":

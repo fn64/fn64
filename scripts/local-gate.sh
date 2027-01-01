@@ -7,7 +7,7 @@
 # check added to CI runs here without editing this file. Order: python lints
 # and cargo deny (cheap, fail fast), clippy, workspace nextest, desktop tests.
 #
-# Usage: scripts/local-gate.sh [--fast] [--full] [--exhaustive] [--base REF] [--holder NAME] [--stale-ok]
+# Usage: scripts/local-gate.sh [--fast] [--full] [--exhaustive] [--base REF] [--holder NAME] [--stale-ok] [--allow-regression CARD REASON]
 #   --holder  name for the gate's pidfile (default $FN64_LANE, else the branch); the gate
 #          runs in its own process group, see scripts/pipeline-gate-run.py
 #   --full  gate the full workspace (`clippy --workspace --all-targets`, `nextest --workspace`,
@@ -35,9 +35,13 @@ exhaustive_reason=""
 stale_ok=0
 plan_base=""
 holder="${FN64_LANE:-$(git rev-parse --abbrev-ref HEAD)}"
+flagship_args=()
 args=("$@")
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --allow-regression)
+      [[ $# -ge 3 ]] || { echo "expected --allow-regression CARD REASON" >&2; exit 2; }
+      flagship_args=(--allow-regression "$2" "$3"); shift 3 ;;
     --fast) fast=1; shift ;;
     --full) force_full=1; shift ;;
     --exhaustive) exhaustive=1; force_full=1; exhaustive_reason="--exhaustive"; shift ;;
@@ -123,7 +127,7 @@ fi
 # exit status, this run's log path and an HMAC; land-train.py rejects a receipt that lacks them,
 # so never write one by hand.
 gate_tree=""
-if [[ $fast -eq 0 && -z "$(git status --porcelain --untracked-files=no)" ]]; then
+if [[ ( $fast -eq 0 || ${FN64_GATE_CLASS:-} == train ) && -z "$(git status --porcelain --untracked-files=no)" ]]; then
   gate_tree="$(git rev-parse 'HEAD^{tree}')"
 fi
 
@@ -153,10 +157,11 @@ gate_started=$(date +%s)
 gate_passed=0
 light_pid="" light_log="" light_rc="" light_steps=0
 affected_plan="" full_scope_plan="" skipped_lanes_file="" step_reason_file="" lane_count_file=""
-ran_standalone_file="" step_standalone_file=""
+ran_standalone_file="" step_standalone_file="" flagship_receipt=""
 gate_report() {
   local rc=$? verdict=pass
   set +e
+  [[ -n "$flagship_receipt" ]] && rm -f "$flagship_receipt"
   [[ -n "$affected_plan" ]] && rm -f "$affected_plan"
   [[ -n "$full_scope_plan" ]] && rm -f "$full_scope_plan"
   [[ -n "$skipped_lanes_file" ]] && rm -f "$skipped_lanes_file"
@@ -207,6 +212,9 @@ else
   [[ $force_full -eq 1 ]] && plan_args+=(--full)
   [[ -n "$plan_base" ]] && plan_args+=(--base "$plan_base")
   python3 scripts/pipeline-affected.py "${plan_args[@]}" >/dev/null
+fi
+flagship_step="$(python3 scripts/pipeline-affected.py rewrite --plan "$affected_plan" -- "python3 scripts/flagship-card.py")"
+if [[ -z "${FN64_GATE_PLAN:-}" ]]; then
   # Without a live main-watch backstop, affected Rust gates escalate to full workspace gating
   # (land-train.py rejects --scope affected when main-watch is down). Strictly non-Rust diffs
   # touch zero Rust/Cargo/C/shader/vendor or crate-referenced files, so they still run the fast
@@ -309,6 +317,17 @@ ran_standalone_file="$(mktemp "${TMPDIR:-/tmp}/fn64-standalone.XXXXXX")"
 step_standalone_file="$(mktemp "${TMPDIR:-/tmp}/fn64-step-standalone.XXXXXX")"
 while IFS=$'\t' read -r family ci_cmd; do
   : > "$step_standalone_file"
+  if [[ "$family" == flagship ]]; then
+    if [[ -z "$flagship_step" ]]; then
+      echo "== skipped private play (no engine or app changes)"
+      continue
+    fi
+    flagship_receipt="$(mktemp "${TMPDIR:-/tmp}/fn64-flagship.XXXXXX")"
+    printf '\n== %s\n' "$ci_cmd"
+    step "$ci_cmd" python3 scripts/flagship-card.py --receipt "$flagship_receipt" ${flagship_args[@]+"${flagship_args[@]}"} </dev/null
+    count=$((count + 1))
+    continue
+  fi
   if [[ $use_full_scope -eq 1 ]]; then
     filter_args=(filter-step --plan "$full_scope_plan" --family "$family" --reason-out "$step_reason_file" --ran-standalone-file "$ran_standalone_file" --record-standalone-out "$step_standalone_file" --workspace-build-planned)
     [[ $workspace_nextest_ran -eq 1 ]] && filter_args+=(--workspace-nextest-ran)
@@ -467,6 +486,8 @@ if [[ -n "$gate_tree" && "$(git rev-parse 'HEAD^{tree}')" == "$gate_tree" \
   receipt_cmd=(python3 scripts/land-train.py record-receipt --tree "$gate_tree" --head "$(git rev-parse HEAD)"
     --steps "$count" --holder "$holder" --run-id "$FN64_GATE_RUN_ID" --log "$gate_log"
     --scope "$receipt_scope" --crates "$gate_crates" --skipped-lanes="$skipped_lanes")
+  [[ -n "$flagship_receipt" ]] && receipt_cmd+=(--flagship "$flagship_receipt")
+  [[ $fast -eq 1 ]] && receipt_cmd+=(--train)
   [[ $receipt_scoped -eq 1 ]] && receipt_cmd+=(--scoped)
   [[ $receipt_non_rust -eq 1 ]] && receipt_cmd+=(--non-rust)
   "${receipt_cmd[@]}" \

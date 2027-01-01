@@ -220,6 +220,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--self-test"]:
+        sys.exit(subprocess.call([sys.executable, Path(__file__).with_name("test-gate-canaries.py")]))
     try:
         sys.exit(main())
     except CanaryError as error:

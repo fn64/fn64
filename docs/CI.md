@@ -798,3 +798,48 @@ less batched inert spins (`retire_inert_idle_spin` in the ABI). Darwin's
 `proc_pid_rusage` (`RUSAGE_INFO_V4`, SDK sys/resource.h) counts retired host
 instructions across the process. This is a headless cost proxy. It cannot
 certify interactive frame pacing, sound or the app's settings wiring.
+
+### Running the landing check
+
+On Studio, `scripts/local-gate.sh` runs `scripts/flagship-card.py` for engine,
+recompiler, renderer, audio and app changes, including the train's fast check
+on a combined tip. Shared build inputs and K10 also count. The path list
+lives in `flagship_paths` in the standalone train runner. Explicit `--full`
+and `--exhaustive` always run it. A normal non-Rust gate skips it. Hosted CI
+runs the asset-free tests and skips private play.
+
+Keep the panel, assets, baseline and run directories outside git. Set
+`FN64_FLAGSHIP_PANEL` or use
+`${XDG_STATE_HOME:-$HOME/.local/state}/pm/fn64-corpus-audit/flagship/panel.json`.
+The panel schema is `fn64.flagship.v1`. Its `scenes` object maps one to six
+normalized ROM SHA-256 keys to objects with `rom`, `script`, `pins` and an
+optional `pack` archive. Paths resolve relative to the panel. The optional
+archive adds a second playthrough that must load overrides. The input
+fingerprint binds the ROM identities, script and pack bytes and pin positions.
+Changing the selection or stimuli requires a new reviewed baseline.
+
+For initial setup on a clean, known-good revision, run
+`scripts/pipeline-slot.sh -- python3 scripts/flagship-card.py --write-baseline`.
+This creates `baseline.json` next to the panel and refuses to replace it.
+Inspect each contact sheet to confirm the scene. To advance the baseline
+after a passing landing, archive the previous one outside the checkout first.
+Run the same command without `--write-baseline` to compare. Each private
+`run-*` directory holds the build log, per-scene reports, contact sheets and
+`card.json`. Scene seconds include native linking. Pack seconds include the
+first pass. Scenes overlap in wall time.
+
+Only exit 0 passes. Exit 1 marks a regression, 2 a setup problem and 3
+invalid evidence such as a dirty or mismatched engine stamp. A crash,
+hang, wrong picture, zero native execution, loss of previously present
+play-window native execution, or drop of more than one percentage point
+in either native share fails. HD and wide counts cannot fall, refusals cannot
+gain a reason and HD/SD switches cannot increase. The host instruction limit
+is 102% of the baseline for the same window. These are regression checks.
+A scene with no existing widescreen coverage can still pass.
+
+`scripts/local-gate.sh --allow-regression CARD "reason"` records a regression
+waiver in the signed receipt. The first use starts a seven-day period for
+that card. Reusing the card cannot extend it. Setup errors and invalid runs
+cannot be waived. The train checks expiry when reading the receipt and again
+before pushing. In-scope patch receipts and unsigned train markers cannot
+stand in for a measured tree.
