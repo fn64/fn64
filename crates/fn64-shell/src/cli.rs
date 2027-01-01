@@ -810,6 +810,47 @@ pub struct FileConfig {
     pub game: BTreeMap<String, FileGameConfig>,
 }
 
+impl FileConfig {
+    /// Normalize valid 64-hex `[game.<sha256>]` keys to lowercase (exact
+    /// lowercase wins deterministically on case collision) and skip invalid
+    /// keys (such as `[game.defaults]`) instead of panicking at startup.
+    pub(crate) fn normalized_games(
+        raw_games: BTreeMap<String, FileGameConfig>,
+        warn: bool,
+    ) -> BTreeMap<String, FileGameConfig> {
+        let mut games = BTreeMap::new();
+        let mut non_canonical = Vec::new();
+        for (raw_key, entry) in raw_games {
+            if fn64_boot_harness::is_valid_sha256_hex(&raw_key) {
+                games.insert(raw_key, entry);
+            } else {
+                let lower = raw_key.to_ascii_lowercase();
+                if fn64_boot_harness::is_valid_sha256_hex(&lower) {
+                    non_canonical.push((raw_key, lower, entry));
+                } else if warn {
+                    eprintln!(
+                        "[fn64-shell] WARNING: ignoring invalid [game.{raw_key:?}] key in \
+                         fn64.toml (expected a 64-character hex SHA-256)"
+                    );
+                }
+            }
+        }
+        for (raw_key, lower, entry) in non_canonical {
+            if games.contains_key(&lower) {
+                if warn {
+                    eprintln!(
+                        "[fn64-shell] WARNING: ignoring duplicate [game.{raw_key:?}] key in \
+                         fn64.toml because [game.{lower:?}] is already defined"
+                    );
+                }
+            } else {
+                games.insert(lower, entry);
+            }
+        }
+        games
+    }
+}
+
 /// Where this process finds `fn64.toml`, to read it again after it started.
 #[derive(Clone, Debug)]
 pub struct ConfigLocation(Vec<PathBuf>);
@@ -833,9 +874,9 @@ impl ConfigLocation {
                     format!("{} is malformed: {error}", path.display()),
                 )
             })?;
-            return Ok(config
-                .game
-                .get(rom_sha256)
+            let games = FileConfig::normalized_games(config.game, false);
+            return Ok(games
+                .get(&rom_sha256.to_ascii_lowercase())
                 .and_then(|game| game.settings.get(key))
                 .cloned());
         }
@@ -1993,7 +2034,7 @@ impl Knobs {
             .and_then(|netplay| netplay.relay_url.take());
         let session = file
             .netplay
-            .filter(|netplay| relay_url.is_none() || netplay.session != NetplayCliRaw::default());
+            .filter(|netplay| netplay.session != NetplayCliRaw::default());
         let netplay = cli
             .netplay
             .resolve(session.map(|netplay| netplay.session))?;
@@ -2374,12 +2415,8 @@ impl Knobs {
             dpc_readback_mode: dpc_readback_override.unwrap_or(wgpu_default.dpc_readback_mode),
         };
 
-        let mut games = file.game;
-        for (sha, entry) in &mut games {
-            assert!(
-                fn64_boot_harness::is_valid_sha256_hex(sha),
-                "fn64.toml: [game.{sha:?}] key must be a 64-character lowercase hex SHA-256"
-            );
+        let mut games = FileConfig::normalized_games(file.game, true);
+        for entry in games.values_mut() {
             // CLI flags beat `[game.<sha256>]` overrides, which in turn beat
             // global `[video]`. Clearing CLI-overridden fields on per-game
             // entries lets `video_for_game` apply `game.or(video)` cleanly.
@@ -4982,11 +5019,57 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "64-character lowercase hex SHA-256")]
-    fn malformed_game_sha_key_in_fn64_toml_panics_loudly() {
-        let parsed: FileConfig =
-            toml::from_str("[game.not-a-sha]\ncamera = \"widescreen\"\n").expect("parses table");
-        let _ = Knobs::resolve(Cli::parse_from(["fn64"]), Some(parsed), |_| None);
+    fn malformed_and_uppercase_game_sha_keys_normalize_or_skip_without_panicking() {
+        let lower_sha = "a1b2c3d4".repeat(8);
+        let upper_sha = lower_sha.to_ascii_uppercase();
+        let collide_lower = "f0e1d2c3".repeat(8);
+        let collide_upper = collide_lower.to_ascii_uppercase();
+        let toml_text = format!(
+            r#"
+[game.defaults]
+camera = "widescreen"
+
+[game.not-a-sha]
+overscan = 7
+
+[game."{upper_sha}"]
+camera = "widescreen"
+render-scale = "2x"
+overscan = 4
+
+[game."{upper_sha}".settings]
+controller-pak = true
+
+[game."{collide_upper}"]
+overscan = 9
+
+[game."{collide_lower}"]
+overscan = 2
+"#
+        );
+        let parsed: FileConfig = toml::from_str(&toml_text).expect("parses table");
+        let knobs = Knobs::resolve(Cli::parse_from(["fn64"]), Some(parsed), |_| None);
+
+        assert!(!knobs.games.contains_key("defaults"));
+        assert!(!knobs.games.contains_key("not-a-sha"));
+        assert!(!knobs.games.contains_key(&upper_sha));
+        assert_eq!(
+            knobs.video_for_game(&lower_sha).camera,
+            Some(CameraAspect::Widescreen)
+        );
+        assert_eq!(
+            knobs.video_for_game(&lower_sha).render_scale,
+            Some(RenderResolution::Double)
+        );
+        assert_eq!(knobs.video_for_game(&lower_sha).overscan, Some(4));
+        assert_eq!(
+            knobs
+                .game_settings(&lower_sha)
+                .and_then(|s| s.get("controller-pak")),
+            Some(&toml::Value::Boolean(true))
+        );
+        // Exact lowercase entry wins deterministically on case collision.
+        assert_eq!(knobs.video_for_game(&collide_lower).overscan, Some(2));
     }
 
     #[test]
@@ -5852,7 +5935,28 @@ relay-url = \"wss://relay.fn64.example\"
         let typo = parse_file_config("[netplay]\nrelay-urll = \"ws://local\"\n")
             .expect("unknown netplay key must not fail parse");
         assert_eq!(typo.ignored_keys, vec!["netplay.relay-urll".to_owned()]);
-        assert_eq!(typo.config.netplay.and_then(|n| n.relay_url), None);
+        assert_eq!(
+            typo.config.netplay.as_ref().and_then(|n| n.relay_url.as_deref()),
+            None
+        );
+        let typo_knobs =
+            Knobs::try_resolve_with_os_env(Cli::parse_from(["fn64"]), Some(typo.config), |_| None, |_| None)
+                .expect("netplay table with only unknown keys must not fail startup");
+        assert!(typo_knobs.netplay.is_none());
+        assert_eq!(typo_knobs.netplay_relay_url, DEFAULT_RELAY_URL);
+
+        let empty_netplay = parse_file_config("[netplay]\n")
+            .expect("empty netplay table must parse cleanly");
+        assert!(empty_netplay.ignored_keys.is_empty());
+        let empty_knobs = Knobs::try_resolve_with_os_env(
+            Cli::parse_from(["fn64"]),
+            Some(empty_netplay.config),
+            |_| None,
+            |_| None,
+        )
+        .expect("empty netplay table must not fail startup");
+        assert!(empty_knobs.netplay.is_none());
+        assert_eq!(empty_knobs.netplay_relay_url, DEFAULT_RELAY_URL);
     }
 
     #[test]

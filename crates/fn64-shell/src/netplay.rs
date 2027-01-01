@@ -111,7 +111,6 @@ pub enum NetplayConfigError {
 impl NetplayCliRaw {
     pub fn resolve(self, file: Option<Self>) -> Result<Option<NetplayConfig>, NetplayConfigError> {
         use NetplayConfigError::*;
-        let file_present = file.is_some();
         let file = file.unwrap_or_default();
         let role = self.role.or(file.role);
         let bind = self.bind.or(file.bind);
@@ -125,22 +124,21 @@ impl NetplayCliRaw {
         let handshake_timeout_ms = self.handshake_timeout_ms.or(file.handshake_timeout_ms);
         let soak_fields = self.soak_fields.or(file.soak_fields);
 
-        if !file_present
-            && ![
-                role.is_some(),
-                bind.is_some(),
-                peer.is_some(),
-                session.is_some(),
-                delay.is_some(),
-                capacity.is_some(),
-                host_ports.is_some(),
-                guest_ports.is_some(),
-                retry_ms.is_some(),
-                handshake_timeout_ms.is_some(),
-                soak_fields.is_some(),
-            ]
-            .into_iter()
-            .any(|specified| specified)
+        if ![
+            role.is_some(),
+            bind.is_some(),
+            peer.is_some(),
+            session.is_some(),
+            delay.is_some(),
+            capacity.is_some(),
+            host_ports.is_some(),
+            guest_ports.is_some(),
+            retry_ms.is_some(),
+            handshake_timeout_ms.is_some(),
+            soak_fields.is_some(),
+        ]
+        .into_iter()
+        .any(|specified| specified)
         {
             return Ok(None);
         }

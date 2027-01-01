@@ -1552,7 +1552,8 @@ impl VideoConfig {
                         if let Some(ui_scale) = file.video.ui_scale {
                             config.ui_scale = ui_scale;
                         }
-                        for (sha, game) in file.game {
+                        for (sha, game) in crate::cli::FileConfig::normalized_games(file.game, false)
+                        {
                             if let Some(cam) = game.camera {
                                 config.game_cameras.insert(sha.clone(), cam);
                             }

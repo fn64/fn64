@@ -2176,6 +2176,21 @@ mod game {
             } else {
                 plugin
             };
+            #[cfg(not(fn64_game_linked))]
+            let mut title_settings = if mod_profile_pinned {
+                crate::title::TitleSettingsState::new_strict(
+                    Box::new(plugin),
+                    Some(&raw_title_settings),
+                    identity.id().to_owned(),
+                )
+            } else {
+                crate::title::TitleSettingsState::new(
+                    Box::new(plugin),
+                    Some(&raw_title_settings),
+                    identity.id().to_owned(),
+                )
+            };
+            #[cfg(fn64_game_linked)]
             let mut title_settings = crate::title::TitleSettingsState::new(
                 Box::new(plugin),
                 Some(&raw_title_settings),

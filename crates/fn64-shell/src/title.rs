@@ -477,30 +477,40 @@ impl FlashHandleVram {
     }
 }
 
-/// Populate and validate a [`SettingStore`] from `[game.<sha>.settings]` in
-/// `fn64.toml` against a title's declared [`SettingDecl`] slice.
-///
-/// Panics loudly on any unknown setting key or invalid value type/domain so
-/// misconfigured title settings are never silently ignored.
-pub fn load_validated_title_settings(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnknownSettingPolicy {
+    WarnAndSkip,
+    Strict,
+}
+
+fn load_title_settings_with_policy(
     decls: &[SettingDecl],
     raw: &BTreeMap<String, toml::Value>,
+    unknown_policy: UnknownSettingPolicy,
 ) -> SettingStore {
     for decl in decls {
         decl.validate_schema();
     }
     let mut store = SettingStore::new();
     for (key, value) in raw {
-        let decl = decls
-            .iter()
-            .find(|d| d.key == key.as_str())
-            .unwrap_or_else(|| {
-                let declared: Vec<&str> = decls.iter().map(|d| d.key).collect();
-                panic!(
-                    "fn64: unknown setting `{key}` in [game.<sha>.settings] \
-                     (this title declares: {declared:?})"
-                )
-            });
+        let Some(decl) = decls.iter().find(|d| d.key == key.as_str()) else {
+            let declared: Vec<&str> = decls.iter().map(|d| d.key).collect();
+            match unknown_policy {
+                UnknownSettingPolicy::WarnAndSkip => {
+                    eprintln!(
+                        "[fn64-shell] WARNING: ignoring undeclared setting `{key}` in \
+                         [game.<sha>.settings] (this title declares: {declared:?})"
+                    );
+                    continue;
+                }
+                UnknownSettingPolicy::Strict => {
+                    panic!(
+                        "fn64: unknown setting `{key}` in [game.<sha>.settings] \
+                         (this title declares: {declared:?})"
+                    );
+                }
+            }
+        };
         let typed = match (decl.kind, value) {
             (SettingKind::Bool, toml::Value::Boolean(b)) => SettingValue::Bool(*b),
             (SettingKind::Enum { .. }, toml::Value::String(s)) => SettingValue::Enum(s.clone()),
@@ -522,6 +532,29 @@ pub fn load_validated_title_settings(
     store
 }
 
+/// Populate and validate a [`SettingStore`] from `[game.<sha>.settings]` in
+/// `fn64.toml` against a title's declared [`SettingDecl`] slice.
+///
+/// Warns to stderr and skips undeclared keys (for example settings written by a
+/// different build configuration or removed in a newer release) while still
+/// validating declared keys' types and domains.
+pub fn load_validated_title_settings(
+    decls: &[SettingDecl],
+    raw: &BTreeMap<String, toml::Value>,
+) -> SettingStore {
+    load_title_settings_with_policy(decls, raw, UnknownSettingPolicy::WarnAndSkip)
+}
+
+/// Populate and strictly validate a [`SettingStore`] against a title's declared
+/// [`SettingDecl`] slice, panicking on any undeclared key (used for closed mod
+/// profiles).
+pub fn load_strict_title_settings(
+    decls: &[SettingDecl],
+    raw: &BTreeMap<String, toml::Value>,
+) -> SettingStore {
+    load_title_settings_with_policy(decls, raw, UnknownSettingPolicy::Strict)
+}
+
 /// Live per-title plugin + validated [`SettingStore`] owned by the shell/window
 /// loop so declarative settings drive title hooks, persist to `fn64.toml`, and
 /// feed [`simulation_digest`] from the real active state.
@@ -539,9 +572,37 @@ impl TitleSettingsState {
         raw_settings: Option<&BTreeMap<String, toml::Value>>,
         rom_sha256: String,
     ) -> Self {
+        Self::new_with_policy(
+            plugin,
+            raw_settings,
+            rom_sha256,
+            UnknownSettingPolicy::WarnAndSkip,
+        )
+    }
+
+    #[cfg(not(fn64_game_linked))]
+    pub fn new_strict(
+        plugin: Box<dyn TitlePlugin>,
+        raw_settings: Option<&BTreeMap<String, toml::Value>>,
+        rom_sha256: String,
+    ) -> Self {
+        Self::new_with_policy(
+            plugin,
+            raw_settings,
+            rom_sha256,
+            UnknownSettingPolicy::Strict,
+        )
+    }
+
+    fn new_with_policy(
+        plugin: Box<dyn TitlePlugin>,
+        raw_settings: Option<&BTreeMap<String, toml::Value>>,
+        rom_sha256: String,
+        unknown_policy: UnknownSettingPolicy,
+    ) -> Self {
         validate_plugin_hooks(plugin.as_ref());
         let store = match raw_settings {
-            Some(raw) => load_validated_title_settings(plugin.settings(), raw),
+            Some(raw) => load_title_settings_with_policy(plugin.settings(), raw, unknown_policy),
             None => {
                 for decl in plugin.settings() {
                     decl.validate_schema();
@@ -1061,25 +1122,56 @@ mod tests {
     }
 
     #[test]
-    fn load_validated_title_settings_accepts_declared_values_and_rejects_unknown_keys() {
+    fn load_validated_title_settings_warns_and_skips_undeclared_keys() {
         let mut raw = BTreeMap::new();
         raw.insert(
             "camera".to_owned(),
             toml::Value::String("widescreen".into()),
+        );
+        raw.insert("draw-distance".to_owned(), toml::Value::Integer(2));
+        raw.insert(
+            "custom-title-knob".to_owned(),
+            toml::Value::String("enabled".into()),
         );
         let store = load_validated_title_settings(WIDESCREEN_CAMERA_SETTINGS, &raw);
         assert_eq!(
             store.effective(&WIDESCREEN_CAMERA_SETTINGS[0]),
             SettingValue::Enum("widescreen".into())
         );
+
+        // Desktop runtime-ROM manifest (video_profile_id: None) declares only
+        // `controller-pak`; shared fn64.toml entries written by a linked
+        // widescreen build (`camera = "widescreen"`) must skip cleanly instead
+        // of panicking on game launch.
+        let mut desktop_raw = BTreeMap::new();
+        desktop_raw.insert("controller-pak".to_owned(), toml::Value::Boolean(true));
+        desktop_raw.insert(
+            "camera".to_owned(),
+            toml::Value::String("widescreen".into()),
+        );
+        desktop_raw.insert(
+            "custom-title-knob".to_owned(),
+            toml::Value::String("enabled".into()),
+        );
+        let plugin = LinkedTitlePlugin::new(&TEST_MANIFEST_PLAIN);
+        let state = TitleSettingsState::new(
+            Box::new(plugin),
+            Some(&desktop_raw),
+            SHA_TEST.to_owned(),
+        );
+        assert_eq!(
+            state.effective("controller-pak"),
+            Some(SettingValue::Bool(true))
+        );
+        assert_eq!(state.effective("camera"), None);
     }
 
     #[test]
     #[should_panic(expected = "unknown setting `draw-distance`")]
-    fn load_validated_title_settings_panics_on_unknown_key() {
+    fn load_strict_title_settings_panics_on_unknown_key() {
         let mut raw = BTreeMap::new();
         raw.insert("draw-distance".to_owned(), toml::Value::Integer(2));
-        let _ = load_validated_title_settings(WIDESCREEN_CAMERA_SETTINGS, &raw);
+        let _ = load_strict_title_settings(WIDESCREEN_CAMERA_SETTINGS, &raw);
     }
 
     #[test]

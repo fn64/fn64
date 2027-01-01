@@ -646,4 +646,47 @@ future-game-knob = 1
         legacy_stdout["audio"]["latency-preset"].as_str(),
         Some("safe")
     );
+
+    // 6. Empty [netplay], unknown-only [netplay], [game.defaults], and uppercase
+    //    [game.<SHA256>] all succeed cleanly at startup (`--print-config` exit 0).
+    let upper_sha = "A1B2C3D4".repeat(8);
+    let lower_sha = upper_sha.to_ascii_lowercase();
+    for (label, cfg_text, expected_stderr) in [
+        ("empty netplay", "[netplay]\n".to_owned(), ""),
+        (
+            "unknown-only netplay",
+            "[netplay]\nrelay-urll = \"ws://local\"\n".to_owned(),
+            "netplay.relay-urll",
+        ),
+        (
+            "uppercase sha and game.defaults",
+            format!(
+                "[game.defaults]\noverscan = 9\n[game.\"{upper_sha}\"]\ncamera = \"widescreen\"\noverscan = 4\n"
+            ),
+            "ignoring invalid [game.\"defaults\"]",
+        ),
+    ] {
+        fs::write(&cfg_path, &cfg_text).unwrap();
+        let out = invoke(root, &["--print-config"]);
+        assert!(out.status.success(), "{label}: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        if !expected_stderr.is_empty() {
+            assert!(
+                err.contains(expected_stderr),
+                "{label}: expected {expected_stderr:?} in stderr: {err}"
+            );
+        }
+        let printed: toml::Table =
+            toml::from_str(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+        if label == "uppercase sha and game.defaults" {
+            let game_table = printed["game"].as_table().unwrap();
+            assert!(!game_table.contains_key("defaults"));
+            assert!(!game_table.contains_key(&upper_sha));
+            assert_eq!(game_table[&lower_sha]["overscan"].as_integer(), Some(4));
+            assert_eq!(
+                game_table[&lower_sha]["camera"].as_str(),
+                Some("widescreen")
+            );
+        }
+    }
 }
