@@ -372,6 +372,70 @@ impl BuiltInPreset {
         }
     }
 
+    /// Calm short title used on the Concept 1 One Pad list.
+    pub const fn one_pad_title(self) -> &'static str {
+        match self {
+            Self::Modern => "Modern",
+            Self::ClassicWrestling => "Classic",
+            Self::DualStickShooter => "Shooter",
+            Self::NsoN64 => "NSO N64",
+        }
+    }
+
+    /// Plain-language one-line description shown on the active One Pad card.
+    pub const fn one_pad_subtitle(self) -> &'static str {
+        match self {
+            Self::Modern => "Right stick works the C buttons",
+            Self::ClassicWrestling => "Face and shoulder C buttons",
+            Self::DualStickShooter => "Move on left, aim on right",
+            Self::NsoN64 => "Original N64 controller layout",
+        }
+    }
+
+    /// Canonical `[N64Button::index()] -> Option<PhysicalButton>` preview table
+    /// so moving through the One Pad layout list repaints the controller live.
+    pub fn preview_pad_buttons(self) -> [Option<PhysicalButton>; 14] {
+        use PhysicalButton as P;
+        let mut out = [None; 14];
+        out[N64Button::A.index()] = Some(P::South);
+        out[N64Button::B.index()] = Some(P::West);
+        out[N64Button::Start.index()] = Some(P::Start);
+        out[N64Button::DUp.index()] = Some(P::DPadUp);
+        out[N64Button::DDown.index()] = Some(P::DPadDown);
+        out[N64Button::DLeft.index()] = Some(P::DPadLeft);
+        out[N64Button::DRight.index()] = Some(P::DPadRight);
+        match self {
+            Self::Modern => {
+                out[N64Button::Z.index()] = Some(P::LeftTrigger);
+                out[N64Button::L.index()] = Some(P::LeftBumper);
+                out[N64Button::R.index()] = Some(P::RightBumper);
+                out[N64Button::CUp.index()] = Some(P::RightStickUp);
+                out[N64Button::CDown.index()] = Some(P::East);
+                out[N64Button::CLeft.index()] = Some(P::North);
+                out[N64Button::CRight.index()] = Some(P::RightStickRight);
+            }
+            Self::ClassicWrestling | Self::NsoN64 => {
+                out[N64Button::Z.index()] = Some(P::LeftTrigger);
+                out[N64Button::L.index()] = Some(P::LeftBumper);
+                out[N64Button::R.index()] = Some(P::RightBumper);
+                out[N64Button::CUp.index()] = Some(P::North);
+                out[N64Button::CDown.index()] = Some(P::East);
+                out[N64Button::CLeft.index()] = Some(P::LeftThumb);
+                out[N64Button::CRight.index()] = Some(P::RightThumb);
+            }
+            Self::DualStickShooter => {
+                out[N64Button::Z.index()] = Some(P::RightTrigger);
+                out[N64Button::L.index()] = Some(P::LeftBumper);
+                out[N64Button::R.index()] = Some(P::LeftTrigger);
+                out[N64Button::CUp.index()] = Some(P::RightStickUp);
+                out[N64Button::CDown.index()] = Some(P::RightStickDown);
+                out[N64Button::CLeft.index()] = Some(P::RightStickLeft);
+                out[N64Button::CRight.index()] = Some(P::RightStickRight);
+            }
+        }
+        out
+    }
+
     pub const fn subtitle(self) -> &'static str {
         match self {
             Self::Modern => "Right Stick = C",
@@ -691,6 +755,16 @@ impl<'a> ControlsInspectorSnapshot<'a> {
     }
 }
 
+/// Active sub-screen inside Concept 1 ("One Pad") and Concept 4 ("Side Rail").
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum OnePadScreen {
+    #[default]
+    Main,
+    ChangeButton,
+    KeepLayout,
+    StickAndPak,
+}
+
 /// Active inline preset modal editor inside the Controls Inspector.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PresetEditorMode {
@@ -699,16 +773,37 @@ pub enum PresetEditorMode {
     Duplicate { source_id: String },
 }
 
-/// Transient UI-only presentation state for the Controls Inspector (never
-/// persisted directly; lives inside `Overlay` and `HomeState`).
+/// Transient UI-only presentation state for the One Pad Controls screen and
+/// in-game Side Rail (never persisted directly; lives in `Overlay` and `HomeState`).
 #[derive(Debug, Clone)]
 pub struct ControlsInspectorState {
+    pub screen: OnePadScreen,
     pub edit_mode: InputEditMode,
     /// True after the user manually toggled Pad/Keys; avoids snapping back on hotplug.
     pub edit_mode_pinned: bool,
     pub bridge_expanded: bool,
     pub stick_dpad_expanded: bool,
-    /// Most recently hovered or focused N64 button for the Comp C visual bridge.
+    /// Hovered or focused layout id on the main list (repaints the pad live).
+    pub preview_preset_id: Option<String>,
+    /// Selected physical gamepad button in `OnePadScreen::ChangeButton`.
+    pub selected_physical: Option<PhysicalButton>,
+    /// Hovered or focused N64 target (`Some(btn)` or `None` = Unbind) in `ChangeButton`
+    /// so the pad previews the exact swap before confirming.
+    pub preview_target: Option<Option<N64Button>>,
+    /// Tucked-away controller type override popover toggled from the pad title.
+    pub profile_picker_open: bool,
+    /// Whether the user has made a change in the current editing session that
+    /// should ask "Keep this layout?" when leaving (when a game is active).
+    pub draft_dirty: bool,
+    /// Human-readable summary of the last edit (e.g. `"You swapped L2 and R1."`).
+    pub draft_summary: Option<String>,
+    /// Bitmask of [`PhysicalButton::bit`] entries touched by the latest swap
+    /// so `KeepLayout` can outline them cleanly on the One Pad.
+    pub changed_physicals_mask: u32,
+    /// Whether the "Save as custom layout..." inline name box is expanded.
+    pub keep_custom_naming: bool,
+    pub keep_custom_name_buf: String,
+    /// Most recently hovered or focused N64 button.
     pub inspected_button: Option<N64Button>,
     /// True when the Analog Stick summary card is hovered/focused.
     pub inspecting_stick: bool,
@@ -718,15 +813,27 @@ pub struct ControlsInspectorState {
     pub focus_preset_name_next: bool,
     pub confirm_delete_preset_id: Option<String>,
     pub confirm_reset_armed: bool,
+    /// Focused custom preset id showing inline Rename / Delete actions.
+    pub managing_preset_id: Option<String>,
 }
 
 impl Default for ControlsInspectorState {
     fn default() -> Self {
         Self {
+            screen: OnePadScreen::Main,
             edit_mode: InputEditMode::Pad,
             edit_mode_pinned: false,
             bridge_expanded: true,
             stick_dpad_expanded: false,
+            preview_preset_id: None,
+            selected_physical: None,
+            preview_target: None,
+            profile_picker_open: false,
+            draft_dirty: false,
+            draft_summary: None,
+            changed_physicals_mask: 0,
+            keep_custom_naming: false,
+            keep_custom_name_buf: String::new(),
             inspected_button: None,
             inspecting_stick: false,
             preset_editor: None,
@@ -734,6 +841,7 @@ impl Default for ControlsInspectorState {
             focus_preset_name_next: false,
             confirm_delete_preset_id: None,
             confirm_reset_armed: false,
+            managing_preset_id: None,
         }
     }
 }
@@ -748,6 +856,45 @@ impl ControlsInspectorState {
             };
         }
     }
+
+    /// True when the One Pad screen is waiting for the user to press ANY
+    /// physical controller button to choose which button to change.
+    pub const fn awaiting_physical_button(&self) -> bool {
+        matches!(self.screen, OnePadScreen::ChangeButton)
+            && matches!(self.edit_mode, InputEditMode::Pad)
+            && self.selected_physical.is_none()
+    }
+
+    /// Select a physical button (from a live controller press or clicking the
+    /// pad) while in `ChangeButton`.
+    pub fn select_physical_button(&mut self, button: PhysicalButton) {
+        if matches!(self.screen, OnePadScreen::ChangeButton) && !button.is_right_stick() {
+            self.selected_physical = Some(button);
+            self.preview_target = None;
+        }
+    }
+
+    /// Reset transient sub-screen state when closing Controls.
+    pub fn reset_subscreen(&mut self) {
+        self.screen = OnePadScreen::Main;
+        self.preview_preset_id = None;
+        self.selected_physical = None;
+        self.preview_target = None;
+        self.profile_picker_open = false;
+        self.keep_custom_naming = false;
+        self.preset_editor = None;
+        self.confirm_delete_preset_id = None;
+        self.confirm_reset_armed = false;
+        self.managing_preset_id = None;
+    }
+
+    /// Clear draft state after Keep or Undo completes.
+    pub fn clear_draft(&mut self) {
+        self.draft_dirty = false;
+        self.draft_summary = None;
+        self.changed_physicals_mask = 0;
+        self.keep_custom_naming = false;
+    }
 }
 
 /// Typed actions emitted by the Controls Inspector panel, translated into
@@ -761,6 +908,22 @@ pub enum ControlsAction {
         profile: Option<ControllerProfile>,
     },
     SelectPreset(String),
+    /// Physical-button-first One Pad remap/swap (`target: None` = Unbind).
+    SwapPhysicalButton {
+        port: u8,
+        physical: PhysicalButton,
+        target: Option<N64Button>,
+    },
+    /// Clear the current game's per-game override ("Same as other games").
+    UseGlobalForGame,
+    /// Commit the current draft strictly to this game ("Only in [Game]").
+    KeepForGameOnly,
+    /// Commit the current draft as the global layout ("In every game").
+    KeepForEveryGame,
+    /// Revert the current editing draft ("Undo the swap" / "Undo").
+    UndoDraft,
+    /// Close Controls / Resume game.
+    Close,
     SaveCustomPreset {
         name: String,
     },

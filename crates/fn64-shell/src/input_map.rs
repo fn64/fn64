@@ -196,13 +196,16 @@ impl StickDir {
     }
 }
 
-/// Secondary N64 player controller port for per-port gamepad binding overrides.
+/// N64 player controller port for per-port bindings, presets, and profile
+/// overrides.
 ///
-/// Strongly typed so invalid TOML keys (e.g. `"p5"`) fail loudly at parse time
-/// rather than being silently ignored at runtime, and port lookups allocate
-/// nothing.
+/// Strongly typed so TOML table keys are always valid strings (`"p1"`..`"p4"`)
+/// and invalid keys (e.g. `"p5"`) fail loudly at parse time rather than being
+/// silently ignored at runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PlayerPort {
+    #[serde(rename = "p1", alias = "1")]
+    P1,
     #[serde(rename = "p2", alias = "2")]
     P2,
     #[serde(rename = "p3", alias = "3")]
@@ -212,11 +215,35 @@ pub enum PlayerPort {
 }
 
 impl PlayerPort {
+    /// Secondary port (`1 => P2`, `2 => P3`, `3 => P4`) for sparse `port_gamepads`
+    /// where Port 1 lives in the primary `gamepad` table.
     pub const fn from_zero_based(port: usize) -> Option<Self> {
         match port {
             1 => Some(Self::P2),
             2 => Some(Self::P3),
             3 => Some(Self::P4),
+            _ => None,
+        }
+    }
+
+    /// Any player port (`0 => P1`, `1 => P2`, `2 => P3`, `3 => P4`).
+    pub const fn any_from_zero_based(port: usize) -> Option<Self> {
+        match port {
+            0 => Some(Self::P1),
+            1 => Some(Self::P2),
+            2 => Some(Self::P3),
+            3 => Some(Self::P4),
+            _ => None,
+        }
+    }
+
+    /// Any player port from 1-based number (`1..=4`).
+    pub const fn from_one_based(port: u8) -> Option<Self> {
+        match port {
+            1 => Some(Self::P1),
+            2 => Some(Self::P2),
+            3 => Some(Self::P3),
+            4 => Some(Self::P4),
             _ => None,
         }
     }
@@ -615,12 +642,18 @@ pub struct GameInputProfile {
     pub gamepad: BTreeMap<N64Button, gilrs::Button>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub gamepad_unbound: BTreeSet<N64Button>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub port_gamepads: BTreeMap<PlayerPort, BTreeMap<N64Button, gilrs::Button>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller_preset: Option<StoredControllerPreset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_preset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub port_preset_ids: BTreeMap<PlayerPort, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_override: Option<fn64_ui::ControllerProfile>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub port_profile_overrides: BTreeMap<PlayerPort, fn64_ui::ControllerProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadzone: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -676,9 +709,12 @@ impl GameInputProfile {
             && self.keyboard_stick_unbound.is_empty()
             && self.gamepad.is_empty()
             && self.gamepad_unbound.is_empty()
+            && self.port_gamepads.is_empty()
             && self.controller_preset.is_none()
             && self.active_preset_id.is_none()
+            && self.port_preset_ids.is_empty()
             && self.profile_override.is_none()
+            && self.port_profile_overrides.is_empty()
             && self.deadzone.is_none()
             && self.stick_sensitivity.is_none()
             && self.octagonal_gate.is_none()
@@ -779,14 +815,19 @@ pub struct InputConfig {
     /// Global active controller layout preset.
     #[serde(default)]
     pub controller_preset: StoredControllerPreset,
-    /// Active built-in or user custom preset id (`"modern"`, `"classic-wrestling"`,
-    /// `"dual-stick-shooter"`, `"nso-n64"`, or a custom preset id).
+    /// Active built-in or user custom preset id for Port 1 (`"modern"`,
+    /// `"classic-wrestling"`, `"dual-stick-shooter"`, `"nso-n64"`, or custom id).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_preset_id: Option<String>,
-    /// Optional per-port manual controller profile override (`1..=4` -> profile).
-    /// Omitted ports auto-detect from connected hardware.
+    /// Optional per-port active preset ids (`p1`..`p4`) so P2–P4 track their
+    /// selected preset independently from Port 1.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub profile_overrides: BTreeMap<u8, fn64_ui::ControllerProfile>,
+    pub port_preset_ids: BTreeMap<PlayerPort, String>,
+    /// Optional per-port manual controller profile override (`p1`..`p4` -> profile).
+    /// Keyed by string-serialized [`PlayerPort`] so TOML serialization never
+    /// hits `KeyNotString`. Omitted ports auto-detect from connected hardware.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profile_overrides: BTreeMap<PlayerPort, fn64_ui::ControllerProfile>,
     /// User-saved custom presets (also synced to `[controls]` in `fn64.toml`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_presets: Vec<CustomControlPreset>,
@@ -1020,6 +1061,7 @@ impl Default for InputConfig {
             right_stick: RightStickConfig::default(),
             controller_preset: StoredControllerPreset::default(),
             active_preset_id: None,
+            port_preset_ids: BTreeMap::new(),
             profile_overrides: BTreeMap::new(),
             custom_presets: Vec::new(),
             rumble_enabled: default_rumble_enabled(),
@@ -1136,16 +1178,25 @@ impl InputConfig {
     }
 
     /// Effective gamepad button map for 0-based N64 port `port in 0..4`.
-    /// Per-game gamepad overrides layer on top of port 0 (P1); ports P2–P4
-    /// inherit per-port overrides or global P1 as before.
+    /// Per-game gamepad overrides layer on top of P1 (`gamepad`/`gamepad_unbound`)
+    /// and P2–P4 (`port_gamepads`); omitted secondary ports fall back to global
+    /// `port_gamepads` or P1.
     pub fn effective_gamepad_map_for_port(
         &self,
         port: usize,
     ) -> Cow<'_, BTreeMap<N64Button, gilrs::Button>> {
-        let base = self.gamepad_map_for_port(port);
         if port != 0 {
-            return Cow::Borrowed(base);
+            if let Some(player_port) = PlayerPort::from_zero_based(port) {
+                if let Some(game_map) = self
+                    .active_game_profile()
+                    .and_then(|p| p.port_gamepads.get(&player_port))
+                {
+                    return Cow::Borrowed(game_map);
+                }
+            }
+            return Cow::Borrowed(self.gamepad_map_for_port(port));
         }
+        let base = self.gamepad_map_for_port(0);
         let Some(profile) = self.active_game_profile() else {
             return Cow::Borrowed(base);
         };
@@ -1205,15 +1256,67 @@ impl InputConfig {
     }
 
     /// Active preset id (`"modern"`, `"classic-wrestling"`, `"dual-stick-shooter"`,
-    /// `"nso-n64"`, or a custom preset id) for the active scope.
+    /// `"nso-n64"`, or a custom preset id) for 0-based `port in 0..4`.
+    pub fn effective_active_preset_id_for_port(&self, port: usize) -> String {
+        if let Some(p) = PlayerPort::any_from_zero_based(port) {
+            if let Some(game) = self.active_game_profile() {
+                if let Some(id) = game.port_preset_ids.get(&p) {
+                    return id.clone();
+                }
+                if port == 0 {
+                    if let Some(id) = game.active_preset_id.as_deref() {
+                        return id.to_owned();
+                    }
+                }
+            }
+            if let Some(id) = self.port_preset_ids.get(&p) {
+                return id.clone();
+            }
+        }
+        if port == 0 {
+            if let Some(id) = self.active_preset_id.as_deref() {
+                return id.to_owned();
+            }
+            return fn64_ui::BuiltInPreset::from_legacy_preset(self.effective_controller_preset())
+                .id()
+                .to_owned();
+        }
+        // Derive secondary port's preset from its effective map if it has a
+        // custom map without an explicit preset id; otherwise inherit P1.
+        let eff = self.effective_gamepad_map_for_port(port);
+        for builtin in fn64_ui::BuiltInPreset::ALL {
+            if *eff == crate::input_presets::gamepad_map_for_builtin(builtin) {
+                return builtin.id().to_owned();
+            }
+        }
+        for custom in &self.custom_presets {
+            if *eff == custom.gamepad {
+                return custom.id.clone();
+            }
+        }
+        self.effective_active_preset_id()
+    }
+
+    /// Active preset id for Port 1 (`"modern"`, `"classic-wrestling"`,
+    /// `"dual-stick-shooter"`, `"nso-n64"`, or a custom preset id).
     pub fn effective_active_preset_id(&self) -> String {
         if let Some(id) = self
             .active_game_profile()
-            .and_then(|p| p.active_preset_id.as_deref())
+            .and_then(|p| {
+                p.port_preset_ids
+                    .get(&PlayerPort::P1)
+                    .map(String::as_str)
+                    .or(p.active_preset_id.as_deref())
+            })
         {
             return id.to_owned();
         }
-        if let Some(id) = self.active_preset_id.as_deref() {
+        if let Some(id) = self
+            .port_preset_ids
+            .get(&PlayerPort::P1)
+            .map(String::as_str)
+            .or(self.active_preset_id.as_deref())
+        {
             return id.to_owned();
         }
         fn64_ui::BuiltInPreset::from_legacy_preset(self.effective_controller_preset())
@@ -1223,13 +1326,18 @@ impl InputConfig {
 
     /// Effective manual controller profile override for 0-based `port in 0..4`.
     pub fn effective_profile_override(&self, port: usize) -> Option<fn64_ui::ControllerProfile> {
-        if port == 0 {
-            if let Some(over) = self.active_game_profile().and_then(|p| p.profile_override) {
+        let p = PlayerPort::any_from_zero_based(port.min(3))?;
+        if let Some(game) = self.active_game_profile() {
+            if let Some(over) = game.port_profile_overrides.get(&p).copied() {
                 return Some(over);
             }
+            if p == PlayerPort::P1 {
+                if let Some(over) = game.profile_override {
+                    return Some(over);
+                }
+            }
         }
-        let port_one = (port.min(3) + 1) as u8;
-        self.profile_overrides.get(&port_one).copied()
+        self.profile_overrides.get(&p).copied()
     }
 
     /// Set (`Some`) or clear (`None` = Auto) manual controller profile override
@@ -1239,21 +1347,34 @@ impl InputConfig {
         port: u8,
         profile: Option<fn64_ui::ControllerProfile>,
     ) {
-        let port = port.clamp(1, 4);
-        if port == 1 {
-            if let Some(id) = self.active_game_id.as_deref() {
-                if let Some(game) = self.game_profiles.get_mut(id) {
-                    game.profile_override = profile;
-                    return;
+        let Some(p) = PlayerPort::from_one_based(port.clamp(1, 4)) else {
+            return;
+        };
+        if let Some(id) = self.active_game_id.as_deref() {
+            if let Some(game) = self.game_profiles.get_mut(id) {
+                match profile {
+                    Some(prof) => {
+                        game.port_profile_overrides.insert(p, prof);
+                        if p == PlayerPort::P1 {
+                            game.profile_override = Some(prof);
+                        }
+                    }
+                    None => {
+                        game.port_profile_overrides.remove(&p);
+                        if p == PlayerPort::P1 {
+                            game.profile_override = None;
+                        }
+                    }
                 }
+                return;
             }
         }
         match profile {
-            Some(p) => {
-                self.profile_overrides.insert(port, p);
+            Some(prof) => {
+                self.profile_overrides.insert(p, prof);
             }
             None => {
-                self.profile_overrides.remove(&port);
+                self.profile_overrides.remove(&p);
             }
         }
     }
@@ -1276,7 +1397,9 @@ impl InputConfig {
         let preset = CustomControlPreset {
             id: id.clone(),
             name: display_name,
-            base_preset: fn64_ui::BuiltInPreset::from_id(&self.effective_active_preset_id()),
+            base_preset: fn64_ui::BuiltInPreset::from_id(
+                &self.effective_active_preset_id_for_port(port),
+            ),
             profile: self.effective_profile_override(port),
             gamepad: self.effective_gamepad_map_for_port(port).into_owned(),
             keyboard: self.effective_keyboard().into_owned(),
@@ -1287,13 +1410,21 @@ impl InputConfig {
         }
         .sanitized();
         self.custom_presets.push(preset.clone());
-        if let Some(game_id) = self.active_game_id.as_deref() {
-            if let Some(profile) = self.game_profiles.get_mut(game_id) {
-                profile.active_preset_id = Some(preset.id.clone());
-                return preset;
+        if let Some(p) = PlayerPort::any_from_zero_based(port) {
+            if let Some(game_id) = self.active_game_id.as_deref() {
+                if let Some(profile) = self.game_profiles.get_mut(game_id) {
+                    profile.port_preset_ids.insert(p, preset.id.clone());
+                    if p == PlayerPort::P1 {
+                        profile.active_preset_id = Some(preset.id.clone());
+                    }
+                    return preset;
+                }
+            }
+            self.port_preset_ids.insert(p, preset.id.clone());
+            if p == PlayerPort::P1 {
+                self.active_preset_id = Some(preset.id.clone());
             }
         }
-        self.active_preset_id = Some(preset.id.clone());
         preset
     }
 
@@ -1364,12 +1495,23 @@ impl InputConfig {
         if self.custom_presets.len() == before {
             return false;
         }
+        let fallback = fn64_ui::BuiltInPreset::Modern.id().to_owned();
         if self.active_preset_id.as_deref() == Some(id) {
-            self.active_preset_id = Some(fn64_ui::BuiltInPreset::Modern.id().to_owned());
+            self.active_preset_id = Some(fallback.clone());
+        }
+        for preset_id in self.port_preset_ids.values_mut() {
+            if preset_id == id {
+                *preset_id = fallback.clone();
+            }
         }
         for profile in self.game_profiles.values_mut() {
             if profile.active_preset_id.as_deref() == Some(id) {
-                profile.active_preset_id = Some(fn64_ui::BuiltInPreset::Modern.id().to_owned());
+                profile.active_preset_id = Some(fallback.clone());
+            }
+            for preset_id in profile.port_preset_ids.values_mut() {
+                if preset_id == id {
+                    *preset_id = fallback.clone();
+                }
             }
         }
         true
@@ -1634,7 +1776,9 @@ impl InputConfig {
         };
         let global = crate::cli::FileControlsConfig {
             default_preset: self.active_preset_id.clone(),
-            profile_override: self.profile_overrides.get(&1).copied(),
+            port_presets: self.port_preset_ids.clone(),
+            profile_override: self.profile_overrides.get(&PlayerPort::P1).copied(),
+            port_profile_overrides: self.profile_overrides.clone(),
             custom_presets: self.custom_presets.clone(),
         };
         if let Err(err) = crate::cli::save_controls_to_fn64_toml(&path, &global) {
@@ -1668,9 +1812,24 @@ impl InputConfig {
             );
             return false;
         };
-        let text = toml::to_string_pretty(self).expect("InputConfig serializes to TOML");
-        let result = std::fs::create_dir_all(path.parent().expect("config path has a parent"))
-            .and_then(|()| std::fs::write(&path, text));
+        let text = match toml::to_string_pretty(self) {
+            Ok(text) => text,
+            Err(err) => {
+                eprintln!(
+                    "[fn64-shell] failed to serialize input config {}: {err}",
+                    path.display()
+                );
+                return false;
+            }
+        };
+        let Some(parent) = path.parent() else {
+            eprintln!(
+                "[fn64-shell] input config path {} has no parent directory",
+                path.display()
+            );
+            return false;
+        };
+        let result = std::fs::create_dir_all(parent).and_then(|()| std::fs::write(&path, text));
         if let Err(e) = result {
             eprintln!(
                 "[fn64-shell] failed to save input config {}: {e}",
@@ -1870,8 +2029,8 @@ impl InputConfig {
     }
 
     /// Bind a gamepad button for 0-based port `port in 0..4`. Port 0 delegates
-    /// to [`Self::bind_pad`]; ports 1..3 store sparse per-port overrides in
-    /// [`Self::port_gamepads`].
+    /// to [`Self::bind_pad`]; ports 1..3 store sparse per-port overrides in the
+    /// active game profile (when enabled) or global [`Self::port_gamepads`].
     pub fn bind_pad_for_port(&mut self, port: usize, target: N64Button, button: gilrs::Button) {
         if port == 0 {
             self.bind_pad(target, button);
@@ -1880,10 +2039,125 @@ impl InputConfig {
         let Some(player_port) = PlayerPort::from_zero_based(port) else {
             return;
         };
-        let base = self.gamepad.clone();
+        let base = self.effective_gamepad_map_for_port(port).into_owned();
+        if let Some(id) = self.active_game_id.as_deref() {
+            if let Some(profile) = self.game_profiles.get_mut(id) {
+                let map = profile.port_gamepads.entry(player_port).or_insert(base);
+                map.retain(|_, &mut b| b != button);
+                map.insert(target, button);
+                return;
+            }
+        }
         let map = self.port_gamepads.entry(player_port).or_insert(base);
         map.retain(|_, &mut b| b != button);
         map.insert(target, button);
+    }
+
+    /// Unbind one N64 button for 0-based port `port in 0..4`, materializing
+    /// inherited P2–P4 maps so unbinding on a secondary port never mutates P1
+    /// and never silently no-ops.
+    pub fn unbind_pad_for_port(&mut self, port: usize, target: N64Button) {
+        if port == 0 {
+            self.unbind_pad(target);
+            return;
+        }
+        let Some(player_port) = PlayerPort::from_zero_based(port) else {
+            return;
+        };
+        let base = self.effective_gamepad_map_for_port(port).into_owned();
+        if let Some(id) = self.active_game_id.as_deref() {
+            if let Some(profile) = self.game_profiles.get_mut(id) {
+                let map = profile.port_gamepads.entry(player_port).or_insert(base);
+                map.remove(&target);
+                return;
+            }
+        }
+        let map = self.port_gamepads.entry(player_port).or_insert(base);
+        map.remove(&target);
+    }
+
+    /// Physical-button-first One Pad remap/swap for 0-based port `0..4`:
+    /// assigns `physical` to `target` (`Some(n64)`) or unbinds `physical`
+    /// (`None`). When `target` is already bound to another physical button AND
+    /// `physical` previously drove a different N64 button, the two swap cleanly
+    /// without leaving any shared/conflicting bindings.
+    pub fn swap_physical_pad_button_for_port(
+        &mut self,
+        port: usize,
+        physical: gilrs::Button,
+        target: Option<N64Button>,
+    ) -> Option<N64Button> {
+        let effective = self.effective_gamepad_map_for_port(port).into_owned();
+        let prev_n64_on_physical = effective
+            .iter()
+            .find_map(|(&btn, &pad)| (pad == physical).then_some(btn));
+        match target {
+            None => {
+                if let Some(btn) = prev_n64_on_physical {
+                    self.unbind_pad_for_port(port, btn);
+                }
+                prev_n64_on_physical
+            }
+            Some(dest_n64) => {
+                let prev_phys_on_dest = effective.get(&dest_n64).copied();
+                if prev_phys_on_dest == Some(physical) {
+                    return None;
+                }
+                if let Some(old_n64) = prev_n64_on_physical {
+                    if old_n64 != dest_n64 {
+                        self.unbind_pad_for_port(port, old_n64);
+                    }
+                }
+                self.bind_pad_for_port(port, dest_n64, physical);
+                if let (Some(old_n64), Some(other_phys)) = (prev_n64_on_physical, prev_phys_on_dest)
+                {
+                    if old_n64 != dest_n64 && other_phys != physical {
+                        self.bind_pad_for_port(port, old_n64, other_phys);
+                        return Some(old_n64);
+                    }
+                }
+                prev_n64_on_physical.filter(|&b| b != dest_n64)
+            }
+        }
+    }
+
+    /// Promote the active game's per-game controls settings (if any) into global
+    /// defaults for `port`, without deleting the game profile unless requested.
+    pub fn promote_port_controls_to_global(&mut self, port: usize) {
+        let map = self.effective_gamepad_map_for_port(port).into_owned();
+        let preset_id = self.effective_active_preset_id_for_port(port);
+        let profile_override = self.effective_profile_override(port);
+        let kb = self.effective_keyboard().into_owned();
+        let kb_stick = self.effective_keyboard_stick().into_owned();
+        let deadzone = self.effective_deadzone();
+        let octagonal = self.effective_octagonal_gate();
+        let rumble = self.effective_rumble_enabled();
+        let right_stick = self.effective_right_stick();
+
+        if port == 0 {
+            self.gamepad = map;
+            self.keyboard = kb;
+            self.keyboard_stick = kb_stick;
+            self.deadzone = deadzone;
+            self.octagonal_gate = octagonal;
+            self.rumble_enabled = rumble;
+            self.right_stick = right_stick;
+            self.active_preset_id = Some(preset_id.clone());
+            self.port_preset_ids.insert(PlayerPort::P1, preset_id);
+        } else if let Some(p) = PlayerPort::from_zero_based(port) {
+            self.port_gamepads.insert(p, map);
+            self.port_preset_ids.insert(p, preset_id);
+        }
+        if let Some(p) = PlayerPort::any_from_zero_based(port) {
+            match profile_override {
+                Some(prof) => {
+                    self.profile_overrides.insert(p, prof);
+                }
+                None => {
+                    self.profile_overrides.remove(&p);
+                }
+            }
+        }
     }
 
     /// Interactive gamepad remap with conflict swapping for 0-based port `0..4`.

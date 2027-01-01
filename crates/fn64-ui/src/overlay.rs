@@ -7,7 +7,7 @@
 use crate::controls::{
     draw_controls_inspector, BindingRowData, BuiltInPreset, ControlScope, ControllerProfile,
     ControlsAction, ControlsInspectorMode, ControlsInspectorSnapshot, ControlsInspectorState,
-    PhysicalButton, PortControlsStatus,
+    OnePadScreen, PhysicalButton, PortControlsStatus,
 };
 use crate::model::{
     apply_deadzone_f, AntiAliasing, AudioSnapshot, CameraAspect, Capture,
@@ -315,6 +315,17 @@ impl Overlay {
                 if self.capture.take().is_some() {
                     return true;
                 }
+                if self.tab == Tab::Input && self.controls_state.screen != OnePadScreen::Main {
+                    if self.controls_state.screen == OnePadScreen::ChangeButton
+                        && self.controls_state.selected_physical.is_some()
+                    {
+                        self.controls_state.selected_physical = None;
+                        self.controls_state.preview_target = None;
+                    } else {
+                        self.controls_state.screen = OnePadScreen::Main;
+                    }
+                    return true;
+                }
                 self.close();
                 true
             }
@@ -414,6 +425,29 @@ impl Overlay {
         };
         self.capture = None;
         Some(resolution)
+    }
+
+    /// True when the Input tab is waiting for a raw physical controller button
+    /// press in Phase A of "Change a button".
+    pub fn controls_awaiting_physical_button(&self) -> bool {
+        self.open
+            && self.tab == Tab::Input
+            && self.controls_state.awaiting_physical_button()
+    }
+
+    /// Feed a pressed physical gamepad button into One Pad's "Change a button"
+    /// screen when waiting for button selection.
+    pub fn select_controls_physical_button(&mut self, button: PhysicalButton) -> bool {
+        if self.controls_awaiting_physical_button() {
+            self.controls_state.select_physical_button(button);
+            return true;
+        }
+        false
+    }
+
+    /// Access the controls presentation state (for tests and snapshot setup).
+    pub fn controls_state_mut(&mut self) -> &mut ControlsInspectorState {
+        &mut self.controls_state
     }
 
     /// Resolve an arriving gamepad button against an armed gamepad capture
@@ -792,6 +826,76 @@ fn draw_ui(
     before_game: bool,
     commands: &mut Vec<UiCommand>,
 ) {
+    let screen = ctx.content_rect();
+
+    // Concept 4 ("Side Rail"): when paused in-game on Tab::Input, dock a sleek
+    // right-edge rail beside the paused game viewport instead of covering the
+    // game with a dimmed modal box.
+    if *tab == Tab::Input && !before_game {
+        let rail_w = (screen.width() * 0.33).clamp(320.0, 420.0).min(screen.width());
+        let rail_rect = Rect::from_min_max(
+            Pos2::new(screen.right() - rail_w, screen.top()),
+            screen.max,
+        );
+        egui::Area::new(egui::Id::new("fn64-controls-side-rail"))
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .fixed_pos(rail_rect.min)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(0x0B, 0x0D, 0x12))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(0x1F, 0x25, 0x33)))
+                    .inner_margin(egui::Margin::symmetric(20, 14))
+                    .show(ui, |ui| {
+                        ui.set_width((rail_w - 40.0).max(260.0));
+                        ui.set_min_height((screen.height() - 28.0).max(200.0));
+                        ui.set_max_height((screen.height() - 28.0).max(200.0));
+
+                        // Quiet top tab strip so Video / Audio / Netplay / Debug remain 1 click away.
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let mut tab_chip = |target: Tab, label: &str| {
+                                let active = *tab == target;
+                                let resp = ui.add(
+                                    egui::Button::new(
+                                        RichText::new(label)
+                                            .size(12.0)
+                                            .color(if active { INK } else { MUTED })
+                                            .strong(),
+                                    )
+                                    .frame(false),
+                                );
+                                if resp.clicked() {
+                                    *tab = target;
+                                    *capture = None;
+                                }
+                            };
+                            tab_chip(Tab::Input, "Controls");
+                            tab_chip(Tab::Video, "Video");
+                            tab_chip(Tab::Audio, "Audio");
+                            tab_chip(Tab::Netplay, "Netplay");
+                            if debug.is_some() {
+                                tab_chip(Tab::Debug, "Debug");
+                            }
+                        });
+                        ui.add_space(6.0);
+
+                        let rail_body_h = (screen.height() - 64.0).max(220.0);
+                        draw_input_tab(
+                            ui,
+                            input,
+                            capture,
+                            reset_armed,
+                            controls_state,
+                            rail_body_h,
+                            ControlsInspectorMode::DesktopOverlay,
+                            commands,
+                        );
+                    });
+            });
+        return;
+    }
+
     // Dim the game underneath so the panel reads as a modal layer.
     egui::Area::new(egui::Id::new("fn64-dim"))
         .order(egui::Order::Background)
@@ -804,7 +908,6 @@ fn draw_ui(
             );
         });
 
-    let screen = ctx.content_rect();
     // Room for the title bar, the hint row, and the window frame's padding.
     let chrome = if matches!(diagnostics, crate::model::DiagnosticStatus::Hidden) {
         142.0
@@ -875,6 +978,7 @@ fn draw_ui(
                     reset_armed,
                     controls_state,
                     body_max_height,
+                    ControlsInspectorMode::CouchFullScreen,
                     commands,
                 ),
                 Tab::Video => {
@@ -986,6 +1090,7 @@ pub(crate) fn diagnostic_action(
     .inner
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_input_tab(
     ui: &mut egui::Ui,
     input: &InputSnapshot<'_>,
@@ -993,6 +1098,7 @@ fn draw_input_tab(
     reset_armed: &mut bool,
     controls_state: &mut ControlsInspectorState,
     body_max_height: f32,
+    mode: ControlsInspectorMode,
     commands: &mut Vec<UiCommand>,
 ) {
     let fallback_snap;
@@ -1007,10 +1113,10 @@ fn draw_input_tab(
     let mut actions = Vec::new();
     draw_controls_inspector(
         ui,
+        mode,
         inspector,
         controls_state,
         capture,
-        ControlsInspectorMode::OverlayTab,
         Some(body_max_height),
         None,
         &mut actions,
@@ -1024,6 +1130,22 @@ fn draw_input_tab(
                 commands.push(UiCommand::SetControllerProfile { port, profile });
             }
             ControlsAction::SelectPreset(id) => commands.push(UiCommand::SelectControlPreset(id)),
+            ControlsAction::SwapPhysicalButton {
+                port,
+                physical,
+                target,
+            } => {
+                commands.push(UiCommand::SwapPhysicalPadButton {
+                    port,
+                    physical,
+                    target,
+                });
+            }
+            ControlsAction::UseGlobalForGame => commands.push(UiCommand::UseGlobalControlsForGame),
+            ControlsAction::KeepForGameOnly => commands.push(UiCommand::KeepControlsForGameOnly),
+            ControlsAction::KeepForEveryGame => commands.push(UiCommand::KeepControlsForEveryGame),
+            ControlsAction::UndoDraft => commands.push(UiCommand::UndoControlsDraft),
+            ControlsAction::Close => commands.push(UiCommand::CloseOverlay),
             ControlsAction::SaveCustomPreset { name } => {
                 commands.push(UiCommand::SaveCustomControlPreset { name });
             }

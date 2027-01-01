@@ -353,11 +353,36 @@ impl CouchUi {
         self.home.controls_open
     }
 
+    pub fn controls_capture(&self) -> Option<crate::model::Capture> {
+        self.home.controls_capture
+    }
+
+    /// True when the One Pad screen is waiting for a raw physical controller
+    /// button press (either Phase A of "Change a button" or an armed capture).
+    pub fn controls_wants_raw_input(&self) -> bool {
+        self.home.controls_open
+            && (self.home.controls_capture.is_some()
+                || self.home.controls_state.awaiting_physical_button())
+    }
+
+    /// Feed a pressed physical gamepad button into One Pad's "Change a button"
+    /// screen when waiting for button selection. Returns `true` if consumed.
+    pub fn select_controls_physical_button(&mut self, button: crate::controls::PhysicalButton) -> bool {
+        if self.home.controls_open && self.home.controls_state.awaiting_physical_button() {
+            self.home.controls_state.select_physical_button(button);
+            self.release_focus();
+            self.focus_nav_sync_pending = true;
+            return true;
+        }
+        false
+    }
+
     pub fn set_controls_open(&mut self, open: bool) {
         if self.home.controls_open != open {
             self.home.controls_open = open;
             if !open {
                 self.home.controls_capture = None;
+                self.home.controls_state.reset_subscreen();
             }
             self.release_focus();
             if open {
@@ -1138,6 +1163,124 @@ impl CouchUi {
                     self.sync_home_scope();
                 }
                 GamepadNavEvent::ToggleOverlay | GamepadNavEvent::Options => return false,
+            }
+            return true;
+        }
+
+        // 5c. Full-screen One Pad Controls screen on Home: intercept EVERY
+        //     gamepad nav event strictly inside `FocusZoneId::CONTROLLERS` so
+        //     LB/RB + A can never switch Home tabs or launch a game behind
+        //     Controls.
+        if self.view == View::Home
+            && self.home.controls_open
+            && !self.launching
+            && !self.ftue_active
+            && !self.game_settings_open
+        {
+            if self.home.controls_capture.is_some()
+                || self.home.controls_state.awaiting_physical_button()
+            {
+                if event == GamepadNavEvent::Back {
+                    if self.home.controls_capture.take().is_some() {
+                        self.pending.push(CouchCommand::CancelButtonRemap);
+                    } else {
+                        self.home.controls_state.screen = crate::controls::OnePadScreen::Main;
+                    }
+                    self.release_focus();
+                    return true;
+                }
+                // Consume all other nav events while awaiting raw input so
+                // pressing A/B/D-pad/LB/RB never drives menus underneath.
+                return true;
+            }
+
+            match event {
+                GamepadNavEvent::PrevTab | GamepadNavEvent::NextTab => {
+                    // Never leak LB/RB to Home tabs behind Controls.
+                    return true;
+                }
+                GamepadNavEvent::Up => {
+                    self.push_key(egui::Key::Tab, egui::Modifiers::SHIFT);
+                }
+                GamepadNavEvent::Down => {
+                    self.push_key(egui::Key::Tab, egui::Modifiers::NONE);
+                }
+                GamepadNavEvent::Left => {
+                    if self.home.controls_state.screen == crate::controls::OnePadScreen::StickAndPak
+                    {
+                        self.push_key(egui::Key::ArrowLeft, egui::Modifiers::NONE);
+                    } else {
+                        self.push_key(egui::Key::Tab, egui::Modifiers::SHIFT);
+                    }
+                }
+                GamepadNavEvent::Right => {
+                    if self.home.controls_state.screen == crate::controls::OnePadScreen::StickAndPak
+                    {
+                        self.push_key(egui::Key::ArrowRight, egui::Modifiers::NONE);
+                    } else {
+                        self.push_key(egui::Key::Tab, egui::Modifiers::NONE);
+                    }
+                }
+                GamepadNavEvent::Activate => {
+                    let focused_in_controls = self.context().memory(|m| m.focused()).is_some_and(|fid| {
+                        self.focus.zones().iter().any(|z| {
+                            z.id() == FocusZoneId::CONTROLLERS
+                                && z.enabled_controls().any(|c| c.id == fid)
+                        })
+                    });
+                    if !focused_in_controls {
+                        if self
+                            .focus
+                            .zones()
+                            .iter()
+                            .any(|z| z.id() == FocusZoneId::CONTROLLERS)
+                        {
+                            let _ = self.focus.ensure_valid_focus();
+                            self.focus.sync_egui_focus(self.context());
+                            self.saved_focus_anchor = self.focus.active_control();
+                        }
+                        self.focus_nav_sync_pending = true;
+                        return true;
+                    }
+                    if !self.wants_keyboard_input() {
+                        self.push_key(egui::Key::Space, egui::Modifiers::NONE);
+                    }
+                }
+                GamepadNavEvent::Back => {
+                    use crate::controls::OnePadScreen;
+                    if self.home.controls_state.profile_picker_open {
+                        self.home.controls_state.profile_picker_open = false;
+                    } else {
+                        match self.home.controls_state.screen {
+                            OnePadScreen::ChangeButton => {
+                                if self.home.controls_state.selected_physical.is_some() {
+                                    self.home.controls_state.selected_physical = None;
+                                    self.home.controls_state.preview_target = None;
+                                } else {
+                                    self.home.controls_state.screen = OnePadScreen::Main;
+                                }
+                            }
+                            OnePadScreen::KeepLayout => {
+                                if self.home.controls_state.keep_custom_naming {
+                                    self.home.controls_state.keep_custom_naming = false;
+                                } else {
+                                    self.home.controls_state.screen = OnePadScreen::Main;
+                                }
+                            }
+                            OnePadScreen::StickAndPak => {
+                                self.home.controls_state.screen = OnePadScreen::Main;
+                            }
+                            OnePadScreen::Main => {
+                                self.home.controls_open = false;
+                                self.home.controls_capture = None;
+                                self.home.controls_state.reset_subscreen();
+                                self.release_focus();
+                                self.sync_home_scope();
+                            }
+                        }
+                    }
+                }
+                GamepadNavEvent::ToggleOverlay | GamepadNavEvent::Options => return true,
             }
             return true;
         }
@@ -3179,5 +3322,35 @@ mod dual_input_nav_tests {
             step_home(&mut ui, &lib_snap).commands,
             [CouchCommand::OpenFreeGames]
         );
+    }
+
+    #[test]
+    fn b8_gamepad_nav_while_controls_open_never_switches_tabs_or_launches_game() {
+        let mut ui = CouchUi::new();
+        ui.select_home_tab(HomeTab::Settings);
+        ui.set_controls_open(true);
+        let snap = sample_home(InputGlyphSet::ShapeButtons);
+        let _ = step_home(&mut ui, &snap);
+
+        // Pressing LB/RB + A with Controls open must stay trapped inside Controls
+        // and NEVER switch HomeTab to Library or emit Play / ColdBoot.
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::PrevTab));
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Activate));
+        let frame = step_home(&mut ui, &snap);
+        assert_eq!(ui.home_tab(), HomeTab::Settings);
+        assert!(ui.controls_open());
+        assert!(
+            !frame
+                .commands
+                .iter()
+                .any(|c| matches!(c, CouchCommand::Play { .. } | CouchCommand::ColdBoot { .. })),
+            "LB/RB + A while Controls is open must never launch a game behind it: {:?}",
+            frame.commands
+        );
+
+        // Back closes Controls cleanly back to Settings.
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+        assert!(!ui.controls_open());
     }
 }

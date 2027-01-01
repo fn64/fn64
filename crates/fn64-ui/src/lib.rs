@@ -32,7 +32,7 @@ pub mod winit_input;
 pub use controls::{
     BindingRowData, BuiltInPreset, ConflictMap, ControlScope, ControllerProfile, ControlsAction,
     ControlsInspectorMode, ControlsInspectorSnapshot, ControlsInspectorState, CustomPresetSummary,
-    InputEditMode, PhysicalButton, PortControlsStatus,
+    InputEditMode, OnePadScreen, PhysicalButton, PortControlsStatus,
 };
 pub use model::{
     apply_deadzone_f, camera_readout, geometry_readout, AntiAliasing, AudioSnapshot, BindTarget,

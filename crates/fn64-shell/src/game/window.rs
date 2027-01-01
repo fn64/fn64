@@ -15,7 +15,7 @@ use crate::framebuffer::{self, FB_HEIGHT, FB_WIDTH};
 use crate::gamepad::{Gamepads, InteractiveRemapCapture, RemapCaptureOutcome, RemapInputMode};
 use crate::input_map::{InputConfig, N64Button, PadState};
 use crate::overlay::{
-    Capture, ControllerVisualizerState, InputVisualizerPosition, InputVisualizerSnapshot, Overlay,
+    ControllerVisualizerState, InputVisualizerPosition, InputVisualizerSnapshot, Overlay,
 };
 use crate::present::Presenter;
 #[cfg(not(fn64_game_linked))]
@@ -1899,6 +1899,15 @@ impl WindowApp {
                         ..fn64_ui::DebugSnapshot::default()
                     })
             });
+            self.overlay
+                .set_controls_context(crate::overlay::OverlayControlsContext {
+                    game_title: (!self.title.is_empty()).then_some(self.title.as_str()),
+                    saved_p1_accessory: to_ui_p1_accessory(self.saved_p1_accessory),
+                    active_p1_accessory: to_ui_p1_accessory(self.active_p1_accessory),
+                    pak_locked_reason: self
+                        .mod_profile_pinned
+                        .then_some("Frozen by active mod profile until relaunch."),
+                });
             let res = self.overlay.render_over(
                 self.presenter.as_mut().expect("checked above"),
                 window,
@@ -1919,6 +1928,12 @@ impl WindowApp {
             }
             if self.overlay.take_diagnostic_requested() {
                 self.export_diagnostics();
+            }
+            if let Some(choice) = self.overlay.take_pending_pak_choice() {
+                self.apply_couch_command(CouchCommand::SetP1Accessory(choice));
+            }
+            if self.overlay.take_pending_pak_restart() {
+                self.restart("restart-accessory", None);
             }
             if self.overlay.take_restart_requested() {
                 self.restart("user-restart-now", None);
@@ -3099,6 +3114,11 @@ impl WindowApp {
             | CouchCommand::SetControlScope(_)
             | CouchCommand::SetControllerProfileOverride { .. }
             | CouchCommand::SelectControlPresetById(_)
+            | CouchCommand::SwapPhysicalPadButton { .. }
+            | CouchCommand::UseGlobalControlsForGame
+            | CouchCommand::KeepControlsForGameOnly
+            | CouchCommand::KeepControlsForEveryGame
+            | CouchCommand::UndoControlsDraft
             | CouchCommand::SaveCustomControlPreset { .. }
             | CouchCommand::DuplicateControlPreset { .. }
             | CouchCommand::RenameCustomControlPreset { .. }
@@ -4038,6 +4058,15 @@ impl WindowApp {
                                 ..fn64_ui::DebugSnapshot::default()
                             })
                     });
+                    self.overlay
+                        .set_controls_context(crate::overlay::OverlayControlsContext {
+                            game_title: (!self.title.is_empty()).then_some(self.title.as_str()),
+                            saved_p1_accessory: to_ui_p1_accessory(self.saved_p1_accessory),
+                            active_p1_accessory: to_ui_p1_accessory(self.active_p1_accessory),
+                            pak_locked_reason: self
+                                .mod_profile_pinned
+                                .then_some("Frozen by active mod profile until relaunch."),
+                        });
                     if let Err(error) = self.overlay.render_over(
                         presenter,
                         window,
@@ -4060,6 +4089,12 @@ impl WindowApp {
                         }
                         if self.overlay.take_diagnostic_requested() {
                             self.export_diagnostics();
+                        }
+                        if let Some(choice) = self.overlay.take_pending_pak_choice() {
+                            self.apply_couch_command(CouchCommand::SetP1Accessory(choice));
+                        }
+                        if self.overlay.take_pending_pak_restart() {
+                            self.restart("restart-accessory", None);
                         }
                         if self.overlay.take_restart_requested() {
                             self.restart("user-restart-now", None);
@@ -4408,7 +4443,7 @@ impl WindowApp {
         }
         let p1_family = crate::gamepad::database::detect_p1_family(&self.gamepads);
         self.input_device.sync_p1_family(p1_family);
-        let pad_capture_active = matches!(self.overlay.capture, Some(Capture::Pad(_)));
+        let pad_capture_active = self.overlay.controls_awaiting_raw_pad_input();
         let pad_press = self.gamepads.take_pressed();
         let (raw_sx, raw_sy) = self.gamepads.raw_stick();
         if pad_press.is_some()
@@ -4859,15 +4894,46 @@ fn apply_controller_studio_command_for_port(
             None
         }
         CouchCommand::SetControlScope(scope) => {
-            match scope {
-                fn64_ui::ControlScope::Global => {
-                    config.reset_active_game_profile();
-                }
-                fn64_ui::ControlScope::PerGame => {
+            // Non-destructive: viewing Global never deletes a saved per-game profile.
+            if matches!(scope, fn64_ui::ControlScope::PerGame) {
+                let _ = config.enable_active_game_profile();
+                config.save();
+            }
+            None
+        }
+        CouchCommand::UseGlobalControlsForGame => {
+            if config.reset_active_game_profile() {
+                config.save();
+            }
+            Some("Using default layout for this game.")
+        }
+        CouchCommand::KeepControlsForGameOnly => {
+            let _ = config.enable_active_game_profile();
+            config.save();
+            Some("Saved layout for this game.")
+        }
+        CouchCommand::KeepControlsForEveryGame => {
+            config.promote_port_controls_to_global(port);
+            config.save();
+            Some("Saved layout for every game.")
+        }
+        CouchCommand::SwapPhysicalPadButton {
+            port: target_port,
+            physical,
+            target,
+        } => {
+            let port_idx = usize::from((*target_port).clamp(1, 4) - 1);
+            if let Some(gilrs_btn) = crate::gamepad::gilrs_button_from_physical(*physical) {
+                if config.active_game_id().is_some() {
                     let _ = config.enable_active_game_profile();
                 }
+                config.swap_physical_pad_button_for_port(
+                    port_idx,
+                    gilrs_btn,
+                    target.map(N64Button::from_ui),
+                );
+                config.save();
             }
-            config.save();
             None
         }
         CouchCommand::SetControllerProfileOverride { port: target_port, profile } => {
@@ -4920,13 +4986,7 @@ fn apply_controller_studio_command_for_port(
         CouchCommand::ClearButtonBinding { button, gamepad } => {
             let btn = N64Button::from_ui(*button);
             if *gamepad {
-                if port == 0 {
-                    config.unbind_pad(btn);
-                } else if let Some(p) = crate::input_map::PlayerPort::from_zero_based(port) {
-                    if let Some(map) = config.port_gamepads.get_mut(&p) {
-                        map.remove(&btn);
-                    }
-                }
+                config.unbind_pad_for_port(port, btn);
             } else {
                 config.unbind_key(crate::input_map::BindTarget::Button(btn));
             }

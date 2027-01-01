@@ -556,6 +556,22 @@ pub(super) fn draw_home(
     }
     resolve_selection(snapshot.games, &visible, state);
 
+    // Full-screen Concept 1 ("One Pad") Controls screen: renders cleanly over
+    // the calm Obsidian Cinema canvas with ONLY `FocusZoneId::CONTROLLERS`
+    // registered so focus and gamepad inputs never leak to the navbar or shelf.
+    if state.controls_open
+        && snapshot.launch.is_none()
+        && snapshot.mod_profile_preview.is_none()
+        && snapshot.game_settings.is_none()
+    {
+        let pad_h = if screen.width() < 920.0 { 28.0 } else { 44.0 };
+        let pad_v = if screen.height() < 560.0 { 18.0 } else { 28.0 };
+        let canvas = screen.shrink2(Vec2::new(pad_h, pad_v));
+        let mut body_ui = child_at(ui, canvas);
+        draw_home_controls_inspector(&mut body_ui, snapshot, state, commands);
+        return outcome;
+    }
+
     let top = Rect::from_min_size(screen.min, Vec2::new(screen.width(), top_bar_h));
     outcome.open_profile_picker = draw_top_bar(
         &mut child_at(ui, top),
@@ -3265,22 +3281,6 @@ fn draw_home_controls_inspector(
     commands: &mut Vec<CouchCommand>,
 ) {
     let mut zone = FocusZone::new(FocusZoneId::CONTROLLERS);
-    ui.horizontal(|ui| {
-        let back = form_compact_button(ui, "Back to Settings", 30.0, false);
-        zone.register_with_rect(back.id, back.rect);
-        if back.clicked() {
-            state.controls_open = false;
-            state.controls_capture = None;
-        }
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new("Controls & Controller Mapping")
-                .font(display_font(17.0))
-                .color(TEXT),
-        );
-    });
-    ui.add_space(8.0);
-
     let fallback;
     let inspector = match snapshot.controls_inspector.as_ref() {
         Some(snap) => snap,
@@ -3289,19 +3289,26 @@ fn draw_home_controls_inspector(
             &fallback
         }
     };
+    let avail_h = ui.available_height();
     let mut actions = Vec::new();
     crate::controls::draw_controls_inspector(
         ui,
+        crate::controls::ControlsInspectorMode::CouchFullScreen,
         inspector,
         &mut state.controls_state,
         &mut state.controls_capture,
-        crate::controls::ControlsInspectorMode::CouchScreen,
-        None,
+        Some(avail_h),
         Some(&mut zone),
         &mut actions,
     );
     for action in actions {
-        push_controls_action_as_couch_command(action, commands);
+        if matches!(action, crate::controls::ControlsAction::Close) {
+            state.controls_open = false;
+            state.controls_capture = None;
+            state.controls_state.reset_subscreen();
+        } else {
+            push_controls_action_as_couch_command(action, commands);
+        }
     }
     state.focus.register_zone(zone);
 }
@@ -3324,6 +3331,30 @@ fn push_controls_action_as_couch_command(
         ControlsAction::SelectPreset(id) => {
             commands.push(CouchCommand::SelectControlPresetById(id));
         }
+        ControlsAction::SwapPhysicalButton {
+            port,
+            physical,
+            target,
+        } => {
+            commands.push(CouchCommand::SwapPhysicalPadButton {
+                port,
+                physical,
+                target,
+            });
+        }
+        ControlsAction::UseGlobalForGame => {
+            commands.push(CouchCommand::UseGlobalControlsForGame);
+        }
+        ControlsAction::KeepForGameOnly => {
+            commands.push(CouchCommand::KeepControlsForGameOnly);
+        }
+        ControlsAction::KeepForEveryGame => {
+            commands.push(CouchCommand::KeepControlsForEveryGame);
+        }
+        ControlsAction::UndoDraft => {
+            commands.push(CouchCommand::UndoControlsDraft);
+        }
+        ControlsAction::Close => {}
         ControlsAction::SaveCustomPreset { name } => {
             commands.push(CouchCommand::SaveCustomControlPreset { name });
         }

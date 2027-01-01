@@ -165,6 +165,28 @@ pub enum DebugCommand {
     ToggleTextureDump,
 }
 
+/// Live game & accessory context passed from the running game window into
+/// [`Overlay::render_over`] so the in-game Controls Side Rail always displays
+/// the real game title and live saved/active Port 1 accessory.
+#[derive(Debug, Clone, Copy)]
+pub struct OverlayControlsContext<'a> {
+    pub game_title: Option<&'a str>,
+    pub saved_p1_accessory: fn64_ui::couch::P1AccessoryChoice,
+    pub active_p1_accessory: fn64_ui::couch::P1AccessoryChoice,
+    pub pak_locked_reason: Option<&'a str>,
+}
+
+impl Default for OverlayControlsContext<'_> {
+    fn default() -> Self {
+        Self {
+            game_title: None,
+            saved_p1_accessory: fn64_ui::couch::P1AccessoryChoice::RumblePak,
+            active_p1_accessory: fn64_ui::couch::P1AccessoryChoice::RumblePak,
+            pak_locked_reason: None,
+        }
+    }
+}
+
 /// Shell-side wrapper around [`fn64_ui::Overlay`], keeping one source of truth
 /// for overlay state while providing shell-specific `render_over` and capture
 /// helpers.
@@ -181,6 +203,13 @@ pub struct Overlay {
     motion_inactive_reason: Option<String>,
     selected_control_port: usize,
     control_status_notice: Option<String>,
+    controls_game_title: Option<String>,
+    controls_saved_pak: fn64_ui::couch::P1AccessoryChoice,
+    controls_active_pak: fn64_ui::couch::P1AccessoryChoice,
+    controls_pak_locked_reason: Option<String>,
+    pending_pak_choice: Option<fn64_ui::couch::P1AccessoryChoice>,
+    pending_pak_restart: bool,
+    controls_draft_snapshot: Option<InputConfig>,
 }
 
 impl Default for Overlay {
@@ -222,7 +251,39 @@ impl Overlay {
             motion_inactive_reason: None,
             selected_control_port: 0,
             control_status_notice: None,
+            controls_game_title: None,
+            controls_saved_pak: fn64_ui::couch::P1AccessoryChoice::RumblePak,
+            controls_active_pak: fn64_ui::couch::P1AccessoryChoice::RumblePak,
+            controls_pak_locked_reason: None,
+            pending_pak_choice: None,
+            pending_pak_restart: false,
+            controls_draft_snapshot: None,
         }
+    }
+
+    /// Update live game title and Port 1 accessory context displayed inside the
+    /// in-game Controls Side Rail.
+    pub fn set_controls_context(&mut self, ctx: OverlayControlsContext<'_>) {
+        self.controls_game_title = ctx.game_title.map(str::to_owned);
+        self.controls_saved_pak = ctx.saved_p1_accessory;
+        self.controls_active_pak = ctx.active_p1_accessory;
+        self.controls_pak_locked_reason = ctx.pak_locked_reason.map(str::to_owned);
+    }
+
+    /// Take a pending Port 1 accessory change requested from Controls UI.
+    pub fn take_pending_pak_choice(&mut self) -> Option<fn64_ui::couch::P1AccessoryChoice> {
+        self.pending_pak_choice.take()
+    }
+
+    /// Take a pending restart-for-Pak request triggered from Controls UI.
+    pub fn take_pending_pak_restart(&mut self) -> bool {
+        std::mem::take(&mut self.pending_pak_restart)
+    }
+
+    /// True when the Controls UI is awaiting any raw gamepad button press.
+    pub fn controls_awaiting_raw_pad_input(&self) -> bool {
+        matches!(self.inner.capture, Some(fn64_ui::Capture::Pad(_)))
+            || self.inner.controls_awaiting_physical_button()
     }
 
     /// Update the truthful live Smooth 3D motion status displayed in the Video tab.
@@ -290,7 +351,10 @@ impl Overlay {
                 config.unbind_key(bind_target_from_ui(target));
             }
             fn64_ui::CaptureResolution::UnbindPad(target) => {
-                config.unbind_pad(n64_button_from_ui(target));
+                config.unbind_pad_for_port(
+                    self.selected_control_port,
+                    n64_button_from_ui(target),
+                );
             }
             fn64_ui::CaptureResolution::BindKey(target) => {
                 config.bind_key(bind_target_from_ui(target), key);
@@ -305,12 +369,24 @@ impl Overlay {
         true
     }
 
-    /// A gamepad button arrived while a gamepad capture was armed.
+    /// A gamepad button arrived while a gamepad capture or One Pad "Change a
+    /// button" physical-button pick was armed.
     pub fn apply_pad_capture(&mut self, config: &mut InputConfig, button: gilrs::Button) {
+        if self.inner.controls_awaiting_physical_button() {
+            if let Some(phys) = crate::gamepad::physical_button_from_gilrs(button) {
+                let _ = self.inner.select_controls_physical_button(phys);
+            }
+            return;
+        }
         let Some(target) = self.inner.resolve_pad_capture() else {
             return;
         };
-        config.bind_pad_for_port(self.selected_control_port, n64_button_from_ui(target), button);
+        self.controls_draft_snapshot.get_or_insert_with(|| config.clone());
+        config.bind_pad_for_port(
+            self.selected_control_port,
+            n64_button_from_ui(target),
+            button,
+        );
         config.save();
         println!(
             "[fn64-shell] input: bound gamepad P{} {button:?} via settings overlay",
@@ -394,10 +470,10 @@ impl Overlay {
             config,
             gamepads,
             self.selected_control_port,
-            None,
-            fn64_ui::couch::P1AccessoryChoice::RumblePak,
-            fn64_ui::couch::P1AccessoryChoice::RumblePak,
-            None,
+            self.controls_game_title.as_deref(),
+            self.controls_saved_pak,
+            self.controls_active_pak,
+            self.controls_pak_locked_reason.as_deref(),
             self.control_status_notice.as_deref(),
         );
         let mut custom_preset_buf = Vec::new();
@@ -437,6 +513,28 @@ impl Overlay {
                     if (1..=4).contains(port) {
                         self.selected_control_port = usize::from(*port - 1);
                         self.inner.capture = None;
+                    }
+                }
+                fn64_ui::UiCommand::SetControlPak(choice) => {
+                    self.pending_pak_choice = Some(*choice);
+                }
+                fn64_ui::UiCommand::RestartForControlPak => {
+                    self.pending_pak_restart = true;
+                }
+                fn64_ui::UiCommand::SwapPhysicalPadButton { .. }
+                | fn64_ui::UiCommand::SelectControlPreset(_) => {
+                    self.controls_draft_snapshot
+                        .get_or_insert_with(|| config.clone());
+                }
+                fn64_ui::UiCommand::KeepControlsForGameOnly
+                | fn64_ui::UiCommand::KeepControlsForEveryGame
+                | fn64_ui::UiCommand::UseGlobalControlsForGame => {
+                    self.controls_draft_snapshot = None;
+                }
+                fn64_ui::UiCommand::UndoControlsDraft => {
+                    if let Some(prev) = self.controls_draft_snapshot.take() {
+                        *config = prev;
+                        config.save();
                     }
                 }
                 fn64_ui::UiCommand::TestPortRumble { port } => {
@@ -758,17 +856,45 @@ pub fn apply_commands_with_lock_and_port(
                 input_dirty = true;
             }
             fn64_ui::UiCommand::SetControlScope(scope) => {
-                match scope {
-                    fn64_ui::ControlScope::Global => {
-                        if config.reset_active_game_profile() {
-                            input_dirty = true;
-                        }
+                // Non-destructive: switching to Global never deletes a saved
+                // per-game profile on disk (only explicit `UseGlobalControlsForGame`
+                // removes a game's override).
+                if matches!(scope, fn64_ui::ControlScope::PerGame)
+                    && config.enable_active_game_profile().is_some()
+                {
+                    input_dirty = true;
+                }
+            }
+            fn64_ui::UiCommand::UseGlobalControlsForGame => {
+                if config.reset_active_game_profile() {
+                    input_dirty = true;
+                }
+            }
+            fn64_ui::UiCommand::KeepControlsForGameOnly => {
+                if config.enable_active_game_profile().is_some() {
+                    input_dirty = true;
+                }
+            }
+            fn64_ui::UiCommand::KeepControlsForEveryGame => {
+                config.promote_port_controls_to_global(selected_port);
+                input_dirty = true;
+            }
+            fn64_ui::UiCommand::SwapPhysicalPadButton {
+                port,
+                physical,
+                target,
+            } => {
+                let port_idx = usize::from((*port).clamp(1, 4) - 1);
+                if let Some(gilrs_btn) = crate::gamepad::gilrs_button_from_physical(*physical) {
+                    if config.active_game_id().is_some() {
+                        let _ = config.enable_active_game_profile();
                     }
-                    fn64_ui::ControlScope::PerGame => {
-                        if config.enable_active_game_profile().is_some() {
-                            input_dirty = true;
-                        }
-                    }
+                    config.swap_physical_pad_button_for_port(
+                        port_idx,
+                        gilrs_btn,
+                        target.map(n64_button_from_ui),
+                    );
+                    input_dirty = true;
                 }
             }
             fn64_ui::UiCommand::SetControllerProfile { port, profile } => {
@@ -812,14 +938,7 @@ pub fn apply_commands_with_lock_and_port(
                 input_dirty = true;
             }
             fn64_ui::UiCommand::ClearPadBinding(button) => {
-                if selected_port == 0 {
-                    config.unbind_pad(n64_button_from_ui(*button));
-                } else if let Some(p) = crate::input_map::PlayerPort::from_zero_based(selected_port)
-                {
-                    if let Some(map) = config.port_gamepads.get_mut(&p) {
-                        map.remove(&n64_button_from_ui(*button));
-                    }
-                }
+                config.unbind_pad_for_port(selected_port, n64_button_from_ui(*button));
                 input_dirty = true;
             }
             fn64_ui::UiCommand::SetRumbleEnabled(enabled) => {
@@ -829,6 +948,7 @@ pub fn apply_commands_with_lock_and_port(
             fn64_ui::UiCommand::SelectControlPort(_)
             | fn64_ui::UiCommand::SetControlPak(_)
             | fn64_ui::UiCommand::RestartForControlPak
+            | fn64_ui::UiCommand::UndoControlsDraft
             | fn64_ui::UiCommand::TestPortRumble { .. } => {
                 // Handled directly by `Overlay::render_over` / host runtime.
             }

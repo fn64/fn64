@@ -2556,6 +2556,20 @@ pub enum CouchCommand {
     },
     /// Apply a built-in or user custom preset by stable string id.
     SelectControlPresetById(String),
+    /// Physical-button-first One Pad swap/assign (`target: None` = unbind).
+    SwapPhysicalPadButton {
+        port: u8,
+        physical: crate::controls::PhysicalButton,
+        target: Option<crate::model::N64Button>,
+    },
+    /// Clear the current game's per-game override ("Same as other games").
+    UseGlobalControlsForGame,
+    /// Keep the active Controls draft strictly for the active game.
+    KeepControlsForGameOnly,
+    /// Promote the active Controls draft into global defaults for every game.
+    KeepControlsForEveryGame,
+    /// Undo unsaved Controls edits back to the pre-edit snapshot.
+    UndoControlsDraft,
     /// Persist the active bindings as a new named custom user preset in `fn64.toml`.
     SaveCustomControlPreset {
         name: String,

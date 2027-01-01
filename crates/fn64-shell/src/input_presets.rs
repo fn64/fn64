@@ -73,6 +73,9 @@ pub fn gamepad_map_for_builtin(preset: BuiltInPreset) -> BTreeMap<N64Button, Gam
 }
 
 /// Apply one of the 4 built-in presets to 0-based `port` (`0..4`).
+///
+/// Updates the active per-game profile for `port` (P1–P4) when a per-game
+/// profile is active, or updates global bindings/per-port preset tracking.
 pub fn apply_builtin_preset_for_port(
     config: &mut InputConfig,
     port: usize,
@@ -81,11 +84,13 @@ pub fn apply_builtin_preset_for_port(
     let legacy = preset.to_legacy_preset();
     let stored = StoredControllerPreset::from(legacy);
     let map = gamepad_map_for_builtin(preset);
+    let preset_id = preset.id().to_owned();
     if port == 0 {
         if let Some(id) = config.active_game_id.clone() {
             if let Some(profile) = config.game_profiles.get_mut(&id) {
                 profile.controller_preset = Some(stored);
-                profile.active_preset_id = Some(preset.id().to_owned());
+                profile.active_preset_id = Some(preset_id.clone());
+                profile.port_preset_ids.insert(PlayerPort::P1, preset_id);
                 profile.gamepad = map;
                 profile.gamepad_unbound.clear();
                 for btn in N64Button::ALL {
@@ -99,14 +104,23 @@ pub fn apply_builtin_preset_for_port(
             }
         }
         config.controller_preset = stored;
-        config.active_preset_id = Some(preset.id().to_owned());
+        config.active_preset_id = Some(preset_id.clone());
+        config.port_preset_ids.insert(PlayerPort::P1, preset_id);
         config.gamepad = map;
         config.right_stick = RightStickConfig::default();
         config.octagonal_gate = true;
         return;
     }
     if let Some(player_port) = PlayerPort::from_zero_based(port) {
+        if let Some(id) = config.active_game_id.clone() {
+            if let Some(profile) = config.game_profiles.get_mut(&id) {
+                profile.port_gamepads.insert(player_port, map);
+                profile.port_preset_ids.insert(player_port, preset_id);
+                return;
+            }
+        }
         config.port_gamepads.insert(player_port, map);
+        config.port_preset_ids.insert(player_port, preset_id);
     }
 }
 
@@ -130,7 +144,13 @@ pub fn apply_preset_by_id(config: &mut InputConfig, port: usize, id: &str) -> bo
             if let Some(profile) = config.game_profiles.get_mut(&game_id) {
                 profile.controller_preset = Some(stored);
                 profile.active_preset_id = Some(custom.id.clone());
+                profile
+                    .port_preset_ids
+                    .insert(PlayerPort::P1, custom.id.clone());
                 profile.profile_override = custom.profile;
+                if let Some(prof) = custom.profile {
+                    profile.port_profile_overrides.insert(PlayerPort::P1, prof);
+                }
                 profile.gamepad = custom.gamepad.clone();
                 profile.gamepad_unbound.clear();
                 for btn in N64Button::ALL {
@@ -154,8 +174,11 @@ pub fn apply_preset_by_id(config: &mut InputConfig, port: usize, id: &str) -> bo
         }
         config.controller_preset = stored;
         config.active_preset_id = Some(custom.id.clone());
+        config
+            .port_preset_ids
+            .insert(PlayerPort::P1, custom.id.clone());
         if let Some(prof) = custom.profile {
-            config.profile_overrides.insert(1, prof);
+            config.profile_overrides.insert(PlayerPort::P1, prof);
         }
         config.gamepad = custom.gamepad;
         if !custom.keyboard.is_empty() {
@@ -170,7 +193,23 @@ pub fn apply_preset_by_id(config: &mut InputConfig, port: usize, id: &str) -> bo
         return true;
     }
     if let Some(player_port) = PlayerPort::from_zero_based(port) {
+        if let Some(game_id) = config.active_game_id.clone() {
+            if let Some(profile) = config.game_profiles.get_mut(&game_id) {
+                profile.port_gamepads.insert(player_port, custom.gamepad);
+                profile
+                    .port_preset_ids
+                    .insert(player_port, custom.id.clone());
+                if let Some(prof) = custom.profile {
+                    profile.port_profile_overrides.insert(player_port, prof);
+                }
+                return true;
+            }
+        }
         config.port_gamepads.insert(player_port, custom.gamepad);
+        config.port_preset_ids.insert(player_port, custom.id);
+        if let Some(prof) = custom.profile {
+            config.profile_overrides.insert(player_port, prof);
+        }
         return true;
     }
     false
@@ -409,7 +448,7 @@ pub fn build_controls_inspector(
         game_title: game_title.map(str::to_owned),
         can_use_per_game,
         has_game_override,
-        active_preset_id: config.effective_active_preset_id(),
+        active_preset_id: config.effective_active_preset_id_for_port(port_idx),
         custom_presets,
         key_labels,
         pad_buttons,
@@ -643,14 +682,30 @@ pub fn apply_controller_preset_for_port(
     };
     match preset {
         ControllerPreset::ClassicSixButton => {
-            config
-                .port_gamepads
-                .insert(player_port, classic_six_button_gamepad_map());
+            let map = classic_six_button_gamepad_map();
+            let id = BuiltInPreset::ClassicWrestling.id().to_owned();
+            if let Some(game_id) = config.active_game_id.clone() {
+                if let Some(profile) = config.game_profiles.get_mut(&game_id) {
+                    profile.port_gamepads.insert(player_port, map);
+                    profile.port_preset_ids.insert(player_port, id);
+                    return;
+                }
+            }
+            config.port_gamepads.insert(player_port, map);
+            config.port_preset_ids.insert(player_port, id);
         }
         ControllerPreset::ModernDualStick => {
-            config
-                .port_gamepads
-                .insert(player_port, modern_dual_stick_gamepad_map());
+            let map = modern_dual_stick_gamepad_map();
+            let id = BuiltInPreset::Modern.id().to_owned();
+            if let Some(game_id) = config.active_game_id.clone() {
+                if let Some(profile) = config.game_profiles.get_mut(&game_id) {
+                    profile.port_gamepads.insert(player_port, map);
+                    profile.port_preset_ids.insert(player_port, id);
+                    return;
+                }
+            }
+            config.port_gamepads.insert(player_port, map);
+            config.port_preset_ids.insert(player_port, id);
         }
         ControllerPreset::Keyboard => {
             let (kb, stick) = default_keyboard_maps();
@@ -974,6 +1029,201 @@ mod tests {
         assert_eq!(
             format_pad_button_for_profile(ControllerProfile::SixButton, GamepadButton::North),
             "Y"
+        );
+    }
+
+    #[test]
+    fn b1_global_and_p2_profile_overrides_roundtrip_toml_without_key_not_string_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let fn64_toml = dir.path().join("fn64.toml");
+        let mut cfg = InputConfig::load_in(Some(dir.path()));
+        cfg.fn64_toml_path = Some(fn64_toml.clone());
+
+        // Setting non-Auto profiles globally for P1 and P2 must serialize cleanly
+        // to valid TOML string keys ("p1"/"p2"), never panicking with KeyNotString.
+        cfg.set_profile_override(1, Some(ControllerProfile::PlayStation));
+        cfg.set_profile_override(2, Some(ControllerProfile::SwitchPro));
+        assert!(cfg.try_save());
+        cfg.save();
+
+        let reloaded = InputConfig::load_in(Some(dir.path()));
+        assert_eq!(
+            reloaded.effective_profile_override(0),
+            Some(ControllerProfile::PlayStation)
+        );
+        assert_eq!(
+            reloaded.effective_profile_override(1),
+            Some(ControllerProfile::SwitchPro)
+        );
+
+        let raw = std::fs::read_to_string(&fn64_toml).unwrap();
+        let parsed = crate::cli::parse_file_config(&raw).expect("fn64.toml parses");
+        assert_eq!(
+            parsed
+                .config
+                .controls
+                .port_profile_overrides
+                .get(&PlayerPort::P2),
+            Some(&ControllerProfile::SwitchPro)
+        );
+    }
+
+    #[test]
+    fn b3_viewing_global_scope_never_deletes_stored_game_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = InputConfig::load_in(Some(dir.path()));
+        cfg.fn64_toml_path = Some(dir.path().join("fn64.toml"));
+        let sha = "a".repeat(64);
+        cfg.set_active_game(Some(sha.clone()));
+        cfg.enable_active_game_profile();
+        assert!(apply_preset_by_id(
+            &mut cfg,
+            0,
+            BuiltInPreset::DualStickShooter.id()
+        ));
+        cfg.save();
+        assert!(cfg.has_active_game_profile());
+
+        // Switching scope to Global must NOT delete the saved per-game profile.
+        let mut video = crate::video_config::VideoConfig::default();
+        let mut audio = crate::audio_config::AudioConfig::default();
+        crate::overlay::apply_commands_with_lock_and_port(
+            &[fn64_ui::UiCommand::SetControlScope(ControlScope::Global)],
+            &mut cfg,
+            &mut video,
+            &mut audio,
+            None,
+            true,
+            None,
+            false,
+            0,
+        );
+        assert!(
+            cfg.has_active_game_profile(),
+            "SetControlScope(Global) must never silently delete the game's profile"
+        );
+
+        // Only explicit UseGlobalControlsForGame clears the game's override.
+        crate::overlay::apply_commands_with_lock_and_port(
+            &[fn64_ui::UiCommand::UseGlobalControlsForGame],
+            &mut cfg,
+            &mut video,
+            &mut audio,
+            None,
+            true,
+            None,
+            false,
+            0,
+        );
+        assert!(!cfg.has_active_game_profile());
+    }
+
+    #[test]
+    fn b4_save_game_controls_merges_uppercase_game_table_without_shadowing() {
+        let dir = tempfile::tempdir().unwrap();
+        let fn64_toml = dir.path().join("fn64.toml");
+        let upper = "ABCDEF0123456789".repeat(4);
+        let lower = upper.to_ascii_lowercase();
+        std::fs::write(
+            &fn64_toml,
+            format!("[game.{upper}]\ntitle = \"Alpenglow GP\"\ncamera = \"widescreen\"\n"),
+        )
+        .unwrap();
+
+        let ctrl = crate::cli::FileGameControlsConfig {
+            preset: Some(BuiltInPreset::DualStickShooter.id().to_owned()),
+            deadzone: Some(0.18),
+            ..Default::default()
+        };
+        crate::cli::save_game_controls_to_fn64_toml(&fn64_toml, &lower, Some(&ctrl))
+            .expect("save game controls");
+
+        let raw = std::fs::read_to_string(&fn64_toml).unwrap();
+        // Zero duplicate uppercase table remaining; existing title/camera preserved!
+        assert!(
+            !raw.contains(&upper),
+            "uppercase duplicate [game.<SHA>] must be merged into lowercase: {raw}"
+        );
+        let parsed = crate::cli::parse_file_config(&raw).expect("merged fn64.toml parses");
+        let games = crate::cli::FileConfig::normalized_games(parsed.config.game, false);
+        let entry = games.get(&lower).expect("canonical lowercase entry exists");
+        assert_eq!(entry.title.as_deref(), Some("Alpenglow GP"));
+        assert_eq!(
+            entry.controls.as_ref().and_then(|c| c.preset.as_deref()),
+            Some(BuiltInPreset::DualStickShooter.id())
+        );
+    }
+
+    #[test]
+    fn b6_p2_unbind_and_one_pad_physical_swap_leave_p1_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = InputConfig::load_in(Some(dir.path()));
+        cfg.fn64_toml_path = Some(dir.path().join("fn64.toml"));
+        assert!(apply_preset_by_id(&mut cfg, 0, BuiltInPreset::Modern.id()));
+        // P2 initially inherits P1 (no port_gamepads[P2] entry yet).
+        assert!(!cfg.port_gamepads.contains_key(&PlayerPort::P2));
+
+        // Unbinding Z on P2 must materialize P2 and remove Z without affecting P1.
+        cfg.unbind_pad_for_port(1, N64Button::Z);
+        assert_eq!(
+            cfg.effective_gamepad_map_for_port(0).get(&N64Button::Z),
+            Some(&GamepadButton::LeftTrigger2)
+        );
+        assert_eq!(cfg.effective_gamepad_map_for_port(1).get(&N64Button::Z), None);
+
+        // One Pad physical-button-first swap on P1: L2 (Z) <-> R1 (R).
+        let swapped =
+            cfg.swap_physical_pad_button_for_port(0, GamepadButton::LeftTrigger2, Some(N64Button::R));
+        assert_eq!(swapped, Some(N64Button::Z));
+        assert_eq!(
+            cfg.effective_gamepad_map_for_port(0).get(&N64Button::R),
+            Some(&GamepadButton::LeftTrigger2)
+        );
+        assert_eq!(
+            cfg.effective_gamepad_map_for_port(0).get(&N64Button::Z),
+            Some(&GamepadButton::RightTrigger)
+        );
+    }
+
+    #[test]
+    fn b7_p2_preset_selection_and_per_game_override_track_independently_from_p1() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = InputConfig::load_in(Some(dir.path()));
+        cfg.fn64_toml_path = Some(dir.path().join("fn64.toml"));
+        assert!(apply_preset_by_id(&mut cfg, 0, BuiltInPreset::Modern.id()));
+        let sha = "b".repeat(64);
+        cfg.set_active_game(Some(sha));
+        cfg.enable_active_game_profile();
+
+        assert!(apply_preset_by_id(&mut cfg, 0, BuiltInPreset::Modern.id()));
+        assert!(apply_preset_by_id(
+            &mut cfg,
+            1,
+            BuiltInPreset::DualStickShooter.id()
+        ));
+
+        assert_eq!(
+            cfg.effective_active_preset_id_for_port(0),
+            BuiltInPreset::Modern.id()
+        );
+        assert_eq!(
+            cfg.effective_active_preset_id_for_port(1),
+            BuiltInPreset::DualStickShooter.id()
+        );
+        assert_eq!(
+            cfg.effective_gamepad_map_for_port(0).get(&N64Button::Z),
+            Some(&GamepadButton::LeftTrigger2)
+        );
+        assert_eq!(
+            cfg.effective_gamepad_map_for_port(1).get(&N64Button::Z),
+            Some(&GamepadButton::RightTrigger2)
+        );
+
+        // Clearing active game must not have leaked P2's per-game Shooter preset into global P2.
+        cfg.set_active_game(None);
+        assert_eq!(
+            cfg.effective_active_preset_id_for_port(1),
+            BuiltInPreset::Modern.id()
         );
     }
 }

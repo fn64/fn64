@@ -826,9 +826,16 @@ pub struct FileControlsConfig {
     /// Active default built-in or custom preset id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_preset: Option<String>,
+    /// Optional per-port active preset ids (`p1`..`p4`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub port_presets: BTreeMap<crate::input_map::PlayerPort, String>,
     /// Optional manual controller profile override for P1 (`None` = Auto).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_override: Option<fn64_ui::ControllerProfile>,
+    /// Optional per-port manual controller profile overrides (`p1`..`p4`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub port_profile_overrides:
+        BTreeMap<crate::input_map::PlayerPort, fn64_ui::ControllerProfile>,
     /// User-saved custom control presets (`[[controls.custom-presets]]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_presets: Vec<crate::input_map::CustomControlPreset>,
@@ -837,7 +844,9 @@ pub struct FileControlsConfig {
 impl FileControlsConfig {
     pub fn is_empty(&self) -> bool {
         self.default_preset.is_none()
+            && self.port_presets.is_empty()
             && self.profile_override.is_none()
+            && self.port_profile_overrides.is_empty()
             && self.custom_presets.is_empty()
     }
 }
@@ -849,8 +858,13 @@ impl FileControlsConfig {
 pub struct FileGameControlsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub port_presets: BTreeMap<crate::input_map::PlayerPort, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_override: Option<fn64_ui::ControllerProfile>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub port_profile_overrides:
+        BTreeMap<crate::input_map::PlayerPort, fn64_ui::ControllerProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadzone: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -863,6 +877,11 @@ pub struct FileGameControlsConfig {
     pub gamepad: BTreeMap<crate::input_map::N64Button, gilrs::Button>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub gamepad_unbound: std::collections::BTreeSet<crate::input_map::N64Button>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub port_gamepads: BTreeMap<
+        crate::input_map::PlayerPort,
+        BTreeMap<crate::input_map::N64Button, gilrs::Button>,
+    >,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub keyboard: BTreeMap<crate::input_map::N64Button, winit::keyboard::KeyCode>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -877,13 +896,16 @@ impl FileGameControlsConfig {
     pub fn from_game_input_profile(p: &crate::input_map::GameInputProfile) -> Self {
         Self {
             preset: p.active_preset_id.clone(),
+            port_presets: p.port_preset_ids.clone(),
             profile_override: p.profile_override,
+            port_profile_overrides: p.port_profile_overrides.clone(),
             deadzone: p.deadzone,
             octagonal_gate: p.octagonal_gate,
             rumble_enabled: p.rumble_enabled,
             right_stick: p.right_stick,
             gamepad: p.gamepad.clone(),
             gamepad_unbound: p.gamepad_unbound.clone(),
+            port_gamepads: p.port_gamepads.clone(),
             keyboard: p.keyboard.clone(),
             keyboard_unbound: p.keyboard_unbound.clone(),
             keyboard_stick: p.keyboard_stick.clone(),
@@ -904,9 +926,12 @@ impl FileGameControlsConfig {
             keyboard_stick_unbound: self.keyboard_stick_unbound.clone(),
             gamepad: self.gamepad.clone(),
             gamepad_unbound: self.gamepad_unbound.clone(),
+            port_gamepads: self.port_gamepads.clone(),
             controller_preset,
             active_preset_id: self.preset.clone(),
+            port_preset_ids: self.port_presets.clone(),
             profile_override: self.profile_override,
+            port_profile_overrides: self.port_profile_overrides.clone(),
             deadzone: self.deadzone,
             stick_sensitivity: None,
             octagonal_gate: self.octagonal_gate,
@@ -920,13 +945,16 @@ impl FileGameControlsConfig {
 
     pub fn is_empty(&self) -> bool {
         self.preset.is_none()
+            && self.port_presets.is_empty()
             && self.profile_override.is_none()
+            && self.port_profile_overrides.is_empty()
             && self.deadzone.is_none()
             && self.octagonal_gate.is_none()
             && self.rumble_enabled.is_none()
             && self.right_stick.is_none()
             && self.gamepad.is_empty()
             && self.gamepad_unbound.is_empty()
+            && self.port_gamepads.is_empty()
             && self.keyboard.is_empty()
             && self.keyboard_unbound.is_empty()
             && self.keyboard_stick.is_empty()
@@ -952,12 +980,21 @@ pub fn save_controls_to_fn64_toml(
         })?;
         root.insert("controls".into(), value);
     }
-    let text = toml::to_string_pretty(&root).expect("serialize fn64.toml");
+    let text = toml::to_string_pretty(&root).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("cannot serialize fn64.toml: {err}"),
+        )
+    })?;
     crate::video_config::write_atomic(file, &text)
 }
 
 /// Atomically persist (`Some`) or clear (`None`) `[game.<sha256>.controls]` in
 /// `fn64.toml` without disturbing any other game or video/audio settings.
+///
+/// Any pre-existing case-variant `[game.<UPPER_SHA>]` table is merged into the
+/// canonical lowercase `[game.<sha256>]` table so unrelated video/title keys
+/// are preserved and never shadowed by a duplicate table.
 pub fn save_game_controls_to_fn64_toml(
     file: &Path,
     rom_sha256: &str,
@@ -974,10 +1011,17 @@ pub fn save_game_controls_to_fn64_toml(
     let should_remove = controls.is_none_or(FileGameControlsConfig::is_empty);
     if should_remove {
         if let Some(games) = root.get_mut("game").and_then(toml::Value::as_table_mut) {
-            if let Some(entry) = games.get_mut(&lower).and_then(toml::Value::as_table_mut) {
-                entry.remove("controls");
-                if entry.is_empty() {
-                    games.remove(&lower);
+            let matching_keys: Vec<String> = games
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case(&lower))
+                .cloned()
+                .collect();
+            for key in matching_keys {
+                if let Some(entry) = games.get_mut(&key).and_then(toml::Value::as_table_mut) {
+                    entry.remove("controls");
+                    if entry.is_empty() {
+                        games.remove(&key);
+                    }
                 }
             }
             if games.is_empty() {
@@ -998,6 +1042,22 @@ pub fn save_game_controls_to_fn64_toml(
             .ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, "`game` is not a table")
             })?;
+        // Merge any pre-existing case-variant `[game.<UPPER_SHA>]` keys into
+        // the canonical lowercase entry so existing video/title settings are
+        // never shadowed or duplicated.
+        let variant_keys: Vec<String> = games
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case(&lower) && *k != &lower)
+            .cloned()
+            .collect();
+        let mut merged_from_variants = toml::Table::new();
+        for variant in variant_keys {
+            if let Some(toml::Value::Table(tbl)) = games.remove(&variant) {
+                for (k, v) in tbl {
+                    merged_from_variants.entry(k).or_insert(v);
+                }
+            }
+        }
         let entry = games
             .entry(lower)
             .or_insert_with(|| toml::Table::new().into())
@@ -1008,9 +1068,17 @@ pub fn save_game_controls_to_fn64_toml(
                     "`game.<sha256>` is not a table",
                 )
             })?;
+        for (k, v) in merged_from_variants {
+            entry.entry(k).or_insert(v);
+        }
         entry.insert("controls".into(), value);
     }
-    let text = toml::to_string_pretty(&root).expect("serialize fn64.toml");
+    let text = toml::to_string_pretty(&root).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("cannot serialize fn64.toml: {err}"),
+        )
+    })?;
     crate::video_config::write_atomic(file, &text)
 }
 
@@ -1030,8 +1098,17 @@ pub fn load_controls_from_fn64_toml(file: &Path, config: &mut crate::input_map::
             config.active_preset_id = Some(default_preset);
         }
     }
+    for (port, preset_id) in file_cfg.controls.port_presets {
+        config.port_preset_ids.entry(port).or_insert(preset_id);
+    }
     if let Some(prof) = file_cfg.controls.profile_override {
-        config.profile_overrides.entry(1).or_insert(prof);
+        config
+            .profile_overrides
+            .entry(crate::input_map::PlayerPort::P1)
+            .or_insert(prof);
+    }
+    for (port, prof) in file_cfg.controls.port_profile_overrides {
+        config.profile_overrides.entry(port).or_insert(prof);
     }
     for preset in file_cfg.controls.custom_presets {
         let clean = preset.sanitized();

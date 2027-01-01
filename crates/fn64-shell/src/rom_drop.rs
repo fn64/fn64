@@ -927,6 +927,8 @@ struct RomDropApp {
     pending_custom_relay_confirmation: Option<String>,
     pad_preview_config: InputConfig,
     selected_control_port: usize,
+    home_p1_accessory: fn64_ui::couch::P1AccessoryChoice,
+    controls_draft_snapshot: Option<InputConfig>,
     video_config: crate::video_config::VideoConfig,
     audio_config: crate::audio_config::AudioConfig,
     preview_keys: HashSet<KeyCode>,
@@ -2680,21 +2682,106 @@ impl RomDropApp {
                 }
             }
             CouchCommand::SetControlScope(scope) => {
-                match scope {
-                    fn64_ui::ControlScope::Global => {
-                        self.pad_preview_config.reset_active_game_profile();
+                // Non-destructive: switching to Global never deletes a saved per-game profile.
+                if matches!(scope, fn64_ui::ControlScope::PerGame) {
+                    let _ = self.pad_preview_config.enable_active_game_profile();
+                    self.pad_preview_config.save();
+                }
+            }
+            CouchCommand::UseGlobalControlsForGame => {
+                if self.pad_preview_config.reset_active_game_profile() {
+                    self.pad_preview_config.save();
+                }
+                self.controls_draft_snapshot = None;
+            }
+            CouchCommand::KeepControlsForGameOnly => {
+                let _ = self.pad_preview_config.enable_active_game_profile();
+                self.pad_preview_config.save();
+                self.controls_draft_snapshot = None;
+                self.status = Some("Saved layout for this game.".to_owned());
+            }
+            CouchCommand::KeepControlsForEveryGame => {
+                self.pad_preview_config
+                    .promote_port_controls_to_global(self.selected_control_port);
+                self.pad_preview_config.save();
+                self.controls_draft_snapshot = None;
+                self.status = Some("Saved layout for every game.".to_owned());
+            }
+            CouchCommand::UndoControlsDraft => {
+                if let Some(prev) = self.controls_draft_snapshot.take() {
+                    self.pad_preview_config = prev;
+                    self.pad_preview_config.save();
+                    self.status = Some("Undid layout changes.".to_owned());
+                }
+            }
+            CouchCommand::SwapPhysicalPadButton {
+                port,
+                physical,
+                target,
+            } => {
+                let port_idx = usize::from(port.clamp(1, 4) - 1);
+                if let Some(gilrs_btn) = crate::gamepad::gilrs_button_from_physical(physical) {
+                    self.controls_draft_snapshot
+                        .get_or_insert_with(|| self.pad_preview_config.clone());
+                    self.pad_preview_config.swap_physical_pad_button_for_port(
+                        port_idx,
+                        gilrs_btn,
+                        target.map(crate::input_map::N64Button::from_ui),
+                    );
+                    self.pad_preview_config.save();
+                }
+            }
+            CouchCommand::BeginButtonRemap(button) => {
+                let use_pad = self
+                    .gamepads
+                    .port_detected_profile(self.selected_control_port)
+                    .is_gamepad();
+                let cap = if use_pad {
+                    fn64_ui::Capture::Pad(button)
+                } else {
+                    fn64_ui::Capture::Key(fn64_ui::BindTarget::Button(button))
+                };
+                self.couch.set_controls_capture(Some(cap));
+            }
+            CouchCommand::BeginStickKeyRemap(dir) => {
+                self.couch.set_controls_capture(Some(fn64_ui::Capture::Key(
+                    fn64_ui::BindTarget::Stick(dir),
+                )));
+            }
+            CouchCommand::CancelButtonRemap => {
+                self.couch.set_controls_capture(None);
+            }
+            CouchCommand::SetP1Accessory(choice) => {
+                self.home_p1_accessory = choice;
+                let accessory = match choice {
+                    fn64_ui::couch::P1AccessoryChoice::RumblePak => {
+                        crate::cartridge_accessories::PortOneAccessory::RumblePak
                     }
-                    fn64_ui::ControlScope::PerGame => {
-                        let _ = self.pad_preview_config.enable_active_game_profile();
+                    fn64_ui::couch::P1AccessoryChoice::ControllerPak => {
+                        crate::cartridge_accessories::PortOneAccessory::ControllerPak
+                    }
+                    fn64_ui::couch::P1AccessoryChoice::None => {
+                        crate::cartridge_accessories::PortOneAccessory::None
+                    }
+                };
+                if let Some(sha) = self.pad_preview_config.active_game_id().map(str::to_owned) {
+                    if let Err(err) = crate::cartridge_accessories::save_p1_accessory(
+                        self.paths.config_dir(),
+                        &sha,
+                        accessory,
+                    ) {
+                        self.error = Some(format!("Cannot save Port 1 accessory: {err}"));
                     }
                 }
-                self.pad_preview_config.save();
+                self.status = Some(format!("Port 1 accessory set to {}.", accessory.label()));
             }
             CouchCommand::SetControllerProfileOverride { port, profile } => {
                 self.pad_preview_config.set_profile_override(port, profile);
                 self.pad_preview_config.save();
             }
             CouchCommand::SelectControlPresetById(id) => {
+                self.controls_draft_snapshot
+                    .get_or_insert_with(|| self.pad_preview_config.clone());
                 if crate::input_presets::apply_preset_by_id(
                     &mut self.pad_preview_config,
                     self.selected_control_port,
@@ -2708,6 +2795,7 @@ impl RomDropApp {
                     .pad_preview_config
                     .save_custom_preset(&name, self.selected_control_port);
                 self.pad_preview_config.save();
+                self.controls_draft_snapshot = None;
                 self.status = Some(format!("Saved preset \"{name}\"."));
             }
             CouchCommand::DuplicateControlPreset {
@@ -2742,20 +2830,14 @@ impl RomDropApp {
             CouchCommand::ResetControlsToDefault => {
                 self.pad_preview_config.restore_defaults();
                 self.pad_preview_config.save();
+                self.controls_draft_snapshot = None;
                 self.status = Some("Reset controls to default.".to_owned());
             }
             CouchCommand::ClearButtonBinding { button, gamepad } => {
                 let btn = crate::input_map::N64Button::from_ui(button);
                 if gamepad {
-                    if self.selected_control_port == 0 {
-                        self.pad_preview_config.unbind_pad(btn);
-                    } else if let Some(p) =
-                        crate::input_map::PlayerPort::from_zero_based(self.selected_control_port)
-                    {
-                        if let Some(map) = self.pad_preview_config.port_gamepads.get_mut(&p) {
-                            map.remove(&btn);
-                        }
-                    }
+                    self.pad_preview_config
+                        .unbind_pad_for_port(self.selected_control_port, btn);
                 } else {
                     self.pad_preview_config
                         .unbind_key(crate::input_map::BindTarget::Button(btn));
@@ -3677,10 +3759,10 @@ impl RomDropApp {
             &self.gamepads,
             self.selected_control_port,
             None,
-            fn64_ui::couch::P1AccessoryChoice::RumblePak,
-            fn64_ui::couch::P1AccessoryChoice::RumblePak,
+            self.home_p1_accessory,
+            self.home_p1_accessory,
             None,
-            None,
+            self.status.as_deref(),
         );
         let mut custom_preset_buf = Vec::new();
         let controls_inspector_ui =
@@ -4388,6 +4470,82 @@ impl ApplicationHandler<Wake> for RomDropApp {
             other => {
                 if let WindowEvent::KeyboardInput { event: ref key, .. } = other {
                     if let PhysicalKey::Code(code) = key.physical_key {
+                        if key.state == ElementState::Pressed && self.couch.controls_open() {
+                            if let Some(cap) = self.couch.controls_capture() {
+                                if code == KeyCode::Escape {
+                                    self.couch.set_controls_capture(None);
+                                } else if matches!(code, KeyCode::Delete | KeyCode::Backspace) {
+                                    match cap {
+                                        fn64_ui::Capture::Key(fn64_ui::BindTarget::Button(btn)) => {
+                                            self.pad_preview_config.unbind_key(
+                                                crate::input_map::BindTarget::Button(
+                                                    crate::input_map::N64Button::from_ui(btn),
+                                                ),
+                                            );
+                                        }
+                                        fn64_ui::Capture::Key(fn64_ui::BindTarget::Stick(dir)) => {
+                                            let sdir = match dir {
+                                                fn64_ui::StickDir::Up => {
+                                                    crate::input_map::StickDir::Up
+                                                }
+                                                fn64_ui::StickDir::Down => {
+                                                    crate::input_map::StickDir::Down
+                                                }
+                                                fn64_ui::StickDir::Left => {
+                                                    crate::input_map::StickDir::Left
+                                                }
+                                                fn64_ui::StickDir::Right => {
+                                                    crate::input_map::StickDir::Right
+                                                }
+                                            };
+                                            self.pad_preview_config.unbind_key(
+                                                crate::input_map::BindTarget::Stick(sdir),
+                                            );
+                                        }
+                                        fn64_ui::Capture::Pad(btn) => {
+                                            self.pad_preview_config.unbind_pad_for_port(
+                                                self.selected_control_port,
+                                                crate::input_map::N64Button::from_ui(btn),
+                                            );
+                                        }
+                                    }
+                                    self.pad_preview_config.save();
+                                    self.couch.set_controls_capture(None);
+                                } else if let fn64_ui::Capture::Key(target) = cap {
+                                    let mapped = match target {
+                                        fn64_ui::BindTarget::Button(btn) => {
+                                            crate::input_map::BindTarget::Button(
+                                                crate::input_map::N64Button::from_ui(btn),
+                                            )
+                                        }
+                                        fn64_ui::BindTarget::Stick(dir) => {
+                                            let sdir = match dir {
+                                                fn64_ui::StickDir::Up => {
+                                                    crate::input_map::StickDir::Up
+                                                }
+                                                fn64_ui::StickDir::Down => {
+                                                    crate::input_map::StickDir::Down
+                                                }
+                                                fn64_ui::StickDir::Left => {
+                                                    crate::input_map::StickDir::Left
+                                                }
+                                                fn64_ui::StickDir::Right => {
+                                                    crate::input_map::StickDir::Right
+                                                }
+                                            };
+                                            crate::input_map::BindTarget::Stick(sdir)
+                                        }
+                                    };
+                                    self.controls_draft_snapshot
+                                        .get_or_insert_with(|| self.pad_preview_config.clone());
+                                    self.pad_preview_config.bind_key(mapped, code);
+                                    self.pad_preview_config.save();
+                                    self.couch.set_controls_capture(None);
+                                }
+                                self.request_redraw();
+                                return;
+                            }
+                        }
                         let window_focused = self
                             .window
                             .as_ref()
@@ -4430,8 +4588,13 @@ impl ApplicationHandler<Wake> for RomDropApp {
                         ..
                     }
                 );
-                // Escape closes an open modal first; otherwise one stray key
-                // must not end an active online room.
+                // Escape closes an open modal or Controls screen first;
+                // otherwise one stray key must not end an active online room.
+                if escape && !consumed && self.couch.controls_open() {
+                    let _ = self.couch.handle_gamepad_nav(fn64_ui::GamepadNavEvent::Back);
+                    self.request_redraw();
+                    return;
+                }
                 if escape && !consumed && self.homebrew_open {
                     self.close_free_games();
                     self.request_redraw();
@@ -4497,9 +4660,34 @@ impl ApplicationHandler<Wake> for RomDropApp {
         let mut consumed = self.couch.sync_gamepad_ptt(
             window_focused && self.gamepads.is_pressed(gilrs::Button::South),
         );
-        for event in self.gamepads.poll_ui_nav(Instant::now(), true) {
-            self.input_device.on_gamepad_activity(p1_family);
-            consumed |= self.couch.handle_gamepad_nav(event);
+        if self.couch.controls_wants_raw_input() {
+            if let Some(button) = pad_press {
+                if let Some(phys) = crate::gamepad::physical_button_from_gilrs(button) {
+                    if self.couch.select_controls_physical_button(phys) {
+                        consumed = true;
+                    } else if let Some(fn64_ui::Capture::Pad(target)) = self.couch.controls_capture()
+                    {
+                        self.controls_draft_snapshot
+                            .get_or_insert_with(|| self.pad_preview_config.clone());
+                        self.pad_preview_config.remap_pad_swap_for_port(
+                            self.selected_control_port,
+                            crate::input_map::N64Button::from_ui(target),
+                            button,
+                        );
+                        self.pad_preview_config.save();
+                        self.couch.set_controls_capture(None);
+                        consumed = true;
+                    }
+                }
+            }
+            // Drain/suppress UI nav events while awaiting raw physical input so
+            // pressing A/B/D-pad never drives Home menus behind capture.
+            let _ = self.gamepads.poll_ui_nav(Instant::now(), false);
+        } else {
+            for event in self.gamepads.poll_ui_nav(Instant::now(), true) {
+                self.input_device.on_gamepad_activity(p1_family);
+                consumed |= self.couch.handle_gamepad_nav(event);
+            }
         }
         let now = Instant::now();
         let glyph_changed = self.input_device.active_glyph_set() != prev_glyph;
@@ -5275,6 +5463,8 @@ pub fn run(
         pending_custom_relay_confirmation: None,
         pad_preview_config,
         selected_control_port: 0,
+        home_p1_accessory: fn64_ui::couch::P1AccessoryChoice::RumblePak,
+        controls_draft_snapshot: None,
         video_config,
         audio_config,
         preview_keys: HashSet::new(),

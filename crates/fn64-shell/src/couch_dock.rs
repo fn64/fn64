@@ -119,6 +119,11 @@ pub const fn classify_additive_command(command: &CouchCommand) -> Option<Command
         | CouchCommand::SetControlScope(_)
         | CouchCommand::SetControllerProfileOverride { .. }
         | CouchCommand::SelectControlPresetById(_)
+        | CouchCommand::SwapPhysicalPadButton { .. }
+        | CouchCommand::UseGlobalControlsForGame
+        | CouchCommand::KeepControlsForGameOnly
+        | CouchCommand::KeepControlsForEveryGame
+        | CouchCommand::UndoControlsDraft
         | CouchCommand::SaveCustomControlPreset { .. }
         | CouchCommand::DuplicateControlPreset { .. }
         | CouchCommand::RenameCustomControlPreset { .. }
@@ -4909,7 +4914,7 @@ mod tests {
         use fn64_ui::couch::profile_picker::{Accent, BuiltInAvatar, ProfileAvatar, UserProfile};
         use fn64_ui::couch::{CouchHomeSnapshot, P1AccessoryChoice, UiScaleMode};
         use fn64_ui::{
-            BindingRowData, BuiltInPreset, Capture, ControlScope, ControllerProfile,
+            BindingRowData, BuiltInPreset, ControlScope, ControllerProfile,
             ControlsInspectorSnapshot, CustomPresetSummary, InputSnapshot, N64Button,
             PhysicalButton, PortControlsStatus, StickCalibration, UiSnapshot,
         };
@@ -4941,23 +4946,23 @@ mod tests {
             created_at_epoch_s: 0,
         }];
         let custom_presets = [CustomPresetSummary {
-            id: "my-shooter",
-            name: "My Shooter",
+            id: "my-layout",
+            name: "My layout",
             bind_count: 14,
-            subtitle: "Custom · 14 binds",
+            subtitle: "Custom layout",
         }];
 
-        let make_bindings = |conflict_lb: bool| -> [BindingRowData<'static>; 14] {
+        let make_modern_bindings = || -> [BindingRowData<'static>; 14] {
             let mut b = std::array::from_fn(|i| BindingRowData::empty(N64Button::ALL[i]));
             b[N64Button::A.index()] = BindingRowData {
                 button: N64Button::A,
-                key_label: Some("Space"),
+                key_label: Some("X"),
                 pad_button: Some(PhysicalButton::South),
                 pad_fallback_label: None,
             };
             b[N64Button::B.index()] = BindingRowData {
                 button: N64Button::B,
-                key_label: Some("X"),
+                key_label: Some("Z"),
                 pad_button: Some(PhysicalButton::West),
                 pad_fallback_label: None,
             };
@@ -4994,18 +4999,14 @@ mod tests {
             b[N64Button::CDown.index()] = BindingRowData {
                 button: N64Button::CDown,
                 key_label: Some("K"),
-                pad_button: Some(PhysicalButton::RightStickDown),
-                pad_fallback_label: Some("RS Dn"),
+                pad_button: Some(PhysicalButton::East),
+                pad_fallback_label: None,
             };
             b[N64Button::CLeft.index()] = BindingRowData {
                 button: N64Button::CLeft,
                 key_label: Some("J"),
-                pad_button: Some(if conflict_lb {
-                    PhysicalButton::LeftBumper
-                } else {
-                    PhysicalButton::RightStickLeft
-                }),
-                pad_fallback_label: if conflict_lb { None } else { Some("RS Lt") },
+                pad_button: Some(PhysicalButton::North),
+                pad_fallback_label: None,
             };
             b[N64Button::CRight.index()] = BindingRowData {
                 button: N64Button::CRight,
@@ -5013,10 +5014,30 @@ mod tests {
                 pad_button: Some(PhysicalButton::RightStickRight),
                 pad_fallback_label: Some("RS Rt"),
             };
-            b[N64Button::DUp.index()].key_label = Some("Up");
-            b[N64Button::DDown.index()].key_label = Some("Down");
-            b[N64Button::DLeft.index()].key_label = Some("Left");
-            b[N64Button::DRight.index()].key_label = Some("Right");
+            b[N64Button::DUp.index()] = BindingRowData {
+                button: N64Button::DUp,
+                key_label: Some("T"),
+                pad_button: Some(PhysicalButton::DPadUp),
+                pad_fallback_label: None,
+            };
+            b[N64Button::DDown.index()] = BindingRowData {
+                button: N64Button::DDown,
+                key_label: Some("G"),
+                pad_button: Some(PhysicalButton::DPadDown),
+                pad_fallback_label: None,
+            };
+            b[N64Button::DLeft.index()] = BindingRowData {
+                button: N64Button::DLeft,
+                key_label: Some("F"),
+                pad_button: Some(PhysicalButton::DPadLeft),
+                pad_fallback_label: None,
+            };
+            b[N64Button::DRight.index()] = BindingRowData {
+                button: N64Button::DRight,
+                key_label: Some("H"),
+                pad_button: Some(PhysicalButton::DPadRight),
+                pad_fallback_label: None,
+            };
             b
         };
 
@@ -5057,51 +5078,46 @@ mod tests {
             .expect("write controls PNG");
         };
 
-        // 1. Comp B + Comp C Hybrid Default State (DualSense Auto, Modern Right Stick = C)
+        let single_dualsense_ports = [
+            PortControlsStatus {
+                port: 1,
+                connected: true,
+                device_name: Some("DualSense Wireless Controller"),
+                detected_profile: ControllerProfile::PlayStation,
+                effective_profile: ControllerProfile::PlayStation,
+                profile_is_auto: true,
+                rumble_ready: true,
+                guest_motor_active: false,
+                test_rumble_active: false,
+            },
+            PortControlsStatus {
+                port: 2,
+                ..Default::default()
+            },
+            PortControlsStatus {
+                port: 3,
+                ..Default::default()
+            },
+            PortControlsStatus {
+                port: 4,
+                ..Default::default()
+            },
+        ];
+
+        // 1. One Pad Home Controls at default Couch 1.25x scale (1280x760)
         let snap1_inspector = ControlsInspectorSnapshot {
             selected_port: 1,
-            ports: [
-                PortControlsStatus {
-                    port: 1,
-                    connected: true,
-                    device_name: Some("DualSense Wireless Controller"),
-                    detected_profile: ControllerProfile::PlayStation,
-                    effective_profile: ControllerProfile::PlayStation,
-                    profile_is_auto: true,
-                    rumble_ready: true,
-                    guest_motor_active: false,
-                    test_rumble_active: false,
-                },
-                PortControlsStatus {
-                    port: 2,
-                    connected: true,
-                    device_name: Some("Xbox Wireless Controller"),
-                    detected_profile: ControllerProfile::Xbox,
-                    effective_profile: ControllerProfile::Xbox,
-                    profile_is_auto: true,
-                    rumble_ready: true,
-                    guest_motor_active: false,
-                    test_rumble_active: false,
-                },
-                PortControlsStatus {
-                    port: 3,
-                    ..Default::default()
-                },
-                PortControlsStatus {
-                    port: 4,
-                    ..Default::default()
-                },
-            ],
+            ports: single_dualsense_ports,
             scope: ControlScope::Global,
-            game_title: Some("Alpenglow GP"),
-            can_use_per_game: true,
+            game_title: None,
+            can_use_per_game: false,
             has_game_override: false,
             active_preset_id: BuiltInPreset::Modern.id(),
             custom_presets: &custom_presets,
-            bindings: make_bindings(false),
+            bindings: make_modern_bindings(),
             stick_key_labels: [Some("W"), Some("S"), Some("A"), Some("D")],
-            raw_stick: (0.39, 0.48),
-            n64_stick: (31, 38),
+            raw_stick: (0.0, 0.0),
+            n64_stick: (0, 0),
             raw_right_stick: (0.0, 0.0),
             live_n64_buttons: 0,
             live_physical_buttons: 0,
@@ -5117,66 +5133,64 @@ mod tests {
             status_notice: None,
         };
         let mut ui1 = CouchUi::new();
-        ui1.set_ui_scale_mode(UiScaleMode::Compact);
+        ui1.set_ui_scale_mode(UiScaleMode::Couch);
         ui1.set_controls_open(true);
         let home1 = CouchHomeSnapshot {
             profiles: &players,
             active_player: Some("default"),
-            controls_inspector: Some(snap1_inspector),
+            controls_inspector: Some(snap1_inspector.clone()),
             glyph_set: InputGlyphSet::ShapeButtons,
             ..CouchHomeSnapshot::default()
         };
-        render_home_png("01-comp-bc-hybrid-dualsense-default.png", &mut ui1, &home1);
+        render_home_png("01-one-pad-home-couch-125.png", &mut ui1, &home1);
 
-        // 2. Active Rebind + Conflict Warning + Per-Game Scope + Custom Preset (Xbox)
-        let snap2_inspector = ControlsInspectorSnapshot {
+        // 2. Change a button + live swap preview (L2 <-> R1)
+        let mut ui2 = CouchUi::new();
+        ui2.set_ui_scale_mode(UiScaleMode::Couch);
+        ui2.set_controls_open(true);
+        {
+            let st = ui2.controls_state_mut();
+            st.screen = fn64_ui::OnePadScreen::ChangeButton;
+            st.selected_physical = Some(PhysicalButton::LeftTrigger);
+            st.preview_target = Some(Some(N64Button::R));
+        }
+        render_home_png("02-one-pad-change-button-swap.png", &mut ui2, &home1);
+
+        // 3. Stick and pak sub-screen with large octagonal gate
+        let mut snap3_inspector = snap1_inspector.clone();
+        snap3_inspector.raw_stick = (0.58, 0.62);
+        snap3_inspector.n64_stick = (46, 50);
+        let mut ui3 = CouchUi::new();
+        ui3.set_ui_scale_mode(UiScaleMode::Couch);
+        ui3.set_controls_open(true);
+        ui3.controls_state_mut().screen = fn64_ui::OnePadScreen::StickAndPak;
+        let home3 = CouchHomeSnapshot {
+            profiles: &players,
+            active_player: Some("default"),
+            controls_inspector: Some(snap3_inspector),
+            glyph_set: InputGlyphSet::ShapeButtons,
+            ..CouchHomeSnapshot::default()
+        };
+        render_home_png("03-one-pad-stick-and-pak.png", &mut ui3, &home3);
+
+        // 4. In-game Side Rail pause overlay (1280x760) over a scenic backdrop
+        let snap4_inspector = ControlsInspectorSnapshot {
             selected_port: 1,
-            ports: [
-                PortControlsStatus {
-                    port: 1,
-                    connected: true,
-                    device_name: Some("Xbox Wireless Controller"),
-                    detected_profile: ControllerProfile::Xbox,
-                    effective_profile: ControllerProfile::Xbox,
-                    profile_is_auto: true,
-                    rumble_ready: true,
-                    guest_motor_active: false,
-                    test_rumble_active: false,
-                },
-                PortControlsStatus {
-                    port: 2,
-                    connected: true,
-                    device_name: Some("Switch Pro Controller"),
-                    detected_profile: ControllerProfile::SwitchPro,
-                    effective_profile: ControllerProfile::SwitchPro,
-                    profile_is_auto: true,
-                    rumble_ready: true,
-                    guest_motor_active: false,
-                    test_rumble_active: false,
-                },
-                PortControlsStatus {
-                    port: 3,
-                    ..Default::default()
-                },
-                PortControlsStatus {
-                    port: 4,
-                    ..Default::default()
-                },
-            ],
+            ports: single_dualsense_ports,
             scope: ControlScope::PerGame,
             game_title: Some("Alpenglow GP"),
             can_use_per_game: true,
-            has_game_override: true,
-            active_preset_id: BuiltInPreset::DualStickShooter.id(),
+            has_game_override: false,
+            active_preset_id: BuiltInPreset::Modern.id(),
             custom_presets: &custom_presets,
-            bindings: make_bindings(true),
+            bindings: make_modern_bindings(),
             stick_key_labels: [Some("W"), Some("S"), Some("A"), Some("D")],
-            raw_stick: (-0.42, 0.64),
-            n64_stick: (-34, 51),
+            raw_stick: (0.0, 0.0),
+            n64_stick: (0, 0),
             raw_right_stick: (0.0, 0.0),
             live_n64_buttons: 0,
             live_physical_buttons: 0,
-            deadzone: 0.14,
+            deadzone: 0.15,
             octagonal_gate: true,
             calibration: StickCalibration::Hidden,
             pak_choice: P1AccessoryChoice::RumblePak,
@@ -5187,89 +5201,21 @@ mod tests {
             right_stick_threshold_percent: 50,
             status_notice: None,
         };
-        let mut ui2 = CouchUi::new();
-        ui2.set_ui_scale_mode(UiScaleMode::Compact);
-        ui2.set_controls_open(true);
-        ui2.set_controls_capture(Some(Capture::Pad(N64Button::CUp)));
-        let home2 = CouchHomeSnapshot {
-            profiles: &players,
-            active_player: Some("default"),
-            controls_inspector: Some(snap2_inspector),
-            glyph_set: InputGlyphSet::StandardAbxy,
-            ..CouchHomeSnapshot::default()
-        };
-        render_home_png(
-            "02-comp-bc-hybrid-xbox-rebind-conflict.png",
-            &mut ui2,
-            &home2,
-        );
-
-        // 3. Desktop Settings Overlay Tab::Input (Switch Pro + Custom Preset Editor Open)
-        let snap3_inspector = ControlsInspectorSnapshot {
-            selected_port: 1,
-            ports: [
-                PortControlsStatus {
-                    port: 1,
-                    connected: true,
-                    device_name: Some("Nintendo Switch Pro Controller"),
-                    detected_profile: ControllerProfile::SwitchPro,
-                    effective_profile: ControllerProfile::SwitchPro,
-                    profile_is_auto: true,
-                    rumble_ready: true,
-                    guest_motor_active: false,
-                    test_rumble_active: false,
-                },
-                PortControlsStatus {
-                    port: 2,
-                    ..Default::default()
-                },
-                PortControlsStatus {
-                    port: 3,
-                    ..Default::default()
-                },
-                PortControlsStatus {
-                    port: 4,
-                    ..Default::default()
-                },
-            ],
-            scope: ControlScope::PerGame,
-            game_title: Some("Starfield Arena"),
-            can_use_per_game: true,
-            has_game_override: true,
-            active_preset_id: "my-shooter",
-            custom_presets: &custom_presets,
-            bindings: make_bindings(false),
-            stick_key_labels: [Some("W"), Some("S"), Some("A"), Some("D")],
-            raw_stick: (0.0, 0.0),
-            n64_stick: (0, 0),
-            raw_right_stick: (0.0, 0.8),
-            live_n64_buttons: N64Button::Z.bit(),
-            live_physical_buttons: PhysicalButton::LeftTrigger.bit(),
-            deadzone: 0.12,
-            octagonal_gate: true,
-            calibration: StickCalibration::Hidden,
-            pak_choice: P1AccessoryChoice::ControllerPak,
-            pak_active: P1AccessoryChoice::RumblePak,
-            pak_restart_required: true,
-            pak_locked_reason: None,
-            rumble_enabled: true,
-            right_stick_threshold_percent: 50,
-            status_notice: None,
-        };
         let mut overlay = fn64_ui::Overlay::new();
         overlay.open = true;
+        overlay.before_game = false;
         let overlay_snap = UiSnapshot {
             input: InputSnapshot {
-                active_pad_name: Some("Nintendo Switch Pro Controller"),
-                deadzone: 0.12,
-                inspector: Some(snap3_inspector),
+                active_pad_name: Some("DualSense Wireless Controller"),
+                deadzone: 0.15,
+                inspector: Some(snap4_inspector),
                 ..InputSnapshot::default()
             },
             ..UiSnapshot::default()
         };
         let (width, height) = extent;
         let tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("overlay-controls"),
+            label: Some("side-rail-ingame"),
             size: wgpu::Extent3d {
                 width,
                 height,
@@ -5279,50 +5225,80 @@ mod tests {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
+        // Paint a pleasant twilight gameplay gradient into the paused game area
+        // so the right-docked Side Rail's contrast and boundary are unmistakable.
+        let mut bg_rgba = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height {
+            let fy = y as f32 / height as f32;
+            for x in 0..width {
+                let fx = x as f32 / width as f32;
+                let (r, g, b) = if fy < 0.56 {
+                    // Twilight sky gradient (indigo -> warm dusk violet)
+                    let t = fy / 0.56;
+                    (
+                        (26.0 + t * 92.0) as u8,
+                        (24.0 + t * 50.0) as u8,
+                        (68.0 + t * 42.0) as u8,
+                    )
+                } else {
+                    // Road & valley floor
+                    let road_center = 0.34;
+                    let half_road = 0.03 + (fy - 0.56) * 0.42;
+                    if (fx - road_center).abs() < half_road {
+                        (38u8, 42u8, 56u8)
+                    } else {
+                        (24u8, 34u8, 42u8)
+                    }
+                };
+                let idx = ((y * width + x) * 4) as usize;
+                bg_rgba[idx] = r;
+                bg_rgba[idx + 1] = g;
+                bg_rgba[idx + 2] = b;
+                bg_rgba[idx + 3] = 255;
+            }
+        }
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
         for _ in 0..4 {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &bg_rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
             let frame = overlay.run_frame(extent, 1.0, &overlay_snap);
             let prepared =
                 overlay.prepare_gpu_frame(&device, &queue, format, frame.full_output, extent);
             let mut encoder = device.create_command_encoder(&Default::default());
-            {
-                let _bg = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("overlay-backdrop"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 0.012,
-                                g: 0.015,
-                                b: 0.025,
-                                a: 1.0,
-                            }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-            }
             overlay.encode_gpu_frame(&device, &queue, &mut encoder, &view, &prepared);
             queue.submit(std::iter::once(encoder.finish()));
             overlay.finish_gpu_frame(prepared);
         }
         let rgba = crate::present::read_texture_rgba8(&device, &queue, &tex, width, height)
-            .expect("readback overlay controls PNG");
+            .expect("readback side rail PNG");
         fn64_render_reference::png_dump::write_png(
-            &std::path::Path::new(&out_dir).join("03-desktop-overlay-switch-pro-custom-preset.png"),
+            &std::path::Path::new(&out_dir).join("04-side-rail-ingame-pause.png"),
             width,
             height,
             &rgba,
         )
-        .expect("write overlay controls PNG");
+        .expect("write side rail PNG");
     }
 }

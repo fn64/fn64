@@ -437,6 +437,34 @@ pub const fn physical_button_from_gilrs(button: Button) -> Option<fn64_ui::Physi
     }
 }
 
+/// Map a host-neutral [`fn64_ui::PhysicalButton`] back to its digital `gilrs::Button`
+/// (`RightStick*` directions are analog axes and return `None`).
+pub const fn gilrs_button_from_physical(button: fn64_ui::PhysicalButton) -> Option<Button> {
+    use fn64_ui::PhysicalButton as P;
+    match button {
+        P::South => Some(Button::South),
+        P::East => Some(Button::East),
+        P::West => Some(Button::West),
+        P::North => Some(Button::North),
+        P::C => Some(Button::C),
+        P::Z => Some(Button::Z),
+        P::LeftBumper => Some(Button::LeftTrigger),
+        P::RightBumper => Some(Button::RightTrigger),
+        P::LeftTrigger => Some(Button::LeftTrigger2),
+        P::RightTrigger => Some(Button::RightTrigger2),
+        P::Start => Some(Button::Start),
+        P::Select => Some(Button::Select),
+        P::Home => Some(Button::Mode),
+        P::LeftThumb => Some(Button::LeftThumb),
+        P::RightThumb => Some(Button::RightThumb),
+        P::DPadUp => Some(Button::DPadUp),
+        P::DPadDown => Some(Button::DPadDown),
+        P::DPadLeft => Some(Button::DPadLeft),
+        P::DPadRight => Some(Button::DPadRight),
+        P::RightStickUp | P::RightStickDown | P::RightStickLeft | P::RightStickRight => None,
+    }
+}
+
 /// Detect the neutral [`ControllerFamily`] from HID GUID vendor/product bytes
 /// and structural layout without relying on vendor trademark strings.
 pub fn detect_controller_family(

@@ -923,6 +923,15 @@ pub enum UiCommand {
         profile: Option<crate::controls::ControllerProfile>,
     },
     SelectControlPreset(String),
+    SwapPhysicalPadButton {
+        port: u8,
+        physical: crate::controls::PhysicalButton,
+        target: Option<N64Button>,
+    },
+    UseGlobalControlsForGame,
+    KeepControlsForGameOnly,
+    KeepControlsForEveryGame,
+    UndoControlsDraft,
     SaveCustomControlPreset {
         name: String,
     },
