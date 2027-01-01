@@ -72,9 +72,11 @@ def make_job(name: str, conclusion: str = "success", url: str | None = None) -> 
 def fake_runner_from_fixtures(
     runs_by_workflow: dict[str, list[dict] | Exception | tuple[int, str]],
     jobs_by_run_id: dict[int, list[dict] | Exception | tuple[int, str]] | None = None,
+    status_runs_by_workflow: dict[tuple[str, str], list[dict] | Exception | tuple[int, str]] | None = None,
 ):
     """Build a mock subprocess.run callable for run_gh_json / evaluate_main_ci."""
     jobs_by_run_id = jobs_by_run_id or {}
+    status_runs_by_workflow = status_runs_by_workflow or {}
     calls: list[list[str]] = []
 
     def runner(cmd, *, capture_output=True, text=True, timeout=None):
@@ -82,7 +84,11 @@ def fake_runner_from_fixtures(
         assert cmd[0] == "gh", cmd
         if cmd[1:3] == ["run", "list"]:
             wf = cmd[cmd.index("--workflow") + 1]
-            outcome = runs_by_workflow[wf]
+            if "--status" in cmd:
+                st = cmd[cmd.index("--status") + 1]
+                outcome = status_runs_by_workflow.get((wf, st), [])
+            else:
+                outcome = runs_by_workflow[wf]
             if isinstance(outcome, Exception):
                 raise outcome
             if isinstance(outcome, tuple):
@@ -147,11 +153,13 @@ class MainCIGateUnitTests(unittest.TestCase):
         job_url = "https://github.com/fn64/fn64/actions/runs/53121302124/job/164497022405"
         runner, _calls = fake_runner_from_fixtures(
             {
-                "scheduled-main.yml": [make_run(500, "Scheduled main CI", conclusion="success")],
-                "ci.yml": [make_run(501, "CI", conclusion="success")],
+                "scheduled-main.yml": [make_run(500, "Scheduled main CI", conclusion="success",
+                                                created_at="2027-01-01T09:17:00Z")],
+                "ci.yml": [make_run(501, "CI", conclusion="success", created_at="2027-01-01T09:46:42Z")],
                 "portable-tests.yml": [
                     make_run(53121302124, "Portable tests", conclusion="failure", url=fail_url,
-                             head_sha="3ff6cc41ad821a505cc8f5d58fe3a69f76554470"),
+                             head_sha="3ff6cc41ad821a505cc8f5d58fe3a69f76554470",
+                             created_at="2027-01-01T09:46:42Z"),
                 ],
             },
             {
@@ -298,6 +306,89 @@ class MainCIGateUnitTests(unittest.TestCase):
         rc_override, msg_override = lt.evaluate_main_ci(allow_red_ci=True, runner=runner, retry_delay=0)
         self.assertEqual(rc_override, lt.CI_EXIT_OK)
         self.assertIn("WARNING: no completed non-cancelled main CI run", msg_override)
+
+    def test_buried_conclusive_run_found_behind_cancelled_window(self):
+        """When the initial 30-run window has only cancelled runs, fallback status queries find
+        the newest conclusive run (and refuse if a buried failure is newer than buried success)."""
+        cancelled_window = [
+            make_run(1000 + i, "CI", conclusion="cancelled", created_at=f"2027-01-01T10:{i:02d}:00Z")
+            for i in range(5)
+        ]
+        fail_url = "https://github.com/fn64/fn64/actions/runs/51908914854"
+        runner, calls = fake_runner_from_fixtures(
+            {
+                "scheduled-main.yml": [],
+                "ci.yml": cancelled_window,
+                "portable-tests.yml": [make_run(1200, "Portable tests", conclusion="success")],
+            },
+            {
+                51908914854: [make_job("doc-drift lint", "failure")],
+            },
+            status_runs_by_workflow={
+                ("ci.yml", "success"): [make_run(49488992771, "CI", conclusion="success",
+                                                 created_at="2026-12-15T07:33:08Z")],
+                ("ci.yml", "failure"): [make_run(51908914854, "CI", conclusion="failure",
+                                                 created_at="2026-12-26T06:24:56Z", url=fail_url)],
+            },
+        )
+        rc, msg = lt.evaluate_main_ci(runner=runner, retry_delay=0)
+        self.assertEqual(rc, lt.CI_EXIT_RED, msg)
+        self.assertIn(fail_url, msg)
+        self.assertIn("doc-drift lint", msg)
+        # Fallback queried all 4 conclusive statuses for ci.yml, and skipped fallback for empty scheduled-main.yml.
+        ci_status_calls = [c[c.index("--status") + 1] for c in calls if "ci.yml" in c and "--status" in c]
+        self.assertEqual(ci_status_calls, list(lt.CI_CONCLUSIVE_STATUSES))
+        self.assertEqual([c for c in calls if "scheduled-main.yml" in c and "--status" in c], [])
+
+    def test_newer_green_scheduled_main_supersedes_older_red_push_runs(self):
+        """A newer green scheduled-main.yml run supersedes older push ci.yml/portable-tests.yml runs
+        (even red or buried ones), while a newer red push run still refuses."""
+        runner_superseded, calls_sup = fake_runner_from_fixtures(
+            {
+                "scheduled-main.yml": [
+                    make_run(2000, "Scheduled main CI", conclusion="success",
+                             head_sha="bbbbbbbb" * 5, created_at="2027-01-01T15:17:00Z"),
+                ],
+                "ci.yml": [
+                    make_run(1900, "CI", conclusion="failure",
+                             head_sha="aaaaaaaa" * 5, created_at="2027-01-01T12:00:00Z"),
+                ],
+                "portable-tests.yml": [
+                    make_run(1901, "Portable tests", conclusion="failure",
+                             head_sha="aaaaaaaa" * 5, created_at="2027-01-01T12:00:00Z"),
+                ],
+            },
+        )
+        rc, msg = lt.evaluate_main_ci(runner=runner_superseded, retry_delay=0)
+        self.assertEqual(rc, lt.CI_EXIT_OK, msg)
+        self.assertIn("ci.yml: superseded by scheduled-main.yml @ bbbbbbbb", msg)
+        self.assertIn("portable-tests.yml: superseded by scheduled-main.yml @ bbbbbbbb", msg)
+        # No wasted gh run view calls for superseded older push failures.
+        self.assertEqual([c for c in calls_sup if c[1:3] == ["run", "view"]], [])
+
+        # Converse: a NEWER red push run after a green scheduled-main.yml MUST still refuse.
+        newer_fail_url = "https://github.com/fn64/fn64/actions/runs/2100"
+        runner_newer_red, _calls_red = fake_runner_from_fixtures(
+            {
+                "scheduled-main.yml": [
+                    make_run(2000, "Scheduled main CI", conclusion="success",
+                             head_sha="bbbbbbbb" * 5, created_at="2027-01-01T15:17:00Z"),
+                ],
+                "ci.yml": [
+                    make_run(2100, "CI", conclusion="failure",
+                             head_sha="cccccccc" * 5, created_at="2027-01-01T16:00:00Z", url=newer_fail_url),
+                ],
+                "portable-tests.yml": [
+                    make_run(2101, "Portable tests", conclusion="success",
+                             head_sha="cccccccc" * 5, created_at="2027-01-01T16:00:00Z"),
+                ],
+            },
+            {2100: [make_job("cargo nextest (workspace)", "failure")]},
+        )
+        rc2, msg2 = lt.evaluate_main_ci(runner=runner_newer_red, retry_delay=0)
+        self.assertEqual(rc2, lt.CI_EXIT_RED, msg2)
+        self.assertIn(newer_fail_url, msg2)
+        self.assertIn("cargo nextest (workspace)", msg2)
 
     def test_env_override_validation(self):
         for val in ("", "0", "false", "FALSE", "no", "off"):

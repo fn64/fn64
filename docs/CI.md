@@ -3,8 +3,10 @@
 fn64 is not a macOS program. Only Metal, CoreAudio and AppKit code is macOS-bound, and
 `ci.yml`'s macOS job covers just that. Everything else is built and tested on Linux, and on
 Windows in the local Studio VM and a manual x64 packaging workflow (see below).
-fn64 lands from local branches (`scripts/land.sh`); GitHub CI is the post-push signal on `main`
-and the only Linux coverage. Read it with `scripts/ci-main-status.sh`.
+fn64 lands from local branches (`scripts/land.sh`); GitHub CI provides the Linux signal on `main`
+and gates standing landings via `scripts/land-train.py check-ci` (which refuses when the latest
+completed authoritative main CI run is red, with `--allow-red-ci` / `FN64_ALLOW_RED_CI=1` strictly
+for CI-recovery commits). Read the full summary with `scripts/ci-main-status.sh`.
 
 ## Workflows
 
@@ -12,7 +14,7 @@ and the only Linux coverage. Read it with `scripts/ci-main-status.sh`.
 |---|---|---|
 | `ci.yml` `cargo nextest (workspace)` | Linux | default features, whole workspace |
 | `ci.yml` `clippy`, `doc-drift lint` | Linux | lints; `doc-drift lint` also runs the lane coverage lint below |
-| `ci.yml` `desktop build & test (macos-latest)` | self-hosted Studio | macOS-bound code only (see the macOS audit) |
+| `ci.yml` `desktop build & test (macos-latest)` | self-hosted Studio (paused on GitHub while no `fn64-studio` runner is registered; opted in via `workflow_call` input `run_macos: true`) | macOS-bound code only (see the macOS audit); steps stay defined in `ci.yml` because `scripts/pipeline-ci-steps.py` extracts them for Studio's `local-gate.sh` and `main-watch.py` |
 | `release-windows.yml` | Windows x64, manual dispatch only | native write tracking, picker and replay tests, release link and audited unsigned preview zip |
 | `release-preview.yml` | macOS arm64, Windows x64, Linux x64, manual dispatch only | builds, audits and attaches unsigned 3-platform preview archives and `SHA256SUMS.txt` to a GitHub Release (draft prerelease by default) |
 | `portable-tests.yml` | Linux | every portable crate x feature configuration, built and tested |
@@ -35,7 +37,12 @@ never cancels in progress, so pushes cannot cancel it. The jobs and lanes are th
 Windows builds on GitHub. The `report` job runs `scripts/ci-scheduled-report.py`: a failed job whose name does not
 contain `known-failing` opens the issue "Scheduled CI failed on main", or comments on the open one. A clean
 run never closes it. `scripts/ci-main-status.sh` lists the workflow with the others, with the tracked lanes apart.
-The self-hosted macOS job takes a Studio build slot like any other, so a scheduled run costs one slot-run per three hours.
+`desktop-platforms` is skipped on GitHub unless a `workflow_call` caller passes `run_macos: true` (while no
+`fn64-studio` self-hosted runner is registered; Studio already runs those steps locally on every landing via
+`local-gate.sh` and `main-watch.py`). Before gating or enqueueing, `scripts/land.sh` runs
+`scripts/land-train.py check-ci` across `scheduled-main.yml`, `ci.yml`, and `portable-tests.yml` (a newer green
+`scheduled-main.yml` run supersedes older push-triggered runs); standing landings fail closed on red CI or `gh`
+query errors, and CI-recovery commits override explicitly with `--allow-red-ci` or `FN64_ALLOW_RED_CI=1`.
 
 ## Generic behavior only (per-ROM lint)
 
@@ -225,8 +232,12 @@ one with neither tracks the whole command on that OS. Free-form filters are reje
 because a substring could move a new, unrelated failing test out of the required job. `os: "local"` also drops the part from `local-gate.sh` when the
 bug reproduces on macOS, so a known bug cannot block every landing. Fix the bug, delete the entry.
 
-Do not add `#[ignore]`, `continue-on-error`, or a test filter to make a lane pass. Open an issue
-labelled `cross-platform` plus `linux` or `windows`, then add the tracked entry.
+Do not add `#[ignore]`, `continue-on-error`, or a test filter to make a required lane pass. Open an issue
+labelled `cross-platform` plus `linux` or `windows`, then add the tracked entry. The `known-failing` job
+itself in `.github/workflows/portable-tests.yml` is the one narrow `continue-on-error: true` exception:
+tracked failures are already excluded from `portable tests (all)` and tied to GitHub issues, so keeping
+them non-fatal on that job preserves visibility without poisoning the workflow conclusion to red when every
+required lane is green.
 
 ## Stopping a gate, and telling a kill from a failure
 

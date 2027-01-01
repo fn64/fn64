@@ -123,6 +123,9 @@ ENTRY_FIELDS = {"key": str, "holder": str, "sha": str, "tree": str, "pid": int, 
 
 CI_DEFAULT_REPO = "fn64/fn64"
 CI_DEFAULT_WORKFLOWS = ("scheduled-main.yml", "ci.yml", "portable-tests.yml")
+CI_SCHEDULED_WORKFLOW = "scheduled-main.yml"
+CI_PUSH_WORKFLOWS = frozenset({"ci.yml", "portable-tests.yml"})
+CI_CONCLUSIVE_STATUSES = ("success", "failure", "timed_out", "startup_failure")
 CI_DEFAULT_BRANCH = "main"
 CI_RUN_LIMIT = 30
 CI_GH_TIMEOUT_S = 20
@@ -225,12 +228,16 @@ def run_gh_json(args, *, timeout=CI_GH_TIMEOUT_S, retries=CI_GH_RETRIES, retry_d
     raise AssertionError("unreachable")
 
 
+def _run_sort_key(run):
+    return (str(run.get("createdAt") or ""), int(run.get("databaseId") or 0))
+
+
 def latest_completed_run(runs):
     """From GitHub Actions run records, pick the newest completed non-cancelled run.
 
     Returns (selected_run_or_None, in_progress_count, cancelled_newer_count).
     """
-    ordered = sorted(runs, key=lambda r: (str(r.get("createdAt") or ""), int(r.get("databaseId") or 0)), reverse=True)
+    ordered = sorted(runs, key=_run_sort_key, reverse=True)
     in_progress = sum(1 for r in ordered if (r.get("status") or "").lower() != "completed")
     selected = None
     cancelled_newer = 0
@@ -245,6 +252,30 @@ def latest_completed_run(runs):
         selected = r
         break
     return selected, in_progress, cancelled_newer
+
+
+def _fetch_buried_conclusive_run(repo, branch, wf, *, timeout, retries, retry_delay, runner):
+    """When the initial run window holds only cancelled/in-progress runs, query each conclusive
+    status with --limit 1 and return the newest conclusive run (or None)."""
+    candidates = []
+    for status in CI_CONCLUSIVE_STATUSES:
+        found = run_gh_json(
+            [
+                "run", "list", "--repo", repo, "--branch", branch, "--workflow", wf,
+                "--status", status, "--limit", "1",
+                "--json", "databaseId,workflowName,headSha,status,conclusion,createdAt,url",
+            ],
+            timeout=timeout,
+            retries=retries,
+            retry_delay=retry_delay,
+            runner=runner,
+        )
+        if not isinstance(found, list):
+            raise CIGateError("parse", f"expected list of runs for {wf} ({status}), got {type(found).__name__}")
+        for r in found:
+            if (r.get("status") or "").lower() == "completed" and (r.get("conclusion") or "").lower() not in CI_IGNORE_CONCLUSIONS:
+                candidates.append(r)
+    return max(candidates, key=_run_sort_key) if candidates else None
 
 
 def real_failing_jobs(jobs):
@@ -285,6 +316,7 @@ def evaluate_main_ci(
     empty_workflows = []
     red_runs = []
     query_errors = []
+    fetched = {}
 
     for wf in wf_list:
         try:
@@ -301,16 +333,18 @@ def evaluate_main_ci(
             )
             if not isinstance(runs, list):
                 raise CIGateError("parse", f"expected list of runs for {wf}, got {type(runs).__name__}")
+            selected, in_progress, _cancelled = latest_completed_run(runs)
+            if selected is None and runs:
+                selected = _fetch_buried_conclusive_run(
+                    repo, branch, wf,
+                    timeout=timeout, retries=retries, retry_delay=retry_delay, runner=runner,
+                )
         except CIGateError as err:
             query_errors.append((wf, err))
             continue
+        fetched[wf] = (selected, in_progress)
 
-        selected, in_progress, _cancelled = latest_completed_run(runs)
-        if selected is None:
-            note = f"{wf}: no completed run" + (f" ({in_progress} in progress)" if in_progress else "")
-            empty_workflows.append(note)
-            continue
-
+    def judge_workflow(wf, selected, in_progress):
         run_id = selected.get("databaseId")
         wf_name = selected.get("workflowName") or wf
         sha = str(selected.get("headSha") or "")
@@ -320,8 +354,7 @@ def evaluate_main_ci(
         in_prog_note = f" [{in_progress} in progress]" if in_progress else ""
 
         if conclusion in CI_GREEN_CONCLUSIONS:
-            ok_parts.append(f"{wf}: success @ {sha[:8]}{in_prog_note}")
-            continue
+            return True, f"{wf}: success @ {sha[:8]}{in_prog_note}", None
 
         jobs = None
         jobs_err = None
@@ -346,12 +379,11 @@ def evaluate_main_ci(
             # Only a normal `failure` whose failed jobs are exclusively tracked `known-failing`
             # lanes counts as non-red (consistent with ci-main-status.sh and ci-scheduled-report.py).
             if jobs and conclusion == "failure" and not real_bad and tracked_bad:
-                ok_parts.append(f"{wf}: ok (tracked-only failure) @ {sha[:8]}{in_prog_note}")
-                continue
+                return True, f"{wf}: ok (tracked-only failure) @ {sha[:8]}{in_prog_note}", None
         else:
             real_bad = []
 
-        red_runs.append({
+        return False, None, {
             "workflow": wf,
             "workflow_name": wf_name,
             "run_id": run_id,
@@ -361,7 +393,53 @@ def evaluate_main_ci(
             "url": url,
             "failing_jobs": real_bad,
             "jobs_err": jobs_err,
-        })
+        }
+
+    # Evaluate scheduled-main.yml first: it calls both ci.yml and portable-tests.yml, so a newer
+    # green scheduled-main.yml run supersedes older push-triggered runs of those two workflows.
+    green_scheduled = None
+    scheduled_verdict = None
+    if CI_SCHEDULED_WORKFLOW in fetched:
+        sched_sel, sched_in_prog = fetched[CI_SCHEDULED_WORKFLOW]
+        if sched_sel is not None:
+            scheduled_verdict = judge_workflow(CI_SCHEDULED_WORKFLOW, sched_sel, sched_in_prog)
+            if scheduled_verdict[0] and sched_sel.get("createdAt"):
+                green_scheduled = (_run_sort_key(sched_sel), str(sched_sel.get("headSha") or ""))
+
+    for wf in wf_list:
+        if wf not in fetched:
+            continue
+        selected, in_progress = fetched[wf]
+        in_prog_note = f" [{in_progress} in progress]" if in_progress else ""
+
+        if wf == CI_SCHEDULED_WORKFLOW:
+            if selected is None:
+                note = f"{wf}: no completed run" + (f" ({in_progress} in progress)" if in_progress else "")
+                empty_workflows.append(note)
+            else:
+                is_ok, ok_note, red_rec = scheduled_verdict
+                if is_ok:
+                    ok_parts.append(ok_note)
+                else:
+                    red_runs.append(red_rec)
+            continue
+
+        if wf in CI_PUSH_WORKFLOWS and green_scheduled is not None:
+            sched_key, sched_sha = green_scheduled
+            if selected is None or (selected.get("createdAt") and _run_sort_key(selected) < sched_key):
+                ok_parts.append(f"{wf}: superseded by {CI_SCHEDULED_WORKFLOW} @ {sched_sha[:8]}{in_prog_note}")
+                continue
+
+        if selected is None:
+            note = f"{wf}: no completed run" + (f" ({in_progress} in progress)" if in_progress else "")
+            empty_workflows.append(note)
+            continue
+
+        is_ok, ok_note, red_rec = judge_workflow(wf, selected, in_progress)
+        if is_ok:
+            ok_parts.append(ok_note)
+        else:
+            red_runs.append(red_rec)
 
     if red_runs:
         lines = []

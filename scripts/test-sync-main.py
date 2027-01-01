@@ -324,6 +324,17 @@ exit 1
         (scripts / "local-gate.sh").write_text(self.GATE)
         for f in scripts.iterdir():
             f.chmod(0o755)
+        self.fake_bin = Path(self.tmp.name) / "fake-bin"
+        self.fake_bin.mkdir()
+        fake_gh = self.fake_bin / "gh"
+        fake_gh.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json\n"
+            "print(json.dumps([{'databaseId': 1, 'workflowName': 'CI', 'headSha': '0' * 40, "
+            "'status': 'completed', 'conclusion': 'success', 'createdAt': '2027-01-01T00:00:00Z', "
+            "'url': 'https://example.invalid/runs/1'}]))\n"
+        )
+        fake_gh.chmod(0o755)
         (self.work / ".git" / "info" / "exclude").write_text("scripts/\n")
         self.gate_log = Path(self.tmp.name) / "gate.log"
         self.land_on_main("shared.txt", "one\ntwo\nthree\n")
@@ -335,8 +346,9 @@ exit 1
         self.commit(self.work, "lane.txt", "l\n", "lane")
 
     def land(self, *args):
+        path = f"{self.fake_bin}{os.pathsep}{ENV.get('PATH', '')}"
         return subprocess.run([str(self.work / "scripts" / "land.sh"), *args], cwd=self.work,
-                              env={**ENV, "FN64_GATE_RUN": "1", "FIXTURE_LOG": str(self.gate_log)},
+                              env={**ENV, "PATH": path, "FN64_GATE_RUN": "1", "FIXTURE_LOG": str(self.gate_log)},
                               capture_output=True, text=True, timeout=120)
 
     def test_a_stale_copy_is_refused_before_the_gate(self):

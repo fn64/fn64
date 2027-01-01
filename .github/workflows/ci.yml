@@ -373,7 +373,7 @@ jobs:
     # (without a runner, every push hung queued for 24h until cancelled). The steps
     # remain defined here because scripts/pipeline-ci-steps.py extracts them for
     # Studio's local-gate.sh and main-watch.py, which run them on every landing.
-    if: ${{ github.event_name == 'workflow_call' && inputs.run_macos == true }}
+    if: ${{ inputs.run_macos == true }}
     # macOS runs on the self-hosted Studio runner (label fn64-studio): GitHub's
     # hosted macOS arm64 pool repeatedly failed to acquire a runner within 15 min.
     runs-on: [self-hosted, macOS, ARM64, fn64-studio]

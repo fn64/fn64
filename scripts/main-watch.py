@@ -51,7 +51,7 @@ from pathlib import Path
 
 HOLDER = "main-watch"
 GATE = f"scripts/local-gate.sh --holder {HOLDER} --full"
-LAND = "scripts/land.sh --holder main-watch-revert --full --allow-red-ci"
+LAND = "scripts/land.sh --holder main-watch-revert --full"
 HEARTBEAT_S = 60
 ALIVE_S = 600
 PASS_MAX_S = 3 * 3600  # a full gate is ~25 min; a red cycle with its revert's gate fits too
@@ -518,7 +518,9 @@ class Watch:
         st = self.state()
         st["pending"] = dict(culprit=culprit, lane=lane, step=name, log=out, who=who, local=rev, started=time.time())
         self.save(st)  # before land.sh: a watcher killed while landing settles it next start
-        env = dict(os.environ, PM_SLOT_CLASS="land")
+        # Pass FN64_ALLOW_RED_CI=1 via env rather than --allow-red-ci so a revert of the
+        # CI-gate commit itself still works against an older land.sh without that flag.
+        env = dict(os.environ, PM_SLOT_CLASS="land", FN64_ALLOW_RED_CI="1")
         env.pop("FN64_MAIN_WATCH", None)
         rc = self.run(["bash", "-c", self.land], LAND_TIMEOUT_S, env=env)
         st = self.state()
