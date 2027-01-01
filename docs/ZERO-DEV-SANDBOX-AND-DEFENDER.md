@@ -50,8 +50,17 @@ What Tier 1 verifies empirically:
    path to prove `doctor --json` reports `detected_tools.linker: null`,
    `missing_layers` containing `macos_apple_clt`, and `xcode-select --install`
    remediation without panicking.
-4. Zero startup or probe network calls are attempted (the local proxy trap
-   asserts `0` inbound connections across every command).
+4. Zero startup or probe network calls are attempted:
+   - On macOS, every child invocation runs inside `/usr/bin/sandbox-exec` with
+     Seatbelt policy `(version 1)(allow default)(deny network-outbound (remote ip))`
+     so even direct TCP sockets bypassing `HTTP_PROXY` (such as `fn64-net`) are
+     blocked at the kernel, and a direct-TCP negative control proves a raw
+     socket to a separate loopback listener is rejected with `0` hits.
+   - On Linux, `unshare -rn` is used when unprivileged network namespaces are
+     available; otherwise (and on Windows) the script reports
+     `network_isolation="proxy_trap_and_dns_scrub_plus_offline_env"` honestly
+     alongside `NO_PROXY`/`no_proxy` scrubbing and the local proxy trap (`0`
+     inbound connections).
 5. A 16 KiB clean-room synthetic ELF-boot `.z64` fixture (zero private ROMs)
    passes `inspect --json` (`boot_ready: true`, `engine_available: false`) and
    completes 600 fields of headless Instant Play (`--no-native --trial-start`)
@@ -70,20 +79,44 @@ Run Tier 2 before cutting any public desktop release or Native AOT pack bump.
 
 #### macOS Apple silicon (`tart` virgin macOS VM — no Xcode, no CLT, no Rust)
 
+> **Note on `/usr/bin/python3`:** On virgin macOS without Apple CLT,
+> `/usr/bin/python3` is only an Apple shim that triggers the Command Line Tools
+> install dialog. Do not invoke `/usr/bin/python3` before checking the pre-CLT
+> state.
+
 1. Boot a fresh macOS VM snapshot (`tart`) with no Xcode, no `/Library/Developer/CommandLineTools`, and no `~/.cargo` or `~/.rustup`.
-2. Copy the audited `fn64.app` (or `fn64` binary) into the VM and run:
-   ```bash
-   python3 scripts/test-zero-dev-sandbox.py --fn64 /Applications/fn64.app/Contents/MacOS/fn64 --virgin-vm
-   ```
+2. Copy the audited `fn64.app` (or `fn64` binary) into the VM and verify the
+   pre-CLT state using either:
+   - **Zero-Python shell check (recommended on virgin macOS):**
+     ```zsh
+     SANDBOX=$(mktemp -d)
+     /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network-outbound (remote ip))' \
+       env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$SANDBOX/home" \
+       /Applications/fn64.app/Contents/MacOS/fn64 --version
+     /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network-outbound (remote ip))' \
+       env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$SANDBOX/home" \
+       /Applications/fn64.app/Contents/MacOS/fn64 --profile-dir "$SANDBOX/profile" doctor --json
+     ```
+   - **Scripted check (if a standalone Python.org / relocatable Python binary is provisioned):**
+     copy `scripts/test-zero-dev-sandbox.py` into the VM and invoke it with the
+     standalone interpreter (never `/usr/bin/python3`):
+     ```zsh
+     /path/to/standalone/python3 scripts/test-zero-dev-sandbox.py \
+       --fn64 /Applications/fn64.app/Contents/MacOS/fn64 --virgin-vm
+     ```
 3. Confirm `doctor --json` reports `status: "needs_setup"`, `linker: null`, and
    `missing_layers` containing `macos_apple_clt`, `layer2_toolchain`, and
    `layer1_engine` with zero network attempts.
 4. Launch `fn64.app` interactively with network disconnected; confirm Instant
    Play boots a clean test ROM cleanly with no compiler prompts or error dialogs.
-5. Reconnect network, click **Enable Native Speed** in the Build Center, confirm
-   `xcode-select --install` launches cleanly, complete Apple CLT installation,
-   click **Re-check**, and confirm Layer 1 + Layer 2 install and activate without
-   restarting the app.
+5. Reconnect network and open the Native Build Center:
+   - Confirm the primary action button reads **`Install Command Line Tools`**
+     alongside **`Re-check`** (matches `NativeSetupState::NeedsAppleClt`).
+   - Click **`Install Command Line Tools`**, complete Apple's `xcode-select --install`
+     prompt, then click **`Re-check`**.
+   - Once Apple CLT is detected, confirm the primary action changes to
+     **`Enable Native Speed`**, click it, and verify Layer 2 + Layer 1 install
+     and activate without restarting the app.
 
 #### Windows 11 (virgin Windows 11 x64 VM — no Visual Studio, no MSVC, no Rust, no MSYS2)
 
@@ -121,11 +154,15 @@ errors:
 - Native game executable & receipt publication: `replace_file` in
   [`crates/fn64-shell/src/aot_manager.rs`](../crates/fn64-shell/src/aot_manager.rs)
   (covers first-time publish, running-`.exe` move-aside to `.old.<pid>`, and
-  rollback on failure).
+  rollback on failure; if both commit and rollback fail after retries, keeps
+  `.old.<pid>` intact on disk and surfaces both errors plus the preserved
+  backup path).
 - Layer 1 engine & Layer 2 toolchain atomic directory swaps: `atomic_replace_dir`
   in [`crates/fn64-shell/src/aot_manager/installer.rs`](../crates/fn64-shell/src/aot_manager/installer.rs)
-  (covers existing-directory backup swap, staged-tree commit, and backup
-  rollback).
+  (swaps any existing destination to a sibling backup directory outside
+  `.staging/`, commits the staged tree, and rolls back on failure; if both
+  commit and rollback fail after retries, leaves the sibling backup intact on
+  disk across staging cleanup and surfaces both errors plus the backup path).
 
 ### Live Windows Defender Scan Commands (MSI / Windows 11 Host)
 

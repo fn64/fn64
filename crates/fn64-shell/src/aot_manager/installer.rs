@@ -1344,7 +1344,7 @@ where
         let final_dir = data_dir
             .join("toolchains")
             .join(cached_toolchain_dir_name(&artifact.target_triple));
-        atomic_replace_dir(&staged_subtree, &final_dir, staging_dir.path())?;
+        atomic_replace_dir(&staged_subtree, &final_dir)?;
         installed_toolchain_dir = Some(final_dir);
     }
 
@@ -1438,7 +1438,7 @@ where
 
         emit(InstallPhase::InstallingEngine, 0, 0, current_step);
         let final_dir = data_dir.join("aot-engine").join(&revision);
-        atomic_replace_dir(&staged_subtree, &final_dir, staging_dir.path())?;
+        atomic_replace_dir(&staged_subtree, &final_dir)?;
         installed_engine_dir = Some(final_dir);
     }
 
@@ -1701,28 +1701,62 @@ fn verify_staged_layer2(
     Ok(())
 }
 
+static BACKUP_DIR_NONCE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+/// Allocate a unique sibling backup directory beside `dest_dir` (OUTSIDE
+/// `.staging/` so `ActiveStagingDir::drop` never deletes a preserved backup
+/// if commit + rollback both fail under a persistent Windows Defender lock).
+fn sibling_backup_dir_path(dest_dir: &Path) -> io::Result<PathBuf> {
+    let parent = dest_dir.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("destination {} has no parent directory", dest_dir.display()),
+        )
+    })?;
+    let name = dest_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "destination {} has no UTF-8 directory name",
+                    dest_dir.display()
+                ),
+            )
+        })?;
+    let pid = std::process::id();
+    for _ in 0..1024 {
+        let nonce = BACKUP_DIR_NONCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{name}.backup.{pid}.{nonce}"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "could not allocate unique backup directory beside {}",
+            dest_dir.display()
+        ),
+    ))
+}
+
 /// Atomically replace `dest_dir` with `staged_dir` (same filesystem under
-/// `data_dir`). If `dest_dir` already exists, swap it to a backup inside
-/// `backup_root` first and restore it if the move fails. On Windows, retries
-/// transient Defender real-time scanner locks (`ERROR_ACCESS_DENIED` /
-/// `ERROR_SHARING_VIOLATION`) with bounded exponential backoff.
-fn atomic_replace_dir(
-    staged_dir: &Path,
-    dest_dir: &Path,
-    backup_root: &Path,
-) -> Result<(), InstallerError> {
-    atomic_replace_dir_with(
-        staged_dir,
-        dest_dir,
-        backup_root,
-        super::rename_with_windows_retry,
-    )
+/// `data_dir`). If `dest_dir` already exists, swap it to a sibling backup
+/// directory beside `dest_dir` (outside `.staging/`) first and restore it if
+/// the move fails. On Windows, retries transient Defender real-time scanner
+/// locks (`ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION`) with bounded
+/// exponential backoff. If both commit and rollback fail, preserves the
+/// sibling backup on disk and surfaces both errors plus the backup path.
+fn atomic_replace_dir(staged_dir: &Path, dest_dir: &Path) -> Result<(), InstallerError> {
+    atomic_replace_dir_with(staged_dir, dest_dir, super::rename_with_windows_retry)
 }
 
 fn atomic_replace_dir_with<Rename>(
     staged_dir: &Path,
     dest_dir: &Path,
-    backup_root: &Path,
     mut rename_fn: Rename,
 ) -> Result<(), InstallerError>
 where
@@ -1732,8 +1766,7 @@ where
         fs::create_dir_all(parent)?;
     }
     let backup = if dest_dir.exists() {
-        let b = backup_root.join("replaced-backup");
-        let _ = fs::remove_dir_all(&b);
+        let b = sibling_backup_dir_path(dest_dir)?;
         rename_fn(dest_dir, &b)?;
         Some(b)
     } else {
@@ -1747,11 +1780,24 @@ where
             }
             Ok(())
         }
-        Err(err) => {
+        Err(commit_err) => {
             if let Some(b) = backup {
-                let _ = rename_fn(&b, dest_dir);
+                if let Err(restore_err) = rename_fn(&b, dest_dir) {
+                    return Err(InstallerError::Io(io::Error::new(
+                        commit_err.kind(),
+                        format!(
+                            "failed to commit {} to {} ({commit_err}); \
+                             rollback restore from {} also failed ({restore_err}); \
+                             previous backup preserved at {}",
+                            staged_dir.display(),
+                            dest_dir.display(),
+                            b.display(),
+                            b.display()
+                        ),
+                    )));
+                }
             }
-            Err(InstallerError::Io(err))
+            Err(InstallerError::Io(commit_err))
         }
     }
 }
@@ -3738,7 +3784,7 @@ mod tests {
         let mut sleeps = Vec::new();
         let mut backup_locks = 0usize;
         let mut swap_locks = 0usize;
-        atomic_replace_dir_with(&staged_dir, &dest_dir, &staging, |from, to| {
+        atomic_replace_dir_with(&staged_dir, &dest_dir, |from, to| {
             crate::aot_manager::retry_transient_rename_with(
                 crate::aot_manager::WINDOWS_RENAME_MAX_ATTEMPTS,
                 crate::aot_manager::WINDOWS_RENAME_BASE_DELAY,
@@ -3780,7 +3826,7 @@ mod tests {
         fs::create_dir_all(&staged_v2).unwrap();
         fs::write(staged_v2.join("marker.txt"), b"broken-v2").unwrap();
         let mut rollback_locks = 0usize;
-        let err = atomic_replace_dir_with(&staged_v2, &dest_dir, &staging, |from, to| {
+        let err = atomic_replace_dir_with(&staged_v2, &dest_dir, |from, to| {
             crate::aot_manager::retry_transient_rename_with(
                 crate::aot_manager::WINDOWS_RENAME_MAX_ATTEMPTS,
                 crate::aot_manager::WINDOWS_RENAME_BASE_DELAY,
@@ -3803,5 +3849,80 @@ mod tests {
         assert_eq!(rollback_locks, 1);
         assert_eq!(fs::read(dest_dir.join("marker.txt")).unwrap(), b"new-engine");
         assert_eq!(fs::read(staged_v2.join("marker.txt")).unwrap(), b"broken-v2");
+    }
+
+    #[test]
+    fn installer_atomic_replace_dir_preserves_sibling_backup_across_staging_drop_on_exhausted_rollback()
+    {
+        let data_dir = tempfile::tempdir().unwrap();
+        let staging_root = data_dir.path().join(STAGING_ROOT_DIR);
+        let dest_dir = data_dir.path().join("aot-engine").join(TEST_REV);
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::write(dest_dir.join("marker.txt"), b"previous-good-engine").unwrap();
+
+        let active_staging = ActiveStagingDir::create(&staging_root).unwrap();
+        let staged_dir = active_staging.path().join("staged-new");
+        fs::create_dir_all(&staged_dir).unwrap();
+        fs::write(staged_dir.join("marker.txt"), b"candidate-engine").unwrap();
+
+        let mut recorded_backup: Option<PathBuf> = None;
+        let err = atomic_replace_dir_with(&staged_dir, &dest_dir, |from, to| {
+            if from == dest_dir {
+                recorded_backup = Some(to.to_path_buf());
+                return fs::rename(from, to);
+            }
+            crate::aot_manager::retry_transient_rename_with(
+                crate::aot_manager::WINDOWS_RENAME_MAX_ATTEMPTS,
+                crate::aot_manager::WINDOWS_RENAME_BASE_DELAY,
+                crate::aot_manager::WINDOWS_RENAME_MAX_DELAY,
+                || {
+                    if from == staged_dir && to == dest_dir {
+                        return Err(io::Error::from_raw_os_error(32));
+                    }
+                    if to == dest_dir {
+                        return Err(io::Error::from_raw_os_error(5));
+                    }
+                    fs::rename(from, to)
+                },
+                |_| {},
+            )
+        })
+        .unwrap_err();
+
+        // Simulate installer error cleanup dropping `.staging/aot-install-*`.
+        drop(active_staging);
+
+        let backup_path = recorded_backup.expect("backup directory must have been created");
+        assert!(
+            !backup_path.starts_with(&staging_root),
+            "backup must live outside auto-deleted staging root: {}",
+            backup_path.display()
+        );
+        assert!(
+            backup_path.is_dir(),
+            "preserved backup must survive ActiveStagingDir::drop: {}",
+            backup_path.display()
+        );
+        assert_eq!(
+            fs::read(backup_path.join("marker.txt")).unwrap(),
+            b"previous-good-engine"
+        );
+        assert!(!dest_dir.exists());
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("rollback restore") && msg.contains("previous backup preserved at"),
+            "error must report both commit/restore failure and backup preservation: {msg}"
+        );
+        assert!(
+            msg.contains(&backup_path.display().to_string()),
+            "error must include preserved backup path {}: {msg}",
+            backup_path.display()
+        );
+        assert!(
+            msg.contains(&io::Error::from_raw_os_error(32).to_string())
+                && msg.contains(&io::Error::from_raw_os_error(5).to_string()),
+            "error must surface both commit (32) and restore (5) errors: {msg}"
+        );
     }
 }

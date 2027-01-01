@@ -1818,15 +1818,28 @@ where
                     let _ = remove_fn(&aside);
                     Ok(())
                 }
-                Err(rename_err) => {
-                    let _ = retry_transient_rename_with(
+                Err(commit_err) => {
+                    if let Err(restore_err) = retry_transient_rename_with(
                         WINDOWS_RENAME_MAX_ATTEMPTS,
                         WINDOWS_RENAME_BASE_DELAY,
                         WINDOWS_RENAME_MAX_DELAY,
                         || rename_fn(&aside, dst),
                         &mut sleep_fn,
-                    );
-                    Err(rename_err)
+                    ) {
+                        return Err(std::io::Error::new(
+                            commit_err.kind(),
+                            format!(
+                                "failed to commit {} to {} ({commit_err}); \
+                                 rollback restore from {} also failed ({restore_err}); \
+                                 previous backup preserved at {}",
+                                src.display(),
+                                dst.display(),
+                                aside.display(),
+                                aside.display()
+                            ),
+                        ));
+                    }
+                    Err(commit_err)
                 }
             }
         }
@@ -11622,6 +11635,54 @@ mod cross_platform_tests {
         assert_eq!(std::fs::read(&dst).unwrap(), b"v2-exe");
         assert_eq!(std::fs::read(&src).unwrap(), b"v3-broken");
         assert!(!old_replaced_path(&dst).exists());
+
+        // Case 4: Both commit (`src -> dst`) and rollback (`aside -> dst`) exhaust retries ->
+        // keep `aside` intact on disk and surface commit error, restore error, and backup path.
+        let aside = old_replaced_path(&dst);
+        let mut exhausted_sleeps = Vec::new();
+        let err = replace_file_with(
+            &src,
+            &dst,
+            |from, to| {
+                if from == src && to == dst {
+                    return Err(std::io::Error::from_raw_os_error(
+                        WINDOWS_ERROR_SHARING_VIOLATION,
+                    ));
+                }
+                if from == aside && to == dst {
+                    return Err(std::io::Error::from_raw_os_error(
+                        WINDOWS_ERROR_ACCESS_DENIED,
+                    ));
+                }
+                std::fs::rename(from, to)
+            },
+            exists,
+            remove_if_there,
+            |delay| exhausted_sleeps.push(delay),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("rollback restore") && msg.contains("previous backup preserved at"),
+            "error must surface rollback failure and preserved backup: {msg}"
+        );
+        assert!(
+            msg.contains(&aside.display().to_string()),
+            "error must name preserved backup path {}: {msg}",
+            aside.display()
+        );
+        assert!(
+            msg.contains(&std::io::Error::from_raw_os_error(WINDOWS_ERROR_SHARING_VIOLATION).to_string())
+                && msg.contains(&std::io::Error::from_raw_os_error(WINDOWS_ERROR_ACCESS_DENIED).to_string()),
+            "error must contain both commit and restore errors: {msg}"
+        );
+        assert_eq!(
+            exhausted_sleeps.len(),
+            (WINDOWS_RENAME_MAX_ATTEMPTS - 1) * 2
+        );
+        assert_eq!(std::fs::read(&aside).unwrap(), b"v2-exe");
+        assert_eq!(std::fs::read(&src).unwrap(), b"v3-broken");
+        assert!(!dst.exists());
     }
 
     #[test]

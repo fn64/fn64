@@ -28,6 +28,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -35,7 +36,6 @@ import sys
 import tempfile
 import threading
 import unittest
-import urllib.request
 from typing import Any, Mapping
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -121,6 +121,103 @@ PROXY_ENV_KEYS: tuple[str, ...] = (
     "https_proxy",
     "all_proxy",
 )
+
+MACOS_SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+MACOS_SEATBELT_DENY_REMOTE_IP = "(version 1)(allow default)(deny network-outbound (remote ip))"
+
+NETWORK_ISOLATION_MACOS_SEATBELT = "macos_seatbelt_deny_remote_ip"
+NETWORK_ISOLATION_LINUX_UNSHARE = "linux_unshare_netns"
+NETWORK_ISOLATION_PROXY_AND_ENV = "proxy_trap_and_dns_scrub_plus_offline_env"
+
+
+def resolve_network_isolation(platform_name: str | None = None) -> tuple[str, list[str]]:
+    """Select the strongest available OS-level outbound-IP denial wrapper.
+
+    Returns `(mode_name, command_prefix)`:
+    - macOS: `/usr/bin/sandbox-exec` with Seatbelt `deny network-outbound (remote ip)`
+      so even direct TCP sockets bypassing `HTTP_PROXY` (e.g. `fn64-net`) are
+      rejected by the kernel while local Mach/Unix IPC keeps working.
+    - Linux: `unshare -rn` (isolated network namespace with no external routes)
+      when unprivileged user/net namespaces are permitted.
+    - Fallback / Windows: honest `proxy_trap_and_dns_scrub_plus_offline_env`
+      (no wrapper prefix; loopback proxy trap + scrubbed env vars only).
+    """
+    plat = normalize_platform(platform_name)
+    if plat == "darwin" and Path(MACOS_SANDBOX_EXEC).is_file():
+        return (
+            NETWORK_ISOLATION_MACOS_SEATBELT,
+            [MACOS_SANDBOX_EXEC, "-p", MACOS_SEATBELT_DENY_REMOTE_IP],
+        )
+    if plat == "linux":
+        unshare = shutil.which("unshare") or (
+            "/usr/bin/unshare" if Path("/usr/bin/unshare").is_file() else None
+        )
+        if unshare:
+            probe = subprocess.run(
+                [unshare, "-rn", "true"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if probe.returncode == 0:
+                return (NETWORK_ISOLATION_LINUX_UNSHARE, [unshare, "-rn"])
+    return (NETWORK_ISOLATION_PROXY_AND_ENV, [])
+
+
+def verify_direct_tcp_blocked(
+    isolation_mode: str,
+    cmd_prefix: list[str],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Negative control proving a direct TCP socket bypassing HTTP_PROXY is blocked.
+
+    Opens a separate local loopback TCP listener (not the HTTP proxy trap),
+    runs a child Python process under `cmd_prefix` attempting
+    `socket.create_connection(("127.0.0.1", port))`, and asserts the kernel
+    rejects it with zero connections accepted on the listener.
+    """
+    if not cmd_prefix:
+        return {
+            "enforced": False,
+            "mode": isolation_mode,
+            "blocked": False,
+            "canary_connections": 0,
+        }
+
+    with LocalProxyTrap() as direct_canary:
+        probe_code = (
+            "import socket, sys; "
+            f"s = socket.create_connection(('127.0.0.1', {direct_canary.port}), timeout=1.5); "
+            "s.close(); "
+            "sys.exit(0)"
+        )
+        proc = subprocess.run(
+            [*cmd_prefix, sys.executable, "-c", probe_code],
+            env=dict(env) if env is not None else None,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        hits = direct_canary.connection_count()
+        blocked = proc.returncode != 0 and hits == 0
+        if not blocked:
+            raise AssertionError(
+                f"direct-TCP negative control FAILED under {isolation_mode}: "
+                f"child exited {proc.returncode} with {hits} direct listener hit(s) "
+                f"(stderr={proc.stderr.strip()!r})"
+            )
+        err_tail = proc.stderr.strip().splitlines()[-1] if proc.stderr.strip() else ""
+        return {
+            "enforced": True,
+            "mode": isolation_mode,
+            "blocked": True,
+            "canary_connections": hits,
+            "child_returncode": proc.returncode,
+            "child_error": err_tail,
+        }
 
 
 def normalize_platform(platform_name: str | None = None) -> str:
@@ -650,6 +747,7 @@ def run_live_sandbox(
     timeout_secs: int = 120,
 ) -> dict[str, Any]:
     plat = normalize_platform()
+    isolation_mode, net_prefix = resolve_network_isolation(plat)
     with tempfile.TemporaryDirectory(prefix="fn64-zero-dev-sandbox-") as tmp:
         sandbox_root = Path(tmp)
         profile_dir = sandbox_root / "profile"
@@ -660,9 +758,17 @@ def run_live_sandbox(
         with LocalProxyTrap() as trap:
             env = build_stripped_env(sandbox_root, platform_name=plat, proxy_url=trap.url)
 
+            # 0. When OS-level direct-IP denial is active, prove a direct TCP
+            # socket bypassing HTTP_PROXY is genuinely blocked by the kernel.
+            direct_tcp_control = verify_direct_tcp_blocked(
+                isolation_mode,
+                net_prefix,
+                env=env,
+            )
+
             # 1. `fn64 --version`
             ver_proc = _run_sandbox_cmd(
-                [str(fn64_bin), "--version"],
+                [*net_prefix, str(fn64_bin), "--version"],
                 env=env,
                 cwd=work_dir,
                 timeout_secs=30,
@@ -673,7 +779,14 @@ def run_live_sandbox(
 
             # 2. `fn64 --profile-dir <profile> doctor --json`
             doc_proc = _run_sandbox_cmd(
-                [str(fn64_bin), "--profile-dir", str(profile_dir), "doctor", "--json"],
+                [
+                    *net_prefix,
+                    str(fn64_bin),
+                    "--profile-dir",
+                    str(profile_dir),
+                    "doctor",
+                    "--json",
+                ],
                 env=env,
                 cwd=work_dir,
                 timeout_secs=30,
@@ -698,7 +811,14 @@ def run_live_sandbox(
                     extra_env={"DEVELOPER_DIR": str(missing_dev_dir)},
                 )
                 clt_proc = _run_sandbox_cmd(
-                    [str(fn64_bin), "--profile-dir", str(profile_dir), "doctor", "--json"],
+                    [
+                        *net_prefix,
+                        str(fn64_bin),
+                        "--profile-dir",
+                        str(profile_dir),
+                        "doctor",
+                        "--json",
+                    ],
                     env=no_clt_env,
                     cwd=work_dir,
                     timeout_secs=30,
@@ -723,6 +843,7 @@ def run_live_sandbox(
 
                 ins_proc = _run_sandbox_cmd(
                     [
+                        *net_prefix,
                         str(fn64_bin),
                         "--profile-dir",
                         str(profile_dir),
@@ -743,6 +864,7 @@ def run_live_sandbox(
                 trial_profile.mkdir(parents=True, exist_ok=True)
                 trial_proc = _run_sandbox_cmd(
                     [
+                        *net_prefix,
                         str(fn64_bin),
                         "--profile-dir",
                         str(trial_profile),
@@ -766,6 +888,8 @@ def run_live_sandbox(
                 "platform": plat,
                 "binary": str(fn64_bin),
                 "stripped_path": env["PATH"],
+                "network_isolation": isolation_mode,
+                "direct_tcp_negative_control": direct_tcp_control,
                 "version": version_line,
                 "doctor": doctor_summary,
                 "macos_missing_clt_probe": macos_no_clt_summary,
@@ -846,19 +970,71 @@ class ZeroDevSandboxTests(unittest.TestCase):
             for key in SCRUBBED_DEV_ENV_VARS:
                 self.assertNotIn(key, env, f"Windows dev env var {key} must be scrubbed")
 
-    def test_proxy_trap_records_real_http_requests_and_blocks_zero_connection_assertion(self) -> None:
-        with LocalProxyTrap() as trap:
-            trap.assert_zero_connections("before request")
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": trap.url})
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                opener.open("http://fn64.app/aot/manifest.json", timeout=2)
-            self.assertEqual(ctx.exception.code, 503)
-            self.assertEqual(trap.connection_count(), 1)
-            self.assertIn("fn64.app", trap.connections()[0]["request"])
-            with self.assertRaises(AssertionError):
-                trap.assert_zero_connections("after unexpected request")
+    def test_proxy_trap_records_real_http_requests_even_with_ambient_no_proxy_star(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with LocalProxyTrap() as trap:
+                trap.assert_zero_connections("before request")
+                poisoned_parent = dict(os.environ)
+                poisoned_parent["NO_PROXY"] = "*"
+                poisoned_parent["no_proxy"] = "*"
+                child_env = build_stripped_env(
+                    root,
+                    platform_name=normalize_platform(),
+                    proxy_url=trap.url,
+                    base_env=poisoned_parent,
+                )
+                self.assertNotIn("NO_PROXY", child_env)
+                self.assertNotIn("no_proxy", child_env)
+                probe_code = (
+                    "import sys, urllib.error, urllib.request\n"
+                    "try:\n"
+                    "    urllib.request.urlopen('http://fn64.app/aot/manifest.json', timeout=2)\n"
+                    "    sys.exit(2)\n"
+                    "except urllib.error.HTTPError as err:\n"
+                    "    sys.exit(0 if err.code == 503 else 3)\n"
+                )
+                proc = subprocess.run(
+                    [sys.executable, "-c", probe_code],
+                    env=child_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"expected HTTP 503 from proxy trap even when parent had NO_PROXY=*; "
+                    f"rc={proc.returncode}, stderr={proc.stderr!r}",
+                )
+                self.assertEqual(trap.connection_count(), 1)
+                self.assertIn("fn64.app", trap.connections()[0]["request"])
+                with self.assertRaises(AssertionError):
+                    trap.assert_zero_connections("after unexpected request")
+
+    def test_os_network_isolation_blocks_direct_tcp_bypassing_http_proxy(self) -> None:
+        plat = normalize_platform()
+        mode, prefix = resolve_network_isolation(plat)
+        if plat == "darwin":
+            self.assertEqual(mode, NETWORK_ISOLATION_MACOS_SEATBELT)
+            self.assertTrue(prefix, "macOS must enable sandbox-exec Seatbelt wrapper")
+        if prefix:
+            with tempfile.TemporaryDirectory() as tmp:
+                env = build_stripped_env(
+                    Path(tmp),
+                    platform_name=plat,
+                    proxy_url="http://127.0.0.1:1",
+                )
+                result = verify_direct_tcp_blocked(mode, prefix, env=env)
+                self.assertTrue(result["enforced"])
+                self.assertTrue(result["blocked"])
+                self.assertEqual(result["canary_connections"], 0)
+        else:
+            self.assertEqual(mode, NETWORK_ISOLATION_PROXY_AND_ENV)
+            result = verify_direct_tcp_blocked(mode, prefix)
+            self.assertFalse(result["enforced"])
+            self.assertFalse(result["blocked"])
 
     def test_synthetic_elf_rom_is_clean_room_z64_with_mips_elf_header(self) -> None:
         rom = build_synthetic_elf_rom()
@@ -1057,6 +1233,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"PASS zero-dev-sandbox ({report['platform']})")
         print(f"  binary: {report['binary']}")
         print(f"  stripped PATH: {report['stripped_path']}")
+        print(f"  network isolation: {report['network_isolation']}")
+        dtc = report["direct_tcp_negative_control"]
+        print(
+            f"  direct-TCP negative control: enforced={dtc['enforced']} "
+            f"blocked={dtc['blocked']} canary_hits={dtc['canary_connections']}"
+        )
         print(f"  version: {report['version']}")
         doc = report["doctor"]
         print(
