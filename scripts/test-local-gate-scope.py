@@ -50,6 +50,58 @@ mw_mod = load_module("main_watch_mod", MAIN_WATCH)
 pa_mod = load_module("pipeline_affected_mod", PIPELINE_AFFECTED)
 
 
+class ShellCoverageTests(unittest.TestCase):
+    standalone = {"fn64-shell": {"fn64-shell": {"runtime-rom"}, "cpu": {"default"}}}
+    group = ["nextest", "run", "--profile", "ci", "-p", "fn64-shell", "-p", "fn64-session"]
+
+    def test_matching_successful_group(self):
+        extended = {**self.standalone, "fn64-session": {"fn64-session": {"default"}}}
+        with mock.patch.object(lanes_mod, "feature_sets", side_effect=[self.standalone, extended]), \
+                mock.patch.object(subprocess, "run") as run:
+            self.assertEqual(lanes_mod.finish_shell([self.group]), 0)
+            run.assert_not_called()
+
+    def test_missing_or_different_coverage_runs_standalone_and_propagates_failure(self):
+        changed = {"fn64-shell": {**self.standalone["fn64-shell"], "cpu": {"default,dev-interpreter"}}}
+        for completed, graphs in (
+            ([], []),
+            ([self.group + ["-E", "test(one)"]], []),
+            ([self.group + ["--partition", "hash:1/2"]], []),
+            ([self.group], [self.standalone, changed]),
+            ([self.group], [OSError()]),
+        ):
+            with self.subTest(completed=completed, graphs=graphs), \
+                    mock.patch.object(lanes_mod, "feature_sets", side_effect=graphs), \
+                    mock.patch.object(lanes_mod, "record_timing"), mock.patch.object(subprocess, "run") as run:
+                run.return_value.returncode = 17
+                self.assertEqual(lanes_mod.finish_shell(completed), 17)
+                run.assert_called_once_with(["cargo", "nextest", "run", "-p", "fn64-shell"], cwd=ROOT)
+
+    def test_workspace_filter_requires_active_unfiltered_linux_lane(self):
+        command = {"args": ["nextest", "run", "-p", "fn64-shell"]}
+        data = {"oses": [], "lanes": [{"commands": [command]}]}
+        with mock.patch.object(lanes_mod, "feature_sets", return_value=self.standalone):
+            self.assertEqual(lanes_mod.workspace_filter(data), [])
+            data["oses"].append("ubuntu-latest")
+            self.assertEqual(lanes_mod.workspace_filter(data), ["-E", "not (package(=fn64-shell))"])
+            command["args"].extend(["-E", "test(one)"])
+            self.assertEqual(lanes_mod.workspace_filter(data), [])
+
+    def test_shared_subtree_preserves_all_configurations_and_excludes_unrelated_roots(self):
+        features = lanes_mod.root_features(
+            "0|one v1|a\n1|shared v1|b\n2|dep v1|x\n2|dep v1|y\n"
+            "0|two v1|c\n1|shared v1|b (*)\n0|three v1|\n")
+        self.assertEqual(features["two"], {"two v1": {"c"}, "shared v1": {"b"}, "dep v1": {"x", "y"}})
+        self.assertEqual(features["three"], {"three v1": {""}})
+        with self.assertRaises(ValueError):
+            lanes_mod.root_features("0|one v1|a\n2|dep v1|b")
+
+    def test_light_workers_only_scale_with_auto_budget(self):
+        for auto, budget, expected in (("1", "12", 6), ("1", "6", 3), ("0", "12", 3), ("1", "", 3)):
+            with mock.patch.dict(os.environ, FN64_BUILD_JOBS_AUTO=auto, CARGO_BUILD_JOBS=budget):
+                self.assertEqual(gl.light_jobs(), expected)
+
+
 def load_real_workspace_graph():
     meta = json.loads(
         subprocess.check_output(
@@ -250,7 +302,7 @@ class RealWorkspaceScopeTests(unittest.TestCase):
         self.assertTrue(any("fn64-discover-core" in c for c in skipped_lane_cmds))
         self.assertTrue(any("test_runtime_*.py" in c for c in skipped_light_cmds))
         self.assertTrue(any("test-gate-self-test-timings.py" in c for c in skipped_light_cmds))
-        self.assertTrue(any("land-train.py --self-test" in c for c in skipped_light_cmds))
+        self.assertFalse(any("land-train.py --self-test" in c for c in ran_light_cmds))
 
     def test_isolated_leaf_crate_skips_shell_feature_lanes(self):
         """A leaf crate outside fn64-shell's dep graph (fn64-certification) skips motion-qualification,
@@ -347,7 +399,7 @@ class RealWorkspaceScopeTests(unittest.TestCase):
         ran_ci = [c for _, c, _ in sim["ran_ci"]]
         self.assertTrue(any("test_runtime_*.py" in c for c in ran_light))
         self.assertTrue(any("test-gate-self-test-timings.py" in c for c in ran_light))
-        self.assertTrue(any("land-train.py --self-test" in c for c in ran_light))
+        self.assertFalse(any("land-train.py --self-test" in c for c in ran_light))
         self.assertTrue(any("main-watch.py --self-test" in c for c in ran_light))
         self.assertTrue(any("test-probe-at-main.py" in c for c in ran_ci))
 
@@ -858,9 +910,9 @@ class NonRustGateScopeAndSccacheTests(unittest.TestCase):
             "python3 scripts/test-land-train.py",
             "python3 scripts/test-sync-main.py",
             "python3 scripts/test-pipeline-slot-jobs.py",
-            "python3 scripts/land-train.py --self-test",
+            "python3 scripts/test-gate-self-test-timings.py",
             "python3 scripts/main-watch.py --self-test",
-            "python3 -m unittest discover -s scripts -p 'test_runtime_*.py' -q",
+            "python3 scripts/parallel-unittest.py -s scripts -p 'test_runtime_*.py'",
         ):
             self.assertIn(expected, light_set)
             self.assertEqual(pa_mod.rewrite(expected, nr_plan, "light"), expected)

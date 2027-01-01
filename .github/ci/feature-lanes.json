@@ -1,5 +1,5 @@
 {
-  "_doc": "Data for scripts/ci-feature-lanes.py and .github/workflows/portable-tests.yml. Every lane runs on every OS in `oses` on each push; `paused_oses` (Windows, paused 2026-12-14) run nowhere on GitHub. Each command is the argument vector after `cargo`. `affected_gate` is what an affected-scope local gate does with a lane (`run`, `shadow` or `skip`) or with one command (`run` or `skip`); full gates, GitHub CI and the nightly run everything. See docs/CI.md before editing: the lint (`scripts/ci-feature-lanes.py lint`) fails when a workspace crate or feature is neither tested here nor listed under `excluded` with a reason.",
+  "_doc": "Data for scripts/ci-feature-lanes.py and .github/workflows/portable-tests.yml. Every lane runs on every OS in `oses` on each push; `paused_oses` (Windows, paused 2026-12-14) stay out of the matrix. A separate Windows storage job runs on NTFS. Each command is the argument vector after `cargo`. `affected_gate` is what an affected-scope local gate does with a lane (`run`, `shadow` or `skip`) or with one command (`run` or `skip`); full gates, GitHub CI and the nightly run everything. See docs/CI.md before editing: the lint (`scripts/ci-feature-lanes.py lint`) fails when a workspace crate or feature is neither tested here nor listed under `excluded` with a reason.",
   "oses": [
     "ubuntu-latest"
   ],
@@ -9,7 +9,7 @@
   "lanes": [
     {
       "name": "render-wgpu",
-      "shards": 4,
+      "shards": 5,
       "commands": [
         {
           "args": [
@@ -23,20 +23,16 @@
           "tracked": [
             {
               "os": [
-                "ubuntu-latest"
-              ],
-              "issue": 287,
-              "tests": [
-                "production::tests::execute::task_compute_preserves_published_presentation_geometry"
-              ]
-            },
-            {
-              "os": [
                 "windows-latest"
               ],
               "issue": 285,
               "tests_file": ".github/ci/tracked/285-windows-dx12-fxc-compute-triangle-hot-color.txt"
             }
+          ],
+          "dedicated_tests": [
+            "production::tests::host_replay::adjacent_textured_3d_triangles_with_distinct_w_scales_have_no_edge_or_uv_seams",
+            "production::tests::host_replay::translucent_fullscreen_fade_diagonal_has_zero_seam_at_2x_and_4x",
+            "rdp_harness::depth_boundary_tests::generated_depth_sequences_match_the_reference"
           ]
         }
       ],
@@ -518,7 +514,8 @@
             "field-costs,fn64-shell/play-recording",
             "-E",
             "test(game::recording::tests) | test(field_costs) | test(dma_read_copies_rdram_into_dmem) | test(perf_preserves_synthetic_field_trace) | test(perf_paced_audio_accounts_for_both_exits) | test(cached_vi_scanout_reuses_the_filtered_field)"
-          ]
+          ],
+          "only_shard": 1
         },
         {
           "args": [
@@ -526,7 +523,8 @@
             "run",
             "-p",
             "fn64-ui"
-          ]
+          ],
+          "only_shard": 2
         },
         {
           "affected_gate": "skip",
@@ -536,7 +534,8 @@
             "-p",
             "fn64-ui",
             "--no-default-features"
-          ]
+          ],
+          "only_shard": 2
         },
         {
           "affected_gate": "skip",
@@ -548,7 +547,8 @@
             "--no-default-features",
             "--features",
             "winit"
-          ]
+          ],
+          "only_shard": 2
         },
         {
           "affected_gate": "skip",
@@ -560,7 +560,8 @@
             "--no-default-features",
             "--features",
             "wgpu-renderer"
-          ]
+          ],
+          "only_shard": 2
         },
         {
           "args": [
@@ -582,7 +583,8 @@
             "fn64-relay-local",
             "-p",
             "fn64-net"
-          ]
+          ],
+          "only_shard": 2
         },
         {
           "args": [
@@ -594,7 +596,8 @@
             "fn64-shell",
             "--features",
             "fn64-shell/wasm-extensions"
-          ]
+          ],
+          "only_shard": 2
         },
         {
           "args": [
@@ -606,10 +609,12 @@
             "fn64-shell/motion-qualification",
             "-E",
             "test(motion_qualification)"
-          ]
+          ],
+          "only_shard": 1
         }
       ],
-      "local": "full"
+      "local": "full",
+      "shards": 2
     },
     {
       "name": "build",

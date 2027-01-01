@@ -5,10 +5,10 @@ The local gate derives its checks from ci.yml instead of keeping a second list,
 so a check added to CI is run locally by construction. Output is one shell
 command per line, in gate order:
 
-  python   `python3 ...` steps of the docs job (cheap lints: fail fast first)
+  python   `python3 ...` checks from docs, scripts and fixtures
   deny     `uses: EmbarkStudios/cargo-deny-action` -> `cargo deny check`
   clippy   `cargo clippy ...` steps of the lint job
-  test     `cargo nextest run --workspace` and the hardware suite of the test job
+  test     workspace nextest, standalone tool tests and the hardware suite
   flagship private play scenes, including fast train gates on engine paths
   desktop  `cargo build|nextest ...` steps of desktop-platforms (the macOS leg)
   full     any step whose line above is `# local-gate: full-only` (slow Metal suites,
@@ -37,11 +37,16 @@ ORDER = ["python", "deny", "clippy", "test", "flagship", "desktop", "full", "lig
 REQUIRED = [
     ("flagship", "python3 scripts/flagship-card.py"),
     ("light", "python3 scripts/land-train.py --check-map"),
-    ("lightfull", "python3 scripts/land-train.py --self-test"),
+    ("test", "cargo nextest run --workspace"),
+    ("test", "cargo nextest run --locked --manifest-path tools/stage-d/Cargo.toml"),
+    ("test", "cargo nextest run --locked --manifest-path tools/motion-metal/Cargo.toml"),
     ("lightfull", "python3 scripts/test-gate-self-test-timings.py"),
 ]
 OPTIONAL = {"flagship", "full", "light", "lightfull"}
-JOB_FAMILY = {"docs": "python", "lint": "clippy", "test": "test", "desktop-platforms": "desktop"}
+JOB_FAMILY = {
+    "docs": "python", "scripts": "python", "fixtures": "python", "tools": "test",
+    "lint": "clippy", "test": "test", "desktop-platforms": "desktop",
+}
 USES_MAPPED = {"EmbarkStudios/cargo-deny-action": ("deny", "cargo deny check")}
 USES_IGNORED = (
     "actions/",
@@ -111,6 +116,9 @@ def commands(text):
             continue
         if family is None:
             continue
+        if job == "test" and value == 'python3 scripts/ci-feature-lanes.py workspace --shard ${{ matrix.shard }}':
+            out["test"].append("cargo nextest run --workspace")
+            continue
         if family == "test" and value == "python3 scripts/flagship-card.py":
             out["flagship"].append(value)
             continue
@@ -166,7 +174,13 @@ def self_test():
         pass
     else:
         raise AssertionError("a cargo step was accepted as light")
-    real = commands(CI.read_text())
+    workflow = CI.read_text()
+    real = commands(workflow)
+    partitions = re.findall(r"^        shard: \[(.*)\]$", workflow, re.M)
+    assert len(partitions) == 1, partitions
+    shards = partitions[0].split(", ")
+    assert shards == [f"{i + 1}/{len(shards)}" for i in range(len(shards))], shards
+    assert not any("land-train.py --self-test" in c for group in real.values() for c in group), real
     for family, command in REQUIRED:
         assert command in real[family], f"ci.yml: {command!r} must be a {family} step"
     print("pipeline-ci-steps self-test ok")

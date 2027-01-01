@@ -24,7 +24,7 @@ class SlotJobs(unittest.TestCase):
         self.bin = Path(self.tmp.name) / "bin"
         self.bin.mkdir()
         sysctl = self.bin / "sysctl"
-        sysctl.write_text('#!/bin/sh\n[ -n "$FAKE_LOAD5" ] || exit 1\necho "{ 1.00 $FAKE_LOAD5 1.00 }"\n')
+        sysctl.write_text('#!/bin/sh\nif [ "$2" = hw.logicalcpu ]; then echo "$FAKE_CORES"; exit; fi\n[ -n "$FAKE_LOAD5" ] || exit 1\necho "{ 1.00 $FAKE_LOAD5 1.00 }"\n')
         sysctl.chmod(0o755)
 
     def tearDown(self):
@@ -51,6 +51,15 @@ class SlotJobs(unittest.TestCase):
     def test_up_to_two_held_slots_get_six_jobs(self):
         for active in (1, 2):
             self.assertEqual(self.jobs(active), "6", active)
+
+    def test_only_an_idle_single_holder_can_borrow_cores(self):
+        self.assertEqual(self.pick(1, FAKE_CORES="18"), "12")
+        self.assertEqual(self.pick(1, FAKE_CORES="16"), "10")
+        self.assertEqual(self.pick(1, FAKE_CORES="64"), "12")
+        self.assertEqual(self.pick(1, FAKE_CORES="18", load5="9"), "6")
+        self.assertEqual(self.pick(1, FAKE_CORES="18", load5=None), "6")
+        self.assertEqual(self.pick(2, FAKE_CORES="18"), "6")
+        self.assertEqual(self.pick(1, FAKE_CORES="unknown"), "6")
 
     def test_all_three_held_get_four_jobs(self):
         self.assertEqual(self.jobs(3), "4")

@@ -5,6 +5,7 @@
 # Studio before nextest, links or the run pool add anything.
 #   jobs 3  four slots held (the landing's reserved slot on top of three), or load5 above 32
 #   jobs 4  three slots held, or load5 at or above 20
+#   jobs 12 at most with one holder and load below half the logical cores
 #   jobs 6  otherwise
 # An explicit CARGO_BUILD_JOBS, or FN64_BUILD_JOBS_ADAPTIVE=off, is left alone. When this
 # script chose the value it exports FN64_BUILD_JOBS_AUTO=1 and FN64_BUILD_JOBS_CLI, so a long
@@ -17,9 +18,16 @@ set -euo pipefail
 slot_cli="$1"; shift
 
 pick_jobs() {
-  local held load5 jobs=6
+  local held load5 cores jobs=6
   held="$(node "$slot_cli" status --pool build 2>/dev/null | sed -n 's/.*"active":\([0-9][0-9]*\).*/\1/p' | head -1 || true)"
   load5="$(sysctl -n vm.loadavg 2>/dev/null | awk '{print int($3)}' || true)"
+  if [[ "$held" == 1 && "$load5" =~ ^[0-9]+$ ]]; then
+    cores="$(sysctl -n hw.logicalcpu 2>/dev/null || true)"
+    if [[ "$cores" =~ ^[0-9]+$ ]] && (( cores > 8 && load5 * 2 < cores )); then
+      jobs=$((cores * 2 / 3))
+      (( jobs <= 12 )) || jobs=12
+    fi
+  fi
   [[ -n "$held" && "$held" -ge 3 ]] && jobs=4
   [[ -n "$load5" && "$load5" -ge 20 ]] && jobs=4
   [[ ( -n "$held" && "$held" -ge 4 ) || ( -n "$load5" && "$load5" -gt 32 ) ]] && jobs=3

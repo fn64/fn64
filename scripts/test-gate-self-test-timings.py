@@ -25,7 +25,8 @@ THIS = f"scripts/{Path(__file__).name}"
 
 def gate_self_tests():
     """(script, args) for each check that runs fixture gate steps inside the gate."""
-    found = set()
+    # The timing sentinel is the full gate's single execution of the train fixtures.
+    found = {("scripts/land-train.py", "--self-test")}
     for source in ("scripts/local-gate.sh", ".github/workflows/ci.yml"):
         text = (ROOT / source).read_text()
         found.update((script, "--self-test") for script in SELF_TEST.findall(text))
@@ -50,6 +51,7 @@ def run_with_live_timings(check, tmp):
 class SelfTestTimings(unittest.TestCase):
     def test_discovery_sees_the_gate_self_tests(self):
         found = gate_self_tests()
+        self.assertIn(("scripts/land-train.py", "--self-test"), found)
         self.assertIn(("scripts/gate-light.py", "--self-test"), found)
         self.assertIn(("scripts/gate-timings.py", "--self-test"), found)
         self.assertIn(("scripts/gate_measure.py", "--self-test"), found)

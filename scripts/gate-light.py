@@ -159,11 +159,6 @@ HEAVY_SCRIPT_TEST_RULES = (
         frozenset(),
     ),
     (
-        "scripts/land-train.py --self-test",
-        ("scripts/**",),
-        frozenset(),
-    ),
-    (
         "scripts/main-watch.py --self-test",
         ("scripts/**",),
         frozenset(),
@@ -362,6 +357,14 @@ class LightGroup:
             finally:
                 if left:  # or the scan failed: SIGKILL the group, this process too
                     os.killpg(os.getpid(), signal.SIGKILL)
+
+
+def light_jobs():
+    # Only the adaptive picker signals a confirmed idle single-holder slot.
+    jobs = os.environ.get("CARGO_BUILD_JOBS", "")
+    if os.environ.get("FN64_BUILD_JOBS_AUTO") == "1" and jobs.isdecimal() and int(jobs) > 6:
+        return min(6, int(jobs) // 2)
+    return 3
 
 
 def stream(commands, log, rc_file, group=None, jobs=1):
@@ -1220,6 +1223,7 @@ def run_scoped_lanes(
     workspace_nextest_ran: bool = True,
     count_out: str | None = None,
     ran_standalone_file: str | None = None,
+    cover_shell: bool = False,
 ) -> int:
     """Execute `.github/ci/feature-lanes.json` under a scoped `--full` plan with clear run/skip logging."""
     full_plan = json.loads(Path(plan_path).read_text())
@@ -1235,6 +1239,7 @@ def run_scoped_lanes(
     data = lanes_mod.load()
     failed: list[str] = []
     ran_count = 0
+    completed = []
     skipped_log: list[tuple[str, str]] = []
     nextest_default = os.environ.get("NEXTEST_TEST_THREADS", "6")
     common_dir = subprocess.run(
@@ -1274,12 +1279,15 @@ def run_scoped_lanes(
                 lanes_mod.record_timing(" ".join(run_argv), wall, code, run_argv, lanes_mod.children_cpu_s() - cpu0)
                 ran_count += 1
                 if code == 0 and run_argv[1:2] == ["nextest"]:
+                    completed.append(run_argv[1:])
                     skey = standalone_default_key(parse_cargo_command(run_argv), pkg_defaults)
                     if skey is not None:
                         ran_standalone.add(skey)
                 if code != 0:
                     failed.append(f"{lane['name']}: {rewritten}")
 
+    if cover_shell and lanes_mod.finish_shell(completed):
+        failed.append("standalone shell tests")
     if skipped_log:
         print(f"\n== scoped full-gate lane summary: ran {ran_count} commands, skipped {len(skipped_log)} untouched/redundant commands", flush=True)
     if count_out:
@@ -1376,6 +1384,7 @@ def main():
     parser.add_argument("--self-test", action="store_true")
     sub = parser.add_subparsers(dest="cmd")
 
+    sub.add_parser("light-jobs")
     s = sub.add_parser("stream")
     s.add_argument("--log", required=True)
     s.add_argument("--rc", required=True)
@@ -1410,6 +1419,7 @@ def main():
 
     rl = sub.add_parser("run-lanes")
     rl.add_argument("--plan", required=True)
+    rl.add_argument("--cover-shell", action="store_true")
     rl.add_argument("--workspace-nextest-ran", action="store_true")
     rl.add_argument("--ran-standalone-file", default=None)
     rl.add_argument("--count-out", default=None)
@@ -1417,6 +1427,9 @@ def main():
     args = parser.parse_args()
     if args.self_test:
         return self_test()
+    if args.cmd == "light-jobs":
+        print(light_jobs())
+        return 0
     if args.cmd == "verdict":
         return verdict(args.rc)
     if args.cmd == "plan-full":
@@ -1476,6 +1489,7 @@ def main():
             workspace_nextest_ran=args.workspace_nextest_ran,
             count_out=args.count_out,
             ran_standalone_file=args.ran_standalone_file,
+            cover_shell=args.cover_shell,
         )
     if args.cmd == "stream":
         if args.parent <= 1:

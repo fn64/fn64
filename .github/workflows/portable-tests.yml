@@ -1,5 +1,5 @@
 # Every portable crate x feature configuration, built and tested on Linux.
-# Windows is paused (docs/CI.md). fn64 is not a macOS program: only Metal/CoreAudio/AppKit code is
+# Windows runs a targeted storage lane below. Only Metal/CoreAudio/AppKit code is
 # macOS-specific, and ci.yml's desktop job covers just that.
 #
 # What runs where is data, not YAML: .github/ci/feature-lanes.json, driven by
@@ -61,8 +61,7 @@ jobs:
     name: portable ${{ matrix.lane }} ${{ matrix.shard }} (${{ matrix.os }})
     needs: plan
     runs-on: ${{ matrix.os }}
-    # shell-ui can spend 34 minutes on earlier feature sets before motion qualification.
-    timeout-minutes: ${{ matrix.lane == 'shell-ui' && 60 || 45 }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -79,7 +78,7 @@ jobs:
         with:
           cache-on-failure: true
           prefix-key: v1-portable
-          shared-key: ${{ matrix.os }}-${{ matrix.lane }}
+          shared-key: ${{ matrix.os }}-${{ matrix.lane }}${{ matrix.lane == 'shell-ui' && format('-{0}', matrix.shard) || '' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest,cargo-hack
@@ -118,7 +117,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-portable
-          shared-key: ${{ matrix.os }}-${{ matrix.lane }}
+          shared-key: ${{ matrix.os }}-${{ matrix.lane }}${{ matrix.lane == 'shell-ui' && format('-{0}', matrix.shard) || '' }}
           save-if: "false"
       - uses: taiki-e/install-action@v2
         with:
@@ -129,9 +128,30 @@ jobs:
       - name: Run tracked failures (red until fixed)
         run: python3 scripts/ci-feature-lanes.py run ${{ matrix.lane }} --os ${{ matrix.os }} --shard ${{ matrix.shard }} --tracked
 
+  windows-storage:
+    name: Windows NTFS storage
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - name: Select the native MSVC linker when available
+        run: |
+          if command -v lld-link.exe >/dev/null; then
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link.exe" >> "$GITHUB_ENV"
+          fi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          prefix-key: v1-windows-storage
+      - uses: taiki-e/install-action@nextest
+      - run: cargo nextest run --locked --profile ci -p fn64-save-format
+      - run: cargo nextest run --locked --profile ci -p fn64-render-wgpu --lib -E 'test(/^texture_pack::/)'
+      - run: cargo nextest run --locked --profile ci -p fn64-shell --bin fn64 -E 'test(/^cli::.*config/)'
+
   gate:
     name: portable tests (all)
-    needs: [plan, portable]
+    needs: [plan, portable, windows-storage]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -139,3 +159,4 @@ jobs:
           echo "plan=${{ needs.plan.result }} portable=${{ needs.portable.result }}"
           test "${{ needs.plan.result }}" = success
           test "${{ needs.portable.result }}" = success
+          test "${{ needs.windows-storage.result }}" = success

@@ -1,15 +1,5 @@
-# Minimal enforcement gate. Until this existed, the project's 29 gate_* binaries,
-# certification examples, and doc-lint checks were all run by hand -- so drift
-# (e.g. stale generated docs) landed unnoticed. This wires the two authoritative
-# checks the repo already defines:
-#   - `cargo nextest run --workspace` -- the "is it green?" gate (.config/nextest.toml
-#     explains why nextest, not `cargo test`: it fixes the fn64-abi exit-code race).
-#   - `scripts/lint-docs.py` -- catches doc-drift (dangling refs, phantom crates,
-#     stale generated docs). It internally runs the NMR-surface and base-renderer
-#     matrix checks, so they don't need separate steps.
-#
-# ponytail: two jobs, stock actions, no matrix. Add OS/toolchain fan-out or the
-# GPU-bound rt64 certification examples only when they actually gate a release.
+# Workspace tests keep Cargo feature unification. Portable tests own only
+# equivalent unfiltered configurations, as checked by ci-feature-lanes.py.
 name: CI
 
 on:
@@ -34,7 +24,11 @@ concurrency:
 
 jobs:
   test:
-    name: cargo nextest (workspace)
+    name: cargo nextest (workspace ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1/5, 2/5, 3/5, 4/5, 5/5]
     runs-on: ubuntu-latest
     # Job-wide, NOT on the cargo step: rust-cache keys and restores before that
     # step runs, so profile vars scoped to the step change the rustc invocation
@@ -67,6 +61,7 @@ jobs:
           # Existing entries were saved under the old step-scoped profile and
           # cannot match the job-wide one; bump to avoid restoring them.
           prefix-key: v1-rust
+          shared-key: unified-workspace
       - uses: taiki-e/install-action@nextest
       # fn64-audio/fn64-shell link ALSA via cpal/gilrs; the runner image has no
       # libasound headers. Ghidra runner tests execute memory-guard.zsh, while
@@ -75,14 +70,28 @@ jobs:
       # hardware adapter, so Lavapipe is the explicit test adapter rather than
       # allowing create() to fail and cascading through every raster fixture.
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers zsh
-      # The ROM-gated aki-audio-ucode lives in examples/*/audio-ucode, which are
-      # their own workspaces -- `--workspace` never reaches them, so no exclude
-      # is needed (naming it only emitted "excluded package(s) not found").
-      #
-      # Tests themselves take ~8s; the cost is compiling 86 test binaries, so
-      # the levers are the cache above and the job-wide profile vars.
-      # --workspace includes fn64-rt64-characterization in the test gate.
-      - run: cargo nextest run --workspace
+      - run: python3 scripts/ci-feature-lanes.py workspace --shard ${{ matrix.shard }}
+
+  tools:
+    name: standalone nextest
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      LP_NUM_THREADS: "2"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: rui314/setup-mold@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            tools/stage-d
+            tools/motion-metal
+          cache-on-failure: true
+      - uses: taiki-e/install-action@nextest
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers zsh
       # Standalone stage-d probe workspace tests (not a workspace member, so
       # --workspace skips them and check-tool-workspaces.sh only runs cargo check).
       - run: cargo nextest run --locked --manifest-path tools/stage-d/Cargo.toml
@@ -94,6 +103,14 @@ jobs:
       # Hosted runners have no private panel. Studio always requests a receipt.
       - run: python3 scripts/flagship-card.py
         if: runner.environment != 'github-hosted'
+
+  workspace-result:
+    name: cargo nextest (workspace)
+    needs: [test, tools]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.test.result }}" = success && test "${{ needs.tools.result }}" = success
 
   lint:
     name: clippy (workspace, -D warnings)
@@ -157,10 +174,21 @@ jobs:
         with:
           python-version: "3.x"
       - uses: dtolnay/rust-toolchain@1.100.0
-      # lint-docs.py shells out to `rg`, Ghidra tests use `zsh`, and
-      # tools/corpus-ledger/test_nightly.py decodes test PNGs via `ffmpeg`.
-      - run: sudo apt-get update && sudo apt-get install -y ripgrep zsh ffmpeg
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep
       - run: python3 scripts/lint-docs.py
+
+  scripts:
+    name: policy and script tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep zsh
       # lint-docs anchor and symbol-citation checks (follow-up to CLEANUP-2026-09).
       # local-gate: light
       - run: python3 scripts/test-lint-docs-anchors.py
@@ -237,8 +265,7 @@ jobs:
       # local-gate: light
       - run: python3 scripts/test-pipeline-slot-jobs.py
       # A self-test the gate runs must not write its fixture steps into the gate's timings file.
-      # Full gate only: it reruns every fixture self-test (about 90 s), and the watcher's full gate
-      # catches a leak before it can make a red.
+      # Owns the train's full self-test, including leak detection, exactly once.
       # local-gate: full-only
       # local-gate: light
       - run: python3 scripts/test-gate-self-test-timings.py
@@ -287,8 +314,7 @@ jobs:
       # leaf (nothing depends on it), so no literal port can reach a rendered
       # frame. Cargo metadata also verifies its workspace selection.
       - run: python3 scripts/lint-rt64-ports-inert.py
-      # Every workspace crate and feature is tested by a portable lane (Linux;
-      # Windows is paused) or excluded with a reason; see docs/CI.md.
+      # Every workspace crate and feature is tested on Linux or explicitly excluded.
       # local-gate: light
       - run: python3 scripts/ci-feature-lanes.py --self-test
       - run: python3 scripts/ci-feature-lanes.py lint
@@ -313,9 +339,24 @@ jobs:
       - run: python3 scripts/test-gate-canaries.py
       # local-gate: light
       - run: python3 scripts/test-flagship-card.py
+      # local-gate: light
+      - run: python3 scripts/hotspots.py --self-test
       # compare-aot-fields.py: which K10 records it compares, and the verdict it gives (#1139).
       # local-gate: light
       - run: python3 scripts/test-compare-aot-fields.py
+
+  fixtures:
+    name: corpus and gate fixtures
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep zsh ffmpeg
       # Corpus ledger and reel: one failure-signature normalizer feeds both, so
       # run both suites. The ledger's tests read git history (fetch-depth 0 above).
       # local-gate: light
@@ -323,7 +364,7 @@ jobs:
       # local-gate: light
       - run: python3 tools/corpus-ledger/test_nightly.py
       # local-gate: light
-      - run: python3 -m unittest discover -s scripts -p 'test_runtime_*.py' -q
+      - run: python3 scripts/parallel-unittest.py -s scripts -p 'test_runtime_*.py'
       # local-gate: light
       - run: python3 -m unittest discover -s tools/corpus-reel -q
       # Stage D scorer, paired harness, save manifest, and field-script tests.
@@ -335,11 +376,6 @@ jobs:
       # land.sh / land-train.py main CI status gate unit tests (mocked gh fixtures).
       # local-gate: light
       - run: python3 scripts/test-land-train.py
-      # land.sh's merge train: stacking, bisect-and-eject, conflicts, receipts, orphaned claims.
-      # Full gate only: a self-contained script every lane's full gate already ran.
-      # local-gate: full-only
-      # local-gate: light
-      - run: python3 scripts/land-train.py --self-test
       # main-watch.py: post-land full gate, bisect, revert, lane notice, liveness (a few seconds).
       # local-gate: light
       - run: python3 scripts/main-watch.py --self-test
@@ -363,6 +399,12 @@ jobs:
       - run: python3 scripts/clean-ip-bundle-audit.py --self-test
       # local-gate: light
       - run: python3 scripts/fn64-pack.py --self-test
+
+  deny:
+    name: dependency policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
       # Mechanizes deny.toml's license/advisory policy (task 1.5).
       # `cargo deny check` is green: crossbeam-epoch bumped to 0.9.21
       # (clears RUSTSEC-2026-0204), RUSTSEC-2026-0194/-0195 (quick-xml,
@@ -376,8 +418,7 @@ jobs:
   # Only what is genuinely macOS-bound runs here: the Metal backend, CoreAudio
   # device recovery, AppKit/Mach-O code (cfg(target_os = "macos") sites listed in
   # docs/CI.md), and one clean-checkout build of the app and shell. Everything
-  # portable -- including fn64-ui, fn64-rom-intake and the Windows leg this job
-  # used to carry -- is tested on Linux by portable-tests.yml (Windows is paused, docs/CI.md).
+  # portable is tested on Linux. portable-tests.yml also exercises Windows storage.
   desktop-platforms:
     name: desktop build & test (macos-latest)
     # Paused on GitHub while no self-hosted fn64-studio runner is registered/online

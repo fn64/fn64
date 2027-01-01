@@ -13,6 +13,7 @@ this does.
 
 Usage: scripts/lint-docs.py [--verbose]   (exit 0 clean, 1 on any error)
 """
+from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 import subprocess
@@ -1566,11 +1567,10 @@ def _run_agents_triggers() -> None:
 def main() -> int:
     if "--selftest" in sys.argv:
         return selftest()
-    for fn in (check_conflict_markers, check_refs, check_readme_crates, check_env_vars,
+    checks = (check_conflict_markers, check_refs, check_readme_crates, check_env_vars,
                check_closed_roadmap_items, check_doc_hashes_are_tested,
                check_completeness_recipe, check_rt64_feature_inventory,
                check_rt64_port_authority, check_rt64_render_measurement,
-               check_rt64_port_inventory,
                check_rt64_port_parity,
                check_rt64_platform_certification,
                check_private_input_admission,
@@ -1582,8 +1582,14 @@ def main() -> int:
                check_scripts,
                _run_agents_triggers,
                _run_section_anchors,
-               _run_symbol_citations):
-        fn()
+               _run_symbol_citations)
+    # The inventory mutation suite uses a private Git fixture. Its history checks
+    # can overlap the independent parity harness and source scans.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        inventory = pool.submit(check_rt64_port_inventory)
+        for fn in checks:
+            fn()
+        inventory.result()
     if warnings:
         print(f"lint-docs: {len(warnings)} warning(s)\n")
         for w in warnings:

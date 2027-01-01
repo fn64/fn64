@@ -6,13 +6,14 @@ only fans it out over runners.
 
     ci-feature-lanes.py matrix [--kind required|tracked]   JSON for a workflow matrix
     ci-feature-lanes.py run LANE --os OS [--shard I/N] [--tracked]
+    ci-feature-lanes.py workspace --shard I/N              unified Linux workspace tests
     ci-feature-lanes.py local [--fast] [--plan FILE] [--skipped-out FILE]   run the lanes on this host (scripts/local-gate.sh)
     ci-feature-lanes.py lint                               coverage check
     ci-feature-lanes.py shadow-report [--ledger FILE]      what an affected gate would have skipped
     ci-feature-lanes.py --self-test
 
-`oses` are the runners every push builds on. `paused_oses` run nowhere on GitHub
-(Windows, see docs/CI.md); the matrix never emits them, but the lint and tracked
+`oses` are the runners every push builds on. `paused_oses` do not run the full matrix
+(Windows runs a separate storage job). The matrix never emits them, but the lint and tracked
 entries still cover them so the data is intact when they are re-enabled.
 
 A command may carry `tracked` entries: {"os": ..., "issue": N, "filter": "<nextest filterset>"}.
@@ -150,6 +151,15 @@ def plan_command(command: dict, os_name: str, tracked: bool, shard: str) -> list
     if args[0] == "hack" and command.get("sharded") and int(count) > 1:
         runs = [r + ["--partition", f"{index}/{count}"] for r in runs]
     if tuple(args[:2]) == TEST_VERB:
+        # Whole commands (including small filtered suites) must never be partitioned again.
+        if "only_shard" in command:
+            count = "1"
+        if int(count) > 1 and "dedicated_tests" in command and not tracked:
+            selected = " | ".join(f"test(={name})" for name in command["dedicated_tests"])
+            dedicated = index == count
+            expr = f"({selected})" if dedicated else f"not ({selected})"
+            runs = [r[:-1] + [f"({r[-1]}) and ({expr})"] if filters else r + ["-E", expr] for r in runs]
+            count = "1" if dedicated else str(int(count) - 1)
         if int(count) > 1:
             runs = [r + ["--partition", f"hash:{index}/{count}"] for r in runs]
         runs = [r[:2] + ["--profile", "ci"] + r[2:] for r in runs]
@@ -285,13 +295,119 @@ def load_affected():
     return mod
 
 
-def run_local(data: dict, fast: bool, plan_path: str | None = None, skipped_out: str | None = None) -> int:
+def selection(argv: list[str]) -> tuple[set[str], list[str]]:
+    """Only an unfiltered nextest run can discharge another package's tests."""
+    if argv[:2] != ["nextest", "run"]:
+        return set(), []
+    roots, flags = set(), []
+    rest = argv[2:]
+    if rest[:2] == ["--profile", "ci"]:
+        rest = rest[2:]
+    while rest:
+        if len(rest) < 2 or rest[0] not in ("-p", "--features"):
+            return set(), []
+        if rest[0] == "-p":
+            roots.add(rest[1])
+        flags.extend(rest[:2])
+        rest = rest[2:]
+    return roots, flags
+
+
+def feature_sets(flags: list[str]) -> dict[str, dict[str, set[str]]]:
+    tree = subprocess.check_output(
+        ["cargo", "tree", "--locked", "--prefix", "depth", "--format", "|{p}|{f}", *flags],
+        cwd=ROOT, text=True,
+    )
+    return root_features(tree)
+
+
+def root_features(tree: str) -> dict[str, dict[str, set[str]]]:
+    # A (*) references a subtree printed under another root. Collect edges first,
+    # retaining separate host, build and target feature sets and all dev deps.
+    roots, dependencies, stack = {}, {}, []
+    for line in tree.splitlines():
+        if not line:
+            continue
+        level, package, features = line.removesuffix(" (*)").split("|")
+        depth = int(level)
+        if depth < 0 or depth > len(stack) or not package.strip():
+            raise ValueError("invalid Cargo dependency tree")
+        node = package, features
+        dependencies.setdefault(node, set())
+        del stack[depth:]
+        if stack:
+            dependencies[stack[-1]].add(node)
+        else:
+            roots[package.split()[0]] = node
+        stack.append(node)
+
+    def reachable(root):
+        result, pending = {}, [root]
+        while pending:
+            package, features = pending.pop()
+            seen = result.setdefault(package, set())
+            if features not in seen:
+                seen.add(features)
+                pending.extend(dependencies[package, features])
+        return result
+
+    return {name: reachable(root) for name, root in roots.items()}
+
+
+def covers(original: dict[str, set[str]], group: dict[str, set[str]]) -> bool:
+    return bool(original) and all(group.get(pkg) == features for pkg, features in original.items())
+
+
+def finish_shell(completed: list[list[str]]) -> int:
+    target = "fn64-shell"
+    args = ["-p", target]
+    for argv in completed:
+        roots, flags = selection(argv)
+        if target not in roots:
+            continue
+        try:
+            if covers(feature_sets(args).get(target, {}), feature_sets(flags).get(target, {})):
+                print("== standalone shell covered by successful unfiltered lane with identical features")
+                return 0
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            break
+    cmd = ["cargo", "nextest", "run", *args]
+    print("== no equivalent shell lane verified, running", *cmd, flush=True)
+    start, cpu = time.monotonic(), children_cpu_s()
+    code = subprocess.run(cmd, cwd=ROOT).returncode
+    record_timing(" ".join(cmd), time.monotonic() - start, code, cmd, children_cpu_s() - cpu)
+    return code
+
+
+def workspace_filter(data: dict) -> list[str]:
+    """Leave unified configurations to CI whenever portable jobs test a different graph."""
+    if "ubuntu-latest" not in data["oses"]:
+        return []
+    workspace = feature_sets(["--workspace"])
+    covered = set()
+    for lane in data["lanes"]:
+        for command in lane["commands"]:
+            if tracked_for(command, "ubuntu-latest"):
+                continue
+            roots, flags = selection(command["args"])
+            if roots:
+                portable = feature_sets(flags)
+                covered.update(name for name in roots if portable.get(name) and portable[name] == workspace.get(name))
+    if not covered:
+        return []
+    print("Equivalent portable packages:", *sorted(covered), flush=True)
+    return ["-E", "not (" + " | ".join(f"package(={name})" for name in sorted(covered)) + ")"]
+
+
+def run_local(data: dict, fast: bool, plan_path: str | None = None, skipped_out: str | None = None,
+              cover_shell: bool = False) -> int:
     """Run the lanes on this host. With a scripts/pipeline-affected.py plan, only the commands
     whose crates the plan covers run; the others are listed as skipped."""
     pa = load_affected() if plan_path else None
     plan = json.loads(Path(plan_path).read_text()) if plan_path else None
     failed: list[str] = []
     skipped: list[str] = []
+    completed = []
     ledger = shadow_ledger()
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
     for lane in data["lanes"]:
@@ -339,6 +455,10 @@ def run_local(data: dict, fast: bool, plan_path: str | None = None, skipped_out:
                     })
                 if code != 0:
                     failed.append(f"{lane['name']}: {' '.join(cmd)}")
+                else:
+                    completed.append(cmd[1:])
+    if cover_shell and finish_shell(completed):
+        failed.append("standalone shell tests")
     for f in failed:
         print(f"ci-feature-lanes: FAILED {f}", file=sys.stderr)
     if skipped_out:
@@ -464,6 +584,11 @@ def lint(data: dict, metadata: dict) -> list[str]:
     for lane in data["lanes"]:
         for command in lane["commands"]:
             args = command["args"]
+            if "only_shard" in command and not 1 <= command["only_shard"] <= lane_shards(lane):
+                problems.append(f"{lane['name']}: only_shard is outside the matrix")
+            if "dedicated_tests" in command and (not command["dedicated_tests"] or lane_shards(lane) < 2
+                                                or "only_shard" in command or "-E" in args):
+                problems.append(f"{lane['name']}: invalid dedicated test partition")
             for t in command.get("tracked", []):
                 if not isinstance(t.get("issue"), int):
                     problems.append(f"{lane['name']}: tracked entry without an issue number: {t}")
@@ -723,6 +848,18 @@ def self_test() -> int:
             assert out.read_text() == want, (mode, crates, out.read_text())
         if replay is not None:
             os.environ["FN64_GATE_PLAN"] = replay
+    pinned = {"args": ["nextest", "run", "-p", "x", "-E", "test(one)"], "only_shard": 2}
+    assert not plan_command(pinned, "a", False, "1/2")
+    assert plan_command(pinned, "a", False, "2/2") == plan_command(pinned, "local", False, "1/1")
+    heavy = {"args": ["nextest", "run", "-p", "x"], "dedicated_tests": ["slow"]}
+    assert plan_command(heavy, "a", False, "1/3")[0][-4:] == ["-E", "not (test(=slow))", "--partition", "hash:1/2"]
+    assert plan_command(heavy, "a", False, "3/3")[0][-2:] == ["-E", "(test(=slow))"]
+    assert not selection(pinned["args"])[0]
+    assert not selection(["nextest", "run", "-p", "x", "--test", "one"])[0]
+    assert selection(["nextest", "run", "--profile", "ci", "-p", "x", "-p", "y"])[0] == {"x", "y"}
+    assert covers({"x": {"default"}}, {"x": {"default"}, "y": set()})
+    assert not covers({"x": {"default"}}, {"x": {"default", "extra"}})
+    assert not covers({}, {})
     print("self-test ok")
     return 0
 
@@ -740,6 +877,9 @@ def main() -> int:
     r.add_argument("--tracked", action="store_true")
     loc = sub.add_parser("local")
     loc.add_argument("--fast", action="store_true")
+    loc.add_argument("--cover-shell", action="store_true")
+    ws = sub.add_parser("workspace")
+    ws.add_argument("--shard", required=True)
     loc.add_argument("--plan", help="scripts/pipeline-affected.py plan file: run only the commands it covers")
     loc.add_argument("--skipped-out", help="write the comma-separated lanes this run skipped here")
     sub.add_parser("lint")
@@ -754,8 +894,11 @@ def main() -> int:
         return 0
     if ns.cmd == "run":
         return run_lane(data, ns.lane, ns.os, ns.shard, ns.tracked)
+    if ns.cmd == "workspace":
+        return subprocess.run(["cargo", "nextest", "run", "--workspace", "--partition", f"hash:{ns.shard}",
+                               *workspace_filter(data)], cwd=ROOT).returncode
     if ns.cmd == "local":
-        return run_local(data, ns.fast, ns.plan, ns.skipped_out)
+        return run_local(data, ns.fast, ns.plan, ns.skipped_out, ns.cover_shell)
     if ns.cmd == "shadow-report":
         ledger = Path(ns.ledger) if ns.ledger else Path(subprocess.run(
             ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=ROOT, check=True,

@@ -2566,67 +2566,109 @@ def revert_guard_self_test(tmp):
     run("commit", "-qm", "move the gitlink")
     assert lane_of(run("rev-parse", "HEAD")) == [], "a gitlink to a missing commit broke the check"
 
+SELF_TEST_PARTS = ("reverts", "stack", "queue", "signals", "replay", "docs", "runner", "patches")
+
+
 def self_test():
+    from concurrent.futures import ThreadPoolExecutor
+
     check_map()
     if not hasattr(os, "waitid"):
         raise SystemExit("land-train: the self-test needs Python 3.10+ (os.waitid)")
+
+    def run_part(part):
+        subprocess.run([sys.executable, os.path.abspath(__file__), "--self-test-part", part], check=True)
+
+    # Each fixture owns process-wide signal handlers, fake tools, and its own bare remote.
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
+        list(pool.map(run_part, SELF_TEST_PARTS))
+    print("land-train self-test ok")
+    return 0
+
+
+def self_test_part(part, tmp):
     import threading
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp = Path(tmp)
-        for k, v in dict(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
-                         GIT_COMMITTER_EMAIL="t@t", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1").items():
-            os.environ[k] = v
-        gate = ["test ! -e bad"]  # the gate fails on any tree with a file named `bad`
-        # A fake toolchain: the light-step stream puts a failing `rustc` first on PATH, and the
-        # receipt code compares `rustc -V` output, so the self-test names its own.
-        fake_bin = tmp / "fake-bin"
-        fake_bin.mkdir()
-        fake_rustc_version = tmp / "fake-rustc-version"
-        fake_rustc_version.write_text("rustc 0.0.0-selftest\n")
-        (fake_bin / "rustc").write_text(f'#!/bin/sh\ncat "{fake_rustc_version}"\n')
-        (fake_bin / "rustc").chmod(0o755)
-        os.environ["PATH"] = f"{fake_bin}{os.pathsep}{os.environ['PATH']}"
 
-        def sh(cmd, cwd):
-            subprocess.run(cmd, cwd=cwd, shell=True, check=True, capture_output=True)
+    for k, v in dict(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+                     GIT_COMMITTER_EMAIL="t@t", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1").items():
+        os.environ[k] = v
+    gate = ["test ! -e bad"]  # the gate fails on any tree with a file named `bad`
+    # A fake toolchain: the light-step stream puts a failing `rustc` first on PATH, and the
+    # receipt code compares `rustc -V` output, so the self-test names its own.
+    fake_bin = tmp / "fake-bin"
+    fake_bin.mkdir()
+    fake_rustc_version = tmp / "fake-rustc-version"
+    fake_rustc_version.write_text("rustc 0.0.0-selftest\n")
+    (fake_bin / "rustc").write_text(f'#!/bin/sh\ncat "{fake_rustc_version}"\n')
+    (fake_bin / "rustc").chmod(0o755)
+    os.environ["PATH"] = f"{fake_bin}{os.pathsep}{os.environ['PATH']}"
 
-        sh("git init -q --bare -b main origin.git", tmp)
-        sh(f"git clone -q {tmp/'origin.git'} main && cd main && echo 0 > base && git add . && git commit -qm base && git push -q origin main", tmp)
-        main = tmp / "main"
-        t = Train(main)
+    def sh(cmd, cwd):
+        subprocess.run(cmd, cwd=cwd, shell=True, check=True, capture_output=True)
+
+    sh("git init -q --bare -b main origin.git", tmp)
+    sh(f"git clone -q {tmp/'origin.git'} main && cd main && echo 0 > base && git add . && git commit -qm base && git push -q origin main", tmp)
+    main = tmp / "main"
+    t = Train(main)
+
+    gate_log = tmp / "gate.log"
+    gate_log.write_text("== local gate PASS\n")
+
+    def meta(tree="t"):
+        return dict(head=tree, steps=55, holder="selftest", run_id="r", log=str(gate_log))
+
+    def receipt(wt):
+        tree = git("rev-parse", "HEAD^{tree}", cwd=wt)
+        t.record_receipt(tree, meta(tree))
+
+    def lane(name, content, fname=None, start="origin/main"):
+        wt = tmp / name
+        sh(f"git fetch -q origin && git worktree add -q -b {name} {wt} {start}", main)
+        (wt / (fname or name)).write_text(content)
+        sh(f"git add . && git commit -qm {name}", wt)
+        receipt(wt)
+        return wt
+
+    def enqueue(wt, holder):
+        return Train(wt).enqueue(holder, git("rev-parse", "HEAD", cwd=wt), os.getpid())
+
+    def land(wt, key, expect):
+        with quiet():
+            assert Train(wt, gate[0]).run(key) == 0
+            got = Train(wt).status(key)
+        assert got == expect, (key, got, expect)
+
+    def main_files():
+        sh("git fetch -q origin", main)
+        return sorted(git("ls-tree", "--name-only", "origin/main", cwd=main).split())
+
+    def move_main(name):
+        m = lane(name, "1")
+        land(m, enqueue(m, name), 0)
+
+    def glane(name, files, start="origin/main", regen=True, links=()):
+        wt = tmp / name
+        sh(f"git fetch -q origin && git worktree add -q -b {name} {wt} {start}", main)
+        for f, c in files.items():
+            (wt / f).parent.mkdir(parents=True, exist_ok=True)
+            if c is None:
+                (wt / f).unlink()
+            else:
+                (wt / f).write_bytes(c.encode())
+        for f, target in links:
+            (wt / f).unlink(missing_ok=True)
+            os.symlink(target, wt / f)
+        for g, doc in (("gen.py", "gen.md"), ("whole.py", "whole.md")):
+            if regen and (wt / g).exists() and (wt / doc).exists():
+                sh(f"python3 {g}", wt)
+        sh(f"git add -A && git commit -qm {name}", wt)
+        receipt(wt)
+        return wt
+
+    if part == "reverts":
         revert_guard_self_test(tmp)
 
-        gate_log = tmp / "gate.log"
-        gate_log.write_text("== local gate PASS\n")
-
-        def meta(tree="t"):
-            return dict(head=tree, steps=55, holder="selftest", run_id="r", log=str(gate_log))
-
-        def receipt(wt):
-            tree = git("rev-parse", "HEAD^{tree}", cwd=wt)
-            t.record_receipt(tree, meta(tree))
-
-        def lane(name, content, fname=None, start="origin/main"):
-            wt = tmp / name
-            sh(f"git fetch -q origin && git worktree add -q -b {name} {wt} {start}", main)
-            (wt / (fname or name)).write_text(content)
-            sh(f"git add . && git commit -qm {name}", wt)
-            receipt(wt)
-            return wt
-
-        def enqueue(wt, holder):
-            return Train(wt).enqueue(holder, git("rev-parse", "HEAD", cwd=wt), os.getpid())
-
-        def land(wt, key, expect):
-            with quiet():
-                assert Train(wt, gate[0]).run(key) == 0
-                got = Train(wt).status(key)
-            assert got == expect, (key, got, expect)
-
-        def main_files():
-            sh("git fetch -q origin", main)
-            return sorted(git("ls-tree", "--name-only", "origin/main", cwd=main).split())
-
+    if part == "stack":
         # A lone entry on an unmoved main fast-forwards with no gate (its own receipt).
         z = lane("z", "1")
         gate[0] = "false"
@@ -2745,6 +2787,7 @@ def self_test():
         assert 0 < t.result(kok)["at"] - t.result(kok)["enqueued"] < 600, t.result(kok)  # gate_measure.py's enqueue-to-push
         assert t.result(kb)["status"] == "ejected" and "injected failure" in t.result(kb)["reason"], t.result(kb)
 
+    if part == "queue":
         # A commit stacked on an ejected one is ejected too, not landed through it.
         # (main moves first, so the stacked trees are new and must be gated)
         g = lane("g", "1", "bad")
@@ -2982,10 +3025,7 @@ def self_test():
         assert not t.full_receipt(tree), "a full-scope receipt listing skipped lanes was accepted"
         (t.receipts / tree).write_text(good)
 
-        def move_main(name):
-            m = lane(name, "1")
-            land(m, enqueue(m, name), 0)
-
+    if part == "signals":
         # Leftovers in the train worktree: an untracked file that a later lane adds as a
         # tracked path, a stale rebase-merge dir, then a train worktree with no .git file.
         move_main("mv5")
@@ -3209,6 +3249,7 @@ def self_test():
             assert Requeue(rq).finish(krq, 9, poll_s=0.05) == 9
         assert not qf.exists() and not cf.exists()
 
+    if part == "replay":
         # A stop after the remote took the push but before the result was written: no result,
         # so finish reports a failure (conservative); landing again finds nothing new.
         class StopAfterPush(Train):
@@ -3431,27 +3472,9 @@ def self_test():
         with quiet():
             Train(redm, gate[0]).finish(kmb, 1, poll_s=0.05)
 
+    if part == "docs":
         # Generated docs (GENERATED_DOCS): conflicts only in generated text are regenerated,
         # a clean merge of generated text is refreshed, and anything else still ejects.
-        def glane(name, files, start="origin/main", regen=True, links=()):
-            wt = tmp / name
-            sh(f"git fetch -q origin && git worktree add -q -b {name} {wt} {start}", main)
-            for f, c in files.items():
-                (wt / f).parent.mkdir(parents=True, exist_ok=True)
-                if c is None:
-                    (wt / f).unlink()
-                else:
-                    (wt / f).write_bytes(c.encode())
-            for f, target in links:
-                (wt / f).unlink(missing_ok=True)
-                os.symlink(target, wt / f)
-            for g, doc in (("gen.py", "gen.md"), ("whole.py", "whole.md")):
-                if regen and (wt / g).exists() and (wt / doc).exists():
-                    sh(f"python3 {g}", wt)
-            sh(f"git add -A && git commit -qm {name}", wt)
-            receipt(wt)
-            return wt
-
         def gland(wt, name):
             k = enqueue(wt, name)
             with quiet():
@@ -3587,6 +3610,7 @@ def self_test():
         assert Train.split_table("## Changes\n## Other\n| a |\n|---|\n", "## Changes") is None  # never a later section's table
         assert git("status", "--porcelain", cwd=t.wt) == "", "the train worktree was left dirty"
 
+    if part == "runner":
         # run-main runs origin/main's land-train.py, never the holder's checkout copy: here
         # the holder's copy refuses every train, and the landing still goes through.
         rms = glane("rmsetup", {RUNNER_PATH: Path(__file__).read_text(),
@@ -3739,12 +3763,14 @@ def self_test():
         for f in t.results.glob("zz-progress-*.json"):
             f.unlink()
 
+        good = {"holder": "g", "tree": "0" * 40, "enqueued": time.time()}
         # A queue entry whose tree is not a hex id is dropped, not read as a path.
         (t.queue / "nul.json").write_text(json.dumps(dict(good, key="nul", sha=git("rev-parse", "origin/main", cwd=main), pid=os.getpid(), tree="a\u0000b")))
         nl = lane("nl", "1")
         land(nl, enqueue(nl, "nl"), 0)
         assert not (t.queue / "nul.json").exists()
 
+    if part == "patches":
         # Patch receipts (docs/CI.md, "Patch receipts"): a change that passed the full gate on
         # one base needs no new full gate on a newer base while main-watch is alive, and the
         # train still gates the merged tip, which catches a semantic conflict with what main
@@ -3879,13 +3905,15 @@ def self_test():
             assert patch_key(ws, "HEAD~1", "HEAD") != patch_key(ws, "main~1", "main"), "an indentation change kept its key"
         finally:
             Train.watcher_alive = real_alive
-    print("land-train self-test ok")
     return 0
 
 
 def main(argv):
     if argv == ["--self-test"]:
         return self_test()
+    if len(argv) == 2 and argv[0] == "--self-test-part" and argv[1] in SELF_TEST_PARTS:
+        with tempfile.TemporaryDirectory() as tmp:
+            return self_test_part(argv[1], Path(tmp))
     if argv == ["--self-test-evict"]:
         evict_guard_test()
         print("land-train eviction guards ok")

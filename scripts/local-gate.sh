@@ -292,7 +292,7 @@ light_poll() {
   cat "$light_log"
   exit 1
 }
-light_jobs="${FN64_GATE_LIGHT_JOBS:-3}"
+light_jobs="${FN64_GATE_LIGHT_JOBS:-$(python3 scripts/gate-light.py light-jobs)}"
 [[ "$light_jobs" =~ ^[1-9][0-9]*$ ]] || { echo "local-gate: invalid FN64_GATE_LIGHT_JOBS=$light_jobs" >&2; exit 2; }
 if [[ -n "$light_listing" ]]; then
   light_dir="$(mktemp -d)"; light_log="$light_dir/log"; light_rc="$light_dir/rc"
@@ -312,6 +312,7 @@ if [[ $fast -eq 0 ]]; then
 fi
 
 workspace_nextest_ran=0
+cover_shell=0
 step_reason_file="$(mktemp "${TMPDIR:-/tmp}/fn64-step-reason.XXXXXX")"
 ran_standalone_file="$(mktemp "${TMPDIR:-/tmp}/fn64-standalone.XXXXXX")"
 step_standalone_file="$(mktemp "${TMPDIR:-/tmp}/fn64-step-standalone.XXXXXX")"
@@ -347,6 +348,12 @@ while IFS=$'\t' read -r family ci_cmd; do
       fi
       continue
     fi
+  fi
+  # Workspace feature unification differs. Defer the standalone run until the
+  # portable lane proves identical shell features or executes the fallback.
+  if [[ $workspace_nextest_ran -eq 1 && "$cmd" == "cargo nextest run -p fn64-shell" ]]; then
+    cover_shell=1
+    continue
   fi
   printf '\n== %s\n' "$cmd"
   step "$cmd" bash -c "$cmd" </dev/null
@@ -397,6 +404,7 @@ elif [[ $use_full_scope -eq 1 ]]; then
   : > "$skipped_lanes_file"
   lane_count_file="$(mktemp "${TMPDIR:-/tmp}/fn64-lane-count.XXXXXX")"
   run_lane_args=(run-lanes --plan "$full_scope_plan" --ran-standalone-file "$ran_standalone_file" --count-out "$lane_count_file")
+  [[ $cover_shell -eq 1 ]] && run_lane_args+=(--cover-shell)
   [[ $workspace_nextest_ran -eq 1 ]] && run_lane_args+=(--workspace-nextest-ran)
   refresh_jobs
   printf '\n== python3 scripts/gate-light.py %s\n' "${run_lane_args[*]}"
@@ -405,6 +413,7 @@ elif [[ $use_full_scope -eq 1 ]]; then
   [[ "$lane_ran" =~ ^[0-9]+$ && "$lane_ran" -gt 0 ]] && count=$((count + lane_ran)) || count=$((count + 1))
 else
   lane_args=(local --plan "$affected_plan" --skipped-out "$skipped_lanes_file")
+  [[ $cover_shell -eq 1 ]] && lane_args+=(--cover-shell)
   [[ $fast -eq 1 ]] && lane_args+=(--fast)
   refresh_jobs
   printf '\n== python3 scripts/ci-feature-lanes.py %s\n' "${lane_args[*]}"
