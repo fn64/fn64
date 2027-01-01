@@ -55,7 +55,36 @@ class CleanIpAotPackAuditTests(unittest.TestCase):
         (stage / f"lib/rustlib/{triple}/lib/libstd-123.rlib").write_bytes(b"std")
         (stage / f"lib/rustlib/{triple}/lib/self-contained/crt2.o").write_bytes(b"crt2")
         (stage / f"lib/rustlib/{triple}/lib/self-contained/libkernel32.a").write_bytes(b"k32")
-        (stage / f"lib/rustlib/{triple}/lib/self-contained/libucrt.a").write_bytes(b"ucrt")
+        for stub in (
+            "libadvapi32.a",
+            "libbcrypt.a",
+            "libcfgmgr32.a",
+            "libcomdlg32.a",
+            "libcrypt32.a",
+            "libd3d12.a",
+            "libd3dcompiler_47.a",
+            "libdwmapi.a",
+            "libdxgi.a",
+            "libdxguid.a",
+            "libgdi32.a",
+            "libhid.a",
+            "libimm32.a",
+            "libole32.a",
+            "liboleaut32.a",
+            "libopengl32.a",
+            "libpropsys.a",
+            "libsecur32.a",
+            "libsetupapi.a",
+            "libshcore.a",
+            "libshell32.a",
+            "libucrt.a",
+            "libucrtbase.a",
+            "libuuid.a",
+            "libuxtheme.a",
+            "libversion.a",
+            "libwinmm.a",
+        ):
+            (stage / f"lib/rustlib/{triple}/lib/self-contained/{stub}").write_bytes(b"zpl-stub")
         (stage / "THIRD-PARTY-NOTICES.txt").write_text(VALID_LAYER2_NOTICES, encoding="utf-8")
         return stage
 

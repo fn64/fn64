@@ -379,7 +379,8 @@ On a clean Windows x64 host (or a scrubbed PowerShell session with `PATH=C:\Wind
 ```powershell
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $true
-# 1. Verify and extract Layer 1 + Layer 2 packs into a fresh FN64_DATA_DIR
+# 1. Stage/pack (on builder with MSYS2 CLANG64 CRT) or verify prebuilt packs, then extract into FN64_DATA_DIR
+# python scripts/package-aot-layer2.py stage-sysroot --pack-id windows-gnullvm --sysroot <sysroot> --mingw-lib-dir C:\msys64\clang64\lib --stage-dir <stage>
 python scripts/package-aot-layer1.py verify --archive <dist>/aot-engine-<rev>-windows-gnullvm.tar.zst
 python scripts/package-aot-layer2.py verify --archive <dist>/toolchain-1.100.0-windows-gnullvm.tar.zst
 zstd -d -c <dist>/aot-engine-<rev>-windows-gnullvm.tar.zst | tar -xf - -C <data-dir>

@@ -138,8 +138,10 @@ def create_staged_layer2(stage_dir: Path, pack_id: str) -> Path:
         sc_dir = std_lib / "self-contained"
         sc_dir.mkdir(parents=True, exist_ok=True)
         (sc_dir / "crt2.o").write_bytes(b"synthetic-crt2")
+        (sc_dir / "dllcrt2.o").write_bytes(b"synthetic-dllcrt2")
         (sc_dir / "libkernel32.a").write_bytes(b"synthetic-libkernel32")
-        (sc_dir / "libucrt.a").write_bytes(b"synthetic-libucrt")
+        for stub in layer2.WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS:
+            (sc_dir / stub).write_bytes(f"synthetic-{stub}".encode("ascii"))
     (stage_dir / "THIRD-PARTY-NOTICES.txt").write_text(REPO_NOTICES_TEXT, encoding="ascii")
     (stage_dir / "LICENSE-MIT").write_text((REPO_ROOT / "LICENSE-MIT").read_text(encoding="ascii"), encoding="ascii")
     (stage_dir / "LICENSE-APACHE").write_text((REPO_ROOT / "LICENSE-APACHE").read_text(encoding="ascii"), encoding="ascii")
@@ -276,6 +278,36 @@ class Layer1PackagingTests(unittest.TestCase):
         self.assertIn("-Clink-arg=-fuse-ld=lld", flags)
         self.assertNotIn("-Ctarget-cpu=native", flags)
 
+    def test_strip_foreign_shell_jsonl_stages_crate_bundled_windows_a_libs(self) -> None:
+        stage = self.root / "stage-ext-libs"
+        stage.mkdir(parents=True)
+        ext_crate_lib = self.root / "cargo-reg" / "windows_x86_64_gnullvm-0.52.6" / "lib"
+        ext_crate_lib.mkdir(parents=True)
+        (ext_crate_lib / "libwindows.0.52.0.a").write_bytes(b"win-import-archive")
+        # Proprietary SDK or GPL files in an external dir must never be copied.
+        (ext_crate_lib / "ucrt.lib").write_bytes(b"forbidden-sdk")
+        (ext_crate_lib / "libgcc.a").write_bytes(b"forbidden-gpl")
+
+        jsonl = stage / "shell.jsonl"
+        jsonl.write_text(
+            json.dumps(
+                {
+                    "reason": "build-script-executed",
+                    "package_id": "registry+https://github.com/rust-lang/crates.io-index#windows_x86_64_gnullvm@0.52.6",
+                    "linked_paths": [f"native={ext_crate_lib}"],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        layer1._strip_foreign_shell_jsonl_paths(jsonl, stage, REPO_ROOT)
+        self.assertTrue((stage / "target/native-libs/libwindows.0.52.0.a").is_file())
+        self.assertFalse((stage / "target/native-libs/ucrt.lib").exists())
+        self.assertFalse((stage / "target/native-libs/libgcc.a").exists())
+        rewritten = json.loads(jsonl.read_text(encoding="utf-8").strip())
+        self.assertEqual(rewritten["linked_paths"], ["native=target/native-libs"])
+        layer1.validate_shell_jsonl_relocatable(jsonl.read_bytes())
+
 
 class Layer2PackagingTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -295,20 +327,59 @@ class Layer2PackagingTests(unittest.TestCase):
         (fake_sysroot / "share/doc/rust").mkdir(parents=True)
         (fake_sysroot / "share/doc/rust/index.html").write_text("<html/>", encoding="utf-8")
         (fake_sysroot / f"lib/rustlib/{triple}/bin/gcc-ld").mkdir(parents=True)
+        (fake_sysroot / f"lib/rustlib/{triple}/bin/rust-lld.exe").write_bytes(b"rust-lld")
         (fake_sysroot / f"lib/rustlib/{triple}/bin/gcc-ld/ld.lld.exe").write_bytes(b"lld")
         (fake_sysroot / f"lib/rustlib/{triple}/lib/self-contained").mkdir(parents=True)
         (fake_sysroot / f"lib/rustlib/{triple}/lib/libstd-1.rlib").write_bytes(b"std")
         (fake_sysroot / f"lib/rustlib/{triple}/lib/self-contained/crt2.o").write_bytes(b"crt2")
-        (fake_sysroot / f"lib/rustlib/{triple}/lib/self-contained/libkernel32.a").write_bytes(b"k32")
+        (fake_sysroot / f"lib/rustlib/{triple}/lib/self-contained/libkernel32.a").write_bytes(b"rust-mingw-k32")
+
+        # Bare rust-mingw sysroot without --mingw-lib-dir must fail loudly on missing Win32 stubs.
+        with self.assertRaisesRegex(ValueError, "required Win32 mingw-w64 import stub"):
+            layer2.stage_sysroot_layer2(
+                fake_sysroot,
+                self.root / "staged-bare-gnullvm",
+                pack_id="windows-gnullvm",
+                verify_rustc_binary=False,
+            )
+
+        # Populate a mock MSYS2 clang64/lib directory containing all required + optional Win32 stubs,
+        # PLUS forbidden GPL/SDK/DLL/EXE files that --mingw-lib-dir MUST ignore/exclude!
+        mingw_lib = self.root / "clang64-lib"
+        mingw_lib.mkdir(parents=True)
+        for stub in (*layer2.WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS, "libxinput1_4.a"):
+            (mingw_lib / stub).write_bytes(f"zpl-{stub}".encode("ascii"))
+        # Existing rust-mingw libkernel32.a must NOT be overwritten.
+        (mingw_lib / "libkernel32.a").write_bytes(b"should-not-overwrite")
+        # Forbidden/unrelated files in clang64/lib must NEVER be copied.
+        (mingw_lib / "libgcc.a").write_bytes(b"gpl-libgcc")
+        (mingw_lib / "libstdc++.a").write_bytes(b"gpl-libstdcxx")
+        (mingw_lib / "ucrt.lib").write_bytes(b"proprietary-sdk")
+        (mingw_lib / "unrelated.dll").write_bytes(b"dll")
+        (mingw_lib / "tool.exe").write_bytes(b"exe")
+        (mingw_lib / "libunrelated_huge.a").write_bytes(b"unlisted")
 
         staged = layer2.stage_sysroot_layer2(
             fake_sysroot,
             self.root / "staged-gnullvm",
             pack_id="windows-gnullvm",
+            mingw_lib_dir=mingw_lib,
             verify_rustc_binary=False,
         )
+        sc = staged / f"lib/rustlib/{triple}/lib/self-contained"
         self.assertTrue((staged / "bin/rustc.exe").is_file())
         self.assertTrue((staged / "THIRD-PARTY-NOTICES.txt").is_file())
+        self.assertEqual((sc / "libkernel32.a").read_bytes(), b"rust-mingw-k32")
+        self.assertTrue((sc / "libadvapi32.a").is_file())
+        self.assertTrue((sc / "libole32.a").is_file())
+        self.assertTrue((sc / "libd3d12.a").is_file())
+        self.assertTrue((sc / "libxinput1_4.a").is_file())
+        self.assertFalse((sc / "libgcc.a").exists())
+        self.assertFalse((sc / "libstdc++.a").exists())
+        self.assertFalse((sc / "ucrt.lib").exists())
+        self.assertFalse((sc / "unrelated.dll").exists())
+        self.assertFalse((sc / "tool.exe").exists())
+        self.assertFalse((sc / "libunrelated_huge.a").exists())
         self.assertFalse((staged / "bin/cargo.exe").exists())
         self.assertFalse((staged / "bin/rustdoc.exe").exists())
         self.assertFalse((staged / "share").exists())
@@ -377,6 +448,26 @@ class Layer2PackagingTests(unittest.TestCase):
         (no_stubs / "lib/rustlib/x86_64-pc-windows-gnullvm/lib/self-contained/crt2.o").unlink()
         with self.assertRaisesRegex(ValueError, "mingw-w64"):
             layer2.pack_layer2(no_stubs, pack_id="windows-gnullvm", output_dir=out_dir)
+
+        # Missing a single required Win32 import stub (e.g. libadvapi32.a) must fail pack AND verify.
+        missing_advapi = create_staged_layer2(self.root / "missing-advapi", "windows-gnullvm")
+        (missing_advapi / "lib/rustlib/x86_64-pc-windows-gnullvm/lib/self-contained/libadvapi32.a").unlink()
+        with self.assertRaisesRegex(ValueError, "libadvapi32\\.a"):
+            layer2.pack_layer2(missing_advapi, pack_id="windows-gnullvm", output_dir=out_dir)
+
+        # Even if someone crafts a raw .tar.zst without libole32.a, `verify` catches it loudly.
+        bare_archive = self.root / f"toolchain-{self.rustc_ver}-windows-gnullvm.tar.zst"
+        common.write_deterministic_tar_zst(
+            missing_advapi,
+            f"toolchains/rustc-{self.rustc_ver}-x86_64-pc-windows-gnullvm",
+            bare_archive,
+        )
+        with self.assertRaisesRegex(ValueError, "libadvapi32\\.a"):
+            layer2.verify_layer2_archive(
+                bare_archive,
+                pack_id="windows-gnullvm",
+                rustc_version=self.rustc_ver,
+            )
 
         # 3. Proprietary MSVC SDK and GPL files fail clean-IP gate.
         for bad_rel in ("lib/ucrt.lib", "bin/link.exe", "bin/gcc.exe", "lib/libgcc.a"):
@@ -502,6 +593,15 @@ class WorkflowAndSetupPlanParityTests(unittest.TestCase):
         for target in common.PACK_TARGETS.values():
             self.assertIn(f'"{target.abi_lane}"', setup_plan_rs)
             self.assertIn(f'"{target.target_triple}"', setup_plan_rs)
+        # Keep required Windows gnullvm Win32 import stubs in 1:1 lockstep with setup_plan.rs.
+        m = re.search(
+            r"pub const WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS: &\[&str\] = &\[(.*?)\];",
+            setup_plan_rs,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m, "missing WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS in setup_plan.rs")
+        rust_stubs = tuple(re.findall(r'"([^"]+)"', m.group(1)))
+        self.assertEqual(rust_stubs, layer2.WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS)
 
     def test_release_toolchain_packs_workflow_contract(self) -> None:
         wf_path = REPO_ROOT / ".github/workflows/release-toolchain-packs.yml"
@@ -529,6 +629,9 @@ class WorkflowAndSetupPlanParityTests(unittest.TestCase):
         self.assertEqual(wf.count("--aot-layer2"), 5)
         self.assertGreaterEqual(wf.count("scripts/clean-ip-bundle-audit.py"), 5)
         self.assertIn("uses: actions/attest-build-provenance@v2", wf)
+        self.assertIn("uses: msys2/setup-msys2@v2", wf)
+        self.assertIn("mingw-w64-clang-x86_64-crt-git", wf)
+        self.assertIn("--mingw-lib-dir", wf)
         self.assertIn("package-aot-layer2.py manifest", wf)
         self.assertIn("package-aot-layer2.py verify", wf)
 

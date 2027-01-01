@@ -379,6 +379,16 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
+      - name: Install MSYS2 CLANG64 toolchain for Layer 1 CI build (clang, lld, mingw-w64 UCRT)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: false
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-lld
+            mingw-w64-clang-x86_64-llvm
+            mingw-w64-clang-x86_64-crt-git
       - name: Refuse non-draft release without private title denylist
         shell: python
         run: |

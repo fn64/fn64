@@ -328,11 +328,34 @@ def _copy_layer1_notices(repo_root: Path, stage_dir: Path) -> None:
         shutil.copyfile(src, stage_dir / rel)
 
 
+def _stage_external_native_libs(raw_dir: str, stage_dir: Path) -> str | None:
+    """Copy clean-IP crate-bundled static/import archives (e.g. libwindows.0.52.0.a) into stage."""
+    src_dir = Path(raw_dir)
+    if not src_dir.is_dir():
+        return None
+    # Never harvest libraries from Windows SDK / MSVC / system directories.
+    lower_parts = [p.lower() for p in src_dir.parts]
+    if any(seg in audit.FORBIDDEN_MSVC_SDK_PATH_SEGMENTS for seg in lower_parts):
+        return None
+    dst_dir = stage_dir / "target" / "native-libs"
+    copied = False
+    for entry in sorted(src_dir.iterdir(), key=lambda p: p.name.lower()):
+        if entry.is_dir() or entry.is_symlink():
+            continue
+        suffix = entry.suffix.lower()
+        if suffix not in (".a", ".lib"):
+            continue
+        if audit._check_aot_toolchain_file(f"target/native-libs/{entry.name}"):
+            continue
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(entry, dst_dir / entry.name)
+        copied = True
+    return "target/native-libs" if copied else None
+
+
 def _strip_foreign_shell_jsonl_paths(jsonl_path: Path, stage_dir: Path, repo_root: Path) -> None:
-    """Relativize engine/repo paths and drop any external host linked_paths."""
+    """Relativize engine/repo paths and stage clean-IP crate-bundled native link libs."""
     installer.relativize_shell_jsonl(jsonl_path, stage_dir, repo_root)
-    # Also relativize any remaining references under repo_root or drop non-pack build-script
-    # search hints pointing into host/cargo caches outside engine_dir.
     lines = jsonl_path.read_text(encoding="utf-8").splitlines()
     cleaned: list[str] = []
     for line in lines:
@@ -361,13 +384,21 @@ def _strip_foreign_shell_jsonl_paths(jsonl_path: Path, stage_dir: Path, repo_roo
                 for item in linked_paths:
                     if not isinstance(item, str):
                         continue
+                    prefix = ""
                     raw = item
                     for tag in LINKED_PATH_PREFIXES:
                         if raw.startswith(tag):
+                            prefix = tag
                             raw = raw[len(tag) :]
                             break
                     if not _is_abs_or_drive_path(raw):
                         filtered_linked.append(item)
+                    else:
+                        staged_rel = _stage_external_native_libs(raw, stage_dir)
+                        if staged_rel is not None:
+                            rewritten = f"{prefix}{staged_rel}"
+                            if rewritten not in filtered_linked:
+                                filtered_linked.append(rewritten)
                 msg["linked_paths"] = filtered_linked
         cleaned.append(json.dumps(msg))
     jsonl_path.write_text("\n".join(cleaned) + ("\n" if cleaned else ""), encoding="utf-8")

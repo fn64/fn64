@@ -2950,7 +2950,9 @@ permissively licensed toolchain components:
   Apache-2.0 WITH LLVM-exception
   Upstream: https://github.com/llvm/llvm-project
 - mingw-w64 UCRT link stubs (windows-gnullvm self-contained CRT objects and
-  Windows UCRT/API import archives such as crt2.o, libkernel32.a, libucrt.a):
+  Win32/UCRT import archives from mingw-w64-crt such as crt2.o, dllcrt2.o,
+  libadvapi32.a, libbcrypt.a, libd3d12.a, libdxgi.a, libgdi32.a, libkernel32.a,
+  libole32.a, liboleaut32.a, libshell32.a, libucrt.a, libucrtbase.a, libwinmm.a):
   ZPL-2.1 (Zope Public License 2.1) and public-domain / permissive runtime notices
   Upstream: https://www.mingw-w64.org/
 

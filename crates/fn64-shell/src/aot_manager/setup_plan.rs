@@ -42,6 +42,40 @@ pub const ESTIMATED_LAYER2_TOOLCHAIN_BYTES: u64 = 75_000_000;
 /// `lld` linker + minimal `mingw-w64` link stubs (zero Visual Studio install).
 pub const ESTIMATED_WINDOWS_GNULLVM_STUBS_BYTES: u64 = 18_000_000;
 
+/// Minimum ZPL-2.1 `mingw-w64` UCRT Win32 `.a` import stubs required beyond
+/// Rust's `rust-mingw` component so `fn64-shell-play` links cleanly with zero
+/// Visual Studio or MSYS2 on `PATH`. Must match
+/// `scripts/package-aot-layer2.py::WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS`.
+pub const WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS: &[&str] = &[
+    "libadvapi32.a",
+    "libbcrypt.a",
+    "libcfgmgr32.a",
+    "libcomdlg32.a",
+    "libcrypt32.a",
+    "libd3d12.a",
+    "libd3dcompiler_47.a",
+    "libdwmapi.a",
+    "libdxgi.a",
+    "libdxguid.a",
+    "libgdi32.a",
+    "libhid.a",
+    "libimm32.a",
+    "libole32.a",
+    "liboleaut32.a",
+    "libopengl32.a",
+    "libpropsys.a",
+    "libsecur32.a",
+    "libsetupapi.a",
+    "libshcore.a",
+    "libshell32.a",
+    "libucrt.a",
+    "libucrtbase.a",
+    "libuuid.a",
+    "libuxtheme.a",
+    "libversion.a",
+    "libwinmm.a",
+];
+
 /// Host operating system evaluated by the prober.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1332,6 +1366,24 @@ fn probe_windows_gnullvm_bundled_linker(
     ];
     let stub = stub_candidates.into_iter().find(|p| probe.is_file(p))?;
 
+    let stub_dirs = [
+        join_segments(
+            host_os,
+            cached_root,
+            &["lib", "rustlib", target_triple, "lib", "self-contained"],
+        ),
+        join_segments(host_os, cached_root, &["lib", "rustlib", target_triple, "lib"]),
+        join_segments(host_os, cached_root, &["mingw-w64", "lib"]),
+    ];
+    let all_win32_stubs_present = WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS.iter().all(|name| {
+        stub_dirs
+            .iter()
+            .any(|dir| probe.is_file(&join_segments(host_os, dir, &[name])))
+    });
+    if !all_win32_stubs_present {
+        return None;
+    }
+
     Some(DetectedLinker {
         kind: LinkerKind::WindowsGnullvmBundled,
         path: Some(lld.clone()),
@@ -2398,7 +2450,10 @@ mod tests {
             r"{cached_root}\lib\rustlib\x86_64-pc-windows-gnullvm\lib\self-contained\crt2.o"
         );
 
-        let probe = MockProbe::new(HostOs::Windows, HostArch::X86_64)
+        let self_contained = format!(
+            r"{cached_root}\lib\rustlib\x86_64-pc-windows-gnullvm\lib\self-contained"
+        );
+        let mut probe = MockProbe::new(HostOs::Windows, HostArch::X86_64)
             .with_env("USERPROFILE", r"C:\Users\gamer")
             .with_file(&cached_rustc, "stub")
             .with_cmd(
@@ -2410,6 +2465,20 @@ mod tests {
             )
             .with_file(&cached_lld, "stub")
             .with_file(&cached_crt, "stub");
+
+        // Bare rust-mingw (only crt2.o without the Win32 import stubs like libadvapi32.a/libole32.a)
+        // must NOT report WindowsGnullvmBundled ready.
+        let bare_plan = probe_native_setup_with(&probe, Path::new(data), None, Some(REV));
+        assert_eq!(bare_plan.status, SetupStatus::NeedsSetup);
+        assert!(bare_plan.detected_tools.linker.is_none());
+        assert!(bare_plan
+            .missing_layers
+            .iter()
+            .any(|layer| layer.id == LayerId::WindowsGnullvmStubs));
+
+        for stub_name in WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS {
+            probe = probe.with_file(&format!(r"{self_contained}\{stub_name}"), "stub");
+        }
 
         let plan = probe_native_setup_with(&probe, Path::new(data), None, Some(REV));
         assert_eq!(plan.status, SetupStatus::NeedsLayer1);
@@ -2430,7 +2499,7 @@ mod tests {
         let rustlib_lld = format!(
             r"{data}\toolchains\rustc-1.100.0-x86_64-pc-windows-gnullvm\lib\rustlib\x86_64-pc-windows-gnullvm\bin\rust-lld.exe"
         );
-        let probe_rustlib_lld = MockProbe::new(HostOs::Windows, HostArch::X86_64)
+        let mut probe_rustlib_lld = MockProbe::new(HostOs::Windows, HostArch::X86_64)
             .with_file(&cached_rustc, "stub")
             .with_cmd(
                 &cached_rustc,
@@ -2441,6 +2510,10 @@ mod tests {
             )
             .with_file(&rustlib_lld, "stub")
             .with_file(&cached_crt, "stub");
+        for stub_name in WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS {
+            probe_rustlib_lld =
+                probe_rustlib_lld.with_file(&format!(r"{self_contained}\{stub_name}"), "stub");
+        }
         let plan2 = probe_native_setup_with(&probe_rustlib_lld, Path::new(data), None, Some(REV));
         assert_eq!(plan2.status, SetupStatus::NeedsLayer1);
         assert_eq!(

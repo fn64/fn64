@@ -67,6 +67,69 @@ UNIX_ALLOWED_BIN_EXES = frozenset({
     "llvm-objcopy",
 })
 
+# Required ZPL-2.1 mingw-w64 UCRT Win32 import stubs beyond Rust 1.100.0's
+# minimal `rust-mingw` set (11 core archives). Audited from `fn64-shell-play`
+# and its transitive Windows dependency graph (wgpu DX12/GL, winit, gilrs, cpal,
+# aws-lc-sys, getrandom, find-msvc-tools, glutin_wgl_sys, windows-sys).
+# Must stay in 1:1 lockstep with `setup_plan.rs::WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS`.
+WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS = (
+    "libadvapi32.a",
+    "libbcrypt.a",
+    "libcfgmgr32.a",
+    "libcomdlg32.a",
+    "libcrypt32.a",
+    "libd3d12.a",
+    "libd3dcompiler_47.a",
+    "libdwmapi.a",
+    "libdxgi.a",
+    "libdxguid.a",
+    "libgdi32.a",
+    "libhid.a",
+    "libimm32.a",
+    "libole32.a",
+    "liboleaut32.a",
+    "libopengl32.a",
+    "libpropsys.a",
+    "libsecur32.a",
+    "libsetupapi.a",
+    "libshcore.a",
+    "libshell32.a",
+    "libucrt.a",
+    "libucrtbase.a",
+    "libuuid.a",
+    "libuxtheme.a",
+    "libversion.a",
+    "libwinmm.a",
+)
+
+# Additional permissive ZPL-2.1 / LLVM-exception Win32 import stubs staged when
+# present in `--mingw-lib-dir` (copied strictly by explicit allowlist; never
+# copies `.dll`, `.exe`, Windows SDK `.lib`, or GPL `libgcc*`/`libstdc++*`).
+WINDOWS_GNULLVM_OPTIONAL_WIN32_STUBS = (
+    "libbcryptprimitives.a",
+    "libclang_rt.builtins-x86_64.a",
+    "libclang_rt.builtins.a",
+    "libcombase.a",
+    "libcomctl32.a",
+    "libd2d1.a",
+    "libd3d11.a",
+    "libdwrite.a",
+    "libiphlpapi.a",
+    "libmmdevapi.a",
+    "libmswsock.a",
+    "libncrypt.a",
+    "libnetapi32.a",
+    "libpowrprof.a",
+    "libpsapi.a",
+    "librpcrt4.a",
+    "libshlwapi.a",
+    "libwinhttp.a",
+    "libwintrust.a",
+    "libwtsapi32.a",
+    "libxinput.a",
+    "libxinput1_4.a",
+)
+
 audit = common.load_sibling_script("clean-ip-bundle-audit")
 
 
@@ -118,6 +181,24 @@ def _windows_gnullvm_stub_candidates(target_triple: str) -> tuple[str, ...]:
     )
 
 
+def _windows_gnullvm_stub_search_dirs(target_triple: str) -> tuple[str, ...]:
+    return (
+        f"lib/rustlib/{target_triple}/lib/self-contained",
+        f"lib/rustlib/{target_triple}/lib",
+        "mingw-w64/lib",
+    )
+
+
+def missing_windows_gnullvm_win32_stubs(target_triple: str, rel_files: set[str]) -> list[str]:
+    """Return any required ZPL-2.1 Win32 .a import stubs missing from self-contained dirs."""
+    search_dirs = _windows_gnullvm_stub_search_dirs(target_triple)
+    missing: list[str] = []
+    for stub in WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS:
+        if not any(f"{prefix}/{stub}" in rel_files for prefix in search_dirs):
+            missing.append(stub)
+    return missing
+
+
 def validate_layer2_layout(target: common.PackTarget, rel_files: set[str]) -> None:
     """Verify staged/archived Layer 2 pack matches setup_plan.rs expectations."""
     rustc_rel = rustc_relpath_for(target)
@@ -143,6 +224,14 @@ def validate_layer2_layout(target: common.PackTarget, rel_files: set[str]) -> No
             raise ValueError(
                 f"windows-gnullvm Layer 2 pack missing minimal mingw-w64 UCRT link stubs "
                 f"(expected one of: {', '.join(stub_candidates)})"
+            )
+        missing_win32 = missing_windows_gnullvm_win32_stubs(target.target_triple, rel_files)
+        if missing_win32:
+            raise ValueError(
+                f"windows-gnullvm Layer 2 pack missing {len(missing_win32)} required Win32 "
+                f"mingw-w64 import stub(s) under lib/rustlib/{target.target_triple}/lib/self-contained/: "
+                + ", ".join(missing_win32[:10])
+                + ("..." if len(missing_win32) > 10 else "")
             )
 
 
@@ -208,12 +297,53 @@ def _copy_tree_filtered(src_root: Path, dst_root: Path) -> None:
             _copy_file_no_symlink(src_file, dst_file)
 
 
+def _stage_mingw_win32_import_stubs(
+    mingw_lib_dir: Path,
+    self_contained_dir: Path,
+) -> list[str]:
+    """Copy strictly allowlisted ZPL-2.1 mingw-w64 Win32 .a stubs into self-contained/.
+
+    Skips files already bundled by rust-mingw and never copies .dll, .exe,
+    proprietary Windows SDK .lib files, or GPL libgcc*/libstdc++* archives.
+    """
+    src_dir = mingw_lib_dir.resolve()
+    if not src_dir.is_dir():
+        raise FileNotFoundError(f"mingw_lib_dir does not exist: {mingw_lib_dir}")
+
+    # Build case-insensitive lookup of regular `.a` files in mingw_lib_dir.
+    available: dict[str, Path] = {}
+    for entry in sorted(src_dir.iterdir(), key=lambda p: p.name.lower()):
+        if entry.is_dir():
+            continue
+        lower = entry.name.lower()
+        if not lower.endswith(".a"):
+            continue
+        if audit._check_aot_toolchain_file(f"lib/{entry.name}"):
+            continue
+        available[lower] = entry
+
+    self_contained_dir.mkdir(parents=True, exist_ok=True)
+    copied: list[str] = []
+    allowlist = (*WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS, *WINDOWS_GNULLVM_OPTIONAL_WIN32_STUBS)
+    for stub_name in allowlist:
+        dst = self_contained_dir / stub_name
+        if dst.is_file():
+            continue
+        src = available.get(stub_name.lower())
+        if src is None:
+            continue
+        _copy_file_no_symlink(src, dst)
+        copied.append(stub_name)
+    return copied
+
+
 def stage_sysroot_layer2(
     sysroot_dir: Path,
     stage_dir: Path,
     *,
     pack_id: str,
     rustc_version: str | None = None,
+    mingw_lib_dir: Path | None = None,
     extra_stubs_dir: Path | None = None,
     repo_root: Path = ROOT,
     verify_rustc_binary: bool = True,
@@ -276,7 +406,16 @@ def stage_sysroot_layer2(
         stage / "lib" / "rustlib" / target.target_triple,
     )
 
-    # 4. Optionally merge minimal mingw-w64 UCRT link stubs / clang/lld for windows-gnullvm.
+    # 4. Stage allowlisted ZPL-2.1 mingw-w64 Win32 .a import stubs into self-contained/.
+    if mingw_lib_dir is not None:
+        if not target.bundles_linker:
+            raise ValueError(f"--mingw-lib-dir is only valid for windows-gnullvm (got {pack_id!r})")
+        _stage_mingw_win32_import_stubs(
+            mingw_lib_dir,
+            stage / "lib" / "rustlib" / target.target_triple / "lib" / "self-contained",
+        )
+
+    # 4b. Optionally merge extra staged layout files for windows-gnullvm.
     if extra_stubs_dir is not None:
         if not extra_stubs_dir.is_dir():
             raise FileNotFoundError(f"extra_stubs_dir does not exist: {extra_stubs_dir}")
@@ -612,6 +751,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_stage.add_argument("--sysroot", type=Path, required=True)
     p_stage.add_argument("--stage-dir", type=Path, required=True)
     p_stage.add_argument("--rustc-version", default=None)
+    p_stage.add_argument(
+        "--mingw-lib-dir",
+        type=Path,
+        default=None,
+        help="Directory with ZPL-2.1 mingw-w64 UCRT Win32 .a import stubs (e.g. C:\\msys64\\clang64\\lib)",
+    )
     p_stage.add_argument("--extra-stubs-dir", type=Path, default=None)
     p_stage.add_argument("--skip-rustc-exec", action="store_true")
 
@@ -653,6 +798,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.stage_dir,
                 pack_id=args.pack_id,
                 rustc_version=args.rustc_version,
+                mingw_lib_dir=args.mingw_lib_dir,
                 extra_stubs_dir=args.extra_stubs_dir,
                 verify_rustc_binary=not args.skip_rustc_exec,
             )

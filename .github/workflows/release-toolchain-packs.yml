@@ -202,6 +202,12 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
+      - name: Install ZPL-2.1 mingw-w64 UCRT import stubs (MSYS2 CLANG64 CRT only)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: false
+          install: mingw-w64-clang-x86_64-crt-git
       - name: Stage, audit, pack, and verify self-contained Windows gnullvm Layer 2 toolchain
         shell: pwsh
         run: |
@@ -226,6 +232,7 @@ jobs:
           python scripts/package-aot-layer2.py stage-sysroot `
             --pack-id $env:PACK_ID `
             --sysroot $sysroot `
+            --mingw-lib-dir "C:\msys64\clang64\lib" `
             --stage-dir dist/layer2-stage-windows-gnullvm
           python scripts/clean-ip-bundle-audit.py `
             --aot-layer2 `
