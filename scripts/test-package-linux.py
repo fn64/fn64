@@ -364,12 +364,18 @@ class PreviewWorkflowContractTests(unittest.TestCase):
         self.assertRegex(workflow, r"(?m)^      tag:\n(?:        .*\n)*?        default: preview$")
         self.assertRegex(workflow, r"(?m)^      draft:\n(?:        .*\n)*?        default: true$")
         self.assertRegex(workflow, r"(?m)^      prerelease:\n(?:        .*\n)*?        default: true$")
-        for job_name in ("macos-arm64:", "windows-x64:", "linux-x64:", "publish:"):
+        for job_name in (
+            "macos-arm64:",
+            "windows-x64:",
+            "windows-gnullvm-layer1:",
+            "linux-x64:",
+            "publish:",
+        ):
             self.assertIn(f"  {job_name}\n", workflow)
-        self.assertEqual(workflow.count("uses: Swatinem/rust-cache@v2"), 3)
-        self.assertEqual(workflow.count("cache-on-failure: true"), 3)
-        self.assertEqual(workflow.count("prefix-key: v1-release-preview"), 3)
-        for key in ("macos-arm64", "windows-x64", "linux-x64"):
+        self.assertEqual(workflow.count("uses: Swatinem/rust-cache@v2"), 4)
+        self.assertEqual(workflow.count("cache-on-failure: true"), 4)
+        self.assertEqual(workflow.count("prefix-key: v1-release-preview"), 4)
+        for key in ("macos-arm64", "windows-x64", "windows-gnullvm-layer1", "linux-x64"):
             self.assertIn(f"shared-key: {key}\n", workflow)
         self.assertEqual(workflow.count("uses: rui314/setup-mold@v1"), 1)
         # Ensure inputs are only referenced in env:/with:/if: fields, never interpolated inside run: blocks.
@@ -420,11 +426,17 @@ class PreviewWorkflowContractTests(unittest.TestCase):
             r"uses: actions/download-artifact@\S+\n\s+with:\n\s+name:\s*(\S+)",
             workflow,
         )
-        self.assertEqual(
-            uploaded,
-            ["fn64-macos-arm64", "fn64-windows-x64", "fn64-linux-x64"],
-        )
-        self.assertEqual(uploaded, downloaded)
+        expected_artifacts = [
+            "fn64-macos-arm64",
+            "aot-engine-macos-arm64",
+            "fn64-windows-x64",
+            "aot-engine-windows-msvc",
+            "aot-engine-windows-gnullvm",
+            "fn64-linux-x64",
+            "aot-engine-linux-x64",
+        ]
+        self.assertEqual(uploaded, expected_artifacts)
+        self.assertEqual(sorted(uploaded), sorted(downloaded))
 
         # B2: when updating an existing release, switch to draft before clobbering assets
         # and force-update any existing tag ref to RELEASE_COMMIT before the final edit.
@@ -461,15 +473,19 @@ class PreviewWorkflowContractTests(unittest.TestCase):
         self.assertNotIn("runs-on: ubuntu-latest", linux_block.group(1))
 
         # P0-3: Non-draft releases require verified private title denylist on every platform.
-        self.assertEqual(workflow.count("Refuse non-draft release without private title denylist"), 3)
-        self.assertEqual(workflow.count("Refusing draft=false release: private title denylist is unavailable on this runner."), 3)
-        self.assertEqual(workflow.count("denylist_audited: ${{ steps.audit.outputs.denylist_audited }}"), 3)
+        self.assertEqual(workflow.count("Refuse non-draft release without private title denylist"), 4)
+        self.assertEqual(workflow.count("Refusing draft=false release: private title denylist is unavailable on this runner."), 4)
+        self.assertEqual(workflow.count("denylist_audited: ${{ steps.audit.outputs.denylist_audited }}"), 4)
         self.assertIn("MACOS_DENYLIST_AUDITED: ${{ needs.macos-arm64.outputs.denylist_audited }}", workflow)
         self.assertIn("WINDOWS_DENYLIST_AUDITED: ${{ needs.windows-x64.outputs.denylist_audited }}", workflow)
+        self.assertIn(
+            "WINDOWS_GNULLVM_DENYLIST_AUDITED: ${{ needs.windows-gnullvm-layer1.outputs.denylist_audited }}",
+            workflow,
+        )
         self.assertIn("LINUX_DENYLIST_AUDITED: ${{ needs.linux-x64.outputs.denylist_audited }}", workflow)
         self.assertIn('if [[ "$RELEASE_DRAFT" == "false" ]]; then', workflow)
         self.assertIn(
-            'if [[ "$MACOS_DENYLIST_AUDITED" != "true" || "$WINDOWS_DENYLIST_AUDITED" != "true" || "$LINUX_DENYLIST_AUDITED" != "true" ]]; then',
+            'if [[ "$MACOS_DENYLIST_AUDITED" != "true" || "$WINDOWS_DENYLIST_AUDITED" != "true" || "$WINDOWS_GNULLVM_DENYLIST_AUDITED" != "true" || "$LINUX_DENYLIST_AUDITED" != "true" ]]; then',
             workflow,
         )
 

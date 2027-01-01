@@ -209,10 +209,40 @@ jobs:
 
           rm -rf dist/macos-stage
           test -s dist/fn64-macos-arm64.dmg
+      - name: Build, audit, and package macOS arm64 Layer 1 AOT engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v zstd >/dev/null 2>&1 || brew install zstd
+          python3 scripts/test-clean-ip-bundle-audit.py
+          python3 scripts/test-aot-packs.py
+          release_revision="$(git rev-parse --verify HEAD)"
+          rm -rf dist/layer1-stage-macos-arm64
+          python3 scripts/package-aot-layer1.py build-stage \
+            --pack-id macos-arm64 \
+            --revision "$release_revision" \
+            --stage-dir dist/layer1-stage-macos-arm64
+          python3 scripts/clean-ip-bundle-audit.py \
+            --aot-layer1 \
+            --bundle dist/layer1-stage-macos-arm64
+          python3 scripts/package-aot-layer1.py pack \
+            --pack-id macos-arm64 \
+            --revision "$release_revision" \
+            --stage-dir dist/layer1-stage-macos-arm64 \
+            --output-dir dist
+          python3 scripts/package-aot-layer1.py verify \
+            --archive "dist/aot-engine-${release_revision}-macos-arm64.tar.zst"
+          rm -rf dist/layer1-stage-macos-arm64
       - uses: actions/upload-artifact@v7
         with:
           name: fn64-macos-arm64
           path: dist/fn64-macos-arm64.dmg
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        with:
+          name: aot-engine-macos-arm64
+          path: dist/aot-engine-*-macos-arm64.tar.zst
           if-no-files-found: error
           retention-days: 7
 
@@ -278,10 +308,147 @@ jobs:
           if os.environ.get("GITHUB_OUTPUT"):
               cmd.extend(["--denylist-status-out", os.environ["GITHUB_OUTPUT"]])
           subprocess.run(cmd, check=True)
+      - name: Build, audit, and package Windows MSVC Layer 1 AOT engine
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command zstd -ErrorAction SilentlyContinue)) {
+            if (Test-Path "C:\msys64\usr\bin\zstd.exe") {
+              $env:PATH = "C:\msys64\usr\bin;$env:PATH"
+            } else {
+              choco install -y zstandard --no-progress
+            }
+          }
+          $rev = (git rev-parse --verify HEAD).Trim()
+          if (Test-Path "dist/layer1-stage-windows-msvc") {
+            Remove-Item -Recurse -Force "dist/layer1-stage-windows-msvc"
+          }
+          python scripts/package-aot-layer1.py build-stage `
+            --pack-id windows-msvc `
+            --revision $rev `
+            --stage-dir dist/layer1-stage-windows-msvc
+          python scripts/clean-ip-bundle-audit.py `
+            --aot-layer1 `
+            --bundle dist/layer1-stage-windows-msvc
+          python scripts/package-aot-layer1.py pack `
+            --pack-id windows-msvc `
+            --revision $rev `
+            --stage-dir dist/layer1-stage-windows-msvc `
+            --output-dir dist
+          python scripts/package-aot-layer1.py verify `
+            --archive "dist/aot-engine-$rev-windows-msvc.tar.zst"
+          Remove-Item -Recurse -Force "dist/layer1-stage-windows-msvc"
       - uses: actions/upload-artifact@v7
         with:
           name: fn64-windows-x64
           path: dist/fn64-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        with:
+          name: aot-engine-windows-msvc
+          path: dist/aot-engine-*-windows-msvc.tar.zst
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-gnullvm-layer1:
+    name: Windows gnullvm Layer 1 AOT engine
+    runs-on: windows-latest
+    timeout-minutes: 75
+    outputs:
+      denylist_audited: ${{ steps.audit.outputs.denylist_audited }}
+    env:
+      PYTHONUTF8: "1"
+      CARGO_BUILD_JOBS: "6"
+      CARGO_INCREMENTAL: "0"
+      TARGET: x86_64-pc-windows-gnullvm
+      RELEASE_DRAFT: ${{ inputs.draft }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: x86_64-pc-windows-gnullvm
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          prefix-key: v1-release-preview
+          shared-key: windows-gnullvm-layer1
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Refuse non-draft release without private title denylist
+        shell: python
+        run: |
+          import importlib.util, os, pathlib
+          if os.environ.get("RELEASE_DRAFT") == "false":
+              spec = importlib.util.spec_from_file_location("lcrn", "scripts/lint-clean-room-names.py")
+              mod = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(mod)
+              denylist = pathlib.Path(os.environ.get("FN64_TITLE_DENYLIST", str(mod.DEFAULT_DENYLIST)))
+              if not denylist.is_file():
+                  raise SystemExit(
+                      "Refusing draft=false release: private title denylist is unavailable on this runner."
+                  )
+      - name: Build, audit, and package Windows gnullvm Layer 1 AOT engine
+        id: audit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command zstd -ErrorAction SilentlyContinue)) {
+            if (Test-Path "C:\msys64\usr\bin\zstd.exe") {
+              $env:PATH = "C:\msys64\usr\bin;$env:PATH"
+            } else {
+              choco install -y zstandard --no-progress
+            }
+          }
+          if (Test-Path "C:\msys64\clang64\bin") {
+            $env:PATH = "C:\msys64\clang64\bin;$env:PATH"
+          }
+          $rustcVer = (python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('rust-toolchain.toml').read_text())['toolchain']['channel'])").Trim()
+          rustup toolchain install "$rustcVer-x86_64-pc-windows-gnullvm" --profile minimal --no-self-update
+          $env:RUSTUP_TOOLCHAIN = "$rustcVer-x86_64-pc-windows-gnullvm"
+          $rev = (git rev-parse --verify HEAD).Trim()
+          if (Test-Path "dist/layer1-stage-windows-gnullvm") {
+            Remove-Item -Recurse -Force "dist/layer1-stage-windows-gnullvm"
+          }
+          python scripts/package-aot-layer1.py build-stage `
+            --pack-id windows-gnullvm `
+            --revision $rev `
+            --stage-dir dist/layer1-stage-windows-gnullvm
+          python scripts/clean-ip-bundle-audit.py `
+            --aot-layer1 `
+            --bundle dist/layer1-stage-windows-gnullvm
+          python -c @"
+          import importlib.util, os, pathlib
+          spec = importlib.util.spec_from_file_location("pkg", "scripts/package-desktop-app.py")
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          present, matches = mod.scan_bundle_for_title_denylist(pathlib.Path("dist/layer1-stage-windows-gnullvm"))
+          if matches:
+              raise SystemExit("private title check failed on windows-gnullvm Layer 1 stage")
+          if not present:
+              if os.environ.get("RELEASE_DRAFT") != "true" or os.environ.get("GITHUB_ACTIONS") != "true":
+                  raise SystemExit("Refusing non-draft release without private title denylist")
+              print("::warning::Unsigned CI draft preview only. Private title denylist unavailable.")
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with open(gh_out, "a", encoding="ascii", newline="\n") as fh:
+                  fh.write(f"denylist_audited={'true' if present else 'false'}\n")
+          "@
+          python scripts/package-aot-layer1.py pack `
+            --pack-id windows-gnullvm `
+            --revision $rev `
+            --stage-dir dist/layer1-stage-windows-gnullvm `
+            --output-dir dist
+          python scripts/package-aot-layer1.py verify `
+            --archive "dist/aot-engine-$rev-windows-gnullvm.tar.zst"
+          Remove-Item -Recurse -Force "dist/layer1-stage-windows-gnullvm"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: aot-engine-windows-gnullvm
+          path: dist/aot-engine-*-windows-gnullvm.tar.zst
           if-no-files-found: error
           retention-days: 7
 
@@ -333,7 +500,7 @@ jobs:
         run: >-
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
           && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends
-          libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers
+          libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers zstd
       - name: Test Linux staging and audit failures
         run: python3 scripts/test-package-linux.py
       - name: Build the unlinked release executable
@@ -400,16 +567,43 @@ jobs:
             pkg_args+=(--ci-preview)
           fi
           python3 "${pkg_args[@]}"
+      - name: Build, audit, and package Linux x64 Layer 1 AOT engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_revision="$(git rev-parse --verify HEAD)"
+          rm -rf dist/layer1-stage-linux-x64
+          python3 scripts/package-aot-layer1.py build-stage \
+            --pack-id linux-x64 \
+            --revision "$release_revision" \
+            --stage-dir dist/layer1-stage-linux-x64
+          python3 scripts/clean-ip-bundle-audit.py \
+            --aot-layer1 \
+            --bundle dist/layer1-stage-linux-x64
+          python3 scripts/package-aot-layer1.py pack \
+            --pack-id linux-x64 \
+            --revision "$release_revision" \
+            --stage-dir dist/layer1-stage-linux-x64 \
+            --output-dir dist
+          python3 scripts/package-aot-layer1.py verify \
+            --archive "dist/aot-engine-${release_revision}-linux-x64.tar.zst"
+          rm -rf dist/layer1-stage-linux-x64
       - uses: actions/upload-artifact@v7
         with:
           name: fn64-linux-x64
           path: dist/fn64-linux-x64.tar.gz
           if-no-files-found: error
           retention-days: 7
+      - uses: actions/upload-artifact@v7
+        with:
+          name: aot-engine-linux-x64
+          path: dist/aot-engine-*-linux-x64.tar.zst
+          if-no-files-found: error
+          retention-days: 7
 
   publish:
     name: Publish preview release
-    needs: [macos-arm64, windows-x64, linux-x64]
+    needs: [macos-arm64, windows-x64, windows-gnullvm-layer1, linux-x64]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -426,8 +620,19 @@ jobs:
       RELEASE_COMMIT: ${{ github.sha }}
       MACOS_DENYLIST_AUDITED: ${{ needs.macos-arm64.outputs.denylist_audited }}
       WINDOWS_DENYLIST_AUDITED: ${{ needs.windows-x64.outputs.denylist_audited }}
+      WINDOWS_GNULLVM_DENYLIST_AUDITED: ${{ needs.windows-gnullvm-layer1.outputs.denylist_audited }}
       LINUX_DENYLIST_AUDITED: ${{ needs.linux-x64.outputs.denylist_audited }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install zstd for Layer 1 verification
+        run: >-
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends zstd
       - uses: actions/download-artifact@v7
         with:
           name: fn64-macos-arm64
@@ -440,6 +645,39 @@ jobs:
         with:
           name: fn64-linux-x64
           path: dist
+      - uses: actions/download-artifact@v7
+        with:
+          name: aot-engine-macos-arm64
+          path: dist
+      - uses: actions/download-artifact@v7
+        with:
+          name: aot-engine-windows-msvc
+          path: dist
+      - uses: actions/download-artifact@v7
+        with:
+          name: aot-engine-windows-gnullvm
+          path: dist
+      - uses: actions/download-artifact@v7
+        with:
+          name: aot-engine-linux-x64
+          path: dist
+      - name: Generate and verify Layer 1 engine manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/package-aot-layer1.py manifest \
+            --revision "$RELEASE_COMMIT" \
+            --output-dir dist \
+            --base-url "https://github.com/${GH_REPO}/releases/download/${RELEASE_TAG}" \
+            --require-all-targets \
+            "dist/aot-engine-${RELEASE_COMMIT}-macos-arm64.tar.zst" \
+            "dist/aot-engine-${RELEASE_COMMIT}-windows-msvc.tar.zst" \
+            "dist/aot-engine-${RELEASE_COMMIT}-windows-gnullvm.tar.zst" \
+            "dist/aot-engine-${RELEASE_COMMIT}-linux-x64.tar.zst"
+          python3 scripts/package-aot-layer1.py verify \
+            --manifest "dist/aot-engine-${RELEASE_COMMIT}-manifest.json" \
+            --dir dist \
+            --revision "$RELEASE_COMMIT"
       - name: Generate SHA256SUMS.txt and job summary
         shell: bash
         run: |
@@ -450,10 +688,17 @@ jobs:
           from pathlib import Path
 
           dist = Path("dist")
+          rev = os.environ["RELEASE_COMMIT"]
           artifacts = sorted([
               "fn64-linux-x64.tar.gz",
               "fn64-macos-arm64.dmg",
               "fn64-windows-x64.zip",
+              f"aot-engine-{rev}-linux-x64.tar.zst",
+              f"aot-engine-{rev}-macos-arm64.tar.zst",
+              f"aot-engine-{rev}-windows-gnullvm.tar.zst",
+              f"aot-engine-{rev}-windows-msvc.tar.zst",
+              f"aot-engine-{rev}-manifest.json",
+              f"aot-engine-{rev}-manifest.sha256",
           ])
           rows = []
           sum_lines = []
@@ -502,8 +747,8 @@ jobs:
             exit 2
           fi
           if [[ "$RELEASE_DRAFT" == "false" ]]; then
-            if [[ "$MACOS_DENYLIST_AUDITED" != "true" || "$WINDOWS_DENYLIST_AUDITED" != "true" || "$LINUX_DENYLIST_AUDITED" != "true" ]]; then
-              echo "Refusing draft=false publish: private title denylist audit did not run and pass for all platforms (macos=${MACOS_DENYLIST_AUDITED:-missing}, windows=${WINDOWS_DENYLIST_AUDITED:-missing}, linux=${LINUX_DENYLIST_AUDITED:-missing})." >&2
+            if [[ "$MACOS_DENYLIST_AUDITED" != "true" || "$WINDOWS_DENYLIST_AUDITED" != "true" || "$WINDOWS_GNULLVM_DENYLIST_AUDITED" != "true" || "$LINUX_DENYLIST_AUDITED" != "true" ]]; then
+              echo "Refusing draft=false publish: private title denylist audit did not run and pass for all platforms (macos=${MACOS_DENYLIST_AUDITED:-missing}, windows=${WINDOWS_DENYLIST_AUDITED:-missing}, windows_gnullvm=${WINDOWS_GNULLVM_DENYLIST_AUDITED:-missing}, linux=${LINUX_DENYLIST_AUDITED:-missing})." >&2
               exit 2
             fi
           fi
@@ -515,6 +760,12 @@ jobs:
             dist/fn64-linux-x64.tar.gz
             dist/fn64-macos-arm64.dmg
             dist/fn64-windows-x64.zip
+            dist/aot-engine-*-linux-x64.tar.zst
+            dist/aot-engine-*-macos-arm64.tar.zst
+            dist/aot-engine-*-windows-gnullvm.tar.zst
+            dist/aot-engine-*-windows-msvc.tar.zst
+            dist/aot-engine-*-manifest.json
+            dist/aot-engine-*-manifest.sha256
             dist/SHA256SUMS.txt
       - name: Verify checksums and publish GitHub Release
         shell: bash
@@ -533,7 +784,7 @@ jobs:
             exit 2
           fi
           if [[ "$RELEASE_DRAFT" == "false" ]]; then
-            if [[ "$MACOS_DENYLIST_AUDITED" != "true" || "$WINDOWS_DENYLIST_AUDITED" != "true" || "$LINUX_DENYLIST_AUDITED" != "true" ]]; then
+            if [[ "$MACOS_DENYLIST_AUDITED" != "true" || "$WINDOWS_DENYLIST_AUDITED" != "true" || "$WINDOWS_GNULLVM_DENYLIST_AUDITED" != "true" || "$LINUX_DENYLIST_AUDITED" != "true" ]]; then
               echo "Refusing draft=false publish: private title denylist audit did not run and pass for all platforms." >&2
               exit 2
             fi
@@ -545,6 +796,12 @@ jobs:
             dist/fn64-linux-x64.tar.gz
             dist/fn64-macos-arm64.dmg
             dist/fn64-windows-x64.zip
+            "dist/aot-engine-${RELEASE_COMMIT}-linux-x64.tar.zst"
+            "dist/aot-engine-${RELEASE_COMMIT}-macos-arm64.tar.zst"
+            "dist/aot-engine-${RELEASE_COMMIT}-windows-gnullvm.tar.zst"
+            "dist/aot-engine-${RELEASE_COMMIT}-windows-msvc.tar.zst"
+            "dist/aot-engine-${RELEASE_COMMIT}-manifest.json"
+            "dist/aot-engine-${RELEASE_COMMIT}-manifest.sha256"
             dist/SHA256SUMS.txt
           )
           for asset in "${assets[@]}"; do

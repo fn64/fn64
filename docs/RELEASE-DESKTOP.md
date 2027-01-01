@@ -307,3 +307,67 @@ separately before release.
   "version": "0.1.0"
 }
 ```
+
+## Native AOT Layer 1 & Layer 2 CI Packs
+
+Native AOT splits downloadable assets into two independently cached layers so
+app updates never re-download the pinned Rust compiler toolchain:
+
+- **Layer 1 (per fn64 release revision `<rev>`):** packaged by
+  [`scripts/package-aot-layer1.py`](../scripts/package-aot-layer1.py) inside
+  [`.github/workflows/release-preview.yml`](../.github/workflows/release-preview.yml)
+  as deterministic `.tar.zst` archives (`PAX` tar, sorted entries, `uid=0`,
+  `gid=0`, `mtime=0`, zero symlinks/hardlinks/traversal):
+  - `aot-engine-<rev>-windows-msvc.tar.zst` (`x86_64-pc-windows-msvc`)
+  - `aot-engine-<rev>-windows-gnullvm.tar.zst` (`x86_64-pc-windows-gnullvm`, built with `clang` + `lld` + UCRT `mingw-w64` link stubs)
+  - `aot-engine-<rev>-macos-arm64.tar.zst` (`aarch64-apple-darwin`)
+  - `aot-engine-<rev>-linux-x64.tar.zst` (`x86_64-unknown-linux-gnu`)
+  - Internal layout: `aot-engine/<rev>/` containing `engine.json`
+    (`fn64.aot-engine.v2` with relative `discover_bin`, `shell_jsonl`,
+    `rlib_dir`, and `toolchain_root: null` / `toolchain_bin: null`),
+    `fn64-discover[.exe]`, relativized `shell.jsonl`, `target/...` `.rlib`s,
+    and `THIRD-PARTY-NOTICES.txt`.
+  - Release manifest: `aot-engine-<rev>-manifest.json` (`schema: "fn64.aot-engine-packs.v1"`)
+    and `aot-engine-<rev>-manifest.sha256`. Each `artifacts.<pack_id>` entry
+    carries `pack_id`, `abi_lane`, `target_triple`, `os`, `arch`, `filename`,
+    `sha256`, `size_bytes`, `uncompressed_bytes`, `file_count`, `extract_subdir`
+    (`aot-engine/<rev>`), `engine_manifest_schema` (`fn64.aot-engine.v2`),
+    `rustc_version`, and optional `url`.
+
+- **Layer 2 (per `rust-toolchain.toml` compiler pin, e.g. `1.100.0`):** packaged
+  by [`scripts/package-aot-layer2.py`](../scripts/package-aot-layer2.py) via the
+  manual [`Layer 2 compiler toolchain packs`](../.github/workflows/release-toolchain-packs.yml)
+  workflow (`workflow_dispatch`, default `draft: true`, `prerelease: true`) when
+  `rust-toolchain.toml` bumps:
+  - `toolchain-1.100.0-windows-gnullvm.tar.zst` (self-contained `rustc` + `rust-std` + `lld` + ZPL-2.1 `mingw-w64` UCRT link stubs; zero Visual Studio Build Tools required)
+  - `toolchain-1.100.0-windows-msvc.tar.zst` (minimal `rustc` + `rust-std` for hosts with MSVC SDK)
+  - `toolchain-1.100.0-macos-arm64.tar.zst`
+  - `toolchain-1.100.0-linux-x64.tar.zst`
+  - Internal layout: `toolchains/rustc-1.100.0-<target_triple>/` matching
+    `setup_plan.rs`'s cached Layer 2 probe, plus `THIRD-PARTY-NOTICES.txt`.
+  - Release manifest: `toolchain-1.100.0-manifest.json` (`schema: "fn64.aot-toolchain-packs.v1"`)
+    and `toolchain-1.100.0-manifest.sha256`. Each `artifacts.<pack_id>` entry
+    carries `pack_id`, `abi_lane`, `target_triple`, `os`, `arch`, `filename`,
+    `sha256`, `size_bytes`, `uncompressed_bytes`, `file_count`, `extract_subdir`,
+    `rustc_relpath`, `bundles_linker`, and optional `url`.
+
+### Clean-IP & Verification Commands
+
+Every Layer 1 and Layer 2 pack ships `THIRD-PARTY-NOTICES.txt` (including
+Section 7 notices for Rust `MIT OR Apache-2.0`, LLVM/LLD/Clang
+`Apache-2.0 WITH LLVM-exception`, and `mingw-w64` UCRT link stubs `ZPL-2.1`) and
+is audited by [`scripts/clean-ip-bundle-audit.py`](../scripts/clean-ip-bundle-audit.py)
+(`--aot-layer1` / `--aot-layer2`) to forbid proprietary MSVC/Windows SDK files
+(`link.exe`, `cl.exe`, `msvcrt.lib`, `ucrt.lib`, `kernel32.lib`), GPL-licensed
+toolchain binaries (`gcc`, `ld.bfd`, GPL-only `libgcc*`), symlinks, and ROM
+extensions:
+
+```bash
+# Audit staged trees
+python3 scripts/clean-ip-bundle-audit.py --aot-layer1 --bundle <layer1-stage-dir>
+python3 scripts/clean-ip-bundle-audit.py --aot-layer2 --bundle <layer2-stage-dir>
+
+# Verify packed archives and manifests (SHA-256, tar safety, layout, notices, toolchain pin)
+python3 scripts/package-aot-layer1.py verify --manifest aot-engine-<rev>-manifest.json --dir <dist-dir>
+python3 scripts/package-aot-layer2.py verify --manifest toolchain-1.100.0-manifest.json --dir <dist-dir>
+```

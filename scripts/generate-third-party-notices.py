@@ -96,6 +96,66 @@ OTHER DEALINGS IN THE SOFTWARE.
 
 For more information, please refer to <https://unlicense.org/>"""
 
+LLVM_EXCEPTION_TEXT = """---- LLVM Exceptions to the Apache 2.0 License ----
+
+As an exception, if, as a result of your compiling your source code, portions
+of this Software are embedded into an Object form of such source code, you
+may redistribute such embedded portions in such Object form without complying
+with the conditions of Sections 4(a), 4(b) and 4(d) of the License.
+
+In addition, if you combine or link compiled forms of this Software with
+software that is licensed under the GPLv2 ("Combined Software") and if a
+court of competent jurisdiction determines that the patent provision (Section
+3), the indemnity provision (Section 9) or other Section 4 conditions of the
+License conflict with the conditions of the GPLv2, you may retroactively and
+prospectively choose to deem waived or otherwise exclude such Section(s) of
+the License, but only in their entirety and only with respect to the Combined
+Software."""
+
+ZPL_2_1_TEXT = """Zope Public License (ZPL) Version 2.1
+
+A copyright notice accompanies this license document that identifies the
+copyright holders.
+
+This license has been certified as open source. It has also been designated as
+GPL compatible by the Free Software Foundation (FSF).
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions in source code must retain the accompanying copyright
+   notice, this list of conditions, and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the accompanying copyright
+   notice, this list of conditions, and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+3. Names of the copyright holders must not be used to endorse or promote
+   products derived from this software without prior written permission from
+   the copyright holders.
+
+4. The right to distribute this software or to use it for any purpose does not
+   give you the right to use Servicemarks (sm) or Trademarks (tm) of the
+   copyright holders. Use of them is covered by separate agreement with the
+   copyright holders.
+
+5. If any files are modified, you must cause the modified files to carry
+   prominent notices stating that you changed the files and the date of any
+   change.
+
+Disclaimer
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY EXPRESSED
+OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO
+EVENT SHALL THE COPYRIGHT HOLDERS BE LIABLE FOR ANY DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE,
+EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE."""
+
 
 def normalize_ascii(text: str, *, label: str) -> str:
     cleaned = text.replace("\r\n", "\n").replace("\r", "\n").translate(ASCII_REPLACEMENTS)
@@ -284,6 +344,37 @@ def generate_notices(*, offline: bool = True) -> str:
     out.append(UNLICENSE_TEXT)
     out.append("")
 
+    # Section 7: Redistributable Native AOT Layer 2 compiler toolchain notices
+    out.append("## 7. Redistributable Native AOT Layer 2 Compiler Toolchain Notices")
+    out.append("")
+    out.append("When fn64 distributes independently cached Native AOT Layer 2 compiler packs")
+    out.append("(toolchain-<rustc-version>-<platform>.tar.zst), those packs redistribute only")
+    out.append("permissively licensed toolchain components:")
+    out.append("")
+    out.append("- Rust compiler and standard library (rustc, rust-std): MIT OR Apache-2.0")
+    out.append("  Upstream: https://github.com/rust-lang/rust (see MIT and Apache-2.0 texts above)")
+    out.append("- LLVM toolchain components (llvm-tools, lld, rust-lld, clang, llvm-ar):")
+    out.append("  Apache-2.0 WITH LLVM-exception")
+    out.append("  Upstream: https://github.com/llvm/llvm-project")
+    out.append("- mingw-w64 UCRT link stubs (windows-gnullvm self-contained CRT objects and")
+    out.append("  Windows UCRT/API import archives such as crt2.o, libkernel32.a, libucrt.a):")
+    out.append("  ZPL-2.1 (Zope Public License 2.1) and public-domain / permissive runtime notices")
+    out.append("  Upstream: https://www.mingw-w64.org/")
+    out.append("")
+    out.append("Clean-IP boundary: fn64 Layer 1 and Layer 2 packs never bundle proprietary")
+    out.append("Microsoft MSVC or Windows SDK binaries/libraries (link.exe, cl.exe, msvcrt.lib,")
+    out.append("ucrt.lib, kernel32.lib) and never bundle GPL-licensed GNU toolchain binaries")
+    out.append("(gcc, g++, ld.bfd, or GPL-only libgcc objects without runtime exception).")
+    out.append("")
+    out.append("### Apache-2.0 WITH LLVM-exception")
+    out.append("")
+    out.append(LLVM_EXCEPTION_TEXT)
+    out.append("")
+    out.append("### Zope Public License (ZPL) Version 2.1 (mingw-w64)")
+    out.append("")
+    out.append(ZPL_2_1_TEXT)
+    out.append("")
+
     rendered = "\n".join(out)
     if not rendered.isascii():
         raise ValueError("generated THIRD-PARTY-NOTICES.txt is not pure ASCII")
@@ -336,6 +427,11 @@ def check_against_lock(
         "Apache License",
         "MIT License",
         "The Unlicense",
+        "Apache-2.0 WITH LLVM-exception",
+        "LLVM Exceptions to the Apache 2.0 License",
+        "ZPL-2.1",
+        "Zope Public License (ZPL) Version 2.1",
+        "mingw-w64",
     )
     for marker in required_markers:
         if marker not in text:

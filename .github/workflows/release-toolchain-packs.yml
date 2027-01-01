@@ -1,0 +1,399 @@
+name: Layer 2 compiler toolchain packs
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        type: string
+        default: toolchain-1.100.0
+        required: true
+        description: GitHub Release tag for independently cached Layer 2 compiler packs
+      draft:
+        type: boolean
+        default: true
+        description: Keep the GitHub Release as a draft until verified
+      prerelease:
+        type: boolean
+        default: true
+        description: Mark the GitHub Release as a prerelease
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-toolchain-packs-${{ inputs.tag || 'toolchain-1.100.0' }}
+  cancel-in-progress: false
+
+jobs:
+  macos-arm64:
+    name: Layer 2 macOS arm64
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+      PACK_ID: macos-arm64
+      TARGET: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: aarch64-apple-darwin
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Run clean-IP and Layer 2 packager unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v zstd >/dev/null 2>&1 || brew install zstd
+          python3 scripts/lint-toolchain-pin.py
+          python3 scripts/test-clean-ip-bundle-audit.py
+          python3 scripts/test-aot-packs.py
+      - name: Stage, audit, pack, and verify Layer 2 toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          sysroot="$(rustc --print sysroot)"
+          rm -rf dist/layer2-stage-macos-arm64
+          python3 scripts/package-aot-layer2.py stage-sysroot \
+            --pack-id "$PACK_ID" \
+            --sysroot "$sysroot" \
+            --stage-dir dist/layer2-stage-macos-arm64
+          python3 scripts/clean-ip-bundle-audit.py \
+            --aot-layer2 \
+            --bundle dist/layer2-stage-macos-arm64
+          python3 scripts/package-aot-layer2.py pack \
+            --pack-id "$PACK_ID" \
+            --stage-dir dist/layer2-stage-macos-arm64 \
+            --output-dir dist
+          python3 scripts/package-aot-layer2.py verify \
+            --archive dist/toolchain-*-macos-arm64.tar.zst
+          rm -rf dist/layer2-stage-macos-arm64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: toolchain-macos-arm64
+          path: dist/toolchain-*-macos-arm64.tar.zst
+          if-no-files-found: error
+          retention-days: 7
+
+  linux-x64:
+    name: Layer 2 Linux x64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+      PACK_ID: linux-x64
+      TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install zstd
+        run: >-
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends zstd
+      - name: Run clean-IP and Layer 2 packager unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/lint-toolchain-pin.py
+          python3 scripts/test-clean-ip-bundle-audit.py
+          python3 scripts/test-aot-packs.py
+      - name: Stage, audit, pack, and verify Layer 2 toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          sysroot="$(rustc --print sysroot)"
+          rm -rf dist/layer2-stage-linux-x64
+          python3 scripts/package-aot-layer2.py stage-sysroot \
+            --pack-id "$PACK_ID" \
+            --sysroot "$sysroot" \
+            --stage-dir dist/layer2-stage-linux-x64
+          python3 scripts/clean-ip-bundle-audit.py \
+            --aot-layer2 \
+            --bundle dist/layer2-stage-linux-x64
+          python3 scripts/package-aot-layer2.py pack \
+            --pack-id "$PACK_ID" \
+            --stage-dir dist/layer2-stage-linux-x64 \
+            --output-dir dist
+          python3 scripts/package-aot-layer2.py verify \
+            --archive dist/toolchain-*-linux-x64.tar.zst
+          rm -rf dist/layer2-stage-linux-x64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: toolchain-linux-x64
+          path: dist/toolchain-*-linux-x64.tar.zst
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-msvc:
+    name: Layer 2 Windows MSVC
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+      PACK_ID: windows-msvc
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Stage, audit, pack, and verify Layer 2 toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command zstd -ErrorAction SilentlyContinue)) {
+            if (Test-Path "C:\msys64\usr\bin\zstd.exe") {
+              $env:PATH = "C:\msys64\usr\bin;$env:PATH"
+            } else {
+              choco install -y zstandard --no-progress
+            }
+          }
+          python scripts/lint-toolchain-pin.py
+          python scripts/test-clean-ip-bundle-audit.py
+          python scripts/test-aot-packs.py
+          $sysroot = (rustc --print sysroot).Trim()
+          if (Test-Path "dist/layer2-stage-windows-msvc") {
+            Remove-Item -Recurse -Force "dist/layer2-stage-windows-msvc"
+          }
+          python scripts/package-aot-layer2.py stage-sysroot `
+            --pack-id $env:PACK_ID `
+            --sysroot $sysroot `
+            --stage-dir dist/layer2-stage-windows-msvc
+          python scripts/clean-ip-bundle-audit.py `
+            --aot-layer2 `
+            --bundle dist/layer2-stage-windows-msvc
+          python scripts/package-aot-layer2.py pack `
+            --pack-id $env:PACK_ID `
+            --stage-dir dist/layer2-stage-windows-msvc `
+            --output-dir dist
+          $archive = (Get-ChildItem dist/toolchain-*-windows-msvc.tar.zst | Select-Object -First 1).FullName
+          python scripts/package-aot-layer2.py verify --archive $archive
+          Remove-Item -Recurse -Force "dist/layer2-stage-windows-msvc"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: toolchain-windows-msvc
+          path: dist/toolchain-*-windows-msvc.tar.zst
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-gnullvm:
+    name: Layer 2 Windows gnullvm (self-contained lld + UCRT stubs)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+      PACK_ID: windows-gnullvm
+      TARGET: x86_64-pc-windows-gnullvm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: x86_64-pc-windows-gnullvm
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Stage, audit, pack, and verify self-contained Windows gnullvm Layer 2 toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command zstd -ErrorAction SilentlyContinue)) {
+            if (Test-Path "C:\msys64\usr\bin\zstd.exe") {
+              $env:PATH = "C:\msys64\usr\bin;$env:PATH"
+            } else {
+              choco install -y zstandard --no-progress
+            }
+          }
+          python scripts/lint-toolchain-pin.py
+          python scripts/test-clean-ip-bundle-audit.py
+          python scripts/test-aot-packs.py
+          $rustcVer = (python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('rust-toolchain.toml').read_text())['toolchain']['channel'])").Trim()
+          rustup toolchain install "$rustcVer-x86_64-pc-windows-gnullvm" --profile minimal --no-self-update
+          $sysroot = (rustc "+$rustcVer-x86_64-pc-windows-gnullvm" --print sysroot).Trim()
+          if (Test-Path "dist/layer2-stage-windows-gnullvm") {
+            Remove-Item -Recurse -Force "dist/layer2-stage-windows-gnullvm"
+          }
+          python scripts/package-aot-layer2.py stage-sysroot `
+            --pack-id $env:PACK_ID `
+            --sysroot $sysroot `
+            --stage-dir dist/layer2-stage-windows-gnullvm
+          python scripts/clean-ip-bundle-audit.py `
+            --aot-layer2 `
+            --bundle dist/layer2-stage-windows-gnullvm
+          python scripts/package-aot-layer2.py pack `
+            --pack-id $env:PACK_ID `
+            --stage-dir dist/layer2-stage-windows-gnullvm `
+            --output-dir dist
+          $archive = (Get-ChildItem dist/toolchain-*-windows-gnullvm.tar.zst | Select-Object -First 1).FullName
+          python scripts/package-aot-layer2.py verify --archive $archive
+          Remove-Item -Recurse -Force "dist/layer2-stage-windows-gnullvm"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: toolchain-windows-gnullvm
+          path: dist/toolchain-*-windows-gnullvm.tar.zst
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish Layer 2 compiler toolchain packs
+    needs: [macos-arm64, linux-x64, windows-msvc, windows-gnullvm]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      PYTHONUTF8: "1"
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ inputs.tag }}
+      RELEASE_DRAFT: ${{ inputs.draft }}
+      RELEASE_PRERELEASE: ${{ inputs.prerelease }}
+      RELEASE_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install zstd
+        run: >-
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends zstd
+      - uses: actions/download-artifact@v7
+        with:
+          name: toolchain-macos-arm64
+          path: dist
+      - uses: actions/download-artifact@v7
+        with:
+          name: toolchain-linux-x64
+          path: dist
+      - uses: actions/download-artifact@v7
+        with:
+          name: toolchain-windows-msvc
+          path: dist
+      - uses: actions/download-artifact@v7
+        with:
+          name: toolchain-windows-gnullvm
+          path: dist
+      - name: Generate and verify Layer 2 manifest and SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc_ver="$(python3 -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('rust-toolchain.toml').read_text())['toolchain']['channel'])")"
+          python3 scripts/package-aot-layer2.py manifest \
+            --rustc-version "$rustc_ver" \
+            --output-dir dist \
+            --base-url "https://github.com/${GH_REPO}/releases/download/${RELEASE_TAG}" \
+            --require-all-targets \
+            "dist/toolchain-${rustc_ver}-linux-x64.tar.zst" \
+            "dist/toolchain-${rustc_ver}-macos-arm64.tar.zst" \
+            "dist/toolchain-${rustc_ver}-windows-gnullvm.tar.zst" \
+            "dist/toolchain-${rustc_ver}-windows-msvc.tar.zst"
+          python3 scripts/package-aot-layer2.py verify \
+            --manifest "dist/toolchain-${rustc_ver}-manifest.json" \
+            --dir dist
+          cp "dist/toolchain-${rustc_ver}-manifest.sha256" dist/SHA256SUMS.txt
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - name: Attest build provenance for Layer 2 packs
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/toolchain-*-linux-x64.tar.zst
+            dist/toolchain-*-macos-arm64.tar.zst
+            dist/toolchain-*-windows-gnullvm.tar.zst
+            dist/toolchain-*-windows-msvc.tar.zst
+            dist/toolchain-*-manifest.json
+            dist/toolchain-*-manifest.sha256
+            dist/SHA256SUMS.txt
+      - name: Publish Layer 2 GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^[A-Za-z0-9._+-]+$ || "$RELEASE_TAG" == -* ]]; then
+            echo "Invalid release tag" >&2
+            exit 2
+          fi
+          if [[ "$RELEASE_DRAFT" != "true" && "$RELEASE_DRAFT" != "false" ]]; then
+            echo "Invalid draft flag" >&2
+            exit 2
+          fi
+          if [[ "$RELEASE_PRERELEASE" != "true" && "$RELEASE_PRERELEASE" != "false" ]]; then
+            echo "Invalid prerelease flag" >&2
+            exit 2
+          fi
+
+          rustc_ver="$(python3 -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('rust-toolchain.toml').read_text())['toolchain']['channel'])")"
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+          assets=(
+            "dist/toolchain-${rustc_ver}-linux-x64.tar.zst"
+            "dist/toolchain-${rustc_ver}-macos-arm64.tar.zst"
+            "dist/toolchain-${rustc_ver}-windows-gnullvm.tar.zst"
+            "dist/toolchain-${rustc_ver}-windows-msvc.tar.zst"
+            "dist/toolchain-${rustc_ver}-manifest.json"
+            "dist/toolchain-${rustc_ver}-manifest.sha256"
+            dist/SHA256SUMS.txt
+          )
+          for asset in "${assets[@]}"; do
+            test -s "$asset"
+          done
+
+          notes_file="$(mktemp)"
+          trap 'rm -f "$notes_file"' EXIT
+          {
+            printf 'Independently cached fn64 Native AOT Layer 2 compiler toolchain packs for pinned Rust `%s`.\n\n' "$rustc_ver"
+            printf 'These packs are versioned strictly by `rust-toolchain.toml` (`%s`) and are never re-downloaded on fn64 app updates.\n\n' "$rustc_ver"
+            printf -- '- **Windows (self-contained, zero Visual Studio):** `toolchain-%s-windows-gnullvm.tar.zst` (`rustc` + `rust-std` + `lld` + ZPL-2.1 `mingw-w64` UCRT link stubs)\n' "$rustc_ver"
+            printf -- '- **Windows (existing MSVC SDK):** `toolchain-%s-windows-msvc.tar.zst`\n' "$rustc_ver"
+            printf -- '- **macOS (Apple silicon):** `toolchain-%s-macos-arm64.tar.zst`\n' "$rustc_ver"
+            printf -- '- **Linux (x64):** `toolchain-%s-linux-x64.tar.zst`\n\n' "$rustc_ver"
+            printf 'Every archive carries `THIRD-PARTY-NOTICES.txt` and passed `scripts/clean-ip-bundle-audit.py --aot-layer2` (zero MSVC SDK files, zero GPL toolchain binaries, zero symlinks).\n\n'
+            printf '`SHA256SUMS.txt`:\n\n```\n'
+            cat dist/SHA256SUMS.txt
+            printf '```\n'
+          } >"$notes_file"
+
+          title="fn64 Native AOT Layer 2 Toolchain (${rustc_ver})"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            if [[ "$RELEASE_DRAFT" == "true" ]]; then
+              gh release edit "$RELEASE_TAG" --draft=true
+            fi
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+            if gh api "repos/${GH_REPO}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+              gh api --method PATCH "repos/${GH_REPO}/git/refs/tags/${RELEASE_TAG}" \
+                -f sha="$RELEASE_COMMIT" \
+                -F force=true >/dev/null
+            fi
+            gh release edit "$RELEASE_TAG" \
+              --target "$RELEASE_COMMIT" \
+              --title "$title" \
+              --notes-file "$notes_file" \
+              --draft="$RELEASE_DRAFT" \
+              --prerelease="$RELEASE_PRERELEASE"
+          else
+            gh release create "$RELEASE_TAG" "${assets[@]}" \
+              --target "$RELEASE_COMMIT" \
+              --title "$title" \
+              --notes-file "$notes_file" \
+              --draft="$RELEASE_DRAFT" \
+              --prerelease="$RELEASE_PRERELEASE"
+          fi

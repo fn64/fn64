@@ -1,0 +1,572 @@
+#!/usr/bin/env python3
+"""Unit tests for Layer 1 & Layer 2 deterministic AOT packagers, verifiers, and CI workflows."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS_DIR.parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import aot_pack_common as common  # noqa: E402
+
+
+def _load(name: str):
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), SCRIPTS_DIR / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+layer1 = _load("package-aot-layer1")
+layer2 = _load("package-aot-layer2")
+
+TEST_REV = "0123456789abcdef0123456789abcdef01234567"
+REPO_NOTICES_TEXT = (REPO_ROOT / "THIRD-PARTY-NOTICES.txt").read_text(encoding="ascii")
+
+
+def create_staged_layer1(
+    stage_dir: Path,
+    pack_id: str,
+    revision: str = TEST_REV,
+    *,
+    toolchain_root: str | None = None,
+    toolchain_bin: str | None = None,
+    rlib_dir: str = "target/release/build",
+) -> Path:
+    target = common.get_target(pack_id)
+    discover_name = f"fn64-discover{target.exe_suffix}"
+    rlib_out = stage_dir / rlib_dir / "fn64_shell_play" / "abc123" / "out"
+    rlib_out.mkdir(parents=True, exist_ok=True)
+    discover_path = stage_dir / discover_name
+    discover_path.write_bytes(b"synthetic-fn64-discover-binary")
+    if target.os_name != "windows":
+        discover_path.chmod(0o755)
+    (rlib_out / "libfn64_shell_play-abc123.rlib").write_bytes(b"synthetic-rlib-bytes")
+    (stage_dir / "shell.jsonl").write_text(
+        json.dumps(
+            {
+                "reason": "compiler-artifact",
+                "manifest_path": "crates/fn64-shell/play/Cargo.toml",
+                "target": {"name": "fn64_shell_play", "kind": ["rlib"]},
+                "filenames": [f"{rlib_dir}/fn64_shell_play/abc123/out/libfn64_shell_play-abc123.rlib"],
+                "executable": None,
+            }
+        )
+        + "\n"
+        + json.dumps({"reason": "build-finished", "success": True})
+        + "\n",
+        encoding="utf-8",
+    )
+    (stage_dir / "engine.json").write_text(
+        json.dumps(
+            {
+                "schema": "fn64.aot-engine.v2",
+                "revision": revision,
+                "discover_bin": discover_name,
+                "shell_jsonl": "shell.jsonl",
+                "rlib_dir": rlib_dir,
+                "toolchain_root": toolchain_root,
+                "toolchain_bin": toolchain_bin,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (stage_dir / "THIRD-PARTY-NOTICES.txt").write_text(REPO_NOTICES_TEXT, encoding="ascii")
+    (stage_dir / "LICENSE-MIT").write_text((REPO_ROOT / "LICENSE-MIT").read_text(encoding="ascii"), encoding="ascii")
+    (stage_dir / "LICENSE-APACHE").write_text((REPO_ROOT / "LICENSE-APACHE").read_text(encoding="ascii"), encoding="ascii")
+    return stage_dir
+
+
+def create_staged_layer2(stage_dir: Path, pack_id: str) -> Path:
+    target = common.get_target(pack_id)
+    (stage_dir / "bin").mkdir(parents=True, exist_ok=True)
+    rustc = stage_dir / f"bin/rustc{target.exe_suffix}"
+    rustc.write_bytes(b"synthetic-rustc-1.100.0")
+    if target.os_name != "windows":
+        rustc.chmod(0o755)
+    std_lib = stage_dir / "lib" / "rustlib" / target.target_triple / "lib"
+    std_lib.mkdir(parents=True, exist_ok=True)
+    (std_lib / "libstd-123456.rlib").write_bytes(b"synthetic-std-rlib")
+    if target.bundles_linker:
+        lld_dir = stage_dir / "lib" / "rustlib" / target.target_triple / "bin" / "gcc-ld"
+        lld_dir.mkdir(parents=True, exist_ok=True)
+        (lld_dir / "ld.lld.exe").write_bytes(b"synthetic-lld")
+        sc_dir = std_lib / "self-contained"
+        sc_dir.mkdir(parents=True, exist_ok=True)
+        (sc_dir / "crt2.o").write_bytes(b"synthetic-crt2")
+        (sc_dir / "libkernel32.a").write_bytes(b"synthetic-libkernel32")
+        (sc_dir / "libucrt.a").write_bytes(b"synthetic-libucrt")
+    (stage_dir / "THIRD-PARTY-NOTICES.txt").write_text(REPO_NOTICES_TEXT, encoding="ascii")
+    (stage_dir / "LICENSE-MIT").write_text((REPO_ROOT / "LICENSE-MIT").read_text(encoding="ascii"), encoding="ascii")
+    (stage_dir / "LICENSE-APACHE").write_text((REPO_ROOT / "LICENSE-APACHE").read_text(encoding="ascii"), encoding="ascii")
+    return stage_dir
+
+
+class Layer1PackagingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_pack_manifest_verify_extract_and_determinism_all_four_targets(self) -> None:
+        out_dir = self.root / "dist"
+        archives: list[Path] = []
+        for pack_id in sorted(common.PACK_TARGETS):
+            stage = create_staged_layer1(self.root / f"stage-{pack_id}", pack_id)
+            meta = layer1.pack_layer1(stage, pack_id=pack_id, revision=TEST_REV, output_dir=out_dir)
+            archive_path = out_dir / layer1.layer1_archive_name(TEST_REV, pack_id)
+            self.assertTrue(archive_path.is_file())
+            self.assertTrue((out_dir / f"{archive_path.name}.sha256").is_file())
+            self.assertEqual(meta["pack_id"], pack_id)
+            self.assertEqual(meta["extract_subdir"], f"aot-engine/{TEST_REV}")
+            self.assertEqual(meta["engine_manifest_schema"], "fn64.aot-engine.v2")
+            self.assertEqual(meta["rustc_version"], common.read_pinned_rustc_version())
+            archives.append(archive_path)
+
+        # Determinism check: re-packing macos-arm64 from another directory with different mtime is byte-identical.
+        alt_stage = create_staged_layer1(self.root / "alt-stage-macos", "macos-arm64")
+        os.utime(alt_stage / "fn64-discover", (1_700_000_000, 1_700_000_000))
+        alt_out = self.root / "alt-dist"
+        alt_meta = layer1.pack_layer1(alt_stage, pack_id="macos-arm64", revision=TEST_REV, output_dir=alt_out)
+        orig_sha = common.sha256_file(out_dir / f"aot-engine-{TEST_REV}-macos-arm64.tar.zst")
+        self.assertEqual(alt_meta["sha256"], orig_sha)
+
+        # Build full 4-target manifest and verify.
+        manifest_path, sha_path, doc = layer1.build_layer1_manifest(
+            TEST_REV,
+            archives,
+            output_dir=out_dir,
+            base_url="https://github.com/fn64/fn64/releases/download/preview",
+            require_all_targets=True,
+        )
+        self.assertTrue(manifest_path.is_file())
+        self.assertTrue(sha_path.is_file())
+        self.assertEqual(doc["schema"], "fn64.aot-engine-packs.v1")
+        self.assertEqual(sorted(doc["artifacts"].keys()), sorted(common.PACK_TARGETS.keys()))
+        for pack_id, entry in doc["artifacts"].items():
+            self.assertEqual(
+                entry["url"],
+                f"https://github.com/fn64/fn64/releases/download/preview/aot-engine-{TEST_REV}-{pack_id}.tar.zst",
+            )
+
+        verified_doc = layer1.verify_layer1_manifest(manifest_path, out_dir, expected_revision=TEST_REV)
+        self.assertEqual(verified_doc["revision"], TEST_REV)
+
+        # Safe extraction places files cleanly at <dest>/aot-engine/<rev>/engine.json.
+        extracted = common.extract_verified_tar_zst(
+            out_dir / f"aot-engine-{TEST_REV}-macos-arm64.tar.zst",
+            self.root / "extracted",
+            expected_prefix=f"aot-engine/{TEST_REV}",
+            expected_sha256=orig_sha,
+        )
+        self.assertTrue((extracted / "engine.json").is_file())
+        self.assertTrue((extracted / "THIRD-PARTY-NOTICES.txt").is_file())
+        self.assertTrue((extracted / "fn64-discover").is_file())
+
+    def test_layer1_rejects_bad_engine_json_and_non_relocatable_shell_jsonl(self) -> None:
+        out_dir = self.root / "bad-dist"
+
+        # 1. Non-null toolchain_bin must fail (Layer 1 must be decoupled).
+        s_tc = create_staged_layer1(self.root / "bad-tc", "macos-arm64", toolchain_bin="/opt/rust/bin")
+        with self.assertRaisesRegex(ValueError, "toolchain_bin"):
+            layer1.pack_layer1(s_tc, pack_id="macos-arm64", revision=TEST_REV, output_dir=out_dir)
+
+        # 2. Wrong revision in engine.json.
+        s_rev = create_staged_layer1(self.root / "bad-rev", "macos-arm64", revision="deadbeef00000000")
+        with self.assertRaisesRegex(ValueError, "revision mismatch"):
+            layer1.pack_layer1(s_rev, pack_id="macos-arm64", revision=TEST_REV, output_dir=out_dir)
+
+        # 3. Path traversal in engine.json.
+        s_trav = create_staged_layer1(self.root / "bad-trav", "macos-arm64")
+        eng = json.loads((s_trav / "engine.json").read_text(encoding="utf-8"))
+        eng["discover_bin"] = "../outside"
+        (s_trav / "engine.json").write_text(json.dumps(eng), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "traversal"):
+            layer1.pack_layer1(s_trav, pack_id="macos-arm64", revision=TEST_REV, output_dir=out_dir)
+
+        # 4. Mid-path colon in engine.json.
+        s_colon = create_staged_layer1(self.root / "bad-colon", "macos-arm64")
+        eng = json.loads((s_colon / "engine.json").read_text(encoding="utf-8"))
+        eng["rlib_dir"] = "sub/C:/x"
+        (s_colon / "engine.json").write_text(json.dumps(eng), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "colon"):
+            layer1.pack_layer1(s_colon, pack_id="macos-arm64", revision=TEST_REV, output_dir=out_dir)
+
+        # 5. Absolute path leaked in shell.jsonl.
+        s_abs = create_staged_layer1(self.root / "bad-abs-jsonl", "linux-x64")
+        (s_abs / "shell.jsonl").write_text(
+            json.dumps(
+                {
+                    "reason": "compiler-artifact",
+                    "manifest_path": "/home/runner/work/fn64/Cargo.toml",
+                    "filenames": ["target/release/build/fn64_shell_play/abc123/out/libfn64_shell_play-abc123.rlib"],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "non-relocatable"):
+            layer1.pack_layer1(s_abs, pack_id="linux-x64", revision=TEST_REV, output_dir=out_dir)
+
+        # 6. Missing THIRD-PARTY-NOTICES.txt.
+        s_not = create_staged_layer1(self.root / "bad-notices", "windows-gnullvm")
+        (s_not / "THIRD-PARTY-NOTICES.txt").unlink()
+        with self.assertRaisesRegex(ValueError, "THIRD-PARTY-NOTICES"):
+            layer1.pack_layer1(s_not, pack_id="windows-gnullvm", revision=TEST_REV, output_dir=out_dir)
+
+    def test_windows_gnullvm_build_env_uses_clang_lld_and_never_target_cpu_native(self) -> None:
+        env = layer1._scrubbed_build_env(
+            {"RUSTFLAGS": "-Ctarget-cpu=native", "FN64_RECOMP": "leak"},
+            repo_root=REPO_ROOT,
+            target_dir=self.root / "target",
+            revision=TEST_REV,
+            target=common.get_target("windows-gnullvm"),
+            embed_bitcode_no=True,
+        )
+        self.assertEqual(env["CC_x86_64_pc_windows_gnullvm"], "clang")
+        self.assertEqual(env["AR_x86_64_pc_windows_gnullvm"], "llvm-ar")
+        self.assertEqual(env["CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER"], "clang")
+        self.assertNotIn("FN64_RECOMP", env)
+        flags = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
+        self.assertIn("-Cembed-bitcode=no", flags)
+        self.assertIn("-Clink-arg=-fuse-ld=lld", flags)
+        self.assertNotIn("-Ctarget-cpu=native", flags)
+
+
+class Layer2PackagingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.rustc_ver = common.read_pinned_rustc_version()
+
+    def test_stage_sysroot_filters_bloat_and_stages_clean_gnullvm(self) -> None:
+        fake_sysroot = self.root / "fake-sysroot"
+        triple = "x86_64-pc-windows-gnullvm"
+        (fake_sysroot / "bin").mkdir(parents=True)
+        (fake_sysroot / "bin/rustc.exe").write_bytes(b"rustc")
+        (fake_sysroot / "bin/rustc_driver-abc.dll").write_bytes(b"driver")
+        (fake_sysroot / "bin/cargo.exe").write_bytes(b"should-be-excluded")
+        (fake_sysroot / "bin/rustdoc.exe").write_bytes(b"should-be-excluded")
+        (fake_sysroot / "share/doc/rust").mkdir(parents=True)
+        (fake_sysroot / "share/doc/rust/index.html").write_text("<html/>", encoding="utf-8")
+        (fake_sysroot / f"lib/rustlib/{triple}/bin/gcc-ld").mkdir(parents=True)
+        (fake_sysroot / f"lib/rustlib/{triple}/bin/gcc-ld/ld.lld.exe").write_bytes(b"lld")
+        (fake_sysroot / f"lib/rustlib/{triple}/lib/self-contained").mkdir(parents=True)
+        (fake_sysroot / f"lib/rustlib/{triple}/lib/libstd-1.rlib").write_bytes(b"std")
+        (fake_sysroot / f"lib/rustlib/{triple}/lib/self-contained/crt2.o").write_bytes(b"crt2")
+        (fake_sysroot / f"lib/rustlib/{triple}/lib/self-contained/libkernel32.a").write_bytes(b"k32")
+
+        staged = layer2.stage_sysroot_layer2(
+            fake_sysroot,
+            self.root / "staged-gnullvm",
+            pack_id="windows-gnullvm",
+            verify_rustc_binary=False,
+        )
+        self.assertTrue((staged / "bin/rustc.exe").is_file())
+        self.assertTrue((staged / "THIRD-PARTY-NOTICES.txt").is_file())
+        self.assertFalse((staged / "bin/cargo.exe").exists())
+        self.assertFalse((staged / "bin/rustdoc.exe").exists())
+        self.assertFalse((staged / "share").exists())
+
+    def test_pack_manifest_verify_and_determinism_all_four_targets(self) -> None:
+        out_dir = self.root / "dist-l2"
+        archives: list[Path] = []
+        for pack_id in sorted(common.PACK_TARGETS):
+            target = common.get_target(pack_id)
+            stage = create_staged_layer2(self.root / f"l2-{pack_id}", pack_id)
+            meta = layer2.pack_layer2(stage, pack_id=pack_id, output_dir=out_dir)
+            archive_path = out_dir / layer2.layer2_archive_name(self.rustc_ver, pack_id)
+            self.assertTrue(archive_path.is_file())
+            self.assertEqual(
+                meta["extract_subdir"],
+                f"toolchains/rustc-{self.rustc_ver}-{target.target_triple}",
+            )
+            self.assertEqual(meta["bundles_linker"], pack_id == "windows-gnullvm")
+            archives.append(archive_path)
+
+        manifest_path, sha_path, doc = layer2.build_layer2_manifest(
+            archives,
+            output_dir=out_dir,
+            base_url=f"https://github.com/fn64/fn64/releases/download/toolchain-{self.rustc_ver}",
+            require_all_targets=True,
+        )
+        self.assertTrue(manifest_path.is_file())
+        self.assertTrue(sha_path.is_file())
+        self.assertEqual(doc["schema"], "fn64.aot-toolchain-packs.v1")
+        self.assertEqual(doc["rustc_version"], self.rustc_ver)
+        self.assertEqual(sorted(doc["artifacts"].keys()), sorted(common.PACK_TARGETS.keys()))
+
+        verified = layer2.verify_layer2_manifest(manifest_path, out_dir)
+        self.assertEqual(verified["rustc_version"], self.rustc_ver)
+
+        # Tampered archive byte fails SHA-256 verification immediately.
+        win_archive = out_dir / f"toolchain-{self.rustc_ver}-windows-gnullvm.tar.zst"
+        raw = bytearray(win_archive.read_bytes())
+        raw[-1] ^= 0xFF
+        win_archive.write_bytes(raw)
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            layer2.verify_layer2_manifest(manifest_path, out_dir)
+
+    def test_layer2_rejects_version_mismatch_missing_gnullvm_stubs_and_msvc_gpl_files(self) -> None:
+        out_dir = self.root / "bad-l2"
+
+        # 1. Wrong rustc version vs rust-toolchain.toml pin.
+        stage_ok = create_staged_layer2(self.root / "ok-ver", "macos-arm64")
+        with self.assertRaisesRegex(ValueError, "does not match rust-toolchain.toml"):
+            layer2.pack_layer2(stage_ok, pack_id="macos-arm64", output_dir=out_dir, rustc_version="1.99.0")
+
+        # 2. windows-gnullvm missing lld or mingw-w64 stubs.
+        no_lld = create_staged_layer2(self.root / "no-lld", "windows-gnullvm")
+        (no_lld / "lib/rustlib/x86_64-pc-windows-gnullvm/bin/gcc-ld/ld.lld.exe").unlink()
+        with self.assertRaisesRegex(ValueError, "bundled lld"):
+            layer2.pack_layer2(no_lld, pack_id="windows-gnullvm", output_dir=out_dir)
+
+        no_stubs = create_staged_layer2(self.root / "no-stubs", "windows-gnullvm")
+        (no_stubs / "lib/rustlib/x86_64-pc-windows-gnullvm/lib/self-contained/crt2.o").unlink()
+        with self.assertRaisesRegex(ValueError, "mingw-w64"):
+            layer2.pack_layer2(no_stubs, pack_id="windows-gnullvm", output_dir=out_dir)
+
+        # 3. Proprietary MSVC SDK and GPL files fail clean-IP gate.
+        for bad_rel in ("lib/ucrt.lib", "bin/link.exe", "bin/gcc.exe", "lib/libgcc.a"):
+            dirty = create_staged_layer2(self.root / f"dirty-{bad_rel.replace('/', '_')}", "windows-gnullvm")
+            (dirty / bad_rel).parent.mkdir(parents=True, exist_ok=True)
+            (dirty / bad_rel).write_bytes(b"forbidden")
+            with self.assertRaisesRegex(ValueError, "clean-IP audit failed"):
+                layer2.pack_layer2(dirty, pack_id="windows-gnullvm", output_dir=out_dir)
+
+
+class ArchiveSecurityVerifierTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.rustc_ver = common.read_pinned_rustc_version()
+        self.prefix = f"toolchains/rustc-{self.rustc_ver}-aarch64-apple-darwin"
+
+    def _dir(self, name: str, *, mtime: int = 0, uid: int = 0) -> tuple[tarfile.TarInfo, None]:
+        info = tarfile.TarInfo(name=name)
+        info.type = tarfile.DIRTYPE
+        info.mode = 0o755
+        info.mtime = mtime
+        info.uid = uid
+        return (info, None)
+
+    def _file(self, name: str, payload: bytes, *, mtime: int = 0) -> tuple[tarfile.TarInfo, bytes]:
+        info = tarfile.TarInfo(name=name)
+        info.type = tarfile.REGTYPE
+        info.mode = 0o644
+        info.mtime = mtime
+        return (info, payload)
+
+    def test_verify_rejects_symlinks_hardlinks_traversal_absolute_and_bad_layout(self) -> None:
+        cases: list[tuple[str, list[tuple[tarfile.TarInfo, bytes | None]], str]] = []
+
+        sym = tarfile.TarInfo(name=f"{self.prefix}/bin/evil")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = "/etc/passwd"
+        cases.append(("symlink", [self._dir("toolchains"), self._dir(self.prefix), (sym, None)], "symlink"))
+
+        lnk = tarfile.TarInfo(name=f"{self.prefix}/bin/hard")
+        lnk.type = tarfile.LNKTYPE
+        lnk.linkname = f"{self.prefix}/bin/rustc"
+        cases.append(("hardlink", [self._dir("toolchains"), self._dir(self.prefix), (lnk, None)], "hardlink"))
+
+        cases.append(
+            (
+                "traversal",
+                [self._dir("toolchains"), self._dir(self.prefix), self._file(f"{self.prefix}/../../escape", b"x")],
+                "disallowed path segment",
+            )
+        )
+        cases.append(
+            (
+                "absolute",
+                [self._file("/etc/passwd", b"x")],
+                "must not be absolute",
+            )
+        )
+        cases.append(
+            (
+                "drive",
+                [self._file("C:/Windows/evil.dll", b"x")],
+                "drive prefix",
+            )
+        )
+        cases.append(
+            (
+                "colon",
+                [self._dir("toolchains"), self._dir(self.prefix), self._file(f"{self.prefix}/sub/C:/x", b"x")],
+                "colon segment",
+            )
+        )
+        cases.append(
+            (
+                "wrong-top-level",
+                [self._dir("toolchains"), self._dir(self.prefix), self._file("other/evil.txt", b"x")],
+                "escapes expected top-level layout",
+            )
+        )
+        cases.append(
+            (
+                "nonzero-mtime",
+                [self._dir("toolchains"), self._dir(self.prefix, mtime=12345)],
+                "non-deterministic metadata",
+            )
+        )
+        cases.append(
+            (
+                "unsorted",
+                [
+                    self._dir("toolchains"),
+                    self._dir(self.prefix),
+                    self._file(f"{self.prefix}/z.txt", b"z"),
+                    self._file(f"{self.prefix}/a.txt", b"a"),
+                ],
+                "strictly sorted",
+            )
+        )
+
+        for label, members, expected_err in cases:
+            with self.subTest(case=label):
+                archive = self.root / f"toolchain-{self.rustc_ver}-macos-arm64-{label}.tar.zst"
+                common.write_raw_tar_zst_for_test(members, archive)
+                with self.assertRaisesRegex(ValueError, expected_err):
+                    layer2.verify_layer2_archive(archive, pack_id="macos-arm64", rustc_version=self.rustc_ver)
+
+    def test_verify_rejects_corrupt_zstd_payload(self) -> None:
+        bad = self.root / f"toolchain-{self.rustc_ver}-macos-arm64.tar.zst"
+        bad.write_bytes(b"not-a-valid-zstd-frame")
+        with self.assertRaisesRegex(ValueError, "zstd|ReadError|EOF|empty|corrupt|decompression"):
+            layer2.verify_layer2_archive(bad, pack_id="macos-arm64", rustc_version=self.rustc_ver)
+
+
+class WorkflowAndSetupPlanParityTests(unittest.TestCase):
+    def test_target_table_matches_setup_plan_rs(self) -> None:
+        setup_plan_rs = (
+            REPO_ROOT / "crates/fn64-shell/src/aot_manager/setup_plan.rs"
+        ).read_text(encoding="utf-8")
+        pinned = common.read_pinned_rustc_version()
+        self.assertIn(f'PINNED_RUSTC_VERSION: &str = "{pinned}";', setup_plan_rs)
+        for target in common.PACK_TARGETS.values():
+            self.assertIn(f'"{target.abi_lane}"', setup_plan_rs)
+            self.assertIn(f'"{target.target_triple}"', setup_plan_rs)
+
+    def test_release_toolchain_packs_workflow_contract(self) -> None:
+        wf_path = REPO_ROOT / ".github/workflows/release-toolchain-packs.yml"
+        self.assertTrue(wf_path.is_file())
+        wf = wf_path.read_text(encoding="ascii")
+        pinned = common.read_pinned_rustc_version()
+
+        self.assertIn("permissions:\n  contents: read\n", wf)
+        self.assertIn("  workflow_dispatch:\n    inputs:\n", wf)
+        self.assertRegex(wf, rf"(?m)^      tag:\n(?:        .*\n)*?        default: toolchain-{re.escape(pinned)}$")
+        self.assertRegex(wf, r"(?m)^      draft:\n(?:        .*\n)*?        default: true$")
+        self.assertRegex(wf, r"(?m)^      prerelease:\n(?:        .*\n)*?        default: true$")
+        self.assertEqual(wf.count(f"uses: dtolnay/rust-toolchain@{pinned}"), 4)
+        self.assertEqual(wf.count("--aot-layer2"), 5)
+        self.assertGreaterEqual(wf.count("scripts/clean-ip-bundle-audit.py"), 5)
+        self.assertIn("uses: actions/attest-build-provenance@v2", wf)
+        self.assertIn("package-aot-layer2.py manifest", wf)
+        self.assertIn("package-aot-layer2.py verify", wf)
+
+        # Ensure zero ${{ inputs.* }} shell injection inside run: blocks.
+        in_run = False
+        run_indent = 0
+        for line in wf.splitlines():
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+            if in_run:
+                if stripped and indent <= run_indent:
+                    in_run = False
+                else:
+                    self.assertNotIn("${{ inputs.", line, "inputs interpolated inside run block")
+                    continue
+            if re.match(r"^(?:-\s+)?run:\s*[|>]", stripped):
+                in_run = True
+                run_indent = indent
+            elif re.match(r"^(?:-\s+)?run:\s+", stripped):
+                self.assertNotIn("${{ inputs.", line, "inputs interpolated in inline run")
+
+    def test_cli_verify_subcommands_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            l1_stage = create_staged_layer1(root / "l1", "macos-arm64")
+            l1_out = root / "l1-out"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "package-aot-layer1.py"),
+                    "pack",
+                    "--pack-id",
+                    "macos-arm64",
+                    "--revision",
+                    TEST_REV,
+                    "--stage-dir",
+                    str(l1_stage),
+                    "--output-dir",
+                    str(l1_out),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "package-aot-layer1.py"),
+                    "verify",
+                    "--archive",
+                    str(l1_out / f"aot-engine-{TEST_REV}-macos-arm64.tar.zst"),
+                ],
+                check=True,
+                capture_output=True,
+            )
+
+            l2_stage = create_staged_layer2(root / "l2", "windows-gnullvm")
+            l2_out = root / "l2-out"
+            pinned = common.read_pinned_rustc_version()
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "package-aot-layer2.py"),
+                    "pack",
+                    "--pack-id",
+                    "windows-gnullvm",
+                    "--stage-dir",
+                    str(l2_stage),
+                    "--output-dir",
+                    str(l2_out),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "package-aot-layer2.py"),
+                    "verify",
+                    "--archive",
+                    str(l2_out / f"toolchain-{pinned}-windows-gnullvm.tar.zst"),
+                ],
+                check=True,
+                capture_output=True,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
