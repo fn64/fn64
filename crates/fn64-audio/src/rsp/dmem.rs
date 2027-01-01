@@ -140,7 +140,7 @@ impl Dmem {
     pub(crate) fn read_row(&self, offset: u32) -> [i16; 8] {
         let start = (offset & DMEM_MASK & !0xF) as usize;
         let row: [u8; 16] = self.bytes[start..start + 16].try_into().expect("16-byte row");
-        std::array::from_fn(|i| i16::from_le_bytes([row[(2 * i) ^ 2], row[(2 * i) ^ 3]]))
+        std::array::from_fn(|i| i16::from_le_bytes(row.as_chunks::<2>().0[i ^ 1]))
     }
 
     /// Inverse of [`Self::read_aligned_halves`]. Returns `false`, storing
@@ -172,8 +172,8 @@ impl Dmem {
             return false;
         }
         let start = (offset & DMEM_MASK & !0xF) as usize;
-        let row: [u8; 16] = std::array::from_fn(|i| lanes[(i ^ 2) / 2].to_le_bytes()[i & 1]);
-        self.bytes[start..start + 16].copy_from_slice(&row);
+        let row: [[u8; 2]; 8] = std::array::from_fn(|i| lanes[i ^ 1].to_le_bytes());
+        self.bytes[start..start + 16].copy_from_slice(row.as_flattened());
         true
     }
 

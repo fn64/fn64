@@ -19,8 +19,13 @@
 //! - [`tables`] — the generated VRCP/VRSQ 512-entry seed ROMs (with
 //!   spot-check tests against known hardware entries).
 //! - [`ops`] — the op enum + operand-shape descriptors + exhaustive dispatch.
+//! - [`interpreter`] — the instruction-by-instruction reference and cached
+//!   runner. Each IMEM image selects safe Rust handlers for straight-line
+//!   operations and memoizes exact relative pipeline transitions. Dispatch
+//!   stops at the existing budget, branch, CP0 and host-service boundaries.
 //!
-//! Everything is portable scalar Rust (`i16`/`i32`/`i64` lanes), no SIMD.
+//! VU lanes use portable integer Rust. Fixed opcodes and element-selection
+//! patterns let the compiler vectorize their arithmetic without target intrinsics.
 
 pub mod context;
 pub mod dmem;

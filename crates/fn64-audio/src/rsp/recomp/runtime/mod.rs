@@ -472,6 +472,20 @@ pub struct RspArchitecturalState {
     rdram_before_image_bytes: usize,
 }
 
+/// Used only for equality within a watched slice, never as a continuation.
+#[derive(PartialEq, Eq)]
+pub(crate) struct PollSnapshot {
+    registers: RspArchitecturalState,
+    submissions: usize,
+    last_release: Option<u64>,
+}
+
+impl PollSnapshot {
+    pub(crate) fn waiting_for_unfreeze(&self) -> bool {
+        self.registers.dp_status & fn64_runtime::DPC_STATUS_FREEZE != 0 && self.submissions == 0
+    }
+}
+
 impl RspArchitecturalState {
     pub const fn gprs(&self) -> &[u32; 32] {
         &self.gprs
@@ -1083,6 +1097,21 @@ impl<'a> RspMachine<'a> {
     /// Capture every future-visible non-memory register and pending DPC
     /// submission, excluding diagnostic interpreter accounting.
     pub fn snapshot_architectural_state(&self) -> RspArchitecturalState {
+        self.snapshot_registers::<true>()
+    }
+
+    pub(crate) fn poll_snapshot(&self) -> PollSnapshot {
+        // run_tail stops comparing before MTC0 c3.. (write DMA or DPC
+        // commands). Existing command payloads and before-images cannot
+        // change. The first issue can still retime the last release.
+        PollSnapshot {
+            registers: self.snapshot_registers::<false>(),
+            submissions: self.dp_submissions.len(),
+            last_release: self.dp_submissions.last().map(RspDpSubmission::release_cycle),
+        }
+    }
+
+    fn snapshot_registers<const HISTORY: bool>(&self) -> RspArchitecturalState {
         RspArchitecturalState {
             gprs: self.ctx.r,
             dma_dram_address: self.ctx.dma_dram_address,
@@ -1106,11 +1135,19 @@ impl<'a> RspMachine<'a> {
             dp_busy: self.dp_busy,
             dp_pipe_busy: self.dp_pipe_busy,
             dp_tmem_busy: self.dp_tmem_busy,
-            dp_submissions: self.dp_submissions.clone(),
+            dp_submissions: if HISTORY {
+                self.dp_submissions.clone()
+            } else {
+                Vec::new()
+            },
             rdram_storage_identity: (!self.rdram_before_images.is_empty())
                 .then_some(self.rdram_storage_identity),
             rdram_read_epoch: self.rdram_read_epoch,
-            rdram_before_images: self.rdram_before_images.clone(),
+            rdram_before_images: if HISTORY {
+                self.rdram_before_images.clone()
+            } else {
+                Vec::new()
+            },
             rdram_before_image_bytes: self.rdram_before_image_bytes,
         }
     }
@@ -2109,9 +2146,15 @@ impl<'a> RspMachine<'a> {
             return Some(RspExitReason::SwapOverlay);
         }
         for _ in 0..lines {
-            for i in 0..line_len {
-                self.dmem.as_bytes_mut()[(mem + i) & (DMEM_SIZE - 1)] =
-                    self.rdram.get(dram + i).copied().unwrap_or(0);
+            let populated = populated_line_len(dram, line_len, self.rdram.len());
+            let first = populated.min(DMEM_SIZE - mem);
+            if populated != 0 {
+                let (head, tail) = self.dmem.as_bytes_mut().split_at_mut(mem);
+                tail[..first].copy_from_slice(&self.rdram[dram..dram + first]);
+                head[..populated - first].copy_from_slice(&self.rdram[dram + first..dram + populated]);
+            }
+            for i in populated..line_len {
+                self.dmem.as_bytes_mut()[(mem + i) & (DMEM_SIZE - 1)] = 0;
             }
             dram = dram.wrapping_add(line_len + skip);
             mem = (mem + line_len) & (DMEM_SIZE - 1);
@@ -2335,9 +2378,10 @@ impl<'a> RspMachine<'a> {
                 self.rdram_before_image_bytes = next_bytes;
             }
             let source = imem_backing.unwrap_or(self.dmem.as_bytes());
-            for i in 0..populated {
-                self.rdram[dram + i] = source[(mem + i) & (DMEM_SIZE - 1)];
-            }
+            let first = populated.min(DMEM_SIZE - mem);
+            let (tail, head) = self.rdram[dram..dram + populated].split_at_mut(first);
+            tail.copy_from_slice(&source[mem..mem + first]);
+            head.copy_from_slice(&source[..populated - first]);
             self.rdram_read_epoch = after_epoch;
             self.record_rdram_write(dram, populated);
             dram = dram.wrapping_add(line_len + skip);

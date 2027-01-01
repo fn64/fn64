@@ -481,6 +481,19 @@ pub(crate) fn dispatch_fast(
     e: u8,
     de: u8,
 ) {
+    dispatch_specialized(state, op, vd, vs, vt, e, de);
+}
+
+#[inline(always)]
+pub(crate) fn dispatch_specialized(
+    state: &mut VuState,
+    op: VuOp,
+    vd: u8,
+    vs: u8,
+    vt: u8,
+    e: u8,
+    de: u8,
+) {
     use super::vu::lanes;
     use super::vu_ops::{addsub, mac, mul_hi, select, select_vt_fast};
     let vd = usize::from(vd & 31);

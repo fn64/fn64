@@ -7,8 +7,13 @@
 //! SGI *Nintendo 64 RSP Programmer's Guide* and MIT Rabbitizer tables; no GPL
 //! runtime implementation was consulted.
 
+#[cfg(test)]
+mod bench;
 mod counted_wait;
+#[cfg(test)]
+mod differential;
 mod poll;
+mod threaded;
 pub use counted_wait::RspCountedWait;
 pub use poll::{RspPoll, RspSliceWait};
 
@@ -23,7 +28,7 @@ use super::recomp::runtime::{RspDpEndStep, RspMachine};
 use super::recomp::{trap_delay_slot_control, trap_imem_overrun, trap_unknown, trap_unknown_vu};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    OnceLock,
+    Arc, Mutex, OnceLock,
 };
 
 static EXEC_TRACE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -505,7 +510,8 @@ pub struct CachedImemProgram {
     decoded: Box<[Instr; IMEM_WORDS]>,
     /// Interleaved `(Instr, OpTiming)` table for the trace fallback path.
     ops: Box<[(Instr, OpTiming); IMEM_WORDS]>,
-    fast_instrs: Box<[FastInstr; IMEM_WORDS]>,
+    threaded: Box<[threaded::Op; IMEM_WORDS]>,
+    transitions: Arc<Mutex<PipeBlockMemo>>,
     fast_timings: Box<[FastOpTiming; IMEM_WORDS]>,
     status_checkpoints: Box<[StatusCheckpoint; IMEM_WORDS]>,
     has_exit_checkpoints: bool,
@@ -596,7 +602,8 @@ impl CachedImemProgram {
             words,
             decoded,
             ops,
-            fast_instrs,
+            transitions: Arc::new(Mutex::new(PipeBlockMemo::new())),
+            threaded: Box::new(std::array::from_fn(|i| threaded::Op::compile(fast_instrs[i]))),
             fast_timings,
             status_checkpoints: Box::new(checkpoints),
             has_exit_checkpoints,
@@ -1184,18 +1191,6 @@ fn advance_straight_pipeline_miss(
     memo.record(key, entry, delta, end);
 }
 
-/// Execute a contiguous slice of straight-line instructions whose pipeline
-/// accounting has already been applied (either via `PipeBlockMemo`,
-/// `issue_fast_slice`, or `try_apply_suffix`). Kept as a single outlined helper
-/// so `run_cached_imem_fast_inner` stays compact in L1I and never hoists cold
-/// TLS lookups into the hot path.
-#[inline(never)]
-fn run_straight_no_pipeline(machine: &mut RspMachine<'_>, instrs: &[FastInstr]) {
-    for &instr in instrs {
-        exec_fast_straight_op(machine, instr);
-    }
-}
-
 /// Fast path for [`run_cached_imem`] and [`CachedImemProgram::run_checkpointed_slice`]
 /// over a full 4 KiB IMEM bank when execution tracing is inactive: fuses
 /// straight-line runs and basic blocks with O(1) exact memoized pipeline
@@ -1210,7 +1205,7 @@ fn run_cached_imem_fast_inner<const CHECKPOINTS: bool>(
 ) -> (InterpreterResult, CheckpointStop) {
     assert!(step_budget > 0, "RSP interpreter budget must be nonzero");
 
-    let fast_instrs = program.fast_instrs.as_ref();
+    let threaded = program.threaded.as_ref();
     let fast_timings = program.fast_timings.as_ref();
     let ops = program.ops.as_ref();
     let straight_lens = if CHECKPOINTS {
@@ -1277,21 +1272,20 @@ fn run_cached_imem_fast_inner<const CHECKPOINTS: bool>(
 
     let rcp_trace = fn64_runtime::rcp_trace::active();
     let single_step_budget = step_budget == 1;
-    let mut pipe_memo = PipeBlockMemo::new();
+    // A coherence hook can re-enter with the same image. Never wait for an
+    // active caller or reuse any state other than exact timing transitions.
+    let mut shared = program.transitions.try_lock();
+    let mut private;
+    let pipe_memo = match &mut shared {
+        Ok(memo) => &mut **memo,
+        Err(_) => {
+            private = PipeBlockMemo::new();
+            &mut private
+        }
+    };
+    let mut chain = super::pipeline::IssueChain::default();
 
     loop {
-        if steps == step_budget {
-            machine.ctx.steps = machine.ctx.steps.saturating_add(steps);
-            return (
-                InterpreterResult {
-                    reason: RspExitReason::StepLimit,
-                    pc,
-                    steps,
-                    rsp_cycles: machine.pipeline.cycles() - cycle_base,
-                },
-                CheckpointStop::None,
-            );
-        }
         let idx = ((pc as usize) >> 2) & (IMEM_WORDS - 1);
         let remaining = step_budget - steps;
 
@@ -1307,12 +1301,12 @@ fn run_cached_imem_fast_inner<const CHECKPOINTS: bool>(
         {
             let run_len = fused - 1;
             if run_len > 0 {
-                run_straight_no_pipeline(machine, &fast_instrs[idx..idx + run_len]);
+                threaded::execute(machine, &threaded[idx..idx + run_len]);
             }
             let branch_idx = idx + run_len;
             let branch_pc = canonical_rsp_pc(pc.wrapping_add((run_len as u32) * 4));
             let fallthrough = canonical_rsp_pc(branch_pc.wrapping_add(8));
-            let resume = match fast_instrs[branch_idx] {
+            let resume = match threaded[branch_idx].instr {
                 FastInstr::Beq { rs, rt, target } => {
                     if machine.reg(rs & 31) == machine.reg(rt & 31) {
                         u32::from(target)
@@ -1363,16 +1357,16 @@ fn run_cached_imem_fast_inner<const CHECKPOINTS: bool>(
                 _ => unreachable!("fused block must end in a control transfer"),
             };
             let delay_idx = (branch_idx + 1) & (IMEM_WORDS - 1);
-            let delay_instr = fast_instrs[delay_idx];
+            let delay_instr = threaded[delay_idx].instr;
             if !matches!(delay_instr, FastInstr::Nop) {
-                exec_fast_straight_op(machine, delay_instr);
+                threaded::execute_one(machine, &threaded[delay_idx]);
             }
             let taken = resume != fallthrough;
             let key = ((idx as u32) << 1) | u32::from(taken);
-            if !pipe_memo.lookup_and_apply(key, &mut machine.pipeline) {
+            if !chain.advance(pipe_memo, key, &mut machine.pipeline) {
                 advance_fused_pipeline_miss(
                     &mut machine.pipeline,
-                    &mut pipe_memo,
+                    pipe_memo,
                     fast_timings,
                     idx,
                     run_len,
@@ -1386,6 +1380,19 @@ fn run_cached_imem_fast_inner<const CHECKPOINTS: bool>(
             continue;
         }
 
+        chain.finish(pipe_memo, &mut machine.pipeline);
+        if steps == step_budget {
+            machine.ctx.steps = machine.ctx.steps.saturating_add(steps);
+            return (
+                InterpreterResult {
+                    reason: RspExitReason::StepLimit,
+                    pc,
+                    steps,
+                    rsp_cycles: machine.pipeline.cycles() - cycle_base,
+                },
+                CheckpointStop::None,
+            );
+        }
         // Non-fused straight-line run (e.g. budget tail, or ending in MTC0 /
         // BREAK / SP_STATUS checkpoint): memoize full runs in O(1), or issue
         // the exact remaining slice on a budget cut.
@@ -1393,11 +1400,12 @@ fn run_cached_imem_fast_inner<const CHECKPOINTS: bool>(
         if straight_full >= 2 && !maybe_pending_event && !rcp_trace {
             let run_len = (straight_full as u64).min(remaining) as usize;
             if run_len == straight_full {
-                let key = 0x10000 | (idx as u32);
+                // A checkpoint can shorten this run at the same PC.
+                let key = 0x10000 | ((straight_full as u32) << 17) | (idx as u32);
                 if !pipe_memo.lookup_and_apply(key, &mut machine.pipeline) {
                     advance_straight_pipeline_miss(
                         &mut machine.pipeline,
-                        &mut pipe_memo,
+                        pipe_memo,
                         fast_timings,
                         idx,
                         run_len,
@@ -1410,13 +1418,13 @@ fn run_cached_imem_fast_inner<const CHECKPOINTS: bool>(
                     .pipeline
                     .issue_fast_slice(&fast_timings[idx..idx + run_len], pc);
             }
-            run_straight_no_pipeline(machine, &fast_instrs[idx..idx + run_len]);
+            threaded::execute(machine, &threaded[idx..idx + run_len]);
             steps += run_len as u64;
             pc = canonical_rsp_pc(pc.wrapping_add((run_len as u32) * 4));
             continue;
         }
 
-        let instr = fast_instrs[idx];
+        let instr = threaded[idx].instr;
         if CHECKPOINTS {
             match instr {
                 FastInstr::Mfc0CheckpointExit { .. } if ran + steps != 0 => {
@@ -1593,7 +1601,7 @@ fn run_cached_imem_fast_inner<const CHECKPOINTS: bool>(
                 pc = resume;
                 run_fast_delay(
                     machine,
-                    fast_instrs[delay_idx],
+                    threaded[delay_idx].instr,
                     &fast_timings[delay_idx],
                     delay_pc,
                     resume,
@@ -2478,7 +2486,7 @@ mod tests {
         assert_eq!(submissions[0].dp_end_step(), Some(RspDpEndStep::new(11)));
     }
 
-    fn encode_imem_bytes(words: &[u32]) -> [u8; IMEM_BYTES] {
+    pub(super) fn encode_imem_bytes(words: &[u32]) -> [u8; IMEM_BYTES] {
         let mut imem = [0u8; IMEM_BYTES];
         for (idx, &word) in words.iter().take(IMEM_WORDS).enumerate() {
             imem[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_be_bytes());

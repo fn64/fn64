@@ -85,8 +85,8 @@ impl CachedImemProgram {
         budget: u64,
     ) -> (InterpreterResult, Option<RspPoll>) {
         let start = result.pc;
-        let registers = machine.snapshot_architectural_state();
-        let dmem = machine.dmem_logical();
+        let registers = machine.poll_snapshot();
+        let dmem = *machine.dmem.as_bytes();
         let mut input = None;
         for _ in 0..TAIL {
             let index = (result.pc as usize & 0xfff) / 4;
@@ -106,10 +106,7 @@ impl CachedImemProgram {
             ];
             for op in slots.into_iter().flatten() {
                 match op {
-                    Instr::Mfc0 { cop0: 10 | 11, .. }
-                        if registers.dp_status() & fn64_runtime::DPC_STATUS_FREEZE != 0
-                            && registers.dp_submissions().is_empty() =>
-                    {
+                    Instr::Mfc0 { cop0: 10 | 11, .. } if registers.waiting_for_unfreeze() => {
                         input = Some(RspPoll::FrozenDpc);
                     }
                     Instr::Mfc0 { cop0: 4, .. } if input.is_none() => input = Some(RspPoll::Signal),
@@ -131,8 +128,8 @@ impl CachedImemProgram {
             }
             if result.pc == start
                 && input.is_some()
-                && machine.dmem_logical() == dmem
-                && machine.snapshot_architectural_state() == registers
+                && machine.dmem.as_bytes() == &dmem
+                && machine.poll_snapshot() == registers
             {
                 return (result, input);
             }

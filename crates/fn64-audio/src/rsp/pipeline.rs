@@ -278,14 +278,14 @@ impl RelativePipelineState {
     }
 }
 
-/// Small 2-way set-associative per-slice memo table mapping
+/// Small 2-way set-associative per-image memo table mapping
 /// `(block_key, entry RelativePipelineState) -> (delta_cycles, end RelativePipelineState)`.
 /// Every entry is populated from executing the exact [`RspPipeline`] transition
 /// on a miss, guaranteeing 100% bit-exact cycle and hazard parity while turning
 /// repeated basic blocks into a single O(1) scoreboard update.
-const MEMO_SETS: usize = 128;
+const MEMO_SETS: usize = 256;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct PipeMemoEntry {
     key: u32,
     delta_cycles: u32,
@@ -302,8 +302,50 @@ impl PipeMemoEntry {
     };
 }
 
+#[derive(Debug)]
 pub(crate) struct PipeBlockMemo {
     sets: [[PipeMemoEntry; 2]; MEMO_SETS],
+}
+
+/// While only pure blocks execute, defer publishing their timing until
+/// the next miss or observable boundary. No slot can be evicted on a hit.
+#[derive(Default)]
+pub(crate) struct IssueChain {
+    last: usize,
+    cycles: u64,
+}
+
+impl IssueChain {
+    #[inline(always)]
+    pub(crate) fn advance(&mut self, memo: &PipeBlockMemo, key: u32, pipe: &mut RspPipeline) -> bool {
+        let idx = PipeBlockMemo::set_index(key);
+        let set = &memo.sets[idx];
+        let expected = if self.cycles != 0 {
+            &memo.sets[self.last >> 1][self.last & 1].end
+        } else {
+            &pipe.snapshot_relative()
+        };
+        let way = if set[0].key == key && set[0].expected == *expected {
+            0
+        } else if set[1].key == key && set[1].expected == *expected {
+            1
+        } else {
+            self.finish(memo, pipe);
+            return false;
+        };
+        self.last = idx * 2 + way;
+        self.cycles += u64::from(set[way].delta_cycles);
+        true
+    }
+
+    #[inline(always)]
+    pub(crate) fn finish(&mut self, memo: &PipeBlockMemo, pipe: &mut RspPipeline) {
+        if self.cycles != 0 {
+            let last = &memo.sets[self.last >> 1][self.last & 1];
+            pipe.apply_relative(self.cycles, last.end);
+            self.cycles = 0;
+        }
+    }
 }
 
 impl PipeBlockMemo {
@@ -1270,8 +1312,8 @@ mod tests {
             seed ^= seed << 17;
             let b_idx = (seed as usize) % blocks.len();
             let taken = ((seed >> 8) & 1) != 0;
-            // Force collisions on the same memo set by using keys with identical low 7 bits.
-            let pc_idx = (b_idx * 128) & 0x3ff;
+            // Fold the high key bits back onto identical low bits to exercise eviction.
+            let pc_idx = b_idx * 129;
             let start_pc = 0x1000 + (pc_idx as u32) * 4;
             let words = blocks[b_idx];
             let branch_pc = 0x1000 | ((start_pc + (words.len() as u32) * 4) & 0x0ffc);
@@ -1293,6 +1335,7 @@ mod tests {
             ref_pipe.issue(&delay_op, delay_pc, Slot::Delay { taken });
 
             let key = ((pc_idx as u32) << 1) | u32::from(taken);
+            assert_eq!(PipeBlockMemo::set_index(key), usize::from(taken));
             if !memo.lookup_and_apply(key, &mut memo_pipe) {
                 let entry = memo_pipe.snapshot_relative();
                 let before = memo_pipe.cycles();
