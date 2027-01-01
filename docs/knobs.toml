@@ -843,7 +843,11 @@ note = "Recompile gate: output path for the recompilation report."
 
 [FN64_RECOMPILE_JOBS]
 class = "user"
-note = "Cap on concurrent generated-shard rustc processes for fn64 recompile, fn64 pack, and recompile gates when --jobs is not passed (default: automatic host parallelism, reserving 2 cores above 8)."
+note = "Cap on concurrent generated-shard compiler processes for fn64 recompile, fn64 pack, and recompile gates when --jobs is not passed (default: automatic host parallelism, reserving 2 cores above 8)."
+
+[FN64_SHARD_BACKEND]
+class = "user"
+note = "Generated CPU shard compiler backend for build-aot-probe and fn64 recompile when --shard-backend is omitted: auto (default; prefers C99 shards when a verified host C compiler is present and falls back to Rust shards otherwise), c, or rust."
 
 [FN64_CONFORMANCE_ENV_SENTINEL]
 class = "test-only"

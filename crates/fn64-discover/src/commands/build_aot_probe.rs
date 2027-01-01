@@ -2,16 +2,62 @@
 
 use super::gate_rom_recompile::build_profile::BuildProfile;
 use clap::{Parser, ValueEnum};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-/// The compiler for resident shards, gaps and overlay images.
+pub(super) const SHARD_BACKEND_ENV: &str = "FN64_SHARD_BACKEND";
+
+/// Requested compiler backend for resident shards, gaps and overlay images.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 pub(super) enum ShardBackend {
+    /// Prefer the fast C99 shard backend when a verified compatible C compiler
+    /// is available on the host; otherwise fall back cleanly to Rust shards.
     #[default]
+    Auto,
+    /// Compile generated CPU shards with `rustc`.
     Rust,
-    /// Experimental C99 operations with a Rust Block-clock host.
+    /// Compile generated CPU shards with a verified C99 compiler (`clang`,
+    /// `clang-cl`, or Unix `gcc`/`cc`) and a Rust Block-clock host.
     C,
+}
+
+/// Concrete shard compiler backend resolved after host probing and mode checks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ResolvedShardBackend {
+    Rust,
+    C,
+}
+
+impl ResolvedShardBackend {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::C => "c",
+        }
+    }
+}
+
+pub(super) fn resolve_requested_shard_backend(
+    cli: Option<ShardBackend>,
+    env_value: Option<&OsStr>,
+) -> Result<ShardBackend, String> {
+    if let Some(backend) = cli {
+        return Ok(backend);
+    }
+    let Some(raw) = env_value else {
+        return Ok(ShardBackend::Auto);
+    };
+    let text = raw
+        .to_str()
+        .ok_or_else(|| format!("{SHARD_BACKEND_ENV} is not valid UTF-8"))?;
+    match text.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(ShardBackend::Auto),
+        "c" => Ok(ShardBackend::C),
+        "rust" => Ok(ShardBackend::Rust),
+        _ => Err(format!(
+            "{SHARD_BACKEND_ENV} must be one of auto, c, or rust, got {text:?}"
+        )),
+    }
 }
 
 /// The library the generated program links and runs in.
@@ -61,10 +107,10 @@ pub(super) struct Args {
     /// Cargo JSON from the release build of the host library.
     #[arg(long)]
     pub(super) probe_artifacts: PathBuf,
-    /// Compiler for all generated CPU shards.
-    #[arg(long, value_enum, default_value = "rust")]
-    pub(super) shard_backend: ShardBackend,
-    /// Direct rustc preset for the generated shards and driver.
+    /// Compiler backend for all generated CPU shards (overrides FN64_SHARD_BACKEND; default: auto).
+    #[arg(long, value_enum)]
+    pub(super) shard_backend: Option<ShardBackend>,
+    /// Direct rustc preset for the generated driver and Rust fallback shards.
     #[arg(long, value_enum, default_value = "gate")]
     pub(super) profile: BuildProfile,
     #[arg(long, value_enum, default_value = "refuse")]
@@ -111,9 +157,19 @@ pub(super) struct Args {
     pub(super) out: PathBuf,
 }
 
+impl Args {
+    pub(super) fn requested_shard_backend(&self) -> Result<ShardBackend, String> {
+        let env_value = std::env::var_os("FN64_SHARD_BACKEND");
+        resolve_requested_shard_backend(self.shard_backend, env_value.as_deref())
+    }
+}
+
 pub fn run(args: Vec<OsString>) -> Result<(), crate::CommandError> {
     let args = Args::parse_from(std::iter::once(OsString::from("build-aot-probe")).chain(args));
-    if args.shard_backend == ShardBackend::C
+    let requested_backend = args
+        .requested_shard_backend()
+        .map_err(crate::CommandError::Message)?;
+    if requested_backend == ShardBackend::C
         && (args.overlays != OverlayPolicy::Native || args.driver_cache)
     {
         return Err(crate::CommandError::Message(
@@ -165,5 +221,6 @@ pub fn run(args: Vec<OsString>) -> Result<(), crate::CommandError> {
             "--observed-words/--observed-images require --observed-store".to_owned(),
         ));
     }
-    super::gate_rom_recompile::field_probe::build(args).map_err(crate::CommandError::Message)
+    super::gate_rom_recompile::field_probe::build(args, requested_backend)
+        .map_err(crate::CommandError::Message)
 }

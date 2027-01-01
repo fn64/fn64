@@ -103,6 +103,7 @@ pub(crate) struct Compiler {
     cache: Cache,
     engine: Engine,
     jobs: usize,
+    shard_backend: Option<&'static str>,
     shared: bool,
 }
 
@@ -111,6 +112,15 @@ impl Compiler {
         paths: &ProfilePaths,
         root: Option<&Path>,
         jobs: usize,
+    ) -> Result<Self, String> {
+        Self::open_with_shard_backend(paths, root, jobs, None)
+    }
+
+    pub(crate) fn open_with_shard_backend(
+        paths: &ProfilePaths,
+        root: Option<&Path>,
+        jobs: usize,
+        shard_backend: Option<&'static str>,
     ) -> Result<Self, String> {
         let engine = locate(paths)?;
         let cache = Cache::new(
@@ -125,6 +135,7 @@ impl Compiler {
             cache,
             engine,
             jobs,
+            shard_backend,
             shared: root.is_none(),
         })
     }
@@ -179,6 +190,9 @@ impl Compiler {
             observed,
             self.jobs,
         );
+        if let Some(backend) = self.shard_backend {
+            command.args(["--shard-backend", backend]);
+        }
         progress("Discovering functions");
         let compile_started = Instant::now();
         let mut compiling_started: Option<Instant> = None;

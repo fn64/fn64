@@ -1,6 +1,7 @@
 //! Link the gate's live-word-checked bank dispatchers to a host library: the
 //! K10 field loop, or the desktop shell.
 
+use super::c_object::{self, DetectedCompiler};
 use super::overlay_banks::candidates::{capture_candidates, observed_candidates, CandidateRules};
 use super::overlay_banks::{self, OverlayPlan, OverlayPlanInput};
 use super::{
@@ -20,7 +21,9 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use crate::commands::build_aot_probe::{Args, Host, OverlayPolicy, ShardBackend};
+use crate::commands::build_aot_probe::{
+    Args, Host, OverlayPolicy, ResolvedShardBackend, ShardBackend,
+};
 
 const BUILD_SCHEMA: &str = "fn64.aot-probe.build.v1";
 const STAGE_SCHEMA: &str = "fn64.aot-probe.stage.v1";
@@ -241,8 +244,39 @@ fn strip_verbatim_prefix_str(text: &str) -> Option<String> {
     text.strip_prefix(r"\\?\").map(str::to_owned)
 }
 
-pub(in crate::commands) fn build(args: Args) -> Result<(), String> {
-    match build_impl(&args) {
+fn resolve_shard_backend_with<F>(
+    requested: ShardBackend,
+    overlays: OverlayPolicy,
+    driver_cache: bool,
+    timing_is_block: bool,
+    probe: F,
+) -> Result<(ResolvedShardBackend, Option<DetectedCompiler>), String>
+where
+    F: FnOnce() -> Result<DetectedCompiler, String>,
+{
+    match requested {
+        ShardBackend::Rust => Ok((ResolvedShardBackend::Rust, None)),
+        ShardBackend::C => {
+            if !timing_is_block {
+                return Err("C shards require the Block timing revision".to_owned());
+            }
+            let compiler = probe()?;
+            Ok((ResolvedShardBackend::C, Some(compiler)))
+        }
+        ShardBackend::Auto => {
+            if overlays != OverlayPolicy::Native || driver_cache || !timing_is_block {
+                return Ok((ResolvedShardBackend::Rust, None));
+            }
+            match probe() {
+                Ok(compiler) => Ok((ResolvedShardBackend::C, Some(compiler))),
+                Err(_) => Ok((ResolvedShardBackend::Rust, None)),
+            }
+        }
+    }
+}
+
+pub(in crate::commands) fn build(args: Args, requested_backend: ShardBackend) -> Result<(), String> {
+    match build_impl(&args, requested_backend) {
         Ok(report) => {
             println!("{report}");
             Ok(())
@@ -255,7 +289,7 @@ pub(in crate::commands) fn build(args: Args) -> Result<(), String> {
     }
 }
 
-fn build_impl(args: &Args) -> Result<Value, BuildError> {
+fn build_impl(args: &Args, requested_backend: ShardBackend) -> Result<Value, BuildError> {
     let started = Instant::now();
     if std::env::var_os("FN64_BOOT_CAPTURE_RECEIPT").is_some() {
         return Err(BuildError::Refused(
@@ -446,10 +480,17 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         capture_plan_secs = plan_start.elapsed().as_secs_f64();
         capture_receipt = Some(receipt);
     }
+    let (resolved_backend, c_compiler) = resolve_shard_backend_with(
+        requested_backend,
+        args.overlays,
+        args.driver_cache,
+        fn64_runtime::TimingRevision::PLAY == fn64_runtime::TimingRevision::Block,
+        c_object::detect_compiler,
+    )?;
     let banks = plan.banks();
     let preparation_secs = started.elapsed().as_secs_f64();
     let emit_start = Instant::now();
-    let shards = plan.emit_with_backend(args.shard_backend)?;
+    let shards = plan.emit_with_backend(resolved_backend)?;
     let units = plan_compile_units_for_field(&shards, plan.first_unproven_bank_index());
     let flags = args.profile.flags();
     let emission_secs = emit_start.elapsed().as_secs_f64();
@@ -500,7 +541,7 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
             rlibs,
         }
     } else {
-        compile_shards(&units, &shards, &flags, &link.runtime)?
+        compile_shards(&units, &shards, &flags, &link.runtime, c_compiler.as_ref())?
     };
     let shard_secs = compile_start.elapsed().as_secs_f64();
     let mut archive_bytes = 0;
@@ -578,6 +619,8 @@ fn build_impl(args: &Args) -> Result<Value, BuildError> {
         observed_plan_secs,
         shards: shards.len(),
         units: units.len(),
+        shard_backend: resolved_backend,
+        c_shard_flags: c_compiler.as_ref().map(|c| c.flags().to_vec()),
         cache_hits: compiled.hits,
         shard_archive_bytes: archive_bytes,
         executable_bytes: binary_bytes,
@@ -606,6 +649,8 @@ struct Built<'a> {
     observed_plan_secs: f64,
     shards: usize,
     units: usize,
+    shard_backend: ResolvedShardBackend,
+    c_shard_flags: Option<Vec<String>>,
     cache_hits: usize,
     shard_archive_bytes: u64,
     executable_bytes: u64,
@@ -664,10 +709,16 @@ impl Built<'_> {
             "shard_secs": self.shard_secs,
             "driver_secs": self.driver_secs,
             "build_secs": self.build_secs,
+            "shard_backend": self.shard_backend.name(),
         });
-        if args.shard_backend == ShardBackend::C {
-            record["shard_backend"] = json!("c");
-            record["shard_flags"] = json!(fn64_cpu_runtime_codegen::turns::c::C_FLAGS);
+        if self.shard_backend == ResolvedShardBackend::C {
+            let c_flags: Vec<String> = self.c_shard_flags.unwrap_or_else(|| {
+                fn64_cpu_runtime_codegen::turns::c::C_FLAGS
+                    .iter()
+                    .map(|&f| f.to_owned())
+                    .collect()
+            });
+            record["shard_flags"] = json!(c_flags);
             record["fixed_turn_flags"] = record["shard_flags"].clone();
         }
         if let Some(receipt) = self.capture_receipt {
@@ -839,6 +890,66 @@ fn gap_ranges(plan: &OverlayPlan) -> Vec<std::ops::Range<u32>> {
     extents.collect()
 }
 
+/// Canonical semantic program identity shared across shard compiler backends
+/// (C99 shards vs Rust shards). Because both backends implement bit-exact
+/// Block-clock semantics over the same bank/gap/overlay/shard geometry, hashing
+/// the canonical program specification instead of backend-specific source text
+/// keeps `ProgramArtifactIdentity` identical across macOS (C shards) and
+/// Windows (Rust fallback shards) for cross-platform netplay admission.
+fn program_artifact_identity(
+    preset: &str,
+    args: &Args,
+    banks: &[MaterializedPackedBank],
+    plan: &OverlayPlan,
+    shards: &[BankShard],
+) -> [u8; 32] {
+    let mut identity = Sha256::new();
+    update_len_prefixed(&mut identity, b"fn64.program-artifact-identity.v2");
+    update_len_prefixed(&mut identity, preset.as_bytes());
+    update_len_prefixed(&mut identity, args.overlays.name().as_bytes());
+    let host_tag = match args.host {
+        Host::Probe => b"probe".as_slice(),
+        Host::Shell => b"shell".as_slice(),
+    };
+    update_len_prefixed(&mut identity, host_tag);
+    identity.update([u8::from(args.turn_check)]);
+    identity.update((banks.len() as u64).to_le_bytes());
+    for bank in banks {
+        identity.update(bank.bank_id.to_le_bytes());
+        identity.update((bank.blocks.len() as u64).to_le_bytes());
+        for block in &bank.blocks {
+            identity.update(block.start_va.to_le_bytes());
+            identity.update((block.words.len() as u64).to_le_bytes());
+            for &word in &block.words {
+                identity.update(word.to_le_bytes());
+            }
+        }
+    }
+    identity.update((plan.gaps.len() as u64).to_le_bytes());
+    for gap in &plan.gaps {
+        identity.update(gap.block.start_va.to_le_bytes());
+        identity.update((gap.block.words.len() as u64).to_le_bytes());
+        for &word in &gap.block.words {
+            identity.update(word.to_le_bytes());
+        }
+        identity.update(gap.next_word().to_le_bytes());
+    }
+    let origins = plan.image_origins();
+    identity.update((origins.len() as u64).to_le_bytes());
+    for origin in origins {
+        identity.update([origin.index() as u8]);
+    }
+    identity.update((shards.len() as u64).to_le_bytes());
+    for shard in shards {
+        identity.update((shard.bank_index as u64).to_le_bytes());
+        identity.update((shard.shard_index as u64).to_le_bytes());
+        identity.update(shard.start_va.to_le_bytes());
+        identity.update(shard.end_va.to_le_bytes());
+    }
+    identity.update(fn64_runtime::TimingRevision::PLAY.cache_suffix());
+    identity.finalize().into()
+}
+
 fn render_field_driver(
     units: &[CompileUnit],
     shards: &[BankShard],
@@ -910,17 +1021,7 @@ fn measured_{index}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut Re
             .expect("writing overlay runner");
         }
     }
-    let mut identity = Sha256::new();
-    update_len_prefixed(&mut identity, preset.as_bytes());
-    update_len_prefixed(&mut identity, source.as_bytes());
-    for shard in shards {
-        update_len_prefixed(&mut identity, shard.source.as_bytes());
-        if let Some(wrapper) = &shard.c_wrapper {
-            update_len_prefixed(&mut identity, wrapper.as_bytes());
-        }
-    }
-    identity.update(fn64_runtime::TimingRevision::PLAY.cache_suffix());
-    let artifact: [u8; 32] = identity.finalize().into();
+    let artifact = program_artifact_identity(&preset, args, banks, plan, shards);
     // Desktop native games use the Windows GUI subsystem so launching them does
     // not flash a console window; inserted after hashing so ProgramArtifactIdentity
     // remains identical across platforms and independent of host metadata.
@@ -1294,6 +1395,8 @@ mod tests {
             observed_plan_secs: 0.0,
             shards: 3,
             units: 2,
+            shard_backend: ResolvedShardBackend::Rust,
+            c_shard_flags: None,
             cache_hits: 1,
             shard_archive_bytes: 4096,
             executable_bytes: 8192,
@@ -1479,15 +1582,51 @@ mod tests {
             Args::try_parse_from(args).unwrap().profile,
             BuildProfile::Gate
         );
+        assert_eq!(Args::try_parse_from(args).unwrap().shard_backend, None);
         assert_eq!(
-            Args::try_parse_from(args).unwrap().shard_backend,
-            ShardBackend::Rust
+            crate::commands::build_aot_probe::resolve_requested_shard_backend(None, None).unwrap(),
+            ShardBackend::Auto,
+        );
+        assert_eq!(
+            Args::try_parse_from(args.into_iter().chain(["--shard-backend", "auto"]))
+                .unwrap()
+                .shard_backend,
+            Some(ShardBackend::Auto),
         );
         assert_eq!(
             Args::try_parse_from(args.into_iter().chain(["--shard-backend", "c"]))
                 .unwrap()
                 .shard_backend,
+            Some(ShardBackend::C),
+        );
+        assert_eq!(
+            Args::try_parse_from(args.into_iter().chain(["--shard-backend", "rust"]))
+                .unwrap()
+                .shard_backend,
+            Some(ShardBackend::Rust),
+        );
+        assert_eq!(
+            crate::commands::build_aot_probe::resolve_requested_shard_backend(
+                None,
+                Some(std::ffi::OsStr::new("rust"))
+            )
+            .unwrap(),
+            ShardBackend::Rust,
+        );
+        assert_eq!(
+            crate::commands::build_aot_probe::resolve_requested_shard_backend(
+                Some(ShardBackend::C),
+                Some(std::ffi::OsStr::new("rust"))
+            )
+            .unwrap(),
             ShardBackend::C,
+        );
+        assert!(
+            crate::commands::build_aot_probe::resolve_requested_shard_backend(
+                None,
+                Some(std::ffi::OsStr::new("invalid"))
+            )
+            .is_err()
         );
         assert!(!Args::try_parse_from(args).unwrap().prep_timings);
         assert!(
@@ -1699,7 +1838,7 @@ mod tests {
                 "--out=output",
                 "--overlays=native",
             ]);
-            match build_impl(&args) {
+            match build_impl(&args, ShardBackend::Auto) {
                 Err(BuildError::Refused(Refusal::BootCaptureNotSupported, msg)) => {
                     assert!(msg.contains("FN64_BOOT_CAPTURE_RECEIPT"), "{msg}");
                     return;
@@ -1990,5 +2129,154 @@ mod tests {
         assert_eq!(record["observed_report"]["word_limit"], 8192);
         assert_eq!(record["observed_report"]["image_limit"], 16);
         assert_eq!(record["observed_report"]["plan_pages"], 1);
+    }
+
+    #[test]
+    fn shard_backend_auto_prefers_c_and_falls_back_cleanly_to_rust() {
+        let fake_clang = || {
+            Ok(DetectedCompiler {
+                path: std::path::PathBuf::from("/usr/bin/clang"),
+                flavor: c_object::CompilerFlavor::Clang,
+                flags: vec!["-std=c99".to_owned(), "-O2".to_owned(), "-c".to_owned()],
+            })
+        };
+        let missing = || Err("no C compiler".to_owned());
+
+        let (backend, compiler) = resolve_shard_backend_with(
+            ShardBackend::Auto,
+            OverlayPolicy::Native,
+            false,
+            true,
+            fake_clang,
+        )
+        .unwrap();
+        assert_eq!(backend, ResolvedShardBackend::C);
+        assert!(compiler.is_some());
+
+        let (backend, compiler) = resolve_shard_backend_with(
+            ShardBackend::Auto,
+            OverlayPolicy::Native,
+            false,
+            true,
+            missing,
+        )
+        .unwrap();
+        assert_eq!(backend, ResolvedShardBackend::Rust);
+        assert!(compiler.is_none());
+
+        for (overlays, driver_cache, timing_is_block) in [
+            (OverlayPolicy::Refuse, false, true),
+            (OverlayPolicy::Dynamic, false, true),
+            (OverlayPolicy::Native, true, true),
+            (OverlayPolicy::Native, false, false),
+        ] {
+            let (backend, compiler) = resolve_shard_backend_with(
+                ShardBackend::Auto,
+                overlays,
+                driver_cache,
+                timing_is_block,
+                || panic!("probe should not run when mode requires Rust shards"),
+            )
+            .unwrap();
+            assert_eq!(backend, ResolvedShardBackend::Rust);
+            assert!(compiler.is_none());
+        }
+
+        let (backend, compiler) = resolve_shard_backend_with(
+            ShardBackend::Rust,
+            OverlayPolicy::Native,
+            false,
+            true,
+            || panic!("explicit Rust backend must not probe for a C compiler"),
+        )
+        .unwrap();
+        assert_eq!(backend, ResolvedShardBackend::Rust);
+        assert!(compiler.is_none());
+
+        assert!(resolve_shard_backend_with(
+            ShardBackend::C,
+            OverlayPolicy::Native,
+            false,
+            true,
+            missing,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn program_artifact_identity_matches_across_c_and_rust_shard_backends() {
+        use clap::Parser;
+        let plan = overlay_banks::tests::plan_with_two_images();
+        let banks = plan.banks();
+        let rust_shards = plan.emit_with_backend(ResolvedShardBackend::Rust).unwrap();
+        let c_shards = plan.emit_with_backend(ResolvedShardBackend::C).unwrap();
+        let rust_units = plan_compile_units_for_field(&rust_shards, plan.first_unproven_bank_index());
+        let c_units = plan_compile_units_for_field(&c_shards, plan.first_unproven_bank_index());
+
+        let extract_artifact = |driver: &str| {
+            driver
+                .split_once("ProgramArtifactIdentity::new(")
+                .expect("driver stamps ProgramArtifactIdentity")
+                .1
+                .split_once(')')
+                .unwrap()
+                .0
+                .to_owned()
+        };
+
+        let args = Args::parse_from([
+            "build-aot-probe",
+            "--rom=input",
+            "--probe-artifacts=records",
+            "--out=output",
+            "--host=shell",
+            "--profile=play-native",
+            "--overlays=native",
+        ]);
+        let rust_driver = render_field_driver(
+            &rust_units,
+            &rust_shards,
+            &banks,
+            &plan,
+            [9; 32],
+            &args,
+            "0123abcd",
+            "false",
+        );
+        let c_driver = render_field_driver(
+            &c_units,
+            &c_shards,
+            &banks,
+            &plan,
+            [9; 32],
+            &args,
+            "0123abcd",
+            "false",
+        );
+        assert!(rust_driver.contains("ShardRunner"));
+        assert!(c_driver.contains("fn64_cpu_runtime::c_turn::Shard"));
+        assert_eq!(
+            extract_artifact(&rust_driver),
+            extract_artifact(&c_driver),
+            "macOS C-shard peer and Windows Rust-shard peer must share ProgramArtifactIdentity"
+        );
+
+        let mut other_banks = banks.clone();
+        other_banks[0].blocks[0].words[0] ^= 1;
+        let mutated_driver = render_field_driver(
+            &c_units,
+            &c_shards,
+            &other_banks,
+            &plan,
+            [9; 32],
+            &args,
+            "0123abcd",
+            "false",
+        );
+        assert_ne!(
+            extract_artifact(&c_driver),
+            extract_artifact(&mutated_driver),
+            "mutating guest code words must change ProgramArtifactIdentity"
+        );
     }
 }

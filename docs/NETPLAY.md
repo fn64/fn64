@@ -486,13 +486,19 @@ always uses `linked-c`. Linked Rust, dynamic and native use the CPU timing
 revision. The same rule labels replay stamps. A v2 peer cannot join v3.
 
 Native peers must also agree on the generated program. The shell builder
-hashes the preset name, generated bank dispatchers (including bank IDs,
-guest words, spans and routing), then the ordered shard sources. Each input
-is prefixed by its byte length as a little-endian u64. SHA-256 also covers
-the timing suffix for `block-v3`. Generation uses the planned bank
-geometry before parallel compilation. User, paths, worker count, compiler
-outputs and the later driver entry point stay out of the program digest.
-The handshake checks the normalized ROM separately.
+hashes the canonical semantic program specification: the domain tag
+`fn64.program-artifact-identity.v2`, preset name, overlay policy, host kind,
+`turn_check` flag, bank IDs, guest words, block extents, resident gaps (with
+lookahead words), image origins, and ordered shard geometry (`bank_index`,
+`shard_index`, `start_va`, `end_va`), plus the timing suffix for `block-v3`.
+Because both the C99 shard backend and the Rust shard backend emit bit-exact
+Block-clock semantics over the same bank/gap/overlay/shard geometry, hashing
+this canonical specification keeps `ProgramArtifactIdentity` identical across
+peers even when one peer compiled with C shards (for example macOS or Linux)
+and another fell back to Rust shards (for example Windows MSVC without Clang).
+User, paths, worker count, shard compiler backend, compiler outputs, and the
+later driver entry point stay out of the program digest. The handshake checks
+the normalized ROM separately.
 
 The protocol number shared
 with recording tools lives in `fn64-runtime` and is re-exported by

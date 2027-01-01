@@ -88,6 +88,23 @@ struct Defaults {
     preset: Option<Preset>,
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq, ValueEnum)]
+pub(super) enum CliShardBackend {
+    Auto,
+    C,
+    Rust,
+}
+
+impl CliShardBackend {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::C => "c",
+            Self::Rust => "rust",
+        }
+    }
+}
+
 #[derive(Debug, clap::Args)]
 pub(super) struct Recompile {
     #[arg(value_name = "ROM_OR_DIR")]
@@ -99,6 +116,9 @@ pub(super) struct Recompile {
     /// Maximum number of compiler workers per game (defaults to FN64_RECOMPILE_JOBS or automatic host parallelism).
     #[arg(long)]
     jobs: Option<std::num::NonZeroUsize>,
+    /// Compiler backend for generated CPU shards (overrides FN64_SHARD_BACKEND; default: auto).
+    #[arg(long, value_enum)]
+    shard_backend: Option<CliShardBackend>,
     #[arg(long)]
     resume: bool,
     #[arg(long)]
@@ -815,6 +835,37 @@ mod tests {
         assert!(
             help.contains("FN64_RECOMPILE_JOBS"),
             "recompile --help should mention FN64_RECOMPILE_JOBS:\n{help}"
+        );
+        assert!(
+            help.contains("FN64_SHARD_BACKEND"),
+            "recompile --help should mention FN64_SHARD_BACKEND:\n{help}"
+        );
+
+        let default_backend = Cli::parse_from(["fn64", "recompile", "game.z64"]);
+        let Command::Recompile(default_args) = default_backend.command.unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(default_args.shard_backend, None);
+        for (raw, expected) in [
+            ("auto", CliShardBackend::Auto),
+            ("c", CliShardBackend::C),
+            ("rust", CliShardBackend::Rust),
+        ] {
+            let cli = Cli::parse_from([
+                "fn64",
+                "recompile",
+                "game.z64",
+                "--shard-backend",
+                raw,
+            ]);
+            let Command::Recompile(args) = cli.command.unwrap() else {
+                unreachable!()
+            };
+            assert_eq!(args.shard_backend, Some(expected));
+        }
+        assert!(
+            Cli::try_parse_from(["fn64", "recompile", "game.z64", "--shard-backend", "bogus"])
+                .is_err()
         );
     }
 

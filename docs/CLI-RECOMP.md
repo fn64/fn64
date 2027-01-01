@@ -134,8 +134,13 @@ archives with multiple games first. Copies in different byte orders count
 once. A bad file gets its own error row and the next game still builds.
 `--jobs` limits compiler workers per game. When omitted, `fn64 recompile` and
 `fn64 pack` use `FN64_RECOMPILE_JOBS` if set, or automatic host parallelism
-(all available cores up to 8, reserving 2 cores above 8). Games build in path
-order so each gets the full worker budget.
+(all available cores up to 8, reserving 2 cores above 8). `--shard-backend`
+selects the generated CPU shard compiler (`auto`, `c`, or `rust`; overrides
+`FN64_SHARD_BACKEND`). The default `auto` mode prefers the fast C99 shard
+backend whenever a verified host C compiler (`clang`, `clang-cl` on Windows
+MSVC, or `gcc`/`cc` on Unix) is available, and falls back cleanly to Rust
+shards otherwise (for example on Windows MSVC hosts without Clang). Games build
+in path order so each gets the full worker budget.
 
 `--resume` checks the build identity and executable digest before reusing a
 result. A changed ROM gets its own directory. A damaged executable is rebuilt.

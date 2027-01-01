@@ -202,10 +202,11 @@ pub(super) fn recompile(args: Recompile, paths: &ProfilePaths, json: bool) -> Re
     let defaults = args.defaults.text()?;
     let jobs = resolve_compile_jobs(args.jobs)?;
     let root = args.out.unwrap_or_else(|| PathBuf::from("fn64-builds"));
-    let compiler = Compiler::open(
+    let compiler = Compiler::open_with_shard_backend(
         paths,
         (!args.into_app_cache).then_some(&root),
         jobs,
+        args.shard_backend.map(CliShardBackend::as_str),
     );
     batch(
         &args.input,

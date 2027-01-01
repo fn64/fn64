@@ -11,7 +11,7 @@
 
 pub(super) mod candidates;
 
-use crate::commands::build_aot_probe::ShardBackend;
+use crate::commands::build_aot_probe::ResolvedShardBackend;
 use super::called_functions::{CallTally, CalledFunctions, follow_calls};
 use super::{BankShard, ExecutionImage, MAX_SHARD_WORDS, PhysicalBank, TextExtents};
 use fn64_cpu_runtime::{
@@ -139,12 +139,12 @@ impl OverlayPlan {
 
     #[cfg(test)]
     pub(super) fn emit(&self) -> Result<Vec<BankShard>, String> {
-        self.emit_with_backend(ShardBackend::Rust)
+        self.emit_with_backend(ResolvedShardBackend::Rust)
     }
 
     pub(super) fn emit_with_backend(
         &self,
-        backend: ShardBackend,
+        backend: ResolvedShardBackend,
     ) -> Result<Vec<BankShard>, String> {
         let mut shards = Vec::new();
         let proven = extent(&self.resident);
@@ -281,6 +281,10 @@ pub(super) struct OverlayImage {
 }
 
 impl ResidentGap {
+    pub(super) fn next_word(&self) -> u32 {
+        self.next_word
+    }
+
     fn turns(&self) -> TurnBlock<'_> {
         TurnBlock {
             start_va: self.block.start_va,
@@ -312,7 +316,7 @@ fn emit_turns(
     bank_index: usize,
     first_shard: usize,
     block: &TurnBlock<'_>,
-    backend: ShardBackend,
+    backend: ResolvedShardBackend,
 ) -> Result<Vec<BankShard>, String> {
     let turn_bank = TurnBank {
         bank: BankId::new(bank.bank_id),
@@ -329,14 +333,14 @@ fn emit_turns(
         c_wrapper,
     };
     match backend {
-        ShardBackend::Rust => Ok(block
+        ResolvedShardBackend::Rust => Ok(block
             .emit(&turn_bank, SHARD_TARGET_WORDS, name)
             .map_err(|error| format!("bank {} at {:#010X}: {error:?}", bank.bank, block.start_va))?
             .into_iter()
             .enumerate()
             .map(|(i, s)| make(i, s.words, s.source, None))
             .collect()),
-        ShardBackend::C => Ok(block
+        ResolvedShardBackend::C => Ok(block
             .emit_c(&turn_bank, SHARD_TARGET_WORDS, name)?
             .into_iter()
             .enumerate()
@@ -1000,7 +1004,7 @@ pub(super) mod tests {
             code_follows: false,
         };
         assert_eq!(expected.layout().turns(), [3, 2, 1, 3, 2, 0]);
-        for backend in [ShardBackend::Rust, ShardBackend::C] {
+        for backend in [ResolvedShardBackend::Rust, ResolvedShardBackend::C] {
             let reference = emit_turns(&whole, extent(&whole), 0, 0, &expected, backend).unwrap();
             for cut in 1..words.len() {
                 let split = bank(
@@ -1023,7 +1027,7 @@ pub(super) mod tests {
     fn c_units_preserve_the_rust_resident_and_fixed_turn_ranges() {
         let plan = plan_with_two_images();
         let rust = plan.emit().unwrap();
-        let mixed = plan.emit_with_backend(ShardBackend::C).unwrap();
+        let mixed = plan.emit_with_backend(ResolvedShardBackend::C).unwrap();
         assert_eq!(rust.len(), mixed.len());
         let range = |s: &BankShard| (s.bank_index, s.shard_index, s.start_va, s.end_va);
         for (a, b) in rust.iter().zip(&mixed) {
@@ -1346,7 +1350,7 @@ pub(super) mod tests {
                 1,
                 0,
                 &image.block(),
-                ShardBackend::Rust,
+                ResolvedShardBackend::Rust,
             )
             .unwrap();
             let last = *image.bank.blocks[0].words.last().unwrap();

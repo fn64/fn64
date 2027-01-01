@@ -316,15 +316,42 @@ so a capture receipt can never leak into cold discovery.
 A native build turns off execution-destination history, because the adopted
 program replaces the one `--sample-wait-pc` configured.
 
-### Experimental C fixed turns
+### Fast C99 shard backend (default via `auto`)
 
-Pass `--overlays native --shard-backend c` to `build-aot-probe` on a Block-clock
-host to compile fixed turns in proven resident code, gaps, overlay images and
-boot captures. Rust remains the default. Use the K10 instructions
-above and a fresh private output path for each build. This experiment requires
-Clang on PATH and rejects `--driver-cache`. The session refuses generated
-programs with `--exact-cache` before dispatch. Exact caches require the
-stepper (`fn64-session/src/start.rs`).
+`build-aot-probe` defaults to `--shard-backend auto` (overridable via
+`--shard-backend c|rust|auto` or `FN64_SHARD_BACKEND=c|rust|auto`). On a
+Block-clock host with `--overlays native` and without `--driver-cache`, `auto`
+probes for a verified host C99 compiler and compiles proven resident code,
+gaps, overlay images, and guarded captures as C99 shards linked into the Rust
+Block-clock host. When no compatible C compiler is available (for example
+Windows MSVC with bare `cl.exe`, or `--overlays refuse`/`dynamic`, or
+`--driver-cache`), `auto` falls back cleanly to Rust shards. Passing
+`--shard-backend c` (or `FN64_SHARD_BACKEND=c`) forces C shards and fails
+loudly if `--overlays native` is missing, `--driver-cache` is set, or no
+verified C compiler is found. Passing `--shard-backend rust` (or
+`FN64_SHARD_BACKEND=rust`) forces Rust shards without probing for a C compiler.
+
+Supported host C99 compilers are smoke-verified with a freestanding C99 probe
+checking native object format before compilation:
+
+- **macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`):** Apple CLT `clang`
+  (resolving `/usr/bin/clang` / `/usr/bin/cc` shims via `xcrun --find`).
+- **Linux (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`):** `clang`,
+  `cc`, or `gcc` (GCC omits Clang's `--no-default-config` flag).
+- **Windows MSVC (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`):**
+  `clang.exe` (with `--target=<arch>-pc-windows-msvc`) or `clang-cl.exe` (with
+  MSVC `/O2`, `/c`, `/Fo<out>`, and `/clang:` pass-through flags). Bare MSVC
+  `cl.exe` is never invoked with GCC/Clang flags and cleanly triggers Rust
+  shard fallback under `auto`.
+- **Windows gnullvm (`x86_64-pc-windows-gnullvm`):** `clang.exe` targeting
+  `<arch>-pc-windows-gnu`; falls back to Rust shards when absent.
+
+The session refuses generated programs with `--exact-cache` before dispatch.
+Exact caches require the stepper (`fn64-session/src/start.rs`). Both C and Rust
+shard backends hash the same canonical backend-independent
+`ProgramArtifactIdentity` (`fn64.program-artifact-identity.v2`) so cross-platform
+netplay peers (for example macOS C shards and Windows Rust fallback shards)
+agree on program identity.
 
 The C99 emitter follows this repository's `TurnBlock`, dense `emit/mod.rs`,
 `ops.rs` and `semantic/mod.rs`. Shard cuts, lookahead and turn boundaries

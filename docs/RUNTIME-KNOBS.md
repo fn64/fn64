@@ -55,7 +55,7 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 
 ## Environment variables
 
-304 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
+305 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
 
 | Crate | Name | First site | Reads | Read kind | Class | Note |
 |---|---|---|---|---|---|---|
@@ -209,8 +209,9 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 | fn64-discover | `FN64_REBUILD_DUMP_ASM_DIR` | `crates/fn64-discover/src/commands/gate_rom_rebuild.rs` | 2 | runtime | test-only | gate_rom_rebuild: output directory for disassembly dumps. |
 | fn64-discover | `FN64_REBUILD_OUT` | `crates/fn64-discover/src/commands/gate_rom_rebuild.rs` | 2 | runtime | test-only | gate_rom_rebuild: output path for the rebuilt ROM. |
 | fn64-discover | `FN64_REBUILD_REPORT` | `crates/fn64-discover/src/commands/gate_rom_rebuild.rs` | 2 | runtime | test-only | gate_rom_rebuild: output path for the rebuild report. |
-| fn64-discover | `FN64_RECOMPILE_JOBS` | `crates/fn64-discover/src/commands/gate_rom_recompile/field_probe.rs` | 16 | runtime | user | Cap on concurrent generated-shard rustc processes for fn64 recompile, fn64 pack, and recompile gates when --jobs is not passed (default: automatic host parallelism, reserving 2 cores above 8). |
+| fn64-discover | `FN64_RECOMPILE_JOBS` | `crates/fn64-discover/src/commands/gate_rom_recompile/field_probe.rs` | 16 | runtime | user | Cap on concurrent generated-shard compiler processes for fn64 recompile, fn64 pack, and recompile gates when --jobs is not passed (default: automatic host parallelism, reserving 2 cores above 8). |
 | fn64-discover | `FN64_RECOMPILE_REPORT` | `crates/fn64-discover/src/commands/gate_rom_recompile.rs` | 3 | runtime | test-only | Recompile gate: output path for the recompilation report. |
+| fn64-discover | `FN64_SHARD_BACKEND` | `crates/fn64-discover/src/commands/build_aot_probe.rs` | 6 | runtime | user | Generated CPU shard compiler backend for build-aot-probe and fn64 recompile when --shard-backend is omitted: auto (default; prefers C99 shards when a verified host C compiler is present and falls back to Rust shards otherwise), c, or rust. |
 | fn64-discover-core | `FN64_BLOCK_PACK_ROM_SHA256` | `crates/fn64-discover-core/src/block_pack/mod.rs` | 1 | unknown | test-only | block_pack manifest field: content hash of the source ROM, consumed by discovery gate binaries. |
 | fn64-discover-core | `FN64_BLOCK_PROGRAM_CLOCK` | `crates/fn64-discover-core/src/block_pack/mod.rs` | 1 | unknown | test-only | Constant in an emitted block program, not read from the environment: the guest clock its runners charge. |
 | fn64-discover-core | `FN64_BLOCK_PROGRAM_SOURCE_SCHEMA` | `crates/fn64-discover-core/src/block_pack/mod.rs` | 1 | unknown | test-only | block_pack manifest field: schema version of the emitted block program, consumed by discovery gate binaries. |

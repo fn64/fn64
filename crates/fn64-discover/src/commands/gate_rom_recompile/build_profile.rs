@@ -1,4 +1,6 @@
-//! Profiles for direct rustc invocations. Cargo profiles govern the runtime separately.
+//! Profiles for direct rustc invocations (the generated driver and Rust
+//! fallback shards). Cargo profiles govern the runtime separately; C shards
+//! compile with the verified host C99 compiler's `-O2` flags.
 
 use clap::ValueEnum;
 

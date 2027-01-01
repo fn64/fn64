@@ -3067,7 +3067,7 @@ fn compile_and_run_harness(
     let units = plan_compile_units(&shards);
 
     let flags = BuildProfile::Gate.flags();
-    let compiled = compile_shards(&units, &shards, &flags, runtime_link_args)?;
+    let compiled = compile_shards(&units, &shards, &flags, runtime_link_args, None)?;
     let driver_source = render_driver_source(&units, &shards, banks);
     let binary = link_driver(
         &temp,
@@ -3113,11 +3113,18 @@ fn compile_shards(
     shards: &[BankShard],
     flags: &CompilerFlags,
     runtime_link_args: &[std::ffi::OsString],
+    detected_c_compiler: Option<&c_object::DetectedCompiler>,
 ) -> Result<CompiledShards, String> {
     let objects = shards
         .iter()
         .any(|s| s.c_wrapper.is_some())
-        .then(|| c_object::Cache::new(default_rlib_cache_dir()))
+        .then(|| {
+            let compiler = match detected_c_compiler {
+                Some(compiler) => compiler.clone(),
+                None => c_object::detect_compiler()?,
+            };
+            c_object::Cache::with_compiler(default_rlib_cache_dir(), compiler)
+        })
         .transpose()?;
     let cache = shards
         .iter()
