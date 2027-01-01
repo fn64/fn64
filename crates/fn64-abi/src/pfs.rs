@@ -456,11 +456,11 @@ fn transfer_buffer(len: usize) -> Vec<u8> {
 /// The ABI must supply the live process RDRAM allocation and exclusive context.
 #[no_mangle]
 pub unsafe extern "C" fn osPfsReadWriteFile_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    use fn64_runtime::pfs::PFS_BLOCK_SIZE;
-    use fn64_runtime::SaveOperationKind;
-    const SHIM: &str = "osPfsReadWriteFile_recomp";
+    crate::guest_crash::guest_boundary("osPfsReadWriteFile_recomp", || {
+        use fn64_runtime::pfs::PFS_BLOCK_SIZE;
+        use fn64_runtime::SaveOperationKind;
+        const SHIM: &str = "osPfsReadWriteFile_recomp";
 
-    crate::guest_crash::guest_boundary(SHIM, || {
         // SAFETY: the ABI supplies a live context, RDRAM base and o32 stack.
         // Each stack read checks its complete word before access.
         let (ctx, storage, nbytes, data) = unsafe {
