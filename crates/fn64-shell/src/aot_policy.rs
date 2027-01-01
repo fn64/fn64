@@ -189,9 +189,9 @@ pub fn default_shard_compile_jobs(cores: usize) -> usize {
 /// audio or frame pacing. When idle ([`Pace::Full`]), foreground
 /// [`Reason::Launch`] builds preempt to #1 and get full `cores`, while
 /// background/batch builds split [`default_shard_compile_jobs`] across
-/// `active_slots` with a floor of `2` (clamped by the total budget) so
-/// concurrent builds overlap single-threaded discovery/linking/trial without
-/// CPU/RAM thrashing.
+/// `active_slots` (`max(1, total_jobs / active_slots)`, yielding `>= 2` on all
+/// `>= 4`-core hosts while guaranteeing `active_slots * per_slot <= total_jobs`
+/// on every `>= 2`-core host).
 pub fn compiler_jobs(cores: usize, active_slots: usize, reason: Reason, pace: Pace) -> usize {
     let cores = cores.max(1);
     let total_jobs = default_shard_compile_jobs(cores);
@@ -201,7 +201,7 @@ pub fn compiler_jobs(cores: usize, active_slots: usize, reason: Reason, pace: Pa
             Reason::Launch { .. } => cores,
             _ => {
                 let slots = active_slots.max(1);
-                (total_jobs / slots).max(2).min(total_jobs)
+                (total_jobs / slots).max(1)
             }
         },
     }
@@ -673,7 +673,7 @@ mod tests {
         assert_eq!(compiler_jobs(12, 2, Reason::Requested, Pace::Full), 5);
         assert_eq!(compiler_jobs(8, 2, Reason::Requested, Pace::Full), 4);
         assert_eq!(compiler_jobs(4, 2, Reason::Requested, Pace::Full), 2);
-        assert_eq!(compiler_jobs(2, 2, Reason::Requested, Pace::Full), 2);
+        assert_eq!(compiler_jobs(2, 2, Reason::Requested, Pace::Full), 1);
         assert_eq!(compiler_jobs(1, 2, Reason::Requested, Pace::Full), 1);
     }
 }

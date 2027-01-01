@@ -51,6 +51,9 @@ pub struct CouchFrame {
     pub full_output: egui::FullOutput,
     pub commands: Vec<CouchCommand>,
     pub needs_immediate_repaint: bool,
+    /// Scheduled delayed repaint requested by egui (for example live build
+    /// queue elapsed timers and progress updates), if finite and non-zero.
+    pub repaint_after: Option<std::time::Duration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,6 +355,9 @@ impl CouchUi {
         if self.home.build_queue_open != open {
             self.home.build_queue_open = open;
             self.release_focus();
+            if open {
+                self.focus_nav_sync_pending = true;
+            }
             self.sync_home_scope();
         }
     }
@@ -1058,9 +1064,27 @@ impl CouchUi {
                     self.push_key(egui::Key::Tab, egui::Modifiers::NONE);
                 }
                 GamepadNavEvent::Activate => {
-                    if self.context().memory(|m| m.focused()).is_none() {
-                        let _ = self.focus.ensure_valid_focus();
-                        self.focus.sync_egui_focus(self.context());
+                    let focused_in_queue = self.context().memory(|m| m.focused()).is_some_and(|fid| {
+                        self.focus.zones().iter().any(|z| {
+                            z.id() == FocusZoneId::HOME_BUILD_QUEUE
+                                && z.enabled_controls().any(|c| c.id == fid)
+                        })
+                    });
+                    if !focused_in_queue {
+                        // Establish visible focus inside Build Queue first; never
+                        // fire a command on an unfocused control.
+                        if self
+                            .focus
+                            .zones()
+                            .iter()
+                            .any(|z| z.id() == FocusZoneId::HOME_BUILD_QUEUE)
+                        {
+                            let _ = self.focus.ensure_valid_focus();
+                            self.focus.sync_egui_focus(self.context());
+                            self.saved_focus_anchor = self.focus.active_control();
+                        }
+                        self.focus_nav_sync_pending = true;
+                        return true;
                     }
                     if !self.wants_keyboard_input() {
                         self.push_key(egui::Key::Space, egui::Modifiers::NONE);
@@ -1562,11 +1586,17 @@ impl CouchUi {
                     let _ = self.focus.set_active(zone_id, fid);
                     self.saved_focus_anchor = Some(fid);
                 }
-            } else if zone_has_controls && (focused.is_some() || self.focus_nav_sync_pending) {
-                // Clamp escaped focus back inside the active modal zone.
+            } else if zone_has_controls
+                && (focused.is_some()
+                    || self.focus_nav_sync_pending
+                    || zone_id == FocusZoneId::HOME_BUILD_QUEUE)
+            {
+                // Clamp escaped focus or initialize missing modal focus
+                // deterministically inside the active modal zone.
                 let _ = self.focus.ensure_valid_focus();
                 self.focus.sync_egui_focus(&ctx);
                 self.saved_focus_anchor = self.focus.active_control();
+                ctx.request_repaint();
             } else if !zone_has_controls && focused.is_some() {
                 // Empty/stubbed modal still traps focus: never let underlying
                 // Home controls keep focus behind it.
@@ -1659,8 +1689,20 @@ impl CouchUi {
         };
         let mut open_picker = false;
         let mut close_picker = false;
+        let build_queue_drawn = home.build_queue_open
+            && snapshot.launch.is_none()
+            && !snapshot.ftue.as_ref().is_some_and(|ftue| ftue.visible)
+            && !snapshot.join_modal_open
+            && !snapshot.homebrew.is_some_and(|hb| hb.open)
+            && snapshot.mod_profile_preview.is_none()
+            && snapshot.game_settings.is_none()
+            && self.profile.is_none();
         let profile = &mut self.profile;
         let full_output = ctx.run_ui(raw, |ui| {
+            if snapshot.build_queue.is_some_and(|q| !q.active.is_empty()) {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(250));
+            }
             let mut draw_base = |ui: &mut egui::Ui, commands: &mut Vec<CouchCommand>| {
                 let drew_ftue = snapshot.launch.is_none()
                     && snapshot
@@ -1773,9 +1815,20 @@ impl CouchUi {
                 join_modal_layer = Some(layer_id);
             } else {
                 draw_base(ui, &mut commands);
+                if !build_queue_drawn && home.build_queue_open {
+                    // Build Queue just opened during this frame's click/activation;
+                    // immediately schedule the first Build Queue render pass.
+                    ui.ctx().request_repaint();
+                }
                 let _ = focus.apply_scroll_into_view(ui, SCROLL_INTO_VIEW_MARGIN_PT);
             }
         });
+        let build_queue_just_opened = !build_queue_drawn && self.home.build_queue_open;
+        if build_queue_just_opened {
+            self.release_focus();
+            self.focus_nav_sync_pending = true;
+            self.sync_home_scope();
+        }
         if ptt != self.ptt_held {
             self.ptt_held = ptt;
             commands.push(CouchCommand::SetPushToTalk(ptt));
@@ -1831,7 +1884,7 @@ impl CouchUi {
                 None,
                 false,
             )
-        } else if self.home.build_queue_open && !self.game_settings_open {
+        } else if build_queue_drawn {
             let top_h = if screen_rect.width() < 960.0 {
                 46.0
             } else {
@@ -1866,7 +1919,9 @@ impl CouchUi {
             };
             (zid, ZoneLayout::VerticalList, HarvestBounds::Any, None, false)
         };
-        self.sync_live_focus_graph(zone_id, layout, bounds, layer_filter, strict_modal);
+        if !build_queue_just_opened {
+            self.sync_live_focus_graph(zone_id, layout, bounds, layer_filter, strict_modal);
+        }
 
         let post_visible = filtered_indices(
             snapshot.games,
@@ -1883,9 +1938,6 @@ impl CouchUi {
                 (game.id.to_owned(), game.available)
             })
             .collect();
-        if snapshot.build_queue.is_some_and(|q| !q.active.is_empty()) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(500));
-        }
         finish(full_output, commands)
     }
 
@@ -2238,13 +2290,15 @@ fn is_shell_function_key(key: &winit::keyboard::Key) -> bool {
 }
 
 fn finish(full_output: egui::FullOutput, commands: Vec<CouchCommand>) -> CouchFrame {
-    let needs_immediate_repaint = full_output.viewport_output[&egui::ViewportId::ROOT]
-        .repaint_delay
-        .is_zero();
+    let delay = full_output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    let needs_immediate_repaint = delay.is_zero();
+    let repaint_after = (!delay.is_zero() && delay < std::time::Duration::from_secs(3600))
+        .then_some(delay);
     CouchFrame {
         full_output,
         commands,
         needs_immediate_repaint,
+        repaint_after,
     }
 }
 

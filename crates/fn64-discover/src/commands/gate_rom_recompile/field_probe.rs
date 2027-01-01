@@ -556,6 +556,7 @@ fn build_impl(args: &Args, requested_backend: ShardBackend) -> Result<Value, Bui
     );
     let build =
         |source: &str| link_driver(&temp, source, &compiled.rlibs, &flags.driver, &link.driver);
+    stage("linking");
     let (binary, driver_secs, cache) = if args.driver_cache {
         writeln!(source, r#"const _: () = assert!(matches!(fn64_k10_probe::CACHE_REVISION, b"{revision}"), "expected clean matching K10 build without PGO");"#).unwrap();
         let inputs = || {
@@ -1545,6 +1546,7 @@ mod tests {
         let lines = [
             stage_record("discovering"),
             stage_record("compiling"),
+            stage_record("linking"),
             built.record(&args, REVISION, "false"),
             failed(Refusal::DiscoveryRejected.into()),
             failed(COMPILER_KILLED.to_owned().into()),

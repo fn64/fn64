@@ -8231,3 +8231,255 @@ fn build_queue_dpad_focus_containment_scroll_and_unclipped_across_scales() {
         );
     }
 }
+
+#[test]
+fn build_queue_opening_via_dpad_initializes_focus_and_blocks_blind_activation() {
+    use crate::couch::focus::FocusZoneId;
+    use crate::couch::{
+        BuildConcurrency, BuildQueueActiveItem, BuildQueueStage, BuildQueueUi,
+        BuildQueueWaitingItem,
+    };
+
+    let active = [BuildQueueActiveItem {
+        id: "act-1",
+        title: "Alpenglow GP",
+        stage: BuildQueueStage::Compiling,
+        progress_percent: 42,
+        elapsed: std::time::Duration::from_secs(18),
+        foreground: false,
+        compiler_jobs: 5,
+    }];
+    let waiting = [BuildQueueWaitingItem {
+        id: "wait-1",
+        title: "Starlight Harbor",
+        position: 1,
+        work_label: "Build",
+        can_reorder: true,
+    }];
+    let games = with_native([NativeStatus::InstantReady, NativeStatus::InstantReady]);
+    let snap = CouchHomeSnapshot {
+        games: &games,
+        automatic_native: Some(true),
+        build_queue: Some(BuildQueueUi {
+            active: &active,
+            waiting: &waiting,
+            concurrency: BuildConcurrency::Auto,
+            effective_slots: 2,
+            total_core_budget: 10,
+            per_slot_core_budget: 5,
+        }),
+        ..home()
+    };
+
+    let pill_text = "Building 1 \u{00B7} 1 queued";
+    let is_label_focused = |ui: &CouchUi, frame: &CouchFrame, needle: &str| -> bool {
+        let Some(fid) = ui.context().memory(|m| m.focused()) else {
+            return false;
+        };
+        if ui.context().viewport(|vp| {
+            vp.prev_pass
+                .widgets
+                .info(fid)
+                .and_then(|info| info.label.as_deref())
+                == Some(needle)
+        }) {
+            return true;
+        }
+        let Some(pos) = label(frame, needle) else {
+            return false;
+        };
+        ui.context().viewport(|vp| {
+            vp.prev_pass
+                .widgets
+                .get(fid)
+                .is_some_and(|w| w.rect.expand(4.0).contains(pos))
+        })
+    };
+
+    let run_one = |ui: &mut CouchUi, snap: &CouchHomeSnapshot<'_>, viewport: (u32, u32)| {
+        let mut frame = ui.run_home(viewport, 1.0, snap);
+        frame.full_output.textures_delta.clear();
+        frame
+    };
+
+    for (tag, mode, viewport) in [
+        ("compact-720p", UiScaleMode::Compact, (1280, 720)),
+        ("couch-1080p", UiScaleMode::Couch, (1920, 1080)),
+        ("tv-720p", UiScaleMode::Tv, (1280, 720)),
+    ] {
+        // Path 1: Open Build Queue from Library header pill via real D-pad + A.
+        let mut ui = CouchUi::new();
+        ui.context().global_style_mut(|s| {
+            s.animation_time = 0.;
+            s.scroll_animation = egui::style::ScrollAnimation::none();
+        });
+        ui.set_ui_scale_mode(mode);
+        let _ = home_frame_at(&mut ui, &snap, viewport);
+        let mut reached_pill = false;
+        for _ in 0..40 {
+            ui.handle_gamepad_nav(GamepadNavEvent::Down);
+            let frame = home_frame_at(&mut ui, &snap, viewport);
+            if is_label_focused(&ui, &frame, pill_text) {
+                reached_pill = true;
+                break;
+            }
+        }
+        assert!(reached_pill, "{tag}: D-pad Down never reached Library Build Queue pill");
+
+        // Press A on pill -> transition frame opens Build Queue (no blind command yet).
+        ui.handle_gamepad_nav(GamepadNavEvent::Activate);
+        let transition = run_one(&mut ui, &snap, viewport);
+        assert!(ui.build_queue_open(), "{tag}: pill Activate did not open Build Queue");
+        assert!(
+            transition.commands.is_empty(),
+            "{tag}: pill transition frame emitted unexpected commands: {:?}",
+            transition.commands
+        );
+
+        // Even pressing A immediately before the first Build Queue render must
+        // NOT blindly emit SetBuildConcurrency or any other command.
+        ui.handle_gamepad_nav(GamepadNavEvent::Activate);
+        let first_modal = run_one(&mut ui, &snap, viewport);
+        assert!(
+            first_modal.commands.is_empty(),
+            "{tag}: blind Activate before Build Queue focus emitted commands: {:?}",
+            first_modal.commands
+        );
+        assert_eq!(
+            ui.focus_graph().active_zone(),
+            Some(FocusZoneId::HOME_BUILD_QUEUE),
+            "{tag}: first rendered Build Queue frame lost active_zone"
+        );
+        assert!(
+            ui.focus_graph().active_control().is_some(),
+            "{tag}: first rendered Build Queue frame lost active_control"
+        );
+        assert!(
+            ui.context().memory(|m| m.focused()).is_some(),
+            "{tag}: first rendered Build Queue frame lost egui focus"
+        );
+
+        // Path 2: Open Build Queue from Settings "Compile All (2)" via real D-pad + A.
+        let mut ui = CouchUi::new();
+        ui.context().global_style_mut(|s| {
+            s.animation_time = 0.;
+            s.scroll_animation = egui::style::ScrollAnimation::none();
+        });
+        ui.set_ui_scale_mode(mode);
+        ui.select_home_tab(HomeTab::Settings);
+        let _ = home_frame_at(&mut ui, &snap, viewport);
+        let mut reached_compile = false;
+        for _ in 0..40 {
+            ui.handle_gamepad_nav(GamepadNavEvent::Down);
+            let _ = home_frame_at(&mut ui, &snap, viewport);
+            // Settle scroll_to_me so off-fold Settings controls at TV 1.5x (480pt) paint in view.
+            let frame = home_frame_at(&mut ui, &snap, viewport);
+            if is_label_focused(&ui, &frame, "Compile All (2)") {
+                reached_compile = true;
+                break;
+            }
+        }
+        assert!(
+            reached_compile,
+            "{tag}: D-pad Down never reached Settings Compile All (2)"
+        );
+        ui.handle_gamepad_nav(GamepadNavEvent::Activate);
+        let open_frame = run_one(&mut ui, &snap, viewport);
+        assert!(
+            open_frame.commands.contains(&CouchCommand::CompileAllNative),
+            "{tag}: Compile All (2) did not emit CompileAllNative: {:?}",
+            open_frame.commands
+        );
+        assert!(ui.build_queue_open(), "{tag}: Compile All (2) did not open Build Queue");
+
+        // First actual Build Queue render initializes focus deterministically inside HOME_BUILD_QUEUE.
+        let first_modal = run_one(&mut ui, &snap, viewport);
+        assert!(
+            first_modal.commands.is_empty(),
+            "{tag}: unexpected command on initial Build Queue frame: {:?}",
+            first_modal.commands
+        );
+        assert_eq!(
+            ui.focus_graph().active_zone(),
+            Some(FocusZoneId::HOME_BUILD_QUEUE),
+            "{tag}: Settings->Compile All lost HOME_BUILD_QUEUE active_zone"
+        );
+        assert!(
+            ui.focus_graph().active_control().is_some(),
+            "{tag}: Settings->Compile All lost active_control"
+        );
+        assert!(
+            ui.context().memory(|m| m.focused()).is_some(),
+            "{tag}: Settings->Compile All lost egui focus"
+        );
+    }
+}
+
+#[test]
+fn build_queue_active_schedules_periodic_repaint_deadline() {
+    use crate::couch::{
+        BuildConcurrency, BuildQueueActiveItem, BuildQueueStage, BuildQueueUi,
+    };
+
+    let active = [BuildQueueActiveItem {
+        id: "act-1",
+        title: "Alpenglow GP",
+        stage: BuildQueueStage::Compiling,
+        progress_percent: 45,
+        elapsed: std::time::Duration::from_secs(12),
+        foreground: false,
+        compiler_jobs: 4,
+    }];
+    let active_snap = CouchHomeSnapshot {
+        automatic_native: Some(true),
+        build_queue: Some(BuildQueueUi {
+            active: &active,
+            waiting: &[],
+            concurrency: BuildConcurrency::Auto,
+            effective_slots: 2,
+            total_core_budget: 8,
+            per_slot_core_budget: 4,
+        }),
+        ..home()
+    };
+
+    let mut ui = CouchUi::new();
+    ui.set_build_queue_open(true);
+    // Settle initial transition/focus frames.
+    let _ = home_frame(&mut ui, &active_snap);
+    let mut settled = ui.run_home(WINDOW, 1.0, &active_snap);
+    settled.full_output.textures_delta.clear();
+    let delay = settled
+        .repaint_after
+        .expect("active build must schedule a finite delayed repaint");
+    assert!(
+        delay <= std::time::Duration::from_millis(250),
+        "expected active build repaint_after <= 250ms, got {delay:?}"
+    );
+    assert!(
+        settled.full_output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+            <= std::time::Duration::from_millis(250)
+    );
+
+    // Once builds finish (idle), no periodic repaint timer stays armed.
+    let idle_snap = CouchHomeSnapshot {
+        automatic_native: Some(true),
+        build_queue: Some(BuildQueueUi {
+            active: &[],
+            waiting: &[],
+            concurrency: BuildConcurrency::Auto,
+            effective_slots: 2,
+            total_core_budget: 8,
+            per_slot_core_budget: 4,
+        }),
+        ..home()
+    };
+    let _ = home_frame(&mut ui, &idle_snap);
+    let mut idle_settled = ui.run_home(WINDOW, 1.0, &idle_snap);
+    idle_settled.full_output.textures_delta.clear();
+    assert!(
+        idle_settled.repaint_after.is_none(),
+        "idle build queue must not schedule periodic repaints: {:?}",
+        idle_settled.repaint_after
+    );
+}

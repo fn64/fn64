@@ -923,6 +923,8 @@ struct RomDropApp {
     render_backend: crate::cli::RenderBackendKind,
     /// Monotonic generation for invite preflight requests (discards stale replies).
     preflight_seq: u64,
+    /// Earliest scheduled delayed UI repaint deadline (for live build queue timers).
+    next_repaint_at: Option<Instant>,
     error: Option<String>,
     /// Set once this window is to close.
     outcome: Option<Outcome>,
@@ -3382,7 +3384,12 @@ impl RomDropApp {
         let frame = self
             .couch
             .run_home(extent, window.scale_factor() as f32, &snapshot);
-        if frame.needs_immediate_repaint {
+        if schedule_frame_repaint(
+            &mut self.next_repaint_at,
+            Instant::now(),
+            frame.needs_immediate_repaint,
+            frame.repaint_after,
+        ) {
             window.request_redraw();
         }
         let prepared = self.couch.prepare_gpu_frame(
@@ -4063,13 +4070,44 @@ impl ApplicationHandler<Wake> for RomDropApp {
             self.input_device.on_gamepad_activity(p1_family);
             consumed |= self.couch.handle_gamepad_nav(event);
         }
+        let now = Instant::now();
         let glyph_changed = self.input_device.active_glyph_set() != prev_glyph;
         let ftue_live = self.ftue_visible && self.input_device.active_glyph_set().is_gamepad();
-        let ticked = (self.waiting.as_mut()).is_some_and(|game| game.take_tick(Instant::now()));
-        if consumed || ticked || glyph_changed || ftue_live {
+        let ticked = (self.waiting.as_mut()).is_some_and(|game| game.take_tick(now));
+        let repaint_due = take_due_repaint(&mut self.next_repaint_at, now);
+        if consumed || ticked || glyph_changed || ftue_live || repaint_due {
             self.request_redraw();
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + GAMEPAD_POLL));
+        let next_wake = self
+            .next_repaint_at
+            .map_or(now + GAMEPAD_POLL, |deadline| deadline.min(now + GAMEPAD_POLL));
+        event_loop.set_control_flow(ControlFlow::WaitUntil(next_wake));
+    }
+}
+
+/// Update `next_repaint_at` from a rendered [`fn64_ui::couch::CouchFrame`].
+/// Returns `true` when the caller should request an immediate redraw.
+fn schedule_frame_repaint(
+    next_repaint_at: &mut Option<Instant>,
+    now: Instant,
+    immediate: bool,
+    repaint_after: Option<Duration>,
+) -> bool {
+    if immediate {
+        *next_repaint_at = None;
+        return true;
+    }
+    *next_repaint_at = repaint_after.map(|delay| now + delay);
+    false
+}
+
+/// Consume a due scheduled repaint deadline so `about_to_wait` triggers a redraw.
+fn take_due_repaint(next_repaint_at: &mut Option<Instant>, now: Instant) -> bool {
+    if next_repaint_at.is_some_and(|deadline| now >= deadline) {
+        *next_repaint_at = None;
+        true
+    } else {
+        false
     }
 }
 
@@ -4819,6 +4857,7 @@ pub fn run(
         game_settings: None,
         render_backend: knobs.render.backend,
         preflight_seq: 0,
+        next_repaint_at: None,
         error: launch_error,
         outcome: None,
         relay_url: knobs.netplay_relay_url.clone(),
@@ -5620,5 +5659,37 @@ mod tests {
             reloaded.active_profile().id,
             crate::user_profiles::DEFAULT_PROFILE_ID
         );
+    }
+
+    #[test]
+    fn scheduled_repaint_deadline_fires_when_due() {
+        let base = Instant::now();
+        let mut next = None;
+
+        // Delayed repaint arms `next_repaint_at` without triggering immediate redraw.
+        assert!(!schedule_frame_repaint(
+            &mut next,
+            base,
+            false,
+            Some(Duration::from_millis(250)),
+        ));
+        assert_eq!(next, Some(base + Duration::from_millis(250)));
+        assert!(!take_due_repaint(&mut next, base + Duration::from_millis(100)));
+        assert!(next.is_some());
+
+        // Reaching deadline fires once and clears the armed timer.
+        assert!(take_due_repaint(&mut next, base + Duration::from_millis(250)));
+        assert!(next.is_none());
+        assert!(!take_due_repaint(&mut next, base + Duration::from_millis(300)));
+
+        // Immediate repaint clears any stale deadline and signals immediate redraw.
+        assert!(!schedule_frame_repaint(
+            &mut next,
+            base,
+            false,
+            Some(Duration::from_millis(250)),
+        ));
+        assert!(schedule_frame_repaint(&mut next, base, true, None));
+        assert!(next.is_none());
     }
 }
