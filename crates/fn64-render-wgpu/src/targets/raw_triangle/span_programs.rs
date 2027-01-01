@@ -1,4 +1,4 @@
-//! Per-draw specialized span loop for depth-free, census-free, textured
+//! Per-draw specialized span loop for depth-free, census-free
 //! RGBA16 raw triangles.
 //!
 //! [`super::raster_triangle_scalar`] decides the fragment program, the
@@ -18,9 +18,9 @@
 //! The attribute walk is the scalar loop's: a covered pixel adjacent to the
 //! previous covered pixel steps by the masked X slope, every other covered
 //! pixel re-evaluates the row latch, and an uncovered pixel breaks the run.
-//! Every terminal below is the scalar loop's own arm for the same program,
-//! called with the same operands, so the two loops can differ only in walk
-//! order bookkeeping. `tests/span_programs.rs` holds the differential.
+//! Full blocks of selected interiors use the equivalent vector arithmetic
+//! in `simd.rs`. Edges, tails and unsupported hosts use the scalar terminals
+//! below. See `tests/span_programs.rs` and `tests/simd_spans.rs`.
 //!
 //! `FN64_RAW_TRIANGLE_SPAN_PROGRAMS=0` keeps every draw on the scalar loop as
 //! the same-binary control; absence or exactly `1` enables this loop and any
@@ -50,6 +50,10 @@ use crate::{Coverage, CoverageMask, TmemByteSource};
 
 const RGBA16_BYTES: usize = 2;
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[path = "simd.rs"]
+mod simd;
+
 pub(super) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     let enabled = *ENABLED.get_or_init(|| {
@@ -70,6 +74,8 @@ pub(crate) mod test_override {
     thread_local! {
         static FORCE_SCALAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static FAST_DRAWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        pub(crate) static DISABLE_SIMD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(crate) static VECTOR_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 
     /// Runs `body` with every draw on this thread forced onto the scalar loop.
@@ -130,6 +136,11 @@ trait SpanProgram: Copy {
 
     const SAMPLES_TEXEL: bool = true;
 
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn kernel(self) -> Option<simd::Kernel> {
+        None
+    }
+
     fn write_plain(
         self,
         dest: &mut [u8],
@@ -160,6 +171,11 @@ struct FullCoverageSpan {
 
 impl SpanProgram for FullCoverageSpan {
     const SHADE: ShadeReads = ShadeReads::None;
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn kernel(self) -> Option<simd::Kernel> {
+        Some(simd::Kernel::OneCycle(self))
+    }
 
     #[inline(always)]
     fn write_plain(
@@ -276,6 +292,11 @@ struct FogNoiseSpan {
 
 impl SpanProgram for FogNoiseSpan {
     const SHADE: ShadeReads = ShadeReads::AlphaOnly;
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn kernel(self) -> Option<simd::Kernel> {
+        Some(simd::Kernel::Fog(self, None))
+    }
 
     #[inline(always)]
     fn write_plain(
@@ -428,6 +449,17 @@ struct SourceOverSpan<K: ClosedKind> {
 impl<K: ClosedKind> SpanProgram for SourceOverSpan<K> {
     const SHADE: ShadeReads = ShadeReads::of(K::COMBINER.shade_reads());
 
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn kernel(self) -> Option<simd::Kernel> {
+        (K::COMBINER == ClosedCombiner::FogLerp).then_some(simd::Kernel::Fog(
+            FogNoiseSpan {
+                env: self.env,
+                prim: self.prim,
+            },
+            Some(self.program),
+        ))
+    }
+
     #[inline(always)]
     fn write_plain(
         self,
@@ -470,6 +502,11 @@ struct ShadePassthroughSpan {
 impl SpanProgram for ShadePassthroughSpan {
     const SHADE: ShadeReads = ShadeReads::of(ShadePassthroughProgram::COMBINER.shade_reads());
     const SAMPLES_TEXEL: bool = false;
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn kernel(self) -> Option<simd::Kernel> {
+        Some(simd::Kernel::Shade(self))
+    }
 
     #[inline(always)]
     fn write_plain(
@@ -771,6 +808,8 @@ fn walk_rows<S: TmemByteSource + ?Sized, P: SpanProgram, const TRACK: bool>(
         ),
     };
     let width = draw.width as usize;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let kernel = program.kernel().and_then(simd::detect);
     for row in draw.rows {
         let samples = row.samples(draw.triangle);
         let context = RowContext {
@@ -877,6 +916,27 @@ fn walk_rows<S: TmemByteSource + ?Sized, P: SpanProgram, const TRACK: bool>(
             edge_pixel!(x);
         }
         if full_start < full_end {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            let full_start = if let Some(kernel) = kernel {
+                let start = (full_start - x0) as usize;
+                let end = (full_end - x0) as usize;
+                let count = simd::write(
+                    kernel,
+                    &context,
+                    full_start,
+                    &mut row_color[start * RGBA16_BYTES..end * RGBA16_BYTES],
+                    TRACK.then(|| &mut row_coverage[start..end]),
+                    sampler.as_mut(),
+                )?;
+                // Re-latch the first scalar column after the vector prefix.
+                // interpolate(x) and x successive masked steps wrap identically.
+                if count != 0 {
+                    run.live = false;
+                }
+                full_start + count
+            } else {
+                full_start
+            };
             let start = (full_start - x0) as usize;
             let end = (full_end - x0) as usize;
             let colors =

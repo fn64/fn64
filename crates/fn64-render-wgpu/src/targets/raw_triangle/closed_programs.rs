@@ -19,8 +19,8 @@
 //! [`SourceOverProgram`] covers the `(Combined * CombinedAlpha) +
 //! (Framebuffer * (1 - A))` blender in every active cycle with
 //! `CVG_DST_FULL`, image read, `FORCE_BL`, no alpha compare and no coverage
-//! to alpha. In two-cycle mode cycle two's `Combined` is cycle one's source
-//! unchanged, so the terminal is one source-over composite. The blender
+//! to alpha. In two-cycle mode cycle two blends cycle one's unrounded
+//! result against the same framebuffer sample. The blender
 //! weight is the alpha-dither stage's own output
 //! ([`crate::alpha_compare::apply_alpha_dither`] at the executor's proven
 //! noise endpoint), so `Disabled`, `Noise` and the ordered `MagicSquare`
@@ -293,6 +293,24 @@ pub(super) struct SourceOverProgram {
 }
 
 impl SourceOverProgram {
+    /// The ordered alpha patterns repeat every four columns. Disabled
+    /// preserves all eight bits, even when the noise offset is also zero.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub(super) fn alpha_offsets(self, x: u32, y: u32) -> Option<[u8; 4]> {
+        (self.alpha_dither != AlphaDither::Disabled).then(|| {
+            std::array::from_fn(|i| {
+                crate::alpha_compare::apply_alpha_dither(
+                    0,
+                    self.alpha_dither,
+                    self.rgb_dither,
+                    x as i32 + i as i32,
+                    y as i32,
+                    NOISE_DITHER_THRESHOLD,
+                )
+            })
+        })
+    }
+
     pub(super) fn try_admit(
         format: ColorTargetFormat,
         shading: TexrectShading,

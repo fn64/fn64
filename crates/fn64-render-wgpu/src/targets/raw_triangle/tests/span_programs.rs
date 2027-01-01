@@ -22,6 +22,9 @@ use crate::targets::raw_triangle::span_programs::test_override;
 use crate::targets::raw_triangle::Stepping;
 use crate::targets::ColorCoverageState;
 
+#[path = "simd_spans.rs"]
+mod simd_spans;
+
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 40;
 
