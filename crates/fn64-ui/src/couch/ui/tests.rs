@@ -8444,6 +8444,7 @@ fn build_queue_active_schedules_periodic_repaint_deadline() {
     };
 
     let mut ui = CouchUi::new();
+    ui.context().global_style_mut(|s| s.animation_time = 0.);
     ui.set_build_queue_open(true);
     // Settle initial transition/focus frames.
     let _ = home_frame(&mut ui, &active_snap);
@@ -8482,4 +8483,133 @@ fn build_queue_active_schedules_periodic_repaint_deadline() {
         "idle build queue must not schedule periodic repaints: {:?}",
         idle_settled.repaint_after
     );
+}
+
+#[test]
+fn launch_overlay_over_open_build_queue_keeps_launch_focus_and_stops_immediate_repaints() {
+    use crate::couch::{BuildConcurrency, BuildQueueUi, LaunchCard, LaunchStage, NativeStatus};
+
+    let idle_queue = BuildQueueUi {
+        active: &[],
+        waiting: &[],
+        concurrency: BuildConcurrency::Auto,
+        effective_slots: 2,
+        total_core_budget: 8,
+        per_slot_core_budget: 4,
+    };
+    let queue_snap = CouchHomeSnapshot {
+        automatic_native: Some(true),
+        build_queue: Some(idle_queue),
+        ..home()
+    };
+    let launch_stopped_over_queue_snap = CouchHomeSnapshot {
+        automatic_native: Some(true),
+        build_queue: Some(idle_queue),
+        launch: Some(LaunchCard {
+            title: "Alpha Racer",
+            stage: LaunchStage::Stopped {
+                reason: "build stopped for test",
+            },
+        }),
+        ..home()
+    };
+    let launch_building_over_queue_snap = CouchHomeSnapshot {
+        automatic_native: Some(true),
+        build_queue: Some(idle_queue),
+        launch: Some(LaunchCard {
+            title: "Alpha Racer",
+            stage: LaunchStage::Building {
+                step: NativeStatus::Compiling,
+                elapsed: std::time::Duration::from_secs(4),
+            },
+        }),
+        ..home()
+    };
+
+    let mut ui = CouchUi::new();
+    ui.context().global_style_mut(|s| {
+        s.animation_time = 0.;
+        s.scroll_animation = egui::style::ScrollAnimation::none();
+    });
+    ui.set_build_queue_open(true);
+    let _ = home_frame(&mut ui, &queue_snap);
+    assert_eq!(
+        ui.focus_graph().active_zone(),
+        Some(FocusZoneId::HOME_BUILD_QUEUE)
+    );
+
+    // A launch overlay (e.g., dropping a single ROM) takes precedence while
+    // `build_queue_open` remains true. Stale Build Queue focus is cleared,
+    // D-pad navigation focuses HOME_LAUNCH cleanly, focus persists across
+    // subsequent frames, and settled frames do NOT spam immediate repaints.
+    let _ = home_frame(&mut ui, &launch_stopped_over_queue_snap);
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Right));
+    let _ = home_frame(&mut ui, &launch_stopped_over_queue_snap);
+    let _ = home_frame(&mut ui, &launch_stopped_over_queue_snap);
+    let mut settled = ui.run_home(WINDOW, 1.0, &launch_stopped_over_queue_snap);
+    settled.full_output.textures_delta.clear();
+    assert!(ui.build_queue_open());
+    assert_eq!(
+        ui.focus_graph().active_zone(),
+        Some(FocusZoneId::HOME_LAUNCH),
+        "launch overlay must own focus over an occluded Build Queue"
+    );
+    assert!(
+        ui.focus_graph().active_control().is_some(),
+        "launch overlay must retain an active focus control"
+    );
+    assert!(
+        ui.context().memory(|m| m.focused()).is_some(),
+        "launch overlay must retain egui keyboard/gamepad focus"
+    );
+    assert!(
+        settled.repaint_after.is_none(),
+        "settled static launch overlay over idle Build Queue must not schedule repaints: {:?}",
+        settled.repaint_after
+    );
+    assert!(
+        settled.full_output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+            > std::time::Duration::from_secs(1),
+        "settled static launch overlay over Build Queue must not spam immediate repaints: {:?}",
+        settled.full_output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    );
+
+    // Building launch overlay over open Build Queue also keeps HOME_LAUNCH focus
+    // after D-pad navigation and only uses its non-zero spinner cadence (never 0ms spam).
+    let _ = home_frame(&mut ui, &launch_building_over_queue_snap);
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Right));
+    let _ = home_frame(&mut ui, &launch_building_over_queue_snap);
+    let _ = home_frame(&mut ui, &launch_building_over_queue_snap);
+    let mut building_settled = ui.run_home(WINDOW, 1.0, &launch_building_over_queue_snap);
+    building_settled.full_output.textures_delta.clear();
+    assert_eq!(
+        ui.focus_graph().active_zone(),
+        Some(FocusZoneId::HOME_LAUNCH)
+    );
+    assert!(ui.focus_graph().active_control().is_some());
+    assert!(
+        building_settled.full_output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+            > std::time::Duration::ZERO,
+        "building launch overlay over open Build Queue must not request immediate 0ms repaint: {:?}, causes={:?}",
+        building_settled.full_output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        ui.context().repaint_causes()
+    );
+    // Activating the focused Cancel button on the launch overlay must emit
+    // CancelLaunch instead of being swallowed by the occluded Build Queue.
+    assert!(ui.handle_gamepad_nav(GamepadNavEvent::Activate));
+    let cancel_frame = home_frame(&mut ui, &launch_building_over_queue_snap);
+    assert!(
+        cancel_frame.commands.contains(&CouchCommand::CancelLaunch),
+        "Activate on launch overlay over open Build Queue must emit CancelLaunch: {:?}",
+        cancel_frame.commands
+    );
+
+    // Dismissing the launch overlay restores HOME_BUILD_QUEUE focus cleanly.
+    let _ = home_frame(&mut ui, &queue_snap);
+    let _ = home_frame(&mut ui, &queue_snap);
+    assert_eq!(
+        ui.focus_graph().active_zone(),
+        Some(FocusZoneId::HOME_BUILD_QUEUE)
+    );
+    assert!(ui.focus_graph().active_control().is_some());
 }

@@ -2461,11 +2461,13 @@ struct State {
     prewarm_scan_queue: VecDeque<EffectiveRomSource>,
     /// O(1) deduplication set mirroring `prewarm_scan_queue`.
     prewarm_scan_queued: HashSet<EffectiveRomSource>,
-    /// Targets currently being hashed off-lock by a pre-warm scan worker.
+    /// Targets currently being hashed off-lock by a pre-warm scan worker,
+    /// mapped to the latest `cancel_all_epoch` intent for that target.
     /// Kept owned until scan completion under the state lock so overlapping
-    /// `prewarm_batch` calls cannot schedule a duplicate scan whose completion
-    /// outlives a single `cancelled_prewarms` marker.
-    prewarm_scan_in_flight: HashSet<EffectiveRomSource>,
+    /// `prewarm_batch` calls cannot schedule a duplicate scan, while a fresh
+    /// explicit reimport after `cancel_all()` updates the target's epoch so the
+    /// completing scan admits the fresh build instead of reinstating suppression.
+    prewarm_scan_in_flight: HashMap<EffectiveRomSource, u64>,
     /// Active background pre-warm scan worker threads (<= MAX_PREWARM_SCAN_WORKERS).
     prewarm_scan_workers: usize,
     /// The player's switch, as last read.
@@ -2778,6 +2780,8 @@ struct Shared {
     shelf_scan_hook: Mutex<Option<Arc<dyn Fn(&EffectiveRomSource) + Send + Sync>>>,
     #[cfg(test)]
     prewarm_worker_retire_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    lock_wait_hook: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
 }
 
 impl Shared {
@@ -2951,27 +2955,33 @@ impl Shared {
         let mut changed = false;
 
         // Reconcile foreground Launch promotion on an already-running build:
-        // a build spawned at background priority or reduced core count must be
-        // restarted with full foreground cores and priority (preserving shards).
-        let promoted_underbudget: Vec<EffectiveRomSource> = state
-            .running
-            .iter()
-            .filter(|run| {
-                !run.cancelled
-                    && run.build.job.work == Work::Build
-                    && run.build.pace == Pace::Full
-                    && matches!(run.build.job.reason, Reason::Launch { .. })
-                    && (!run.foreground_process
-                        || run.compiler_jobs
-                            < aot_policy::compiler_jobs(
-                                self.cores,
-                                1,
-                                run.build.job.reason,
-                                run.build.pace,
-                            ))
-            })
-            .map(|run| run.build.job.key.clone())
-            .collect();
+        // a build spawned at gameplay pace (`Pace::Background`), background
+        // priority, or reduced core count must be restarted when the player is
+        // waiting on it and gameplay has ended (`Play::Nothing`), preserving
+        // compiled shards.
+        let promoted_underbudget: Vec<EffectiveRomSource> = if state.profile_play == Play::Nothing {
+            state
+                .running
+                .iter()
+                .filter(|run| {
+                    !run.cancelled
+                        && run.build.job.work == Work::Build
+                        && matches!(run.build.job.reason, Reason::Launch { .. })
+                        && (run.build.pace != Pace::Full
+                            || !run.foreground_process
+                            || run.compiler_jobs
+                                < aot_policy::compiler_jobs(
+                                    self.cores,
+                                    1,
+                                    run.build.job.reason,
+                                    Pace::Full,
+                                ))
+                })
+                .map(|run| run.build.job.key.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         for target in promoted_underbudget {
             if let Some(job) = state.kill(&target) {
                 if !state.standings.get(&target).is_some_and(is_refresh_standing) {
@@ -3203,11 +3213,13 @@ impl Shared {
                         continue;
                     }
                     // Interleaving closed: keep `target` in `prewarm_scan_in_flight`
-                    // from pop until scan completion under `state` so an overlapping
-                    // `prewarm_batch` + `cancel_prewarm_and_shelve` cannot run a
-                    // second concurrent scan that survives the single cancel marker.
-                    state.prewarm_scan_in_flight.insert(target.clone());
-                    break Some((target, state.cancel_all_epoch));
+                    // mapped to its intent epoch from pop until scan completion
+                    // under `state` so an overlapping `prewarm_batch` + cancel
+                    // cannot run a duplicate scan, while a fresh explicit
+                    // reimport after `cancel_all()` can refresh the intent epoch.
+                    let epoch = state.cancel_all_epoch;
+                    state.prewarm_scan_in_flight.insert(target.clone(), epoch);
+                    break Some((target, epoch));
                 };
                 if popped.is_none() {
                     // Interleaving closed: retire this worker atomically under
@@ -3273,9 +3285,10 @@ impl Shared {
                     ),
                 };
             let mut state = self.state();
-            if let Some(done_target) = in_flight_guard.disarm() {
-                state.prewarm_scan_in_flight.remove(&done_target);
-            }
+            let effective_epoch = in_flight_guard
+                .disarm()
+                .and_then(|done_target| state.prewarm_scan_in_flight.remove(&done_target))
+                .unwrap_or(popped_epoch);
             state
                 .phases
                 .entry(target.clone())
@@ -3288,7 +3301,7 @@ impl Shared {
             state.meta.insert(target.clone(), meta);
             let cancelled = state.cancelled_prewarms.remove(&target)
                 || state.auto_suppressed.contains(&target)
-                || state.cancel_all_epoch != popped_epoch;
+                || state.cancel_all_epoch != effective_epoch;
             let in_flight = state
                 .running
                 .iter()
@@ -3712,6 +3725,17 @@ impl Shared {
             }
             if locked {
                 return Ok(lock);
+            }
+            #[cfg(test)]
+            {
+                let hook = self
+                    .lock_wait_hook
+                    .lock()
+                    .expect("lock_wait_hook poisoned")
+                    .clone();
+                if let Some(hook) = hook {
+                    hook(name);
+                }
             }
             waited = true;
             drop(
@@ -4486,6 +4510,8 @@ impl AotManager {
             shelf_scan_hook: Mutex::new(None),
             #[cfg(test)]
             prewarm_worker_retire_hook: Mutex::new(None),
+            #[cfg(test)]
+            lock_wait_hook: Mutex::new(None),
         };
         let manager = Self {
             shared: Arc::new(shared),
@@ -4609,7 +4635,7 @@ impl AotManager {
                 state.prewarm_scan_queue.drain(..).collect();
             state.prewarm_scan_queued.clear();
             let in_flight_scans: Vec<EffectiveRomSource> =
-                state.prewarm_scan_in_flight.iter().cloned().collect();
+                state.prewarm_scan_in_flight.keys().cloned().collect();
             for target in queued_scans.into_iter().chain(in_flight_scans) {
                 state.cancelled_prewarms.insert(target.clone());
                 state.auto_suppressed.insert(target);
@@ -4983,7 +5009,7 @@ impl AotManager {
             let has_queue_job = state.live(target).is_some()
                 || state.waiting.iter().any(|job| &job.key == target)
                 || state.prewarm_scan_queued.contains(target)
-                || state.prewarm_scan_in_flight.contains(target);
+                || state.prewarm_scan_in_flight.contains_key(target);
             if has_queue_job || !state.phases.get(target).is_some_and(Phase::is_ready) {
                 state.cancelled_prewarms.insert(target.clone());
                 if state.prewarm_scan_queued.remove(target) {
@@ -5138,6 +5164,8 @@ impl AotManager {
                 if state.cancel_all_epoch != scan_epoch
                     && !in_flight
                     && !state.prewarm_scan_queued.contains(&target)
+                    && state.prewarm_scan_in_flight.get(&target).copied()
+                        != Some(state.cancel_all_epoch)
                 {
                     state.auto_suppressed.insert(target.clone());
                 }
@@ -5266,7 +5294,12 @@ impl AotManager {
                     }
                     continue;
                 }
-                if state.prewarm_scan_in_flight.contains(&target) {
+                let current_epoch = state.cancel_all_epoch;
+                if let Some(in_flight_epoch) = state.prewarm_scan_in_flight.get_mut(&target) {
+                    // Refresh the in-flight scan's intent epoch so an explicit
+                    // reimport after `cancel_all()` is admitted rather than
+                    // re-suppressed when the in-flight scan finishes.
+                    *in_flight_epoch = current_epoch;
                     continue;
                 }
                 if state.prewarm_scan_queued.insert(target.clone()) {
@@ -9786,7 +9819,7 @@ target_sha256 = "{derived_sha}"
         {
             let state = manager.shared.state();
             let key = EffectiveRomSource::BaseRom(rom.clone());
-            assert!(state.prewarm_scan_in_flight.contains(&key));
+            assert!(state.prewarm_scan_in_flight.contains_key(&key));
             assert!(
                 state.prewarm_scan_queue.is_empty(),
                 "overlapping prewarm must not requeue an in-flight scan target"
@@ -10274,6 +10307,55 @@ target_sha256 = "{derived_sha}"
         });
     }
 
+    /// B1 follow-up regression: a fresh explicit reimport (`prewarm`) arriving
+    /// AFTER `cancel_all()` while the old cancelled prewarm scan is still
+    /// in-flight off-lock must refresh the scan's intent epoch so the fresh
+    /// reimport succeeds instead of being dropped and re-suppressed.
+    #[test]
+    fn fresh_reimport_during_in_flight_cancelled_prewarm_scan_is_not_suppressed() {
+        use std::sync::Barrier;
+
+        let bench = Bench::new(&format!("game native\n{BUILT}"));
+        let rom = bench.rom("b1_reimport.z64", 144);
+        bench.profile().set_automatic(true).unwrap();
+        let manager = bench.automatic(REVISION);
+
+        let scan_entered = Arc::new(Barrier::new(2));
+        let scan_release = Arc::new(Barrier::new(2));
+        let s_in = Arc::clone(&scan_entered);
+        let s_out = Arc::clone(&scan_release);
+        let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *manager.shared.prewarm_scan_hook.lock().unwrap() = Some(Arc::new(move |_| {
+            if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                s_in.wait();
+                s_out.wait();
+            }
+        }));
+
+        // 1. Start prewarm scan and block it off-lock.
+        manager.prewarm(rom.clone());
+        scan_entered.wait();
+
+        // 2. Cancel All while the scan is in-flight.
+        let _ = manager.cancel_all();
+
+        // 3. User explicitly reimports the same ROM while the old scan is still blocked.
+        manager.prewarm(rom.clone());
+
+        // 4. Release the old scan -> it must admit the fresh reimport cleanly.
+        scan_release.wait();
+        until("fresh reimport built cleanly after stale scan finished", || {
+            manager.phase(&rom) == Some(Phase::Ready)
+        });
+        assert!(
+            !manager
+                .shared
+                .state()
+                .auto_suppressed
+                .contains(&EffectiveRomSource::BaseRom(rom))
+        );
+    }
+
     /// B2 regression: active compiler job sum must never exceed
     /// `default_shard_compile_jobs(cores)` on staggered arrival or live `1 -> 2`
     /// concurrency switches, and promoting a running background build to foreground
@@ -10392,6 +10474,78 @@ target_sha256 = "{derived_sha}"
                 snap.active
             );
             snap.active.len() == 2 && snap.active.iter().all(|a| a.compiler_jobs == 5)
+        });
+    }
+
+    /// B2 follow-up regression: a build started at gameplay pace
+    /// (`Pace::Background`, reduced jobs) during `Play::Solo` must restart at
+    /// `Pace::Full` with full cores and foreground priority once solo play ends
+    /// and the user clicks Play (`Reason::Launch`).
+    #[test]
+    fn solo_play_background_build_promoted_to_launch_restarts_at_full_pace_and_cores() {
+        let bench = Bench::new(&format!(
+            "echo \"$SHA:$FN64_RECOMPILE_JOBS\" >> $B/jobs.log\n\
+             {WAIT}\
+             game native\n{BUILT}"
+        ));
+        let root = bench.dir.path();
+        let engine_dir = bench.engine_dir();
+        let engine = Engine {
+            discover_bin: engine_dir.join(BUILDER),
+            shell_jsonl: engine_dir.join(HOST_RECORDS),
+            rlib_dir: engine_dir.join("target").join("release").join("deps"),
+            dir: engine_dir,
+            toolchain_bin: PathBuf::from("/usr/bin"),
+            free_space_floor: 1,
+            free_space: |_| Ok(1),
+            trial_patience: Duration::from_secs(3600),
+        };
+        let manager = AotManager::with_engine_paths_and_cores(
+            bench.cache(REVISION),
+            ProfilePaths::resolve(Some(root)),
+            Ok(engine),
+            bench.profile(),
+            BesideGame::Background,
+            Play::Solo,
+            12,
+            || {},
+        );
+        let rom = bench.rom("b2_solo_bg.z64", 145);
+        let sha = rom_sha256(&rom).unwrap();
+
+        // Start during solo play -> runs at Pace::Background with reduced jobs.
+        manager.request([rom.clone()]);
+        until("started at Pace::Background with reduced jobs during Play::Solo", || {
+            let state = manager.shared.state();
+            state.running.iter().any(|r| {
+                !r.cancelled
+                    && r.build.job.key == EffectiveRomSource::BaseRom(rom.clone())
+                    && r.build.pace == Pace::Background
+                    && r.compiler_jobs < 12
+                    && !r.foreground_process
+            })
+        });
+
+        // Solo play ends, then user clicks Play (Reason::Launch) -> must restart
+        // at Pace::Full with all 12 cores and foreground priority.
+        manager.set_play(Play::Nothing);
+        manager.launch(rom.clone(), false);
+        until("promoted to Pace::Full with 12 cores and foreground priority", || {
+            let state = manager.shared.state();
+            state.running.iter().any(|r| {
+                !r.cancelled
+                    && r.build.job.key == EffectiveRomSource::BaseRom(rom.clone())
+                    && r.build.pace == Pace::Full
+                    && r.compiler_jobs == 12
+                    && r.foreground_process
+                    && matches!(r.build.job.reason, Reason::Launch { .. })
+            })
+        });
+        until("jobs.log recorded 12-core foreground launch after solo background start", || {
+            std::fs::read_to_string(bench.dir.path().join("jobs.log"))
+                .unwrap_or_default()
+                .lines()
+                .any(|line| line == format!("{sha}:12"))
         });
     }
 
@@ -10591,8 +10745,9 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
         assert_eq!(manager.phase(&rom), Some(Phase::Ready));
     }
 
-    /// B7 regression: cancelling a refresh trial while it waits on `PUBLISH_LOCK`
-    /// must roll back the persisted `attempts` increment in `refresh/trial.json`.
+    /// B7 regression: cancelling a passing refresh trial while it is actively
+    /// blocked on `PUBLISH_LOCK` (`TryLockError::WouldBlock`) must roll back
+    /// the persisted `attempts` increment in `refresh/trial.json`.
     #[test]
     fn cancelled_refresh_trial_waiting_on_publish_lock_rolls_back_attempts() {
         let bench = Bench::new("");
@@ -10601,7 +10756,8 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
         let cache = bench.cache(REVISION);
         let initial_exe = bench.dir.path().join("b7_initial_exe");
         std::fs::copy(bench.dir.path().join("game.sh"), &initial_exe).unwrap();
-        // Publish active native build, then stage a refresh candidate ready for trial.
+        std::fs::set_permissions(&initial_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Publish active native build, then stage an executable refresh candidate ready for trial.
         cache.publish(&sha, &initial_exe, 1.0).unwrap();
         let _digest = write_test_observed_plan(
             &cache.observed_dir(&sha),
@@ -10611,6 +10767,7 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
         );
         let staged = bench.dir.path().join("refresh_cand");
         std::fs::copy(bench.dir.path().join("game.sh"), &staged).unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
         cache
             .stage(&staged, cache.identity_for(&sha), 1.0)
             .unwrap();
@@ -10620,41 +10777,47 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
             .expect("staged refresh candidate");
         assert_eq!(cache.standing(&sha), Standing::RefreshUntried);
 
-        // Hold PUBLISH_LOCK exclusively so the passing refresh trial blocks on it!
+        // Hold PUBLISH_LOCK exclusively so the passing refresh trial hits WouldBlock on it.
         let publish_lock = cache.lock_file(&sha, PUBLISH_LOCK).unwrap();
         publish_lock.lock().unwrap();
 
         bench.profile().set_automatic(true).unwrap();
         let manager = bench.automatic(REVISION);
+        let hit_publish_lock = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hit_flag = Arc::clone(&hit_publish_lock);
+        *manager.shared.lock_wait_hook.lock().unwrap() = Some(Arc::new(move |lock_name| {
+            if lock_name == PUBLISH_LOCK {
+                hit_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }));
         manager.shelve(shelf(&[(&rom, Source::Played)]));
 
-        // Wait until the refresh trial ran, persisted attempts == 1, and is now
-        // blocked waiting on PUBLISH_LOCK.
-        until("refresh trial persisted attempt and reached PUBLISH_LOCK", || {
+        // Wait until the refresh trial actually PASSED and hit WouldBlock on PUBLISH_LOCK!
+        until("passing refresh trial blocked on PUBLISH_LOCK", || {
+            hit_publish_lock.load(std::sync::atomic::Ordering::SeqCst)
+        });
+        assert_eq!(
             cache
                 .refresh_trials(&sha, &refresh_build.executable_sha256)
-                .attempts
-                == 1
-                && manager
-                    .build_queue_snapshot()
-                    .active
-                    .iter()
-                    .any(|a| a.path == rom && a.work == Work::Trial)
-        });
+                .attempts,
+            1,
+            "persisted attempt must be 1 while blocked on PUBLISH_LOCK"
+        );
 
-        // Cancel All while PUBLISH_LOCK is still held by the test thread!
+        // Cancel All while PUBLISH_LOCK is still held by this test thread!
         assert_eq!(manager.cancel_all(), 1);
         until("cancelled refresh trial unwound and exited", || {
             manager.shared.state().running.is_empty()
         });
-        drop(publish_lock);
 
+        // Verify rollback happened cleanly while PUBLISH_LOCK is still held.
         let rolled_back = cache.refresh_trials(&sha, &refresh_build.executable_sha256);
         assert_eq!(
             rolled_back.attempts, 0,
             "interrupted refresh trial waiting on PUBLISH_LOCK must roll back attempts"
         );
         assert!(rolled_back.passed.is_none());
+        drop(publish_lock);
     }
 }
 

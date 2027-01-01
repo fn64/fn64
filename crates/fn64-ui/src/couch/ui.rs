@@ -648,6 +648,9 @@ impl CouchUi {
         self.focus.transition_to_scope(scope);
         if prev != Some(scope) {
             self.saved_focus_anchor = None;
+            if scope == FocusViewScope::HomeLaunch {
+                self.release_focus();
+            }
         }
     }
 
@@ -978,6 +981,12 @@ impl CouchUi {
             match event {
                 GamepadNavEvent::PrevTab | GamepadNavEvent::NextTab => return true,
                 GamepadNavEvent::Activate if !focused => return true,
+                GamepadNavEvent::Activate => {
+                    if !self.wants_keyboard_input() {
+                        self.push_key(egui::Key::Space, egui::Modifiers::NONE);
+                    }
+                    return true;
+                }
                 GamepadNavEvent::Left | GamepadNavEvent::Up => {
                     self.push_key(egui::Key::Tab, egui::Modifiers::SHIFT);
                     return true;
@@ -1054,7 +1063,12 @@ impl CouchUi {
 
         // 5b. Native Build Queue panel/drawer on Home: keep D-pad/keyboard focus
         //     strictly inside FocusZoneId::HOME_BUILD_QUEUE and unwind cleanly on Back.
-        if self.view == View::Home && self.home.build_queue_open && !self.game_settings_open {
+        if self.view == View::Home
+            && self.home.build_queue_open
+            && !self.launching
+            && !self.ftue_active
+            && !self.game_settings_open
+        {
             match event {
                 GamepadNavEvent::PrevTab | GamepadNavEvent::NextTab => return true,
                 GamepadNavEvent::Up | GamepadNavEvent::Left => {
@@ -1689,14 +1703,15 @@ impl CouchUi {
         };
         let mut open_picker = false;
         let mut close_picker = false;
-        let build_queue_drawn = home.build_queue_open
-            && snapshot.launch.is_none()
+        let build_queue_was_open = home.build_queue_open;
+        let build_queue_allowed = snapshot.launch.is_none()
             && !snapshot.ftue.as_ref().is_some_and(|ftue| ftue.visible)
             && !snapshot.join_modal_open
             && !snapshot.homebrew.is_some_and(|hb| hb.open)
             && snapshot.mod_profile_preview.is_none()
             && snapshot.game_settings.is_none()
             && self.profile.is_none();
+        let build_queue_drawn = build_queue_was_open && build_queue_allowed;
         let profile = &mut self.profile;
         let full_output = ctx.run_ui(raw, |ui| {
             if snapshot.build_queue.is_some_and(|q| !q.active.is_empty()) {
@@ -1815,7 +1830,7 @@ impl CouchUi {
                 join_modal_layer = Some(layer_id);
             } else {
                 draw_base(ui, &mut commands);
-                if !build_queue_drawn && home.build_queue_open {
+                if !build_queue_was_open && home.build_queue_open && build_queue_allowed {
                     // Build Queue just opened during this frame's click/activation;
                     // immediately schedule the first Build Queue render pass.
                     ui.ctx().request_repaint();
@@ -1823,7 +1838,8 @@ impl CouchUi {
                 let _ = focus.apply_scroll_into_view(ui, SCROLL_INTO_VIEW_MARGIN_PT);
             }
         });
-        let build_queue_just_opened = !build_queue_drawn && self.home.build_queue_open;
+        let build_queue_just_opened =
+            !build_queue_was_open && self.home.build_queue_open && build_queue_allowed;
         if build_queue_just_opened {
             self.release_focus();
             self.focus_nav_sync_pending = true;
