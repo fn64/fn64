@@ -173,8 +173,11 @@ def build_identity(binary, artifacts):
             for path in msg["linked_paths"]:
                 directory = Path(path.split("=", 1)[-1])
                 files.update(p for p in directory.iterdir() if p.suffix in (".a", ".o", ".dylib", ".tbd"))
-    inputs = (PROBE_FLAGS, flags, query("rustc", "-vV"), query("xcrun", "--show-sdk-build-version"),
-              query("xcrun", "--show-sdk-path"), sorted(features, key=lambda f: json.dumps(f, sort_keys=True)),
+    # xcrun --show-sdk-build-version rejects some valid command line tools SDKs.
+    sdk = Path(query("xcrun", "--show-sdk-path"))
+    files.update((sdk / "SDKSettings.json", sdk / "System/Library/CoreServices/SystemVersion.plist"))
+    inputs = (PROBE_FLAGS, flags, query("rustc", "-vV"), str(sdk),
+              sorted(features, key=lambda f: json.dumps(f, sort_keys=True)),
               [(str(p), digest(p)) for p in sorted(files)])
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
