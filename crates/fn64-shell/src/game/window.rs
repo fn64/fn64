@@ -3095,7 +3095,18 @@ impl WindowApp {
             | CouchCommand::BeginStickCalibration
             | CouchCommand::ResetStickCalibration
             | CouchCommand::SetStickDeadzonePercent(_)
-            | CouchCommand::SetRumbleEnabled(_)) => {
+            | CouchCommand::SetRumbleEnabled(_)
+            | CouchCommand::SetControlScope(_)
+            | CouchCommand::SetControllerProfileOverride { .. }
+            | CouchCommand::SelectControlPresetById(_)
+            | CouchCommand::SaveCustomControlPreset { .. }
+            | CouchCommand::DuplicateControlPreset { .. }
+            | CouchCommand::RenameCustomControlPreset { .. }
+            | CouchCommand::DeleteCustomControlPreset { .. }
+            | CouchCommand::ResetControlsToDefault
+            | CouchCommand::ClearButtonBinding { .. }
+            | CouchCommand::BeginStickKeyRemap(_)
+            | CouchCommand::ClearStickKeyBinding(_)) => {
                 if matches!(
                     cmd,
                     CouchCommand::CancelButtonRemap | CouchCommand::BeginButtonRemap(_)
@@ -4844,6 +4855,92 @@ fn apply_controller_studio_command_for_port(
         CouchCommand::SetRumbleEnabled(enabled) => {
             config.set_rumble_enabled(*enabled);
             gamepads.apply_rumble_config(config);
+            config.save();
+            None
+        }
+        CouchCommand::SetControlScope(scope) => {
+            match scope {
+                fn64_ui::ControlScope::Global => {
+                    config.reset_active_game_profile();
+                }
+                fn64_ui::ControlScope::PerGame => {
+                    let _ = config.enable_active_game_profile();
+                }
+            }
+            config.save();
+            None
+        }
+        CouchCommand::SetControllerProfileOverride { port: target_port, profile } => {
+            config.set_profile_override(*target_port, *profile);
+            config.save();
+            None
+        }
+        CouchCommand::SelectControlPresetById(id) => {
+            if crate::input_presets::apply_preset_by_id(config, port, id) {
+                config.save();
+            }
+            None
+        }
+        CouchCommand::SaveCustomControlPreset { name } => {
+            let _ = config.save_custom_preset(name, port);
+            config.save();
+            Some("Saved custom control preset.")
+        }
+        CouchCommand::DuplicateControlPreset {
+            source_id,
+            new_name,
+        } => {
+            if let Some(created) = config.duplicate_preset(source_id, new_name, port) {
+                let _ = crate::input_presets::apply_preset_by_id(config, port, &created.id);
+                config.save();
+                Some("Duplicated control preset.")
+            } else {
+                None
+            }
+        }
+        CouchCommand::RenameCustomControlPreset { id, new_name } => {
+            if config.rename_custom_preset(id, new_name) {
+                config.save();
+            }
+            None
+        }
+        CouchCommand::DeleteCustomControlPreset { id } => {
+            if config.delete_custom_preset(id) {
+                config.save();
+                Some("Deleted custom control preset.")
+            } else {
+                None
+            }
+        }
+        CouchCommand::ResetControlsToDefault => {
+            config.restore_defaults();
+            config.save();
+            Some("Reset controls to default.")
+        }
+        CouchCommand::ClearButtonBinding { button, gamepad } => {
+            let btn = N64Button::from_ui(*button);
+            if *gamepad {
+                if port == 0 {
+                    config.unbind_pad(btn);
+                } else if let Some(p) = crate::input_map::PlayerPort::from_zero_based(port) {
+                    if let Some(map) = config.port_gamepads.get_mut(&p) {
+                        map.remove(&btn);
+                    }
+                }
+            } else {
+                config.unbind_key(crate::input_map::BindTarget::Button(btn));
+            }
+            config.save();
+            None
+        }
+        CouchCommand::ClearStickKeyBinding(dir) => {
+            let sdir = match dir {
+                fn64_ui::StickDir::Up => crate::input_map::StickDir::Up,
+                fn64_ui::StickDir::Down => crate::input_map::StickDir::Down,
+                fn64_ui::StickDir::Left => crate::input_map::StickDir::Left,
+                fn64_ui::StickDir::Right => crate::input_map::StickDir::Right,
+            };
+            config.unbind_key(crate::input_map::BindTarget::Stick(sdir));
             config.save();
             None
         }

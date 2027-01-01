@@ -4,12 +4,17 @@
 //! (`Small = 13 pt`, `Body/Button = 16 pt`, `Monospace = 15.5 pt`,
 //! `Heading = 22 pt`) while keeping all mutations behind typed [`UiCommand`]s.
 
+use crate::controls::{
+    draw_controls_inspector, BindingRowData, BuiltInPreset, ControlScope, ControllerProfile,
+    ControlsAction, ControlsInspectorMode, ControlsInspectorSnapshot, ControlsInspectorState,
+    PhysicalButton, PortControlsStatus,
+};
 use crate::model::{
-    apply_deadzone_f, AntiAliasing, AudioSnapshot, BindTarget, CameraAspect, Capture,
+    apply_deadzone_f, AntiAliasing, AudioSnapshot, CameraAspect, Capture,
     CaptureResolution, CrtMode, DebugSnapshot, DisplayFilter, FrameRateTarget, GamepadNavEvent,
     HdrMode, HudReadout, InputSnapshot, MotionInterpolation, MsaaMode, N64Button, NetplayMode,
     NetplaySnapshot,
-    NetplayStatus, RemasterLightingMode, RenderResolution, SpriteFilter, StickDir, Tab, UiCommand,
+    NetplayStatus, RemasterLightingMode, RenderResolution, SpriteFilter, Tab, UiCommand,
     UiSnapshot, UpscaleStyle, VideoSnapshot,
 };
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
@@ -115,6 +120,8 @@ pub struct Overlay {
     /// Reset is deliberately two-step: a stray click must not replace every
     /// binding in a persistent user config.
     reset_armed: bool,
+    /// Persistent presentation state for the Comp B + Comp C Controls Inspector.
+    controls_state: ControlsInspectorState,
     /// Whether the opt-in Debug tab is enabled by the host (`UiSnapshot::debug`).
     debug_tab_enabled: bool,
 }
@@ -126,11 +133,12 @@ impl Default for Overlay {
 }
 
 pub(crate) fn apply_n64_theme(ctx: &egui::Context) {
+    ctx.set_fonts(crate::couch::theme::build_font_definitions());
     let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = SMOKE;
-    visuals.window_fill = SMOKE;
-    visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x2A, 0x2A, 0x2F));
-    visuals.window_corner_radius = CornerRadius::same(6);
+    visuals.panel_fill = Color32::from_rgb(0x0E, 0x10, 0x16);
+    visuals.window_fill = Color32::from_rgb(0x0E, 0x10, 0x16);
+    visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x2A, 0x2F, 0x3E));
+    visuals.window_corner_radius = CornerRadius::same(10);
     visuals.override_text_color = Some(INK);
     ctx.set_visuals(visuals);
     ctx.all_styles_mut(|style| {
@@ -182,6 +190,7 @@ impl Overlay {
             winit_input: crate::winit_input::WinitInputTranslator::new(),
             started: std::time::Instant::now(),
             reset_armed: false,
+            controls_state: ControlsInspectorState::default(),
             debug_tab_enabled: false,
         }
     }
@@ -331,6 +340,11 @@ impl Overlay {
                 self.push_nav_key(egui::Key::Space, egui::Modifiers::NONE);
                 true
             }
+            GamepadNavEvent::Options if self.open && self.tab == Tab::Input => {
+                // `X` / `Square` clears the focused binding (or armed capture).
+                self.push_nav_key(egui::Key::Delete, egui::Modifiers::NONE);
+                true
+            }
             _ => false,
         }
     }
@@ -445,6 +459,7 @@ impl Overlay {
 
         let mut capture = self.capture;
         let mut reset_armed = self.reset_armed;
+        let mut controls_state = self.controls_state.clone();
         let mut tab = self.tab;
         let mut commands = Vec::new();
         let settings_open = self.open;
@@ -474,6 +489,7 @@ impl Overlay {
                     &mut tab,
                     &mut capture,
                     &mut reset_armed,
+                    &mut controls_state,
                     before_game,
                     &mut commands,
                 );
@@ -482,6 +498,7 @@ impl Overlay {
 
         self.capture = capture;
         self.reset_armed = reset_armed;
+        self.controls_state = controls_state;
         self.set_tab(tab);
         if commands.iter().any(|cmd| matches!(cmd, UiCommand::CloseOverlay)) {
             self.close();
@@ -746,6 +763,7 @@ fn draw_hud(
         });
 }
 
+#[allow(dead_code)]
 fn accent(button: N64Button) -> Color32 {
     match button {
         N64Button::A => A_BLUE,
@@ -770,6 +788,7 @@ fn draw_ui(
     tab: &mut Tab,
     capture: &mut Option<Capture>,
     reset_armed: &mut bool,
+    controls_state: &mut ControlsInspectorState,
     before_game: bool,
     commands: &mut Vec<UiCommand>,
 ) {
@@ -781,7 +800,7 @@ fn draw_ui(
             ui.painter().rect_filled(
                 ctx.content_rect(),
                 CornerRadius::ZERO,
-                Color32::from_black_alpha(140),
+                Color32::from_black_alpha(165),
             );
         });
 
@@ -796,13 +815,17 @@ fn draw_ui(
     // under 256px tall and hand the ScrollArea more height than the screen
     // has, reintroducing the clipped-title bug it exists to fix.
     let body_max_height = (screen.height() - chrome).clamp(48.0, screen.height());
-    egui::Window::new(RichText::new("SETTINGS").strong().color(INK))
+    let mut window = egui::Window::new(RichText::new("SETTINGS").strong().color(INK))
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .collapsible(false)
         .resizable(false)
+        .fade_in(false)
         .max_height(screen.height() - 24.0)
-        .max_width(screen.width() - 24.0)
-        .show(ctx, |ui| {
+        .max_width(screen.width() - 24.0);
+    if *tab == Tab::Input && screen.width() >= 760.0 {
+        window = window.default_width((screen.width() - 48.0).clamp(720.0, 1180.0));
+    }
+    window.show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if ui
                     .selectable_label(*tab == Tab::Input, RichText::new("Input  F1").strong())
@@ -845,9 +868,15 @@ fn draw_ui(
             ui.add_space(4.0);
 
             match *tab {
-                Tab::Input => {
-                    draw_input_tab(ui, input, capture, reset_armed, body_max_height, commands)
-                }
+                Tab::Input => draw_input_tab(
+                    ui,
+                    input,
+                    capture,
+                    reset_armed,
+                    controls_state,
+                    body_max_height,
+                    commands,
+                ),
                 Tab::Video => {
                     egui::ScrollArea::vertical()
                         .max_height(body_max_height)
@@ -962,71 +991,214 @@ fn draw_input_tab(
     input: &InputSnapshot<'_>,
     capture: &mut Option<Capture>,
     reset_armed: &mut bool,
+    controls_state: &mut ControlsInspectorState,
     body_max_height: f32,
     commands: &mut Vec<UiCommand>,
 ) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("PLAYER 1").color(MUTED).small().strong());
-        ui.separator();
-        match input.active_pad_name {
-            Some(name) => {
-                ui.label(RichText::new("CONNECTED").color(B_GREEN).small().strong());
-                ui.label(RichText::new(name).color(INK).small())
-            }
-            None => ui.label(
-                RichText::new("Keyboard only — connect a controller at any time")
-                    .color(MUTED)
-                    .small(),
-            ),
-        };
-    });
-    ui.label(
-        RichText::new("Select a slot, then press the key or controller button you want.")
-            .color(MUTED)
-            .small(),
+    let fallback_snap;
+    let inspector = match input.inspector.as_ref() {
+        Some(snap) => snap,
+        None => {
+            fallback_snap = synthesize_inspector_from_input(input);
+            &fallback_snap
+        }
+    };
+    controls_state.confirm_reset_armed = *reset_armed;
+    let mut actions = Vec::new();
+    draw_controls_inspector(
+        ui,
+        inspector,
+        controls_state,
+        capture,
+        ControlsInspectorMode::OverlayTab,
+        Some(body_max_height),
+        None,
+        &mut actions,
     );
-    ui.add_space(6.0);
-
-    egui::ScrollArea::vertical()
-        .max_height(body_max_height)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    bindings_grid(ui, input, capture);
+    *reset_armed = controls_state.confirm_reset_armed;
+    for action in actions {
+        match action {
+            ControlsAction::SelectPort(port) => commands.push(UiCommand::SelectControlPort(port)),
+            ControlsAction::SetScope(scope) => commands.push(UiCommand::SetControlScope(scope)),
+            ControlsAction::SetProfileOverride { port, profile } => {
+                commands.push(UiCommand::SetControllerProfile { port, profile });
+            }
+            ControlsAction::SelectPreset(id) => commands.push(UiCommand::SelectControlPreset(id)),
+            ControlsAction::SaveCustomPreset { name } => {
+                commands.push(UiCommand::SaveCustomControlPreset { name });
+            }
+            ControlsAction::DuplicatePreset {
+                source_id,
+                new_name,
+            } => {
+                commands.push(UiCommand::DuplicateControlPreset {
+                    source_id,
+                    new_name,
                 });
-                ui.separator();
-                ui.vertical(|ui| {
-                    stick_scope(ui, input, commands);
-                });
-            });
-        });
-
-    ui.add_space(6.0);
-    ui.separator();
-    ui.horizontal(|ui| {
-        if *reset_armed {
-            ui.label(
-                RichText::new("Reset bindings and calibration?")
-                    .color(START_RED)
-                    .small(),
-            );
-            if ui
-                .button(RichText::new("Confirm reset").color(START_RED))
-                .clicked()
-            {
+            }
+            ControlsAction::RenameCustomPreset { id, new_name } => {
+                commands.push(UiCommand::RenameCustomControlPreset { id, new_name });
+            }
+            ControlsAction::DeleteCustomPreset { id } => {
+                commands.push(UiCommand::DeleteCustomControlPreset { id });
+            }
+            ControlsAction::ResetToDefault => {
                 *capture = None;
                 *reset_armed = false;
                 commands.push(UiCommand::RestoreInputDefaults);
             }
-            if ui.button("Cancel").clicked() {
-                *reset_armed = false;
+            ControlsAction::ArmCapture(cap) => {
+                *capture = Some(cap);
             }
-        } else if ui.button("Restore defaults").clicked() {
-            *capture = None;
-            *reset_armed = true;
+            ControlsAction::ClearKeyBind(target) => {
+                commands.push(UiCommand::ClearKeyBinding(target));
+            }
+            ControlsAction::ClearPadBind(button) => {
+                commands.push(UiCommand::ClearPadBinding(button));
+            }
+            ControlsAction::CancelCapture => {
+                *capture = None;
+            }
+            ControlsAction::SetDeadzone { deadzone, commit } => {
+                commands.push(UiCommand::SetDeadzone { deadzone, commit });
+            }
+            ControlsAction::CalibrateStick => commands.push(UiCommand::CalibrateStick),
+            ControlsAction::SaveStickCalibration => commands.push(UiCommand::SaveStick),
+            ControlsAction::CancelStickCalibration => commands.push(UiCommand::CancelStick),
+            ControlsAction::ResetStickCalibration => commands.push(UiCommand::RestoreInputDefaults),
+            ControlsAction::SetPak(choice) => commands.push(UiCommand::SetControlPak(choice)),
+            ControlsAction::RestartForPak => commands.push(UiCommand::RestartForControlPak),
+            ControlsAction::SetRumbleEnabled(enabled) => {
+                commands.push(UiCommand::SetRumbleEnabled(enabled));
+            }
+            ControlsAction::TestRumble { port } => {
+                commands.push(UiCommand::TestPortRumble { port });
+            }
+        }
+    }
+}
+
+fn parse_legacy_pad_button(raw: &str) -> Option<PhysicalButton> {
+    match raw {
+        "South" => Some(PhysicalButton::South),
+        "East" => Some(PhysicalButton::East),
+        "West" => Some(PhysicalButton::West),
+        "North" => Some(PhysicalButton::North),
+        "C" => Some(PhysicalButton::C),
+        "Z" => Some(PhysicalButton::Z),
+        "LeftTrigger" | "L1" | "LB" => Some(PhysicalButton::LeftBumper),
+        "RightTrigger" | "R1" | "RB" => Some(PhysicalButton::RightBumper),
+        "LeftTrigger2" | "L2" | "LT" | "ZL" => Some(PhysicalButton::LeftTrigger),
+        "RightTrigger2" | "R2" | "RT" | "ZR" => Some(PhysicalButton::RightTrigger),
+        "Start" | "Menu" | "Options" => Some(PhysicalButton::Start),
+        "Select" | "View" | "Share" => Some(PhysicalButton::Select),
+        "Mode" | "Home" => Some(PhysicalButton::Home),
+        "LeftThumb" | "L3" => Some(PhysicalButton::LeftThumb),
+        "RightThumb" | "R3" => Some(PhysicalButton::RightThumb),
+        "DPadUp" | "D-Up" => Some(PhysicalButton::DPadUp),
+        "DPadDown" | "D-Down" => Some(PhysicalButton::DPadDown),
+        "DPadLeft" | "D-Left" => Some(PhysicalButton::DPadLeft),
+        "DPadRight" | "D-Right" => Some(PhysicalButton::DPadRight),
+        _ => None,
+    }
+}
+
+fn synthesize_inspector_from_input<'a>(input: &'a InputSnapshot<'a>) -> ControlsInspectorSnapshot<'a> {
+    let connected = input.active_pad_name.is_some();
+    let detected = match input.active_pad_name {
+        Some(name) => {
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("dualsense") || lower.contains("dualshock") || lower.contains("playstation") {
+                ControllerProfile::PlayStation
+            } else if lower.contains("n64") || lower.contains("brawler64") {
+                ControllerProfile::NsoN64
+            } else if lower.contains("switch") || lower.contains("pro controller") {
+                ControllerProfile::SwitchPro
+            } else if lower.contains("m30") || lower.contains("6-btn") || lower.contains("six") {
+                ControllerProfile::SixButton
+            } else if lower.contains("xbox") || lower.contains("xinput") {
+                ControllerProfile::Xbox
+            } else {
+                ControllerProfile::GenericGamepad
+            }
+        }
+        None => ControllerProfile::Keyboard,
+    };
+    let bindings = std::array::from_fn(|i| {
+        let button = N64Button::ALL[i];
+        let pad_raw = input.pad_button_labels[i].as_deref();
+        let pad_button = pad_raw
+            .and_then(parse_legacy_pad_button)
+            .or_else(|| match button {
+                N64Button::CUp => Some(PhysicalButton::RightStickUp),
+                N64Button::CDown => Some(PhysicalButton::RightStickDown),
+                N64Button::CLeft => Some(PhysicalButton::RightStickLeft),
+                N64Button::CRight => Some(PhysicalButton::RightStickRight),
+                _ => None,
+            });
+        BindingRowData {
+            button,
+            key_label: input.key_button_labels[i].as_deref(),
+            pad_button,
+            pad_fallback_label: pad_raw,
         }
     });
+    let stick_key_labels = std::array::from_fn(|i| input.key_stick_labels[i].as_deref());
+    let (fx, fy) = apply_deadzone_f(input.raw_stick.0, input.raw_stick.1, input.deadzone);
+    ControlsInspectorSnapshot {
+        selected_port: 1,
+        ports: [
+            PortControlsStatus {
+                port: 1,
+                connected,
+                device_name: input.active_pad_name,
+                detected_profile: detected,
+                effective_profile: detected,
+                profile_is_auto: true,
+                rumble_ready: connected,
+                guest_motor_active: false,
+                test_rumble_active: false,
+            },
+            PortControlsStatus {
+                port: 2,
+                ..Default::default()
+            },
+            PortControlsStatus {
+                port: 3,
+                ..Default::default()
+            },
+            PortControlsStatus {
+                port: 4,
+                ..Default::default()
+            },
+        ],
+        scope: ControlScope::Global,
+        game_title: None,
+        can_use_per_game: false,
+        has_game_override: false,
+        active_preset_id: BuiltInPreset::Modern.id(),
+        custom_presets: &[],
+        bindings,
+        stick_key_labels,
+        raw_stick: input.raw_stick,
+        n64_stick: (
+            (fx * 80.0).round().clamp(-80.0, 80.0) as i8,
+            (fy * 80.0).round().clamp(-80.0, 80.0) as i8,
+        ),
+        raw_right_stick: (0.0, 0.0),
+        live_n64_buttons: 0,
+        live_physical_buttons: 0,
+        deadzone: input.deadzone,
+        octagonal_gate: true,
+        calibration: input.calibration,
+        pak_choice: crate::couch::P1AccessoryChoice::RumblePak,
+        pak_active: crate::couch::P1AccessoryChoice::RumblePak,
+        pak_restart_required: false,
+        pak_locked_reason: None,
+        rumble_enabled: true,
+        right_stick_threshold_percent: 50,
+        status_notice: None,
+    }
 }
 
 fn camera_selector(
@@ -1916,107 +2088,7 @@ fn draw_debug_tab(
     }
 }
 
-fn bindings_grid(ui: &mut egui::Ui, input: &InputSnapshot<'_>, capture: &mut Option<Capture>) {
-    let sections: [(&str, &[N64Button]); 4] = [
-        ("FACE", &[N64Button::A, N64Button::B, N64Button::Start]),
-        (
-            "C-CLUSTER",
-            &[
-                N64Button::CUp,
-                N64Button::CDown,
-                N64Button::CLeft,
-                N64Button::CRight,
-            ],
-        ),
-        ("TRIGGERS", &[N64Button::Z, N64Button::L, N64Button::R]),
-        (
-            "D-PAD",
-            &[
-                N64Button::DUp,
-                N64Button::DDown,
-                N64Button::DLeft,
-                N64Button::DRight,
-            ],
-        ),
-    ];
-
-    ui.label(RichText::new("STICK").color(MUTED).small());
-    egui::Grid::new("stick-grid").num_columns(3).show(ui, |ui| {
-        ui.label(RichText::new("CONTROL").color(MUTED).small());
-        ui.label(RichText::new("KEYBOARD").color(MUTED).small());
-        ui.label(RichText::new("GAMEPAD").color(MUTED).small());
-        ui.end_row();
-        for dir in StickDir::ALL {
-            ui.label(RichText::new(dir.label()).color(MUTED));
-            let armed = *capture == Some(Capture::Key(BindTarget::Stick(dir)));
-            let text = if armed {
-                "…"
-            } else {
-                input.key_stick_labels[dir.index()]
-                    .as_deref()
-                    .unwrap_or("—")
-            };
-            if ui
-                .button(RichText::new(text).monospace())
-                .on_hover_text("Click, then press a keyboard key")
-                .clicked()
-            {
-                *capture = Some(Capture::Key(BindTarget::Stick(dir)));
-            }
-            ui.label(RichText::new("left stick").color(MUTED).small());
-            ui.end_row();
-        }
-    });
-
-    for (title, buttons) in sections {
-        ui.add_space(4.0);
-        ui.label(RichText::new(title).color(MUTED).small());
-        egui::Grid::new(title).num_columns(3).show(ui, |ui| {
-            for &button in buttons {
-                ui.label(RichText::new(button.label()).color(accent(button)).strong());
-
-                let key_armed = *capture == Some(Capture::Key(BindTarget::Button(button)));
-                let key_text = if key_armed {
-                    "…"
-                } else {
-                    input.key_button_labels[button.index()]
-                        .as_deref()
-                        .unwrap_or("—")
-                };
-                if ui
-                    .button(RichText::new(key_text).monospace())
-                    .on_hover_text("Click, then press a keyboard key")
-                    .clicked()
-                {
-                    *capture = Some(Capture::Key(BindTarget::Button(button)));
-                }
-
-                let pad_armed = *capture == Some(Capture::Pad(button));
-                let pad_text = if pad_armed {
-                    "…"
-                } else if let Some(label) = input.pad_button_labels[button.index()].as_deref() {
-                    label
-                } else if matches!(
-                    button,
-                    N64Button::CUp | N64Button::CDown | N64Button::CLeft | N64Button::CRight
-                ) {
-                    "right stick"
-                } else {
-                    "—"
-                };
-                if ui
-                    .button(RichText::new(pad_text).monospace())
-                    .on_hover_text("Click, then press a controller button")
-                    .clicked()
-                {
-                    *capture = Some(Capture::Pad(button));
-                }
-                ui.end_row();
-            }
-        });
-    }
-}
-
+#[cfg(test)]
 /// Live analog-stick scope showing raw stick position, deadzone ring, and
 /// post-deadzone position.
 fn stick_scope(ui: &mut egui::Ui, input: &InputSnapshot<'_>, commands: &mut Vec<UiCommand>) {
@@ -2105,7 +2177,7 @@ fn stick_scope(ui: &mut egui::Ui, input: &InputSnapshot<'_>, commands: &mut Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{camera_readout, geometry_readout};
+    use crate::model::{camera_readout, geometry_readout, BindTarget, StickDir};
 
     fn label_center(output: &egui::FullOutput, label: &str) -> Option<Pos2> {
         output

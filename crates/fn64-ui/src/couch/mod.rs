@@ -28,14 +28,14 @@ mod icons;
 pub mod join_modal;
 mod layout;
 mod logo;
-mod model;
+pub(crate) mod model;
 pub mod profile_picker;
 mod room;
 mod save_cards;
 mod save_model;
-mod theme;
+pub(crate) mod theme;
 mod ui;
-mod widgets;
+pub(crate) mod widgets;
 
 pub use cjk_fonts::{CJK_FALLBACK_FONT_KEY, MAX_SYSTEM_FONT_BYTES};
 pub use cover::{cover_art, CoverArt, CoverMotif};

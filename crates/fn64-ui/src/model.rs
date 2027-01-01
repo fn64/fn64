@@ -630,6 +630,9 @@ pub struct InputSnapshot<'a> {
     pub key_button_labels: [Option<String>; 14],
     /// Formatted gamepad binding labels indexed by [`N64Button::index`].
     pub pad_button_labels: [Option<String>; 14],
+    /// Rich Comp B + Comp C Controls Inspector snapshot when supplied by the
+    /// host; falls back to synthesizing one from the legacy fields above.
+    pub inspector: Option<crate::controls::ControlsInspectorSnapshot<'a>>,
 }
 
 /// Immutable video state shown in the Video settings tab and interactive HUD.
@@ -912,6 +915,36 @@ pub enum UiCommand {
     CalibrateStick,
     CancelStick,
     SaveStick,
+    /// Modern Controls UX commands (Comp B + Comp C hybrid inspector).
+    SelectControlPort(u8),
+    SetControlScope(crate::controls::ControlScope),
+    SetControllerProfile {
+        port: u8,
+        profile: Option<crate::controls::ControllerProfile>,
+    },
+    SelectControlPreset(String),
+    SaveCustomControlPreset {
+        name: String,
+    },
+    DuplicateControlPreset {
+        source_id: String,
+        new_name: String,
+    },
+    RenameCustomControlPreset {
+        id: String,
+        new_name: String,
+    },
+    DeleteCustomControlPreset {
+        id: String,
+    },
+    ClearKeyBinding(BindTarget),
+    ClearPadBinding(N64Button),
+    SetControlPak(crate::couch::P1AccessoryChoice),
+    RestartForControlPak,
+    SetRumbleEnabled(bool),
+    TestPortRumble {
+        port: u8,
+    },
     SetHudVisible(bool),
     SetInputVisualizerVisible(bool),
     SetGameCamera {

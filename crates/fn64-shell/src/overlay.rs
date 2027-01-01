@@ -179,6 +179,8 @@ pub struct Overlay {
     netplay_lobby: NetplayLobbyState,
     motion_active: bool,
     motion_inactive_reason: Option<String>,
+    selected_control_port: usize,
+    control_status_notice: Option<String>,
 }
 
 impl Default for Overlay {
@@ -218,6 +220,8 @@ impl Overlay {
             netplay_lobby: NetplayLobbyState::new(relay_url),
             motion_active: false,
             motion_inactive_reason: None,
+            selected_control_port: 0,
+            control_status_notice: None,
         }
     }
 
@@ -306,9 +310,12 @@ impl Overlay {
         let Some(target) = self.inner.resolve_pad_capture() else {
             return;
         };
-        config.bind_pad(n64_button_from_ui(target), button);
+        config.bind_pad_for_port(self.selected_control_port, n64_button_from_ui(target), button);
         config.save();
-        println!("[fn64-shell] input: bound gamepad {button:?} via settings overlay");
+        println!(
+            "[fn64-shell] input: bound gamepad P{} {button:?} via settings overlay",
+            self.selected_control_port + 1
+        );
     }
 
     pub fn poll_gamepads(&mut self, gamepads: &mut Gamepads) {
@@ -383,6 +390,17 @@ impl Overlay {
             ),
         };
         let netplay_snapshot = self.netplay_lobby.snapshot();
+        let inspector_owned = crate::input_presets::build_controls_inspector(
+            config,
+            gamepads,
+            self.selected_control_port,
+            None,
+            fn64_ui::couch::P1AccessoryChoice::RumblePak,
+            fn64_ui::couch::P1AccessoryChoice::RumblePak,
+            None,
+            self.control_status_notice.as_deref(),
+        );
+        let mut custom_preset_buf = Vec::new();
         let mut snapshot = build_snapshot(
             config,
             video,
@@ -397,11 +415,15 @@ impl Overlay {
             restart_pending,
             debug,
         );
+        snapshot.input.inspector = Some(inspector_owned.as_snapshot(&mut custom_preset_buf));
         snapshot.diagnostics = self.diagnostics.status();
         snapshot.video.motion_active = self.motion_active;
         snapshot.video.motion_inactive_reason = self.motion_inactive_reason.as_deref();
         gamepads.sticks.sync_overlay(&mut self.inner);
         snapshot.input.calibration = gamepads.sticks.status();
+        if let Some(insp) = snapshot.input.inspector.as_mut() {
+            insp.calibration = snapshot.input.calibration;
+        }
         self.drawn_stick = (snapshot.input.raw_stick, snapshot.input.calibration);
         let frame = self
             .inner
@@ -411,6 +433,22 @@ impl Overlay {
             gamepads.sticks.command(cmd, config);
             self.netplay_lobby.apply_ui_command(cmd);
             match cmd {
+                fn64_ui::UiCommand::SelectControlPort(port) => {
+                    if (1..=4).contains(port) {
+                        self.selected_control_port = usize::from(*port - 1);
+                        self.inner.capture = None;
+                    }
+                }
+                fn64_ui::UiCommand::TestPortRumble { port } => {
+                    let idx = usize::from((*port).clamp(1, 4) - 1);
+                    let outcome = gamepads.trigger_rumble_test(idx, std::time::Instant::now());
+                    self.control_status_notice = Some(outcome.message(*port));
+                }
+                fn64_ui::UiCommand::SetRumbleEnabled(enabled) => {
+                    config.set_rumble_enabled(*enabled);
+                    gamepads.apply_rumble_config(config);
+                    config.save();
+                }
                 fn64_ui::UiCommand::ExportDiagnosticZip => self.diagnostic_requested = true,
                 fn64_ui::UiCommand::ToggleFlightRecording => {
                     self.debug_commands.push(DebugCommand::ToggleFlightRecording);
@@ -428,7 +466,7 @@ impl Overlay {
             }
         }
         gamepads.sticks.sync_overlay(&mut self.inner);
-        if apply_commands_with_lock(
+        if apply_commands_with_lock_and_port(
             &frame.commands,
             config,
             video,
@@ -437,6 +475,7 @@ impl Overlay {
             window_focused,
             title_settings,
             self.simulation_locked,
+            self.selected_control_port,
         ) {
             self.restart_requested = true;
         }
@@ -593,6 +632,7 @@ fn build_snapshot<'a>(
             key_stick_labels,
             key_button_labels,
             pad_button_labels,
+            inspector: None,
         },
         video: fn64_ui::VideoSnapshot {
             hud_visible: video.hud_visible(),
@@ -671,8 +711,33 @@ pub fn apply_commands_with_lock(
     audio: &mut crate::audio_config::AudioConfig,
     audio_controls: Option<&fn64_audio::AudioPresentationControls>,
     window_focused: bool,
+    title_settings: Option<&mut crate::title::TitleSettingsState>,
+    simulation_locked: bool,
+) -> bool {
+    apply_commands_with_lock_and_port(
+        commands,
+        config,
+        video,
+        audio,
+        audio_controls,
+        window_focused,
+        title_settings,
+        simulation_locked,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_commands_with_lock_and_port(
+    commands: &[fn64_ui::UiCommand],
+    config: &mut InputConfig,
+    video: &mut VideoConfig,
+    audio: &mut crate::audio_config::AudioConfig,
+    audio_controls: Option<&fn64_audio::AudioPresentationControls>,
+    window_focused: bool,
     mut title_settings: Option<&mut crate::title::TitleSettingsState>,
     simulation_locked: bool,
+    selected_port: usize,
 ) -> bool {
     let mut input_dirty = false;
     let mut video_dirty = false;
@@ -691,6 +756,81 @@ pub fn apply_commands_with_lock(
             fn64_ui::UiCommand::RestoreInputDefaults => {
                 config.restore_defaults();
                 input_dirty = true;
+            }
+            fn64_ui::UiCommand::SetControlScope(scope) => {
+                match scope {
+                    fn64_ui::ControlScope::Global => {
+                        if config.reset_active_game_profile() {
+                            input_dirty = true;
+                        }
+                    }
+                    fn64_ui::ControlScope::PerGame => {
+                        if config.enable_active_game_profile().is_some() {
+                            input_dirty = true;
+                        }
+                    }
+                }
+            }
+            fn64_ui::UiCommand::SetControllerProfile { port, profile } => {
+                config.set_profile_override(*port, *profile);
+                input_dirty = true;
+            }
+            fn64_ui::UiCommand::SelectControlPreset(id) => {
+                if crate::input_presets::apply_preset_by_id(config, selected_port, id) {
+                    input_dirty = true;
+                }
+            }
+            fn64_ui::UiCommand::SaveCustomControlPreset { name } => {
+                let _ = config.save_custom_preset(name, selected_port);
+                input_dirty = true;
+            }
+            fn64_ui::UiCommand::DuplicateControlPreset {
+                source_id,
+                new_name,
+            } => {
+                if let Some(created) = config.duplicate_preset(source_id, new_name, selected_port) {
+                    let _ = crate::input_presets::apply_preset_by_id(
+                        config,
+                        selected_port,
+                        &created.id,
+                    );
+                    input_dirty = true;
+                }
+            }
+            fn64_ui::UiCommand::RenameCustomControlPreset { id, new_name } => {
+                if config.rename_custom_preset(id, new_name) {
+                    input_dirty = true;
+                }
+            }
+            fn64_ui::UiCommand::DeleteCustomControlPreset { id } => {
+                if config.delete_custom_preset(id) {
+                    input_dirty = true;
+                }
+            }
+            fn64_ui::UiCommand::ClearKeyBinding(target) => {
+                config.unbind_key(bind_target_from_ui(*target));
+                input_dirty = true;
+            }
+            fn64_ui::UiCommand::ClearPadBinding(button) => {
+                if selected_port == 0 {
+                    config.unbind_pad(n64_button_from_ui(*button));
+                } else if let Some(p) = crate::input_map::PlayerPort::from_zero_based(selected_port)
+                {
+                    if let Some(map) = config.port_gamepads.get_mut(&p) {
+                        map.remove(&n64_button_from_ui(*button));
+                    }
+                }
+                input_dirty = true;
+            }
+            fn64_ui::UiCommand::SetRumbleEnabled(enabled) => {
+                config.set_rumble_enabled(*enabled);
+                input_dirty = true;
+            }
+            fn64_ui::UiCommand::SelectControlPort(_)
+            | fn64_ui::UiCommand::SetControlPak(_)
+            | fn64_ui::UiCommand::RestartForControlPak
+            | fn64_ui::UiCommand::TestPortRumble { .. } => {
+                // Handled directly by `Overlay::render_over` / host runtime.
             }
             fn64_ui::UiCommand::SetHudVisible(visible) => {
                 video.set_hud(*visible);

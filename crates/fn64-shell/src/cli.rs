@@ -810,10 +810,246 @@ pub struct FileConfig {
     /// Optional legacy-imported input configuration (`[input]`).
     #[serde(default)]
     pub input: Option<toml::Table>,
+    /// Global modern controls preferences & user custom presets (`[controls]`).
+    #[serde(default)]
+    pub controls: FileControlsConfig,
     /// Per-ROM overrides keyed by lowercase 64-hex normalized ROM SHA-256
     /// (`[game.<sha256>]`).
     #[serde(default)]
     pub game: BTreeMap<String, FileGameConfig>,
+}
+
+/// Global modern controls configuration persisted cleanly under `[controls]` in `fn64.toml`.
+#[derive(Debug, Default, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct FileControlsConfig {
+    /// Active default built-in or custom preset id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_preset: Option<String>,
+    /// Optional manual controller profile override for P1 (`None` = Auto).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_override: Option<fn64_ui::ControllerProfile>,
+    /// User-saved custom control presets (`[[controls.custom-presets]]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_presets: Vec<crate::input_map::CustomControlPreset>,
+}
+
+impl FileControlsConfig {
+    pub fn is_empty(&self) -> bool {
+        self.default_preset.is_none()
+            && self.profile_override.is_none()
+            && self.custom_presets.is_empty()
+    }
+}
+
+/// Per-game controls assignment & binding overrides persisted under `[game.<sha256>.controls]`
+/// in `fn64.toml`.
+#[derive(Debug, Default, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct FileGameControlsConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_override: Option<fn64_ui::ControllerProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadzone: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub octagonal_gate: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rumble_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_stick: Option<crate::input_map::RightStickConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gamepad: BTreeMap<crate::input_map::N64Button, gilrs::Button>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub gamepad_unbound: std::collections::BTreeSet<crate::input_map::N64Button>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keyboard: BTreeMap<crate::input_map::N64Button, winit::keyboard::KeyCode>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub keyboard_unbound: std::collections::BTreeSet<crate::input_map::N64Button>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keyboard_stick: BTreeMap<crate::input_map::StickDir, winit::keyboard::KeyCode>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub keyboard_stick_unbound: std::collections::BTreeSet<crate::input_map::StickDir>,
+}
+
+impl FileGameControlsConfig {
+    pub fn from_game_input_profile(p: &crate::input_map::GameInputProfile) -> Self {
+        Self {
+            preset: p.active_preset_id.clone(),
+            profile_override: p.profile_override,
+            deadzone: p.deadzone,
+            octagonal_gate: p.octagonal_gate,
+            rumble_enabled: p.rumble_enabled,
+            right_stick: p.right_stick,
+            gamepad: p.gamepad.clone(),
+            gamepad_unbound: p.gamepad_unbound.clone(),
+            keyboard: p.keyboard.clone(),
+            keyboard_unbound: p.keyboard_unbound.clone(),
+            keyboard_stick: p.keyboard_stick.clone(),
+            keyboard_stick_unbound: p.keyboard_stick_unbound.clone(),
+        }
+    }
+
+    pub fn to_game_input_profile(&self) -> crate::input_map::GameInputProfile {
+        let controller_preset = self
+            .preset
+            .as_deref()
+            .and_then(fn64_ui::BuiltInPreset::from_id)
+            .map(|b| crate::input_map::StoredControllerPreset::from(b.to_legacy_preset()));
+        crate::input_map::GameInputProfile {
+            keyboard: self.keyboard.clone(),
+            keyboard_unbound: self.keyboard_unbound.clone(),
+            keyboard_stick: self.keyboard_stick.clone(),
+            keyboard_stick_unbound: self.keyboard_stick_unbound.clone(),
+            gamepad: self.gamepad.clone(),
+            gamepad_unbound: self.gamepad_unbound.clone(),
+            controller_preset,
+            active_preset_id: self.preset.clone(),
+            profile_override: self.profile_override,
+            deadzone: self.deadzone,
+            stick_sensitivity: None,
+            octagonal_gate: self.octagonal_gate,
+            right_stick: self.right_stick,
+            mouse_routing: None,
+            rumble_enabled: self.rumble_enabled,
+            rumble_intensity: None,
+        }
+        .sanitized()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.preset.is_none()
+            && self.profile_override.is_none()
+            && self.deadzone.is_none()
+            && self.octagonal_gate.is_none()
+            && self.rumble_enabled.is_none()
+            && self.right_stick.is_none()
+            && self.gamepad.is_empty()
+            && self.gamepad_unbound.is_empty()
+            && self.keyboard.is_empty()
+            && self.keyboard_unbound.is_empty()
+            && self.keyboard_stick.is_empty()
+            && self.keyboard_stick_unbound.is_empty()
+    }
+}
+
+/// Atomically persist `[controls]` (custom presets & global defaults) into
+/// `fn64.toml` without disturbing any unrelated sections or keys.
+pub fn save_controls_to_fn64_toml(
+    file: &Path,
+    controls: &FileControlsConfig,
+) -> std::io::Result<()> {
+    let mut root = read_fn64_toml_for_edit(file)?;
+    if controls.is_empty() {
+        root.remove("controls");
+    } else {
+        let value = toml::Value::try_from(controls).map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("cannot serialize [controls]: {err}"),
+            )
+        })?;
+        root.insert("controls".into(), value);
+    }
+    let text = toml::to_string_pretty(&root).expect("serialize fn64.toml");
+    crate::video_config::write_atomic(file, &text)
+}
+
+/// Atomically persist (`Some`) or clear (`None`) `[game.<sha256>.controls]` in
+/// `fn64.toml` without disturbing any other game or video/audio settings.
+pub fn save_game_controls_to_fn64_toml(
+    file: &Path,
+    rom_sha256: &str,
+    controls: Option<&FileGameControlsConfig>,
+) -> std::io::Result<()> {
+    let lower = rom_sha256.to_ascii_lowercase();
+    if !fn64_boot_harness::is_valid_sha256_hex(&lower) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid rom_sha256 for [game.<sha256>.controls]",
+        ));
+    }
+    let mut root = read_fn64_toml_for_edit(file)?;
+    let should_remove = controls.is_none_or(FileGameControlsConfig::is_empty);
+    if should_remove {
+        if let Some(games) = root.get_mut("game").and_then(toml::Value::as_table_mut) {
+            if let Some(entry) = games.get_mut(&lower).and_then(toml::Value::as_table_mut) {
+                entry.remove("controls");
+                if entry.is_empty() {
+                    games.remove(&lower);
+                }
+            }
+            if games.is_empty() {
+                root.remove("game");
+            }
+        }
+    } else if let Some(cfg) = controls {
+        let value = toml::Value::try_from(cfg).map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("cannot serialize [game.{lower}.controls]: {err}"),
+            )
+        })?;
+        let games = root
+            .entry("game")
+            .or_insert_with(|| toml::Table::new().into())
+            .as_table_mut()
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "`game` is not a table")
+            })?;
+        let entry = games
+            .entry(lower)
+            .or_insert_with(|| toml::Table::new().into())
+            .as_table_mut()
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "`game.<sha256>` is not a table",
+                )
+            })?;
+        entry.insert("controls".into(), value);
+    }
+    let text = toml::to_string_pretty(&root).expect("serialize fn64.toml");
+    crate::video_config::write_atomic(file, &text)
+}
+
+/// Merge `[controls]` custom presets and `[game.<sha256>.controls]` overrides
+/// from `fn64.toml` into `config` (100% backwards-compatible: missing or older
+/// `fn64.toml` files without `[controls]` are a clean no-op).
+pub fn load_controls_from_fn64_toml(file: &Path, config: &mut crate::input_map::InputConfig) {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return;
+    };
+    let Ok(parsed) = config_parse::parse_file_config(&text) else {
+        return;
+    };
+    let file_cfg = parsed.config;
+    if let Some(default_preset) = file_cfg.controls.default_preset {
+        if config.active_preset_id.is_none() {
+            config.active_preset_id = Some(default_preset);
+        }
+    }
+    if let Some(prof) = file_cfg.controls.profile_override {
+        config.profile_overrides.entry(1).or_insert(prof);
+    }
+    for preset in file_cfg.controls.custom_presets {
+        let clean = preset.sanitized();
+        if !config.custom_presets.iter().any(|p| p.id == clean.id) {
+            config.custom_presets.push(clean);
+        }
+    }
+    let games = FileConfig::normalized_games(file_cfg.game, false);
+    for (sha, game) in games {
+        if let Some(game_ctrl) = game.controls {
+            if !game_ctrl.is_empty() {
+                config
+                    .game_profiles
+                    .entry(sha)
+                    .or_insert_with(|| game_ctrl.to_game_input_profile());
+            }
+        }
+    }
 }
 
 impl FileConfig {
@@ -939,6 +1175,9 @@ pub struct FileGameConfig {
     /// Declarative per-title `SettingDecl` overrides (`key = value`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, toml::Value>,
+    /// Per-game controls preset assignment & overrides (`[game.<sha256>.controls]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controls: Option<FileGameControlsConfig>,
 }
 
 impl FileGameConfig {
@@ -965,6 +1204,7 @@ impl FileGameConfig {
             && self.genre.is_none()
             && self.overscan.is_none()
             && self.settings.is_empty()
+            && self.controls.as_ref().is_none_or(FileGameControlsConfig::is_empty)
     }
 }
 

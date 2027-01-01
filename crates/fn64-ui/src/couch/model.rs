@@ -1558,6 +1558,8 @@ pub struct CouchHomeSnapshot<'a> {
     pub game_settings: Option<GameSettingsModalState<'a>>,
     /// Global Display, Audio, Controller, Library Folder, and About state for Settings tab.
     pub home_settings: Option<HomeSettingsUi<'a>>,
+    /// Full Comp B + Comp C Controls Inspector snapshot for the Couch Controls view.
+    pub controls_inspector: Option<crate::controls::ControlsInspectorSnapshot<'a>>,
     /// Ports P1 through P4.
     pub ports: [CouchPort<'a>; 4],
     /// Connected controller name, if any.
@@ -2545,6 +2547,44 @@ pub enum CouchCommand {
     ConfirmCustomRelay(String),
     /// Select active controller port (`1..=4`) in the Controllers & Paks studio.
     SelectControllerPort(u8),
+    /// Switch Controls Inspector editing scope (`All Games (Default)` vs `This Game`).
+    SetControlScope(crate::controls::ControlScope),
+    /// Set or clear (`None` = Auto) manual controller profile override for 1-based `port`.
+    SetControllerProfileOverride {
+        port: u8,
+        profile: Option<crate::controls::ControllerProfile>,
+    },
+    /// Apply a built-in or user custom preset by stable string id.
+    SelectControlPresetById(String),
+    /// Persist the active bindings as a new named custom user preset in `fn64.toml`.
+    SaveCustomControlPreset {
+        name: String,
+    },
+    /// Duplicate a built-in or custom preset into a new named custom preset.
+    DuplicateControlPreset {
+        source_id: String,
+        new_name: String,
+    },
+    /// Rename an existing custom preset in `fn64.toml`.
+    RenameCustomControlPreset {
+        id: String,
+        new_name: String,
+    },
+    /// Delete a custom preset from `fn64.toml`.
+    DeleteCustomControlPreset {
+        id: String,
+    },
+    /// Reset the active scope's controls back to defaults (clears per-game override when in `This Game`).
+    ResetControlsToDefault,
+    /// Clear a single N64 button binding on gamepad or keyboard.
+    ClearButtonBinding {
+        button: crate::model::N64Button,
+        gamepad: bool,
+    },
+    /// Begin listening for a keyboard key to bind to an analog stick direction.
+    BeginStickKeyRemap(crate::model::StickDir),
+    /// Clear the keyboard binding for an analog stick direction.
+    ClearStickKeyBinding(crate::model::StickDir),
     /// Begin listening for a Push-to-Talk keyboard key or gamepad button.
     BeginPttRemap {
         gamepad: bool,

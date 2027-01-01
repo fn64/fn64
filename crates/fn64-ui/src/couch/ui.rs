@@ -340,11 +340,39 @@ impl CouchUi {
 
     pub fn select_home_tab(&mut self, tab: HomeTab) {
         self.home.build_queue_open = false;
+        self.home.controls_open = false;
+        self.home.controls_capture = None;
         if self.home.tab != tab {
             self.home.tab = tab;
             self.release_focus();
             self.sync_home_scope();
         }
+    }
+
+    pub fn controls_open(&self) -> bool {
+        self.home.controls_open
+    }
+
+    pub fn set_controls_open(&mut self, open: bool) {
+        if self.home.controls_open != open {
+            self.home.controls_open = open;
+            if !open {
+                self.home.controls_capture = None;
+            }
+            self.release_focus();
+            if open {
+                self.focus_nav_sync_pending = true;
+            }
+            self.sync_home_scope();
+        }
+    }
+
+    pub fn set_controls_capture(&mut self, capture: Option<crate::model::Capture>) {
+        self.home.controls_capture = capture;
+    }
+
+    pub fn controls_state_mut(&mut self) -> &mut crate::controls::ControlsInspectorState {
+        &mut self.home.controls_state
     }
 
     pub fn build_queue_open(&self) -> bool {
@@ -1263,6 +1291,12 @@ impl CouchUi {
             }
             GamepadNavEvent::Back => {
                 if self.wants_keyboard_input() {
+                    self.release_focus();
+                } else if self.view == View::Home && self.home.controls_capture.is_some() {
+                    self.home.controls_capture = None;
+                    self.pending.push(CouchCommand::CancelButtonRemap);
+                } else if self.view == View::Home && self.home.controls_open {
+                    self.home.controls_open = false;
                     self.release_focus();
                 } else if self.view == View::Home && self.home.options_open {
                     self.home.options_open = false;

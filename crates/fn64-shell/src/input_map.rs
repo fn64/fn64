@@ -504,6 +504,98 @@ impl From<StoredControllerPreset> for fn64_ui::couch::ControllerPreset {
     }
 }
 
+/// A user-created custom control preset persisted cleanly in `fn64.toml`
+/// (`[[controls.custom-presets]]`) and mirrored in `input.toml`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct CustomControlPreset {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_preset: Option<fn64_ui::BuiltInPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<fn64_ui::ControllerProfile>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gamepad: BTreeMap<N64Button, gilrs::Button>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keyboard: BTreeMap<N64Button, KeyCode>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keyboard_stick: BTreeMap<StickDir, KeyCode>,
+    #[serde(default = "crate::input_map::default_preset_deadzone")]
+    pub deadzone: f32,
+    #[serde(default = "crate::input_map::default_octagonal_gate")]
+    pub octagonal_gate: bool,
+    #[serde(default)]
+    pub right_stick: RightStickConfig,
+}
+
+pub(crate) fn default_preset_deadzone() -> f32 {
+    0.15
+}
+
+impl Default for CustomControlPreset {
+    fn default() -> Self {
+        Self {
+            id: "custom-1".to_owned(),
+            name: "Custom 1".to_owned(),
+            base_preset: Some(fn64_ui::BuiltInPreset::Modern),
+            profile: None,
+            gamepad: BTreeMap::new(),
+            keyboard: BTreeMap::new(),
+            keyboard_stick: BTreeMap::new(),
+            deadzone: default_preset_deadzone(),
+            octagonal_gate: default_octagonal_gate(),
+            right_stick: RightStickConfig::default(),
+        }
+    }
+}
+
+impl CustomControlPreset {
+    pub fn sanitized(mut self) -> Self {
+        self.id = slugify_preset_id(&self.id, &self.name);
+        self.name = self.name.trim().to_owned();
+        if self.name.is_empty() {
+            self.name = "Custom Preset".to_owned();
+        }
+        self.deadzone = if self.deadzone.is_finite() {
+            self.deadzone.clamp(0.0, 0.5)
+        } else {
+            default_preset_deadzone()
+        };
+        self.right_stick = self.right_stick.sanitized();
+        self
+    }
+
+    pub fn bind_count(&self) -> usize {
+        self.gamepad.len().max(self.keyboard.len())
+    }
+}
+
+pub fn slugify_preset_id(raw_id: &str, fallback_name: &str) -> String {
+    let source = if raw_id.trim().is_empty() {
+        fallback_name
+    } else {
+        raw_id
+    };
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in source.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_owned();
+    if trimmed.is_empty() || fn64_ui::BuiltInPreset::from_id(&trimmed).is_some() {
+        format!("custom-{}", if trimmed.is_empty() { "preset" } else { &trimmed })
+    } else {
+        trimmed
+    }
+}
+
 /// Sparse per-game controller profile layered on top of global `input.toml`
 /// settings and keyed by canonical normalized ROM SHA-256 identity.
 ///
@@ -525,6 +617,10 @@ pub struct GameInputProfile {
     pub gamepad_unbound: BTreeSet<N64Button>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller_preset: Option<StoredControllerPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_preset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_override: Option<fn64_ui::ControllerProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadzone: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -581,6 +677,8 @@ impl GameInputProfile {
             && self.gamepad.is_empty()
             && self.gamepad_unbound.is_empty()
             && self.controller_preset.is_none()
+            && self.active_preset_id.is_none()
+            && self.profile_override.is_none()
             && self.deadzone.is_none()
             && self.stick_sensitivity.is_none()
             && self.octagonal_gate.is_none()
@@ -681,6 +779,17 @@ pub struct InputConfig {
     /// Global active controller layout preset.
     #[serde(default)]
     pub controller_preset: StoredControllerPreset,
+    /// Active built-in or user custom preset id (`"modern"`, `"classic-wrestling"`,
+    /// `"dual-stick-shooter"`, `"nso-n64"`, or a custom preset id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_preset_id: Option<String>,
+    /// Optional per-port manual controller profile override (`1..=4` -> profile).
+    /// Omitted ports auto-detect from connected hardware.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profile_overrides: BTreeMap<u8, fn64_ui::ControllerProfile>,
+    /// User-saved custom presets (also synced to `[controls]` in `fn64.toml`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_presets: Vec<CustomControlPreset>,
     /// Global host gamepad haptic rumble enable switch.
     #[serde(default = "crate::input_map::default_rumble_enabled")]
     pub rumble_enabled: bool,
@@ -736,6 +845,10 @@ pub struct InputConfig {
     /// `input.toml` reads and writes from the host platform's default directory.
     #[serde(skip)]
     pub config_dir_override: Option<std::path::PathBuf>,
+    /// Optional `fn64.toml` path for mirroring custom presets and per-game
+    /// `[game.<sha256>.controls]` assignments cleanly without touching unrelated keys.
+    #[serde(skip)]
+    pub fn64_toml_path: Option<std::path::PathBuf>,
 }
 
 /// Configs that come from disk or `default()` persist; only an explicitly
@@ -906,6 +1019,9 @@ impl Default for InputConfig {
             octagonal_gate: default_octagonal_gate(),
             right_stick: RightStickConfig::default(),
             controller_preset: StoredControllerPreset::default(),
+            active_preset_id: None,
+            profile_overrides: BTreeMap::new(),
+            custom_presets: Vec::new(),
             rumble_enabled: default_rumble_enabled(),
             rumble_intensity: default_rumble_intensity(),
             mouse_routing: MouseRoutingConfig::default(),
@@ -917,6 +1033,7 @@ impl Default for InputConfig {
             active_game_id: None,
             persist: true,
             config_dir_override: None,
+            fn64_toml_path: None,
         }
     }
 }
@@ -1085,6 +1202,177 @@ impl InputConfig {
             .and_then(|p| p.controller_preset)
             .unwrap_or(self.controller_preset)
             .into()
+    }
+
+    /// Active preset id (`"modern"`, `"classic-wrestling"`, `"dual-stick-shooter"`,
+    /// `"nso-n64"`, or a custom preset id) for the active scope.
+    pub fn effective_active_preset_id(&self) -> String {
+        if let Some(id) = self
+            .active_game_profile()
+            .and_then(|p| p.active_preset_id.as_deref())
+        {
+            return id.to_owned();
+        }
+        if let Some(id) = self.active_preset_id.as_deref() {
+            return id.to_owned();
+        }
+        fn64_ui::BuiltInPreset::from_legacy_preset(self.effective_controller_preset())
+            .id()
+            .to_owned()
+    }
+
+    /// Effective manual controller profile override for 0-based `port in 0..4`.
+    pub fn effective_profile_override(&self, port: usize) -> Option<fn64_ui::ControllerProfile> {
+        if port == 0 {
+            if let Some(over) = self.active_game_profile().and_then(|p| p.profile_override) {
+                return Some(over);
+            }
+        }
+        let port_one = (port.min(3) + 1) as u8;
+        self.profile_overrides.get(&port_one).copied()
+    }
+
+    /// Set (`Some`) or clear (`None` = Auto) manual controller profile override
+    /// for 1-based `port in 1..=4`.
+    pub fn set_profile_override(
+        &mut self,
+        port: u8,
+        profile: Option<fn64_ui::ControllerProfile>,
+    ) {
+        let port = port.clamp(1, 4);
+        if port == 1 {
+            if let Some(id) = self.active_game_id.as_deref() {
+                if let Some(game) = self.game_profiles.get_mut(id) {
+                    game.profile_override = profile;
+                    return;
+                }
+            }
+        }
+        match profile {
+            Some(p) => {
+                self.profile_overrides.insert(port, p);
+            }
+            None => {
+                self.profile_overrides.remove(&port);
+            }
+        }
+    }
+
+    /// Save the active effective bindings as a new named custom user preset.
+    pub fn save_custom_preset(&mut self, name: &str, port: usize) -> CustomControlPreset {
+        let clean_name = name.trim();
+        let display_name = if clean_name.is_empty() {
+            format!("Custom {}", self.custom_presets.len() + 1)
+        } else {
+            clean_name.to_owned()
+        };
+        let base_slug = slugify_preset_id("", &display_name);
+        let mut id = base_slug.clone();
+        let mut suffix = 2usize;
+        while self.custom_presets.iter().any(|p| p.id == id) {
+            id = format!("{base_slug}-{suffix}");
+            suffix += 1;
+        }
+        let preset = CustomControlPreset {
+            id: id.clone(),
+            name: display_name,
+            base_preset: fn64_ui::BuiltInPreset::from_id(&self.effective_active_preset_id()),
+            profile: self.effective_profile_override(port),
+            gamepad: self.effective_gamepad_map_for_port(port).into_owned(),
+            keyboard: self.effective_keyboard().into_owned(),
+            keyboard_stick: self.effective_keyboard_stick().into_owned(),
+            deadzone: self.effective_deadzone(),
+            octagonal_gate: self.effective_octagonal_gate(),
+            right_stick: self.effective_right_stick(),
+        }
+        .sanitized();
+        self.custom_presets.push(preset.clone());
+        if let Some(game_id) = self.active_game_id.as_deref() {
+            if let Some(profile) = self.game_profiles.get_mut(game_id) {
+                profile.active_preset_id = Some(preset.id.clone());
+                return preset;
+            }
+        }
+        self.active_preset_id = Some(preset.id.clone());
+        preset
+    }
+
+    /// Duplicate an existing built-in or custom preset into a new custom preset.
+    pub fn duplicate_preset(
+        &mut self,
+        source_id: &str,
+        new_name: &str,
+        port: usize,
+    ) -> Option<CustomControlPreset> {
+        let mut cloned = if let Some(existing) =
+            self.custom_presets.iter().find(|p| p.id == source_id).cloned()
+        {
+            existing
+        } else if let Some(builtin) = fn64_ui::BuiltInPreset::from_id(source_id) {
+            let (kb, stick) = crate::input_presets::default_keyboard_maps();
+            CustomControlPreset {
+                id: String::new(),
+                name: new_name.to_owned(),
+                base_preset: Some(builtin),
+                profile: self.effective_profile_override(port),
+                gamepad: crate::input_presets::gamepad_map_for_builtin(builtin),
+                keyboard: kb,
+                keyboard_stick: stick,
+                deadzone: self.effective_deadzone(),
+                octagonal_gate: self.effective_octagonal_gate(),
+                right_stick: self.effective_right_stick(),
+            }
+        } else {
+            return None;
+        };
+        let display_name = if new_name.trim().is_empty() {
+            format!("{} Copy", cloned.name)
+        } else {
+            new_name.trim().to_owned()
+        };
+        let base_slug = slugify_preset_id("", &display_name);
+        let mut id = base_slug.clone();
+        let mut suffix = 2usize;
+        while self.custom_presets.iter().any(|p| p.id == id) {
+            id = format!("{base_slug}-{suffix}");
+            suffix += 1;
+        }
+        cloned.id = id.clone();
+        cloned.name = display_name;
+        let cloned = cloned.sanitized();
+        self.custom_presets.push(cloned.clone());
+        Some(cloned)
+    }
+
+    /// Rename a custom user preset in place (preserving its stable id).
+    pub fn rename_custom_preset(&mut self, id: &str, new_name: &str) -> bool {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(preset) = self.custom_presets.iter_mut().find(|p| p.id == id) else {
+            return false;
+        };
+        preset.name = trimmed.to_owned();
+        true
+    }
+
+    /// Delete a custom user preset, falling back to `"modern"` wherever it was selected.
+    pub fn delete_custom_preset(&mut self, id: &str) -> bool {
+        let before = self.custom_presets.len();
+        self.custom_presets.retain(|p| p.id != id);
+        if self.custom_presets.len() == before {
+            return false;
+        }
+        if self.active_preset_id.as_deref() == Some(id) {
+            self.active_preset_id = Some(fn64_ui::BuiltInPreset::Modern.id().to_owned());
+        }
+        for profile in self.game_profiles.values_mut() {
+            if profile.active_preset_id.as_deref() == Some(id) {
+                profile.active_preset_id = Some(fn64_ui::BuiltInPreset::Modern.id().to_owned());
+            }
+        }
+        true
     }
 
     pub fn set_controller_preset(&mut self, preset: fn64_ui::couch::ControllerPreset) {
@@ -1295,6 +1583,11 @@ impl InputConfig {
                         .filter(|(id, _)| fn64_boot_harness::is_valid_sha256_hex(id))
                         .map(|(id, profile)| (id, profile.sanitized()))
                         .collect();
+                    config.custom_presets = config
+                        .custom_presets
+                        .into_iter()
+                        .map(CustomControlPreset::sanitized)
+                        .collect();
                     println!("[fn64-shell] input config loaded from {}", path.display());
                     config
                 }
@@ -1309,6 +1602,11 @@ impl InputConfig {
             Err(_) => Self::default(),
         };
         loaded.config_dir_override = config_dir_override.map(std::path::Path::to_path_buf);
+        let paths =
+            crate::profile_paths::ProfilePaths::from_config_override(config_dir_override);
+        if let Some(fn64_path) = paths.fn64_toml_path() {
+            crate::cli::load_controls_from_fn64_toml(&fn64_path, &mut loaded);
+        }
         loaded
     }
 
@@ -1316,6 +1614,48 @@ impl InputConfig {
     /// config stays live for this session either way.
     pub fn save(&self) {
         self.try_save();
+        self.sync_controls_to_fn64_toml();
+    }
+
+    /// Mirror custom presets, global control defaults, and the active game's
+    /// `[game.<sha256>.controls]` section into `fn64.toml` when configured.
+    pub fn sync_controls_to_fn64_toml(&self) {
+        if !self.persist {
+            return;
+        }
+        let path = self.fn64_toml_path.clone().or_else(|| {
+            let paths = crate::profile_paths::ProfilePaths::from_config_override(
+                self.config_dir_override.as_deref(),
+            );
+            paths.fn64_toml_path()
+        });
+        let Some(path) = path else {
+            return;
+        };
+        let global = crate::cli::FileControlsConfig {
+            default_preset: self.active_preset_id.clone(),
+            profile_override: self.profile_overrides.get(&1).copied(),
+            custom_presets: self.custom_presets.clone(),
+        };
+        if let Err(err) = crate::cli::save_controls_to_fn64_toml(&path, &global) {
+            eprintln!(
+                "[fn64-shell] failed to sync [controls] to {}: {err}",
+                path.display()
+            );
+        }
+        if let Some(rom_sha) = self.active_game_id.as_deref() {
+            let game_controls = self.game_profiles.get(rom_sha).map(|p| {
+                crate::cli::FileGameControlsConfig::from_game_input_profile(p)
+            });
+            if let Err(err) =
+                crate::cli::save_game_controls_to_fn64_toml(&path, rom_sha, game_controls.as_ref())
+            {
+                eprintln!(
+                    "[fn64-shell] failed to sync [game.{rom_sha}.controls] to {}: {err}",
+                    path.display()
+                );
+            }
+        }
     }
 
     pub(crate) fn try_save(&self) -> bool {
@@ -1642,13 +1982,17 @@ impl InputConfig {
         }
         let persist = self.persist;
         let config_dir_override = self.config_dir_override.clone();
+        let fn64_toml_path = self.fn64_toml_path.clone();
         let active_game_id = self.active_game_id.clone();
         let game_profiles = std::mem::take(&mut self.game_profiles);
+        let custom_presets = std::mem::take(&mut self.custom_presets);
         *self = Self {
             persist,
             config_dir_override,
+            fn64_toml_path,
             active_game_id,
             game_profiles,
+            custom_presets,
             ..Self::default()
         };
     }

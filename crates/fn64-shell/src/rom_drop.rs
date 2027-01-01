@@ -926,6 +926,7 @@ struct RomDropApp {
     confirmed_custom_relays: HashSet<String>,
     pending_custom_relay_confirmation: Option<String>,
     pad_preview_config: InputConfig,
+    selected_control_port: usize,
     video_config: crate::video_config::VideoConfig,
     audio_config: crate::audio_config::AudioConfig,
     preview_keys: HashSet<KeyCode>,
@@ -2673,6 +2674,110 @@ impl RomDropApp {
                 crate::input_presets::apply_controller_preset(&mut self.pad_preview_config, preset);
                 self.pad_preview_config.save();
             }
+            CouchCommand::SelectControllerPort(port) => {
+                if (1..=4).contains(&port) {
+                    self.selected_control_port = usize::from(port - 1);
+                }
+            }
+            CouchCommand::SetControlScope(scope) => {
+                match scope {
+                    fn64_ui::ControlScope::Global => {
+                        self.pad_preview_config.reset_active_game_profile();
+                    }
+                    fn64_ui::ControlScope::PerGame => {
+                        let _ = self.pad_preview_config.enable_active_game_profile();
+                    }
+                }
+                self.pad_preview_config.save();
+            }
+            CouchCommand::SetControllerProfileOverride { port, profile } => {
+                self.pad_preview_config.set_profile_override(port, profile);
+                self.pad_preview_config.save();
+            }
+            CouchCommand::SelectControlPresetById(id) => {
+                if crate::input_presets::apply_preset_by_id(
+                    &mut self.pad_preview_config,
+                    self.selected_control_port,
+                    &id,
+                ) {
+                    self.pad_preview_config.save();
+                }
+            }
+            CouchCommand::SaveCustomControlPreset { name } => {
+                let _ = self
+                    .pad_preview_config
+                    .save_custom_preset(&name, self.selected_control_port);
+                self.pad_preview_config.save();
+                self.status = Some(format!("Saved preset \"{name}\"."));
+            }
+            CouchCommand::DuplicateControlPreset {
+                source_id,
+                new_name,
+            } => {
+                if let Some(created) = self.pad_preview_config.duplicate_preset(
+                    &source_id,
+                    &new_name,
+                    self.selected_control_port,
+                ) {
+                    let _ = crate::input_presets::apply_preset_by_id(
+                        &mut self.pad_preview_config,
+                        self.selected_control_port,
+                        &created.id,
+                    );
+                    self.pad_preview_config.save();
+                    self.status = Some(format!("Duplicated preset \"{}\".", created.name));
+                }
+            }
+            CouchCommand::RenameCustomControlPreset { id, new_name } => {
+                if self.pad_preview_config.rename_custom_preset(&id, &new_name) {
+                    self.pad_preview_config.save();
+                }
+            }
+            CouchCommand::DeleteCustomControlPreset { id } => {
+                if self.pad_preview_config.delete_custom_preset(&id) {
+                    self.pad_preview_config.save();
+                    self.status = Some("Deleted custom preset.".to_owned());
+                }
+            }
+            CouchCommand::ResetControlsToDefault => {
+                self.pad_preview_config.restore_defaults();
+                self.pad_preview_config.save();
+                self.status = Some("Reset controls to default.".to_owned());
+            }
+            CouchCommand::ClearButtonBinding { button, gamepad } => {
+                let btn = crate::input_map::N64Button::from_ui(button);
+                if gamepad {
+                    if self.selected_control_port == 0 {
+                        self.pad_preview_config.unbind_pad(btn);
+                    } else if let Some(p) =
+                        crate::input_map::PlayerPort::from_zero_based(self.selected_control_port)
+                    {
+                        if let Some(map) = self.pad_preview_config.port_gamepads.get_mut(&p) {
+                            map.remove(&btn);
+                        }
+                    }
+                } else {
+                    self.pad_preview_config
+                        .unbind_key(crate::input_map::BindTarget::Button(btn));
+                }
+                self.pad_preview_config.save();
+            }
+            CouchCommand::ClearStickKeyBinding(dir) => {
+                let sdir = match dir {
+                    fn64_ui::StickDir::Up => crate::input_map::StickDir::Up,
+                    fn64_ui::StickDir::Down => crate::input_map::StickDir::Down,
+                    fn64_ui::StickDir::Left => crate::input_map::StickDir::Left,
+                    fn64_ui::StickDir::Right => crate::input_map::StickDir::Right,
+                };
+                self.pad_preview_config
+                    .unbind_key(crate::input_map::BindTarget::Stick(sdir));
+                self.pad_preview_config.save();
+            }
+            CouchCommand::TestPortRumble { port } => {
+                let idx = usize::from(port.clamp(1, 4) - 1);
+                let outcome = self.gamepads.trigger_rumble_test(idx, Instant::now());
+                self.status = Some(outcome.message(port));
+            }
             CouchCommand::BeginStickCalibration => {
                 if !self.gamepads.sticks.begin_studio_sweep() {
                     self.status = Some(
@@ -3567,6 +3672,19 @@ impl RomDropApp {
             .pad_preview_config
             .effective_ptt_key()
             .map(crate::input_map::format_key_code_label);
+        let controls_inspector_owned = crate::input_presets::build_controls_inspector(
+            &self.pad_preview_config,
+            &self.gamepads,
+            self.selected_control_port,
+            None,
+            fn64_ui::couch::P1AccessoryChoice::RumblePak,
+            fn64_ui::couch::P1AccessoryChoice::RumblePak,
+            None,
+            None,
+        );
+        let mut custom_preset_buf = Vec::new();
+        let controls_inspector_ui =
+            Some(controls_inspector_owned.as_snapshot(&mut custom_preset_buf));
         let snapshot = CouchHomeSnapshot {
             profiles: self.players.profiles(),
             active_player: Some(&self.players.active_profile().id),
@@ -3598,6 +3716,7 @@ impl RomDropApp {
             mod_profile_preview,
             game_settings: game_settings_ui,
             home_settings: home_settings_ui,
+            controls_inspector: controls_inspector_ui,
             ports: screen.as_ref().map_or_else(local, RoomScreen::ports),
             controller: controller.as_deref(),
             room: screen
@@ -5155,6 +5274,7 @@ pub fn run(
         confirmed_custom_relays: HashSet::new(),
         pending_custom_relay_confirmation: None,
         pad_preview_config,
+        selected_control_port: 0,
         video_config,
         audio_config,
         preview_keys: HashSet::new(),

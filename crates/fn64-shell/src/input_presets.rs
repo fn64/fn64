@@ -8,13 +8,431 @@
 
 use std::collections::BTreeMap;
 
-use fn64_ui::couch::{ControllerFamily, ControllerPreset};
+use fn64_ui::couch::{ControllerFamily, ControllerPreset, P1AccessoryChoice};
+use fn64_ui::{
+    BindingRowData, BuiltInPreset, ControlScope, ControllerProfile, ControlsInspectorSnapshot,
+    CustomPresetSummary, PhysicalButton, PortControlsStatus, StickCalibration,
+};
 use gilrs::Button as GamepadButton;
 use winit::keyboard::KeyCode;
 
+use crate::gamepad::{physical_button_from_gilrs, Gamepads};
 use crate::input_map::{
-    InputConfig, N64Button, PlayerPort, RightStickConfig, StickDir, StoredControllerPreset,
+    format_key_code_label, InputConfig, N64Button, PlayerPort, RightStickConfig, StickDir,
+    StoredControllerPreset,
 };
+
+/// Auto-select the recommended built-in genre preset from a detected profile.
+pub const fn builtin_preset_for_profile(profile: ControllerProfile) -> BuiltInPreset {
+    profile.default_preset()
+}
+
+/// Modern (Right Stick = C) gamepad map: South=A, West=B, LT/L2=Z, LB/L1=L,
+/// RB/R1=R, Start=Start, D-Pad=D-Pad, C-buttons driven by Right Stick.
+pub fn modern_gamepad_map() -> BTreeMap<N64Button, GamepadButton> {
+    modern_dual_stick_gamepad_map()
+}
+
+/// Classic / Wrestling (Face + Shoulder C) gamepad map: all 4 C-buttons bound
+/// to dedicated face/shoulder buttons so grappling/fighting games and 6-button
+/// pads never require a right stick.
+pub fn classic_wrestling_gamepad_map() -> BTreeMap<N64Button, GamepadButton> {
+    classic_six_button_gamepad_map()
+}
+
+/// Dual-Stick Shooter gamepad map: Move on Left Stick, Aim & C-buttons on Right
+/// Stick, Z fire on Right Trigger (RT/R2), R aim/zoom on Left Trigger (LT/L2).
+pub fn dual_stick_shooter_gamepad_map() -> BTreeMap<N64Button, GamepadButton> {
+    BTreeMap::from([
+        (N64Button::A, GamepadButton::South),
+        (N64Button::B, GamepadButton::West),
+        (N64Button::Start, GamepadButton::Start),
+        (N64Button::Z, GamepadButton::RightTrigger2),
+        (N64Button::R, GamepadButton::LeftTrigger2),
+        (N64Button::L, GamepadButton::LeftTrigger),
+        (N64Button::DUp, GamepadButton::DPadUp),
+        (N64Button::DDown, GamepadButton::DPadDown),
+        (N64Button::DLeft, GamepadButton::DPadLeft),
+        (N64Button::DRight, GamepadButton::DPadRight),
+    ])
+}
+
+/// NSO / USB N64 1:1 native layout map.
+pub fn nso_n64_gamepad_map() -> BTreeMap<N64Button, GamepadButton> {
+    classic_six_button_gamepad_map()
+}
+
+/// Resolve the gamepad button map for any [`BuiltInPreset`].
+pub fn gamepad_map_for_builtin(preset: BuiltInPreset) -> BTreeMap<N64Button, GamepadButton> {
+    match preset {
+        BuiltInPreset::Modern => modern_gamepad_map(),
+        BuiltInPreset::ClassicWrestling => classic_wrestling_gamepad_map(),
+        BuiltInPreset::DualStickShooter => dual_stick_shooter_gamepad_map(),
+        BuiltInPreset::NsoN64 => nso_n64_gamepad_map(),
+    }
+}
+
+/// Apply one of the 4 built-in presets to 0-based `port` (`0..4`).
+pub fn apply_builtin_preset_for_port(
+    config: &mut InputConfig,
+    port: usize,
+    preset: BuiltInPreset,
+) {
+    let legacy = preset.to_legacy_preset();
+    let stored = StoredControllerPreset::from(legacy);
+    let map = gamepad_map_for_builtin(preset);
+    if port == 0 {
+        if let Some(id) = config.active_game_id.clone() {
+            if let Some(profile) = config.game_profiles.get_mut(&id) {
+                profile.controller_preset = Some(stored);
+                profile.active_preset_id = Some(preset.id().to_owned());
+                profile.gamepad = map;
+                profile.gamepad_unbound.clear();
+                for btn in N64Button::ALL {
+                    if !profile.gamepad.contains_key(&btn) {
+                        profile.gamepad_unbound.insert(btn);
+                    }
+                }
+                profile.right_stick = Some(RightStickConfig::default());
+                profile.octagonal_gate = Some(true);
+                return;
+            }
+        }
+        config.controller_preset = stored;
+        config.active_preset_id = Some(preset.id().to_owned());
+        config.gamepad = map;
+        config.right_stick = RightStickConfig::default();
+        config.octagonal_gate = true;
+        return;
+    }
+    if let Some(player_port) = PlayerPort::from_zero_based(port) {
+        config.port_gamepads.insert(player_port, map);
+    }
+}
+
+/// Apply either a built-in preset or a saved custom user preset by its stable `id`.
+/// Returns `true` when `id` matched a known preset.
+pub fn apply_preset_by_id(config: &mut InputConfig, port: usize, id: &str) -> bool {
+    if let Some(builtin) = BuiltInPreset::from_id(id) {
+        apply_builtin_preset_for_port(config, port, builtin);
+        return true;
+    }
+    let Some(custom) = config.custom_presets.iter().find(|p| p.id == id).cloned() else {
+        return false;
+    };
+    let legacy = custom
+        .base_preset
+        .unwrap_or(BuiltInPreset::Modern)
+        .to_legacy_preset();
+    let stored = StoredControllerPreset::from(legacy);
+    if port == 0 {
+        if let Some(game_id) = config.active_game_id.clone() {
+            if let Some(profile) = config.game_profiles.get_mut(&game_id) {
+                profile.controller_preset = Some(stored);
+                profile.active_preset_id = Some(custom.id.clone());
+                profile.profile_override = custom.profile;
+                profile.gamepad = custom.gamepad.clone();
+                profile.gamepad_unbound.clear();
+                for btn in N64Button::ALL {
+                    if !profile.gamepad.contains_key(&btn) {
+                        profile.gamepad_unbound.insert(btn);
+                    }
+                }
+                if !custom.keyboard.is_empty() {
+                    profile.keyboard = custom.keyboard.clone();
+                    profile.keyboard_unbound.clear();
+                }
+                if !custom.keyboard_stick.is_empty() {
+                    profile.keyboard_stick = custom.keyboard_stick.clone();
+                    profile.keyboard_stick_unbound.clear();
+                }
+                profile.deadzone = Some(custom.deadzone);
+                profile.octagonal_gate = Some(custom.octagonal_gate);
+                profile.right_stick = Some(custom.right_stick);
+                return true;
+            }
+        }
+        config.controller_preset = stored;
+        config.active_preset_id = Some(custom.id.clone());
+        if let Some(prof) = custom.profile {
+            config.profile_overrides.insert(1, prof);
+        }
+        config.gamepad = custom.gamepad;
+        if !custom.keyboard.is_empty() {
+            config.keyboard = custom.keyboard;
+        }
+        if !custom.keyboard_stick.is_empty() {
+            config.keyboard_stick = custom.keyboard_stick;
+        }
+        config.deadzone = custom.deadzone;
+        config.octagonal_gate = custom.octagonal_gate;
+        config.right_stick = custom.right_stick;
+        return true;
+    }
+    if let Some(player_port) = PlayerPort::from_zero_based(port) {
+        config.port_gamepads.insert(player_port, custom.gamepad);
+        return true;
+    }
+    false
+}
+
+/// Format a physical gamepad button using the detected/selected [`ControllerProfile`].
+pub fn format_pad_button_for_profile(
+    profile: ControllerProfile,
+    button: GamepadButton,
+) -> &'static str {
+    match physical_button_from_gilrs(button) {
+        Some(phys) => profile.glyph_label(phys),
+        None => "Btn",
+    }
+}
+
+/// Owned backing storage for a borrowed [`ControlsInspectorSnapshot`].
+pub struct OwnedControlsInspector {
+    pub selected_port: u8,
+    pub port_names: [Option<String>; 4],
+    pub port_connected: [bool; 4],
+    pub port_detected: [ControllerProfile; 4],
+    pub port_effective: [ControllerProfile; 4],
+    pub port_is_auto: [bool; 4],
+    pub port_rumble_ready: [bool; 4],
+    pub port_guest_motor: [bool; 4],
+    pub port_test_rumble: [bool; 4],
+    pub scope: ControlScope,
+    pub game_title: Option<String>,
+    pub can_use_per_game: bool,
+    pub has_game_override: bool,
+    pub active_preset_id: String,
+    pub custom_presets: Vec<(String, String, usize, String)>,
+    pub key_labels: [Option<String>; 14],
+    pub pad_buttons: [Option<PhysicalButton>; 14],
+    pub pad_fallbacks: [Option<String>; 14],
+    pub stick_key_labels: [Option<String>; 4],
+    pub raw_stick: (f32, f32),
+    pub n64_stick: (i8, i8),
+    pub raw_right_stick: (f32, f32),
+    pub live_n64_buttons: u16,
+    pub live_physical_buttons: u32,
+    pub deadzone: f32,
+    pub octagonal_gate: bool,
+    pub calibration: StickCalibration,
+    pub pak_choice: P1AccessoryChoice,
+    pub pak_active: P1AccessoryChoice,
+    pub pak_restart_required: bool,
+    pub pak_locked_reason: Option<String>,
+    pub rumble_enabled: bool,
+    pub right_stick_threshold_percent: u8,
+    pub status_notice: Option<String>,
+}
+
+impl OwnedControlsInspector {
+    /// Borrow a [`ControlsInspectorSnapshot`] backed by `self` and `custom_buf`.
+    pub fn as_snapshot<'a>(
+        &'a self,
+        custom_buf: &'a mut Vec<CustomPresetSummary<'a>>,
+    ) -> ControlsInspectorSnapshot<'a> {
+        custom_buf.clear();
+        custom_buf.extend(self.custom_presets.iter().map(|(id, name, count, sub)| {
+            CustomPresetSummary {
+                id: id.as_str(),
+                name: name.as_str(),
+                bind_count: *count,
+                subtitle: sub.as_str(),
+            }
+        }));
+        let ports = std::array::from_fn(|i| PortControlsStatus {
+            port: (i + 1) as u8,
+            connected: self.port_connected[i],
+            device_name: self.port_names[i].as_deref(),
+            detected_profile: self.port_detected[i],
+            effective_profile: self.port_effective[i],
+            profile_is_auto: self.port_is_auto[i],
+            rumble_ready: self.port_rumble_ready[i],
+            guest_motor_active: self.port_guest_motor[i],
+            test_rumble_active: self.port_test_rumble[i],
+        });
+        let bindings = std::array::from_fn(|i| BindingRowData {
+            button: fn64_ui::N64Button::ALL[i],
+            key_label: self.key_labels[i].as_deref(),
+            pad_button: self.pad_buttons[i],
+            pad_fallback_label: self.pad_fallbacks[i].as_deref(),
+        });
+        let stick_key_labels = std::array::from_fn(|i| self.stick_key_labels[i].as_deref());
+        ControlsInspectorSnapshot {
+            selected_port: self.selected_port,
+            ports,
+            scope: self.scope,
+            game_title: self.game_title.as_deref(),
+            can_use_per_game: self.can_use_per_game,
+            has_game_override: self.has_game_override,
+            active_preset_id: self.active_preset_id.as_str(),
+            custom_presets: custom_buf.as_slice(),
+            bindings,
+            stick_key_labels,
+            raw_stick: self.raw_stick,
+            n64_stick: self.n64_stick,
+            raw_right_stick: self.raw_right_stick,
+            live_n64_buttons: self.live_n64_buttons,
+            live_physical_buttons: self.live_physical_buttons,
+            deadzone: self.deadzone,
+            octagonal_gate: self.octagonal_gate,
+            calibration: self.calibration,
+            pak_choice: self.pak_choice,
+            pak_active: self.pak_active,
+            pak_restart_required: self.pak_restart_required,
+            pak_locked_reason: self.pak_locked_reason.as_deref(),
+            rumble_enabled: self.rumble_enabled,
+            right_stick_threshold_percent: self.right_stick_threshold_percent,
+            status_notice: self.status_notice.as_deref(),
+        }
+    }
+}
+
+/// Build a full [`OwnedControlsInspector`] snapshot from live shell state.
+#[allow(clippy::too_many_arguments)]
+pub fn build_controls_inspector(
+    config: &InputConfig,
+    gamepads: &Gamepads,
+    selected_port: usize,
+    game_title: Option<&str>,
+    pak_choice: P1AccessoryChoice,
+    pak_active: P1AccessoryChoice,
+    pak_locked_reason: Option<&str>,
+    status_notice: Option<&str>,
+) -> OwnedControlsInspector {
+    let port_idx = selected_port.min(3);
+    let now = std::time::Instant::now();
+    let hw_reports = gamepads.port_hardware_reports(now);
+
+    let mut port_names: [Option<String>; 4] = Default::default();
+    let mut port_connected = [false; 4];
+    let mut port_detected = [ControllerProfile::Keyboard; 4];
+    let mut port_effective = [ControllerProfile::Keyboard; 4];
+    let mut port_is_auto = [true; 4];
+    let mut port_rumble_ready = [false; 4];
+    let mut port_guest_motor = [false; 4];
+    let mut port_test_rumble = [false; 4];
+
+    for i in 0..4 {
+        let rep = &hw_reports[i];
+        port_connected[i] = rep.gamepad_connected;
+        port_names[i] = if rep.gamepad_connected {
+            rep.device_name.clone()
+        } else {
+            None
+        };
+        let detected = gamepads.port_detected_profile(i);
+        port_detected[i] = detected;
+        let override_prof = config.effective_profile_override(i);
+        port_is_auto[i] = override_prof.is_none();
+        port_effective[i] = override_prof.unwrap_or(detected);
+        port_rumble_ready[i] = rep.host_haptic_support.can_test();
+        port_guest_motor[i] = rep.guest_motor_active;
+        port_test_rumble[i] = rep.test_rumble_active;
+    }
+
+    let eff_kb = config.effective_keyboard();
+    let eff_stick = config.effective_keyboard_stick();
+    let eff_pad = config.effective_gamepad_map_for_port(port_idx);
+
+    let key_labels = std::array::from_fn(|i| {
+        let btn = N64Button::ALL[i];
+        eff_kb.get(&btn).map(|&code| format_key_code_label(code))
+    });
+    let pad_buttons = std::array::from_fn(|i| {
+        let btn = N64Button::ALL[i];
+        if let Some(&gilrs_btn) = eff_pad.get(&btn) {
+            physical_button_from_gilrs(gilrs_btn)
+        } else {
+            match btn {
+                N64Button::CUp => Some(PhysicalButton::RightStickUp),
+                N64Button::CDown => Some(PhysicalButton::RightStickDown),
+                N64Button::CLeft => Some(PhysicalButton::RightStickLeft),
+                N64Button::CRight => Some(PhysicalButton::RightStickRight),
+                _ => None,
+            }
+        }
+    });
+    let pad_fallbacks = std::array::from_fn(|i| {
+        let btn = N64Button::ALL[i];
+        if eff_pad.contains_key(&btn) {
+            None
+        } else {
+            match btn {
+                N64Button::CUp => Some("RS Up".to_owned()),
+                N64Button::CDown => Some("RS Dn".to_owned()),
+                N64Button::CLeft => Some("RS Lt".to_owned()),
+                N64Button::CRight => Some("RS Rt".to_owned()),
+                _ => None,
+            }
+        }
+    });
+    let stick_key_labels = std::array::from_fn(|i| {
+        let dir = StickDir::ALL[i];
+        eff_stick.get(&dir).map(|&code| format_key_code_label(code))
+    });
+
+    let raw_stick = gamepads.raw_stick_for_port(port_idx);
+    let raw_right_stick = gamepads.raw_right_stick_for_port(port_idx);
+    let (live_n64_buttons, sx, sy) = gamepads.resolve_port(port_idx, config);
+    let live_physical_buttons = gamepads.live_physical_buttons_for_port(port_idx);
+
+    let custom_presets = config
+        .custom_presets
+        .iter()
+        .map(|p| {
+            let count = p.bind_count();
+            let sub = format!("Custom · {count} binds");
+            (p.id.clone(), p.name.clone(), count, sub)
+        })
+        .collect();
+
+    let can_use_per_game = config.active_game_id().is_some();
+    let has_game_override = config.has_active_game_profile();
+    let scope = if has_game_override {
+        ControlScope::PerGame
+    } else {
+        ControlScope::Global
+    };
+
+    OwnedControlsInspector {
+        selected_port: (port_idx + 1) as u8,
+        port_names,
+        port_connected,
+        port_detected,
+        port_effective,
+        port_is_auto,
+        port_rumble_ready,
+        port_guest_motor,
+        port_test_rumble,
+        scope,
+        game_title: game_title.map(str::to_owned),
+        can_use_per_game,
+        has_game_override,
+        active_preset_id: config.effective_active_preset_id(),
+        custom_presets,
+        key_labels,
+        pad_buttons,
+        pad_fallbacks,
+        stick_key_labels,
+        raw_stick,
+        n64_stick: (sx, sy),
+        raw_right_stick,
+        live_n64_buttons,
+        live_physical_buttons,
+        deadzone: config.effective_deadzone(),
+        octagonal_gate: config.effective_octagonal_gate(),
+        calibration: gamepads.sticks.status(),
+        pak_choice,
+        pak_active,
+        pak_restart_required: pak_choice != pak_active,
+        pak_locked_reason: pak_locked_reason.map(str::to_owned),
+        rumble_enabled: config.effective_rumble_enabled(),
+        right_stick_threshold_percent: (config.effective_right_stick().threshold * 100.0).round()
+            as u8,
+        status_notice: status_notice.map(str::to_owned),
+    }
+}
 
 /// Auto-select the recommended curated preset from P1's detected hardware family.
 pub const fn preset_for_family(family: ControllerFamily) -> ControllerPreset {
@@ -106,9 +524,11 @@ pub fn default_keyboard_maps() -> (BTreeMap<N64Button, KeyCode>, BTreeMap<StickD
 /// exclusively into that ROM's profile; otherwise updates global bindings.
 pub fn apply_controller_preset(config: &mut InputConfig, preset: ControllerPreset) {
     let stored = StoredControllerPreset::from(preset);
+    let preset_id = BuiltInPreset::from_legacy_preset(preset).id().to_owned();
     if let Some(id) = config.active_game_id.clone() {
         if let Some(profile) = config.game_profiles.get_mut(&id) {
             profile.controller_preset = Some(stored);
+            profile.active_preset_id = Some(preset_id);
             match preset {
                 ControllerPreset::ClassicSixButton => {
                     profile.gamepad_unbound.clear();
@@ -137,6 +557,7 @@ pub fn apply_controller_preset(config: &mut InputConfig, preset: ControllerPrese
     }
 
     config.controller_preset = stored;
+    config.active_preset_id = Some(preset_id);
     match preset {
         ControllerPreset::ClassicSixButton => {
             config.gamepad = classic_six_button_gamepad_map();
@@ -436,5 +857,123 @@ mod tests {
         assert_eq!(pad_labels[6].1, "R-Stick Up");
         assert_eq!(kb_labels[0].1, "X");
         assert_eq!(kb_labels[3].1, "L-Shift");
+    }
+
+    #[test]
+    fn four_builtin_presets_custom_crud_and_fn64_toml_roundtrip_preserve_backwards_compat() {
+        let dir = tempfile::tempdir().unwrap();
+        let fn64_toml = dir.path().join("fn64.toml");
+        // Seed an older fn64.toml with NO [controls] section to prove 100% backwards compatibility.
+        std::fs::write(
+            &fn64_toml,
+            "[video]\ninteger-scale = true\n\n[audio]\nvolume = 0.8\n",
+        )
+        .unwrap();
+
+        let mut cfg = InputConfig::load_in(Some(dir.path()));
+        cfg.fn64_toml_path = Some(fn64_toml.clone());
+        assert!(cfg.custom_presets.is_empty());
+
+        // 1. Apply all 4 built-in presets and verify Dual-Stick Shooter maps Z=RT, R=LT.
+        for preset in BuiltInPreset::ALL {
+            assert!(apply_preset_by_id(&mut cfg, 0, preset.id()));
+            assert_eq!(cfg.effective_active_preset_id(), preset.id());
+        }
+        assert!(apply_preset_by_id(
+            &mut cfg,
+            0,
+            BuiltInPreset::DualStickShooter.id()
+        ));
+        assert_eq!(
+            cfg.effective_gamepad_map_for_port(0).get(&N64Button::Z),
+            Some(&GamepadButton::RightTrigger2)
+        );
+        assert_eq!(
+            cfg.effective_gamepad_map_for_port(0).get(&N64Button::R),
+            Some(&GamepadButton::LeftTrigger2)
+        );
+
+        // 2. Save custom preset, duplicate, rename, persist into fn64.toml.
+        cfg.set_deadzone(0.18);
+        let saved = cfg.save_custom_preset("My Shooter", 0);
+        assert_eq!(saved.name, "My Shooter");
+        assert_eq!(cfg.effective_active_preset_id(), saved.id);
+
+        let dup = cfg
+            .duplicate_preset(&saved.id, "My Shooter Alt", 0)
+            .expect("duplicate custom preset");
+        assert_ne!(dup.id, saved.id);
+        assert!(cfg.rename_custom_preset(&dup.id, "Arena Custom"));
+        assert_eq!(
+            cfg.custom_presets
+                .iter()
+                .find(|p| p.id == dup.id)
+                .unwrap()
+                .name,
+            "Arena Custom"
+        );
+
+        // 3. Per-game assignment under [game.<sha256>.controls] in fn64.toml.
+        let rom_sha = "c".repeat(64);
+        cfg.set_active_game(Some(rom_sha.clone()));
+        cfg.enable_active_game_profile();
+        assert!(apply_preset_by_id(&mut cfg, 0, &saved.id));
+        cfg.set_profile_override(1, Some(ControllerProfile::PlayStation));
+        cfg.save();
+
+        // Reload fresh from fn64.toml and verify older [video]/[audio] survived alongside [controls] + [game.<sha>.controls]!
+        let raw_toml = std::fs::read_to_string(&fn64_toml).unwrap();
+        let parsed = crate::cli::parse_file_config(&raw_toml)
+            .expect("fn64.toml with [controls] and [game.<sha>.controls] parses cleanly");
+        assert_eq!(parsed.ignored_keys, Vec::<String>::new());
+        assert_eq!(parsed.config.video.integer_scale, Some(true));
+        assert_eq!(parsed.config.controls.custom_presets.len(), 2);
+
+        let mut fresh = InputConfig::default();
+        fresh.persist = false;
+        crate::cli::load_controls_from_fn64_toml(&fn64_toml, &mut fresh);
+        assert_eq!(fresh.custom_presets.len(), 2);
+        fresh.set_active_game(Some(rom_sha));
+        assert_eq!(fresh.effective_active_preset_id(), saved.id);
+        assert_eq!(
+            fresh.effective_profile_override(0),
+            Some(ControllerProfile::PlayStation)
+        );
+
+        // 4. Delete custom preset cleanly falls back to "modern".
+        assert!(fresh.delete_custom_preset(&saved.id));
+        assert_eq!(fresh.effective_active_preset_id(), BuiltInPreset::Modern.id());
+    }
+
+    #[test]
+    fn profile_glyph_labels_cover_xbox_playstation_switch_nso_and_six_button() {
+        assert_eq!(
+            format_pad_button_for_profile(ControllerProfile::Xbox, GamepadButton::LeftTrigger2),
+            "LT"
+        );
+        assert_eq!(
+            format_pad_button_for_profile(ControllerProfile::PlayStation, GamepadButton::South),
+            "Cross"
+        );
+        assert_eq!(
+            format_pad_button_for_profile(ControllerProfile::PlayStation, GamepadButton::Start),
+            "Options"
+        );
+        assert_eq!(
+            format_pad_button_for_profile(ControllerProfile::SwitchPro, GamepadButton::LeftTrigger2),
+            "ZL"
+        );
+        assert_eq!(
+            format_pad_button_for_profile(ControllerProfile::SwitchPro, GamepadButton::Start),
+            "+"
+        );
+        assert_eq!(
+            format_pad_button_for_profile(ControllerProfile::NsoN64, GamepadButton::LeftTrigger2),
+            "Z"
+        );
+        assert_eq!(
+            format_pad_button_for_profile(ControllerProfile::SixButton, GamepadButton::North),
+            "Y"
+        );
     }
 }

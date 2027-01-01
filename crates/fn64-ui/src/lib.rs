@@ -18,6 +18,7 @@
 //! hand-rolled in [`winit_input`] avoids a second winit-version coupling while
 //! keeping `fn64-ui` usable on non-winit hosts (`default-features = false`).
 
+pub mod controls;
 pub mod couch;
 pub mod input_visualizer;
 pub mod model;
@@ -28,6 +29,11 @@ pub mod settings;
 #[cfg(feature = "winit")]
 pub mod winit_input;
 
+pub use controls::{
+    BindingRowData, BuiltInPreset, ConflictMap, ControlScope, ControllerProfile, ControlsAction,
+    ControlsInspectorMode, ControlsInspectorSnapshot, ControlsInspectorState, CustomPresetSummary,
+    InputEditMode, PhysicalButton, PortControlsStatus,
+};
 pub use model::{
     apply_deadzone_f, camera_readout, geometry_readout, AntiAliasing, AudioSnapshot, BindTarget,
     CameraAspect, Capture, CaptureResolution, ControllerVisualizerState, CrtMode, DebugSnapshot,

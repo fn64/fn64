@@ -154,6 +154,12 @@ pub(super) struct HomeState {
     pub options_open: bool,
     /// Whether the top-down Native Build Queue drawer/panel is open.
     pub build_queue_open: bool,
+    /// Whether the full-screen Comp B + Comp C Controls Inspector is open.
+    pub controls_open: bool,
+    /// Presentation state for the full-screen Controls Inspector.
+    pub controls_state: crate::controls::ControlsInspectorState,
+    /// Active rebind capture slot inside the Home Controls Inspector.
+    pub controls_capture: Option<crate::model::Capture>,
     /// Tracks which game id the inline rename/genre edit buffers belong to.
     options_edit_game_id: Option<String>,
     options_title_buf: String,
@@ -566,16 +572,24 @@ pub(super) fn draw_home(
     let showing_overlay_card = snapshot.launch.is_some()
         || snapshot.mod_profile_preview.is_some()
         || snapshot.game_settings.is_some()
-        || state.build_queue_open;
+        || state.build_queue_open
+        || state.controls_open;
 
     if showing_overlay_card {
         let body = Rect::from_min_max(
             Pos2::new(screen.left(), top.bottom()),
             screen.max,
         )
-        .shrink2(Vec2::new(pad_x, 16.0));
+        .shrink2(Vec2::new(pad_x, 12.0));
         let mut body_ui = child_at(ui, body);
-        let overlay_w = body.width().min(OVERLAY_CARD_MAX_WIDTH);
+        let max_card_w = if state.controls_open {
+            1220.0
+        } else {
+            OVERLAY_CARD_MAX_WIDTH
+        };
+        let overlay_w = (body.width() - if state.controls_open { 16.0 } else { 0.0 })
+            .max(320.0)
+            .min(max_card_w);
         let side_pad = ((body.width() - overlay_w) * 0.5).max(0.0);
         egui::ScrollArea::vertical()
             .id_salt("fn64-couch-home-overlay")
@@ -604,6 +618,8 @@ pub(super) fn draw_home(
                                 &mut state.focus,
                                 commands,
                             );
+                        } else if state.controls_open {
+                            draw_home_controls_inspector(ui, snapshot, state, commands);
                         } else if state.build_queue_open {
                             let queue = snapshot.build_queue.unwrap_or_default();
                             let mut queue_zone = FocusZone::new(FocusZoneId::HOME_BUILD_QUEUE);
@@ -954,6 +970,7 @@ fn draw_top_bar(
         if nav_enabled && resp.clicked() {
             state.options_open = false;
             state.build_queue_open = false;
+            state.controls_open = false;
             match label {
                 "Library" => {
                     if free_games_open {
@@ -2710,6 +2727,7 @@ fn draw_settings_tab(
                         snapshot,
                         settings,
                         compact,
+                        &mut state.controls_open,
                         &mut settings_zone,
                         commands,
                     );
@@ -2769,6 +2787,7 @@ fn draw_settings_tab(
                 snapshot,
                 settings,
                 compact,
+                &mut state.controls_open,
                 &mut settings_zone,
                 commands,
             );
@@ -3108,6 +3127,7 @@ fn draw_settings_controllers_section(
     snapshot: &CouchHomeSnapshot<'_>,
     settings: HomeSettingsUi<'_>,
     compact: bool,
+    open_controls_out: &mut bool,
     zone: &mut FocusZone,
     commands: &mut Vec<CouchCommand>,
 ) {
@@ -3226,7 +3246,152 @@ fn draw_settings_controllers_section(
         ) {
             commands.push(CouchCommand::SetRumbleEnabled(next));
         }
+
+        if snapshot.controls_inspector.is_some() {
+            settings_row_divider(ui);
+            let studio_btn = form_secondary_button(ui, "Configure Controls & Presets...");
+            zone.register_with_rect(studio_btn.id, studio_btn.rect);
+            if studio_btn.clicked() {
+                *open_controls_out = true;
+            }
+        }
     });
+}
+
+fn draw_home_controls_inspector(
+    ui: &mut Ui,
+    snapshot: &CouchHomeSnapshot<'_>,
+    state: &mut HomeState,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let mut zone = FocusZone::new(FocusZoneId::CONTROLLERS);
+    ui.horizontal(|ui| {
+        let back = form_compact_button(ui, "Back to Settings", 30.0, false);
+        zone.register_with_rect(back.id, back.rect);
+        if back.clicked() {
+            state.controls_open = false;
+            state.controls_capture = None;
+        }
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Controls & Controller Mapping")
+                .font(display_font(17.0))
+                .color(TEXT),
+        );
+    });
+    ui.add_space(8.0);
+
+    let fallback;
+    let inspector = match snapshot.controls_inspector.as_ref() {
+        Some(snap) => snap,
+        None => {
+            fallback = crate::controls::ControlsInspectorSnapshot::default();
+            &fallback
+        }
+    };
+    let mut actions = Vec::new();
+    crate::controls::draw_controls_inspector(
+        ui,
+        inspector,
+        &mut state.controls_state,
+        &mut state.controls_capture,
+        crate::controls::ControlsInspectorMode::CouchScreen,
+        None,
+        Some(&mut zone),
+        &mut actions,
+    );
+    for action in actions {
+        push_controls_action_as_couch_command(action, commands);
+    }
+    state.focus.register_zone(zone);
+}
+
+fn push_controls_action_as_couch_command(
+    action: crate::controls::ControlsAction,
+    commands: &mut Vec<CouchCommand>,
+) {
+    use crate::controls::ControlsAction;
+    match action {
+        ControlsAction::SelectPort(port) => {
+            commands.push(CouchCommand::SelectControllerPort(port));
+        }
+        ControlsAction::SetScope(scope) => {
+            commands.push(CouchCommand::SetControlScope(scope));
+        }
+        ControlsAction::SetProfileOverride { port, profile } => {
+            commands.push(CouchCommand::SetControllerProfileOverride { port, profile });
+        }
+        ControlsAction::SelectPreset(id) => {
+            commands.push(CouchCommand::SelectControlPresetById(id));
+        }
+        ControlsAction::SaveCustomPreset { name } => {
+            commands.push(CouchCommand::SaveCustomControlPreset { name });
+        }
+        ControlsAction::DuplicatePreset {
+            source_id,
+            new_name,
+        } => {
+            commands.push(CouchCommand::DuplicateControlPreset {
+                source_id,
+                new_name,
+            });
+        }
+        ControlsAction::RenameCustomPreset { id, new_name } => {
+            commands.push(CouchCommand::RenameCustomControlPreset { id, new_name });
+        }
+        ControlsAction::DeleteCustomPreset { id } => {
+            commands.push(CouchCommand::DeleteCustomControlPreset { id });
+        }
+        ControlsAction::ResetToDefault => {
+            commands.push(CouchCommand::ResetControlsToDefault);
+        }
+        ControlsAction::ArmCapture(cap) => match cap {
+            crate::model::Capture::Pad(btn)
+            | crate::model::Capture::Key(crate::model::BindTarget::Button(btn)) => {
+                commands.push(CouchCommand::BeginButtonRemap(btn));
+            }
+            crate::model::Capture::Key(crate::model::BindTarget::Stick(dir)) => {
+                commands.push(CouchCommand::BeginStickKeyRemap(dir));
+            }
+        },
+        ControlsAction::ClearKeyBind(target) => match target {
+            crate::model::BindTarget::Button(button) => {
+                commands.push(CouchCommand::ClearButtonBinding {
+                    button,
+                    gamepad: false,
+                });
+            }
+            crate::model::BindTarget::Stick(dir) => {
+                commands.push(CouchCommand::ClearStickKeyBinding(dir));
+            }
+        },
+        ControlsAction::ClearPadBind(button) => {
+            commands.push(CouchCommand::ClearButtonBinding {
+                button,
+                gamepad: true,
+            });
+        }
+        ControlsAction::CancelCapture => {
+            commands.push(CouchCommand::CancelButtonRemap);
+        }
+        ControlsAction::SetDeadzone { deadzone, .. } => {
+            let pct = (deadzone.clamp(0.05, 0.25) * 100.0).round() as u8;
+            commands.push(CouchCommand::SetStickDeadzonePercent(pct));
+        }
+        ControlsAction::CalibrateStick => commands.push(CouchCommand::BeginStickCalibration),
+        ControlsAction::SaveStickCalibration | ControlsAction::CancelStickCalibration => {}
+        ControlsAction::ResetStickCalibration => {
+            commands.push(CouchCommand::ResetStickCalibration);
+        }
+        ControlsAction::SetPak(choice) => commands.push(CouchCommand::SetP1Accessory(choice)),
+        ControlsAction::RestartForPak => commands.push(CouchCommand::RestartForAccessory),
+        ControlsAction::SetRumbleEnabled(enabled) => {
+            commands.push(CouchCommand::SetRumbleEnabled(enabled));
+        }
+        ControlsAction::TestRumble { port } => {
+            commands.push(CouchCommand::TestPortRumble { port });
+        }
+    }
 }
 
 fn draw_settings_library_section(

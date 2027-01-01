@@ -334,6 +334,109 @@ pub fn device_reconnect_key(uuid: [u8; 16], name: &str) -> Option<u64> {
     Some(hash)
 }
 
+/// Detect the typed [`fn64_ui::ControllerProfile`] from HID GUID
+/// vendor/product bytes, device name, mapping name, and button layout.
+pub fn detect_controller_profile(
+    uuid: [u8; 16],
+    device_name: &str,
+    map_name: Option<&str>,
+    has_button: impl Fn(Button) -> bool,
+) -> fn64_ui::ControllerProfile {
+    let vid = u16::from_le_bytes([uuid[4], uuid[5]]);
+    let pid = u16::from_le_bytes([uuid[8], uuid[9]]);
+    let lower_name = device_name.to_ascii_lowercase();
+    let lower_map = map_name.map(str::to_ascii_lowercase).unwrap_or_default();
+    let layout = Layout::detect(map_name, has_button);
+
+    // 1. NSO N64 / Brawler64 / 8BitDo 64 / USB N64 controllers (1:1 native layout)
+    if (vid == 0x057E && pid == 0x2019)
+        || matches!(layout, Layout::N64 | Layout::DigitalC)
+        || lower_name.contains("n64")
+        || lower_name.contains("brawler64")
+        || lower_name.contains("brawler 64")
+        || lower_name.contains("8bitdo 64")
+        || lower_name.contains("tribute64")
+        || lower_map.contains("n64")
+    {
+        return fn64_ui::ControllerProfile::NsoN64;
+    }
+
+    // 2. 6-button pads (e.g. 8BitDo M30, Saturn / Mega Drive fightpads)
+    if (vid == 0x2DC8 && matches!(pid, 0x5006 | 0x2865 | 0x5101))
+        || lower_name.contains("m30")
+        || lower_name.contains("6-button")
+        || lower_name.contains("6 button")
+        || lower_name.contains("six button")
+        || lower_name.contains("saturn")
+        || lower_name.contains("mega drive")
+        || lower_name.contains("fightpad")
+        || lower_name.contains("fighting commander")
+    {
+        return fn64_ui::ControllerProfile::SixButton;
+    }
+
+    // 3. PlayStation DualSense / DS4 / DualShock (Sony VID 0x054C)
+    if vid == 0x054C
+        || lower_name.contains("dualsense")
+        || lower_name.contains("dualshock")
+        || lower_name.contains("playstation")
+        || lower_name.contains("ps5")
+        || lower_name.contains("ps4")
+        || lower_name.contains("ps3")
+    {
+        return fn64_ui::ControllerProfile::PlayStation;
+    }
+
+    // 4. Nintendo Switch Pro / Joy-Con (Nintendo VID 0x057E excluding NSO N64 above)
+    if vid == 0x057E
+        || lower_name.contains("switch pro")
+        || lower_name.contains("pro controller")
+        || lower_name.contains("nintendo switch")
+        || lower_name.contains("joy-con")
+    {
+        return fn64_ui::ControllerProfile::SwitchPro;
+    }
+
+    // 5. Xbox Series / One / 360 / XInput (Microsoft VID 0x045E)
+    if vid == 0x045E
+        || lower_name.contains("xbox")
+        || lower_name.contains("xinput")
+        || lower_name.contains("x-box")
+    {
+        return fn64_ui::ControllerProfile::Xbox;
+    }
+
+    // 6. Generic fallback gamepad
+    fn64_ui::ControllerProfile::GenericGamepad
+}
+
+/// Map a `gilrs::Button` to the host-neutral [`fn64_ui::PhysicalButton`].
+pub const fn physical_button_from_gilrs(button: Button) -> Option<fn64_ui::PhysicalButton> {
+    use fn64_ui::PhysicalButton as P;
+    match button {
+        Button::South => Some(P::South),
+        Button::East => Some(P::East),
+        Button::West => Some(P::West),
+        Button::North => Some(P::North),
+        Button::C => Some(P::C),
+        Button::Z => Some(P::Z),
+        Button::LeftTrigger => Some(P::LeftBumper),
+        Button::RightTrigger => Some(P::RightBumper),
+        Button::LeftTrigger2 => Some(P::LeftTrigger),
+        Button::RightTrigger2 => Some(P::RightTrigger),
+        Button::Start => Some(P::Start),
+        Button::Select => Some(P::Select),
+        Button::Mode => Some(P::Home),
+        Button::LeftThumb => Some(P::LeftThumb),
+        Button::RightThumb => Some(P::RightThumb),
+        Button::DPadUp => Some(P::DPadUp),
+        Button::DPadDown => Some(P::DPadDown),
+        Button::DPadLeft => Some(P::DPadLeft),
+        Button::DPadRight => Some(P::DPadRight),
+        Button::Unknown => None,
+    }
+}
+
 /// Detect the neutral [`ControllerFamily`] from HID GUID vendor/product bytes
 /// and structural layout without relying on vendor trademark strings.
 pub fn detect_controller_family(
@@ -1430,6 +1533,104 @@ impl Gamepads {
         )
     }
 
+    /// Detected [`fn64_ui::ControllerProfile`] for 0-based controller `port in 0..4`.
+    pub fn port_detected_profile(&self, port: usize) -> fn64_ui::ControllerProfile {
+        let port = port.min(3);
+        let pad = if port == 0 {
+            self.p1_pad()
+        } else {
+            self.pad_for_port(port)
+        };
+        match pad {
+            Some(p) => detect_controller_profile(p.uuid(), p.name(), p.map_name(), |b| {
+                p.button_code(b).is_some()
+            }),
+            None => fn64_ui::ControllerProfile::Keyboard,
+        }
+    }
+
+    /// Raw left-stick position in `[-1.0, 1.0]` for 0-based `port in 0..4`.
+    pub fn raw_stick_for_port(&self, port: usize) -> (f32, f32) {
+        let port = port.min(3);
+        let pad = if port == 0 {
+            self.p1_pad()
+        } else {
+            self.pad_for_port(port)
+        };
+        pad.map_or((0.0, 0.0), |p| {
+            (p.value(Axis::LeftStickX), p.value(Axis::LeftStickY))
+        })
+    }
+
+    /// Raw right-stick position in `[-1.0, 1.0]` for 0-based `port in 0..4`.
+    pub fn raw_right_stick_for_port(&self, port: usize) -> (f32, f32) {
+        let port = port.min(3);
+        let pad = if port == 0 {
+            self.p1_pad()
+        } else {
+            self.pad_for_port(port)
+        };
+        pad.map_or((0.0, 0.0), |p| {
+            (p.value(Axis::RightStickX), p.value(Axis::RightStickY))
+        })
+    }
+
+    /// Bitmask of currently pressed [`fn64_ui::PhysicalButton`]s on 0-based `port`.
+    pub fn live_physical_buttons_for_port(&self, port: usize) -> u32 {
+        let port = port.min(3);
+        let pad = if port == 0 {
+            self.p1_pad()
+        } else {
+            self.pad_for_port(port)
+        };
+        let Some(p) = pad else {
+            return 0;
+        };
+        const ALL_GILRS: [Button; 19] = [
+            Button::South,
+            Button::East,
+            Button::West,
+            Button::North,
+            Button::C,
+            Button::Z,
+            Button::LeftTrigger,
+            Button::RightTrigger,
+            Button::LeftTrigger2,
+            Button::RightTrigger2,
+            Button::Start,
+            Button::Select,
+            Button::Mode,
+            Button::LeftThumb,
+            Button::RightThumb,
+            Button::DPadUp,
+            Button::DPadDown,
+            Button::DPadLeft,
+            Button::DPadRight,
+        ];
+        let mut mask = 0u32;
+        for btn in ALL_GILRS {
+            if p.is_pressed(btn) {
+                if let Some(phys) = physical_button_from_gilrs(btn) {
+                    mask |= phys.bit();
+                }
+            }
+        }
+        let (rx, ry) = (p.value(Axis::RightStickX), p.value(Axis::RightStickY));
+        if ry > 0.35 {
+            mask |= fn64_ui::PhysicalButton::RightStickUp.bit();
+        }
+        if ry < -0.35 {
+            mask |= fn64_ui::PhysicalButton::RightStickDown.bit();
+        }
+        if rx < -0.35 {
+            mask |= fn64_ui::PhysicalButton::RightStickLeft.bit();
+        }
+        if rx > 0.35 {
+            mask |= fn64_ui::PhysicalButton::RightStickRight.bit();
+        }
+        mask
+    }
+
     fn pad_for_port(&self, port: usize) -> Option<gilrs::Gamepad<'_>> {
         let gilrs = self.gilrs.as_ref()?;
         let id = self.ports.get(port)?;
@@ -1498,6 +1699,79 @@ pub fn apply_deadzone(x: f32, y: f32, deadzone: f32) -> (i8, i8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn uuid_with_vid_pid(vid: u16, pid: u16) -> [u8; 16] {
+        let mut uuid = [0u8; 16];
+        let [v0, v1] = vid.to_le_bytes();
+        let [p0, p1] = pid.to_le_bytes();
+        uuid[4] = v0;
+        uuid[5] = v1;
+        uuid[8] = p0;
+        uuid[9] = p1;
+        uuid
+    }
+
+    #[test]
+    fn detect_controller_profile_identifies_all_families_by_vid_pid_and_name() {
+        use fn64_ui::ControllerProfile as P;
+        let std_has = |_b: Button| true;
+
+        // Xbox Series / One / XInput
+        assert_eq!(
+            detect_controller_profile(uuid_with_vid_pid(0x045E, 0x0B12), "Controller", None, std_has),
+            P::Xbox
+        );
+        assert_eq!(
+            detect_controller_profile([0; 16], "Xbox Wireless Controller", None, std_has),
+            P::Xbox
+        );
+
+        // PlayStation DualSense / DS4
+        assert_eq!(
+            detect_controller_profile(uuid_with_vid_pid(0x054C, 0x0CE6), "Wireless Controller", None, std_has),
+            P::PlayStation
+        );
+        assert_eq!(
+            detect_controller_profile([0; 16], "DualSense Wireless Controller", None, std_has),
+            P::PlayStation
+        );
+
+        // Nintendo Switch Pro
+        assert_eq!(
+            detect_controller_profile(uuid_with_vid_pid(0x057E, 0x2009), "Pro Controller", None, std_has),
+            P::SwitchPro
+        );
+
+        // NSO N64 / Brawler64 / 8BitDo 64 / USB N64
+        assert_eq!(
+            detect_controller_profile(uuid_with_vid_pid(0x057E, 0x2019), "N64 Controller", None, std_has),
+            P::NsoN64
+        );
+        assert_eq!(
+            detect_controller_profile([0; 16], "Retro Fighters Brawler64", None, std_has),
+            P::NsoN64
+        );
+        assert_eq!(
+            detect_controller_profile([0; 16], "8BitDo 64 Bluetooth", None, std_has),
+            P::NsoN64
+        );
+
+        // 6-button pads (8BitDo M30)
+        assert_eq!(
+            detect_controller_profile(uuid_with_vid_pid(0x2DC8, 0x5006), "8BitDo M30", None, std_has),
+            P::SixButton
+        );
+        assert_eq!(
+            detect_controller_profile([0; 16], "Retro 6-Button FightPad", None, std_has),
+            P::SixButton
+        );
+
+        // Generic fallback
+        assert_eq!(
+            detect_controller_profile(uuid_with_vid_pid(0x1234, 0x5678), "USB Gamepad", None, std_has),
+            P::GenericGamepad
+        );
+    }
     use crate::input_map::STICK_FULL;
 
     #[test]
