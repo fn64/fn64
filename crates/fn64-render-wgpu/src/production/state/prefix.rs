@@ -188,8 +188,6 @@ impl Scratch {
             captured.push(CapturedGuestRead::try_new(*read, bytes).ok()?);
         }
         reads.extend(targets.iter().map(|k| k.range()));
-        reads.sort_unstable_by_key(|r| (r.start().get(), r.end()));
-        reads.dedup();
         let bound = session
             .finalize_and_submit(
                 planned,
@@ -232,6 +230,15 @@ impl Scratch {
         if !matches!(fill.color, PendingColorPublication::Full(_)) {
             return None;
         }
+        // A narrow draw republishes the entire backing surface. An SP DMA
+        // after the snapshot can split its tail even outside the draw's Z view.
+        for staged in &fill.staged_depths {
+            let len = staged.extent.pixels().checked_mul(2)?;
+            let end = staged.address.checked_add(len)?;
+            reads.push(PhysicalRange::try_new(staged.address, end).ok()?);
+        }
+        reads.sort_unstable_by_key(|r| (r.start().get(), r.end()));
+        reads.dedup();
         if observe {
             eprintln!("[rdp-prefix-raster] rasterized");
         }
@@ -539,6 +546,7 @@ mod tests {
     use fn64_render_ir::{
         DeferredGuestReadCapture, DpInterruptState, PhysicalMemoryLayout, TemporalBoundary,
     };
+    use fn64_runtime::{RdramAddr, RdramView, RdramViewMut};
 
     fn capture(words: Vec<u32>) -> fn64_render::OwnedRawDpcCapture {
         fn64_render::OwnedRawDpcCapture::new(
@@ -623,6 +631,157 @@ mod tests {
             assert!(!actual.1.is_empty());
             assert_eq!(actual.1, baseline.1);
         }
+    }
+
+    fn publish_task(
+        backend: &mut WgpuBackend,
+        session: &mut RawDpcAbiSession,
+        rdram: &mut [u8],
+        words: Vec<u32>,
+    ) {
+        use fn64_runtime::{rom, Cycles, DeviceFabric, DpcSubmissionSource, FixedPiTiming};
+
+        let mut fabric = DeviceFabric::new(
+            rom::PiDma::new(rom::InMemoryRom::new(Vec::new())),
+            FixedPiTiming(Cycles::new(0)),
+        );
+        let dpc = fabric
+            .request_dpc_submission(
+                DpcSubmissionSource::Rdram,
+                0x100,
+                0x100 + words.len() as u32 * 4,
+            )
+            .unwrap()
+            .unwrap();
+        let planned = backend
+            .plan_raw_dpc_task_batch(vec![session.plan_request(capture(words))])
+            .unwrap()
+            .pop()
+            .unwrap();
+        let reads = planned
+            .guest_read_plan()
+            .reads()
+            .iter()
+            .map(|read| {
+                let range = read.range();
+                backend.sync_gpu_resident_rdram_range(range, rdram).unwrap();
+                let bytes = RdramView::from_storage(rdram)
+                    .read_logical_bytes(RdramAddr::from_offset(range.start().get()), range.len());
+                CapturedGuestRead::try_new(*read, bytes).unwrap()
+            })
+            .collect();
+        let bound = session
+            .finalize_and_submit(planned, DeferredGuestReadCapture::new(reads))
+            .unwrap();
+        let id = bound.submission();
+        let prepared = backend
+            .execute_raw_dpc_task_batch(vec![bound])
+            .unwrap()
+            .pop()
+            .unwrap();
+        backend.take_raw_dpc_task_batch_execution_mechanism();
+        let writes = backend.staged_guest_render_target_writes(id);
+        let payloads = backend.committed_guest_render_target_bytes(id);
+        assert_eq!(writes.len(), payloads.len());
+        for (write, bytes) in writes.iter().zip(payloads) {
+            let ResourceRegion::Rdram { range, .. } = write.access().region() else {
+                panic!("expected a guest framebuffer write");
+            };
+            RdramViewMut::from_storage(rdram)
+                .write_logical_bytes(RdramAddr::from_offset(range.start().get()), &bytes);
+        }
+        let committed = session
+            .commit_guest_render_target_writes(prepared, writes)
+            .unwrap();
+        let ready = fabric.prepare_dpc_commit(dpc.token).unwrap();
+        backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
+    }
+
+    fn check_z_tail_dma(width: u32, height: u32) {
+        const Z: u32 = 0x5000;
+        const OUTPUT: u32 = 0x4000;
+        const ROW_BYTES: u32 = 32 * 2;
+        const FULL_BYTES: u32 = ROW_BYTES * 40;
+        let offset = width * height * 2 + ROW_BYTES;
+
+        let draw = |address, w: u32, h: u32, depth: u32, mode: u32| {
+            use crate::wire_words::{set_combine, set_other_mode_bits, set_prim_color, word};
+            let bounds = (w << 14) | (h << 2);
+            let mut words = vec![word(0x2d, 0), bounds, word(0x3e, 0), Z];
+            words.extend([word(0x3f, (2 << 19) | (w - 1)), address]);
+            words.extend(set_other_mode_bits(0, 0xf0, 0x0f0a_0004 | mode));
+            words.extend(set_combine(0x00ff_ffff, 0xfffd_f6db));
+            words.extend(set_prim_color(0, 0, 0xff00_00ff));
+            words.extend([word(0x2e, 0), depth << 16, word(0x36, bounds), 0]);
+            words
+        };
+        let run = |prefix: bool, dma_offset: u32| {
+            let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+            let mut rdram = vec![0; 0x80_0000];
+            backend.resize(32, 40);
+            let near = draw(0x2000, 32, 40, 0x1000, 1 << 5);
+            publish_task(&mut backend, &mut session, &mut rdram, near);
+
+            backend.resize(32, height);
+            let small = draw(0x3000, width, height, 0x1000, 1 << 5);
+            REUSED.set(false);
+            if prefix {
+                let job = backend
+                    .prepare_raw_dpc_prefix(capture(small.clone()), &rdram, None)
+                    .unwrap();
+                job();
+            }
+            // SP DMA clears one full row after the private raster but before
+            // the real task capture. Only that row should pass the far draw.
+            let start = Z + dma_offset;
+            let range = PhysicalRange::try_new(start, start + ROW_BYTES).unwrap();
+            backend
+                .sync_gpu_resident_rdram_range(range, &mut rdram)
+                .unwrap();
+            backend.invalidate_gpu_resident_rdram_range(range);
+            RdramViewMut::from_storage(&mut rdram)
+                .write_logical_bytes(RdramAddr::from_offset(start), &[0xff, 0xfc].repeat(32));
+            publish_task(&mut backend, &mut session, &mut rdram, small);
+            let reused = REUSED.get();
+
+            backend.resize(32, 40);
+            let far = draw(OUTPUT, 32, 40, 0x4000, 1 << 4);
+            publish_task(&mut backend, &mut session, &mut rdram, far);
+            (reused, rdram)
+        };
+        assert!(
+            run(true, FULL_BYTES).0,
+            "DMA just beyond Z should permit reuse"
+        );
+        let (_, baseline) = run(false, offset);
+        let (reused, actual) = run(true, offset);
+        let output = |bytes: &[u8]| {
+            RdramView::from_storage(bytes)
+                .read_logical_bytes(RdramAddr::from_offset(OUTPUT), FULL_BYTES)
+        };
+        let expected = output(&baseline);
+        let changed = output(&actual)
+            .chunks_exact(2)
+            .zip(expected.chunks_exact(2))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(changed, 0, "Z tail diverged with prefix reuse={reused}");
+        assert!(!reused);
+        assert_eq!(
+            &expected[offset as usize..][..ROW_BYTES as usize],
+            &[0xf8, 1].repeat(32)
+        );
+        assert!(actual == baseline, "guest RDRAM differs after Z tail DMA");
+    }
+
+    #[test]
+    fn raw_dpc_early_rdp_z_tail_dma_after_height_drop() {
+        check_z_tail_dma(32, 16);
+    }
+
+    #[test]
+    fn raw_dpc_early_rdp_z_tail_dma_with_narrow_offscreen_target() {
+        check_z_tail_dma(8, 40);
     }
 
     #[test]
