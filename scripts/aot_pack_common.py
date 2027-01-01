@@ -22,7 +22,7 @@ import subprocess
 import tarfile
 import tempfile
 import tomllib
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 REVISION_RE = re.compile(r"^[0-9a-f]{7,40}$")
@@ -32,6 +32,7 @@ DEFAULT_ZSTD_LEVEL = 3
 DEFAULT_PACK_BASE_URL = "https://fn64.app/aot"
 PACK_DOWNLOAD_ALLOWED_HOSTS = ("fn64.app",)
 MAX_PACK_URL_LEN = 8192
+PACK_URL_PATH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 
 
 @dataclass(frozen=True)
@@ -147,8 +148,10 @@ def _validate_pack_https_url_parts(raw: str, *, field: str) -> tuple[str, str]:
         raise ValueError(f"{field} exceeds {MAX_PACK_URL_LEN} bytes")
     if any(not (0x21 <= ord(ch) <= 0x7E) for ch in raw):
         raise ValueError(f"{field} contains whitespace or non-ASCII characters: {raw!r}")
-    if "#" in raw or "\\" in raw or "?" in raw:
-        raise ValueError(f"{field} must not contain query, fragment, or backslash: {raw!r}")
+    if "#" in raw or "\\" in raw or "?" in raw or "%" in raw:
+        raise ValueError(
+            f"{field} must not contain query, fragment, backslash, or percent-encoding: {raw!r}"
+        )
 
     parsed = urlsplit(raw)
     if parsed.scheme != "https":
@@ -180,6 +183,26 @@ def _validate_pack_https_url_parts(raw: str, *, field: str) -> tuple[str, str]:
     return host, path
 
 
+def _validate_pack_path_segments(path: str, *, field: str, raw: str) -> list[str]:
+    """Enforce strict `[A-Za-z0-9._/-]` path charset with zero percent-encoding, backslashes, or traversal."""
+    if "%" in path or "\\" in path or not PACK_URL_PATH_RE.fullmatch(path):
+        raise ValueError(
+            f"{field} path {path!r} must use only [A-Za-z0-9._/-] with zero percent-encoding or backslashes: {raw!r}"
+        )
+    raw_segments = path.lstrip("/").split("/")
+    for seg in raw_segments:
+        if seg in ("", ".", ".."):
+            raise ValueError(f"{field} path contains disallowed segment: {raw!r}")
+    # Defense in depth: verify decoded path has no backslashes or traversal segments either.
+    decoded = unquote(path)
+    if "\\" in decoded:
+        raise ValueError(f"{field} decoded path contains backslash: {raw!r}")
+    for seg in decoded.lstrip("/").split("/"):
+        if seg in ("", ".", ".."):
+            raise ValueError(f"{field} decoded path contains disallowed segment: {raw!r}")
+    return raw_segments
+
+
 def validate_pack_base_url(base_url: str) -> str:
     """Validate and normalize `--base-url` to direct zero-redirect `https://fn64.app/aot[/...]`."""
     host, path = _validate_pack_https_url_parts(base_url, field="base_url")
@@ -189,10 +212,7 @@ def validate_pack_base_url(base_url: str) -> str:
             f"base_url path {path!r} must be '/aot' or beneath '/aot/' "
             f"(expected {DEFAULT_PACK_BASE_URL!r}): {base_url!r}"
         )
-    segments = norm_path.lstrip("/").split("/")
-    for seg in segments:
-        if seg in ("", ".", ".."):
-            raise ValueError(f"base_url path contains disallowed segment: {base_url!r}")
+    _validate_pack_path_segments(norm_path, field="base_url", raw=base_url)
     return f"https://{host}{norm_path}"
 
 
@@ -203,10 +223,7 @@ def validate_pack_download_url(url: str, *, expected_filename: str | None = None
         raise ValueError(
             f"artifact url path {path!r} must point to a file beneath '/aot/': {url!r}"
         )
-    segments = path.lstrip("/").split("/")
-    for seg in segments:
-        if seg in ("", ".", ".."):
-            raise ValueError(f"artifact url path contains disallowed segment: {url!r}")
+    segments = _validate_pack_path_segments(path, field="artifact url", raw=url)
     if expected_filename is not None and segments[-1] != expected_filename:
         raise ValueError(
             f"artifact url filename {segments[-1]!r} does not match expected {expected_filename!r}: {url!r}"

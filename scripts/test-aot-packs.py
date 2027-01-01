@@ -772,6 +772,47 @@ class WorkflowAndSetupPlanParityTests(unittest.TestCase):
                 expected_filename=f"aot-engine-{TEST_REV}-macos-arm64.tar.zst",
             )
 
+    def test_pack_url_validators_reject_percent_encoded_and_backslash_traversal(self) -> None:
+        bad_base_urls = (
+            "https://fn64.app/aot/%2e%2e",
+            "https://fn64.app/aot/%2E%2E/other",
+            "https://fn64.app/aot/%2e%2e/secret",
+            "https://fn64.app/aot%2f..%2fsecret",
+            "https://fn64.app/aot/sub%2fdir",
+            "https://fn64.app/aot/%5c..%5csecret",
+            "https://fn64.app/aot\\..\\secret",
+            "https://fn64.app/aot/%252e%252e/secret",
+            "https://fn64.app/aot/%252E%252E",
+            "https://fn64.app/aot/sub%20dir",
+            "https://fn64.app/aot/sub;param",
+        )
+        for bad in bad_base_urls:
+            with self.subTest(kind="base_url", url=bad):
+                with self.assertRaises(ValueError):
+                    common.validate_pack_base_url(bad)
+
+        fname = f"aot-engine-{TEST_REV}-macos-arm64.tar.zst"
+        bad_download_urls = (
+            f"https://fn64.app/aot/%2e%2e/{fname}",
+            f"https://fn64.app/aot/%2E%2E/{fname}",
+            f"https://fn64.app/aot/sub%2f{fname}",
+            f"https://fn64.app/aot%2f{fname}",
+            f"https://fn64.app/aot/%5c..%5c{fname}",
+            f"https://fn64.app/aot/..%5c{fname}",
+            f"https://fn64.app/aot\\{fname}",
+            f"https://fn64.app/aot\\..\\{fname}",
+            f"https://fn64.app/aot/%252e%252e/{fname}",
+            f"https://fn64.app/aot/%252E%252E/{fname}",
+            f"https://fn64.app/aot/{fname}%00",
+            f"https://fn64.app/aot/sub;v=1/{fname}",
+        )
+        for bad in bad_download_urls:
+            with self.subTest(kind="download_url", url=bad):
+                with self.assertRaises(ValueError):
+                    common.validate_pack_download_url(bad, expected_filename=fname)
+                with self.assertRaises(ValueError):
+                    common.validate_pack_download_url(bad)
+
     def test_release_toolchain_packs_workflow_contract(self) -> None:
         wf_path = REPO_ROOT / ".github/workflows/release-toolchain-packs.yml"
         self.assertTrue(wf_path.is_file())
