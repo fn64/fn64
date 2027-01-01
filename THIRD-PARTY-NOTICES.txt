@@ -755,7 +755,7 @@ Format: - <crate> <version> | <SPDX license expression> | <source/repository>
 - xkbcommon-dl 0.4.2 | MIT | https://github.com/rust-windowing/xkbcommon-dl
 - xkeysym 0.2.1 | MIT OR Apache-2.0 OR Zlib | https://github.com/notgull/xkeysym
 - xml-rs 0.8.28 | MIT | https://github.com/kornelski/xml-rs
-- xxhash-rust 0.8.15 | BSL-1.0 | https://github.com/DoumanAsh/xxhash-rust
+- xxhash-rust 0.8.16 | BSL-1.0 | https://github.com/DoumanAsh/xxhash-rust
 - yasna 0.6.0 | MIT OR Apache-2.0 | https://github.com/qnighy/yasna.rs
 - zerocopy 0.8.54 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy
 - zerocopy-derive 0.8.54 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy
@@ -2684,7 +2684,7 @@ Source: https://github.com/briansmith/untrusted
 // ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 // OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-### xxhash-rust (0.8.15) [BSL-1.0]
+### xxhash-rust (0.8.16) [BSL-1.0]
 Source: https://github.com/DoumanAsh/xxhash-rust
 --- LICENSE ---
 Boost Software License - Version 1.0 - August 17th, 2003
