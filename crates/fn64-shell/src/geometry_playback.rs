@@ -163,6 +163,12 @@ impl Recovery {
         self.consecutive >= self.required
     }
 
+    fn reset_transition(&mut self) {
+        self.raster_invalidated = false;
+        self.required = PRIME;
+        self.consecutive = 0;
+    }
+
     fn miss(&mut self) {
         if !self.raster_invalidated && self.consecutive >= self.required {
             self.required = if self.consecutive - self.required < STABLE {
@@ -262,6 +268,15 @@ impl GeometryPlayback {
         self.current_fallback = Some(reason);
         self.last_blocker = Some(reason);
         self.recovery.miss();
+    }
+
+    /// Blanked screens (`osViBlack`) and clean VI resolution changes are
+    /// intentional video-mode transitions rather than GPU throughput misses;
+    /// re-prime cleanly in `PRIME` fields instead of escalating backoff.
+    fn transition_resync(&mut self) {
+        self.current_fallback = Some(ScaleFallbackReason::Resyncing);
+        self.last_blocker = Some(ScaleFallbackReason::Resyncing);
+        self.recovery.reset_transition();
     }
 
     pub fn current_fallback(&self) -> Option<ScaleFallbackReason> {
@@ -388,6 +403,9 @@ impl GeometryPlayback {
         };
 
         let tick = |field: &PresentedPostViField| field.presentation().noise_seed;
+        let is_blanked = |field: &PresentedPostViField| {
+            field.width() == 0 || field.height() == 0 || field.presentation().blanked
+        };
         let next = QueuedField {
             ordinal,
             native: current.share_native_field(),
@@ -408,10 +426,11 @@ impl GeometryPlayback {
             let current_tick = tick(current);
             self.displayed_tick = Some(current_tick);
             self.current_fallback = Some(ScaleFallbackReason::Priming);
-            let outcome = if self
-                .pending
-                .as_ref()
-                .is_some_and(|queued| queued.refusal.is_some())
+            let outcome = if !is_blanked(current)
+                && self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|queued| queued.refusal.is_some())
             {
                 FieldHdOutcome::Refused
             } else {
@@ -424,13 +443,18 @@ impl GeometryPlayback {
         // Keep exactly one offered field, including its original pixels. A
         // resize or skipped retrace must never stage the old size or timeline.
         // The interlaced comparator can alternate long and short fields.
-        if (current.width(), current.height()) != (due.width(), due.height())
-            || tick(current) <= tick(&due)
-            || ordinal.checked_sub(prior) != Some(MAX_LAG_FIELDS as u64)
-        {
+        let timeline_ok = tick(current) > tick(&due)
+            && ordinal.checked_sub(prior) == Some(MAX_LAG_FIELDS as u64);
+        let size_changed = (current.width(), current.height()) != (due.width(), due.height());
+        let blank_transition = is_blanked(current) || is_blanked(&due);
+        if !timeline_ok || size_changed || blank_transition {
             let current_tick = tick(current);
             self.displayed_tick = Some(current_tick);
-            self.miss(ScaleFallbackReason::Resyncing);
+            if timeline_ok && (size_changed || blank_transition) {
+                self.transition_resync();
+            } else {
+                self.miss(ScaleFallbackReason::Resyncing);
+            }
             self.coverage.record(current_tick, FieldHdOutcome::Suppressed);
             return FrameChoice::Current;
         }
@@ -1253,5 +1277,148 @@ pub(crate) mod tests {
         }
         recovery.miss();
         assert_eq!(recovery.required, PRIME);
+    }
+
+    #[test]
+    fn blanked_and_resolution_transitions_reprime_without_escalating_backoff() {
+        let mut buffer = GeometryPlayback::default();
+        let mut tick = 0u64;
+        let mut ordinal = 0u64;
+        let mut prev = field(tick);
+        assert!(matches!(
+            buffer.select(Some((&prev, ordinal)), None, 2, 1, CameraAspect::Original, 10),
+            FrameChoice::Current
+        ));
+        // Reach steady HD in PRIME fields, then stay for fewer than STABLE fields.
+        for _ in 0..u64::from(PRIME) + 5 {
+            tick += 10;
+            ordinal += 1;
+            let cur = field(tick);
+            let _ = buffer.select(
+                Some((&cur, ordinal)),
+                Some(complete(&prev)),
+                2,
+                1,
+                CameraAspect::Original,
+                10,
+            );
+            prev = cur;
+        }
+        assert_eq!(buffer.current_fallback(), None);
+
+        // Emit 6 blanked (`0x0`, `osViBlack`) fields with `UnsupportedScanout` refusal.
+        let blank = |t: u64| {
+            let mut words = [0u32; ViScanoutRegisters::WORD_COUNT];
+            words[0] = 0x13056;
+            words[2] = 3;
+            let mut f = PresentedPostViField::rgba8888(
+                ViPresentation {
+                    noise_seed: t,
+                    scanout: ViScanoutState::Registers(ViScanoutRegisters::from_words(words)),
+                    ..Default::default()
+                },
+                0,
+                0,
+                Vec::new(),
+            )
+            .unwrap();
+            f.set_presentation_geometry(Err(PresentationGeometryUnavailable::UnsupportedScanout));
+            f
+        };
+        let refused_before = buffer.coverage().refused_fields;
+        for _ in 0..6 {
+            tick += 10;
+            ordinal += 1;
+            let b = blank(tick);
+            let choice = buffer.select(
+                Some((&b, ordinal)),
+                None,
+                2,
+                1,
+                CameraAspect::Original,
+                10,
+            );
+            assert!(matches!(choice, FrameChoice::Current));
+            assert_eq!(buffer.recovery.required, PRIME);
+        }
+        assert_eq!(
+            buffer.coverage().refused_fields,
+            refused_before,
+            "blanked osViBlack fields must record as Suppressed, never Refused"
+        );
+
+        // Resuming real fields recovers in exactly PRIME (8) fields, not RECOVER (20+).
+        tick += 10;
+        ordinal += 1;
+        prev = field(tick);
+        assert!(matches!(
+            buffer.select(Some((&prev, ordinal)), None, 2, 1, CameraAspect::Original, 10),
+            FrameChoice::Current
+        ));
+        for i in 1..=u64::from(PRIME) {
+            tick += 10;
+            ordinal += 1;
+            let cur = field(tick);
+            let choice = buffer.select(
+                Some((&cur, ordinal)),
+                Some(complete(&prev)),
+                2,
+                1,
+                CameraAspect::Original,
+                10,
+            );
+            assert_eq!(enhanced(&choice), i == u64::from(PRIME));
+            prev = cur;
+        }
+        assert_eq!(buffer.recovery.required, PRIME);
+
+        // Clean video-mode resize (3x2 -> 4x2) also recovers in PRIME without backoff.
+        let resized = |t: u64| {
+            let mut pres = field(t).presentation();
+            let mut words = pres.scanout.registers().unwrap().words();
+            words[9] = 4;
+            pres.scanout = ViScanoutState::Registers(ViScanoutRegisters::from_words(words));
+            let mut f = PresentedPostViField::rgba8888(pres, 4, 2, vec![1; 32]).unwrap();
+            f.set_presentation_geometry(Err(PresentationGeometryUnavailable::Pending));
+            f
+        };
+        let complete_resized = |f: &PresentedPostViField| {
+            let mut copy = f.share_native_field();
+            copy.set_presentation_geometry(Ok(
+                PresentationGeometry::rgba8888(0, 2, 8, 4, vec![1; 128]).unwrap()
+            ));
+            copy
+        };
+        tick += 10;
+        ordinal += 1;
+        let first_r = resized(tick);
+        assert!(matches!(
+            buffer.select(
+                Some((&first_r, ordinal)),
+                Some(complete(&prev)),
+                2,
+                1,
+                CameraAspect::Original,
+                10
+            ),
+            FrameChoice::Current
+        ));
+        assert_eq!(buffer.recovery.required, PRIME);
+        prev = first_r;
+        for i in 1..=u64::from(PRIME) {
+            tick += 10;
+            ordinal += 1;
+            let cur = resized(tick);
+            let choice = buffer.select(
+                Some((&cur, ordinal)),
+                Some(complete_resized(&prev)),
+                2,
+                1,
+                CameraAspect::Original,
+                10,
+            );
+            assert_eq!(enhanced(&choice), i == u64::from(PRIME));
+            prev = cur;
+        }
     }
 }

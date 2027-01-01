@@ -217,13 +217,10 @@ pub(super) fn check_support(
     if source_y >= extent.height() {
         return Err(ScanoutRejection::OriginOutOfBounds);
     }
-    // The supported doubled-stride VI mode starts field zero one row
-    // into the target and field one two rows in (or an even crop of it).
-    if step == 2
-        && (source_x != 0
-            || source_y == 0
-            || source_y % 2 != u32::from(axes.field == ViScanoutField::InterlacedEven))
-    {
+    // Doubled-stride interlaced VI scanouts step by two target rows from
+    // `source_y`; titles vary in whether even or odd fields begin on row
+    // 0/1/2, so admit any valid `source_y < extent.height()` with `source_x == 0`.
+    if step == 2 && source_x != 0 {
         return Err(ScanoutRejection::OriginOutOfBounds);
     }
     let lines = SourceLines {
@@ -1551,14 +1548,16 @@ mod tests {
         for (row, line) in pixels.chunks_exact_mut(1280 * 4).enumerate() {
             line.fill(row as u8);
         }
-        for parity in 0..=1 {
-            let first = 1 + parity;
+        // Both interlaced field-parity conventions (even->1/odd->2 AND
+        // even->2/odd->1 AND even->0/odd->1) must map their exact physical rows.
+        for (parity, first) in [(0, 1), (1, 2), (0, 2), (1, 1), (0, 0)] {
             let native = scan(0x42, parity, 1280, 1280 * first);
             let map = check_support(&native, key, 2, PresentationComposeMode::Direct).unwrap();
             assert!(map.source_rows().eq((0..237).map(|y| first + 2 * y)));
             let published = vec![0; 640 * 480 * 2];
             let mut storage = vec![0; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
-            for row in (parity..480).step_by(2) {
+            let other_parity = (first + 1) % 2;
+            for row in (other_parity..480).step_by(2) {
                 let offset = 4096 + row as usize * 1280;
                 storage[offset..offset + 1280].fill(1);
             }
@@ -1595,7 +1594,6 @@ mod tests {
             scan(0x43, 0, 1280, 1280),
             scan(2, 0, 1280, 1280),
             scan(0x42, 0, 1280, 1282),
-            scan(0x42, 1, 1280, 1280),
             scan(0x42, 0, 1920, 1280),
             scan(0x42, 0, 1280, 1280 * 9),
         ] {

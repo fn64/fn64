@@ -1363,6 +1363,7 @@ struct PublishedGeometry {
     scale: PresentationGeometryScale,
     mode: PresentationComposeMode,
     seed: Arc<Vec<u8>>,
+    cleared_by_rdp: bool,
     lineage: Arc<replay::Lineage>,
     draws: Arc<Vec<Op>>,
     widescreen: Option<WidescreenJobPayload>,
@@ -1439,14 +1440,28 @@ impl LiveGeometry {
     ) -> Option<PreparedMember> {
         let plan = plan?;
         let (stamp, _) = self.requested()?;
-        if plan.stamp != stamp || plan.is_empty() {
-            let reason = if plan.stamp != stamp {
-                trace::Kind::StalePlan
-            } else {
-                trace::Kind::EmptyPlan
-            };
-            trace::producer(&submission, reason, None, plan.stamp, stamp);
+        if plan.stamp != stamp {
+            trace::producer(&submission, trace::Kind::StalePlan, None, plan.stamp, stamp);
             return None;
+        }
+        if plan.is_empty() {
+            // Retain validly planned zero-step packets (e.g. off-scissor draws)
+            // so `CommittedGeometry::publish` distinguishes them from truly
+            // unprepared packets instead of dropping the target's HD bank.
+            trace::producer(&submission, trace::Kind::EmptyPlan, None, plan.stamp, stamp);
+            return Some(PreparedMember(
+                submission,
+                PreparedGeometry {
+                    plan,
+                    inputs: Arc::new(DrawInputs::new(
+                        Vec::new(),
+                        &[],
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                    )),
+                },
+            ));
         }
         let inputs = if plan.draws() {
             let Some(tmem) = tmem.filter(|tiles| {
@@ -2095,6 +2110,7 @@ fn published_geometry_from_hle_pass(
         scale,
         mode,
         seed,
+        cleared_by_rdp: false,
         lineage: Arc::new(replay::Lineage),
         draws: Arc::new(ops),
         widescreen: None,
@@ -2213,7 +2229,7 @@ impl CommittedGeometry {
             .scanout
             .registers()
             .ok_or(PresentationFallbackDiagnostic::ScanoutMissingRegisters)?;
-        if vi.blanked {
+        if vi.blanked || field.width() == 0 || field.height() == 0 {
             return Err(PresentationFallbackDiagnostic::ScanoutBlanked);
         }
         let mode = stamp_mode(stamp);
@@ -2281,6 +2297,7 @@ impl CommittedGeometry {
                                 scale,
                                 mode: PresentationComposeMode::Direct,
                                 seed,
+                                cleared_by_rdp: false,
                                 lineage: Arc::new(replay::Lineage),
                                 draws: Arc::new(Vec::new()),
                                 widescreen: Some(WidescreenJobPayload {
@@ -2348,7 +2365,16 @@ impl CommittedGeometry {
                     && detail::row_step(regs, bank.key.extent().width()).is_some()
             })
             // Declared extents can overlap; the nearest base owns the origin.
-            .max_by_key(|bank| bank.key.address().get())
+            // When two banks share a base (e.g. a shorter stale target and a
+            // full-height target), prefer one whose scanout mapping succeeds
+            // and covers more rows.
+            .max_by_key(|bank| {
+                (
+                    bank.key.address().get(),
+                    detail::check_support(field, bank.key, scale.factor(), mode).is_ok(),
+                    bank.key.extent().height(),
+                )
+            })
             .ok_or(if saw_incomplete_hle_pass {
                 PresentationFallbackDiagnostic::HistoryUnsupportedDraw
             } else {
@@ -2361,7 +2387,7 @@ impl CommittedGeometry {
         let mapping = detail::check_support(field, bank.key, scale.factor(), mode)
             .map_err(PresentationFallbackDiagnostic::from_scanout)?;
         // Nothing the RDP drew is on screen: guest pixels are the image.
-        if geometry.draws.is_empty() {
+        if geometry.draws.is_empty() && !geometry.cleared_by_rdp {
             return Err(PresentationFallbackDiagnostic::HistoryEmpty);
         }
         let resident = self
@@ -2449,7 +2475,10 @@ impl CommittedGeometry {
                 // Only invalidate already-queued results on true scene/format
                 // incompatibility — never discard a valid completed frame due
                 // to a transient blank or setting race.
-                let invalidates_scene = matches!(
+                let invalidates_scene = !matches!(
+                    diagnostic,
+                    PresentationFallbackDiagnostic::ScanoutBlanked
+                ) && matches!(
                     reason,
                     Refusal::GuestFramebufferChanged
                         | Refusal::UnsupportedTask
@@ -2870,12 +2899,19 @@ fn worker_renderer(
             let allow_reuse = geometry.widescreen.is_none()
                 && cpu_overlay_dirty.is_none()
                 && !shared.raster_reuse_disabled.load(Ordering::Acquire);
-            let first = cached
+            let prefix_matched = cached
                 .as_ref()
                 .and_then(|bank| bank.prefix.as_ref())
-                .filter(|prefix| allow_reuse && prefix.matches(&geometry))
-                .map_or(0, |prefix| prefix.ops);
-            let draws = if let (Some(ws), Some(layout)) = (&geometry.widescreen, ws_layout) {
+                .is_some_and(|prefix| allow_reuse && prefix.matches(&geometry));
+            let first = if prefix_matched {
+                cached
+                    .as_ref()
+                    .and_then(|bank| bank.prefix.as_ref())
+                    .map_or(0, |prefix| prefix.ops)
+            } else {
+                0
+            };
+            let mut draws = if let (Some(ws), Some(layout)) = (&geometry.widescreen, ws_layout) {
                 #[cfg(all(test, feature = "host-gpu-tests"))]
                 shared
                     .replayed_ops
@@ -2904,7 +2940,7 @@ fn worker_renderer(
                 )
             };
             let tick = native.presentation().noise_seed;
-            let span = if draws.fixtures.is_empty() && first != 0 {
+            let span = if draws.fixtures.is_empty() && prefix_matched {
                 let span = cached.expect("prefix has a resident span").span;
                 trace::record(trace::Kind::Raster, tick, 0, 1);
                 if pipeline.poisoned().is_some() {
@@ -2913,6 +2949,31 @@ fn worker_renderer(
                 submission = Some(composer.submit(span.color(), &prepared));
                 span
             } else {
+                if draws.fixtures.is_empty() && geometry.cleared_by_rdp && first == 0 {
+                    if let Some(rgba) = uniform_seed(&geometry) {
+                        host_draw::append_solid_rect(
+                            &mut draws,
+                            guest,
+                            scale,
+                            replay::Rect::whole(guest),
+                            rgba,
+                            None,
+                        );
+                    } else if geometry.key.format() == crate::ColorTargetFormat::Rgba16
+                        && geometry.seed.len() >= 4
+                    {
+                        let even = u16::from_be_bytes([geometry.seed[0], geometry.seed[1]]);
+                        let odd = u16::from_be_bytes([geometry.seed[2], geometry.seed[3]]);
+                        host_draw::append_packed_fill(
+                            &mut draws,
+                            guest,
+                            scale,
+                            replay::Rect::whole(guest),
+                            even,
+                            odd,
+                        );
+                    }
+                }
                 if draws.fixtures.is_empty() {
                     return Err(Refusal::AwaitingPublishedTarget);
                 }
@@ -3571,6 +3632,250 @@ mod tests {
             PresentationFallbackDiagnostic::HistoryUnknownDepth.refusal(),
             Refusal::UnsupportedTask
         );
+    }
+
+    #[test]
+    fn blanked_zero_extent_field_does_not_invalidate_scene_epoch() {
+        let live = LiveGeometry::default();
+        let control = live.control();
+        control.set_scale(Some(PresentationGeometryScale::X4));
+        let mut committed = live.committed();
+        let _ = committed.sync();
+        committed.previous_eligible = true;
+
+        let epoch_before = control.scene_epoch();
+        let storage = vec![0u8; 0x80_0000];
+        let memory = fn64_runtime::PhysicalRdramRead::from_storage(&storage);
+
+        let mut zero_regs = [0u32; fn64_render::ViScanoutRegisters::WORD_COUNT];
+        zero_regs[0] = 2;
+        zero_regs[1] = 0x0010_0000;
+        zero_regs[2] = 320;
+        let zero_extent = fn64_render::PresentedPostViField::rgba8888(
+            fn64_render::ViPresentation {
+                noise_seed: 10,
+                blanked: false,
+                scanout: fn64_render::ViScanoutState::Registers(
+                    fn64_render::ViScanoutRegisters::from_words(zero_regs),
+                ),
+                ..Default::default()
+            },
+            0,
+            0,
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            committed.offer_field(&zero_extent, &memory),
+            Some(Refusal::UnsupportedScanout)
+        );
+        assert_eq!(
+            control.last_fallback_diagnostic(),
+            Some(PresentationFallbackDiagnostic::ScanoutBlanked)
+        );
+        assert_eq!(
+            control.scene_epoch(),
+            epoch_before,
+            "zero-extent blanked scanout must not invalidate the active scene epoch"
+        );
+        assert!(committed.previous_eligible);
+
+        let mut regs = [0u32; fn64_render::ViScanoutRegisters::WORD_COUNT];
+        regs[0] = 2;
+        regs[1] = 0x0010_0000;
+        regs[2] = 320;
+        regs[9] = 320;
+        regs[10] = 480;
+        let explicit_blank = fn64_render::PresentedPostViField::rgba8888(
+            fn64_render::ViPresentation {
+                noise_seed: 11,
+                blanked: true,
+                scanout: fn64_render::ViScanoutState::Registers(
+                    fn64_render::ViScanoutRegisters::from_words(regs),
+                ),
+                ..Default::default()
+            },
+            320,
+            240,
+            vec![0; 320 * 240 * 4],
+        )
+        .unwrap();
+        assert_eq!(
+            committed.offer_field(&explicit_blank, &memory),
+            Some(Refusal::UnsupportedScanout)
+        );
+        assert_eq!(control.scene_epoch(), epoch_before);
+        assert!(committed.previous_eligible);
+
+        // A genuinely incompatible non-blank task/scanout still invalidates the scene.
+        committed.last_diagnostic = PresentationFallbackDiagnostic::HistoryUnsupportedDraw;
+        let incompatible = fn64_render::PresentedPostViField::rgba8888(
+            fn64_render::ViPresentation {
+                noise_seed: 12,
+                blanked: false,
+                scanout: fn64_render::ViScanoutState::Registers(
+                    fn64_render::ViScanoutRegisters::from_words(regs),
+                ),
+                ..Default::default()
+            },
+            320,
+            240,
+            vec![0; 320 * 240 * 4],
+        )
+        .unwrap();
+        assert_eq!(
+            committed.offer_field(&incompatible, &memory),
+            Some(Refusal::UnsupportedTask)
+        );
+        assert_ne!(
+            control.scene_epoch(),
+            epoch_before,
+            "non-blank incompatible task must invalidate the scene epoch"
+        );
+        assert!(!committed.previous_eligible);
+    }
+
+    #[test]
+    fn same_base_bank_selection_prefers_scanout_supported_full_height_bank() {
+        let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x80_0000).unwrap();
+        let base_addr = 0x0010_0000u32;
+        let full_key = ColorTargetKey::try_new(
+            layout.address(base_addr).unwrap(),
+            crate::ColorTargetExtent::try_new(640, 480).unwrap(),
+            crate::ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let short_key = ColorTargetKey::try_new(
+            layout.address(base_addr).unwrap(),
+            crate::ColorTargetExtent::try_new(640, 240).unwrap(),
+            crate::ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+
+        let live = LiveGeometry::default();
+        let control = live.control();
+        control.set_scale(Some(PresentationGeometryScale::X4));
+        let mut committed = live.committed();
+        let (stamp, _) = committed.sync().unwrap();
+
+        let commit_clear = |committed: &mut CommittedGeometry,
+                            key: ColorTargetKey,
+                            sub_id: u64| {
+            let w = key.extent().width();
+            let h = key.extent().height();
+            let words64 = [
+                // SetColorImage RGBA16, width, base_addr
+                (0x3fu64 << 56)
+                    | (2u64 << 51)
+                    | (u64::from(w - 1) << 32)
+                    | u64::from(key.address().get()),
+                // SetScissor [0..w, 0..h)
+                (0x2du64 << 56) | (u64::from(w * 4) << 12) | u64::from(h * 4),
+                // SetOtherMode: CycleType::Fill (3 << 52)
+                (0x2fu64 << 56) | (3u64 << 52),
+                // SetFillColor: black RGBA5551 (0x0001_0001)
+                (0x37u64 << 56) | 0x0001_0001u64,
+                // FillRectangle [0..w-1, 0..h-1]
+                (0x36u64 << 56)
+                    | (u64::from((w - 1) * 4) << 44)
+                    | (u64::from((h - 1) * 4) << 32),
+            ];
+            let mut words = Vec::with_capacity(words64.len() * 2);
+            for word in words64 {
+                words.push((word >> 32) as u32);
+                words.push(word as u32);
+            }
+            let end = 0x4000 + u32::try_from(words.len() * 4).unwrap();
+            let sub =
+                fn64_render::OwnedRawDpcSubmission::from_rdram_words(0x4000, end, words).unwrap();
+            let cap = fn64_render::OwnedRawDpcCapture::new(
+                sub.clone(),
+                layout,
+                sub_id,
+                fn64_render_ir::TemporalBoundary::new(
+                    sub_id,
+                    fn64_render_ir::DpInterruptState::Clear,
+                ),
+            );
+            let seed = crate::production::plan::planning_seed_journal(&sub, layout).unwrap();
+            let decoded_ticket =
+                crate::production::plan::finalize_capture_with_zero_reads(&cap, seed).unwrap();
+            let (mut queue, _, _) = fn64_render_ir::TicketAuthoritySet::try_new()
+                .unwrap()
+                .into_roles();
+            let ticket = queue.submit(decoded_ticket).unwrap();
+            let submission = ticket.identity();
+            let state = crate::RdpState::default();
+            let decoded = crate::raw_dpc::decode_raw_dpc_for_planning(ticket, &state).unwrap();
+            let plan = MemberPlan::from_decode(&decoded, &state, layout, stamp, |_| h);
+            let inputs = Arc::new(DrawInputs::new(
+                Vec::new(),
+                &[],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ));
+            let mut bytes = Vec::with_capacity((w * h * 2) as usize);
+            for _ in 0..(w * h) {
+                bytes.extend_from_slice(&0x0001u16.to_be_bytes());
+            }
+            committed
+                .histories
+                .commit(
+                    &submission,
+                    Some((&plan, &inputs)),
+                    vec![(key, 1, 1, Arc::new(bytes))],
+                )
+                .unwrap();
+        };
+
+        // Commit full-height 640x480 first, then shorter 640x240 second at the
+        // same base address so naive last-wins same-base tie-breaking would
+        // select the incompatible 240-row bank.
+        commit_clear(&mut committed, full_key, 1);
+        commit_clear(&mut committed, short_key, 2);
+
+        let mut storage = vec![0u8; layout.bytes() as usize];
+        for px in 0..(640 * 480) {
+            let off = base_addr as usize + px * 2;
+            storage[off ^ 3] = 0x00;
+            storage[(off + 1) ^ 3] = 0x01;
+        }
+        let memory = fn64_runtime::PhysicalRdramRead::from_storage(&storage);
+
+        // Interlaced doubled-stride 640x480 VI field (vi_width = 1280,
+        // source_y = 2, 237 output lines spanning rows 2..476 step 2).
+        let mut regs = [0u32; fn64_render::ViScanoutRegisters::WORD_COUNT];
+        regs[0] = (1 << 6) | 2; // serrate + RGBA16
+        regs[1] = base_addr + 640 * 2 * 2; // row 2
+        regs[2] = 1280; // doubled stride
+        regs[9] = (108 << 16) | 748; // h_start: 640 pixels
+        regs[10] = (37 << 16) | 511; // v_start: 237 lines
+        regs[12] = 1024; // x_scale = 1.0
+        regs[13] = 1024; // y_scale = 1.0 (step 2 via doubled vi_width)
+        let field = fn64_render::PresentedPostViField::rgba8888(
+            fn64_render::ViPresentation {
+                noise_seed: 20,
+                blanked: false,
+                scanout: fn64_render::ViScanoutState::Registers(
+                    fn64_render::ViScanoutRegisters::from_words(regs),
+                ),
+                ..Default::default()
+            },
+            640,
+            237,
+            vec![0; 640 * 237 * 4],
+        )
+        .unwrap();
+
+        let job = committed
+            .prepare_field(
+                &field,
+                &memory,
+                crate::interpolation::scene::RetraceOrdinal::new(1),
+            )
+            .expect("must select the scanout-supported 640x480 bank over stale 640x240");
+        assert_eq!(job.geometry.key, full_key);
     }
 
     #[test]

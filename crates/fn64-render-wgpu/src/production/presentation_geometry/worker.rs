@@ -891,6 +891,7 @@ mod tests {
                 scale: PresentationGeometryScale::X2,
                 mode: super::super::PresentationComposeMode::Direct,
                 seed: Default::default(),
+                cleared_by_rdp: false,
                 draws: Default::default(),
                 lineage: Default::default(),
                 widescreen: None,

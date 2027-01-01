@@ -134,6 +134,25 @@ pub(crate) fn append_solid_rect(
     raster.solid(out, rect, rgba, depth);
 }
 
+/// Append one alternating even/odd guest-column RGBA16 packed fill to `out`.
+pub(crate) fn append_packed_fill(
+    out: &mut HostReplay,
+    guest: TriangleTargetExtent,
+    scale: u32,
+    rect: Rect,
+    even_rgba16: u16,
+    odd_rgba16: u16,
+) {
+    let raster = Raster {
+        guest,
+        scale,
+        sprite_filter: PresentationSpriteFilter::Off,
+        fidelity: PresentationFidelity::default(),
+        max_anisotropy: 1,
+    };
+    raster.packed_fill(out, rect, even_rgba16, odd_rgba16);
+}
+
 /// Append one triangle draw to `out`, optionally substituting validated 3D
 /// interpolated [`RasterVertex`]es while reusing exact `HostReplay` draw state,
 /// combiner, blender, depth, scissor, tile, and TMEM infrastructure (§2.3).
@@ -199,6 +218,11 @@ pub(super) fn collect(
                 }
             }
             Op::Fill { rect, rgba } => raster.solid(&mut out, *rect, *rgba, None),
+            Op::PackedFill {
+                rect,
+                even_rgba16,
+                odd_rgba16,
+            } => raster.packed_fill(&mut out, *rect, *even_rgba16, *odd_rgba16),
             Op::DepthFill { rect, depth } => raster.solid(&mut out, *rect, [0; 4], Some(*depth)),
         }
     }
@@ -338,6 +362,93 @@ impl Raster {
                 words,
             });
         }
+    }
+
+    /// A rectangle of alternating even/odd guest-column RGBA16 colors from a
+    /// packed `SetFillColor`, rendered through a 2x1 point-sampled RGBA16 tile
+    /// wrapping on `mask_s = 1` so every host subpixel in guest column `x`
+    /// selects `even_rgba16` for even `x` and `odd_rgba16` for odd `x`.
+    fn packed_fill(&self, out: &mut HostReplay, rect: Rect, even_rgba16: u16, odd_rgba16: u16) {
+        let rect = Rect {
+            x1: rect.x1.min(self.guest.width),
+            y1: rect.y1.min(self.guest.height),
+            ..rect
+        };
+        if rect.is_empty() {
+            return;
+        }
+        let mut tmem = BLANK_TMEM;
+        tmem.bytes[0..2].copy_from_slice(&even_rgba16.to_be_bytes());
+        tmem.bytes[2..4].copy_from_slice(&odd_rgba16.to_be_bytes());
+        tmem.validity_words[0] = 0b1111;
+        let tile = TileBindingParams {
+            tmem_word_address: 0,
+            line_words: 1,
+            mask_s: 1,
+            shift_s: 0,
+            mode_s_mirror: 0,
+            mode_s_clamp: 0,
+            mask_t: 0,
+            shift_t: 0,
+            mode_t_mirror: 0,
+            mode_t_clamp: 0,
+            low_s: 0,
+            low_t: 0,
+            high_s: 1 << 2,
+            high_t: 0,
+            bound: 1,
+            format: 0,     // ImageFormat::Rgba
+            pixel_size: 2, // PixelSize::Bits16
+            palette: 0,
+            lut_mode: 0, // TextureLutMode::Disabled
+            reserved_zero: 0,
+        };
+        // Shift S10.5 `u` by half a host pixel (`16 / scale`) to cancel the
+        // `is_rect` leading-corner offset (`-0.5 * dpdx(uv)`), centering every
+        // host subpixel strictly inside its guest column `[gx, gx + 1)`.
+        let subpixel_center = 16.0 / (self.scale as f32);
+        let u0 = (rect.x0 as f32) * 32.0 + subpixel_center;
+        let u1 = (rect.x1 as f32) * 32.0 + subpixel_center;
+        let u_far = u0 + 2.0 * (u1 - u0);
+        let at = |x, y, u| RasterVertex {
+            position: [x, y, 0.0, 1.0],
+            uv: [u, 0.0],
+            color: [0.0; 4],
+        };
+        let raster_params = self.placement(Some(RectViewportPixels {
+            left: rect.x0 as i32,
+            top: rect.y0 as i32,
+            right: rect.x1 as i32,
+            bottom: rect.y1 as i32,
+        }));
+        let mut words = [0; HOST_WORDS];
+        words[0] = COPY | TEXEL0;
+        words[4] = (self.scale as f32).to_bits();
+        // Single oversized triangle clipped by `self.scissor(rect)` eliminates
+        // any internal diagonal seam under MSAA 4x so every pixel inside the
+        // rectangle has full sample coverage and exact pixel-center `u`.
+        let vertices = [
+            at(-1.0, 1.0, u0),
+            at(-1.0, -3.0, u0),
+            at(3.0, 1.0, u_far),
+        ];
+        let mut fixture = blank_fixture(vertices, raster_params, self.extent());
+        fixture.combine_params = COPY_TEXEL;
+        fixture.tmem = tmem;
+        fixture.tile_binding = tile;
+        fixture.point_sampling = true;
+        fixture.is_rect = true;
+        fixture.sprite_filter = PresentationSpriteFilter::Off;
+        out.fixtures.push(fixture);
+        out.states.push(HostDrawState {
+            scissor: self.scissor(rect),
+            compare: HostDepthCompare::Always,
+            depth_write: false,
+            extra_triangle_count: 0,
+            extra_triangles: EMPTY_EXTRA_TRIANGLES,
+            tile_binding_override: None,
+            words,
+        });
     }
 
     fn draw(&self, out: &mut HostReplay, inputs: &DrawInputs, index: usize, depth_only: bool) {
