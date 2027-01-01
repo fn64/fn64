@@ -741,35 +741,6 @@ pub fn with_registered_physical_rdram_read<R>(
     Some(unsafe { fn64_runtime::with_physical_rdram_read(rdram, allocation_len, read) })
 }
 
-/// Write logical guest bytes into the registered physical RDRAM image at a
-/// host boundary where no guest coroutine or device operation is running.
-#[doc(hidden)]
-pub fn write_registered_physical_rdram_logical(offset: u32, bytes: &[u8]) -> bool {
-    let (rdram, allocation_len) = with_host(|host| (host.runtime_rdram, host.runtime_rdram_len));
-    if rdram.is_null() {
-        assert_eq!(
-            allocation_len, 0,
-            "registered process RDRAM has a length but no storage pointer"
-        );
-        return false;
-    }
-    let end = (offset as usize)
-        .checked_add(bytes.len())
-        .expect("physical RDRAM write end overflow");
-    assert!(
-        end <= allocation_len.min(fn64_runtime::rdram::DEFAULT_RDRAM_SIZE),
-        "physical RDRAM write [{offset:#x}, {end:#x}) exceeds installed RAM"
-    );
-    // SAFETY: registration owns a process-lifetime allocation of `allocation_len`
-    // bytes, `end <= allocation_len` was checked above, and the host-boundary
-    // contract guarantees no guest coroutine or device operation accesses RDRAM
-    // concurrently.
-    let slice = unsafe { std::slice::from_raw_parts_mut(rdram, allocation_len) };
-    fn64_runtime::RdramViewMut::from_storage(slice)
-        .write_logical_bytes(fn64_runtime::RdramAddr::from_offset(offset), bytes);
-    true
-}
-
 /// Create and start thread 0 running `recomp_entrypoint` -- the harness's
 /// boot entry point. `recomp_entrypoint`'s own body (verified directly
 /// against `RecompiledFuncs/funcs_0.c`) computes its own jump target from
@@ -1211,6 +1182,7 @@ pub fn prepare_process_exit() -> fn64_runtime::ProcessExitSummary {
     // Task 6.2 Step 1: the join census's one summary line, emitted before
     // teardown drops the state it counted. A no-op unless armed.
     crate::task_dispatch::render_join_census::report_render_join_census();
+    crate::save_moment_census::report_env_exit_summary();
     crate::task_dispatch::drop_backends();
     crate::task_dispatch::rdp_cost_shadow::end_session();
     let summary = EXECUTOR.with(|slot| {

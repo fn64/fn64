@@ -606,6 +606,14 @@ pub struct CensusSummary {
     pub triggers_no_gpu_projected: CosEscalationTriggers,
 }
 
+/// Per-rule K5 already-used state for a single VI opportunity ordinal.
+#[derive(Clone, Copy, Debug, Default)]
+struct CutAlreadyUsed {
+    strict_raw: bool,
+    no_gpu_raw: bool,
+    no_gpu_projected: bool,
+}
+
 #[derive(Clone, Debug)]
 struct ActiveCommandProbe {
     id: u64,
@@ -652,7 +660,12 @@ impl ActiveCommandProbe {
         }
     }
 
-    fn observe_park(&mut self, assessment: &ParkAssessment, current_vi_ordinal: u64) {
+    fn observe_park(
+        &mut self,
+        assessment: &ParkAssessment,
+        current_vi_ordinal: u64,
+        already_used: CutAlreadyUsed,
+    ) {
         let step = assessment.detail.step_index;
         let sim_time = assessment.detail.sim_time;
         let vi_waited = current_vi_ordinal.saturating_sub(self.request_vi_ordinal);
@@ -738,19 +751,19 @@ impl ActiveCommandProbe {
         );
         update_rule(
             &mut self.quiet_cut_strict_raw,
-            assessment.passes_cut_strict_raw(),
+            !already_used.strict_raw && assessment.passes_cut_strict_raw(),
             true,
             assessment.overshoot_delta,
         );
         update_rule(
             &mut self.quiet_cut_no_gpu_raw,
-            assessment.passes_cut_no_gpu_raw(),
+            !already_used.no_gpu_raw && assessment.passes_cut_no_gpu_raw(),
             true,
             assessment.overshoot_delta,
         );
         update_rule(
             &mut self.quiet_cut_no_gpu_projected,
-            assessment.passes_cut_no_gpu_projected(),
+            !already_used.no_gpu_projected && assessment.passes_cut_no_gpu_projected(),
             true,
             assessment.overshoot_delta,
         );
@@ -1423,6 +1436,14 @@ pub(crate) fn on_external_park(park_kind: ParkKind, final_target: u64, walk_cut_
             }
         }
 
+        let already_used_before = last_opp_info.map_or(CutAlreadyUsed::default(), |(ord, ..)| {
+            CutAlreadyUsed {
+                strict_raw: state.used_cut_ordinals_strict_raw.contains(&ord),
+                no_gpu_raw: state.used_cut_ordinals_no_gpu_raw.contains(&ord),
+                no_gpu_projected: state.used_cut_ordinals_no_gpu_projected.contains(&ord),
+            }
+        });
+
         if let (Some(opp_idx), Some((ordinal, _, _, _))) = (last_opp_idx, last_opp_info) {
             if let Some(delta) = assessment.overshoot_delta {
                 state.overshoot_deltas.push(delta);
@@ -1501,7 +1522,7 @@ pub(crate) fn on_external_park(park_kind: ParkKind, final_target: u64, walk_cut_
         let mut still_active = Vec::with_capacity(state.active_commands.len());
         let active = std::mem::take(&mut state.active_commands);
         for mut cmd in active {
-            cmd.observe_park(&assessment, current_vi_ordinal);
+            cmd.observe_park(&assessment, current_vi_ordinal, already_used_before);
             if cmd.all_resolved() {
                 state
                     .completed_commands
@@ -1545,16 +1566,18 @@ pub fn begin_command_probe(kind: CommandKind, opportunity_limit: u64) -> Option<
         };
         // If we are already standing at a park, check whether today/quiet_any
         // passes immediately on step 0 (a cut still requires the cut predicate
-        // to hold at this park, and K5 ensures an already-used cut cannot be
-        // reused).
+        // to hold at this park, and K5 ensures each rule checks its own
+        // already-used opportunity set so a cut that passed `no_gpu` while
+        // failing `strict` cannot be reused at 0 VI wait).
         if let Some(last) = state.last_assessment.clone() {
-            let mut immediate = last;
-            if let Some(ord) = immediate.opportunity_ordinal {
-                if state.used_cut_ordinals_strict_raw.contains(&ord) {
-                    immediate.cut.insert(CutFlags::OPPORTUNITY_ALREADY_USED);
-                }
-            }
-            probe.observe_park(&immediate, current_vi);
+            let already_used = last
+                .opportunity_ordinal
+                .map_or(CutAlreadyUsed::default(), |ord| CutAlreadyUsed {
+                    strict_raw: state.used_cut_ordinals_strict_raw.contains(&ord),
+                    no_gpu_raw: state.used_cut_ordinals_no_gpu_raw.contains(&ord),
+                    no_gpu_projected: state.used_cut_ordinals_no_gpu_projected.contains(&ord),
+                });
+            probe.observe_park(&last, current_vi, already_used);
         }
         if probe.all_resolved() {
             let finished = probe.finish(state.parks_total, sim_time, current_vi);
@@ -1775,6 +1798,69 @@ pub fn fabric_quiet_flags(fabric: &FabricQuietSnapshot) -> QuietFlags {
         flags.insert(QuietFlags::Q_EV);
     }
     flags
+}
+
+/// Emit one machine-readable summary line to stderr during process exit when
+/// `FN64_SAVE_MOMENT_CENSUS=1` was armed via environment (e.g. `k10-probe` or
+/// Static AOT probe binaries). No-op when disabled or armed programmatically.
+pub(crate) fn report_env_exit_summary() {
+    if !env_enabled() {
+        return;
+    }
+    let s = summary();
+    if s.parks_total == 0 && s.opportunities_total == 0 {
+        return;
+    }
+    let fmt_causes = |map: &BTreeMap<&'static str, u64>| -> String {
+        let mut items: Vec<(&str, u64)> = map.iter().map(|(&k, &v)| (k, v)).collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        items.truncate(8);
+        let parts: Vec<String> = items
+            .into_iter()
+            .map(|(k, v)| format!("\"{k}\":{v}"))
+            .collect();
+        format!("{{{}}}", parts.join(","))
+    };
+    let fmt_joint = |map: &BTreeMap<String, u64>| -> String {
+        let mut items: Vec<(&str, u64)> = map.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        items.truncate(8);
+        let parts: Vec<String> = items
+            .into_iter()
+            .map(|(k, v)| format!("\"{k}\":{v}"))
+            .collect();
+        format!("{{{}}}", parts.join(","))
+    };
+    let d = s.overshoot_delta;
+    eprintln!(
+        "[fn64-save-moment-census] {{\"parks_total\":{},\"opportunities_total\":{},\"opportunities_qualifying_present\":{},\"opportunities_crossed_missed\":{},\"cuts_strict_raw\":{},\"cuts_no_gpu_raw\":{},\"cuts_strict_projected\":{},\"cuts_no_gpu_projected\":{},\"exact_hits_delta_zero_all_vi_parks\":{},\"exact_hits_delta_zero_strict_cuts\":{},\"exact_hits_delta_zero_no_gpu_cuts\":{},\"overshoot_delta\":{{\"count\":{},\"p50\":{},\"p95\":{},\"p99\":{},\"max\":{}}},\"max_gap_strict_raw\":{},\"max_gap_no_gpu_raw\":{},\"max_gap_no_gpu_projected\":{},\"unresolved_gpu_target_vi_parks\":{},\"dpc_discarded_tail_parks\":{},\"rsp_missing_image_parks\":{},\"flash_matured_unsettled_parks\":{},\"today_blocker_late_fail_parks\":{},\"sole_cause_vi_parks_raw\":{},\"joint_cause_vi_parks_raw\":{}}}",
+        s.parks_total,
+        s.opportunities_total,
+        s.opportunities_qualifying_present,
+        s.opportunities_crossed_missed,
+        s.cuts_strict_raw,
+        s.cuts_no_gpu_raw,
+        s.cuts_strict_projected,
+        s.cuts_no_gpu_projected,
+        s.exact_hits_delta_zero_all_vi_parks,
+        s.exact_hits_delta_zero_strict_cuts,
+        s.exact_hits_delta_zero_no_gpu_cuts,
+        d.count,
+        d.p50,
+        d.p95,
+        d.p99,
+        d.max,
+        s.max_consecutive_vi_without_cut_strict_raw,
+        s.max_consecutive_vi_without_cut_no_gpu_raw,
+        s.max_consecutive_vi_without_cut_no_gpu_projected,
+        s.unresolved_gpu_target_vi_parks,
+        s.dpc_discarded_tail_parks,
+        s.rsp_missing_image_parks,
+        s.flash_matured_unsettled_parks,
+        s.today_blocker_late_fail_parks,
+        fmt_causes(&s.sole_cause_vi_parks_raw),
+        fmt_joint(&s.joint_cause_vi_parks_raw),
+    );
 }
 
 #[cfg(test)]

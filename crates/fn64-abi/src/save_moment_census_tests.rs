@@ -753,3 +753,143 @@ fn b0_vi_off_reports_vi_off_cut_flag_and_cos_triggers_evaluate_thresholds() {
     set_enabled(false);
     let _ = crate::teardown_and_reset_session();
 }
+
+#[test]
+fn b0_k5_no_gpu_used_set_blocks_reuse_when_strict_failed() {
+    let make_assessment = |step_index: u64, ordinal: u64, quiet: QuietFlags| ParkAssessment {
+        eligibility: EligibilityFlags::NONE,
+        cut: CutFlags::NONE,
+        quiet_raw: quiet,
+        quiet_projected: quiet,
+        opportunity_ordinal: Some(ordinal),
+        opportunity_instant: Some(ordinal * VI_INTERVAL),
+        presentation_outcome: Some(PresentationOutcome::CommittedPostViField),
+        overshoot_delta: Some(0),
+        detail: ParkDetail {
+            step_index,
+            park_kind: ParkKind::AdvanceVirtualTime,
+            sim_time: ordinal * VI_INTERVAL,
+            fabric_now: ordinal * VI_INTERVAL,
+            final_target: ordinal * VI_INTERVAL,
+            sp_halt_wait: SpHaltWait::Halted,
+            lle_poll_wait: None,
+            rsp_interpreter: "Reset",
+            rsp_interpreter_unsavable: false,
+            dpc_start: 0,
+            dpc_current: 0,
+            dpc_end: 0,
+            dpc_frozen: false,
+            dpc_start_valid: false,
+            dpc_stalled: false,
+            dpc_discarded_tail: false,
+            dpc_retirements_total: 0,
+            dpc_retirements_redeemed: 0,
+            dpc_publications_total: 0,
+            dpc_publications_redeemed: 0,
+            dpc_async_batch_pending: false,
+            dpc_hle_continuation_pending: false,
+            flash_pending_raw: false,
+            flash_cycles_to_ready: None,
+            flash_would_settle_projected: false,
+            eeprom_pending: false,
+            renderer_present: true,
+            renderer_worker_busy: false,
+            renderer_coherence: RendererSaveCoherenceSnapshot::default(),
+            today_save_blocker: None,
+            today_load_blocker: None,
+            today_late_capture_failure: None,
+        },
+    };
+
+    set_enabled(true);
+
+    // Opportunity #1 fails `strict_raw` due to `Q_HOST_GPU_TARGETS` while
+    // passing and consuming `no_gpu_raw` and `no_gpu_projected`.
+    let p1 = make_assessment(1, 1, QuietFlags::Q_HOST_GPU_TARGETS);
+    assert!(!p1.passes_cut_strict_raw());
+    assert!(p1.passes_cut_no_gpu_raw());
+    assert!(p1.passes_cut_no_gpu_projected());
+
+    CENSUS.with(|cell| {
+        let mut state = cell.borrow_mut();
+        state.parks_total = 1;
+        state.next_opportunity_ordinal = 2; // current_vi == 1
+        state.used_cut_ordinals_no_gpu_raw.insert(1);
+        state.used_cut_ordinals_no_gpu_projected.insert(1);
+        state.last_assessment = Some(p1);
+    });
+
+    // Starting a command probe while still standing at VI #1 must NOT reuse
+    // VI #1 for `no_gpu_raw` or `no_gpu_projected` at 0 VI wait, even though
+    // `strict_raw` never used VI #1!
+    let probe_id = begin_command_probe(CommandKind::Save, 600).expect("probe id");
+
+    CENSUS.with(|cell| {
+        let state = cell.borrow();
+        assert_eq!(
+            state.active_commands.len(),
+            1,
+            "probe must remain active instead of reusing already-consumed no_gpu cut at VI #1"
+        );
+        let active = &state.active_commands[0];
+        assert!(
+            active.quiet_cut_no_gpu_raw.is_none(),
+            "K5 must forbid reusing an already-used no_gpu cut when strict failed"
+        );
+        assert!(
+            active.quiet_cut_no_gpu_projected.is_none(),
+            "K5 must forbid reusing an already-used no_gpu_projected cut when strict failed"
+        );
+        assert!(active.quiet_cut_strict_raw.is_none());
+    });
+
+    // Observing a new VI #2 (still `Q_HOST_GPU_TARGETS`) resolves `no_gpu_raw`
+    // and `no_gpu_projected` at `vi_opportunities_waited == 1`, while
+    // `strict_raw` remains waiting until VI #3 clears `Q_HOST_GPU_TARGETS`.
+    let p2 = make_assessment(2, 2, QuietFlags::Q_HOST_GPU_TARGETS);
+    let p3 = make_assessment(3, 3, QuietFlags::NONE);
+    CENSUS.with(|cell| {
+        let mut state = cell.borrow_mut();
+        state.parks_total = 2;
+        state.next_opportunity_ordinal = 3; // current_vi == 2
+        let used_p2 = CutAlreadyUsed {
+            strict_raw: state.used_cut_ordinals_strict_raw.contains(&2),
+            no_gpu_raw: state.used_cut_ordinals_no_gpu_raw.contains(&2),
+            no_gpu_projected: state.used_cut_ordinals_no_gpu_projected.contains(&2),
+        };
+        state.active_commands[0].observe_park(&p2, 2, used_p2);
+        assert!(!state.active_commands[0].all_resolved());
+
+        state.parks_total = 3;
+        state.next_opportunity_ordinal = 4; // current_vi == 3
+        let used_p3 = CutAlreadyUsed::default();
+        let mut cmd = state.active_commands.pop().unwrap();
+        cmd.observe_park(&p3, 3, used_p3);
+        assert!(cmd.all_resolved());
+        state.completed_commands.push(cmd.finish(3, 3 * VI_INTERVAL, 3));
+    });
+
+    let report = summary();
+    let probe = report
+        .command_probes
+        .iter()
+        .find(|p| p.id == probe_id)
+        .expect("completed probe");
+    assert_eq!(
+        probe.quiet_cut_no_gpu_raw.outcome,
+        CommandWaitOutcome::CutReached
+    );
+    assert_eq!(probe.quiet_cut_no_gpu_raw.vi_opportunities_waited, 1);
+    assert_eq!(
+        probe.quiet_cut_no_gpu_projected.outcome,
+        CommandWaitOutcome::CutReached
+    );
+    assert_eq!(probe.quiet_cut_no_gpu_projected.vi_opportunities_waited, 1);
+    assert_eq!(
+        probe.quiet_cut_strict_raw.outcome,
+        CommandWaitOutcome::CutReached
+    );
+    assert_eq!(probe.quiet_cut_strict_raw.vi_opportunities_waited, 2);
+
+    set_enabled(false);
+}

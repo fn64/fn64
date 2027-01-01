@@ -264,9 +264,7 @@ pub fn boot_prepared_with_wgpu_knobs(
         }
     }
 
-    let (mut backend, session) =
-        fn64_render_wgpu::WgpuBackend::try_new_with_knobs(&wgpu_knobs)
-            .expect("WgpuBackend::try_new_with_knobs");
+    let (mut backend, session) = new_headless_wgpu_backend(&wgpu_knobs);
     backend
         .enable_presented_post_vi_field_delivery()
         .expect("enable post-VI delivery");
@@ -287,6 +285,20 @@ pub fn boot_prepared_with_wgpu_knobs(
         })
         .unwrap_or_else(|error| panic!("{error}"));
     info
+}
+
+fn new_headless_wgpu_backend(
+    wgpu_knobs: &fn64_render_wgpu::WgpuKnobs,
+) -> (fn64_render_wgpu::WgpuBackend, fn64_render::RawDpcAbiSession) {
+    let (backend, session) = fn64_render_wgpu::WgpuBackend::try_new_with_knobs(wgpu_knobs)
+        .expect("WgpuBackend::try_new_with_knobs");
+    // Headless measurement sessions (`stage-d`, `corpus-reel`, `k10-probe`)
+    // keep raw unblanked VI columns, matching `WgpuBackend::try_new()`
+    // (`docs/VI-FILTERS.md`).
+    backend
+        .presentation_geometry_control()
+        .set_vi_edge_blanking(false);
+    (backend, session)
 }
 
 fn infer_deferred_eeprom_from_rdram(
@@ -521,5 +533,75 @@ mod tests {
             0x8d09_0000, // lw  $t1, 0($t0)
         ]);
         assert_eq!(infer_deferred_dom2_save_from_rdram(&rdram_bare_probe), None);
+    }
+
+    #[test]
+    fn headless_wgpu_backend_keeps_vi_edge_blanking_off() {
+        use fn64_render::{
+            PresentRequest, PresentedPostViFieldAvailability, ViPresentation, ViScanoutRegisters,
+            ViScanoutState,
+        };
+
+        const FRAME: u32 = 0x1000;
+        let mut words = [0u32; ViScanoutRegisters::WORD_COUNT];
+        words[0] = 0x0302;
+        words[1] = FRAME;
+        words[2] = 320;
+        words[6] = 525;
+        words[9] = (108 << 16) | 748;
+        words[10] = (37 << 16) | 511;
+        words[12] = 512;
+        words[13] = 1024;
+        let display = ViPresentation {
+            scanout: ViScanoutState::Registers(ViScanoutRegisters::from_words(words)),
+            ..Default::default()
+        };
+        let mut storage = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+        {
+            let mut memory = fn64_runtime::RdramViewMut::from_storage(&mut storage);
+            for y in 0..240 {
+                let pixel = fn64_runtime::RdramAddr::from_offset(FRAME + (y * 320 + 319) * 2);
+                memory.write_logical_bytes(pixel, &[0xff, 0xff]);
+            }
+        }
+
+        for knobs in [
+            fn64_render_wgpu::WgpuKnobs::default(),
+            fn64_render_wgpu::WgpuKnobs {
+                dpc_readback_mode: fn64_render_wgpu::DpcReadbackMode::DeferredGpuResident,
+                ..fn64_render_wgpu::WgpuKnobs::default()
+            },
+        ] {
+            let (mut backend, _session) = new_headless_wgpu_backend(&knobs);
+            assert!(
+                !backend.presentation_geometry_control().vi_edge_blanking(),
+                "headless boot must keep VI edge blanking OFF for {:?}",
+                knobs.dpc_readback_mode
+            );
+            backend.enable_presented_post_vi_field_delivery().unwrap();
+            backend
+                .present(PresentRequest::live(
+                    display,
+                    fn64_runtime::PhysicalRdramRead::from_storage(&storage),
+                ))
+                .unwrap();
+            let PresentedPostViFieldAvailability::Ready(field) =
+                backend.take_presented_post_vi_field()
+            else {
+                panic!("expected presented post-VI field");
+            };
+            let width = field.width() as usize;
+            assert_eq!(width, 640);
+            let last_col_lit = field
+                .rgba8()
+                .chunks_exact(4)
+                .enumerate()
+                .any(|(idx, px)| idx % width == 639 && px[..3] != [0, 0, 0]);
+            assert!(
+                last_col_lit,
+                "headless boot must preserve raw unblanked edge column 639 for {:?}",
+                knobs.dpc_readback_mode
+            );
+        }
     }
 }

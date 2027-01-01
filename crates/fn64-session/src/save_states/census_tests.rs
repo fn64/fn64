@@ -52,6 +52,9 @@ fn boot_synthetic_with_readback_mode(mode: fn64_render_wgpu::DpcReadbackMode) {
     let (mut backend, session) =
         fn64_render_wgpu::WgpuBackend::try_new_with_knobs(&knobs).expect("GPU adapter");
     backend
+        .presentation_geometry_control()
+        .set_vi_edge_blanking(false);
+    backend
         .enable_presented_post_vi_field_delivery()
         .expect("post-VI delivery");
     backend
@@ -218,7 +221,7 @@ fn experiment_e2_gpu_readback_at_capture_perturbation_matrix() {
             .flat_map(|_| BACKING_WORD.to_be_bytes())
             .collect();
         assert!(
-            fn64_abi::write_registered_physical_rdram_logical(TARGET_ADDR, &backing_bytes),
+            fn64_abi::recompiled::write_guest_physical(TARGET_ADDR, &backing_bytes),
             "write backing RDRAM"
         );
 
@@ -241,7 +244,7 @@ fn experiment_e2_gpu_readback_at_capture_perturbation_matrix() {
         ];
         let dl_bytes: Vec<u8> = rdp_words.iter().flat_map(|w| w.to_be_bytes()).collect();
         assert!(
-            fn64_abi::write_registered_physical_rdram_logical(DL_ADDR, &dl_bytes),
+            fn64_abi::recompiled::write_guest_physical(DL_ADDR, &dl_bytes),
             "write display list"
         );
 
@@ -368,11 +371,30 @@ fn experiment_e2_gpu_readback_at_capture_perturbation_matrix() {
         }
     }
 
-    // First capture a clean state blob from the diverged deferred-GPU setup so
-    // `FreshRestore` can install it into a brand-new session.
+    // Capture-only control assertion: calling `capture_session()` directly
+    // materializes the deferred GPU target into backing RDRAM and clears
+    // `has_unresolved_gpu_targets()` even before any guest consumer executes.
     let saved_blob: Vec<u8> = on_session_thread(|| {
         setup_deferred_gpu_divergence();
-        capture_session().expect("capture E2 state")
+        let blob = capture_session().expect("capture E2 state");
+        let after_backing = fn64_abi::with_registered_physical_rdram_read(|view| {
+            view.read_u32(RdramAddr::from_offset(TARGET_ADDR))
+        })
+        .expect("read backing after capture");
+        assert_eq!(
+            after_backing, GPU_FILL_WORD,
+            "E2 capture-only control: capture_session() must materialize GPU target into backing RDRAM"
+        );
+        save_moment_census::set_enabled(true);
+        let _ = fn64_abi::advance_virtual_time(fn64_abi::sim_time() + 10);
+        let post = save_moment_census::last_park_assessment().expect("post-capture park");
+        assert!(
+            !post.detail.renderer_coherence.has_unresolved_gpu_targets(),
+            "E2 capture-only control: capture_session() clears unresolved GPU target state, got {:?}",
+            post.detail.renderer_coherence
+        );
+        save_moment_census::set_enabled(false);
+        blob
     });
 
     let run_cell = |timeline: Timeline, consumer: Consumer| -> (u32, SimulationStateDigest) {
