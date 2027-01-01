@@ -22,12 +22,16 @@ import subprocess
 import tarfile
 import tempfile
 import tomllib
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 REVISION_RE = re.compile(r"^[0-9a-f]{7,40}$")
 EXACT_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 DEFAULT_ZSTD_LEVEL = 3
+DEFAULT_PACK_BASE_URL = "https://fn64.app/aot"
+PACK_DOWNLOAD_ALLOWED_HOSTS = ("fn64.app",)
+MAX_PACK_URL_LEN = 8192
 
 
 @dataclass(frozen=True)
@@ -128,6 +132,86 @@ def validate_revision(revision: str) -> str:
             f"invalid revision {revision!r}: expected 7..40 lowercase hex characters"
         )
     return revision
+
+
+def _validate_pack_https_url_parts(raw: str, *, field: str) -> tuple[str, str]:
+    """Validate an HTTPS-only, port-443, pinned-host zero-redirect pack URL.
+
+    Mirrors `crates/fn64-shell/src/aot_manager/installer.rs`'s
+    `production_pack_download_policy()` (`fn64.app`, HTTPS port 443, no
+    redirects, no query/fragment/userinfo/traversal).
+    """
+    if not isinstance(raw, str) or not raw:
+        raise ValueError(f"{field} must be a non-empty HTTPS URL")
+    if len(raw) > MAX_PACK_URL_LEN:
+        raise ValueError(f"{field} exceeds {MAX_PACK_URL_LEN} bytes")
+    if any(not (0x21 <= ord(ch) <= 0x7E) for ch in raw):
+        raise ValueError(f"{field} contains whitespace or non-ASCII characters: {raw!r}")
+    if "#" in raw or "\\" in raw or "?" in raw:
+        raise ValueError(f"{field} must not contain query, fragment, or backslash: {raw!r}")
+
+    parsed = urlsplit(raw)
+    if parsed.scheme != "https":
+        raise ValueError(f"{field} must use https:// (got {raw!r})")
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"{field} must not contain userinfo: {raw!r}")
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"{field} must not contain query or fragment: {raw!r}")
+
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError(f"{field} has invalid port: {raw!r}") from None
+    if port is not None and port != 443:
+        raise ValueError(f"{field} requires standard HTTPS port 443 (got port {port}): {raw!r}")
+    if parsed.netloc.endswith(":"):
+        raise ValueError(f"{field} has empty port specifier: {raw!r}")
+
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if host not in PACK_DOWNLOAD_ALLOWED_HOSTS:
+        allowed = ", ".join(PACK_DOWNLOAD_ALLOWED_HOSTS)
+        raise ValueError(
+            f"{field} host {host!r} is disallowed (must be a direct zero-redirect host in [{allowed}]): {raw!r}"
+        )
+
+    path = parsed.path
+    if not path.startswith("/"):
+        raise ValueError(f"{field} must include an /aot path: {raw!r}")
+    return host, path
+
+
+def validate_pack_base_url(base_url: str) -> str:
+    """Validate and normalize `--base-url` to direct zero-redirect `https://fn64.app/aot[/...]`."""
+    host, path = _validate_pack_https_url_parts(base_url, field="base_url")
+    norm_path = path.rstrip("/")
+    if norm_path != "/aot" and not norm_path.startswith("/aot/"):
+        raise ValueError(
+            f"base_url path {path!r} must be '/aot' or beneath '/aot/' "
+            f"(expected {DEFAULT_PACK_BASE_URL!r}): {base_url!r}"
+        )
+    segments = norm_path.lstrip("/").split("/")
+    for seg in segments:
+        if seg in ("", ".", ".."):
+            raise ValueError(f"base_url path contains disallowed segment: {base_url!r}")
+    return f"https://{host}{norm_path}"
+
+
+def validate_pack_download_url(url: str, *, expected_filename: str | None = None) -> str:
+    """Validate an artifact `url` matches `#1415`'s pinned `https://fn64.app/aot/...` contract."""
+    host, path = _validate_pack_https_url_parts(url, field="artifact url")
+    if not path.startswith("/aot/") or path.endswith("/"):
+        raise ValueError(
+            f"artifact url path {path!r} must point to a file beneath '/aot/': {url!r}"
+        )
+    segments = path.lstrip("/").split("/")
+    for seg in segments:
+        if seg in ("", ".", ".."):
+            raise ValueError(f"artifact url path contains disallowed segment: {url!r}")
+    if expected_filename is not None and segments[-1] != expected_filename:
+        raise ValueError(
+            f"artifact url filename {segments[-1]!r} does not match expected {expected_filename!r}: {url!r}"
+        )
+    return f"https://{host}{path}"
 
 
 def validate_relative_path(raw: str, *, field: str) -> str:

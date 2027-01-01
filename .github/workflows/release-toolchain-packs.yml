@@ -309,10 +309,13 @@ jobs:
         run: |
           set -euo pipefail
           rustc_ver="$(python3 -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('rust-toolchain.toml').read_text())['toolchain']['channel'])")"
+          # Production packs are mirrored to fn64.app/aot/ (direct HTTPS 200,
+          # zero redirects) to match installer.rs's pinned fn64.app zero-redirect
+          # policy; GitHub release download URLs return HTTP 302 redirects.
           python3 scripts/package-aot-layer2.py manifest \
             --rustc-version "$rustc_ver" \
             --output-dir dist \
-            --base-url "https://github.com/${GH_REPO}/releases/download/${RELEASE_TAG}" \
+            --base-url "https://fn64.app/aot" \
             --require-all-targets \
             "dist/toolchain-${rustc_ver}-linux-x64.tar.zst" \
             "dist/toolchain-${rustc_ver}-macos-arm64.tar.zst" \

@@ -595,7 +595,7 @@ def build_layer2_manifest(
 
     artifacts: dict[str, dict[str, object]] = {}
     checksum_entries: list[tuple[str, str]] = []
-    normalized_base = base_url.rstrip("/") if base_url else None
+    normalized_base = common.validate_pack_base_url(base_url) if base_url is not None else None
 
     for archive_path in sorted(archive_paths, key=lambda p: p.name):
         match = LAYER2_ARCHIVE_RE.fullmatch(archive_path.name)
@@ -710,6 +710,11 @@ def verify_layer2_manifest(
             raise ValueError(f"manifest artifact {pack_id!r} rustc_relpath mismatch")
         if entry.get("bundles_linker") is not target.bundles_linker:
             raise ValueError(f"manifest artifact {pack_id!r} bundles_linker mismatch")
+        if "url" in entry and entry["url"] is not None:
+            url_val = entry["url"]
+            if not isinstance(url_val, str):
+                raise ValueError(f"manifest artifact {pack_id!r} url must be a string")
+            common.validate_pack_download_url(url_val, expected_filename=expected_filename)
 
         expected_sha = str(entry.get("sha256", ""))
         if recorded_sha is not None and recorded_sha.get(expected_filename) != expected_sha:

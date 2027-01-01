@@ -351,6 +351,37 @@ app updates never re-download the pinned Rust compiler toolchain:
     `sha256`, `size_bytes`, `uncompressed_bytes`, `file_count`, `extract_subdir`,
     `rustc_relpath`, `bundles_linker`, and optional `url`.
 
+### Direct `https://fn64.app/aot/` Static Object Paths (Zero Redirects)
+
+Both [`.github/workflows/release-preview.yml`](../.github/workflows/release-preview.yml)
+and [`.github/workflows/release-toolchain-packs.yml`](../.github/workflows/release-toolchain-packs.yml)
+pass `--base-url "https://fn64.app/aot"` when generating pack manifests, and the
+packagers reject any `--base-url` or manifest `url` outside `https://fn64.app/aot/...`
+on standard HTTPS port 443. The in-app installer
+([`crates/fn64-shell/src/aot_manager/installer.rs`](../crates/fn64-shell/src/aot_manager/installer.rs))
+pins `MANIFEST_ALLOWED_HOSTS` and `PACK_DOWNLOAD_ALLOWED_HOSTS` to `fn64.app`
+with `max_redirects: 0`, so GitHub `/releases/download/...` HTTP 302 redirects
+are rejected by design. GitHub draft prereleases retain the checksummed CI
+archives and SLSA attestations; mirroring those files to the `fn64.app` static
+origin (R2/CDN) with direct HTTP 200 responses and any public release flip remain
+owner-only manual steps. The object paths under `https://fn64.app/aot/` match the
+CI filenames 1:1:
+
+- **Layer 1 (per 40-char commit `<rev>`):**
+  - `https://fn64.app/aot/aot-engine-<rev>-manifest.json`
+  - `https://fn64.app/aot/aot-engine-<rev>-manifest.sha256`
+  - `https://fn64.app/aot/aot-engine-<rev>-linux-x64.tar.zst`
+  - `https://fn64.app/aot/aot-engine-<rev>-macos-arm64.tar.zst`
+  - `https://fn64.app/aot/aot-engine-<rev>-windows-gnullvm.tar.zst`
+  - `https://fn64.app/aot/aot-engine-<rev>-windows-msvc.tar.zst`
+- **Layer 2 (per pinned `rust-toolchain.toml` version `<ver>`, e.g. `1.100.0`):**
+  - `https://fn64.app/aot/toolchain-<ver>-manifest.json`
+  - `https://fn64.app/aot/toolchain-<ver>-manifest.sha256`
+  - `https://fn64.app/aot/toolchain-<ver>-linux-x64.tar.zst`
+  - `https://fn64.app/aot/toolchain-<ver>-macos-arm64.tar.zst`
+  - `https://fn64.app/aot/toolchain-<ver>-windows-gnullvm.tar.zst`
+  - `https://fn64.app/aot/toolchain-<ver>-windows-msvc.tar.zst`
+
 ### Clean-IP & Verification Commands
 
 Every Layer 1 and Layer 2 pack ships `THIRD-PARTY-NOTICES.txt` (including

@@ -682,10 +682,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Production packs are mirrored to fn64.app/aot/ (direct HTTPS 200,
+          # zero redirects) to match installer.rs's pinned fn64.app zero-redirect
+          # policy; GitHub release download URLs return HTTP 302 redirects.
           python3 scripts/package-aot-layer1.py manifest \
             --revision "$RELEASE_COMMIT" \
             --output-dir dist \
-            --base-url "https://github.com/${GH_REPO}/releases/download/${RELEASE_TAG}" \
+            --base-url "https://fn64.app/aot" \
             --require-all-targets \
             "dist/aot-engine-${RELEASE_COMMIT}-macos-arm64.tar.zst" \
             "dist/aot-engine-${RELEASE_COMMIT}-windows-msvc.tar.zst" \

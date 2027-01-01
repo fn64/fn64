@@ -182,7 +182,7 @@ class Layer1PackagingTests(unittest.TestCase):
             TEST_REV,
             archives,
             output_dir=out_dir,
-            base_url="https://github.com/fn64/fn64/releases/download/preview",
+            base_url="https://fn64.app/aot",
             require_all_targets=True,
         )
         self.assertTrue(manifest_path.is_file())
@@ -190,13 +190,52 @@ class Layer1PackagingTests(unittest.TestCase):
         self.assertEqual(doc["schema"], "fn64.aot-engine-packs.v1")
         self.assertEqual(sorted(doc["artifacts"].keys()), sorted(common.PACK_TARGETS.keys()))
         for pack_id, entry in doc["artifacts"].items():
+            expected_url = f"https://fn64.app/aot/aot-engine-{TEST_REV}-{pack_id}.tar.zst"
+            self.assertEqual(entry["url"], expected_url)
             self.assertEqual(
-                entry["url"],
-                f"https://github.com/fn64/fn64/releases/download/preview/aot-engine-{TEST_REV}-{pack_id}.tar.zst",
+                common.validate_pack_download_url(entry["url"], expected_filename=entry["filename"]),
+                expected_url,
             )
 
         verified_doc = layer1.verify_layer1_manifest(manifest_path, out_dir, expected_revision=TEST_REV)
         self.assertEqual(verified_doc["revision"], TEST_REV)
+
+        # Reject redirecting GitHub / non-fn64.app / non-HTTPS --base-url on manifest build.
+        for bad_base in (
+            "https://github.com/fn64/fn64/releases/download/preview",
+            "https://objects.githubusercontent.com/aot",
+            "http://fn64.app/aot",
+            "https://fn64.app:8443/aot",
+            "https://127.0.0.1/aot",
+            "https://evil.example.com/aot",
+            "https://fn64.app/other",
+            "https://fn64.app/aot/../escape",
+            "https://fn64.app/aot?redirect=1",
+            "https://user@fn64.app/aot",
+        ):
+            with self.subTest(bad_base=bad_base):
+                with self.assertRaises(ValueError):
+                    layer1.build_layer1_manifest(
+                        TEST_REV,
+                        archives,
+                        output_dir=self.root / "bad-base-l1",
+                        base_url=bad_base,
+                        require_all_targets=True,
+                    )
+
+        # Reject tampered manifest carrying a redirecting GitHub URL during verify.
+        tampered_dir = self.root / "tampered-url-l1"
+        tampered_dir.mkdir(parents=True)
+        for archive_path in archives:
+            (tampered_dir / archive_path.name).write_bytes(archive_path.read_bytes())
+        tampered_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+        tampered_doc["artifacts"]["macos-arm64"]["url"] = (
+            f"https://github.com/fn64/fn64/releases/download/preview/aot-engine-{TEST_REV}-macos-arm64.tar.zst"
+        )
+        tampered_manifest = tampered_dir / manifest_path.name
+        tampered_manifest.write_text(json.dumps(tampered_doc, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "disallowed"):
+            layer1.verify_layer1_manifest(tampered_manifest, tampered_dir, expected_revision=TEST_REV)
 
         # Safe extraction places files cleanly at <dest>/aot-engine/<rev>/engine.json.
         extracted = common.extract_verified_tar_zst(
@@ -426,7 +465,7 @@ class Layer2PackagingTests(unittest.TestCase):
         manifest_path, sha_path, doc = layer2.build_layer2_manifest(
             archives,
             output_dir=out_dir,
-            base_url=f"https://github.com/fn64/fn64/releases/download/toolchain-{self.rustc_ver}",
+            base_url="https://fn64.app/aot",
             require_all_targets=True,
         )
         self.assertTrue(manifest_path.is_file())
@@ -434,9 +473,47 @@ class Layer2PackagingTests(unittest.TestCase):
         self.assertEqual(doc["schema"], "fn64.aot-toolchain-packs.v1")
         self.assertEqual(doc["rustc_version"], self.rustc_ver)
         self.assertEqual(sorted(doc["artifacts"].keys()), sorted(common.PACK_TARGETS.keys()))
+        for pack_id, entry in doc["artifacts"].items():
+            expected_url = f"https://fn64.app/aot/toolchain-{self.rustc_ver}-{pack_id}.tar.zst"
+            self.assertEqual(entry["url"], expected_url)
+            self.assertEqual(
+                common.validate_pack_download_url(entry["url"], expected_filename=entry["filename"]),
+                expected_url,
+            )
 
         verified = layer2.verify_layer2_manifest(manifest_path, out_dir)
         self.assertEqual(verified["rustc_version"], self.rustc_ver)
+
+        # Reject redirecting GitHub / non-fn64.app / non-HTTPS --base-url on manifest build.
+        for bad_base in (
+            f"https://github.com/fn64/fn64/releases/download/toolchain-{self.rustc_ver}",
+            "http://fn64.app/aot",
+            "https://fn64.app:8443/aot",
+            "https://fn64.app/wrong-prefix",
+        ):
+            with self.subTest(bad_base=bad_base):
+                with self.assertRaises(ValueError):
+                    layer2.build_layer2_manifest(
+                        archives,
+                        output_dir=self.root / "bad-base-l2",
+                        base_url=bad_base,
+                        require_all_targets=True,
+                    )
+
+        # Reject tampered manifest carrying a redirecting GitHub URL during verify.
+        tampered_dir = self.root / "tampered-url-l2"
+        tampered_dir.mkdir(parents=True)
+        for archive_path in archives:
+            (tampered_dir / archive_path.name).write_bytes(archive_path.read_bytes())
+        tampered_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+        tampered_doc["artifacts"]["macos-arm64"]["url"] = (
+            f"https://github.com/fn64/fn64/releases/download/toolchain-{self.rustc_ver}/"
+            f"toolchain-{self.rustc_ver}-macos-arm64.tar.zst"
+        )
+        tampered_manifest = tampered_dir / manifest_path.name
+        tampered_manifest.write_text(json.dumps(tampered_doc, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "disallowed"):
+            layer2.verify_layer2_manifest(tampered_manifest, tampered_dir)
 
         # Tampered archive byte fails SHA-256 verification immediately.
         win_archive = out_dir / f"toolchain-{self.rustc_ver}-windows-gnullvm.tar.zst"
@@ -650,6 +727,50 @@ class WorkflowAndSetupPlanParityTests(unittest.TestCase):
         self.assertIsNotNone(m, "missing WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS in setup_plan.rs")
         rust_stubs = tuple(re.findall(r'"([^"]+)"', m.group(1)))
         self.assertEqual(rust_stubs, layer2.WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS)
+
+    def test_installer_rs_base_url_and_workflows_match_zero_redirect_fn64_app_policy(self) -> None:
+        installer_rs = (
+            REPO_ROOT / "crates/fn64-shell/src/aot_manager/installer.rs"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            f'pub const DEFAULT_PACK_BASE_URL: &str = "{common.DEFAULT_PACK_BASE_URL}";',
+            installer_rs,
+        )
+        self.assertIn('pub const MANIFEST_ALLOWED_HOSTS: &[&str] = &["fn64.app"];', installer_rs)
+        self.assertIn('pub const PACK_DOWNLOAD_ALLOWED_HOSTS: &[&str] = &["fn64.app"];', installer_rs)
+        self.assertIn('format!("{base}/toolchain-{PINNED_RUSTC_VERSION}-manifest.json")', installer_rs)
+        self.assertIn('format!("{base}/aot-engine-{revision}-manifest.json")', installer_rs)
+
+        for wf_file in (
+            REPO_ROOT / ".github/workflows/release-preview.yml",
+            REPO_ROOT / ".github/workflows/release-toolchain-packs.yml",
+        ):
+            text = wf_file.read_text(encoding="ascii")
+            self.assertNotIn(
+                "releases/download",
+                text,
+                f"{wf_file.name} must not emit redirecting GitHub releases/download URLs",
+            )
+            base_urls = re.findall(r'--base-url(?:=|\s+)["\']?([^\s"\'\\]+)["\']?', text)
+            self.assertEqual(
+                base_urls,
+                [common.DEFAULT_PACK_BASE_URL],
+                f"{wf_file.name} must pass --base-url \"{common.DEFAULT_PACK_BASE_URL}\"",
+            )
+            for url in base_urls:
+                self.assertEqual(common.validate_pack_base_url(url), common.DEFAULT_PACK_BASE_URL)
+
+        # Normalize trailing slash on DEFAULT_PACK_BASE_URL without altering path,
+        # and reject mismatched artifact filenames.
+        self.assertEqual(
+            common.validate_pack_base_url(common.DEFAULT_PACK_BASE_URL + "/"),
+            common.DEFAULT_PACK_BASE_URL,
+        )
+        with self.assertRaisesRegex(ValueError, "filename"):
+            common.validate_pack_download_url(
+                f"{common.DEFAULT_PACK_BASE_URL}/wrong.tar.zst",
+                expected_filename=f"aot-engine-{TEST_REV}-macos-arm64.tar.zst",
+            )
 
     def test_release_toolchain_packs_workflow_contract(self) -> None:
         wf_path = REPO_ROOT / ".github/workflows/release-toolchain-packs.yml"

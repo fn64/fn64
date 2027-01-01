@@ -389,6 +389,12 @@ class PreviewWorkflowContractTests(unittest.TestCase):
         self.assertIn("id: msys2", workflow)
         self.assertIn("MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}", workflow)
         self.assertNotIn(r"C:\msys64", workflow)
+        self.assertIn('--base-url "https://fn64.app/aot"', workflow)
+        self.assertNotIn(
+            "releases/download",
+            workflow,
+            "release-preview.yml must emit direct zero-redirect https://fn64.app/aot URLs",
+        )
         # Ensure inputs are only referenced in env:/with:/if: fields, never interpolated inside run: blocks.
         in_run_block = False
         run_indent = 0
