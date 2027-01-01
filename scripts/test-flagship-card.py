@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import unittest
@@ -79,6 +80,7 @@ class Gate(unittest.TestCase):
         with (patch.dict(os.environ, GITHUB_ACTIONS="true" if hosted else "false", FN64_GATE_RUN_ID="run"),
               patch.object(sys, "platform", "darwin"),
               patch.object(gate, "build", return_value="fixture"),
+              patch.object(gate, "build_identity", return_value="fixture"),
               patch.object(subprocess, "check_output", side_effect=[self.head, b""]),
               patch.object(subprocess, "run", side_effect=self.simulate),
               contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()) as stderr):
@@ -86,6 +88,36 @@ class Gate(unittest.TestCase):
         for private in (self.rom, "private-input", str(self.root)):
             self.assertNotIn(private, stdout.getvalue() + stderr.getvalue())
         return rc
+
+    def test_pack_overlaps_stock_without_sharing_reports(self):
+        rendezvous = threading.Barrier(2, timeout=5)
+        simulate = self.simulate
+
+        def concurrent(cmd, **kwargs):
+            if cmd[1] == "--flagship" and gate.digest(cmd[2]) == self.rom:
+                rendezvous.wait()
+            return simulate(cmd, **kwargs)
+
+        with patch.object(self, "simulate", concurrent):
+            self.assertEqual(self.invoke(), 0)
+
+    def test_driver_reuse_requires_signed_exact_inputs_and_executable(self):
+        entry, driver = self.root / "entry", self.root / "driver"
+        inputs = dict(fn64_sha=self.head, dirty="false", rom_sha256=self.rom, build="compiler")
+        driver.write_bytes(b"fixture")
+        gate.publish_driver(entry, driver, inputs, self.policy)
+        driver.unlink()
+        self.assertTrue(gate.restore_driver(entry, driver, inputs, self.policy))
+        self.assertEqual(driver.read_bytes(), b"fixture")
+        driver.unlink()
+        for key in inputs:
+            self.assertFalse(gate.restore_driver(entry, driver, dict(inputs, **{key: "changed"}), self.policy))
+        entry.write_bytes(b"changed")
+        self.assertFalse(gate.restore_driver(entry, driver, inputs, self.policy))
+        self.assertFalse(driver.exists())
+        stamp = entry.with_suffix(".json")
+        stamp.write_text(json.dumps(dict(json.loads(stamp.read_bytes()), driver_sha256=gate.digest(entry))))
+        self.assertFalse(gate.restore_driver(entry, driver, inputs, self.policy))
 
     def test_contract(self):
         self.assertEqual(self.invoke(), 0)

@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -140,58 +141,144 @@ def build(scratch):
     return binary
 
 
-def play(index, sha, scene, binary, scratch, out, head):
+PROBE_FLAGS = ("--overlays", "native", "--profile", "play-native")
+
+
+def build_identity(binary, artifacts):
+    """The Rust --driver-cache excludes C shards. Bind the actual C probe's inputs."""
+    def query(*cmd):
+        return subprocess.check_output(cmd, cwd=ROOT, text=True).strip()
+
+    flags = {k: v for k, v in os.environ.items() if k.startswith(("RUST", "CARGO_", "DYLD_"))
+             or k in ("PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "DEVELOPER_DIR", "ARCHFLAGS",
+                      "CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX",
+                      "LD_LIBRARY_PATH", "LDFLAGS", "CC", "LD")}
+    flags.pop("CARGO_BUILD_JOBS", None)
+    if any("profile-use" in v or "profile-generate" in v for v in flags.values()):
+        return None
+    files = {Path(binary), Path(query("rustc", "--print", "sysroot")) / "bin/rustc"}
+    files.update(Path(query("rustc", "--print", "target-libdir")).glob("*.rlib"))
+    for name in ("clang", "cc", "ld"):
+        files.add(Path(query("xcrun", "--find", name)))
+        for directory in os.get_exec_path():
+            tool = Path(directory) / name
+            if tool.is_file() and os.access(tool, os.X_OK):
+                files.add(tool.resolve())
+    features = []
+    for msg in map(json.loads, artifacts.read_bytes().splitlines()):
+        if msg["reason"] == "compiler-artifact":
+            features.append((msg["package_id"], msg["features"], msg["profile"]))
+            files.update(map(Path, msg["filenames"]))
+        elif msg["reason"] == "build-script-executed":
+            for path in msg["linked_paths"]:
+                directory = Path(path.split("=", 1)[-1])
+                files.update(p for p in directory.iterdir() if p.suffix in (".a", ".o", ".dylib", ".tbd"))
+    inputs = (PROBE_FLAGS, flags, query("rustc", "-vV"), query("xcrun", "--show-sdk-build-version"),
+              query("xcrun", "--show-sdk-path"), sorted(features, key=lambda f: json.dumps(f, sort_keys=True)),
+              [(str(p), digest(p)) for p in sorted(files)])
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+
+
+def restore_driver(entry, driver, inputs, policy):
+    try:
+        stamp = json.loads(entry.with_suffix(".json").read_bytes())
+        if not isinstance(stamp, dict) or not policy.authentic(stamp) or stamp.get("inputs") != inputs:
+            return False
+        # A concurrent publisher can replace the cache entry between the two reads.
+        # Verify the private copy we will actually execute, never the shared path.
+        shutil.copyfile(entry, driver)
+        if digest(driver) != stamp["driver_sha256"]:
+            driver.unlink()
+            return False
+        driver.chmod(0o700)
+        return True
+    except (OSError, ValueError, KeyError):
+        driver.unlink(missing_ok=True)
+        return False
+
+
+def publish_driver(entry, driver, inputs, policy):
+    with tempfile.TemporaryDirectory(dir=entry.parent) as tmp:
+        staged = Path(tmp) / "driver"
+        shutil.copyfile(driver, staged)
+        stamp = policy.sign(dict(inputs=inputs, driver_sha256=digest(staged)))
+        staged.with_suffix(".json").write_text(json.dumps(stamp))
+        staged.replace(entry)
+        staged.with_suffix(".json").replace(entry.with_suffix(".json"))
+
+
+def measure(index, sha, scene, driver, out, head, env, started, packed):
+    label = str(index) + ("-pack" if packed else "")
+    path = out / (label + ".json")
+    cmd = [driver, "--flagship", scene["rom"], scene["script"], json.dumps(scene["pins"]), path]
+    if packed:
+        cmd.append(scene["pack"])
+    with (out / (label + ".log")).open("ab") as log:
+        try:
+            rc = subprocess.run(cmd, env=env, stdout=log, stderr=log, timeout=480).returncode
+        except subprocess.TimeoutExpired:
+            return None, ["play timeout"]
+        if rc:
+            return None, [f"play exited {rc}"]
+    try:
+        report = json.loads(path.read_bytes())
+        if not path.with_suffix(".png").stat().st_size:
+            raise Invalid("empty contact sheet")
+    except (OSError, ValueError) as exc:
+        raise Invalid("missing or unreadable report") from exc
+    validate(report, head, sha, scene, packed)
+    failures = ["no pack overrides loaded"] if packed and not report["pack_overrides"] else []
+    report["seconds"] = round(time.monotonic() - started, 3)
+    print(f"scene {index}{' + pack' if packed else ''} {report['seconds']}s", flush=True)
+    return report, failures
+
+
+def play(index, sha, scene, binary, scratch, out, head, jobs, identity, policy):
     started = time.monotonic()
     driver = scratch / f"driver-{index}"
     cache = out.parent / "cache"
     cache.mkdir(mode=0o700, exist_ok=True)
-    env = dict(os.environ, TMPDIR=str(cache), FN64_ABSENT_N64DD="1", FN64_RECOMPILE_JOBS="2")
+    env = dict(os.environ, TMPDIR=str(cache), FN64_ABSENT_N64DD="1", FN64_RECOMPILE_JOBS=str(jobs))
     env.pop("FN64_BOOT_CAPTURE_RECEIPT", None)
+    entry = cache / f"flagship-{index}"
+    inputs = dict(schema="flagship-driver-v1", fn64_sha=head, dirty="false", rom_sha256=sha,
+                  raw_sha256=digest(scene["rom"]), build=identity)
     with (out / f"{index}.log").open("wb") as log:
-        result = subprocess.run([binary, "build-aot-probe", "--rom", scene["rom"], "--overlays", "native",
-                                 "--profile", "play-native", "--probe-artifacts", scratch / "host.jsonl",
-                                 "--out", driver], env=env, stdout=subprocess.PIPE, stderr=log, timeout=600)
-        log.write(result.stdout)
-        log.flush()
-        try:
-            record = json.loads(result.stdout)
-        except ValueError as exc:
-            raise Invalid("missing native build record") from exc
-        if not isinstance(record, dict) or record.get("fn64_sha") != head or record.get("dirty") != "false":
-            raise Invalid("unstamped or stale native build")
-        if result.returncode:
-            if record.get("status") == "refused":
-                return {}, ["native build refused"]
-            raise ValueError("native build failed")
-        if record.get("rom_sha256") != sha:
-            raise ValueError("panel ROM digest mismatch")
-        reports = {}
-        failures = []
-        for packed in ([False, True] if "pack" in scene else [False]):
-            name = sha + ("+pack" if packed else "")
-            path = out / (str(index) + ("-pack" if packed else "") + ".json")
-            cmd = [driver, "--flagship", scene["rom"], scene["script"], json.dumps(scene["pins"]), path]
-            if packed:
-                cmd.append(scene["pack"])
+        if identity and restore_driver(entry, driver, inputs, policy):
+            print(f"scene {index} verified driver cache hit", flush=True)
+            log.write(json.dumps(inputs).encode() + b"\n")
+        else:
+            result = subprocess.run([binary, "build-aot-probe", "--rom", scene["rom"], *PROBE_FLAGS,
+                                     "--probe-artifacts", scratch / "host.jsonl", "--out", driver],
+                                    env=env, stdout=subprocess.PIPE, stderr=log, timeout=600)
+            log.write(result.stdout)
             try:
-                rc = subprocess.run(cmd, env=env, stdout=log, stderr=log, timeout=480).returncode
-            except subprocess.TimeoutExpired:
-                return reports, ["play timeout"]
-            if rc:
-                return reports, [f"play exited {rc}"]
-            try:
-                report = json.loads(path.read_bytes())
-                if not path.with_suffix(".png").stat().st_size:
-                    raise Invalid("empty contact sheet")
-            except (OSError, ValueError) as exc:
-                raise Invalid("missing or unreadable report") from exc
-            validate(report, head, sha, scene, packed)
-            if packed and not report["pack_overrides"]:
-                failures.append("no pack overrides loaded")
-            report["seconds"] = round(time.monotonic() - started, 3)
-            print(f"scene {index}{' + pack' if packed else ''} {report['seconds']}s", flush=True)
-            reports[name] = report
-        return reports, failures
+                record = json.loads(result.stdout)
+            except ValueError as exc:
+                raise Invalid("missing native build record") from exc
+            if not isinstance(record, dict) or record.get("fn64_sha") != head or record.get("dirty") != "false":
+                raise Invalid("unstamped or stale native build")
+            if result.returncode:
+                if record.get("status") == "refused":
+                    return {}, ["native build refused"]
+                raise ValueError("native build failed")
+            if record.get("rom_sha256") != sha:
+                raise ValueError("panel ROM digest mismatch")
+            if identity and record.get("status") == "built" and record.get("shard_backend") == "c":
+                publish_driver(entry, driver, inputs, policy)
+    args = (index, sha, scene, driver, out, head, env, started)
+    reports = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        pack = pool.submit(measure, *args, True) if "pack" in scene else None
+        stock, failures = measure(*args, False)
+        if stock:
+            reports[sha] = stock
+        if pack:
+            packed, errors = pack.result()
+            failures.extend(errors)
+            if packed and stock:
+                reports[sha + "+pack"] = packed
+    return reports, failures
 
 
 def policy_for_checkout():
@@ -219,7 +306,7 @@ def run(args):
         raise ValueError("production requires the canonical six scenes and one pack")
     if args.allow_regression and not args.receipt:
         raise ValueError("waivers require a signed run")
-    policy = policy_for_checkout() if signing else None
+    policy = policy_for_checkout() if canonical else None
     if args.allow_regression:
         policy.check_request(args.allow_regression)
     baseline = root / "baseline.json"
@@ -255,8 +342,12 @@ def run(args):
     with tempfile.TemporaryDirectory(dir=out) as temp:
         scratch = Path(temp)
         binary = build(scratch)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-            jobs = [pool.submit(play, i, sha, s, binary, scratch, out, head)
+        identity = build_identity(binary, scratch / "host.jsonl") if policy else None
+        cores = os.cpu_count() or 1
+        workers = min(cores, len(scenes))
+        per_scene = max(1, cores // workers)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            jobs = [pool.submit(play, i, sha, s, binary, scratch, out, head, per_scene, identity, policy)
                     for i, (sha, s) in enumerate(scenes.items(), 1)]
             for i, job in enumerate(jobs, 1):
                 result, errors = job.result()
