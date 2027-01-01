@@ -213,6 +213,10 @@ The guest raster never reads the result.
 - **Shared edges.** Quarter-pixel snapping uses one tolerance per target
   height. Two triangles with the same endpoints make the same decision
   even when their third vertices give them different heights.
+- **Packed RGBA16 fills.** Host replay divides the integer framebuffer X
+  coordinate by the presentation scale. The resulting guest column selects
+  the high halfword on even columns and the low halfword on odd columns,
+  so all MSAA samples in a pixel use the same fill color.
 - **Direct scanout.** A VI center inside the replay target uses edge-clamped
   geometry taps. Beyond its right or bottom boundary the entire scaled pixel
   comes from the native VI image. A disjoint axis still refuses replay.

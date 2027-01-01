@@ -24,6 +24,7 @@ const HOST_ANTIALIAS: u32 = 4096u;
 const HOST_LOD: u32 = 8192u;
 const HOST_DETAIL: u32 = 16384u;
 const HOST_FULL_COLOR_PRECISION: u32 = 32768u;
+const HOST_PACKED_FILL: u32 = 65536u;
 
 const HOST_TEX_FILTER_AUTHENTIC: u32 = 0u;
 const HOST_TEX_FILTER_NEAREST: u32 = 1u;
@@ -477,6 +478,11 @@ fn host_eval_combiner(
     color: vec4<f32>,
 ) -> vec4<f32> {
     if (flags & HOST_COPY) != 0u {
+        if (flags & HOST_PACKED_FILL) != 0u {
+            // Centroid UV derivatives can cross a column at a clipped MSAA edge.
+            let column = u32(position.x) / u32(host_float(4u));
+            return select(fragment_material_params.prim_color, fragment_material_params.env_color, (column & 1u) != 0u);
+        }
         return texel0;
     }
     var inputs: CombinerInputs;
