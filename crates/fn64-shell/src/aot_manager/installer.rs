@@ -51,6 +51,7 @@ use super::engine_manifest::{
 use super::setup_plan::{
     cached_toolchain_dir_name, verify_exact_rustc_in_bin, AbiLane, EnvProbe, LayerId, LinkerKind,
     NativeSetupPlan, SetupStatus, SystemProbe, PINNED_RUSTC_VERSION,
+    WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS,
 };
 use super::zstd_tar::{extract_tar_zst_safely_with_prefix, ArchiveError};
 
@@ -1630,7 +1631,51 @@ fn verify_staged_layer2(
     })?;
     verify_exact_rustc_in_bin(bin_dir, probe).map_err(InstallerError::VerificationFailed)?;
 
-    if artifact.bundles_linker {
+    if artifact.abi_lane == AbiLane::WindowsGnullvm.as_str() {
+        if !artifact.bundles_linker {
+            return Err(InstallerError::VerificationFailed(
+                "windows-gnullvm Layer 2 pack must declare bundles_linker=true".to_owned(),
+            ));
+        }
+        let rustc_exe = extract_dir.join("bin").join("rustc.exe");
+        if !rustc_exe.is_file() {
+            return Err(InstallerError::VerificationFailed(
+                "windows-gnullvm Layer 2 pack missing bin/rustc.exe".to_owned(),
+            ));
+        }
+        let rustlib_target = extract_dir
+            .join("lib")
+            .join("rustlib")
+            .join(&artifact.target_triple);
+        let rust_lld = rustlib_target.join("bin").join("rust-lld.exe");
+        if !rust_lld.is_file() {
+            return Err(InstallerError::VerificationFailed(format!(
+                "windows-gnullvm Layer 2 pack missing lib/rustlib/{}/bin/rust-lld.exe",
+                artifact.target_triple
+            )));
+        }
+        let self_contained_dir = rustlib_target.join("lib").join("self-contained");
+        let crt2 = self_contained_dir.join("crt2.o");
+        if !crt2.is_file() {
+            return Err(InstallerError::VerificationFailed(format!(
+                "windows-gnullvm Layer 2 pack missing lib/rustlib/{}/lib/self-contained/crt2.o",
+                artifact.target_triple
+            )));
+        }
+        let missing_stubs: Vec<&str> = WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS
+            .iter()
+            .copied()
+            .filter(|stub| !self_contained_dir.join(stub).is_file())
+            .collect();
+        if !missing_stubs.is_empty() {
+            return Err(InstallerError::VerificationFailed(format!(
+                "windows-gnullvm Layer 2 pack missing {} required Win32 import stub(s) under lib/rustlib/{}/lib/self-contained/ (e.g. {})",
+                missing_stubs.len(),
+                artifact.target_triple,
+                missing_stubs[0]
+            )));
+        }
+    } else if artifact.bundles_linker {
         let lld_candidates = [
             extract_dir.join("bin").join("rust-lld.exe"),
             extract_dir.join("bin").join("lld.exe"),
@@ -1784,8 +1829,9 @@ mod tests {
     }
 
     /// Seed a complete cached Layer 2 toolchain (including bundled Windows
-    /// gnullvm lld + crt2.o + Win32 stub) so Layer-1-only tests always probe
-    /// as `SetupStatus::NeedsLayer1` on every OS including Windows.
+    /// gnullvm `rust-lld.exe`, `crt2.o`, and all 27 Win32 import stubs from
+    /// `WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS`) so Layer-1-only tests always
+    /// probe as `SetupStatus::NeedsLayer1` on every OS including Windows.
     fn seed_complete_cached_layer2(data_dir: &Path, os: HostOs, target_triple: &str) {
         let tc_root = data_dir
             .join("toolchains")
@@ -1815,10 +1861,11 @@ mod tests {
                 .join("self-contained");
             fs::create_dir_all(&lld_dir).unwrap();
             fs::create_dir_all(&sc_dir).unwrap();
-            fs::write(bin_dir.join("rust-lld.exe"), b"lld").unwrap();
             fs::write(lld_dir.join("rust-lld.exe"), b"lld").unwrap();
             fs::write(sc_dir.join("crt2.o"), b"crt2").unwrap();
-            fs::write(sc_dir.join("libd3dcompiler_47.a"), b"win32-stub").unwrap();
+            for stub in WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS {
+                fs::write(sc_dir.join(stub), b"win32-stub").unwrap();
+            }
         }
     }
 
@@ -1984,6 +2031,17 @@ mod tests {
         fn new(os: HostOs, arch: HostArch, inner: MockProbe) -> Self {
             Self { os, arch, inner }
         }
+
+        /// Normalize Windows `\` path separators produced by `setup_plan::join_segments`
+        /// when simulating `HostOs::Windows` on Unix hosts so real extracted files
+        /// are queried seamlessly across every OS.
+        fn resolve_real_path(&self, path: &Path) -> PathBuf {
+            if self.os == HostOs::Windows && !cfg!(windows) {
+                PathBuf::from(path.to_string_lossy().replace('\\', "/"))
+            } else {
+                path.to_path_buf()
+            }
+        }
     }
 
     impl EnvProbe for RealFsMockToolProbe {
@@ -2000,18 +2058,18 @@ mod tests {
             self.inner.path_dirs()
         }
         fn is_file(&self, path: &Path) -> bool {
-            path.is_file() || self.inner.is_file(path)
+            self.resolve_real_path(path).is_file() || self.inner.is_file(path)
         }
         fn is_dir(&self, path: &Path) -> bool {
-            path.is_dir() || self.inner.is_dir(path)
+            self.resolve_real_path(path).is_dir() || self.inner.is_dir(path)
         }
         fn read_to_string(&self, path: &Path) -> Option<String> {
-            fs::read_to_string(path)
+            fs::read_to_string(self.resolve_real_path(path))
                 .ok()
                 .or_else(|| self.inner.read_to_string(path))
         }
         fn read_dir_names(&self, dir: &Path) -> Vec<String> {
-            if let Ok(entries) = fs::read_dir(dir) {
+            if let Ok(entries) = fs::read_dir(self.resolve_real_path(dir)) {
                 let mut names: Vec<String> = entries
                     .flatten()
                     .filter_map(|e| e.file_name().into_string().ok())
@@ -2029,8 +2087,12 @@ mod tests {
             if let Some(out) = self.inner.run_command(program, args) {
                 return Some(out);
             }
-            let file_name = program.file_name()?.to_str()?;
-            if matches!(file_name, "rustc" | "rustc.exe") && args == ["--version"] && program.is_file() {
+            let real_program = self.resolve_real_path(program);
+            let file_name = real_program.file_name()?.to_str()?;
+            if matches!(file_name, "rustc" | "rustc.exe")
+                && args == ["--version"]
+                && real_program.is_file()
+            {
                 return Some(crate::aot_manager::setup_plan::CommandOutput {
                     success: true,
                     stdout: "rustc 1.100.0 (fn64-test 2026-06-01)\n".to_owned(),
@@ -2053,12 +2115,12 @@ mod tests {
 
     /// Build a Layer 1 `.tar.zst` matching #1414's real prefixed layout
     /// (`aot-engine/<rev>/...`).
-    fn build_layer1_archive(revision: &str) -> (Vec<u8>, u64, u64) {
+    fn build_layer1_archive_with_discover(revision: &str, discover_bin: &str) -> (Vec<u8>, u64, u64) {
         let prefix = format!("aot-engine/{revision}");
         let manifest_json = serde_json::to_vec(&serde_json::json!({
             "schema": ENGINE_MANIFEST_SCHEMA_V2,
             "revision": revision,
-            "discover_bin": BUILDER,
+            "discover_bin": discover_bin,
             "shell_jsonl": HOST_RECORDS,
             "rlib_dir": "target/release/deps",
         }))
@@ -2072,7 +2134,7 @@ mod tests {
         tb.add_dir(&prefix, 0o755);
         tb.add_dir(&format!("{prefix}/target/release/deps"), 0o755);
         tb.add_file(&format!("{prefix}/{ENGINE_MANIFEST}"), 0o644, &manifest_json);
-        tb.add_file(&format!("{prefix}/{BUILDER}"), 0o755, discover);
+        tb.add_file(&format!("{prefix}/{discover_bin}"), 0o755, discover);
         tb.add_file(&format!("{prefix}/{HOST_RECORDS}"), 0o644, shell_jsonl);
         tb.add_file(
             &format!("{prefix}/target/release/deps/libfn64_shell.rlib"),
@@ -2086,33 +2148,33 @@ mod tests {
         (zst, total_files, 4)
     }
 
+    fn build_layer1_archive(revision: &str) -> (Vec<u8>, u64, u64) {
+        build_layer1_archive_with_discover(revision, BUILDER)
+    }
+
     /// Build a Layer 2 `.tar.zst` matching #1414's real prefixed layout
-    /// (`toolchains/rustc-1.100.0-<target_triple>/...`), including a >100-char
-    /// PAX extended-header path when `bundles_linker` is true (or long rustlib path).
-    fn build_layer2_archive(
+    /// (`toolchains/rustc-1.100.0-<target_triple>/...`), including `>100`-char
+    /// PAX extended-header paths. When `bundles_linker` is true, populates
+    /// `lib/rustlib/<triple>/bin/rust-lld.exe`, `crt2.o`, and every stub in
+    /// `win32_stubs` under `lib/rustlib/<triple>/lib/self-contained/`.
+    fn build_layer2_archive_with_stubs(
         rustc_relpath: &str,
         target_triple: &str,
         bundles_linker: bool,
+        win32_stubs: &[&str],
     ) -> (Vec<u8>, u64, u64) {
         let prefix = format!("toolchains/{}", cached_toolchain_dir_name(target_triple));
         let rustc_stub = b"rustc-1.100.0-stub";
         let long_rlib_stub = b"pax-long-path-stub";
-        let long_pax_path = format!(
-            "{prefix}/lib/rustlib/{target_triple}/lib/self-contained/libd3dcompiler_47.a"
-        );
-        assert!(
-            long_pax_path.len() > 100,
-            "test fixture must exercise >100-char PAX path: {long_pax_path}"
-        );
 
         let mut tb = TarBuilder::new();
         tb.add_dir("toolchains", 0o755);
         tb.add_dir(&prefix, 0o755);
         tb.add_dir(&format!("{prefix}/bin"), 0o755);
         tb.add_file(&format!("{prefix}/{rustc_relpath}"), 0o755, rustc_stub);
-        tb.add_pax_file(&long_pax_path, 0o644, long_rlib_stub);
-        let mut total = (rustc_stub.len() + long_rlib_stub.len()) as u64;
-        let mut count = 2u64;
+        let mut total = rustc_stub.len() as u64;
+        let mut count = 1u64;
+
         if bundles_linker {
             let lld = b"lld-stub";
             let crt = b"crt2-stub";
@@ -2128,9 +2190,45 @@ mod tests {
             );
             total += (lld.len() + crt.len()) as u64;
             count += 2;
+            for stub in win32_stubs {
+                let stub_path = format!(
+                    "{prefix}/lib/rustlib/{target_triple}/lib/self-contained/{stub}"
+                );
+                assert!(
+                    stub_path.len() > 100,
+                    "Windows gnullvm stub path must exercise >100-char PAX path: {stub_path}"
+                );
+                tb.add_pax_file(&stub_path, 0o644, long_rlib_stub);
+                total += long_rlib_stub.len() as u64;
+                count += 1;
+            }
+        } else {
+            let long_pax_path = format!(
+                "{prefix}/lib/rustlib/{target_triple}/lib/self-contained/libd3dcompiler_47.a"
+            );
+            assert!(
+                long_pax_path.len() > 100,
+                "test fixture must exercise >100-char PAX path: {long_pax_path}"
+            );
+            tb.add_pax_file(&long_pax_path, 0o644, long_rlib_stub);
+            total += long_rlib_stub.len() as u64;
+            count += 1;
         }
         let tar = tb.finish();
         (encode_zstd_raw_frame(&tar), total, count)
+    }
+
+    fn build_layer2_archive(
+        rustc_relpath: &str,
+        target_triple: &str,
+        bundles_linker: bool,
+    ) -> (Vec<u8>, u64, u64) {
+        build_layer2_archive_with_stubs(
+            rustc_relpath,
+            target_triple,
+            bundles_linker,
+            WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3318,5 +3416,244 @@ mod tests {
                 && win_copy.summary.contains("Native Engine"),
             "{win_copy:?}"
         );
+    }
+
+    // R3 B4/B6 cross-OS test: Windows gnullvm Layer 2 verification and setup_plan
+    // rediscovery share `WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS` (27 stubs) as the
+    // single source of truth. Runs on BOTH macOS/Linux and Windows via HostOs::Windows.
+    #[test]
+    fn installer_windows_gnullvm_enforces_all_27_win32_stubs_and_rediscovers_ready() {
+        assert_eq!(WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS.len(), 27);
+        let os = HostOs::Windows;
+        let arch = HostArch::X86_64;
+        let pack_id = "windows-gnullvm";
+        let abi_lane = "windows-gnullvm";
+        let target_triple = "x86_64-pc-windows-gnullvm";
+        let rustc_relpath = "bin/rustc.exe";
+
+        let (l1_archive, l1_uncomp, l1_files) =
+            build_layer1_archive_with_discover(TEST_REV, "fn64-discover.exe");
+        let l1_file = format!("aot-engine-{TEST_REV}-{pack_id}.tar.zst");
+        let l2_file = format!("toolchain-{PINNED_RUSTC_VERSION}-{pack_id}.tar.zst");
+
+        // Part 1A: Layer 2 archive with only 1 stub (missing 26) or 26 stubs (missing 1)
+        // MUST be rejected by `verify_staged_layer2` before publication.
+        for incomplete_stubs in [
+            &["libd3dcompiler_47.a"][..],
+            &WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS[..WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS.len() - 1],
+        ] {
+            let (bad_l2, bad_uncomp, bad_files) = build_layer2_archive_with_stubs(
+                rustc_relpath,
+                target_triple,
+                true,
+                incomplete_stubs,
+            );
+            let mut routes = HashMap::new();
+            routes.insert(
+                format!("/aot-engine-{TEST_REV}-manifest.json"),
+                MockResponse::Ok(engine_manifest_json(
+                    TEST_REV,
+                    pack_id,
+                    abi_lane,
+                    target_triple,
+                    "windows",
+                    "x86_64",
+                    &l1_file,
+                    &l1_archive,
+                    l1_uncomp,
+                    l1_files,
+                )),
+            );
+            routes.insert(format!("/{l1_file}"), MockResponse::Ok(l1_archive.clone()));
+            routes.insert(
+                format!("/toolchain-{PINNED_RUSTC_VERSION}-manifest.json"),
+                MockResponse::Ok(toolchain_manifest_json(
+                    pack_id,
+                    abi_lane,
+                    target_triple,
+                    "windows",
+                    "x86_64",
+                    &l2_file,
+                    rustc_relpath,
+                    true,
+                    &bad_l2,
+                    bad_uncomp,
+                    bad_files,
+                )),
+            );
+            routes.insert(format!("/{l2_file}"), MockResponse::Ok(bad_l2));
+            let server = MockServer::start(routes);
+
+            let data = tempfile::tempdir().unwrap();
+            let probe = RealFsMockToolProbe::new(os, arch, MockProbe::new(os, arch));
+            let plan = probe_native_setup_with(&probe, data.path(), None, Some(TEST_REV));
+            assert_eq!(plan.status, SetupStatus::NeedsSetup);
+            assert_eq!(plan.abi_lane, AbiLane::WindowsGnullvm);
+
+            let err = install_native_speed_with(
+                &plan,
+                data.path(),
+                Some(TEST_REV),
+                &test_config(&server.base_url),
+                &probe,
+                |_| Ok(10_000_000_000),
+                Arc::new(AtomicBool::new(false)),
+                |_| {},
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&err, InstallerError::VerificationFailed(msg) if msg.contains("Win32 import stub")),
+                "expected missing Win32 stub rejection for {} stub(s), got {err:?}",
+                incomplete_stubs.len()
+            );
+            assert!(
+                !data
+                    .path()
+                    .join("toolchains")
+                    .join(cached_toolchain_dir_name(target_triple))
+                    .exists(),
+                "incomplete Windows Layer 2 must never be published"
+            );
+        }
+
+        // Part 1B: On disk, a Windows toolchain missing even 1 of the 27 stubs is NOT
+        // accepted as `Ready` or `NeedsLayer1` by `setup_plan::probe_native_setup_with`.
+        let incomplete_data = tempfile::tempdir().unwrap();
+        seed_complete_cached_layer2(incomplete_data.path(), os, target_triple);
+        let removed_stub = incomplete_data
+            .path()
+            .join("toolchains")
+            .join(cached_toolchain_dir_name(target_triple))
+            .join("lib")
+            .join("rustlib")
+            .join(target_triple)
+            .join("lib")
+            .join("self-contained")
+            .join(WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS[WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS.len() - 1]);
+        fs::remove_file(&removed_stub).unwrap();
+        let win_probe = RealFsMockToolProbe::new(os, arch, MockProbe::new(os, arch));
+        let incomplete_plan =
+            probe_native_setup_with(&win_probe, incomplete_data.path(), None, Some(TEST_REV));
+        assert_ne!(incomplete_plan.status, SetupStatus::Ready);
+        assert_ne!(incomplete_plan.status, SetupStatus::NeedsLayer1);
+        assert!(incomplete_plan.detected_tools.linker.is_none());
+        assert!(incomplete_plan
+            .missing_layers
+            .iter()
+            .any(|l| l.id == LayerId::WindowsGnullvmStubs));
+
+        // Part 2: Complete Windows Layer 2 archive (rust-lld.exe + crt2.o + all 27 stubs)
+        // passes staging verification, is rediscovered as `NeedsLayer1` before Layer 1,
+        // and flips to `Ready` after Layer 1 installs (downloading Layer 1 only on Retry).
+        let (good_l2, good_uncomp, good_files) =
+            build_layer2_archive(rustc_relpath, target_triple, true);
+        let mut tampered_l1 = l1_archive.clone();
+        tampered_l1[0] ^= 0x5A;
+
+        let mut routes_l2_only = HashMap::new();
+        routes_l2_only.insert(
+            format!("/aot-engine-{TEST_REV}-manifest.json"),
+            MockResponse::Ok(engine_manifest_json(
+                TEST_REV,
+                pack_id,
+                abi_lane,
+                target_triple,
+                "windows",
+                "x86_64",
+                &l1_file,
+                &l1_archive,
+                l1_uncomp,
+                l1_files,
+            )),
+        );
+        routes_l2_only.insert(format!("/{l1_file}"), MockResponse::Ok(tampered_l1));
+        routes_l2_only.insert(
+            format!("/toolchain-{PINNED_RUSTC_VERSION}-manifest.json"),
+            MockResponse::Ok(toolchain_manifest_json(
+                pack_id,
+                abi_lane,
+                target_triple,
+                "windows",
+                "x86_64",
+                &l2_file,
+                rustc_relpath,
+                true,
+                &good_l2,
+                good_uncomp,
+                good_files,
+            )),
+        );
+        routes_l2_only.insert(format!("/{l2_file}"), MockResponse::Ok(good_l2));
+        let server_1 = MockServer::start(routes_l2_only);
+
+        let data = tempfile::tempdir().unwrap();
+        let initial_plan = probe_native_setup_with(&win_probe, data.path(), None, Some(TEST_REV));
+        assert_eq!(initial_plan.status, SetupStatus::NeedsSetup);
+
+        // Layer 2 installs & verifies cleanly; tampered Layer 1 aborts before Layer 1 commit.
+        let err = install_native_speed_with(
+            &initial_plan,
+            data.path(),
+            Some(TEST_REV),
+            &test_config(&server_1.base_url),
+            &win_probe,
+            |_| Ok(10_000_000_000),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, InstallerError::DigestMismatch { .. }), "{err:?}");
+
+        // Before Layer 1: setup_plan rediscovers the complete downloaded Windows Layer 2
+        // toolchain + bundled linker + all 27 stubs as `SetupStatus::NeedsLayer1`!
+        let after_l2_plan = probe_native_setup_with(&win_probe, data.path(), None, Some(TEST_REV));
+        assert_eq!(after_l2_plan.status, SetupStatus::NeedsLayer1);
+        assert_eq!(
+            after_l2_plan.detected_tools.rustc.as_ref().map(|r| r.source),
+            Some(ToolchainSource::Fn64CachedLayer2)
+        );
+        assert_eq!(
+            after_l2_plan.detected_tools.linker.as_ref().map(|l| l.kind),
+            Some(LinkerKind::WindowsGnullvmBundled)
+        );
+
+        // Retry with valid Layer 1 downloads Layer 1 ONLY and flips setup_plan to `Ready`.
+        let mut routes_l1_only = HashMap::new();
+        routes_l1_only.insert(
+            format!("/aot-engine-{TEST_REV}-manifest.json"),
+            MockResponse::Ok(engine_manifest_json(
+                TEST_REV,
+                pack_id,
+                abi_lane,
+                target_triple,
+                "windows",
+                "x86_64",
+                &l1_file,
+                &l1_archive,
+                l1_uncomp,
+                l1_files,
+            )),
+        );
+        routes_l1_only.insert(format!("/{l1_file}"), MockResponse::Ok(l1_archive));
+        let server_2 = MockServer::start(routes_l1_only);
+
+        let outcome = install_native_speed_with(
+            &after_l2_plan,
+            data.path(),
+            Some(TEST_REV),
+            &test_config(&server_2.base_url),
+            &win_probe,
+            |_| Ok(10_000_000_000),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .unwrap();
+        assert!(outcome.downloaded_layer1);
+        assert!(!outcome.downloaded_layer2);
+        assert!(!server_2.paths().iter().any(|p| p.contains("toolchain-")));
+
+        let ready_plan = probe_native_setup_with(&win_probe, data.path(), None, Some(TEST_REV));
+        assert_eq!(ready_plan.status, SetupStatus::Ready);
+        assert_eq!(ready_plan.abi_lane, AbiLane::WindowsGnullvm);
     }
 }
