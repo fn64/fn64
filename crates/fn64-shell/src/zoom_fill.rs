@@ -66,10 +66,7 @@ pub fn logical_guest_source_size(field: &fn64_render::PresentedPostViField) -> (
     };
     let guest_h = if y_step > 0 {
         let field_h = ((u64::from(out_h) * y_step + 512) / 1024).max(1) as u32;
-        if resample.field.interlaced()
-            && regs.width() > guest_w
-            && regs.width() == guest_w.saturating_mul(2)
-        {
+        if resample.field.interlaced() && regs.width() >= guest_w.saturating_mul(2) {
             field_h.saturating_mul(2)
         } else {
             field_h
@@ -1005,9 +1002,12 @@ mod tests {
             ResolvedScale::X2
         );
 
-        // Genuine hi-res 640x480i interlaced doubled-stride (vi_width=1280, x_scale=0x400).
+        // Genuine hi-res 640x480i interlaced doubled-stride (vi_width=1280, x_scale=0x400),
+        // including cropped active widths like 639 active columns against 1280-pixel stride.
         let hires_field = make_field(640, 237, 1280, 0x400, 0x400, true);
         assert_eq!(logical_guest_source_size(&hires_field), (640, 474));
+        let cropped_hires_field = make_field(639, 237, 1280, 0x400, 0x400, true);
+        assert_eq!(logical_guest_source_size(&cropped_hires_field), (639, 474));
         assert_eq!(
             compute_display_fit((1920, 1440), logical_guest_source_size(&hires_field)).scale,
             ResolvedScale::X2

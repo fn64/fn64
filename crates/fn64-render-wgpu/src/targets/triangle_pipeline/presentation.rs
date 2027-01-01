@@ -1181,6 +1181,8 @@ impl TrianglePipelineRenderer {
                 &replay.states,
                 padded_bytes_per_row / 4,
             );
+        } else {
+            self.fixture_upload.clear_host_batches();
         }
         self.presentation_pipelines
             .as_mut()

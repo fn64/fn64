@@ -562,6 +562,10 @@ impl FixtureUpload {
         &self.host_batches
     }
 
+    pub(super) fn clear_host_batches(&mut self) {
+        self.host_batches.clear();
+    }
+
     pub(super) fn host_vertex_buffer(&self) -> Option<&wgpu::Buffer> {
         self.host_vertices.as_ref()
     }

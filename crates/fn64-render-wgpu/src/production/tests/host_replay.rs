@@ -730,6 +730,253 @@ fn bound_lod_tiles_and_batched_triangles_render_cleanly_at_4x_msaa() {
     );
 }
 
+/// Regression test for `#1450` R1 blocker B2: `sprite_edge` must NOT skip
+/// corner beveling when `ramp = length(fwidth(texel)) >= 1.0` on a magnified
+/// triangle quad (e.g. host derivatives `(0.75, 0)` and `(0, 0.75)`, where
+/// `ramp = 1.06066 >= 1.0`).
+#[test]
+fn sprite_edge_bevels_magnified_triangle_quad_when_ramp_exceeds_one() {
+    const TEX_ADDR: u32 = 0x2000;
+    const COMBINE_TEXEL0: [u32; 2] = [word(0x3c, 0x00ff_ffff), 0xfffc_f279];
+    const WHITE_5551: u16 = 0xffff;
+    const BLACK_5551: u16 = 0x0001;
+
+    let render = |filter: crate::PresentationSpriteFilter| -> Image {
+        let (w, h) = (16u32, 16u32);
+        let mut guest = CustomGuest::new(w, h, PresentationGeometryScale::X2);
+        guest
+            .backend
+            .presentation_geometry_control()
+            .set_sprite_filter(filter);
+
+        // 8x8 RGBA16 diagonal staircase: white where x + y < 8, black otherwise.
+        for ty in 0..8usize {
+            for tx in 0..8usize {
+                let off = TEX_ADDR as usize + (ty * 8 + tx) * 2;
+                let texel = if tx + ty < 8 { WHITE_5551 } else { BLACK_5551 };
+                guest.memory[off..off + 2].copy_from_slice(&texel.to_be_bytes());
+            }
+        }
+
+        let mut words = Vec::new();
+        words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (w - 1)), guest.fb_addr]);
+        words.extend(fill_cycle_other_mode(0));
+        words.extend(set_fill_color(0x0001_0001));
+        words.extend(fill_rectangle(0, 0, w - 1, h - 1));
+        words.extend(set_texture_image(0, 2, 8, TEX_ADDR));
+        words.extend([word(SET_TILE, (2 << 19) | (2 << 9)), 7 << 24]);
+        words.extend(load_sync());
+        words.extend([word(0x34, 0), (7 << 24) | ((7 * 4) << 12) | (7 * 4)]);
+        words.extend([
+            word(SET_TILE, (2 << 19) | (2 << 9)),
+            (3 << 14) | (3 << 4),
+        ]);
+        words.extend(set_tile_size_words(0, 7 * 4, 7 * 4));
+        words.extend(crate::wire_words::set_other_mode_bits(ONE_CYCLE, 0, 0));
+        words.extend(COMBINE_TEXEL0);
+
+        // Full 16x16 non-perspective triangle quad with dsdx = dtdy = 48 S10.5/guest-px
+        // (1.5 texels/guest-px -> 0.75 texels/host-px at 2x -> ramp = sqrt(2)*0.75 = 1.06066).
+        let bot = crate::wire_words::line(h as i16);
+        let upper = crate::wire_words::EdgeWords {
+            lft: true,
+            yl: bot,
+            ym: 0,
+            yh: 0,
+            xh: crate::wire_words::px(0),
+            dxhdy: 0,
+            xm: crate::wire_words::px(w as i32),
+            dxmdy: 0,
+            xl: crate::wire_words::px(w as i32),
+            dxldy: -((w as i32) << 16) / h as i32,
+            ..crate::wire_words::EdgeWords::zeroed()
+        };
+        let lower = crate::wire_words::EdgeWords {
+            lft: false,
+            yl: bot,
+            ym: 0,
+            yh: 0,
+            xh: crate::wire_words::px(w as i32),
+            dxhdy: 0,
+            xm: crate::wire_words::px(0),
+            dxmdy: 0,
+            xl: crate::wire_words::px(0),
+            dxldy: ((w as i32) << 16) / h as i32,
+            ..crate::wire_words::EdgeWords::zeroed()
+        };
+        let step = 48 << 16;
+        for tri in [upper, lower] {
+            let s0 = if tri.lft { 0 } else { (w as i32) * step };
+            words.extend(tri.words(0, 0x0a));
+            words.extend(crate::wire_words::coefficient_halves(
+                [s0, 0, 0, 0],
+                [step, 0, 0, 0],
+                [0, step, 0, 0],
+                [0, step, 0, 0],
+            ));
+        }
+        guest.submit(words);
+        guest.present().1
+    };
+
+    let off = render(crate::PresentationSpriteFilter::Off);
+    let edge = render(crate::PresentationSpriteFilter::EdgeSmooth);
+    assert_eq!((off.width, off.height), (32, 32));
+    assert_eq!((edge.width, edge.height), (32, 32));
+
+    let off_beveled = (0..off.height)
+        .flat_map(|y| (0..off.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let r = off.at(x, y)[0];
+            r > 0 && r < 255
+        })
+        .count();
+    assert_eq!(
+        off_beveled, 0,
+        "point-sampled unfiltered diagonal must contain only 0 or 255 pixels"
+    );
+
+    let edge_beveled = (0..edge.height)
+        .flat_map(|y| (0..edge.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let r = edge.at(x, y)[0];
+            r > 0 && r < 255
+        })
+        .count();
+    assert!(
+        edge_beveled > 0,
+        "EdgeSmooth must bevel magnified diagonal triangle quads even when ramp >= 1.0"
+    );
+}
+
+/// Regression test for `#1450` R1 blocker B3: on a point-sampled two-cycle
+/// draw with `CVG_X_ALPHA`, opaque identical neighbors, cycle 0 `(TEXEL0, PRIM)`
+/// (prim alpha = 0), and cycle 1 `(COMBINED, ONE)`, `sprite_edge` must preserve
+/// center-only `sprite_kept`/`sprite_finish` cutout semantics (black `[0, 0, 0]`)
+/// wherever `geometric_weight > 0.0` while returning raw `e` (red `[255, 0, 0]`)
+/// where `geometric_weight <= 0.0`.
+#[test]
+fn sprite_edge_preserves_two_cycle_cvg_x_alpha_cutout_on_identical_neighbors() {
+    const TEX_ADDR: u32 = 0x2000;
+    const CVG_X_ALPHA: u32 = 0x1000;
+    const RED_5551: u16 = 0xf801;
+    // Cycle 0: RGB = TEXEL0 (1), Alpha = PRIMITIVE (3).
+    // Cycle 1: RGB = COMBINED (0), Alpha = ONE (6).
+    const COMBINE_TWO_CYCLE_CUTOUT: [u32; 2] = [
+        word(0x3c, 0x00ff_ffff),
+        (15 << 28)
+            | (15 << 24)
+            | (7 << 21)
+            | (7 << 18)
+            | (1 << 15)
+            | (7 << 12)
+            | (3 << 9)
+            | (0 << 6)
+            | (7 << 3)
+            | 6,
+    ];
+
+    let (w, h) = (16u32, 16u32);
+    let mut guest = CustomGuest::new(w, h, PresentationGeometryScale::X4);
+    guest
+        .backend
+        .presentation_geometry_control()
+        .set_sprite_filter(crate::PresentationSpriteFilter::EdgeSmooth);
+
+    // 8x8 solid opaque red texture so every neighbor equals the center texel.
+    for texel in 0..(8 * 8usize) {
+        let off = TEX_ADDR as usize + texel * 2;
+        guest.memory[off..off + 2].copy_from_slice(&RED_5551.to_be_bytes());
+    }
+
+    let mut words = Vec::new();
+    words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (w - 1)), guest.fb_addr]);
+    words.extend(fill_cycle_other_mode(0));
+    words.extend(set_fill_color(0x0001_0001));
+    words.extend(fill_rectangle(0, 0, w - 1, h - 1));
+    words.extend(set_texture_image(0, 2, 8, TEX_ADDR));
+    words.extend([word(SET_TILE, (2 << 19) | (2 << 9)), 7 << 24]);
+    words.extend(load_sync());
+    words.extend([word(0x34, 0), (7 << 24) | ((7 * 4) << 12) | (7 * 4)]);
+    words.extend([
+        word(SET_TILE, (2 << 19) | (2 << 9)),
+        (3 << 14) | (3 << 4),
+    ]);
+    words.extend(set_tile_size_words(0, 7 * 4, 7 * 4));
+    words.extend(crate::wire_words::set_other_mode_bits(
+        TWO_CYCLE,
+        0,
+        CVG_X_ALPHA,
+    ));
+    words.extend(set_prim_color(0, 0, 0x0000_0000));
+    words.extend(COMBINE_TWO_CYCLE_CUTOUT);
+
+    // Full 16x16 quad at 1 texel/guest-px (4x4 host pixels per texel at 4x),
+    // so every texel has both center pixels (geometric_weight == 0) and corner
+    // pixels (geometric_weight > 0).
+    let bot = crate::wire_words::line(h as i16);
+    let upper = crate::wire_words::EdgeWords {
+        lft: true,
+        yl: bot,
+        ym: 0,
+        yh: 0,
+        xh: crate::wire_words::px(0),
+        dxhdy: 0,
+        xm: crate::wire_words::px(w as i32),
+        dxmdy: 0,
+        xl: crate::wire_words::px(w as i32),
+        dxldy: -((w as i32) << 16) / h as i32,
+        ..crate::wire_words::EdgeWords::zeroed()
+    };
+    let lower = crate::wire_words::EdgeWords {
+        lft: false,
+        yl: bot,
+        ym: 0,
+        yh: 0,
+        xh: crate::wire_words::px(w as i32),
+        dxhdy: 0,
+        xm: crate::wire_words::px(0),
+        dxmdy: 0,
+        xl: crate::wire_words::px(0),
+        dxldy: ((w as i32) << 16) / h as i32,
+        ..crate::wire_words::EdgeWords::zeroed()
+    };
+    let step = 32 << 16;
+    for tri in [upper, lower] {
+        let s0 = if tri.lft { 0 } else { (w as i32) * step };
+        words.extend(tri.words(0, 0x0a));
+        words.extend(crate::wire_words::coefficient_halves(
+            [s0, 0, 0, 0],
+            [step, 0, 0, 0],
+            [0, step, 0, 0],
+            [0, step, 0, 0],
+        ));
+    }
+    guest.submit(words);
+
+    let (_native, img) = guest.present();
+    assert_eq!((img.width, img.height), (64, 64));
+    let mut black_corners = 0usize;
+    let mut red_centers = 0usize;
+    for y in 4..(img.height - 4) {
+        for x in 4..(img.width - 4) {
+            match img.at(x, y) {
+                [0, 0, 0] => black_corners += 1,
+                [255, 0, 0] => red_centers += 1,
+                other => panic!("unexpected color {other:?} at ({x}, {y})"),
+            }
+        }
+    }
+    assert!(
+        black_corners > 0,
+        "positive-geometric-weight rejected corners must preserve center-only cutout (black)"
+    );
+    assert!(
+        red_centers > 0,
+        "zero-geometric-weight texel centers must still return raw texel e (red)"
+    );
+}
+
 /// Build a Guest with custom framebuffer dimensions and RDRAM layout size for
 /// exact resolution / aspect-ratio seam reproduction (e.g. 320x240 4:3).
 struct CustomGuest {

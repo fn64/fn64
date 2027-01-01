@@ -338,6 +338,22 @@ const HOST_SPRITE_EDGE_FAST_WGSL: &str = r#"fn sprite_tap_cached(
     return sample_committed_rgba16_point_bound(raw.x, raw.y);
 }
 
+// Rejected corner at positive geometric weight (`weight == 0.0`): preserve exact
+// center-only `sprite_add`/`sprite_finish` cutout semantics for `cutout == true`
+// while skipping `sprite_kept` combiner calls when `cutout == false`.
+fn sprite_edge_center_only(
+    e: TmemSampleResult,
+    cutout: bool,
+    shade_color: vec4<f32>,
+) -> TmemSampleResult {
+    if !cutout {
+        return e;
+    }
+    var blend = SpriteBlend(TMEM_SAMPLE_STATUS_OK, 0.0, 0.0, vec4<f32>(0.0), vec4<f32>(0.0));
+    sprite_add(&blend, e, 1.0, true, shade_color);
+    return sprite_finish(blend, true);
+}
+
 fn sprite_edge(p: vec2<f32>, ramp: f32, shade_color: vec4<f32>) -> TmemSampleResult {
     let e_texel = vec2<i32>(floor(p));
     let scale = sprite_scale();
@@ -353,20 +369,14 @@ fn sprite_edge(p: vec2<f32>, ramp: f32, shade_color: vec4<f32>) -> TmemSampleRes
         max_texel = max(lo, hi);
     }
     let e = sprite_tap_cached(e_texel, has_bounds, min_texel, max_texel, scale, centre, origin);
-    // Minified non-rect 3D surfaces (`ramp >= 1.0`) span >= 1 whole texel per
-    // host pixel, so no magnified staircase exists to bevel.
-    if e.status != TMEM_SAMPLE_STATUS_OK
-        || ((fragment_combine_params.sampling_flags & 2u) == 0u && ramp >= 1.0)
-    {
-        return e;
-    }
     let f = p - floor(p);
     let t = vec2<i32>(select(1, -1, f.x < 0.5), select(1, -1, f.y < 0.5));
     let local = select(f, 1.0 - f, t > vec2<i32>(0));
     let geometric_weight = clamp((0.5 - (local.x + local.y)) / ramp + 0.5, 0.0, 1.0);
-    if geometric_weight <= 0.0 {
+    if e.status != TMEM_SAMPLE_STATUS_OK || geometric_weight <= 0.0 {
         return e;
     }
+    let cutout = sprite_cutout();
     let n_h = sprite_tap_cached(
         e_texel + vec2<i32>(t.x, 0),
         has_bounds,
@@ -377,7 +387,7 @@ fn sprite_edge(p: vec2<f32>, ramp: f32, shade_color: vec4<f32>) -> TmemSampleRes
         origin,
     );
     if all(n_h.color == e.color) {
-        return e;
+        return sprite_edge_center_only(e, cutout, shade_color);
     }
     let n_v = sprite_tap_cached(
         e_texel + vec2<i32>(0, t.y),
@@ -389,14 +399,13 @@ fn sprite_edge(p: vec2<f32>, ramp: f32, shade_color: vec4<f32>) -> TmemSampleRes
         origin,
     );
     if all(n_v.color == e.color) {
-        return e;
+        return sprite_edge_center_only(e, cutout, shade_color);
     }
-    let cutout = sprite_cutout();
     let ke = sprite_key(e.color, cutout, shade_color);
     let kh = sprite_key(n_h.color, cutout, shade_color);
     let kv = sprite_key(n_v.color, cutout, shade_color);
     if !sprite_same(kh, kv) || sprite_same(kh, ke) {
-        return e;
+        return sprite_edge_center_only(e, cutout, shade_color);
     }
     let o_h = sprite_tap_cached(
         e_texel - vec2<i32>(t.x, 0),
@@ -408,7 +417,7 @@ fn sprite_edge(p: vec2<f32>, ramp: f32, shade_color: vec4<f32>) -> TmemSampleRes
         origin,
     );
     if sprite_same(kh, sprite_key(o_h.color, cutout, shade_color)) {
-        return e;
+        return sprite_edge_center_only(e, cutout, shade_color);
     }
     let o_v = sprite_tap_cached(
         e_texel - vec2<i32>(0, t.y),
@@ -420,7 +429,7 @@ fn sprite_edge(p: vec2<f32>, ramp: f32, shade_color: vec4<f32>) -> TmemSampleRes
         origin,
     );
     if sprite_same(kv, sprite_key(o_v.color, cutout, shade_color)) {
-        return e;
+        return sprite_edge_center_only(e, cutout, shade_color);
     }
     let d_h = sprite_tap_cached(
         e_texel + vec2<i32>(t.x, -t.y),
@@ -443,7 +452,7 @@ fn sprite_edge(p: vec2<f32>, ramp: f32, shade_color: vec4<f32>) -> TmemSampleRes
     let diagonal_h = sprite_same(sprite_key(d_h.color, cutout, shade_color), ke);
     let diagonal_v = sprite_same(sprite_key(d_v.color, cutout, shade_color), ke);
     if !diagonal_h && !diagonal_v {
-        return e;
+        return sprite_edge_center_only(e, cutout, shade_color);
     }
     var staircase = diagonal_h && diagonal_v;
     if !staircase && diagonal_h {
@@ -471,7 +480,7 @@ fn sprite_edge(p: vec2<f32>, ramp: f32, shade_color: vec4<f32>) -> TmemSampleRes
         staircase = sprite_same(sprite_key(s_v.color, cutout, shade_color), kh);
     }
     if !staircase {
-        return e;
+        return sprite_edge_center_only(e, cutout, shade_color);
     }
     var blend = SpriteBlend(TMEM_SAMPLE_STATUS_OK, 0.0, 0.0, vec4<f32>(0.0), vec4<f32>(0.0));
     sprite_add(&blend, e, 1.0 - geometric_weight, cutout, shade_color);

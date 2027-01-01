@@ -247,14 +247,14 @@ pub(crate) struct HostReplay {
 
 impl HostReplay {
     /// `fs_host` disables TMEM validity and format rejections (except the
-    /// explicit bilinear sampler format guard), and `host_draw` only sets
-    /// `TEXEL0`/`TEXEL1` when those base tiles are bound. Only a draw whose
-    /// reachable `LOD_TILES` mip range contains an unbound tile, or a
-    /// bilinear-filtered draw on an unsupported format, can ever write a
-    /// non-OK status. When every reachable tile is statically verified OK,
-    /// the status attachment is guaranteed all `TMEM_SAMPLE_STATUS_OK`, so we
-    /// skip `StoreOp::Store`, the status-reduce compute pass, and the
-    /// synchronous `SyncDiagnostic` GPU-CPU wait.
+    /// explicit bilinear sampler format guard). Any draw whose reachable
+    /// `LOD_TILES` mip range contains an unbound tile, any non-LOD `TEXEL0` or
+    /// `TEXEL1` draw whose effective tile is unbound, or any bilinear-filtered
+    /// draw on an unsupported format can write a non-OK status. When every
+    /// reachable tile is statically verified OK, the status attachment is
+    /// guaranteed all `TMEM_SAMPLE_STATUS_OK`, so we skip `StoreOp::Store`,
+    /// the status-reduce compute pass, and the synchronous `SyncDiagnostic`
+    /// GPU-CPU wait.
     pub(super) fn needs_status_check(&self) -> bool {
         self.fixtures.iter().zip(&self.states).any(|(fixture, state)| {
             let flags = state.words[0];
@@ -271,24 +271,23 @@ impl HostReplay {
                 }
                 return false;
             }
-            if bilinear {
-                if (flags & HOST_FLAG_TEXEL0) != 0 {
-                    let tile = state.tile_binding_override.unwrap_or(fixture.tile_binding);
-                    if tile.bound == 0
-                        || !host_tile_format_supported_for_bilinear(
+            if (flags & HOST_FLAG_TEXEL0) != 0 {
+                let tile = state.tile_binding_override.unwrap_or(fixture.tile_binding);
+                if tile.bound == 0
+                    || (bilinear
+                        && !host_tile_format_supported_for_bilinear(
                             tile.format,
                             tile.pixel_size,
                             tile.lut_mode,
-                        )
-                    {
-                        return true;
-                    }
-                }
-                if (flags & HOST_FLAG_TEXEL1) != 0
-                    && !host_tile_guaranteed_ok(&state.words, state.words[1].wrapping_add(1), true)
+                        ))
                 {
                     return true;
                 }
+            }
+            if (flags & HOST_FLAG_TEXEL1) != 0
+                && !host_tile_guaranteed_ok(&state.words, state.words[1].wrapping_add(1), bilinear)
+            {
+                return true;
             }
             false
         })
@@ -641,6 +640,62 @@ mod tests {
             states: vec![bilinear_bad],
         };
         assert!(bad_replay.needs_status_check());
+    }
+
+    #[test]
+    fn needs_status_check_catches_unbound_non_lod_texel0_and_texel1_in_mixed_replay() {
+        let bound_fixture = sample_fixture();
+        let mut bound_lod_state = sample_state();
+        bound_lod_state.words[0] = HOST_FLAG_LOD_TILES | HOST_FLAG_TEXEL0;
+        bound_lod_state.words[1] = 0;
+        bound_lod_state.words[2] = 1;
+        set_tile_word(&mut bound_lod_state.words, 0, 1, 0, 2, 0);
+        set_tile_word(&mut bound_lod_state.words, 1, 1, 0, 2, 0);
+
+        // Non-LOD TEXEL0 draw with Authentic/Nearest filter (words[14] = 0/1)
+        // whose effective fixture tile is unbound even when the tile table has
+        // tile 0 populated (e.g. widescreen wing draw with texturing disabled).
+        let mut unbound_fixture = sample_fixture();
+        unbound_fixture.tile_binding = TileBindingParams::unbound();
+        let mut non_lod_tex0 = sample_state();
+        non_lod_tex0.words[0] = HOST_FLAG_TEXEL0;
+        set_tile_word(&mut non_lod_tex0.words, 0, 1, 0, 2, 0);
+
+        for filter_code in [0u32, 1u32] {
+            let mut state = non_lod_tex0;
+            state.words[14] = filter_code;
+            let mixed = HostReplay {
+                fixtures: vec![bound_fixture, unbound_fixture],
+                states: vec![bound_lod_state, state],
+            };
+            assert!(
+                mixed.needs_status_check(),
+                "unbound non-LOD TEXEL0 with filter={filter_code} must trigger sync status check"
+            );
+        }
+
+        // Non-LOD TEXEL1 draw with unbound tile (base + 1) must also trigger sync check.
+        let mut non_lod_tex1 = sample_state();
+        non_lod_tex1.words[0] = HOST_FLAG_TEXEL0 | HOST_FLAG_TEXEL1;
+        non_lod_tex1.words[1] = 2;
+        set_tile_word(&mut non_lod_tex1.words, 2, 1, 0, 2, 0);
+        set_tile_word(&mut non_lod_tex1.words, 3, 0, 0, 2, 0);
+        let mixed_tex1 = HostReplay {
+            fixtures: vec![bound_fixture, bound_fixture],
+            states: vec![bound_lod_state, non_lod_tex1],
+        };
+        assert!(
+            mixed_tex1.needs_status_check(),
+            "unbound non-LOD TEXEL1 must trigger sync status check"
+        );
+
+        // Once both TEXEL0 and TEXEL1 are bound, mixed replay skips sync check.
+        set_tile_word(&mut non_lod_tex1.words, 3, 1, 0, 2, 0);
+        let all_bound = HostReplay {
+            fixtures: vec![bound_fixture, bound_fixture],
+            states: vec![bound_lod_state, non_lod_tex1],
+        };
+        assert!(!all_bound.needs_status_check());
     }
 
     #[test]
