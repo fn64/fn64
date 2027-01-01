@@ -3091,3 +3091,20 @@ fn rt64_rtz_pack_with_rt64_json_and_dds_matches_rt64_v5_and_autopath_rice() {
         other => panic!("expected Ready magenta DDS via autoPath:rice, got {other:?}"),
     }
 }
+
+#[test]
+fn rt64_json_rejects_multibyte_utf8_straddling_unicode_escape_without_panicking() {
+    let dir = TempDir::new("rt64-json-utf8-escape");
+    // UTF-8 bytes for `{"a":"\u123<U+00E9>"}` where the 2-byte char straddles `pos + 4`.
+    let malformed_json: &[u8] = b"{\"a\":\"\\u123\xC3\xA9\"}";
+    let rtz_bytes = zip_pack::build_synthetic_zip_with_methods(&[("rt64.json", malformed_json, 0)]);
+    let rtz_path = dir.path().join("bad_escape.rtz");
+    fs::write(&rtz_path, &rtz_bytes).unwrap();
+
+    let err = stage_pack_path(&rtz_path, None, None, false)
+        .expect_err("malformed \\u escape straddling multi-byte UTF-8 must return Err");
+    assert!(
+        matches!(err, TexturePackError::ZipArchive(ref msg) if msg.contains("invalid \\u escape")),
+        "expected ZipArchive invalid \\u escape error, got {err:?}"
+    );
+}

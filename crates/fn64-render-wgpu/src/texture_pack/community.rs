@@ -1523,7 +1523,11 @@ impl<'a> JsonCursor<'a> {
                                     "truncated \\u escape in rt64.json".into(),
                                 ));
                             }
-                            let hex = &self.text[self.pos..self.pos + 4];
+                            let hex = self.text.get(self.pos..self.pos + 4).ok_or_else(|| {
+                                TexturePackError::ZipArchive(
+                                    "invalid \\u escape in rt64.json".into(),
+                                )
+                            })?;
                             let code = u16::from_str_radix(hex, 16).map_err(|_| {
                                 TexturePackError::ZipArchive(
                                     "invalid \\u hex in rt64.json".into(),
