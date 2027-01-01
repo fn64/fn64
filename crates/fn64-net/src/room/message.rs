@@ -320,7 +320,7 @@ impl MatchPlan {
         u16::from(self.delay) * 2 + 8
     }
 
-    fn is_well_formed(&self) -> bool {
+    pub(super) fn is_well_formed(&self) -> bool {
         let distinct = |mut keys: Vec<u8>| {
             let len = keys.len();
             keys.sort_unstable();

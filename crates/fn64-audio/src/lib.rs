@@ -956,6 +956,7 @@ impl OutputRing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RealtimeOutputSample {
     sequence: u64,
+    generation: u64,
     sample: i16,
     presentation_dma_id: Option<fn64_runtime::AiDmaId>,
     sync_dma_id: Option<fn64_runtime::AiDmaId>,
@@ -965,8 +966,8 @@ struct RealtimeOutputSample {
 struct RealtimeOutputShared {
     samples: ArrayQueue<RealtimeOutputSample>,
     retired_through: AtomicU64,
-    /// Set when the queue was emptied for a new timeline.
-    restarted: AtomicBool,
+    /// Only the producer advances this, between draining and refilling.
+    generation: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -992,6 +993,9 @@ struct RealtimeOutputProducer {
 struct RealtimeOutputConsumer {
     shared: Arc<RealtimeOutputShared>,
     declick: Declick,
+    active_generation: u64,
+    /// First slot of a restart observed mid-pull, including its landmarks.
+    pending: Option<RealtimeOutputSample>,
 }
 
 /// Length of the fade into and out of a dropout.
@@ -1085,7 +1089,7 @@ fn realtime_output_transport(
     let shared = Arc::new(RealtimeOutputShared {
         samples: ArrayQueue::new(sample_cap),
         retired_through: AtomicU64::new(0),
-        restarted: AtomicBool::new(false),
+        generation: AtomicU64::new(0),
     });
     (
         RealtimeOutputProducer {
@@ -1096,6 +1100,8 @@ fn realtime_output_transport(
         RealtimeOutputConsumer {
             shared,
             declick: Declick::new(1, 1, 0),
+            active_generation: 0,
+            pending: None,
         },
     )
 }
@@ -1132,9 +1138,13 @@ impl RealtimeOutputProducer {
             .retired_through
             .fetch_max(self.next_sequence, Ordering::AcqRel);
         self.dmas.clear();
-        // Interleaving closed: the callback may miss the empty ring if the new
-        // timeline refills it first, and would splice the two without a fade.
-        self.shared.restarted.store(true, Ordering::Release);
+        let next = self
+            .shared
+            .generation
+            .load(Ordering::Relaxed)
+            .checked_add(1)
+            .expect("realtime audio timeline generation exhausted");
+        self.shared.generation.store(next, Ordering::Release);
     }
 
     fn current_dma_bytes_remaining(&self) -> GuestDmaByteCount {
@@ -1159,6 +1169,7 @@ impl RealtimeOutputProducer {
         }
         self.prune_retired_spans();
         let start_sequence = self.next_sequence;
+        let generation = self.shared.generation.load(Ordering::Relaxed);
         let end_sequence = start_sequence
             .checked_add(u64::try_from(output.len()).expect("audio DMA sample count exceeds u64"))
             .expect("realtime audio sample sequence overflow");
@@ -1170,6 +1181,7 @@ impl RealtimeOutputProducer {
             };
             let slot = RealtimeOutputSample {
                 sequence: start_sequence + index as u64,
+                generation,
                 sample,
                 presentation_dma_id: landmark_id(landmarks.presentation),
                 sync_dma_id: landmark_id(landmarks.sync),
@@ -1227,14 +1239,32 @@ impl RealtimeOutputConsumer {
 
     /// Current runway in the ring, in sample slots — read by the warmup gate before draining.
     fn ring_sample_slots(&self) -> usize {
-        self.shared.samples.len()
+        self.shared.samples.len() + usize::from(self.pending.is_some())
     }
 
     fn drain_into_f32(&mut self, output: &mut [f32]) -> DrainOutcome {
-        if self.shared.restarted.swap(false, Ordering::AcqRel) {
+        self.drain_with(output, ArrayQueue::pop)
+    }
+
+    fn drain_with(
+        &mut self,
+        output: &mut [f32],
+        mut pop: impl FnMut(&ArrayQueue<RealtimeOutputSample>) -> Option<RealtimeOutputSample>,
+    ) -> DrainOutcome {
+        let generation = self.shared.generation.load(Ordering::Acquire);
+        if generation != self.active_generation {
+            self.active_generation = generation;
+            self.pending = None;
             self.declick.starved = true;
         }
-        let ring_sample_slots_before = self.shared.samples.len();
+        // A producer overflow can retire past our deferred slot during the fade.
+        if self
+            .pending
+            .is_some_and(|slot| slot.sequence < self.shared.retired_through.load(Ordering::Acquire))
+        {
+            self.pending = None;
+        }
+        let ring_sample_slots_before = self.ring_sample_slots();
         let delivery_budget = self.declick.budget(
             ring_sample_slots_before,
             output.len(),
@@ -1243,9 +1273,17 @@ impl RealtimeOutputConsumer {
         let mut delivered = 0;
         let mut landmarks = OutputLandmarks::default();
         while delivered < delivery_budget {
-            let Some(slot) = self.shared.samples.pop() else {
+            let Some(slot) = self.pending.take().or_else(|| pop(&self.shared.samples)) else {
                 break;
             };
+            // The producer can drain and refill after we budget, even between
+            // stereo channels. Fade the old lanes via fill_gap and replay this
+            // first new slot at channel zero only after the runway is ready.
+            if slot.generation != self.active_generation {
+                self.active_generation = slot.generation;
+                self.pending = Some(slot);
+                break;
+            }
             output[delivered] = self
                 .declick
                 .play(delivered, f32::from(slot.sample) / 32768.0);
@@ -5641,6 +5679,73 @@ mod tests {
     fn push_constant(producer: &mut RealtimeOutputProducer, frames: usize) {
         let pcm: Vec<i16> = [16384, -8192].repeat(frames);
         producer.push_dma(&pcm, dma_bytes(4), OutputLandmarks::default());
+    }
+
+    #[test]
+    fn restart_during_drain_fades_before_the_first_new_generation_slot() {
+        for old_slots in [0, 1] {
+            let (mut producer, mut consumer) = declicked_stereo();
+            push_constant(&mut producer, 32);
+            consumer.drain_into_f32(&mut [0.0; 2]);
+            let barrier = std::sync::Barrier::new(2);
+            let first = fn64_runtime::AiDmaId::new(7);
+            let mut output = [0.0; 12];
+            let result = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    producer.restart();
+                    producer.push_dma(
+                        &[-16384, 8192].repeat(50),
+                        dma_bytes(200),
+                        OutputLandmarks {
+                            presentation: Some((first, 0)),
+                            sync: None,
+                        },
+                    );
+                    barrier.wait();
+                });
+                let mut pops = 0;
+                consumer.drain_with(&mut output, |queue| {
+                    // Restart after budgeting, before either the left or right slot.
+                    if pops == old_slots {
+                        barrier.wait();
+                        barrier.wait();
+                    }
+                    pops += 1;
+                    queue.pop()
+                })
+            });
+            assert_eq!(result.delivered_sample_slots, old_slots);
+            assert_eq!(result.landmarks, OutputLandmarks::default());
+            if old_slots == 0 {
+                assert_eq!(&output[..3], &[0.4, -0.2, 0.3]);
+            } else {
+                assert_eq!(&output[..3], &[0.5, -0.2, 0.4]);
+            }
+            assert_eq!(&output[9..], &[0.0; 3]);
+            let resumed = consumer.drain_into_f32(&mut output);
+            assert_eq!(resumed.landmarks.presentation, Some((first, 0)));
+            assert_eq!(&output[..4], &[-0.1, 0.05, -0.2, 0.1]);
+        }
+    }
+
+    #[test]
+    fn restart_while_fading_discards_the_deferred_generation() {
+        let (mut producer, mut consumer) = declicked_stereo();
+        push_constant(&mut producer, 16);
+        let mut output = [0.0; 12];
+        consumer.drain_into_f32(&mut output);
+        consumer.drain_with(&mut output, |queue| {
+            producer.restart();
+            producer.push_dma(&[-16384; 100], dma_bytes(200), OutputLandmarks::default());
+            queue.pop()
+        });
+        assert_eq!(consumer.ring_sample_slots(), 100);
+        producer.restart();
+        push_constant(&mut producer, 50);
+        let resumed = consumer.drain_into_f32(&mut output);
+        assert_eq!(resumed.delivered_sample_slots, output.len());
+        assert_eq!(&output[..4], &[0.1, -0.05, 0.2, -0.1]);
     }
 
     #[test]

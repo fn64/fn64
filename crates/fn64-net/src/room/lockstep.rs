@@ -1,7 +1,9 @@
 //! One member's view of a running match: everyone's pads and state digests by
 //! poll, merged into what its own runner needs next.
 
-use super::message::{HeldInput, Hex, MatchFrame, MatchPlan, MemberId, pad_bytes, pad_from_bytes};
+use super::message::{
+    pad_bytes, pad_from_bytes, HeldInput, Hex, MatchFrame, MatchPlan, MemberId, MessageError,
+};
 use fn64_runtime::{
     ContInput, ControllerPollOrdinal, ControllerPort, ControllerPortSet, InputBundle,
     NetplaySessionId, SimulationStateDigest,
@@ -52,7 +54,8 @@ pub enum StateReport {
 pub struct Lockstep {
     session: NetplaySessionId,
     me: MemberId,
-    players: BTreeMap<MemberId, Player>,
+    local: Player,
+    remotes: BTreeMap<MemberId, Player>,
     remote_ports: ControllerPortSet,
     /// Inputs kept behind the compared poll, for a member that lagged when
     /// their sender was dropped.
@@ -63,8 +66,14 @@ pub struct Lockstep {
 }
 
 impl Lockstep {
-    pub fn new(plan: &MatchPlan, me: MemberId) -> Self {
-        let players = plan
+    /// Admit a well-formed plan for one of its members, including watchers.
+    pub fn new(plan: &MatchPlan, me: MemberId) -> Result<Self, MessageError> {
+        // Local host proposals bypass wire decoding. Check uniqueness before
+        // collecting into a map or port set, both of which collapse duplicates.
+        if !plan.is_well_formed() {
+            return Err(MessageError::Plan);
+        }
+        let mut remotes = plan
             .players
             .iter()
             .map(|player| {
@@ -81,20 +90,19 @@ impl Lockstep {
                 )
             })
             .collect::<BTreeMap<_, _>>();
-        let remote_ports = players
-            .iter()
-            .filter(|(&id, _)| id != me)
-            .flat_map(|(_, player)| player.ports.iter());
-        Self {
+        let local = remotes.remove(&me).ok_or(MessageError::Plan)?;
+        let remote_ports = remotes.values().flat_map(|player| player.ports.iter());
+        Ok(Self {
             session: NetplaySessionId::from_bytes(plan.id.0),
             me,
             remote_ports: ControllerPortSet::from_ports(remote_ports),
-            players,
+            local,
+            remotes,
             history: 2 * u64::from(plan.capacity()),
             next_remote_input: 0,
             next_report: 0,
             outbound: MatchFrame::default(),
-        }
+        })
     }
 
     pub fn remote_ports(&self) -> ControllerPortSet {
@@ -119,17 +127,16 @@ impl Lockstep {
             return Vec::new();
         }
         let poll = self.next_remote_input;
-        let someone_ahead = self.players.values().any(|player| {
+        let someone_ahead = self.remotes.values().chain([&self.local]).any(|player| {
             !player.ports.is_empty() && player.dropped_from.is_none() && player.next_input > poll
         });
         if !someone_ahead {
             return Vec::new();
         }
-        self.players
+        self.remotes
             .iter()
-            .filter(|&(&id, player)| {
-                id != self.me
-                    && !player.ports.is_empty()
+            .filter(|(_, player)| {
+                !player.ports.is_empty()
                     && player.dropped_from.is_none()
                     && player.pads(poll).is_none()
             })
@@ -137,23 +144,25 @@ impl Lockstep {
             .collect()
     }
 
-    fn myself(&mut self) -> &mut Player {
-        self.players
-            .get_mut(&self.me)
-            .expect("the plan includes me")
+    fn player_mut(&mut self, id: MemberId) -> Option<&mut Player> {
+        if id == self.me {
+            Some(&mut self.local)
+        } else {
+            self.remotes.get_mut(&id)
+        }
     }
 
     /// The local runner sampled its own ports.
     pub fn local_input(&mut self, bundle: InputBundle) {
         let poll = bundle.poll_ordinal().get();
         let pads: Vec<_> = bundle.inputs().map(|(_, pad)| pad).collect();
-        self.myself().accept(poll, pads.clone());
+        self.local.accept(poll, pads.clone());
         self.outbound.inputs.push((poll, pads));
     }
 
     /// The local runner committed a poll.
     pub fn local_digest(&mut self, poll: u64, digest: SimulationStateDigest) {
-        self.myself().digests.insert(poll, digest);
+        self.local.digests.insert(poll, digest);
         self.outbound.digests.push((poll, digest));
     }
 
@@ -166,7 +175,8 @@ impl Lockstep {
     /// sends them, and lockstep then waits for it as for a silent one.
     pub fn receive(&mut self, from: MemberId, frame: MatchFrame) {
         let limit = self.next_report + 4 * self.history;
-        let Some(player) = self.players.get_mut(&from).filter(|player| !player.frozen) else {
+        let digest_window = self.next_report..limit;
+        let Some(player) = self.player_mut(from).filter(|player| !player.frozen) else {
             return;
         };
         for (poll, pads) in frame.inputs {
@@ -175,7 +185,7 @@ impl Lockstep {
             }
         }
         for (poll, digest) in frame.digests {
-            if (self.next_report..limit).contains(&poll) {
+            if digest_window.contains(&poll) {
                 player.digests.entry(poll).or_insert(digest);
             }
         }
@@ -189,13 +199,11 @@ impl Lockstep {
         }
         let poll = self.next_remote_input;
         let mut pads: Vec<(ControllerPort, ContInput)> = Vec::new();
-        for (&id, player) in &self.players {
-            if id != self.me {
-                pads.extend(player.ports.iter().zip(player.pads(poll)?));
-            }
+        for player in self.remotes.values() {
+            pads.extend(player.ports.iter().zip(player.pads(poll)?));
         }
         let bundle = InputBundle::try_new(self.session, ControllerPollOrdinal::new(poll), pads);
-        Some(bundle.expect("a plan gives each port to one member"))
+        Some(bundle.expect("admitted remote ports are nonempty and disjoint"))
     }
 
     pub fn remote_input_sent(&mut self) {
@@ -205,10 +213,10 @@ impl Lockstep {
     /// Compare the next poll once everyone still playing has reported it.
     pub fn state_report(&self) -> Option<(u64, StateReport)> {
         let poll = self.next_report;
-        let mine = *self.players[&self.me].digests.get(&poll)?;
+        let mine = *self.local.digests.get(&poll)?;
         let mut reports = vec![(self.me, mine)];
-        for (&id, player) in &self.players {
-            if id != self.me && player.dropped_from.is_none() {
+        for (&id, player) in &self.remotes {
+            if player.dropped_from.is_none() {
                 reports.push((id, *player.digests.get(&poll)?));
             }
         }
@@ -226,7 +234,7 @@ impl Lockstep {
         self.next_report += 1;
         let keep_digests = self.next_report;
         let keep_inputs = self.next_report.saturating_sub(self.history);
-        for player in self.players.values_mut() {
+        for player in self.remotes.values_mut().chain([&mut self.local]) {
             player.digests = player.digests.split_off(&keep_digests);
             player.inputs = player.inputs.split_off(&keep_inputs);
         }
@@ -235,7 +243,7 @@ impl Lockstep {
     /// Stop taking input from `member` and return everything held from it,
     /// with the first poll not held.
     pub fn freeze(&mut self, member: MemberId) -> (Vec<HeldInput>, u64) {
-        let Some(player) = self.players.get_mut(&member) else {
+        let Some(player) = self.player_mut(member) else {
             return (Vec::new(), 0);
         };
         player.frozen = true;
@@ -254,7 +262,7 @@ impl Lockstep {
     /// that. Every member applies the same drop, so all runners see one input
     /// sequence.
     pub fn drop_member(&mut self, member: MemberId, effective: u64, held: Vec<HeldInput>) {
-        let Some(player) = self.players.get_mut(&member) else {
+        let Some(player) = self.player_mut(member) else {
             return;
         };
         for input in held {
@@ -329,8 +337,51 @@ mod tests {
     }
 
     #[test]
+    fn admission_rejects_absent_or_repeated_members() {
+        let mut plan = plan();
+        assert!(matches!(
+            Lockstep::new(&plan, MemberId(4)),
+            Err(MessageError::Plan)
+        ));
+        plan.players[3].id = MemberId(0);
+        assert!(matches!(
+            Lockstep::new(&plan, MemberId(0)),
+            Err(MessageError::Plan)
+        ));
+    }
+
+    #[test]
+    fn admission_rejects_duplicate_local_and_remote_ports() {
+        for seat in [1, 2] {
+            let mut plan = plan();
+            plan.players[2].seat = Seat::from_number(seat);
+            assert!(matches!(
+                Lockstep::new(&plan, MemberId(0)),
+                Err(MessageError::Plan)
+            ));
+        }
+    }
+
+    #[test]
+    fn admission_keeps_a_local_watcher_and_all_remote_seats() {
+        let mut lockstep = Lockstep::new(&plan(), MemberId(3)).unwrap();
+        assert_eq!(lockstep.remote_ports().bits(), 0b0111);
+        let same = SimulationStateDigest::from_bytes([5; 32]);
+        lockstep.local_digest(0, same);
+        for member in 0..3 {
+            lockstep.receive(MemberId(member), input(0, u16::from(member)));
+            lockstep.receive(MemberId(member), digest(0, 5));
+        }
+        assert_eq!(buttons(&lockstep), Some(vec![0, 1, 2]));
+        assert_eq!(
+            lockstep.state_report(),
+            Some((0, StateReport::Agreed(same)))
+        );
+    }
+
+    #[test]
     fn remote_input_waits_for_every_seat_but_not_for_watchers() {
-        let mut lockstep = Lockstep::new(&plan(), MemberId(0));
+        let mut lockstep = Lockstep::new(&plan(), MemberId(0)).unwrap();
         assert_eq!(lockstep.remote_ports().bits(), 0b0110);
         lockstep.receive(MemberId(2), input(0, 30));
         assert_eq!(buttons(&lockstep), None);
@@ -346,7 +397,8 @@ mod tests {
 
     #[test]
     fn a_dropped_seat_replays_the_same_input_on_members_that_lagged() {
-        let [mut ahead, mut behind] = [0, 1].map(|me| Lockstep::new(&plan(), MemberId(me)));
+        let [mut ahead, mut behind] =
+            [0, 1].map(|me| Lockstep::new(&plan(), MemberId(me)).unwrap());
         for poll in 0..3 {
             ahead.receive(MemberId(2), input(poll, 30 + poll as u16));
             ahead.receive(MemberId(1), input(poll, 1));
@@ -378,7 +430,7 @@ mod tests {
 
     #[test]
     fn states_compare_across_everyone_still_playing() {
-        let mut lockstep = Lockstep::new(&plan(), MemberId(0));
+        let mut lockstep = Lockstep::new(&plan(), MemberId(0)).unwrap();
         let same = SimulationStateDigest::from_bytes([5; 32]);
         lockstep.local_digest(0, same);
         for member in [1, 2] {
@@ -416,7 +468,7 @@ mod tests {
 
     #[test]
     fn blocking_peers_attributes_only_stalled_seated_peers() {
-        let mut lockstep = Lockstep::new(&plan(), MemberId(0));
+        let mut lockstep = Lockstep::new(&plan(), MemberId(0)).unwrap();
         // Nobody has produced poll 0 yet: no stall attribution.
         assert_eq!(lockstep.blocking_peers(), Vec::<MemberId>::new());
 

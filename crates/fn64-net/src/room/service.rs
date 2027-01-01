@@ -1249,8 +1249,13 @@ impl RoomService {
                 self.outcome = None;
                 let known = self.roster.game.as_ref().map(|game| game.rom_sha256);
                 let playing = plan.player(self.me).is_some() && known == Some(plan.rom_sha256);
+                let Ok(lockstep) = playing.then(|| Lockstep::new(&plan, self.me)).transpose()
+                else {
+                    self.close("The proposed match plan is invalid.");
+                    return;
+                };
                 self.active = Some(ActiveMatch {
-                    lockstep: playing.then(|| Lockstep::new(&plan, self.me)),
+                    lockstep,
                     saves: Vec::new(),
                     launched: false,
                     started: false,

@@ -127,14 +127,22 @@ pub(super) fn run(shell: &mut Shell, directory: &Path) -> io::Result<()> {
             ));
         }
         let tag = format!("{read}-{swaps}-{pump}");
-        let ram = shell.rdram.bytes();
-        let physical = ram
-            .get(origin as usize..origin as usize + 480 * 237 * 2)
-            .ok_or_else(|| io::Error::other("VI framebuffer outside RDRAM"))?;
-        let matrix: [u32; 16] = core::array::from_fn(|i| {
-            word(ram, 0x5aa40 + i * 4).expect("retail RDRAM holds the projection")
-        });
-        let geometry = [0x38cdb0, 0x38f6e0].map(|address| task_geometry(ram, address));
+        let (physical, matrix, geometry, following) =
+            shell.rdram.with_bytes(|ram| -> io::Result<_> {
+                let physical = ram
+                    .get(origin as usize..origin as usize + 480 * 237 * 2)
+                    .ok_or_else(|| io::Error::other("VI framebuffer outside RDRAM"))?;
+                let matrix: [u32; 16] = core::array::from_fn(|i| {
+                    word(ram, 0x5aa40 + i * 4).expect("retail RDRAM holds the projection")
+                });
+                let geometry = [0x38cdb0, 0x38f6e0].map(|address| task_geometry(ram, address));
+                Ok((
+                    physical.to_vec(),
+                    matrix,
+                    geometry,
+                    digest(&ram[0x5aa80..0x5ab00]),
+                ))
+            })?;
         let rgba = field.rgba8();
         if requested_scale > 1 && !saved_geometry {
             let paired;
@@ -185,7 +193,7 @@ pub(super) fn run(shell: &mut Shell, directory: &Path) -> io::Result<()> {
             }
         }
         File::create_new(directory.join(format!("{tag}.rgba")))?.write_all(rgba)?;
-        File::create_new(directory.join(format!("{tag}.rgba16le")))?.write_all(physical)?;
+        File::create_new(directory.join(format!("{tag}.rgba16le")))?.write_all(&physical)?;
         let aspect = crate::widescreen::field_aspect(Some(origin), retrace_at);
         writeln!(
             log,
@@ -199,8 +207,8 @@ pub(super) fn run(shell: &mut Shell, directory: &Path) -> io::Result<()> {
                     crate::video_config::CameraAspect::Widescreen => "16x9",
                     crate::video_config::CameraAspect::Ultrawide => "21x9",
                 },
-                "matrix":matrix, "following_128_bytes":digest(&ram[0x5aa80..0x5ab00]),
-                "task_geometry":geometry, "rgba_sha256":digest(rgba), "rgba16le_sha256":digest(physical)
+                "matrix":matrix, "following_128_bytes":following,
+                "task_geometry":geometry, "rgba_sha256":digest(rgba), "rgba16le_sha256":digest(&physical)
             })
         )?;
         count += 1;

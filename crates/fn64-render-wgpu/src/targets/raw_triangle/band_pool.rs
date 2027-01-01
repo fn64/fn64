@@ -100,8 +100,7 @@ struct ActiveJob {
     run: *const (dyn Fn() + Sync + 'static),
 }
 
-// SAFETY: `ActiveJob::run` points to a `Sync` closure and is dereferenced only
-// while the owning caller is blocked inside `RetireGuard`.
+// SAFETY: The closure is Sync and every helper pins its lifetime via in_flight.
 #[allow(unsafe_code)]
 unsafe impl Send for ActiveJob {}
 
@@ -117,7 +116,7 @@ struct QueueState {
     active: Option<ActiveJob>,
     in_flight: usize,
     parked_workers: usize,
-    helper_panic: Option<Box<dyn Any + Send + 'static>>,
+    helper_panic: Option<PanicPayload>,
 }
 
 struct BandPool {
@@ -127,6 +126,43 @@ struct BandPool {
     state: Mutex<QueueState>,
     worker_cv: Condvar,
     done_cv: Condvar,
+}
+
+type PanicPayload = Box<dyn Any + Send + 'static>;
+
+fn discard_panic(payload: PanicPayload) {
+    // A payload destructor can panic even during owner unwind. The new panic
+    // payload may itself panic on drop, so never recursively destroy it.
+    if let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+        std::mem::forget(nested);
+    }
+}
+
+struct HelperCompletion<'a> {
+    pool: &'a BandPool,
+    panic: Option<PanicPayload>,
+}
+
+impl Drop for HelperCompletion<'_> {
+    fn drop(&mut self) {
+        // A second helper can panic while the owner waits for in_flight.
+        // Dropping its payload under the lock can re-enter the pool or unwind
+        // before the final decrement and strand the owner on done_cv.
+        let last = {
+            let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.helper_panic.is_none() {
+                state.helper_panic = self.panic.take();
+            }
+            state.in_flight -= 1;
+            state.in_flight == 0
+        };
+        if last {
+            self.pool.done_cv.notify_one();
+        }
+        if let Some(excess) = self.panic.take() {
+            discard_panic(excess);
+        }
+    }
 }
 
 impl BandPool {
@@ -227,30 +263,23 @@ impl BandPool {
                 }
             };
 
-            // SAFETY: `state.in_flight` was incremented while `job` was active,
-            // so `RetireGuard::drop` guarantees the caller's stack frame and
-            // `run` remain live until this helper decrements `in_flight`.
+            let mut completion = HelperCompletion {
+                pool: self,
+                panic: None,
+            };
+            // SAFETY: Claiming the active job incremented in_flight. RetireGuard
+            // keeps the Sync closure live until completion drops after this call.
             #[allow(unsafe_code)]
             let panicked = catch_unwind(AssertUnwindSafe(|| unsafe { (*job.run)() })).err();
-
-            let notify_done = {
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(payload) = panicked {
-                    state.helper_panic.get_or_insert(payload);
-                }
-                state.in_flight -= 1;
-                state.in_flight == 0
-            };
-            if notify_done {
-                self.done_cv.notify_one();
-            }
+            completion.panic = panicked;
         }
     }
 
     fn run_with_helpers(&self, run: &(dyn Fn() + Sync), helpers: usize) {
-        // Erase the lifetime only for the duration of `RetireGuard`.
         #[allow(unsafe_code)]
         let erased: *const (dyn Fn() + Sync + 'static) =
+            // SAFETY: Only claimed helpers dereference this pointer. RetireGuard
+            // unpublishes the job and waits for every claim before run expires.
             unsafe { std::mem::transmute::<*const (dyn Fn() + Sync), _>(run as *const _) };
 
         let (installed, wake_count) = {
@@ -262,7 +291,6 @@ impl BandPool {
             } else {
                 state.owner_busy = true;
                 state.generation = state.generation.wrapping_add(1).max(1);
-                state.helper_panic = None;
                 state.active = Some(ActiveJob {
                     generation: state.generation,
                     remaining_helpers: helpers,
@@ -310,6 +338,7 @@ impl BandPool {
                     if !std::thread::panicking() {
                         resume_unwind(payload);
                     }
+                    discard_panic(payload);
                 }
             }
         }
@@ -419,6 +448,69 @@ mod tests {
         // Now release call A cleanly.
         release.wait();
         handle_a.join().expect("call A must complete cleanly");
+    }
+
+    #[test]
+    fn two_helper_panics_retire_before_payload_drop_during_owner_unwind() {
+        use std::panic::{catch_unwind, panic_any};
+        use std::sync::mpsc::{channel, Sender};
+        use std::time::Duration;
+
+        struct PanicOnDrop(&'static super::BandPool, Sender<usize>);
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                // Re-entering the pool lock must work even for the excess panic.
+                let in_flight = self.0.state.lock().unwrap().in_flight;
+                self.1.send(in_flight).unwrap();
+                panic!("helper payload destructor");
+            }
+        }
+
+        struct ReleaseOnUnwind<'a>(&'a Barrier);
+        impl Drop for ReleaseOnUnwind<'_> {
+            fn drop(&mut self) {
+                self.0.wait();
+            }
+        }
+
+        let pool = super::BandPool::new_leaked();
+        let (dropped, drops) = channel();
+        let (done, completion) = channel();
+        let owner = std::thread::spawn(move || {
+            let owner = std::thread::current().id();
+            let barrier = Barrier::new(3);
+            let result = catch_unwind(|| {
+                pool.run_with_helpers(
+                    &|| {
+                        if std::thread::current().id() == owner {
+                            let _release = ReleaseOnUnwind(&barrier);
+                            panic!("owner");
+                        }
+                        barrier.wait();
+                        panic_any(PanicOnDrop(pool, dropped.clone()));
+                    },
+                    2,
+                );
+            });
+            assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&"owner"));
+            for _ in 0..2 {
+                assert_eq!(drops.recv().unwrap(), 0);
+            }
+            let all = Barrier::new(BAND_THREADS + 1);
+            pool.run_with_helpers(
+                &|| {
+                    all.wait();
+                },
+                BAND_THREADS,
+            );
+            done.send(()).unwrap();
+        });
+        let timeout = Duration::from_secs(5);
+        completion.recv_timeout(timeout).unwrap();
+        owner.join().unwrap();
+        let state = pool.state.lock().unwrap();
+        assert!(!state.owner_busy && state.active.is_none() && state.helper_panic.is_none());
+        assert_eq!(state.in_flight, 0);
     }
 
     #[test]

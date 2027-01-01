@@ -408,7 +408,7 @@ mod tests {
             cold_aot: None,
         };
         let mut port = RunnerPort::bind(&plan).unwrap();
-        let mut lockstep = Lockstep::new(&plan, MemberId(0));
+        let mut lockstep = Lockstep::new(&plan, MemberId(0)).unwrap();
         let config = HandshakeConfig {
             session: NetplaySessionId::from_bytes(plan.id.0),
             protocol_version: NETPLAY_PROTOCOL_VERSION,
