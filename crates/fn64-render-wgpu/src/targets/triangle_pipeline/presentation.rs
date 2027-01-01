@@ -1,4 +1,5 @@
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, OnceLock};
 
 use super::device::{alpha_only_sprite_kept, create_triangle_pipelines, prepare_triangle_fragment_wgsl};
 use super::fixture_upload::FixtureLayout;
@@ -558,16 +559,71 @@ pub(super) struct PresentationPipelines {
     pub(super) hd_textures: HdTextureGpuCache,
     seed: wgpu::RenderPipeline,
     layout: wgpu::PipelineLayout,
-    host_vertex: Option<wgpu::ShaderModule>,
-    host_solid: Option<wgpu::ShaderModule>,
-    host_fast: Option<wgpu::ShaderModule>,
+    host_vertex: OnceLock<wgpu::ShaderModule>,
+    host_solid: OnceLock<wgpu::ShaderModule>,
+    host_fast: OnceLock<wgpu::ShaderModule>,
     /// Per-`PresentationSpriteFilter` specialized full/status fragment modules
     /// (`[Off, Smooth, EdgeSmooth, Smart2d]`) so unused sprite filters are dead-
     /// stripped instead of compiling all three into every pipeline.
-    host_sprite: [Option<wgpu::ShaderModule>; 4],
+    host_sprite: [OnceLock<wgpu::ShaderModule>; 4],
     /// Host-replay pipelines for `(multisampled, with_status)` combinations,
     /// each built at its first use and kept for the renderer's life.
     host: [Option<HostPipelines>; 4],
+}
+
+/// Cap parallel pipeline compilation workers so multi-pipeline cold frames
+/// saturate available CPU cores without spawning unbounded threads.
+const MAX_PARALLEL_PIPELINE_WORKERS: usize = 8;
+
+fn parallel_compile_worker_count(backend: wgpu::Backend, missing_count: usize) -> usize {
+    // Metal shares one compiled MTLLibrary across variants and macOS
+    // `MTLCompilerFSCache` can crash under high compile concurrency, so keep
+    // Metal pipeline compilation serial on the calling thread.
+    if backend == wgpu::Backend::Metal || missing_count <= 1 {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(missing_count)
+        .min(MAX_PARALLEL_PIPELINE_WORKERS)
+}
+
+fn ensure_host_fragment_module<'a>(
+    device: &wgpu::Device,
+    host_solid: &'a OnceLock<wgpu::ShaderModule>,
+    host_fast: &'a OnceLock<wgpu::ShaderModule>,
+    host_sprite: &'a [OnceLock<wgpu::ShaderModule>; 4],
+    module_kind: super::host_replay::HostShaderModule,
+) -> &'a wgpu::ShaderModule {
+    match module_kind {
+        super::host_replay::HostShaderModule::Solid => host_solid.get_or_init(|| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("fn64-host-replay-fragment-solid"),
+                source: wgpu::ShaderSource::Wgsl(PRESENTATION_HOST_SOLID_FRAGMENT_WGSL.into()),
+            })
+        }),
+        super::host_replay::HostShaderModule::Fast => host_fast.get_or_init(|| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("fn64-host-replay-fragment-fast"),
+                source: wgpu::ShaderSource::Wgsl(host_replay_fragment_fast_wgsl().into()),
+            })
+        }),
+        super::host_replay::HostShaderModule::Sprite(filter) => {
+            let idx = super::host_replay::HostShaderModule::sprite_index(filter);
+            host_sprite[idx].get_or_init(|| {
+                let label = match filter {
+                    crate::PresentationSpriteFilter::Off => "fn64-host-replay-fragment-nosprite",
+                    crate::PresentationSpriteFilter::Smooth => "fn64-host-replay-fragment-smooth",
+                    crate::PresentationSpriteFilter::EdgeSmooth => "fn64-host-replay-fragment-edge",
+                    crate::PresentationSpriteFilter::Smart2d => "fn64-host-replay-fragment-smart2d",
+                };
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(compact_host_sprite_wgsl(filter).into()),
+                })
+            })
+        }
+    }
 }
 
 impl PresentationPipelines {
@@ -631,7 +687,7 @@ impl PresentationPipelines {
     }
 
     fn ensure_host(&mut self, device: &wgpu::Device, multisampled: bool, with_status: bool) {
-        let _ = self.host_vertex.get_or_insert_with(|| {
+        let _ = self.host_vertex.get_or_init(|| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("fn64-host-replay-vertex"),
                 source: wgpu::ShaderSource::Wgsl(PRESENTATION_HOST_VERTEX_WGSL.into()),
@@ -650,77 +706,72 @@ impl PresentationPipelines {
         }
     }
 
-    pub(super) fn ensure_host_slot(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ensure_host_slots_for_batches(
         &mut self,
         device: &wgpu::Device,
         backend: wgpu::Backend,
         multisampled: bool,
         with_status: bool,
-        fixture: &TriangleFixture,
-        state: &HostDrawState,
-    ) -> usize {
+        fixtures: &[TriangleFixture],
+        states: &[HostDrawState],
+        batches: &[(usize, u32, u32)],
+    ) -> Vec<usize> {
         self.ensure_host(device, multisampled, with_status);
-        let vertex = self.host_vertex.as_ref().expect("vertex shader ensured");
-        let pipelines = self.host[Self::host_slot(multisampled, with_status)]
-            .as_mut()
+        let host_slot = Self::host_slot(multisampled, with_status);
+        let (batch_pipelines, missing_specs) = {
+            let pipelines = self.host[host_slot]
+                .as_mut()
+                .expect("host pipelines ensured");
+            pipelines.plan_batch_slots(backend, fixtures, states, batches)
+        };
+        if missing_specs.is_empty() {
+            return batch_pipelines;
+        }
+        let vertex = self.host_vertex.get().expect("vertex shader ensured");
+        let layout = &self.layout;
+        let host_solid = &self.host_solid;
+        let host_fast = &self.host_fast;
+        let host_sprite = &self.host_sprite;
+        let pipelines = self.host[host_slot]
+            .as_ref()
             .expect("host pipelines ensured");
-        let module_kind = if with_status {
-            super::host_replay::HostShaderModule::Sprite(
-                super::host_replay::effective_sprite_filter(fixture, state),
-            )
-        } else {
-            super::host_replay::HostColorVariant::classify(fixture, state)
-                .module(fixture, state)
-        };
-        let fragment = match module_kind {
-            super::host_replay::HostShaderModule::Solid => self.host_solid.get_or_insert_with(|| {
-                device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("fn64-host-replay-fragment-solid"),
-                    source: wgpu::ShaderSource::Wgsl(PRESENTATION_HOST_SOLID_FRAGMENT_WGSL.into()),
-                })
-            }),
-            super::host_replay::HostShaderModule::Fast => self.host_fast.get_or_insert_with(|| {
-                device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("fn64-host-replay-fragment-fast"),
-                    source: wgpu::ShaderSource::Wgsl(host_replay_fragment_fast_wgsl().into()),
-                })
-            }),
-            super::host_replay::HostShaderModule::Sprite(filter) => {
-                let idx = super::host_replay::HostShaderModule::sprite_index(filter);
-                self.host_sprite[idx].get_or_insert_with(|| {
-                    let label = match filter {
-                        crate::PresentationSpriteFilter::Off => {
-                            "fn64-host-replay-fragment-nosprite"
-                        }
-                        crate::PresentationSpriteFilter::Smooth => {
-                            "fn64-host-replay-fragment-smooth"
-                        }
-                        crate::PresentationSpriteFilter::EdgeSmooth => {
-                            "fn64-host-replay-fragment-edge"
-                        }
-                        crate::PresentationSpriteFilter::Smart2d => {
-                            "fn64-host-replay-fragment-smart2d"
-                        }
-                    };
-                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some(label),
-                        source: wgpu::ShaderSource::Wgsl(
-                            compact_host_sprite_wgsl(filter).into(),
-                        ),
-                    })
-                })
+        let workers = parallel_compile_worker_count(backend, missing_specs.len());
+        if workers <= 1 {
+            for &spec in &missing_specs {
+                let fragment = ensure_host_fragment_module(
+                    device,
+                    host_solid,
+                    host_fast,
+                    host_sprite,
+                    spec.module_kind,
+                );
+                pipelines.ensure_compiled_slot(device, layout, vertex, fragment, spec);
             }
-        };
-        pipelines.ensure_slot(
-            device,
-            backend,
-            &self.layout,
-            vertex,
-            fragment,
-            module_kind,
-            fixture,
-            state,
-        )
+        } else {
+            let next = AtomicUsize::new(0);
+            let run_worker = || loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&spec) = missing_specs.get(idx) else {
+                    break;
+                };
+                let fragment = ensure_host_fragment_module(
+                    device,
+                    host_solid,
+                    host_fast,
+                    host_sprite,
+                    spec.module_kind,
+                );
+                pipelines.ensure_compiled_slot(device, layout, vertex, fragment, spec);
+            };
+            std::thread::scope(|scope| {
+                for _ in 1..workers {
+                    scope.spawn(run_worker);
+                }
+                run_worker();
+            });
+        }
+        batch_pipelines
     }
 }
 
@@ -2157,10 +2208,10 @@ impl TrianglePipelineRenderer {
             hd_textures,
             seed,
             layout: presentation_pipeline_layout,
-            host_vertex: None,
-            host_solid: None,
-            host_fast: None,
-            host_sprite: [None, None, None, None],
+            host_vertex: OnceLock::new(),
+            host_solid: OnceLock::new(),
+            host_fast: OnceLock::new(),
+            host_sprite: std::array::from_fn(|_| OnceLock::new()),
             host: [None, None, None, None],
         }
     }

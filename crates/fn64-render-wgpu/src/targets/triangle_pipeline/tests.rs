@@ -505,6 +505,10 @@ fn prepared_triangle_and_compact_sprite_wgsl_modules_validate_under_naga() {
             super::presentation::compact_presentation_triangle_wgsl(),
         ),
         (
+            "host_replay_fast",
+            crate::shader_manifest::host_replay_fragment_fast_wgsl(),
+        ),
+        (
             "host_sprite_off",
             super::presentation::compact_host_sprite_wgsl(crate::PresentationSpriteFilter::Off),
         ),
@@ -539,6 +543,32 @@ fn prepared_triangle_and_compact_sprite_wgsl_modules_validate_under_naga() {
             assert!(
                 !source.contains("let combined = run_one_cycle(params, tap_inputs).combiner_color;"),
                 "{name} must evaluate alpha-only combiner in sprite_kept"
+            );
+        }
+        if name == "host_sprite_edge" {
+            let start = source
+                .find("fn sprite_edge(")
+                .expect("host_sprite_edge defines sprite_edge");
+            let end = start
+                + source[start..]
+                    .find("\n\n// Presentation-only")
+                    .or_else(|| source[start..].find("\nfn host_sample("))
+                    .expect("sprite_edge body terminates before next helper");
+            let body = &source[start..end];
+            assert_eq!(
+                body.matches("sample_committed_rgba16_point_bound(").count(),
+                1,
+                "host sprite_edge must keep a single looped TMEM sampler call site"
+            );
+            assert_eq!(
+                body.matches("sprite_key(").count(),
+                1,
+                "host sprite_edge must keep a single looped sprite_key call site"
+            );
+            assert_eq!(
+                body.matches("sprite_add(").count(),
+                1,
+                "host sprite_edge must keep a single looped sprite_add call site"
             );
         }
     }

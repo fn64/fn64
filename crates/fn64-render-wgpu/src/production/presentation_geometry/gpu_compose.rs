@@ -524,11 +524,6 @@ impl GpuComposer {
         })
     }
 
-    /// Encode exact bit-for-bit current-endpoint RGBA8 copy under the
-    /// geometry-resolution current opaque HUD coverage mask (`hud_mask_geom`),
-    /// evaluated at exact output-resolution Direct resampling taps. Runs after
-    /// Direct compose and before shared post-processing.
-    #[allow(clippy::too_many_arguments)]
     fn build_compute_pipeline(
         device: &wgpu::Device,
         label: &'static str,
@@ -582,6 +577,11 @@ impl GpuComposer {
         })
     }
 
+    /// Encode exact bit-for-bit current-endpoint RGBA8 copy under the
+    /// geometry-resolution current opaque HUD coverage mask (`hud_mask_geom`),
+    /// evaluated at exact output-resolution Direct resampling taps. Runs after
+    /// Direct compose and before shared post-processing.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_protected_hud_copy(
         &self,
         encoder: &mut wgpu::CommandEncoder,

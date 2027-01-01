@@ -330,6 +330,37 @@ impl HostShaderModule {
     }
 }
 
+/// Self-contained specification for compiling one missing host-replay pipeline
+/// slot. Collected and deduplicated once per frame so non-Metal backends can
+/// compile a frame's missing pipelines in parallel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HostPipelineBuildSpec {
+    pub(super) slot_index: usize,
+    pub(super) compare: HostDepthCompare,
+    pub(super) depth_write: bool,
+    pub(super) variant: HostColorVariant,
+    pub(super) module_kind: HostShaderModule,
+}
+
+impl HostPipelineBuildSpec {
+    /// Longest-processing-time-first ordering for parallel compilation so
+    /// heavy sprite/discard pipelines start immediately instead of trailing
+    /// at the tail on 4-core CI runners.
+    const fn compile_weight(self) -> u8 {
+        match self.module_kind {
+            HostShaderModule::Sprite(crate::PresentationSpriteFilter::Smart2d) => 6,
+            HostShaderModule::Sprite(crate::PresentationSpriteFilter::EdgeSmooth) => 5,
+            HostShaderModule::Sprite(crate::PresentationSpriteFilter::Smooth) => 4,
+            HostShaderModule::Sprite(crate::PresentationSpriteFilter::Off) => 3,
+            HostShaderModule::Fast => match self.variant {
+                HostColorVariant::DiscardFast => 2,
+                _ => 1,
+            },
+            HostShaderModule::Solid => 0,
+        }
+    }
+}
+
 pub(super) fn effective_sprite_filter(
     fixture: &TriangleFixture,
     state: &HostDrawState,
@@ -542,15 +573,16 @@ fn host_draw_blend_is_opaque(fixture: &TriangleFixture, flags: u32) -> bool {
 pub(super) struct HostPipelines {
     sample_count: u32,
     status_format: Option<wgpu::TextureFormat>,
-    /// Tracks which color-only shader modules have already prewarmed their
-    /// dominant slots on Metal so each title only compiles the shader family
-    /// it uses.
+    /// Tracks which shader modules have already queued their Metal prewarm
+    /// slots so each title only prewarms the shader family it uses.
     prewarmed_solid: bool,
     prewarmed_fast: bool,
     prewarmed_sprite: [bool; 4],
     /// Lazily compiled pipelines indexed by `depth_slot * Self::COLOR_SLOTS_PER_DEPTH + sub_slot`
     /// when `status_format.is_none()`, or `depth_slot * 4 + sprite_idx` when `status_format.is_some()`.
-    slots: Vec<Option<wgpu::RenderPipeline>>,
+    /// Stored in per-slot `OnceLock`s so distinct missing slots can compile in
+    /// parallel without mutexes or lock-order hazards.
+    slots: Vec<std::sync::OnceLock<wgpu::RenderPipeline>>,
 }
 
 impl HostPipelines {
@@ -558,6 +590,7 @@ impl HostPipelines {
     /// × 4 `PresentationSpriteFilter` specializations = 15 slots per depth state.
     const COLOR_SLOTS_PER_DEPTH: usize = 15;
     const STATUS_SLOTS_PER_DEPTH: usize = 4;
+    const MAX_SLOTS: usize = 8 * Self::COLOR_SLOTS_PER_DEPTH;
 
     pub(super) fn new(sample_count: u32, status_format: Option<wgpu::TextureFormat>) -> Self {
         let count = if status_format.is_some() {
@@ -571,7 +604,7 @@ impl HostPipelines {
             prewarmed_solid: false,
             prewarmed_fast: false,
             prewarmed_sprite: [false; 4],
-            slots: vec![None; count],
+            slots: (0..count).map(|_| std::sync::OnceLock::new()).collect(),
         }
     }
 
@@ -615,27 +648,37 @@ impl HostPipelines {
         }
     }
 
-    fn prewarm_module_if_needed(
-        &mut self,
-        device: &wgpu::Device,
-        backend: wgpu::Backend,
-        layout: &wgpu::PipelineLayout,
-        vertex: &wgpu::ShaderModule,
-        fragment: &wgpu::ShaderModule,
-        module_kind: HostShaderModule,
+    fn queue_spec_if_missing(
+        &self,
+        spec: HostPipelineBuildSpec,
+        seen_slot: &mut [bool; Self::MAX_SLOTS],
+        missing_specs: &mut Vec<HostPipelineBuildSpec>,
     ) {
-        // Batch prewarming is fast on Metal (shared compiled MTLLibrary) and
-        // avoids mid-gameplay hitches there. On Vulkan and DX12 each PSO
-        // variant runs a separate backend compile, so synchronously compiling
-        // 4-10 speculative variants stalls frame 0 or runtime toggles and drops
-        // 4x HD frames; compile only the requested slot on demand instead.
-        if self.status_format.is_some() || backend != wgpu::Backend::Metal {
+        if self.slots[spec.slot_index].get().is_none() && !seen_slot[spec.slot_index] {
+            seen_slot[spec.slot_index] = true;
+            missing_specs.push(spec);
+        }
+    }
+
+    fn collect_metal_prewarm_specs(
+        &mut self,
+        module_kind: HostShaderModule,
+        seen_slot: &mut [bool; Self::MAX_SLOTS],
+        missing_specs: &mut Vec<HostPipelineBuildSpec>,
+    ) {
+        if self.status_format.is_some() {
+            // Status-checked `fs_host` is a rare fallback path (only hit when
+            // a reachable tile is unbound or an unsupported bilinear format is
+            // drawn). Prewarming all 8 depth slots per active `Sprite(filter)`
+            // multiplies pipeline creation by 8x even on Metal (measured
+            // 0.27s vs 1.85s on `host_replay_fast_variants`), so compile only
+            // the status slots actually required by the frame.
             return;
         }
         // Prewarm only the shader family this title actually invokes so 3D
         // titles never compile sprite-edge pipelines and 2D sprite titles
         // never compile multi-tile/LOD 3D pipelines, while eliminating
-        // mid-gameplay pipeline compile stalls after warmup.
+        // mid-gameplay pipeline compile stalls after warmup on Metal.
         let (filter, targets): (
             crate::PresentationSpriteFilter,
             &[(HostDepthCompare, bool, HostColorVariant)],
@@ -702,142 +745,158 @@ impl HostPipelines {
                 .expect("every comparison has a slot")
                 * 2
                 + usize::from(depth_write);
-            let index = depth_slot * Self::COLOR_SLOTS_PER_DEPTH
+            let slot_index = depth_slot * Self::COLOR_SLOTS_PER_DEPTH
                 + Self::color_sub_slot(variant, filter);
-            self.compile_slot(
-                device,
-                layout,
-                vertex,
-                fragment,
-                index,
-                compare,
-                depth_write,
-                variant,
+            self.queue_spec_if_missing(
+                HostPipelineBuildSpec {
+                    slot_index,
+                    compare,
+                    depth_write,
+                    variant,
+                    module_kind,
+                },
+                seen_slot,
+                missing_specs,
             );
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn ensure_slot(
+    /// Resolve every batch's pipeline slot and return the deduplicated list of
+    /// missing slots to compile for this frame (ordered heaviest-first for
+    /// parallel work-stealing on non-Metal backends).
+    pub(super) fn plan_batch_slots(
         &mut self,
-        device: &wgpu::Device,
         backend: wgpu::Backend,
-        layout: &wgpu::PipelineLayout,
-        vertex: &wgpu::ShaderModule,
-        fragment: &wgpu::ShaderModule,
-        module_kind: HostShaderModule,
-        fixture: &TriangleFixture,
-        state: &HostDrawState,
-    ) -> usize {
-        self.prewarm_module_if_needed(device, backend, layout, vertex, fragment, module_kind);
-        let (index, variant) = self.slot_index(fixture, state);
-        if self.slots[index].is_some() {
-            return index;
+        fixtures: &[TriangleFixture],
+        states: &[HostDrawState],
+        batches: &[(usize, u32, u32)],
+    ) -> (Vec<usize>, Vec<HostPipelineBuildSpec>) {
+        let mut batch_pipelines = Vec::with_capacity(batches.len());
+        let mut seen_slot = [false; Self::MAX_SLOTS];
+        let mut missing_specs = Vec::new();
+        let with_status = self.status_format.is_some();
+        for &(rep_idx, _, _) in batches {
+            let fixture = &fixtures[rep_idx];
+            let state = &states[rep_idx];
+            let (slot_index, variant) = self.slot_index(fixture, state);
+            batch_pipelines.push(slot_index);
+            let module_kind = if with_status {
+                HostShaderModule::Sprite(effective_sprite_filter(fixture, state))
+            } else {
+                variant.module(fixture, state)
+            };
+            // Batch prewarming is fast on Metal (shared compiled MTLLibrary)
+            // and avoids mid-gameplay hitches there. On Vulkan, DX12, and
+            // llvmpipe each PSO compiles independently, so build only the
+            // exact slots used by this frame (in parallel).
+            if backend == wgpu::Backend::Metal {
+                self.collect_metal_prewarm_specs(module_kind, &mut seen_slot, &mut missing_specs);
+            }
+            if self.slots[slot_index].get().is_none() && !seen_slot[slot_index] {
+                let depth_slot = if with_status {
+                    slot_index / Self::STATUS_SLOTS_PER_DEPTH
+                } else {
+                    slot_index / Self::COLOR_SLOTS_PER_DEPTH
+                };
+                let compare = HostDepthCompare::ALL[depth_slot / 2];
+                let depth_write = depth_slot % 2 == 1;
+                self.queue_spec_if_missing(
+                    HostPipelineBuildSpec {
+                        slot_index,
+                        compare,
+                        depth_write,
+                        variant,
+                        module_kind,
+                    },
+                    &mut seen_slot,
+                    &mut missing_specs,
+                );
+            }
         }
-        let depth_slot = if self.status_format.is_some() {
-            index / Self::STATUS_SLOTS_PER_DEPTH
-        } else {
-            index / Self::COLOR_SLOTS_PER_DEPTH
-        };
-        let compare = HostDepthCompare::ALL[depth_slot / 2];
-        let depth_write = depth_slot % 2 == 1;
-        self.compile_slot(
-            device,
-            layout,
-            vertex,
-            fragment,
-            index,
-            compare,
-            depth_write,
-            variant,
-        );
-        index
+        if missing_specs.len() > 1 {
+            missing_specs.sort_by_key(|spec| std::cmp::Reverse(spec.compile_weight()));
+        }
+        (batch_pipelines, missing_specs)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn compile_slot(
-        &mut self,
+    pub(super) fn ensure_compiled_slot(
+        &self,
         device: &wgpu::Device,
         layout: &wgpu::PipelineLayout,
         vertex: &wgpu::ShaderModule,
         fragment: &wgpu::ShaderModule,
-        index: usize,
-        compare: HostDepthCompare,
-        depth_write: bool,
-        variant: HostColorVariant,
+        spec: HostPipelineBuildSpec,
     ) {
-        if self.slots[index].is_some() {
-            return;
-        }
-        let (entry_point, label, targets_with, targets_only) = match self.status_format {
-            Some(format) => {
-                let color_target = HostColorVariant::Full.color_target();
-                let status_target = Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Max,
-                        },
-                        alpha: wgpu::BlendComponent::REPLACE,
-                    }),
-                    write_mask: wgpu::ColorWrites::RED,
-                });
-                (
-                    "fs_host",
-                    "fn64-host-replay",
-                    [color_target, status_target],
-                    None,
-                )
-            }
-            None => (
-                variant.entry_point(),
-                variant.label(),
-                [None, None],
-                Some([variant.color_target()]),
-            ),
-        };
-        let targets: &[Option<wgpu::ColorTargetState>] = match &targets_only {
-            Some(only) => only.as_slice(),
-            None => targets_with.as_slice(),
-        };
-        let pipeline = device.recorded_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(layout),
-            vertex: wgpu::VertexState {
-                module: vertex,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(RasterVertex::layout())],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(depth_write),
-                depth_compare: Some(compare.function()),
-                stencil: wgpu::StencilState::default(),
-                bias: compare.bias(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: self.sample_count,
-                ..wgpu::MultisampleState::default()
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: fragment,
-                entry_point: Some(entry_point),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets,
-            }),
-            multiview_mask: None,
-            cache: None,
+        let _ = self.slots[spec.slot_index].get_or_init(|| {
+            let (entry_point, label, targets_with, targets_only) = match self.status_format {
+                Some(format) => {
+                    let color_target = HostColorVariant::Full.color_target();
+                    let status_target = Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Max,
+                            },
+                            alpha: wgpu::BlendComponent::REPLACE,
+                        }),
+                        write_mask: wgpu::ColorWrites::RED,
+                    });
+                    (
+                        "fs_host",
+                        "fn64-host-replay",
+                        [color_target, status_target],
+                        None,
+                    )
+                }
+                None => (
+                    spec.variant.entry_point(),
+                    spec.variant.label(),
+                    [None, None],
+                    Some([spec.variant.color_target()]),
+                ),
+            };
+            let targets: &[Option<wgpu::ColorTargetState>] = match &targets_only {
+                Some(only) => only.as_slice(),
+                None => targets_with.as_slice(),
+            };
+            device.recorded_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: vertex,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[Some(RasterVertex::layout())],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(spec.depth_write),
+                    depth_compare: Some(spec.compare.function()),
+                    stencil: wgpu::StencilState::default(),
+                    bias: spec.compare.bias(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: self.sample_count,
+                    ..wgpu::MultisampleState::default()
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: fragment,
+                    entry_point: Some(entry_point),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets,
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
         });
-        self.slots[index] = Some(pipeline);
     }
 
     fn get(&self, index: usize) -> &wgpu::RenderPipeline {
         self.slots[index]
-            .as_ref()
+            .get()
             .expect("host replay pipeline slot ensured before render pass")
     }
 }
@@ -876,37 +935,35 @@ impl TrianglePipelineRenderer {
         let multisampled = targets.resolve_view.is_some();
         let batch_pipelines: Vec<usize> = {
             #[cfg(all(test, feature = "host-gpu-tests"))]
-            let recorded_addr = self
-                .geometry_span_key()
-                .map_or(0, |key| key.address().get());
+            if !store_status {
+                let recorded_addr = self
+                    .geometry_span_key()
+                    .map_or(0, |key| key.address().get());
+                let mut mask = 0u32;
+                for &(rep_idx, _, _) in self.fixture_upload.host_batches() {
+                    let v = HostColorVariant::classify(&fixtures[rep_idx], &states[rep_idx]);
+                    mask |= 1u32 << (v as u32);
+                }
+                *LAST_HOST_COLOR_VARIANTS_BY_ADDR
+                    .get_or_init(Default::default)
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry(recorded_addr)
+                    .or_insert(0) |= mask;
+            }
             let presentation_pipelines = self
                 .presentation_pipelines
                 .as_mut()
                 .expect("presentation resources build their pipelines");
-            self.fixture_upload
-                .host_batches()
-                .iter()
-                .map(|&(rep_idx, _, _)| {
-                    #[cfg(all(test, feature = "host-gpu-tests"))]
-                    if !store_status {
-                        let v = HostColorVariant::classify(&fixtures[rep_idx], &states[rep_idx]);
-                        *LAST_HOST_COLOR_VARIANTS_BY_ADDR
-                            .get_or_init(Default::default)
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .entry(recorded_addr)
-                            .or_insert(0) |= 1u32 << (v as u32);
-                    }
-                    presentation_pipelines.ensure_host_slot(
-                        &self.gpu.device,
-                        self.gpu.backend,
-                        multisampled,
-                        store_status,
-                        &fixtures[rep_idx],
-                        &states[rep_idx],
-                    )
-                })
-                .collect()
+            presentation_pipelines.ensure_host_slots_for_batches(
+                &self.gpu.device,
+                self.gpu.backend,
+                multisampled,
+                store_status,
+                fixtures,
+                states,
+                self.fixture_upload.host_batches(),
+            )
         };
         let pipelines = self
             .presentation_pipelines
@@ -1318,5 +1375,74 @@ mod tests {
         assert_eq!(HostColorVariant::classify(&f, &s), HostColorVariant::OpaqueSprite);
         s.words[0] |= HOST_FLAG_ALPHA_COMPARE;
         assert_eq!(HostColorVariant::classify(&f, &s), HostColorVariant::Full);
+    }
+
+    #[test]
+    fn plan_batch_slots_deduplicates_orders_heaviest_first_and_gates_metal_prewarm() {
+        let f_solid = sample_fixture();
+        let mut s_solid = sample_state();
+        s_solid.words[0] = HOST_FLAG_SOLID;
+
+        let f_fast = sample_fixture();
+        let mut s_discard = sample_state();
+        s_discard.words[0] = HOST_FLAG_TEXEL0 | HOST_FLAG_COVERAGE_TIMES_ALPHA;
+
+        let mut f_edge = sample_fixture();
+        f_edge.point_sampling = true;
+        f_edge.is_rect = true;
+        f_edge.sprite_filter = crate::PresentationSpriteFilter::EdgeSmooth;
+        let mut s_edge = sample_state();
+        s_edge.words[0] = HOST_FLAG_TEXEL0 | HOST_FLAG_COPY;
+
+        // Repeat solid and edge batches to prove deduplication preserves batch order.
+        let fixtures = [f_solid, f_fast, f_edge, f_solid, f_edge];
+        let states = [s_solid, s_discard, s_edge, s_solid, s_edge];
+        let batches = [(0, 0, 3), (1, 3, 3), (2, 6, 3), (3, 9, 3), (4, 12, 3)];
+
+        let mut vk_pipelines = HostPipelines::new(1, None);
+        let (slot_ids, missing) =
+            vk_pipelines.plan_batch_slots(wgpu::Backend::Vulkan, &fixtures, &states, &batches);
+        assert_eq!(slot_ids.len(), 5);
+        assert_eq!(slot_ids[0], slot_ids[3]);
+        assert_eq!(slot_ids[2], slot_ids[4]);
+        // Only the 3 unique slots used by this frame are queued on Vulkan,
+        // ordered heaviest-first (EdgeSmooth -> DiscardFast -> SolidOpaque).
+        assert_eq!(missing.len(), 3);
+        assert_eq!(missing[0].variant, HostColorVariant::OpaqueSprite);
+        assert_eq!(missing[1].variant, HostColorVariant::DiscardFast);
+        assert_eq!(missing[2].variant, HostColorVariant::SolidOpaque);
+
+        // Metal queues prewarm families without duplicating batch slots.
+        let mut mtl_pipelines = HostPipelines::new(1, None);
+        let (mtl_ids, mtl_missing) =
+            mtl_pipelines.plan_batch_slots(wgpu::Backend::Metal, &fixtures, &states, &batches);
+        assert_eq!(mtl_ids, slot_ids);
+        let unique: std::collections::HashSet<usize> =
+            mtl_missing.iter().map(|spec| spec.slot_index).collect();
+        assert_eq!(unique.len(), mtl_missing.len(), "Metal prewarm slots must be unique");
+        assert!(
+            mtl_missing.len() > missing.len(),
+            "Metal must retain per-module prewarming"
+        );
+
+        // Status-checked fallback compiles only the exact depth/sprite slots
+        // used by the frame on both Vulkan and Metal (never speculative 8x).
+        let mut vk_status = HostPipelines::new(1, Some(wgpu::TextureFormat::R8Unorm));
+        let (_, vk_status_missing) = vk_status.plan_batch_slots(
+            wgpu::Backend::Vulkan,
+            &fixtures[2..3],
+            &states[2..3],
+            &[(0, 0, 3)],
+        );
+        assert_eq!(vk_status_missing.len(), 1);
+
+        let mut mtl_status = HostPipelines::new(1, Some(wgpu::TextureFormat::R8Unorm));
+        let (_, mtl_status_missing) = mtl_status.plan_batch_slots(
+            wgpu::Backend::Metal,
+            &fixtures[2..3],
+            &states[2..3],
+            &[(0, 0, 3)],
+        );
+        assert_eq!(mtl_status_missing.len(), 1);
     }
 }

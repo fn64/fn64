@@ -10,12 +10,16 @@ Host-GPU tests run under `--features host-gpu-tests` (for example via
 where `NoAdapter` is unsupported-host evidence rather than a skipped or passing
 GPU claim.
 
-Device creation prewarms `compute_triangle_hot_color` even when task compute
-is off. Its event loop visits triangles and checkpoints in order for both
-pixels of a packed word. Each triangle calls the pixel helper once per valid
-halfword. Vector operations keep dynamic channel writes out of this loop
-(#285). The Naga test checks the generated HLSL for shader models 5.0 and
-5.1. Only a Windows run with FXC can qualify that compiler.
+`compute_triangle_hot_color` (along with the compute probe, presentation
+triangle, and `GpuComposer` pipelines) compiles lazily on first use via
+`OnceLock` rather than at device creation, and host-replay batches compile
+their deduplicated missing pipelines in parallel on non-Metal backends (while
+Metal retains per-module batch prewarming on the calling thread). Its event
+loop visits triangles and checkpoints in order for both pixels of a packed
+word. Each triangle calls the pixel helper once per valid halfword. Vector
+operations keep dynamic channel writes out of this loop (#285). The Naga test
+checks the generated HLSL for shader models 5.0 and 5.1. Only a Windows run
+with FXC can qualify that compiler.
 
 ## Crate interface
 

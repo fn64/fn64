@@ -320,41 +320,7 @@ pub const PRESENTATION_HOST_VERTEX_WGSL: &str =
 const PRESENTATION_HOST_FRAGMENT_WGSL: &str =
     include_str!("shaders/presentation_host_fragment.wgsl");
 
-const HOST_SPRITE_EDGE_FAST_WGSL: &str = r#"fn sprite_tap_cached(
-    texel_in: vec2<i32>,
-    has_bounds: bool,
-    min_texel: vec2<i32>,
-    max_texel: vec2<i32>,
-    scale: vec2<f32>,
-    centre: vec2<f32>,
-    origin: vec2<f32>,
-) -> TmemSampleResult {
-    var texel = texel_in;
-    if has_bounds {
-        texel = clamp(texel, min_texel, max_texel);
-    }
-    let shifted = (vec2<f32>(texel) + centre) * f32(TEXEL_FRACTION_SCALE) + origin;
-    let raw = vec2<i32>(ceil(shifted / scale));
-    return sample_committed_rgba16_point_bound(raw.x, raw.y);
-}
-
-// Rejected corner at positive geometric weight (`weight == 0.0`): preserve exact
-// center-only `sprite_add`/`sprite_finish` cutout semantics for `cutout == true`
-// while skipping `sprite_kept` combiner calls when `cutout == false`.
-fn sprite_edge_center_only(
-    e: TmemSampleResult,
-    cutout: bool,
-    shade_color: vec4<f32>,
-) -> TmemSampleResult {
-    if !cutout {
-        return e;
-    }
-    var blend = SpriteBlend(TMEM_SAMPLE_STATUS_OK, 0.0, 0.0, vec4<f32>(0.0), vec4<f32>(0.0));
-    sprite_add(&blend, e, 1.0, true, shade_color);
-    return sprite_finish(blend, true);
-}
-
-fn sprite_edge(p: vec2<f32>, ramp: f32, shade_color: vec4<f32>) -> TmemSampleResult {
+const HOST_SPRITE_EDGE_FAST_WGSL: &str = r#"fn sprite_edge(p: vec2<f32>, ramp: f32, shade_color: vec4<f32>) -> TmemSampleResult {
     let e_texel = vec2<i32>(floor(p));
     let scale = sprite_scale();
     let centre = select(vec2<f32>(0.0), vec2<f32>(0.5), scale <= vec2<f32>(1.0));
@@ -368,124 +334,119 @@ fn sprite_edge(p: vec2<f32>, ramp: f32, shade_color: vec4<f32>) -> TmemSampleRes
         min_texel = min(lo, hi);
         max_texel = max(lo, hi);
     }
-    let e = sprite_tap_cached(e_texel, has_bounds, min_texel, max_texel, scale, centre, origin);
     let f = p - floor(p);
     let t = vec2<i32>(select(1, -1, f.x < 0.5), select(1, -1, f.y < 0.5));
     let local = select(f, 1.0 - f, t > vec2<i32>(0));
     let geometric_weight = clamp((0.5 - (local.x + local.y)) / ramp + 0.5, 0.0, 1.0);
-    if e.status != TMEM_SAMPLE_STATUS_OK || geometric_weight <= 0.0 {
+    let cutout = sprite_cutout();
+
+    var offsets = array<vec2<i32>, 9>(
+        vec2<i32>(0, 0),
+        vec2<i32>(t.x, 0),
+        vec2<i32>(0, t.y),
+        vec2<i32>(-t.x, 0),
+        vec2<i32>(0, -t.y),
+        vec2<i32>(t.x, -t.y),
+        vec2<i32>(-t.x, t.y),
+        vec2<i32>(2 * t.x, -t.y),
+        vec2<i32>(-t.x, 2 * t.y),
+    );
+    var e = TmemSampleResult(TMEM_SAMPLE_STATUS_OK, vec4<f32>(0.0));
+    var n_h = e;
+    var n_v = e;
+    var ke = vec4<f32>(0.0);
+    var kh = vec4<f32>(0.0);
+    var kv = vec4<f32>(0.0);
+    var diagonal_h = false;
+    var diagonal_v = false;
+    var bevel = false;
+
+    // Uniform-guarded bound (always 9u since `sampling_flags` only uses bits
+    // 0..5) keeps SPIR-V/HLSL/LLVM backends from unrolling 9 full TMEM
+    // decoders + `sprite_key` evaluators while preserving early exits on
+    // non-edge pixels.
+    let tap_count = select(9u, 0u, fragment_combine_params.sampling_flags == 0xffffffffu);
+    for (var step = 0u; step < tap_count; step = step + 1u) {
+        if step == 7u && !diagonal_h {
+            continue;
+        }
+        if step == 8u && !diagonal_v {
+            break;
+        }
+        var texel = e_texel + offsets[step];
+        if has_bounds {
+            texel = clamp(texel, min_texel, max_texel);
+        }
+        let shifted = (vec2<f32>(texel) + centre) * f32(TEXEL_FRACTION_SCALE) + origin;
+        let raw = vec2<i32>(ceil(shifted / scale));
+        let tap = sample_committed_rgba16_point_bound(raw.x, raw.y);
+        if step == 0u {
+            e = tap;
+            if e.status != TMEM_SAMPLE_STATUS_OK || geometric_weight <= 0.0 {
+                return e;
+            }
+        } else if step == 1u {
+            n_h = tap;
+            if all(n_h.color == e.color) {
+                break;
+            }
+        } else if step == 2u {
+            n_v = tap;
+            if all(n_v.color == e.color) {
+                break;
+            }
+        }
+        let k = sprite_key(tap.color, cutout, shade_color);
+        if step == 0u {
+            ke = k;
+        } else if step == 1u {
+            kh = k;
+            if sprite_same(kh, ke) {
+                break;
+            }
+        } else if step == 2u {
+            kv = k;
+            if !sprite_same(kh, kv) {
+                break;
+            }
+        } else if step == 3u {
+            if sprite_same(kh, k) {
+                break;
+            }
+        } else if step == 4u {
+            if sprite_same(kv, k) {
+                break;
+            }
+        } else if step == 5u {
+            diagonal_h = sprite_same(k, ke);
+        } else if step == 6u {
+            diagonal_v = sprite_same(k, ke);
+            if !diagonal_h && !diagonal_v {
+                break;
+            }
+            if diagonal_h && diagonal_v {
+                bevel = true;
+                break;
+            }
+        } else if sprite_same(k, kh) {
+            bevel = true;
+            break;
+        }
+    }
+    // Rejected corner at positive geometric weight (`weight == 0.0`): preserve
+    // exact center-only `sprite_add`/`sprite_finish` cutout semantics for
+    // `cutout == true` while skipping combiner calls when `cutout == false`.
+    if !bevel && !cutout {
         return e;
     }
-    let cutout = sprite_cutout();
-    let n_h = sprite_tap_cached(
-        e_texel + vec2<i32>(t.x, 0),
-        has_bounds,
-        min_texel,
-        max_texel,
-        scale,
-        centre,
-        origin,
-    );
-    if all(n_h.color == e.color) {
-        return sprite_edge_center_only(e, cutout, shade_color);
-    }
-    let n_v = sprite_tap_cached(
-        e_texel + vec2<i32>(0, t.y),
-        has_bounds,
-        min_texel,
-        max_texel,
-        scale,
-        centre,
-        origin,
-    );
-    if all(n_v.color == e.color) {
-        return sprite_edge_center_only(e, cutout, shade_color);
-    }
-    let ke = sprite_key(e.color, cutout, shade_color);
-    let kh = sprite_key(n_h.color, cutout, shade_color);
-    let kv = sprite_key(n_v.color, cutout, shade_color);
-    if !sprite_same(kh, kv) || sprite_same(kh, ke) {
-        return sprite_edge_center_only(e, cutout, shade_color);
-    }
-    let o_h = sprite_tap_cached(
-        e_texel - vec2<i32>(t.x, 0),
-        has_bounds,
-        min_texel,
-        max_texel,
-        scale,
-        centre,
-        origin,
-    );
-    if sprite_same(kh, sprite_key(o_h.color, cutout, shade_color)) {
-        return sprite_edge_center_only(e, cutout, shade_color);
-    }
-    let o_v = sprite_tap_cached(
-        e_texel - vec2<i32>(0, t.y),
-        has_bounds,
-        min_texel,
-        max_texel,
-        scale,
-        centre,
-        origin,
-    );
-    if sprite_same(kv, sprite_key(o_v.color, cutout, shade_color)) {
-        return sprite_edge_center_only(e, cutout, shade_color);
-    }
-    let d_h = sprite_tap_cached(
-        e_texel + vec2<i32>(t.x, -t.y),
-        has_bounds,
-        min_texel,
-        max_texel,
-        scale,
-        centre,
-        origin,
-    );
-    let d_v = sprite_tap_cached(
-        e_texel + vec2<i32>(-t.x, t.y),
-        has_bounds,
-        min_texel,
-        max_texel,
-        scale,
-        centre,
-        origin,
-    );
-    let diagonal_h = sprite_same(sprite_key(d_h.color, cutout, shade_color), ke);
-    let diagonal_v = sprite_same(sprite_key(d_v.color, cutout, shade_color), ke);
-    if !diagonal_h && !diagonal_v {
-        return sprite_edge_center_only(e, cutout, shade_color);
-    }
-    var staircase = diagonal_h && diagonal_v;
-    if !staircase && diagonal_h {
-        let s_h = sprite_tap_cached(
-            e_texel + vec2<i32>(2 * t.x, -t.y),
-            has_bounds,
-            min_texel,
-            max_texel,
-            scale,
-            centre,
-            origin,
-        );
-        staircase = sprite_same(sprite_key(s_h.color, cutout, shade_color), kh);
-    }
-    if !staircase && diagonal_v {
-        let s_v = sprite_tap_cached(
-            e_texel + vec2<i32>(-t.x, 2 * t.y),
-            has_bounds,
-            min_texel,
-            max_texel,
-            scale,
-            centre,
-            origin,
-        );
-        staircase = sprite_same(sprite_key(s_v.color, cutout, shade_color), kh);
-    }
-    if !staircase {
-        return sprite_edge_center_only(e, cutout, shade_color);
-    }
+    let w = select(0.0, geometric_weight, bevel);
     var blend = SpriteBlend(TMEM_SAMPLE_STATUS_OK, 0.0, 0.0, vec4<f32>(0.0), vec4<f32>(0.0));
-    sprite_add(&blend, e, 1.0 - geometric_weight, cutout, shade_color);
-    sprite_add(&blend, n_h, 0.5 * geometric_weight, cutout, shade_color);
-    sprite_add(&blend, n_v, 0.5 * geometric_weight, cutout, shade_color);
+    var taps = array<TmemSampleResult, 3>(e, n_h, n_v);
+    var weights = array<f32, 3>(1.0 - w, 0.5 * w, 0.5 * w);
+    let blend_count = select(1u, 3u, bevel);
+    for (var i = 0u; i < blend_count; i = i + 1u) {
+        sprite_add(&blend, taps[i], weights[i], cutout, shade_color);
+    }
     return sprite_finish(blend, cutout);
 }"#;
 
@@ -536,6 +497,213 @@ const HOST_FILTER_THREE_NEAREST_SIMD_WGSL: &str = r#"    let a = vec4<i32>(base 
     );
     return vec4<f32>(rounded) / 255.0;"#;
 
+const HOST_THREE_NEAREST_ORIG_WGSL: &str = r#"    var ok_base = false;
+    var ok_ur = false;
+    var ok_ll = false;
+    let base = tmem_sample_texel(tile, select(cell.s1, cell.s0, lower), select(cell.t1, cell.t0, lower), &ok_base);
+    let upper_right = tmem_sample_texel(tile, cell.s1, cell.t0, &ok_ur);
+    let lower_left = tmem_sample_texel(tile, cell.s0, cell.t1, &ok_ll);"#;
+
+const HOST_THREE_NEAREST_LOOP_WGSL: &str = r#"    var ok_base = true;
+    var ok_ur = true;
+    var ok_ll = true;
+    var tri_cols = array<u32, 3>(select(cell.s1, cell.s0, lower), cell.s1, cell.s0);
+    var tri_rows = array<u32, 3>(select(cell.t1, cell.t0, lower), cell.t0, cell.t1);
+    var tri_tex = array<vec4<f32>, 3>();
+    let tri_taps = select(3u, 0u, fragment_combine_params.sampling_flags == 0xffffffffu);
+    for (var ti = 0u; ti < tri_taps; ti = ti + 1u) {
+        var tri_ok = false;
+        tri_tex[ti] = tmem_sample_texel(tile, tri_cols[ti], tri_rows[ti], &tri_ok);
+    }
+    let base = tri_tex[0];
+    let upper_right = tri_tex[1];
+    let lower_left = tri_tex[2];"#;
+
+const HOST_BILINEAR_ORIG_WGSL: &str = r#"    var ok00 = false;
+    var ok10 = false;
+    var ok01 = false;
+    var ok11 = false;
+    let c00 = tmem_sample_texel(tmem_tile_binding, cell.s0, cell.t0, &ok00);
+    let c10 = tmem_sample_texel(tmem_tile_binding, cell.s1, cell.t0, &ok10);
+    let c01 = tmem_sample_texel(tmem_tile_binding, cell.s0, cell.t1, &ok01);
+    let c11 = tmem_sample_texel(tmem_tile_binding, cell.s1, cell.t1, &ok11);
+    let sf = i32(cell.sf);
+    let tf = i32(cell.tf);
+    let w00 = (TEXEL_FRACTION_SCALE - sf) * (TEXEL_FRACTION_SCALE - tf);
+    let w10 = sf * (TEXEL_FRACTION_SCALE - tf);
+    let w01 = (TEXEL_FRACTION_SCALE - sf) * tf;
+    let w11 = sf * tf;
+    if (!ok00 && w00 != 0)
+        || (!ok10 && w10 != 0)
+        || (!ok01 && w01 != 0)
+        || (!ok11 && w11 != 0)
+    {
+        result.status = TMEM_SAMPLE_STATUS_INVALID_BYTE;
+        return result;
+    }"#;
+
+const HOST_BILINEAR_LOOP_WGSL: &str = r#"    var bi_cols = array<u32, 4>(cell.s0, cell.s1, cell.s0, cell.s1);
+    var bi_rows = array<u32, 4>(cell.t0, cell.t0, cell.t1, cell.t1);
+    var bi_tex = array<vec4<f32>, 4>();
+    let bi_taps = select(4u, 0u, fragment_combine_params.sampling_flags == 0xffffffffu);
+    for (var bi = 0u; bi < bi_taps; bi = bi + 1u) {
+        var bi_ok = false;
+        bi_tex[bi] = tmem_sample_texel(tmem_tile_binding, bi_cols[bi], bi_rows[bi], &bi_ok);
+    }
+    let c00 = bi_tex[0];
+    let c10 = bi_tex[1];
+    let c01 = bi_tex[2];
+    let c11 = bi_tex[3];"#;
+
+const HOST_FIDELITY_ORIG_WGSL: &str = r#"fn host_sample_tmem_single(coord: vec2<f32>, is_point: bool, filter_mode: u32) -> TmemSampleResult {
+    let raw = vec2<i32>(floor(coord + vec2<f32>(HOST_S10_5_SNAP_EPS)));
+    if filter_mode == HOST_TEX_FILTER_NEAREST {
+        return sample_committed_rgba16_point_bound(raw.x, raw.y);
+    }
+    if filter_mode == HOST_TEX_FILTER_BILINEAR {
+        return host_sample_tmem_bilinear(raw.x, raw.y);
+    }
+    if is_point {
+        return sample_committed_rgba16_point_bound(raw.x, raw.y);
+    }
+    return sample_committed_rgba16_three_nearest_bound(raw.x, raw.y);
+}"#;
+
+const HOST_FIDELITY_COMPACT_WGSL: &str = r#"fn host_sample_tmem_single(coord: vec2<f32>, is_point: bool, filter_mode: u32) -> TmemSampleResult {
+    let raw = vec2<i32>(floor(coord + vec2<f32>(HOST_S10_5_SNAP_EPS)));
+    if filter_mode == HOST_TEX_FILTER_NEAREST || (filter_mode != HOST_TEX_FILTER_BILINEAR && is_point) {
+        return sample_committed_rgba16_point_bound(raw.x, raw.y);
+    }
+    if filter_mode == HOST_TEX_FILTER_BILINEAR {
+        return host_sample_tmem_bilinear(raw.x, raw.y);
+    }
+    return sample_committed_rgba16_three_nearest_bound(raw.x, raw.y);
+}"#;
+
+const HOST_ANISO_TEXEL1_ORIG_WGSL: &str = r#"fn host_sample_tmem_fidelity(
+    uv: vec2<f32>,
+    duv_dx: vec2<f32>,
+    duv_dy: vec2<f32>,
+    filter_mode: u32,
+    max_aniso: u32,
+) -> TmemSampleResult {
+    let is_point = (fragment_combine_params.sampling_flags & 1u) != 0u;
+    let is_rect = (fragment_combine_params.sampling_flags & 2u) != 0u;
+    let coord = host_rect_adjusted_coord(uv, duv_dx, duv_dy);
+    if !is_rect && max_aniso > 1u {
+        let texel_scale = sprite_scale() / f32(TEXEL_FRACTION_SCALE);
+        let jx = duv_dx * texel_scale;
+        let jy = duv_dy * texel_scale;
+        let len_x = length(jx);
+        let len_y = length(jy);
+        let major_len = max(len_x, len_y);
+        let minor_len = min(len_x, len_y);
+        if major_len > 1.0 && major_len > minor_len * 1.25 {
+            let major_duv = select(duv_dy, duv_dx, len_x >= len_y);
+            let ratio = clamp(major_len / max(minor_len, 1.0e-4), 1.0, f32(max_aniso));
+            let taps = clamp(u32(ceil(ratio)), 2u, max_aniso);
+            var sum = vec4<f32>(0.0);
+            var status = TMEM_SAMPLE_STATUS_OK;
+            for (var k = 0u; k < taps; k = k + 1u) {
+                let offset = (f32(k) + 0.5) / f32(taps) - 0.5;
+                let tap = host_sample_tmem_single(coord + major_duv * offset, is_point, filter_mode);
+                sum += tap.color;
+                status = sprite_status(status, tap.status);
+            }
+            return TmemSampleResult(status, sum / f32(taps));
+        }
+    }
+    return host_sample_tmem_single(coord, is_point, filter_mode);
+}
+
+fn host_texel1(
+    uv: vec2<f32>,
+    duv_dx: vec2<f32>,
+    duv_dy: vec2<f32>,
+    filter_mode: u32,
+    max_aniso: u32,
+) -> TmemSampleResult {
+    if filter_mode != HOST_TEX_FILTER_AUTHENTIC || max_aniso > 1u {
+        return host_sample_tmem_fidelity(uv, duv_dx, duv_dy, filter_mode, max_aniso);
+    }
+    let is_point = (fragment_combine_params.sampling_flags & 1u) != 0u;
+    let coord = host_rect_adjusted_coord(uv, duv_dx, duv_dy);
+    let raw = vec2<i32>(floor(coord + vec2<f32>(HOST_S10_5_SNAP_EPS)));
+    if is_point {
+        return sample_committed_rgba16_point_bound(raw.x, raw.y);
+    }
+    return sample_committed_rgba16_three_nearest_bound(raw.x, raw.y);
+}"#;
+
+const HOST_ANISO_TEXEL1_COMPACT_WGSL: &str = r#"fn host_sample_tmem_fidelity(
+    uv: vec2<f32>,
+    duv_dx: vec2<f32>,
+    duv_dy: vec2<f32>,
+    filter_mode: u32,
+    max_aniso: u32,
+) -> TmemSampleResult {
+    let is_point = (fragment_combine_params.sampling_flags & 1u) != 0u;
+    let is_rect = (fragment_combine_params.sampling_flags & 2u) != 0u;
+    let coord = host_rect_adjusted_coord(uv, duv_dx, duv_dy);
+    var taps = 1u;
+    var major_duv = vec2<f32>(0.0);
+    if !is_rect && max_aniso > 1u {
+        let texel_scale = sprite_scale() / f32(TEXEL_FRACTION_SCALE);
+        let jx = duv_dx * texel_scale;
+        let jy = duv_dy * texel_scale;
+        let len_x = length(jx);
+        let len_y = length(jy);
+        let major_len = max(len_x, len_y);
+        let minor_len = min(len_x, len_y);
+        if major_len > 1.0 && major_len > minor_len * 1.25 {
+            major_duv = select(duv_dy, duv_dx, len_x >= len_y);
+            let ratio = clamp(major_len / max(minor_len, 1.0e-4), 1.0, f32(max_aniso));
+            taps = clamp(u32(ceil(ratio)), 2u, max_aniso);
+        }
+    }
+    var sum = vec4<f32>(0.0);
+    var status = TMEM_SAMPLE_STATUS_OK;
+    for (var k = 0u; k < taps; k = k + 1u) {
+        let offset = (f32(k) + 0.5) / f32(taps) - 0.5;
+        let tap = host_sample_tmem_single(coord + major_duv * offset, is_point, filter_mode);
+        sum += tap.color;
+        status = sprite_status(status, tap.status);
+    }
+    return TmemSampleResult(status, sum / f32(taps));
+}
+
+fn host_texel1(
+    uv: vec2<f32>,
+    duv_dx: vec2<f32>,
+    duv_dy: vec2<f32>,
+    filter_mode: u32,
+    max_aniso: u32,
+) -> TmemSampleResult {
+    return host_sample_tmem_fidelity(uv, duv_dx, duv_dy, filter_mode, max_aniso);
+}"#;
+
+fn compact_host_fragment_tail(tail: &str) -> String {
+    let replace_once = |source: String, from: &str, to: &str| {
+        assert_eq!(
+            source.matches(from).count(),
+            1,
+            "host replay tail seam {from:?} must occur exactly once"
+        );
+        source.replacen(from, to, 1)
+    };
+    let tail = replace_once(
+        tail.to_owned(),
+        HOST_BILINEAR_ORIG_WGSL,
+        HOST_BILINEAR_LOOP_WGSL,
+    );
+    let tail = replace_once(tail, HOST_FIDELITY_ORIG_WGSL, HOST_FIDELITY_COMPACT_WGSL);
+    replace_once(
+        tail,
+        HOST_ANISO_TEXEL1_ORIG_WGSL,
+        HOST_ANISO_TEXEL1_COMPACT_WGSL,
+    )
+}
+
 fn apply_host_tmem_transforms(source: String) -> String {
     let replace_once = |source: String, from: &str, to: &str| {
         assert_eq!(
@@ -545,6 +713,11 @@ fn apply_host_tmem_transforms(source: String) -> String {
         );
         source.replacen(from, to, 1)
     };
+    let source = replace_once(
+        source,
+        HOST_THREE_NEAREST_ORIG_WGSL,
+        HOST_THREE_NEAREST_LOOP_WGSL,
+    );
     let source = replace_once(
         source,
         HOST_FILTER_THREE_NEAREST_ORIG_WGSL,
@@ -634,6 +807,7 @@ pub fn host_replay_fragment_fast_wgsl() -> String {
         .split("// --- HOST_SPRITE_ENTRY_POINTS ---")
         .next()
         .expect("HOST_SPRITE_ENTRY_POINTS marker must exist");
+    let fast_tail = compact_host_fragment_tail(fast_tail);
     format!("{prefix}\n{fast_tail}")
 }
 
@@ -701,7 +875,8 @@ pub fn host_replay_fragment_wgsl() -> String {
         "        let raw = vec2<i32>(floor(coord));",
         "        let raw = vec2<i32>(floor(coord + vec2<f32>(HOST_S10_5_SNAP_EPS)));",
     );
-    format!("{sampling}    return sample;\n}}\n\n{PRESENTATION_HOST_FRAGMENT_WGSL}")
+    let full_tail = compact_host_fragment_tail(PRESENTATION_HOST_FRAGMENT_WGSL);
+    format!("{sampling}    return sample;\n}}\n\n{full_tail}")
 }
 
 #[cfg(test)]
