@@ -2457,6 +2457,13 @@ struct State {
     /// Monotonic counter incremented on every `cancel_all()` so in-flight shelf
     /// and pre-warm scans detect cancellation that arrived while hashing off-lock.
     cancel_all_epoch: u64,
+    /// Per-target `cancel_all_epoch` recorded on explicit reimport (`prewarm`)
+    /// or user build request (`request`/`resume`/`launch`). A late stale shelf
+    /// or pre-warm scan whose captured epoch is strictly older than this target's
+    /// fresh intent at the current `cancel_all_epoch` never reinserts
+    /// `auto_suppressed`, even if the fresh build already finished to `Ready`.
+    /// Pruned whenever targets leave the shelf or a newer `cancel_all()` runs.
+    fresh_intent_epoch: HashMap<EffectiveRomSource, u64>,
     /// Bounded FIFO of unknown ROM targets awaiting a background pre-warm scan.
     prewarm_scan_queue: VecDeque<EffectiveRomSource>,
     /// O(1) deduplication set mirroring `prewarm_scan_queue`.
@@ -2616,7 +2623,56 @@ impl State {
     fn stop(&mut self, target: &EffectiveRomSource) {
         self.cancel(target);
         self.standings.remove(target);
+        self.fresh_intent_epoch.remove(target);
         self.auto_suppressed.insert(target.clone());
+    }
+
+    /// Whether a stale scan captured at `scan_epoch` has been superseded by an
+    /// explicit reimport or user build request recorded at the current
+    /// `cancel_all_epoch`, so the stale scan must not reinsert `auto_suppressed`.
+    fn has_fresh_intent_after_scan(&self, target: &EffectiveRomSource, scan_epoch: u64) -> bool {
+        self.fresh_intent_epoch
+            .get(target)
+            .copied()
+            .is_some_and(|fresh_epoch| {
+                fresh_epoch == self.cancel_all_epoch && scan_epoch != fresh_epoch
+            })
+    }
+
+    /// Bound `fresh_intent_epoch` by retaining only entries from the current
+    /// `cancel_all_epoch` whose target is still on the shelf, active, queued,
+    /// running, or in pre-warm scanning.
+    fn prune_fresh_intent_epochs(&mut self) {
+        if self.fresh_intent_epoch.is_empty() {
+            return;
+        }
+        let current_epoch = self.cancel_all_epoch;
+        let shelf_paths: HashSet<&Path> = self
+            .shelf
+            .iter()
+            .map(|game| game.path.as_path())
+            .collect();
+        let active_target = &self.active_target;
+        let running = &self.running;
+        let waiting = &self.waiting;
+        let prewarm_queued = &self.prewarm_scan_queued;
+        let prewarm_in_flight = &self.prewarm_scan_in_flight;
+        self.fresh_intent_epoch.retain(|target, epoch| {
+            if *epoch != current_epoch {
+                return false;
+            }
+            if active_target.as_ref() == Some(target)
+                || prewarm_queued.contains(target)
+                || prewarm_in_flight.contains_key(target)
+                || running
+                    .iter()
+                    .any(|run| !run.cancelled && &run.build.job.key == target)
+                || waiting.iter().any(|job| &job.key == target)
+            {
+                return true;
+            }
+            matches!(target, EffectiveRomSource::BaseRom(rom) if shelf_paths.contains(rom.as_path()))
+        });
     }
 
     fn idle(&self) -> bool {
@@ -3308,7 +3364,10 @@ impl Shared {
                 .any(|run| !run.cancelled && run.build.job.key == target)
                 || state.waiting.iter().any(|job| job.key == target);
             if cancelled {
-                if !in_flight {
+                // Interleaving closed: a stale pre-warm scan from an older
+                // epoch finishing after an explicit user request already
+                // completed to Ready must not reinsert `auto_suppressed`.
+                if !in_flight && !state.has_fresh_intent_after_scan(&target, effective_epoch) {
                     state.auto_suppressed.insert(target.clone());
                 }
             } else {
@@ -4631,6 +4690,24 @@ impl AotManager {
         let mut cancelled = 0usize;
         self.update(|state| {
             state.cancel_all_epoch = state.cancel_all_epoch.wrapping_add(1);
+            let current_epoch = state.cancel_all_epoch;
+            let launch_targets: HashSet<EffectiveRomSource> = state
+                .running
+                .iter()
+                .filter(|r| !r.cancelled && matches!(r.build.job.reason, Reason::Launch { .. }))
+                .map(|r| r.build.job.key.clone())
+                .chain(
+                    state
+                        .waiting
+                        .iter()
+                        .filter(|j| matches!(j.reason, Reason::Launch { .. }))
+                        .map(|j| j.key.clone()),
+                )
+                .collect();
+            state.fresh_intent_epoch.clear();
+            for target in launch_targets {
+                state.fresh_intent_epoch.insert(target, current_epoch);
+            }
             let queued_scans: Vec<EffectiveRomSource> =
                 state.prewarm_scan_queue.drain(..).collect();
             state.prewarm_scan_queued.clear();
@@ -5088,6 +5165,7 @@ impl AotManager {
             if compiles {
                 state.active_target = active_target;
                 state.shelf = shelf;
+                state.prune_fresh_intent_epochs();
                 sweep = !playing && !std::mem::replace(&mut state.swept, true);
             }
             state.scans += 1;
@@ -5161,11 +5239,18 @@ impl AotManager {
                     .iter()
                     .any(|run| !run.cancelled && run.build.job.key == target)
                     || state.waiting.iter().any(|job| job.key == target);
+                // Interleaving closed: a stale epoch-E shelf scan completing
+                // AFTER `cancel_all()` (epoch E+1) and a fresh explicit
+                // reimport/request that already finished to `Phase::Ready`
+                // (leaving no in-flight prewarm or running/waiting job) must
+                // not reinsert `auto_suppressed` and block later `replan()`
+                // automatic refreshes.
                 if state.cancel_all_epoch != scan_epoch
                     && !in_flight
                     && !state.prewarm_scan_queued.contains(&target)
                     && state.prewarm_scan_in_flight.get(&target).copied()
                         != Some(state.cancel_all_epoch)
+                    && !state.has_fresh_intent_after_scan(&target, scan_epoch)
                 {
                     state.auto_suppressed.insert(target.clone());
                 }
@@ -5262,12 +5347,14 @@ impl AotManager {
                 return;
             }
             let mut seen_in_call = HashSet::new();
+            let current_epoch = state.cancel_all_epoch;
             for target in targets {
                 if !seen_in_call.insert(target.clone()) {
                     continue;
                 }
                 state.cancelled_prewarms.remove(&target);
                 state.auto_suppressed.remove(&target);
+                state.fresh_intent_epoch.insert(target.clone(), current_epoch);
                 let in_flight = state
                     .running
                     .iter()
@@ -5294,7 +5381,6 @@ impl AotManager {
                     }
                     continue;
                 }
-                let current_epoch = state.cancel_all_epoch;
                 if let Some(in_flight_epoch) = state.prewarm_scan_in_flight.get_mut(&target) {
                     // Refresh the in-flight scan's intent epoch so an explicit
                     // reimport after `cancel_all()` is admitted rather than
@@ -5368,6 +5454,7 @@ impl AotManager {
                     state.cancel(&target);
                 }
             }
+            state.prune_fresh_intent_epochs();
         });
         // Scan any still-unknown entries on the remaining shelf.
         self.shelve(shelf);
@@ -5401,6 +5488,7 @@ impl AotManager {
             if automatic_running || automatic_waiting {
                 state.cancel(target);
             }
+            state.prune_fresh_intent_epochs();
         });
     }
 
@@ -5409,9 +5497,11 @@ impl AotManager {
             return;
         }
         self.update(|state| {
+            let current_epoch = state.cancel_all_epoch;
             for target in targets {
                 state.auto_suppressed.remove(&target);
                 state.cancelled_prewarms.remove(&target);
+                state.fresh_intent_epoch.insert(target.clone(), current_epoch);
                 if state.phases.get(&target).is_some_and(Phase::is_ready) {
                     continue;
                 }
@@ -10353,6 +10443,173 @@ target_sha256 = "{derived_sha}"
                 .state()
                 .auto_suppressed
                 .contains(&EffectiveRomSource::BaseRom(rom))
+        );
+    }
+
+    /// FN64-564 regression: a stale epoch-E shelf scan completing AFTER
+    /// `cancel_all()` (epoch E+1) and a fresh explicit reimport that already
+    /// finished prewarm + compile + trial to `Phase::Ready` (leaving no
+    /// in-flight prewarm or running/waiting job) must NOT reinsert
+    /// `auto_suppressed`, so a subsequent automatic refresh (`replan()`) IS
+    /// scheduled. A later `cancel_all()` (epoch E+2) still legitimately
+    /// suppresses automatic refreshes, and removing the target from the shelf
+    /// prunes `fresh_intent_epoch`.
+    #[test]
+    fn late_stale_shelf_scan_preserves_fresh_intent_and_allows_subsequent_refresh() {
+        use std::sync::Barrier;
+
+        let bench = Bench::new(
+            r#"OBS_FIELD=""
+if [ -n "$AS_OBSERVED_STORE" ]; then
+  DIGEST=$(sed -n 's/.*"plan_sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p' "$AS_OBSERVED_STORE/plan.json" | head -n 1)
+  OBS_FIELD=",\"observed_plan_digest\":\"$DIGEST\""
+fi
+game native
+echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\":\"$SHA\",\"timing_revision\":\"$AS_CLOCK\",\"fn64_sha\":\"0123abcd\",\"dirty\":\"false\",\"profile\":\"$AS_PROFILE\",\"overlay_policy\":\"$AS_OVERLAYS\",\"build_secs\":1.0${OBS_FIELD}}"
+"#,
+        );
+        let rom = bench.rom("fresh_intent_late_shelf_scan.z64", 145);
+        let target = EffectiveRomSource::BaseRom(rom.clone());
+        let sha = rom_sha256(&rom).unwrap();
+        let cache = bench.cache(REVISION);
+        bench.profile().set_automatic(true).unwrap();
+        let manager = bench.automatic(REVISION);
+
+        let shelf_entered = Arc::new(Barrier::new(2));
+        let shelf_release = Arc::new(Barrier::new(2));
+        let sh_in = Arc::clone(&shelf_entered);
+        let sh_out = Arc::clone(&shelf_release);
+        let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *manager.shared.shelf_scan_hook.lock().unwrap() = Some(Arc::new(move |_| {
+            if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                sh_in.wait();
+                sh_out.wait();
+            }
+        }));
+
+        let initial_epoch = manager.shared.state().cancel_all_epoch;
+
+        // 1. Shelf scan starts at epoch E and blocks off-lock before completing.
+        manager.shelve(shelf(&[(&rom, Source::Added)]));
+        shelf_entered.wait();
+
+        // 2. CancelAllNativeBuilds bumps epoch to E+1 and suppresses the target.
+        let _ = manager.cancel_all();
+        {
+            let state = manager.shared.state();
+            assert_eq!(state.cancel_all_epoch, initial_epoch + 1);
+            assert!(state.auto_suppressed.contains(&target));
+        }
+
+        // 3. Fresh explicit reimport completes all the way to Phase::Ready with
+        //    no in-flight prewarm and no running/waiting build remaining.
+        manager.prewarm(rom.clone());
+        until(
+            "fresh reimport completed to Ready with no in-flight prewarm or build",
+            || {
+                let state = manager.shared.state();
+                state.phases.get(&target) == Some(&Phase::Ready)
+                    && state.running.is_empty()
+                    && state.waiting.is_empty()
+                    && state.prewarm_scan_queued.is_empty()
+                    && state.prewarm_scan_in_flight.is_empty()
+                    && state.prewarm_scan_workers == 0
+                    && cache.standing(&sha) == Standing::Current
+            },
+        );
+        {
+            let state = manager.shared.state();
+            assert_eq!(state.scans, 1, "only the blocked epoch-E shelf scan should remain");
+            assert_eq!(
+                state.fresh_intent_epoch.get(&target).copied(),
+                Some(initial_epoch + 1)
+            );
+        }
+
+        // 4. Release the stale epoch-E shelf scan to finish last.
+        shelf_release.wait();
+        until("stale shelf scan finished", || {
+            manager.shared.state().scans == 0
+        });
+
+        // 5. Assert target is NOT in auto_suppressed after the stale scan ends.
+        assert!(
+            !manager.shared.state().auto_suppressed.contains(&target),
+            "stale epoch-E shelf scan must not reinsert auto_suppressed after fresh reimport"
+        );
+
+        // 6. Trigger an automatic observed-plan refresh via recheck() -> replan()
+        //    and assert it IS scheduled and promoted cleanly.
+        let plan1 = write_test_observed_plan(
+            &cache.observed_dir(&sha),
+            &sha,
+            0x8000_5000,
+            &"d".repeat(64),
+        );
+        assert_eq!(cache.standing(&sha), Standing::RefreshObserved);
+        manager.recheck(&rom).unwrap();
+        until("subsequent automatic refresh scheduled and promoted via replan()", || {
+            let state = manager.shared.state();
+            cache.standing(&sha) == Standing::Current
+                && state.running.is_empty()
+                && state.waiting.is_empty()
+                && cache.read_receipt(&sha).is_some_and(|r| {
+                    r.identity.observed_plan_digest == ObservedPlanDigest(Some(plan1.clone()))
+                })
+        });
+
+        // 7. A later CancelAllNativeBuilds (epoch E+2) still legitimately
+        //    suppresses subsequent automatic refreshes.
+        let _ = manager.cancel_all();
+        {
+            let state = manager.shared.state();
+            assert_eq!(state.cancel_all_epoch, initial_epoch + 2);
+            assert!(state.auto_suppressed.contains(&target));
+            assert!(!state.fresh_intent_epoch.contains_key(&target));
+        }
+        let _plan2 = write_test_observed_plan(
+            &cache.observed_dir(&sha),
+            &sha,
+            0x8000_6000,
+            &"e".repeat(64),
+        );
+        assert_eq!(cache.standing(&sha), Standing::RefreshObserved);
+        manager.recheck(&rom).unwrap();
+        std::thread::sleep(2 * PLAY_POLL);
+        assert_eq!(
+            cache.standing(&sha),
+            Standing::RefreshObserved,
+            "newer Cancel All must suppress automatic refresh"
+        );
+        let snap = manager.build_queue_snapshot();
+        assert!(snap.active.is_empty() && snap.waiting.is_empty());
+
+        // 8. Fresh intent recorded again clears suppression, finishes the
+        //    refresh build, and is pruned cleanly when the target leaves the
+        //    shelf, keeping `fresh_intent_epoch` bounded.
+        manager.request([rom.clone()]);
+        assert_eq!(
+            manager
+                .shared
+                .state()
+                .fresh_intent_epoch
+                .get(&target)
+                .copied(),
+            Some(initial_epoch + 2)
+        );
+        until("explicit request refresh settled", || {
+            let state = manager.shared.state();
+            cache.standing(&sha) == Standing::Current
+                && state.running.is_empty()
+                && state.waiting.is_empty()
+        });
+        manager.shelve(Vec::new());
+        until("shelf prune completed", || {
+            manager.shared.state().scans == 0
+        });
+        assert!(
+            manager.shared.state().fresh_intent_epoch.is_empty(),
+            "fresh_intent_epoch must prune entries once targets leave the shelf"
         );
     }
 

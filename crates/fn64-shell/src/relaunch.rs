@@ -295,6 +295,8 @@ pub fn build_return_to_home_argv(
 static HOME_SHELL_BINARY_MARKER: [u8; 32] = *b"fn64.shell.home-exe.trust.v1\0\0\0\0";
 
 const HOME_SHELL_RECORD_FILE: &str = "home-shell.json";
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+const HOME_SHELL_LOCK_FILE: &str = "home-shell.lock";
 const MAX_HOME_SHELL_RECORD_BYTES: u64 = 64 * 1024;
 const MAX_RECORDED_HOME_SHELLS: usize = 16;
 const MAX_PE_HEADER_OFFSET: u64 = 64 * 1024;
@@ -487,6 +489,53 @@ fn read_recorded_home_shells(data_dir: &Path) -> Vec<RecordedHomeShell> {
     shells
 }
 
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+fn lock_home_shell_store(data_dir: &Path) -> io::Result<std::fs::File> {
+    std::fs::create_dir_all(data_dir)?;
+    let lock_path = data_dir.join(HOME_SHELL_LOCK_FILE);
+    if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "home-shell lock path must not be a reparse point: {}",
+                        lock_path.display()
+                    ),
+                ));
+            }
+        }
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "home-shell lock path must be a regular file: {}",
+                    lock_path.display()
+                ),
+            ));
+        }
+    }
+    let mut options = std::fs::File::options();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    let lock_file = options.open(&lock_path)?;
+    if !lock_file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "home-shell lock target is not a regular file: {}",
+                lock_path.display()
+            ),
+        ));
+    }
+    lock_file.lock()?;
+    Ok(lock_file)
+}
+
 /// Record the installed `fn64` shell binary in `<household_data_dir>/home-shell.json`
 /// before handing off execution to a per-game native AOT child so Return to
 /// Library can verify the parent shell against a profile-owned trust record.
@@ -509,7 +558,13 @@ pub fn record_home_shell(
             "cannot resolve household data directory for home-shell record",
         )
     })?;
-    std::fs::create_dir_all(data_dir)?;
+    // Interleaving closed: two concurrent fn64 launches sharing the same
+    // household data directory reading `home-shell.json` before either renames
+    // its temp file, which previously caused the later rename to clobber the
+    // earlier installation's record (lost update). Holding an exclusive
+    // advisory lock on `home-shell.lock` across read -> merge/dedupe/cap ->
+    // exclusive temp write -> atomic rename serializes all writers cleanly.
+    let _lock = lock_home_shell_store(data_dir)?;
     let mut shells = read_recorded_home_shells(data_dir);
     shells.retain(|entry| {
         std::fs::canonicalize(&entry.path)
@@ -530,19 +585,32 @@ pub fn record_home_shell(
     shells.truncate(MAX_RECORDED_HOME_SHELLS);
     let store = RecordedHomeShellStore { shells };
     let bytes = serde_json::to_vec_pretty(&store).map_err(io::Error::other)?;
-    let mut temp = tempfile::NamedTempFile::new_in(data_dir)?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".home-shell.")
+        .suffix(".tmp")
+        .tempfile_in(data_dir)?;
     temp.write_all(&bytes)?;
     temp.flush()?;
+    temp.as_file().sync_all()?;
     let target = data_dir.join(HOME_SHELL_RECORD_FILE);
     temp.persist(&target).map_err(|err| err.error)?;
+    drop(_lock);
     Ok(())
 }
 
-fn matches_recorded_home_shell(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordedHomeShellMatch {
+    Matched,
+    NotRecorded,
+    SizeMismatch,
+    Sha256Mismatch,
+}
+
+fn check_recorded_home_shell(
     data_dir: &Path,
     canonical: &Path,
     meta: &std::fs::Metadata,
-) -> bool {
+) -> RecordedHomeShellMatch {
     let shells = read_recorded_home_shells(data_dir);
     let Some(recorded) = shells.into_iter().find(|entry| {
         std::fs::canonicalize(&entry.path)
@@ -550,28 +618,55 @@ fn matches_recorded_home_shell(
             .map(normalize_canonical_path)
             .is_some_and(|recorded_canonical| recorded_canonical == canonical)
     }) else {
-        return false;
+        return RecordedHomeShellMatch::NotRecorded;
     };
     if recorded.size != meta.len() {
-        return false;
+        return RecordedHomeShellMatch::SizeMismatch;
     }
-    sha256_file(canonical).is_ok_and(|actual| actual == recorded.sha256)
+    if sha256_file(canonical).is_ok_and(|actual| actual == recorded.sha256) {
+        RecordedHomeShellMatch::Matched
+    } else {
+        RecordedHomeShellMatch::Sha256Mismatch
+    }
 }
 
-fn is_trusted_home_exe_origin(
+fn verify_trusted_home_exe_origin(
     canonical: &Path,
     meta: &std::fs::Metadata,
     current_exe: Option<&Path>,
     data_dir: Option<&Path>,
-) -> bool {
+) -> io::Result<()> {
     if let Some(exe) = current_exe {
         if let Ok(exe_canonical) = std::fs::canonicalize(exe) {
             if normalize_canonical_path(exe_canonical) == canonical {
-                return true;
+                return Ok(());
             }
         }
     }
-    data_dir.is_some_and(|dir| matches_recorded_home_shell(dir, canonical, meta))
+    match data_dir.map(|dir| check_recorded_home_shell(dir, canonical, meta)) {
+        Some(RecordedHomeShellMatch::Matched) => Ok(()),
+        Some(RecordedHomeShellMatch::Sha256Mismatch) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "home executable SHA-256 mismatch against recorded fn64 installation: {}",
+                canonical.display()
+            ),
+        )),
+        Some(RecordedHomeShellMatch::SizeMismatch) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "home executable size mismatch against recorded fn64 installation: {}",
+                canonical.display()
+            ),
+        )),
+        Some(RecordedHomeShellMatch::NotRecorded) | None => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "home executable is outside any trusted fn64 installation: {}",
+                canonical.display()
+            ),
+        )),
+    }
 }
 
 /// Fail-closed binary validation for a parent `fn64` shell executable: checks
@@ -690,15 +785,7 @@ pub(crate) fn validate_home_exe(
 ) -> io::Result<PathBuf> {
     let canonical = validate_home_exe_binary(candidate)?;
     let meta = std::fs::metadata(&canonical)?;
-    if !is_trusted_home_exe_origin(&canonical, &meta, current_exe, data_dir) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "home executable is outside any trusted fn64 installation: {}",
-                canonical.display()
-            ),
-        ));
-    }
+    verify_trusted_home_exe_origin(&canonical, &meta, current_exe, data_dir)?;
     Ok(canonical)
 }
 
@@ -2522,6 +2609,203 @@ quick-launch = true
         assert_eq!(
             read_recorded_home_shells(&profile_dir).len(),
             MAX_RECORDED_HOME_SHELLS
+        );
+    }
+
+    #[test]
+    fn home_shell_record_concurrent_writers_preserve_all_entries() {
+        use std::sync::{Arc, Barrier};
+
+        const WRITERS: usize = 8;
+        const ITERATIONS: usize = 4;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let game_exe = make_fake_native_exe(
+            &dir.path().join("aot-cache").join("f".repeat(64)),
+            &format!("fn64-{}", "f".repeat(64)),
+            true,
+        );
+
+        let installs: Vec<PathBuf> = (0..WRITERS)
+            .map(|idx| {
+                let mut bytes = minimal_native_exe_bytes(true);
+                bytes.extend_from_slice(format!("concurrent-install-{idx:02}").as_bytes());
+                write_test_file(
+                    &dir.path()
+                        .join(format!("concurrent-install-{idx}"))
+                        .join(test_shell_exe_name()),
+                    &bytes,
+                    true,
+                )
+            })
+            .collect();
+
+        for iter in 0..ITERATIONS {
+            let profile_dir = dir.path().join(format!("profile-iter-{iter}"));
+            let barrier = Arc::new(Barrier::new(WRITERS));
+            let handles: Vec<_> = installs
+                .iter()
+                .cloned()
+                .map(|exe| {
+                    let barrier = Arc::clone(&barrier);
+                    let profile_dir = profile_dir.clone();
+                    std::thread::spawn(move || {
+                        let paths = crate::profile_paths::ProfilePaths::resolve(Some(&profile_dir));
+                        barrier.wait();
+                        record_home_shell(&paths, &exe)
+                    })
+                })
+                .collect();
+
+            for handle in handles {
+                handle
+                    .join()
+                    .expect("writer thread did not panic")
+                    .expect("record_home_shell must succeed under concurrent contention");
+            }
+
+            let recorded = read_recorded_home_shells(&profile_dir);
+            assert_eq!(
+                recorded.len(),
+                WRITERS,
+                "iteration {iter}: all {WRITERS} concurrent installations must survive without lost updates"
+            );
+            for exe in &installs {
+                let expected = normalize_canonical_path(std::fs::canonicalize(exe).unwrap());
+                assert_eq!(
+                    validate_home_exe(exe, Some(&game_exe), Some(&profile_dir)).unwrap_or_else(
+                        |err| panic!(
+                            "iteration {iter}: installation {} lost from home-shell.json: {err}",
+                            exe.display()
+                        )
+                    ),
+                    expected
+                );
+            }
+        }
+
+        // Verify an independent OS exclusive lock on home-shell.lock blocks
+        // record_home_shell until released (interprocess advisory lock check).
+        let lock_profile = dir.path().join("profile-external-lock");
+        std::fs::create_dir_all(&lock_profile).unwrap();
+        let ext_lock_path = lock_profile.join(HOME_SHELL_LOCK_FILE);
+        let ext_lock = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&ext_lock_path)
+            .unwrap();
+        ext_lock.lock().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let locked_profile = lock_profile.clone();
+        let locked_exe = installs[0].clone();
+        let blocked_writer = std::thread::spawn(move || {
+            let paths = crate::profile_paths::ProfilePaths::resolve(Some(&locked_profile));
+            let res = record_home_shell(&paths, &locked_exe);
+            let _ = done_tx.send(res);
+        });
+        assert!(
+            matches!(
+                done_rx.recv_timeout(std::time::Duration::from_millis(50)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "record_home_shell must block while another handle holds home-shell.lock"
+        );
+        drop(ext_lock);
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("writer completes after external lock drops")
+            .expect("record_home_shell succeeds after lock release");
+        blocked_writer.join().unwrap();
+        assert_eq!(read_recorded_home_shells(&lock_profile).len(), 1);
+
+        // Verify fail-closed lock error leaves an existing home-shell.json intact.
+        let fail_profile = dir.path().join("profile-fail-closed");
+        let fail_paths = crate::profile_paths::ProfilePaths::resolve(Some(&fail_profile));
+        record_home_shell(&fail_paths, &installs[0]).expect("seed home-shell.json");
+        let before = std::fs::read(fail_profile.join(HOME_SHELL_RECORD_FILE)).unwrap();
+        let lock_path = fail_profile.join(HOME_SHELL_LOCK_FILE);
+        std::fs::remove_file(&lock_path).unwrap();
+        std::fs::create_dir(&lock_path).unwrap();
+        let err = record_home_shell(&fail_paths, &installs[1])
+            .expect_err("directory at home-shell.lock must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let after = std::fs::read(fail_profile.join(HOME_SHELL_RECORD_FILE)).unwrap();
+        assert_eq!(
+            before, after,
+            "failed lock acquisition must not corrupt existing home-shell.json"
+        );
+    }
+
+    #[test]
+    fn home_shell_validator_rejects_same_size_byte_flip_on_sha256_mismatch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile_dir = dir.path().join("profile");
+        let paths = crate::profile_paths::ProfilePaths::resolve(Some(&profile_dir));
+        let game_exe = make_fake_native_exe(
+            &dir.path().join("aot-cache").join("9".repeat(64)),
+            &format!("fn64-{}", "9".repeat(64)),
+            true,
+        );
+
+        let mut bytes = minimal_native_exe_bytes(true);
+        bytes.extend_from_slice(b"payload-tail-for-in-place-flip-check");
+        let shell_exe = write_test_file(
+            &dir.path().join("install").join(test_shell_exe_name()),
+            &bytes,
+            true,
+        );
+
+        record_home_shell(&paths, &shell_exe).expect("record shell binary");
+        let canonical = validate_home_exe(&shell_exe, Some(&game_exe), Some(&profile_dir))
+            .expect("unmodified recorded shell must pass");
+        let original_len = std::fs::metadata(&canonical).unwrap().len();
+
+        // Flip a single byte in-place inside the trailing payload so the native
+        // magic, shell marker, permissions, and exact file length all remain intact.
+        {
+            use std::io::Seek as _;
+            let mut file = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open(&canonical)
+                .expect("open shell binary for in-place byte flip");
+            let offset = original_len - 1;
+            file.seek(io::SeekFrom::Start(offset)).unwrap();
+            let mut byte = [0u8; 1];
+            file.read_exact(&mut byte).unwrap();
+            byte[0] ^= 0x01;
+            file.seek(io::SeekFrom::Start(offset)).unwrap();
+            file.write_all(&byte).unwrap();
+            file.sync_all().unwrap();
+        }
+
+        let tampered_meta = std::fs::metadata(&canonical).unwrap();
+        assert_eq!(
+            tampered_meta.len(),
+            original_len,
+            "same-size tamper must preserve exact byte length"
+        );
+        assert!(
+            validate_home_exe_binary(&canonical).is_ok(),
+            "in-place tail byte flip must keep native magic and marker intact"
+        );
+        assert_eq!(
+            check_recorded_home_shell(&profile_dir, &canonical, &tampered_meta),
+            RecordedHomeShellMatch::Sha256Mismatch,
+            "same-size tamper must be rejected specifically on SHA-256 mismatch"
+        );
+        let err = validate_home_exe(&shell_exe, Some(&game_exe), Some(&profile_dir))
+            .expect_err("same-size byte-flipped binary must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            err.to_string().contains("SHA-256 mismatch"),
+            "expected SHA-256 mismatch error, got: {err}"
+        );
+        assert!(
+            !err.to_string().contains("size mismatch"),
+            "same-size tamper must not report size mismatch: {err}"
         );
     }
 }
