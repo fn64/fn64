@@ -295,7 +295,6 @@ pub fn build_return_to_home_argv(
 static HOME_SHELL_BINARY_MARKER: [u8; 32] = *b"fn64.shell.home-exe.trust.v1\0\0\0\0";
 
 const HOME_SHELL_RECORD_FILE: &str = "home-shell.json";
-#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
 const HOME_SHELL_LOCK_FILE: &str = "home-shell.lock";
 const MAX_HOME_SHELL_RECORD_BYTES: u64 = 64 * 1024;
 const MAX_RECORDED_HOME_SHELLS: usize = 16;
@@ -467,7 +466,94 @@ fn household_data_dir_from_args(args: &[OsString]) -> Option<PathBuf> {
     paths.aot_cache_dir().parent().map(Path::to_path_buf)
 }
 
-fn read_recorded_home_shells(data_dir: &Path) -> Vec<RecordedHomeShell> {
+fn validate_home_shell_lock_metadata(
+    lock_path: &Path,
+    meta: &std::fs::Metadata,
+) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "home-shell lock path must not be a reparse point: {}",
+                    lock_path.display()
+                ),
+            ));
+        }
+    }
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "home-shell lock path must be a regular file: {}",
+                lock_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn open_home_shell_lock_file(lock_path: &Path, create_writable: bool) -> io::Result<std::fs::File> {
+    if let Ok(meta) = std::fs::symlink_metadata(lock_path) {
+        validate_home_shell_lock_metadata(lock_path, &meta)?;
+    }
+    let mut options = std::fs::File::options();
+    options.read(true);
+    if create_writable {
+        options.create(true).truncate(false).write(true);
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    let lock_file = options.open(lock_path)?;
+    validate_home_shell_lock_metadata(lock_path, &lock_file.metadata()?)?;
+    Ok(lock_file)
+}
+
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+fn lock_home_shell_store_exclusive(data_dir: &Path) -> io::Result<std::fs::File> {
+    std::fs::create_dir_all(data_dir)?;
+    let lock_file = open_home_shell_lock_file(&data_dir.join(HOME_SHELL_LOCK_FILE), true)?;
+    lock_file.lock()?;
+    Ok(lock_file)
+}
+
+/// Acquire a shared advisory lock on `<data_dir>/home-shell.lock` for reading
+/// `home-shell.json`. Returns `Ok(None)` without creating any directories or
+/// files when neither `home-shell.lock` nor `home-shell.json` exists.
+fn lock_home_shell_store_shared(data_dir: &Path) -> io::Result<Option<std::fs::File>> {
+    let lock_path = data_dir.join(HOME_SHELL_LOCK_FILE);
+    match std::fs::symlink_metadata(&lock_path) {
+        Ok(meta) => {
+            validate_home_shell_lock_metadata(&lock_path, &meta)?;
+            let lock_file = open_home_shell_lock_file(&lock_path, false)?;
+            lock_file.lock_shared()?;
+            Ok(Some(lock_file))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let record_path = data_dir.join(HOME_SHELL_RECORD_FILE);
+            match std::fs::symlink_metadata(&record_path) {
+                Ok(_) => {
+                    // Legacy store where `home-shell.json` exists without
+                    // `home-shell.lock`: create the lockfile so readers and
+                    // concurrent writers still coordinate cleanly.
+                    let lock_file = open_home_shell_lock_file(&lock_path, true)?;
+                    lock_file.lock_shared()?;
+                    Ok(Some(lock_file))
+                }
+                Err(rec_err) if rec_err.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(rec_err) => Err(rec_err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Read and parse `<data_dir>/home-shell.json`. Caller MUST already hold a
+/// shared or exclusive advisory lock on `<data_dir>/home-shell.lock`.
+fn read_recorded_home_shells_unlocked(data_dir: &Path) -> Vec<RecordedHomeShell> {
     let record_path = data_dir.join(HOME_SHELL_RECORD_FILE);
     let Ok(record_meta) = std::fs::symlink_metadata(&record_path) else {
         return Vec::new();
@@ -489,51 +575,66 @@ fn read_recorded_home_shells(data_dir: &Path) -> Vec<RecordedHomeShell> {
     shells
 }
 
+fn read_recorded_home_shells_locked(data_dir: &Path) -> io::Result<Vec<RecordedHomeShell>> {
+    // Interleaving closed: on Windows, `tempfile::NamedTempFile::persist` uses
+    // `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`, which can fail with a sharing
+    // violation if a returning native game holds `home-shell.json` open for
+    // reading while another installation persists a new trust store. Holding a
+    // shared advisory lock on `home-shell.lock` across the read/parse prevents
+    // reader/writer overlap while allowing concurrent readers.
+    let Some(_lock) = lock_home_shell_store_shared(data_dir)? else {
+        return Ok(Vec::new());
+    };
+    let shells = read_recorded_home_shells_unlocked(data_dir);
+    drop(_lock);
+    Ok(shells)
+}
+
+#[cfg(test)]
+fn read_recorded_home_shells(data_dir: &Path) -> Vec<RecordedHomeShell> {
+    read_recorded_home_shells_locked(data_dir).unwrap_or_default()
+}
+
+/// Perform the unlocked read -> merge/dedupe/cap(16) -> exclusive temp write ->
+/// atomic rename transaction for `<data_dir>/home-shell.json`. Caller MUST hold
+/// the exclusive advisory lock on `<data_dir>/home-shell.lock`.
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
-fn lock_home_shell_store(data_dir: &Path) -> io::Result<std::fs::File> {
-    std::fs::create_dir_all(data_dir)?;
-    let lock_path = data_dir.join(HOME_SHELL_LOCK_FILE);
-    if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt as _;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "home-shell lock path must not be a reparse point: {}",
-                        lock_path.display()
-                    ),
-                ));
-            }
-        }
-        if !meta.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "home-shell lock path must be a regular file: {}",
-                    lock_path.display()
-                ),
-            ));
-        }
-    }
-    let mut options = std::fs::File::options();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
-    let lock_file = options.open(&lock_path)?;
-    if !lock_file.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "home-shell lock target is not a regular file: {}",
-                lock_path.display()
-            ),
-        ));
-    }
-    lock_file.lock()?;
-    Ok(lock_file)
+fn persist_recorded_home_shells_locked(
+    data_dir: &Path,
+    canonical: PathBuf,
+    size: u64,
+    sha256: String,
+) -> io::Result<()> {
+    let mut shells = read_recorded_home_shells_unlocked(data_dir);
+    shells.retain(|entry| {
+        std::fs::canonicalize(&entry.path)
+            .ok()
+            .map(normalize_canonical_path)
+            .as_deref()
+            .unwrap_or(&entry.path)
+            != canonical.as_path()
+    });
+    shells.insert(
+        0,
+        RecordedHomeShell {
+            path: canonical,
+            size,
+            sha256,
+        },
+    );
+    shells.truncate(MAX_RECORDED_HOME_SHELLS);
+    let store = RecordedHomeShellStore { shells };
+    let bytes = serde_json::to_vec_pretty(&store).map_err(io::Error::other)?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".home-shell.")
+        .suffix(".tmp")
+        .tempfile_in(data_dir)?;
+    temp.write_all(&bytes)?;
+    temp.flush()?;
+    temp.as_file().sync_all()?;
+    let target = data_dir.join(HOME_SHELL_RECORD_FILE);
+    temp.persist(&target).map_err(|err| err.error)?;
+    Ok(())
 }
 
 /// Record the installed `fn64` shell binary in `<household_data_dir>/home-shell.json`
@@ -560,40 +661,13 @@ pub fn record_home_shell(
     })?;
     // Interleaving closed: two concurrent fn64 launches sharing the same
     // household data directory reading `home-shell.json` before either renames
-    // its temp file, which previously caused the later rename to clobber the
-    // earlier installation's record (lost update). Holding an exclusive
-    // advisory lock on `home-shell.lock` across read -> merge/dedupe/cap ->
-    // exclusive temp write -> atomic rename serializes all writers cleanly.
-    let _lock = lock_home_shell_store(data_dir)?;
-    let mut shells = read_recorded_home_shells(data_dir);
-    shells.retain(|entry| {
-        std::fs::canonicalize(&entry.path)
-            .ok()
-            .map(normalize_canonical_path)
-            .as_deref()
-            .unwrap_or(&entry.path)
-            != canonical.as_path()
-    });
-    shells.insert(
-        0,
-        RecordedHomeShell {
-            path: canonical,
-            size: meta.len(),
-            sha256,
-        },
-    );
-    shells.truncate(MAX_RECORDED_HOME_SHELLS);
-    let store = RecordedHomeShellStore { shells };
-    let bytes = serde_json::to_vec_pretty(&store).map_err(io::Error::other)?;
-    let mut temp = tempfile::Builder::new()
-        .prefix(".home-shell.")
-        .suffix(".tmp")
-        .tempfile_in(data_dir)?;
-    temp.write_all(&bytes)?;
-    temp.flush()?;
-    temp.as_file().sync_all()?;
-    let target = data_dir.join(HOME_SHELL_RECORD_FILE);
-    temp.persist(&target).map_err(|err| err.error)?;
+    // its temp file (lost update), or a validator reading `home-shell.json` on
+    // Windows while another process calls `MoveFileExW` (sharing violation).
+    // Holding an exclusive advisory lock on `home-shell.lock` across read ->
+    // merge/dedupe/cap -> exclusive temp write -> atomic rename serializes all
+    // writers against both other writers and shared-locked validator readers.
+    let _lock = lock_home_shell_store_exclusive(data_dir)?;
+    persist_recorded_home_shells_locked(data_dir, canonical, meta.len(), sha256)?;
     drop(_lock);
     Ok(())
 }
@@ -610,23 +684,24 @@ fn check_recorded_home_shell(
     data_dir: &Path,
     canonical: &Path,
     meta: &std::fs::Metadata,
-) -> RecordedHomeShellMatch {
-    let shells = read_recorded_home_shells(data_dir);
+) -> io::Result<RecordedHomeShellMatch> {
+    let shells = read_recorded_home_shells_locked(data_dir)?;
     let Some(recorded) = shells.into_iter().find(|entry| {
         std::fs::canonicalize(&entry.path)
             .ok()
             .map(normalize_canonical_path)
             .is_some_and(|recorded_canonical| recorded_canonical == canonical)
     }) else {
-        return RecordedHomeShellMatch::NotRecorded;
+        return Ok(RecordedHomeShellMatch::NotRecorded);
     };
     if recorded.size != meta.len() {
-        return RecordedHomeShellMatch::SizeMismatch;
+        return Ok(RecordedHomeShellMatch::SizeMismatch);
     }
-    if sha256_file(canonical).is_ok_and(|actual| actual == recorded.sha256) {
-        RecordedHomeShellMatch::Matched
+    let actual = sha256_file(canonical)?;
+    if actual == recorded.sha256 {
+        Ok(RecordedHomeShellMatch::Matched)
     } else {
-        RecordedHomeShellMatch::Sha256Mismatch
+        Ok(RecordedHomeShellMatch::Sha256Mismatch)
     }
 }
 
@@ -643,7 +718,10 @@ fn verify_trusted_home_exe_origin(
             }
         }
     }
-    match data_dir.map(|dir| check_recorded_home_shell(dir, canonical, meta)) {
+    match data_dir
+        .map(|dir| check_recorded_home_shell(dir, canonical, meta))
+        .transpose()?
+    {
         Some(RecordedHomeShellMatch::Matched) => Ok(()),
         Some(RecordedHomeShellMatch::Sha256Mismatch) => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -2792,7 +2870,8 @@ quick-launch = true
             "in-place tail byte flip must keep native magic and marker intact"
         );
         assert_eq!(
-            check_recorded_home_shell(&profile_dir, &canonical, &tampered_meta),
+            check_recorded_home_shell(&profile_dir, &canonical, &tampered_meta)
+                .expect("check_recorded_home_shell must read trust store cleanly"),
             RecordedHomeShellMatch::Sha256Mismatch,
             "same-size tamper must be rejected specifically on SHA-256 mismatch"
         );
@@ -2807,5 +2886,179 @@ quick-launch = true
             !err.to_string().contains("size mismatch"),
             "same-size tamper must not report size mismatch: {err}"
         );
+
+        // An I/O error while reading the binary for SHA-256 hashing must
+        // propagate as an I/O error rather than a false SHA-256 mismatch.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let unreadable = write_test_file(
+                &dir.path().join("unreadable").join(test_shell_exe_name()),
+                &bytes,
+                true,
+            );
+            record_home_shell(&paths, &unreadable).expect("record unreadable test shell");
+            let unreadable_canonical =
+                normalize_canonical_path(std::fs::canonicalize(&unreadable).unwrap());
+            let unreadable_meta = std::fs::metadata(&unreadable_canonical).unwrap();
+            std::fs::set_permissions(
+                &unreadable_canonical,
+                std::fs::Permissions::from_mode(0o000),
+            )
+            .expect("chmod 000");
+            if std::fs::File::open(&unreadable_canonical).is_err() {
+                let io_err = check_recorded_home_shell(
+                    &profile_dir,
+                    &unreadable_canonical,
+                    &unreadable_meta,
+                )
+                .expect_err("unreadable binary must return I/O error, not Sha256Mismatch");
+                assert_eq!(io_err.kind(), io::ErrorKind::PermissionDenied);
+            }
+            let _ = std::fs::set_permissions(
+                &unreadable_canonical,
+                std::fs::Permissions::from_mode(0o755),
+            );
+        }
+    }
+
+    #[test]
+    fn home_shell_reader_shared_lock_coordinates_with_writer_exclusive_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let game_exe = make_fake_native_exe(
+            &dir.path().join("aot-cache").join("a".repeat(64)),
+            &format!("fn64-{}", "a".repeat(64)),
+            true,
+        );
+
+        let make_install = |tag: &str| {
+            let mut bytes = minimal_native_exe_bytes(true);
+            bytes.extend_from_slice(tag.as_bytes());
+            write_test_file(
+                &dir.path().join(tag).join(test_shell_exe_name()),
+                &bytes,
+                true,
+            )
+        };
+        let install_a = make_install("rw-install-a");
+        let install_b = make_install("rw-install-b");
+        let install_c = make_install("rw-install-c");
+
+        // 1. Read-only validation against a non-existent household dir must
+        //    not create the directory or home-shell.lock.
+        let missing_dir = dir.path().join("never-created-profile");
+        assert!(
+            validate_home_exe(&install_a, Some(&game_exe), Some(&missing_dir)).is_err(),
+            "missing profile dir must fail closed as unrecorded"
+        );
+        assert!(
+            !missing_dir.exists(),
+            "read-only validator check must not create missing household directories"
+        );
+
+        // 2. Seed home-shell.json with install_a, then hold a shared reader
+        //    lock on home-shell.lock:
+        //    - Another concurrent validator read MUST succeed immediately.
+        //    - A concurrent writer (`record_home_shell` for install_b) MUST
+        //      block until the shared lock is released.
+        let profile_dir = dir.path().join("profile-rw");
+        let paths = crate::profile_paths::ProfilePaths::resolve(Some(&profile_dir));
+        record_home_shell(&paths, &install_a).expect("seed install_a");
+
+        let shared_lock = lock_home_shell_store_shared(&profile_dir)
+            .expect("acquire shared lock")
+            .expect("lockfile exists");
+
+        // Concurrent reader succeeds immediately while shared lock is held.
+        validate_home_exe(&install_a, Some(&game_exe), Some(&profile_dir))
+            .expect("concurrent validator read must succeed under shared lock");
+
+        let (writer_started_tx, writer_started_rx) = mpsc::channel();
+        let (writer_done_tx, writer_done_rx) = mpsc::channel();
+        let writer_profile = profile_dir.clone();
+        let writer_exe = install_b.clone();
+        let writer = std::thread::spawn(move || {
+            let paths = crate::profile_paths::ProfilePaths::resolve(Some(&writer_profile));
+            writer_started_tx.send(()).unwrap();
+            let res = record_home_shell(&paths, &writer_exe);
+            let _ = writer_done_tx.send(res);
+        });
+        writer_started_rx.recv().unwrap();
+        // While shared_lock is held, writer cannot acquire exclusive lock or
+        // advance `home-shell.json` to include install_b.
+        assert!(
+            matches!(
+                writer_done_rx.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "writer must block while a reader holds shared home-shell.lock"
+        );
+        assert_eq!(
+            read_recorded_home_shells_unlocked(&profile_dir).len(),
+            1,
+            "home-shell.json must remain untouched while shared reader lock is held"
+        );
+
+        drop(shared_lock);
+        writer_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("writer finishes promptly after shared lock drops")
+            .expect("record_home_shell succeeds after shared lock drops");
+        writer.join().unwrap();
+        assert_eq!(read_recorded_home_shells(&profile_dir).len(), 2);
+
+        // 3. Hold the exclusive writer lock on home-shell.lock while spawning a
+        //    validator reader for install_c (not yet in home-shell.json!).
+        //    Verify the reader blocks until the writer finishes persisting
+        //    install_c and drops the exclusive lock, then observes install_c
+        //    and returns Ok!
+        let excl_lock =
+            lock_home_shell_store_exclusive(&profile_dir).expect("acquire exclusive writer lock");
+        let (reader_started_tx, reader_started_rx) = mpsc::channel();
+        let (reader_done_tx, reader_done_rx) = mpsc::channel();
+        let reader_profile = profile_dir.clone();
+        let reader_exe = install_c.clone();
+        let reader_game = game_exe.clone();
+        let reader = std::thread::spawn(move || {
+            reader_started_tx.send(()).unwrap();
+            let res = validate_home_exe(&reader_exe, Some(&reader_game), Some(&reader_profile));
+            let _ = reader_done_tx.send(res);
+        });
+        reader_started_rx.recv().unwrap();
+        assert!(
+            matches!(
+                reader_done_rx.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "validator reader must block while writer holds exclusive home-shell.lock"
+        );
+
+        let canonical_c = validate_home_exe_binary(&install_c).unwrap();
+        let meta_c = std::fs::metadata(&canonical_c).unwrap();
+        let sha_c = sha256_file(&canonical_c).unwrap();
+        persist_recorded_home_shells_locked(&profile_dir, canonical_c.clone(), meta_c.len(), sha_c)
+            .expect("persist install_c under exclusive lock");
+        drop(excl_lock);
+
+        let validated = reader_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader completes promptly after exclusive lock drops")
+            .expect("reader must observe install_c persisted before exclusive lock dropped");
+        reader.join().unwrap();
+        assert_eq!(validated, canonical_c);
+
+        // 4. Legacy trust store (home-shell.json exists without home-shell.lock)
+        //    still validates cleanly and establishes home-shell.lock.
+        std::fs::remove_file(profile_dir.join(HOME_SHELL_LOCK_FILE)).unwrap();
+        assert!(!profile_dir.join(HOME_SHELL_LOCK_FILE).exists());
+        assert_eq!(
+            validate_home_exe(&install_c, Some(&game_exe), Some(&profile_dir))
+                .expect("legacy home-shell.json without lockfile must validate"),
+            canonical_c
+        );
+        assert!(profile_dir.join(HOME_SHELL_LOCK_FILE).is_file());
     }
 }
