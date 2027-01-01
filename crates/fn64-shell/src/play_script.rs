@@ -1211,10 +1211,16 @@ pub fn compute_windowed_native_shares(
     let dynamic_instructions = total_active.saturating_sub(total_native);
 
     let clamped_start_idle = start_batched_idle.min(start_canonical);
-    let start_active = start_canonical.saturating_sub(clamped_start_idle);
+    let pre_native = total_native.saturating_sub(play_native);
+    let start_active = start_canonical
+        .saturating_sub(clamped_start_idle)
+        .max(pre_native)
+        .min(total_active);
     let (play_native_instructions, play_non_idle_instructions) = if play_end_field < play_start_field
     {
         (0, 0)
+    } else if play_start_field <= 1 {
+        (total_native, total_active)
     } else {
         (
             play_native,
@@ -1287,6 +1293,66 @@ pub fn native_share_from_window_receipts(
     )
 }
 
+/// Lazy readback handle or precomputed digest for the exact image currently
+/// staged on the presenter, so `FrameChoice::Hold` / `Stage::Keep` pin fields
+/// always hash the displayed picture rather than an unpresented incoming buffer.
+#[derive(Clone)]
+pub enum StagedPinImage {
+    Resident {
+        width: u32,
+        height: u32,
+        image: Arc<dyn fn64_render::ResidentPresentationImage>,
+    },
+    PreHashed(String),
+}
+
+impl std::fmt::Debug for StagedPinImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Resident { width, height, .. } => f
+                .debug_struct("Resident")
+                .field("width", width)
+                .field("height", height)
+                .finish(),
+            Self::PreHashed(digest) => f.debug_tuple("PreHashed").field(digest).finish(),
+        }
+    }
+}
+
+impl StagedPinImage {
+    pub fn digest(&self) -> Option<String> {
+        match self {
+            Self::Resident {
+                width,
+                height,
+                image,
+            } => image
+                .read_rgba8()
+                .ok()
+                .map(|px| hash_rgba8(*width, *height, &px)),
+            Self::PreHashed(digest) => Some(digest.clone()),
+        }
+    }
+
+    fn resolve_and_cache(&mut self) -> Option<String> {
+        match self {
+            Self::PreHashed(digest) => Some(digest.clone()),
+            Self::Resident {
+                width,
+                height,
+                image,
+            } => {
+                let digest = image
+                    .read_rgba8()
+                    .ok()
+                    .map(|px| hash_rgba8(*width, *height, &px))?;
+                *self = Self::PreHashed(digest.clone());
+                Some(digest)
+            }
+        }
+    }
+}
+
 /// Deterministic picture digests (1x native + optional 4x/HD enhanced)
 /// captured for one requested pin field after `GeometryPlayback::select`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1305,6 +1371,8 @@ pub struct PreparedPlayPicture {
     pub resident_signature: Option<(u32, u32, u32, u64)>,
     pub is_hd: bool,
     pub is_widescreen: bool,
+    pub staged_native: Option<StagedPinImage>,
+    pub staged_hd: Option<StagedPinImage>,
     pub pins: Vec<PinnedPictureHash>,
 }
 
@@ -1317,10 +1385,228 @@ impl PreparedPlayPicture {
         self.resident_signature = older.resident_signature;
         self.is_hd = older.is_hd;
         self.is_widescreen = older.is_widescreen;
+        self.staged_native = older.staged_native.clone();
+        self.staged_hd = older.staged_hd.clone();
+        if !self.pins.is_empty() {
+            let older_native = older
+                .staged_native
+                .as_ref()
+                .and_then(StagedPinImage::digest);
+            let older_hd = older
+                .is_hd
+                .then(|| older.staged_hd.as_ref().and_then(StagedPinImage::digest))
+                .flatten();
+            for pin in &mut self.pins {
+                pin.native_hash = older_native.clone();
+                pin.hd_hash = older_hd.clone();
+            }
+        }
         if !older.pins.is_empty() {
             let mut merged = older.pins.clone();
             merged.extend(self.pins.iter().cloned());
             self.pins = merged;
+        }
+    }
+}
+
+/// Tracks the exact picture currently staged on the presenter so that
+/// `FrameChoice::Hold` / `Stage::Keep` pin fields cannot read an unpresented
+/// incoming VI framebuffer.
+#[derive(Debug, Default)]
+pub struct StagedPlayPicture {
+    native_source: Option<StagedPinImage>,
+    hd_source: Option<StagedPinImage>,
+    native_signature: Option<((u32, u32), u64)>,
+    resident_signature: Option<(u32, u32, u32, u64)>,
+}
+
+impl StagedPlayPicture {
+    /// Record a freshly staged `PresentedPostViField` (`FrameChoice::Buffered`
+    /// or `FrameChoice::Current` with `PostVi`).
+    pub fn stage_post_vi_field(
+        &mut self,
+        field: &fn64_render::PresentedPostViField,
+        field_number: u64,
+        swap_count: u64,
+        is_pin: bool,
+        is_hd: bool,
+        is_widescreen: bool,
+    ) -> PreparedPlayPicture {
+        let mut pin_hd_hash: Option<String> = None;
+        if is_hd {
+            if let Ok(image) = field.presentation_geometry() {
+                if is_pin {
+                    pin_hd_hash = image
+                        .try_rgba8()
+                        .ok()
+                        .map(|px| hash_rgba8(image.width(), image.height(), px));
+                }
+                self.hd_source = if let Some(digest) = pin_hd_hash.as_ref() {
+                    Some(StagedPinImage::PreHashed(digest.clone()))
+                } else if let Some(res) = image.resident_image() {
+                    Some(StagedPinImage::Resident {
+                        width: image.width(),
+                        height: image.height(),
+                        image: Arc::clone(res),
+                    })
+                } else {
+                    image
+                        .try_rgba8()
+                        .ok()
+                        .map(|px| StagedPinImage::PreHashed(hash_rgba8(image.width(), image.height(), px)))
+                };
+            } else {
+                self.hd_source = None;
+            }
+        } else {
+            self.hd_source = None;
+        }
+
+        let (native_signature, resident_signature, pin_native_hash, native_source) =
+            if is_pin || field.resident_image().is_none() {
+                if let Ok(px) = field.try_rgba8() {
+                    let h = fnv1a_64_dimensioned(field.width(), field.height(), px);
+                    let digest = format!("{h:016x}");
+                    (
+                        Some(((field.width(), field.height()), h)),
+                        None,
+                        is_pin.then(|| digest.clone()),
+                        Some(StagedPinImage::PreHashed(digest)),
+                    )
+                } else {
+                    let origin = field
+                        .presentation()
+                        .scanout
+                        .registers()
+                        .map_or(0, |r| r.origin());
+                    (
+                        None,
+                        Some((origin, field.width(), field.height(), swap_count)),
+                        None,
+                        field.resident_image().map(|res| StagedPinImage::Resident {
+                            width: field.width(),
+                            height: field.height(),
+                            image: Arc::clone(res),
+                        }),
+                    )
+                }
+            } else {
+                let origin = field
+                    .presentation()
+                    .scanout
+                    .registers()
+                    .map_or(0, |r| r.origin());
+                (
+                    None,
+                    Some((origin, field.width(), field.height(), swap_count)),
+                    None,
+                    field.resident_image().map(|res| StagedPinImage::Resident {
+                        width: field.width(),
+                        height: field.height(),
+                        image: Arc::clone(res),
+                    }),
+                )
+            };
+
+        self.native_signature = native_signature;
+        self.resident_signature = resident_signature;
+        self.native_source = native_source;
+
+        let pins = if is_pin {
+            vec![PinnedPictureHash {
+                field_number,
+                native_hash: pin_native_hash,
+                hd_hash: pin_hd_hash,
+            }]
+        } else {
+            Vec::new()
+        };
+        PreparedPlayPicture {
+            native_signature,
+            resident_signature,
+            is_hd,
+            is_widescreen,
+            staged_native: self.native_source.clone(),
+            staged_hd: self.hd_source.clone(),
+            pins,
+        }
+    }
+
+    /// Record a freshly staged host `Stage::Native` RGBA8888 buffer.
+    pub fn stage_native_rgba(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        field_number: u64,
+        is_pin: bool,
+        is_widescreen: bool,
+    ) -> PreparedPlayPicture {
+        self.hd_source = None;
+        let h = fnv1a_64_dimensioned(width, height, rgba);
+        let digest = format!("{h:016x}");
+        let native_signature = Some(((width, height), h));
+        self.native_signature = native_signature;
+        self.resident_signature = None;
+        self.native_source = Some(StagedPinImage::PreHashed(digest.clone()));
+        let pins = if is_pin {
+            vec![PinnedPictureHash {
+                field_number,
+                native_hash: Some(digest),
+                hd_hash: None,
+            }]
+        } else {
+            Vec::new()
+        };
+        PreparedPlayPicture {
+            native_signature,
+            resident_signature: None,
+            is_hd: false,
+            is_widescreen,
+            staged_native: self.native_source.clone(),
+            staged_hd: None,
+            pins,
+        }
+    }
+
+    /// Emit metadata for `FrameChoice::Hold` / `Stage::Keep`. Takes no incoming
+    /// framebuffer so a held pin field can only hash the actually displayed
+    /// staged picture.
+    pub fn hold_staged(
+        &mut self,
+        field_number: u64,
+        is_pin: bool,
+        is_hd: bool,
+        is_widescreen: bool,
+    ) -> PreparedPlayPicture {
+        let pins = if is_pin {
+            let pin_native_hash = self
+                .native_source
+                .as_mut()
+                .and_then(StagedPinImage::resolve_and_cache);
+            let pin_hd_hash = is_hd
+                .then(|| {
+                    self.hd_source
+                        .as_mut()
+                        .and_then(StagedPinImage::resolve_and_cache)
+                })
+                .flatten();
+            vec![PinnedPictureHash {
+                field_number,
+                native_hash: pin_native_hash,
+                hd_hash: pin_hd_hash,
+            }]
+        } else {
+            Vec::new()
+        };
+        PreparedPlayPicture {
+            native_signature: self.native_signature,
+            resident_signature: self.resident_signature,
+            is_hd,
+            is_widescreen,
+            staged_native: self.native_source.clone(),
+            staged_hd: is_hd.then(|| self.hd_source.clone()).flatten(),
+            pins,
         }
     }
 }
@@ -1345,7 +1631,10 @@ pub struct PlayReport {
     pub play_script_sha256: String,
     pub input_provenance: String,
     pub scale: u32,
+    pub msaa: String,
     pub widescreen: String,
+    pub texture_pack_active: bool,
+    pub texture_pack_overrides: u64,
     pub target_fields: u64,
     pub play_start_field: u64,
     pub play_end_field: u64,
@@ -1725,7 +2014,10 @@ impl PlayScriptSession {
         engine_mode: &str,
         execution_lane: &str,
         scale: u32,
+        msaa: &str,
         widescreen: &str,
+        texture_pack_active: bool,
+        texture_pack_overrides: u64,
         native_share: NativeShareSummary,
         refusal_reasons: BTreeMap<String, u64>,
         final_audio_health: Option<fn64_audio::AudioStreamHealth>,
@@ -1766,7 +2058,10 @@ impl PlayScriptSession {
             play_script_sha256: self.script.sha256().to_owned(),
             input_provenance: self.script.provenance().to_owned(),
             scale,
+            msaa: msaa.to_owned(),
             widescreen: widescreen.to_owned(),
+            texture_pack_active,
+            texture_pack_overrides,
             target_fields: self.target_fields,
             play_start_field: native_share.play_start_field,
             play_end_field: native_share.play_end_field,
@@ -2210,6 +2505,8 @@ mod tests {
             resident_signature: None,
             is_hd: true,
             is_widescreen: true,
+            staged_native: Some(StagedPinImage::PreHashed("000000000000aaaa".to_owned())),
+            staged_hd: Some(StagedPinImage::PreHashed("444444444444aaaa".to_owned())),
             pins: vec![PinnedPictureHash {
                 field_number: 1,
                 native_hash: Some("000000000000aaaa".to_owned()),
@@ -2224,10 +2521,12 @@ mod tests {
             resident_signature: None,
             is_hd: false,
             is_widescreen: false,
+            staged_native: None,
+            staged_hd: None,
             pins: vec![PinnedPictureHash {
                 field_number: 3,
-                native_hash: Some("000000000000aaaa".to_owned()),
-                hd_hash: Some("444444444444aaaa".to_owned()),
+                native_hash: Some("000000000000bbbb".to_owned()),
+                hd_hash: Some("444444444444bbbb".to_owned()),
             }],
         };
         pic_keep.carry_stage_from(&pic_a);
@@ -2245,12 +2544,106 @@ mod tests {
             Some("000000000000aaaa")
         );
         assert_eq!(
+            session.pin_hashes.get(&3).and_then(|v| v.as_deref()),
+            Some("000000000000aaaa"),
+            "Stage::Keep carry must bind pin 3 to older displayed picture A, never incoming B"
+        );
+        assert_eq!(
             session.hd_pin_hashes.get(&1).and_then(|v| v.as_deref()),
             Some("444444444444aaaa")
         );
         assert_eq!(
             session.hd_pin_hashes.get(&3).and_then(|v| v.as_deref()),
             Some("444444444444aaaa")
+        );
+    }
+
+    #[test]
+    fn held_frame_pin_hashes_retained_picture_a_not_incoming_picture_b() {
+        #[derive(Debug)]
+        struct FakeResident(Vec<u8>);
+        impl fn64_render::ResidentPresentationImage for FakeResident {
+            fn read_rgba8(&self) -> Result<Vec<u8>, fn64_render::RenderError> {
+                Ok(self.0.clone())
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let picture_a = vec![0xaa; 2 * 2 * 4];
+        let picture_b = vec![0xbb; 2 * 2 * 4];
+        let hd_a = vec![0xcc; 4 * 4 * 4];
+        let expected_a = hash_rgba8(2, 2, &picture_a);
+        let expected_b = hash_rgba8(2, 2, &picture_b);
+        let expected_hd_a = hash_rgba8(4, 4, &hd_a);
+        assert_ne!(expected_a, expected_b);
+
+        // Case 1: Native RGBA picture A staged on field 1; on field 2 (pin),
+        // incoming buffer holds picture B while selection returns Hold/Keep.
+        let mut staged = StagedPlayPicture::default();
+        let staged_f1 = staged.stage_native_rgba(2, 2, &picture_a, 1, false, false);
+        let _incoming_unused = &picture_b;
+        let held_f2 = staged.hold_staged(2, true, false, false);
+        assert_eq!(held_f2.native_signature, staged_f1.native_signature);
+        assert_eq!(held_f2.pins.len(), 1);
+        assert_eq!(held_f2.pins[0].field_number, 2);
+        assert_eq!(held_f2.pins[0].native_hash.as_deref(), Some(expected_a.as_str()));
+        assert_ne!(held_f2.pins[0].native_hash.as_deref(), Some(expected_b.as_str()));
+        assert_eq!(held_f2.pins[0].hd_hash, None);
+
+        // Case 2: Resident GPU post-VI field A (with 2x resident HD A) staged
+        // without readback on non-pin field 1; held on pin field 2 must read
+        // back picture A (both 1x and HD), never incoming picture B.
+        let mut words = [0u32; fn64_render::ViScanoutRegisters::WORD_COUNT];
+        words[0] = 2;
+        words[1] = 0x0010_0000;
+        words[2] = 2;
+        words[9] = 2;
+        words[10] = 4;
+        let pres = fn64_render::ViPresentation {
+            noise_seed: 10,
+            scanout: fn64_render::ViScanoutState::Registers(
+                fn64_render::ViScanoutRegisters::from_words(words),
+            ),
+            ..Default::default()
+        };
+        let mut field_a = fn64_render::PresentedPostViField::resident(
+            pres,
+            2,
+            2,
+            Arc::new(FakeResident(picture_a.clone())),
+        )
+        .unwrap();
+        let geom_a = fn64_render::PresentationGeometry::resident(
+            0x0010_0000,
+            2,
+            4,
+            4,
+            Arc::new(FakeResident(hd_a.clone())),
+        )
+        .unwrap();
+        field_a.set_presentation_geometry(Ok(geom_a));
+
+        let mut staged_gpu = StagedPlayPicture::default();
+        let staged_gpu_f1 = staged_gpu.stage_post_vi_field(&field_a, 1, 1, false, true, true);
+        // Non-pin resident staging performed no pixel signature readback yet.
+        assert!(staged_gpu_f1.native_signature.is_none());
+        assert!(staged_gpu_f1.resident_signature.is_some());
+
+        let held_gpu_f2 = staged_gpu.hold_staged(2, true, true, true);
+        assert_eq!(held_gpu_f2.pins.len(), 1);
+        assert_eq!(
+            held_gpu_f2.pins[0].native_hash.as_deref(),
+            Some(expected_a.as_str())
+        );
+        assert_ne!(
+            held_gpu_f2.pins[0].native_hash.as_deref(),
+            Some(expected_b.as_str())
+        );
+        assert_eq!(
+            held_gpu_f2.pins[0].hd_hash.as_deref(),
+            Some(expected_hd_a.as_str())
         );
     }
 
@@ -2281,7 +2674,10 @@ mod tests {
             play_script_sha256: "c".repeat(64),
             input_provenance: "stamped script".to_owned(),
             scale: 4,
+            msaa: "4x".to_owned(),
             widescreen: "16:9".to_owned(),
+            texture_pack_active: false,
+            texture_pack_overrides: 0,
             target_fields: 120,
             play_start_field: 60,
             play_end_field: 120,
@@ -2351,7 +2747,10 @@ mod tests {
             "gpu_backend",
             "engine_mode",
             "scale",
+            "msaa",
             "widescreen",
+            "texture_pack_active",
+            "texture_pack_overrides",
             "play_start_field",
             "play_end_field",
             "fields_run",

@@ -1313,9 +1313,9 @@ mod game {
         play_window_cpu_receipt: Option<fn64_cpu_runtime::CpuRunReceipt>,
         play_end_canonical: u64,
         play_end_batched_idle: u64,
-        play_staged_hd_source: Option<StagedHdPinSource>,
-        play_staged_native_sig: Option<((u32, u32), u64)>,
-        play_staged_resident_sig: Option<(u32, u32, u32, u64)>,
+        play_staged_picture: crate::play_script::StagedPlayPicture,
+        play_texture_pack_active: bool,
+        play_texture_pack_overrides: u64,
         play_execution_lane: crate::netplay::ExecutionLane,
         netplay: Option<NetplaySession>,
         in_flight_field: Option<InFlightFieldPump>,
@@ -1517,34 +1517,6 @@ mod game {
         /// those, so sharing would make the two instruments steal each
         /// other's samples.
         hud_timing: crate::stack::HudTiming,
-    }
-
-    /// Lazy readback handle for the currently staged enhanced geometry raster,
-    /// retained only during `--play-script` runs so `Stage::Keep` (`FrameChoice::Hold`)
-    /// pin fields can hash the exact 4x/HD pixels on screen without per-field readback.
-    enum StagedHdPinSource {
-        Resident {
-            width: u32,
-            height: u32,
-            image: Arc<dyn fn64_render::ResidentPresentationImage>,
-        },
-        PreHashed(String),
-    }
-
-    impl StagedHdPinSource {
-        fn hash(&self) -> Option<String> {
-            match self {
-                Self::Resident {
-                    width,
-                    height,
-                    image,
-                } => image
-                    .read_rgba8()
-                    .ok()
-                    .map(|px| crate::play_script::hash_rgba8(*width, *height, &px)),
-                Self::PreHashed(digest) => Some(digest.clone()),
-            }
-        }
     }
 
     /// `fn64-emu`'s record of one prepared field: what a successful
@@ -2693,6 +2665,8 @@ mod game {
             // taking both halves from one `try_new`.
             let mut raw_dpc_session: Option<fn64_render::RawDpcAbiSession> = None;
             let mut wgpu_control: Option<fn64_render_wgpu::PresentationGeometryControl> = None;
+            let mut play_texture_pack_active = false;
+            let mut play_texture_pack_overrides = 0u64;
             enum RenderBackendRegistration {
                 Local(Box<dyn fn64_render::FullBackend>),
                 Threaded(Box<dyn fn64_render::FullBackend + Send>),
@@ -2757,6 +2731,7 @@ mod game {
                                                 }
                                             }
                                             let export = knobs.debug.rt64_dump_dir.as_ref();
+                                            let tex_overrides_enabled = tex_cfg.overrides_enabled;
                                             tex_cfg.dump_enabled =
                                                 knobs.debug.dump_textures && export.is_none();
                                             let setup = if knobs.debug.watch_textures
@@ -2776,6 +2751,8 @@ mod game {
                                             }
                                             match setup {
                                                 Ok(indexed) if indexed > 0 => {
+                                                    play_texture_pack_overrides = indexed as u64;
+                                                    play_texture_pack_active = tex_overrides_enabled;
                                                     eprintln!(
                                                         "[fn64-shell] indexed {indexed} HD texture override(s) for {}",
                                                         rom_sha.as_str()
@@ -2799,6 +2776,9 @@ mod game {
                                                 match control.commit_staged_texture_pack(staged) {
                                                     Ok(report) => {
                                                         control.set_texture_overrides_enabled(true);
+                                                        play_texture_pack_overrides =
+                                                            report.matched.len() as u64;
+                                                        play_texture_pack_active = true;
                                                         eprintln!(
                                                             "[fn64-shell] mod-profile activated {} verified texture override(s) for {}",
                                                             report.matched.len(),
@@ -3677,9 +3657,9 @@ mod game {
                 play_window_cpu_receipt: None,
                 play_end_canonical: 0,
                 play_end_batched_idle: 0,
-                play_staged_hd_source: None,
-                play_staged_native_sig: None,
-                play_staged_resident_sig: None,
+                play_staged_picture: crate::play_script::StagedPlayPicture::default(),
+                play_texture_pack_active,
+                play_texture_pack_overrides,
                 play_execution_lane: lane,
                 netplay,
                 in_flight_field: None,
@@ -4998,7 +4978,6 @@ mod game {
             let mut play_picture: Option<crate::play_script::PreparedPlayPicture> = None;
             let stage = match selection {
                 FrameChoice::Buffered(field) => {
-                    let mut pin_hd_hash: Option<String> = None;
                     if let Ok(image) = field.presentation_geometry() {
                         let inferred_ws = fn64_render_wgpu::PresentationWidescreenMode::infer_from_geometry_width(
                             field.width(),
@@ -5031,34 +5010,6 @@ mod game {
                                 image.height()
                             );
                         }
-                        if play_field_num.is_some() {
-                            if play_wants_pin {
-                                pin_hd_hash = image.try_rgba8().ok().map(|px| {
-                                    crate::play_script::hash_rgba8(
-                                        image.width(),
-                                        image.height(),
-                                        px,
-                                    )
-                                });
-                            }
-                            self.play_staged_hd_source = if let Some(res) = image.resident_image() {
-                                Some(StagedHdPinSource::Resident {
-                                    width: image.width(),
-                                    height: image.height(),
-                                    image: Arc::clone(res),
-                                })
-                            } else if let Some(digest) = pin_hd_hash.as_ref() {
-                                Some(StagedHdPinSource::PreHashed(digest.clone()))
-                            } else {
-                                image.try_rgba8().ok().map(|px| {
-                                    StagedHdPinSource::PreHashed(crate::play_script::hash_rgba8(
-                                        image.width(),
-                                        image.height(),
-                                        px,
-                                    ))
-                                })
-                            };
-                        }
                         self.staged_render_scale = requested;
                         self.staged_scale_fallback = None;
                         self.staged_geometry_field = Some(field.share_native_field());
@@ -5075,57 +5026,16 @@ mod game {
                             native_diagnostic,
                         );
                         self.staged_geometry_field = None;
-                        self.play_staged_hd_source = None;
                     }
                     if let Some(field_number) = play_field_num {
-                        let (native_signature, resident_signature, pin_native_hash) =
-                            if play_wants_pin || field.resident_image().is_none() {
-                                if let Ok(px) = field.try_rgba8() {
-                                    let h = crate::play_script::fnv1a_64_dimensioned(
-                                        field.width(),
-                                        field.height(),
-                                        px,
-                                    );
-                                    (
-                                        Some(((field.width(), field.height()), h)),
-                                        None,
-                                        play_wants_pin.then(|| format!("{h:016x}")),
-                                    )
-                                } else {
-                                    let origin = field
-                                        .presentation()
-                                        .scanout
-                                        .registers()
-                                        .map_or(0, |r| r.origin());
-                                    (None, Some((origin, field.width(), field.height(), swap_count)), None)
-                                }
-                            } else {
-                                let origin = field
-                                    .presentation()
-                                    .scanout
-                                    .registers()
-                                    .map_or(0, |r| r.origin());
-                                (None, Some((origin, field.width(), field.height(), swap_count)), None)
-                            };
-                        self.play_staged_native_sig = native_signature;
-                        self.play_staged_resident_sig = resident_signature;
-                        let pins = if play_wants_pin {
-                            vec![crate::play_script::PinnedPictureHash {
-                                field_number,
-                                native_hash: pin_native_hash,
-                                hd_hash: pin_hd_hash,
-                            }]
-                        } else {
-                            Vec::new()
-                        };
-                        play_picture = Some(crate::play_script::PreparedPlayPicture {
-                            native_signature,
-                            resident_signature,
-                            is_hd: self.staged_render_scale > 1,
-                            is_widescreen: self.video.field_camera
-                                != crate::video_config::CameraAspect::Original,
-                            pins,
-                        });
+                        play_picture = Some(self.play_staged_picture.stage_post_vi_field(
+                            &field,
+                            field_number,
+                            swap_count,
+                            play_wants_pin,
+                            self.staged_render_scale > 1,
+                            self.video.field_camera != crate::video_config::CameraAspect::Original,
+                        ));
                     }
                     post_vi(field, self.video.field_camera)
                 }
@@ -5145,57 +5055,16 @@ mod game {
                         native_diagnostic,
                     );
                     self.staged_geometry_field = None;
-                    self.play_staged_hd_source = None;
                     let field = current_field.take().expect("checked is_some above");
                     if let Some(field_number) = play_field_num {
-                        let (native_signature, resident_signature, pin_native_hash) =
-                            if play_wants_pin || field.resident_image().is_none() {
-                                if let Ok(px) = field.try_rgba8() {
-                                    let h = crate::play_script::fnv1a_64_dimensioned(
-                                        field.width(),
-                                        field.height(),
-                                        px,
-                                    );
-                                    (
-                                        Some(((field.width(), field.height()), h)),
-                                        None,
-                                        play_wants_pin.then(|| format!("{h:016x}")),
-                                    )
-                                } else {
-                                    let origin = field
-                                        .presentation()
-                                        .scanout
-                                        .registers()
-                                        .map_or(0, |r| r.origin());
-                                    (None, Some((origin, field.width(), field.height(), swap_count)), None)
-                                }
-                            } else {
-                                let origin = field
-                                    .presentation()
-                                    .scanout
-                                    .registers()
-                                    .map_or(0, |r| r.origin());
-                                (None, Some((origin, field.width(), field.height(), swap_count)), None)
-                            };
-                        self.play_staged_native_sig = native_signature;
-                        self.play_staged_resident_sig = resident_signature;
-                        let pins = if play_wants_pin {
-                            vec![crate::play_script::PinnedPictureHash {
-                                field_number,
-                                native_hash: pin_native_hash,
-                                hd_hash: None,
-                            }]
-                        } else {
-                            Vec::new()
-                        };
-                        play_picture = Some(crate::play_script::PreparedPlayPicture {
-                            native_signature,
-                            resident_signature,
-                            is_hd: false,
-                            is_widescreen: self.video.field_camera
-                                != crate::video_config::CameraAspect::Original,
-                            pins,
-                        });
+                        play_picture = Some(self.play_staged_picture.stage_post_vi_field(
+                            &field,
+                            field_number,
+                            swap_count,
+                            play_wants_pin,
+                            false,
+                            self.video.field_camera != crate::video_config::CameraAspect::Original,
+                        ));
                     }
                     post_vi(field, self.video.field_camera)
                 }
@@ -5215,7 +5084,6 @@ mod game {
                         native_diagnostic,
                     );
                     self.staged_geometry_field = None;
-                    self.play_staged_hd_source = None;
                     #[cfg(feature = "field-costs")]
                     let _cost = fn64_runtime::field_costs::picture(
                         fn64_runtime::field_costs::Picture::Stage,
@@ -5224,27 +5092,14 @@ mod game {
                     let width = self.fb_width as u32;
                     let height = self.fb_height as u32;
                     if let Some(field_number) = play_field_num {
-                        let h = crate::play_script::fnv1a_64_dimensioned(width, height, &self.rgba);
-                        let native_signature = Some(((width, height), h));
-                        self.play_staged_native_sig = native_signature;
-                        self.play_staged_resident_sig = None;
-                        let pins = if play_wants_pin {
-                            vec![crate::play_script::PinnedPictureHash {
-                                field_number,
-                                native_hash: Some(format!("{h:016x}")),
-                                hd_hash: None,
-                            }]
-                        } else {
-                            Vec::new()
-                        };
-                        play_picture = Some(crate::play_script::PreparedPlayPicture {
-                            native_signature,
-                            resident_signature: None,
-                            is_hd: false,
-                            is_widescreen: self.video.field_camera
-                                != crate::video_config::CameraAspect::Original,
-                            pins,
-                        });
+                        play_picture = Some(self.play_staged_picture.stage_native_rgba(
+                            width,
+                            height,
+                            &self.rgba,
+                            field_number,
+                            play_wants_pin,
+                            self.video.field_camera != crate::video_config::CameraAspect::Original,
+                        ));
                     }
                     Stage::Native {
                         rgba: self.rgba.clone(),
@@ -5261,48 +5116,12 @@ mod game {
                         native_diagnostic,
                     );
                     if let Some(field_number) = play_field_num {
-                        let is_hd = self.staged_render_scale > 1;
-                        let pins = if play_wants_pin {
-                            let pin_native_hash = if self.rgba_holds_a_frame {
-                                Some(crate::play_script::hash_rgba8(
-                                    self.fb_width as u32,
-                                    self.fb_height as u32,
-                                    &self.rgba,
-                                ))
-                            } else {
-                                self.last_resident_post_vi.as_ref().and_then(|field| {
-                                    field.try_rgba8().ok().map(|px| {
-                                        crate::play_script::hash_rgba8(
-                                            field.width(),
-                                            field.height(),
-                                            px,
-                                        )
-                                    })
-                                })
-                            };
-                            let pin_hd_hash = is_hd
-                                .then(|| {
-                                    self.play_staged_hd_source
-                                        .as_ref()
-                                        .and_then(StagedHdPinSource::hash)
-                                })
-                                .flatten();
-                            vec![crate::play_script::PinnedPictureHash {
-                                field_number,
-                                native_hash: pin_native_hash,
-                                hd_hash: pin_hd_hash,
-                            }]
-                        } else {
-                            Vec::new()
-                        };
-                        play_picture = Some(crate::play_script::PreparedPlayPicture {
-                            native_signature: self.play_staged_native_sig,
-                            resident_signature: self.play_staged_resident_sig,
-                            is_hd,
-                            is_widescreen: self.video.field_camera
-                                != crate::video_config::CameraAspect::Original,
-                            pins,
-                        });
+                        play_picture = Some(self.play_staged_picture.hold_staged(
+                            field_number,
+                            play_wants_pin,
+                            self.staged_render_scale > 1,
+                            self.video.field_camera != crate::video_config::CameraAspect::Original,
+                        ));
                     }
                     Stage::Keep
                 }
@@ -7762,6 +7581,10 @@ mod game {
                 play_end_field: ps.fields_run(),
                 ..Default::default()
             };
+            let msaa = match shell.video.effective_msaa() {
+                crate::video_config::MsaaMode::Off => "off",
+                crate::video_config::MsaaMode::X4 => "4x",
+            };
             let report = ps.build_report(
                 outcome,
                 shell.identity.id(),
@@ -7769,7 +7592,10 @@ mod game {
                 engine_mode,
                 execution_lane,
                 shell.video.effective_scale_factor(),
+                msaa,
                 widescreen,
+                shell.play_texture_pack_active,
+                shell.play_texture_pack_overrides,
                 native_share,
                 shell.geometry_playback.refusal_reasons(),
                 final_audio_health,

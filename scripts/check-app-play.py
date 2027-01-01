@@ -73,7 +73,10 @@ REQUIRED_REPORT_KEYS = (
     "play_script_sha256",
     "input_provenance",
     "scale",
+    "msaa",
     "widescreen",
+    "texture_pack_active",
+    "texture_pack_overrides",
     "target_fields",
     "play_start_field",
     "play_end_field",
@@ -249,7 +252,9 @@ class SceneSpec:
     pin_fields: tuple[int, ...] = ()
     engine_mode: str = "native"
     scale: int | None = None
+    msaa: str | None = None
     widescreen: str | None = None
+    expected_texture_pack_active: bool | None = None
     min_unique_presents: int = 1
     expected_gpu_backend: str | None = None
     expected_rom_sha256: str | None = None
@@ -415,7 +420,9 @@ def _load_flagship_panel(
             pin_fields=tuple(pins_raw),
             engine_mode="native",
             scale=4,
+            msaa="4x",
             widescreen="16:9",
+            expected_texture_pack_active=False,
             min_unique_presents=1,
             expected_rom_sha256=rom_sha,
             expected_script_sha256=script_sha,
@@ -439,7 +446,9 @@ def _load_flagship_panel(
                     pin_fields=tuple(pins_raw),
                     engine_mode="native",
                     scale=4,
+                    msaa="4x",
                     widescreen="16:9",
+                    expected_texture_pack_active=True,
                     min_unique_presents=1,
                     expected_rom_sha256=rom_sha,
                     expected_script_sha256=script_sha,
@@ -525,6 +534,16 @@ def load_scenes(
                 f"{path}: scene {scene_id!r} `widescreen` must be 'classic', '16:9', or '21:9'"
             )
 
+        msaa = item.get("msaa")
+        if msaa is not None and msaa not in ("off", "4x"):
+            raise ValueError(f"{path}: scene {scene_id!r} `msaa` must be 'off' or '4x'")
+
+        expected_pack = item.get("expected_texture_pack_active")
+        if expected_pack is not None and not isinstance(expected_pack, bool):
+            raise ValueError(
+                f"{path}: scene {scene_id!r} `expected_texture_pack_active` must be boolean"
+            )
+
         min_unique = item.get("min_unique_presents", 1)
         if not _is_nonneg_int(min_unique):
             raise ValueError(f"{path}: scene {scene_id!r} invalid `min_unique_presents`")
@@ -566,7 +585,9 @@ def load_scenes(
                 pin_fields=tuple(pin_raw),
                 engine_mode=engine_mode,
                 scale=scale,
+                msaa=msaa,
                 widescreen=widescreen,
+                expected_texture_pack_active=expected_pack,
                 min_unique_presents=min_unique,
                 expected_gpu_backend=expected_backend,
                 expected_rom_sha256=expected_rom_sha,
@@ -598,6 +619,8 @@ def build_app_command(
         cmd.extend(["--play-pin-fields", ",".join(str(f) for f in scene.pin_fields)])
     if scene.scale is not None:
         cmd.extend(["--render-scale", SCALE_TO_FLAG[scene.scale]])
+    if scene.msaa is not None:
+        cmd.extend(["--msaa", scene.msaa])
     if scene.widescreen is not None:
         cmd.extend(["--widescreen-mode", scene.widescreen])
     if scene.engine_mode == "dynamic":
@@ -722,6 +745,7 @@ def validate_report(
     # Strict non-negative integer field checks (reject bools, floats, negatives).
     int_keys = (
         "scale",
+        "texture_pack_overrides",
         "target_fields",
         "play_start_field",
         "play_end_field",
@@ -772,9 +796,17 @@ def validate_report(
             f"invalid play window bounds: play_start_field={play_start_field}, "
             f"play_end_field={play_end_field}, fields_run={fields_run}"
         )
+    if play_end_field != fields_run:
+        failures.append(
+            f"truncated play window: play_end_field={play_end_field} != fields_run={fields_run}"
+        )
     if scene.play_window_start is not None and play_start_field != scene.play_window_start:
         failures.append(
             f"play_start_field={play_start_field} != requested {scene.play_window_start}"
+        )
+    elif scene.play_window_start is None and scene.pin_fields and play_start_field > min(scene.pin_fields):
+        failures.append(
+            f"play_start_field={play_start_field} exceeds earliest pin field {min(scene.pin_fields)}"
         )
 
     # Visibility AND foreground focus enforcement (B4).
@@ -852,10 +884,32 @@ def validate_report(
         failures.append(f"invalid scale {report['scale']!r}")
     elif scene.scale is not None and report["scale"] != scene.scale:
         failures.append(f"scale mismatch: got {report['scale']}x, expected {scene.scale}x")
+    if report["msaa"] not in ("off", "4x"):
+        failures.append(f"invalid msaa {report['msaa']!r}")
+    elif scene.msaa is not None and report["msaa"] != scene.msaa:
+        failures.append(f"msaa mismatch: got {report['msaa']!r}, expected {scene.msaa!r}")
     if scene.widescreen is not None and report["widescreen"] != scene.widescreen:
         failures.append(
             f"widescreen mismatch: got {report['widescreen']!r}, expected {scene.widescreen!r}"
         )
+    texture_pack_active = report["texture_pack_active"]
+    if not isinstance(texture_pack_active, bool):
+        failures.append(
+            f"texture_pack_active must be boolean (got {texture_pack_active!r})"
+        )
+    else:
+        if texture_pack_active and report["texture_pack_overrides"] < 1:
+            failures.append(
+                "texture_pack_active is true but texture_pack_overrides=0"
+            )
+        if (
+            scene.expected_texture_pack_active is not None
+            and texture_pack_active is not scene.expected_texture_pack_active
+        ):
+            failures.append(
+                f"texture_pack_active mismatch: got {texture_pack_active!r}, "
+                f"expected {scene.expected_texture_pack_active!r}"
+            )
     if (
         scene.expected_gpu_backend is not None
         and str(report["gpu_backend"]).lower() != scene.expected_gpu_backend.lower()
@@ -896,6 +950,17 @@ def validate_report(
         failures.append(
             f"inconsistent play-window instruction counters: play_native={play_native}, "
             f"play_non_idle={play_non_idle}, native={native_ins}, non_idle={non_idle}"
+        )
+    play_dynamic = play_non_idle - play_native
+    if play_dynamic > dynamic_ins:
+        failures.append(
+            f"play-window dynamic conservation mismatch: play_dynamic({play_dynamic}) > "
+            f"dynamic_instructions({dynamic_ins})"
+        )
+    if play_start_field == 1 and (play_native != native_ins or play_non_idle != non_idle):
+        failures.append(
+            f"full-run play window (play_start_field=1) must match full instruction totals: "
+            f"play=({play_native}/{play_non_idle}) != full=({native_ins}/{non_idle})"
         )
     if engine_mode == "native" and (native_ins == 0 or play_native == 0):
         failures.append(
@@ -1057,6 +1122,54 @@ def compare_against_baseline(
             )
         return failures
 
+    # 0. Strict baseline identity, play-window, and measurement-configuration binding (R2-1, R2-3).
+    if not _is_hex(baseline.get("rom_sha256"), 64):
+        failures.append("baseline missing valid rom_sha256 (regenerate baseline)")
+    elif actual["rom_sha256"] != baseline["rom_sha256"]:
+        failures.append(
+            f"baseline rom_sha256 mismatch: report has {actual['rom_sha256']!r}, "
+            f"baseline has {baseline['rom_sha256']!r}"
+        )
+
+    if not _is_hex(baseline.get("play_script_sha256"), 64):
+        failures.append("baseline missing valid play_script_sha256 (regenerate baseline)")
+    elif actual["play_script_sha256"] != baseline["play_script_sha256"]:
+        failures.append(
+            f"baseline play_script_sha256 mismatch: report has {actual['play_script_sha256']!r}, "
+            f"baseline has {baseline['play_script_sha256']!r}"
+        )
+
+    for window_key in ("play_start_field", "play_end_field", "fields_run"):
+        b_win = baseline.get(window_key)
+        if not _is_strict_int(b_win) or b_win < 1:
+            failures.append(f"baseline missing valid {window_key} (regenerate baseline)")
+        elif actual[window_key] != b_win:
+            failures.append(
+                f"baseline {window_key} mismatch: report has {actual[window_key]}, baseline has {b_win}"
+            )
+
+    for cfg_key in (
+        "engine_mode",
+        "scale",
+        "msaa",
+        "widescreen",
+        "texture_pack_active",
+        "texture_pack_overrides",
+    ):
+        if cfg_key not in baseline:
+            failures.append(f"baseline missing {cfg_key} (regenerate baseline)")
+        elif actual[cfg_key] != baseline[cfg_key]:
+            failures.append(
+                f"baseline config mismatch on {cfg_key}: report has {actual[cfg_key]!r}, "
+                f"baseline has {baseline[cfg_key]!r}"
+            )
+    for host_key in ("platform", "gpu_backend"):
+        if host_key in baseline and str(actual[host_key]).lower() != str(baseline[host_key]).lower():
+            failures.append(
+                f"baseline {host_key} mismatch: report has {actual[host_key]!r}, "
+                f"baseline has {baseline[host_key]!r}"
+            )
+
     # 1a. Emulation-thread wall-time regression check (`p50`, `p95`, `mean`).
     actual_emu = actual["emulation_ms"]
     base_emu = baseline["emulation_ms"]
@@ -1202,12 +1315,17 @@ def compare_against_baseline(
 
 def extract_baseline_entry(report: Mapping[str, Any]) -> dict[str, Any]:
     return {
+        "platform": report["platform"],
+        "gpu_backend": report["gpu_backend"],
         "engine_mode": report["engine_mode"],
         "execution_lane": report["execution_lane"],
         "rom_sha256": report["rom_sha256"],
         "play_script_sha256": report["play_script_sha256"],
         "scale": report["scale"],
+        "msaa": report["msaa"],
         "widescreen": report["widescreen"],
+        "texture_pack_active": report["texture_pack_active"],
+        "texture_pack_overrides": report["texture_pack_overrides"],
         "play_start_field": report["play_start_field"],
         "play_end_field": report["play_end_field"],
         "fields_run": report["fields_run"],
@@ -1233,7 +1351,7 @@ def extract_baseline_entry(report: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def load_baseline(path: Path) -> dict[str, Any]:
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object_pairs)
     if not isinstance(data, dict) or data.get("schema") != BASELINE_SCHEMA_V1:
         raise ValueError(f"{path}: expected baseline schema {BASELINE_SCHEMA_V1!r}")
     if not isinstance(data.get("scenes"), dict):
@@ -1256,10 +1374,17 @@ def verify_receipt(
     if not isinstance(receipt, Mapping):
         return False, [f"malformed receipt: expected JSON object, got {type(receipt).__name__}"]
 
+    seen_scene_ids: set[str] = set()
+    for scene in scenes:
+        validate_scene_id(scene.scene_id, "verify_receipt")
+        if scene.scene_id in seen_scene_ids:
+            return False, [f"{scene.scene_id}: duplicate scene id in requested scenes list"]
+        seen_scene_ids.add(scene.scene_id)
+
     baseline_scenes = baseline_data.get("scenes", {}) if baseline_data else {}
     schema = receipt.get("schema")
 
-    reports_by_id: dict[str, Any] = {}
+    reports_by_id: dict[str, list[Any]] = {}
     if schema == SUMMARY_SCHEMA_V1:
         if receipt.get("status") != "pass":
             failures.append(f"receipt status is not 'pass' (got {receipt.get('status')!r})")
@@ -1274,9 +1399,16 @@ def verify_receipt(
             if not isinstance(sid, str):
                 failures.append("scene entry missing string `id`")
                 continue
+            try:
+                validate_scene_id(sid, "receipt")
+            except ValueError as exc:
+                failures.append(str(exc))
+                continue
+            if sid in reports_by_id:
+                failures.append(f"{sid}: duplicate scene entry in receipt")
             if entry.get("status") != "pass":
                 failures.append(f"{sid}: receipt scene status is {entry.get('status')!r}")
-            reports_by_id[sid] = entry.get("report")
+            reports_by_id.setdefault(sid, []).append(entry.get("report"))
     elif schema == REPORT_SCHEMA_V1:
         if len(scenes) != 1:
             return (
@@ -1285,7 +1417,7 @@ def verify_receipt(
                     f"single-report receipt requires a 1-scene list, got {len(scenes)} scenes"
                 ],
             )
-        reports_by_id[scenes[0].scene_id] = receipt
+        reports_by_id[scenes[0].scene_id] = [receipt]
     else:
         return (
             False,
@@ -1300,22 +1432,22 @@ def verify_receipt(
         if scene.scene_id not in reports_by_id:
             failures.append(f"{scene.scene_id}: missing from receipt")
             continue
-        rep = reports_by_id[scene.scene_id]
-        scene_failures = validate_report(
-            rep,
-            scene,
-            scene_thresholds,
-            require_clean=require_clean,
-            allow_no_audio=allow_no_audio,
-            expected_engine_sha=expected_engine_sha,
-        )
-        base_entry = baseline_scenes.get(scene.scene_id)
-        if baseline_data is not None and base_entry is None:
-            scene_failures.append(f"scene {scene.scene_id!r} absent from baseline")
-        elif not scene_failures:
-            scene_failures.extend(compare_against_baseline(rep, base_entry, scene_thresholds))
-        for msg in scene_failures:
-            failures.append(f"{scene.scene_id}: {msg}")
+        for rep in reports_by_id[scene.scene_id]:
+            scene_failures = validate_report(
+                rep,
+                scene,
+                scene_thresholds,
+                require_clean=require_clean,
+                allow_no_audio=allow_no_audio,
+                expected_engine_sha=expected_engine_sha,
+            )
+            base_entry = baseline_scenes.get(scene.scene_id)
+            if baseline_data is not None and base_entry is None:
+                scene_failures.append(f"scene {scene.scene_id!r} absent from baseline")
+            elif not scene_failures:
+                scene_failures.extend(compare_against_baseline(rep, base_entry, scene_thresholds))
+            for msg in scene_failures:
+                failures.append(f"{scene.scene_id}: {msg}")
 
     return (not failures), failures
 
@@ -1352,8 +1484,12 @@ def run_suite(
             },
         )
 
+    seen_ids: set[str] = set()
     for scene in scenes:
         validate_scene_id(scene.scene_id, "run_suite")
+        if scene.scene_id in seen_ids:
+            raise ValueError(f"run_suite: duplicate scene id {scene.scene_id!r}")
+        seen_ids.add(scene.scene_id)
 
     temp_reports: tempfile.TemporaryDirectory[str] | None = None
     if reports_dir is None:
@@ -1525,7 +1661,10 @@ def _synthetic_report(
         "play_script_sha256": script_sha256,
         "input_provenance": "stamped script",
         "scale": 4,
+        "msaa": "4x",
         "widescreen": "16:9",
+        "texture_pack_active": False,
+        "texture_pack_overrides": 0,
         "target_fields": 300,
         "play_start_field": 60,
         "play_end_field": 300,
@@ -1542,15 +1681,15 @@ def _synthetic_report(
         "wall_ms": {"p50": 16.67, "p95": 17.2, "max": 18.5, "worst_second_fps": 59.8},
         "canonical_instructions": 1_000_000,
         "batched_idle_instructions": 50_000,
-        "native_instructions": 920_000,
+        "native_instructions": 912_000,
         "play_native_instructions": 760_000,
-        "play_non_idle_instructions": 800_000,
-        "dynamic_instructions": 30_000,
+        "play_non_idle_instructions": 790_000,
+        "dynamic_instructions": 38_000,
         "idle_instructions": 50_000,
         "non_idle_instructions": 950_000,
-        "play_native_share": 0.95,
-        "non_idle_native_share": round(920_000 / 950_000, 6),
-        "native_by_origin": {"proven_resident": 700_000, "proven_overlay": 220_000},
+        "play_native_share": round(760_000 / 790_000, 6),
+        "non_idle_native_share": round(912_000 / 950_000, 6),
+        "native_by_origin": {"proven_resident": 700_000, "proven_overlay": 212_000},
         "hd_fields": 292,
         "hd_sd_switches": 1,
         "ws_fields": 292,
@@ -1807,7 +1946,10 @@ def run_self_test() -> int:
             ),
             (
                 "planted_nan_share",
-                json.dumps(make_report()).replace('"play_native_share": 0.95', '"play_native_share": NaN'),
+                json.dumps(make_report()).replace(
+                    f'"play_native_share": {round(760_000 / 790_000, 6)}',
+                    '"play_native_share": NaN',
+                ),
                 quiet_sampler,
                 "play_native_share out of range",
             ),
@@ -2023,12 +2165,244 @@ def run_self_test() -> int:
                 "play_script_sha256 mismatch",
             ),
             (
+                "planted_truncated_play_window",
+                make_report(play_end_field=60),
+                quiet_sampler,
+                "truncated play window: play_end_field=60 != fields_run=300",
+            ),
+            (
+                "planted_impossible_play_dynamic_conservation",
+                make_report(
+                    native_instructions=920_000,
+                    dynamic_instructions=30_000,
+                    non_idle_native_share=round(920_000 / 950_000, 6),
+                    play_native_instructions=760_000,
+                    play_non_idle_instructions=800_000,
+                    play_native_share=0.95,
+                ),
+                quiet_sampler,
+                "play-window dynamic conservation mismatch",
+            ),
+            (
                 "planted_dirty_build",
                 make_report(dirty=True),
                 quiet_sampler,
                 "build is dirty",
             ),
         ]
+
+        # R2-1, R2-3, R2-4 explicit dual-path (strict run_suite + verify_receipt) proofs.
+        # 1. Truncated play window (60..60) must fail in verify_receipt too (R2-1).
+        trunc_receipt = json.loads(json.dumps(clean_receipt))
+        trunc_receipt["scenes"][0]["report"]["play_end_field"] = 60
+        trunc_ok, trunc_failures = verify_receipt(
+            trunc_receipt,
+            scenes,
+            thresholds,
+            baseline_data=baseline,
+            expected_engine_sha=expected_sha,
+            require_clean=True,
+        )
+        assert not trunc_ok and any("truncated play window" in m for m in trunc_failures), (
+            f"truncated play window receipt should fail: {trunc_failures}"
+        )
+
+        # 2. Baseline play-window mismatch (scene + report use start=120 vs baseline start=60) (R2-1).
+        shifted_scenes = [dataclasses.replace(scenes[0], play_window_start=120)]
+        shifted_report = make_report(play_start_field=120)
+        mock_payload_file.write_text(json.dumps(shifted_report), encoding="utf-8")
+        win_ok, win_summary = run_suite(
+            app_cmd,
+            shifted_scenes,
+            thresholds,
+            baseline_data=baseline,
+            require_clean=True,
+            expected_engine_sha=expected_sha,
+            host_sampler=quiet_sampler,
+        )
+        assert not win_ok and any("baseline play_start_field mismatch" in m for m in win_summary["failures"])
+        shifted_receipt = json.loads(json.dumps(clean_receipt))
+        shifted_receipt["scenes"][0]["report"] = shifted_report
+        win_rec_ok, win_rec_failures = verify_receipt(
+            shifted_receipt,
+            shifted_scenes,
+            thresholds,
+            baseline_data=baseline,
+            expected_engine_sha=expected_sha,
+            require_clean=True,
+        )
+        assert not win_rec_ok and any("baseline play_start_field mismatch" in m for m in win_rec_failures)
+
+        # 3. Impossible play-window dynamic count conservation in verify_receipt (R2-1).
+        bad_cons_receipt = json.loads(json.dumps(clean_receipt))
+        bad_cons_receipt["scenes"][0]["report"].update(
+            native_instructions=920_000,
+            dynamic_instructions=30_000,
+            non_idle_native_share=round(920_000 / 950_000, 6),
+            play_native_instructions=760_000,
+            play_non_idle_instructions=800_000,
+            play_native_share=0.95,
+        )
+        cons_ok, cons_failures = verify_receipt(
+            bad_cons_receipt,
+            scenes,
+            thresholds,
+            baseline_data=baseline,
+            expected_engine_sha=expected_sha,
+            require_clean=True,
+        )
+        assert not cons_ok and any("play-window dynamic conservation mismatch" in m for m in cons_failures)
+
+        # 4. Baseline replacement ROM (scene + report switch to ROM B while baseline stays ROM A) (R2-3).
+        rom_b_path = root / "replacement.z64"
+        rom_b_path.write_bytes(b"\x80\x37\x12\x40" + b"\x11" * 60)
+        rom_b_sha = compute_normalized_rom_sha256(rom_b_path)
+        assert rom_b_sha != rom_sha
+        rom_b_scenes = [
+            dataclasses.replace(scenes[0], rom=rom_b_path, expected_rom_sha256=rom_b_sha)
+        ]
+        rom_b_report = make_report(rom_sha256=rom_b_sha)
+        mock_payload_file.write_text(json.dumps(rom_b_report), encoding="utf-8")
+        rom_rep_ok, rom_rep_summary = run_suite(
+            app_cmd,
+            rom_b_scenes,
+            thresholds,
+            baseline_data=baseline,
+            require_clean=True,
+            expected_engine_sha=expected_sha,
+            host_sampler=quiet_sampler,
+        )
+        assert not rom_rep_ok and any("baseline rom_sha256 mismatch" in m for m in rom_rep_summary["failures"])
+        rom_b_receipt = json.loads(json.dumps(clean_receipt))
+        rom_b_receipt["scenes"][0]["report"] = rom_b_report
+        rom_b_rec_ok, rom_b_rec_failures = verify_receipt(
+            rom_b_receipt,
+            rom_b_scenes,
+            thresholds,
+            baseline_data=baseline,
+            expected_engine_sha=expected_sha,
+            require_clean=True,
+        )
+        assert not rom_b_rec_ok and any("baseline rom_sha256 mismatch" in m for m in rom_b_rec_failures)
+
+        # 5. Baseline replacement script (scene + report switch to script B while baseline stays script A) (R2-3).
+        script_b_path = root / "replacement.play.json"
+        script_b_path.write_text(json.dumps([[1, 0, 0]] * 300), encoding="utf-8")
+        script_b_sha = compute_file_sha256(script_b_path)
+        assert script_b_sha != script_sha
+        script_b_scenes = [
+            dataclasses.replace(
+                scenes[0], play_script=script_b_path, expected_script_sha256=script_b_sha
+            )
+        ]
+        script_b_report = make_report(script_sha256=script_b_sha)
+        mock_payload_file.write_text(json.dumps(script_b_report), encoding="utf-8")
+        scr_rep_ok, scr_rep_summary = run_suite(
+            app_cmd,
+            script_b_scenes,
+            thresholds,
+            baseline_data=baseline,
+            require_clean=True,
+            expected_engine_sha=expected_sha,
+            host_sampler=quiet_sampler,
+        )
+        assert not scr_rep_ok and any(
+            "baseline play_script_sha256 mismatch" in m for m in scr_rep_summary["failures"]
+        )
+        script_b_receipt = json.loads(json.dumps(clean_receipt))
+        script_b_receipt["scenes"][0]["report"] = script_b_report
+        scr_b_rec_ok, scr_b_rec_failures = verify_receipt(
+            script_b_receipt,
+            script_b_scenes,
+            thresholds,
+            baseline_data=baseline,
+            expected_engine_sha=expected_sha,
+            require_clean=True,
+        )
+        assert not scr_b_rec_ok and any(
+            "baseline play_script_sha256 mismatch" in m for m in scr_b_rec_failures
+        )
+
+        # 6. Baseline measurement-config mismatch (MSAA / scale / aspect / texture pack) (R2-3).
+        for cfg_name, scene_patch, report_patch, expected_cfg_msg in (
+            ("msaa", {"msaa": "off"}, {"msaa": "off"}, "baseline config mismatch on msaa"),
+            ("scale", {"scale": 2}, {"scale": 2}, "baseline config mismatch on scale"),
+            (
+                "widescreen",
+                {"widescreen": "classic"},
+                {"widescreen": "classic"},
+                "baseline config mismatch on widescreen",
+            ),
+            (
+                "texture_pack",
+                {"expected_texture_pack_active": True},
+                {"texture_pack_active": True, "texture_pack_overrides": 12},
+                "baseline config mismatch on texture_pack_active",
+            ),
+        ):
+            cfg_scenes = [dataclasses.replace(scenes[0], **scene_patch)]
+            cfg_report = make_report(**report_patch)
+            mock_payload_file.write_text(json.dumps(cfg_report), encoding="utf-8")
+            cfg_ok, cfg_summary = run_suite(
+                app_cmd,
+                cfg_scenes,
+                thresholds,
+                baseline_data=baseline,
+                require_clean=True,
+                expected_engine_sha=expected_sha,
+                host_sampler=quiet_sampler,
+            )
+            assert not cfg_ok and any(expected_cfg_msg in m for m in cfg_summary["failures"]), (
+                f"config mismatch {cfg_name} failed to trigger in run_suite: {cfg_summary['failures']}"
+            )
+            cfg_receipt = json.loads(json.dumps(clean_receipt))
+            cfg_receipt["scenes"][0]["report"] = cfg_report
+            cfg_rec_ok, cfg_rec_failures = verify_receipt(
+                cfg_receipt,
+                cfg_scenes,
+                thresholds,
+                baseline_data=baseline,
+                expected_engine_sha=expected_sha,
+                require_clean=True,
+            )
+            assert not cfg_rec_ok and any(expected_cfg_msg in m for m in cfg_rec_failures), (
+                f"config mismatch {cfg_name} failed to trigger in verify_receipt: {cfg_rec_failures}"
+            )
+
+        # 7. Duplicate receipt scene ID hiding an earlier wrong-revision report (R2-4).
+        dup_receipt = json.loads(json.dumps(clean_receipt))
+        bad_entry = json.loads(json.dumps(clean_receipt["scenes"][0]))
+        bad_entry["report"]["engine_sha"] = "f" * 40
+        dup_receipt["scenes"] = [bad_entry, json.loads(json.dumps(clean_receipt["scenes"][0]))]
+        dup_ok, dup_failures = verify_receipt(
+            dup_receipt,
+            scenes,
+            thresholds,
+            baseline_data=baseline,
+            expected_engine_sha=expected_sha,
+            require_clean=True,
+        )
+        assert not dup_ok, "duplicate scene entry in receipt unexpectedly passed!"
+        assert any("duplicate scene entry in receipt" in m for m in dup_failures), dup_failures
+        assert any("engine_sha mismatch" in m for m in dup_failures), dup_failures
+        dup_receipt_path = root / "dup.receipt.json"
+        dup_receipt_path.write_text(json.dumps(dup_receipt), encoding="utf-8")
+        assert (
+            main(
+                [
+                    "--verify-receipt",
+                    str(dup_receipt_path),
+                    "--scenes",
+                    str(scenes_path),
+                    "--baseline",
+                    str(baseline_path),
+                    "--expected-engine-sha",
+                    expected_sha,
+                ]
+            )
+            == 1
+        ), "CLI --verify-receipt unexpectedly accepted duplicate receipt entries!"
+        print("[self-test] PASS (caught R2-1/R2-3/R2-4 dual-path window, baseline ROM/script/config, and duplicate receipt bypasses)")
 
         total_cases = 0
         for name, raw_text, sampler, expected_substring in planted_raw_cases:
@@ -2239,7 +2613,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.verify_receipt is not None:
         try:
-            receipt_data = json.loads(args.verify_receipt.read_text(encoding="utf-8"))
+            receipt_data = json.loads(
+                args.verify_receipt.read_text(encoding="utf-8"),
+                object_pairs_hook=_unique_object_pairs,
+            )
         except Exception as exc:
             print(f"error: unreadable receipt {args.verify_receipt}: {exc}", file=sys.stderr)
             return 1
