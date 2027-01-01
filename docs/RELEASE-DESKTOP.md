@@ -395,3 +395,12 @@ $env:RUSTC = "<data-dir>\toolchains\rustc-1.100.0-x86_64-pc-windows-gnullvm\bin\
   --probe-artifacts "<data-dir>\aot-engine\<rev>\shell.jsonl" `
   --out <out\game.exe>
 ```
+
+### Zero-Dev-Tool Sandbox & Windows Defender Pre-Flight
+
+See [Zero-Dev-Tool Sandbox & Windows Defender / SmartScreen Pre-Flight Guide](ZERO-DEV-SANDBOX-AND-DEFENDER.md)
+for the automated stripped-PATH sandbox verifier
+([`scripts/test-zero-dev-sandbox.py`](../scripts/test-zero-dev-sandbox.py)),
+Tier 2 virgin macOS/Windows VM checklists, Windows Defender rename-lock
+hardening, `MpCmdRun` / `Get-MpThreatDetection` pre-flight commands, and the
+owner-only Authenticode / SmartScreen release checklist.

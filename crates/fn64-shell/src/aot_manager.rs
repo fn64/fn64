@@ -1669,32 +1669,188 @@ pub(crate) fn staged_receipt(built: &Path) -> PathBuf {
     built.with_extension("json")
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const WINDOWS_RENAME_MAX_ATTEMPTS: usize = 8;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const WINDOWS_RENAME_BASE_DELAY: Duration = Duration::from_millis(25);
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const WINDOWS_RENAME_MAX_DELAY: Duration = Duration::from_millis(500);
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_ERROR_ACCESS_DENIED: i32 = 5;
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_ERROR_SHARING_VIOLATION: i32 = 32;
+
+/// Whether `error` indicates a transient Windows Defender / real-time scanner
+/// lock during `.exe` or directory publication (`ERROR_ACCESS_DENIED` = 5,
+/// `ERROR_SHARING_VIOLATION` = 32, or `ErrorKind::PermissionDenied`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_windows_transient_rename_error(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(
+            error.raw_os_error(),
+            Some(WINDOWS_ERROR_ACCESS_DENIED | WINDOWS_ERROR_SHARING_VIOLATION)
+        )
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_rename_backoff_delay(
+    retry_index: usize,
+    base_delay: Duration,
+    max_delay: Duration,
+) -> Duration {
+    let shift = retry_index.min(16) as u32;
+    let multiplier = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+    base_delay.saturating_mul(multiplier).min(max_delay)
+}
+
+/// Run `op` with bounded exponential backoff while it fails with a transient
+/// Windows Defender sharing/access error. Non-transient errors return
+/// immediately with zero retries; exhausted attempts return the last error.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn retry_transient_rename_with<Op, Sleep>(
+    max_attempts: usize,
+    base_delay: Duration,
+    max_delay: Duration,
+    mut op: Op,
+    mut sleep: Sleep,
+) -> std::io::Result<()>
+where
+    Op: FnMut() -> std::io::Result<()>,
+    Sleep: FnMut(Duration),
+{
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if attempt + 1 < attempts && is_windows_transient_rename_error(&error) =>
+            {
+                sleep(windows_rename_backoff_delay(attempt, base_delay, max_delay));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("retry loop always returns on the final attempt")
+}
+
+/// Rename `src` to `dst`, retrying transient Windows Defender scanner locks
+/// (`ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION`) with bounded exponential
+/// backoff on Windows. On non-Windows hosts this calls `std::fs::rename` once.
+pub(crate) fn rename_with_windows_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        retry_transient_rename_with(
+            WINDOWS_RENAME_MAX_ATTEMPTS,
+            WINDOWS_RENAME_BASE_DELAY,
+            WINDOWS_RENAME_MAX_DELAY,
+            || std::fs::rename(src, dst),
+            std::thread::sleep,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(src, dst)
+    }
+}
+
 /// Replace `dst` with `src`. On Unix `rename` replaces atomically; on Windows
 /// an existing read-only or running `.exe` target may reject in-place
-/// overwrite, so move it aside to a sibling `.old.<pid>` file first.
+/// overwrite (moved aside to `.old.<pid>`), and Windows Defender real-time
+/// scanning may transiently hold `src` or `dst` with OS error 5 / 32 (retried
+/// with bounded exponential backoff).
 pub(crate) fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
-    match std::fs::rename(src, dst) {
+    #[cfg(windows)]
+    {
+        replace_file_with(
+            src,
+            dst,
+            |from, to| std::fs::rename(from, to),
+            exists,
+            remove_if_there,
+            std::thread::sleep,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(src, dst)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn replace_file_with<Rename, Exists, Remove, Sleep>(
+    src: &Path,
+    dst: &Path,
+    mut rename_fn: Rename,
+    mut exists_fn: Exists,
+    mut remove_fn: Remove,
+    mut sleep_fn: Sleep,
+) -> std::io::Result<()>
+where
+    Rename: FnMut(&Path, &Path) -> std::io::Result<()>,
+    Exists: FnMut(&Path) -> std::io::Result<bool>,
+    Remove: FnMut(&Path) -> std::io::Result<()>,
+    Sleep: FnMut(Duration),
+{
+    match rename_fn(src, dst) {
         Ok(()) => Ok(()),
-        #[cfg(windows)]
         Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
-            ) && exists(dst)? =>
+            if (error.kind() == std::io::ErrorKind::AlreadyExists
+                || is_windows_transient_rename_error(&error))
+                && exists_fn(dst)? =>
         {
             let aside = old_replaced_path(dst);
-            let _ = remove_if_there(&aside);
-            std::fs::rename(dst, &aside)?;
-            match std::fs::rename(src, dst) {
+            let _ = remove_fn(&aside);
+            retry_transient_rename_with(
+                WINDOWS_RENAME_MAX_ATTEMPTS,
+                WINDOWS_RENAME_BASE_DELAY,
+                WINDOWS_RENAME_MAX_DELAY,
+                || rename_fn(dst, &aside),
+                &mut sleep_fn,
+            )?;
+            match retry_transient_rename_with(
+                WINDOWS_RENAME_MAX_ATTEMPTS,
+                WINDOWS_RENAME_BASE_DELAY,
+                WINDOWS_RENAME_MAX_DELAY,
+                || rename_fn(src, dst),
+                &mut sleep_fn,
+            ) {
                 Ok(()) => {
-                    let _ = remove_if_there(&aside);
+                    let _ = remove_fn(&aside);
                     Ok(())
                 }
                 Err(rename_err) => {
-                    let _ = std::fs::rename(&aside, dst);
+                    let _ = retry_transient_rename_with(
+                        WINDOWS_RENAME_MAX_ATTEMPTS,
+                        WINDOWS_RENAME_BASE_DELAY,
+                        WINDOWS_RENAME_MAX_DELAY,
+                        || rename_fn(&aside, dst),
+                        &mut sleep_fn,
+                    );
                     Err(rename_err)
                 }
             }
+        }
+        Err(error) if is_windows_transient_rename_error(&error) => {
+            // `dst` is absent (first native `.exe` publish): retry transient
+            // Defender scanner locks on `src` up to `WINDOWS_RENAME_MAX_ATTEMPTS`.
+            let mut retry_idx = 0usize;
+            let mut last_err = error;
+            while retry_idx + 1 < WINDOWS_RENAME_MAX_ATTEMPTS {
+                sleep_fn(windows_rename_backoff_delay(
+                    retry_idx,
+                    WINDOWS_RENAME_BASE_DELAY,
+                    WINDOWS_RENAME_MAX_DELAY,
+                ));
+                match rename_fn(src, dst) {
+                    Ok(()) => return Ok(()),
+                    Err(next_err) if is_windows_transient_rename_error(&next_err) => {
+                        last_err = next_err;
+                        retry_idx += 1;
+                    }
+                    Err(next_err) => return Err(next_err),
+                }
+            }
+            Err(last_err)
         }
         Err(error) => Err(error),
     }
@@ -11244,6 +11400,228 @@ mod cross_platform_tests {
             .unwrap()
             .to_string_lossy()
             .starts_with("target.bin.old."));
+    }
+
+    #[test]
+    fn windows_transient_rename_classifier_matches_os_5_32_and_permission_denied() {
+        assert!(is_windows_transient_rename_error(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "access denied",
+        )));
+        assert!(is_windows_transient_rename_error(
+            &std::io::Error::from_raw_os_error(WINDOWS_ERROR_ACCESS_DENIED),
+        ));
+        assert!(is_windows_transient_rename_error(
+            &std::io::Error::from_raw_os_error(WINDOWS_ERROR_SHARING_VIOLATION),
+        ));
+        assert!(!is_windows_transient_rename_error(&std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing",
+        )));
+        assert!(!is_windows_transient_rename_error(&std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "exists",
+        )));
+        assert!(!is_windows_transient_rename_error(&std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid",
+        )));
+    }
+
+    #[test]
+    fn windows_rename_retry_recovers_with_bounded_exponential_backoff() {
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+        retry_transient_rename_with(
+            WINDOWS_RENAME_MAX_ATTEMPTS,
+            WINDOWS_RENAME_BASE_DELAY,
+            WINDOWS_RENAME_MAX_DELAY,
+            || {
+                attempts += 1;
+                match attempts {
+                    1 => Err(std::io::Error::from_raw_os_error(
+                        WINDOWS_ERROR_SHARING_VIOLATION,
+                    )),
+                    2 => Err(std::io::Error::from_raw_os_error(
+                        WINDOWS_ERROR_ACCESS_DENIED,
+                    )),
+                    3 => Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "defender scan lock",
+                    )),
+                    _ => Ok(()),
+                }
+            },
+            |delay| sleeps.push(delay),
+        )
+        .unwrap();
+        assert_eq!(attempts, 4);
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_millis(25),
+                Duration::from_millis(50),
+                Duration::from_millis(100),
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_rename_retry_fails_immediately_on_non_transient_and_bounds_exhaustion() {
+        let mut non_transient_sleeps = Vec::new();
+        let mut non_transient_attempts = 0usize;
+        let err = retry_transient_rename_with(
+            WINDOWS_RENAME_MAX_ATTEMPTS,
+            WINDOWS_RENAME_BASE_DELAY,
+            WINDOWS_RENAME_MAX_DELAY,
+            || {
+                non_transient_attempts += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "missing source",
+                ))
+            },
+            |delay| non_transient_sleeps.push(delay),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(non_transient_attempts, 1);
+        assert!(non_transient_sleeps.is_empty());
+
+        let mut exhausted_sleeps = Vec::new();
+        let mut exhausted_attempts = 0usize;
+        let err = retry_transient_rename_with(
+            WINDOWS_RENAME_MAX_ATTEMPTS,
+            WINDOWS_RENAME_BASE_DELAY,
+            WINDOWS_RENAME_MAX_DELAY,
+            || {
+                exhausted_attempts += 1;
+                Err(std::io::Error::from_raw_os_error(
+                    WINDOWS_ERROR_SHARING_VIOLATION,
+                ))
+            },
+            |delay| exhausted_sleeps.push(delay),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(WINDOWS_ERROR_SHARING_VIOLATION));
+        assert_eq!(exhausted_attempts, WINDOWS_RENAME_MAX_ATTEMPTS);
+        assert_eq!(
+            exhausted_sleeps,
+            vec![
+                Duration::from_millis(25),
+                Duration::from_millis(50),
+                Duration::from_millis(100),
+                Duration::from_millis(200),
+                Duration::from_millis(400),
+                Duration::from_millis(500),
+                Duration::from_millis(500),
+            ]
+        );
+    }
+
+    #[test]
+    fn replace_file_windows_semantics_retries_first_publish_and_move_aside_with_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("staged.exe");
+        let dst = dir.path().join("fn64-game.exe");
+
+        // Case 1: First publish (`dst` absent) transiently locked by Defender (OS error 32 -> 5 -> Ok).
+        std::fs::write(&src, b"v1-exe").unwrap();
+        let mut first_calls = 0usize;
+        let mut first_sleeps = Vec::new();
+        replace_file_with(
+            &src,
+            &dst,
+            |from, to| {
+                first_calls += 1;
+                if first_calls == 1 {
+                    return Err(std::io::Error::from_raw_os_error(
+                        WINDOWS_ERROR_SHARING_VIOLATION,
+                    ));
+                }
+                if first_calls == 2 {
+                    return Err(std::io::Error::from_raw_os_error(
+                        WINDOWS_ERROR_ACCESS_DENIED,
+                    ));
+                }
+                std::fs::rename(from, to)
+            },
+            exists,
+            remove_if_there,
+            |delay| first_sleeps.push(delay),
+        )
+        .unwrap();
+        assert_eq!(first_calls, 3);
+        assert_eq!(
+            first_sleeps,
+            vec![Duration::from_millis(25), Duration::from_millis(50)]
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), b"v1-exe");
+        assert!(!src.exists());
+
+        // Case 2: Upgrade (`dst` exists) hits PermissionDenied on direct rename, moves `dst` aside,
+        // retries Defender lock on `src -> dst`, and cleans up `.old.<pid>`.
+        std::fs::write(&src, b"v2-exe").unwrap();
+        let mut direct_failed = false;
+        let mut src_to_dst_locks = 0usize;
+        let mut upgrade_sleeps = Vec::new();
+        replace_file_with(
+            &src,
+            &dst,
+            |from, to| {
+                if from == src && to == dst && !direct_failed {
+                    direct_failed = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "running exe",
+                    ));
+                }
+                if from == src && to == dst && src_to_dst_locks < 2 {
+                    src_to_dst_locks += 1;
+                    return Err(std::io::Error::from_raw_os_error(
+                        WINDOWS_ERROR_SHARING_VIOLATION,
+                    ));
+                }
+                std::fs::rename(from, to)
+            },
+            exists,
+            remove_if_there,
+            |delay| upgrade_sleeps.push(delay),
+        )
+        .unwrap();
+        assert_eq!(src_to_dst_locks, 2);
+        assert_eq!(
+            upgrade_sleeps,
+            vec![Duration::from_millis(25), Duration::from_millis(50)]
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), b"v2-exe");
+        assert!(!old_replaced_path(&dst).exists());
+
+        // Case 3: Upgrade fails permanently on `src -> dst` after moving `dst` aside ->
+        // restores `aside -> dst` cleanly so the previous executable is preserved.
+        std::fs::write(&src, b"v3-broken").unwrap();
+        let mut rollback_sleeps = Vec::new();
+        let err = replace_file_with(
+            &src,
+            &dst,
+            |from, to| {
+                if from == src && to == dst {
+                    return Err(std::io::Error::from_raw_os_error(
+                        WINDOWS_ERROR_SHARING_VIOLATION,
+                    ));
+                }
+                std::fs::rename(from, to)
+            },
+            exists,
+            remove_if_there,
+            |delay| rollback_sleeps.push(delay),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(WINDOWS_ERROR_SHARING_VIOLATION));
+        assert_eq!(rollback_sleeps.len(), WINDOWS_RENAME_MAX_ATTEMPTS - 1);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"v2-exe");
+        assert_eq!(std::fs::read(&src).unwrap(), b"v3-broken");
+        assert!(!old_replaced_path(&dst).exists());
     }
 
     #[test]

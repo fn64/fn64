@@ -1703,25 +1703,44 @@ fn verify_staged_layer2(
 
 /// Atomically replace `dest_dir` with `staged_dir` (same filesystem under
 /// `data_dir`). If `dest_dir` already exists, swap it to a backup inside
-/// `backup_root` first and restore it if the move fails.
+/// `backup_root` first and restore it if the move fails. On Windows, retries
+/// transient Defender real-time scanner locks (`ERROR_ACCESS_DENIED` /
+/// `ERROR_SHARING_VIOLATION`) with bounded exponential backoff.
 fn atomic_replace_dir(
     staged_dir: &Path,
     dest_dir: &Path,
     backup_root: &Path,
 ) -> Result<(), InstallerError> {
+    atomic_replace_dir_with(
+        staged_dir,
+        dest_dir,
+        backup_root,
+        super::rename_with_windows_retry,
+    )
+}
+
+fn atomic_replace_dir_with<Rename>(
+    staged_dir: &Path,
+    dest_dir: &Path,
+    backup_root: &Path,
+    mut rename_fn: Rename,
+) -> Result<(), InstallerError>
+where
+    Rename: FnMut(&Path, &Path) -> io::Result<()>,
+{
     if let Some(parent) = dest_dir.parent() {
         fs::create_dir_all(parent)?;
     }
     let backup = if dest_dir.exists() {
         let b = backup_root.join("replaced-backup");
         let _ = fs::remove_dir_all(&b);
-        fs::rename(dest_dir, &b)?;
+        rename_fn(dest_dir, &b)?;
         Some(b)
     } else {
         None
     };
 
-    match fs::rename(staged_dir, dest_dir) {
+    match rename_fn(staged_dir, dest_dir) {
         Ok(()) => {
             if let Some(b) = backup {
                 let _ = fs::remove_dir_all(b);
@@ -1730,7 +1749,7 @@ fn atomic_replace_dir(
         }
         Err(err) => {
             if let Some(b) = backup {
-                let _ = fs::rename(b, dest_dir);
+                let _ = rename_fn(&b, dest_dir);
             }
             Err(InstallerError::Io(err))
         }
@@ -3702,5 +3721,87 @@ mod tests {
         let ready_plan = probe_native_setup_with(&win_probe, data.path(), None, Some(TEST_REV));
         assert_eq!(ready_plan.status, SetupStatus::Ready);
         assert_eq!(ready_plan.abi_lane, AbiLane::WindowsGnullvm);
+    }
+
+    #[test]
+    fn installer_atomic_replace_dir_retries_windows_defender_locks_and_rolls_back_on_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let staging = root.path().join("staging");
+        let staged_dir = staging.join("staged-engine");
+        let dest_dir = root.path().join("aot-engine").join(TEST_REV);
+        fs::create_dir_all(&staged_dir).unwrap();
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::write(staged_dir.join("marker.txt"), b"new-engine").unwrap();
+        fs::write(dest_dir.join("marker.txt"), b"old-engine").unwrap();
+
+        // Simulate transient Defender locks (OS error 32 then 5) on both backup and swap renames.
+        let mut sleeps = Vec::new();
+        let mut backup_locks = 0usize;
+        let mut swap_locks = 0usize;
+        atomic_replace_dir_with(&staged_dir, &dest_dir, &staging, |from, to| {
+            crate::aot_manager::retry_transient_rename_with(
+                crate::aot_manager::WINDOWS_RENAME_MAX_ATTEMPTS,
+                crate::aot_manager::WINDOWS_RENAME_BASE_DELAY,
+                crate::aot_manager::WINDOWS_RENAME_MAX_DELAY,
+                || {
+                    if from == dest_dir && backup_locks < 1 {
+                        backup_locks += 1;
+                        return Err(io::Error::from_raw_os_error(32));
+                    }
+                    if from == staged_dir && to == dest_dir && swap_locks < 2 {
+                        swap_locks += 1;
+                        return Err(io::Error::from_raw_os_error(if swap_locks == 1 {
+                            32
+                        } else {
+                            5
+                        }));
+                    }
+                    fs::rename(from, to)
+                },
+                |delay| sleeps.push(delay),
+            )
+        })
+        .unwrap();
+        assert_eq!(backup_locks, 1);
+        assert_eq!(swap_locks, 2);
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_millis(25),
+                Duration::from_millis(25),
+                Duration::from_millis(50),
+            ]
+        );
+        assert_eq!(fs::read(dest_dir.join("marker.txt")).unwrap(), b"new-engine");
+        assert!(!staged_dir.exists());
+
+        // Permanent sharing violation during swap restores the previous `dest_dir` cleanly.
+        let staged_v2 = staging.join("staged-v2");
+        fs::create_dir_all(&staged_v2).unwrap();
+        fs::write(staged_v2.join("marker.txt"), b"broken-v2").unwrap();
+        let mut rollback_locks = 0usize;
+        let err = atomic_replace_dir_with(&staged_v2, &dest_dir, &staging, |from, to| {
+            crate::aot_manager::retry_transient_rename_with(
+                crate::aot_manager::WINDOWS_RENAME_MAX_ATTEMPTS,
+                crate::aot_manager::WINDOWS_RENAME_BASE_DELAY,
+                crate::aot_manager::WINDOWS_RENAME_MAX_DELAY,
+                || {
+                    if from == staged_v2 && to == dest_dir {
+                        return Err(io::Error::from_raw_os_error(32));
+                    }
+                    if to == dest_dir && rollback_locks < 1 {
+                        rollback_locks += 1;
+                        return Err(io::Error::from_raw_os_error(5));
+                    }
+                    fs::rename(from, to)
+                },
+                |_| {},
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(err, InstallerError::Io(ref io_err) if io_err.raw_os_error() == Some(32)));
+        assert_eq!(rollback_locks, 1);
+        assert_eq!(fs::read(dest_dir.join("marker.txt")).unwrap(), b"new-engine");
+        assert_eq!(fs::read(staged_v2.join("marker.txt")).unwrap(), b"broken-v2");
     }
 }
