@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 mod committed_vi;
+pub(super) mod prefix;
 mod save_state;
 pub use save_state::renderer_state_shape;
 use committed_vi::{CommittedVi, ScannedField, WgpuConcurrentViPresenter};
@@ -314,6 +315,7 @@ pub(super) struct PlannedRawDpcTaskMember {
 /// mid-batch failure cannot advance durable RDP state or leave parallel queue
 /// prefixes for a later execution call to mis-pair.
 pub(super) struct PlannedRawDpcTaskBatch {
+    prefix: Option<prefix::Pending>,
     readback_mode: crate::DpcReadbackMode,
     pub(super) members: VecDeque<PlannedRawDpcTaskMember>,
 }
@@ -329,6 +331,8 @@ pub(super) enum PresentedFieldDelivery {
 /// outright -- there is exactly one route to one, at construction, per
 /// `RawDpcBackendAuthority::into_coordinator`'s own doc comment.
 pub struct WgpuBackend {
+    private_prefix: Option<prefix::Pending>,
+    prefix_storage: Vec<u8>,
     pub(super) coordinator: RawDpcCoordinator<PhysicalTmemState>,
     /// Durable RDP registers carried across submissions. Planning forks a
     /// working copy and applies the returned `RdpStateDelta` back only on
@@ -992,6 +996,7 @@ pub(super) enum OrderedMemberInput {
 /// members. Each completed member yields a separate sparse publication
 /// capability; this value retains only the image the next raster consumes.
 pub(super) struct OrderedCpuColorBatch {
+    pub(super) prefix: Option<Box<prefix::Raster>>,
     pub(super) generations: ColorTargetExecutionBatch,
     pub(super) tail: Option<InitializedCandidateColorTarget>,
     pub(super) continuity: Option<OrderedCpuColorContinuity>,
@@ -1002,6 +1007,7 @@ impl OrderedCpuColorBatch {
     pub(super) fn new() -> Self {
         Self {
             generations: ColorTargetExecutionBatch::new(),
+            prefix: None,
             tail: None,
             continuity: None,
             active: None,
@@ -1170,6 +1176,8 @@ impl WgpuBackend {
                 rdp_state: RdpState::default(),
                 raw_dpc_carry_in_before_last_plan: None,
                 pending_raw_dpc_task_batch: None,
+                private_prefix: None,
+                prefix_storage: Vec::new(),
                 triangle_pipeline: None,
                 hle_catalog: crate::hle::GraphicsHleCatalog::new(),
                 pending_shadow_hle: None,
@@ -3412,6 +3420,19 @@ impl RawDpcBackend for WgpuBackend {
         RawDpcTaskBatchCapability::Transactional
     }
 
+    fn prepare_raw_dpc_prefix(
+        &mut self,
+        prefix: fn64_render::OwnedRawDpcCapture,
+        storage: &[u8],
+        on_raster_start: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Option<Box<dyn FnOnce() + Send>> {
+        prefix::prepare(self, prefix, storage, on_raster_start)
+    }
+
+    fn discard_raw_dpc_prefix(&mut self) {
+        self.private_prefix = None;
+    }
+
     fn plan_raw_dpc(
         &mut self,
         request: RawDpcPlanRequest,
@@ -3474,6 +3495,10 @@ impl RawDpcBackend for WgpuBackend {
         next_state.set_known_resident_targets(self.resident_color_target_keys());
         let mut planned = Vec::with_capacity(requests.len());
         let mut members = VecDeque::with_capacity(requests.len());
+        let prefix = self
+            .private_prefix
+            .take()
+            .filter(|pending| pending.matches(&requests[0]));
         let mut batch_written_targets = Vec::new();
         let mut readback_mode = self.probes.dpc_readback_mode;
         for request in requests {
@@ -3512,6 +3537,7 @@ impl RawDpcBackend for WgpuBackend {
         self.pin_transaction_targets(&batch_written_targets);
         self.rdp_state = next_state;
         self.pending_raw_dpc_task_batch = Some(PlannedRawDpcTaskBatch {
+            prefix,
             members,
             readback_mode,
         });
@@ -3829,6 +3855,10 @@ impl RawDpcBackend for WgpuBackend {
         let mut prepared = Vec::with_capacity(bounds.len());
         let mut guest_read_pool = TaskGuestReadCapturePool::default();
         let mut ordered_cpu_color_batch = OrderedCpuColorBatch::new();
+        if let Some(prefix) = planned_batch.prefix {
+            ordered_cpu_color_batch.prefix =
+                prefix.receive(planned_batch.members[0].carry_in, &mut self.prefix_storage);
+        }
         let mut task_cpu_phase_census =
             task_cpu_phase_census::Task::begin(bounds.len(), task_cpu_phase_started);
         let mut slow_task = super::census::SlowCpuTaskTrace::begin(bounds[0].ordinal());
@@ -4104,6 +4134,7 @@ impl RawDpcBackend for WgpuBackend {
                         Some(&pending_publications),
                     )
                     .map_err(RenderError::from)?;
+                    ordered_cpu_color_batch.prefix = None;
                     if dump_native_textures {
                         Self::enqueue_native_draws_for_texture_dump(
                             &self.geometry.control().texture_pack(),
@@ -4715,6 +4746,9 @@ impl RawDpcBackend for WgpuBackend {
         }
         if let Some(registry) = self.color_targets.as_mut() {
             invalidated += registry.invalidate_overlapping_range(range);
+        }
+        if let Some(prefix) = self.private_prefix.as_mut() {
+            prefix.invalidate(range);
         }
         self.rdp_state.evict_resident_targets_overlapping(range);
         self.rdram_stale_color_targets

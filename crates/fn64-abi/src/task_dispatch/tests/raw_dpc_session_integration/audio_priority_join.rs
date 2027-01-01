@@ -187,6 +187,23 @@ impl fn64_render::RawDpcBackend for GatedRawDpcBackend {
         self.inner.raw_dpc_task_batch_capability()
     }
 
+    fn prepare_raw_dpc_prefix(
+        &mut self,
+        prefix: fn64_render::OwnedRawDpcCapture,
+        storage: &[u8],
+        on_raster_start: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Option<Box<dyn FnOnce() + Send>> {
+        let gate = early_rdp::PREFIX_GATE.take()?;
+        let job = self
+            .inner
+            .prepare_raw_dpc_prefix(prefix, storage, on_raster_start)?;
+        Some(Box::new(move || gate.run(job)))
+    }
+
+    fn discard_raw_dpc_prefix(&mut self) {
+        self.inner.discard_raw_dpc_prefix();
+    }
+
     fn plan_raw_dpc(
         &mut self,
         request: fn64_render::RawDpcPlanRequest,
@@ -2299,6 +2316,7 @@ fn memory_rules_overlapping_gpu_predecessor_target_publishes_cleanly_at_deadline
     }
 }
 
+mod early_rdp;
 #[cfg(feature = "recomp-rs")]
 mod trace_tests;
 

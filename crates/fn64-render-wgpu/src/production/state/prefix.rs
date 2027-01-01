@@ -1,0 +1,717 @@
+//! CPU raster lookahead. The first packet is planned again from the real
+//! capture and issues its own tickets. Only a validated color accumulator
+//! crosses that boundary. TMEM, geometry, effects and the publication order
+//! are derived exclusively from the complete packet (see stage_and_report).
+use super::*;
+use std::sync::mpsc;
+
+#[cfg(test)]
+thread_local! {
+    static REUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) struct Pending {
+    start: u32,
+    words: Vec<u32>,
+    invalidations: Vec<PhysicalRange>,
+    result: mpsc::Receiver<(Vec<u8>, Option<Box<Raster>>)>,
+}
+
+impl Pending {
+    pub(super) fn matches(&self, first: &RawDpcPlanRequest) -> bool {
+        let stream = first.capture().submission();
+        stream.source() == fn64_render::RawDpcSource::Rdram
+            && stream.segments()[0].start() == self.start
+            && stream.command_words().starts_with(&self.words)
+    }
+
+    pub(super) fn invalidate(&mut self, range: PhysicalRange) {
+        self.invalidations.push(range);
+    }
+
+    pub(super) fn receive(
+        self,
+        carry: RawDpcCarryIn,
+        storage: &mut Vec<u8>,
+    ) -> Option<Box<Raster>> {
+        // Prefix and batch are FIFO commands on the same worker. There is no
+        // poll of host progress that could change the emulation schedule.
+        let (buffer, raster) = self
+            .result
+            .try_recv()
+            .expect("prefix must execute before its batch");
+        *storage = buffer;
+        let raster = raster?;
+        if raster.carry != carry {
+            return None;
+        }
+        if self.invalidations.iter().any(|&range| {
+            raster
+                .watched
+                .iter()
+                .any(|&watched| crate::targets::physical_ranges_overlap(range, watched))
+        }) {
+            return None;
+        }
+        Some(raster)
+    }
+}
+
+pub(super) fn prepare(
+    backend: &mut WgpuBackend,
+    capture: fn64_render::OwnedRawDpcCapture,
+    storage: &[u8],
+    on_raster_start: Option<Box<dyn FnOnce() + Send>>,
+) -> Option<Box<dyn FnOnce() + Send>> {
+    if !backend.probes.task_cpu_color_batch_enabled
+        || backend.probes.task_compute_raster_enabled
+        || backend.probes.compute_raster_replace_enabled
+        || backend.probes.compute_raster_probe_enabled
+        || backend.probes.dpc_readback_mode != crate::DpcReadbackMode::MaterializeHostDigest
+        || backend.coordinator.has_unpublished_completion()
+        || backend.pending_raw_dpc_task_batch.is_some()
+        || backend.private_prefix.is_some()
+        || !backend.rdram_stale_color_targets.is_empty()
+        || !backend.rdram_stale_z_buffers.is_empty()
+        || capture.submission().source() != fn64_render::RawDpcSource::Rdram
+        || !capture.full_sync_boundaries().is_empty()
+    {
+        return None;
+    }
+    let extent = backend.configured_target_extent?;
+    let start = capture.submission().segments()[0].start();
+    let words = capture.submission().command_words();
+    let (session, authority) = fn64_render::new_raw_dpc_roles().ok()?;
+    let mut physical = PhysicalTmemState::try_new().ok()?;
+    physical.load_state(backend.coordinator.physical().save_state());
+    let coordinator = authority.into_coordinator(physical);
+    let mut state = backend.rdp_state.fork_for_decode();
+    state.set_known_resident_targets(backend.resident_color_target_keys());
+    let scratch = Scratch {
+        session,
+        coordinator,
+        state,
+        extent,
+        registry: backend.color_targets.clone(),
+    };
+    // Transferring one reusable image lets the worker do the decode and
+    // discover the sparse texture inputs without borrowing live guest RAM.
+    let mut buffer = std::mem::take(&mut backend.prefix_storage);
+    buffer.clear();
+    buffer.extend_from_slice(storage);
+    let (tx, result) = mpsc::sync_channel(1);
+    backend.private_prefix = Some(Pending {
+        start,
+        words,
+        invalidations: Vec::new(),
+        result,
+    });
+    Some(Box::new(move || {
+        let result = scratch.rasterize(capture, &buffer, on_raster_start);
+        // The emulation thread can abandon the capture during rasterization.
+        let _ = tx.send((buffer, result));
+    }))
+}
+
+struct Scratch {
+    session: RawDpcAbiSession,
+    coordinator: RawDpcCoordinator<PhysicalTmemState>,
+    state: RdpState,
+    extent: TriangleTargetExtent,
+    registry: Option<ColorTargetRegistry>,
+}
+
+impl Scratch {
+    fn rasterize(
+        self,
+        capture: fn64_render::OwnedRawDpcCapture,
+        storage: &[u8],
+        on_raster_start: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Option<Box<Raster>> {
+        let Self {
+            mut session,
+            coordinator,
+            mut state,
+            extent,
+            mut registry,
+        } = self;
+        let carry = RawDpcCarryIn::capture(&state);
+        let (planned, delta, _, _, targets) = plan_raw_dpc_inner(
+            &coordinator,
+            &state,
+            session.plan_request(capture),
+            None,
+            #[cfg(feature = "host-gpu-tests")]
+            None,
+        )
+        .ok()?;
+        if targets.is_empty() {
+            return None;
+        }
+        state.apply(&delta);
+        let carry = carry.with_planned_rows(&state);
+        let view = fn64_runtime::RdramView::from_storage(storage);
+        let mut reads = Vec::new();
+        // A resident Z buffer may elide its guest read. Invalidate it even if
+        // no color resident was evicted when an SP DMA split that depth surface.
+        let depth = if let Some(image) = state.z_image() {
+            let start = image.address().get();
+            let pixels = targets.iter().map(|key| key.extent().pixels()).max()?;
+            let end = start
+                .saturating_add(pixels.saturating_mul(2))
+                .min(storage.len() as u32);
+            let range = PhysicalRange::try_new(start, end).ok()?;
+            reads.push(range);
+            Some(range)
+        } else {
+            None
+        };
+        let mut captured = Vec::new();
+        for read in planned.guest_read_plan().reads() {
+            let range = read.range();
+            if range.end() as usize > storage.len() {
+                return None;
+            }
+            let bytes = view.read_logical_bytes(
+                fn64_runtime::RdramAddr::from_offset(range.start().get()),
+                range.len(),
+            );
+            // RDRAM inputs are compared byte-for-byte against the later
+            // temporal capture. Only resident surfaces have hidden state.
+            if matches!(
+                read.resource(),
+                fn64_render_ir::RdramResource::ColorFramebuffer
+                    | fn64_render_ir::RdramResource::DepthFramebuffer
+            ) {
+                reads.push(range);
+            }
+            captured.push(CapturedGuestRead::try_new(*read, bytes).ok()?);
+        }
+        reads.extend(targets.iter().map(|k| k.range()));
+        reads.sort_unstable_by_key(|r| (r.start().get(), r.end()));
+        reads.dedup();
+        let bound = session
+            .finalize_and_submit(
+                planned,
+                fn64_render_ir::DeferredGuestReadCapture::new(captured),
+            )
+            .ok()?;
+        let mut inputs = Inputs::default();
+        coordinator.execution_view(&bound, &mut PlanCollector::seeded(carry), &mut inputs);
+        let observe = on_raster_start.is_some();
+        if let Some(started) = on_raster_start {
+            started();
+        }
+        let member = execute::stage_raw_dpc_member(
+            &coordinator,
+            None,
+            bound,
+            carry,
+            &mut registry,
+            Some(extent),
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            crate::DpcReadbackMode::MaterializeHostDigest,
+            None,
+            Some(&VecDeque::new()),
+        )
+        .ok()?;
+        let fill = match member.outcome {
+            StagedOutcome::GuestWritesOnly(_, fill)
+            | StagedOutcome::MixedFillAndTmemLoads(_, _, fill) => fill,
+            _ => return None,
+        };
+        if !matches!(fill.color, PendingColorPublication::Full(_)) {
+            return None;
+        }
+        if observe {
+            eprintln!("[rdp-prefix-raster] rasterized");
+        }
+        Some(Box::new(Raster {
+            observe,
+            inputs,
+            fill,
+            carry,
+            watched: reads,
+            depth,
+        }))
+    }
+}
+
+#[derive(Default)]
+struct Inputs {
+    accesses: Vec<ResourceAccess>,
+    reads: Vec<(u32, Vec<u8>)>,
+    fills: usize,
+    rectangles: usize,
+    triangles: usize,
+}
+
+impl RawDpcExecutionView<PlanCollector> for Inputs {
+    fn plan_visited(&mut self, plan: &mut PlanCollector) {
+        self.fills = plan.fills.len();
+        self.rectangles = plan.texrect_commands.len();
+        self.triangles = plan.raw_triangle_commands.len();
+        self.accesses = std::mem::take(&mut plan.accesses);
+    }
+    fn captured_reads(&mut self, reads: &[CapturedGuestRead]) {
+        self.reads = reads
+            .iter()
+            .map(|r| (r.read().access_index(), r.bytes().to_vec()))
+            .collect();
+    }
+    fn submitted_packet(&mut self, _: &WorkloadPacket) {}
+}
+
+pub(in crate::production) struct Raster {
+    observe: bool,
+    carry: RawDpcCarryIn,
+    watched: Vec<PhysicalRange>,
+    inputs: Inputs,
+    fill: StagedFill,
+    depth: Option<PhysicalRange>,
+}
+
+pub(in crate::production) fn stage_color(
+    collector: &mut ExecutionCollector<'_>,
+    packet: &WorkloadPacket,
+    tmem: TexrectTmemSource<'_>,
+) -> Result<Option<StagedFill>, WgpuRawDpcExecutionError> {
+    if let Some(prefix) = collector
+        .ordered_cpu_color_batch
+        .as_deref_mut()
+        .and_then(|batch| batch.prefix.take())
+    {
+        let observe = prefix.observe;
+        if let Some(result) = prefix.resume(collector, packet, &tmem) {
+            if observe {
+                eprintln!("[rdp-prefix-raster] reused");
+            }
+            #[cfg(test)]
+            REUSED.set(true);
+            return Ok(Some(result));
+        }
+    }
+    stage_color_commands(collector, packet, tmem)
+}
+
+// convert::execute_scheduled_fill seeds noise with the fill ordinal. All
+// three primitive families salt it with the target generation. A temporary
+// shadow generation must never reach a draw that can sample that noise.
+fn samples_draw_noise(mode: OtherMode, combine: CombineParams) -> bool {
+    use crate::combiner::{ColorInput, ColorInputSlot};
+    mode.alpha_compare() == AlphaCompare::Dither
+        || [false, true]
+            .into_iter()
+            .any(|second| combine.decode_color(ColorInputSlot::A, second) == ColorInput::Noise)
+}
+
+impl Raster {
+    fn resume(
+        mut self,
+        collector: &mut ExecutionCollector<'_>,
+        packet: &WorkloadPacket,
+        tmem: &TexrectTmemSource<'_>,
+    ) -> Option<StagedFill> {
+        let input = &self.inputs;
+        let plan = &collector.plan;
+        // The first command fetch grows as the FIFO advances. Its words
+        // and start address were checked by Pending::matches. Every later
+        // access must still have the identical operation, region and mode.
+        if input.accesses.first()?.purpose() != fn64_render_ir::AccessPurpose::CommandDecode
+            || plan.accesses.first()?.purpose() != fn64_render_ir::AccessPurpose::CommandDecode
+            || !plan.accesses[1..].starts_with(&input.accesses[1..])
+            || input.fills > plan.fills.len()
+            || input.rectangles > plan.texrect_commands.len()
+            || input.triangles > plan.raw_triangle_commands.len()
+        {
+            return None;
+        }
+        for (index, bytes) in &input.reads {
+            let access = *input.accesses.get(*index as usize)?;
+            if collector.reads.bytes(*index, access)? != bytes {
+                return None;
+            }
+        }
+        // Aliased Z and color or multiple Z views require the original
+        // packet-wide depth workspace, including its shared dirty cells.
+        let depth = self.depth.map(|range| range.start().get());
+        let compatible = |mode: OtherMode, address: Option<u32>| {
+            !matches!(mode.cycle_type(), CycleType::OneCycle | CycleType::TwoCycle)
+                || !(mode.depth_compare_enabled() || mode.depth_update_enabled())
+                || (depth.is_some() && depth == address)
+        };
+        if !plan.fills.iter().all(|f| compatible(f.2, f.9))
+            || !plan
+                .texrect_commands
+                .iter()
+                .all(|r| compatible(plan.triangles[r.1].draw.other_mode, r.7))
+            || !plan.raw_triangle_commands.iter().all(|t| {
+                compatible(
+                    plan.triangles[t.triangle_index].draw.other_mode,
+                    t.z_image_address,
+                )
+            })
+            || self.depth.is_some_and(|range| {
+                crate::targets::physical_ranges_overlap(range, self.fill.color.key().range())
+            })
+        {
+            return None;
+        }
+        let done = input.fills == plan.fills.len()
+            && input.rectangles == plan.texrect_commands.len()
+            && input.triangles == plan.raw_triangle_commands.len();
+        let noisy_triangle = |index: usize| {
+            let draw = &plan.triangles[index].draw;
+            samples_draw_noise(draw.other_mode, draw.combine_params)
+        };
+        if !done
+            && (self.fill.color.key().format() == ColorTargetFormat::Index8
+                || plan.fills[input.fills..]
+                    .iter()
+                    .any(|f| samples_draw_noise(f.2, f.4))
+                || plan.texrect_commands[input.rectangles..]
+                    .iter()
+                    .any(|r| noisy_triangle(r.1))
+                || plan.raw_triangle_commands[input.triangles..]
+                    .iter()
+                    .any(|t| noisy_triangle(t.triangle_index.get())))
+        {
+            return None;
+        }
+        // Only continue a single final color run. A new image, an alias,
+        // or a sync between draws needs the whole packet's run partition.
+        let last_sync = plan.full_sync_sites.first().map_or(u32::MAX, |s| s.0);
+        if plan.fills[input.fills..].iter().any(|s| s.0 >= last_sync)
+            || plan.texrect_commands[input.rectangles..]
+                .iter()
+                .any(|s| s.3 >= last_sync)
+            || plan.raw_triangle_commands[input.triangles..]
+                .iter()
+                .any(|s| s.command_index >= last_sync)
+        {
+            return None;
+        }
+        if collector.color_targets.is_none() {
+            *collector.color_targets = Some(
+                ColorTargetRegistry::try_new(
+                    packet.memory_layout(),
+                    COLOR_TARGET_REGISTRY_CAPACITY,
+                )
+                .ok()?,
+            );
+        }
+        let registry = collector.color_targets.as_ref()?;
+        let mut shadow = registry.clone();
+        let key = self.fill.color.key();
+        let mut generations = ColorTargetExecutionBatch::new();
+        let mut writes = self.fill.guest_writes.as_slice();
+        for (prior, &count) in self
+            .fill
+            .prior_targets
+            .iter()
+            .zip(&self.fill.prior_target_write_counts)
+        {
+            let (next, _) = generations.begin_candidate(registry, prior.key()).ok()?;
+            if next.generation() != prior.generation()
+                || crate::targets::physical_ranges_overlap(prior.key().range(), key.range())
+            {
+                return None;
+            }
+            let (own, rest) = writes.split_at(count);
+            shadow
+                .commit_task_shadow_segment(
+                    CompletedTaskColorSegment::new(prior),
+                    own.iter().copied(),
+                )
+                .ok()?;
+            writes = rest;
+        }
+        let (candidate, _) = generations.begin_candidate(registry, key).ok()?;
+        let original = self.fill.color.full();
+        if candidate.generation() != original.generation() {
+            return None;
+        }
+        if done {
+            return Some(self.fill);
+        }
+        shadow
+            .commit_task_shadow_segment(
+                CompletedTaskColorSegment::new(original),
+                writes.iter().copied(),
+            )
+            .ok()?;
+        for depth in &self.fill.staged_depths {
+            shadow.publish_depth_surface(depth);
+        }
+        // Keep draw-to-TMEM indices and the full geometry stream. Only
+        // the three lists used by the CPU color scheduler lose their heads.
+        let mut fills = collector.plan.fills.split_off(input.fills);
+        let mut rects = collector.plan.texrect_commands.split_off(input.rectangles);
+        let mut tris = collector
+            .plan
+            .raw_triangle_commands
+            .split_off(input.triangles);
+        std::mem::swap(&mut collector.plan.fills, &mut fills);
+        std::mem::swap(&mut collector.plan.texrect_commands, &mut rects);
+        std::mem::swap(&mut collector.plan.raw_triangle_commands, &mut tris);
+        let registry = collector.color_targets.replace(shadow);
+        let batch = collector.ordered_cpu_color_batch.take();
+        let staged = stage_color_commands(
+            collector,
+            packet,
+            match tmem {
+                TexrectTmemSource::Pending { pending, prefixes } => {
+                    TexrectTmemSource::Pending { pending, prefixes }
+                }
+                TexrectTmemSource::Committed(physical) => TexrectTmemSource::Committed(physical),
+            },
+        );
+        collector.ordered_cpu_color_batch = batch;
+        *collector.color_targets = registry;
+        fills.append(&mut collector.plan.fills);
+        rects.append(&mut collector.plan.texrect_commands);
+        tris.append(&mut collector.plan.raw_triangle_commands);
+        collector.plan.fills = fills;
+        collector.plan.texrect_commands = rects;
+        collector.plan.raw_triangle_commands = tris;
+        let suffix = staged.ok()??;
+        if suffix.color.key() != key || !suffix.prior_targets.is_empty() {
+            return None;
+        }
+        let PendingColorPublication::Full(after) = suffix.color else {
+            return None;
+        };
+        let rectangle = color::union_target_rectangle(
+            after.initialized_rectangle(),
+            Some(original.initialized_rectangle()),
+        );
+        let bytes = crate::DeviceColorBytes::new_for_fill(
+            key,
+            candidate.generation(),
+            key.format(),
+            after.device_bytes().device_bytes().to_vec(),
+        )
+        .ok()?;
+        let completed = CompletedColorTargetWrite::new_for_fill(
+            key,
+            candidate.generation(),
+            key.range(),
+            rectangle,
+            bytes,
+            Some(after.coverage().clone()),
+        );
+        let mut full = candidate.admit_completed_initialization(completed).ok()?;
+        let declared: Vec<_> = writes
+            .iter()
+            .chain(&suffix.guest_writes)
+            .map(|w| w.access())
+            .collect();
+        let final_writes =
+            convert::fill_completed_writes(key, full.device_bytes(), &declared).ok()?;
+        full.prevalidate_hidden_for_writes(&final_writes).ok()?;
+        self.fill
+            .guest_writes
+            .truncate(self.fill.guest_writes.len() - writes.len());
+        self.fill.guest_writes.extend(final_writes);
+        self.fill.color = PendingColorPublication::Full(full);
+        for depth in suffix.staged_depths {
+            self.fill
+                .staged_depths
+                .retain(|d| d.address != depth.address || d.extent != depth.extent);
+            self.fill.staged_depths.push(depth);
+        }
+        Some(self.fill)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fn64_render_ir::{
+        DeferredGuestReadCapture, DpInterruptState, PhysicalMemoryLayout, TemporalBoundary,
+    };
+
+    fn capture(words: Vec<u32>) -> fn64_render::OwnedRawDpcCapture {
+        fn64_render::OwnedRawDpcCapture::new(
+            fn64_render::OwnedRawDpcSubmission::from_rdram_words(
+                0x100,
+                0x100 + words.len() as u32 * 4,
+                words,
+            )
+            .unwrap(),
+            PhysicalMemoryLayout::try_new(0x80_0000).unwrap(),
+            1,
+            TemporalBoundary::new(1, DpInterruptState::Clear),
+        )
+    }
+
+    const FILL: [u32; 8] = [
+        0xef30_0000,
+        0,
+        0xff10_000f,
+        0x2000,
+        0xf700_0000,
+        0x0842_1085,
+        0xf603_c01c,
+        0,
+    ];
+
+    fn render(prefix: Option<Vec<u32>>, words: Vec<u32>, seed: u8) -> (bool, Vec<CompletedWrite>) {
+        REUSED.set(false);
+        let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+        backend.rdp_state.set_color_target_height(8);
+        backend.configured_target_extent = Some(TriangleTargetExtent {
+            width: 16,
+            height: 8,
+        });
+        if let Some(prefix) = prefix {
+            let job = backend
+                .prepare_raw_dpc_prefix(capture(prefix), &vec![0; 0x80_0000], None)
+                .unwrap();
+            job();
+            assert!(backend.color_targets.is_none());
+            assert!(!backend.coordinator.has_unpublished_completion());
+        }
+        let planned = backend
+            .plan_raw_dpc_task_batch(vec![session.plan_request(capture(words))])
+            .unwrap()
+            .pop()
+            .unwrap();
+        let reads = planned
+            .guest_read_plan()
+            .reads()
+            .iter()
+            .map(|read| {
+                CapturedGuestRead::try_new(*read, vec![seed; read.range().len() as usize]).unwrap()
+            })
+            .collect();
+        let bound = session
+            .finalize_and_submit(planned, DeferredGuestReadCapture::new(reads))
+            .unwrap();
+        let submission = bound.submission();
+        let _completions = backend.execute_raw_dpc_task_batch(vec![bound]).unwrap();
+        (
+            REUSED.get(),
+            backend.staged_guest_render_target_writes(submission),
+        )
+    }
+
+    #[test]
+    fn raw_dpc_early_rdp_reuses_only_matching_inputs_and_rejoins_overlapping_writes() {
+        let mut first = FILL.to_vec();
+        first[6] = 0xf601_c01c;
+        let mut combined = first.clone();
+        combined.extend([0xf700_0000, 0xdead_beef, 0xf602_8014, 0x0001_0004]);
+        for (words, seed, reuse) in [
+            (first.clone(), 0, true),
+            (combined.clone(), 0, true),
+            (combined, 0x77, false),
+            (FILL.to_vec(), 0, false),
+        ] {
+            let baseline = render(None, words.clone(), seed);
+            let actual = render(Some(first.clone()), words, seed);
+            assert_eq!(actual.0, reuse);
+            assert!(!actual.1.is_empty());
+            assert_eq!(actual.1, baseline.1);
+        }
+    }
+
+    #[test]
+    fn raw_dpc_early_rdp_preserves_dither_seed_and_alias_transitions() {
+        for tail in [
+            // One-cycle primitive color with G_AC_DITHER. Both the target
+            // generation and the original fill ordinal feed the threshold.
+            vec![
+                0xfcff_ffff,
+                0xfffd_f6db,
+                0xfa00_0000,
+                0xff00_0080,
+                0xef00_00f0,
+                0x0f0a_0003,
+                0xf603_c01c,
+                0,
+            ],
+            vec![
+                0xff10_000f,
+                0x2008,
+                0xf700_0000,
+                0x01c1_ff01,
+                0xf603_c01c,
+                0,
+            ],
+        ] {
+            let mut words = FILL.to_vec();
+            words.extend(tail);
+            let baseline = render(None, words.clone(), 0);
+            let streamed = render(Some(FILL.to_vec()), words, 0);
+            assert!(!streamed.0);
+            assert_eq!(streamed.1, baseline.1);
+        }
+    }
+
+    #[test]
+    fn raw_dpc_early_rdp_refuses_deferred_residency_and_discards_unsubmitted_work() {
+        let (mut backend, test_session) = WgpuBackend::try_new().unwrap();
+        backend.rdp_state.set_color_target_height(8);
+        backend.configured_target_extent = Some(TriangleTargetExtent {
+            width: 16,
+            height: 8,
+        });
+        let bytes = vec![0; 0x80_0000];
+        backend
+            .set_dpc_readback_mode(crate::DpcReadbackMode::DeferredGpuResident)
+            .unwrap();
+        assert!(backend
+            .prepare_raw_dpc_prefix(capture(FILL.to_vec()), &bytes, None)
+            .is_none());
+        backend
+            .set_dpc_readback_mode(crate::DpcReadbackMode::MaterializeHostDigest)
+            .unwrap();
+        backend.set_task_compute_raster_enabled(true);
+        assert!(backend
+            .prepare_raw_dpc_prefix(capture(FILL.to_vec()), &bytes, None)
+            .is_none());
+        backend.set_task_compute_raster_enabled(false);
+        let job = backend
+            .prepare_raw_dpc_prefix(capture(FILL.to_vec()), &bytes, None)
+            .unwrap();
+        backend
+            .invalidate_gpu_resident_rdram_range(PhysicalRange::try_new(0x3000, 0x3010).unwrap());
+        assert!(backend.private_prefix.is_some());
+        backend
+            .invalidate_gpu_resident_rdram_range(PhysicalRange::try_new(0x2002, 0x2004).unwrap());
+        job();
+        let pending = backend.private_prefix.take().unwrap();
+        let mut state = backend.rdp_state.fork_for_decode();
+        let (_, delta, _, _, _) = plan_raw_dpc_inner(
+            &backend.coordinator,
+            &state,
+            test_session.plan_request(capture(FILL.to_vec())),
+            None,
+            #[cfg(feature = "host-gpu-tests")]
+            None,
+        )
+        .unwrap();
+        let carry = RawDpcCarryIn::capture(&state);
+        state.apply(&delta);
+        assert!(pending
+            .receive(carry.with_planned_rows(&state), &mut backend.prefix_storage)
+            .is_none());
+        let job = backend
+            .prepare_raw_dpc_prefix(capture(FILL.to_vec()), &bytes, None)
+            .unwrap();
+        backend.discard_raw_dpc_prefix();
+        job();
+        assert!(backend.private_prefix.is_none() && backend.color_targets.is_none());
+        assert!(!backend.coordinator.has_unpublished_completion());
+    }
+}

@@ -204,6 +204,7 @@ pub(crate) struct ThreadedRawDpcBatchExecution {
 type ThreadedRawDpcBatchCompletion = (SendRenderBackend, ThreadedRawDpcBatchExecution);
 
 enum ThreadedRenderWorkerCommand {
+    Prefix(Box<dyn FnOnce() + Send>),
     Execute {
         backend: SendRenderBackend,
         bounds: Vec<fn64_render::BoundSubmittedRawDpc>,
@@ -215,6 +216,7 @@ enum ThreadedRenderWorkerCommand {
 }
 
 pub(crate) struct ThreadedRenderBackend {
+    pub(super) prefix_after_steps: u64,
     ready: Option<SendRenderBackend>,
     worker: Option<std::thread::JoinHandle<()>>,
     command_tx: std::sync::mpsc::SyncSender<ThreadedRenderWorkerCommand>,
@@ -253,6 +255,7 @@ impl ThreadedRenderBackend {
                 let mut measured_ordinal = 0;
                 while let Ok(command) = command_rx.recv() {
                     match command {
+                        ThreadedRenderWorkerCommand::Prefix(job) => job(),
                         ThreadedRenderWorkerCommand::Execute {
                             mut backend,
                             bounds,
@@ -282,12 +285,8 @@ impl ThreadedRenderBackend {
                             });
                             let raw_bounds =
                                 raw_start.map(|start| (start, slow_batch_probe::raw_ns()));
-                            if record_busy {
-                                WORKER_BUSY_NS.fetch_add(
-                                    worker_started_at.unwrap().elapsed().as_nanos() as u64,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
-                            }
+                            let busy = worker_started_at.filter(|_| record_busy);
+                            Self::record_busy(busy);
                             let worker_span =
                                 worker_started_at.filter(|_| measure).map(|started_at| {
                                     let cpu_time = worker_cpu_started_at.and_then(|started| {
@@ -342,6 +341,7 @@ impl ThreadedRenderBackend {
             completion_rx,
             completion_ready,
             in_flight: false,
+            prefix_after_steps: 0,
             deferred_non_rdp_writes: Vec::new(),
             deferred_write_disposition,
             concurrent_vi_presenter,
@@ -5172,5 +5172,55 @@ unsafe fn audio_task_diagnostic_dump(
         }
         write(format!("task_{index:05}.meta"), &meta);
         eprintln!("[fn64-abi] dumped audio task #{index}");
+    }
+}
+
+impl ThreadedRenderBackend {
+    fn record_busy(begin: Option<std::time::Instant>) {
+        if let Some(begin) = begin {
+            WORKER_BUSY_NS.fetch_add(
+                begin.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
+    pub(super) fn start_private_prefix(
+        &mut self,
+        capture: fn64_render::OwnedRawDpcCapture,
+        storage: &[u8],
+        started: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> bool {
+        let Some(backend) = self.ready.as_mut() else {
+            return false;
+        };
+        let on_raster_start = started.map(|flag| {
+            Box::new(move || flag.store(true, std::sync::atomic::Ordering::Release))
+                as Box<dyn FnOnce() + Send>
+        });
+        let Some(job) = backend.prepare_raw_dpc_prefix(capture, storage, on_raster_start) else {
+            return false;
+        };
+        // The worker may finish before the next END or after BREAK. FIFO
+        // ordering puts both cases before Execute while the live backend
+        // stays here for DMA invalidation and canonical planning.
+        let record_busy = RECORD_PUMPS.get();
+        let job: Box<dyn FnOnce() + Send> = if record_busy {
+            Box::new(move || {
+                let begin = std::time::Instant::now();
+                job();
+                Self::record_busy(Some(begin));
+            })
+        } else {
+            job
+        };
+        if self
+            .command_tx
+            .send(ThreadedRenderWorkerCommand::Prefix(job))
+            .is_err()
+        {
+            self.resume_worker_panic("queuing a private RDP prefix");
+        }
+        true
     }
 }

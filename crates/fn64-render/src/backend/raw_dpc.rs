@@ -238,6 +238,25 @@ pub trait RawDpcBackend {
         RawDpcTaskBatchCapability::Unsupported
     }
 
+    /// Optionally stage an immutable prefix on the same FIFO worker as the
+    /// eventual complete batch. The job owns all of its inputs. Its pixels
+    /// are private until revalidated against that batch's actual captures.
+    /// No live ticket, register, guest write or presentation may be advanced.
+    /// Signal the optional census callback just before starting the raster.
+    /// Its timing must never influence acceptance or guest time.
+    fn prepare_raw_dpc_prefix(
+        &mut self,
+        _prefix: OwnedRawDpcCapture,
+        _rdram: &[u8],
+        _on_raster_start: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Option<Box<dyn FnOnce() + Send>> {
+        None
+    }
+
+    /// Abandon any private work when the producer leaves without submitting
+    /// the corresponding batch. Backends without a prefix have nothing to drop.
+    fn discard_raw_dpc_prefix(&mut self) {}
+
     /// Finish one [`RawDpcPlanRequest`] into the neutral, sealed
     /// [`PlannedRawDpcSubmission`] described by card v10 section 3: decode every
     /// command through the one real decoder into

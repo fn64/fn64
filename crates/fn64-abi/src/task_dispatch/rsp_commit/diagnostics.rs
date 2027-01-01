@@ -161,7 +161,7 @@ pub(super) fn rsp_trace_dpc_words_limit() -> Option<usize> {
     })
 }
 
-fn rsp_dpc_task_census_enabled() -> bool {
+pub(super) fn rsp_dpc_task_census_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         matches!(

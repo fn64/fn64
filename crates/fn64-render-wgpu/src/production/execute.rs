@@ -2683,7 +2683,7 @@ pub(super) fn stage_and_report(
     // existence at all, which is the same "nothing published" outcome the
     // fill-only path reaches by never storing the token on the error path.
     let staged_fill = raw_dpc_execute_census::timed(raw_dpc_execute_census::Phase::Color, || {
-        stage_color_commands(
+        state::prefix::stage_color(
             collector,
             packet,
             TexrectTmemSource::Pending {
@@ -2805,7 +2805,7 @@ pub(super) fn stage_fills_and_report(
     // A texrect here observes exactly what an earlier packet published,
     // which is what the hardware's TMEM holds at this stream position.
     let staged = raw_dpc_execute_census::timed(raw_dpc_execute_census::Phase::Color, || {
-        stage_color_commands(
+        state::prefix::stage_color(
             collector,
             packet,
             TexrectTmemSource::Committed(collector.physical),

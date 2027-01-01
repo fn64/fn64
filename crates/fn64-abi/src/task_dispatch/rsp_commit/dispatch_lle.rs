@@ -60,6 +60,12 @@ impl fn64_audio::rsp::runtime::RspRdramCoherenceHook for GpuResidentRspCoherence
 #[allow(dead_code)]
 mod checkpoints;
 mod polling;
+mod prefix;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_PREFIX: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
 use fn64_audio::rsp::{
     interpreter::{RspCheckpointStop, RspSliceWait},
     rsp_cycles_to_master,
@@ -442,6 +448,7 @@ unsafe fn run_segment(
     let mut stop = RspStop::Break;
     let mut boundary = DpcSliceBoundary::default();
     let mut extension_start = None;
+    let mut prefix = prefix::Stream::default();
     loop {
         let bound_steps = if resumed_paced {
             total_steps - prior_steps
@@ -621,6 +628,9 @@ unsafe fn run_segment(
                     wait = poll;
                     break;
                 }
+                if raw_kick && !paced && !use_checkpoints && !single_step && debug_dir.is_none() {
+                    prefix.offer(&mut machine);
+                }
             }
             reason => {
                 if let (Some(dir), Some((initial_dmem, initial_imem, initial_pc))) =
@@ -656,6 +666,9 @@ unsafe fn run_segment(
 
     #[cfg(feature = "field-costs")]
     let commit = fn64_runtime::field_costs::sound(fn64_runtime::field_costs::Sound::Commit);
+    if raw_kick && wait.is_none() && matches!(stop, RspStop::Break) {
+        prefix.at_break(&machine);
+    }
     dmem = machine.dmem_logical();
     // Retained polls commit at suspension and overlay live CPU state at
     // resume. An uninterrupted raw kick, a paced slice and what runs up to or
