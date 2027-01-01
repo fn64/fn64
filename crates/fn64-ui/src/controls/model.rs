@@ -887,6 +887,7 @@ impl ControlsInspectorState {
         if matches!(self.screen, OnePadScreen::ChangeButton) && !button.is_right_stick() {
             self.selected_physical = Some(button);
             self.preview_target = None;
+            self.request_initial_focus = true;
         }
     }
 

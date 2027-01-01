@@ -627,6 +627,45 @@ pub fn slugify_preset_id(raw_id: &str, fallback_name: &str) -> String {
 /// settings and keyed by canonical normalized ROM SHA-256 identity.
 ///
 /// Any omitted field inherits live from global [`InputConfig`].
+/// Per-game controller profile override slot distinguishing an explicit
+/// `"auto"` override (suppressing a global override for this game) from an
+/// explicit controller profile (`"xbox"`, `"playstation"`, `"keyboard"`, etc.).
+/// Absence (`None` / omitted map key) means "inherit global".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProfileOverride {
+    Auto,
+    Profile(fn64_ui::ControllerProfile),
+}
+
+impl ProfileOverride {
+    pub const fn into_option(self) -> Option<fn64_ui::ControllerProfile> {
+        match self {
+            Self::Auto => None,
+            Self::Profile(profile) => Some(profile),
+        }
+    }
+}
+
+impl Serialize for ProfileOverride {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Auto => serializer.serialize_str("auto"),
+            Self::Profile(profile) => profile.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ProfileOverride {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::IntoDeserializer;
+        let raw = String::deserialize(deserializer)?;
+        if raw.trim().eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        fn64_ui::ControllerProfile::deserialize(raw.into_deserializer()).map(Self::Profile)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GameInputProfile {
@@ -651,9 +690,9 @@ pub struct GameInputProfile {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub port_preset_ids: BTreeMap<PlayerPort, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile_override: Option<fn64_ui::ControllerProfile>,
+    pub profile_override: Option<ProfileOverride>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub port_profile_overrides: BTreeMap<PlayerPort, fn64_ui::ControllerProfile>,
+    pub port_profile_overrides: BTreeMap<PlayerPort, ProfileOverride>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadzone: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1291,7 +1330,9 @@ impl InputConfig {
     }
 
     /// Restore live bindings, tuning, presets, and per-game profiles from a
-    /// pre-edit undo snapshot WITHOUT wiping any user-saved `custom_presets`.
+    /// pre-edit undo snapshot WITHOUT wiping any user-saved `custom_presets`,
+    /// scrubbing any restored preset id that refers to a deleted custom preset
+    /// back to `"modern"`.
     pub fn restore_bindings_from_snapshot(&mut self, prev: &InputConfig) {
         self.keyboard = prev.keyboard.clone();
         self.keyboard_stick = prev.keyboard_stick.clone();
@@ -1308,6 +1349,34 @@ impl InputConfig {
         self.rumble_enabled = prev.rumble_enabled;
         self.rumble_intensity = prev.rumble_intensity;
         self.game_profiles = prev.game_profiles.clone();
+
+        let fallback = fn64_ui::BuiltInPreset::Modern.id().to_owned();
+        let is_valid = |id: &str, customs: &[CustomControlPreset]| {
+            fn64_ui::BuiltInPreset::from_id(id).is_some()
+                || customs.iter().any(|p| p.id == id)
+        };
+        if let Some(id) = self.active_preset_id.as_deref() {
+            if !is_valid(id, &self.custom_presets) {
+                self.active_preset_id = Some(fallback.clone());
+            }
+        }
+        for preset_id in self.port_preset_ids.values_mut() {
+            if !is_valid(preset_id, &self.custom_presets) {
+                *preset_id = fallback.clone();
+            }
+        }
+        for profile in self.game_profiles.values_mut() {
+            if let Some(id) = profile.active_preset_id.as_deref() {
+                if !is_valid(id, &self.custom_presets) {
+                    profile.active_preset_id = Some(fallback.clone());
+                }
+            }
+            for preset_id in profile.port_preset_ids.values_mut() {
+                if !is_valid(preset_id, &self.custom_presets) {
+                    *preset_id = fallback.clone();
+                }
+            }
+        }
     }
 
     /// Active preset id (`"modern"`, `"classic-wrestling"`, `"dual-stick-shooter"`,
@@ -1384,11 +1453,11 @@ impl InputConfig {
         let p = PlayerPort::any_from_zero_based(port.min(3))?;
         if let Some(game) = self.active_game_profile() {
             if let Some(over) = game.port_profile_overrides.get(&p).copied() {
-                return Some(over);
+                return over.into_option();
             }
             if p == PlayerPort::P1 {
                 if let Some(over) = game.profile_override {
-                    return Some(over);
+                    return over.into_option();
                 }
             }
         }
@@ -1405,19 +1474,28 @@ impl InputConfig {
         let Some(p) = PlayerPort::from_one_based(port.clamp(1, 4)) else {
             return;
         };
+        let has_global_override = self.profile_overrides.contains_key(&p);
         if let Some(id) = self.active_game_id.as_deref() {
             if let Some(game) = self.game_profiles.get_mut(id) {
                 match profile {
                     Some(prof) => {
-                        game.port_profile_overrides.insert(p, prof);
+                        let over = ProfileOverride::Profile(prof);
+                        game.port_profile_overrides.insert(p, over);
                         if p == PlayerPort::P1 {
-                            game.profile_override = Some(prof);
+                            game.profile_override = Some(over);
                         }
                     }
                     None => {
-                        game.port_profile_overrides.remove(&p);
-                        if p == PlayerPort::P1 {
-                            game.profile_override = None;
+                        if has_global_override {
+                            game.port_profile_overrides.insert(p, ProfileOverride::Auto);
+                            if p == PlayerPort::P1 {
+                                game.profile_override = Some(ProfileOverride::Auto);
+                            }
+                        } else {
+                            game.port_profile_overrides.remove(&p);
+                            if p == PlayerPort::P1 {
+                                game.profile_override = None;
+                            }
                         }
                     }
                 }
@@ -2210,19 +2288,24 @@ impl InputConfig {
     }
 
     /// Promote the active game's per-game controls settings (if any) into global
-    /// defaults for `port`, without deleting the game profile unless requested.
+    /// defaults for `port`, then clear ONLY the promoted fields for that `port`
+    /// from the active game profile (removing the game profile entry iff empty)
+    /// so other ports' per-game layouts and unrelated per-game settings
+    /// (`mouse_routing`, `stick_sensitivity`, `rumble_intensity`) are preserved.
     pub fn promote_port_controls_to_global(&mut self, port: usize) {
         let map = self.effective_gamepad_map_for_port(port).into_owned();
         let preset_id = self.effective_active_preset_id_for_port(port);
         let profile_override = self.effective_profile_override(port);
-        let kb = self.effective_keyboard().into_owned();
-        let kb_stick = self.effective_keyboard_stick().into_owned();
-        let deadzone = self.effective_deadzone();
-        let octagonal = self.effective_octagonal_gate();
-        let rumble = self.effective_rumble_enabled();
-        let right_stick = self.effective_right_stick();
 
         if port == 0 {
+            let kb = self.effective_keyboard().into_owned();
+            let kb_stick = self.effective_keyboard_stick().into_owned();
+            let deadzone = self.effective_deadzone();
+            let octagonal = self.effective_octagonal_gate();
+            let rumble = self.effective_rumble_enabled();
+            let right_stick = self.effective_right_stick();
+            let controller_preset = StoredControllerPreset::from(self.effective_controller_preset());
+
             self.gamepad = map;
             self.keyboard = kb;
             self.keyboard_stick = kb_stick;
@@ -2230,6 +2313,7 @@ impl InputConfig {
             self.octagonal_gate = octagonal;
             self.rumble_enabled = rumble;
             self.right_stick = right_stick;
+            self.controller_preset = controller_preset;
             self.active_preset_id = Some(preset_id.clone());
             self.port_preset_ids.insert(PlayerPort::P1, preset_id);
         } else if let Some(p) = PlayerPort::from_zero_based(port) {
@@ -2245,6 +2329,39 @@ impl InputConfig {
                     self.profile_overrides.remove(&p);
                 }
             }
+        }
+
+        let Some(game_id) = self.active_game_id.clone() else {
+            return;
+        };
+        let remove_profile = if let Some(game) = self.game_profiles.get_mut(&game_id) {
+            if port == 0 {
+                game.gamepad.clear();
+                game.gamepad_unbound.clear();
+                game.keyboard.clear();
+                game.keyboard_unbound.clear();
+                game.keyboard_stick.clear();
+                game.keyboard_stick_unbound.clear();
+                game.deadzone = None;
+                game.octagonal_gate = None;
+                game.rumble_enabled = None;
+                game.right_stick = None;
+                game.controller_preset = None;
+                game.active_preset_id = None;
+                game.port_preset_ids.remove(&PlayerPort::P1);
+                game.profile_override = None;
+                game.port_profile_overrides.remove(&PlayerPort::P1);
+            } else if let Some(p) = PlayerPort::from_zero_based(port) {
+                game.port_gamepads.remove(&p);
+                game.port_preset_ids.remove(&p);
+                game.port_profile_overrides.remove(&p);
+            }
+            game.is_empty()
+        } else {
+            false
+        };
+        if remove_profile {
+            self.game_profiles.remove(&game_id);
         }
     }
 

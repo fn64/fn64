@@ -861,10 +861,10 @@ pub struct FileGameControlsConfig {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub port_presets: BTreeMap<crate::input_map::PlayerPort, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile_override: Option<fn64_ui::ControllerProfile>,
+    pub profile_override: Option<crate::input_map::ProfileOverride>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub port_profile_overrides:
-        BTreeMap<crate::input_map::PlayerPort, fn64_ui::ControllerProfile>,
+        BTreeMap<crate::input_map::PlayerPort, crate::input_map::ProfileOverride>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadzone: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

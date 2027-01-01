@@ -192,51 +192,55 @@ fn draw_one_pad_full_screen(
                         .max_height(body_h)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            let inner_w = (left_w - 6.0).max(200.0);
-                            ui.set_width(inner_w);
-                            ui.set_max_width(inner_w);
-                            match state.screen {
-                                OnePadScreen::Main => draw_left_main(
-                                    ui,
-                                    inner_w,
-                                    tight,
-                                    profile,
-                                    snapshot,
-                                    state,
-                                    zone.as_deref_mut(),
-                                    actions,
-                                ),
-                                OnePadScreen::ChangeButton => draw_left_change_button(
-                                    ui,
-                                    inner_w,
-                                    tight,
-                                    profile,
-                                    snapshot,
-                                    state,
-                                    capture,
-                                    zone.as_deref_mut(),
-                                    actions,
-                                ),
-                                OnePadScreen::KeepLayout => draw_left_keep_layout(
-                                    ui,
-                                    inner_w,
-                                    tight,
-                                    snapshot,
-                                    state,
-                                    zone.as_deref_mut(),
-                                    actions,
-                                ),
-                                OnePadScreen::StickAndPak => draw_left_stick_and_pak(
-                                    ui,
-                                    inner_w,
-                                    tight,
-                                    profile,
-                                    snapshot,
-                                    state,
-                                    zone.as_deref_mut(),
-                                    actions,
-                                ),
-                            }
+                            egui::Frame::new()
+                                .inner_margin(egui::Margin::same(5))
+                                .show(ui, |ui| {
+                                    let inner_w = (left_w - 16.0).max(200.0);
+                                    ui.set_width(inner_w);
+                                    ui.set_max_width(inner_w);
+                                    match state.screen {
+                                        OnePadScreen::Main => draw_left_main(
+                                            ui,
+                                            inner_w,
+                                            tight,
+                                            profile,
+                                            snapshot,
+                                            state,
+                                            zone.as_deref_mut(),
+                                            actions,
+                                        ),
+                                        OnePadScreen::ChangeButton => draw_left_change_button(
+                                            ui,
+                                            inner_w,
+                                            tight,
+                                            profile,
+                                            snapshot,
+                                            state,
+                                            capture,
+                                            zone.as_deref_mut(),
+                                            actions,
+                                        ),
+                                        OnePadScreen::KeepLayout => draw_left_keep_layout(
+                                            ui,
+                                            inner_w,
+                                            tight,
+                                            snapshot,
+                                            state,
+                                            zone.as_deref_mut(),
+                                            actions,
+                                        ),
+                                        OnePadScreen::StickAndPak => draw_left_stick_and_pak(
+                                            ui,
+                                            inner_w,
+                                            tight,
+                                            profile,
+                                            snapshot,
+                                            state,
+                                            zone.as_deref_mut(),
+                                            actions,
+                                        ),
+                                    }
+                                });
                         });
                 },
             );
@@ -369,128 +373,133 @@ pub fn draw_controls_side_rail(
         .max_height(body_max_h)
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            let inner_w = (rail_w - 4.0).max(220.0);
-            ui.set_width(inner_w);
-            ui.set_max_width(inner_w);
-            match state.screen {
-                OnePadScreen::Main => {
-                    draw_controller_heading(
-                        ui,
-                        inner_w,
-                        true,
-                        profile,
-                        snapshot,
-                        state,
-                        zone.as_deref_mut(),
-                        actions,
-                    );
-                    ui.add_space(if tight { 10.0 } else { 14.0 });
+            egui::Frame::new()
+                .inner_margin(egui::Margin::same(4))
+                .show(ui, |ui| {
+                    let inner_w = (rail_w - 12.0).max(216.0);
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    match state.screen {
+                        OnePadScreen::Main => {
+                            draw_controller_heading(
+                                ui,
+                                inner_w,
+                                true,
+                                profile,
+                                snapshot,
+                                state,
+                                zone.as_deref_mut(),
+                                actions,
+                            );
+                            ui.add_space(if tight { 10.0 } else { 14.0 });
 
-                    // Ivory Layout Switcher Card (`<  Modern  >`)
-                    draw_side_rail_layout_switcher(
-                        ui,
-                        inner_w,
-                        profile,
-                        snapshot,
-                        state,
-                        zone.as_deref_mut(),
-                        actions,
-                    );
-                    ui.add_space(if tight { 10.0 } else { 14.0 });
+                            // Ivory Layout Switcher Card (`<  Modern  >`)
+                            draw_side_rail_layout_switcher(
+                                ui,
+                                inner_w,
+                                profile,
+                                snapshot,
+                                state,
+                                zone.as_deref_mut(),
+                                actions,
+                            );
+                            ui.add_space(if tight { 10.0 } else { 14.0 });
 
-                    let change_lbl = if profile == ControllerProfile::Keyboard {
-                        "Change a key"
-                    } else {
-                        "Change a button"
-                    };
-                    let change_resp =
-                        one_pad_quiet_row(ui, inner_w, change_lbl, None, false, false);
-                    if let Some(z) = zone.as_deref_mut() {
-                        z.register_with_rect(change_resp.id, change_resp.rect);
-                    }
-                    if change_resp.clicked() {
-                        state.screen = OnePadScreen::ChangeButton;
-                        state.selected_physical = None;
-                        state.preview_target = None;
-                        state.key_unbind_mode = false;
-                        state.request_initial_focus = true;
-                    }
+                            let change_lbl = if profile == ControllerProfile::Keyboard {
+                                "Change a key"
+                            } else {
+                                "Change a button"
+                            };
+                            let change_resp =
+                                one_pad_quiet_row(ui, inner_w, change_lbl, None, false, false);
+                            if let Some(z) = zone.as_deref_mut() {
+                                z.register_with_rect(change_resp.id, change_resp.rect);
+                            }
+                            if change_resp.clicked() {
+                                state.screen = OnePadScreen::ChangeButton;
+                                state.selected_physical = None;
+                                state.preview_target = None;
+                                state.key_unbind_mode = false;
+                                state.request_initial_focus = true;
+                            }
 
-                    if profile.is_gamepad() || snapshot.can_use_per_game {
-                        ui.add_space(4.0);
-                        let pak_lbl = if profile == ControllerProfile::Keyboard {
-                            "Pak"
-                        } else if snapshot.can_use_per_game {
-                            "Stick and pak"
-                        } else {
-                            "Stick and vibration"
-                        };
-                        let pak_resp = one_pad_quiet_row(ui, inner_w, pak_lbl, None, false, false);
-                        if let Some(z) = zone.as_deref_mut() {
-                            z.register_with_rect(pak_resp.id, pak_resp.rect);
-                        }
-                        if pak_resp.clicked() {
-                            state.screen = OnePadScreen::StickAndPak;
-                            state.request_initial_focus = true;
-                        }
-                    }
+                            if profile.is_gamepad() || snapshot.can_use_per_game {
+                                ui.add_space(4.0);
+                                let pak_lbl = if profile == ControllerProfile::Keyboard {
+                                    "Pak"
+                                } else if snapshot.can_use_per_game {
+                                    "Stick and pak"
+                                } else {
+                                    "Stick and vibration"
+                                };
+                                let pak_resp =
+                                    one_pad_quiet_row(ui, inner_w, pak_lbl, None, false, false);
+                                if let Some(z) = zone.as_deref_mut() {
+                                    z.register_with_rect(pak_resp.id, pak_resp.rect);
+                                }
+                                if pak_resp.clicked() {
+                                    state.screen = OnePadScreen::StickAndPak;
+                                    state.request_initial_focus = true;
+                                }
+                            }
 
-                    if snapshot.can_use_per_game && snapshot.has_game_override {
-                        ui.add_space(6.0);
-                        let reset_resp = one_pad_quiet_row(
-                            ui,
-                            inner_w,
-                            "Same as other games",
-                            None,
-                            false,
-                            true,
-                        );
-                        if let Some(z) = zone.as_deref_mut() {
-                            z.register_with_rect(reset_resp.id, reset_resp.rect);
+                            if snapshot.can_use_per_game && snapshot.has_game_override {
+                                ui.add_space(6.0);
+                                let reset_resp = one_pad_quiet_row(
+                                    ui,
+                                    inner_w,
+                                    "Same as other games",
+                                    None,
+                                    false,
+                                    true,
+                                );
+                                if let Some(z) = zone.as_deref_mut() {
+                                    z.register_with_rect(reset_resp.id, reset_resp.rect);
+                                }
+                                if reset_resp.clicked() {
+                                    state.clear_draft();
+                                    actions.push(ControlsAction::UseGlobalForGame);
+                                }
+                            }
                         }
-                        if reset_resp.clicked() {
-                            state.clear_draft();
-                            actions.push(ControlsAction::UseGlobalForGame);
+                        OnePadScreen::ChangeButton => {
+                            draw_left_change_button(
+                                ui,
+                                inner_w,
+                                true,
+                                profile,
+                                snapshot,
+                                state,
+                                capture,
+                                zone.as_deref_mut(),
+                                actions,
+                            );
+                        }
+                        OnePadScreen::KeepLayout => {
+                            draw_left_keep_layout(
+                                ui,
+                                inner_w,
+                                true,
+                                snapshot,
+                                state,
+                                zone.as_deref_mut(),
+                                actions,
+                            );
+                        }
+                        OnePadScreen::StickAndPak => {
+                            draw_left_stick_and_pak(
+                                ui,
+                                inner_w,
+                                true,
+                                profile,
+                                snapshot,
+                                state,
+                                zone.as_deref_mut(),
+                                actions,
+                            );
                         }
                     }
-                }
-                OnePadScreen::ChangeButton => {
-                    draw_left_change_button(
-                        ui,
-                        inner_w,
-                        true,
-                        profile,
-                        snapshot,
-                        state,
-                        capture,
-                        zone.as_deref_mut(),
-                        actions,
-                    );
-                }
-                OnePadScreen::KeepLayout => {
-                    draw_left_keep_layout(
-                        ui,
-                        inner_w,
-                        true,
-                        snapshot,
-                        state,
-                        zone.as_deref_mut(),
-                        actions,
-                    );
-                }
-                OnePadScreen::StickAndPak => {
-                    draw_left_stick_and_pak(
-                        ui,
-                        inner_w,
-                        true,
-                        profile,
-                        snapshot,
-                        state,
-                        zone.as_deref_mut(),
-                        actions,
-                    );
-                }
-            }
+                });
         });
 
     // Bottom action (`(O) Resume game` or `(O) Back`) pinned cleanly at bottom-right.
@@ -547,6 +556,7 @@ fn draw_controller_heading(
         .frame(false),
     );
     paint_focus_ring_with_radius(ui, &title_resp, 6);
+    follow_focus_in_scroll(ui, &title_resp);
     if let Some(z) = zone.as_deref_mut() {
         z.register_with_rect(title_resp.id, title_resp.rect);
     }
@@ -601,6 +611,7 @@ fn draw_controller_heading(
                     .min_size(Vec2::new(28.0, 22.0)),
                 );
                 paint_focus_ring_with_radius(ui, &btn, 6);
+                follow_focus_in_scroll(ui, &btn);
                 if let Some(z) = zone.as_deref_mut() {
                     z.register_with_rect(btn.id, btn.rect);
                 }
@@ -641,6 +652,11 @@ fn draw_controller_heading(
                         .fill(if auto_active { IVORY } else { SURFACE_ELEVATED })
                         .corner_radius(CornerRadius::same(6)),
                     );
+                    paint_focus_ring_with_radius(ui, &auto_btn, 6);
+                    follow_focus_in_scroll(ui, &auto_btn);
+                    if let Some(z) = zone.as_deref_mut() {
+                        z.register_with_rect(auto_btn.id, auto_btn.rect);
+                    }
                     if auto_btn.clicked() {
                         state.edit_mode_pinned = false;
                         state.profile_picker_open = false;
@@ -660,6 +676,11 @@ fn draw_controller_heading(
                             .fill(if active { IVORY } else { SURFACE_ELEVATED })
                             .corner_radius(CornerRadius::same(6)),
                         );
+                        paint_focus_ring_with_radius(ui, &btn, 6);
+                        follow_focus_in_scroll(ui, &btn);
+                        if let Some(z) = zone.as_deref_mut() {
+                            z.register_with_rect(btn.id, btn.rect);
+                        }
                         if btn.clicked() {
                             state.edit_mode_pinned = true;
                             state.edit_mode = if prof == ControllerProfile::Keyboard {
@@ -1025,6 +1046,12 @@ fn draw_left_change_button(
                 },
             );
             state.target_grid_ids = grid_ids;
+            if state.request_initial_focus {
+                if let Some(first_id) = grid_ids[0] {
+                    ui.memory_mut(|m| m.request_focus(first_id));
+                    state.request_initial_focus = false;
+                }
+            }
             state.key_unbind_mode = key_unbind_mode;
         }
         return;
@@ -1092,6 +1119,12 @@ fn draw_left_change_button(
         },
     );
     state.target_grid_ids = grid_ids;
+    if state.request_initial_focus {
+        if let Some(first_id) = grid_ids[0] {
+            ui.memory_mut(|m| m.request_focus(first_id));
+            state.request_initial_focus = false;
+        }
+    }
     state.preview_target = next_preview;
 
     // Live swap preview sentences (`L2 becomes R.` / `R1 takes over Z.`)
@@ -1170,6 +1203,7 @@ fn draw_left_change_button(
             .unwrap_or("My layout")
             .to_owned();
         state.screen = OnePadScreen::KeepLayout;
+        state.request_initial_focus = true;
     }
 }
 
@@ -1241,6 +1275,10 @@ fn draw_left_keep_layout(
     } else {
         one_pad_quiet_row(ui, width, "In every game", None, false, false)
     };
+    if state.request_initial_focus && !snapshot.can_use_per_game {
+        ui.memory_mut(|m| m.request_focus(every_resp.id));
+        state.request_initial_focus = false;
+    }
     if let Some(z) = zone.as_deref_mut() {
         z.register_with_rect(every_resp.id, every_resp.rect);
     }
@@ -1381,6 +1419,9 @@ fn draw_left_stick_and_pak(
                 // `egui::Slider` sizes its track from `spacing.slider_width`.
                 ui.spacing_mut().slider_width = (inner_w - 8.0).max(140.0);
                 let slider_resp = ui.add(egui::Slider::new(&mut dz_pct, 5..=25).show_value(false));
+                if slider_resp.has_focus() {
+                    ui.scroll_to_rect(slider_resp.rect.expand(24.0), None);
+                }
                 if state.request_initial_focus {
                     ui.memory_mut(|m| m.request_focus(slider_resp.id));
                     state.request_initial_focus = false;
@@ -1465,6 +1506,7 @@ fn draw_left_stick_and_pak(
                 .min_size(Vec2::new(width, 30.0)),
             );
             paint_focus_ring_with_radius(ui, &restart_btn, 8);
+            follow_focus_in_scroll(ui, &restart_btn);
             if let Some(z) = zone.as_deref_mut() {
                 z.register_with_rect(restart_btn.id, restart_btn.rect);
             }
@@ -1570,6 +1612,8 @@ fn draw_side_rail_layout_switcher(
                             .frame(false)
                             .min_size(Vec2::new(24.0, 24.0)),
                     );
+                    follow_focus_in_scroll(ui, &prev_btn);
+                    follow_focus_in_scroll(ui, &next_btn);
                     if let Some(z) = zone.as_deref_mut() {
                         z.register_with_rect(prev_btn.id, prev_btn.rect);
                         z.register_with_rect(next_btn.id, next_btn.rect);
@@ -1651,6 +1695,7 @@ fn draw_n64_target_grid(
                     Sense::CLICK | Sense::FOCUSABLE,
                 );
                 grid_ids[row_idx * 5 + col_idx] = Some(resp.id);
+                follow_focus_in_scroll(ui, &resp);
                 if let Some(z) = zone.as_deref_mut() {
                     z.register_with_rect(resp.id, rect);
                 }
@@ -1748,6 +1793,12 @@ fn truncate_text_to_width(ui: &Ui, text: &str, font: egui::FontId, max_width: f3
     ellipsis.to_owned()
 }
 
+fn follow_focus_in_scroll(ui: &Ui, resp: &egui::Response) {
+    if resp.has_focus() {
+        ui.scroll_to_rect(resp.rect.expand(6.0), None);
+    }
+}
+
 fn one_pad_active_card(
     ui: &mut Ui,
     width: f32,
@@ -1758,6 +1809,7 @@ fn one_pad_active_card(
 ) -> egui::Response {
     let h = if tight { 52.0 } else { 64.0 };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), Sense::CLICK | Sense::FOCUSABLE);
+    follow_focus_in_scroll(ui, &resp);
     let fill = if solid_ivory {
         IVORY
     } else if resp.hovered() {
@@ -1815,6 +1867,7 @@ fn one_pad_quiet_row(
         Sense::CLICK | Sense::FOCUSABLE
     };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), sense);
+    follow_focus_in_scroll(ui, &resp);
     let label_font = ui_medium(15.5);
     let val_reserve = right_value.map_or(0.0, |_| 110.0);
     let trunc_label = truncate_text_to_width(

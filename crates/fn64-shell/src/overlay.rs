@@ -554,6 +554,7 @@ impl Overlay {
                 | fn64_ui::UiCommand::KeepControlsForEveryGame
                 | fn64_ui::UiCommand::UseGlobalControlsForGame
                 | fn64_ui::UiCommand::SaveCustomControlPreset { .. }
+                | fn64_ui::UiCommand::DeleteCustomControlPreset { .. }
                 | fn64_ui::UiCommand::RestoreInputDefaults
                 | fn64_ui::UiCommand::CloseOverlay => {
                     self.controls_draft_snapshot = None;
@@ -570,9 +571,8 @@ impl Overlay {
                     self.control_status_notice = Some(outcome.message(*port));
                 }
                 fn64_ui::UiCommand::SetRumbleEnabled(enabled) => {
-                    config.set_rumble_enabled(*enabled);
+                    apply_ingame_rumble_toggle(config, *enabled);
                     gamepads.apply_rumble_config(config);
-                    config.save();
                 }
                 fn64_ui::UiCommand::ExportDiagnosticZip => self.diagnostic_requested = true,
                 fn64_ui::UiCommand::ToggleFlightRecording => {
@@ -670,6 +670,17 @@ impl Overlay {
         self.inner.finish_gpu_frame(prepared);
         outcome
     }
+}
+
+/// Apply an in-game Vibration toggle strictly to the active game's per-game
+/// profile (materializing it first when an active game is loaded) so toggling
+/// Vibration during gameplay never mutates the global default.
+pub(crate) fn apply_ingame_rumble_toggle(config: &mut InputConfig, enabled: bool) {
+    if config.active_game_id().is_some() {
+        let _ = config.enable_active_game_profile();
+    }
+    config.set_rumble_enabled(enabled);
+    config.save();
 }
 
 /// Whether the player has left `code` to the shell.
@@ -910,7 +921,6 @@ pub fn apply_commands_with_lock_and_port(
             }
             fn64_ui::UiCommand::KeepControlsForEveryGame => {
                 config.promote_port_controls_to_global(selected_port);
-                let _ = config.reset_active_game_profile();
                 input_dirty = true;
             }
             fn64_ui::UiCommand::SwapPhysicalPadButton {

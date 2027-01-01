@@ -147,9 +147,13 @@ pub fn apply_preset_by_id(config: &mut InputConfig, port: usize, id: &str) -> bo
                 profile
                     .port_preset_ids
                     .insert(PlayerPort::P1, custom.id.clone());
-                profile.profile_override = custom.profile;
+                profile.profile_override =
+                    custom.profile.map(crate::input_map::ProfileOverride::Profile);
                 if let Some(prof) = custom.profile {
-                    profile.port_profile_overrides.insert(PlayerPort::P1, prof);
+                    profile.port_profile_overrides.insert(
+                        PlayerPort::P1,
+                        crate::input_map::ProfileOverride::Profile(prof),
+                    );
                 }
                 profile.gamepad = custom.gamepad.clone();
                 profile.gamepad_unbound.clear();
@@ -200,7 +204,10 @@ pub fn apply_preset_by_id(config: &mut InputConfig, port: usize, id: &str) -> bo
                     .port_preset_ids
                     .insert(player_port, custom.id.clone());
                 if let Some(prof) = custom.profile {
-                    profile.port_profile_overrides.insert(player_port, prof);
+                    profile.port_profile_overrides.insert(
+                        player_port,
+                        crate::input_map::ProfileOverride::Profile(prof),
+                    );
                 }
                 return true;
             }
@@ -1398,6 +1405,214 @@ mod tests {
         assert_eq!(
             cfg.effective_gamepad_map_for_port(0).get(&N64Button::Z),
             Some(&GamepadButton::LeftTrigger2)
+        );
+    }
+
+    fn r4_run_overlay_commands(cfg: &mut InputConfig, cmds: &[fn64_ui::UiCommand], port: usize) {
+        let mut video = crate::video_config::VideoConfig::default();
+        let mut audio = crate::audio_config::AudioConfig::default();
+        crate::overlay::apply_commands_with_lock_and_port(
+            cmds, cfg, &mut video, &mut audio, None, true, None, false, port,
+        );
+    }
+
+    #[test]
+    fn r4_blocker1_p2_every_game_keeps_p1_game_override_and_other_game_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = InputConfig::load_in(Some(dir.path()));
+        let game_sha = "1".repeat(64);
+        apply_preset_by_id(&mut cfg, 0, BuiltInPreset::Modern.id());
+        cfg.set_active_game(Some(game_sha.clone()));
+
+        // P1 customizes Shooter for this game, plus non-promoted per-game tuning.
+        r4_run_overlay_commands(
+            &mut cfg,
+            &[
+                fn64_ui::UiCommand::SelectControlPreset(
+                    BuiltInPreset::DualStickShooter.id().to_owned(),
+                ),
+                fn64_ui::UiCommand::KeepControlsForGameOnly,
+            ],
+            0,
+        );
+        cfg.enable_active_game_profile()
+            .expect("game profile")
+            .stick_sensitivity = Some(1.4);
+        cfg.set_rumble_intensity(0.6);
+        let mut mouse = crate::input_map::MouseRoutingConfig::default();
+        mouse.sensitivity = 1.75;
+        mouse.invert_y = true;
+        cfg.set_mouse_routing(mouse);
+        cfg.save();
+
+        assert_eq!(
+            cfg.effective_active_preset_id_for_port(0),
+            BuiltInPreset::DualStickShooter.id()
+        );
+
+        // P2 switches to Classic and chooses "In every game".
+        r4_run_overlay_commands(
+            &mut cfg,
+            &[
+                fn64_ui::UiCommand::SelectControlPreset(
+                    BuiltInPreset::ClassicWrestling.id().to_owned(),
+                ),
+                fn64_ui::UiCommand::KeepControlsForEveryGame,
+            ],
+            1,
+        );
+        assert_eq!(
+            cfg.effective_active_preset_id_for_port(1),
+            BuiltInPreset::ClassicWrestling.id()
+        );
+
+        // Reload from disk: P1's per-game Shooter layout AND unrelated per-game settings survive!
+        let mut reloaded = InputConfig::load_in(Some(dir.path()));
+        reloaded.set_active_game(Some(game_sha.clone()));
+        assert_eq!(
+            reloaded.effective_active_preset_id_for_port(0),
+            BuiltInPreset::DualStickShooter.id(),
+            "P1 per-game layout lost after P2 chose In every game"
+        );
+        assert_eq!(
+            reloaded.effective_active_preset_id_for_port(1),
+            BuiltInPreset::ClassicWrestling.id(),
+            "P2 global promotion must persist"
+        );
+        assert!((reloaded.effective_stick_sensitivity() - 1.4).abs() < 1e-4);
+        assert!((reloaded.effective_rumble_intensity() - 0.6).abs() < 1e-4);
+        assert!((reloaded.effective_mouse_routing().sensitivity - 1.75).abs() < 1e-4);
+        assert!(reloaded.effective_mouse_routing().invert_y);
+
+        // Now P1 promotes to every game: P1's game fields clear while unrelated per-game
+        // settings (stick_sensitivity / rumble_intensity / mouse_routing) STILL survive!
+        r4_run_overlay_commands(
+            &mut reloaded,
+            &[fn64_ui::UiCommand::KeepControlsForEveryGame],
+            0,
+        );
+        assert_eq!(
+            reloaded.global_active_preset_id_for_port(0),
+            BuiltInPreset::DualStickShooter.id()
+        );
+        assert!((reloaded.effective_stick_sensitivity() - 1.4).abs() < 1e-4);
+        assert!((reloaded.effective_rumble_intensity() - 0.6).abs() < 1e-4);
+        assert!((reloaded.effective_mouse_routing().sensitivity - 1.75).abs() < 1e-4);
+        assert!(reloaded.effective_mouse_routing().invert_y);
+
+        // On a fresh game with only P1 preset override, P1 "In every game" prunes the empty profile.
+        let game_b = "2".repeat(64);
+        reloaded.set_active_game(Some(game_b.clone()));
+        r4_run_overlay_commands(
+            &mut reloaded,
+            &[
+                fn64_ui::UiCommand::SelectControlPreset(BuiltInPreset::Modern.id().to_owned()),
+                fn64_ui::UiCommand::KeepControlsForEveryGame,
+            ],
+            0,
+        );
+        assert!(
+            !reloaded.has_active_game_profile(),
+            "empty per-game profile should be pruned after promoting its only field"
+        );
+    }
+
+    #[test]
+    fn r4_blocker2_ingame_vibration_toggle_keeps_global_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = InputConfig::load_in(Some(dir.path()));
+        let game_sha = "1".repeat(64);
+        cfg.set_active_game(Some(game_sha.clone()));
+        assert!(cfg.rumble_enabled);
+
+        // Exact production order in Overlay::render_over: pre-command helper, then apply_commands.
+        crate::overlay::apply_ingame_rumble_toggle(&mut cfg, false);
+        r4_run_overlay_commands(&mut cfg, &[fn64_ui::UiCommand::SetRumbleEnabled(false)], 0);
+
+        assert!(
+            cfg.rumble_enabled,
+            "global rumble must not be mutated by in-game Vibration toggle"
+        );
+        assert!(
+            !cfg.effective_rumble_enabled(),
+            "active game should see rumble disabled"
+        );
+
+        let mut reloaded = InputConfig::load_in(Some(dir.path()));
+        assert!(reloaded.rumble_enabled, "global rumble on disk stays enabled");
+        reloaded.set_active_game(Some(game_sha));
+        assert!(
+            !reloaded.effective_rumble_enabled(),
+            "per-game rumble disable persists across reload"
+        );
+    }
+
+    #[test]
+    fn r4_blocker3_ingame_auto_profile_overrides_global_and_roundtrips_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = InputConfig::load_in(Some(dir.path()));
+        let game_sha = "1".repeat(64);
+        cfg.set_profile_override(1, Some(ControllerProfile::Keyboard));
+        cfg.save();
+
+        cfg.set_active_game(Some(game_sha.clone()));
+        assert_eq!(
+            cfg.effective_profile_override(0),
+            Some(ControllerProfile::Keyboard)
+        );
+
+        r4_run_overlay_commands(
+            &mut cfg,
+            &[fn64_ui::UiCommand::SetControllerProfile {
+                port: 1,
+                profile: None,
+            }],
+            0,
+        );
+        assert_eq!(
+            cfg.effective_profile_override(0),
+            None,
+            "Auto in-game must override a global profile override"
+        );
+
+        // Verify zero unknown keys in fn64.toml AND full persistence across reload!
+        let fn64_text = std::fs::read_to_string(dir.path().join("fn64.toml")).unwrap();
+        let parsed = crate::cli::parse_file_config(&fn64_text).expect("fn64.toml parses");
+        assert!(
+            parsed.ignored_keys.is_empty(),
+            "auto override must not trigger unknown keys: {:?}",
+            parsed.ignored_keys
+        );
+
+        let mut reloaded = InputConfig::load_in(Some(dir.path()));
+        // Global remains Keyboard for other games:
+        assert_eq!(
+            reloaded.effective_profile_override(0),
+            Some(ControllerProfile::Keyboard)
+        );
+        // Active game keeps explicit Auto:
+        reloaded.set_active_game(Some(game_sha));
+        assert_eq!(
+            reloaded.effective_profile_override(0),
+            None,
+            "per-game Auto override must survive reload"
+        );
+    }
+
+    #[test]
+    fn r4_cleanup1_delete_then_undo_has_no_dangling_id() {
+        let mut cfg = InputConfig::default();
+        cfg.persist = false;
+        let c = cfg.save_custom_preset("Mine", 0);
+        let snap = cfg.clone();
+        cfg.swap_physical_pad_button_for_port(0, GamepadButton::South, Some(N64Button::B));
+        cfg.delete_custom_preset(&c.id);
+        cfg.restore_bindings_from_snapshot(&snap);
+        let id = cfg.effective_active_preset_id_for_port(0);
+        assert!(
+            BuiltInPreset::from_id(&id).is_some()
+                || cfg.custom_presets.iter().any(|p| p.id == id),
+            "dangling active preset id {id}"
         );
     }
 }

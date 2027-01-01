@@ -3470,4 +3470,138 @@ mod dual_input_nav_tests {
             crate::controls::OnePadScreen::Main
         );
     }
+
+    #[test]
+    fn r4_blocker4_left_scroll_follows_gamepad_focus_couch_and_tv() {
+        let custom = [
+            crate::controls::CustomPresetSummary {
+                id: "a",
+                name: "One",
+                bind_count: 14,
+                subtitle: "Custom",
+            },
+            crate::controls::CustomPresetSummary {
+                id: "b",
+                name: "Two",
+                bind_count: 14,
+                subtitle: "Custom",
+            },
+        ];
+        let mut insp = crate::controls::ControlsInspectorSnapshot::default();
+        insp.ports[0].connected = true;
+        insp.ports[0].detected_profile = crate::controls::ControllerProfile::PlayStation;
+        insp.ports[0].effective_profile = crate::controls::ControllerProfile::PlayStation;
+        insp.custom_presets = &custom;
+        let mut snap = sample_home(InputGlyphSet::ShapeButtons);
+        snap.controls_inspector = Some(insp);
+
+        for mode in [UiScaleMode::Couch, UiScaleMode::Tv] {
+            for picker in [false, true] {
+                let mut ui = CouchUi::new();
+                ui.context().global_style_mut(|s| {
+                    s.animation_time = 0.0;
+                    s.scroll_animation = egui::style::ScrollAnimation::none();
+                });
+                ui.set_ui_scale_mode(mode);
+                ui.select_home_tab(HomeTab::Settings);
+                ui.set_controls_open(true);
+                ui.controls_state_mut().profile_picker_open = picker;
+
+                let settle = |ui: &mut CouchUi| {
+                    for _ in 0..8 {
+                        let mut f = ui.run_home((1280, 760), 1.0, &snap);
+                        f.full_output.textures_delta.clear();
+                    }
+                };
+                settle(&mut ui);
+                let screen = ui.context().content_rect();
+
+                for step_idx in 0..7 {
+                    ui.handle_gamepad_nav(GamepadNavEvent::Down);
+                    settle(&mut ui);
+                    let focused = ui
+                        .context()
+                        .memory(|m| m.focused())
+                        .expect("a controls widget must stay focused");
+                    let resp = ui
+                        .context()
+                        .read_response(focused)
+                        .expect("focused widget must have response geometry");
+                    assert!(
+                        resp.interact_rect.height() >= resp.rect.height() - 1.5,
+                        "focused row clipped in scroll viewport at {mode:?} picker={picker} step={step_idx}: rect={:?} interact={:?} screen={:?}",
+                        resp.rect,
+                        resp.interact_rect,
+                        screen
+                    );
+                    assert!(
+                        resp.interact_rect.top() >= screen.top() - 1.0
+                            && resp.interact_rect.bottom() <= screen.bottom() + 1.0,
+                        "focused row escaped screen bounds at {mode:?} picker={picker} step={step_idx}: interact={:?} screen={:?}",
+                        resp.interact_rect,
+                        screen
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r4_cleanup3_change_button_phase_b_focuses_first_grid_button_and_a_assigns() {
+        let mut insp = crate::controls::ControlsInspectorSnapshot::default();
+        insp.ports[0].connected = true;
+        insp.ports[0].detected_profile = crate::controls::ControllerProfile::PlayStation;
+        insp.ports[0].effective_profile = crate::controls::ControllerProfile::PlayStation;
+        let mut snap = sample_home(InputGlyphSet::ShapeButtons);
+        snap.controls_inspector = Some(insp);
+
+        for mode in [UiScaleMode::Couch, UiScaleMode::Tv] {
+            let mut ui = CouchUi::new();
+            ui.set_ui_scale_mode(mode);
+            ui.select_home_tab(HomeTab::Settings);
+            ui.set_controls_open(true);
+            for _ in 0..3 {
+                let mut f = ui.run_home((1280, 760), 1.0, &snap);
+                f.full_output.textures_delta.clear();
+            }
+            ui.controls_state_mut().screen = crate::controls::OnePadScreen::ChangeButton;
+            for _ in 0..3 {
+                let mut f = ui.run_home((1280, 760), 1.0, &snap);
+                f.full_output.textures_delta.clear();
+            }
+            assert!(ui.select_controls_physical_button(
+                crate::controls::PhysicalButton::LeftTrigger
+            ));
+            for _ in 0..3 {
+                let mut f = ui.run_home((1280, 760), 1.0, &snap);
+                f.full_output.textures_delta.clear();
+            }
+            assert_eq!(
+                ui.context().memory(|m| m.focused()),
+                ui.controls_state_mut().target_grid_ids[0],
+                "Phase B must focus the first 5x3 target grid button (A) at {mode:?}"
+            );
+
+            ui.handle_gamepad_nav(GamepadNavEvent::Activate);
+            let mut cmds = Vec::new();
+            for _ in 0..3 {
+                let mut f = ui.run_home((1280, 760), 1.0, &snap);
+                f.full_output.textures_delta.clear();
+                cmds.extend(f.commands);
+            }
+            assert!(
+                cmds.contains(&CouchCommand::SwapPhysicalPadButton {
+                    port: 1,
+                    physical: crate::controls::PhysicalButton::LeftTrigger,
+                    target: Some(crate::N64Button::A),
+                }),
+                "pressing A in Phase B must assign to first grid button (A), got {cmds:?}"
+            );
+            assert_eq!(
+                ui.controls_state_mut().screen,
+                crate::controls::OnePadScreen::KeepLayout,
+                "assigning in Phase B must transition to KeepLayout"
+            );
+        }
+    }
 }

@@ -4884,11 +4884,17 @@ fn apply_controller_studio_command_for_port(
             None
         }
         CouchCommand::SetStickDeadzonePercent(pct) => {
+            if config.active_game_id().is_some() {
+                let _ = config.enable_active_game_profile();
+            }
             config.set_deadzone_percent(*pct);
             config.save();
             None
         }
         CouchCommand::SetRumbleEnabled(enabled) => {
+            if config.active_game_id().is_some() {
+                let _ = config.enable_active_game_profile();
+            }
             config.set_rumble_enabled(*enabled);
             gamepads.apply_rumble_config(config);
             config.save();
@@ -4915,7 +4921,6 @@ fn apply_controller_studio_command_for_port(
         }
         CouchCommand::KeepControlsForEveryGame => {
             config.promote_port_controls_to_global(port);
-            let _ = config.reset_active_game_profile();
             config.save();
             Some("Saved layout for every game.")
         }
@@ -4939,6 +4944,9 @@ fn apply_controller_studio_command_for_port(
             None
         }
         CouchCommand::SetControllerProfileOverride { port: target_port, profile } => {
+            if config.active_game_id().is_some() {
+                let _ = config.enable_active_game_profile();
+            }
             config.set_profile_override(*target_port, *profile);
             config.save();
             None

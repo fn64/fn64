@@ -2703,7 +2703,6 @@ impl RomDropApp {
             CouchCommand::KeepControlsForEveryGame => {
                 self.pad_preview_config
                     .promote_port_controls_to_global(self.selected_control_port);
-                let _ = self.pad_preview_config.reset_active_game_profile();
                 self.pad_preview_config.save();
                 self.controls_draft_snapshot = None;
                 self.status = Some("Saved layout for every game.".to_owned());
@@ -2824,6 +2823,7 @@ impl RomDropApp {
             CouchCommand::DeleteCustomControlPreset { id } => {
                 if self.pad_preview_config.delete_custom_preset(&id) {
                     self.pad_preview_config.save();
+                    self.controls_draft_snapshot = None;
                     self.status = Some("Deleted custom preset.".to_owned());
                 }
             }
