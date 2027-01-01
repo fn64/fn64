@@ -8256,6 +8256,10 @@ enum CVal {
     FlagArg(u8),
     /// Alignment check (`andi $r, $arg, mask`) for pre-loop aligned fast path.
     AlignTest { arg: u8, mask: u32 },
+    /// Word loaded directly from a constant KSEG0 RDRAM global address
+    /// (`0x8000_0000..0x8080_0000`), independent of wrapper arguments, used
+    /// strictly for pre-loop non-returning error-latch hang guards.
+    GlobalFlag,
     /// `rem < bound` boolean from `slti`/`sltiu`/`sltu`. `reduced` records
     /// whether the compared operand was already `ReducedRem` (required at
     /// loop backedges so a pre-decrement compare cannot satisfy the next iter).
@@ -8471,6 +8475,14 @@ fn step_chunked_pi_word(
                         .checked_add(imm)
                         .and_then(|slot| stack.get(&slot).copied())
                         .unwrap_or(CVal::Unknown),
+                    CVal::Const(base) => {
+                        let addr = base.wrapping_add(imm as u32);
+                        if (0x8000_0000..0x8080_0000).contains(&addr) {
+                            CVal::GlobalFlag
+                        } else {
+                            CVal::Unknown
+                        }
+                    }
                     _ => CVal::Unknown,
                 };
             }
@@ -8782,11 +8794,11 @@ fn verify_chunked_pi_min_clamp_loop(
                             {
                                 required_zero_arg = Some(a);
                             }
-                            (_, CVal::Arg(_) | CVal::FlagArg(_) | CVal::AlignTest { .. }) => {
-                                return None;
-                            }
-                            _ => {}
+                            (0x04 | 0x05, CVal::GlobalFlag) => {}
+                            _ => return None,
                         }
+                    } else {
+                        return None;
                     }
                     if !step_chunked_pi_word(
                         delay,
@@ -9035,7 +9047,12 @@ fn verify_chunked_pi_min_clamp_loop(
         return None;
     };
     let slti_in_loop_header = header_cmp_dst == Some(cmp_reg);
-    if !slti_in_loop_header && entry_slti_reg != Some(cmp_reg) {
+    if !slti_in_loop_header
+        && (entry_slti_reg != Some(cmp_reg)
+            || window[loop_head..i]
+                .iter()
+                .any(|&w| crate::pi_dma::epi_wrappers::written_gpr_pub(w) == Some(cmp_reg)))
+    {
         return None;
     }
     let CVal::LtCapPlusOne {
@@ -13482,7 +13499,20 @@ mod tests {
             B3BeqAlignHang,
             B3BeqFlagHang,
             B3BneFlagHangRejected,
+            B3SizeCmpHangBne,
+            B3SizeCmpHangBeq,
+            B3OrAlignHang,
+            B3TwoRegHang,
+            B3SrlHang,
+            B3MmioHang,
+            B3ArgLoadHang,
+            B3GlobalFlagHangOk,
             B4StaleMinClampSlti,
+            B4StaleCmpHeaderMove,
+            B4EntryBackedgeCmpControl,
+            B2BeqOneArm,
+            B2BeqlPrefixOther,
+            B2BneFallOnly,
             B5ThrottleCtl,
             B5ThrottleTempClobber,
             B6StackSlotAcrossRecv,
@@ -13522,6 +13552,81 @@ mod tests {
                 Case::B3BneFlagHangRejected => {
                     b.extend([i_type(0x05, 7, 0, 3), NOP, jal(hang_va), NOP]);
                 }
+                Case::B3SizeCmpHangBne => {
+                    b.extend([
+                        i_type(0x0b, 6, 8, 0x1001),
+                        i_type(0x05, 8, 0, 3),
+                        NOP,
+                        jal(hang_va),
+                        NOP,
+                    ]);
+                }
+                Case::B3SizeCmpHangBeq => {
+                    b.extend([
+                        i_type(0x0b, 6, 8, 0x1001),
+                        i_type(0x04, 8, 0, 3),
+                        NOP,
+                        jal(hang_va),
+                        NOP,
+                    ]);
+                }
+                Case::B3OrAlignHang => {
+                    b.extend([
+                        r_type(4, 5, 8, 0x25),
+                        i_type(0x0c, 8, 8, 7),
+                        i_type(0x04, 8, 0, 3),
+                        NOP,
+                        jal(hang_va),
+                        NOP,
+                    ]);
+                }
+                Case::B3TwoRegHang => {
+                    b.extend([i_type(0x05, 4, 5, 3), NOP, jal(hang_va), NOP]);
+                }
+                Case::B3SrlHang => {
+                    b.extend([
+                        (5 << 16) | (8 << 11) | (31 << 6) | 2,
+                        i_type(0x05, 8, 0, 3),
+                        NOP,
+                        jal(hang_va),
+                        NOP,
+                    ]);
+                }
+                Case::B3MmioHang => {
+                    b.extend([
+                        i_type(0x0f, 0, 8, 0xa440u16 as i16),
+                        i_type(0x23, 8, 8, 0x10),
+                        i_type(0x04, 8, 0, 3),
+                        NOP,
+                        jal(hang_va),
+                        NOP,
+                    ]);
+                }
+                Case::B3ArgLoadHang => {
+                    b.extend([
+                        i_type(0x23, 4, 8, 0),
+                        i_type(0x04, 8, 0, 3),
+                        NOP,
+                        jal(hang_va),
+                        NOP,
+                    ]);
+                }
+                Case::B3GlobalFlagHangOk => {
+                    b.extend([
+                        i_type(0x0f, 0, 8, 0x8004u16 as i16),
+                        i_type(0x23, 8, 8, 0x0ce0),
+                        i_type(0x04, 8, 0, 3),
+                        NOP,
+                        jal(hang_va),
+                        NOP,
+                    ]);
+                }
+                Case::B4StaleCmpHeaderMove => {
+                    b.push(i_type(0x0b, 18, 22, 0x1001));
+                }
+                Case::B2BeqOneArm | Case::B2BeqlPrefixOther | Case::B2BneFallOnly => {
+                    b.push(r_type(18, 0, 19, 0x21));
+                }
                 Case::B2StaleChunkBne
                 | Case::B2StaleChunkBeql
                 | Case::B2GoodDeadSizeCopyBeqBothArms => {
@@ -13538,8 +13643,14 @@ mod tests {
             exits.push((b.len(), 18));
             b.push(NOP);
             let stale_slti = i_type(0x0b, 3, 2, 0x1001);
+            let split_cmp = matches!(
+                c,
+                Case::B4StaleCmpHeaderMove | Case::B4EntryBackedgeCmpControl
+            );
             b.push(if c == Case::B4StaleMinClampSlti {
                 stale_slti
+            } else if split_cmp {
+                slti
             } else {
                 NOP
             });
@@ -13547,7 +13658,10 @@ mod tests {
             if c == Case::B2HeaderReadChunkBeforeWrite {
                 b.push(r_type(19, 0, 20, 0x21));
             }
-            if c != Case::B4StaleMinClampSlti {
+            if c == Case::B4StaleCmpHeaderMove {
+                b.push(r_type(22, 0, 2, 0x21));
+            }
+            if c != Case::B4StaleMinClampSlti && !split_cmp {
                 b.push(slti);
             }
             match c {
@@ -13556,6 +13670,25 @@ mod tests {
                 }
                 Case::B2StaleChunkBeql => {
                     b.extend([i_type(0x14, 2, 0, 1), i_type(0x09, 0, 19, 0x1000)]);
+                }
+                Case::B2BeqOneArm => {
+                    b.extend([i_type(0x04, 2, 0, 2), i_type(0x09, 0, 19, 0x1000), NOP]);
+                }
+                Case::B2BeqlPrefixOther => {
+                    let s = b.pop().unwrap();
+                    b.extend([
+                        r_type(18, 0, 20, 0x21),
+                        s,
+                        i_type(0x14, 2, 0, 1),
+                        i_type(0x09, 0, 19, 0x1000),
+                    ]);
+                }
+                Case::B2BneFallOnly => {
+                    b.extend([
+                        i_type(0x05, 2, 0, 2),
+                        r_type(18, 0, 20, 0x21),
+                        i_type(0x09, 0, 19, 0x1000),
+                    ]);
                 }
                 Case::B2GoodBeql => {
                     let s = b.pop().unwrap();
@@ -13638,6 +13771,8 @@ mod tests {
             ));
             b.push(if c == Case::B4StaleMinClampSlti {
                 stale_slti
+            } else if split_cmp {
+                slti
             } else {
                 NOP
             });
@@ -13662,6 +13797,14 @@ mod tests {
         let flag_w = run(&build_min_clamp(Case::B3BeqFlagHang))
             .expect("beq flag hang must admit with required_zero_arg");
         assert_eq!(flag_w.required_zero_arg, Some(7));
+        assert!(
+            run(&build_min_clamp(Case::B3GlobalFlagHangOk)).is_some(),
+            "constant KSEG0 global-flag error-latch hang must admit"
+        );
+        assert!(
+            run(&build_min_clamp(Case::B4EntryBackedgeCmpControl)).is_some(),
+            "valid entry+backedge delay-slot sltiu without header clobber must admit"
+        );
 
         for bad in [
             Case::B1EarlyEnableFlag,
@@ -13669,8 +13812,19 @@ mod tests {
             Case::B2StaleChunkBne,
             Case::B2StaleChunkBeql,
             Case::B2HeaderReadChunkBeforeWrite,
+            Case::B2BeqOneArm,
+            Case::B2BeqlPrefixOther,
+            Case::B2BneFallOnly,
             Case::B3BneFlagHangRejected,
+            Case::B3SizeCmpHangBne,
+            Case::B3SizeCmpHangBeq,
+            Case::B3OrAlignHang,
+            Case::B3TwoRegHang,
+            Case::B3SrlHang,
+            Case::B3MmioHang,
+            Case::B3ArgLoadHang,
             Case::B4StaleMinClampSlti,
+            Case::B4StaleCmpHeaderMove,
             Case::B5ThrottleTempClobber,
             Case::B6StackSlotAcrossRecv,
         ] {
