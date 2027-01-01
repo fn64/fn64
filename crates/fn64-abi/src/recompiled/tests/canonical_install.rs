@@ -800,7 +800,8 @@ fn external_host_abi_flush_discards_executable_write_boundary() {
     let mem = Rdram::new(&mut storage);
     // Activate generation 1 so the boundary observer treats writes into
     // [CODE_PHYS, CODE_PHYS + 4) as an active executable overwrite.
-    let activated = live.activate_for_fetch(INSTALL_PC, &mem).unwrap();
+    let ctx = RsContext::new();
+    let activated = live.activate_for_fetch(INSTALL_PC, &ctx, &mem).unwrap();
     assert_eq!(activated, ExecutionKey::new(BANK_A, INSTALL_PC));
     live.invalidate_pending_physical_writes(&mem);
     drop(mem);

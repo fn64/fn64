@@ -527,8 +527,10 @@ fn resolve_catalog_transfer_with_activation(
     live: &CanonicalLiveBlockProgramV1,
     source_bank: BankId,
     target_pc: GuestPc,
+    ctx: &RsContext,
     mem: &Rdram<'_>,
 ) -> Result<ExecutionKey, RunnersDispatchError> {
+    live.sync_tlb_context(ctx);
     match live.resolve_transfer(source_bank, target_pc) {
         Ok(entry) => Ok(entry),
         Err(CpuFault {
@@ -541,7 +543,7 @@ fn resolve_catalog_transfer_with_activation(
             // `Once`-guarded and returns immediately when the census env var
             // is absent, which is every non-diagnostic run.
             super::snapshots::activation_census::install();
-            live.activate_for_fetch(target_pc, mem).map_err(|error| {
+            live.activate_for_fetch(target_pc, ctx, mem).map_err(|error| {
                 RunnersDispatchError::GenerationActivationFailed {
                     target_pc,
                     error: error.to_string(),
@@ -563,15 +565,17 @@ fn resolve_catalog_transfer_with_activation(
 fn resolve_catalog_entry_with_activation(
     live: &CanonicalLiveBlockProgramV1,
     target_pc: GuestPc,
+    ctx: &RsContext,
     mem: &Rdram<'_>,
 ) -> Result<ExecutionKey, RunnersDispatchError> {
+    live.sync_tlb_context(ctx);
     match live.resolve_entry(target_pc) {
         Ok(entry) => Ok(entry),
         Err(CpuFault {
             kind: CpuFaultKind::NoActiveGeneration,
             ..
         }) => {
-            live.activate_for_fetch(target_pc, mem).map_err(|error| {
+            live.activate_for_fetch(target_pc, ctx, mem).map_err(|error| {
                 RunnersDispatchError::GenerationActivationFailed {
                     target_pc,
                     error: error.to_string(),
@@ -595,15 +599,17 @@ fn resolve_catalog_call_with_activation(
     live: &CanonicalLiveBlockProgramV1,
     source_bank: BankId,
     target_pc: GuestPc,
+    ctx: &RsContext,
     mem: &Rdram<'_>,
 ) -> Result<CatalogCallResolutionV1, RunnersDispatchError> {
+    live.sync_tlb_context(ctx);
     match live.resolve_call(source_bank, target_pc) {
         Ok(resolution) => Ok(resolution),
         Err(CpuFault {
             kind: CpuFaultKind::NoActiveGeneration,
             ..
         }) => {
-            live.activate_for_fetch(target_pc, mem).map_err(|error| {
+            live.activate_for_fetch(target_pc, ctx, mem).map_err(|error| {
                 RunnersDispatchError::CallGenerationActivationFailed {
                     target_pc,
                     error: error.to_string(),
@@ -694,12 +700,13 @@ pub(super) fn resolve_unified_catalog_target(
     ctx: &RsContext,
     mem: &Rdram<'_>,
 ) -> Result<UnifiedCatalogTargetV1, RunnersDispatchError> {
+    live.sync_tlb_context(ctx);
     match live.probe_transfer(source_bank, target_pc) {
         Ok(Some(entry)) => Ok(static_target(live, entry, ctx, mem)),
         Err(CpuFault {
             kind: CpuFaultKind::NoActiveGeneration,
             ..
-        }) => match live.activate_for_fetch(target_pc, mem) {
+        }) => match live.activate_for_fetch(target_pc, ctx, mem) {
             Ok(entry) => Ok(static_target(live, entry, ctx, mem)),
             Err(
                 GenerationLookupError::AotMiss(_)
@@ -748,7 +755,7 @@ fn resolve_unified_image_changed_target(
     // `rejected` just failed live-word verification against RDRAM. Try explicit
     // generation activation first; if no distinct generation matches the live
     // bytes, admit dynamically instead of re-selecting the same static entry.
-    match live.activate_for_fetch(rejected.pc, mem) {
+    match live.activate_for_fetch(rejected.pc, ctx, mem) {
         Ok(entry) if entry != rejected => Ok(static_target(live, entry, ctx, mem)),
         Ok(entry) => Err(RunnersDispatchError::UnifiedCatalogNoProgress { key: entry, exit }),
         Err(
@@ -782,6 +789,7 @@ pub(super) fn resolve_unified_catalog_entry(
     ctx: &RsContext,
     mem: &Rdram<'_>,
 ) -> Result<UnifiedCatalogTargetV1, RunnersDispatchError> {
+    live.sync_tlb_context(ctx);
     match live.resolve_entry(target_pc) {
         Ok(entry) => Ok(static_target(live, entry, ctx, mem)),
         Err(
@@ -789,7 +797,7 @@ pub(super) fn resolve_unified_catalog_entry(
                 kind: CpuFaultKind::NoActiveGeneration,
                 ..
             },
-        ) => match live.activate_for_fetch(target_pc, mem) {
+        ) => match live.activate_for_fetch(target_pc, ctx, mem) {
             Ok(entry) => Ok(static_target(live, entry, ctx, mem)),
             Err(
                 GenerationLookupError::AotMiss(_)
@@ -2255,7 +2263,7 @@ pub(super) fn run_catalog_block_program(
         "the exact clock steps through words that no native bank may run, so it needs dynamic execution"
     );
     live.reconcile_before_dispatch(mem);
-    entry = resolve_catalog_transfer_with_activation(live, entry.bank, entry.pc, mem)
+    entry = resolve_catalog_transfer_with_activation(live, entry.bank, entry.pc, ctx, mem)
         .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
     loop {
         // Split `resume NET` -- 83.2% of a WM2000 render field with no
@@ -2270,7 +2278,7 @@ pub(super) fn run_catalog_block_program(
             Some(&crate::task_dispatch::RESUME_RECONCILE_CALLS),
         );
         if let Some(vector) = sample_authorized_pending_interrupt(ctx, entry.pc) {
-            entry = resolve_catalog_transfer_with_activation(live, entry.bank, vector, mem)
+            entry = resolve_catalog_transfer_with_activation(live, entry.bank, vector, ctx, mem)
                 .unwrap_or_else(|fault| {
                     recompiled_gap_panic(format!(
                         "canonical catalog interrupt vector {vector} from {entry} does not resolve: {fault:?}"
@@ -2286,6 +2294,8 @@ pub(super) fn run_catalog_block_program(
         clean_handoff::clear_proven_clean_for_next_reconcile();
         // After interrupt sampling, which can suspend this coroutine.
         let tlb_at_start = load_shared_tlb(ctx);
+        entry = resolve_catalog_transfer_with_activation(live, entry.bank, entry.pc, ctx, mem)
+            .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
         let limit = live.next_dispatch_budget();
         let mut budget = slice_budget_for_event_horizon(limit);
         let mut dispatched = live
@@ -2337,7 +2347,7 @@ pub(super) fn run_catalog_block_program(
 
         let image_changed_entry = match dispatched.exit {
             BlockExit::ImageChanged { at, .. } => Some(
-                live.activate_for_fetch(at.pc, mem)
+                live.activate_for_fetch(at.pc, ctx, mem)
                     .map_err(|error| {
                         format!("image-change activation at {} failed: {error}", at.pc)
                     })
@@ -2350,7 +2360,7 @@ pub(super) fn run_catalog_block_program(
                 at,
                 kind: CpuFaultKind::NoActiveGeneration,
             }) => Some(
-                live.activate_for_fetch(at.pc, mem)
+                live.activate_for_fetch(at.pc, ctx, mem)
                     .map_err(|error| format!("fault activation at {} failed: {error}", at.pc))
                     .unwrap_or_else(|error| recompiled_gap_panic(error)),
             ),
@@ -2415,7 +2425,7 @@ pub(super) fn run_catalog_block_program(
                     "canonical catalog returned {:?} without guest progress",
                     dispatched.exit
                 );
-                entry = resolve_catalog_transfer_with_activation(live, next.bank, next.pc, mem)
+                entry = resolve_catalog_transfer_with_activation(live, next.bank, next.pc, ctx, mem)
                     .unwrap_or_else(|fault| {
                         recompiled_gap_panic(format!(
                             "canonical catalog continuation {next} does not resolve: {fault:?}"
@@ -2452,7 +2462,7 @@ pub(super) fn run_catalog_block_program(
                     &crate::task_dispatch::RESUME_HOSTCALL_NS,
                     Some(&crate::task_dispatch::RESUME_HOSTCALL_CALLS),
                 );
-                entry = resolve_catalog_transfer_with_activation(live, resume.bank, resume.pc, mem)
+                entry = resolve_catalog_transfer_with_activation(live, resume.bank, resume.pc, ctx, mem)
                     .unwrap_or_else(|fault| {
                         recompiled_gap_panic(format!(
                             "canonical catalog host resume {resume} does not resolve: {fault:?}"
@@ -2490,7 +2500,7 @@ pub(super) fn run_catalog_block_program(
                         ctx,
                     ))
                 });
-                entry = resolve_catalog_transfer_with_activation(live, fault_bank, vector, mem)
+                entry = resolve_catalog_transfer_with_activation(live, fault_bank, vector, ctx, mem)
                     .unwrap_or_else(|mapping_fault| {
                         recompiled_gap_panic(format!(
                             "canonical catalog exception vector {vector} does not resolve: {mapping_fault:?}"
@@ -2501,7 +2511,7 @@ pub(super) fn run_catalog_block_program(
                 source_bank,
                 resume,
             } if live.generations.is_some() => {
-                entry = resolve_catalog_transfer_with_activation(live, source_bank, resume.pc, mem)
+                entry = resolve_catalog_transfer_with_activation(live, source_bank, resume.pc, ctx, mem)
                     .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
             }
             BlockExit::ExecutableWriteResolveCall {
@@ -2509,7 +2519,7 @@ pub(super) fn run_catalog_block_program(
                 target_pc,
                 resume,
             } if live.generations.is_some() => {
-                match resolve_catalog_call_with_activation(live, source_bank, target_pc, mem)
+                match resolve_catalog_call_with_activation(live, source_bank, target_pc, ctx, mem)
                     .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()))
                 {
                     CatalogCallResolutionV1::Guest(next) => entry = next,
@@ -2525,6 +2535,7 @@ pub(super) fn run_catalog_block_program(
                             live,
                             source_bank,
                             resume.pc,
+                            ctx,
                             mem,
                         )
                         .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
@@ -2537,7 +2548,7 @@ pub(super) fn run_catalog_block_program(
                         "canonical generation executable-write boundary retained a non-architectural fault: {fault:?}"
                     ))
                 });
-                entry = resolve_catalog_transfer_with_activation(live, fault.at.bank, vector, mem)
+                entry = resolve_catalog_transfer_with_activation(live, fault.at.bank, vector, ctx, mem)
                     .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
             }
             BlockExit::ImageChanged { .. } if live.generations.is_some() => {
@@ -2652,14 +2663,14 @@ unsafe fn run_registered_entry_inner(
             run_catalog_block_program_dynamic(&catalog, target, &mut ctx, &mut mem);
             return true;
         }
-        let entry = resolve_catalog_entry_with_activation(&catalog, entry_pc, &mem).unwrap_or_else(
-            |error| {
+        let mut ctx = new_osthread_context(initial_status);
+        load_shared_tlb(&mut ctx);
+        let entry = resolve_catalog_entry_with_activation(&catalog, entry_pc, &ctx, &mem)
+            .unwrap_or_else(|error| {
                 panic!(
                     "spawned canonical OSThread entry {entry_vram:#010x} is not executable: {error}"
                 )
-            },
-        );
-        let mut ctx = new_osthread_context(initial_status);
+            });
         ctx.set_r(4, arg);
         ctx.set_r(29, sp);
         ctx.set_r32(31, THREAD_RETURN_SENTINEL as i32);

@@ -2841,9 +2841,16 @@ impl CanonicalLiveBlockProgramV1 {
         self.install.reserves_bank(bank)
     }
 
+    pub(super) fn sync_tlb_context(&self, ctx: &RsContext) {
+        if let Some(generations) = &self.generations {
+            generations.borrow_mut().sync_tlb_context(ctx);
+        }
+    }
+
     pub(super) fn activate_for_fetch(
         &self,
         target_pc: GuestPc,
+        ctx: &RsContext,
         mem: &Rdram<'_>,
     ) -> Result<ExecutionKey, GenerationLookupError> {
         let mut generations = self
@@ -2851,7 +2858,13 @@ impl CanonicalLiveBlockProgramV1 {
             .as_ref()
             .ok_or(GenerationLookupError::UnmappedPc { pc: target_pc })?
             .borrow_mut();
-        let overlays = self.install.overlays.as_ref();
+        generations.sync_tlb_context(ctx);
+        let has_tlb_generations = generations.has_tlb_mapped_generations();
+        let overlays = if has_tlb_generations {
+            None
+        } else {
+            self.install.overlays.as_ref()
+        };
         let evidence = self.install.program_evidence();
         if let Some(miss) = overlays
             .and_then(|overlays| overlays.known_miss(&generations, evidence, target_pc, mem))
@@ -2860,7 +2873,7 @@ impl CanonicalLiveBlockProgramV1 {
         }
         let mut activate = || {
             generations
-                .activate_for_fetch(target_pc, mem)
+                .activate_for_fetch_with_tlb_context(target_pc, ctx, mem)
                 .map(|resolution| resolution.entry)
                 .inspect_err(|&miss| {
                     if let Some(overlays) = overlays {

@@ -424,18 +424,49 @@ impl CatalogBlockProgramV1 {
     /// Probe a guest transfer for dynamic dispatch. Only an aligned target
     /// without a generation owner or admitting static bank returns `None`.
     /// An inactive generation still requires activation by the caller.
+    pub fn resolve_transfer_with_generations_and_tlb(
+        &self,
+        source_bank: BankId,
+        target_pc: GuestPc,
+        generations: &BackedPrecompiledGenerationCatalogV1,
+        ctx: &RecompContext,
+    ) -> Result<ExecutionKey, CpuFault> {
+        self.probe_transfer_with_tlb(source_bank, target_pc, Some(generations), Some(ctx))?
+            .ok_or_else(|| {
+                self.program
+                    .code
+                    .missing_virtual_mapping(source_bank, target_pc)
+            })
+    }
+
     pub fn probe_transfer(
         &self,
         source_bank: BankId,
         target_pc: GuestPc,
         generations: Option<&BackedPrecompiledGenerationCatalogV1>,
     ) -> Result<Option<ExecutionKey>, CpuFault> {
+        self.probe_transfer_with_tlb(source_bank, target_pc, generations, None)
+    }
+
+    /// Context-aware variant of [`Self::probe_transfer`] that verifies live
+    /// TLB correspondence for any non-direct-mapped active generation.
+    pub fn probe_transfer_with_tlb(
+        &self,
+        source_bank: BankId,
+        target_pc: GuestPc,
+        generations: Option<&BackedPrecompiledGenerationCatalogV1>,
+        ctx: Option<&RecompContext>,
+    ) -> Result<Option<ExecutionKey>, CpuFault> {
         if let Some(generations) = generations {
             let at = ExecutionKey::new(source_bank, target_pc);
             if !target_pc.is_instruction_aligned() {
                 return Err(CpuFault::instruction_address_error(at));
             }
-            match generations.resolve_active(target_pc) {
+            let active = match ctx {
+                Some(ctx) => generations.resolve_active_with_tlb(target_pc, ctx),
+                None => generations.resolve_active(target_pc),
+            };
+            match active {
                 Ok(entry) => return Ok(Some(entry)),
                 Err(crate::generation::GenerationLookupError::NoActiveGeneration { .. }) => {
                     return Err(CpuFault {
@@ -559,6 +590,22 @@ impl CatalogBlockProgramV1 {
         ctx: &mut RecompContext,
         mem: &mut Rdram<'_>,
     ) -> Result<DispatchRun, DispatchError> {
+        {
+            let mut guard = generations.borrow_mut();
+            guard.sync_tlb_context(ctx);
+            if guard.bank_has_tlb_mapped_generation(entry.bank)
+                && guard.resolve_active_with_tlb(entry.pc, ctx) != Ok(entry)
+            {
+                return Ok(DispatchRun {
+                    exit: BlockExit::Fault(CpuFault {
+                        at: entry,
+                        kind: CpuFaultKind::NoActiveGeneration,
+                    }),
+                    instructions: 0,
+                    blocks: 0,
+                });
+            }
+        }
         let mut resolver = CatalogGenerationTransferResolverV1 {
             program: self,
             hosts,
@@ -583,6 +630,22 @@ impl CatalogBlockProgramV1 {
         ctx: &mut RecompContext,
         mem: &mut Rdram<'_>,
     ) -> Result<DispatchRun, DispatchError> {
+        {
+            let mut guard = generations.borrow_mut();
+            guard.sync_tlb_context(ctx);
+            if guard.bank_has_tlb_mapped_generation(entry.bank)
+                && guard.resolve_active_with_tlb(entry.pc, ctx) != Ok(entry)
+            {
+                return Ok(DispatchRun {
+                    exit: BlockExit::Fault(CpuFault {
+                        at: entry,
+                        kind: CpuFaultKind::NoActiveGeneration,
+                    }),
+                    instructions: 0,
+                    blocks: 0,
+                });
+            }
+        }
         let mut resolver = CatalogGenerationTransferResolverV1 {
             program: self,
             hosts,
@@ -671,6 +734,8 @@ trait GenerationCatalogAccess {
     const RETIRES_NATIVE_IMAGES: bool = false;
 
     fn with_generations<R>(&self, f: impl FnOnce(&BackedPrecompiledGenerationCatalogV1) -> R) -> R;
+
+    fn sync_tlb_context(&self, _ctx: &RecompContext) {}
 }
 
 impl GenerationCatalogAccess for &BackedPrecompiledGenerationCatalogV1 {
@@ -686,6 +751,11 @@ impl GenerationCatalogAccess for &std::cell::RefCell<BackedPrecompiledGeneration
         let guard = self.borrow();
         f(&guard)
     }
+
+    #[inline]
+    fn sync_tlb_context(&self, ctx: &RecompContext) {
+        self.borrow_mut().sync_tlb_context(ctx);
+    }
 }
 
 struct NativeImages<'a>(&'a std::cell::RefCell<BackedPrecompiledGenerationCatalogV1>);
@@ -696,6 +766,11 @@ impl GenerationCatalogAccess for NativeImages<'_> {
     #[inline]
     fn with_generations<R>(&self, f: impl FnOnce(&BackedPrecompiledGenerationCatalogV1) -> R) -> R {
         self.0.with_generations(f)
+    }
+
+    #[inline]
+    fn sync_tlb_context(&self, ctx: &RecompContext) {
+        self.0.borrow_mut().sync_tlb_context(ctx);
     }
 }
 
@@ -739,6 +814,34 @@ impl<G: GenerationCatalogAccess> TransferResolver for CatalogGenerationTransferR
         })
     }
 
+    fn sync_tlb_context(&mut self, ctx: &RecompContext) {
+        self.generations.sync_tlb_context(ctx);
+    }
+
+    fn resolve_in(
+        &mut self,
+        source_bank: BankId,
+        target_pc: GuestPc,
+        ctx: &RecompContext,
+    ) -> Result<ExecutionKey, CpuFault> {
+        self.generations.sync_tlb_context(ctx);
+        self.generations.with_generations(|generations| {
+            let same_bank = ExecutionKey::new(source_bank, target_pc);
+            if self.program.program.has_link(same_bank)
+                && !generations.covers(target_pc)
+                && !generations.contains_reserved_bank(source_bank)
+            {
+                return Ok(same_bank);
+            }
+            self.program.resolve_transfer_with_generations_and_tlb(
+                source_bank,
+                target_pc,
+                generations,
+                ctx,
+            )
+        })
+    }
+
     fn resolve_call(
         &mut self,
         source_bank: BankId,
@@ -768,7 +871,7 @@ impl<G: GenerationCatalogAccess> TransferResolver for CatalogGenerationTransferR
             LateCall::Host => Ok(CallResolution::Host),
             LateCall::Revalidate => Ok(CallResolution::Revalidate),
             LateCall::Unbound => self
-                .resolve(source_bank, target_pc)
+                .resolve_in(source_bank, target_pc, ctx)
                 .map(CallResolution::Guest),
         }
     }

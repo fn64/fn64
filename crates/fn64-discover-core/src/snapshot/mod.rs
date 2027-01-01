@@ -225,6 +225,25 @@ impl ProgramSnapshotV1 {
                                 }
                             }
                         }
+                        MaterializationEvaluatorV1::BootStage2SelfMaterializeV1 {
+                            output_phys_start: Some(phys_start),
+                            ..
+                        } => {
+                            if let Some(byte_len) = va_end.checked_sub(*va_start) {
+                                if byte_len > 0 && byte_len == receipt.output_len {
+                                    if let Some(phys_end) = phys_start.checked_add(byte_len) {
+                                        if phys_end <= MAX_PHYSICAL_RDRAM_BYTES {
+                                            extents.push(ProvenPhysicalRdramExtentV1 {
+                                                bank: bank.clone(),
+                                                va_start: *va_start,
+                                                phys_start,
+                                                byte_len,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         MaterializationEvaluatorV1::HeaderedRawDeflateSequenceV1 { .. }
                         | MaterializationEvaluatorV1::HeaderedRawDeflate1173SequenceV1 { .. }
                         | MaterializationEvaluatorV1::RncMethod1V1
@@ -233,7 +252,10 @@ impl ProgramSnapshotV1 {
                         | MaterializationEvaluatorV1::RawAplibCodeV1 { .. }
                         | MaterializationEvaluatorV1::RawShrinklerCodeV1 { .. }
                         | MaterializationEvaluatorV1::OverlayBssSelfMaterializeV1 { .. }
-                        | MaterializationEvaluatorV1::BootStage2SelfMaterializeV1 { .. } => {
+                        | MaterializationEvaluatorV1::BootStage2SelfMaterializeV1 {
+                            output_phys_start: None,
+                            ..
+                        } => {
                             if receipt.output_len > 0 {
                                 if let Some(span) =
                                     crate::hardware_address::direct_mapped_physical_span(

@@ -855,6 +855,42 @@ impl PrecompiledGenerationCatalog {
         pc: GuestPc,
         mut live_digest: impl FnMut(&PrecompiledGeneration) -> [u8; 32],
     ) -> Result<GenerationResolution, GenerationLookupError> {
+        self.activate_for_fetch_with_candidate_digest(pc, |generation| {
+            Some(live_digest(generation))
+        })
+        .map_err(|(error, _)| error)
+    }
+
+    fn retire_generation_ids(&mut self, ids: &[GenerationId]) -> Vec<GenerationId> {
+        if ids.is_empty() || self.active.is_empty() {
+            return Vec::new();
+        }
+        let mut retired = self
+            .active
+            .iter()
+            .filter_map(|active| {
+                let id = self.generations[active.generation].id;
+                ids.contains(&id).then_some(id)
+            })
+            .collect::<Vec<_>>();
+        retired.sort_unstable();
+        retired.dedup();
+        if !retired.is_empty() {
+            let generations = &self.generations;
+            self.active.retain(|active| {
+                retired
+                    .binary_search(&generations[active.generation].id)
+                    .is_err()
+            });
+        }
+        retired
+    }
+
+    fn activate_for_fetch_with_candidate_digest(
+        &mut self,
+        pc: GuestPc,
+        mut live_digest: impl FnMut(&PrecompiledGeneration) -> Option<[u8; 32]>,
+    ) -> Result<GenerationResolution, (GenerationLookupError, Vec<GenerationId>)> {
         let mut containing = self
             .generations
             .iter()
@@ -867,7 +903,7 @@ impl PrecompiledGenerationCatalog {
             (generation.byte_len(), generation.id)
         });
         if containing.is_empty() {
-            return Err(GenerationLookupError::UnmappedPc { pc });
+            return Err((GenerationLookupError::UnmappedPc { pc }, Vec::new()));
         }
 
         let mut matches = Vec::new();
@@ -880,7 +916,16 @@ impl PrecompiledGenerationCatalog {
         let mut missed = Vec::new();
         for index in containing {
             let generation = &self.generations[index];
-            let actual_sha256 = live_digest(generation);
+            let actual_sha256 = match live_digest(generation) {
+                Some(digest) => digest,
+                None => {
+                    let mut mismatch = tlb_mismatch_digest(pc, generation.id);
+                    if mismatch == generation.expected_sha256 {
+                        mismatch[0] ^= 0xff;
+                    }
+                    mismatch
+                }
+            };
             if actual_sha256 == generation.expected_sha256 {
                 matches.push(index);
             } else {
@@ -903,25 +948,40 @@ impl PrecompiledGenerationCatalog {
         }
         let &selected = match matches.as_slice() {
             [] => {
+                // Failed revalidation proved every candidate covering `pc` no
+                // longer matches live memory or live TLB state. Retire any
+                // active segments belonging to those missed generations so
+                // `resolve_active(pc)` can never return a stale ExecutionKey.
+                let retired_on_miss = self.retire_generation_ids(&missed);
                 crate::run_evidence::observe(|state| state.counts.generation_misses += 1);
                 if missed.len() > 1 {
-                    return Err(GenerationLookupError::NoGenerationMatched {
-                        pc,
-                        candidates: missed.len(),
-                        first: first_miss.expect("a miss exists when matches is empty"),
-                    });
+                    return Err((
+                        GenerationLookupError::NoGenerationMatched {
+                            pc,
+                            candidates: missed.len(),
+                            first: first_miss.expect("a miss exists when matches is empty"),
+                        },
+                        retired_on_miss,
+                    ));
                 }
-                return Err(GenerationLookupError::AotMiss(
-                    first_miss.expect("a miss exists when matches is empty"),
+                return Err((
+                    GenerationLookupError::AotMiss(
+                        first_miss.expect("a miss exists when matches is empty"),
+                    ),
+                    retired_on_miss,
                 ));
             }
             [selected] => selected,
             [first, second, ..] => {
-                return Err(GenerationLookupError::AmbiguousLiveImage {
-                    pc,
-                    first: self.generations[*first].id,
-                    second: self.generations[*second].id,
-                })
+                let retired_on_miss = self.retire_generation_ids(&missed);
+                return Err((
+                    GenerationLookupError::AmbiguousLiveImage {
+                        pc,
+                        first: self.generations[*first].id,
+                        second: self.generations[*second].id,
+                    },
+                    retired_on_miss,
+                ));
             }
         };
 
@@ -1004,6 +1064,7 @@ pub struct BackedPrecompiledGenerationCatalogV1 {
     backings: Vec<PrecompiledGenerationBackingV1>,
     reserved_banks: Vec<BankId>,
     revision: u64,
+    active_tlb_tag: Option<crate::runtime::TranslationStateTagV1>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -1138,6 +1199,7 @@ impl BackedPrecompiledGenerationCatalogV1 {
             backings,
             reserved_banks,
             revision: 0,
+            active_tlb_tag: None,
         })
     }
 
@@ -1606,21 +1668,56 @@ impl BackedPrecompiledGenerationCatalogV1 {
             .map(|range| range.start as usize / 4..range.end as usize / 4)
     }
 
+    fn record_failed_activation_retirements(&mut self, retired: &[GenerationId]) {
+        if retired.is_empty() {
+            return;
+        }
+        self.revision += 1;
+        let retired_origins: Vec<crate::CodeOrigin> = retired
+            .iter()
+            .filter_map(|&id| {
+                self.catalog
+                    .generations
+                    .iter()
+                    .find(|generation| generation.id == id)
+                    .map(|generation| generation.origin)
+            })
+            .collect();
+        crate::run_evidence::observe(|state| {
+            state.retire_images(&retired_origins);
+        });
+    }
+
+    /// Context-free fetch activation. Only direct-mapped (`KSEG0`/`KSEG1`)
+    /// backings may activate here: non-direct-mapped (`KUSEG`/`KSEG2`)
+    /// generations depend on live VR4300 TLB state and fail closed unless
+    /// verified through [`Self::activate_for_fetch_with_physical_and_tlb`] or
+    /// [`Self::activate_for_fetch_with_tlb_context`].
     pub fn activate_for_fetch_with_physical(
         &mut self,
         pc: GuestPc,
         mut read_physical_byte: impl FnMut(u32) -> u8,
     ) -> Result<GenerationResolution, GenerationLookupError> {
         let backings = &self.backings;
-        let resolution = self
+        let result = self
             .catalog
-            .activate_for_fetch_with_digest(pc, |generation| {
+            .activate_for_fetch_with_candidate_digest(pc, |generation| {
                 let backing = &backings[backings
                     .binary_search_by_key(&generation.id, |backing| backing.generation)
                     .expect("validated generation has no physical backing")];
-                live_sha256_mapped_with(generation, backing, &mut read_physical_byte)
-            })
-            .inspect_err(|error| {
+                if !backing_is_direct_mapped(generation, backing) {
+                    return None;
+                }
+                Some(live_sha256_mapped_with(
+                    generation,
+                    backing,
+                    &mut read_physical_byte,
+                ))
+            });
+        let resolution = match result {
+            Ok(resolution) => resolution,
+            Err((error, retired_on_miss)) => {
+                self.record_failed_activation_retirements(&retired_on_miss);
                 if matches!(
                     error,
                     GenerationLookupError::AotMiss(_)
@@ -1642,7 +1739,9 @@ impl BackedPrecompiledGenerationCatalogV1 {
                         }
                     });
                 }
-            })?;
+                return Err(error);
+            }
+        };
         self.revision += u64::from(resolution.newly_activated || !resolution.retired.is_empty());
         let selected = self
             .catalog
@@ -1676,6 +1775,328 @@ impl BackedPrecompiledGenerationCatalogV1 {
     ) -> Result<GenerationResolution, GenerationLookupError> {
         self.activate_for_fetch_with_physical(pc, |physical| mem.load_physical_bu(physical))
     }
+
+    /// Resolve `pc` against the active generation table while verifying that
+    /// any non-direct-mapped active generation still matches `ctx`'s live
+    /// translation state. If a TLB/ASID/Status change invalidated it, returns
+    /// `NoActiveGeneration` rather than a stale `ExecutionKey`.
+    pub fn resolve_active_with_tlb(
+        &self,
+        pc: GuestPc,
+        ctx: &crate::RecompContext,
+    ) -> Result<ExecutionKey, GenerationLookupError> {
+        let after = self
+            .catalog
+            .active
+            .partition_point(|segment| segment.start <= pc);
+        if let Some(segment) = self.catalog.active[..after]
+            .last()
+            .filter(|segment| pc < segment.end)
+        {
+            let generation = &self.catalog.generations[segment.generation];
+            let backing = &self.backings[segment.generation];
+            if !backing_is_direct_mapped(generation, backing) {
+                let tag = ctx.translation_state_tag();
+                if self.active_tlb_tag != Some(tag)
+                    && !generation_backing_matches_live_tlb(generation, backing, ctx)
+                {
+                    return Err(GenerationLookupError::NoActiveGeneration { pc });
+                }
+            }
+            return Ok(generation.key(pc));
+        }
+        if self.catalog.covers(pc) {
+            Err(GenerationLookupError::NoActiveGeneration { pc })
+        } else {
+            Err(GenerationLookupError::UnmappedPc { pc })
+        }
+    }
+
+    /// Synchronize active non-direct-mapped generations against `ctx`'s live
+    /// translation state (`tlbwi`, `tlbwr`, `EntryHi`, `Status` ERL/KSU, or
+    /// shared-TLB replacement). Fast-paths in O(1) when the catalog has no
+    /// TLB-mapped generations or when `ctx.translation_state_tag()` is
+    /// unchanged.
+    pub fn sync_tlb_context(&mut self, ctx: &crate::RecompContext) -> Vec<GenerationId> {
+        if !self.has_tlb_mapped_generations() {
+            return Vec::new();
+        }
+        let tag = ctx.translation_state_tag();
+        if self.active_tlb_tag == Some(tag) {
+            return Vec::new();
+        }
+        let retired = self.retire_tlb_mismatched(ctx);
+        self.active_tlb_tag = Some(tag);
+        retired
+    }
+
+    /// Whether any registered generation has a non-direct-mapped (`KUSEG` /
+    /// `KSEG2`) executable backing span whose validity depends on live TLB
+    /// mappings.
+    pub fn has_tlb_mapped_generations(&self) -> bool {
+        self.catalog.generations.iter().any(|generation| {
+            let backing = &self.backings[self
+                .backings
+                .binary_search_by_key(&generation.id, |backing| backing.generation)
+                .expect("validated generation has no physical backing")];
+            !backing_is_direct_mapped(generation, backing)
+        })
+    }
+
+    /// Whether `bank` belongs to any TLB-mapped (`KUSEG`/`KSEG2`) generation
+    /// whose execution requires active live-TLB validation at dispatch entry.
+    pub fn bank_has_tlb_mapped_generation(&self, bank: BankId) -> bool {
+        self.catalog.generations.iter().any(|generation| {
+            generation.shards.iter().any(|shard| shard.bank == bank) && {
+                let backing = &self.backings[self
+                    .backings
+                    .binary_search_by_key(&generation.id, |backing| backing.generation)
+                    .expect("validated generation has no physical backing")];
+                !backing_is_direct_mapped(generation, backing)
+            }
+        })
+    }
+
+    /// Verify that `ctx`'s live instruction-address translation (including full
+    /// VR4300 `PageMask`, VPN2, `ASID`/`G`, `V`, competing-match, and invalid
+    /// `PageMask` checks) maps every 4 KiB page of `id`'s digested image to
+    /// the exact physical RDRAM addresses declared in its validated backing.
+    pub fn backing_matches_live_tlb(&self, id: GenerationId, ctx: &crate::RecompContext) -> bool {
+        let Ok(index) = self
+            .catalog
+            .generations
+            .binary_search_by_key(&id, |generation| generation.id)
+        else {
+            return false;
+        };
+        let generation = &self.catalog.generations[index];
+        let backing = &self.backings[index];
+        generation_backing_matches_live_tlb(generation, backing, ctx)
+    }
+
+    /// Retire every currently active generation whose validated physical
+    /// backing no longer matches `ctx`'s live TLB translation (e.g. after
+    /// `tlbwi`, `tlbwr`, or an `EntryHi` ASID change).
+    pub fn retire_tlb_mismatched(&mut self, ctx: &crate::RecompContext) -> Vec<GenerationId> {
+        let mut retired = self
+            .catalog
+            .active
+            .iter()
+            .filter_map(|active| {
+                let generation = &self.catalog.generations[active.generation];
+                let backing = &self.backings[active.generation];
+                (!generation_backing_matches_live_tlb(generation, backing, ctx))
+                    .then_some(generation.id)
+            })
+            .collect::<Vec<_>>();
+        retired.sort_unstable();
+        retired.dedup();
+        if !retired.is_empty() {
+            self.revision += 1;
+            let generations = &self.catalog.generations;
+            let retired_origins: Vec<crate::CodeOrigin> = retired
+                .iter()
+                .filter_map(|&id| {
+                    generations
+                        .iter()
+                        .find(|generation| generation.id == id)
+                        .map(|generation| generation.origin)
+                })
+                .collect();
+            self.catalog.active.retain(|active| {
+                retired
+                    .binary_search(&generations[active.generation].id)
+                    .is_err()
+            });
+            crate::run_evidence::observe(|state| {
+                state.retire_images(&retired_origins);
+            });
+        }
+        retired
+    }
+
+    /// Activate a generation at `pc` only if BOTH its live RDRAM content
+    /// SHA-256 AND `ctx`'s active TLB translation match its validated physical
+    /// backing across every 4 KiB page of `[image_start, image_end)`.
+    ///
+    /// A candidate whose live TLB mapping faults, overlaps, uses an invalid
+    /// `PageMask`, or translates to a different physical page is rejected even
+    /// when the old physical RDRAM bytes still hold the expected digest.
+    pub fn activate_for_fetch_with_physical_and_tlb(
+        &mut self,
+        pc: GuestPc,
+        ctx: &crate::RecompContext,
+        mut read_physical_byte: impl FnMut(u32) -> u8,
+    ) -> Result<GenerationResolution, GenerationLookupError> {
+        let mut tlb_retired = self.sync_tlb_context(ctx);
+        let backings = &self.backings;
+        let result = self
+            .catalog
+            .activate_for_fetch_with_candidate_digest(pc, |generation| {
+                let backing = &backings[backings
+                    .binary_search_by_key(&generation.id, |backing| backing.generation)
+                    .expect("validated generation has no physical backing")];
+                if !generation_backing_matches_live_tlb(generation, backing, ctx) {
+                    return None;
+                }
+                Some(live_sha256_mapped_with(
+                    generation,
+                    backing,
+                    &mut read_physical_byte,
+                ))
+            });
+        let mut resolution = match result {
+            Ok(resolution) => resolution,
+            Err((error, retired_on_miss)) => {
+                self.record_failed_activation_retirements(&retired_on_miss);
+                if matches!(
+                    error,
+                    GenerationLookupError::AotMiss(_)
+                        | GenerationLookupError::NoGenerationMatched { .. }
+                ) {
+                    crate::run_evidence::observe(|state| {
+                        if !state.dma_words.is_empty()
+                            && self
+                                .catalog
+                                .generations
+                                .iter()
+                                .filter(|g| g.contains(pc))
+                                .any(|g| {
+                                    self.digest_words(g)
+                                        .any(|words| state.dma_words[words].contains(&true))
+                                })
+                        {
+                            state.counts.generation_misses_after_dma += 1;
+                        }
+                    });
+                }
+                return Err(error);
+            }
+        };
+        if !tlb_retired.is_empty() {
+            resolution.retired.append(&mut tlb_retired);
+            resolution.retired.sort_unstable();
+            resolution.retired.dedup();
+        }
+        self.revision += u64::from(resolution.newly_activated || !resolution.retired.is_empty());
+        if self.has_tlb_mapped_generations() {
+            self.active_tlb_tag = Some(ctx.translation_state_tag());
+        }
+        let selected = self
+            .catalog
+            .generations
+            .iter()
+            .find(|generation| generation.id == resolution.generation)
+            .expect("successful activation selected an unknown generation");
+        crate::run_evidence::observe(|state| {
+            if !state.dma_words.is_empty() {
+                for words in self.digest_words(selected) {
+                    state.dma_words[words].fill(false);
+                }
+            }
+        });
+        let digest = selected.expected_sha256;
+        notify_backed_generation_activation_v1(&BackedGenerationActivationObservationV1 {
+            requested_pc: pc,
+            generation: resolution.generation,
+            entry: resolution.entry,
+            matched_image_sha256: digest,
+            newly_activated: resolution.newly_activated,
+            retired: resolution.retired.clone(),
+        });
+        Ok(resolution)
+    }
+
+    /// Convenience wrapper over [`Self::activate_for_fetch_with_physical_and_tlb`]
+    /// reading live RDRAM directly from `mem`.
+    pub fn activate_for_fetch_with_tlb_context(
+        &mut self,
+        pc: GuestPc,
+        ctx: &crate::RecompContext,
+        mem: &Rdram<'_>,
+    ) -> Result<GenerationResolution, GenerationLookupError> {
+        self.activate_for_fetch_with_physical_and_tlb(pc, ctx, |physical| {
+            mem.load_physical_bu(physical)
+        })
+    }
+}
+
+const TLB_VERIFY_PAGE_BYTES: u32 = 4096;
+
+fn tlb_mismatch_digest(pc: GuestPc, id: GenerationId) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"fn64:tlb-mapping-mismatch:v1:");
+    digest.update(pc.get().to_be_bytes());
+    digest.update(id.get().to_be_bytes());
+    digest.finalize().into()
+}
+
+fn span_is_direct_mapped_kseg(span: BackedExecutableSpanV1) -> bool {
+    // On VR4300i hardware, `KSEG0`/`KSEG1` (`0x8000_0000..0xc000_0000`) are
+    // unmapped kernel segments that never consult the TLB (explicit physical
+    // backings on KSEG0 spans are hashed directly from `BackedExecutableSpanV1`).
+    // Only `KUSEG` (`0x0000_0000..0x8000_0000`) and `KSEG2` (`>= 0xc000_0000`)
+    // depend on live TLB translation.
+    let start = span.virtual_start().get();
+    let end = span.virtual_end().get();
+    (0x8000_0000..0xc000_0000).contains(&start) && end <= 0xc000_0000
+}
+
+fn backing_is_direct_mapped(
+    generation: &PrecompiledGeneration,
+    backing: &PrecompiledGenerationBackingV1,
+) -> bool {
+    backing.spans.iter().all(|&span| {
+        let seg_start = span.virtual_start.max(generation.image_start);
+        let seg_end = span.virtual_end().min(generation.image_end);
+        seg_start >= seg_end || span_is_direct_mapped_kseg(span)
+    })
+}
+
+fn generation_backing_matches_live_tlb(
+    generation: &PrecompiledGeneration,
+    backing: &PrecompiledGenerationBackingV1,
+    ctx: &crate::RecompContext,
+) -> bool {
+    for &span in &backing.spans {
+        let seg_start = span.virtual_start.max(generation.image_start).get();
+        let seg_end = span.virtual_end().min(generation.image_end).get();
+        if seg_start >= seg_end {
+            continue;
+        }
+        if span_is_direct_mapped_kseg(span) {
+            continue;
+        }
+        let mut cursor = seg_start;
+        while cursor < seg_end {
+            let page_next = (cursor & !(TLB_VERIFY_PAGE_BYTES - 1))
+                .checked_add(TLB_VERIFY_PAGE_BYTES)
+                .unwrap_or(u32::MAX);
+            let chunk_end = seg_end.min(page_next);
+            let Some(expected_start_pa) = span.physical_at(GuestPc::new(cursor)) else {
+                return false;
+            };
+            match ctx.translate_instruction_address_diagnostic_v1(cursor) {
+                Ok(actual) if actual.get() == expected_start_pa => {}
+                _ => return false,
+            }
+            let last_word = chunk_end - 4;
+            if last_word != cursor {
+                let Some(expected_end_pa) = span.physical_at(GuestPc::new(last_word)) else {
+                    return false;
+                };
+                match ctx.translate_instruction_address_diagnostic_v1(last_word) {
+                    Ok(actual) if actual.get() == expected_end_pa => {}
+                    _ => return false,
+                }
+            }
+            if chunk_end == seg_end {
+                break;
+            }
+            cursor = chunk_end;
+        }
+    }
+    true
 }
 
 fn live_sha256_mapped_with(

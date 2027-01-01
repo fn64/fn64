@@ -1643,7 +1643,7 @@ mod successors {
         let backing = |id| {
             crate::generation::PrecompiledGenerationBackingV1::new(
                 crate::generation::GenerationId::new(id),
-                vec![crate::generation::BackedExecutableSpanV1::new(VA, 0x100, 4).unwrap()],
+                vec![crate::generation::BackedExecutableSpanV1::new(VA, 0x1000, 4).unwrap()],
             )
             .unwrap()
         };
@@ -1691,7 +1691,7 @@ mod successors {
         );
         generations
             .activate_for_fetch_with_physical(VA, |physical| {
-                image_a[usize::try_from(physical - 0x100).unwrap()]
+                image_a[usize::try_from(physical - 0x1000).unwrap()]
             })
             .unwrap();
         assert_eq!(
@@ -1726,7 +1726,7 @@ mod successors {
         assert_eq!(dispatch(&generations).blocks, 4);
         assert_eq!(program.copy_execution_destinations()[3].destination.bank, first);
         assert_eq!(
-            generations.invalidate_physical_write(0x103, 0x104).unwrap(),
+            generations.invalidate_physical_write(0x1003, 0x1004).unwrap(),
             vec![crate::generation::GenerationId::new(1)]
         );
         assert!(matches!(
@@ -1735,7 +1735,7 @@ mod successors {
         ));
         generations
             .activate_for_fetch_with_physical(VA, |physical| {
-                image_b[usize::try_from(physical - 0x100).unwrap()]
+                image_b[usize::try_from(physical - 0x1000).unwrap()]
             })
             .unwrap();
         assert_eq!(dispatch(&generations).blocks, 4);
@@ -1809,7 +1809,7 @@ mod successors {
             .unwrap();
         let backing = PrecompiledGenerationBackingV1::new(
             GenerationId::new(1),
-            vec![BackedExecutableSpanV1::new(VA, 0x100, 4).unwrap()],
+            vec![BackedExecutableSpanV1::new(VA, 0x1000, 4).unwrap()],
         )
         .unwrap();
         let mut generations =
@@ -1817,7 +1817,7 @@ mod successors {
         program.validate_precompiled_generations(&generations).unwrap();
         generations
             .activate_for_fetch_with_physical(VA, |physical| {
-                image[usize::try_from(physical - 0x100).unwrap()]
+                image[usize::try_from(physical - 0x1000).unwrap()]
             })
             .unwrap();
         let generations = std::cell::RefCell::new(generations);

@@ -579,6 +579,16 @@ pub struct BeforeAttempt {
     link: (u8, u64),
 }
 
+/// Compact fingerprint of every `RecompContext` field that affects instruction
+/// address translation (TLB table state, `EntryHi` ASID/R, and `Status` mode
+/// and `ERL`/`EXL` bits).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TranslationStateTagV1 {
+    pub tlb_state_id: u64,
+    pub entry_hi_asid_region: u64,
+    pub status_mode_bits: u32,
+}
+
 /// [`Default`] constructs architecture-only zero state with host experiments
 /// disabled. Production execution enters through [`Self::new`], which seals
 /// process configuration once; evidence reconstruction must remain immune to
@@ -1582,6 +1592,22 @@ impl RecompContext {
     pub fn tlbwi_record(&mut self) {
         let index = (self.cop0_index & 31) as usize;
         self.tlb_entries.write(index, self.staged_tlb_entry());
+    }
+
+    /// Compact tag capturing every piece of CPU translation state read by
+    /// instruction-address translation (`tlb_entries`, `EntryHi` ASID/R, and
+    /// `Status` EXL/ERL/KSU/UX/SX/KX). Any TLB write, shared-TLB replacement,
+    /// ASID change, or Status mode/ERL transition changes this tag.
+    #[inline]
+    pub fn translation_state_tag(&self) -> TranslationStateTagV1 {
+        const ENTRY_HI_TAG_MASK: u64 = 0xc000_0000_0000_00ff;
+        const STATUS_TAG_MASK: u32 =
+            (1 << 1) | (1 << 2) | (0b11 << 3) | (1 << 5) | (1 << 6) | (1 << 7);
+        TranslationStateTagV1 {
+            tlb_state_id: self.tlb_entries.state_id(),
+            entry_hi_asid_region: self.cop0_entry_hi & ENTRY_HI_TAG_MASK,
+            status_mode_bits: self.cop0_status & STATUS_TAG_MASK,
+        }
     }
 
     /// Install the unique invalid 4 KiB entry layout established before

@@ -581,6 +581,7 @@ pub(crate) fn evaluate_materialized_image_with_cache_v1(
             target_va,
             output_va_start,
             output_va_end,
+            output_phys_start,
         } => {
             if source.rom_space != RomAddressSpace::Physical
                 || source_cursor != 0
@@ -606,6 +607,7 @@ pub(crate) fn evaluate_materialized_image_with_cache_v1(
                         target_va: *target_va,
                         output_va_start: *output_va_start,
                         output_va_end: *output_va_end,
+                        output_phys_start: *output_phys_start,
                     },
                 )
                 .map_err(|reason| MaterializedImageErrorV1::BootStage2SelfMaterialize { reason })?;

@@ -78,4 +78,49 @@ impl EvaluatedOverlayV1 {
     pub fn bss_end(&self) -> u32 {
         self.bss_end
     }
+
+    /// Physical RDRAM span `[phys_start, phys_end)` backing `[start, bss_end)`.
+    ///
+    /// Direct-mapped KSEG0/KSEG1 overlays derive their physical span directly
+    /// from `[start, bss_end)`. TLB-mapped (`KUSEG`/`KSEG2`) overlays are
+    /// admitted ONLY when the receipt's own evaluator explicitly proves
+    /// `output_phys_start` (re-verified by `rederive_materialized_image_v1`).
+    pub fn physical_span(&self) -> Option<std::ops::Range<u32>> {
+        let len = self.bss_end.checked_sub(self.start)?;
+        if len == 0 || !self.start.is_multiple_of(4) || !self.bss_end.is_multiple_of(4) {
+            return None;
+        }
+        if let Some(direct) =
+            crate::hardware_address::direct_mapped_physical_span(self.start, self.bss_end)
+        {
+            if direct.end as usize > fn64_cpu_runtime::RDRAM_LEN {
+                return None;
+            }
+            if let crate::facts::MaterializationEvaluatorV1::BootStage2SelfMaterializeV1 {
+                output_phys_start: Some(phys),
+                ..
+            } = self.image.receipt().evaluator
+            {
+                if phys != direct.start {
+                    return None;
+                }
+            }
+            return Some(direct);
+        }
+        match self.image.receipt().evaluator {
+            crate::facts::MaterializationEvaluatorV1::BootStage2SelfMaterializeV1 {
+                output_va_start,
+                output_va_end,
+                output_phys_start: Some(phys_start),
+                ..
+            } if output_va_start == self.start
+                && output_va_end == self.bss_end
+                && phys_start.is_multiple_of(4) =>
+            {
+                let phys_end = phys_start.checked_add(len)?;
+                (phys_end as usize <= fn64_cpu_runtime::RDRAM_LEN).then_some(phys_start..phys_end)
+            }
+            _ => None,
+        }
+    }
 }

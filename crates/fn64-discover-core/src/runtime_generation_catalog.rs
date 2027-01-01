@@ -143,12 +143,17 @@ pub fn build_backed_dense_generation_catalog_with_boot_captures_v1(
                                 generation: generation.name.clone(),
                             }
                         })?;
+                    let physical_start = stage.physical_span().map(|s| s.start).ok_or_else(|| {
+                        RuntimeGenerationCatalogError::InvalidationRangeNotKseg {
+                            generation: generation.name.clone(),
+                        }
+                    })?;
                     (
                         stage.input().bytes,
                         stage.input().bytes,
                         stage.bank.as_str(),
                         CodeOrigin::ProvenOverlay,
-                        None,
+                        Some(physical_start),
                     )
                 }
                 CatalogGenerationRoleV1::BootCapture => {

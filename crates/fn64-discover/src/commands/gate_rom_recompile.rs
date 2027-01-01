@@ -7449,4 +7449,170 @@ mod tests {
             Some("x86_64-pc-windows-gnullvm".to_owned())
         );
     }
+
+    #[test]
+    fn kuseg_tlb_boot_stage2_prepares_cleanly_and_excludes_from_direct_mapped_native_overlays() {
+        use fn64_discover::facts::{
+            function_entry_subject, BankAddr, CandidateDetector, Fact, FactDb,
+            FunctionEntryEvidence, ProofState, RomAddressSpace,
+        };
+
+        const BOOT_START: u32 = 0x8030_0000;
+        const STAGE2_PHYS: u32 = 0x0000_0400;
+        const STAGE2_KUSEG: u32 = 0x0010_0400;
+        const STAGE2_ROM: u32 = 0x0010_2000;
+        const NOP: u32 = 0x0000_0000;
+        const JR_RA: u32 = 0x03e0_0008;
+        const TLBWI: u32 = 0x4200_0002;
+
+        fn i_type(op: u32, rs: u32, rt: u32, imm: i16) -> u32 {
+            (op << 26) | (rs << 21) | (rt << 16) | (imm as u16 as u32)
+        }
+        fn r_type(rs: u32, rt: u32, rd: u32, shamt: u32, funct: u32) -> u32 {
+            (rs << 21) | (rt << 16) | (rd << 11) | (shamt << 6) | funct
+        }
+        fn emit_const(out: &mut Vec<u32>, reg: u32, val: u32) {
+            out.push(i_type(0x0f, 0, reg, (val >> 16) as i16));
+            out.push(i_type(0x0d, reg, reg, (val & 0xffff) as i16));
+        }
+        fn mtc0(rt: u32, cop0d: u32) -> u32 {
+            (0x10 << 26) | (0x04 << 21) | (rt << 16) | (cop0d << 11)
+        }
+
+        let stage2 = vec![
+            i_type(0x09, 29, 29, -0x18),
+            i_type(0x2b, 29, 31, 0x14),
+            i_type(0x09, 2, 0, 11),
+            i_type(0x23, 29, 31, 0x14),
+            JR_RA,
+            i_type(0x09, 29, 29, 0x18),
+        ];
+
+        let mut boot = Vec::new();
+        // Park slots 0..=30 invalid in KSEG0.
+        boot.push(mtc0(0, 5)); // PageMask = 0
+        boot.push(i_type(0x0f, 0, 9, 0x8000u16 as i16));
+        boot.push(mtc0(9, 10)); // EntryHi = 0x8000_0000
+        boot.push(mtc0(0, 2)); // EntryLo0 = 0
+        boot.push(mtc0(0, 3)); // EntryLo1 = 0
+        emit_const(&mut boot, 4, 30);
+        let loop_idx = boot.len();
+        boot.push(mtc0(4, 0));
+        boot.push(NOP);
+        boot.push(TLBWI);
+        boot.push(NOP);
+        let back = (loop_idx as i32 - (boot.len() as i32 + 1)) as i16;
+        boot.push(i_type(0x05, 4, 0, back));
+        boot.push(i_type(0x09, 4, 4, -1));
+        // Map slot 31: 0x0010_0000..0x0020_0000 -> phys 0..0x0010_0000 (Global+Valid).
+        emit_const(&mut boot, 4, 31);
+        emit_const(&mut boot, 5, 0x001f_e000);
+        emit_const(&mut boot, 6, 0);
+        emit_const(&mut boot, 10, 0x0000_0001);
+        emit_const(&mut boot, 11, 0x0000_001f);
+        boot.push(mtc0(4, 0));
+        boot.push(mtc0(5, 5));
+        boot.push(mtc0(6, 10));
+        boot.push(mtc0(10, 2));
+        boot.push(mtc0(11, 3));
+        boot.push(NOP);
+        boot.push(TLBWI);
+        boot.push(NOP);
+        // PI DMA stage2 into physical 0x0000_0400 and jump to KUSEG 0x0010_0400.
+        emit_const(&mut boot, 8, 0xa460_0000);
+        emit_const(&mut boot, 9, STAGE2_PHYS);
+        emit_const(&mut boot, 10, 0x1000_0000 + STAGE2_ROM);
+        emit_const(&mut boot, 11, (stage2.len() * 4 - 1) as u32);
+        boot.push(i_type(0x2b, 8, 9, 0x00));
+        boot.push(i_type(0x2b, 8, 10, 0x04));
+        boot.push(i_type(0x2b, 8, 11, 0x0c));
+        emit_const(&mut boot, 1, STAGE2_KUSEG);
+        boot.push(r_type(1, 0, 31, 0, 0x09)); // jalr $ra, $at
+        boot.push(NOP);
+        boot.push(JR_RA);
+        boot.push(NOP);
+
+        let mut raw = vec![0u8; STAGE2_ROM as usize + stage2.len() * 4 + 0x1000];
+        raw[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        raw[8..12].copy_from_slice(&BOOT_START.to_be_bytes());
+        for (idx, &w) in boot.iter().enumerate() {
+            let off = 0x1000 + idx * 4;
+            raw[off..off + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        for (idx, &w) in stage2.iter().enumerate() {
+            let off = STAGE2_ROM as usize + idx * 4;
+            raw[off..off + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        let rom = fn64_discover::normalize(&raw).unwrap();
+
+        let mut facts = FactDb::new();
+        let mapping = facts.insert(Fact::RomMapping {
+            bank: BOOT_BANK.to_owned(),
+            rom_space: RomAddressSpace::Physical,
+            rom_start: 0x1000,
+            rom_end: 0x0010_1000,
+            va_start: BOOT_START,
+            va_end: BOOT_START + 0x0010_0000,
+        });
+        facts
+            .conclude(
+                format!("bank:{BOOT_BANK}"),
+                ProofState::Proven,
+                vec![mapping],
+                "synthetic_boot",
+            )
+            .unwrap();
+        let entry = BankAddr::new(BOOT_BANK, BOOT_START);
+        let claim = facts.insert(Fact::FunctionEntryClaim {
+            target: entry.clone(),
+            detector: CandidateDetector::HardwareEntrypoint,
+            evidence: FunctionEntryEvidence::RomHeaderEntrypoint,
+            proposed_state: ProofState::Proven,
+        });
+        facts
+            .conclude(
+                function_entry_subject(&entry),
+                ProofState::Proven,
+                vec![mapping, claim],
+                "synthetic_boot_entry",
+            )
+            .unwrap();
+
+        let prepared = prepare_rom_recompile(
+            &rom,
+            fn64_discover::DiscoveryOutcome::BootBankOnly { facts },
+            None,
+        )
+        .expect("cold KUSEG stage-2 prepare must succeed");
+        assert_eq!(prepared.blocking_unsupported, 0);
+        assert_eq!(prepared.materialized.len(), 2);
+        assert!(prepared
+            .materialized
+            .iter()
+            .any(|b| b.bank == "evaluated_boot_stage2_00100400"));
+
+        let resident = prepared
+            .materialized
+            .iter()
+            .find(|bank| bank.bank == prepared.resident)
+            .expect("resident bank");
+        let plan = overlay_banks::plan(&overlay_banks::OverlayPlanInput {
+            rom: &rom,
+            physical: &prepared.physical,
+            resident,
+            materialized: &prepared.materialized,
+            text: &prepared.overlay_text,
+        })
+        .expect("native overlay planning must handle TLB-mapped stage-2 safely");
+        assert!(
+            plan.images.is_empty(),
+            "TLB-mapped KUSEG stage-2 must NOT enter direct-mapped GeneratedOverlaysV1 without live TLB verification"
+        );
+        assert!(
+            plan.excluded
+                .contains(&overlay_banks::OverlayExclusion::NotDirectMapped),
+            "expected NotDirectMapped exclusion for TLB-mapped KUSEG stage-2, got: {:?}",
+            plan.excluded
+        );
+    }
 }

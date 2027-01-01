@@ -233,9 +233,11 @@ pub enum MaterializationEvaluatorV1 {
     },
     /// Pure, two-run contrast-fill-independent deterministic execution of the
     /// IPL3 `boot` image from `entry_pc` to `transfer_pc -> target_va`,
-    /// extracting a newly materialized contiguous KSEG0 stage-2 image
+    /// extracting a newly materialized contiguous stage-2 image
     /// `[output_va_start, output_va_end)` produced solely from immutable ROM
-    /// bytes and hardware-fixed IPL3 boot globals.
+    /// bytes and hardware-fixed IPL3 boot globals. When `output_va_start` lies
+    /// in a TLB-mapped (`KUSEG`/`KSEG2`) segment, `output_phys_start` records
+    /// the physical RDRAM base proven under a complete 32-entry boot TLB.
     #[serde(rename = "boot_stage2_self_materialize_v1")]
     BootStage2SelfMaterializeV1 {
         boot_va_start: u32,
@@ -245,6 +247,8 @@ pub enum MaterializationEvaluatorV1 {
         target_va: u32,
         output_va_start: u32,
         output_va_end: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_phys_start: Option<u32>,
     },
     /// Deterministic two-run guest-CPU boot capture under `instruction_budget`,
     /// extracting `[physical_start, physical_start + byte_len)` for
@@ -428,18 +432,35 @@ pub fn evaluated_image_receipt_sha256_v1(receipt: &EvaluatedImageReceiptV1) -> S
             target_va,
             output_va_start,
             output_va_end,
+            output_phys_start,
         } => {
-            hasher.update([17]);
-            for &word in &[
-                *boot_va_start,
-                *boot_va_end,
-                *entry_pc,
-                *transfer_pc,
-                *target_va,
-                *output_va_start,
-                *output_va_end,
-            ] {
-                hash_u32(&mut hasher, word);
+            if let Some(phys_start) = *output_phys_start {
+                hasher.update([18]);
+                for &word in &[
+                    *boot_va_start,
+                    *boot_va_end,
+                    *entry_pc,
+                    *transfer_pc,
+                    *target_va,
+                    *output_va_start,
+                    *output_va_end,
+                    phys_start,
+                ] {
+                    hash_u32(&mut hasher, word);
+                }
+            } else {
+                hasher.update([17]);
+                for &word in &[
+                    *boot_va_start,
+                    *boot_va_end,
+                    *entry_pc,
+                    *transfer_pc,
+                    *target_va,
+                    *output_va_start,
+                    *output_va_end,
+                ] {
+                    hash_u32(&mut hasher, word);
+                }
             }
         }
         MaterializationEvaluatorV1::DeterministicBootCaptureV1 {

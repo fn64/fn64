@@ -1389,6 +1389,22 @@ pub trait TransferResolver {
         target_pc: GuestPc,
     ) -> Result<ExecutionKey, CpuFault>;
 
+    /// Context-aware transfer resolution used inside `BlockProgram` dispatch
+    /// so TLB-mapped generations revalidate against `ctx`'s live translation
+    /// state after any `tlbwi`, `tlbwr`, `EntryHi`, or `Status` update.
+    fn resolve_in(
+        &mut self,
+        source_bank: BankId,
+        target_pc: GuestPc,
+        _ctx: &RecompContext,
+    ) -> Result<ExecutionKey, CpuFault> {
+        self.resolve(source_bank, target_pc)
+    }
+
+    /// Synchronize active non-direct-mapped generations when a guest block
+    /// modifies translation state (`tlbwi`, `tlbwr`, `EntryHi`, `Status`).
+    fn sync_tlb_context(&mut self, _ctx: &RecompContext) {}
+
     fn resolve_call(
         &mut self,
         source_bank: BankId,

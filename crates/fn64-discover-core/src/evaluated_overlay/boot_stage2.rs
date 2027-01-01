@@ -51,8 +51,8 @@ use fn64_cpu_runtime::{
     decode, set_read_observer, set_write_observer, AlignedDirectWordAddress, BankId, BlockExit,
     CartridgeReadOutcome, CartridgeStoreOutcome, CartridgeWordPort, DynamicMappedUnitCatalogV1,
     ExecutionKey, GuestPc, GuestReadEvent, GuestWriteEvent, Instruction, InstructionBudget,
-    MemoryPort, MmioOutcome, MmioPort, Rdram, ReadObserver, RecompContext, WriteObserver,
-    WriterChannel, RDRAM_LEN,
+    MemoryPort, MmioOutcome, MmioPort, Rdram, ReadObserver, RecompContext, TlbEntryRaw,
+    WriteObserver, WriterChannel, RDRAM_LEN,
 };
 use fn64_runtime::pi_blocks::PiBlocks;
 use fn64_runtime::{Ipl3Build, IplBootGlobals, TvType};
@@ -60,8 +60,23 @@ use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+const MIN_KUSEG_VA: u32 = 0x0000_1000;
 const RDRAM_KSEG0_START: u32 = 0x8000_0000;
 const RDRAM_KSEG0_END: u32 = 0x8080_0000;
+const KSEG2_START: u32 = 0xc000_0000;
+const TLB_PAGE_BYTES: u32 = 0x1000;
+const TLB_PAGE_MASK_BITS: u32 = 0x01ff_e000;
+const TLB_ENTRY_LO_GLOBAL: u32 = 1 << 0;
+const TLB_ENTRY_LO_VALID: u32 = 1 << 1;
+const SUPPORTED_PAGE_MASKS: [u32; 7] = [
+    0,
+    0x0000_6000,
+    0x0001_e000,
+    0x0007_e000,
+    0x001f_e000,
+    0x007f_e000,
+    0x01ff_e000,
+];
 const MAX_STAGE2_BOOT_INSNS: u64 = 80_000_000;
 const MAX_STAGE2_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STAGE2_DMA_TRANSFERS: u32 = 4_096;
@@ -69,7 +84,7 @@ const MAX_STAGE2_DMA_BYTES: u64 = 16 * 1024 * 1024;
 const PI_ROM_WINDOW: std::ops::Range<u32> = 0x1000_0000..0x1fc0_0000;
 const BOOT_INITIAL_COP0_STATUS: u32 = 0x3400_0000;
 const SENTINEL_RETURN_PC: u32 = 0x807f_fffc;
-const FULL_INIT_MASK: u8 = 0xff;
+const FULL_INIT_MASK: u64 = u64::MAX;
 const FGR_LO: u8 = 0b01;
 const FGR_HI: u8 = 0b10;
 const FGR_BOTH: u8 = FGR_LO | FGR_HI;
@@ -108,6 +123,7 @@ pub(crate) struct BootStage2SelfMaterializeParams {
     pub(crate) target_va: u32,
     pub(crate) output_va_start: u32,
     pub(crate) output_va_end: u32,
+    pub(crate) output_phys_start: Option<u32>,
 }
 
 struct Stage2ThreadState {
@@ -497,19 +513,51 @@ fn byte_bit(mask: &[u8], pa: usize) -> bool {
         .is_some_and(|&byte| (byte & (1u8 << (pa & 7))) != 0)
 }
 
+#[inline]
+fn sign_extend_valid_32(low32_valid: u64) -> u64 {
+    let low = low32_valid & 0xffff_ffff;
+    if (low & (1u64 << 31)) != 0 {
+        low | 0xffff_ffff_0000_0000
+    } else {
+        low
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Stage2RegTaint {
-    gpr: [u8; 32],
+    /// Per-bit initializedness for each 64-bit GPR (`1` = provably independent
+    /// of any uninitialized register or RDRAM byte).
+    gpr: [u64; 32],
     hi: bool,
     lo: bool,
     /// Per-physical-FGR low/high 32-bit word initializedness (`FGR_LO` | `FGR_HI`).
     fgr: [u8; 32],
     fp_cond: bool,
+    /// Per-register COP0 TLB initializedness.
+    cop0_index_init: bool,
+    cop0_entry_lo0_init: bool,
+    cop0_entry_lo1_init: bool,
+    /// Boot-entry `PageMask` starts at `0` per `docs/HARDWARE-AMBIGUITY.md` #17,
+    /// matching `RecompContext::new()` and `boot_tlb_alias`.
+    cop0_page_mask_init: bool,
+    cop0_entry_hi_init: bool,
+    cop0_status_init: bool,
+    /// Validity of the COP0 write-latch backing unimplemented COP0 register reads
+    /// (regs 7, 21..=25, 31; `cop0.rs:111,182`).
+    cop0_write_latch_init: bool,
+    /// Validity of FCSR (FCR31) exception/cause/flag bits outside the condition bit.
+    fcsr_flags_init: bool,
+    /// Bitmask of GPRs holding an unmodified copy of cold-reset uninitialized
+    /// `EntryHi` (from `mfc0 rt, EntryHi`). Any use other than restoring
+    /// `EntryHi` via `mtc0 rt, EntryHi` still fails closed as uninitialized.
+    entry_hi_saved_mask: u32,
+    /// Which of the 32 VR4300 TLB entries were explicitly written via clean `tlbwi`.
+    tlb_slot_written: [bool; 32],
 }
 
 impl Stage2RegTaint {
     fn new() -> Self {
-        let mut gpr = [0u8; 32];
+        let mut gpr = [0u64; 32];
         gpr[0] = FULL_INIT_MASK;
         gpr[31] = FULL_INIT_MASK;
         Self {
@@ -518,17 +566,44 @@ impl Stage2RegTaint {
             lo: false,
             fgr: [0u8; 32],
             fp_cond: false,
+            cop0_index_init: false,
+            cop0_entry_lo0_init: false,
+            cop0_entry_lo1_init: false,
+            cop0_page_mask_init: true,
+            cop0_entry_hi_init: false,
+            cop0_status_init: true,
+            cop0_write_latch_init: true,
+            fcsr_flags_init: true,
+            entry_hi_saved_mask: 0,
+            tlb_slot_written: [false; 32],
         }
     }
 
+    #[inline]
+    fn gpr_bits(&self, r: u8) -> u64 {
+        if r == 0 {
+            FULL_INIT_MASK
+        } else {
+            self.gpr[r as usize]
+        }
+    }
+
+    #[inline]
     fn gpr_init(&self, r: u8) -> bool {
-        r == 0 || self.gpr[r as usize] == FULL_INIT_MASK
+        self.gpr_bits(r) == FULL_INIT_MASK
     }
 
-    fn set_gpr(&mut self, r: u8, init: bool) {
+    #[inline]
+    fn set_gpr_bits(&mut self, r: u8, bits: u64) {
         if r != 0 {
-            self.gpr[r as usize] = if init { FULL_INIT_MASK } else { 0 };
+            self.gpr[r as usize] = bits;
+            self.entry_hi_saved_mask &= !(1u32 << r);
         }
+    }
+
+    #[inline]
+    fn set_gpr(&mut self, r: u8, init: bool) {
+        self.set_gpr_bits(r, if init { FULL_INIT_MASK } else { 0 });
     }
 
     #[inline]
@@ -576,12 +651,51 @@ impl Stage2RegTaint {
         self.fgr[slot] = if init { FGR_BOTH } else { 0 };
     }
 
+    /// Single/W arithmetic `fs` reads `source_word(fs, fr)` = low word of
+    /// physical `even_under_fr0(fs)` (`runtime/fpu_ops.rs::fs_bits`).
+    fn fgr_fs_word_init(&self, fs: u8, fr: bool) -> bool {
+        let slot = Self::fgr_double_slot(fs, fr);
+        (self.fgr[slot] & FGR_LO) == FGR_LO
+    }
+
+    /// Single/W arithmetic `ft` reads `physical_word(ft)` = low word of
+    /// physical `fgr[ft]` in both FR=0 and FR=1 (`runtime/fpu_ops.rs::ft_bits`).
+    fn fgr_ft_word_init(&self, ft: u8) -> bool {
+        (self.fgr[ft as usize] & FGR_LO) == FGR_LO
+    }
+
+    /// Single/W arithmetic `fd` writes `set_doubleword(fd, bits.into())` into
+    /// physical `fgr[fd]`, clearing the high word to deterministic 0 in both
+    /// FR modes (`runtime/fpu_ops.rs::set_fd_bits`).
+    fn set_fgr_fd_word(&mut self, fd: u8, init: bool) {
+        self.fgr[fd as usize] = if init { FGR_BOTH } else { FGR_HI };
+    }
+
+    /// Double/L arithmetic `fs` reads full 64-bit `even_under_fr0(fs)`
+    /// (`runtime/fpu_ops.rs::fs_d_bits`).
+    fn fgr_fs_double_init(&self, fs: u8, fr: bool) -> bool {
+        let slot = Self::fgr_double_slot(fs, fr);
+        (self.fgr[slot] & FGR_BOTH) == FGR_BOTH
+    }
+
+    /// Double/L arithmetic `ft` reads full 64-bit physical `fgr[ft]`
+    /// (`runtime/fpu_ops.rs::d_bits`).
+    fn fgr_ft_double_init(&self, ft: u8) -> bool {
+        (self.fgr[ft as usize] & FGR_BOTH) == FGR_BOTH
+    }
+
+    /// Double/L arithmetic `fd` writes full 64-bit physical `fgr[fd]`
+    /// (`runtime/fpu_ops.rs::set_d_bits`).
+    fn set_fgr_fd_double(&mut self, fd: u8, init: bool) {
+        self.fgr[fd as usize] = if init { FGR_BOTH } else { 0 };
+    }
+
     fn store_value_init(&self, insn: Instruction, fr: bool) -> bool {
         match insn {
-            Instruction::Sb { rt, .. }
-            | Instruction::Sh { rt, .. }
-            | Instruction::Sw { rt, .. }
-            | Instruction::Sd { rt, .. }
+            Instruction::Sb { rt, .. } => (self.gpr_bits(rt) & 0xff) == 0xff,
+            Instruction::Sh { rt, .. } => (self.gpr_bits(rt) & 0xffff) == 0xffff,
+            Instruction::Sw { rt, .. } => (self.gpr_bits(rt) & 0xffff_ffff) == 0xffff_ffff,
+            Instruction::Sd { rt, .. }
             | Instruction::Swl { rt, .. }
             | Instruction::Swr { rt, .. }
             | Instruction::Sdl { rt, .. }
@@ -601,6 +715,7 @@ impl Stage2RegTaint {
         read_uninit: bool,
     ) -> Result<(), &'static str> {
         let load_init = !read_uninit;
+        let fr = (ctx_before.cop0_status & COP0_STATUS_FR) != 0;
         match insn {
             Instruction::Nop | Instruction::Sync => {}
             Instruction::Lui { rt, .. } => self.set_gpr(rt, true),
@@ -609,52 +724,189 @@ impl Stage2RegTaint {
             | Instruction::Daddi { rt, rs, .. }
             | Instruction::Daddiu { rt, rs, .. }
             | Instruction::Slti { rt, rs, .. }
-            | Instruction::Sltiu { rt, rs, .. }
-            | Instruction::Ori { rt, rs, .. }
-            | Instruction::Xori { rt, rs, .. } => {
+            | Instruction::Sltiu { rt, rs, .. } => {
                 self.set_gpr(rt, self.gpr_init(rs));
             }
             Instruction::Andi { rt, rs, imm } => {
-                self.set_gpr(rt, imm == 0 || self.gpr_init(rs));
+                self.set_gpr_bits(rt, self.gpr_bits(rs) | !u64::from(imm));
+            }
+            Instruction::Ori { rt, rs, imm } => {
+                self.set_gpr_bits(rt, self.gpr_bits(rs) | u64::from(imm));
+            }
+            Instruction::Xori { rt, rs, .. } => {
+                self.set_gpr_bits(rt, self.gpr_bits(rs));
             }
             Instruction::Add { rd, rs, rt }
             | Instruction::Addu { rd, rs, rt }
             | Instruction::Dadd { rd, rs, rt }
-            | Instruction::Daddu { rd, rs, rt }
-            | Instruction::Or { rd, rs, rt }
-            | Instruction::Nor { rd, rs, rt } => {
+            | Instruction::Daddu { rd, rs, rt } => {
                 self.set_gpr(rd, self.gpr_init(rs) && self.gpr_init(rt));
             }
             Instruction::And { rd, rs, rt } => {
-                self.set_gpr(rd, rs == 0 || rt == 0 || (self.gpr_init(rs) && self.gpr_init(rt)));
+                let v_rs = self.gpr_bits(rs);
+                let v_rt = self.gpr_bits(rt);
+                let x_rs = ctx_before.r(rs);
+                let x_rt = ctx_before.r(rt);
+                self.set_gpr_bits(rd, (v_rs & v_rt) | (v_rs & !x_rs) | (v_rt & !x_rt));
+            }
+            Instruction::Or { rd, rs, rt } | Instruction::Nor { rd, rs, rt } => {
+                let v_rs = self.gpr_bits(rs);
+                let v_rt = self.gpr_bits(rt);
+                let x_rs = ctx_before.r(rs);
+                let x_rt = ctx_before.r(rt);
+                self.set_gpr_bits(rd, (v_rs & v_rt) | (v_rs & x_rs) | (v_rt & x_rt));
+            }
+            Instruction::Xor { rd, rs, rt } => {
+                let out = if rs == rt {
+                    FULL_INIT_MASK
+                } else {
+                    self.gpr_bits(rs) & self.gpr_bits(rt)
+                };
+                self.set_gpr_bits(rd, out);
             }
             Instruction::Sub { rd, rs, rt }
             | Instruction::Subu { rd, rs, rt }
             | Instruction::Dsub { rd, rs, rt }
             | Instruction::Dsubu { rd, rs, rt }
-            | Instruction::Xor { rd, rs, rt }
             | Instruction::Slt { rd, rs, rt }
             | Instruction::Sltu { rd, rs, rt } => {
                 self.set_gpr(rd, rs == rt || (self.gpr_init(rs) && self.gpr_init(rt)));
             }
-            Instruction::Sll { rd, rt, .. }
-            | Instruction::Srl { rd, rt, .. }
-            | Instruction::Sra { rd, rt, .. }
-            | Instruction::Dsll { rd, rt, .. }
-            | Instruction::Dsrl { rd, rt, .. }
-            | Instruction::Dsra { rd, rt, .. }
-            | Instruction::Dsll32 { rd, rt, .. }
-            | Instruction::Dsrl32 { rd, rt, .. }
-            | Instruction::Dsra32 { rd, rt, .. } => {
-                self.set_gpr(rd, self.gpr_init(rt));
+            Instruction::Sll { rd, rt, sa } => {
+                let sa = u32::from(sa & 31);
+                let fill = if sa == 0 { 0 } else { (1u64 << sa) - 1 };
+                self.set_gpr_bits(rd, sign_extend_valid_32((self.gpr_bits(rt) << sa) | fill));
             }
-            Instruction::Sllv { rd, rt, rs }
-            | Instruction::Srlv { rd, rt, rs }
-            | Instruction::Srav { rd, rt, rs }
-            | Instruction::Dsllv { rd, rt, rs }
-            | Instruction::Dsrlv { rd, rt, rs }
-            | Instruction::Dsrav { rd, rt, rs } => {
-                self.set_gpr(rd, self.gpr_init(rt) && self.gpr_init(rs));
+            Instruction::Srl { rd, rt, sa } => {
+                let sa = u32::from(sa & 31);
+                let fill = if sa == 0 {
+                    0
+                } else {
+                    (!0u64 << (32 - sa)) & 0xffff_ffff
+                };
+                self.set_gpr_bits(
+                    rd,
+                    sign_extend_valid_32(((self.gpr_bits(rt) & 0xffff_ffff) >> sa) | fill),
+                );
+            }
+            Instruction::Sra { rd, rt, sa } => {
+                let sa = u32::from(sa & 31);
+                let v_rt = self.gpr_bits(rt);
+                let fill = if sa == 0 || (v_rt & (1u64 << 31)) == 0 {
+                    0
+                } else {
+                    (!0u64 << (32 - sa)) & 0xffff_ffff
+                };
+                self.set_gpr_bits(rd, sign_extend_valid_32(((v_rt & 0xffff_ffff) >> sa) | fill));
+            }
+            Instruction::Dsll { rd, rt, sa } | Instruction::Dsll32 { rd, rt, sa } => {
+                let base = if matches!(insn, Instruction::Dsll32 { .. }) {
+                    32u32
+                } else {
+                    0u32
+                };
+                let sa = base + u32::from(sa & 31);
+                let fill = if sa == 0 { 0 } else { (1u64 << sa) - 1 };
+                self.set_gpr_bits(rd, (self.gpr_bits(rt) << sa) | fill);
+            }
+            Instruction::Dsrl { rd, rt, sa } | Instruction::Dsrl32 { rd, rt, sa } => {
+                let base = if matches!(insn, Instruction::Dsrl32 { .. }) {
+                    32u32
+                } else {
+                    0u32
+                };
+                let sa = base + u32::from(sa & 31);
+                let fill = if sa == 0 { 0 } else { !0u64 << (64 - sa) };
+                self.set_gpr_bits(rd, (self.gpr_bits(rt) >> sa) | fill);
+            }
+            Instruction::Dsra { rd, rt, sa } | Instruction::Dsra32 { rd, rt, sa } => {
+                let base = if matches!(insn, Instruction::Dsra32 { .. }) {
+                    32u32
+                } else {
+                    0u32
+                };
+                let sa = base + u32::from(sa & 31);
+                let v_rt = self.gpr_bits(rt);
+                let fill = if sa == 0 || (v_rt & (1u64 << 63)) == 0 {
+                    0
+                } else {
+                    !0u64 << (64 - sa)
+                };
+                self.set_gpr_bits(rd, (v_rt >> sa) | fill);
+            }
+            Instruction::Sllv { rd, rt, rs } => {
+                if (self.gpr_bits(rs) & 0x1f) == 0x1f {
+                    let sa = (ctx_before.r(rs) & 31) as u32;
+                    let fill = if sa == 0 { 0 } else { (1u64 << sa) - 1 };
+                    self.set_gpr_bits(rd, sign_extend_valid_32((self.gpr_bits(rt) << sa) | fill));
+                } else {
+                    self.set_gpr(rd, false);
+                }
+            }
+            Instruction::Srlv { rd, rt, rs } => {
+                if (self.gpr_bits(rs) & 0x1f) == 0x1f {
+                    let sa = (ctx_before.r(rs) & 31) as u32;
+                    let fill = if sa == 0 {
+                        0
+                    } else {
+                        (!0u64 << (32 - sa)) & 0xffff_ffff
+                    };
+                    self.set_gpr_bits(
+                        rd,
+                        sign_extend_valid_32(((self.gpr_bits(rt) & 0xffff_ffff) >> sa) | fill),
+                    );
+                } else {
+                    self.set_gpr(rd, false);
+                }
+            }
+            Instruction::Srav { rd, rt, rs } => {
+                if (self.gpr_bits(rs) & 0x1f) == 0x1f {
+                    let sa = (ctx_before.r(rs) & 31) as u32;
+                    let v_rt = self.gpr_bits(rt);
+                    let fill = if sa == 0 || (v_rt & (1u64 << 31)) == 0 {
+                        0
+                    } else {
+                        (!0u64 << (32 - sa)) & 0xffff_ffff
+                    };
+                    self.set_gpr_bits(
+                        rd,
+                        sign_extend_valid_32(((v_rt & 0xffff_ffff) >> sa) | fill),
+                    );
+                } else {
+                    self.set_gpr(rd, false);
+                }
+            }
+            Instruction::Dsllv { rd, rt, rs } => {
+                if (self.gpr_bits(rs) & 0x3f) == 0x3f {
+                    let sa = (ctx_before.r(rs) & 63) as u32;
+                    let fill = if sa == 0 { 0 } else { (1u64 << sa) - 1 };
+                    self.set_gpr_bits(rd, (self.gpr_bits(rt) << sa) | fill);
+                } else {
+                    self.set_gpr(rd, false);
+                }
+            }
+            Instruction::Dsrlv { rd, rt, rs } => {
+                if (self.gpr_bits(rs) & 0x3f) == 0x3f {
+                    let sa = (ctx_before.r(rs) & 63) as u32;
+                    let fill = if sa == 0 { 0 } else { !0u64 << (64 - sa) };
+                    self.set_gpr_bits(rd, (self.gpr_bits(rt) >> sa) | fill);
+                } else {
+                    self.set_gpr(rd, false);
+                }
+            }
+            Instruction::Dsrav { rd, rt, rs } => {
+                if (self.gpr_bits(rs) & 0x3f) == 0x3f {
+                    let sa = (ctx_before.r(rs) & 63) as u32;
+                    let v_rt = self.gpr_bits(rt);
+                    let fill = if sa == 0 || (v_rt & (1u64 << 63)) == 0 {
+                        0
+                    } else {
+                        !0u64 << (64 - sa)
+                    };
+                    self.set_gpr_bits(rd, (v_rt >> sa) | fill);
+                } else {
+                    self.set_gpr(rd, false);
+                }
             }
             Instruction::Mult { rs, rt }
             | Instruction::Multu { rs, rt }
@@ -672,12 +924,34 @@ impl Stage2RegTaint {
             Instruction::Mflo { rd } => self.set_gpr(rd, self.lo),
             Instruction::Mthi { rs } => self.hi = self.gpr_init(rs),
             Instruction::Mtlo { rs } => self.lo = self.gpr_init(rs),
+            Instruction::Lbu { rt, base, .. } => {
+                if !self.gpr_init(base) {
+                    return Err("load base register uninitialized");
+                }
+                self.set_gpr_bits(rt, if load_init { FULL_INIT_MASK } else { !0xffu64 });
+            }
+            Instruction::Lhu { rt, base, .. } => {
+                if !self.gpr_init(base) {
+                    return Err("load base register uninitialized");
+                }
+                self.set_gpr_bits(rt, if load_init { FULL_INIT_MASK } else { !0xffffu64 });
+            }
+            Instruction::Lwu { rt, base, .. } => {
+                if !self.gpr_init(base) {
+                    return Err("load base register uninitialized");
+                }
+                self.set_gpr_bits(
+                    rt,
+                    if load_init {
+                        FULL_INIT_MASK
+                    } else {
+                        !0xffff_ffffu64
+                    },
+                );
+            }
             Instruction::Lb { rt, base, .. }
-            | Instruction::Lbu { rt, base, .. }
             | Instruction::Lh { rt, base, .. }
-            | Instruction::Lhu { rt, base, .. }
             | Instruction::Lw { rt, base, .. }
-            | Instruction::Lwu { rt, base, .. }
             | Instruction::Ld { rt, base, .. }
             | Instruction::Ll { rt, base, .. }
             | Instruction::Lld { rt, base, .. } => {
@@ -693,15 +967,14 @@ impl Stage2RegTaint {
                 if rt != 0 {
                     let addr = (ctx_before.r(base).wrapping_add(i64::from(off) as u64)) as u32;
                     let rem = addr & 3;
-                    let lane_mask = ((1u8 << (4 - rem)) - 1) << rem;
-                    if load_init {
-                        self.gpr[rt as usize] |= lane_mask;
-                        if (self.gpr[rt as usize] & 0x0f) == 0x0f {
-                            self.gpr[rt as usize] = FULL_INIT_MASK;
-                        }
+                    let byte_mask = (0xffff_ffffu64 << (rem * 8)) & 0xffff_ffff;
+                    let old_low = self.gpr_bits(rt) & 0xffff_ffff;
+                    let new_low = if load_init {
+                        old_low | byte_mask
                     } else {
-                        self.gpr[rt as usize] &= !lane_mask;
-                    }
+                        old_low & !byte_mask
+                    };
+                    self.set_gpr_bits(rt, sign_extend_valid_32(new_low));
                 }
             }
             Instruction::Lwr { rt, base, off } => {
@@ -711,14 +984,20 @@ impl Stage2RegTaint {
                 if rt != 0 {
                     let addr = (ctx_before.r(base).wrapping_add(i64::from(off) as u64)) as u32;
                     let rem = addr & 3;
-                    let lane_mask = (1u8 << (rem + 1)) - 1;
-                    if load_init {
-                        self.gpr[rt as usize] |= lane_mask;
-                        if (self.gpr[rt as usize] & 0x0f) == 0x0f {
-                            self.gpr[rt as usize] = FULL_INIT_MASK;
-                        }
+                    if rem == 3 {
+                        // Full 4-byte load sign-extends bit 31 into bits [63:32].
+                        self.set_gpr(rt, load_init);
                     } else {
-                        self.gpr[rt as usize] &= !lane_mask;
+                        // Partial LWR preserves bits above the loaded low bytes
+                        // unchanged, including all of bits [63:32] (`host.rs::merge_wr`).
+                        let byte_mask = (1u64 << ((rem + 1) * 8)) - 1;
+                        let old_bits = self.gpr_bits(rt);
+                        let new_bits = if load_init {
+                            old_bits | byte_mask
+                        } else {
+                            old_bits & !byte_mask
+                        };
+                        self.set_gpr_bits(rt, new_bits);
                     }
                 }
             }
@@ -778,10 +1057,120 @@ impl Stage2RegTaint {
                 let fr = (ctx_before.cop0_status & COP0_STATUS_FR) != 0;
                 self.set_fgr_double(fs, fr, self.gpr_init(rt));
             }
-            Instruction::Cfc1 { rt, .. } => self.set_gpr(rt, true),
-            Instruction::Ctc1 { rt, .. } => {
+            Instruction::Cfc1 { rt, fs } => match fs {
+                0 => self.set_gpr(rt, true),
+                31 => self.set_gpr(rt, self.fcsr_flags_init && self.fp_cond),
+                _ => return Err("unsupported cfc1 register"),
+            },
+            Instruction::Ctc1 { rt, fs } => {
                 if !self.gpr_init(rt) {
                     return Err("ctc1 source register uninitialized");
+                }
+                if fs == 31 {
+                    self.fcsr_flags_init = true;
+                    self.fp_cond = true;
+                }
+            }
+            Instruction::AddS { fd, fs, ft }
+            | Instruction::SubS { fd, fs, ft }
+            | Instruction::MulS { fd, fs, ft }
+            | Instruction::DivS { fd, fs, ft } => {
+                let ok = self.fgr_fs_word_init(fs, fr) && self.fgr_ft_word_init(ft);
+                if !ok {
+                    self.fcsr_flags_init = false;
+                }
+                self.set_fgr_fd_word(fd, ok);
+            }
+            Instruction::AbsS { fd, fs }
+            | Instruction::NegS { fd, fs }
+            | Instruction::SqrtS { fd, fs }
+            | Instruction::CvtSW { fd, fs }
+            | Instruction::CvtWS { fd, fs }
+            | Instruction::TruncWS { fd, fs }
+            | Instruction::RoundWS { fd, fs }
+            | Instruction::CeilWS { fd, fs }
+            | Instruction::FloorWS { fd, fs } => {
+                let ok = self.fgr_fs_word_init(fs, fr);
+                if !ok {
+                    self.fcsr_flags_init = false;
+                }
+                self.set_fgr_fd_word(fd, ok);
+            }
+            Instruction::MovS { fd, fs } | Instruction::MovD { fd, fs } => {
+                // Hardware `MOV.S` and `MOV.D` copy the full 64-bit physical FGR
+                // from `even_under_fr0(fs)` into physical `fd` (`semantic/mod.rs:3840`).
+                let src = Self::fgr_double_slot(fs, fr);
+                self.fgr[fd as usize] = self.fgr[src];
+            }
+            Instruction::AddD { fd, fs, ft }
+            | Instruction::SubD { fd, fs, ft }
+            | Instruction::MulD { fd, fs, ft }
+            | Instruction::DivD { fd, fs, ft } => {
+                let ok = self.fgr_fs_double_init(fs, fr) && self.fgr_ft_double_init(ft);
+                if !ok {
+                    self.fcsr_flags_init = false;
+                }
+                self.set_fgr_fd_double(fd, ok);
+            }
+            Instruction::AbsD { fd, fs }
+            | Instruction::NegD { fd, fs }
+            | Instruction::SqrtD { fd, fs }
+            | Instruction::CvtDL { fd, fs }
+            | Instruction::CvtLD { fd, fs }
+            | Instruction::TruncLD { fd, fs }
+            | Instruction::RoundLD { fd, fs }
+            | Instruction::CeilLD { fd, fs }
+            | Instruction::FloorLD { fd, fs } => {
+                let ok = self.fgr_fs_double_init(fs, fr);
+                if !ok {
+                    self.fcsr_flags_init = false;
+                }
+                self.set_fgr_fd_double(fd, ok);
+            }
+            Instruction::CvtDW { fd, fs }
+            | Instruction::CvtDS { fd, fs }
+            | Instruction::CvtLS { fd, fs }
+            | Instruction::TruncLS { fd, fs }
+            | Instruction::RoundLS { fd, fs }
+            | Instruction::CeilLS { fd, fs }
+            | Instruction::FloorLS { fd, fs } => {
+                let ok = self.fgr_fs_word_init(fs, fr);
+                if !ok {
+                    self.fcsr_flags_init = false;
+                }
+                self.set_fgr_fd_double(fd, ok);
+            }
+            Instruction::CvtSD { fd, fs }
+            | Instruction::CvtSL { fd, fs }
+            | Instruction::CvtWD { fd, fs }
+            | Instruction::TruncWD { fd, fs }
+            | Instruction::RoundWD { fd, fs }
+            | Instruction::CeilWD { fd, fs }
+            | Instruction::FloorWD { fd, fs } => {
+                let ok = self.fgr_fs_double_init(fs, fr);
+                if !ok {
+                    self.fcsr_flags_init = false;
+                }
+                self.set_fgr_fd_word(fd, ok);
+            }
+            Instruction::CEqS { fs, ft }
+            | Instruction::CLtS { fs, ft }
+            | Instruction::CLeS { fs, ft }
+            | Instruction::CCondS { fs, ft, .. } => {
+                let ok = self.fgr_fs_word_init(fs, fr) && self.fgr_ft_word_init(ft);
+                self.fp_cond = ok;
+                if !ok {
+                    self.fcsr_flags_init = false;
+                }
+            }
+            Instruction::CEqD { fs, ft }
+            | Instruction::CLtD { fs, ft }
+            | Instruction::CLeD { fs, ft }
+            | Instruction::CCondD { fs, ft, .. } => {
+                let ok = self.fgr_fs_double_init(fs, fr) && self.fgr_ft_double_init(ft);
+                self.fp_cond = ok;
+                if !ok {
+                    self.fcsr_flags_init = false;
                 }
             }
             Instruction::Beq { rs, rt, .. }
@@ -835,13 +1224,60 @@ impl Stage2RegTaint {
                 self.set_gpr(rd, true);
             }
             Instruction::Mfc0 { rt, cop0d } | Instruction::Dmfc0 { rt, cop0d } => {
-                // Count (9) and Random (1) are timing/nondeterministic; other
-                // cold-reset COP0 registers are deterministic.
-                self.set_gpr(rt, cop0d != 1 && cop0d != 9);
+                // Track exact COP0 TLB register initializedness and COP0 write-latch
+                // reads (regs 7, 21..=25, 31 per `cop0.rs:111`). Count (9) and
+                // Random (1) are timing/nondeterministic; other cold-reset
+                // COP0 registers are deterministic.
+                match cop0d {
+                    0 => self.set_gpr(rt, self.cop0_index_init),
+                    1 | 9 => self.set_gpr(rt, false),
+                    2 => self.set_gpr(rt, self.cop0_entry_lo0_init),
+                    3 => self.set_gpr(rt, self.cop0_entry_lo1_init),
+                    5 => self.set_gpr(rt, self.cop0_page_mask_init),
+                    7 | 21..=25 | 31 => self.set_gpr(rt, self.cop0_write_latch_init),
+                    10 => {
+                        if self.cop0_entry_hi_init {
+                            self.set_gpr(rt, true);
+                        } else {
+                            self.set_gpr(rt, false);
+                            if rt != 0 {
+                                self.entry_hi_saved_mask |= 1u32 << rt;
+                            }
+                        }
+                    }
+                    12 => self.set_gpr(rt, self.cop0_status_init),
+                    _ => self.set_gpr(rt, true),
+                }
             }
-            Instruction::Mtc0 { rt, .. } | Instruction::Dmtc0 { rt, .. } => {
-                if !self.gpr_init(rt) {
-                    return Err("mtc0 source register uninitialized");
+            Instruction::Mtc0 { rt, cop0d } | Instruction::Dmtc0 { rt, cop0d } => {
+                let src_init = self.gpr_init(rt);
+                if cop0d == 10 {
+                    if src_init {
+                        self.cop0_entry_hi_init = true;
+                        self.cop0_write_latch_init = true;
+                    } else if (self.entry_hi_saved_mask & (1u32 << rt)) != 0 {
+                        // Restoring the saved cold-reset EntryHi after `tlbwi`
+                        // keeps `cop0_entry_hi_init = false` AND taints the COP0
+                        // write-latch so latch-backed reads (regs 7, 21..=25, 31)
+                        // cannot launder the uninitialized EntryHi value.
+                        self.cop0_entry_hi_init = false;
+                        self.cop0_write_latch_init = false;
+                    } else {
+                        return Err("mtc0 EntryHi source register uninitialized");
+                    }
+                } else {
+                    if !src_init {
+                        return Err("mtc0 source register uninitialized");
+                    }
+                    self.cop0_write_latch_init = true;
+                    match cop0d {
+                        0 => self.cop0_index_init = true,
+                        2 => self.cop0_entry_lo0_init = true,
+                        3 => self.cop0_entry_lo1_init = true,
+                        5 => self.cop0_page_mask_init = true,
+                        12 => self.cop0_status_init = true,
+                        _ => {}
+                    }
                 }
             }
             Instruction::Cache { base, .. } => {
@@ -849,7 +1285,43 @@ impl Stage2RegTaint {
                     return Err("cache base register uninitialized");
                 }
             }
-            Instruction::Tlbwi | Instruction::Tlbwr | Instruction::Tlbp | Instruction::Tlbr => {}
+            Instruction::Tlbwi => {
+                if !(self.cop0_index_init
+                    && self.cop0_entry_lo0_init
+                    && self.cop0_entry_lo1_init
+                    && self.cop0_page_mask_init
+                    && self.cop0_entry_hi_init)
+                {
+                    return Err("tlbwi with uninitialized CP0 TLB register");
+                }
+                if ctx_before.cop0_index >= 32 {
+                    return Err("tlbwi Index out of bounds");
+                }
+                let pm = ctx_before.cop0_page_mask;
+                if (pm & !TLB_PAGE_MASK_BITS) != 0 || !SUPPORTED_PAGE_MASKS.contains(&pm) {
+                    return Err("tlbwi unsupported PageMask");
+                }
+                self.tlb_slot_written[ctx_before.cop0_index as usize] = true;
+            }
+            Instruction::Tlbwr => {
+                return Err("tlbwr uses nondeterministic Random index");
+            }
+            Instruction::Tlbr => {
+                if !self.cop0_index_init || ctx_before.cop0_index >= 32 {
+                    return Err("tlbr with uninitialized or out-of-bounds Index");
+                }
+                let written = self.tlb_slot_written[ctx_before.cop0_index as usize];
+                self.cop0_page_mask_init = written;
+                self.cop0_entry_hi_init = written;
+                self.cop0_entry_lo0_init = written;
+                self.cop0_entry_lo1_init = written;
+            }
+            Instruction::Tlbp => {
+                if !self.cop0_entry_hi_init || !self.tlb_slot_written.iter().all(|&w| w) {
+                    return Err("tlbp with uninitialized EntryHi or incomplete TLB");
+                }
+                self.cop0_index_init = true;
+            }
             _ => return Err("unmodeled instruction for boot stage-2 taint proof"),
         }
         Ok(())
@@ -893,13 +1365,307 @@ fn read_u32_be(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
 }
 
+fn is_tlb_mapped_code_va(va: u32) -> bool {
+    (MIN_KUSEG_VA..RDRAM_KSEG0_START).contains(&va) || va >= KSEG2_START
+}
+
+fn same_tlb_segment(a: u32, b: u32) -> bool {
+    ((MIN_KUSEG_VA..RDRAM_KSEG0_START).contains(&a)
+        && (MIN_KUSEG_VA..RDRAM_KSEG0_START).contains(&b))
+        || (a >= KSEG2_START && b >= KSEG2_START)
+}
+
+fn tlb_entry_is_parked_invalid(entry: TlbEntryRaw) -> bool {
+    let hi_low = entry.entry_hi as u32;
+    let is_kseg0_or_kseg1 = (RDRAM_KSEG0_START..KSEG2_START).contains(&hi_low);
+    let both_invalid = (entry.entry_lo0 & TLB_ENTRY_LO_VALID == 0)
+        && (entry.entry_lo1 & TLB_ENTRY_LO_VALID == 0);
+    is_kseg0_or_kseg1 && both_invalid
+}
+
+/// CP0 Status bits that change VR4300 virtual-address routing away from
+/// 32-bit Kernel TLB translation: `ERL` (bit 2, bypasses TLB for KUSEG),
+/// `KSU` (bits 4:3, User/Supervisor mode), and `UX`/`SX`/`KX` (bits 7:5, 64-bit modes).
+const COP0_STATUS_TLB_UNSUPPORTED_MODE_MASK: u32 =
+    (1 << 2) | (0b11 << 3) | (1 << 5) | (1 << 6) | (1 << 7);
+
+fn validate_complete_boot_tlb(
+    tlb_entries: &[TlbEntryRaw; 32],
+    tlb_slot_written: &[bool; 32],
+    entry_hi_init: bool,
+    status_at_transfer: u32,
+) -> Result<(), String> {
+    if (status_at_transfer & COP0_STATUS_TLB_UNSUPPORTED_MODE_MASK) != 0 {
+        return Err(format!(
+            "unsupported transfer-time CP0 Status address mode 0x{status_at_transfer:08x} for TLB-mapped stage-2"
+        ));
+    }
+    if !tlb_slot_written.iter().all(|&w| w) {
+        let count = tlb_slot_written.iter().filter(|&&w| w).count();
+        return Err(format!(
+            "boot TLB state incomplete ({count}/32 slots written via tlbwi)"
+        ));
+    }
+    for (idx, &entry) in tlb_entries.iter().enumerate() {
+        if (entry.page_mask & !TLB_PAGE_MASK_BITS) != 0
+            || !SUPPORTED_PAGE_MASKS.contains(&entry.page_mask)
+        {
+            return Err(format!(
+                "TLB slot {idx} has unsupported PageMask 0x{:08x}",
+                entry.page_mask
+            ));
+        }
+        if !entry_hi_init && !tlb_entry_is_parked_invalid(entry) {
+            let global = (entry.entry_lo0 & TLB_ENTRY_LO_GLOBAL != 0)
+                && (entry.entry_lo1 & TLB_ENTRY_LO_GLOBAL != 0);
+            if !global {
+                return Err(format!(
+                    "TLB slot {idx} is non-Global with uninitialized transfer-time EntryHi"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_tlb_check_ctx(
+    tlb_entries: &[TlbEntryRaw; 32],
+    status: u32,
+    entry_hi: u64,
+) -> RecompContext {
+    let mut check = RecompContext::new();
+    check.tlb_entries.replace(*tlb_entries);
+    check.cop0_status = status;
+    check.cop0_entry_hi = entry_hi;
+    check
+}
+
+/// Translate `va` through a validated complete 32-entry TLB under the actual
+/// transfer-time `CP0 Status`, refusing any fault, unsupported address mode
+/// (`ERL=1`, non-Kernel, 64-bit), invalid `PageMask`, competing duplicate match,
+/// ASID dependence when `entry_hi` is unknown, or non-RDRAM physical address.
+fn translate_boot_tlb_va(
+    tlb_entries: &[TlbEntryRaw; 32],
+    status_at_transfer: u32,
+    entry_hi: Option<u64>,
+    va: u32,
+) -> Option<u32> {
+    if (status_at_transfer & COP0_STATUS_TLB_UNSUPPORTED_MODE_MASK) != 0
+        || !is_tlb_mapped_code_va(va)
+        || !va.is_multiple_of(4)
+    {
+        return None;
+    }
+    match entry_hi {
+        Some(eh) => {
+            let check = build_tlb_check_ctx(tlb_entries, status_at_transfer, eh);
+            let pa = check
+                .translate_instruction_address_diagnostic_v1(va)
+                .ok()?
+                .get();
+            (pa < RDRAM_LEN as u32).then_some(pa)
+        }
+        None => {
+            let mut check = build_tlb_check_ctx(tlb_entries, status_at_transfer, 0);
+            let first = check
+                .translate_instruction_address_diagnostic_v1(va)
+                .ok()?
+                .get();
+            if first >= RDRAM_LEN as u32 {
+                return None;
+            }
+            for asid in 1u64..=255 {
+                check.write_cop0_64(10, asid);
+                let next = check
+                    .translate_instruction_address_diagnostic_v1(va)
+                    .ok()?
+                    .get();
+                if next != first {
+                    return None;
+                }
+            }
+            Some(first)
+        }
+    }
+}
+
+/// Intersect a contiguous written physical RDRAM span `[phys_lo, phys_hi)` with
+/// the maximal contiguous constant-delta VA-to-PA TLB-translated span around
+/// `(target_va, target_pa)` inside the same TLB segment.
+fn derive_tlb_contiguous_span(
+    tlb_entries: &[TlbEntryRaw; 32],
+    status_at_transfer: u32,
+    entry_hi: Option<u64>,
+    target_va: u32,
+    target_pa: u32,
+    phys_lo: u32,
+    phys_hi: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let matches_word = |va: u32, expected_pa: u32| -> bool {
+        same_tlb_segment(va, target_va)
+            && translate_boot_tlb_va(tlb_entries, status_at_transfer, entry_hi, va)
+                == Some(expected_pa)
+    };
+    if !(phys_lo <= target_pa && target_pa + 4 <= phys_hi) || !matches_word(target_va, target_pa) {
+        return None;
+    }
+
+    let max_back = target_pa - phys_lo;
+    let max_fwd = phys_hi - target_pa;
+
+    // Expand backward page-by-page (minimum VR4300 TLB page is 4 KiB).
+    let mut va_start = target_va;
+    let mut pa_start = target_pa;
+    let page_off = target_va & (TLB_PAGE_BYTES - 1);
+    let first_back = max_back.min(page_off);
+    if first_back > 0 {
+        let cand_va = target_va.checked_sub(first_back)?;
+        let cand_pa = target_pa - first_back;
+        if matches_word(cand_va, cand_pa) {
+            va_start = cand_va;
+            pa_start = cand_pa;
+        }
+    }
+    if (va_start & (TLB_PAGE_BYTES - 1)) == 0 {
+        while pa_start > phys_lo {
+            let step = (pa_start - phys_lo).min(TLB_PAGE_BYTES);
+            let Some(cand_va) = va_start.checked_sub(step) else {
+                break;
+            };
+            let cand_pa = pa_start - step;
+            if matches_word(cand_va, cand_pa) && matches_word(va_start - 4, pa_start - 4) {
+                va_start = cand_va;
+                pa_start = cand_pa;
+            } else {
+                break;
+            }
+        }
+    }
+
+    // Expand forward page-by-page.
+    let mut va_end = target_va.checked_add(4)?;
+    let mut pa_end = target_pa.checked_add(4)?;
+    let page_rem = TLB_PAGE_BYTES - (va_end & (TLB_PAGE_BYTES - 1));
+    let rem_to_page_end = if page_rem == TLB_PAGE_BYTES {
+        0
+    } else {
+        page_rem
+    };
+    let first_fwd = (max_fwd - 4).min(rem_to_page_end);
+    if first_fwd > 0 {
+        let cand_va_end = va_end.checked_add(first_fwd)?;
+        let cand_pa_end = pa_end + first_fwd;
+        if matches_word(cand_va_end - 4, cand_pa_end - 4) {
+            va_end = cand_va_end;
+            pa_end = cand_pa_end;
+        }
+    }
+    if (va_end & (TLB_PAGE_BYTES - 1)) == 0 {
+        while pa_end < phys_hi {
+            let step = (phys_hi - pa_end).min(TLB_PAGE_BYTES);
+            let Some(cand_va_end) = va_end.checked_add(step) else {
+                break;
+            };
+            let cand_pa_end = pa_end + step;
+            if matches_word(va_end, pa_end) && matches_word(cand_va_end - 4, cand_pa_end - 4) {
+                va_end = cand_va_end;
+                pa_end = cand_pa_end;
+            } else {
+                break;
+            }
+        }
+    }
+
+    if va_start >= va_end
+        || (va_end - va_start) != (pa_end - pa_start)
+        || !matches_word(va_start, pa_start)
+        || !matches_word(va_end - 4, pa_end - 4)
+    {
+        return None;
+    }
+    Some((va_start, va_end, pa_start, pa_end))
+}
+
+fn verify_tlb_span_exact(
+    tlb_entries: &[TlbEntryRaw; 32],
+    status_at_transfer: u32,
+    entry_hi: Option<u64>,
+    va_start: u32,
+    va_end: u32,
+    phys_start: u32,
+) -> bool {
+    let Some(len) = va_end.checked_sub(va_start) else {
+        return false;
+    };
+    if len == 0 || !va_start.is_multiple_of(4) || !va_end.is_multiple_of(4) || !phys_start.is_multiple_of(4) {
+        return false;
+    }
+    let Some(phys_end) = phys_start.checked_add(len) else {
+        return false;
+    };
+    if phys_end as usize > RDRAM_LEN {
+        return false;
+    }
+    let mut cursor = va_start;
+    while cursor < va_end {
+        let page_next = (cursor & !(TLB_PAGE_BYTES - 1))
+            .checked_add(TLB_PAGE_BYTES)
+            .unwrap_or(u32::MAX);
+        let chunk_end = va_end.min(page_next);
+        let expected_start = phys_start + (cursor - va_start);
+        if !same_tlb_segment(cursor, va_start)
+            || translate_boot_tlb_va(tlb_entries, status_at_transfer, entry_hi, cursor)
+                != Some(expected_start)
+        {
+            return false;
+        }
+        let last_word = chunk_end - 4;
+        if last_word != cursor {
+            let expected_end = phys_start + (last_word - va_start);
+            if !same_tlb_segment(last_word, va_start)
+                || translate_boot_tlb_va(tlb_entries, status_at_transfer, entry_hi, last_word)
+                    != Some(expected_end)
+            {
+                return false;
+            }
+        }
+        if chunk_end == va_end {
+            break;
+        }
+        cursor = chunk_end;
+    }
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SingleStage2Run {
     transfer_pc: u32,
     target_va: u32,
     output_va_start: u32,
     output_va_end: u32,
+    /// `Some(phys_start)` when `output_va_start` is TLB-mapped (`KUSEG`/`KSEG2`);
+    /// `None` when direct-mapped KSEG0 (`output_va_start - 0x8000_0000`).
+    output_phys_start: Option<u32>,
     output_bytes: Vec<u8>,
+    /// True iff all 32 TLB slots were cleanly written and validated at transfer time.
+    boot_tlb_complete: bool,
+    tlb_entries: [TlbEntryRaw; 32],
+    /// Actual `CP0 Status` at transfer time (determines ERL/KSU/UX/SX/KX routing).
+    status_at_transfer: u32,
+    /// Concrete `EntryHi` at transfer time if initialized, or `None` when
+    /// transfer-time `EntryHi` is unknown (requiring `G=1` + 256-ASID invariance).
+    entry_hi_at_transfer: Option<u64>,
+}
+
+impl SingleStage2Run {
+    fn phys_start(&self) -> u32 {
+        self.output_phys_start
+            .unwrap_or_else(|| self.output_va_start - RDRAM_KSEG0_START)
+    }
+
+    fn phys_end(&self) -> u32 {
+        self.phys_start() + (self.output_va_end - self.output_va_start)
+    }
 }
 
 fn run_single_boot_stage2(
@@ -983,6 +1749,11 @@ fn run_single_boot_stage2(
     let mut ctx = RecompContext::new();
     ctx.initialize_invalid_tlb_entries();
     ctx.cop0_status = BOOT_INITIAL_COP0_STATUS;
+    ctx.cop0_index = fill_word;
+    ctx.cop0_entry_lo0 = fill_word;
+    ctx.cop0_entry_lo1 = fill_word;
+    ctx.cop0_page_mask = 0;
+    ctx.cop0_entry_hi = u64::from(fill_byte);
     for reg in 1u8..=30 {
         ctx.set_r32(reg, fill_word as i32);
     }
@@ -1101,7 +1872,20 @@ fn run_single_boot_stage2(
                 }
                 let delay_executed = branch_likely_taken(insn, &ctx_before).unwrap_or(true);
                 if delay_executed {
-                    if let Err(reason) = taint.step_insn(d_insn, &ctx_before, read_uninit) {
+                    // Link instructions write `$ra` / `rd = sign_ext(pc + 8)`
+                    // architecturally BEFORE the delay slot runs (`semantic/mod.rs:1823`).
+                    let mut delay_ctx = ctx_before.clone();
+                    let link_val = pc.wrapping_add(8) as i32;
+                    match insn {
+                        Instruction::Jal { .. }
+                        | Instruction::Bltzal { .. }
+                        | Instruction::Bgezal { .. }
+                        | Instruction::Bltzall { .. }
+                        | Instruction::Bgezall { .. } => delay_ctx.set_r32(31, link_val),
+                        Instruction::Jalr { rd, .. } => delay_ctx.set_r32(rd, link_val),
+                        _ => {}
+                    }
+                    if let Err(reason) = taint.step_insn(d_insn, &delay_ctx, read_uninit) {
                         break Err(format!(
                             "delay-slot taint violation at 0x{:08x}: {reason}",
                             pc + 4
@@ -1205,15 +1989,62 @@ fn run_single_boot_stage2(
     if violation {
         return Err("boot stage-2 violation".to_owned());
     }
-    if !(RDRAM_KSEG0_START..RDRAM_KSEG0_END).contains(&target_va) || !target_va.is_multiple_of(4) {
-        return Err(format!(
-            "boot stage-2 target 0x{target_va:08x} is not an aligned KSEG0 RDRAM address"
-        ));
+    if !target_va.is_multiple_of(4) {
+        return Err(format!("boot stage-2 target 0x{target_va:08x} is unaligned"));
     }
-    let target_pa = (target_va - RDRAM_KSEG0_START) as usize;
+
+    if !taint.cop0_status_init {
+        return Err("boot stage-2 CP0 Status is uninitialized at transfer".to_owned());
+    }
+    let status_at_transfer = ctx.cop0_status;
+    let tlb_entries = *ctx.tlb_entries;
+    let boot_tlb_complete = validate_complete_boot_tlb(
+        &tlb_entries,
+        &taint.tlb_slot_written,
+        taint.cop0_entry_hi_init,
+        status_at_transfer,
+    )
+    .is_ok();
+    let entry_hi_at_transfer = taint.cop0_entry_hi_init.then_some(ctx.cop0_entry_hi);
+
+    let (target_pa, is_tlb_target) =
+        if (RDRAM_KSEG0_START..RDRAM_KSEG0_END).contains(&target_va) {
+            let in_kernel_mode = ((status_at_transfer >> 3) & 0b11) == 0
+                || (status_at_transfer & ((1 << 1) | (1 << 2))) != 0;
+            if !in_kernel_mode {
+                return Err(format!(
+                    "boot stage-2 KSEG0 target 0x{target_va:08x} with non-Kernel CP0 Status 0x{status_at_transfer:08x}"
+                ));
+            }
+            ((target_va - RDRAM_KSEG0_START) as usize, false)
+        } else if is_tlb_mapped_code_va(target_va) {
+            validate_complete_boot_tlb(
+                &tlb_entries,
+                &taint.tlb_slot_written,
+                taint.cop0_entry_hi_init,
+                status_at_transfer,
+            )?;
+            let pa = translate_boot_tlb_va(
+                &tlb_entries,
+                status_at_transfer,
+                entry_hi_at_transfer,
+                target_va,
+            )
+            .ok_or_else(|| {
+                format!(
+                    "boot stage-2 TLB target 0x{target_va:08x} did not translate cleanly into 8 MiB RDRAM"
+                )
+            })?;
+            (pa as usize, true)
+        } else {
+            return Err(format!(
+                "boot stage-2 target 0x{target_va:08x} is neither KSEG0 RDRAM nor a TLB-mapped segment"
+            ));
+        };
+
     if !byte_bit(&written_mask, target_pa) || !byte_bit(&init_mask, target_pa) {
         return Err(format!(
-            "boot stage-2 target 0x{target_va:08x} was not deterministically written during boot"
+            "boot stage-2 target 0x{target_va:08x} (phys 0x{target_pa:08x}) was not deterministically written during boot"
         ));
     }
 
@@ -1239,28 +2070,64 @@ fn run_single_boot_stage2(
     if aligned_start_pa > target_pa || aligned_end_pa <= target_pa {
         return Err("materialized boot stage-2 span too small after alignment".to_owned());
     }
-    let output_len = aligned_end_pa - aligned_start_pa;
+
+    let (output_va_start, output_va_end, final_start_pa, final_end_pa, output_phys_start) =
+        if is_tlb_target {
+            let (va_s, va_e, pa_s, pa_e) = derive_tlb_contiguous_span(
+                &tlb_entries,
+                status_at_transfer,
+                entry_hi_at_transfer,
+                target_va,
+                target_pa as u32,
+                aligned_start_pa as u32,
+                aligned_end_pa as u32,
+            )
+            .ok_or_else(|| {
+                format!(
+                    "failed to derive contiguous TLB-mapped span around 0x{target_va:08x} (phys 0x{target_pa:08x})"
+                )
+            })?;
+            if va_s < boot_va_end && boot_va_start < va_e {
+                return Err("TLB-mapped stage-2 VA span overlaps boot VA span".to_owned());
+            }
+            (va_s, va_e, pa_s as usize, pa_e as usize, Some(pa_s))
+        } else {
+            (
+                RDRAM_KSEG0_START + aligned_start_pa as u32,
+                RDRAM_KSEG0_START + aligned_end_pa as u32,
+                aligned_start_pa,
+                aligned_end_pa,
+                None,
+            )
+        };
+
+    let output_len = final_end_pa - final_start_pa;
     if output_len > MAX_STAGE2_OUTPUT_BYTES {
         return Err(format!(
             "materialized boot stage-2 span {output_len} exceeds {MAX_STAGE2_OUTPUT_BYTES}-byte cap"
         ));
     }
     // Every single materialized byte must be proved initialized (un-tainted).
-    if !(aligned_start_pa..aligned_end_pa).all(|pa| byte_bit(&init_mask, pa)) {
+    if !(final_start_pa..final_end_pa).all(|pa| byte_bit(&init_mask, pa)) {
         return Err("materialized boot stage-2 span contains uninitialized/tainted bytes".to_owned());
     }
 
     let read_mem = Rdram::new(&mut rdram_backing);
-    let output_bytes: Vec<u8> = (aligned_start_pa..aligned_end_pa)
+    let output_bytes: Vec<u8> = (final_start_pa..final_end_pa)
         .map(|pa| read_mem.load_bu(0xffff_ffff_8000_0000 | (pa as u64)))
         .collect();
 
     Ok(SingleStage2Run {
         transfer_pc,
         target_va,
-        output_va_start: RDRAM_KSEG0_START + aligned_start_pa as u32,
-        output_va_end: RDRAM_KSEG0_START + aligned_end_pa as u32,
+        output_va_start,
+        output_va_end,
+        output_phys_start,
         output_bytes,
+        boot_tlb_complete,
+        tlb_entries,
+        status_at_transfer,
+        entry_hi_at_transfer,
     })
 }
 
@@ -1324,8 +2191,6 @@ pub(crate) fn evaluate_boot_stage2_self_materialize_v1(
         || !params.output_va_start.is_multiple_of(4)
         || !params.output_va_end.is_multiple_of(4)
         || params.output_va_start >= params.output_va_end
-        || params.target_va < params.output_va_start
-        || params.target_va >= params.output_va_end
     {
         return Err("invalid BootStage2SelfMaterializeV1 parameters".to_owned());
     }
@@ -1342,20 +2207,66 @@ pub(crate) fn evaluate_boot_stage2_self_materialize_v1(
         params.entry_pc,
         Some((params.transfer_pc, params.target_va)),
     )?;
-    if params.output_va_start < run.output_va_start || params.output_va_end > run.output_va_end {
-        return Err(format!(
-            "requested output [0x{:08x},0x{:08x}) outside materialized [0x{:08x},0x{:08x})",
-            params.output_va_start, params.output_va_end, run.output_va_start, run.output_va_end
-        ));
+    match params.output_phys_start {
+        None => {
+            if run.output_phys_start.is_some()
+                || params.target_va < params.output_va_start
+                || params.target_va >= params.output_va_end
+            {
+                return Err("direct-mapped BootStage2SelfMaterializeV1 parameters mismatch".to_owned());
+            }
+            if params.output_va_start < run.output_va_start
+                || params.output_va_end > run.output_va_end
+            {
+                return Err(format!(
+                    "requested output [0x{:08x},0x{:08x}) outside materialized [0x{:08x},0x{:08x})",
+                    params.output_va_start,
+                    params.output_va_end,
+                    run.output_va_start,
+                    run.output_va_end
+                ));
+            }
+            let slice_start = (params.output_va_start - run.output_va_start) as usize;
+            let slice_end = (params.output_va_end - run.output_va_start) as usize;
+            Ok(run.output_bytes[slice_start..slice_end].to_vec())
+        }
+        Some(req_phys_start) => {
+            if !run.boot_tlb_complete {
+                return Err("TLB-mapped BootStage2SelfMaterializeV1 lacks complete 32-entry TLB".to_owned());
+            }
+            let req_phys_end = req_phys_start
+                .checked_add(out_len as u32)
+                .ok_or_else(|| "TLB-mapped output physical end overflow".to_owned())?;
+            if req_phys_start < run.phys_start() || req_phys_end > run.phys_end() {
+                return Err(format!(
+                    "requested physical span [0x{req_phys_start:08x},0x{req_phys_end:08x}) outside materialized [0x{:08x},0x{:08x})",
+                    run.phys_start(),
+                    run.phys_end()
+                ));
+            }
+            if !verify_tlb_span_exact(
+                &run.tlb_entries,
+                run.status_at_transfer,
+                run.entry_hi_at_transfer,
+                params.output_va_start,
+                params.output_va_end,
+                req_phys_start,
+            ) {
+                return Err(format!(
+                    "boot TLB does not map [0x{:08x},0x{:08x}) -> phys 0x{req_phys_start:08x}",
+                    params.output_va_start, params.output_va_end
+                ));
+            }
+            let slice_start = (req_phys_start - run.phys_start()) as usize;
+            let slice_end = (req_phys_end - run.phys_start()) as usize;
+            Ok(run.output_bytes[slice_start..slice_end].to_vec())
+        }
     }
-    let slice_start = (params.output_va_start - run.output_va_start) as usize;
-    let slice_end = (params.output_va_end - run.output_va_start) as usize;
-    Ok(run.output_bytes[slice_start..slice_end].to_vec())
 }
 
-/// Collect authoritative outgoing KSEG0 transfer targets leaving `boot`
-/// (`Call`, `Tail`, or exhaustive `ResolvedIndirect`).
-fn boot_outgoing_external_kseg0_transfers(
+/// Collect authoritative outgoing KSEG0/KUSEG/KSEG2 transfer targets leaving
+/// `boot` (`Call`, `Tail`, or exhaustive `ResolvedIndirect`).
+fn boot_outgoing_external_transfers(
     boot_bytes: &[u8],
     boot_va_start: u32,
     boot_va_end: u32,
@@ -1366,8 +2277,10 @@ fn boot_outgoing_external_kseg0_transfers(
     let closure = build_cfg_value_set_closed(BOOT_BANK, boot_bytes, boot_va_start, &boot_roots);
     let mut transfers: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
     let mut record = |site_pc: u32, target: u32| {
+        let valid_target_seg = (RDRAM_KSEG0_START..RDRAM_KSEG0_END).contains(&target)
+            || is_tlb_mapped_code_va(target);
         if target.is_multiple_of(4)
-            && (RDRAM_KSEG0_START..RDRAM_KSEG0_END).contains(&target)
+            && valid_target_seg
             && !(boot_va_start <= target && target < boot_va_end)
         {
             transfers.entry(site_pc).or_default().insert(target);
@@ -1403,9 +2316,53 @@ fn boot_outgoing_external_kseg0_transfers(
     Some(transfers)
 }
 
-/// Discover and admit a cold self-materialized boot stage-2 KSEG0 image when
-/// `boot` transfers to an unmapped KSEG0 address and pure two-run contrasting
-/// execution proves the materialized bytes deterministically from ROM bytes.
+fn collect_tlb_outgoing_targets(
+    closure: &crate::resolve::ClosureResult,
+    va_start: u32,
+    va_end: u32,
+) -> Vec<u32> {
+    let mut targets = BTreeSet::new();
+    let mut record = |target: u32| {
+        if target.is_multiple_of(4)
+            && is_tlb_mapped_code_va(target)
+            && !(va_start <= target && target < va_end)
+        {
+            targets.insert(target);
+        }
+    };
+    for block in &closure.cfg.blocks {
+        let Some(site_pc) = block.end_va.checked_sub(8) else {
+            continue;
+        };
+        if site_pc < block.start_va {
+            continue;
+        }
+        match &block.terminator {
+            BlockTerminator::Call { target, .. } | BlockTerminator::Tail { target } => {
+                record(*target);
+            }
+            BlockTerminator::ResolvedIndirect { targets: list, .. } => {
+                let exhaustive = closure
+                    .indirect
+                    .iter()
+                    .find(|res| res.site_pc == site_pc)
+                    .is_some_and(|res| res.state == IndirectProofState::Exhaustive);
+                if exhaustive {
+                    for &target in list {
+                        record(target);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    targets.into_iter().collect()
+}
+
+/// Discover and admit a cold self-materialized boot stage-2 image (direct-mapped
+/// KSEG0 or TLB-mapped KUSEG/KSEG2) when `boot` transfers to an unmapped address
+/// and pure two-run contrasting execution proves the materialized bytes (and any
+/// complete 32-entry TLB mapping) deterministically from ROM bytes.
 pub fn admit_boot_stage2_evaluated_overlays_v1(
     rom: &NormalizedRom,
     facts: &mut FactDb,
@@ -1437,9 +2394,9 @@ pub fn admit_boot_stage2_evaluated_overlays_v1(
     }
 
     // Fast pre-check: only run the deterministic boot evaluator when `boot`
-    // has at least one authoritative transfer targeting KSEG0 outside `boot`.
+    // has at least one authoritative transfer targeting KSEG0/KUSEG/KSEG2 outside `boot`.
     let Some(external_transfers) =
-        boot_outgoing_external_kseg0_transfers(boot_bytes, boot.va_start, boot.va_end, entry_pc)
+        boot_outgoing_external_transfers(boot_bytes, boot.va_start, boot.va_end, entry_pc)
     else {
         return Ok(BootStage2AdmissionV1::empty());
     };
@@ -1475,10 +2432,7 @@ pub fn admit_boot_stage2_evaluated_overlays_v1(
     let Some(boot_phys) = direct_mapped_physical_span(boot.va_start, boot.va_end) else {
         return Ok(BootStage2AdmissionV1::empty());
     };
-    let Some(stage_phys) = direct_mapped_physical_span(run.output_va_start, run.output_va_end)
-    else {
-        return Ok(BootStage2AdmissionV1::empty());
-    };
+    let stage_phys = run.phys_start()..run.phys_end();
 
     // Verify that the materialized stage-2 entry block itself decodes cleanly
     // with nonzero code. Whole-binary `cfg_blocks_decode_cleanly` is not
@@ -1545,6 +2499,11 @@ pub fn admit_boot_stage2_evaluated_overlays_v1(
     // unexecuted stale tail only when strictly validated.
     let boot_trim_va_end =
         if stage_phys.start < boot_phys.end && boot_phys.start < stage_phys.end {
+            // Tail-trimming is only defined for direct-mapped KSEG0 stage-2
+            // images sitting at the upper tail of `boot`.
+            if run.output_phys_start.is_some() {
+                return Ok(BootStage2AdmissionV1::empty());
+            }
             let split = run.output_va_start;
             if !(boot.va_start < split && split < boot.va_end) {
                 return Ok(BootStage2AdmissionV1::empty());
@@ -1587,6 +2546,7 @@ pub fn admit_boot_stage2_evaluated_overlays_v1(
         target_va: run.target_va,
         output_va_start: run.output_va_start,
         output_va_end: run.output_va_end,
+        output_phys_start: run.output_phys_start,
     };
     let out_len = (run.output_va_end - run.output_va_start) as usize;
     let image = evaluate_materialized_image_v1(
@@ -1623,8 +2583,12 @@ pub fn admit_boot_stage2_evaluated_overlays_v1(
         )
         .map_err(|error| error.to_string())?;
 
+    let primary_text_sha = format!(
+        "{:x}",
+        Sha256::digest(&image.bytes()[..(text_end - run.output_va_start) as usize])
+    );
     let stage = EvaluatedOverlayV1 {
-        bank: stage_bank,
+        bank: stage_bank.clone(),
         caller: BOOT_BANK.to_owned(),
         caller_digest,
         start: run.output_va_start,
@@ -1632,8 +2596,162 @@ pub fn admit_boot_stage2_evaluated_overlays_v1(
         bss_end: run.output_va_end,
         image,
     };
+    let mut stages = vec![stage];
+
+    // If a direct-mapped KSEG0 stage-2 image has an active complete 32-entry
+    // boot TLB that aliases the materialized stage-2 physical span into KUSEG /
+    // KSEG2 AND the stage-2 CFG transfers into that TLB-mapped alias, admit the
+    // TLB-mapped companion view over the exact same physical RDRAM span.
+    if run.output_phys_start.is_none() && run.boot_tlb_complete {
+        let alias_targets =
+            collect_tlb_outgoing_targets(&stage_closure, run.output_va_start, run.output_va_end);
+        let mut admitted_alias_spans: Vec<(u32, u32)> = Vec::new();
+        for alias_target in alias_targets {
+            if admitted_alias_spans
+                .iter()
+                .any(|&(s, e)| s <= alias_target && alias_target < e)
+            {
+                continue;
+            }
+            let Some(alias_target_pa) = translate_boot_tlb_va(
+                &run.tlb_entries,
+                run.status_at_transfer,
+                run.entry_hi_at_transfer,
+                alias_target,
+            ) else {
+                continue;
+            };
+            if !(stage_phys.start <= alias_target_pa && alias_target_pa < stage_phys.end) {
+                continue;
+            }
+            let Some((alias_va_start, alias_va_end, alias_phys_start, alias_phys_end)) =
+                derive_tlb_contiguous_span(
+                    &run.tlb_entries,
+                    run.status_at_transfer,
+                    run.entry_hi_at_transfer,
+                    alias_target,
+                    alias_target_pa,
+                    stage_phys.start,
+                    stage_phys.end,
+                )
+            else {
+                continue;
+            };
+            if alias_va_start < boot.va_end && boot.va_start < alias_va_end {
+                continue;
+            }
+            if alias_va_start < run.output_va_end && run.output_va_start < alias_va_end {
+                continue;
+            }
+            let rel_start = (alias_phys_start - stage_phys.start) as usize;
+            let rel_end = (alias_phys_end - stage_phys.start) as usize;
+            let alias_bytes = &run.output_bytes[rel_start..rel_end];
+            let alias_roots = derive_boot_authority_roots(
+                alias_bytes,
+                alias_va_start,
+                alias_va_end,
+                alias_target,
+            )
+            .unwrap_or_else(|| vec![alias_target]);
+            let alias_closure = build_cfg_value_set_closed(
+                "boot_stage2_tlb_alias_probe",
+                alias_bytes,
+                alias_va_start,
+                &alias_roots,
+            );
+            let alias_entry_ok = alias_closure
+                .cfg
+                .blocks
+                .iter()
+                .find(|b| b.start_va == alias_target)
+                .is_some_and(|b| {
+                    !matches!(
+                        b.terminator,
+                        BlockTerminator::InvalidInstruction { .. }
+                            | BlockTerminator::MissingDelaySlot { .. }
+                            | BlockTerminator::ProhibitedDelaySlot { .. }
+                            | BlockTerminator::RanOffEnd
+                    ) && (b.start_va..b.end_va).step_by(4).any(|va| {
+                        let off = (va - alias_va_start) as usize;
+                        read_u32_be(alias_bytes, off).is_some_and(|w| w != 0)
+                    })
+                });
+            if !alias_entry_ok {
+                continue;
+            }
+            let alias_heuristic_text_end =
+                compute_single_blob_text_end(alias_va_start, alias_bytes)
+                    .unwrap_or(alias_va_end);
+            let alias_max_cfg_end = alias_closure
+                .cfg
+                .word_class
+                .iter()
+                .filter_map(|(&va, &class)| {
+                    (class == WordClass::ProvenCode).then_some(va.saturating_add(4))
+                })
+                .max()
+                .unwrap_or(alias_target.saturating_add(4));
+            let alias_text_end = alias_heuristic_text_end
+                .max(alias_max_cfg_end)
+                .min(alias_va_end);
+            if !(alias_va_start <= alias_target && alias_target < alias_text_end) {
+                continue;
+            }
+            let alias_bank = format!("evaluated_boot_stage2_tlb_{:08x}", alias_va_start);
+            let alias_evaluator = MaterializationEvaluatorV1::BootStage2SelfMaterializeV1 {
+                boot_va_start: boot.va_start,
+                boot_va_end: boot.va_end,
+                entry_pc,
+                transfer_pc: run.transfer_pc,
+                target_va: run.target_va,
+                output_va_start: alias_va_start,
+                output_va_end: alias_va_end,
+                output_phys_start: Some(alias_phys_start),
+            };
+            let alias_out_len = (alias_va_end - alias_va_start) as usize;
+            let alias_image = evaluate_materialized_image_v1(
+                rom,
+                facts,
+                &source,
+                &alias_evaluator,
+                MaterializedImageLimitsV1 {
+                    max_source_bytes: rom.bytes.len(),
+                    max_streams: 1,
+                    max_stream_output_bytes: alias_out_len,
+                    max_aggregate_output_bytes: alias_out_len,
+                    ..Default::default()
+                },
+            )
+            .map_err(|error| format!("evaluating {alias_bank}: {error}"))?;
+            let alias_fact = facts.insert(Fact::EvaluatedImage {
+                bank: alias_bank.clone(),
+                va_start: alias_va_start,
+                va_end: alias_va_end,
+                receipt: alias_image.receipt().clone(),
+            });
+            facts
+                .conclude(
+                    format!("bank:{alias_bank}"),
+                    ProofState::Proven,
+                    vec![alias_fact],
+                    "boot_stage2_self_materialize_v1",
+                )
+                .map_err(|error| error.to_string())?;
+            admitted_alias_spans.push((alias_va_start, alias_va_end));
+            stages.push(EvaluatedOverlayV1 {
+                bank: alias_bank,
+                caller: stage_bank.clone(),
+                caller_digest: primary_text_sha.clone(),
+                start: alias_va_start,
+                text_end: alias_text_end,
+                bss_end: alias_va_end,
+                image: alias_image,
+            });
+        }
+    }
+
     Ok(BootStage2AdmissionV1 {
-        stages: vec![stage],
+        stages,
         boot_trim_va_end,
     })
 }
@@ -2069,6 +3187,543 @@ mod tests {
             assert!(
                 err.contains("cumulative boot stage-2 PI DMA limit"),
                 "unexpected error: {err}"
+            );
+        }
+    }
+
+    fn mfc0(rt: u32, cop0d: u32) -> u32 {
+        (0x10 << 26) | (rt << 16) | (cop0d << 11)
+    }
+
+    fn mtc0(rt: u32, cop0d: u32) -> u32 {
+        (0x10 << 26) | (0x04 << 21) | (rt << 16) | (cop0d << 11)
+    }
+
+    const TLBWI: u32 = 0x4200_0002;
+    const TLBWR: u32 = 0x4200_0006;
+
+    /// Emit a complete 32-slot boot TLB setup: slots `0..=30` parked invalid in
+    /// KSEG0, slot `31` mapping `[0x0010_0000, 0x0020_0000) -> phys [0, 0x0010_0000)`
+    /// via `PageMask = 0x001f_e000`, `EntryHi = 0`, `EntryLo0 = 1 (G=1, V=0)`,
+    /// `EntryLo1 = 0x1f (PFN=0, C=3, D=1, V=1, G=1)`.
+    fn emit_complete_kuseg_tlb_setup(
+        out: &mut Vec<u32>,
+        unmap_end_slot: u32,
+        slot31_page_mask: u32,
+        slot31_entry_hi: u32,
+        slot31_entry_lo0: u32,
+        slot31_entry_lo1: u32,
+        restore_cold_entry_hi: bool,
+    ) {
+        // Save cold-reset EntryHi into $t0 ($8) if requested.
+        if restore_cold_entry_hi {
+            out.push(mfc0(8, 10));
+        }
+        // Park slots 0..=unmap_end_slot with PageMask=0, EntryHi=0x8000_0000, V=0.
+        out.push(mtc0(0, 5)); // PageMask = 0
+        out.push(lui(9, 0x8000)); // $t1 = 0x8000_0000
+        out.push(mtc0(9, 10)); // EntryHi = 0x8000_0000
+        out.push(mtc0(0, 2)); // EntryLo0 = 0
+        out.push(mtc0(0, 3)); // EntryLo1 = 0
+        emit_const(out, 4, unmap_end_slot); // $a0 = unmap_end_slot
+        let loop_idx = out.len();
+        out.push(mtc0(4, 0)); // Index = $a0
+        out.push(NOP);
+        out.push(TLBWI);
+        out.push(NOP);
+        let back = (loop_idx as i32 - (out.len() as i32 + 1)) as i16;
+        out.push(i_type(0x05, 4, 0, back)); // bne $a0, $zero, loop
+        out.push(i_type(0x09, 4, 4, -1)); // addiu $a0, $a0, -1
+
+        // Map slot 31.
+        emit_const(out, 4, 31);
+        emit_const(out, 5, slot31_page_mask);
+        emit_const(out, 6, slot31_entry_hi);
+        emit_const(out, 10, slot31_entry_lo0);
+        emit_const(out, 11, slot31_entry_lo1);
+        out.push(mtc0(4, 0));
+        out.push(mtc0(5, 5));
+        out.push(mtc0(6, 10));
+        out.push(mtc0(10, 2));
+        out.push(mtc0(11, 3));
+        out.push(NOP);
+        out.push(TLBWI);
+        out.push(NOP);
+        if restore_cold_entry_hi {
+            out.push(mtc0(8, 10));
+        }
+    }
+
+    fn emit_pi_dma_stage2(out: &mut Vec<u32>, dram_phys: u32, rom_off: u32, byte_len: u32) {
+        emit_const(out, 8, 0xa460_0000);
+        emit_const(out, 9, dram_phys);
+        emit_const(out, 10, 0x1000_0000 + rom_off);
+        emit_const(out, 11, byte_len - 1);
+        out.push(i_type(0x2b, 8, 9, 0x00)); // PI_DRAM_ADDR
+        out.push(i_type(0x2b, 8, 10, 0x04)); // PI_CART_ADDR
+        out.push(i_type(0x2b, 8, 11, 0x0c)); // PI_WR_LEN
+    }
+
+    #[test]
+    fn admits_kuseg_tlb_mapped_stage2_and_verifies_runtime_tlb_catalog() {
+        const KUSEG_TARGET: u32 = 0x0010_0400;
+        let stage2_words = vec![
+            i_type(0x09, 29, 29, -0x18), // addiu sp, sp, -0x18
+            i_type(0x2b, 29, 31, 0x14),  // sw ra, 0x14(sp)
+            i_type(0x09, 2, 0, 7),       // addiu v0, zero, 7
+            i_type(0x23, 29, 31, 0x14),  // lw ra, 0x14(sp)
+            JR_RA,
+            i_type(0x09, 29, 29, 0x18),  // addiu sp, sp, 0x18
+        ];
+        let mut boot = Vec::new();
+        emit_complete_kuseg_tlb_setup(
+            &mut boot,
+            30,
+            0x001f_e000,
+            0x0000_0000,
+            0x0000_0001, // even invalid, Global=1
+            0x0000_001f, // odd PFN=0, C=3, D=1, V=1, G=1
+            true,        // restore cold-reset EntryHi to exercise 256-ASID proof
+        );
+        emit_pi_dma_stage2(&mut boot, 0x0000_0400, STAGE2_ROM_OFF, (stage2_words.len() * 4) as u32);
+        emit_const(&mut boot, 1, KUSEG_TARGET);
+        boot.push(r_type(1, 0, 31, 0, 0x09)); // jalr $ra, $at
+        boot.push(NOP);
+        boot.push(JR_RA);
+        boot.push(NOP);
+
+        let (rom, mut facts, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+        let admission = admit_boot_stage2_evaluated_overlays_v1(&rom, &mut facts, boot_span, None)
+            .expect("KUSEG stage-2 admission succeeds");
+        assert_eq!(admission.stages.len(), 1);
+        let stage = &admission.stages[0];
+        assert_eq!(stage.bank, "evaluated_boot_stage2_00100400");
+        assert_eq!(stage.start, KUSEG_TARGET);
+        assert_eq!(stage.physical_span(), Some(0x0000_0400..0x0000_0400 + (stage2_words.len() * 4) as u32));
+        assert!(matches!(
+            stage.image.receipt().evaluator,
+            MaterializationEvaluatorV1::BootStage2SelfMaterializeV1 {
+                output_phys_start: Some(0x0000_0400),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn admits_kseg0_stage2_with_kuseg_tlb_alias_companion() {
+        const KUSEG_HELPER: u32 = 0x0010_0418;
+        let stage2_words = vec![
+            // 0x8000_0400 (phys 0x400): call KUSEG alias 0x0010_0418 (phys 0x418) via jalr
+            lui(1, (KUSEG_HELPER >> 16) as u16),
+            ori(1, 1, (KUSEG_HELPER & 0xffff) as u16),
+            r_type(1, 0, 31, 0, 0x09), // jalr $ra, $at
+            NOP,
+            JR_RA,
+            NOP,
+            // 0x8000_0418 / 0x0010_0418 (phys 0x418): leaf helper
+            i_type(0x09, 2, 0, 42),
+            JR_RA,
+            NOP,
+            NOP,
+        ];
+        let mut boot = Vec::new();
+        emit_complete_kuseg_tlb_setup(
+            &mut boot,
+            30,
+            0x001f_e000,
+            0x0000_0000,
+            0x0000_0001,
+            0x0000_001f,
+            true,
+        );
+        emit_pi_dma_stage2(&mut boot, 0x0000_0400, STAGE2_ROM_OFF, (stage2_words.len() * 4) as u32);
+        emit_const(&mut boot, 1, STAGE2_VA);
+        boot.push(r_type(1, 0, 31, 0, 0x09)); // jalr $ra, $at (0x8000_0400)
+        boot.push(NOP);
+        boot.push(JR_RA);
+        boot.push(NOP);
+
+        let (rom, mut facts, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+        let admission = admit_boot_stage2_evaluated_overlays_v1(&rom, &mut facts, boot_span, None)
+            .expect("KSEG0 + KUSEG companion admission succeeds");
+        assert_eq!(admission.stages.len(), 2);
+        assert_eq!(admission.stages[0].bank, "evaluated_boot_stage2_80000400");
+        assert_eq!(admission.stages[0].physical_span(), Some(0x0000_0400..0x0000_0428));
+        assert_eq!(admission.stages[1].bank, "evaluated_boot_stage2_tlb_00100400");
+        assert_eq!(admission.stages[1].caller, "evaluated_boot_stage2_80000400");
+        assert_eq!(admission.stages[1].start, 0x0010_0400);
+        assert_eq!(admission.stages[1].physical_span(), Some(0x0000_0400..0x0000_0428));
+        assert_eq!(admission.stages[0].input().bytes, admission.stages[1].input().bytes);
+    }
+
+    #[test]
+    fn refuses_tainted_and_malformed_tlb_programming_in_boot_stage2() {
+        const KUSEG_TARGET: u32 = 0x0010_0400;
+        let stage2_words = vec![i_type(0x09, 2, 0, 1), JR_RA, NOP, NOP];
+
+        // 1. Tainted EntryLo0 (from uninitialized $s0/$16)
+        {
+            let mut boot = Vec::new();
+            emit_const(&mut boot, 4, 0);
+            boot.push(mtc0(4, 0));
+            boot.push(mtc0(16, 2)); // $s0 is uninitialized
+            boot.push(TLBWI);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None, 0x55)
+                .expect_err("tainted EntryLo0 must fail");
+            assert!(err.contains("mtc0 source register uninitialized"), "err={err}");
+        }
+
+        // 2. Tainted EntryLo1 (from uninitialized $s1/$17)
+        {
+            let mut boot = Vec::new();
+            boot.push(mtc0(17, 3));
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None, 0x55)
+                .expect_err("tainted EntryLo1 must fail");
+            assert!(err.contains("mtc0 source register uninitialized"), "err={err}");
+        }
+
+        // 3. Tainted EntryHi (from uninitialized $s2/$18, NOT saved from mfc0 EntryHi)
+        {
+            let mut boot = Vec::new();
+            boot.push(mtc0(18, 10));
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None, 0x55)
+                .expect_err("tainted EntryHi must fail");
+            assert!(err.contains("mtc0 EntryHi source register uninitialized"), "err={err}");
+        }
+
+        // 4. Tainted PageMask (from uninitialized $s3/$19) and unsupported PageMask bits
+        {
+            let mut boot = Vec::new();
+            boot.push(mtc0(19, 5));
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None, 0x55)
+                .expect_err("tainted PageMask must fail");
+            assert!(err.contains("mtc0 source register uninitialized"), "err={err}");
+        }
+        {
+            let mut boot = Vec::new();
+            emit_complete_kuseg_tlb_setup(&mut boot, 30, 0x0000_4000, 0, 1, 0x1f, false);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None, 0x55)
+                .expect_err("unsupported PageMask must fail");
+            assert!(err.contains("unsupported PageMask"), "err={err}");
+        }
+
+        // 5. Tainted Index (from uninitialized $s4/$20) and Index >= 32
+        {
+            let mut boot = Vec::new();
+            boot.push(mtc0(20, 0));
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None, 0x55)
+                .expect_err("tainted Index must fail");
+            assert!(err.contains("mtc0 source register uninitialized"), "err={err}");
+        }
+        {
+            let mut boot = Vec::new();
+            emit_const(&mut boot, 4, 32);
+            boot.push(mtc0(4, 0));
+            boot.push(mtc0(0, 5));
+            boot.push(mtc0(0, 10));
+            boot.push(mtc0(0, 2));
+            boot.push(mtc0(0, 3));
+            boot.push(TLBWI);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None, 0x55)
+                .expect_err("Index >= 32 must fail");
+            assert!(err.contains("tlbwi Index out of bounds"), "err={err}");
+        }
+
+        // 6. tlbwr is always refused as nondeterministic
+        {
+            let mut boot = Vec::new();
+            boot.push(TLBWR);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None, 0x55)
+                .expect_err("tlbwr must fail");
+            assert!(err.contains("nondeterministic Random"), "err={err}");
+        }
+
+        // 7. Incomplete TLB (only 31/32 slots written: 0..=29 + 31)
+        {
+            let mut boot = Vec::new();
+            emit_complete_kuseg_tlb_setup(&mut boot, 29, 0x001f_e000, 0, 1, 0x1f, false);
+            emit_pi_dma_stage2(&mut boot, 0x0000_0400, STAGE2_ROM_OFF, (stage2_words.len() * 4) as u32);
+            emit_const(&mut boot, 1, KUSEG_TARGET);
+            boot.push(r_type(1, 0, 31, 0, 0x09));
+            boot.push(NOP);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None, 0x55)
+                .expect_err("incomplete 31/32 TLB must fail");
+            assert!(err.contains("boot TLB state incomplete"), "err={err}");
+        }
+
+        // 8. Overlapping duplicate TLB entries (slot 30 and slot 31 both map 0x0010_0400)
+        {
+            let mut boot = Vec::new();
+            emit_complete_kuseg_tlb_setup(&mut boot, 30, 0x001f_e000, 0, 1, 0x1f, false);
+            emit_const(&mut boot, 4, 30);
+            boot.push(mtc0(4, 0));
+            boot.push(TLBWI); // duplicate mapping into slot 30!
+            boot.push(NOP);
+            emit_pi_dma_stage2(&mut boot, 0x0000_0400, STAGE2_ROM_OFF, (stage2_words.len() * 4) as u32);
+            emit_const(&mut boot, 1, KUSEG_TARGET);
+            boot.push(r_type(1, 0, 31, 0, 0x09));
+            boot.push(NOP);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None, 0x55)
+                .expect_err("overlapping duplicate TLB entries must fail");
+            assert!(err.contains("did not translate cleanly"), "err={err}");
+        }
+
+        // 9. Invalid V=0 page (EntryLo1 has V=0)
+        {
+            let mut boot = Vec::new();
+            emit_complete_kuseg_tlb_setup(&mut boot, 30, 0x001f_e000, 0, 1, 0x1d, false); // bit 1 (V) clear
+            emit_pi_dma_stage2(&mut boot, 0x0000_0400, STAGE2_ROM_OFF, (stage2_words.len() * 4) as u32);
+            emit_const(&mut boot, 1, KUSEG_TARGET);
+            boot.push(r_type(1, 0, 31, 0, 0x09));
+            boot.push(NOP);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None, 0x55)
+                .expect_err("V=0 TLB page must fail");
+            assert!(err.contains("did not translate cleanly"), "err={err}");
+        }
+
+        // 10. Non-RDRAM physical page (PFN = 0x0080_0000 >> 12 = 0x800 -> EntryLo1 = (0x800 << 6) | 0x1f = 0x2_001f)
+        {
+            let mut boot = Vec::new();
+            emit_complete_kuseg_tlb_setup(&mut boot, 30, 0x001f_e000, 0, 1, 0x0002_001f, false);
+            emit_pi_dma_stage2(&mut boot, 0x0000_0400, STAGE2_ROM_OFF, (stage2_words.len() * 4) as u32);
+            emit_const(&mut boot, 1, KUSEG_TARGET);
+            boot.push(r_type(1, 0, 31, 0, 0x09));
+            boot.push(NOP);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None, 0x55)
+                .expect_err("non-RDRAM physical TLB target must fail");
+            assert!(err.contains("did not translate cleanly"), "err={err}");
+        }
+
+        // 11. Non-Global (G=0) active slot with uninitialized transfer-time EntryHi
+        {
+            let mut boot = Vec::new();
+            emit_complete_kuseg_tlb_setup(&mut boot, 30, 0x001f_e000, 0, 0, 0x1e, true); // G=0, cold EntryHi restored
+            emit_pi_dma_stage2(&mut boot, 0x0000_0400, STAGE2_ROM_OFF, (stage2_words.len() * 4) as u32);
+            emit_const(&mut boot, 1, KUSEG_TARGET);
+            boot.push(r_type(1, 0, 31, 0, 0x09));
+            boot.push(NOP);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None, 0x55)
+                .expect_err("non-Global TLB with unknown transfer-time EntryHi must fail");
+            assert!(err.contains("non-Global"), "err={err}");
+        }
+    }
+
+    #[test]
+    fn per_bit_gpr_and_fpu_taint_accepts_masked_lookahead_and_rejects_leaked_bits() {
+        let stage2_words = vec![i_type(0x09, 2, 0, 9), JR_RA, NOP, NOP];
+
+        // Clean case: uninit byte loaded into bits [23:16] of $t6 ($14) via lbu+sll+or,
+        // while bits [15:0] are initialized; `and` with a 16-bit initialized mask
+        // proves bits [63:0] of the result are 100% independent of the uninit byte.
+        {
+            let mut boot = Vec::new();
+            emit_const(&mut boot, 8, 0x8015_0000); // uninit RDRAM address
+            emit_const(&mut boot, 14, 0x0000_1234); // low 16 bits valid
+            boot.push(i_type(0x24, 8, 1, 0)); // lbu $at, 0($t0) -> uninit low 8 bits
+            boot.push(r_type(0, 1, 1, 16, 0x00)); // sll $at, $at, 16 -> bits [23:16] uninit
+            boot.push(r_type(14, 1, 14, 0, 0x25)); // or $t6, $t6, $at -> low 16 bits still valid
+            emit_const(&mut boot, 9, 0x0000_00ff); // 16-bit mask with bits [63:8] = 0
+            boot.push(r_type(9, 14, 10, 0, 0x24)); // and $t2, $t1, $t6 -> ALL 64 bits provably valid!
+            boot.push(i_type(0x04, 10, 0, 1)); // beq $t2, $zero, +1 (must pass taint!)
+            boot.push(NOP);
+            emit_pi_dma_stage2(&mut boot, 0x0000_0400, STAGE2_ROM_OFF, (stage2_words.len() * 4) as u32);
+            emit_const(&mut boot, 1, STAGE2_VA);
+            boot.push(r_type(1, 0, 31, 0, 0x09));
+            boot.push(NOP);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            run_two_contrast_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None)
+                .expect("masked lookahead in upper bits must remain clean");
+        }
+
+        // Leak case: shifting the uninit upper bits DOWN into the masked low 16 bits
+        // must fail closed on the branch!
+        {
+            let mut boot = Vec::new();
+            emit_const(&mut boot, 8, 0x8015_0000);
+            emit_const(&mut boot, 14, 0x0000_1234);
+            boot.push(i_type(0x24, 8, 1, 0)); // lbu $at, 0($t0) -> uninit
+            boot.push(r_type(0, 1, 1, 16, 0x00)); // sll $at, $at, 16
+            boot.push(r_type(14, 1, 14, 0, 0x25)); // or $t6, $t6, $at
+            boot.push(r_type(0, 14, 14, 16, 0x02)); // srl $t6, $t6, 16 -> uninit now in bits [7:0]!
+            emit_const(&mut boot, 9, 0x0000_00ff);
+            boot.push(r_type(9, 14, 10, 0, 0x24)); // and $t2, $t1, $t6 -> bits [7:0] STILL uninit!
+            boot.push(i_type(0x04, 10, 0, 1)); // beq $t2, $zero, +1 -> MUST FAIL!
+            boot.push(NOP);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None, 0x55)
+                .expect_err("leaked uninit bits into branch must fail");
+            assert!(err.contains("branch condition register uninitialized"), "err={err}");
+        }
+
+        // FPU taint: c.le.s on an uninitialized FGR followed by bc1tl must fail closed.
+        {
+            let mut boot = Vec::new();
+            emit_const(&mut boot, 4, 10);
+            boot.push(0x4484_0000); // mtc1 $a0, $f0 (clean)
+            boot.push(0x4680_0020); // cvt.s.w $f0, $f0 (clean)
+            boot.push(0x4602_003e); // c.le.s $f0, $f2 ($f2 is uninitialized!)
+            boot.push(0x4503_0001); // bc1tl +1 -> MUST FAIL!
+            boot.push(NOP);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None, 0x55)
+                .expect_err("bc1tl on tainted FPU compare must fail");
+            assert!(err.contains("fpu branch condition uninitialized"), "err={err}");
+        }
+    }
+
+    #[test]
+    fn refuses_b3_through_b8_taint_and_status_soundness_escapes() {
+        const KUSEG_TARGET: u32 = 0x0010_0400;
+        let stage2_words = vec![i_type(0x09, 2, 0, 7), JR_RA, NOP, NOP];
+
+        // B3: Partial LWR (offset 0) preserves uninitialized upper 32 bits of rt.
+        {
+            let mut boot = Vec::new();
+            emit_const(&mut boot, 4, BOOT_VA); // $a0 = clean initialized address (offset 0)
+            boot.push(r_type(9, 10, 8, 0, 0x26)); // xor $t0, $t1, $t2 (all 64 bits uninit)
+            boot.push(r_type(0, 8, 8, 0, 0x3c)); // dsll32 $t0, $t0, 0 (upper 32 uninit, low 32 valid 0)
+            boot.push(i_type(0x26, 4, 8, 0)); // lwr $t0, 0($a0) (partial 1-byte load: upper 32 MUST stay uninit!)
+            boot.push(r_type(0, 8, 8, 0, 0x3e)); // dsrl32 $t0, $t0, 0 (moves uninit upper 32 down)
+            boot.push(i_type(0x04, 8, 0, 1)); // beq $t0, $zero, +1 -> MUST FAIL!
+            boot.push(NOP);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None, 0x55)
+                .expect_err("partial LWR must preserve uninitialized upper 32 bits");
+            assert!(err.contains("branch condition register uninitialized"), "err={err}");
+        }
+
+        // B4: Link delay slot sees updated `$ra = sign_ext(pc + 8)`, NOT stale `$ra = 0`.
+        {
+            let mut boot = Vec::new();
+            boot.push(i_type(0x09, 0, 31, 0)); // addiu $ra, $zero, 0 (old $ra == 0)
+            let jal_target = (BOOT_VA + 12) >> 2;
+            boot.push((0x03 << 26) | (jal_target & 0x03ff_ffff)); // jal BOOT_VA + 12
+            // Delay slot: `and $t0, $t0, $ra` where $t0 is uninit and new $ra = BOOT_VA + 12 != 0!
+            boot.push(r_type(8, 31, 8, 0, 0x24)); // and $t0, $t0, $ra -> bits where (BOOT_VA+12) is 1 stay UNINIT!
+            boot.push(i_type(0x04, 8, 0, 1)); // beq $t0, $zero, +1 -> MUST FAIL!
+            boot.push(NOP);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None, 0x55)
+                .expect_err("jal delay slot must evaluate `and` with updated $ra = pc + 8");
+            assert!(err.contains("branch condition register uninitialized"), "err={err}");
+        }
+
+        // B5(a): FR=1 `mov.s` copies BOTH 32-bit halves, leaking uninit upper half into `dmfc1`.
+        {
+            let mut boot = Vec::new();
+            boot.push(0x4480_0000); // mtc1 $zero, $f0 (sets only low 32 bits of fgr[0]; high 32 uninit!)
+            boot.push(0x4600_0086); // mov.s $f2, $f0 (copies full 64-bit fgr[0] -> fgr[2])
+            boot.push(0x4428_1000); // dmfc1 $t0, $f2 (reads full 64-bit fgr[2] with uninit high 32!)
+            boot.push(i_type(0x04, 8, 0, 1)); // beq $t0, $zero, +1 -> MUST FAIL!
+            boot.push(NOP);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None, 0x55)
+                .expect_err("FR=1 mov.s must propagate uninitialized upper 32-bit half");
+            assert!(err.contains("branch condition register uninitialized"), "err={err}");
+        }
+
+        // B5(b): FR=0 odd-register `mtc1 $zero, $f1` writes high half of `fgr[0]`, NOT
+        // physical `fgr[1]`, so `add.s $f2, $f0, $f1` reads uninitialized `fgr[1]` low word!
+        {
+            let mut boot = Vec::new();
+            emit_const(&mut boot, 4, 0x3000_0000); // CU0|CU1, FR=0
+            boot.push(mtc0(4, 12)); // mtc0 $a0, Status
+            boot.push(0x4480_0000); // mtc1 $zero, $f0 (fgr[0] low)
+            boot.push(0x4480_0800); // mtc1 $zero, $f1 (fgr[0] high; fgr[1] stays uninit!)
+            boot.push(0x4601_0080); // add.s $f2, $f0, $f1 (ft=$f1 reads physical fgr[1] low!)
+            boot.push(0x4408_1000); // mfc1 $t0, $f2 -> MUST BE UNINIT!
+            boot.push(i_type(0x04, 8, 0, 1)); // beq $t0, $zero, +1 -> MUST FAIL!
+            boot.push(NOP);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None, 0x55)
+                .expect_err("FR=0 odd ft in add.s must read uninitialized physical fgr[1]");
+            assert!(err.contains("branch condition register uninitialized"), "err={err}");
+        }
+
+        // B6: `cfc1 $t0, $31` cannot launder tainted compare bit 23 or tainted arithmetic flags.
+        {
+            let mut boot = Vec::new();
+            boot.push(0x44c0_f800); // ctc1 $zero, $31 (clean FCSR initially)
+            boot.push(0x4480_0000); // mtc1 $zero, $f0 (clean)
+            boot.push(0x4602_0032); // c.eq.s $f0, $f2 ($f2 is uninit -> taints fp_cond & fcsr!)
+            boot.push(0x4448_f800); // cfc1 $t0, $31 -> MUST BE UNINIT!
+            boot.push(r_type(0, 8, 8, 23, 0x02)); // srl $t0, $t0, 23
+            boot.push(i_type(0x0c, 8, 8, 1)); // andi $t0, $t0, 1
+            boot.push(i_type(0x04, 8, 0, 1)); // beq $t0, $zero, +1 -> MUST FAIL!
+            boot.push(NOP);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None, 0x55)
+                .expect_err("cfc1 $31 after tainted compare must remain uninitialized");
+            assert!(err.contains("branch condition register uninitialized"), "err={err}");
+        }
+        {
+            let mut boot = Vec::new();
+            boot.push(0x44c0_f800); // ctc1 $zero, $31
+            boot.push(0x4480_0000); // mtc1 $zero, $f0
+            boot.push(0x4600_0032); // c.eq.s $f0, $f0 (clean fp_cond)
+            boot.push(0x4602_0100); // add.s $f4, $f0, $f2 ($f2 uninit -> taints fcsr_flags!)
+            boot.push(0x4448_f800); // cfc1 $t0, $31 -> MUST BE UNINIT!
+            boot.push(i_type(0x04, 8, 0, 1)); // beq $t0, $zero, +1 -> MUST FAIL!
+            boot.push(NOP);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None, 0x55)
+                .expect_err("cfc1 $31 after tainted arithmetic must remain uninitialized");
+            assert!(err.contains("branch condition register uninitialized"), "err={err}");
+        }
+
+        // B7: Restoring saved uninitialized EntryHi taints the CP0 write-latch so
+        // `mfc0 $t1, $7` cannot launder uninitialized cold-reset EntryHi.
+        {
+            let mut boot = Vec::new();
+            boot.push(mfc0(8, 10)); // mfc0 $t0, EntryHi (uninit, saved in entry_hi_saved_mask)
+            boot.push(mtc0(8, 10)); // mtc0 $t0, EntryHi (permitted restore; taints write-latch!)
+            boot.push(mfc0(9, 7)); // mfc0 $t1, $7 (reads cop0_write_latch -> MUST BE UNINIT!)
+            boot.push(i_type(0x04, 9, 0, 1)); // beq $t1, $zero, +1 -> MUST FAIL!
+            boot.push(NOP);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None, 0x55)
+                .expect_err("mfc0 reg 7 after saved EntryHi restore must be uninitialized");
+            assert!(err.contains("branch condition register uninitialized"), "err={err}");
+        }
+
+        // B8: Setting `CP0 Status.ERL = 1` makes KUSEG bypass TLB as direct physical,
+        // so static TLB-mapped stage-2 translation must refuse the transfer.
+        {
+            let mut boot = Vec::new();
+            emit_complete_kuseg_tlb_setup(
+                &mut boot,
+                30,
+                0x001f_e000,
+                0x0000_0000,
+                0x0000_0001,
+                0x0000_001f,
+                false,
+            );
+            emit_pi_dma_stage2(&mut boot, 0x0000_0400, STAGE2_ROM_OFF, (stage2_words.len() * 4) as u32);
+            emit_const(&mut boot, 4, BOOT_INITIAL_COP0_STATUS | (1 << 2)); // ERL = 1
+            boot.push(mtc0(4, 12)); // mtc0 $a0, Status
+            emit_const(&mut boot, 1, KUSEG_TARGET);
+            boot.push(r_type(1, 0, 31, 0, 0x09)); // jalr $ra, $at (0x0010_0400)
+            boot.push(NOP);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None, 0x55)
+                .expect_err("KUSEG stage-2 transfer with Status.ERL=1 must fail");
+            assert!(
+                err.contains("unsupported transfer-time CP0 Status address mode"),
+                "err={err}"
             );
         }
     }

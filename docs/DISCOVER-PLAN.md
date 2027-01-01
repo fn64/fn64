@@ -2624,31 +2624,50 @@ guarded catalog and recipe boundaries without per-ROM branching:
 - **Cold boot stage-2 self-materialization (`MaterializationEvaluatorV1::BootStage2SelfMaterializeV1`,
   `crates/fn64-discover-core/src/evaluated_overlay/boot_stage2.rs`):** when a
   single-bank cold `boot` image (`boot_capture_receipt.is_none()`) contains an
-  authoritative outgoing transfer to an aligned KSEG0 address outside `boot`
-  and no RNC1 loader admits, the evaluator runs two isolated guest executions
-  from `boot`'s effective entry point with bitwise-complement uninitialized
-  RDRAM and GPR fills (`0x55` vs `0xaa`) plus byte-level initialized-RDRAM
-  (`IplBootGlobals::cold`, the IPL3 `boot` copy, optional CIC-6105 RSP
-  writeback, and initialized CPU/PI writes) and per-register initializedness
-  taint tracking. It permits read-only cartridge ROM reads (direct uncached
-  words and synchronous `PI_WR_LEN` `ToRdram` DMA modeled via
+  authoritative outgoing transfer to an aligned KSEG0 or TLB-mapped
+  `KUSEG`/`KSEG2` address outside `boot` and no RNC1 loader admits, the
+  evaluator runs two isolated guest executions from `boot`'s effective entry
+  point with bitwise-complement uninitialized RDRAM, GPR, and CP0 TLB fills
+  (`0x55` vs `0xaa`) plus byte-level initialized-RDRAM (`IplBootGlobals::cold`,
+  the IPL3 `boot` copy, optional CIC-6105 RSP writeback, and initialized CPU/PI
+  writes), exact 64-bit per-bit GPR taint (including partial `LWR` upper-half
+  preservation and architectural link delay-slot values), operand-exact
+  physical 32-bit FGR-half and FCSR (`CFC1`/`CTC1`) taint across MIPS-III FPU
+  operations (including full 64-bit `MOV.S`), and per-register CP0 TLB +
+  write-latch + `Status` taint (`Index`, `EntryLo0`, `EntryLo1`, `PageMask`,
+  `EntryHi`, `Status`, write-latch regs `7`/`21..=25`/`31`, refusing `tlbwr`
+  and tainted/out-of-bounds `tlbwi`). It permits read-only cartridge ROM reads
+  (direct uncached words and synchronous `PI_WR_LEN` `ToRdram` DMA modeled via
   `fn64_runtime::PiBlocks` with `PI_DRAM_ADDR`/`PI_CART_ADDR` latch progression
   under hard cumulative caps of `4,096` transfers and `16 MiB` charged against
   the instruction budget), PIF RAM (`0x1FC0_07C0..0x1FC0_0800`), deterministic
   idle/reset status reads (`PI`/`SI`/`SP`/`DPC`/`MI`/`AI`/`RDRAM`), and
   write-only RCP initialization writes, while failing closed on uninitialized
-  reads affecting addresses/branches/jumps/MMIO/materialized bytes, fetch-time
+  reads affecting addresses/branches/jumps/MMIO/TLB/materialized bytes, fetch-time
   self-modifying boot code, cartridge stores, `PI_RD_LEN`, VI polling, or
   unmodeled MMIO reads. Both runs must reach the exact same uniquely
   corroborated `(transfer_pc, target_va)` (with no other `boot` transfer site
   targeting the same materialized span) and produce byte-identical, fully
-  initialized KSEG0 bytes whose entry block decodes cleanly; the proven image
-  is admitted through `GenerationTopologyV1`,
+  initialized bytes whose entry block decodes cleanly. When `target_va` lies in
+  `KUSEG`/`KSEG2`, or when a direct-mapped KSEG0 stage-2 image transfers into a
+  `KUSEG`/`KSEG2` alias over the exact same materialized physical span,
+  transfer-time `CP0 Status` must remain in 32-bit Kernel mode with `ERL = 0`,
+  all 32 TLB slots must be explicitly written via clean `tlbwi`, every active
+  slot must pass exact VR4300 translation under that `Status` without overlap,
+  invalid `V=0` pages, unsupported `PageMask`, or out-of-RDRAM PFNs (verified
+  across all 256 ASIDs with `Global == 1` when transfer-time `EntryHi` is
+  uninitialized), and the receipt records `output_phys_start: Some(phys_start)`.
+  Direct-mapped KSEG0 stage-2 images are admitted through `GenerationTopologyV1`,
   `BackedPrecompiledGenerationCatalogV1`, and native overlay planning
   (`--overlays native`) with live-SHA-256 verification over `[output_va_start,
-  text_end)` (bounded by `compute_single_blob_text_end` and the stage-2 CFG's
-  `ProvenCode` words) and write-watch invalidation across the full materialized
-  span.
+  text_end)` and write-watch invalidation across the full materialized span;
+  TLB-mapped `KUSEG`/`KSEG2` stage-2 images are refused by context-free
+  `activate_for_fetch`, require live-TLB correspondence in
+  `BackedPrecompiledGenerationCatalogV1::activate_for_fetch_with_tlb_context`
+  (threaded through `CanonicalLiveBlockProgramV1`), automatically retire on
+  failed revalidation or any TLB/`EntryHi`/`Status` translation change across
+  live dispatch boundaries, and are excluded from direct-mapped
+  `GeneratedOverlaysV1` via `OverlayExclusion::NotDirectMapped`.
 - **Catalog-bound disjoint shared-slot `BootPiDma` overlays
   (`crates/fn64-discover-core/src/banks/boot_pi_dma.rs`):** when
   `scan_boot_pi_dma_banks_with_tail_overlays` finds multiple eligible constant

@@ -273,8 +273,8 @@
 
     #[test]
     fn backed_catalog_definition_sha256_is_canonical_and_excludes_activation_state() {
-        let first_start = GuestPc::new(0x0040_1000);
-        let second_start = GuestPc::new(0x0040_2000);
+        let first_start = GuestPc::new(0x8000_0100);
+        let second_start = GuestPc::new(0x8000_0300);
         let first_bytes = [0x24, 0x02, 0x00, 0x01, 0x24, 0x03, 0x00, 0x02];
         let second_bytes = [0x24, 0x04, 0x00, 0x03, 0x24, 0x05, 0x00, 0x04];
         let make = |reverse: bool| {
@@ -298,8 +298,8 @@
                 .unwrap()
             };
             let backings = [
-                backing(1, first_start, 0x100, 0x240),
-                backing(2, second_start, 0x300, 0x440),
+                backing(1, first_start, 0x100, 0x104),
+                backing(2, second_start, 0x300, 0x304),
             ];
             let mut catalog = PrecompiledGenerationCatalog::new();
             let order = if reverse { [1, 0] } else { [0, 1] };
@@ -323,7 +323,7 @@
         let mut activated = make(false);
         let mut storage = vec![0u8; 0x500];
         write_physical_bytes(&mut storage, 0x100, &first_bytes[..4]);
-        write_physical_bytes(&mut storage, 0x240, &first_bytes[4..]);
+        write_physical_bytes(&mut storage, 0x104, &first_bytes[4..]);
         activated
             .activate_for_fetch(first_start, &Rdram::new(&mut storage))
             .unwrap();
@@ -498,7 +498,9 @@
 
     #[test]
     fn backed_catalog_hashes_segmented_physical_pages_in_virtual_order() {
-        let start = GuestPc::new(0x0040_1000);
+        // Two 4 KiB pages: 0x0040_1000 -> phys 0x1000 and 0x0040_2000 -> phys 0x3000.
+        // The 8-byte image straddles the page boundary at 0x0040_1ffc..0x0040_2004.
+        let start = GuestPc::new(0x0040_1ffc);
         let bytes = [0x24, 0x02, 0x00, 0x01, 0x24, 0x03, 0x00, 0x02];
         let mut catalog = PrecompiledGenerationCatalog::new();
         catalog
@@ -507,19 +509,46 @@
         let backing = PrecompiledGenerationBackingV1::new(
             GenerationId::new(1),
             vec![
-                BackedExecutableSpanV1::new(start, 0x100, 4).unwrap(),
-                BackedExecutableSpanV1::new(GuestPc::new(start.get() + 4), 0x240, 4).unwrap(),
+                BackedExecutableSpanV1::new(start, 0x1ffc, 4).unwrap(),
+                BackedExecutableSpanV1::new(GuestPc::new(start.get() + 4), 0x3000, 4).unwrap(),
             ],
         )
         .unwrap();
         let mut backed = BackedPrecompiledGenerationCatalogV1::new(catalog, vec![backing]).unwrap();
-        let mut storage = vec![0u8; 0x300];
-        write_physical_bytes(&mut storage, 0x100, &bytes[..4]);
-        write_physical_bytes(&mut storage, 0x240, &bytes[4..]);
+        let mut storage = vec![0u8; 0x4000];
+        write_physical_bytes(&mut storage, 0x1ffc, &bytes[..4]);
+        write_physical_bytes(&mut storage, 0x3000, &bytes[4..]);
         let mem = Rdram::new(&mut storage);
 
+        // Context-free activation must refuse KUSEG TLB-mapped generations.
+        assert!(matches!(
+            backed.activate_for_fetch(start, &mem),
+            Err(GenerationLookupError::AotMiss(_))
+        ));
+
+        let mut ctx = RecompContext::new();
+        ctx.initialize_invalid_tlb_entries();
+        let flags = 1 | (1 << 1) | (1 << 2) | (3 << 3); // G=1, V=1, D=1, C=3
+        // Slot 0: VPN2=0x0040_0000 (pages 0x0040_0000 invalid, 0x0040_1000 -> phys 0x1000)
+        ctx.write_cop0(0, 0);
+        ctx.write_cop0(5, 0);
+        ctx.write_cop0_64(10, 0x0040_0000);
+        ctx.write_cop0(2, 1); // G=1, V=0
+        ctx.write_cop0(3, (0x0000_1000 >> 6) | flags);
+        ctx.tlbwi_record();
+        // Slot 1: VPN2=0x0040_2000 (pages 0x0040_2000 -> phys 0x3000, 0x0040_3000 invalid)
+        ctx.write_cop0(0, 1);
+        ctx.write_cop0(5, 0);
+        ctx.write_cop0_64(10, 0x0040_2000);
+        ctx.write_cop0(2, (0x0000_3000 >> 6) | flags);
+        ctx.write_cop0(3, 1); // G=1, V=0
+        ctx.tlbwi_record();
+
         assert_eq!(
-            backed.activate_for_fetch(start, &mem).unwrap().entry,
+            backed
+                .activate_for_fetch_with_tlb_context(start, &ctx, &mem)
+                .unwrap()
+                .entry,
             ExecutionKey::new(BankId::new(11), start)
         );
         assert_eq!(
@@ -1172,35 +1201,35 @@
         let backing = |id| {
             PrecompiledGenerationBackingV1::new(
                 GenerationId::new(id),
-                vec![BackedExecutableSpanV1::new(VA, 0x40, 8).unwrap()],
+                vec![BackedExecutableSpanV1::new(VA, 0x100, 8).unwrap()],
             )
             .unwrap()
         };
         let mut backed =
             BackedPrecompiledGenerationCatalogV1::new(catalog, vec![backing(1), backing(2)])
                 .unwrap();
-        let mut storage = [0u8; 128];
+        let mut storage = [0u8; 0x120];
         let (_, receipt) = crate::measure_cpu_run(|| {
             let mut fetch = |pc, bytes: &[u8], dma: u32| {
-                write_physical_bytes(&mut storage, 0x40, bytes);
+                write_physical_bytes(&mut storage, 0x100, bytes);
                 crate::notify_pi_dma_write(dma, 1);
-                backed.invalidate_physical_write(0x40, 0x48).unwrap();
+                backed.invalidate_physical_write(0x100, 0x108).unwrap();
                 backed
                     .activate_for_fetch(pc, &Rdram::new(&mut storage))
                     .map(|resolution| resolution.entry.bank.get())
             };
-            assert_eq!(fetch(VA, &a, 0x40), Ok(11));
-            assert_eq!(fetch(VA, &a, 0x40), Ok(11));
+            assert_eq!(fetch(VA, &a, 0x100), Ok(11));
+            assert_eq!(fetch(VA, &a, 0x100), Ok(11));
             assert!(matches!(
-                fetch(VA, &[0xff; 8], 0x48),
+                fetch(VA, &[0xff; 8], 0x108),
                 Err(GenerationLookupError::NoGenerationMatched { .. })
             ));
             assert!(matches!(
-                fetch(VA, &[0xff; 8], 0x47),
+                fetch(VA, &[0xff; 8], 0x107),
                 Err(GenerationLookupError::NoGenerationMatched { .. })
             ));
-            assert_eq!(fetch(GuestPc::new(VA.get() + 4), &b, 0x40), Ok(12));
-            assert_eq!(fetch(VA, &a, 0x40), Ok(11));
+            assert_eq!(fetch(GuestPc::new(VA.get() + 4), &b, 0x100), Ok(12));
+            assert_eq!(fetch(VA, &a, 0x100), Ok(11));
         });
         let mut expected_native = crate::NativeCounts::default();
         expected_native
@@ -1329,4 +1358,405 @@
                 ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn kuseg_generation_requires_both_matching_rdram_digest_and_live_tlb_correspondence() {
+        const KUSEG_VA: GuestPc = GuestPc::new(0x0010_0400);
+        const PHYS_START: u32 = 0x0000_0400;
+        const LEN: usize = 0x1800; // spans two 4 KiB pages (0x0010_0400..0x0010_1c00)
+        let bytes: Vec<u8> = (0..LEN as u32)
+            .map(|i| ((i.wrapping_mul(17) ^ 0x5a) & 0xff) as u8)
+            .collect();
+        let gen_id = GenerationId::new(42);
+        let bank_id = BankId::new(900);
+        let mut catalog = PrecompiledGenerationCatalog::new();
+        catalog
+            .register(generation_at(gen_id.get(), bank_id.get(), KUSEG_VA, &bytes))
+            .unwrap();
+        let backing = PrecompiledGenerationBackingV1::new(
+            gen_id,
+            vec![BackedExecutableSpanV1::new(KUSEG_VA, PHYS_START, LEN as u32).unwrap()],
+        )
+        .unwrap();
+        let mut backed = BackedPrecompiledGenerationCatalogV1::new(catalog, vec![backing]).unwrap();
+        assert!(backed.has_tlb_mapped_generations());
+
+        let mut storage = vec![0u8; 0x0020_0000];
+        write_physical_bytes(&mut storage, PHYS_START, &bytes);
+        let mem = Rdram::new(&mut storage);
+
+        // Helper: install a 1 MiB Global+Valid TLB entry mapping 0x0010_0000..0x0020_0000 -> phys_base.
+        let make_ctx = |phys_base: u32, valid: bool, global: bool, asid: u8, page_mask: u32| {
+            let mut ctx = RecompContext::new();
+            ctx.initialize_invalid_tlb_entries();
+            let flags = u32::from(global) | (u32::from(valid) << 1) | (1 << 2) | (3 << 3);
+            ctx.write_cop0(0, 31);
+            ctx.write_cop0(5, page_mask);
+            ctx.write_cop0_64(10, u64::from(asid));
+            ctx.write_cop0(2, u32::from(global)); // even page invalid
+            ctx.write_cop0(3, (phys_base >> 6) | flags); // odd page -> 0x0010_0000..0x0020_0000
+            ctx.tlbwi_record();
+            ctx
+        };
+
+        // 1. Exact matching TLB + matching RDRAM digest -> activates cleanly.
+        let good_ctx = make_ctx(0x0000_0000, true, true, 0, 0x001f_e000);
+        assert!(backed.backing_matches_live_tlb(gen_id, &good_ctx));
+        let res = backed
+            .activate_for_fetch_with_tlb_context(KUSEG_VA, &good_ctx, &mem)
+            .expect("matching TLB and digest must activate");
+        assert_eq!(res.generation, gen_id);
+        assert_eq!(res.entry, ExecutionKey::new(bank_id, KUSEG_VA));
+        assert!(backed.retire_tlb_mismatched(&good_ctx).is_empty());
+
+        // 2. Remapped TLB pointing 0x0010_0000 to a different physical base (0x0010_0000):
+        //    retire_tlb_mismatched retires the active generation and activation refuses even
+        //    though physical 0x0000_0400 still contains the expected bytes!
+        let remapped_ctx = make_ctx(0x0010_0000, true, true, 0, 0x001f_e000);
+        assert!(!backed.backing_matches_live_tlb(gen_id, &remapped_ctx));
+        assert_eq!(backed.retire_tlb_mismatched(&remapped_ctx), vec![gen_id]);
+        assert!(matches!(
+            backed.activate_for_fetch_with_tlb_context(KUSEG_VA, &remapped_ctx, &mem),
+            Err(GenerationLookupError::AotMiss(_))
+        ));
+
+        // 3. Invalid page (V=0) -> refused.
+        let invalid_v_ctx = make_ctx(0x0000_0000, false, true, 0, 0x001f_e000);
+        assert!(matches!(
+            backed.activate_for_fetch_with_tlb_context(KUSEG_VA, &invalid_v_ctx, &mem),
+            Err(GenerationLookupError::AotMiss(_))
+        ));
+
+        // 4. Non-global entry with mismatched ASID -> refused; matching ASID -> activates.
+        let mut non_global_ctx = make_ctx(0x0000_0000, true, false, 5, 0x001f_e000);
+        non_global_ctx.write_cop0_64(10, 6); // live ASID 6 != entry ASID 5
+        assert!(matches!(
+            backed.activate_for_fetch_with_tlb_context(KUSEG_VA, &non_global_ctx, &mem),
+            Err(GenerationLookupError::AotMiss(_))
+        ));
+        non_global_ctx.write_cop0_64(10, 5);
+        assert!(backed
+            .activate_for_fetch_with_tlb_context(KUSEG_VA, &non_global_ctx, &mem)
+            .is_ok());
+
+        // 5. Competing overlapping TLB entry (MultipleTlbMatches) -> refused.
+        let mut overlap_ctx = make_ctx(0x0000_0000, true, true, 0, 0x001f_e000);
+        let duplicate = overlap_ctx.tlb_entries[31];
+        overlap_ctx.tlb_entries.write(30, duplicate);
+        assert_eq!(backed.retire_tlb_mismatched(&overlap_ctx), vec![gen_id]);
+        assert!(matches!(
+            backed.activate_for_fetch_with_tlb_context(KUSEG_VA, &overlap_ctx, &mem),
+            Err(GenerationLookupError::AotMiss(_))
+        ));
+
+        // 6. Partial second-page mismatch (4 KiB page 0x0010_0000 matches, 0x0010_1000 remapped) -> refused.
+        let mut partial_ctx = RecompContext::new();
+        partial_ctx.initialize_invalid_tlb_entries();
+        let flags = 0b111 | (3 << 3);
+        partial_ctx.write_cop0(0, 0);
+        partial_ctx.write_cop0(5, 0); // 4 KiB pages
+        partial_ctx.write_cop0_64(10, 0x0010_0000);
+        partial_ctx.write_cop0(2, (0x0000_0000 >> 6) | flags); // 0x0010_0000 -> 0x0000_0000 (matches!)
+        partial_ctx.write_cop0(3, (0x0002_0000 >> 6) | flags); // 0x0010_1000 -> 0x0002_0000 (WRONG!)
+        partial_ctx.tlbwi_record();
+        assert!(!backed.backing_matches_live_tlb(gen_id, &partial_ctx));
+        assert!(matches!(
+            backed.activate_for_fetch_with_tlb_context(KUSEG_VA, &partial_ctx, &mem),
+            Err(GenerationLookupError::AotMiss(_))
+        ));
+    }
+
+    #[test]
+    fn context_free_activation_refuses_kuseg_and_live_dispatch_retires_stale_tlb_generations() {
+        use crate::execution::{
+            BlockProgram, BlockRun, CatalogBlockProgramV1, CodeBank, InstructionBudget,
+            NoLateHostBindings, ProgramArtifactIdentity,
+        };
+        use crate::runtime::HostFunctionCatalogV1;
+        use crate::{BlockExit, CpuFault, CpuFaultKind};
+        use std::cell::RefCell;
+
+        const KUSEG_VA: GuestPc = GuestPc::new(0x0010_0400);
+        const PHYS_START: u32 = 0x0000_0400;
+        const IMAGE_LEN: u32 = 0x1000; // Spans 0x0010_0400..0x0010_1400 (two 4 KiB pages)
+
+        let mut storage = vec![0u8; 0x0020_0000];
+        let mut image_bytes = vec![0u8; IMAGE_LEN as usize];
+        for (idx, chunk) in image_bytes.chunks_exact_mut(4).enumerate() {
+            chunk.copy_from_slice(&(0x2402_0000u32 | (idx as u32 & 0xffff)).to_be_bytes());
+        }
+        write_physical_bytes(&mut storage, PHYS_START, &image_bytes);
+        let bank_id = BankId::new(0x9002);
+        let gen_id = GenerationId::new(2);
+        let generation = generation_at(gen_id.get(), bank_id.get(), KUSEG_VA, &image_bytes);
+        let backing = PrecompiledGenerationBackingV1::new(
+            gen_id,
+            vec![BackedExecutableSpanV1::new(KUSEG_VA, PHYS_START, IMAGE_LEN).unwrap()],
+        )
+        .unwrap();
+
+        let mut catalog = PrecompiledGenerationCatalog::new();
+        catalog.register(generation).unwrap();
+        let mut backed = BackedPrecompiledGenerationCatalogV1::new(catalog, vec![backing]).unwrap();
+
+        // B1: Context-free `activate_for_fetch` MUST refuse TLB-mapped KUSEG generations
+        // even when physical RDRAM bytes match the expected digest.
+        {
+            let mem = Rdram::new(&mut storage);
+            assert!(matches!(
+                backed.activate_for_fetch(KUSEG_VA, &mem),
+                Err(GenerationLookupError::AotMiss(_))
+            ));
+            assert!(matches!(
+                backed.resolve_active(KUSEG_VA),
+                Err(GenerationLookupError::NoActiveGeneration { .. })
+            ));
+        }
+
+        // Helper: install two 4 KiB pages covering 0x0010_0000..0x0010_2000 -> phys 0..0x2000.
+        let install_good_tlb = |ctx: &mut RecompContext, global: bool, asid: u8| {
+            ctx.initialize_invalid_tlb_entries();
+            let flags = u32::from(global) | (1 << 1) | (1 << 2) | (3 << 3);
+            ctx.write_cop0(0, 0);
+            ctx.write_cop0(5, 0); // 4 KiB
+            ctx.write_cop0_64(10, 0x0010_0000 | u64::from(asid));
+            ctx.write_cop0(2, (0x0000_0000 >> 6) | flags);
+            ctx.write_cop0(3, (0x0000_1000 >> 6) | flags);
+            ctx.tlbwi_record();
+        };
+
+        // B2(b): Failed revalidation after corrupting RDRAM (while TLB still matches)
+        // MUST retire the previously active generation without any manual retire call.
+        let mut ctx = RecompContext::new();
+        install_good_tlb(&mut ctx, true, 0);
+        {
+            let mem = Rdram::new(&mut storage);
+            backed
+                .activate_for_fetch_with_tlb_context(KUSEG_VA, &ctx, &mem)
+                .expect("initial activation succeeds");
+            assert_eq!(
+                backed.resolve_active(KUSEG_VA),
+                Ok(ExecutionKey::new(bank_id, KUSEG_VA))
+            );
+        }
+        // Corrupt one byte of RDRAM while TLB stays intact.
+        storage[(PHYS_START as usize) ^ 3] ^= 0xff;
+        {
+            let mem = Rdram::new(&mut storage);
+            assert!(matches!(
+                backed.activate_for_fetch_with_tlb_context(KUSEG_VA, &ctx, &mem),
+                Err(GenerationLookupError::AotMiss(_))
+            ));
+            assert!(
+                matches!(
+                    backed.resolve_active(KUSEG_VA),
+                    Err(GenerationLookupError::NoActiveGeneration { .. })
+                ),
+                "failed revalidation must retire stale active generation"
+            );
+        }
+        // Restore RDRAM byte for live dispatch tests.
+        storage[(PHYS_START as usize) ^ 3] ^= 0xff;
+
+        // B2(a): Actual live `CatalogBlockProgramV1` dispatch MUST retire and refuse
+        // executing stale active KUSEG generations after TLB changes without manual retire!
+        fn dummy_runner(
+            entry: ExecutionKey,
+            _budget: InstructionBudget,
+            ctx: &mut RecompContext,
+            _mem: &mut Rdram<'_>,
+        ) -> BlockRun {
+            // When entered at `KUSEG_VA + 4`, simulate an in-block `tlbwi` that remaps
+            // page 2 and then attempts a direct same-bank `Transfer` to `KUSEG_VA`.
+            if entry.pc.get() == KUSEG_VA.get() + 4 {
+                let flags = (1 << 1) | (1 << 2) | (3 << 3);
+                ctx.write_cop0(0, 0);
+                ctx.write_cop0(5, 0);
+                ctx.write_cop0_64(10, 0x0010_0005);
+                ctx.write_cop0(2, (0x0000_0000 >> 6) | flags);
+                ctx.write_cop0(3, (0x0002_0000 >> 6) | flags);
+                ctx.tlbwi_record();
+                return BlockRun {
+                    instructions: 1,
+                    exit: BlockExit::Transfer(ExecutionKey::new(entry.bank, KUSEG_VA)),
+                };
+            }
+            BlockRun {
+                instructions: 1,
+                exit: BlockExit::Yield(entry),
+            }
+        }
+        let code_words: Vec<u32> = image_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_be_bytes(c.try_into().unwrap()))
+            .collect();
+        let mut program = BlockProgram::new();
+        program
+            .register(
+                CodeBank::new(bank_id, KUSEG_VA, code_words).unwrap(),
+                GeneratedBankRunner::new_with_artifact_identity(
+                    bank_id,
+                    dummy_runner,
+                    ProgramArtifactIdentity::new([0x71; 32]),
+                ),
+            )
+            .unwrap();
+        let catalog_prog = CatalogBlockProgramV1::new(
+            program,
+            ExecutionKey::new(bank_id, KUSEG_VA),
+            InstructionBudget::new(16).unwrap(),
+        )
+        .unwrap();
+        let hosts = HostFunctionCatalogV1::new(Vec::new()).unwrap();
+        let gen_cell = RefCell::new(backed);
+
+        let mut activate_and_check_retired =
+            |mutate: &dyn Fn(&mut RecompContext), label: &str| {
+            let mut c = RecompContext::new();
+            install_good_tlb(&mut c, false, 5);
+            let mut mem = Rdram::new(&mut storage);
+            gen_cell
+                .borrow_mut()
+                .activate_for_fetch_with_tlb_context(KUSEG_VA, &c, &mem)
+                .expect("fresh activation must succeed");
+            // Confirm dispatch runs while TLB matches.
+            let ok_run = catalog_prog
+                .dispatch_exposing_exceptions_with_generation_cell_at_budget(
+                    ExecutionKey::new(bank_id, KUSEG_VA),
+                    &hosts,
+                    &NoLateHostBindings,
+                    &gen_cell,
+                    InstructionBudget::new(16).unwrap(),
+                    &mut c,
+                    &mut mem,
+                )
+                .expect("dispatch succeeds before TLB mutation");
+            assert_eq!(ok_run.instructions, 1, "{label}: expected 1 instruction before mutation");
+
+            // Mutate TLB/ASID/Status WITHOUT calling any manual retire helper.
+            mutate(&mut c);
+
+            let blocked = catalog_prog
+                .dispatch_exposing_exceptions_with_generation_cell_at_budget(
+                    ExecutionKey::new(bank_id, KUSEG_VA),
+                    &hosts,
+                    &NoLateHostBindings,
+                    &gen_cell,
+                    InstructionBudget::new(16).unwrap(),
+                    &mut c,
+                    &mut mem,
+                )
+                .expect("dispatch returns NoActiveGeneration fault cleanly");
+            assert_eq!(
+                blocked.instructions, 0,
+                "{label}: stale KUSEG generation must execute 0 instructions after mutation"
+            );
+            assert_eq!(
+                blocked.exit,
+                BlockExit::Fault(CpuFault {
+                    at: ExecutionKey::new(bank_id, KUSEG_VA),
+                    kind: CpuFaultKind::NoActiveGeneration,
+                }),
+                "{label}: expected NoActiveGeneration after mutation"
+            );
+            assert!(
+                matches!(
+                    gen_cell.borrow().resolve_active(KUSEG_VA),
+                    Err(GenerationLookupError::NoActiveGeneration { .. })
+                ),
+                "{label}: active table must have retired the stale generation"
+            );
+        };
+
+        // (i) tlbwi remapping page 2 (0x0010_1000) to a different physical page
+        activate_and_check_retired(
+            &|c| {
+                let flags = (1 << 1) | (1 << 2) | (3 << 3);
+                c.write_cop0(0, 0);
+                c.write_cop0(5, 0);
+                c.write_cop0_64(10, 0x0010_0005);
+                c.write_cop0(2, (0x0000_0000 >> 6) | flags);
+                c.write_cop0(3, (0x0002_0000 >> 6) | flags);
+                c.tlbwi_record();
+            },
+            "tlbwi page-2 remap",
+        );
+
+        // (ii) mtc0 EntryHi ASID change (5 -> 6)
+        activate_and_check_retired(
+            &|c| {
+                c.write_cop0_64(10, 0x0010_0006);
+            },
+            "EntryHi ASID change",
+        );
+
+        // (iii) tlbwi clearing V=0 on page 1
+        activate_and_check_retired(
+            &|c| {
+                let flags_invalid = (1 << 2) | (3 << 3); // V=0
+                let flags_valid = (1 << 1) | (1 << 2) | (3 << 3);
+                c.write_cop0(0, 0);
+                c.write_cop0(5, 0);
+                c.write_cop0_64(10, 0x0010_0005);
+                c.write_cop0(2, (0x0000_0000 >> 6) | flags_invalid);
+                c.write_cop0(3, (0x0000_1000 >> 6) | flags_valid);
+                c.tlbwi_record();
+            },
+            "tlbwi V=0",
+        );
+
+        // (iv) duplicate overlapping TLB entry in slot 1
+        activate_and_check_retired(
+            &|c| {
+                let dup = c.tlb_entries[0];
+                c.tlb_entries.write(1, dup);
+            },
+            "duplicate overlapping TLB entry",
+        );
+
+        // (v) Status.ERL=1 (KUSEG bypasses TLB as direct physical 0x0010_0400 != 0x0000_0400)
+        activate_and_check_retired(
+            &|c| {
+                c.write_cop0(12, c.cop0_status | (1 << 2));
+            },
+            "Status.ERL=1",
+        );
+
+        // (vi) In-block `tlbwi` followed by a direct same-bank `BlockExit::Transfer`
+        // MUST NOT execute the transferred target inside the same dispatch; the
+        // dispatcher must detect the TLB state change, retire the stale generation,
+        // and stop with `NoActiveGeneration`.
+        {
+            let mut c = RecompContext::new();
+            install_good_tlb(&mut c, false, 5);
+            let mut mem = Rdram::new(&mut storage);
+            gen_cell
+                .borrow_mut()
+                .activate_for_fetch_with_tlb_context(KUSEG_VA, &c, &mem)
+                .expect("fresh activation must succeed");
+            let stopped = catalog_prog
+                .dispatch_exposing_exceptions_with_generation_cell_at_budget(
+                    ExecutionKey::new(bank_id, GuestPc::new(KUSEG_VA.get() + 4)),
+                    &hosts,
+                    &NoLateHostBindings,
+                    &gen_cell,
+                    InstructionBudget::new(16).unwrap(),
+                    &mut c,
+                    &mut mem,
+                )
+                .expect("dispatch cleanly returns NoActiveGeneration after in-block tlbwi");
+            assert_eq!(stopped.instructions, 1);
+            assert_eq!(
+                stopped.exit,
+                BlockExit::Fault(CpuFault {
+                    at: ExecutionKey::new(bank_id, KUSEG_VA),
+                    kind: CpuFaultKind::NoActiveGeneration,
+                })
+            );
+            assert!(matches!(
+                gen_cell.borrow().resolve_active(KUSEG_VA),
+                Err(GenerationLookupError::NoActiveGeneration { .. })
+            ));
+        }
     }

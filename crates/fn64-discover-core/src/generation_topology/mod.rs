@@ -284,11 +284,18 @@ impl GenerationTopologyV1 {
         self.generations
             .iter()
             .find(|generation| {
-                direct_mapped_physical_span(
-                    generation.invalidation_start,
-                    generation.invalidation_end,
-                )
-                .is_none_or(|arena| arena.start < span.end && span.start < arena.end)
+                let arena = if generation.role == CatalogGenerationRoleV1::EvaluatedOverlay {
+                    self.evaluated
+                        .iter()
+                        .find(|stage| stage.bank == generation.materialized_bank)
+                        .and_then(|stage| stage.physical_span())
+                } else {
+                    direct_mapped_physical_span(
+                        generation.invalidation_start,
+                        generation.invalidation_end,
+                    )
+                };
+                arena.is_none_or(|arena| arena.start < span.end && span.start < arena.end)
             })
             .map(ResidentSpanConflictV1::AliasesGeneration)
     }
@@ -647,8 +654,7 @@ pub fn build_generation_topology_with_evaluated_overlays_v1(
     }
     for (index, stage) in evaluated.iter().enumerate() {
         let invalid = GenerationTopologyError::InvalidEvaluatedOverlay { index };
-        let span =
-            direct_mapped_physical_span(stage.start, stage.bss_end).ok_or(invalid.clone())?;
+        let span = stage.physical_span().ok_or(invalid.clone())?;
         if span.start < resident_physical.end && resident_physical.start < span.end {
             return Err(GenerationTopologyError::ResidentAliasConflict {
                 index: overlays.len() + captured_banks.len() + index,
@@ -674,9 +680,29 @@ pub fn build_generation_topology_with_evaluated_overlays_v1(
             direct_mapped_physical_span(other.load_start, other.load_end)
                 .is_some_and(|other_text| span.end <= other_text.start || other_text.end <= span.start)
         });
+        let caller_boot_stage2_alias_ok = matches!(
+            stage.image.receipt().evaluator,
+            crate::facts::MaterializationEvaluatorV1::BootStage2SelfMaterializeV1 {
+                output_phys_start: Some(_),
+                ..
+            }
+        ) && overlays.is_empty()
+            && evaluated[..index].iter().any(|caller| {
+                caller.bank == stage.caller
+                    && format!("{:x}", Sha256::digest(caller.input().bytes)) == stage.caller_digest
+                    && matches!(
+                        caller.image.receipt().evaluator,
+                        crate::facts::MaterializationEvaluatorV1::BootStage2SelfMaterializeV1 {
+                            output_phys_start: None,
+                            ..
+                        }
+                    )
+                    && caller.physical_span() == Some(span.clone())
+                    && (stage.bss_end <= caller.start || caller.bss_end <= stage.start)
+            });
         let caller_ok = if stage.caller == resident_bank {
             overlays.is_empty() && resident.loaded_sha256 == stage.caller_digest && captures_disjoint
-        } else if caller_overlay_ok {
+        } else if caller_overlay_ok || caller_boot_stage2_alias_ok {
             captures_disjoint
         } else {
             overlays.is_empty()
@@ -1129,7 +1155,19 @@ fn topology_matches_dense_and_catalog(
         };
         if !topology.evaluated.is_empty() {
             let physical = match generation.role {
-                CatalogGenerationRoleV1::EvaluatedOverlay => generation.image_start & 0x1fff_ffff,
+                CatalogGenerationRoleV1::EvaluatedOverlay => {
+                    let Some(stage) = topology
+                        .evaluated
+                        .iter()
+                        .find(|e| e.bank == generation.materialized_bank)
+                    else {
+                        return false;
+                    };
+                    let Some(span) = stage.physical_span() else {
+                        return false;
+                    };
+                    span.start
+                }
                 CatalogGenerationRoleV1::Overlay | CatalogGenerationRoleV1::ResidentTail => {
                     generation.invalidation_start & 0x1fff_ffff
                 }
@@ -1593,9 +1631,27 @@ fn verify_catalog_bound_exact_transfer_prevalidated_v1(
                     } if transfer_pc == request.source_pc && output_va_start == request.target_pc
                 )
         });
-    if is_overlay_self_materialize_call {
+    let is_boot_stage2_alias_transfer = targets_evaluated
+        && source.role == CatalogGenerationRoleV1::EvaluatedOverlay
+        && topology.evaluated.iter().any(|stage| {
+            stage.caller == source.materialized_bank
+                && stage.caller_digest == source.image_sha256
+                && stage.start <= request.target_pc
+                && request.target_pc < stage.text_end
+                && matches!(
+                    stage.image.receipt().evaluator,
+                    crate::facts::MaterializationEvaluatorV1::BootStage2SelfMaterializeV1 {
+                        output_phys_start: Some(_),
+                        ..
+                    }
+                )
+        });
+    if is_overlay_self_materialize_call || is_boot_stage2_alias_transfer {
         let control_ok = direct_transfer_matches(control, request.source_pc, &request)
-            || matches!(decode(control), Instruction::Jalr { rd: 31, .. });
+            || match request.kind {
+                ExactTransferKindV1::Call => matches!(decode(control), Instruction::Jalr { .. }),
+                ExactTransferKindV1::Jump => matches!(decode(control), Instruction::Jr { .. }),
+            };
         if !control_ok {
             return Err(CatalogBoundExactTransferErrorV1::TransferEncodingMismatch);
         }
@@ -1647,22 +1703,35 @@ fn verify_catalog_bound_exact_transfer_prevalidated_v1(
                 continue;
             }
             let role_ok = match source.role {
-                CatalogGenerationRoleV1::BootCapture => true,
-                CatalogGenerationRoleV1::Overlay => matches!(
-                    stage.image.receipt().evaluator,
-                    crate::facts::MaterializationEvaluatorV1::OverlayBssSelfMaterializeV1 {
-                        transfer_pc,
-                        output_va_start,
-                        ..
-                    } if transfer_pc == request.source_pc && output_va_start == request.target_pc
-                ),
-                CatalogGenerationRoleV1::ResidentTail
-                | CatalogGenerationRoleV1::EvaluatedOverlay => false,
+                CatalogGenerationRoleV1::BootCapture => request.kind == ExactTransferKindV1::Call,
+                CatalogGenerationRoleV1::Overlay => {
+                    request.kind == ExactTransferKindV1::Call
+                        && matches!(
+                            stage.image.receipt().evaluator,
+                            crate::facts::MaterializationEvaluatorV1::OverlayBssSelfMaterializeV1 {
+                                transfer_pc,
+                                output_va_start,
+                                ..
+                            } if transfer_pc == request.source_pc && output_va_start == request.target_pc
+                        )
+                }
+                CatalogGenerationRoleV1::EvaluatedOverlay => {
+                    matches!(
+                        request.kind,
+                        ExactTransferKindV1::Call | ExactTransferKindV1::Jump
+                    ) && matches!(
+                        stage.image.receipt().evaluator,
+                        crate::facts::MaterializationEvaluatorV1::BootStage2SelfMaterializeV1 {
+                            output_phys_start: Some(_),
+                            ..
+                        }
+                    )
+                }
+                CatalogGenerationRoleV1::ResidentTail => false,
             };
             if !role_ok
                 || stage.caller != source.materialized_bank
                 || stage.caller_digest != source.image_sha256
-                || request.kind != ExactTransferKindV1::Call
             {
                 continue;
             }

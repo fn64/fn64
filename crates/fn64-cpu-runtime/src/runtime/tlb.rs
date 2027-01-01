@@ -3,8 +3,16 @@
 use super::TlbEntryRaw;
 use std::cell::Cell;
 use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const TLB_ENTRIES: usize = 32;
+
+static NEXT_TLB_STATE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_tlb_state_id() -> u64 {
+    NEXT_TLB_STATE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// How many instruction pages are remembered.
 const FETCH_PAGES: usize = 4;
@@ -13,19 +21,40 @@ const PAGE_BYTES: u32 = 4096;
 
 /// The 32 raw entries. Reading them goes through [`Deref`]. There is no
 /// `DerefMut`, so every change goes through [`Tlb::write`] or [`Tlb::replace`],
-/// which forget the pages that the old entries translated.
-#[derive(Clone, Debug, Default)]
+/// which forget the pages that the old entries translated and advance the
+/// globally unique `state_id`.
+#[derive(Clone, Debug)]
 pub struct Tlb {
     entries: [TlbEntryRaw; TLB_ENTRIES],
     fetch_pages: FetchPages,
+    state_id: u64,
+}
+
+impl Default for Tlb {
+    fn default() -> Self {
+        Self {
+            entries: [TlbEntryRaw::default(); TLB_ENTRIES],
+            fetch_pages: FetchPages::default(),
+            state_id: next_tlb_state_id(),
+        }
+    }
 }
 
 impl Tlb {
+    /// Globally unique identifier for this exact 32-entry TLB table state.
+    /// Advances on every [`Tlb::write`] or [`Tlb::replace`] that alters an
+    /// entry, and is distinct across independently constructed `Tlb` instances.
+    #[inline]
+    pub fn state_id(&self) -> u64 {
+        self.state_id
+    }
+
     /// Change one entry.
     pub fn write(&mut self, index: usize, entry: TlbEntryRaw) {
         if self.entries[index] != entry {
             self.entries[index] = entry;
             self.fetch_pages = FetchPages::default();
+            self.state_id = next_tlb_state_id();
         }
     }
 
@@ -34,6 +63,7 @@ impl Tlb {
         if self.entries != entries {
             self.entries = entries;
             self.fetch_pages = FetchPages::default();
+            self.state_id = next_tlb_state_id();
         }
     }
 
@@ -61,7 +91,8 @@ impl From<[TlbEntryRaw; TLB_ENTRIES]> for Tlb {
     fn from(entries: [TlbEntryRaw; TLB_ENTRIES]) -> Self {
         Self {
             entries,
-            ..Self::default()
+            fetch_pages: FetchPages::default(),
+            state_id: next_tlb_state_id(),
         }
     }
 }

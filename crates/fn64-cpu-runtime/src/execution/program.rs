@@ -1684,6 +1684,7 @@ impl BlockProgram {
                 .expect("remaining budget was checked against InstructionBudget::MIN");
             ctx.provenance.local_range = 0..0;
             ctx.provenance.extra_turns = 0;
+            let tlb_tag_before = ctx.translation_state_tag();
             let mut run = crate::with_mmio_turn(instructions, || {
                 if let Some(link) = self.links.lookup(entry) {
                     let binding = link.binding;
@@ -1705,6 +1706,11 @@ impl BlockProgram {
             });
             ctx.provenance.local_range = 0..0;
             let extra_turns = std::mem::take(&mut ctx.provenance.extra_turns);
+            let tlb_changed = ctx.translation_state_tag() != tlb_tag_before;
+            if tlb_changed {
+                self.links.invalidate();
+                resolver.sync_tlb_context(ctx);
+            }
             finalize_executable_write_run(entry.bank, &mut run);
             match run.exit {
                 BlockExit::ExecutableWrite { .. }
@@ -1838,13 +1844,17 @@ impl BlockProgram {
                     });
                 }
                 BlockExit::Transfer(next) => {
-                    entry = next;
-                    continue;
+                    if tlb_changed {
+                        resolver.resolve_in(entry.bank, next.pc, ctx)
+                    } else {
+                        entry = next;
+                        continue;
+                    }
                 }
                 BlockExit::ResolveTransfer {
                     source_bank,
                     target_pc,
-                } => resolver.resolve(source_bank, target_pc),
+                } => resolver.resolve_in(source_bank, target_pc, ctx),
                 BlockExit::ResolveCall {
                     source_bank,
                     target_pc,
@@ -1893,7 +1903,8 @@ impl BlockProgram {
                             blocks,
                         });
                     };
-                    resolver.resolve(fault.at.bank, vector)
+                    resolver.sync_tlb_context(ctx);
+                    resolver.resolve_in(fault.at.bank, vector, ctx)
                 }
                 exit => {
                     return Ok(DispatchRun {

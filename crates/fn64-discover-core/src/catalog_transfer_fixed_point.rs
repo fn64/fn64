@@ -446,8 +446,14 @@ fn multiply_owned_authority_direct_transfers(
                                     crate::facts::MaterializationEvaluatorV1::BootStage2SelfMaterializeV1 {
                                         transfer_pc,
                                         target_va,
+                                        output_phys_start,
                                         ..
-                                    } => transfer_pc == source_pc && target_va == target_pc,
+                                    } => {
+                                        (transfer_pc == source_pc && target_va == target_pc)
+                                            || (output_phys_start.is_some()
+                                                && e.start <= target_pc
+                                                && target_pc < e.text_end)
+                                    }
                                     _ => false,
                                 }
                         })
