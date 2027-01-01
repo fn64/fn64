@@ -42,7 +42,7 @@ pub(super) mod raw_dpc_execute_census {
     static DRAW_VALIDATION_NS: AtomicU64 = AtomicU64::new(0);
     static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
 
-    fn enabled() -> bool {
+    pub(in crate::production) fn enabled() -> bool {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
             crate::diag_env::diag_env("FN64_RAW_DPC_EXEC_CENSUS")

@@ -17,6 +17,7 @@ mod motion;
 mod plan;
 mod raw_triangle_lod;
 mod rgba32_block;
+mod strip_parallel;
 mod triangle_draw_state;
 mod widescreen;
 
@@ -356,7 +357,11 @@ fn unpopulated_tmem_reads_publish_zero_and_preserve_mixed_row_capture() {
 /// raises the DP line only on a later `advance_to`, strictly after this
 /// capture would have been built.
 fn full_sync_capture(words: Vec<u32>) -> fn64_render::OwnedRawDpcCapture {
-    let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(LAYOUT_BYTES).unwrap();
+    full_sync_capture_in_layout(words, LAYOUT_BYTES)
+}
+
+fn full_sync_capture_in_layout(words: Vec<u32>, bytes: u32) -> fn64_render::OwnedRawDpcCapture {
+    let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(bytes).unwrap();
     let end = COMMAND_START + u32::try_from(words.len() * 4).unwrap();
     // `Complete` specifically: a test fixture that ends inside a command
     // is a broken fixture, not a stall to tolerate.

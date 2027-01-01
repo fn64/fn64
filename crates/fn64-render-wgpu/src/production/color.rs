@@ -1,9 +1,13 @@
 use super::convert::{prepare_scheduled_raw_triangle_strip, prepare_scheduled_texrect_strip};
 use super::*;
 
+mod strip_census;
+use strip_census::StripEvent;
+
 #[cfg(test)]
 thread_local! {
     static DISABLE_STRIP_PARALLEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static STRIP_PARTICIPANTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static STRIP_PARALLEL_BAND_DRAINS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -538,6 +542,7 @@ pub(super) fn stage_color_commands(
     };
     let mut packet_prior_batch = (!runs.is_empty()).then(ColorTargetExecutionBatch::new);
     for ((run_image, _), run_schedule) in runs {
+        StripEvent::PriorDraws.record(run_schedule.len() as u64);
         let run_key = color_target_key_for_image(collector, packet, run_image)?;
         materialize_gpu_overlapping_into_registry(collector, run_key.range())?;
         materialize_cpu_depth_sources(collector, run_key, &run_schedule)?;
@@ -567,6 +572,7 @@ pub(super) fn stage_color_commands(
         }
     }
 
+    StripEvent::FinalDraws.record(schedule.len() as u64);
     let key = color_target_key_for_image(collector, packet, final_image)?;
     if collector.defer_compute_replacement {
         let registry = collector
@@ -909,6 +915,7 @@ pub(super) fn stage_color_commands(
                 strip_coverage,
                 accesses,
             } => {
+                StripEvent::SparseDraws.record(schedule.len() as u64);
                 let (checkpoint, guest_writes) = candidate
                     .admit_sparse_strip_checkpoint(
                         claimed,
@@ -1162,54 +1169,41 @@ pub(super) fn stage_color_commands(
 
     let move_accumulator = move_color_accumulator_enabled();
     let own_command_input = own_color_command_input_enabled();
-    let strip_parallel_ok = crate::targets::parallel_raster_enabled()
-        && !strip_parallel_disabled_for_test()
-        && !crate::targets::force_exact_stepping()
-        && !crate::combiner::census::enabled()
-        && !crate::targets::draw_census_enabled()
-        && !crate::targets::texrect_timing_census_enabled()
-        && !collector.collect_compute_probe
-        && own_command_input
-        && move_accumulator;
+    let strips = strip_schedule_enabled(collector, own_command_input, move_accumulator);
     let mut compute_probe_builder = None;
     let schedule_started = task_cpu_phase_census::started(
         collector.task_cpu_phase_census.as_deref(),
         cpu_phase_attributed,
     );
+    StripEvent::FinalCpuDraws.record(schedule.len() as u64);
     let mut schedule_index = 0;
     while schedule_index < schedule.len() {
-        if strip_parallel_ok && accumulated.is_some() {
-            let mut seg_z_addr: Option<u32> = None;
-            let mut seg_end = schedule_index;
-            while seg_end < schedule.len()
-                && can_join_strip_segment(collector, key, schedule[seg_end].1, &mut seg_z_addr)
-            {
-                seg_end += 1;
-            }
-            if seg_end - schedule_index >= 2 {
+        if strips {
+            if let Some(segment) = strip_segment(
+                collector,
+                key,
+                &schedule[schedule_index..],
+                accumulated.is_some(),
+            ) {
                 raw_dpc_execute_census::timed(
                     raw_dpc_execute_census::Phase::ColorTriangle,
                     || {
                         stage_strip_parallel_segment(
                             collector,
                             &candidate,
-                            key,
-                            &schedule[schedule_index..seg_end],
+                            &segment,
                             &tmem,
-                            seg_z_addr,
                             &mut accumulated,
                             &mut ordered_coverage,
                             &mut depth_workspace,
-                            &prior_targets,
-                            &prior_target_write_counts,
-                            &prior_guest_writes,
+                            prior_runs,
                             &mut claimed,
                             &mut declared,
                         )
                     },
                 )?;
                 last_completed = None;
-                schedule_index = seg_end;
+                schedule_index += segment.commands.len();
                 continue;
             }
         }
@@ -1819,17 +1813,85 @@ fn try_execute_sparse_resident_texrect_strip(
     })
 }
 
+fn strip_schedule_enabled(
+    collector: &ExecutionCollector<'_>,
+    own_command_input: bool,
+    move_accumulator: bool,
+) -> bool {
+    let reason = if !crate::targets::parallel_raster_enabled() || strip_parallel_disabled_for_test() {
+        StripEvent::Disabled
+    } else if crate::targets::force_exact_stepping() {
+        StripEvent::ExactStepping
+    } else if crate::combiner::census::enabled() {
+        StripEvent::CombinerCensus
+    } else if crate::targets::draw_census_enabled() {
+        StripEvent::DrawCensus
+    } else if crate::targets::texrect_timing_census_enabled() {
+        StripEvent::TexrectCensus
+    } else if collector.collect_compute_probe {
+        StripEvent::ComputeProbe
+    } else if !own_command_input {
+        StripEvent::BorrowedInput
+    } else if !move_accumulator {
+        StripEvent::ClonedAccumulator
+    } else {
+        return true;
+    };
+    reason.record(1);
+    false
+}
+
+struct StripSegment<'a> {
+    commands: &'a [(u32, ColorCommandKind)],
+    depth: Option<(u32, crate::targets::ColorTargetExtent)>,
+}
+
+/// The caller has already split at SetColorImage changes and FullSync.
+/// A segment never outlives that run's candidate or its ordered depth workspace.
+fn strip_segment<'a>(
+    collector: &ExecutionCollector<'_>,
+    key: ColorTargetKey,
+    schedule: &'a [(u32, ColorCommandKind)],
+    seeded: bool,
+) -> Option<StripSegment<'a>> {
+    if !seeded {
+        StripEvent::Unseeded.record(1);
+        return None;
+    }
+    if key.has_partial_row() {
+        StripEvent::PartialColorRow.record(1);
+        return None;
+    }
+    let mut depth = None;
+    let mut len = 0;
+    for &(_, kind) in schedule {
+        if let Err(reason) = can_join_strip_segment(collector, key, kind, &mut depth) {
+            // A boundary command will be reconsidered at the next segment.
+            // Count a Z switch here and an ineligible draw only at its own turn.
+            if len == 0 || reason == StripEvent::SwitchZ {
+                reason.record(1);
+            }
+            break;
+        }
+        len += 1;
+    }
+    if len < 2 {
+        if len == 1 {
+            StripEvent::Singleton.record(1);
+        }
+        return None;
+    }
+    Some(StripSegment { commands: &schedule[..len], depth })
+}
+
 fn can_join_strip_segment(
     collector: &ExecutionCollector<'_>,
     key: ColorTargetKey,
     kind: ColorCommandKind,
-    seg_z_addr: &mut Option<u32>,
-) -> bool {
-    if key.has_partial_row() {
-        return false;
-    }
+    depth: &mut Option<(u32, crate::targets::ColorTargetExtent)>,
+) -> Result<(), StripEvent> {
     let (mode, z_addr, required_rows) = match kind {
-        ColorCommandKind::Fill(_) => return false,
+        ColorCommandKind::Fill(_) => return Err(StripEvent::Fill),
         ColorCommandKind::RawTriangle(index) => {
             let scheduled = &collector.plan.raw_triangle_commands[CommandIndex::new(index)];
             let mode = collector.plan.triangles[scheduled.triangle_index]
@@ -1848,40 +1910,49 @@ fn can_join_strip_segment(
         matches!(mode.cycle_type(), CycleType::OneCycle | CycleType::TwoCycle)
             && (mode.depth_compare_enabled() || mode.depth_update_enabled());
     if !mode_wants_depth {
-        return true;
+        return Ok(());
     }
     // On thin 1-/2-cycle texrects (e.g. ulx=1, lrx=4), the stored viewport is
     // empty (`Some(0)`) while the planned viewport `(x+1)>>2` is 1px wide, and
     // sequential `bind_for_mode` skips depth binding. Refuse joining so the
     // sequential path handles it identically without an unbound or mismatched Z.
     if required_rows == Some(0) {
-        return false;
+        return Err(StripEvent::EmptyZRect);
     }
-    let Some(z_addr) = z_addr else {
-        return false;
-    };
-    let Some(depth_extent) =
-        crate::targets::resident_depth_extent(z_addr, key.extent(), key.address().layout())
-    else {
-        return false;
-    };
-    if depth_extent != key.extent() {
-        return false;
+    let z_addr = z_addr.ok_or(StripEvent::MissingZ)?;
+    if let Some((existing, _)) = *depth {
+        return if existing == z_addr { Ok(()) } else { Err(StripEvent::SwitchZ) };
     }
-    if required_rows.is_some_and(|rows| rows > depth_extent.height()) {
-        return false;
-    }
-    match *seg_z_addr {
-        None => {
-            *seg_z_addr = Some(z_addr);
-            true
+    let extent = crate::targets::resident_depth_extent(z_addr, key.extent(), key.address().layout())
+        .ok_or(StripEvent::InvalidZ)?;
+    *depth = Some((z_addr, extent));
+    Ok(())
+}
+
+/// DepthCells::read/store model unmapped Z as zero/discard. A band receives
+/// only its resident prefix, possibly empty, still indexed at the color stride.
+fn take_depth_prefix<'a>(
+    remaining: &mut crate::targets::DepthCells<'a>,
+    pixels: usize,
+) -> crate::targets::DepthCells<'a> {
+    use crate::targets::DepthCells;
+    let len = pixels.min(remaining.len());
+    match remaining {
+        DepthCells::ReadWrite(cells) => {
+            let (head, tail) = std::mem::take(cells).split_at_mut(len);
+            *cells = tail;
+            DepthCells::ReadWrite(head)
         }
-        Some(existing) => existing == z_addr,
+        DepthCells::ReadOnly(cells) => {
+            let (head, tail) = cells.split_at(len);
+            *cells = tail;
+            DepthCells::ReadOnly(head)
+        }
     }
 }
 
 /// Executes a contiguous run of `RawTriangle` and `Texrect` commands sharing
-/// one color target and at most one full-extent Z-buffer by splitting the
+/// one color target and at most one Z image by splitting the
 /// active scanline span into disjoint horizontal strips drained across
 /// [`crate::targets::band_pool`]. Every command runs in exact stream order
 /// within each strip, preserving bit-identical color, coverage, and depth
@@ -1890,19 +1961,16 @@ fn can_join_strip_segment(
 fn stage_strip_parallel_segment(
     collector: &ExecutionCollector<'_>,
     candidate: &CandidateColorTarget,
-    key: ColorTargetKey,
-    segment: &[(u32, ColorCommandKind)],
+    segment: &StripSegment<'_>,
     tmem: &TexrectTmemSource<'_>,
-    seg_z_addr: Option<u32>,
     accumulated: &mut Option<Vec<u8>>,
     ordered_coverage: &mut Option<ColorCoverageState>,
     depth_workspace: &mut PacketDepthWorkspace,
-    prior_targets: &[InitializedCandidateColorTarget],
-    prior_target_write_counts: &[usize],
-    prior_guest_writes: &[CompletedWrite],
+    prior: PriorTargetRuns<'_>,
     claimed: &mut Option<TargetRectangle>,
     declared: &mut Vec<ResourceAccess>,
 ) -> Result<(), WgpuRawDpcExecutionError> {
+    let key = candidate.key();
     let format = key.format();
     let extent = key.extent();
     let bytes_per_pixel = format.bytes_per_pixel() as usize;
@@ -1928,13 +1996,13 @@ fn stage_strip_parallel_segment(
         .into());
     }
 
-    let mut prepared: Vec<PreparedSegmentDraw<'_>> = Vec::with_capacity(segment.len());
+    let mut prepared: Vec<PreparedSegmentDraw<'_>> = Vec::with_capacity(segment.commands.len());
     let mut segment_accesses: Vec<ResourceAccess> = Vec::new();
     let mut seg_y0 = u32::MAX;
     let mut seg_y1 = 0u32;
     let mut total_pixels = 0u64;
 
-    for &(_, kind) in segment {
+    for &(_, kind) in segment.commands {
         match kind {
             ColorCommandKind::RawTriangle(index) => {
                 let index = CommandIndex::new(index);
@@ -2032,20 +2100,13 @@ fn stage_strip_parallel_segment(
         .color_targets
         .as_ref()
         .expect("color_target_key populates the registry");
-    let depth_sources = DepthSources {
-        registry,
-        prior: PriorTargetRuns {
-            targets: prior_targets,
-            write_counts: prior_target_write_counts,
-            writes: prior_guest_writes,
-        },
-    };
-    let mut segment_depth = match (seg_z_addr, any_depth_write, any_depth_read) {
-        (Some(z_addr), true, _) => Some(crate::targets::DepthCells::ReadWrite(
-            depth_workspace.update(z_addr, extent, depth_sources),
+    let depth_sources = DepthSources { registry, prior };
+    let mut segment_depth = match (segment.depth, any_depth_write, any_depth_read) {
+        (Some((addr, size)), true, _) => Some(crate::targets::DepthCells::ReadWrite(
+            depth_workspace.update(addr, size, depth_sources),
         )),
-        (Some(z_addr), false, true) => Some(crate::targets::DepthCells::ReadOnly(
-            depth_workspace.view(z_addr, extent, depth_sources),
+        (Some((addr, size)), false, true) => Some(crate::targets::DepthCells::ReadOnly(
+            depth_workspace.view(addr, size, depth_sources),
         )),
         _ => None,
     };
@@ -2087,22 +2148,26 @@ fn stage_strip_parallel_segment(
         Ok(())
     };
 
+    if let Some(depth) = &mut segment_depth {
+        take_depth_prefix(depth, seg_y0 as usize * row_pixels);
+    }
+    let mut next_depth = |rows: usize| {
+        segment_depth.as_mut().map(|depth| take_depth_prefix(depth, rows * row_pixels))
+    };
+
     if total_pixels < MIN_STRIP_PARALLEL_PIXELS || active_rows < MIN_STRIP_PARALLEL_ROWS {
-        let active_depth = match segment_depth.as_mut() {
-            Some(crate::targets::DepthCells::ReadWrite(cells)) => Some(
-                crate::targets::DepthCells::ReadWrite(
-                    &mut cells[seg_y0 as usize * row_pixels..seg_y1 as usize * row_pixels],
-                ),
-            ),
-            Some(crate::targets::DepthCells::ReadOnly(cells)) => Some(
-                crate::targets::DepthCells::ReadOnly(
-                    &cells[seg_y0 as usize * row_pixels..seg_y1 as usize * row_pixels],
-                ),
-            ),
-            None => None,
+        let reason = if total_pixels < MIN_STRIP_PARALLEL_PIXELS {
+            StripEvent::TooFewPixels
+        } else {
+            StripEvent::TooFewRows
         };
+        reason.record(prepared.len() as u64);
+        StripEvent::InlinePixels.record(total_pixels);
+        let active_depth = next_depth(active_rows);
         run_strip(active_bytes, active_cov, active_depth, seg_y0, seg_y1)?;
     } else {
+        StripEvent::ParallelDraws.record(prepared.len() as u64);
+        StripEvent::ParallelPixels.record(total_pixels);
         #[cfg(test)]
         STRIP_PARALLEL_BAND_DRAINS.with(|count| count.set(count.get() + 1));
         let strip_rows = if active_rows >= 80 {
@@ -2115,23 +2180,6 @@ fn stage_strip_parallel_segment(
         let mut cov_chunks = active_cov
             .as_deref_mut()
             .map(|cov| cov.chunks_mut(strip_rows * row_pixels));
-        let mut rw_depth_chunks = None;
-        let mut ro_depth_chunks = None;
-        match segment_depth.as_mut() {
-            Some(crate::targets::DepthCells::ReadWrite(cells)) => {
-                rw_depth_chunks = Some(
-                    cells[seg_y0 as usize * row_pixels..seg_y1 as usize * row_pixels]
-                        .chunks_mut(strip_rows * row_pixels),
-                );
-            }
-            Some(crate::targets::DepthCells::ReadOnly(cells)) => {
-                ro_depth_chunks = Some(
-                    cells[seg_y0 as usize * row_pixels..seg_y1 as usize * row_pixels]
-                        .chunks(strip_rows * row_pixels),
-                );
-            }
-            None => {}
-        }
         let bands = active_bytes
             .chunks_mut(strip_rows * row_bytes)
             .enumerate()
@@ -2142,25 +2190,24 @@ fn stage_strip_parallel_segment(
                 let strip_cov = cov_chunks
                     .as_mut()
                     .map(|chunks| chunks.next().expect("coverage chunks match color chunks"));
-                let strip_depth = if let Some(chunks) = rw_depth_chunks.as_mut() {
-                    Some(crate::targets::DepthCells::ReadWrite(
-                        chunks.next().expect("rw depth chunks match color chunks"),
-                    ))
-                } else if let Some(chunks) = ro_depth_chunks.as_mut() {
-                    Some(crate::targets::DepthCells::ReadOnly(
-                        chunks.next().expect("ro depth chunks match color chunks"),
-                    ))
-                } else {
-                    None
-                };
+                let strip_depth = next_depth(strip_row_count as usize);
                 (strip_bytes, strip_cov, strip_depth, strip_y0, strip_y1)
             });
+        let timing = strip_census::BandTiming::start();
+        #[cfg(test)]
+        let participants = std::sync::Mutex::new(std::collections::HashSet::new());
         crate::targets::band_pool::drain(
             bands,
             |(strip_bytes, strip_cov, strip_depth, strip_y0, strip_y1)| {
-                run_strip(strip_bytes, strip_cov, strip_depth, strip_y0, strip_y1)
+                #[cfg(test)]
+                participants.lock().unwrap().insert(std::thread::current().id());
+                timing.measure(|| {
+                    run_strip(strip_bytes, strip_cov, strip_depth, strip_y0, strip_y1)
+                })
             },
         )?;
+        #[cfg(test)]
+        STRIP_PARTICIPANTS.set(participants.into_inner().unwrap().len());
     }
 
     for cmd in &prepared {
@@ -3151,7 +3198,37 @@ fn stage_prior_target_run(
     let mut declared: Vec<ResourceAccess> = Vec::new();
     let mut last_completed: Option<CompletedColorTargetWrite> = None;
 
-    for (schedule_index, (_, kind)) in schedule.iter().enumerate() {
+    let strips = strip_schedule_enabled(
+        collector,
+        own_color_command_input_enabled(),
+        move_color_accumulator_enabled(),
+    );
+    let prior = PriorTargetRuns {
+        targets: prior_targets,
+        write_counts: prior_target_write_counts,
+        writes: prior_guest_writes,
+    };
+    let mut remaining = schedule;
+    while let Some((_, kind)) = remaining.first() {
+        if strips {
+            if let Some(segment) = strip_segment(collector, key, remaining, accumulated.is_some()) {
+                stage_strip_parallel_segment(
+                    collector,
+                    &candidate,
+                    &segment,
+                    tmem,
+                    &mut accumulated,
+                    &mut ordered_coverage,
+                    depth_workspace,
+                    prior,
+                    &mut claimed,
+                    &mut declared,
+                )?;
+                remaining = &remaining[segment.commands.len()..];
+                continue;
+            }
+        }
+        remaining = &remaining[1..];
         let outcome = match *kind {
             ColorCommandKind::Fill(index) => {
                 let mode = collector.plan.fills[index].2;
@@ -3167,14 +3244,7 @@ fn stage_prior_target_run(
                     index,
                     key,
                     required_rows,
-                    DepthSources {
-                        registry,
-                        prior: PriorTargetRuns {
-                            targets: prior_targets,
-                            write_counts: prior_target_write_counts,
-                            writes: prior_guest_writes,
-                        },
-                    },
+                    DepthSources { registry, prior },
                 )?;
                 execute_scheduled_fill(
                     collector,
@@ -3203,14 +3273,7 @@ fn stage_prior_target_run(
                     triangle_index,
                     key,
                     required_rows,
-                    DepthSources {
-                        registry,
-                        prior: PriorTargetRuns {
-                            targets: prior_targets,
-                            write_counts: prior_target_write_counts,
-                            writes: prior_guest_writes,
-                        },
-                    },
+                    DepthSources { registry, prior },
                 )?;
                 match tmem {
                     TexrectTmemSource::Pending { pending, prefixes } => {
@@ -3267,14 +3330,7 @@ fn stage_prior_target_run(
                     &collector.plan,
                     scheduled,
                     key,
-                    DepthSources {
-                        registry,
-                        prior: PriorTargetRuns {
-                            targets: prior_targets,
-                            write_counts: prior_target_write_counts,
-                            writes: prior_guest_writes,
-                        },
-                    },
+                    DepthSources { registry, prior },
                 )?;
                 let drawn = match tmem {
                     TexrectTmemSource::Pending { pending, prefixes } => {
@@ -3320,7 +3376,7 @@ fn stage_prior_target_run(
         };
         claimed = Some(union_target_rectangle(completed.rectangle(), claimed));
         declared.extend(accesses);
-        if schedule_index + 1 == schedule.len() {
+        if remaining.is_empty() {
             last_completed = Some(completed);
         } else {
             let (bytes, coverage) = completed.into_task_accumulator();
