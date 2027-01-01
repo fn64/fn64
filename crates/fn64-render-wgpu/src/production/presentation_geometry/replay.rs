@@ -5,10 +5,13 @@
 //! folds those steps into one [`Bank`] per color target and one
 //! [`DepthLineage`] per Z image. A lineage tracks the exact union of cleared
 //! depth rectangles and keeps every surviving depth write, pruning ops whose
-//! coverage is completely overwritten by subsequent depth fills. A bank whose
-//! attachment does not hold that depth is brought up to date by replaying the
-//! unseen lineage ops with color masked. No guest depth is ever read back or
-//! resampled.
+//! coverage is completely overwritten by subsequent depth fills (or untouched
+//! zero-depth borders under non-decal depth compares). A color draw or packed
+//! fill over a sub-rectangle of an RGBA16 Z image subtracts only that patch
+//! from `known` so untouched regions keep exact depth until the patch is
+//! re-cleared. A bank whose attachment does not hold that depth is brought up
+//! to date by replaying the unseen lineage ops with color masked. No guest
+//! depth is ever read back or resampled.
 //!
 //! A step the replay cannot represent drops that target's bank. The next
 //! packet restarts it from the target's published guest bytes, so a CPU-drawn
@@ -258,6 +261,66 @@ impl DepthRegion {
         self.rects.retain(|&existing| !rect.contains(existing));
         self.rects.push(rect);
         self.compact_exact();
+        true
+    }
+
+    /// Exact 2D set difference `self \ cut`, splitting each intersecting
+    /// rectangle into up to 4 disjoint residual strips and compacting. Returns
+    /// `false` without mutating `self` if the compacted result exceeds
+    /// `MAX_KNOWN_RECTS`.
+    fn subtract_rect(&mut self, cut: Rect) -> bool {
+        if cut.is_empty() || self.rects.is_empty() {
+            return true;
+        }
+        if self.rects.iter().all(|r| r.intersect(cut).is_empty()) {
+            return true;
+        }
+        let mut next = Vec::with_capacity(self.rects.len() + 3);
+        for &r in &self.rects {
+            let inter = r.intersect(cut);
+            if inter.is_empty() {
+                next.push(r);
+                continue;
+            }
+            if r.y0 < inter.y0 {
+                next.push(Rect {
+                    x0: r.x0,
+                    y0: r.y0,
+                    x1: r.x1,
+                    y1: inter.y0,
+                });
+            }
+            if inter.y1 < r.y1 {
+                next.push(Rect {
+                    x0: r.x0,
+                    y0: inter.y1,
+                    x1: r.x1,
+                    y1: r.y1,
+                });
+            }
+            if r.x0 < inter.x0 {
+                next.push(Rect {
+                    x0: r.x0,
+                    y0: inter.y0,
+                    x1: inter.x0,
+                    y1: inter.y1,
+                });
+            }
+            if inter.x1 < r.x1 {
+                next.push(Rect {
+                    x0: inter.x1,
+                    y0: inter.y0,
+                    x1: r.x1,
+                    y1: inter.y1,
+                });
+            }
+        }
+        let mut compacted = Self { rects: next };
+        compacted.compact_exact();
+        if compacted.rects.len() > MAX_KNOWN_RECTS {
+            return false;
+        }
+        self.rects = compacted.rects;
         true
     }
 
@@ -631,6 +694,11 @@ struct Step {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DepthUse {
     address: u32,
+    /// True when the host GPU depth compare/bias state (`Less` or `LessEqual`
+    /// with zero bias, excluding `DepthMode::Decal` whose negative bias can
+    /// shift floating-point depth below `0.0`) guarantees any pixel already at
+    /// `0.0` remains bit-identically `0.0`.
+    preserves_zero_depth: bool,
     updates: bool,
 }
 
@@ -781,6 +849,8 @@ impl MemberPlan {
                             .flatten()
                             .map(|address| DepthUse {
                                 address,
+                                preserves_zero_depth: mode.depth_compare_enabled()
+                                    && mode.depth_mode() != crate::state::DepthMode::Decal,
                                 updates: mode.depth_update_enabled(),
                             });
                             let draws =
@@ -879,6 +949,8 @@ impl MemberPlan {
                         .flatten()
                         .map(|address| DepthUse {
                             address,
+                            preserves_zero_depth: mode.depth_compare_enabled()
+                                && mode.depth_mode() != crate::state::DepthMode::Decal,
                             updates: mode.depth_update_enabled(),
                         });
                     if !supported {
@@ -1165,6 +1237,14 @@ struct DepthOp {
 struct DepthLineage {
     /// Exact union of guest pixel rectangles whose depth this lineage knows.
     known: DepthRegion,
+    /// Conservative subset of `known` whose every host subpixel holds `0.0`
+    /// (`Depth32Float` near-plane minimum). Because non-decal host vertex depth
+    /// is clamped to `[0.0, 1.0]` with zero bias, any draw with
+    /// `DepthUse::preserves_zero_depth` leaves pixels in `zero_depth`
+    /// bit-identically `0.0`, so `prune_overwritten` can drop earlier
+    /// `Op::Draws` covered by `overwritten ∪ zero_depth` without retaining dead
+    /// border triangles across frames.
+    zero_depth: DepthRegion,
     width: u32,
     ops: Vec<DepthOp>,
     count: usize,
@@ -1274,6 +1354,14 @@ impl DepthLineage {
     /// amortized to O(N) total across N scattered non-covering fills via
     /// `prune_cooldown`.
     fn prune_overwritten(&mut self, newly_cleared: Rect, whole: Rect, at_limit: bool) {
+        let mut overwritten_for_draws = DepthRegion::single(newly_cleared);
+        let mut overwritten_for_draws_full = false;
+        for &r in &self.zero_depth.rects {
+            if !overwritten_for_draws.try_insert_bounded(r, MAX_PRUNE_OVERWRITTEN_RECTS) {
+                overwritten_for_draws_full = true;
+                break;
+            }
+        }
         if newly_cleared == self.last_pruned_rect && self.last_pruned_version > 0 {
             let tail_start = self
                 .ops
@@ -1286,12 +1374,18 @@ impl DepthLineage {
                 let mut kept_tail_rev: Vec<DepthOp> =
                     Vec::with_capacity(self.ops.len() - tail_start);
                 for entry in self.ops.drain(tail_start..).rev() {
-                    if overwritten.contains_region(&entry.covers) {
+                    if matches!(entry.op, Op::DepthFill { .. }) {
+                        if !overwritten.contains_region(&entry.covers) {
+                            kept_tail_rev.push(entry);
+                        }
+                        continue;
+                    }
+                    if overwritten_for_draws.contains_region(&entry.covers) {
                         continue;
                     }
                     Self::trim_op_against_overwritten(
                         entry,
-                        &overwritten,
+                        &overwritten_for_draws,
                         whole,
                         &mut kept_tail_rev,
                     );
@@ -1314,17 +1408,32 @@ impl DepthLineage {
         let mut overwritten_full = false;
         let mut kept_rev: Vec<DepthOp> = Vec::with_capacity(before_ops);
         for entry in self.ops.drain(..).rev() {
-            if overwritten.contains_region(&entry.covers) {
+            if let Op::DepthFill { rect, .. } = entry.op {
+                if overwritten.contains_region(&entry.covers) {
+                    continue;
+                }
+                if !overwritten_full
+                    && !overwritten.try_insert_bounded(rect, MAX_PRUNE_OVERWRITTEN_RECTS)
+                {
+                    overwritten_full = true;
+                }
+                if !overwritten_for_draws_full
+                    && !overwritten_for_draws.try_insert_bounded(rect, MAX_PRUNE_OVERWRITTEN_RECTS)
+                {
+                    overwritten_for_draws_full = true;
+                }
+                kept_rev.push(entry);
                 continue;
             }
-            if !overwritten_full {
-                if let Op::DepthFill { rect, .. } = entry.op {
-                    if !overwritten.try_insert_bounded(rect, MAX_PRUNE_OVERWRITTEN_RECTS) {
-                        overwritten_full = true;
-                    }
-                }
+            if overwritten_for_draws.contains_region(&entry.covers) {
+                continue;
             }
-            Self::trim_op_against_overwritten(entry, &overwritten, whole, &mut kept_rev);
+            Self::trim_op_against_overwritten(
+                entry,
+                &overwritten_for_draws,
+                whole,
+                &mut kept_rev,
+            );
         }
         kept_rev.reverse();
         self.ops = kept_rev;
@@ -1554,20 +1663,49 @@ impl Histories {
                         !z_modified_this_commit.contains(&step.key.address().get());
                     let applied = if lost.contains(&step.key) {
                         // Even when this target's color bank is lost, hardware
-                        // still executes its RDRAM fill or color overwrite, so
-                        // Z-buffer lineage tracking stays accurate for targets
-                        // that bind this address as depth.
-                        match &step.kind {
+                        // still executes its RDRAM fill, color overwrite, or
+                        // depth update, so Z-buffer lineage tracking stays
+                        // accurate for targets that bind this address as depth.
+                        let depth_preserved = match &step.kind {
                             StepKind::Fill { rect, color } => {
                                 self.fill_depth(step.key, *rect, *color, allow_published_border);
+                                true
                             }
-                            StepKind::Draw { .. }
-                            | StepKind::Shaded(_)
-                            | StepKind::Unsupported => {
-                                self.depth.remove(&step.key.address().get());
+                            StepKind::Draw { first, tiles } => {
+                                self.invalidate_depth_rect(step.key, step.covers);
+                                let op = Op::Draws {
+                                    inputs: Arc::clone(inputs),
+                                    first: *first,
+                                    count: tiles.len(),
+                                    depth_only: true,
+                                };
+                                self.record_lost_target_depth_draw(step, op)
                             }
+                            StepKind::Shaded(draws) => {
+                                self.invalidate_depth_rect(step.key, step.covers);
+                                let op = Op::Draws {
+                                    inputs: Arc::new(DrawInputs::untextured(draws.clone())),
+                                    first: 0,
+                                    count: draws.len(),
+                                    depth_only: true,
+                                };
+                                self.record_lost_target_depth_draw(step, op)
+                            }
+                            StepKind::Unsupported => {
+                                let addr = step.key.address().get();
+                                self.depth.remove(&addr);
+                                self.z_drawn.insert(addr, Rect::of(step.key));
+                                self.invalidate_overlapping_depth_targets(
+                                    step.key,
+                                    Rect::of(step.key),
+                                );
+                                false
+                            }
+                        };
+                        ApplyOutcome::Lost {
+                            loss: Loss::AlreadyLost,
+                            depth_preserved,
                         }
-                        Err(Loss::AlreadyLost)
                     } else {
                         self.apply(step, inputs, allow_published_border)
                     };
@@ -1597,7 +1735,11 @@ impl Histories {
                             z_modified_this_commit.push(depth.address);
                         }
                     }
-                    if let Err(loss) = applied {
+                    if let ApplyOutcome::Lost {
+                        loss,
+                        depth_preserved,
+                    } = applied
+                    {
                         trace::producer(
                             submission,
                             Kind::LostStep,
@@ -1618,8 +1760,10 @@ impl Histories {
                         if !lost.contains(&step.key) {
                             lost.push(step.key);
                         }
-                        if let Some(depth) = step.depth.filter(|depth| depth.updates) {
-                            self.depth.remove(&depth.address);
+                        if !depth_preserved {
+                            if let Some(depth) = step.depth.filter(|depth| depth.updates) {
+                                self.depth.remove(&depth.address);
+                            }
                         }
                     }
                 }
@@ -1749,16 +1893,26 @@ impl Histories {
         step: &Step,
         inputs: &Arc<DrawInputs>,
         allow_published_border: bool,
-    ) -> Result<(), Loss> {
+    ) -> ApplyOutcome {
         match &step.kind {
             StepKind::Unsupported => {
                 let addr = step.key.address().get();
                 self.depth.remove(&addr);
                 self.z_drawn.insert(addr, Rect::of(step.key));
-                Err(Loss::UnsupportedDraw)
+                self.invalidate_overlapping_depth_targets(step.key, Rect::of(step.key));
+                ApplyOutcome::Lost {
+                    loss: Loss::UnsupportedDraw,
+                    depth_preserved: false,
+                }
             }
             StepKind::Fill { rect, color } => {
-                self.fill(step.key, *rect, *color, allow_published_border)
+                match self.fill(step.key, *rect, *color, allow_published_border) {
+                    Ok(()) => ApplyOutcome::Ok,
+                    Err(loss) => ApplyOutcome::Lost {
+                        loss,
+                        depth_preserved: true,
+                    },
+                }
             }
             StepKind::Draw { first, tiles } => {
                 let op = Op::Draws {
@@ -1767,7 +1921,7 @@ impl Histories {
                     count: tiles.len(),
                     depth_only: false,
                 };
-                self.draw(step, op)
+                self.draw_step(step, op)
             }
             StepKind::Shaded(draws) => {
                 let op = Op::Draws {
@@ -1776,9 +1930,106 @@ impl Histories {
                     count: draws.len(),
                     depth_only: false,
                 };
-                self.draw(step, op)
+                self.draw_step(step, op)
             }
         }
+    }
+
+    /// Invalidate any other Z image whose live byte footprint overlaps rows
+    /// `[rect.y0, rect.y1)` written into `key`.
+    fn invalidate_overlapping_depth_targets(&mut self, key: ColorTargetKey, rect: Rect) {
+        if rect.is_empty() {
+            return;
+        }
+        let written = byte_rows(key, rect.y0..rect.y1);
+        let base = key.address().get();
+        self.depth.retain(|&z_addr, lineage| {
+            if z_addr == base {
+                return true;
+            }
+            let z_bytes = lineage
+                .width
+                .saturating_mul(lineage.known.max_y1())
+                .saturating_mul(2);
+            let z_end = z_addr.saturating_add(z_bytes.max(2));
+            !(z_addr < written.end && written.start < z_end)
+        });
+    }
+
+    /// A non-Z color draw or packed RGBA16 fill wrote `rect` into `key`.
+    /// When `key` is an RGBA16 target matching a live `DepthLineage`'s width,
+    /// subtract only `rect` from `known` (and `zero_depth`) so regions outside
+    /// the scratch patch retain exact depth history; fail closed if width or
+    /// format mismatches, `known` empties, or the region limit is exceeded.
+    fn invalidate_depth_rect(&mut self, key: ColorTargetKey, rect: Rect) {
+        if rect.is_empty() {
+            return;
+        }
+        let addr = key.address().get();
+        self.invalidate_overlapping_depth_targets(key, rect);
+        if key.format() != ColorTargetFormat::Rgba16 {
+            self.depth.remove(&addr);
+            self.z_drawn.insert(addr, Rect::of(key));
+            return;
+        }
+        let drawn = self.z_drawn.entry(addr).or_insert(Rect::EMPTY);
+        *drawn = drawn.union(rect);
+        let remove = match self.depth.get_mut(&addr) {
+            Some(lineage) if lineage.width == key.extent().width() => {
+                if !lineage.zero_depth.subtract_rect(rect) {
+                    lineage.zero_depth.rects.clear();
+                }
+                lineage.last_pruned_version = 0;
+                !lineage.known.subtract_rect(rect) || lineage.known.rects.is_empty()
+            }
+            Some(_) => {
+                self.z_drawn.insert(addr, Rect::of(key));
+                true
+            }
+            None => false,
+        };
+        if remove {
+            self.depth.remove(&addr);
+        }
+    }
+
+    /// Record a depth-updating draw into `self.depth` when its color target
+    /// cannot maintain a host color bank (e.g. `NoGuestBytes` or `AlreadyLost`),
+    /// returning `true` iff `self.depth` remains accurate after the step.
+    fn record_lost_target_depth_draw(&mut self, step: &Step, op: Op) -> bool {
+        let Some(used) = step.depth.filter(|depth| depth.updates) else {
+            return true;
+        };
+        if step.covers.is_empty() {
+            return true;
+        }
+        let Some(lineage) = self.depth.get_mut(&used.address) else {
+            return false;
+        };
+        if lineage.width != step.key.extent().width()
+            || !lineage.known.contains_region(&step.depth_covers)
+            || lineage.count + op.draws() > MAX_DRAWS
+        {
+            return false;
+        }
+        self.versions += 1;
+        let next = self.versions;
+        lineage.count += op.draws();
+        lineage.ops.push(DepthOp {
+            op,
+            covers: step.depth_covers.clone(),
+            version: next,
+        });
+        if !used.preserves_zero_depth {
+            if !lineage.zero_depth.subtract_rect(step.covers) {
+                lineage.zero_depth.rects.clear();
+            }
+            lineage.last_pruned_version = 0;
+        }
+        lineage.note_op_pushed();
+        lineage.version = next;
+        lineage.used = next;
+        true
     }
 
     fn fill(
@@ -1845,11 +2096,17 @@ impl Histories {
         let address = key.address().get();
         let whole = Rect::of(key);
         let halves = [(color.value() >> 16) as u16, color.value() as u16];
-        if key.format() != ColorTargetFormat::Rgba16 || halves[0] != halves[1] {
+        if key.format() != ColorTargetFormat::Rgba16 {
             self.depth.remove(&address);
             self.z_drawn.insert(address, whole);
+            self.invalidate_overlapping_depth_targets(key, rect);
             return;
         }
+        if halves[0] != halves[1] {
+            self.invalidate_depth_rect(key, rect);
+            return;
+        }
+        self.invalidate_overlapping_depth_targets(key, rect);
         let depth = decode_z_normalized(halves[0] >> 2);
         if rect.contains(whole)
             && rect.contains(self.z_drawn.get(&address).copied().unwrap_or(Rect::EMPTY))
@@ -1884,6 +2141,7 @@ impl Histories {
                         self.versions += 1;
                         let version = self.versions;
                         let mut ops = Vec::with_capacity(strip_count + 1);
+                        let mut zero_depth = DepthRegion::default();
                         if border_depths[..strip_count]
                             .iter()
                             .all(|&d| d == depth)
@@ -1893,12 +2151,18 @@ impl Histories {
                                 covers: DepthRegion::single(whole),
                                 version,
                             });
+                            if depth == 0.0 {
+                                zero_depth = DepthRegion::single(whole);
+                            }
                         } else {
                             ops.push(DepthOp {
                                 op: Op::DepthFill { rect, depth },
                                 covers: DepthRegion::single(rect),
                                 version,
                             });
+                            if depth == 0.0 {
+                                let _ = zero_depth.try_insert_bounded(rect, MAX_KNOWN_RECTS);
+                            }
                             for (&strip, &border_depth) in strips[..strip_count]
                                 .iter()
                                 .zip(&border_depths[..strip_count])
@@ -1911,6 +2175,9 @@ impl Histories {
                                     covers: DepthRegion::single(strip),
                                     version,
                                 });
+                                if border_depth == 0.0 {
+                                    let _ = zero_depth.try_insert_bounded(strip, MAX_KNOWN_RECTS);
+                                }
                             }
                         }
                         let count = ops.iter().map(|entry| entry.op.draws()).sum();
@@ -1918,6 +2185,7 @@ impl Histories {
                             address,
                             DepthLineage {
                                 known: DepthRegion::single(whole),
+                                zero_depth,
                                 width: key.extent().width(),
                                 count,
                                 ops,
@@ -1960,6 +2228,11 @@ impl Histories {
                     self.depth.remove(&address);
                     return;
                 }
+                if depth == 0.0 {
+                    let _ = lineage.zero_depth.try_insert_bounded(rect, MAX_KNOWN_RECTS);
+                } else if !lineage.zero_depth.subtract_rect(rect) {
+                    lineage.zero_depth.rects.clear();
+                }
                 lineage.count += op.draws();
                 lineage.ops.push(DepthOp {
                     op,
@@ -1971,10 +2244,16 @@ impl Histories {
                 lineage.used = version;
             }
             _ => {
+                let zero_depth = if depth == 0.0 {
+                    DepthRegion::single(rect)
+                } else {
+                    DepthRegion::default()
+                };
                 self.depth.insert(
                     address,
                     DepthLineage {
                         known: DepthRegion::single(rect),
+                        zero_depth,
                         width: key.extent().width(),
                         count: op.draws(),
                         ops: vec![DepthOp {
@@ -2043,11 +2322,20 @@ impl Histories {
         self.banks.iter_mut().find(|bank| bank.key == key)
     }
 
+    #[cfg(test)]
     fn draw(&mut self, step: &Step, op: Op) -> Result<(), Loss> {
-        // Color drawn over a Z image leaves depth no fill describes.
-        self.depth.remove(&step.key.address().get());
+        match self.draw_step(step, op) {
+            ApplyOutcome::Ok => Ok(()),
+            ApplyOutcome::Lost { loss, .. } => Err(loss),
+        }
+    }
+
+    fn draw_step(&mut self, step: &Step, op: Op) -> ApplyOutcome {
+        // Color drawn over a Z image leaves only its covered patch unknown,
+        // preserving exact depth tracking on untouched regions of that Z image.
+        self.invalidate_depth_rect(step.key, step.covers);
         if step.covers.is_empty() {
-            return Ok(());
+            return ApplyOutcome::Ok;
         }
         let lineage = match step.depth {
             None => None,
@@ -2057,7 +2345,10 @@ impl Histories {
                         && lineage.known.contains_region(&step.depth_covers) =>
                 {
                     if lineage.count + op.draws() > MAX_DRAWS {
-                        return Err(Loss::TooManyDraws);
+                        return ApplyOutcome::Lost {
+                            loss: Loss::TooManyDraws,
+                            depth_preserved: false,
+                        };
                     }
                     lineage.used = self.versions + 1;
                     let all_depth_fills = lineage
@@ -2066,7 +2357,12 @@ impl Histories {
                         .all(|entry| matches!(entry.op, Op::DepthFill { .. }));
                     Some((used, lineage.base_version, lineage.version, all_depth_fills))
                 }
-                _ => return Err(Loss::UnknownDepth),
+                _ => {
+                    return ApplyOutcome::Lost {
+                        loss: Loss::UnknownDepth,
+                        depth_preserved: false,
+                    };
+                }
             },
         };
         self.begin_scene(step.key);
@@ -2112,7 +2408,13 @@ impl Histories {
             });
         self.versions += 1;
         let next = self.versions;
-        let bank = self.bank(step.key).ok_or(Loss::NoGuestBytes)?;
+        let Some(bank) = self.bank(step.key) else {
+            let depth_preserved = self.record_lost_target_depth_draw(step, op.depth_only());
+            return ApplyOutcome::Lost {
+                loss: Loss::NoGuestBytes,
+                depth_preserved,
+            };
+        };
         if let Some((used, version, ops)) = depth_replay {
             if bank.depth != Some((used.address, version)) {
                 for op in ops {
@@ -2144,11 +2446,31 @@ impl Histories {
                 covers: step.depth_covers.clone(),
                 version: next,
             });
+            if !used.preserves_zero_depth {
+                if !lineage.zero_depth.subtract_rect(step.covers) {
+                    lineage.zero_depth.rects.clear();
+                }
+                lineage.last_pruned_version = 0;
+            }
             lineage.note_op_pushed();
             lineage.version = next;
         }
-        fits
+        match fits {
+            Ok(()) => ApplyOutcome::Ok,
+            Err(loss) => ApplyOutcome::Lost {
+                loss,
+                depth_preserved: true,
+            },
+        }
     }
+}
+
+enum ApplyOutcome {
+    Ok,
+    Lost {
+        loss: Loss,
+        depth_preserved: bool,
+    },
 }
 
 impl Bank {
@@ -2795,6 +3117,7 @@ mod tests {
             key: fb,
             depth: Some(DepthUse {
                 address: z_addr,
+                preserves_zero_depth: true,
                 updates: true,
             }),
             covers: whole,
@@ -2990,6 +3313,7 @@ mod tests {
                     key: fb,
                     depth: Some(DepthUse {
                         address: z_addr,
+                        preserves_zero_depth: true,
                         updates: true,
                     }),
                     covers: quad,
@@ -3039,6 +3363,7 @@ mod tests {
             key: fb,
             depth: Some(DepthUse {
                 address: z_addr,
+                preserves_zero_depth: true,
                 updates: true,
             }),
             covers,
@@ -3166,6 +3491,7 @@ mod tests {
                 fb_key,
                 Some(DepthUse {
                     address: z_key.address().get(),
+                    preserves_zero_depth: true,
                     updates: true,
                 }),
                 quad,
@@ -4242,6 +4568,253 @@ mod tests {
                 }
             }
         }
+
+        #[test]
+        fn host_4x_subfull_zero_border_z_clear_sustains_many_frames_and_tracks_always_write() {
+            let whole = Rect { x0: 0, y0: 0, x1: W, y1: H };
+            let inner = Rect { x0: 0, y0: 0, x1: W - 1, y1: H - 1 };
+            for msaa in [PresentationMsaa::Off, PresentationMsaa::X4] {
+                let mut host = SplitScreenHost::new();
+                host.backend.presentation_geometry_control().set_msaa(msaa);
+                // Guest Z starts zero-initialized (`0x0000` = depth `0.0`).
+                // Repeatedly clear only `[0..W-1, 0..H-1)` and draw full-screen
+                // depth-comparing geometry for 80 frames (with 4 triangles per
+                // frame touching both border edges) — depth lineage must stay
+                // bounded without ever dropping to 1x SD.
+                for frame in 0..80u32 {
+                    let mut words = Vec::new();
+                    words.extend(set_scissor(0, 0, W, H));
+                    words.extend(fill_rect_cmd(FB_ADDR, 0x0001, whole));
+                    words.extend(fill_rect_cmd(Z_ADDR, 0xfffc, inner));
+                    let near_color = if frame % 2 == 0 { RED } else { GREEN };
+                    words.extend(solid_depth(near_color));
+                    words.extend(depth_rect_triangles(whole, 0x2000));
+                    words.extend(solid_depth(CYAN));
+                    words.extend(depth_rect_triangles(whole, 0x6000));
+                    host.submit(words);
+                    if frame == 0 || frame == 40 || frame == 79 {
+                        let img = host.present_4x().unwrap_or_else(|e| {
+                            panic!("msaa={msaa:?} frame {frame} dropped 4x: {e:?}")
+                        });
+                        let expected_inner = if frame % 2 == 0 {
+                            [255, 0, 0]
+                        } else {
+                            [0, 255, 0]
+                        };
+                        assert_eq!(
+                            SplitScreenHost::sample_rgb(&img, 4 * 4 + 2, 2 * 4 + 2),
+                            expected_inner,
+                            "msaa={msaa:?} frame {frame} interior parity"
+                        );
+                        // Right and bottom 1px borders stay at 0.0 (rejecting 0x2000/0x6000).
+                        assert_eq!(
+                            SplitScreenHost::sample_rgb(&img, (W - 1) * 4 + 2, 2 * 4 + 2),
+                            [0, 0, 0],
+                            "msaa={msaa:?} frame {frame} right 0.0 border must reject draw"
+                        );
+                        assert_eq!(
+                            SplitScreenHost::sample_rgb(&img, 4 * 4 + 2, (H - 1) * 4 + 2),
+                            [0, 0, 0],
+                            "msaa={msaa:?} frame {frame} bottom 0.0 border must reject draw"
+                        );
+                    }
+                }
+
+                // Now issue a `!Z_CMP && Z_UPD` (`CompareFunction::Always`) draw
+                // writing depth 0x4000 over the 0.0 border. That must invalidate
+                // `zero_depth` on the border so a subsequent closer (`0x2000`)
+                // YELLOW draw passes on the border while a farther (`0x6000`)
+                // CYAN draw fails, matching guest RDRAM pixel-for-pixel.
+                let mut always_write = Vec::new();
+                always_write.extend(set_scissor(0, 0, W, H));
+                always_write.extend(fill_rect_cmd(FB_ADDR, 0x0001, whole));
+                always_write.extend(fill_rect_cmd(Z_ADDR, 0xfffc, inner));
+                always_write.extend([w(0x3e, 0), Z_ADDR]);
+                always_write.extend([w(0x3f, (2 << 19) | (W - 1)), FB_ADDR]);
+                always_write.extend([w(0x2f, 0), 0x20]); // Z_UPD only (!Z_CMP)
+                always_write.extend([w(0x3c, 0x00ff_ffff), 0xfffd_f6db]);
+                always_write.extend([w(0x3a, 0), BLUE]);
+                always_write.extend(depth_rect_triangles(whole, 0x4000));
+                host.submit(always_write);
+
+                let mut verify = Vec::new();
+                verify.extend(set_scissor(0, 0, W, H));
+                verify.extend(fill_rect_cmd(FB_ADDR, 0x0001, whole));
+                verify.extend(fill_rect_cmd(Z_ADDR, 0xfffc, inner));
+                verify.extend(solid_depth(CYAN));
+                verify.extend(depth_rect_triangles(whole, 0x6000));
+                verify.extend(solid_depth(YELLOW));
+                verify.extend(depth_rect_triangles(
+                    Rect { x0: 0, y0: 0, x1: W, y1: H / 2 },
+                    0x2000,
+                ));
+                host.submit(verify);
+                let img = host
+                    .present_4x()
+                    .unwrap_or_else(|e| panic!("msaa={msaa:?} post-always dropped 4x: {e:?}"));
+                let s = img.0 / W;
+                for gy in 0..H {
+                    for gx in 0..W {
+                        let off = (FB_ADDR + (gy * W + gx) * 2) as usize;
+                        let g = u16::from_be_bytes([host.memory[off], host.memory[off + 1]]);
+                        let e = fn64_render::presented_rgba5551_to_rgba8888(g);
+                        let got =
+                            SplitScreenHost::sample_rgb(&img, gx * s + s / 2, gy * s + s / 2);
+                        assert_eq!(
+                            got,
+                            [e[0], e[1], e[2]],
+                            "msaa={msaa:?} post-always parity mismatch at ({gx},{gy})"
+                        );
+                    }
+                }
+                // Top-right border (0x4000) admitted nearer 0x2000 YELLOW;
+                // bottom-right border (0x4000) rejected farther 0x6000 CYAN.
+                assert_eq!(
+                    SplitScreenHost::sample_rgb(&img, (W - 1) * 4 + 2, 1 * 4 + 2),
+                    [255, 255, 0]
+                );
+                assert_eq!(
+                    SplitScreenHost::sample_rgb(&img, (W - 1) * 4 + 2, (H - 1) * 4 + 2),
+                    [0, 0, 0]
+                );
+            }
+        }
+
+        #[test]
+        fn host_4x_partial_color_and_packed_fill_over_z_preserves_exterior_depth_and_recovers() {
+            let whole = Rect { x0: 0, y0: 0, x1: W, y1: H };
+            // Sub-full clear leaving 1px bottom border (uniform 0xfffc from seed).
+            let main_z = Rect { x0: 0, y0: 0, x1: W, y1: H - 1 };
+            let scratch = Rect { x0: 0, y0: 0, x1: 4, y1: 3 };
+            let exterior = Rect { x0: 6, y0: 0, x1: W, y1: H - 1 };
+            let draw_color_over_z = |rect: Rect, color: u32| -> Vec<u32> {
+                let mut v = Vec::new();
+                v.extend([w(0x3f, (2 << 19) | (W - 1)), Z_ADDR]);
+                v.extend([w(0x2f, 0), 0]); // OneCycle, depth compare/update disabled
+                v.extend([w(0x3c, 0x00ff_ffff), 0xfffd_f6db]);
+                v.extend([w(0x3a, 0), color]);
+                v.extend(depth_rect_triangles(rect, 0));
+                v
+            };
+
+            for msaa in [PresentationMsaa::Off, PresentationMsaa::X4] {
+                let mut host = SplitScreenHost::new();
+                host.backend.presentation_geometry_control().set_msaa(msaa);
+                // Seed entire guest Z buffer to uniform far plane (0xfffc).
+                let far = 0xfffcu16.to_be_bytes();
+                for px in 0..(W * H) as usize {
+                    let off = Z_ADDR as usize + px * 2;
+                    host.memory[off..off + 2].copy_from_slice(&far);
+                }
+
+                // Frame 0: packed fill + color draw into scratch corner [0..4, 0..3)
+                // of Z mid-frame, followed by depth-tested draws ONLY outside scratch.
+                let mut f0 = Vec::new();
+                f0.extend(set_scissor(0, 0, W, H));
+                f0.extend(fill_rect_cmd(FB_ADDR, 0x0001, whole));
+                f0.extend(fill_rect_cmd(Z_ADDR, 0xfffc, main_z));
+                f0.extend(solid_depth(RED));
+                f0.extend(depth_rect_triangles(main_z, 0x2000));
+                // Borrow top-left corner of Z with packed fill (0x0000_0001) + color draw.
+                f0.extend(fill_rect_word_cmd(Z_ADDR, 0x0000_0001, scratch));
+                f0.extend(draw_color_over_z(scratch, BLUE));
+                // Exterior depth draw: farther CYAN (0x6000) must be rejected by
+                // preserved 0x2000 depth; nearer GREEN (0x1000) on right half passes.
+                f0.extend(solid_depth(CYAN));
+                f0.extend(depth_rect_triangles(exterior, 0x6000));
+                f0.extend(solid_depth(GREEN));
+                f0.extend(depth_rect_triangles(
+                    Rect { x0: 10, y0: 0, x1: W, y1: H - 1 },
+                    0x1000,
+                ));
+                host.submit(f0);
+                let img0 = host.present_4x().unwrap_or_else(|e| {
+                    panic!("msaa={msaa:?} frame 0 exterior draw after Z scratch dropped 4x: {e:?}")
+                });
+                assert_eq!(SplitScreenHost::sample_rgb(&img0, 7 * 4 + 2, 2 * 4 + 2), [255, 0, 0]);
+                assert_eq!(SplitScreenHost::sample_rgb(&img0, 12 * 4 + 2, 2 * 4 + 2), [0, 255, 0]);
+
+                // Frame 1: borrow scratch corner with packed fill + color draw, then
+                // re-clear ONLY the scratch corner to far plane (0xfffc), then draw
+                // full-screen farther CYAN (0x6000). Scratch corner must accept CYAN
+                // (freshly re-cleared), while exterior must reject CYAN (retains RED).
+                let mut f1 = Vec::new();
+                f1.extend(set_scissor(0, 0, W, H));
+                f1.extend(fill_rect_cmd(FB_ADDR, 0x0001, whole));
+                f1.extend(fill_rect_cmd(Z_ADDR, 0xfffc, main_z));
+                f1.extend(solid_depth(RED));
+                f1.extend(depth_rect_triangles(main_z, 0x2000));
+                f1.extend(fill_rect_word_cmd(Z_ADDR, 0x0000_0001, scratch));
+                f1.extend(draw_color_over_z(scratch, BLUE));
+                f1.extend(fill_rect_cmd(Z_ADDR, 0xfffc, scratch));
+                f1.extend(solid_depth(CYAN));
+                f1.extend(depth_rect_triangles(main_z, 0x6000));
+                host.submit(f1);
+                let img1 = host.present_4x().unwrap_or_else(|e| {
+                    panic!("msaa={msaa:?} frame 1 re-cleared Z scratch dropped 4x: {e:?}")
+                });
+                let s = img1.0 / W;
+                for gy in 0..H {
+                    for gx in 0..W {
+                        let off = (FB_ADDR + (gy * W + gx) * 2) as usize;
+                        let g = u16::from_be_bytes([host.memory[off], host.memory[off + 1]]);
+                        let e = fn64_render::presented_rgba5551_to_rgba8888(g);
+                        let got =
+                            SplitScreenHost::sample_rgb(&img1, gx * s + s / 2, gy * s + s / 2);
+                        assert_eq!(
+                            got,
+                            [e[0], e[1], e[2]],
+                            "msaa={msaa:?} frame 1 mismatch at ({gx},{gy})"
+                        );
+                    }
+                }
+                assert_eq!(
+                    SplitScreenHost::sample_rgb(&img1, 1 * 4 + 2, 1 * 4 + 2),
+                    [0, 255, 255],
+                    "re-cleared scratch corner must accept farther CYAN"
+                );
+                assert_eq!(
+                    SplitScreenHost::sample_rgb(&img1, 8 * 4 + 2, 4 * 4 + 2),
+                    [255, 0, 0],
+                    "untouched exterior must keep near RED depth and reject CYAN"
+                );
+
+                // Frame 2: next-frame sub-full Z clear must STILL succeed at 4x
+                // (proving frame 1's packed fill over [0..4, 0..3) did not falsely
+                // taint the bottom border row y = H - 1).
+                let mut f2 = Vec::new();
+                f2.extend(set_scissor(0, 0, W, H));
+                f2.extend(fill_rect_cmd(FB_ADDR, 0x0001, whole));
+                f2.extend(fill_rect_cmd(Z_ADDR, 0xfffc, main_z));
+                f2.extend(solid_depth(YELLOW));
+                f2.extend(depth_rect_triangles(whole, 0x2000));
+                host.submit(f2);
+                let img2 = host.present_4x().unwrap_or_else(|e| {
+                    panic!("msaa={msaa:?} frame 2 after packed fill dropped 4x: {e:?}")
+                });
+                assert_eq!(SplitScreenHost::sample_rgb(&img2, 8 * 4 + 2, 4 * 4 + 2), [255, 255, 0]);
+                assert_eq!(
+                    SplitScreenHost::sample_rgb(&img2, 8 * 4 + 2, (H - 1) * 4 + 2),
+                    [255, 255, 0]
+                );
+
+                // Frame 3 (fail-closed negative test): drawing with depth test INTO
+                // the un-recleared scratch corner MUST fail closed (`UnsupportedTask`).
+                let mut f3 = Vec::new();
+                f3.extend(set_scissor(0, 0, W, H));
+                f3.extend(fill_rect_cmd(FB_ADDR, 0x0001, whole));
+                f3.extend(fill_rect_cmd(Z_ADDR, 0xfffc, whole));
+                f3.extend(draw_color_over_z(scratch, BLUE));
+                f3.extend(solid_depth(RED));
+                f3.extend(depth_rect_triangles(scratch, 0x2000));
+                host.submit(f3);
+                assert_eq!(
+                    host.present_4x(),
+                    Err(PresentationGeometryUnavailable::UnsupportedTask),
+                    "msaa={msaa:?} depth draw into un-recleared Z scratch must fail closed"
+                );
+            }
+        }
     }
 
     fn decode_words_for_plan(
@@ -4646,5 +5219,306 @@ mod tests {
                 "{label} must NOT truncate prior frame history"
             );
         }
+    }
+
+    #[test]
+    fn depth_region_subtract_rect_handles_corner_hole_edge_and_limit() {
+        // Corner scratch patch subtraction and exact re-insertion recovery.
+        let full = Rect { x0: 0, y0: 0, x1: 384, y1: 240 };
+        let scratch = Rect { x0: 0, y0: 0, x1: 21, y1: 17 };
+        let mut r = DepthRegion::single(full);
+        assert!(r.subtract_rect(scratch));
+        assert!(!r.contains_rect(scratch));
+        assert!(!r.contains_rect(Rect { x0: 20, y0: 16, x1: 30, y1: 30 }));
+        assert!(r.contains_rect(Rect { x0: 21, y0: 0, x1: 384, y1: 240 }));
+        assert!(r.contains_rect(Rect { x0: 0, y0: 17, x1: 384, y1: 240 }));
+        assert!(r.insert(scratch));
+        assert_eq!(r.rects, vec![full]);
+
+        // Interior hole splits into 4 disjoint strips and compacts cleanly on refill.
+        let box_rect = Rect { x0: 0, y0: 0, x1: 16, y1: 8 };
+        let hole = Rect { x0: 4, y0: 2, x1: 12, y1: 6 };
+        let mut h = DepthRegion::single(box_rect);
+        assert!(h.subtract_rect(hole));
+        assert!(!h.contains_rect(hole));
+        assert!(!h.contains_rect(box_rect));
+        assert!(h.contains_rect(Rect { x0: 0, y0: 0, x1: 16, y1: 2 }));
+        assert!(h.contains_rect(Rect { x0: 0, y0: 6, x1: 16, y1: 8 }));
+        assert!(h.contains_rect(Rect { x0: 0, y0: 0, x1: 4, y1: 8 }));
+        assert!(h.contains_rect(Rect { x0: 12, y0: 0, x1: 16, y1: 8 }));
+        assert!(h.insert(hole));
+        assert_eq!(h.rects, vec![box_rect]);
+
+        // Subtracting the entire region empties `rects`.
+        assert!(h.subtract_rect(box_rect));
+        assert!(h.rects.is_empty());
+
+        // Pathological fragmentation exceeding `MAX_KNOWN_RECTS` fails closed
+        // without leaving a corrupted partial state.
+        let mut grid = DepthRegion::single(Rect { x0: 0, y0: 0, x1: 256, y1: 256 });
+        let mut overflowed = false;
+        for gy in 0..16u32 {
+            for gx in 0..16u32 {
+                let cell = Rect {
+                    x0: gx * 4 + 1,
+                    y0: gy * 4 + 1,
+                    x1: gx * 4 + 3,
+                    y1: gy * 4 + 3,
+                };
+                if !grid.subtract_rect(cell) {
+                    overflowed = true;
+                    break;
+                }
+            }
+            if overflowed {
+                break;
+            }
+        }
+        assert!(overflowed, "exceeding MAX_KNOWN_RECTS must fail closed");
+        assert!(grid.rects.len() <= MAX_KNOWN_RECTS);
+    }
+
+    #[test]
+    fn zero_depth_border_prunes_comparing_draws_across_many_frames_and_respects_always_or_decal() {
+        let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x20_0000).unwrap();
+        let z_key = ColorTargetKey::try_new(
+            layout.address(0x1000).unwrap(),
+            crate::ColorTargetExtent::try_new(320, 240).unwrap(),
+            ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let fb_key = ColorTargetKey::try_new(
+            layout.address(0x4_0000).unwrap(),
+            crate::ColorTargetExtent::try_new(320, 240).unwrap(),
+            ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let whole = Rect::of(z_key);
+        let inner = Rect { x0: 0, y0: 0, x1: 319, y1: 239 };
+
+        let mut histories = Histories::default();
+        // Zero-initialized guest Z buffer (`0x0000` on outer 1px borders).
+        histories.published.insert(
+            z_key,
+            Published {
+                generation: 0,
+                bytes: Arc::new(vec![0u8; (320 * 240 * 2) as usize]),
+                commit: 0,
+            },
+        );
+        histories.published.insert(
+            fb_key,
+            Published {
+                generation: 0,
+                bytes: Arc::new(vec![0u8; (320 * 240 * 2) as usize]),
+                commit: 0,
+            },
+        );
+        let dummy_inputs = Arc::new(DrawInputs::untextured(Vec::new()));
+        let draw_op = Op::Draws {
+            inputs: Arc::clone(&dummy_inputs),
+            first: 0,
+            count: 30,
+            depth_only: false,
+        };
+        let comparing_step = Step {
+            key: fb_key,
+            depth: Some(DepthUse {
+                address: z_key.address().get(),
+                preserves_zero_depth: true,
+                updates: true,
+            }),
+            covers: whole,
+            depth_covers: DepthRegion::single(whole),
+            kind: StepKind::Draw {
+                first: 0,
+                tiles: Vec::new(),
+            },
+        };
+
+        // 2,000 frames (60,000 total draws >> MAX_DRAWS) touching the full
+        // 320x240 extent with sub-full [0..319, 0..239) Z clears every frame:
+        // depth lineage stays pinned at 3 DepthFills (count == 6) after each clear.
+        for frame in 0..2_000u32 {
+            histories
+                .fill(fb_key, whole, FillColor::from_wire(0x0001_0001), true)
+                .unwrap();
+            histories.fill_depth(z_key, inner, FillColor::from_wire(0xfffc_fffc), true);
+            {
+                let lineage = &histories.depth[&z_key.address().get()];
+                assert_eq!(
+                    lineage.count, 6,
+                    "frame {frame} leaked border draws into DepthLineage"
+                );
+                assert!(lineage.known.contains_rect(whole));
+                assert!(lineage
+                    .ops
+                    .iter()
+                    .all(|e| matches!(e.op, Op::DepthFill { .. })));
+            }
+            histories
+                .draw(&comparing_step, draw_op.clone())
+                .unwrap_or_else(|e| panic!("frame {frame} failed: {e:?}"));
+            // Simulate conservative z_drawn taint across whole after frame 0.
+            histories.z_drawn.insert(z_key.address().get(), whole);
+        }
+
+        // A draw with `preserves_zero_depth == false` (CompareFunction::Always
+        // or Decal with Z_UPD) touching the border MUST drop the border from
+        // `zero_depth` so subsequent sub-full clears retain that border write.
+        let non_preserving_step = Step {
+            key: fb_key,
+            depth: Some(DepthUse {
+                address: z_key.address().get(),
+                preserves_zero_depth: false,
+                updates: true,
+            }),
+            covers: whole,
+            depth_covers: DepthRegion::single(whole),
+            kind: StepKind::Draw {
+                first: 0,
+                tiles: Vec::new(),
+            },
+        };
+        histories
+            .draw(&non_preserving_step, draw_op.clone())
+            .unwrap();
+        histories.fill_depth(z_key, inner, FillColor::from_wire(0xfffc_fffc), true);
+        let lineage = &histories.depth[&z_key.address().get()];
+        assert!(
+            lineage.zero_depth.rects.is_empty(),
+            "non-zero-preserving depth update must clear zero_depth on touched pixels"
+        );
+        assert!(
+            lineage.ops.iter().any(|e| matches!(e.op, Op::Draws { .. })),
+            "non-zero-preserving border draw must be retained across sub-full clear"
+        );
+    }
+
+    #[test]
+    fn color_bank_too_many_draws_preserves_valid_depth_lineage_and_recovers() {
+        let mut histories = Histories::default();
+        let z_key = image(0x1000);
+        let fb_a = image(0x2000);
+        let fb_b = image(0x3000);
+        let whole = Rect::of(fb_a);
+        let bytes = Arc::new(vec![0u8; 256]);
+        for key in [z_key, fb_a, fb_b] {
+            histories.published.insert(
+                key,
+                Published {
+                    generation: 0,
+                    bytes: Arc::clone(&bytes),
+                    commit: 0,
+                },
+            );
+        }
+        // Seed Z with a valid DepthLineage, and pre-fill fb_a's color bank right
+        // up to MAX_DRAWS so one more depth-updating draw overflows ONLY fb_a's
+        // color bank while Z's DepthLineage remains far below MAX_DRAWS.
+        histories.fill_depth(z_key, whole, FillColor::from_wire(0xfffc_fffc), true);
+        let mut bank_a = Bank::new(fb_a, Arc::clone(&bytes));
+        bank_a.count = MAX_DRAWS - 1;
+        histories.banks.push(bank_a);
+
+        let mut plan = MemberPlan {
+            stamp: 1,
+            steps: Vec::new(),
+            triangles: 4,
+            raw_triangles: vec![None; 4],
+            written_rects: Vec::new(),
+            backgrounds: Vec::new(),
+        };
+        let t = Arc::new(DrawTiles {
+            table: [TileBindingParams::unbound(); 8],
+            base: 0,
+            max_level: 0,
+        });
+        // Step 0: overflows fb_a's color bank (+2 > MAX_DRAWS) while updating Z.
+        plan.push(
+            fb_a,
+            Some(DepthUse {
+                address: z_key.address().get(),
+                preserves_zero_depth: true,
+                updates: true,
+            }),
+            whole,
+            StepKind::Draw {
+                first: 0,
+                tiles: vec![Arc::clone(&t); 2],
+            },
+        );
+        // Step 1: fb_a is now `AlreadyLost`, yet still updates Z.
+        plan.push(
+            fb_a,
+            Some(DepthUse {
+                address: z_key.address().get(),
+                preserves_zero_depth: true,
+                updates: true,
+            }),
+            whole,
+            StepKind::Draw {
+                first: 2,
+                tiles: vec![Arc::clone(&t); 2],
+            },
+        );
+        // Step 2: sibling target fb_b uses the same Z buffer in the same packet.
+        plan.push(
+            fb_b,
+            Some(DepthUse {
+                address: z_key.address().get(),
+                preserves_zero_depth: true,
+                updates: false,
+            }),
+            whole,
+            StepKind::Shaded(Vec::new()),
+        );
+        let inputs = Arc::new(DrawInputs::untextured(Vec::new()));
+        let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x10_0000).unwrap();
+        let (mut backend, mut session) = crate::production::WgpuBackend::try_new().unwrap();
+        let raw_sub = fn64_render::OwnedRawDpcSubmission::from_rdram_words(
+            0x1000,
+            0x1008,
+            vec![0x2700_0000, 0],
+        )
+        .unwrap();
+        let cap = fn64_render::OwnedRawDpcCapture::new(
+            raw_sub,
+            layout,
+            1,
+            fn64_render_ir::TemporalBoundary::new(1, fn64_render_ir::DpInterruptState::Clear),
+        );
+        let planned = fn64_render::RawDpcBackend::plan_raw_dpc(
+            &mut backend,
+            session.plan_request(cap),
+        )
+        .unwrap();
+        let submission = session
+            .finalize_and_submit(
+                planned,
+                fn64_render_ir::DeferredGuestReadCapture::new(Vec::new()),
+            )
+            .unwrap()
+            .submission();
+
+        let res = histories.commit(
+            &submission,
+            Some((&plan, &inputs)),
+            vec![
+                (fb_a, 1, 1, Arc::clone(&bytes)),
+                (fb_b, 1, 1, Arc::clone(&bytes)),
+            ],
+        );
+        assert_eq!(res, Err(Some(Loss::TooManyDraws)));
+        // fb_a dropped cleanly, fb_b succeeded, and Z's DepthLineage survived
+        // with both depth-updating steps intact (never wedging in UnknownDepth).
+        assert!(!histories.banks.iter().any(|b| b.key == fb_a));
+        assert!(histories.banks.iter().any(|b| b.key == fb_b));
+        let lineage = histories
+            .depth
+            .get(&z_key.address().get())
+            .expect("color-bank TooManyDraws must preserve valid DepthLineage");
+        assert!(lineage.known.contains_rect(whole));
+        assert_eq!(lineage.count, 2 + 2 + 2);
     }
 }
