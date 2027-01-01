@@ -550,6 +550,84 @@ class MainCIGateCLIIntegrationTests(unittest.TestCase):
         self.assertIn("WARNING: allowing landing despite RED main CI", r_allowed.stderr)
         self.assertIn("no full-gate receipt", r_allowed.stderr)
 
+    def test_non_rust_receipt_passes_plain_but_fails_full_and_exhaustive(self):
+        bare = self.tmp / "nr-origin.git"
+        repo = self.tmp / "nr-work"
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@t",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], env=env, check=True)
+        subprocess.run(["git", "clone", "-q", str(bare), str(repo)], env=env, check=True)
+        (repo / "scripts").mkdir()
+        shutil.copy2(LAND_TRAIN, repo / "scripts" / "land-train.py")
+        (repo / "README.md").write_text("base\n")
+        subprocess.run(["git", "add", "."], cwd=repo, env=env, check=True)
+        subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, env=env, check=True)
+        subprocess.run(["git", "push", "-q", "origin", "main"], cwd=repo, env=env, check=True)
+        (repo / "README.md").write_text("docs tweak\n")
+        subprocess.run(["git", "commit", "-qam", "docs tweak"], cwd=repo, env=env, check=True)
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=env, text=True).strip()
+        tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=repo, env=env, text=True).strip()
+        log_file = self.tmp / "nr-gate.log"
+        log_file.write_text("== local gate PASS\n")
+
+        rec = subprocess.run(
+            [
+                sys.executable,
+                str(repo / "scripts" / "land-train.py"),
+                "record-receipt",
+                "--tree", tree,
+                "--head", head,
+                "--steps", "48",
+                "--holder", "nr-holder",
+                "--run-id", "20270101T000000-2",
+                "--log", str(log_file),
+                "--scope", "full",
+                "--scoped",
+                "--non-rust",
+                "--crates", "",
+                "--skipped-lanes=",
+            ],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(rec.returncode, 0, rec.stderr)
+
+        plain = subprocess.run(
+            [sys.executable, str(repo / "scripts" / "land-train.py"), "has-receipt", "--sha", head],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+
+        full = subprocess.run(
+            [sys.executable, str(repo / "scripts" / "land-train.py"), "has-receipt", "--full", "--sha", head],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(full.returncode, 0, "non-rust receipt must NOT satisfy has-receipt --full")
+
+        exhaustive = subprocess.run(
+            [sys.executable, str(repo / "scripts" / "land-train.py"), "has-receipt", "--exhaustive", "--sha", head],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(exhaustive.returncode, 0, "non-rust receipt must NOT satisfy has-receipt --exhaustive")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

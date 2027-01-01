@@ -56,6 +56,7 @@ NON_RUST_FORBIDDEN_EXACT = frozenset({
     "rust-toolchain.toml",
     "deny.toml",
     "docs/compat.toml",
+    "docs/MOD-PROFILES.md",  # read as a Rust test input in crates/fn64-shell/src/mod_profile/tests.rs
     ".github/ci/feature-lanes.json",
     ".github/ci/affected-rules.json",
     "scripts/hardware-suite.py",
@@ -354,6 +355,7 @@ def self_test() -> int:
     assert plan_for("scripts/test_runtime_handoff.py", "README.md")["mode"] == "non-rust"
     for must_not_be_nonrust in (
         "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "deny.toml", "docs/compat.toml",
+        "docs/MOD-PROFILES.md",
         "docs/rt64/x.json", "docs/samples/aot-shell-driver.rs", "docs/samples/aot-build-report.jsonl",
         "scripts/hardware-suite.py", "scripts/macos-game-launcher.m", "vendor/a/b.c", "foo.wgsl", "bar.h",
     ):

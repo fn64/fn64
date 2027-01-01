@@ -877,6 +877,7 @@ class NonRustGateScopeAndSccacheTests(unittest.TestCase):
             ["rust-toolchain.toml"],
             ["deny.toml"],
             ["docs/compat.toml"],
+            ["docs/MOD-PROFILES.md"],
             ["docs/rt64/inventory.json"],
             ["docs/samples/aot-shell-driver.rs"],
             ["docs/samples/aot-build-report.jsonl"],
@@ -941,6 +942,7 @@ class NonRustGateScopeAndSccacheTests(unittest.TestCase):
                 "--log", str(log_file),
                 "--scope", "full",
                 "--scoped",
+                "--non-rust",
                 "--crates", "",
                 "--skipped-lanes=",
             ],
@@ -951,7 +953,12 @@ class NonRustGateScopeAndSccacheTests(unittest.TestCase):
         )
         self.assertEqual(rec.returncode, 0, rec.stderr)
 
-        # land.sh accepts the non-rust receipt
+        receipt_path = repo / ".git" / "fn64-gate-receipts" / nr_tree
+        doc = json.loads(receipt_path.read_text())
+        self.assertIs(doc["non_rust"], True)
+        self.assertIs(doc["exhaustive"], False)
+
+        # Plain land.sh accepts the non-rust receipt
         chk = subprocess.run(
             [sys.executable, str(repo / "scripts" / "land-train.py"), "has-receipt", "--sha", nr_head],
             cwd=repo,
@@ -961,9 +968,40 @@ class NonRustGateScopeAndSccacheTests(unittest.TestCase):
         )
         self.assertEqual(chk.returncode, 0, chk.stderr)
 
-        # main-watch still rejects it so post-land exhaustive verification runs
+        # land.sh --full (`has-receipt --full`) MUST reject a non-rust receipt!
+        chk_full = subprocess.run(
+            [sys.executable, str(repo / "scripts" / "land-train.py"), "has-receipt", "--full", "--sha", nr_head],
+            cwd=repo,
+            env=self.git_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(chk_full.returncode, 0, "non-rust receipt must NOT satisfy has-receipt --full")
+
+        # has-receipt --exhaustive and main-watch MUST reject it too
+        chk_ex = subprocess.run(
+            [sys.executable, str(repo / "scripts" / "land-train.py"), "has-receipt", "--exhaustive", "--sha", nr_head],
+            cwd=repo,
+            env=self.git_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(chk_ex.returncode, 0, "non-rust receipt must NOT satisfy has-receipt --exhaustive")
         watcher = mw_mod.Watch(repo)
         self.assertFalse(watcher.receipt_for(nr_head))
+
+        # Tampering non_rust True -> False MUST fail HMAC!
+        tampered = dict(doc, non_rust=False)
+        receipt_path.write_text(json.dumps(tampered, indent=1) + "\n")
+        chk_tampered = subprocess.run(
+            [sys.executable, str(repo / "scripts" / "land-train.py"), "has-receipt", "--full", "--sha", nr_head],
+            cwd=repo,
+            env=self.git_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(chk_tampered.returncode, 0, "tampered non_rust flag must fail HMAC")
+        receipt_path.write_text(json.dumps(doc, indent=1) + "\n")
 
         # Subsequent Rust commit has a new tree and MUST NOT reuse the non-rust receipt
         (repo / "lib.rs").write_text("pub fn x() {}\n")
@@ -1028,11 +1066,15 @@ class NonRustGateScopeAndSccacheTests(unittest.TestCase):
         got_off = run_cargo_slot(fake_with, ["check", "-p", "fn64-diag"], {"FN64_SCCACHE": "off"})
         self.assertEqual(got_off["WRAPPER"], "")
 
-        # 4. Preserves caller RUSTC_WRAPPER (both custom and explicit empty)
+        # 4. Preserves caller RUSTC_WRAPPER and CARGO_BUILD_RUSTC_WRAPPER (both custom and explicit empty)
         got_custom = run_cargo_slot(fake_with, ["check"], {"RUSTC_WRAPPER": "/custom/wrapper"})
         self.assertEqual(got_custom["WRAPPER"], "/custom/wrapper")
         got_empty = run_cargo_slot(fake_with, ["check"], {"RUSTC_WRAPPER": ""})
         self.assertEqual(got_empty["WRAPPER"], "")
+        got_cargo_wrap = run_cargo_slot(fake_with, ["check"], {"CARGO_BUILD_RUSTC_WRAPPER": "/custom/cargo-wrap"})
+        self.assertEqual(got_cargo_wrap["WRAPPER"], "<unset>")
+        got_cargo_wrap_empty = run_cargo_slot(fake_with, ["check"], {"CARGO_BUILD_RUSTC_WRAPPER": ""})
+        self.assertEqual(got_cargo_wrap_empty["WRAPPER"], "<unset>")
 
         # 5. Preserves explicit SCCACHE_DIR and SCCACHE_CACHE_SIZE
         got_cfg = run_cargo_slot(
@@ -1046,6 +1088,8 @@ class NonRustGateScopeAndSccacheTests(unittest.TestCase):
         self.assertEqual(got_xwin["WRAPPER"], "<unset>")
         got_win = run_cargo_slot(fake_with, ["check", "--target", "x86_64-pc-windows-msvc"])
         self.assertEqual(got_win["WRAPPER"], "<unset>")
+        got_env_win = run_cargo_slot(fake_with, ["check"], {"CARGO_BUILD_TARGET": "x86_64-pc-windows-msvc"})
+        self.assertEqual(got_env_win["WRAPPER"], "<unset>")
 
 
 if __name__ == "__main__":

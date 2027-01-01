@@ -5,9 +5,9 @@
 # Shared local sccache auto-wiring (fail-open & hermetic):
 # - Set FN64_SCCACHE=off (or 0/false/no) to bypass sccache completely (exports
 #   RUSTC_WRAPPER="" so even a global ~/.cargo/config.toml rustc-wrapper is cleared).
-# - Preserves any caller-supplied RUSTC_WRAPPER (including empty RUSTC_WRAPPER="").
-# - Skips auto-enabling for `xwin` and Windows cross-compile targets so xwin / clang-cl
-#   cross-compilation stays safe.
+# - Preserves any caller-supplied RUSTC_WRAPPER or CARGO_BUILD_RUSTC_WRAPPER (including "").
+# - Skips auto-enabling for `xwin` and Windows cross-compile targets (`--target` or
+#   CARGO_BUILD_TARGET containing `windows`) so xwin / clang-cl cross-compilation stays safe.
 # - Otherwise, when `sccache` is on PATH, exports RUSTC_WRAPPER, SCCACHE_DIR (defaulting
 #   to $FN64_BUILD_ROOT/sccache when present, else /Volumes/External/sccache when
 #   /Volumes/External exists, else ${XDG_CACHE_HOME:-$HOME/.cache}/fn64-sccache), and
@@ -25,6 +25,7 @@ fi
 fn64_is_cross_or_xwin() {
   local arg prev=""
   [[ "${1:-}" == "xwin" ]] && return 0
+  [[ "${CARGO_BUILD_TARGET:-}" == *windows* ]] && return 0
   for arg in ${1+"$@"}; do
     case "$arg" in
       *windows-msvc*|*windows-gnu*) return 0 ;;
@@ -42,7 +43,7 @@ case "${FN64_SCCACHE:-auto}" in
     export RUSTC_WRAPPER=""
     ;;
   *)
-    if [[ -z "${RUSTC_WRAPPER+x}" ]] && ! fn64_is_cross_or_xwin ${1+"$@"}; then
+    if [[ -z "${RUSTC_WRAPPER+x}" && -z "${CARGO_BUILD_RUSTC_WRAPPER+x}" ]] && ! fn64_is_cross_or_xwin ${1+"$@"}; then
       sccache_bin="$(command -v sccache 2>/dev/null || true)"
       if [[ -n "$sccache_bin" && -x "$sccache_bin" ]]; then
         export RUSTC_WRAPPER="$sccache_bin"

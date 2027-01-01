@@ -980,20 +980,23 @@ class Train:
             key = (self.receipts / ".key").read_bytes()
             scope = doc.get("scope", "full")
             raw_exhaustive = doc.get("exhaustive")
+            raw_non_rust = doc.get("non_rust")
             if raw_exhaustive is not None and not isinstance(raw_exhaustive, bool):
+                return False
+            if raw_non_rust is not None and not isinstance(raw_non_rust, bool):
                 return False
             if doc.get("skipped_lanes") and scope == "full":
                 return False
             if scope != "full" and not (doc.get("rustc") == rustc_version() and self.watcher_alive()):
                 return False
-            if require_exhaustive and not (scope == "full" and raw_exhaustive is True):
+            if require_exhaustive and not (scope == "full" and raw_exhaustive is True and not raw_non_rust):
                 return False
             return (
                 doc.get("schema") == RECEIPT_SCHEMA
                 and doc.get("tree") == tree
                 and doc.get("mode") == "full"
                 and doc.get("exit") == 0
-                and (not require_full_scope or doc.get("scope", "full") == "full")
+                and (not require_full_scope or (doc.get("scope", "full") == "full" and not raw_non_rust))
                 and isinstance(doc.get("log"), str)
                 and Path(doc["log"]).is_file()
                 and hmac.compare_digest(str(doc.get("mac", "")), self.receipt_mac(key, doc))
@@ -1013,10 +1016,12 @@ class Train:
             doc["rustc"] = rustc_version()
             if not doc["rustc"]:
                 raise SystemExit("land-train: cannot read `rustc -V`, so an affected-scope receipt cannot name its toolchain")
-        elif meta.get("scoped"):
+        elif meta.get("scoped") or meta.get("non_rust"):
             doc["exhaustive"] = False
         else:
             doc["exhaustive"] = True
+        if meta.get("non_rust"):
+            doc["non_rust"] = True
         if meta.get("skipped_lanes"):
             if meta.get("scope", "full") == "full":
                 raise SystemExit(f"land-train: a full-scope gate skipped lanes {meta['skipped_lanes']}; it is not full")
@@ -3727,6 +3732,7 @@ def main(argv):
     rr.add_argument("--log", required=True)
     rr.add_argument("--scope", choices=["full", "affected"], default="full")
     rr.add_argument("--scoped", action="store_true", help="mark a full-scope receipt as diff-scoped (not exhaustive)")
+    rr.add_argument("--non-rust", action="store_true", help="mark a receipt as strictly non-Rust (never satisfies --full or --exhaustive)")
     rr.add_argument("--crates", default="")
     rr.add_argument("--skipped-lanes", default="", help="comma-separated lanes the gate skipped (affected scope only)")
     for name in ("run", "run-main", "withdraw", "status"):
@@ -3789,11 +3795,11 @@ def main(argv):
         if not Path(ns.log).is_file():
             raise SystemExit(f"land-train: gate log not found: {ns.log}")
         meta = dict(head=ns.head, steps=ns.steps, holder=ns.holder, run_id=ns.run_id, log=str(Path(ns.log).resolve()),
-                    scope=ns.scope, scoped=ns.scoped, crates=ns.crates,
+                    scope=ns.scope, scoped=ns.scoped, non_rust=ns.non_rust, crates=ns.crates,
                     skipped_lanes=[x for x in ns.skipped_lanes.split(",") if x],
                     allow_revert=allowed_reverts(t.cwd, ns.head) if re.fullmatch(r"[0-9a-f]{40,64}", ns.head) else [])
         t.record_receipt(ns.tree, meta)
-        if ns.scope == "full" and not ns.scoped:
+        if ns.scope == "full" and not ns.scoped and not ns.non_rust:
             t.record_patch_receipt(ns.tree, ns.head, meta)
         return 0
     if ns.cmd == "withdraw":

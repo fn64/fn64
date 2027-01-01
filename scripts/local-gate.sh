@@ -453,19 +453,22 @@ if [[ -n "$gate_tree" && "$(git rev-parse 'HEAD^{tree}')" == "$gate_tree" \
     || { echo "local-gate: cannot read the skipped lanes, so no receipt can be recorded" >&2; exit 1; }
   receipt_scope="${gate_scope%%:*}"
   receipt_scoped=0
+  receipt_non_rust=0
   if [[ $use_full_scope -eq 1 ]]; then
     receipt_scoped=1
   elif [[ $non_rust_mode -eq 1 ]]; then
-    # Record a scoped full-mode receipt (`exhaustive: false`) so `land.sh` and `land-train.py`
-    # accept strictly non-Rust commits without requiring Rust compilation, while `main-watch`
-    # (`has-receipt --full --exhaustive`) still runs its post-land exhaustive verification.
+    # Record a scoped non-Rust receipt (`exhaustive: false`, `non_rust: true`) so plain
+    # `land.sh` accepts strictly non-Rust commits without Rust compilation, while both
+    # `land.sh --full` (`has-receipt --full`) and `main-watch` (`--exhaustive`) reject it.
     receipt_scope="full"
     receipt_scoped=1
+    receipt_non_rust=1
   fi
   receipt_cmd=(python3 scripts/land-train.py record-receipt --tree "$gate_tree" --head "$(git rev-parse HEAD)"
     --steps "$count" --holder "$holder" --run-id "$FN64_GATE_RUN_ID" --log "$gate_log"
     --scope "$receipt_scope" --crates "$gate_crates" --skipped-lanes="$skipped_lanes")
   [[ $receipt_scoped -eq 1 ]] && receipt_cmd+=(--scoped)
+  [[ $receipt_non_rust -eq 1 ]] && receipt_cmd+=(--non-rust)
   "${receipt_cmd[@]}" \
     || { echo "local-gate: could not record the receipt" >&2; exit 1; }
   printf '== receipt recorded for tree %s\n' "$gate_tree"

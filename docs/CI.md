@@ -127,14 +127,15 @@ no caller-supplied `RUSTC_WRAPPER` is set:
 
 * `FN64_SCCACHE=off` (or `0`/`false`/`no`): disables sccache and exports `RUSTC_WRAPPER=""` so
   even a global `~/.cargo/config.toml` `rustc-wrapper` is bypassed.
-* `RUSTC_WRAPPER`: preserved verbatim when already set in the environment (including `""`).
+* `RUSTC_WRAPPER` / `CARGO_BUILD_RUSTC_WRAPPER`: preserved verbatim when already set in the
+  environment (including `""`).
 * `SCCACHE_DIR`: defaults to `${FN64_BUILD_ROOT:-/Volumes/External/fn64-builds}/sccache` when
   that directory exists (Studio's warm shared cache), else `/Volumes/External/sccache` when
   `/Volumes/External` is mounted, else `${XDG_CACHE_HOME:-$HOME/.cache}/fn64-sccache`.
 * `SCCACHE_CACHE_SIZE`: defaults to `40G`.
-* Cross-compile safety: `xwin` subcommands and `--target *windows*` invocations are left
-  untouched (no forced `RUSTC_WRAPPER`). When `sccache` is absent from `PATH`, `cargo-slot.sh`
-  fails open silently.
+* Cross-compile safety: `xwin` subcommands, `--target *windows*`, and `CARGO_BUILD_TARGET`
+  containing `windows` are left untouched (no forced `RUSTC_WRAPPER`). When `sccache` is absent
+  from `PATH`, `cargo-slot.sh` fails open silently.
 
 ## Fast non-Rust local gate scope
 
@@ -152,9 +153,10 @@ crate-referenced changes), `scripts/pipeline-affected.py` resolves `mode: "non-r
   plus `scripts/test-local-gate-scope.py`).
 * Skips all Cargo compilation, `cargo-hack`, standalone tool workspaces, feature lanes, no-op
   rebuild checks, and Windows MSVC cross-checks.
-* Records a scoped receipt (`scope: full`, `exhaustive: false`) accepted by `scripts/land.sh`
-  and `scripts/land-train.py`, while `scripts/main-watch.py` (`has-receipt --full --exhaustive`)
-  still runs its post-land exhaustive verification.
+* Records a scoped non-Rust receipt (`scope: full`, `exhaustive: false`, `non_rust: true`)
+  accepted by plain `scripts/land.sh` (`has-receipt`), while both `scripts/land.sh --full`
+  (`has-receipt --full`) and `scripts/main-watch.py` (`has-receipt --full --exhaustive`) reject
+  it so explicit full gates and post-land exhaustive verification still run Rust checks.
 * Any Rust, Cargo, C/C++, shader, vendor, crate-referenced, or unclassified file — or passing
   `--full` / `--exhaustive` explicitly — requires the Rust gate.
 
