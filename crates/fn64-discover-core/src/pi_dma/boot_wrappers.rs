@@ -8292,7 +8292,8 @@ fn read_holder(regs: &[CVal; 32], stack: &BTreeMap<i32, CVal>, h: Holder) -> CVa
 
 /// Step one plain instruction for chunked `osPiStartDma` verification.
 /// Returns `false` (fail-closed) on any disallowed PI MMIO store or unknown-base
-/// memory store.
+/// memory store. Outside Phase 1, `non_stack_store_seen` is pinned `true` so
+/// `CVal::GlobalFlag` is never minted past the prologue.
 fn step_chunked_pi_word(
     word: u32,
     regs: &mut [CVal; 32],
@@ -8300,6 +8301,27 @@ fn step_chunked_pi_word(
     allow_fixed_cap_step: Option<u32>,
     allow_sp_escape: bool,
     sp_escaped: &mut bool,
+) -> bool {
+    let mut non_stack_store_seen = true;
+    step_chunked_pi_word_with_store_latch(
+        word,
+        regs,
+        stack,
+        allow_fixed_cap_step,
+        allow_sp_escape,
+        sp_escaped,
+        &mut non_stack_store_seen,
+    )
+}
+
+fn step_chunked_pi_word_with_store_latch(
+    word: u32,
+    regs: &mut [CVal; 32],
+    stack: &mut BTreeMap<i32, CVal>,
+    allow_fixed_cap_step: Option<u32>,
+    allow_sp_escape: bool,
+    sp_escaped: &mut bool,
+    non_stack_store_seen: &mut bool,
 ) -> bool {
     if word == 0 {
         return true;
@@ -8477,7 +8499,7 @@ fn step_chunked_pi_word(
                         .unwrap_or(CVal::Unknown),
                     CVal::Const(base) => {
                         let addr = base.wrapping_add(imm as u32);
-                        if (0x8000_0000..0x8080_0000).contains(&addr) {
+                        if !*non_stack_store_seen && (0x8000_0000..0x8080_0000).contains(&addr) {
                             CVal::GlobalFlag
                         } else {
                             CVal::Unknown
@@ -8502,6 +8524,7 @@ fn step_chunked_pi_word(
                     stack.insert(slot, regs[rt]);
                 }
                 CVal::Const(base) => {
+                    *non_stack_store_seen = true;
                     let addr = base.wrapping_add(imm as u32);
                     if rt == 29 || matches!(regs[rt], CVal::Stack(_)) {
                         return false;
@@ -8512,7 +8535,10 @@ fn step_chunked_pi_word(
                         return false;
                     }
                 }
-                _ => return false,
+                _ => {
+                    *non_stack_store_seen = true;
+                    return false;
+                }
             }
         }
         0x28 | 0x29 | 0x2a | 0x2c | 0x2d | 0x2e | 0x38..=0x3f => {
@@ -8524,16 +8550,23 @@ fn step_chunked_pi_word(
                     stack.retain(|&s, _| s + 4 <= (slot & !7) || s >= (slot & !7) + 8);
                 }
                 CVal::Const(base) => {
+                    *non_stack_store_seen = true;
                     let addr = base.wrapping_add(imm as u32);
                     if is_pi_mmio_addr(addr) {
                         return false;
                     }
                 }
-                _ => return false,
+                _ => {
+                    *non_stack_store_seen = true;
+                    return false;
+                }
             }
             if let Some(dst) = crate::pi_dma::epi_wrappers::written_gpr_pub(word) {
                 regs[dst as usize] = CVal::Unknown;
             }
+        }
+        0x2f => {
+            *non_stack_store_seen = true;
         }
         _ => {
             if let Some(dst) = crate::pi_dma::epi_wrappers::written_gpr_pub(word) {
@@ -8645,6 +8678,7 @@ fn verify_chunked_pi_min_clamp_loop(
     regs[29] = CVal::Stack(0);
     let mut stack = BTreeMap::<i32, CVal>::new();
     let mut sp_escaped = false;
+    let mut non_stack_store_seen = false;
     let mut required_zero_arg: Option<u8> = None;
     let mut align_checks: Vec<(u8, u32)> = Vec::new();
 
@@ -8665,7 +8699,15 @@ fn verify_chunked_pi_min_clamp_loop(
         let pc = entry_va.wrapping_add((i as u32).wrapping_mul(4));
         match classify_control(word) {
             ControlOp::Plain => {
-                if !step_chunked_pi_word(word, &mut regs, &mut stack, None, true, &mut sp_escaped) {
+                if !step_chunked_pi_word_with_store_latch(
+                    word,
+                    &mut regs,
+                    &mut stack,
+                    None,
+                    true,
+                    &mut sp_escaped,
+                    &mut non_stack_store_seen,
+                ) {
                     return None;
                 }
                 i += 1;
@@ -8676,10 +8718,18 @@ fn verify_chunked_pi_min_clamp_loop(
                     return None;
                 }
                 let target = direct_jal_target(word, VirtualAddress::new(pc))?;
-                if !step_chunked_pi_word(delay, &mut regs, &mut stack, None, true, &mut sp_escaped)
-                {
+                if !step_chunked_pi_word_with_store_latch(
+                    delay,
+                    &mut regs,
+                    &mut stack,
+                    None,
+                    true,
+                    &mut sp_escaped,
+                    &mut non_stack_store_seen,
+                ) {
                     return None;
                 }
+                non_stack_store_seen = true;
                 let helper_idx = target_word_index(target, image_va_start, words.len())?;
                 let helper_slice = words.get(helper_idx..)?;
                 if crate::pi_dma::epi_wrappers::is_cache_maintenance_leaf(helper_slice) {
@@ -8721,13 +8771,14 @@ fn verify_chunked_pi_min_clamp_loop(
 
                 // Pre-loop read-only global spin-wait (`beq`/`bne` back <= 3 words).
                 if !likely && target_idx < i && is_readonly_spin_wait_body(window, target_idx, i) {
-                    if !step_chunked_pi_word(
+                    if !step_chunked_pi_word_with_store_latch(
                         delay,
                         &mut regs,
                         &mut stack,
                         None,
                         true,
                         &mut sp_escaped,
+                        &mut non_stack_store_seen,
                     ) {
                         return None;
                     }
@@ -8752,13 +8803,14 @@ fn verify_chunked_pi_min_clamp_loop(
                         if let CVal::AlignTest { arg, mask } = regs[tr as usize] {
                             align_checks.push((arg, mask));
                             if !likely
-                                && !step_chunked_pi_word(
+                                && !step_chunked_pi_word_with_store_latch(
                                     delay,
                                     &mut regs,
                                     &mut stack,
                                     None,
                                     true,
                                     &mut sp_escaped,
+                                    &mut non_stack_store_seen,
                                 )
                             {
                                 return None;
@@ -8800,13 +8852,14 @@ fn verify_chunked_pi_min_clamp_loop(
                     } else {
                         return None;
                     }
-                    if !step_chunked_pi_word(
+                    if !step_chunked_pi_word_with_store_latch(
                         delay,
                         &mut regs,
                         &mut stack,
                         None,
                         true,
                         &mut sp_escaped,
+                        &mut non_stack_store_seen,
                     ) {
                         return None;
                     }
@@ -8824,13 +8877,14 @@ fn verify_chunked_pi_min_clamp_loop(
                         if let Some(a) = flag_arg {
                             if required_zero_arg.is_none() || required_zero_arg == Some(a) {
                                 required_zero_arg = Some(a);
-                                if !step_chunked_pi_word(
+                                if !step_chunked_pi_word_with_store_latch(
                                     delay,
                                     &mut regs,
                                     &mut stack,
                                     None,
                                     true,
                                     &mut sp_escaped,
+                                    &mut non_stack_store_seen,
                                 ) {
                                     return None;
                                 }
@@ -8869,13 +8923,14 @@ fn verify_chunked_pi_min_clamp_loop(
                             });
                             if has_later_zero_guard {
                                 early_zero_args.push(sz_arg);
-                                if !step_chunked_pi_word(
+                                if !step_chunked_pi_word_with_store_latch(
                                     delay,
                                     &mut regs,
                                     &mut stack,
                                     None,
                                     true,
                                     &mut sp_escaped,
+                                    &mut non_stack_store_seen,
                                 ) {
                                     return None;
                                 }
@@ -8902,13 +8957,14 @@ fn verify_chunked_pi_min_clamp_loop(
                                 Holder::Stack(only)
                             };
 
-                            if !step_chunked_pi_word(
+                            if !step_chunked_pi_word_with_store_latch(
                                 delay,
                                 &mut regs,
                                 &mut stack,
                                 None,
                                 true,
                                 &mut sp_escaped,
+                                &mut non_stack_store_seen,
                             ) {
                                 return None;
                             }
@@ -9723,7 +9779,15 @@ fn verify_chunked_pi_min_clamp_loop(
         }
         match classify_control(word) {
             ControlOp::Plain => {
-                if !step_chunked_pi_word(word, &mut regs, &mut stack, None, true, &mut sp_escaped) {
+                if !step_chunked_pi_word_with_store_latch(
+                    word,
+                    &mut regs,
+                    &mut stack,
+                    None,
+                    true,
+                    &mut sp_escaped,
+                    &mut non_stack_store_seen,
+                ) {
                     return None;
                 }
                 i += 1;
@@ -9734,10 +9798,18 @@ fn verify_chunked_pi_min_clamp_loop(
                     return None;
                 }
                 let target = direct_jal_target(word, VirtualAddress::new(pc))?;
-                if !step_chunked_pi_word(delay, &mut regs, &mut stack, None, true, &mut sp_escaped)
-                {
+                if !step_chunked_pi_word_with_store_latch(
+                    delay,
+                    &mut regs,
+                    &mut stack,
+                    None,
+                    true,
+                    &mut sp_escaped,
+                    &mut non_stack_store_seen,
+                ) {
                     return None;
                 }
+                non_stack_store_seen = true;
                 let helper_idx = target_word_index(target, image_va_start, words.len())?;
                 if !is_stack_reg_restore_leaf(words.get(helper_idx..)?) {
                     return None;
@@ -13506,6 +13578,9 @@ mod tests {
             B3SrlHang,
             B3MmioHang,
             B3ArgLoadHang,
+            B3GlobalStoreSwA2Hang,
+            B3GlobalStoreSwA3BneHang,
+            B3GlobalStoreSbA1Hang,
             B3GlobalFlagHangOk,
             B4StaleMinClampSlti,
             B4StaleCmpHeaderMove,
@@ -13606,6 +13681,39 @@ mod tests {
                     b.extend([
                         i_type(0x23, 4, 8, 0),
                         i_type(0x04, 8, 0, 3),
+                        NOP,
+                        jal(hang_va),
+                        NOP,
+                    ]);
+                }
+                Case::B3GlobalStoreSwA2Hang => {
+                    b.extend([
+                        i_type(0x0f, 0, 9, 0x8004u16 as i16),
+                        i_type(0x2b, 9, 6, 0x0ce0), // sw $a2, G
+                        i_type(0x23, 9, 8, 0x0ce0), // lw $t0, G
+                        i_type(0x04, 8, 0, 3),      // beq $t0, $0, skip
+                        NOP,
+                        jal(hang_va),
+                        NOP,
+                    ]);
+                }
+                Case::B3GlobalStoreSwA3BneHang => {
+                    b.extend([
+                        i_type(0x0f, 0, 9, 0x8004u16 as i16),
+                        i_type(0x2b, 9, 7, 0x0ce0), // sw $a3, G
+                        i_type(0x23, 9, 8, 0x0ce0), // lw $t0, G
+                        i_type(0x05, 8, 0, 3),      // bne $t0, $0, skip
+                        NOP,
+                        jal(hang_va),
+                        NOP,
+                    ]);
+                }
+                Case::B3GlobalStoreSbA1Hang => {
+                    b.extend([
+                        i_type(0x0f, 0, 9, 0x8004u16 as i16),
+                        i_type(0x28, 9, 5, 0x0ce3), // sb $a1, G+3
+                        i_type(0x23, 9, 8, 0x0ce0), // lw $t0, G
+                        i_type(0x04, 8, 0, 3),      // beq $t0, $0, skip
                         NOP,
                         jal(hang_va),
                         NOP,
@@ -13823,6 +13931,9 @@ mod tests {
             Case::B3SrlHang,
             Case::B3MmioHang,
             Case::B3ArgLoadHang,
+            Case::B3GlobalStoreSwA2Hang,
+            Case::B3GlobalStoreSwA3BneHang,
+            Case::B3GlobalStoreSbA1Hang,
             Case::B4StaleMinClampSlti,
             Case::B4StaleCmpHeaderMove,
             Case::B5ThrottleTempClobber,
