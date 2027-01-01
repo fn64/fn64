@@ -1773,19 +1773,25 @@ fn verify_chunked_epi_level1_wrapper(
         return None;
     }
     let loop_sp = regs[29];
+    let loop_regs = regs;
 
     // Phase 2: clamp `chunk = min(rem, cap)` at `loop_head`:
-    // Expect `sltiu $cmp, $rem, cap+1` either inside `loop_head` itself OR in
-    // BOTH the entry delay slot AND the backedge delay slot, followed by
-    // `bne $cmp, $zero, after_cap; move $chunk, $rem; addiu $chunk, $zero, cap`.
-    let sltiu_in_loop_header =
-        if i < exit_idx && matches!(classify_control(window[i]), ControlOp::Plain) && op(window[i]) == 0x0b {
-            step_c(window[i], &mut regs, &mut stack);
-            i += 1;
-            true
-        } else {
-            false
-        };
+    // Expect `sltiu $cmp, $rem, cap+1` either inside `loop_head` itself (writing
+    // `cmp_reg`) OR in BOTH the entry delay slot AND the backedge delay slot,
+    // followed by `bne $cmp, $zero, after_cap; move $chunk, $rem; addiu $chunk, $zero, cap`.
+    let header_sltiu_dst = if i < exit_idx
+        && matches!(classify_control(window[i]), ControlOp::Plain)
+        && op(window[i]) == 0x0b
+    {
+        let dst = rt(window[i]);
+        step_c(window[i], &mut regs, &mut stack);
+        i += 1;
+        (dst != 0
+            && matches!(regs[dst as usize], CVal::LtCapPlusOne { size_reg, .. } if size_reg == size_arg_reg))
+        .then_some(dst)
+    } else {
+        None
+    };
     let branch_word = *window.get(i)?;
     if op(branch_word) != 0x05 {
         return None;
@@ -1797,6 +1803,7 @@ fn verify_chunked_epi_level1_wrapper(
     } else {
         return None;
     };
+    let sltiu_in_loop_header = header_sltiu_dst == Some(cmp_reg);
     if !sltiu_in_loop_header && entry_sltiu_reg != Some(cmp_reg) {
         return None;
     }
@@ -1840,6 +1847,9 @@ fn verify_chunked_epi_level1_wrapper(
         }
     }
     let chunk_gpr = chunk_gpr?;
+    if chunk_gpr == cmp_reg || chunk_gpr == rem_gpr || chunk_gpr == 29 {
+        return None;
+    }
     regs = fall_regs;
     stack = fall_stack;
     regs[chunk_gpr as usize] = CVal::Chunk {
@@ -2003,6 +2013,21 @@ fn verify_chunked_epi_level1_wrapper(
                             cap,
                         })
                 {
+                    return None;
+                }
+                // Any other loop-carried callee-saved register carrying a
+                // known abstract value at `loop_head` (e.g. cached cart handle,
+                // direction constant, `&mb` pointer, or clamp cap) must remain
+                // invariant across the iteration. `chunk_gpr` is excluded
+                // because Phase 2 unconditionally redefines it on every
+                // iteration before any body instruction reads it (and we proved
+                // `chunk_gpr != cmp_reg && chunk_gpr != rem_gpr && chunk_gpr != 29`).
+                if (1..32u8).any(|r| {
+                    is_callee_saved(r)
+                        && ![dev_r, dram_r, rem_gpr, chunk_gpr].contains(&r)
+                        && loop_regs[r as usize] != CVal::Unknown
+                        && regs[r as usize] != loop_regs[r as usize]
+                }) {
                     return None;
                 }
                 // When `sltiu` is not inside `loop_head`, the backedge delay
@@ -2744,6 +2769,211 @@ mod tests {
         assert!(
             !build_variant(false, NOP, None, true),
             "duplicate callee-saved argument copy must fail closed"
+        );
+    }
+
+    #[test]
+    fn chunked_epi_loop_rejects_mismatched_header_sltiu_and_mutated_loop_carried_callee_saved_regs()
+    {
+        let base = 0x8000_0400u32;
+        let epi_idx = 0x200usize;
+        let epi_va = base + (epi_idx as u32) * 4;
+        let recv_idx = 0x220usize;
+        let recv_va = base + (recv_idx as u32) * 4;
+        let mq_idx = 0x240usize;
+        let mq_va = base + (mq_idx as u32) * 4;
+        let l1_idx = 0x40usize;
+        let l1_va = base + (l1_idx as u32) * 4;
+
+        let cart_slot = 0x800f_1000u32;
+        let mut proven = ProvenCartHandles::default();
+        proven.global_slots.insert(cart_slot);
+
+        let mq_body = [
+            i_type(0x2b, 4, 0, 0x00),
+            i_type(0x2b, 4, 0, 0x04),
+            i_type(0x2b, 4, 0, 0x08),
+            i_type(0x2b, 4, 0, 0x0c),
+            i_type(0x2b, 4, 6, 0x10),
+            i_type(0x2b, 4, 5, 0x14),
+            JR_RA,
+            NOP,
+        ];
+
+        enum Case {
+            // B1-a: header writes `$t1` (`sltiu $t1, $s2, 0x201`) while `bne` tests `$t0`
+            // from entry delay slot and backedge delay slot is `NOP`.
+            MismatchedHeaderSltiu,
+            // B1-b positive: `$s5 = gCartHandle` cached before loop, unmutated.
+            CachedCartHandleValid,
+            // B1-b positive 2: `$s3` (`chunk_gpr`) holds pre-loop `&mq` before loop,
+            // then is unconditionally redefined as `min(rem, cap)` on every iteration.
+            PreLoopDeadChunkGprReused,
+            // B1-b negative 1: `$s5 = gCartHandle`, mutated `move $s5, $zero` after `osRecvMesg`.
+            CachedCartHandleMutated,
+            // B1-b negative 2: `$s6 = 0` (`OS_READ`), mutated `addiu $s6, $zero, 1` after `osRecvMesg`.
+            CachedDirectionMutated,
+            // B1-b negative 3: `$s7 = &mb`, mutated `addiu $s7, $s7, 0x10` after `osRecvMesg`.
+            CachedMbPtrMutated,
+            // B1-b negative 4: `$s6 = 0x200` clamp cap, mutated `addiu $s6, $zero, 0x400` after `osRecvMesg`.
+            CachedClampCapMutated,
+        }
+
+        let run_case = |case: Case| -> bool {
+            let mut words = vec![NOP; 0x300];
+            words[mq_idx..mq_idx + mq_body.len()].copy_from_slice(&mq_body);
+            words[epi_idx] = JR_RA;
+            words[recv_idx] = JR_RA;
+
+            let sltiu_t0 = i_type(0x0b, 18, 8, 0x201); // sltiu $t0, $s2, 0x201
+            let sltiu_t1 = i_type(0x0b, 18, 9, 0x201); // sltiu $t1, $s2, 0x201
+            let mut l1 = Vec::new();
+            l1.push(i_type(0x09, 29, 29, -0x50));
+            l1.push(i_type(0x2b, 29, 31, 0x4c));
+            l1.push(r_type(4, 0, 16, 0x21)); // $s0 = dev
+            l1.push(r_type(5, 0, 17, 0x21)); // $s1 = dram
+            l1.push(r_type(6, 0, 18, 0x21)); // $s2 = rem
+            // Pre-loop setup for loop-carried callee-saved registers.
+            match case {
+                Case::CachedCartHandleValid | Case::CachedCartHandleMutated => {
+                    l1.push(u_type(0x0f, 0, 21, 0x800f));
+                    l1.push(i_type(0x23, 21, 21, 0x1000)); // $s5 = gCartHandle
+                }
+                Case::CachedDirectionMutated => {
+                    l1.push(r_type(0, 0, 22, 0x21)); // $s6 = 0 (OS_READ)
+                }
+                Case::CachedMbPtrMutated => {
+                    l1.push(i_type(0x09, 29, 23, 0x10)); // $s7 = &mb ($sp + 0x10)
+                }
+                Case::CachedClampCapMutated => {
+                    l1.push(i_type(0x09, 0, 22, 0x200)); // $s6 = 0x200
+                }
+                Case::PreLoopDeadChunkGprReused => {
+                    l1.push(i_type(0x09, 29, 19, 0x28)); // $s3 = &mq (pre-loop value dead at loop_head)
+                }
+                Case::MismatchedHeaderSltiu => {}
+            }
+            l1.push(i_type(0x09, 29, 4, 0x28));
+            l1.push(jal(mq_va));
+            l1.push(NOP);
+            let zero_br_idx = l1.len();
+            l1.push(NOP); // patched beq $s2, $zero, epilogue
+            l1.push(match case {
+                Case::MismatchedHeaderSltiu => sltiu_t0,
+                _ => NOP,
+            });
+            let loop_idx = l1.len();
+            l1.push(match case {
+                Case::MismatchedHeaderSltiu => sltiu_t1, // writes $t1, NOT $t0!
+                _ => sltiu_t0,
+            });
+            l1.push(i_type(0x05, 8, 0, 2)); // bne $t0, $zero, +2
+            l1.push(r_type(18, 0, 19, 0x21)); // delay: $s3 = $s2
+            l1.push(match case {
+                Case::CachedClampCapMutated => r_type(22, 0, 19, 0x21), // move $s3, $s6 (0x200)
+                _ => i_type(0x09, 0, 19, 0x200),
+            });
+            l1.push(i_type(0x2b, 29, 17, 0x18)); // mb.dramAddr = $s1
+            l1.push(i_type(0x2b, 29, 16, 0x1c)); // mb.devAddr = $s0
+            l1.push(i_type(0x2b, 29, 19, 0x20)); // mb.size = $s3
+            l1.push(r_type(16, 19, 16, 0x21)); // $s0 += $s3
+            l1.push(r_type(17, 19, 17, 0x21)); // $s1 += $s3
+            l1.push(r_type(18, 19, 18, 0x23)); // $s2 -= $s3
+            // Set up osEPiStartDma($a0=handle, $a1=&mb, $a2=direction).
+            match case {
+                Case::CachedCartHandleValid | Case::CachedCartHandleMutated => {
+                    l1.push(r_type(21, 0, 4, 0x21)); // $a0 = $s5
+                }
+                _ => {
+                    l1.push(u_type(0x0f, 0, 4, 0x800f));
+                    l1.push(i_type(0x23, 4, 4, 0x1000));
+                }
+            }
+            match case {
+                Case::CachedMbPtrMutated => {
+                    l1.push(r_type(23, 0, 5, 0x21)); // $a1 = $s7
+                }
+                _ => {
+                    l1.push(i_type(0x09, 29, 5, 0x10));
+                }
+            }
+            l1.push(jal(epi_va));
+            l1.push(match case {
+                Case::CachedDirectionMutated => r_type(22, 0, 6, 0x21), // $a2 = $s6
+                _ => r_type(0, 0, 6, 0x21),
+            });
+            l1.push(i_type(0x09, 29, 4, 0x28));
+            l1.push(jal(recv_va));
+            l1.push(NOP);
+            match case {
+                Case::CachedCartHandleMutated => {
+                    l1.push(r_type(0, 0, 21, 0x21)); // move $s5, $zero
+                }
+                Case::CachedDirectionMutated => {
+                    l1.push(i_type(0x09, 0, 22, 1)); // addiu $s6, $zero, 1 (OS_WRITE!)
+                }
+                Case::CachedMbPtrMutated => {
+                    l1.push(i_type(0x09, 23, 23, 0x10)); // addiu $s7, $s7, 0x10
+                }
+                Case::CachedClampCapMutated => {
+                    l1.push(i_type(0x09, 0, 22, 0x400)); // addiu $s6, $zero, 0x400
+                }
+                Case::MismatchedHeaderSltiu
+                | Case::CachedCartHandleValid
+                | Case::PreLoopDeadChunkGprReused => {}
+            }
+            let back_idx = l1.len();
+            let back_disp = (loop_idx as isize - (back_idx as isize + 1)) as i16;
+            l1.push(i_type(0x05, 18, 0, back_disp));
+            l1.push(NOP);
+            let epi_label = l1.len();
+            l1[zero_br_idx] =
+                i_type(0x04, 18, 0, (epi_label as isize - (zero_br_idx as isize + 1)) as i16);
+            l1.push(i_type(0x23, 29, 31, 0x4c));
+            l1.push(JR_RA);
+            l1.push(i_type(0x09, 29, 29, 0x50));
+            words[l1_idx..l1_idx + l1.len()].copy_from_slice(&l1);
+            words[0] = jal(l1_va);
+            words[1] = NOP;
+            words[2] = JR_RA;
+
+            let (level1, _) = infer_epi_start_dma_wrappers(
+                &words,
+                base,
+                VirtualAddress::new(epi_va),
+                Some(VirtualAddress::new(recv_va)),
+                &proven,
+            );
+            level1.iter().any(|w| w.entry_va == l1_va)
+        };
+
+        assert!(
+            run_case(Case::CachedCartHandleValid),
+            "unmutated loop-carried $s5 cart handle must admit"
+        );
+        assert!(
+            run_case(Case::PreLoopDeadChunkGprReused),
+            "pre-loop dead value in chunk_gpr unconditionally redefined at loop_head must admit"
+        );
+        assert!(
+            !run_case(Case::MismatchedHeaderSltiu),
+            "header sltiu writing $t1 while branch tests $t0 from entry delay + NOP backedge must fail closed"
+        );
+        assert!(
+            !run_case(Case::CachedCartHandleMutated),
+            "mutating loop-carried $s5 cart handle after osRecvMesg must fail closed"
+        );
+        assert!(
+            !run_case(Case::CachedDirectionMutated),
+            "mutating loop-carried $s6 OS_READ constant after osRecvMesg must fail closed"
+        );
+        assert!(
+            !run_case(Case::CachedMbPtrMutated),
+            "mutating loop-carried $s7 &mb pointer after osRecvMesg must fail closed"
+        );
+        assert!(
+            !run_case(Case::CachedClampCapMutated),
+            "mutating loop-carried $s6 clamp cap after osRecvMesg must fail closed"
         );
     }
 }
