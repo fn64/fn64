@@ -1371,6 +1371,37 @@ pub trait TransferResolver {
         false
     }
 
+    /// Returns `(static_host_pcs, optional_dynamic_blocked_pcs)` when local bank
+    /// chaining can follow guest calls and transfers directly inside `range`
+    /// while exiting on any listed static/dynamic PC (and any dirty line checked
+    /// via [`Self::local_target_check`]).
+    fn local_call_hosts(
+        &self,
+        _range: std::ops::Range<u32>,
+    ) -> Option<(std::sync::Arc<[u32]>, Option<std::sync::Arc<[u32]>>)> {
+        None
+    }
+
+    /// Optional per-target cleanliness check required before local bank
+    /// chaining follows an edge into `range` when dirty-line tracking is armed.
+    fn local_target_check(&self, _range: std::ops::Range<u32>) -> Option<crate::LocalTargetCheck> {
+        None
+    }
+
+    /// True when the program has adopted native overlay generations and none of
+    /// them overlap `range`, so writes into an overlay backing elsewhere in RDRAM
+    /// cannot invalidate or activate code inside `range` until execution leaves
+    /// `range`.
+    fn local_range_disjoint_from_native_images(&self, _range: std::ops::Range<u32>) -> bool {
+        false
+    }
+
+    /// Whether any generation or bank served by this resolver is TLB-mapped
+    /// (so a guest TLB update must invalidate cached links and resync).
+    fn has_tlb_mapped_generations(&self) -> bool {
+        true
+    }
+
     /// Whether the program holds native images that a write can retire under a
     /// running turn. The dispatcher then returns the transfer at the end of a turn
     /// that asked for a lookup ([`crate::request_native_image_lookup`]).
@@ -1441,6 +1472,24 @@ pub trait LateHostBindings {
         false
     }
 
+    /// Returns `Some(dynamic_blocked_pcs)` when no pending running-thread
+    /// publish can intercept calls/transfers inside `range` once any listed
+    /// dynamic host/ambiguous PCs and dirty lines ([`Self::local_target_check`])
+    /// exit to the outer dispatcher. `Some(None)` means no dynamic host PCs
+    /// exist at all.
+    fn local_dynamic_blocked_pcs(
+        &self,
+        _range: std::ops::Range<u32>,
+    ) -> Option<Option<std::sync::Arc<[u32]>>> {
+        None
+    }
+
+    /// Optional per-target cleanliness check required before local bank
+    /// chaining follows an edge into `range` when dirty-line tracking is armed.
+    fn local_target_check(&self, _range: std::ops::Range<u32>) -> Option<crate::LocalTargetCheck> {
+        None
+    }
+
     /// What a call to `target_pc` is now. The implementor revalidates
     /// whatever binding owns the target against the current memory first;
     /// this runs once per call whose target the installed catalog does not
@@ -1478,6 +1527,13 @@ pub struct NoLateHostBindings;
 impl LateHostBindings for NoLateHostBindings {
     fn local_transfers_settled(&self, _: std::ops::Range<u32>) -> bool {
         true
+    }
+
+    fn local_dynamic_blocked_pcs(
+        &self,
+        _: std::ops::Range<u32>,
+    ) -> Option<Option<std::sync::Arc<[u32]>>> {
+        Some(None)
     }
 
     fn late_call(&self, _: GuestPc, _: &RecompContext, _: &Rdram<'_>) -> LateCall {

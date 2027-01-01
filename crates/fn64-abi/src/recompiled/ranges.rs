@@ -1,12 +1,12 @@
 /// Registration and journal consumers retain the original order and duplicates.
 /// Only overlap queries use the sorted (start, largest end so far) pairs.
 #[derive(Default)]
-pub(super) struct ExecutableRanges<const SYNC_BOUNDARY: bool = false> {
+pub(super) struct ExecutableRanges<const BOUNDARY_SLOT: u8 = 0> {
     registered: Vec<(u32, u32)>,
     prefix: Vec<(u32, u32)>,
 }
 
-impl<const SYNC_BOUNDARY: bool> ExecutableRanges<SYNC_BOUNDARY> {
+impl<const BOUNDARY_SLOT: u8> ExecutableRanges<BOUNDARY_SLOT> {
     pub(super) const fn new() -> Self {
         Self {
             registered: Vec::new(),
@@ -29,8 +29,8 @@ impl<const SYNC_BOUNDARY: bool> ExecutableRanges<SYNC_BOUNDARY> {
     pub(super) fn clear(&mut self) {
         self.registered.clear();
         self.prefix.clear();
-        if SYNC_BOUNDARY {
-            fn64_cpu_runtime::update_guest_write_boundary_bounds(0, 0);
+        if BOUNDARY_SLOT != 0 {
+            super::publish_guest_write_boundary_ranges_from(BOUNDARY_SLOT, &self.registered, (0, 0));
         }
     }
 
@@ -43,9 +43,12 @@ impl<const SYNC_BOUNDARY: bool> ExecutableRanges<SYNC_BOUNDARY> {
             max_end = max_end.max(*end);
             *end = max_end;
         }
-        if SYNC_BOUNDARY {
-            let (lo, hi) = self.bounds();
-            fn64_cpu_runtime::update_guest_write_boundary_bounds(lo, hi);
+        if BOUNDARY_SLOT != 0 {
+            super::publish_guest_write_boundary_ranges_from(
+                BOUNDARY_SLOT,
+                &self.registered,
+                self.bounds(),
+            );
         }
     }
 
@@ -70,7 +73,7 @@ mod tests {
 
     #[test]
     fn overlap_matches_linear_scan_after_each_registration_and_reset() {
-        let mut ranges = ExecutableRanges::<false>::new();
+        let mut ranges = ExecutableRanges::<0>::new();
         let mut registered = Vec::new();
         for range in [
             (4096, 4110),

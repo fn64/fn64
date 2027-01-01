@@ -64,10 +64,15 @@ struct RecompiledTls {
     pending_attributed_executable_writes: RefCell<Vec<GuestWriteEvent>>,
     scratch_executable_writes: RefCell<Vec<(u32, u32)>>,
     scratch_attributed_executable_writes: RefCell<Vec<GuestWriteEvent>>,
-    executable_write_ranges: RefCell<ExecutableRanges<true>>,
-    native_image_ranges: RefCell<ExecutableRanges<false>>,
+    executable_write_ranges: RefCell<ExecutableRanges<1>>,
+    executable_write_bounds: Cell<(u32, u32)>,
+    native_image_ranges: RefCell<ExecutableRanges<0>>,
+    active_native_image_ranges: RefCell<ExecutableRanges<2>>,
+    active_native_image_bounds: Cell<(u32, u32)>,
     #[cfg(feature = "dynamic-mapped-runtime")]
     dynamic_host_binding_dirty_tracking_armed: Cell<bool>,
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    dynamic_host_binding_dirty_lines: std::cell::OnceCell<Box<[Cell<u64>; fn64_cpu_runtime::RDRAM_LEN / 4096]>>,
     #[cfg(feature = "dynamic-mapped-runtime")]
     dynamic_executed_words: RefCell<Option<Box<[u64; DYNAMIC_EXECUTED_WORD_SLOTS]>>>,
     function_lane_artifact_identity: std::cell::Cell<Option<ProgramArtifactIdentity>>,
@@ -92,10 +97,15 @@ impl RecompiledTls {
             pending_attributed_executable_writes: RefCell::new(Vec::new()),
             scratch_executable_writes: RefCell::new(Vec::new()),
             scratch_attributed_executable_writes: RefCell::new(Vec::new()),
-            executable_write_ranges: RefCell::new(ExecutableRanges::<true>::new()),
-            native_image_ranges: RefCell::new(ExecutableRanges::<false>::new()),
+            executable_write_ranges: RefCell::new(ExecutableRanges::<1>::new()),
+            executable_write_bounds: Cell::new((0, 0)),
+            native_image_ranges: RefCell::new(ExecutableRanges::<0>::new()),
+            active_native_image_ranges: RefCell::new(ExecutableRanges::<2>::new()),
+            active_native_image_bounds: Cell::new((0, 0)),
             #[cfg(feature = "dynamic-mapped-runtime")]
             dynamic_host_binding_dirty_tracking_armed: Cell::new(false),
+            #[cfg(feature = "dynamic-mapped-runtime")]
+            dynamic_host_binding_dirty_lines: std::cell::OnceCell::new(),
             #[cfg(feature = "dynamic-mapped-runtime")]
             dynamic_executed_words: RefCell::new(None),
             function_lane_artifact_identity: std::cell::Cell::new(None),
@@ -164,11 +174,14 @@ static SCRATCH_EXECUTABLE_WRITES: RecompiledTlsSlot<RefCell<Vec<(u32, u32)>>> =
     RecompiledTlsSlot(|t| &t.scratch_executable_writes);
 static SCRATCH_ATTRIBUTED_EXECUTABLE_WRITES: RecompiledTlsSlot<RefCell<Vec<GuestWriteEvent>>> =
     RecompiledTlsSlot(|t| &t.scratch_attributed_executable_writes);
-static EXECUTABLE_WRITE_RANGES: RecompiledTlsSlot<RefCell<ExecutableRanges<true>>> =
+static EXECUTABLE_WRITE_RANGES: RecompiledTlsSlot<RefCell<ExecutableRanges<1>>> =
     RecompiledTlsSlot(|t| &t.executable_write_ranges);
-/// Backing of the adopted native overlays. A write there ends no block.
-static NATIVE_IMAGE_RANGES: RecompiledTlsSlot<RefCell<ExecutableRanges<false>>> =
+/// Static backing inventory of all adopted native overlays (for data-only checks).
+static NATIVE_IMAGE_RANGES: RecompiledTlsSlot<RefCell<ExecutableRanges<0>>> =
     RecompiledTlsSlot(|t| &t.native_image_ranges);
+/// Backing of currently active adopted native overlays only.
+static ACTIVE_NATIVE_IMAGE_RANGES: RecompiledTlsSlot<RefCell<ExecutableRanges<2>>> =
+    RecompiledTlsSlot(|t| &t.active_native_image_ranges);
 #[cfg(feature = "dynamic-mapped-runtime")]
 static DYNAMIC_HOST_BINDING_DIRTY_TRACKING_ARMED: RecompiledTlsSlot<Cell<bool>> =
     RecompiledTlsSlot(|t| &t.dynamic_host_binding_dirty_tracking_armed);
@@ -220,6 +233,7 @@ const DYNAMIC_EXECUTED_WORD_SLOTS: usize = fn64_cpu_runtime::RDRAM_LEN / (4 * 64
 fn clear_executable_write_ranges() {
     EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow_mut().clear());
     NATIVE_IMAGE_RANGES.with(|ranges| ranges.borrow_mut().clear());
+    ACTIVE_NATIVE_IMAGE_RANGES.with(|ranges| ranges.borrow_mut().clear());
     #[cfg(feature = "dynamic-mapped-runtime")]
     {
         fn64_cpu_runtime::drain_executed_chain_or_wide_physical_words(|_| {});
@@ -230,6 +244,62 @@ fn clear_executable_write_ranges() {
         });
     }
     fn64_cpu_runtime::take_native_image_lookup();
+}
+
+/// Synchronize the CPU runtime's guest-write boundary bounds and 4 KiB page
+/// bitmap with the union of watched resident executable ranges and currently
+/// active native-overlay image ranges.
+pub(super) fn publish_guest_write_boundary_ranges_from(
+    slot: u8,
+    updated: &[(u32, u32)],
+    bounds: (u32, u32),
+) {
+    RECOMPILED_TLS.with(|tls| {
+        if slot == 1 {
+            tls.executable_write_bounds.set(bounds);
+            let active = tls.active_native_image_ranges.borrow();
+            fn64_cpu_runtime::update_guest_write_boundary_ranges(
+                updated,
+                active.registered(),
+                false,
+            );
+        } else if slot == 2 {
+            tls.active_native_image_bounds.set(bounds);
+            let exec = tls.executable_write_ranges.borrow();
+            fn64_cpu_runtime::update_guest_write_boundary_ranges(
+                exec.registered(),
+                updated,
+                false,
+            );
+        }
+    });
+}
+
+pub(super) fn sync_guest_write_boundary_ranges(enable: bool) {
+    RECOMPILED_TLS.with(|tls| {
+        let exec = tls.executable_write_ranges.borrow();
+        let active = tls.active_native_image_ranges.borrow();
+        tls.executable_write_bounds.set(exec.bounds());
+        tls.active_native_image_bounds.set(active.bounds());
+        fn64_cpu_runtime::update_guest_write_boundary_ranges(
+            exec.registered(),
+            active.registered(),
+            enable,
+        );
+    });
+}
+
+pub(super) fn sync_active_native_image_ranges(
+    generations: &fn64_cpu_runtime::BackedPrecompiledGenerationCatalogV1,
+) {
+    let ranges = generations.active_physical_invalidation_ranges();
+    ACTIVE_NATIVE_IMAGE_RANGES.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        slot.clear();
+        if !ranges.is_empty() {
+            slot.extend(ranges);
+        }
+    });
 }
 
 #[cfg(feature = "dynamic-mapped-runtime")]

@@ -462,9 +462,20 @@ impl CatalogBlockProgramV1 {
             if !target_pc.is_instruction_aligned() {
                 return Err(CpuFault::instruction_address_error(at));
             }
+            if !generations.has_tlb_mapped_generations() {
+                let same_bank = ExecutionKey::new(source_bank, target_pc);
+                if self.program.has_link(same_bank)
+                    && !generations.covers(target_pc)
+                    && !generations.contains_reserved_bank(source_bank)
+                {
+                    return Ok(Some(same_bank));
+                }
+            }
             let active = match ctx {
-                Some(ctx) => generations.resolve_active_with_tlb(target_pc, ctx),
-                None => generations.resolve_active(target_pc),
+                Some(ctx) if generations.has_tlb_mapped_generations() => {
+                    generations.resolve_active_with_tlb(target_pc, ctx)
+                }
+                _ => generations.resolve_active(target_pc),
             };
             match active {
                 Ok(entry) => return Ok(Some(entry)),
@@ -564,11 +575,13 @@ impl CatalogBlockProgramV1 {
         ctx: &mut RecompContext,
         mem: &mut Rdram<'_>,
     ) -> Result<DispatchRun, DispatchError> {
+        let has_tlb = generations.has_tlb_mapped_generations();
         let mut resolver = CatalogGenerationTransferResolverV1 {
             program: self,
             hosts,
             late_hosts,
             generations,
+            has_tlb,
         };
         self.program
             .dispatch_exposing_exceptions(entry, budget, ctx, mem, &mut resolver)
@@ -590,7 +603,8 @@ impl CatalogBlockProgramV1 {
         ctx: &mut RecompContext,
         mem: &mut Rdram<'_>,
     ) -> Result<DispatchRun, DispatchError> {
-        {
+        let has_tlb = generations.borrow().has_tlb_mapped_generations();
+        if has_tlb {
             let mut guard = generations.borrow_mut();
             guard.sync_tlb_context(ctx);
             if guard.bank_has_tlb_mapped_generation(entry.bank)
@@ -611,6 +625,7 @@ impl CatalogBlockProgramV1 {
             hosts,
             late_hosts,
             generations,
+            has_tlb,
         };
         self.program
             .dispatch_exposing_exceptions(entry, budget, ctx, mem, &mut resolver)
@@ -630,7 +645,8 @@ impl CatalogBlockProgramV1 {
         ctx: &mut RecompContext,
         mem: &mut Rdram<'_>,
     ) -> Result<DispatchRun, DispatchError> {
-        {
+        let has_tlb = generations.borrow().has_tlb_mapped_generations();
+        if has_tlb {
             let mut guard = generations.borrow_mut();
             guard.sync_tlb_context(ctx);
             if guard.bank_has_tlb_mapped_generation(entry.bank)
@@ -651,6 +667,7 @@ impl CatalogBlockProgramV1 {
             hosts,
             late_hosts,
             generations: NativeImages(generations),
+            has_tlb,
         };
         self.program
             .dispatch_exposing_exceptions(entry, budget, ctx, mem, &mut resolver)
@@ -687,6 +704,27 @@ struct CatalogStaticTransferResolverV1<'a> {
 }
 
 impl TransferResolver for CatalogStaticTransferResolverV1<'_> {
+    fn local_transfers_settled(&self, range: std::ops::Range<u32>) -> bool {
+        self.late_hosts.local_transfers_settled(range)
+    }
+
+    fn local_call_hosts(
+        &self,
+        range: std::ops::Range<u32>,
+    ) -> Option<(std::sync::Arc<[u32]>, Option<std::sync::Arc<[u32]>>)> {
+        self.late_hosts
+            .local_dynamic_blocked_pcs(range)
+            .map(|dyn_pcs| (self.hosts.shared_target_pcs(), dyn_pcs))
+    }
+
+    fn local_target_check(&self, range: std::ops::Range<u32>) -> Option<crate::LocalTargetCheck> {
+        self.late_hosts.local_target_check(range)
+    }
+
+    fn has_tlb_mapped_generations(&self) -> bool {
+        false
+    }
+
     fn resolve(
         &mut self,
         source_bank: BankId,
@@ -779,6 +817,7 @@ struct CatalogGenerationTransferResolverV1<'a, G> {
     hosts: &'a HostFunctionCatalogV1,
     late_hosts: &'a dyn LateHostBindings,
     generations: G,
+    has_tlb: bool,
 }
 
 impl<G: GenerationCatalogAccess> TransferResolver for CatalogGenerationTransferResolverV1<'_, G> {
@@ -786,6 +825,32 @@ impl<G: GenerationCatalogAccess> TransferResolver for CatalogGenerationTransferR
 
     fn local_transfers_settled(&self, range: std::ops::Range<u32>) -> bool {
         self.late_hosts.local_transfers_settled(range)
+    }
+
+    fn local_call_hosts(
+        &self,
+        range: std::ops::Range<u32>,
+    ) -> Option<(std::sync::Arc<[u32]>, Option<std::sync::Arc<[u32]>>)> {
+        self.late_hosts
+            .local_dynamic_blocked_pcs(range)
+            .map(|dyn_pcs| (self.hosts.shared_target_pcs(), dyn_pcs))
+    }
+
+    fn local_target_check(&self, range: std::ops::Range<u32>) -> Option<crate::LocalTargetCheck> {
+        self.late_hosts.local_target_check(range)
+    }
+
+    fn local_range_disjoint_from_native_images(&self, range: std::ops::Range<u32>) -> bool {
+        G::RETIRES_NATIVE_IMAGES
+            && self.generations.with_generations(|generations| {
+                !generations.is_empty()
+                    && !generations
+                        .overlaps_range(GuestPc::new(range.start), GuestPc::new(range.end))
+            })
+    }
+
+    fn has_tlb_mapped_generations(&self) -> bool {
+        self.has_tlb
     }
 
     #[inline]
@@ -815,7 +880,9 @@ impl<G: GenerationCatalogAccess> TransferResolver for CatalogGenerationTransferR
     }
 
     fn sync_tlb_context(&mut self, ctx: &RecompContext) {
-        self.generations.sync_tlb_context(ctx);
+        if self.has_tlb {
+            self.generations.sync_tlb_context(ctx);
+        }
     }
 
     fn resolve_in(
@@ -824,7 +891,9 @@ impl<G: GenerationCatalogAccess> TransferResolver for CatalogGenerationTransferR
         target_pc: GuestPc,
         ctx: &RecompContext,
     ) -> Result<ExecutionKey, CpuFault> {
-        self.generations.sync_tlb_context(ctx);
+        if self.has_tlb {
+            self.generations.sync_tlb_context(ctx);
+        }
         self.generations.with_generations(|generations| {
             let same_bank = ExecutionKey::new(source_bank, target_pc);
             if self.program.program.has_link(same_bank)
@@ -833,12 +902,17 @@ impl<G: GenerationCatalogAccess> TransferResolver for CatalogGenerationTransferR
             {
                 return Ok(same_bank);
             }
-            self.program.resolve_transfer_with_generations_and_tlb(
-                source_bank,
-                target_pc,
-                generations,
-                ctx,
-            )
+            if self.has_tlb {
+                self.program.resolve_transfer_with_generations_and_tlb(
+                    source_bank,
+                    target_pc,
+                    generations,
+                    ctx,
+                )
+            } else {
+                self.program
+                    .resolve_transfer_with_generations(source_bank, target_pc, generations)
+            }
         })
     }
 

@@ -1760,3 +1760,132 @@
             ));
         }
     }
+
+    #[test]
+    fn backed_catalog_caches_tlb_membership_overlap_and_active_ranges() {
+        let image_a = 0x0000_0000u32.to_be_bytes();
+        let image_b = 0x2402_0001u32.to_be_bytes();
+        let digest_a: [u8; 32] = Sha256::digest(image_a).into();
+        let digest_b: [u8; 32] = Sha256::digest(image_b).into();
+
+        let direct_a = PrecompiledGeneration::new(
+            GenerationId::new(10),
+            GuestPc::new(0x8001_0000),
+            GuestPc::new(0x8001_0004),
+            GuestPc::new(0x8001_0000),
+            GuestPc::new(0x8001_0004),
+            digest_a,
+            vec![PrecompiledShard::new(
+                BankId::new(100),
+                GuestPc::new(0x8001_0000),
+                GuestPc::new(0x8001_0004),
+            )
+            .unwrap()],
+        )
+        .unwrap();
+        let direct_b = PrecompiledGeneration::new(
+            GenerationId::new(20),
+            GuestPc::new(0x8002_0000),
+            GuestPc::new(0x8002_0004),
+            GuestPc::new(0x8002_0000),
+            GuestPc::new(0x8002_0004),
+            digest_b,
+            vec![PrecompiledShard::new(
+                BankId::new(200),
+                GuestPc::new(0x8002_0000),
+                GuestPc::new(0x8002_0004),
+            )
+            .unwrap()],
+        )
+        .unwrap();
+
+        let mut catalog = PrecompiledGenerationCatalog::new();
+        catalog.register(direct_a).unwrap();
+        catalog.register(direct_b).unwrap();
+        let mut backed = BackedPrecompiledGenerationCatalogV1::new(
+            catalog,
+            vec![
+                PrecompiledGenerationBackingV1::new(
+                    GenerationId::new(10),
+                    vec![BackedExecutableSpanV1::new(
+                        GuestPc::new(0x8001_0000),
+                        0x0001_0000,
+                        4,
+                    )
+                    .unwrap()],
+                )
+                .unwrap(),
+                PrecompiledGenerationBackingV1::new(
+                    GenerationId::new(20),
+                    vec![BackedExecutableSpanV1::new(
+                        GuestPc::new(0x8002_0000),
+                        0x0002_0000,
+                        4,
+                    )
+                    .unwrap()],
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+
+        assert!(!backed.has_tlb_mapped_generations());
+        assert!(!backed.bank_has_tlb_mapped_generation(BankId::new(100)));
+        assert!(!backed.is_empty());
+        assert!(!backed.overlaps_range(GuestPc::new(0x8000_0400), GuestPc::new(0x8001_0000)));
+        assert!(backed.overlaps_range(GuestPc::new(0x8000_FFFC), GuestPc::new(0x8001_0004)));
+        assert!(!backed.overlaps_range(GuestPc::new(0x8001_0004), GuestPc::new(0x8002_0000)));
+        assert!(backed.active_generation_indices().is_empty());
+        assert!(backed.active_physical_invalidation_ranges().is_empty());
+
+        let mut storage = vec![0u8; 0x30000];
+        let mem = Rdram::new(&mut storage);
+        backed
+            .activate_for_fetch(GuestPc::new(0x8001_0000), &mem)
+            .unwrap();
+        assert_eq!(backed.active_generation_indices(), vec![0]);
+        assert_eq!(
+            backed.active_physical_invalidation_ranges(),
+            vec![(0x0001_0000, 0x0001_0004)]
+        );
+
+        backed.invalidate_physical_write(0x0001_0000, 0x0001_0004).unwrap();
+        assert!(backed.active_generation_indices().is_empty());
+        assert!(backed.active_physical_invalidation_ranges().is_empty());
+
+        // A catalog with a KUSEG TLB-mapped generation caches membership accurately.
+        let tlb_gen = PrecompiledGeneration::new(
+            GenerationId::new(30),
+            GuestPc::new(0x7000_0000),
+            GuestPc::new(0x7000_0004),
+            GuestPc::new(0x7000_0000),
+            GuestPc::new(0x7000_0004),
+            digest_a,
+            vec![PrecompiledShard::new(
+                BankId::new(300),
+                GuestPc::new(0x7000_0000),
+                GuestPc::new(0x7000_0004),
+            )
+            .unwrap()],
+        )
+        .unwrap();
+        let mut tlb_cat = PrecompiledGenerationCatalog::new();
+        tlb_cat.register(tlb_gen).unwrap();
+        let tlb_backed = BackedPrecompiledGenerationCatalogV1::new(
+            tlb_cat,
+            vec![PrecompiledGenerationBackingV1::new(
+                GenerationId::new(30),
+                vec![BackedExecutableSpanV1::new(
+                    GuestPc::new(0x7000_0000),
+                    0x0001_0000,
+                    4,
+                )
+                .unwrap()],
+            )
+            .unwrap()],
+        )
+        .unwrap();
+        assert!(tlb_backed.has_tlb_mapped_generations());
+        assert!(tlb_backed.bank_has_tlb_mapped_generation(BankId::new(300)));
+        assert!(!tlb_backed.bank_has_tlb_mapped_generation(BankId::new(100)));
+    }

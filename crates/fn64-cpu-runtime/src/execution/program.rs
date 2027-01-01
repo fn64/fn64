@@ -991,6 +991,7 @@ struct Link {
     key: ExecutionKey,
     binding: RunnerBinding,
     local: (u32, u32),
+    full_local: (u32, u32),
 }
 
 /// A link proves admission to an immutable bank, never residency of guest
@@ -1005,7 +1006,7 @@ struct Successors {
 }
 
 impl Successors {
-    const SLOTS: usize = 2048;
+    const SLOTS: usize = 16_384;
 
     #[inline]
     fn index(key: ExecutionKey) -> usize {
@@ -1018,12 +1019,19 @@ impl Successors {
         (link.key == key && link.generation == self.generation.get()).then_some(link)
     }
 
-    fn insert(&self, key: ExecutionKey, binding: RunnerBinding, local: std::ops::Range<u32>) {
+    fn insert(
+        &self,
+        key: ExecutionKey,
+        binding: RunnerBinding,
+        local: std::ops::Range<u32>,
+        full_local: std::ops::Range<u32>,
+    ) {
         let slots = self
             .slots
             .get_or_init(|| vec![std::cell::Cell::new(None); Self::SLOTS].into_boxed_slice());
         slots[Self::index(key)].set(Some(Link {
             local: (local.start, local.end),
+            full_local: (full_local.start, full_local.end),
             generation: self.generation.get(),
             key,
             binding,
@@ -1061,6 +1069,7 @@ pub struct BlockProgram {
     pub(super) runners: BTreeMap<BankId, RunnerBinding>,
     resident_gap_bank: Option<BankId>,
     resident_gaps: Vec<std::ops::Range<u32>>,
+    has_tlb_code_banks: bool,
     links: Successors,
     pub(super) physical_code: PhysicalCodeCatalog,
     pub(super) mapped_aot: BTreeMap<ExecutionKey, MappedAotBlock>,
@@ -1092,9 +1101,14 @@ impl BlockProgram {
         {
             return Err(ProgramError::DuplicateBank { bank: code_bank });
         }
+        let bank_has_tlb = code
+            .spans()
+            .iter()
+            .any(|s| s.vram_start().get() < 0x8000_0000 || s.vram_end().get() > 0xC000_0000);
         self.code
             .register(code)
             .expect("duplicate program bank was checked before catalog registration");
+        self.has_tlb_code_banks |= bank_has_tlb;
         self.runners
             .insert(code_bank, (runner.run, runner.artifact_identity, runner.origin));
         Ok(())
@@ -1124,13 +1138,20 @@ impl BlockProgram {
         runner_origin
     }
 
-    // A local edge may skip catalog lookup only within one admitted span
-    // and one accounting origin. Gaps can split a dense resident span.
-    fn local_range(&self, entry: ExecutionKey, origin: crate::CodeOrigin) -> std::ops::Range<u32> {
+    // A local edge may skip catalog lookup only within one admitted span.
+    // Returns `(origin_local, full_span_local)` so untraced runs can chain
+    // across proven-resident / resident-gap boundaries without losing exact
+    // per-origin attribution when run evidence is observing.
+    fn local_ranges(
+        &self,
+        entry: ExecutionKey,
+        origin: crate::CodeOrigin,
+    ) -> (std::ops::Range<u32>, std::ops::Range<u32>) {
         let pc = entry.pc.get();
         let spans = self.code.bank(entry.bank).unwrap().spans();
         let span = &spans[spans.partition_point(|s| s.vram_start() <= entry.pc) - 1];
-        let mut range = span.vram_start().get()..span.vram_end().get();
+        let full = span.vram_start().get()..span.vram_end().get();
+        let mut range = full.clone();
         if origin == crate::CodeOrigin::ProvenResident && self.resident_gap_bank == Some(entry.bank)
         {
             let after = self.resident_gaps.partition_point(|gap| gap.start <= pc);
@@ -1147,7 +1168,7 @@ impl BlockProgram {
                 range.end = range.end.min(next.start);
             }
         }
-        range
+        (range, full)
     }
 
     /// Admit one immutable physical code generation for canonical 32-bit
@@ -1525,14 +1546,14 @@ impl BlockProgram {
                 entry.bank
             )
         });
-        let local = if self.execution_destination_history_suppressed {
-            self.local_range(entry, binding.2)
+        let (local, full_local) = if self.execution_destination_history_suppressed {
+            self.local_ranges(entry, binding.2)
         } else {
-            0..0
+            (0..0, 0..0)
         };
         // Origin is fixed until set_resident_gaps invalidates these links.
         let binding = (binding.0, binding.1, self.origin_for(entry, binding.2));
-        self.links.insert(entry, binding, local);
+        self.links.insert(entry, binding, local, full_local);
         self.run_generated(entry, budget, ctx, mem, binding)
     }
 
@@ -1683,16 +1704,33 @@ impl BlockProgram {
             let turn_budget = InstructionBudget::new(remaining)
                 .expect("remaining budget was checked against InstructionBudget::MIN");
             ctx.provenance.local_range = 0..0;
+            ctx.provenance.local_call_hosts = None;
+            ctx.provenance.local_target_check = None;
+            ctx.provenance.local_native_images_disjoint = false;
             ctx.provenance.extra_turns = 0;
             let tlb_tag_before = ctx.translation_state_tag();
             let mut run = crate::with_mmio_turn(instructions, || {
                 if let Some(link) = self.links.lookup(entry) {
                     let binding = link.binding;
-                    if link.local.1 != 0 && ctx.provenance.c_runner {
-                        let range = link.local.0..link.local.1;
+                    let bounds = if crate::run_evidence::is_observing() {
+                        link.local
+                    } else {
+                        link.full_local
+                    };
+                    if bounds.1 != 0 && ctx.provenance.c_runner {
+                        let range = bounds.0..bounds.1;
                         if !V::RETIRES_NATIVE_IMAGES
                             || resolver.local_transfers_settled(range.clone())
                         {
+                            ctx.provenance.local_target_check =
+                                resolver.local_target_check(range.clone());
+                            ctx.provenance.local_call_hosts = resolver
+                                .local_call_hosts(range.clone())
+                                .map(|(static_pcs, dyn_pcs)| {
+                                    crate::run_evidence::LocalCallHosts::new(static_pcs, dyn_pcs)
+                                });
+                            ctx.provenance.local_native_images_disjoint =
+                                resolver.local_range_disjoint_from_native_images(range.clone());
                             ctx.provenance.local_range = range;
                         }
                     }
@@ -1705,9 +1743,14 @@ impl BlockProgram {
                 self.run(entry, turn_budget, ctx, mem)
             });
             ctx.provenance.local_range = 0..0;
+            ctx.provenance.local_call_hosts = None;
+            ctx.provenance.local_target_check = None;
+            ctx.provenance.local_native_images_disjoint = false;
             let extra_turns = std::mem::take(&mut ctx.provenance.extra_turns);
             let tlb_changed = ctx.translation_state_tag() != tlb_tag_before;
-            if tlb_changed {
+            let tlb_affects_program =
+                resolver.has_tlb_mapped_generations() || self.has_tlb_code_banks;
+            if tlb_changed && tlb_affects_program {
                 self.links.invalidate();
                 resolver.sync_tlb_context(ctx);
             }
@@ -1844,7 +1887,7 @@ impl BlockProgram {
                     });
                 }
                 BlockExit::Transfer(next) => {
-                    if tlb_changed {
+                    if tlb_changed && tlb_affects_program {
                         resolver.resolve_in(entry.bank, next.pc, ctx)
                     } else {
                         entry = next;

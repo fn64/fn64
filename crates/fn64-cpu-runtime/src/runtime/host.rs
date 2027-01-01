@@ -482,7 +482,7 @@ pub enum HostFunctionCatalogErrorV1 {
 /// An empty catalog is valid and represents a program with no host targets.
 #[derive(Clone, Debug)]
 pub struct HostFunctionCatalogV1 {
-    target_pcs: Vec<u32>,
+    target_pcs: std::sync::Arc<[u32]>,
     functions: Vec<RecompFunc>,
 }
 
@@ -495,9 +495,9 @@ impl HostFunctionCatalogV1 {
         if let Some(pair) = entries.windows(2).find(|pair| pair[0].0 == pair[1].0) {
             return Err(HostFunctionCatalogErrorV1::DuplicateTarget { target: pair[0].0 });
         }
-        let (target_pcs, functions) = entries.into_iter().unzip();
+        let (target_pcs, functions): (Vec<u32>, Vec<RecompFunc>) = entries.into_iter().unzip();
         Ok(Self {
-            target_pcs,
+            target_pcs: target_pcs.into(),
             functions,
         })
     }
@@ -505,6 +505,11 @@ impl HostFunctionCatalogV1 {
     /// Canonical ascending target inventory, independent of input order.
     pub fn target_pcs(&self) -> &[u32] {
         &self.target_pcs
+    }
+
+    #[inline]
+    pub(crate) fn shared_target_pcs(&self) -> std::sync::Arc<[u32]> {
+        std::sync::Arc::clone(&self.target_pcs)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -520,6 +525,15 @@ impl HostFunctionCatalogV1 {
             .binary_search(&target)
             .ok()
             .map(|index| self.functions[index])
+    }
+
+    #[inline]
+    pub fn overlaps_range(&self, range: std::ops::Range<u32>) -> bool {
+        if self.target_pcs.is_empty() {
+            return false;
+        }
+        let idx = self.target_pcs.partition_point(|&pc| pc < range.start);
+        self.target_pcs.get(idx).is_some_and(|&pc| pc < range.end)
     }
 }
 
@@ -690,6 +704,7 @@ pub(crate) struct ExecutionState {
     /// Pending [`PostInstructionBoundaries`] bits.
     boundaries: std::cell::Cell<u8>,
     native_image_written: std::cell::Cell<bool>,
+    pub(crate) local_native_images_disjoint: std::cell::Cell<bool>,
     pub(crate) clock: crate::cpi::ClockState,
     read_observer: std::cell::Cell<Option<ReadObserver>>,
     /// Half-open physical bounding box `[pre_store_lo, pre_store_hi)` for
@@ -718,6 +733,13 @@ impl ExecutionState {
             .set(owed.expect("MMIO stall cycle count overflow"));
     }
 
+    #[inline]
+    pub(crate) fn charge_cpu_stall_cycles(&self, cycles: u32) {
+        self.charge_stall_cycles(cycles);
+        self.cpu_stall_cycles
+            .set(self.cpu_stall_cycles.get().wrapping_add(cycles));
+    }
+
     /// See [`block_exit_request_pending`].
     #[inline]
     pub(crate) fn block_exit_request_pending(&self) -> bool {
@@ -736,6 +758,11 @@ impl ExecutionState {
         self.native_image_written.get()
     }
 
+    #[inline]
+    pub(crate) fn mark_single_page(&self, offset: u32) {
+        self.guest_writes.mark_single_page(offset);
+    }
+
     pub(crate) fn unobserved_epochs(&self) -> Option<(*mut u64, *const std::cell::Cell<u64>)> {
         let writes = &self.guest_writes;
         (writes.write_observer.get().is_none() && writes.boundary_observer.get().is_none())
@@ -752,7 +779,6 @@ impl ExecutionState {
         self.retired_in_turn.set(within);
     }
 
-    #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
     #[inline(always)]
     pub(crate) fn set_retired_in_turn(&self, retired: u32) {
         self.retired_in_turn.set(retired);
@@ -806,6 +832,8 @@ struct GuestWriteState {
     boundary_bounded: std::cell::Cell<bool>,
     boundary_lo: std::cell::Cell<u32>,
     boundary_hi: std::cell::Cell<u32>,
+    boundary_pages_active: std::cell::Cell<bool>,
+    boundary_pages: [std::cell::Cell<u64>; PRE_STORE_BITMAP_WORDS],
     epoch: std::cell::Cell<u64>,
     external_writers: std::cell::Cell<u64>,
     page_epochs: [std::cell::Cell<u64>; RDRAM_PAGES],
@@ -819,6 +847,8 @@ impl GuestWriteState {
             boundary_bounded: std::cell::Cell::new(false),
             boundary_lo: std::cell::Cell::new(0),
             boundary_hi: std::cell::Cell::new(0),
+            boundary_pages_active: std::cell::Cell::new(false),
+            boundary_pages: [const { std::cell::Cell::new(0) }; PRE_STORE_BITMAP_WORDS],
             epoch: std::cell::Cell::new(0),
             external_writers: std::cell::Cell::new(0),
             page_epochs: [const { std::cell::Cell::new(0) }; RDRAM_PAGES],
@@ -828,11 +858,31 @@ impl GuestWriteState {
     #[inline(always)]
     fn boundary_observer_for(&self, offset: u32, len: u32) -> Option<GuestWriteBoundaryObserver> {
         let obs = self.boundary_observer.get()?;
-        if self.boundary_bounded.get()
-            && (offset >= self.boundary_hi.get()
-                || offset.saturating_add(len) <= self.boundary_lo.get())
-        {
-            return None;
+        if self.boundary_bounded.get() {
+            let end = offset.saturating_add(len);
+            if offset >= self.boundary_hi.get() || end <= self.boundary_lo.get() {
+                return None;
+            }
+            if self.boundary_pages_active.get() && end <= RDRAM_LEN as u32 && len > 0 {
+                let start_page = (offset as usize) >> 12;
+                let end_page = (end.saturating_sub(1) as usize) >> 12;
+                if start_page == end_page {
+                    if (self.boundary_pages[start_page >> 6].get() >> (start_page & 63)) & 1 == 0 {
+                        return None;
+                    }
+                } else {
+                    let mut hit = false;
+                    for page in start_page..=end_page {
+                        if (self.boundary_pages[page >> 6].get() >> (page & 63)) & 1 != 0 {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    if !hit {
+                        return None;
+                    }
+                }
+            }
         }
         Some(obs)
     }
@@ -845,7 +895,7 @@ impl GuestWriteState {
     }
 
     #[inline]
-    fn mark_single_page(&self, offset: u32) {
+    pub(crate) fn mark_single_page(&self, offset: u32) {
         let next = self.advance_epoch();
         if let Some(slot) = self.page_epochs.get((offset as usize) >> 12) {
             slot.set(next);
@@ -882,6 +932,7 @@ thread_local! {
             cpu_stall_cycles: std::cell::Cell::new(0),
             boundaries: std::cell::Cell::new(0),
             native_image_written: std::cell::Cell::new(false),
+            local_native_images_disjoint: std::cell::Cell::new(false),
             clock: crate::cpi::ClockState::new(),
             read_observer: std::cell::Cell::new(None),
             pre_store_lo: std::cell::Cell::new(u32::MAX),
@@ -1165,6 +1216,7 @@ pub fn set_guest_write_boundary_observer(
             slot.set(session_start);
         }
         state.boundary_bounded.set(false);
+        state.boundary_pages_active.set(false);
         state.boundary_observer.replace(observer)
     })
 }
@@ -1179,6 +1231,7 @@ pub fn enable_guest_write_boundary_bounds(lo: u32, hi: u32) {
         state.boundary_lo.set(lo);
         state.boundary_hi.set(hi);
         state.boundary_bounded.set(true);
+        state.boundary_pages_active.set(false);
     });
 }
 
@@ -1190,6 +1243,55 @@ pub fn update_guest_write_boundary_bounds(lo: u32, hi: u32) {
         if state.boundary_bounded.get() {
             state.boundary_lo.set(lo);
             state.boundary_hi.set(hi);
+            state.boundary_pages_active.set(false);
+        }
+    });
+}
+
+/// Update both the `[lo, hi)` bounding box and exact 4 KiB page bitmap for
+/// the active boundary observer from two lists of physical `[start, end)` spans.
+/// Skips calling the indirect boundary observer on every stack/heap/framebuffer
+/// page in the gaps between disjoint code and active-overlay regions.
+pub fn update_guest_write_boundary_ranges(
+    ranges_a: &[(u32, u32)],
+    ranges_b: &[(u32, u32)],
+    enable: bool,
+) {
+    EXECUTION.with(|execution| {
+        let state = &execution.guest_writes;
+        if !enable && !state.boundary_bounded.get() {
+            return;
+        }
+        let mut lo = u32::MAX;
+        let mut hi = 0u32;
+        let mut words = [0u64; PRE_STORE_BITMAP_WORDS];
+        let rdram_len = RDRAM_LEN as u32;
+        for &(start, end) in ranges_a.iter().chain(ranges_b.iter()) {
+            if start >= end {
+                continue;
+            }
+            lo = lo.min(start);
+            hi = hi.max(end);
+            if start < rdram_len {
+                let clamped_end = end.min(rdram_len);
+                let first_page = (start as usize) >> 12;
+                let last_page = ((clamped_end - 1) as usize) >> 12;
+                for page in first_page..=last_page {
+                    words[page >> 6] |= 1u64 << (page & 63);
+                }
+            }
+        }
+        if hi == 0 {
+            lo = 0;
+        }
+        state.boundary_lo.set(lo);
+        state.boundary_hi.set(hi);
+        for (slot, word) in state.boundary_pages.iter().zip(words) {
+            slot.set(word);
+        }
+        state.boundary_pages_active.set(true);
+        if enable {
+            state.boundary_bounded.set(true);
         }
     });
 }
@@ -1767,11 +1869,32 @@ pub(crate) fn c_store_allowed() -> bool {
     WATCH_FAST.load(std::sync::atomic::Ordering::Relaxed) == WATCH_DISABLED
 }
 
-pub(crate) fn publish_c_store(offset: u32, width: u32, value: u32) {
-    if width == 2 {
-        notify_cpu_instruction_store16(offset, value as u16);
-    } else {
-        notify_cpu_instruction_store_aligned(offset, width);
+#[inline]
+pub(crate) fn publish_c_store_in(
+    execution: &ExecutionState,
+    offset: u32,
+    width: u32,
+    value: u32,
+) {
+    let state = &execution.guest_writes;
+    state.mark_single_page(offset);
+    let write_observer = state.write_observer.get();
+    let boundary_observer = state.boundary_observer_for(offset, width);
+    if write_observer.is_some() || boundary_observer.is_some() {
+        let event = if width == 2 {
+            GuestWriteEvent::NonRdpWrite16 {
+                channel: WriterChannel::CpuInstructionStore,
+                logical_offset: offset,
+                value: value as u16,
+            }
+        } else {
+            GuestWriteEvent::Range {
+                channel: WriterChannel::CpuInstructionStore,
+                physical_offset: offset,
+                len: width,
+            }
+        };
+        dispatch_write_observers(write_observer, boundary_observer, event);
     }
 }
 

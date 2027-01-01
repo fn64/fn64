@@ -390,6 +390,7 @@ pub mod rom_image;
 mod run_evidence;
 pub use run_evidence::{
     measure_cpu_run, record_staged_images, CpuRunCounts, CpuRunMode, CpuRunReceipt,
+    LocalTargetCheck,
 };
 pub mod runtime;
 mod semantic;
@@ -492,7 +493,8 @@ pub use runtime::{
     notify_rsp_execution_or_hle_writeback, notify_si_dma_write, notify_sp_dma_write, pause_self,
     resolve_banked_function, resolve_host_function, round_ties_even_f32, round_ties_even_f64,
     set_function_entry_observer, set_guest_write_boundary_observer,
-    enable_guest_write_boundary_bounds, update_guest_write_boundary_bounds, set_host_lookup,
+    enable_guest_write_boundary_bounds, update_guest_write_boundary_bounds,
+    update_guest_write_boundary_ranges, set_host_lookup,
     set_host_pause, set_host_section_resident, set_mmio_hooks, set_mmio_hooks_self_reporting,
     set_read_observer,
     charge_cpu_stall_cycles, charge_mmio_stall_cycles, mmio_stall_cycles, take_mmio_stall_cycles,

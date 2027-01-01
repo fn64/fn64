@@ -62,11 +62,6 @@ const DYNAMIC_HOST_BINDING_SCAN_HISTORY_CAPACITY: usize = 4096;
 use super::DYNAMIC_HOST_BINDING_DIRTY_TRACKING_ARMED;
 
 thread_local! {
-    /// Per-4KiB-page 64-bit dirty bitmap (1 bit per 64-byte line across 8 MiB
-    /// RDRAM = 16 KiB total).
-    static DYNAMIC_HOST_BINDING_DIRTY_LINES: RefCell<Box<[u64; DIRTY_PAGE_COUNT]>> =
-        RefCell::new(Box::new([0u64; DIRTY_PAGE_COUNT]));
-
     /// A scan moved the host running-thread mirror and the running thread's
     /// handle is not in the new global yet. Checked between guest blocks.
     static RUNNING_THREAD_PUBLISH_PENDING: Cell<bool> = const { Cell::new(false) };
@@ -75,6 +70,12 @@ thread_local! {
     /// `(vaddr, physical)`, when the dynamic runtime installed it: a scan
     /// moved it there, or a boot-discovered mapped global was translated.
     static RUNNING_THREAD_GLOBAL_MAPPING: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
+}
+
+#[inline]
+fn dirty_lines_in(tls: &RecompiledTls) -> &[Cell<u64>; DIRTY_PAGE_COUNT] {
+    tls.dynamic_host_binding_dirty_lines
+        .get_or_init(|| Box::new([const { Cell::new(0) }; DIRTY_PAGE_COUNT]))
 }
 
 /// Forget the dynamic runtime's running-thread global state for a new session.
@@ -109,25 +110,24 @@ const fn is_code_generation_writer_channel(channel: WriterChannel) -> bool {
 
 /// Reset and arm/disarm the thread-local dirty-line tracker.
 pub(super) fn reset_dirty_line_tracker(armed: bool) {
-    DYNAMIC_HOST_BINDING_DIRTY_TRACKING_ARMED.with(|flag| flag.set(armed));
+    RECOMPILED_TLS.with(|tls| {
+        tls.dynamic_host_binding_dirty_tracking_armed.set(armed);
+        if let Some(lines) = tls.dynamic_host_binding_dirty_lines.get() {
+            for slot in lines.iter() {
+                slot.set(0);
+            }
+        } else if armed {
+            let _ = dirty_lines_in(tls);
+        }
+    });
     reset_running_thread_global_tracking();
-    DYNAMIC_HOST_BINDING_DIRTY_LINES.with(|lines| lines.borrow_mut().fill(0));
 }
 
 /// Record one committed physical RDRAM write into the 64-byte dirty-line
-/// bitmap when dynamic host-binding tracking is armed and the writer channel
-/// can install or mutate executable CPU code.
-#[inline]
-pub(super) fn note_physical_write_if_armed(event: GuestWriteEvent) {
-    if !DYNAMIC_HOST_BINDING_DIRTY_TRACKING_ARMED.get() {
-        return;
-    }
-    note_physical_write_armed_slow(event);
-}
-
-#[cold]
-#[inline(never)]
-pub(super) fn note_physical_write_armed_slow(event: GuestWriteEvent) {
+/// bitmap inside an already-open `RECOMPILED_TLS` borrow (zero extra TLS lookup,
+/// zero `RefCell` borrow, skips cache-line write if the bit is already set).
+#[inline(always)]
+pub(super) fn note_physical_write_in_tls(tls: &RecompiledTls, event: GuestWriteEvent) {
     if !is_code_generation_writer_channel(event.channel()) {
         return;
     }
@@ -145,41 +145,118 @@ pub(super) fn note_physical_write_armed_slow(event: GuestWriteEvent) {
     }
     let first_line = (offset as usize) >> DIRTY_LINE_SHIFT;
     let last_line = ((end - 1) as usize) >> DIRTY_LINE_SHIFT;
-    DYNAMIC_HOST_BINDING_DIRTY_LINES.with(|lines| {
-        let mut lines = lines.borrow_mut();
-        if first_line == last_line {
-            let page = first_line >> 6;
-            let bit = first_line & 63;
-            lines[page] |= 1u64 << bit;
-            return;
+    let lines = dirty_lines_in(tls);
+    if first_line == last_line {
+        let page = first_line >> 6;
+        let bit = 1u64 << (first_line & 63);
+        let slot = &lines[page];
+        let old = slot.get();
+        if (old & bit) == 0 {
+            slot.set(old | bit);
         }
-        let first_page = first_line >> 6;
-        let last_page = last_line >> 6;
-        for (page, slot) in lines
-            .iter_mut()
-            .enumerate()
-            .take(last_page + 1)
-            .skip(first_page)
-        {
-            let lo = if page == first_page {
-                first_line & 63
-            } else {
-                0
-            };
-            let hi = if page == last_page {
-                last_line & 63
-            } else {
-                63
-            };
-            let width = hi - lo + 1;
-            let mask = if width == 64 {
-                u64::MAX
-            } else {
-                ((1u64 << width) - 1) << lo
-            };
-            *slot |= mask;
+        return;
+    }
+    let first_page = first_line >> 6;
+    let last_page = last_line >> 6;
+    for (page, slot) in lines
+        .iter()
+        .enumerate()
+        .take(last_page + 1)
+        .skip(first_page)
+    {
+        let lo = if page == first_page {
+            first_line & 63
+        } else {
+            0
+        };
+        let hi = if page == last_page {
+            last_line & 63
+        } else {
+            63
+        };
+        let width = hi - lo + 1;
+        let mask = if width == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << width) - 1) << lo
+        };
+        let old = slot.get();
+        if (old & mask) != mask {
+            slot.set(old | mask);
+        }
+    }
+}
+
+/// Record one committed physical RDRAM write into the 64-byte dirty-line
+/// bitmap when dynamic host-binding tracking is armed and the writer channel
+/// can install or mutate executable CPU code.
+#[inline]
+pub(super) fn note_physical_write_if_armed(event: GuestWriteEvent) {
+    RECOMPILED_TLS.with(|tls| {
+        if tls.dynamic_host_binding_dirty_tracking_armed.get() {
+            note_physical_write_in_tls(tls, event);
         }
     });
+}
+
+/// Fast 1-bit check that `pc`'s 64-byte KSEG0 code line is clean in the
+/// dynamic host-binding dirty-line tracker.
+#[inline]
+pub(super) fn kseg0_line_is_clean(pc: u32) -> bool {
+    let phys = pc.wrapping_sub(0x8000_0000);
+    if phys >= fn64_cpu_runtime::RDRAM_LEN as u32 {
+        return false;
+    }
+    !is_line_dirty(phys)
+}
+
+/// Fast check that every 64-byte KSEG0 code line overlapping `[start_pc, end_pc)`
+/// is clean in the dynamic host-binding dirty-line tracker (used to authorize
+/// intra-shard chaining inside one small C shard).
+#[inline]
+pub(super) fn kseg0_span_is_clean(start_pc: u32, end_pc: u32) -> bool {
+    if start_pc >= end_pc || start_pc < 0x8000_0000 || end_pc > 0xA000_0000 {
+        return false;
+    }
+    let phys_start = start_pc - 0x8000_0000;
+    let phys_end = end_pc - 0x8000_0000;
+    if phys_end > fn64_cpu_runtime::RDRAM_LEN as u32 {
+        return false;
+    }
+    let start_page = (phys_start as usize) >> DIRTY_PAGE_SHIFT;
+    let end_page = ((phys_end - 1) as usize) >> DIRTY_PAGE_SHIFT;
+    let first_line = ((phys_start as usize) >> DIRTY_LINE_SHIFT) & 63;
+    let last_line = (((phys_end - 1) as usize) >> DIRTY_LINE_SHIFT) & 63;
+    RECOMPILED_TLS.with(|tls| {
+        let Some(lines) = tls.dynamic_host_binding_dirty_lines.get() else {
+            return true;
+        };
+        if start_page == end_page {
+            let hi_mask = if last_line == 63 {
+                u64::MAX
+            } else {
+                (1u64 << (last_line + 1)) - 1
+            };
+            let mask = hi_mask & !((1u64 << first_line) - 1);
+            lines[start_page].get() & mask == 0
+        } else {
+            let first_mask = !((1u64 << first_line) - 1);
+            if lines[start_page].get() & first_mask != 0 {
+                return false;
+            }
+            let last_mask = if last_line == 63 {
+                u64::MAX
+            } else {
+                (1u64 << (last_line + 1)) - 1
+            };
+            if lines[end_page].get() & last_mask != 0 {
+                return false;
+            }
+            lines[start_page + 1..end_page]
+                .iter()
+                .all(|slot| slot.get() == 0)
+        }
+    })
 }
 
 fn mark_line_dirty(physical_address: u32) {
@@ -188,12 +265,14 @@ fn mark_line_dirty(physical_address: u32) {
     }
     let line = (physical_address as usize) >> DIRTY_LINE_SHIFT;
     let page = line >> 6;
-    let bit = line & 63;
-    DYNAMIC_HOST_BINDING_DIRTY_LINES.with(|lines| {
-        lines.borrow_mut()[page] |= 1u64 << bit;
+    let bit = 1u64 << (line & 63);
+    RECOMPILED_TLS.with(|tls| {
+        let slot = &dirty_lines_in(tls)[page];
+        slot.set(slot.get() | bit);
     });
 }
 
+#[inline]
 fn is_line_dirty(physical_address: u32) -> bool {
     if physical_address as usize >= fn64_cpu_runtime::RDRAM_LEN {
         return false;
@@ -201,7 +280,11 @@ fn is_line_dirty(physical_address: u32) -> bool {
     let line = (physical_address as usize) >> DIRTY_LINE_SHIFT;
     let page = line >> 6;
     let bit = line & 63;
-    DYNAMIC_HOST_BINDING_DIRTY_LINES.with(|lines| (lines.borrow()[page] & (1u64 << bit)) != 0)
+    RECOMPILED_TLS.with(|tls| {
+        tls.dynamic_host_binding_dirty_lines
+            .get()
+            .is_some_and(|lines| (lines[page].get() & (1u64 << bit)) != 0)
+    })
 }
 
 fn has_dirty_line_in_range(physical_start: u32, physical_end: u32) -> bool {
@@ -213,14 +296,17 @@ fn has_dirty_line_in_range(physical_start: u32, physical_end: u32) -> bool {
     let last_line = ((clamped_end - 1) as usize) >> DIRTY_LINE_SHIFT;
     let first_page = first_line >> 6;
     let last_page = last_line >> 6;
-    DYNAMIC_HOST_BINDING_DIRTY_LINES.with(|lines| {
-        let lines = lines.borrow();
-        for (page, &bits) in lines
+    RECOMPILED_TLS.with(|tls| {
+        let Some(lines) = tls.dynamic_host_binding_dirty_lines.get() else {
+            return false;
+        };
+        for (page, slot) in lines
             .iter()
             .enumerate()
             .take(last_page + 1)
             .skip(first_page)
         {
+            let bits = slot.get();
             if bits == 0 {
                 continue;
             }
@@ -255,14 +341,16 @@ fn expand_contiguous_dirty_pages(target_physical: u32, rdram_len: usize) -> (usi
         target_page < max_pages,
         "dirty expansion target {target_physical:#010x} exceeds RDRAM length {rdram_len:#x}"
     );
-    DYNAMIC_HOST_BINDING_DIRTY_LINES.with(|lines| {
-        let lines = lines.borrow();
+    RECOMPILED_TLS.with(|tls| {
+        let Some(lines) = tls.dynamic_host_binding_dirty_lines.get() else {
+            return (target_page, target_page + 1);
+        };
         let mut start_page = target_page;
-        while start_page > 0 && lines[start_page - 1] != 0 {
+        while start_page > 0 && lines[start_page - 1].get() != 0 {
             start_page -= 1;
         }
         let mut end_page = target_page + 1;
-        while end_page < max_pages && lines[end_page] != 0 {
+        while end_page < max_pages && lines[end_page].get() != 0 {
             end_page += 1;
         }
         (start_page, end_page)
@@ -270,10 +358,11 @@ fn expand_contiguous_dirty_pages(target_physical: u32, rdram_len: usize) -> (usi
 }
 
 fn clear_dirty_pages(start_page: usize, end_page: usize) {
-    DYNAMIC_HOST_BINDING_DIRTY_LINES.with(|lines| {
-        let mut lines = lines.borrow_mut();
-        for slot in &mut lines[start_page..end_page] {
-            *slot = 0;
+    RECOMPILED_TLS.with(|tls| {
+        if let Some(lines) = tls.dynamic_host_binding_dirty_lines.get() {
+            for slot in &lines[start_page..end_page] {
+                slot.set(0);
+            }
         }
     });
 }
@@ -617,6 +706,10 @@ pub(super) struct DynamicHostBindingStateV1 {
     /// Physical entries of ambiguous candidates recorded by scans and not yet
     /// cleared by an overwrite + clean rescan. Reaching one traps loudly.
     ambiguous_candidates: BTreeMap<u32, Vec<AbiHostShimV1>>,
+    /// Sorted KSEG0 PCs (`0x8000_0000 | pa`) for all active dynamic bindings
+    /// and ambiguous candidates, shared with `c_turn::run_bank_chain` so local
+    /// chaining exits whenever a transfer or call targets one.
+    blocked_kseg0_pcs: std::sync::Arc<[u32]>,
     scan_events: Vec<DynamicHostBindingScanEventV1>,
     dropped_scan_events: u64,
     invalidations: Vec<DynamicHostBindingInvalidationEvidenceV1>,
@@ -632,6 +725,7 @@ impl DynamicHostBindingStateV1 {
             active_bindings: BTreeMap::new(),
             running_thread_global_owners: Vec::new(),
             ambiguous_candidates: BTreeMap::new(),
+            blocked_kseg0_pcs: std::sync::Arc::from([]),
             scan_events: Vec::new(),
             dropped_scan_events: 0,
             invalidations: Vec::new(),
@@ -662,6 +756,21 @@ impl DynamicHostBindingStateV1 {
 
     /// Whether the binding at physical entry `root` or any transitive dynamic
     /// dependency has a dirty backing span whose words actually changed.
+    fn rebuild_blocked_kseg0_pcs(&mut self) {
+        let mut pcs = Vec::with_capacity(
+            self.active_bindings.len() + self.ambiguous_candidates.len(),
+        );
+        for &pa in self.active_bindings.keys() {
+            pcs.push(0x8000_0000 | pa);
+        }
+        for &pa in self.ambiguous_candidates.keys() {
+            pcs.push(0x8000_0000 | pa);
+        }
+        pcs.sort_unstable();
+        pcs.dedup();
+        self.blocked_kseg0_pcs = std::sync::Arc::from(pcs);
+    }
+
     fn target_or_dependency_mutated(&self, root: u32, mem: &Rdram<'_>) -> bool {
         let Some(active) = self.active_bindings.get(&root) else {
             return false;
@@ -1071,6 +1180,43 @@ impl CanonicalLiveBlockProgramV1 {
 
     pub(super) fn dynamic_host_bindings_installed(&self) -> bool {
         self.dynamic_host_bindings.borrow().is_some()
+    }
+
+    /// Returns `Some(blocked_kseg0_pcs)` when `range` is in KSEG0 RDRAM and no
+    /// running-thread publish is pending, so local bank chaining can safely
+    /// follow clean non-blocked transfers and calls directly.
+    pub(super) fn dynamic_host_blocked_kseg0_pcs_for_range(
+        &self,
+        range: std::ops::Range<u32>,
+    ) -> Option<Option<std::sync::Arc<[u32]>>> {
+        if range.start >= range.end
+            || range.start < 0x8000_0000
+            || range.end > 0xA000_0000
+            || self.running_thread_publish_pending()
+        {
+            return None;
+        }
+        let phys_end = range.end - 0x8000_0000;
+        if phys_end > fn64_cpu_runtime::RDRAM_LEN as u32 {
+            return None;
+        }
+        let state_ref = self.dynamic_host_bindings.borrow();
+        let Some(state) = state_ref.as_ref() else {
+            return Some(None);
+        };
+        if state.blocked_kseg0_pcs.is_empty() {
+            Some(None)
+        } else {
+            Some(Some(std::sync::Arc::clone(&state.blocked_kseg0_pcs)))
+        }
+    }
+
+    #[inline]
+    pub(super) fn kseg0_range_ready_for_per_target(&self, range: std::ops::Range<u32>) -> bool {
+        range.start < range.end
+            && range.start >= 0x8000_0000
+            && range.end <= 0x8000_0000 + fn64_cpu_runtime::RDRAM_LEN as u32
+            && !self.running_thread_publish_pending()
     }
 
     /// Install a boot-discovered running-thread global at a TLB-mapped VA
@@ -1646,6 +1792,7 @@ impl CanonicalLiveBlockProgramV1 {
                 }
             }
             ambiguities.sort_unstable_by_key(|a| a.shim);
+            state.rebuild_blocked_kseg0_pcs();
 
             if state.scan_events.len() < DYNAMIC_HOST_BINDING_SCAN_HISTORY_CAPACITY {
                 state.scan_events.push(DynamicHostBindingScanEventV1 {
@@ -1754,8 +1901,12 @@ impl CanonicalLiveBlockProgramV1 {
             }
         }
 
+        let changed = !evicted.is_empty();
         for physical in evicted {
             state.active_bindings.remove(&physical);
+        }
+        if changed {
+            state.rebuild_blocked_kseg0_pcs();
         }
         invalidations
     }

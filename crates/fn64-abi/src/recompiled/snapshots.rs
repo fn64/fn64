@@ -1398,23 +1398,25 @@ pub(super) fn record_canonical_executable_and_renderer_write(event: GuestWriteEv
         mprotect_census::note_write(offset, len);
     }
     let end = offset.saturating_add(len);
-    #[cfg(feature = "dynamic-mapped-runtime")]
-    let mut dirty_tracking_armed = false;
     super::RECOMPILED_TLS.with(|tls| {
         if event.channel() == WriterChannel::CpuInstructionStore {
             if let Some(trace) = tls.cpu_instruction_store_trace.borrow_mut().as_mut() {
                 trace.events.push((offset, len));
             }
         }
-        if tls.executable_write_ranges.borrow().overlaps(offset, end) {
+        let (e_lo, e_hi) = tls.executable_write_bounds.get();
+        if offset < e_hi
+            && end > e_lo
+            && tls.executable_write_ranges.borrow().overlaps(offset, end)
+        {
             tls.pending_executable_writes.borrow_mut().push((offset, len));
             tls.pending_attributed_executable_writes
                 .borrow_mut()
                 .push(event);
         }
         #[cfg(feature = "dynamic-mapped-runtime")]
-        {
-            dirty_tracking_armed = tls.dynamic_host_binding_dirty_tracking_armed.get();
+        if tls.dynamic_host_binding_dirty_tracking_armed.get() {
+            super::dynamic_bindings::note_physical_write_in_tls(tls, event);
         }
     });
     if fn64_runtime::rcp_trace::active() {
@@ -1434,9 +1436,75 @@ pub(super) fn record_canonical_executable_and_renderer_write(event: GuestWriteEv
             len,
         });
     }
-    #[cfg(feature = "dynamic-mapped-runtime")]
-    if dirty_tracking_armed {
-        super::dynamic_bindings::note_physical_write_armed_slow(event);
+    if let GuestWriteEvent::NonRdpWrite16 {
+        logical_offset,
+        value,
+        ..
+    } = event
+    {
+        crate::task_dispatch::observe_non_rdp_write16(logical_offset, value);
+    }
+}
+
+/// Fast canonical write observer for installs with adopted native overlay images.
+///
+/// Mirrors [`record_canonical_executable_and_renderer_write`] in a single TLS
+/// access, queueing into `PENDING_EXECUTABLE_WRITES` only when a store overlaps
+/// watched resident executable ranges OR active native-overlay image backings
+/// (so stack, heap, framebuffer, and inactive overlay stores skip `RefCell`
+/// borrows and never bloat the write queue).
+pub(super) fn record_canonical_overlay_and_renderer_write(event: GuestWriteEvent) {
+    let (offset, len) = event.range();
+    if mprotect_census::enabled() {
+        mprotect_census::note_write(offset, len);
+    }
+    let end = offset.saturating_add(len);
+    super::RECOMPILED_TLS.with(|tls| {
+        if event.channel() == WriterChannel::CpuInstructionStore {
+            if let Some(trace) = tls.cpu_instruction_store_trace.borrow_mut().as_mut() {
+                trace.events.push((offset, len));
+            }
+        }
+        let (e_lo, e_hi) = tls.executable_write_bounds.get();
+        let in_exec = offset < e_hi
+            && end > e_lo
+            && tls.executable_write_ranges.borrow().overlaps(offset, end);
+        let (a_lo, a_hi) = tls.active_native_image_bounds.get();
+        let in_active_native = offset < a_hi
+            && end > a_lo
+            && tls
+                .active_native_image_ranges
+                .borrow()
+                .overlaps(offset, end);
+        if in_exec || in_active_native {
+            tls.pending_executable_writes.borrow_mut().push((offset, len));
+        }
+        if in_exec {
+            tls.pending_attributed_executable_writes
+                .borrow_mut()
+                .push(event);
+        }
+        #[cfg(feature = "dynamic-mapped-runtime")]
+        if tls.dynamic_host_binding_dirty_tracking_armed.get() {
+            super::dynamic_bindings::note_physical_write_in_tls(tls, event);
+        }
+    });
+    if fn64_runtime::rcp_trace::active() {
+        let source = match event.channel() {
+            WriterChannel::CpuInstructionStore => "cpu",
+            WriterChannel::PiDma => "pi",
+            WriterChannel::SiDma => "si",
+            WriterChannel::SpDma => "sp",
+            WriterChannel::RspExecutionOrHleWriteback => "rsp",
+            WriterChannel::RdpRenderer => "rdp",
+            WriterChannel::HostAbi => "host",
+            WriterChannel::BootstrapOrImport => "import",
+        };
+        fn64_runtime::rcp_trace::record(fn64_runtime::rcp_trace::Event::Write {
+            source,
+            offset,
+            len,
+        });
     }
     if let GuestWriteEvent::NonRdpWrite16 {
         logical_offset,
@@ -1502,7 +1570,7 @@ pub(super) fn classify_live_write_beside_native_images(
     let (start, len) = event.range();
     // Decided before the watched ranges, which a dynamic build has too: the
     // native overlays must not add a boundary to it.
-    if NATIVE_IMAGE_RANGES.with(|ranges| {
+    if ACTIVE_NATIVE_IMAGE_RANGES.with(|ranges| {
         ranges
             .borrow()
             .overlaps(start, start.saturating_add(len))

@@ -2601,52 +2601,63 @@ fn render_bank_dispatchers(
         }
         writeln!(source, "];\n").expect("writing generated shard dispatch table footer");
 
+        let bank_start = bank.blocks.first().map(|block| block.start_va).unwrap_or(0);
+        let bank_end = bank
+            .blocks
+            .last()
+            .map(|block| block.start_va + block.words.len() as u32 * 4)
+            .unwrap_or(0);
         writeln!(
             source,
             "#[inline(never)]\n#[allow(unused_variables, unused_mut)]\npub fn run_rom_bank_{bank_index}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {{"
         )
         .expect("writing generated dispatcher wrapper header");
-        writeln!(source, "    let pc = entry.pc.get();")
-            .expect("writing generated dispatcher wrapper body");
-        // C banks use a compact direct index for dense geometry. A zero
-        // denotes a hole; sparse banks retain the bounded binary search.
-        let call = if c_bank { ".run" } else { "" };
-        if c_bank && bank_shards.len() < u16::MAX as usize {
-            let start = bank_shards.first().unwrap().1.start_va;
-            let len = ((bank_shards.last().unwrap().1.end_va - start) / 4) as usize;
-            if len <= 1 << 18 {
-                let mut index = vec![0u16; len];
-                for (i, (_, shard)) in bank_shards.iter().enumerate() {
-                    let lo = ((shard.start_va - start) / 4) as usize;
-                    let hi = ((shard.end_va - start) / 4) as usize;
-                    index[lo..hi].fill(i as u16 + 1);
+        if c_bank {
+            // C banks use a compact direct index for dense geometry with
+            // cross-shard chaining inside `local_range`. Sparse C banks retain
+            // binary-search lookup with the same cross-shard chaining.
+            let mut emitted_indexed = false;
+            if bank_shards.len() < u16::MAX as usize {
+                let start = bank_shards.first().unwrap().1.start_va;
+                let len = ((bank_shards.last().unwrap().1.end_va - start) / 4) as usize;
+                if len <= 1 << 18 {
+                    let mut index = vec![0u16; len];
+                    for (i, (_, shard)) in bank_shards.iter().enumerate() {
+                        let lo = ((shard.start_va - start) / 4) as usize;
+                        let hi = ((shard.end_va - start) / 4) as usize;
+                        index[lo..hi].fill(i as u16 + 1);
+                    }
+                    writeln!(
+                        source,
+                        "    static INDEX: &[u16] = &{index:?};\n    fn64_cpu_runtime::c_turn::run_bank_indexed(SHARDS_{bank_index}, INDEX, {start}, {bank_start:#010X}, {bank_end:#010X}, entry, budget, ctx, mem)"
+                    )
+                    .unwrap();
+                    emitted_indexed = true;
                 }
+            }
+            if !emitted_indexed {
                 writeln!(
                     source,
-                    "    static INDEX: &[u16] = &{index:?};
-    if let Some(&id) = INDEX.get((pc.wrapping_sub({start}) / 4) as usize) {{
-        if id != 0 {{ return SHARDS_{bank_index}[id as usize - 1].2.run(entry,budget,ctx,mem); }}
-    }}"
+                    "    fn64_cpu_runtime::c_turn::run_bank_binary(SHARDS_{bank_index}, {bank_start:#010X}, {bank_end:#010X}, entry, budget, ctx, mem)"
                 )
                 .unwrap();
             }
+            writeln!(source, "}}\n").expect("writing generated dispatcher wrapper footer");
+        } else {
+            writeln!(source, "    let pc = entry.pc.get();")
+                .expect("writing generated dispatcher wrapper body");
+            writeln!(
+                source,
+                "    if let Ok(index) = SHARDS_{bank_index}.binary_search_by(|&(start, end, _)| {{\n        if pc < start {{\n            std::cmp::Ordering::Greater\n        }} else if pc >= end {{\n            std::cmp::Ordering::Less\n        }} else {{\n            std::cmp::Ordering::Equal\n        }}\n    }}) {{\n        return (SHARDS_{bank_index}[index].2)(entry, budget, ctx, mem);\n    }}"
+            )
+            .expect("writing generated dispatcher wrapper binary search");
+            writeln!(
+                source,
+                "    BlockRun::new(BlockExit::Fault(CpuFault {{ at: entry, kind: CpuFaultKind::UnmappedPc {{ bank_start: {bank_start:#010X}, bank_end: {bank_end:#010X} }} }}), 0)"
+            )
+            .expect("writing generated dispatcher wrapper fallback");
+            writeln!(source, "}}\n").expect("writing generated dispatcher wrapper footer");
         }
-        writeln!(
-            source,
-            "    if let Ok(index) = SHARDS_{bank_index}.binary_search_by(|&(start, end, _)| {{\n        if pc < start {{\n            std::cmp::Ordering::Greater\n        }} else if pc >= end {{\n            std::cmp::Ordering::Less\n        }} else {{\n            std::cmp::Ordering::Equal\n        }}\n    }}) {{\n        return (SHARDS_{bank_index}[index].2){call}(entry, budget, ctx, mem);\n    }}"
-        )
-        .expect("writing generated dispatcher wrapper binary search");
-        writeln!(
-            source,
-            "    BlockRun::new(BlockExit::Fault(CpuFault {{ at: entry, kind: CpuFaultKind::UnmappedPc {{ bank_start: {:#010X}, bank_end: {:#010X} }} }}), 0)",
-            bank.blocks.first().map(|block| block.start_va).unwrap_or(0),
-            bank.blocks
-                .last()
-                .map(|block| block.start_va + block.words.len() as u32 * 4)
-                .unwrap_or(0),
-        )
-        .expect("writing generated dispatcher wrapper fallback");
-        writeln!(source, "}}\n").expect("writing generated dispatcher wrapper footer");
 
         writeln!(
             source,

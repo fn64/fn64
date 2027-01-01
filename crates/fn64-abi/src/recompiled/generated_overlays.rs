@@ -139,31 +139,33 @@ impl AdoptedOverlays {
         evidence: &BlockProgramEvidenceSnapshot,
         storage: &[u8],
     ) {
-        let active = catalog.active_generations();
-        let changed: Vec<_> = catalog
-            .generations()
-            .iter()
-            .filter(|generation| active.contains(&generation.id()))
-            .filter(|generation| {
-                image_and_live(generation, evidence, storage)
-                    .is_none_or(|(words, live)| !fn64_cpu_runtime::storage_holds_words(live, words))
-            })
-            .map(|generation| {
+        let active_indices = catalog.active_generation_indices();
+        if active_indices.is_empty() {
+            return;
+        }
+        let generations = catalog.generations();
+        let mut changed = Vec::new();
+        for idx in active_indices {
+            let generation = &generations[idx];
+            if image_and_live(generation, evidence, storage)
+                .is_none_or(|(words, live)| !fn64_cpu_runtime::storage_holds_words(live, words))
+            {
                 let start = direct_rdram_physical_address(generation.image_start().get())
                     .expect("adopted images are direct-mapped");
-                (
+                changed.push((
                     start,
                     start + (generation.image_end().get() - generation.image_start().get()),
-                )
-            })
-            .collect();
+                ));
+            }
+        }
         if !changed.is_empty() {
             fn64_cpu_runtime::request_native_image_lookup();
-        }
-        for (start, end) in changed {
-            catalog
-                .invalidate_physical_write(start, end)
-                .unwrap_or_else(|error| panic!("retiring a changed overlay image: {error}"));
+            for (start, end) in changed {
+                catalog
+                    .invalidate_physical_write(start, end)
+                    .unwrap_or_else(|error| panic!("retiring a changed overlay image: {error}"));
+            }
+            super::sync_active_native_image_ranges(catalog);
         }
     }
 

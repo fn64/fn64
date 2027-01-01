@@ -697,8 +697,31 @@ impl PrecompiledGenerationCatalog {
     /// Whether some generation's image holds `pc`, active or not.
     #[inline]
     pub fn covers(&self, pc: GuestPc) -> bool {
+        let (Some(first), Some(last)) = (self.covered.first(), self.covered.last()) else {
+            return false;
+        };
+        if pc < first.start || pc >= last.end {
+            return false;
+        }
         let after = self.covered.partition_point(|range| range.start <= pc);
         after > 0 && pc < self.covered[after - 1].end
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.generations.is_empty()
+    }
+
+    #[inline]
+    pub fn overlaps_range(&self, start: GuestPc, end: GuestPc) -> bool {
+        let (Some(first), Some(last)) = (self.covered.first(), self.covered.last()) else {
+            return false;
+        };
+        if end <= first.start || start >= last.end {
+            return false;
+        }
+        let idx = self.covered.partition_point(|range| range.end <= start);
+        self.covered.get(idx).is_some_and(|range| range.start < end)
     }
 
     pub fn active_generations(&self) -> Vec<GenerationId> {
@@ -1063,6 +1086,8 @@ pub struct BackedPrecompiledGenerationCatalogV1 {
     catalog: PrecompiledGenerationCatalog,
     backings: Vec<PrecompiledGenerationBackingV1>,
     reserved_banks: Vec<BankId>,
+    has_tlb_mapped_generations: bool,
+    tlb_mapped_banks: Vec<BankId>,
     revision: u64,
     active_tlb_tag: Option<crate::runtime::TranslationStateTagV1>,
 }
@@ -1194,10 +1219,22 @@ impl BackedPrecompiledGenerationCatalogV1 {
             "backings and generations must be aligned in ascending GenerationId order"
         );
 
+        let mut tlb_mapped_banks = Vec::new();
+        for (generation, backing) in catalog.generations.iter().zip(&backings) {
+            if !backing_is_direct_mapped(generation, backing) {
+                tlb_mapped_banks.extend(generation.shards.iter().map(|shard| shard.bank));
+            }
+        }
+        tlb_mapped_banks.sort_unstable();
+        tlb_mapped_banks.dedup();
+        let has_tlb_mapped_generations = !tlb_mapped_banks.is_empty();
+
         Ok(Self {
             catalog,
             backings,
             reserved_banks,
+            has_tlb_mapped_generations,
+            tlb_mapped_banks,
             revision: 0,
             active_tlb_tag: None,
         })
@@ -1328,6 +1365,16 @@ impl BackedPrecompiledGenerationCatalogV1 {
         self.catalog.covers(pc)
     }
 
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.catalog.is_empty()
+    }
+
+    #[inline]
+    pub fn overlaps_range(&self, start: GuestPc, end: GuestPc) -> bool {
+        self.catalog.overlaps_range(start, end)
+    }
+
     pub fn contains_reserved_bank(&self, bank: BankId) -> bool {
         self.reserved_banks.binary_search(&bank).is_ok()
     }
@@ -1338,6 +1385,32 @@ impl BackedPrecompiledGenerationCatalogV1 {
 
     pub fn active_generations(&self) -> Vec<GenerationId> {
         self.catalog.active_generations()
+    }
+
+    /// Unique indices into [`Self::generations`] that currently own at least
+    /// one active segment.
+    pub fn active_generation_indices(&self) -> Vec<usize> {
+        let mut indices: Vec<usize> = self
+            .catalog
+            .active
+            .iter()
+            .map(|segment| segment.generation)
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    }
+
+    /// Physical backing ranges of only the currently active generations.
+    pub fn active_physical_invalidation_ranges(&self) -> Vec<(u32, u32)> {
+        let active = self.active_generation_indices();
+        let mut ranges = Vec::with_capacity(active.len());
+        for idx in active {
+            for span in &self.backings[idx].spans {
+                ranges.push((span.physical_start, span.physical_end()));
+            }
+        }
+        ranges
     }
 
     pub fn physical_invalidation_ranges(&self) -> Vec<PhysicalInvalidationRangeV1> {
@@ -1833,28 +1906,16 @@ impl BackedPrecompiledGenerationCatalogV1 {
     /// Whether any registered generation has a non-direct-mapped (`KUSEG` /
     /// `KSEG2`) executable backing span whose validity depends on live TLB
     /// mappings.
-    pub fn has_tlb_mapped_generations(&self) -> bool {
-        self.catalog.generations.iter().any(|generation| {
-            let backing = &self.backings[self
-                .backings
-                .binary_search_by_key(&generation.id, |backing| backing.generation)
-                .expect("validated generation has no physical backing")];
-            !backing_is_direct_mapped(generation, backing)
-        })
+    #[inline]
+    pub const fn has_tlb_mapped_generations(&self) -> bool {
+        self.has_tlb_mapped_generations
     }
 
     /// Whether `bank` belongs to any TLB-mapped (`KUSEG`/`KSEG2`) generation
     /// whose execution requires active live-TLB validation at dispatch entry.
+    #[inline]
     pub fn bank_has_tlb_mapped_generation(&self, bank: BankId) -> bool {
-        self.catalog.generations.iter().any(|generation| {
-            generation.shards.iter().any(|shard| shard.bank == bank) && {
-                let backing = &self.backings[self
-                    .backings
-                    .binary_search_by_key(&generation.id, |backing| backing.generation)
-                    .expect("validated generation has no physical backing")];
-                !backing_is_direct_mapped(generation, backing)
-            }
-        })
+        self.has_tlb_mapped_generations && self.tlb_mapped_banks.binary_search(&bank).is_ok()
     }
 
     /// Verify that `ctx`'s live instruction-address translation (including full

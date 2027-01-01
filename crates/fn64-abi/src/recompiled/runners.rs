@@ -1070,8 +1070,12 @@ pub(super) fn dispatch_unified_catalog_slice_within(
                     dispatched.blocks,
                 )?;
                 spin_telemetry::record_pc_turn(entry.pc.get(), dispatched.instructions, false);
-                // Generated code can call host functions that write RDRAM raw.
-                fn64_cpu_runtime::note_external_rdram_writer();
+                // Legacy generated code can call host functions that write RDRAM
+                // raw; C-shard turns mark every CPU store in `page_epochs` and
+                // return `BlockExit::HostCall` rather than invoking hosts inline.
+                if !ctx.last_run_used_c_runner() {
+                    fn64_cpu_runtime::note_external_rdram_writer();
+                }
                 fn64_cpu_runtime::BlockRun::new(dispatched.exit, dispatched.instructions)
             }
             UnifiedCatalogTargetV1::Dynamic {

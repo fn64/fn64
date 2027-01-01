@@ -63,6 +63,7 @@ pub(crate) struct RunState {
 
 thread_local! {
     static RUN: RefCell<Option<RunState>> = const { RefCell::new(None) };
+    static RUN_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Wrap one guest run (one program and generation catalog). The scope
@@ -73,6 +74,7 @@ pub fn measure_cpu_run<T>(run: impl FnOnce() -> T) -> (T, CpuRunReceipt) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
+            RUN_ACTIVE.set(false);
             RUN.take();
         }
     }
@@ -83,8 +85,10 @@ pub fn measure_cpu_run<T>(run: impl FnOnce() -> T) -> (T, CpuRunReceipt) {
             ..Default::default()
         });
     });
+    RUN_ACTIVE.set(true);
     let _reset = Reset;
     let result = run();
+    RUN_ACTIVE.set(false);
     let counts = RUN.take().expect("CPU measurement ended early").counts;
     let build = crate::static_execution_build_receipt_v2();
     let mode = if build.production_aot && !build.dev_interpreter && !build.dynamic_mapped_runtime {
@@ -95,8 +99,16 @@ pub fn measure_cpu_run<T>(run: impl FnOnce() -> T) -> (T, CpuRunReceipt) {
     (result, CpuRunReceipt { mode, counts })
 }
 
+#[inline(always)]
+pub(crate) fn is_observing() -> bool {
+    RUN_ACTIVE.get()
+}
+
 #[inline]
 pub(crate) fn observe(f: impl FnOnce(&mut RunState)) {
+    if !RUN_ACTIVE.get() {
+        return;
+    }
     RUN.with_borrow_mut(|slot| {
         if let Some(state) = slot {
             f(state);
@@ -124,10 +136,95 @@ pub(crate) fn rejected(ctx: &mut RecompContext, run: BlockRun) -> BlockRun {
     run
 }
 
+/// Shared sorted static host target PCs and optional dynamic-blocked KSEG0 PCs
+/// installed into [`Provenance`] so local bank chaining can follow guest calls
+/// and transfers directly while exiting on any static or dynamic host target.
+#[derive(Clone, Debug)]
+pub(crate) struct LocalCallHosts {
+    static_pcs: std::sync::Arc<[u32]>,
+    static_min: u32,
+    static_max: u32,
+    dynamic_pcs: Option<std::sync::Arc<[u32]>>,
+    dyn_min: u32,
+    dyn_max: u32,
+}
+
+impl LocalCallHosts {
+    #[inline]
+    pub(crate) fn new(
+        static_pcs: std::sync::Arc<[u32]>,
+        dynamic_pcs: Option<std::sync::Arc<[u32]>>,
+    ) -> Self {
+        let (static_min, static_max) = match (static_pcs.first(), static_pcs.last()) {
+            (Some(&first), Some(&last)) => (first, last),
+            _ => (u32::MAX, 0),
+        };
+        let (dyn_min, dyn_max) = match dynamic_pcs
+            .as_deref()
+            .and_then(|s| Some((*s.first()?, *s.last()?)))
+        {
+            Some(pair) => pair,
+            None => (u32::MAX, 0),
+        };
+        Self {
+            static_pcs,
+            static_min,
+            static_max,
+            dynamic_pcs,
+            dyn_min,
+            dyn_max,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn contains_dynamic(&self, pc: u32) -> bool {
+        if pc < self.dyn_min || pc > self.dyn_max {
+            return false;
+        }
+        self.dynamic_pcs
+            .as_deref()
+            .is_some_and(|pcs| pcs.binary_search(&pc).is_ok())
+    }
+
+    #[inline]
+    pub(crate) fn overlaps_dynamic(&self, lo: u32, hi: u32) -> bool {
+        if hi <= self.dyn_min || lo > self.dyn_max {
+            return false;
+        }
+        let Some(pcs) = self.dynamic_pcs.as_deref() else {
+            return false;
+        };
+        let idx = pcs.partition_point(|&pc| pc < lo);
+        pcs.get(idx).is_some_and(|&pc| pc < hi)
+    }
+
+    #[inline]
+    pub(crate) fn contains_call_host(&self, pc: u32) -> bool {
+        if pc >= self.static_min
+            && pc <= self.static_max
+            && self.static_pcs.binary_search(&pc).is_ok()
+        {
+            return true;
+        }
+        self.contains_dynamic(pc)
+    }
+}
+
+/// Per-target cleanliness hooks for local bank chaining when dynamic
+/// host-binding dirty-line tracking is armed.
+#[derive(Clone, Copy, Debug)]
+pub struct LocalTargetCheck {
+    pub line_clean: fn(u32) -> bool,
+    pub span_clean: fn(u32, u32) -> bool,
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct Provenance {
     pub c_runner: bool,
     pub local_range: Range<u32>,
+    pub local_call_hosts: Option<LocalCallHosts>,
+    pub local_target_check: Option<LocalTargetCheck>,
+    pub local_native_images_disjoint: bool,
     pub extra_turns: u32,
     pub indirect: Option<PendingTransfer>,
     interrupted: Option<PendingTransfer>,

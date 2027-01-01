@@ -943,6 +943,16 @@ impl RecompContext {
         }
     }
 
+    #[inline]
+    pub fn last_run_used_c_runner(&self) -> bool {
+        self.provenance.c_runner
+    }
+
+    #[inline]
+    pub(crate) fn kseg0_cached(&self) -> bool {
+        (self.cop0_config.raw() & 0b111) != 2
+    }
+
     /// Whether [`Self::restore_evidence_snapshot_v1`] accepts `snapshot`:
     /// Wired and Random must be in the range every live context keeps.
     pub fn accepts_evidence_snapshot_v1(snapshot: &RecompContextEvidenceSnapshotV1) -> bool {
@@ -1422,6 +1432,19 @@ impl RecompContext {
         const WRITABLE: u32 = (1 << 24) | (1 << 23) | 0x0003_FFFF;
         self.fpu_cond = value & (1 << 23) != 0;
         self.fcsr = value & WRITABLE & !(1 << 23);
+        self.rn_finite_fast_active = self.rn_finite_fast_selected && self.fcsr & 3 == 0;
+    }
+
+    #[inline]
+    pub(crate) fn save_fpu_trap_state(&self) -> (u32, u32, bool) {
+        (self.fcsr, self.diagnostic_prior_fcsr, self.fpu_cond)
+    }
+
+    #[inline]
+    pub(crate) fn restore_fpu_trap_state(&mut self, (fcsr, prior, cond): (u32, u32, bool)) {
+        self.fcsr = fcsr;
+        self.diagnostic_prior_fcsr = prior;
+        self.fpu_cond = cond;
         self.rn_finite_fast_active = self.rn_finite_fast_selected && self.fcsr & 3 == 0;
     }
 

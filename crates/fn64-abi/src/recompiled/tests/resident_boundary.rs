@@ -177,3 +177,60 @@ fn a_write_with_nothing_resident_still_blocks_a_later_stale_activation() {
         .expect("the unmodified image activates");
     assert_eq!(recovered.entry.bank, BankId::new(12));
 }
+
+#[test]
+fn canonical_overlay_write_observer_tracks_only_active_native_images_and_watched_code() {
+    use crate::recompiled::snapshots::{
+        classify_live_write_beside_native_images, record_canonical_overlay_and_renderer_write,
+    };
+
+    clear_executable_write_ranges();
+    PENDING_EXECUTABLE_WRITES.with(|p| p.borrow_mut().clear());
+    PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|p| p.borrow_mut().clear());
+    fn64_cpu_runtime::take_native_image_lookup();
+
+    let resident_image = 0x2402_0001u32.to_be_bytes();
+    let dormant_image = 0x2402_0002u32.to_be_bytes();
+    let mut storage = vec![0u8; 0x8000];
+    write_physical(&mut storage, RESIDENT_PHYSICAL, &resident_image);
+    write_physical(&mut storage, DORMANT_PHYSICAL, &dormant_image);
+
+    let mut generations = two_generation_catalog(&resident_image, &dormant_image);
+    {
+        let mem = Rdram::new(&mut storage);
+        generations
+            .activate_for_fetch(RESIDENT_ENTRY, &mem)
+            .unwrap();
+    }
+    sync_active_native_image_ranges(&generations);
+
+    // Store to a dormant (inactive) overlay backing must NOT queue into
+    // PENDING_EXECUTABLE_WRITES or trigger request_native_image_lookup.
+    let dormant_write = GuestWriteEvent::Range {
+        channel: WriterChannel::CpuInstructionStore,
+        physical_offset: DORMANT_PHYSICAL,
+        len: 4,
+    };
+    record_canonical_overlay_and_renderer_write(dormant_write);
+    classify_live_write_beside_native_images(dormant_write);
+    assert!(PENDING_EXECUTABLE_WRITES.with(|p| p.borrow().is_empty()));
+    assert!(!fn64_cpu_runtime::take_native_image_lookup());
+
+    // Store to an active overlay backing MUST queue into PENDING_EXECUTABLE_WRITES
+    // and trigger request_native_image_lookup.
+    let active_write = GuestWriteEvent::Range {
+        channel: WriterChannel::CpuInstructionStore,
+        physical_offset: RESIDENT_PHYSICAL,
+        len: 4,
+    };
+    record_canonical_overlay_and_renderer_write(active_write);
+    classify_live_write_beside_native_images(active_write);
+    assert_eq!(
+        PENDING_EXECUTABLE_WRITES.with(|p| p.borrow().clone()),
+        vec![(RESIDENT_PHYSICAL, 4)]
+    );
+    assert!(fn64_cpu_runtime::take_native_image_lookup());
+
+    clear_executable_write_ranges();
+    PENDING_EXECUTABLE_WRITES.with(|p| p.borrow_mut().clear());
+}

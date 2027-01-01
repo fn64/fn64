@@ -176,6 +176,48 @@ pub(crate) fn access(tags: &Tags, va: u64, pa: u32, access: DataAccessKind) {
     access_miss_or_clean_store(slot, raw, pa, access);
 }
 
+/// Update D-cache tags for one cached access and return any miss/writeback
+/// stall cycles directly, avoiding TLS access when the caller already holds
+/// `ExecutionState`.
+#[inline(always)]
+pub(crate) fn access_with_stalls(
+    tags: &Tags,
+    va: u64,
+    pa: u32,
+    access: DataAccessKind,
+) -> u32 {
+    let slot = &tags[data_index(va)];
+    let raw = slot.get();
+    let expected = (pa >> 12) | SAVED_VALID;
+    match access {
+        DataAccessKind::Load => {
+            if (raw & (PFN_MASK | SAVED_VALID)) == expected {
+                return 0;
+            }
+            let mut stalls = cpi::DCACHE_MISS_CYCLES;
+            if raw & (SAVED_VALID | SAVED_DIRTY) == (SAVED_VALID | SAVED_DIRTY) {
+                stalls += cpi::DCACHE_WRITE_BACK_CYCLES;
+            }
+            slot.set(expected);
+            stalls
+        }
+        DataAccessKind::Store => {
+            if raw == (expected | SAVED_DIRTY) {
+                return 0;
+            }
+            let mut stalls = 0u32;
+            if (raw & (PFN_MASK | SAVED_VALID)) != expected {
+                stalls = cpi::DCACHE_MISS_CYCLES;
+                if raw & (SAVED_VALID | SAVED_DIRTY) == (SAVED_VALID | SAVED_DIRTY) {
+                    stalls += cpi::DCACHE_WRITE_BACK_CYCLES;
+                }
+            }
+            slot.set(expected | SAVED_DIRTY);
+            stalls
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn access_miss_or_clean_store(

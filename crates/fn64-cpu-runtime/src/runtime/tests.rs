@@ -2962,3 +2962,42 @@ fn guest_write_boundary_bounds_filters_outside_and_resets_on_observer_change() {
 
     super::set_guest_write_boundary_observer(prev);
 }
+
+#[test]
+fn guest_write_boundary_ranges_skip_gap_pages_between_disjoint_regions() {
+    use std::cell::Cell;
+    thread_local! {
+        static CALLS: Cell<u32> = const { Cell::new(0) };
+    }
+    fn count_boundary(_: super::GuestWriteEvent) -> super::GuestWriteBoundary {
+        CALLS.with(|c| c.set(c.get() + 1));
+        super::GuestWriteBoundary::Continue
+    }
+
+    CALLS.with(|c| c.set(0));
+    let prev = super::set_guest_write_boundary_observer(Some(count_boundary));
+    super::update_guest_write_boundary_ranges(&[(0x1000, 0x1800)], &[(0x5000, 0x5800)], true);
+
+    let mut storage = vec![0u8; 0x8000];
+    let mut mem = Rdram::new(&mut storage);
+    // Stores strictly inside the gap pages (0x2000..0x5000) and outside [0x1000, 0x5800)
+    // must skip the indirect boundary observer via the 4 KiB page bitmap.
+    mem.store_w(0xffff_ffff_8000_0400, 1);
+    mem.store_w(0xffff_ffff_8000_2000, 2);
+    mem.store_w(0xffff_ffff_8000_4ffc, 3);
+    mem.store_w(0xffff_ffff_8000_6000, 4);
+    assert_eq!(CALLS.with(Cell::get), 0);
+
+    // Stores touching either watched page invoke the observer.
+    mem.store_w(0xffff_ffff_8000_1000, 5);
+    assert_eq!(CALLS.with(Cell::get), 1);
+    mem.store_w(0xffff_ffff_8000_5004, 6);
+    assert_eq!(CALLS.with(Cell::get), 2);
+
+    // Clearing the second region stops invoking the observer on its pages.
+    super::update_guest_write_boundary_ranges(&[(0x1000, 0x1800)], &[], false);
+    mem.store_w(0xffff_ffff_8000_5004, 7);
+    assert_eq!(CALLS.with(Cell::get), 2);
+
+    super::set_guest_write_boundary_observer(prev);
+}

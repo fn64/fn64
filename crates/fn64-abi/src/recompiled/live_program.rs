@@ -1553,7 +1553,7 @@ impl fn64_cpu_runtime::LateHostBindings for CanonicalLiveBlockProgramV1 {
     }
 
     fn local_transfers_settled(&self, range: std::ops::Range<u32>) -> bool {
-        if self.local_bindings_quiet() {
+        if self.local_bindings_quiet() || self.kseg0_range_ready_for_per_target(range.clone()) {
             return true;
         }
         // Native overlay and gap entries can stand in for a dynamic block.
@@ -1563,14 +1563,50 @@ impl fn64_cpu_runtime::LateHostBindings for CanonicalLiveBlockProgramV1 {
             .is_none_or(|o| o.only_resident(range))
     }
 
+    fn local_dynamic_blocked_pcs(
+        &self,
+        range: std::ops::Range<u32>,
+    ) -> Option<Option<std::sync::Arc<[u32]>>> {
+        if !self.dynamic_host_bindings_installed() {
+            return Some(None);
+        }
+        self.dynamic_host_blocked_kseg0_pcs_for_range(range)
+    }
+
+    fn local_target_check(
+        &self,
+        range: std::ops::Range<u32>,
+    ) -> Option<fn64_cpu_runtime::LocalTargetCheck> {
+        if self.local_bindings_quiet() {
+            return None;
+        }
+        let overlays = self.install.overlays.as_ref()?;
+        if overlays.only_resident(range.clone()) {
+            return None;
+        }
+        self.kseg0_range_ready_for_per_target(range).then_some(
+            fn64_cpu_runtime::LocalTargetCheck {
+                line_clean: super::dynamic_bindings::kseg0_line_is_clean,
+                span_clean: super::dynamic_bindings::kseg0_span_is_clean,
+            },
+        )
+    }
+
     fn entry_unsettled(&self, target_pc: GuestPc, ctx: &RsContext, mem: &Rdram<'_>) -> bool {
-        !self.dynamic_host_bindings_settled_at(target_pc, ctx, mem)
-            && self.stands_in_for_a_dynamic_block(target_pc)
+        self.stands_in_for_a_dynamic_block(target_pc)
+            && !self.dynamic_host_bindings_settled_at(target_pc, ctx, mem)
     }
 }
 
 #[cfg(not(feature = "dynamic-mapped-runtime"))]
 impl fn64_cpu_runtime::LateHostBindings for CanonicalLiveBlockProgramV1 {
+    fn local_dynamic_blocked_pcs(
+        &self,
+        _: std::ops::Range<u32>,
+    ) -> Option<Option<std::sync::Arc<[u32]>>> {
+        Some(None)
+    }
+
     fn late_call(
         &self,
         _: GuestPc,
@@ -1698,15 +1734,18 @@ impl CanonicalLiveBlockProgramV1 {
         );
         *dynamic = Some(fn64_cpu_runtime::DynamicMappedUnitCatalogV1::new_linked());
         if let (Some(_), Some(generations)) = (&self.install.overlays, &self.generations) {
+            let gen_ref = generations.borrow();
             NATIVE_IMAGE_RANGES.with(|ranges| {
-                ranges.borrow_mut().extend(
-                    generations
-                        .borrow()
+                let mut ranges = ranges.borrow_mut();
+                ranges.clear();
+                ranges.extend(
+                    gen_ref
                         .physical_invalidation_ranges()
                         .into_iter()
                         .map(|range| (range.physical_start(), range.physical_end())),
                 );
             });
+            sync_active_native_image_ranges(&gen_ref);
         }
     }
 
@@ -2843,7 +2882,11 @@ impl CanonicalLiveBlockProgramV1 {
 
     pub(super) fn sync_tlb_context(&self, ctx: &RsContext) {
         if let Some(generations) = &self.generations {
-            generations.borrow_mut().sync_tlb_context(ctx);
+            let mut gen_ref = generations.borrow_mut();
+            let retired = gen_ref.sync_tlb_context(ctx);
+            if !retired.is_empty() && self.install.overlays.is_some() {
+                sync_active_native_image_ranges(&gen_ref);
+            }
         }
     }
 
@@ -2858,7 +2901,10 @@ impl CanonicalLiveBlockProgramV1 {
             .as_ref()
             .ok_or(GenerationLookupError::UnmappedPc { pc: target_pc })?
             .borrow_mut();
-        generations.sync_tlb_context(ctx);
+        let retired = generations.sync_tlb_context(ctx);
+        if !retired.is_empty() && self.install.overlays.is_some() {
+            sync_active_native_image_ranges(&generations);
+        }
         let has_tlb_generations = generations.has_tlb_mapped_generations();
         let overlays = if has_tlb_generations {
             None
@@ -2881,11 +2927,15 @@ impl CanonicalLiveBlockProgramV1 {
                     }
                 })
         };
-        if overlays.is_some() {
+        let result = if overlays.is_some() {
             crate::task_dispatch::measure_native_image(activate)
         } else {
             activate()
+        };
+        if result.is_ok() && self.install.overlays.is_some() {
+            sync_active_native_image_ranges(&generations);
         }
+        result
     }
 
     /// Drop the native overlays a renderer, RSP or save-state copy replaced. The
@@ -3518,6 +3568,9 @@ impl CanonicalLiveBlockProgramV1 {
                             ))
                         }),
                 );
+            }
+            if !invalidated.is_empty() && self.install.overlays.is_some() {
+                sync_active_native_image_ranges(&generations);
             }
         } else if self.mutation_state.is_none() {
             assert!(

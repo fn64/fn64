@@ -215,7 +215,7 @@ impl ClockState {
     /// [`Self::fetch`] at the end of a turn, whose first words `CACHE` may have
     /// fetched already.
     #[inline]
-    fn fetch_at_exit(&self, va: u32, pa: u32, words: u32) -> u32 {
+    pub(crate) fn fetch_at_exit(&self, va: u32, pa: u32, words: u32) -> u32 {
         let ahead = self.ahead.take();
         if ahead.words == 0 {
             self.fetch(va, pa, words)
