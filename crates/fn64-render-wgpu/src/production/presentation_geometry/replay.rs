@@ -1182,30 +1182,137 @@ struct DepthLineage {
     /// Prevents repeated forced prunes from oscillating in O(N^2) right at
     /// `MAX_DRAWS` when fills reclaim < 12.5% of ops.
     limit_prune_low_yield: bool,
+    /// Most recent `newly_cleared` rectangle and lineage version completely
+    /// pruned by a full pass. When the next clear repeats the exact same
+    /// rectangle with no intervening non-subset `DepthFill`, only the tail
+    /// ops pushed since `last_pruned_version` need trimming (O(1) per frame).
+    last_pruned_rect: Rect,
+    last_pruned_version: u64,
 }
 
 impl DepthLineage {
+    fn trim_op_against_overwritten(
+        entry: DepthOp,
+        overwritten: &DepthRegion,
+        whole: Rect,
+        out_rev: &mut Vec<DepthOp>,
+    ) {
+        if let Op::Draws {
+            ref inputs,
+            first,
+            count,
+            depth_only,
+        } = entry.op
+        {
+            if count > 1 {
+                let mut run_start: Option<usize> = None;
+                let mut run_bounds = Rect::EMPTY;
+                let mut trimmed: Vec<DepthOp> = Vec::new();
+                for idx in first..first + count {
+                    let tri_bounds = depth_draw_triangle_bounds(inputs, idx, whole);
+                    if !tri_bounds.is_empty() && overwritten.contains_rect(tri_bounds) {
+                        if let Some(start) = run_start.take() {
+                            trimmed.push(DepthOp {
+                                op: Op::Draws {
+                                    inputs: Arc::clone(inputs),
+                                    first: start,
+                                    count: idx - start,
+                                    depth_only,
+                                },
+                                covers: DepthRegion::single(run_bounds),
+                                version: entry.version,
+                            });
+                            run_bounds = Rect::EMPTY;
+                        }
+                    } else {
+                        if run_start.is_none() {
+                            run_start = Some(idx);
+                        }
+                        run_bounds = run_bounds.union(tri_bounds);
+                    }
+                }
+                if let Some(start) = run_start {
+                    let run_count = first + count - start;
+                    if start == first && run_count == count {
+                        out_rev.push(entry);
+                    } else {
+                        trimmed.push(DepthOp {
+                            op: Op::Draws {
+                                inputs: Arc::clone(inputs),
+                                first: start,
+                                count: run_count,
+                                depth_only,
+                            },
+                            covers: DepthRegion::single(run_bounds),
+                            version: entry.version,
+                        });
+                        out_rev.extend(trimmed.into_iter().rev());
+                    }
+                } else if !trimmed.is_empty() {
+                    out_rev.extend(trimmed.into_iter().rev());
+                }
+                return;
+            }
+        }
+        out_rev.push(entry);
+    }
+
     /// Drop earlier ops whose entire coverage is unconditionally overwritten
-    /// by `newly_cleared` combined with later surviving `DepthFill`s.
+    /// by `newly_cleared` combined with later surviving `DepthFill`s. For
+    /// batched `Op::Draws` that straddle the overwritten boundary (e.g. a
+    /// sub-full Z clear leaving a 1 px border strip), trim the batch down to
+    /// only the individual triangles whose conservative bounds are not
+    /// contained in `overwritten`, preserving 100% exact border depth without
+    /// carrying overwritten interior draws forward.
     ///
-    /// Bounded to O(ops.len()) per call via `MAX_PRUNE_OVERWRITTEN_RECTS`, and
+    /// Bounded to O(ops.len()) per full pass via `MAX_PRUNE_OVERWRITTEN_RECTS`,
+    /// O(1) per frame when repeating the same sub-full clear rect, and
     /// amortized to O(N) total across N scattered non-covering fills via
     /// `prune_cooldown`.
-    fn prune_overwritten(&mut self, newly_cleared: Rect, at_limit: bool) {
+    fn prune_overwritten(&mut self, newly_cleared: Rect, whole: Rect, at_limit: bool) {
+        if newly_cleared == self.last_pruned_rect && self.last_pruned_version > 0 {
+            let tail_start = self
+                .ops
+                .partition_point(|entry| entry.version <= self.last_pruned_version);
+            let tail_has_other_fill = self.ops[tail_start..].iter().any(|entry| {
+                matches!(entry.op, Op::DepthFill { rect, .. } if !newly_cleared.contains(rect))
+            });
+            if !tail_has_other_fill {
+                let overwritten = DepthRegion::single(newly_cleared);
+                let mut kept_tail_rev: Vec<DepthOp> =
+                    Vec::with_capacity(self.ops.len() - tail_start);
+                for entry in self.ops.drain(tail_start..).rev() {
+                    if overwritten.contains_region(&entry.covers) {
+                        continue;
+                    }
+                    Self::trim_op_against_overwritten(
+                        entry,
+                        &overwritten,
+                        whole,
+                        &mut kept_tail_rev,
+                    );
+                }
+                kept_tail_rev.reverse();
+                self.ops.extend(kept_tail_rev);
+                self.count = self.ops.iter().map(|entry| entry.op.draws()).sum();
+                self.last_pruned_version = self.version;
+                return;
+            }
+        }
         if self.ops.len() > 64 && self.prune_cooldown > 0 {
             if !at_limit || self.limit_prune_low_yield {
                 return;
             }
         }
-        let before = self.ops.len();
+        let before_ops = self.ops.len();
+        let before_draws = self.count;
         let mut overwritten = DepthRegion::single(newly_cleared);
         let mut overwritten_full = false;
-        let mut keep = vec![false; before];
-        for (slot, entry) in keep.iter_mut().zip(&self.ops).rev() {
+        let mut kept_rev: Vec<DepthOp> = Vec::with_capacity(before_ops);
+        for entry in self.ops.drain(..).rev() {
             if overwritten.contains_region(&entry.covers) {
                 continue;
             }
-            *slot = true;
             if !overwritten_full {
                 if let Op::DepthFill { rect, .. } = entry.op {
                     if !overwritten.try_insert_bounded(rect, MAX_PRUNE_OVERWRITTEN_RECTS) {
@@ -1213,18 +1320,21 @@ impl DepthLineage {
                     }
                 }
             }
+            Self::trim_op_against_overwritten(entry, &overwritten, whole, &mut kept_rev);
         }
-        let mut index = 0;
-        self.ops.retain(|_| {
-            let kept = keep[index];
-            index += 1;
-            kept
-        });
-        let after = self.ops.len();
+        kept_rev.reverse();
+        self.ops = kept_rev;
+        let after_ops = self.ops.len();
         self.count = self.ops.iter().map(|entry| entry.op.draws()).sum();
-        let removed = before - after;
-        if after > 64 && removed.saturating_mul(8) < before {
-            self.prune_cooldown = (after / 4).max(16);
+        self.last_pruned_rect = newly_cleared;
+        self.last_pruned_version = self.version;
+        let removed_ops = before_ops.saturating_sub(after_ops);
+        let removed_draws = before_draws.saturating_sub(self.count);
+        if after_ops > 64
+            && removed_ops.saturating_mul(8) < before_ops
+            && removed_draws.saturating_mul(8) < before_draws
+        {
+            self.prune_cooldown = (after_ops / 4).max(16);
             self.limit_prune_low_yield = at_limit;
         } else {
             self.prune_cooldown = 0;
@@ -1298,6 +1408,11 @@ pub(super) struct Histories {
     banks: Vec<Bank>,
     published: HashMap<ColorTargetKey, Published>,
     depth: HashMap<u32, DepthLineage>,
+    /// Union of `step.covers` written by depth-updating draws per Z base
+    /// address since its last full clear. `published[Z]` only reflects color
+    /// publications (such as fills), not triangle Z writes, so border strips
+    /// intersecting this rect cannot trust `published[Z]` as uniform.
+    z_drawn: HashMap<u32, Rect>,
     versions: u64,
     commits: u64,
 }
@@ -1456,6 +1571,24 @@ impl Histories {
                         z_modified_this_commit.push(step.key.address().get());
                     }
                     if let Some(depth) = step.depth.filter(|depth| depth.updates) {
+                        let drawn = self.z_drawn.entry(depth.address).or_insert(Rect::EMPTY);
+                        *drawn = drawn.union(step.covers);
+                        let depth_bytes = step
+                            .key
+                            .extent()
+                            .width()
+                            .saturating_mul(step.covers.y1)
+                            .saturating_mul(2);
+                        let depth_end = depth.address.saturating_add(depth_bytes.max(2));
+                        for pub_key in self.published.keys() {
+                            let pub_addr = pub_key.address().get();
+                            if pub_addr != depth.address
+                                && depth.address < pub_key.range().end()
+                                && pub_addr < depth_end
+                            {
+                                self.z_drawn.insert(pub_addr, Rect::of(*pub_key));
+                            }
+                        }
                         if !z_modified_this_commit.contains(&depth.address) {
                             z_modified_this_commit.push(depth.address);
                         }
@@ -1488,6 +1621,12 @@ impl Histories {
                 }
             }
             None => {
+                // An unprepared packet may have updated any active Z buffer;
+                // conservatively taint all published targets until a full clear.
+                for pub_key in self.published.keys() {
+                    self.z_drawn
+                        .insert(pub_key.address().get(), Rect::of(*pub_key));
+                }
                 for (key, ..) in &targets {
                     trace::producer(
                         submission,
@@ -1551,14 +1690,19 @@ impl Histories {
     ) {
         let written = byte_rows(writer, rows);
         let base = writer.address().get();
-        let patch = |other: ColorTargetKey, held: &mut Arc<Vec<u8>>| {
+        let patch = |other: ColorTargetKey, held: &mut Arc<Vec<u8>>| -> bool {
             let start = written.start.max(other.address().get());
             let end = written.end.min(other.range().end());
             if start < end {
                 let own = other.address().get();
-                Arc::make_mut(held)[(start - own) as usize..(end - own) as usize]
-                    .copy_from_slice(&bytes[(start - base) as usize..(end - base) as usize]);
+                let dst_range = (start - own) as usize..(end - own) as usize;
+                let src = &bytes[(start - base) as usize..(end - base) as usize];
+                if held[dst_range.clone()] != *src {
+                    Arc::make_mut(held)[dst_range].copy_from_slice(src);
+                    return true;
+                }
             }
+            false
         };
         self.banks.retain_mut(|bank| {
             if bank.key == writer {
@@ -1581,12 +1725,17 @@ impl Histories {
             if drawn.start < written.end && written.start < drawn.end {
                 return false;
             }
-            patch(bank.key, &mut bank.seed);
+            if patch(bank.key, &mut bank.seed) {
+                // An overlapping target modified pixels inside this bank's seed;
+                // a clear-only bank can no longer claim it represents the full
+                // guest target on its own.
+                bank.cleared_by_rdp = false;
+            }
             true
         });
         for (key, last) in &mut self.published {
             if *key != writer {
-                patch(*key, &mut last.bytes);
+                let _ = patch(*key, &mut last.bytes);
             }
         }
     }
@@ -1599,7 +1748,9 @@ impl Histories {
     ) -> Result<(), Loss> {
         match &step.kind {
             StepKind::Unsupported => {
-                self.depth.remove(&step.key.address().get());
+                let addr = step.key.address().get();
+                self.depth.remove(&addr);
+                self.z_drawn.insert(addr, Rect::of(step.key));
                 Err(Loss::UnsupportedDraw)
             }
             StepKind::Fill { rect, color } => {
@@ -1688,15 +1839,22 @@ impl Histories {
             return;
         }
         let address = key.address().get();
+        let whole = Rect::of(key);
         let halves = [(color.value() >> 16) as u16, color.value() as u16];
         if key.format() != ColorTargetFormat::Rgba16 || halves[0] != halves[1] {
             self.depth.remove(&address);
+            self.z_drawn.insert(address, whole);
             return;
         }
         let depth = decode_z_normalized(halves[0] >> 2);
-        let whole = Rect::of(key);
+        if rect.contains(whole) {
+            self.z_drawn.remove(&address);
+        }
+        let drawn = self.z_drawn.get(&address).copied().unwrap_or(Rect::EMPTY);
         if allow_published_border {
             if let Some((strips, strip_count)) = outer_border_strips(whole, rect) {
+                // Only trust `published[&key]` on border strips that have never
+                // received depth-updating draws since the last full clear.
                 if let Some(published) = self.published.get(&key) {
                     let mut border_depths = [0.0f32; 4];
                     let mut all_uniform = true;
@@ -1704,8 +1862,11 @@ impl Histories {
                         .iter_mut()
                         .zip(&strips[..strip_count])
                     {
-                        if let Some(border_depth) =
-                            uniform_rgba16_depth(key, &published.bytes, strip)
+                        if let Some(border_depth) = drawn
+                            .intersect(strip)
+                            .is_empty()
+                            .then(|| uniform_rgba16_depth(key, &published.bytes, strip))
+                            .flatten()
                         {
                             *slot = border_depth;
                         } else {
@@ -1759,6 +1920,8 @@ impl Histories {
                                 used: version,
                                 prune_cooldown: 0,
                                 limit_prune_low_yield: false,
+                                last_pruned_rect: Rect::EMPTY,
+                                last_pruned_version: 0,
                             },
                         );
                         while self.depth.len() > MAX_DEPTH_IMAGES {
@@ -1782,7 +1945,7 @@ impl Histories {
             Some(lineage)
                 if lineage.width == key.extent().width() && !lineage.known.is_contained_by(rect) =>
             {
-                lineage.prune_overwritten(rect, lineage.count + op.draws() > MAX_DRAWS);
+                lineage.prune_overwritten(rect, whole, lineage.count + op.draws() > MAX_DRAWS);
                 if lineage.count + op.draws() > MAX_DRAWS {
                     self.depth.remove(&address);
                     return;
@@ -1818,6 +1981,8 @@ impl Histories {
                         used: version,
                         prune_cooldown: 0,
                         limit_prune_low_yield: false,
+                        last_pruned_rect: Rect::EMPTY,
+                        last_pruned_version: 0,
                     },
                 );
             }
@@ -2241,6 +2406,36 @@ fn uniform_rgba16_depth(key: ColorTargetKey, bytes: &[u8], strip: Rect) -> Optio
         }
     }
     expected.map(decode_z_normalized)
+}
+
+/// Conservative guest-pixel bounds of draw `index` inside `inputs`, used by
+/// `DepthLineage::prune_overwritten` to drop individual triangles whose entire
+/// footprint was overwritten by a later Z clear.
+fn depth_draw_triangle_bounds(inputs: &DrawInputs, index: usize, whole: Rect) -> Rect {
+    let Some(draw) = inputs.triangles.get(index) else {
+        return whole;
+    };
+    let clip = draw_scissor_covers(draw.scissor, whole);
+    if clip.is_empty() {
+        return Rect::EMPTY;
+    }
+    if let Some(raw) = inputs.raw_triangles.get(index).and_then(Option::as_ref) {
+        return raw_triangle_bounds(raw, clip);
+    }
+    if draw.source == TriangleSource::TextureRectangle {
+        if let Some(vp) = draw.viewport {
+            if vp.left >= vp.right || vp.top >= vp.bottom {
+                return Rect::EMPTY;
+            }
+            return clip.intersect(Rect {
+                x0: vp.left.max(0) as u32,
+                y0: vp.top.max(0) as u32,
+                x1: vp.right.max(0) as u32,
+                y1: vp.bottom.max(0) as u32,
+            });
+        }
+    }
+    clip
 }
 
 fn byte_rows(key: ColorTargetKey, rows: std::ops::Range<u32>) -> std::ops::Range<u32> {
@@ -3760,6 +3955,145 @@ mod tests {
                 .expect("packed full-screen clear-only frame must stay 4x");
             assert_eq!(SplitScreenHost::sample_rgb(&img, 0, 0), [255, 0, 0]);
             assert_eq!(SplitScreenHost::sample_rgb(&img, 4, 0), [0, 0, 255]);
+        }
+
+        #[test]
+        fn host_4x_clear_only_bank_does_not_hide_overlapping_offset_target() {
+            let whole = Rect { x0: 0, y0: 0, x1: W, y1: H };
+            for same_packet in [false, true] {
+                let mut host = SplitScreenHost::new();
+                let mut words = Vec::new();
+                words.extend(set_scissor(0, 0, W, H));
+                words.extend(fill_rect_cmd(FB_ADDR, 0x07c1, whole));
+                if !same_packet {
+                    host.submit(std::mem::take(&mut words));
+                    words.extend(set_scissor(0, 0, W, H));
+                }
+                words.extend(fill_rect_cmd(
+                    FB_ADDR + W * 2 * 2,
+                    0xf801,
+                    Rect { x0: 2, y0: 0, x1: 12, y1: 4 },
+                ));
+                host.submit(words);
+                match host.present_4x() {
+                    Err(PresentationGeometryUnavailable::AwaitingPublishedTarget) => {}
+                    Ok(img) => {
+                        let s = img.0 / W;
+                        for gy in 0..H {
+                            for gx in 0..W {
+                                let off = (FB_ADDR + (gy * W + gx) * 2) as usize;
+                                let g = u16::from_be_bytes([
+                                    host.memory[off],
+                                    host.memory[off + 1],
+                                ]);
+                                let e = fn64_render::presented_rgba5551_to_rgba8888(g);
+                                let got = SplitScreenHost::sample_rgb(
+                                    &img,
+                                    gx * s + s / 2,
+                                    gy * s + s / 2,
+                                );
+                                assert_eq!(
+                                    got,
+                                    [e[0], e[1], e[2]],
+                                    "same_packet={same_packet} mismatch at ({gx},{gy})"
+                                );
+                            }
+                        }
+                    }
+                    Err(other) => panic!(
+                        "unexpected refusal for overlapping clear-only bank (same_packet={same_packet}): {other:?}"
+                    ),
+                }
+            }
+        }
+
+        #[test]
+        fn host_4x_subfull_depth_clear_preserves_triangle_depth_in_border_column() {
+            let whole = Rect { x0: 0, y0: 0, x1: W, y1: H };
+            let inner = Rect { x0: 0, y0: 0, x1: W - 1, y1: H };
+            let mut host = SplitScreenHost::new();
+            // Frame 0: full Z clear, then draw near (0x2000) RED across the full
+            // target including the rightmost border column x = W - 1.
+            let mut words = Vec::new();
+            words.extend(set_scissor(0, 0, W, H));
+            words.extend(fill_rect_cmd(FB_ADDR, 0x0001, whole));
+            words.extend(fill_rect_cmd(Z_ADDR, 0xfffc, whole));
+            words.extend(solid_depth(RED));
+            words.extend(depth_rect_triangles(whole, 0x2000));
+            host.submit(words);
+            let f0 = host.present_4x().expect("frame 0 must be 4x");
+            assert_eq!(
+                SplitScreenHost::sample_rgb(&f0, (W - 1) * 4 + 2, 12),
+                [255, 0, 0]
+            );
+
+            // Frames 1..6: sub-full Z clear leaves border column x = W - 1
+            // holding frame 0's near depth (0x2000), so a farther (0x6000) CYAN
+            // draw must FAIL depth test in column x = W - 1 (stay black) and
+            // PASS in columns 0..W - 1 (cyan), including after live border RLE
+            // resets and across back-to-back packets without intervening present.
+            for frame in 1..6u32 {
+                let mut words = Vec::new();
+                words.extend(set_scissor(0, 0, W, H));
+                words.extend(fill_rect_cmd(FB_ADDR, 0x0001, whole));
+                words.extend(fill_rect_cmd(Z_ADDR, 0xfffc, inner));
+                words.extend(solid_depth(CYAN));
+                words.extend(depth_rect_triangles(whole, 0x6000));
+                host.submit(words);
+                if frame == 3 {
+                    // Back-to-back packet updating only the bottom half of the
+                    // border column with an even nearer encoded Z (0x0800 ->
+                    // screen_z = 0x1000) before any `present_4x` runs.
+                    let mut extra = Vec::new();
+                    extra.extend(set_scissor(0, 0, W, H));
+                    extra.extend(fill_rect_cmd(
+                        Z_ADDR,
+                        0x0800,
+                        Rect { x0: W - 1, y0: H / 2, x1: W, y1: H },
+                    ));
+                    host.submit(extra);
+                    continue;
+                }
+                let img = host
+                    .present_4x()
+                    .unwrap_or_else(|e| panic!("frame {frame} dropped from 4x: {e:?}"));
+                let s = img.0 / W;
+                for gy in 0..H {
+                    for gx in 0..W {
+                        let off = (FB_ADDR + (gy * W + gx) * 2) as usize;
+                        let g = u16::from_be_bytes([host.memory[off], host.memory[off + 1]]);
+                        let e = fn64_render::presented_rgba5551_to_rgba8888(g);
+                        let got =
+                            SplitScreenHost::sample_rgb(&img, gx * s + s / 2, gy * s + s / 2);
+                        assert_eq!(
+                            got,
+                            [e[0], e[1], e[2]],
+                            "frame {frame} mismatch at ({gx},{gy})"
+                        );
+                    }
+                }
+            }
+            // Frame 6: draw at depth 0x1800 (nearer than top-half 0x2000,
+            // farther than bottom-half 0x1000) to verify exact per-row mixed
+            // border depth after live RLE reset!
+            let mut mixed = Vec::new();
+            mixed.extend(set_scissor(0, 0, W, H));
+            mixed.extend(fill_rect_cmd(FB_ADDR, 0x0001, whole));
+            mixed.extend(fill_rect_cmd(Z_ADDR, 0xfffc, inner));
+            mixed.extend(solid_depth(GREEN));
+            mixed.extend(depth_rect_triangles(whole, 0x1800));
+            host.submit(mixed);
+            let img = host.present_4x().expect("mixed border frame must stay 4x");
+            assert_eq!(
+                SplitScreenHost::sample_rgb(&img, (W - 1) * 4 + 2, 1 * 4 + 2),
+                [0, 255, 0],
+                "top half of border (0x2000) must admit 0x1800 GREEN"
+            );
+            assert_eq!(
+                SplitScreenHost::sample_rgb(&img, (W - 1) * 4 + 2, (H - 1) * 4 + 2),
+                [0, 0, 0],
+                "bottom half of border (0x1000) must reject 0x1800 GREEN"
+            );
         }
     }
 
