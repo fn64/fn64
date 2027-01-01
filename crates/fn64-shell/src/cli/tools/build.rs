@@ -103,9 +103,15 @@ impl Defaults {
             Some(path) => {
                 let text =
                     fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-                let file: super::super::FileConfig =
-                    toml::from_str(&text).map_err(|e| e.to_string())?;
-                if let Some(url) = file.box_art_index_url {
+                let parsed =
+                    super::super::parse_file_config(&text).map_err(|e| e.to_string())?;
+                if !parsed.ignored_keys.is_empty() {
+                    eprintln!(
+                        "{}",
+                        super::super::format_ignored_keys_warning(path, &parsed.ignored_keys)
+                    );
+                }
+                if let Some(url) = parsed.config.box_art_index_url {
                     super::super::art_url(&url)?;
                 }
                 toml::from_str::<toml::Table>(&text).map_err(|e| e.to_string())?

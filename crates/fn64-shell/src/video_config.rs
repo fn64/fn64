@@ -1628,7 +1628,7 @@ impl VideoConfig {
     }
 
     fn save_into_fn64_toml(&self, path: &Path) -> io::Result<()> {
-        let mut root = read_preferences(path)?;
+        let mut root = crate::cli::read_fn64_toml_for_edit(path)?;
 
         let saved_overscan = self.saved_overscan.unwrap_or(self.overscan);
         let video_table = match root.get_mut("video") {
@@ -1838,7 +1838,7 @@ pub fn save_title_setting(
         return Ok(());
     };
     let path = dir.join("fn64.toml");
-    let mut root = read_preferences(&path)?;
+    let mut root = crate::cli::read_fn64_toml_for_edit(&path)?;
     let game_table = match root.get_mut("game") {
         Some(toml::Value::Table(t)) => t,
         _ => {
@@ -1929,7 +1929,7 @@ pub fn save_game_save_type(
         return Ok(());
     };
     let path = dir.join("fn64.toml");
-    let mut root = read_preferences(&path)?;
+    let mut root = crate::cli::read_fn64_toml_for_edit(&path)?;
     match choice.toml_token() {
         Some(token) => {
             let game_table = root
@@ -2062,7 +2062,7 @@ fn save_game_string_field(
         return Ok(());
     };
     let path = dir.join("fn64.toml");
-    let mut root = read_preferences(&path)?;
+    let mut root = crate::cli::read_fn64_toml_for_edit(&path)?;
     match value.and_then(non_empty_trimmed) {
         Some(cleaned) => {
             let game_table = root

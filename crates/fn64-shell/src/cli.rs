@@ -53,8 +53,10 @@ use crate::video_config::{
 };
 use clap::Parser;
 
+mod config_parse;
 mod preferences;
 mod tools;
+pub use config_parse::{format_ignored_keys_warning, parse_file_config};
 pub use preferences::play_args;
 use preferences::{art_url, switch, Preset};
 
@@ -759,7 +761,7 @@ pub struct Cli {
 /// through to the env-compat layer and then to the struct default, so a
 /// two-line config file is a legal config file.
 #[derive(Debug, Default, serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub struct FileConfig {
     pub preset: Option<Preset>,
     pub fullscreen: Option<bool>,
@@ -843,7 +845,7 @@ impl ConfigLocation {
 
 /// Per-title overrides under `[game.<sha256>]` in `fn64.toml`.
 #[derive(Debug, Default, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub struct FileGameConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera: Option<CameraAspect>,
@@ -920,7 +922,7 @@ impl FileGameConfig {
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub struct FileAudio {
     #[serde(default)]
     pub enabled: Option<bool>,
@@ -947,7 +949,7 @@ pub struct FileAudio {
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub struct FileVideo {
     pub solo_screen_crop: Option<fn64_ui::settings::SoloScreenCrop>,
     pub crop_inset_px: Option<u32>,
@@ -1007,7 +1009,7 @@ pub struct FileVideo {
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub struct FileBoot {
     #[serde(default)]
     pub cart_handle_vram: Option<String>,
@@ -1016,7 +1018,7 @@ pub struct FileBoot {
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub struct FileDiagnostics {
     #[serde(default)]
     pub present_cache: Option<String>,
@@ -1059,7 +1061,7 @@ impl From<FileDpcReadbackMode> for fn64_render_wgpu::DpcReadbackMode {
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub struct FileWgpu {
     #[serde(default)]
     pub gpu_triangle_draw: Option<bool>,
@@ -1080,7 +1082,7 @@ pub struct FileWgpu {
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub struct FileDebug {
     #[serde(default)]
     pub ui: Option<bool>,
@@ -1101,7 +1103,7 @@ pub struct FileDebug {
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub struct FileNetplay {
     #[serde(default)]
     pub relay_url: Option<String>,
@@ -1111,7 +1113,7 @@ pub struct FileNetplay {
 
 /// The `[native]` table: games compiled on this machine.
 #[derive(Debug, Default, serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 pub struct FileNative {
     #[serde(default)]
     pub automatic: Option<bool>,
@@ -1153,6 +1155,27 @@ impl Default for NativeKnobs {
     }
 }
 
+/// Read an existing `fn64.toml` into a mutable TOML table before saving UI
+/// edits, refusing to overwrite a malformed file (syntax error or invalid
+/// value) while allowing forward/backward-compatible unknown keys.
+pub(crate) fn read_fn64_toml_for_edit(path: &Path) -> std::io::Result<toml::Table> {
+    let malformed = |error: &dyn std::fmt::Display| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("refusing to overwrite malformed {}: {error}", path.display()),
+        )
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(toml::Table::new());
+        }
+        Err(error) => return Err(error),
+    };
+    let _ = parse_file_config(&text).map_err(|error| malformed(&error))?;
+    toml::from_str::<toml::Table>(&text).map_err(|error| malformed(&error))
+}
+
 fn save_native_value(
     file: &Path,
     key: &str,
@@ -1165,11 +1188,7 @@ fn save_native_value(
             format!("refusing to overwrite malformed {}: {error}", file.display()),
         )
     };
-    let mut root: toml::Table = match std::fs::read_to_string(file) {
-        Ok(text) => toml::from_str(&text).map_err(|error| malformed(&error))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
-        Err(error) => return Err(error),
-    };
+    let mut root = read_fn64_toml_for_edit(file)?;
     let table = root
         .entry("native")
         .or_insert_with(|| toml::Table::new().into())
@@ -2943,6 +2962,14 @@ impl Knobs {
         if let Some(command) = cli.command.take() {
             tools::run(command, cli.profile_dir.as_deref(), cli.json);
         }
+        // Build metadata is purely compile-time / binary-embedded and must
+        // never depend on or fail because of user profile state or `fn64.toml`.
+        if cli.print_build_info {
+            return Self {
+                print_build_info: true,
+                ..Self::default()
+            };
+        }
         let export = cli.export_config.take();
         #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
         if crate::native_program::installed().is_some() && !cli.trial_start && cli.config.is_none()
@@ -3046,11 +3073,15 @@ impl Knobs {
                 }
             }
         }
-        let (file, source_path) = load_file_config_with_profile_and_path(
+        let (file, source_path) = try_load_file_config_with_profile_and_path(
             cli.config.as_deref(),
             cli.profile_dir.as_deref(),
             shard_root_hint.as_deref(),
-        );
+        )
+        .unwrap_or_else(|error| {
+            eprintln!("{error}");
+            std::process::exit(2);
+        });
         if let Some(path) = &source_path {
             if cli.print_config || cli.print_build_info {
                 eprintln!("[fn64-shell] config loaded from {}", path.display());
@@ -3667,42 +3698,51 @@ pub fn load_file_config_with_profile(
     profile_dir: Option<&Path>,
     shard_root: Option<&Path>,
 ) -> Option<FileConfig> {
-    load_file_config_with_profile_and_path(explicit, profile_dir, shard_root).0
+    try_load_file_config_with_profile_and_path(explicit, profile_dir, shard_root)
+        .unwrap_or_else(|error| panic!("{error}"))
+        .0
 }
 
-fn load_file_config_with_profile_and_path(
+fn try_load_file_config_with_profile_and_path(
     explicit: Option<&Path>,
     profile_dir: Option<&Path>,
     shard_root: Option<&Path>,
-) -> (Option<FileConfig>, Option<PathBuf>) {
+) -> Result<(Option<FileConfig>, Option<PathBuf>), String> {
     if let Some(path) = explicit {
-        let text = std::fs::read_to_string(path).unwrap_or_else(|error| {
-            panic!(
-                "fn64: --config {} could not be read: {error}",
-                path.display()
-            )
-        });
-        let config = toml::from_str(&text).unwrap_or_else(|error| {
-            panic!("fn64: --config {} is malformed: {error}", path.display())
-        });
-        return (Some(config), Some(path.to_path_buf()));
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("fn64: --config {} could not be read: {error}", path.display()))?;
+        let parsed = parse_file_config(&text)
+            .map_err(|error| format!("fn64: --config {} is malformed: {error}", path.display()))?;
+        if !parsed.ignored_keys.is_empty() {
+            eprintln!("{}", format_ignored_keys_warning(path, &parsed.ignored_keys));
+        }
+        return Ok((Some(parsed.config), Some(path.to_path_buf())));
     }
     for path in config_search_paths_with_profile(profile_dir, shard_root) {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        match toml::from_str(&text) {
-            Ok(config) => return (Some(config), Some(path)),
+        match parse_file_config(&text) {
+            Ok(parsed) => {
+                if !parsed.ignored_keys.is_empty() {
+                    eprintln!(
+                        "{}",
+                        format_ignored_keys_warning(&path, &parsed.ignored_keys)
+                    );
+                }
+                return Ok((Some(parsed.config), Some(path)));
+            }
             Err(error) => {
-                panic!(
-                    "fn64: config {} is malformed: {error}\n\
-                     Fix it, or delete/rename it to run with the defaults.",
+                eprintln!(
+                    "[fn64-shell] WARNING: config {} is malformed ({error}); \
+                     falling back to defaults without modifying the file on disk.",
                     path.display()
                 );
+                return Ok((None, None));
             }
         }
     }
-    (None, None)
+    Ok((None, None))
 }
 
 /// Outcome of one-time legacy `video.toml`/`input.toml` import into `fn64.toml`.
@@ -3878,10 +3918,15 @@ pub fn import_legacy_configs_once_checked(
         "# Imported automatically from legacy video.toml / input.toml.\n{}",
         toml::to_string_pretty(&root).expect("serialize imported fn64.toml")
     );
-    // Validate our generated TOML parses cleanly under FileConfig's strict schema
-    // before touching disk.
-    let _: FileConfig = toml::from_str(&rendered)
+    // Validate our generated TOML parses cleanly with zero unknown keys before
+    // touching disk.
+    let imported = parse_file_config(&rendered)
         .expect("legacy config import must emit a valid FileConfig");
+    assert!(
+        imported.ignored_keys.is_empty(),
+        "legacy config import emitted unknown keys: {:?}",
+        imported.ignored_keys
+    );
 
     std::fs::create_dir_all(config_dir)?;
     use std::io::Write as _;
@@ -4683,20 +4728,24 @@ mod tests {
         );
     }
 
-    /// A malformed config is FATAL whether it was named by `--config` or found
-    /// by the search. Falling back to defaults would be a silent shrug: the
-    /// user has a config file on disk, believes it is in effect, and would get
-    /// a run configured by something else -- behind a warning that scrolls
-    /// past in a log nobody reads.
+    /// A malformed default/searched `fn64.toml` must NOT panic on startup: it
+    /// warns, falls back to defaults, and leaves the user's file untouched on
+    /// disk so corrupt edits or downgrade glitches never destroy their file.
     #[test]
-    #[should_panic(expected = "is malformed")]
-    fn a_malformed_searched_config_is_fatal_not_a_silent_default() {
+    fn a_malformed_searched_config_falls_back_to_defaults_without_clobbering_disk() {
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("fn64.toml"), "render = [not toml\n").expect("write");
-        load_file_config(None, Some(dir.path()));
+        let path = dir.path().join("fn64.toml");
+        let raw = "render = [not toml\n";
+        std::fs::write(&path, raw).expect("write");
+        assert!(load_file_config(None, Some(dir.path())).is_none());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            raw,
+            "malformed searched fn64.toml must remain untouched on disk"
+        );
     }
 
-    /// Same rule, reached the other way.
+    /// Explicit `--config <path>` with broken TOML syntax still fails loudly.
     #[test]
     #[should_panic(expected = "is malformed")]
     fn a_malformed_explicit_config_is_fatal() {
@@ -4706,15 +4755,21 @@ mod tests {
         load_file_config(Some(&path), None);
     }
 
-    /// An unknown KEY is malformed too (`deny_unknown_fields`): a typo like
-    /// `renderer = "wgpu"` must not be silently ignored, which would leave the
-    /// user on the default wondering why their setting did nothing.
+    /// Unknown keys in `fn64.toml` are tolerated for forward/backward
+    /// compatibility across upgrades and reported cleanly instead of crashing.
     #[test]
-    #[should_panic(expected = "is malformed")]
-    fn an_unknown_config_key_is_fatal() {
+    fn an_unknown_config_key_is_ignored_and_reported_instead_of_panicking() {
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("fn64.toml"), "renderer = \"wgpu\"\n").expect("write");
-        load_file_config(None, Some(dir.path()));
+        let path = dir.path().join("fn64.toml");
+        let raw = "renderer = \"wgpu\"\nrender = \"reference\"\n";
+        std::fs::write(&path, raw).expect("write");
+
+        let parsed = parse_file_config(raw).expect("unknown key must not fail parse");
+        assert_eq!(parsed.config.render, Some(RenderBackendKind::Reference));
+        assert_eq!(parsed.ignored_keys, vec!["renderer".to_owned()]);
+
+        let loaded = load_file_config(None, Some(dir.path())).expect("loads cleanly");
+        assert_eq!(loaded.render, Some(RenderBackendKind::Reference));
     }
 
     /// The searched file is still OPTIONAL: not having one is the normal case
@@ -5794,7 +5849,10 @@ relay-url = \"wss://relay.fn64.example\"
         assert_eq!(roundtrip.netplay, knobs.netplay);
         assert_eq!(roundtrip.netplay_relay_url, knobs.netplay_relay_url);
 
-        assert!(toml::from_str::<FileConfig>("[netplay]\nrelay-urll = \"ws://local\"").is_err());
+        let typo = parse_file_config("[netplay]\nrelay-urll = \"ws://local\"\n")
+            .expect("unknown netplay key must not fail parse");
+        assert_eq!(typo.ignored_keys, vec!["netplay.relay-urll".to_owned()]);
+        assert_eq!(typo.config.netplay.and_then(|n| n.relay_url), None);
     }
 
     #[test]
@@ -6688,5 +6746,273 @@ present-mode = "mailbox"
             "/tmp/out.png"
         ])
         .can_return_to_home());
+    }
+
+    #[test]
+    fn realistic_legacy_config_with_all_13_keys_and_deprecated_keys_loads_and_saves_cleanly() {
+        let sha = "a".repeat(64);
+        let toml_text = format!(
+            r#"
+quick-launch = true
+legacy-top-level-key = "old-value"
+
+[audio]
+volume = 0.75
+muted = false
+latency-preset = "safe"
+removed-audio-buffer-ms = 42
+
+[video]
+hud = true
+overscan = 4
+anisotropic-filtering = "16x"
+color-32bit = "on"
+crop-inset-px = 0
+geometry-precision = "standard"
+instant-replay = false
+motion-interpolation = "guarded-3d"
+present-mode = "auto"
+remaster-lighting = "subtle"
+solo-screen-crop = "off"
+texture-filter = "authentic"
+ui-scale = "couch"
+widescreen-mode = "classic"
+deprecated-video-knob = "legacy"
+
+[input]
+deadzone = 0.2
+
+[input.keyboard]
+a = "KeyZ"
+
+[game."{sha}"]
+camera = "widescreen"
+render-scale = "2x"
+title = "Custom Title"
+future-per-game-flag = true
+
+[game."{sha}".settings]
+custom-title-knob = "enabled"
+"#
+        );
+
+        let parsed = parse_file_config(&toml_text).expect("legacy fn64.toml must parse cleanly");
+        assert_eq!(
+            parsed.ignored_keys,
+            vec![
+                "audio.removed-audio-buffer-ms".to_owned(),
+                format!("game.{sha}.future-per-game-flag"),
+                "legacy-top-level-key".to_owned(),
+                "video.deprecated-video-knob".to_owned(),
+            ],
+            "only truly unknown keys should be reported; [input] and [game.<sha>.settings] are valid"
+        );
+        let warning = format_ignored_keys_warning(Path::new("fn64.toml"), &parsed.ignored_keys);
+        assert!(warning.contains("audio.removed-audio-buffer-ms"), "{warning}");
+        assert!(warning.contains("video.deprecated-video-knob"), "{warning}");
+
+        let knobs = Knobs::resolve(Cli::parse_from(["fn64"]), Some(parsed.config), |_| None);
+        assert_eq!(knobs.quick_launch, Some(true));
+        assert_eq!(knobs.audio.volume_milli, Some(750));
+        assert_eq!(knobs.audio.muted, Some(false));
+        assert_eq!(knobs.audio.latency_preset, Some(LatencyPreset::Safe));
+        assert_eq!(knobs.video.hud, Some(true));
+        assert_eq!(knobs.video.overscan, Some(4));
+        assert_eq!(
+            knobs.video.anisotropic_filtering,
+            Some(AnisotropicFiltering::X16)
+        );
+        assert_eq!(knobs.video.color_32bit, Some(Color32BitMode::On));
+        assert_eq!(knobs.video.crop_inset_px, Some(0));
+        assert_eq!(
+            knobs.video.geometry_precision,
+            Some(GeometryPrecision::Standard)
+        );
+        assert_eq!(knobs.video.instant_replay, Some(false));
+        assert_eq!(
+            knobs.video.motion_interpolation,
+            Some(MotionInterpolation::Guarded3d)
+        );
+        assert_eq!(knobs.video.present_mode, Some(PresentModePreference::Auto));
+        assert_eq!(
+            knobs.video.remaster_lighting,
+            Some(RemasterLightingMode::Subtle)
+        );
+        assert_eq!(
+            knobs.video.solo_screen_crop,
+            Some(fn64_ui::settings::SoloScreenCrop::Off)
+        );
+        assert_eq!(
+            knobs.video.texture_filter,
+            Some(TextureFilterMode::Authentic)
+        );
+        assert_eq!(knobs.video.ui_scale, Some(fn64_ui::couch::UiScaleMode::Couch));
+        assert_eq!(knobs.video.widescreen_mode, Some(WidescreenMode::Classic));
+        assert_eq!(knobs.video_for_game(&sha).camera, Some(CameraAspect::Widescreen));
+        assert_eq!(
+            knobs.video_for_game(&sha).render_scale,
+            Some(RenderResolution::Double)
+        );
+
+        // Saving from GUI settings preserves valid settings and remains parseable.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("fn64.toml");
+        std::fs::write(&cfg_path, &toml_text).expect("write");
+
+        let mut video = crate::video_config::VideoConfig::load_in(Some(dir.path()), None);
+        assert_eq!(video.overscan, 4);
+        assert_eq!(video.anisotropic_filtering, AnisotropicFiltering::X16);
+        video.set_overscan(6);
+        video.save();
+
+        let mut audio = crate::audio_config::AudioConfig::load_in(Some(dir.path()));
+        assert!((audio.master_volume - 0.75).abs() < 1e-6);
+        assert_eq!(audio.latency_preset, LatencyPreset::Safe);
+        audio.muted = true;
+        audio.save();
+
+        let reloaded_text = std::fs::read_to_string(&cfg_path).expect("read saved fn64.toml");
+        let reloaded = parse_file_config(&reloaded_text).expect("saved fn64.toml still parses");
+        assert_eq!(reloaded.config.quick_launch, Some(true));
+        assert_eq!(reloaded.config.video.overscan, Some(6));
+        assert_eq!(reloaded.config.audio.muted, Some(true));
+        assert_eq!(
+            reloaded.config.game.get(&sha).and_then(|g| g.title.as_deref()),
+            Some("Custom Title")
+        );
+        assert!(reloaded.config.input.is_some());
+    }
+
+    #[test]
+    fn unknown_future_keys_in_all_sections_load_cleanly_without_panic() {
+        let sha = "b".repeat(64);
+        let toml_text = format!(
+            r#"
+future-root = 123
+render = "wgpu"
+
+[future-table]
+nested = true
+
+[audio]
+volume = 0.5
+future-audio = "spatial"
+
+[video]
+overscan = 2
+future-video = {{ sub = 1 }}
+
+[boot]
+resident-sections = 2
+future-boot = true
+
+[diagnostics]
+demo-frames = 10
+future-diag = "trace"
+
+[debug]
+ui = true
+future-debug = 9
+
+[native]
+automatic = false
+future-native = "turbo"
+
+[wgpu]
+gpu-triangle-draw = true
+future-wgpu = "vk"
+
+[netplay]
+relay-url = "wss://relay.example"
+future-netplay = 7
+
+[game."{sha}"]
+overscan = 5
+future-game = "extra"
+"#
+        );
+
+        let parsed = parse_file_config(&toml_text).expect("future keys must parse cleanly");
+        assert_eq!(parsed.config.render, Some(RenderBackendKind::Wgpu));
+        assert_eq!(parsed.config.audio.volume, Some(0.5));
+        assert_eq!(parsed.config.video.overscan, Some(2));
+        assert_eq!(parsed.config.boot.resident_sections, Some(2));
+        assert_eq!(parsed.config.diagnostics.demo_frames, Some(10));
+        assert_eq!(parsed.config.debug.ui, Some(true));
+        assert_eq!(parsed.config.native.automatic, Some(false));
+        assert_eq!(parsed.config.wgpu.gpu_triangle_draw, Some(true));
+        assert_eq!(
+            parsed
+                .config
+                .netplay
+                .as_ref()
+                .and_then(|n| n.relay_url.as_deref()),
+            Some("wss://relay.example")
+        );
+        assert_eq!(
+            parsed.config.game.get(&sha).and_then(|g| g.overscan),
+            Some(5)
+        );
+        assert_eq!(
+            parsed.ignored_keys,
+            vec![
+                "audio.future-audio".to_owned(),
+                "boot.future-boot".to_owned(),
+                "debug.future-debug".to_owned(),
+                "diagnostics.future-diag".to_owned(),
+                "future-root".to_owned(),
+                "future-table".to_owned(),
+                format!("game.{sha}.future-game"),
+                "native.future-native".to_owned(),
+                "netplay.future-netplay".to_owned(),
+                "video.future-video".to_owned(),
+                "wgpu.future-wgpu".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_default_config_never_panics_and_gui_saves_never_clobber_it() {
+        for (label, bad_content) in [
+            ("syntax error", "render = [not valid toml\n"),
+            ("invalid enum", "[video]\noverscan = 8\ncamera = \"stretch\"\n"),
+        ] {
+            let profile = tempfile::tempdir().expect("tempdir");
+            let cfg_dir = profile.path().join("config");
+            std::fs::create_dir_all(&cfg_dir).expect("mkdir");
+            let cfg_path = cfg_dir.join("fn64.toml");
+            std::fs::write(&cfg_path, bad_content).expect("write");
+
+            let loaded = load_file_config_with_profile(None, Some(profile.path()), None);
+            assert!(
+                loaded.is_none(),
+                "{label}: malformed default fn64.toml must fall back to None"
+            );
+
+            // GUI video/audio/native saves must refuse to overwrite the malformed file.
+            let mut video = crate::video_config::VideoConfig::load_in(Some(&cfg_dir), None);
+            video.set_overscan(3);
+            video.save();
+
+            let mut audio = crate::audio_config::AudioConfig::load_in(Some(&cfg_dir));
+            audio.muted = true;
+            audio.save();
+
+            assert!(
+                save_automatic_native(&cfg_path, false).is_err(),
+                "{label}: save_automatic_native must refuse malformed fn64.toml"
+            );
+            assert!(
+                crate::video_config::save_game_title(Some(&cfg_dir), &"c".repeat(64), Some("X"))
+                    .is_err(),
+                "{label}: save_game_title must refuse malformed fn64.toml"
+            );
+
+            assert_eq!(
+                std::fs::read_to_string(&cfg_path).expect("read"),
+                bad_content,
+                "{label}: user's unreadable fn64.toml must remain byte-for-byte untouched"
+            );
+        }
     }
 }

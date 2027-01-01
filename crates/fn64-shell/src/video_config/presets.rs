@@ -139,7 +139,7 @@ impl Look {
             .effective_config_dir()
             .ok_or_else(|| io::Error::other("No config directory"))?;
         let path = dir.join("fn64.toml");
-        let mut root = read_preferences(&path)?;
+        let mut root = crate::cli::read_fn64_toml_for_edit(&path)?;
         table(&mut root, "video")?.extend(self.shared());
         let game = table(table(&mut root, "game")?, id)?;
         if let Some(res) = self.resolution {

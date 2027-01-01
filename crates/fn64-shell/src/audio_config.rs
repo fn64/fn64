@@ -248,16 +248,7 @@ impl AudioConfig {
     }
 
     fn save_into_fn64_toml(&self, path: &Path) -> io::Result<()> {
-        let mut root = match fs::read_to_string(path) {
-            Ok(text) => toml::from_str::<toml::Table>(&text).map_err(|err| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("refusing to overwrite malformed {}: {err}", path.display()),
-                )
-            })?,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => toml::Table::new(),
-            Err(err) => return Err(err),
-        };
+        let mut root = crate::cli::read_fn64_toml_for_edit(path)?;
         let audio_table = match root.get_mut("audio") {
             Some(toml::Value::Table(t)) => t,
             _ => {

@@ -522,3 +522,128 @@ fn batch_handles_non_utf8_filenames() {
     assert_eq!(result["built"], 2);
     assert_eq!(result["results"][0]["source"], "games/a\u{fffd}.z64");
 }
+
+#[test]
+fn metadata_and_doctor_bypass_corrupt_or_legacy_user_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cfg_dir = root.join("config");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let cfg_path = cfg_dir.join("fn64.toml");
+    let garbage = "[[[not valid toml ===\nrender = ???\n";
+    fs::write(&cfg_path, garbage).unwrap();
+
+    // 1. --print-build-info succeeds with valid JSON and zero config failure
+    //    (both with --profile-dir and without --profile-dir under a corrupt XDG_CONFIG_HOME).
+    let build_info = report(root, &["--print-build-info"], true);
+    assert!(build_info["version"].is_string(), "{build_info}");
+    assert!(build_info["features"].is_array(), "{build_info}");
+
+    let xdg_root = root.join("xdg");
+    let xdg_cfg_dir = xdg_root.join("fn64");
+    fs::create_dir_all(&xdg_cfg_dir).unwrap();
+    fs::write(xdg_cfg_dir.join("fn64.toml"), garbage).unwrap();
+    let bare_build_info = Command::new(env!("CARGO_BIN_EXE_fn64"))
+        .arg("--print-build-info")
+        .env("XDG_CONFIG_HOME", &xdg_root)
+        .env_remove("ROM")
+        .env_remove("FN64_ROM")
+        .output()
+        .unwrap();
+    assert!(bare_build_info.status.success(), "{bare_build_info:?}");
+    let bare_json: Value = serde_json::from_slice(&bare_build_info.stdout).unwrap();
+    assert!(bare_json["version"].is_string(), "{bare_json}");
+    assert!(
+        bare_build_info.stderr.is_empty(),
+        "bare --print-build-info must not read or warn on user config: {:?}",
+        String::from_utf8_lossy(&bare_build_info.stderr)
+    );
+
+    // 2. --version succeeds cleanly.
+    let version = invoke(root, &["--version"]);
+    assert!(version.status.success(), "{version:?}");
+    assert!(
+        String::from_utf8_lossy(&version.stdout).contains("fn64"),
+        "{version:?}"
+    );
+
+    // 3. `doctor --json` succeeds cleanly.
+    let health = report(root, &["doctor", "--json"], true);
+    assert_eq!(health["relay"], "skipped");
+    assert_eq!(health["binary_sha256"].as_str().unwrap().len(), 64);
+
+    // 4. --print-config falls back to defaults without panicking or clobbering disk.
+    let print_cfg = invoke(root, &["--print-config"]);
+    assert!(print_cfg.status.success(), "{print_cfg:?}");
+    let stderr = String::from_utf8_lossy(&print_cfg.stderr);
+    assert!(stderr.contains("WARNING"), "expected warning on stderr: {stderr}");
+    let parsed_default: toml::Table =
+        toml::from_str(std::str::from_utf8(&print_cfg.stdout).unwrap()).unwrap();
+    assert!(parsed_default.contains_key("audio"));
+    assert!(parsed_default.contains_key("video"));
+
+    // Corrupt user config on disk must stay byte-for-byte untouched.
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), garbage);
+
+    // 5. Realistic legacy config with all 13 keys + unknown future keys works end-to-end.
+    let sha = "a".repeat(64);
+    let legacy = format!(
+        r#"
+future-top-key = "ignored"
+
+[audio]
+volume = 0.6
+latency-preset = "safe"
+removed-audio-flag = true
+
+[video]
+overscan = 3
+anisotropic-filtering = "16x"
+color-32bit = "on"
+crop-inset-px = 0
+geometry-precision = "standard"
+instant-replay = false
+motion-interpolation = "guarded-3d"
+present-mode = "auto"
+remaster-lighting = "subtle"
+solo-screen-crop = "off"
+texture-filter = "authentic"
+ui-scale = "couch"
+widescreen-mode = "classic"
+future-video-knob = "keep-booting"
+
+[game."{sha}"]
+camera = "widescreen"
+future-game-knob = 1
+"#
+    );
+    fs::write(&cfg_path, &legacy).unwrap();
+
+    let legacy_build_info = report(root, &["--print-build-info"], true);
+    assert!(legacy_build_info["version"].is_string());
+
+    let legacy_doctor = report(root, &["doctor", "--json"], true);
+    assert_eq!(legacy_doctor["relay"], "skipped");
+
+    let legacy_print_cfg = invoke(root, &["--print-config"]);
+    assert!(legacy_print_cfg.status.success(), "{legacy_print_cfg:?}");
+    let legacy_stderr = String::from_utf8_lossy(&legacy_print_cfg.stderr);
+    assert!(
+        legacy_stderr.contains("future-top-key")
+            && legacy_stderr.contains("audio.removed-audio-flag")
+            && legacy_stderr.contains("video.future-video-knob")
+            && legacy_stderr.contains(&format!("game.{sha}.future-game-knob")),
+        "expected ignored keys warning on stderr: {legacy_stderr}"
+    );
+    let legacy_stdout: toml::Table =
+        toml::from_str(std::str::from_utf8(&legacy_print_cfg.stdout).unwrap()).unwrap();
+    assert_eq!(legacy_stdout["video"]["overscan"].as_integer(), Some(3));
+    assert_eq!(
+        legacy_stdout["video"]["widescreen-mode"].as_str(),
+        Some("classic")
+    );
+    assert_eq!(
+        legacy_stdout["audio"]["latency-preset"].as_str(),
+        Some("safe")
+    );
+}
