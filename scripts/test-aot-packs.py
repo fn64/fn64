@@ -278,32 +278,55 @@ class Layer1PackagingTests(unittest.TestCase):
         self.assertIn("-Clink-arg=-fuse-ld=lld", flags)
         self.assertNotIn("-Ctarget-cpu=native", flags)
 
-    def test_strip_foreign_shell_jsonl_stages_crate_bundled_windows_a_libs(self) -> None:
-        stage = self.root / "stage-ext-libs"
-        stage.mkdir(parents=True)
+    def test_strip_foreign_shell_jsonl_stages_only_approved_gnullvm_windows_archives(self) -> None:
+        # Simulate Linux system dir, unrelated vendor dir, and real windows_x86_64_gnullvm crate dir.
+        sys_linux_lib = self.root / "usr" / "lib" / "x86_64-linux-gnu"
+        sys_linux_lib.mkdir(parents=True)
+        for name in ("libasound.a", "libc.a", "libz.a"):
+            (sys_linux_lib / name).write_bytes(b"system-archive")
+
+        vendor_lib = self.root / "vendor-foo" / "lib"
+        vendor_lib.mkdir(parents=True)
+        for name in ("setupapi.lib", "unrelated.lib", "libunrelated.a"):
+            (vendor_lib / name).write_bytes(b"vendor-archive")
+
         ext_crate_lib = self.root / "cargo-reg" / "windows_x86_64_gnullvm-0.52.6" / "lib"
         ext_crate_lib.mkdir(parents=True)
         (ext_crate_lib / "libwindows.0.52.0.a").write_bytes(b"win-import-archive")
-        # Proprietary SDK or GPL files in an external dir must never be copied.
+        (ext_crate_lib / "libother.a").write_bytes(b"non-allowlisted")
         (ext_crate_lib / "ucrt.lib").write_bytes(b"forbidden-sdk")
         (ext_crate_lib / "libgcc.a").write_bytes(b"forbidden-gpl")
 
+        record = {
+            "reason": "build-script-executed",
+            "package_id": "registry+https://github.com/rust-lang/crates.io-index#mixed@0.1.0",
+            "linked_paths": [
+                f"native={sys_linux_lib}",
+                f"native={vendor_lib}",
+                f"native={ext_crate_lib}",
+            ],
+        }
+
+        # Non-gnullvm packs (linux-x64, macos-arm64, windows-msvc) must stage ZERO external archives.
+        for pack_id in ("linux-x64", "macos-arm64", "windows-msvc"):
+            stage = self.root / f"stage-ext-{pack_id}"
+            stage.mkdir(parents=True)
+            jsonl = stage / "shell.jsonl"
+            jsonl.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            layer1._strip_foreign_shell_jsonl_paths(jsonl, stage, REPO_ROOT, pack_id=pack_id)
+            self.assertFalse((stage / "target/native-libs").exists(), f"unexpected harvest on {pack_id}")
+            rewritten = json.loads(jsonl.read_text(encoding="utf-8").strip())
+            self.assertEqual(rewritten["linked_paths"], [])
+            layer1.validate_shell_jsonl_relocatable(jsonl.read_bytes())
+
+        # windows-gnullvm stages ONLY `libwindows.0.52.0.a` from `windows_x86_64_gnullvm-*`.
+        stage = self.root / "stage-ext-windows-gnullvm"
+        stage.mkdir(parents=True)
         jsonl = stage / "shell.jsonl"
-        jsonl.write_text(
-            json.dumps(
-                {
-                    "reason": "build-script-executed",
-                    "package_id": "registry+https://github.com/rust-lang/crates.io-index#windows_x86_64_gnullvm@0.52.6",
-                    "linked_paths": [f"native={ext_crate_lib}"],
-                }
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        layer1._strip_foreign_shell_jsonl_paths(jsonl, stage, REPO_ROOT)
-        self.assertTrue((stage / "target/native-libs/libwindows.0.52.0.a").is_file())
-        self.assertFalse((stage / "target/native-libs/ucrt.lib").exists())
-        self.assertFalse((stage / "target/native-libs/libgcc.a").exists())
+        jsonl.write_text(json.dumps(record) + "\n", encoding="utf-8")
+        layer1._strip_foreign_shell_jsonl_paths(jsonl, stage, REPO_ROOT, pack_id="windows-gnullvm")
+        staged_files = sorted(p.name for p in (stage / "target/native-libs").iterdir())
+        self.assertEqual(staged_files, ["libwindows.0.52.0.a"])
         rewritten = json.loads(jsonl.read_text(encoding="utf-8").strip())
         self.assertEqual(rewritten["linked_paths"], ["native=target/native-libs"])
         layer1.validate_shell_jsonl_relocatable(jsonl.read_bytes())
@@ -469,6 +492,31 @@ class Layer2PackagingTests(unittest.TestCase):
                 rustc_version=self.rustc_ver,
             )
 
+        # Stubs placed only in unreachable `<sysroot>/mingw-w64/lib/` (not `self-contained/`)
+        # must fail BOTH `pack_layer2` and `verify_layer2_archive`.
+        unreachable = create_staged_layer2(self.root / "unreachable-mingw", "windows-gnullvm")
+        sc_dir = unreachable / "lib/rustlib/x86_64-pc-windows-gnullvm/lib/self-contained"
+        mingw_fallback = unreachable / "mingw-w64/lib"
+        mingw_fallback.mkdir(parents=True)
+        for stub in layer2.WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS:
+            src = sc_dir / stub
+            if src.is_file():
+                src.replace(mingw_fallback / stub)
+        with self.assertRaisesRegex(ValueError, "self-contained"):
+            layer2.pack_layer2(unreachable, pack_id="windows-gnullvm", output_dir=out_dir)
+        unreachable_archive = self.root / f"toolchain-{self.rustc_ver}-windows-gnullvm-unreachable.tar.zst"
+        common.write_deterministic_tar_zst(
+            unreachable,
+            f"toolchains/rustc-{self.rustc_ver}-x86_64-pc-windows-gnullvm",
+            unreachable_archive,
+        )
+        with self.assertRaisesRegex(ValueError, "self-contained"):
+            layer2.verify_layer2_archive(
+                unreachable_archive,
+                pack_id="windows-gnullvm",
+                rustc_version=self.rustc_ver,
+            )
+
         # 3. Proprietary MSVC SDK and GPL files fail clean-IP gate.
         for bad_rel in ("lib/ucrt.lib", "bin/link.exe", "bin/gcc.exe", "lib/libgcc.a"):
             dirty = create_staged_layer2(self.root / f"dirty-{bad_rel.replace('/', '_')}", "windows-gnullvm")
@@ -629,20 +677,30 @@ class WorkflowAndSetupPlanParityTests(unittest.TestCase):
         self.assertEqual(wf.count("--aot-layer2"), 5)
         self.assertGreaterEqual(wf.count("scripts/clean-ip-bundle-audit.py"), 5)
         self.assertIn("uses: actions/attest-build-provenance@v2", wf)
+        self.assertIn("id: msys2", wf)
         self.assertIn("uses: msys2/setup-msys2@v2", wf)
         self.assertIn("mingw-w64-clang-x86_64-crt-git", wf)
+        self.assertIn("MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}", wf)
         self.assertIn("--mingw-lib-dir", wf)
+        self.assertNotIn(r"C:\msys64", wf)
         self.assertIn("package-aot-layer2.py manifest", wf)
         self.assertIn("package-aot-layer2.py verify", wf)
 
-        # Blocker 3: every `shell: pwsh` block in both workflows must fail on nonzero native exit codes.
+        # B1.1 + B3: neither release workflow may hardcode C:\msys64, and every `shell: pwsh`
+        # block must fail on nonzero native exit codes.
         for wf_file in (
             REPO_ROOT / ".github/workflows/release-toolchain-packs.yml",
             REPO_ROOT / ".github/workflows/release-preview.yml",
         ):
             text = wf_file.read_text(encoding="ascii")
+            self.assertNotIn(r"C:\msys64", text, f"hardcoded C:\\msys64 in {wf_file.name}")
+            self.assertIn(
+                "MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}",
+                text,
+                f"missing steps.msys2.outputs.msys2-location in {wf_file.name}",
+            )
             pwsh_blocks = re.findall(
-                r"(?m)^([ ]*)shell:\s*pwsh\n\1run:\s*\|\n((?:\1[ ]+.*\n|\n)+)",
+                r"(?m)^([ ]*)shell:\s*pwsh\n(?:(?:\1[ ]+.*|\1env:.*)\n)*?\1run:\s*\|\n((?:\1[ ]+.*\n|\n)+)",
                 text,
             )
             self.assertGreaterEqual(len(pwsh_blocks), 2, f"expected >=2 pwsh blocks in {wf_file.name}")

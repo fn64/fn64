@@ -150,11 +150,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           if (-not (Get-Command zstd -ErrorAction SilentlyContinue)) {
-            if (Test-Path "C:\msys64\usr\bin\zstd.exe") {
-              $env:PATH = "C:\msys64\usr\bin;$env:PATH"
-            } else {
-              choco install -y zstandard --no-progress
-            }
+            choco install -y zstandard --no-progress
           }
           python scripts/lint-toolchain-pin.py
           python scripts/test-clean-ip-bundle-audit.py
@@ -203,6 +199,7 @@ jobs:
         with:
           python-version: "3.13"
       - name: Install ZPL-2.1 mingw-w64 UCRT import stubs (MSYS2 CLANG64 CRT only)
+        id: msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: CLANG64
@@ -210,12 +207,22 @@ jobs:
           install: mingw-w64-clang-x86_64-crt-git
       - name: Stage, audit, pack, and verify self-contained Windows gnullvm Layer 2 toolchain
         shell: pwsh
+        env:
+          MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
+          if (-not $env:MSYS2_ROOT) {
+            throw "steps.msys2.outputs.msys2-location is empty"
+          }
+          $msysUsrBin = Join-Path $env:MSYS2_ROOT "usr\bin"
+          $mingwLibDir = Join-Path $env:MSYS2_ROOT "clang64\lib"
+          if (-not (Test-Path $mingwLibDir)) {
+            throw "Expected MSYS2 CLANG64 lib directory at $mingwLibDir"
+          }
           if (-not (Get-Command zstd -ErrorAction SilentlyContinue)) {
-            if (Test-Path "C:\msys64\usr\bin\zstd.exe") {
-              $env:PATH = "C:\msys64\usr\bin;$env:PATH"
+            if (Test-Path (Join-Path $msysUsrBin "zstd.exe")) {
+              $env:PATH = "$msysUsrBin;$env:PATH"
             } else {
               choco install -y zstandard --no-progress
             }
@@ -232,7 +239,7 @@ jobs:
           python scripts/package-aot-layer2.py stage-sysroot `
             --pack-id $env:PACK_ID `
             --sysroot $sysroot `
-            --mingw-lib-dir "C:\msys64\clang64\lib" `
+            --mingw-lib-dir $mingwLibDir `
             --stage-dir dist/layer2-stage-windows-gnullvm
           python scripts/clean-ip-bundle-audit.py `
             --aot-layer2 `

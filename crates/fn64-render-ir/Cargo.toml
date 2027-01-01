@@ -11,8 +11,9 @@ sha2 = "0.10"
 thiserror.workspace = true
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
-# sha2-asm builds GAS `.S` sources, which MSVC's `cl` ignores (D9024) and then
-# fails to link (LNK1181). MSVC keeps the portable backend; every other target
-# keeps `asm`. Digests are backend-independent.
-[target.'cfg(not(target_env = "msvc"))'.dependencies]
+# sha2-asm explicitly rejects all Windows targets with
+# `compile_error!("crate does not support Windows targets")` (including
+# `x86_64-pc-windows-gnullvm` as well as `msvc`). Windows keeps the portable
+# backend; non-Windows targets keep `asm`. Digests are backend-independent.
+[target.'cfg(not(windows))'.dependencies]
 sha2 = { version = "0.10", features = ["asm"] }

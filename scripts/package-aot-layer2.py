@@ -173,20 +173,13 @@ def _windows_gnullvm_lld_candidates(target_triple: str) -> tuple[str, ...]:
 
 
 def _windows_gnullvm_stub_candidates(target_triple: str) -> tuple[str, ...]:
-    """Mirror setup_plan.rs::probe_windows_gnullvm_bundled_linker stub_candidates."""
-    return (
-        f"lib/rustlib/{target_triple}/lib/self-contained/crt2.o",
-        f"lib/rustlib/{target_triple}/lib/crt2.o",
-        "mingw-w64/lib/libkernel32.a",
-    )
+    """Canonical self-contained CRT startup object searched by `rustc -C link-self-contained=yes`."""
+    return (f"lib/rustlib/{target_triple}/lib/self-contained/crt2.o",)
 
 
 def _windows_gnullvm_stub_search_dirs(target_triple: str) -> tuple[str, ...]:
-    return (
-        f"lib/rustlib/{target_triple}/lib/self-contained",
-        f"lib/rustlib/{target_triple}/lib",
-        "mingw-w64/lib",
-    )
+    """Canonical linker-reachable directory searched by `rustc -C link-self-contained=yes`."""
+    return (f"lib/rustlib/{target_triple}/lib/self-contained",)
 
 
 def missing_windows_gnullvm_win32_stubs(target_triple: str, rel_files: set[str]) -> list[str]:

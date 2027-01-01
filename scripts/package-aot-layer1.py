@@ -328,12 +328,29 @@ def _copy_layer1_notices(repo_root: Path, stage_dir: Path) -> None:
         shutil.copyfile(src, stage_dir / rel)
 
 
-def _stage_external_native_libs(raw_dir: str, stage_dir: Path) -> str | None:
-    """Copy clean-IP crate-bundled static/import archives (e.g. libwindows.0.52.0.a) into stage."""
+APPROVED_GNULLVM_IMPORT_ARCHIVE_RE = re.compile(r"^libwindows\.\d+(?:\.\d+)*\.a$")
+
+
+def _stage_external_native_libs(
+    raw_dir: str,
+    stage_dir: Path,
+    *,
+    pack_id: str,
+) -> str | None:
+    """Copy ONLY approved `windows_x86_64_gnullvm-*` `libwindows.*.a` import archives.
+
+    Never harvests libraries from system directories (e.g. `/usr/lib/x86_64-linux-gnu`),
+    non-`windows-gnullvm` builds, or arbitrary vendor/crate directories.
+    """
+    if pack_id != "windows-gnullvm":
+        return None
     src_dir = Path(raw_dir)
     if not src_dir.is_dir():
         return None
-    # Never harvest libraries from Windows SDK / MSVC / system directories.
+    if src_dir.name.lower() != "lib" or not src_dir.parent.name.lower().startswith(
+        "windows_x86_64_gnullvm-"
+    ):
+        return None
     lower_parts = [p.lower() for p in src_dir.parts]
     if any(seg in audit.FORBIDDEN_MSVC_SDK_PATH_SEGMENTS for seg in lower_parts):
         return None
@@ -342,8 +359,7 @@ def _stage_external_native_libs(raw_dir: str, stage_dir: Path) -> str | None:
     for entry in sorted(src_dir.iterdir(), key=lambda p: p.name.lower()):
         if entry.is_dir() or entry.is_symlink():
             continue
-        suffix = entry.suffix.lower()
-        if suffix not in (".a", ".lib"):
+        if not APPROVED_GNULLVM_IMPORT_ARCHIVE_RE.fullmatch(entry.name.lower()):
             continue
         if audit._check_aot_toolchain_file(f"target/native-libs/{entry.name}"):
             continue
@@ -353,8 +369,14 @@ def _stage_external_native_libs(raw_dir: str, stage_dir: Path) -> str | None:
     return "target/native-libs" if copied else None
 
 
-def _strip_foreign_shell_jsonl_paths(jsonl_path: Path, stage_dir: Path, repo_root: Path) -> None:
-    """Relativize engine/repo paths and stage clean-IP crate-bundled native link libs."""
+def _strip_foreign_shell_jsonl_paths(
+    jsonl_path: Path,
+    stage_dir: Path,
+    repo_root: Path,
+    *,
+    pack_id: str,
+) -> None:
+    """Relativize engine/repo paths and stage approved gnullvm crate import archives."""
     installer.relativize_shell_jsonl(jsonl_path, stage_dir, repo_root)
     lines = jsonl_path.read_text(encoding="utf-8").splitlines()
     cleaned: list[str] = []
@@ -394,7 +416,11 @@ def _strip_foreign_shell_jsonl_paths(jsonl_path: Path, stage_dir: Path, repo_roo
                     if not _is_abs_or_drive_path(raw):
                         filtered_linked.append(item)
                     else:
-                        staged_rel = _stage_external_native_libs(raw, stage_dir)
+                        staged_rel = _stage_external_native_libs(
+                            raw,
+                            stage_dir,
+                            pack_id=pack_id,
+                        )
                         if staged_rel is not None:
                             rewritten = f"{prefix}{staged_rel}"
                             if rewritten not in filtered_linked:
@@ -504,7 +530,12 @@ def build_stage_layer1(
             f"fn64-shell-play build failed for {target.target_triple} (exit {shell_res.returncode})"
         )
 
-    _strip_foreign_shell_jsonl_paths(shell_jsonl_path, stage_phys, repo_root)
+    _strip_foreign_shell_jsonl_paths(
+        shell_jsonl_path,
+        stage_phys,
+        repo_root,
+        pack_id=target.pack_id,
+    )
     _prune_cargo_target_intermediates(shell_target_dir)
     installer.copy_support_files(repo_root, stage_phys)
     _copy_layer1_notices(repo_root, stage_phys)

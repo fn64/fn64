@@ -314,11 +314,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           if (-not (Get-Command zstd -ErrorAction SilentlyContinue)) {
-            if (Test-Path "C:\msys64\usr\bin\zstd.exe") {
-              $env:PATH = "C:\msys64\usr\bin;$env:PATH"
-            } else {
-              choco install -y zstandard --no-progress
-            }
+            choco install -y zstandard --no-progress
           }
           $rev = (git rev-parse --verify HEAD).Trim()
           if (Test-Path "dist/layer1-stage-windows-msvc") {
@@ -380,6 +376,7 @@ jobs:
         with:
           python-version: "3.13"
       - name: Install MSYS2 CLANG64 toolchain for Layer 1 CI build (clang, lld, mingw-w64 UCRT)
+        id: msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: CLANG64
@@ -405,19 +402,27 @@ jobs:
       - name: Build, audit, and package Windows gnullvm Layer 1 AOT engine
         id: audit
         shell: pwsh
+        env:
+          MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
+          if (-not $env:MSYS2_ROOT) {
+            throw "steps.msys2.outputs.msys2-location is empty"
+          }
+          $msysUsrBin = Join-Path $env:MSYS2_ROOT "usr\bin"
+          $clangBin = Join-Path $env:MSYS2_ROOT "clang64\bin"
+          if (-not (Test-Path $clangBin)) {
+            throw "Expected MSYS2 CLANG64 bin directory at $clangBin"
+          }
           if (-not (Get-Command zstd -ErrorAction SilentlyContinue)) {
-            if (Test-Path "C:\msys64\usr\bin\zstd.exe") {
-              $env:PATH = "C:\msys64\usr\bin;$env:PATH"
+            if (Test-Path (Join-Path $msysUsrBin "zstd.exe")) {
+              $env:PATH = "$msysUsrBin;$env:PATH"
             } else {
               choco install -y zstandard --no-progress
             }
           }
-          if (Test-Path "C:\msys64\clang64\bin") {
-            $env:PATH = "C:\msys64\clang64\bin;$env:PATH"
-          }
+          $env:PATH = "$clangBin;$env:PATH"
           $rustcVer = (python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('rust-toolchain.toml').read_text())['toolchain']['channel'])").Trim()
           rustup toolchain install "$rustcVer-x86_64-pc-windows-gnullvm" --profile minimal --no-self-update
           $env:RUSTUP_TOOLCHAIN = "$rustcVer-x86_64-pc-windows-gnullvm"

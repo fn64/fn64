@@ -1351,35 +1351,21 @@ fn probe_windows_gnullvm_bundled_linker(
     ];
     let lld = lld_candidates.into_iter().find(|p| probe.is_file(p))?;
 
-    let stub_candidates = [
-        join_segments(
-            host_os,
-            cached_root,
-            &["lib", "rustlib", target_triple, "lib", "self-contained", "crt2.o"],
-        ),
-        join_segments(
-            host_os,
-            cached_root,
-            &["lib", "rustlib", target_triple, "lib", "crt2.o"],
-        ),
-        join_segments(host_os, cached_root, &["mingw-w64", "lib", "libkernel32.a"]),
-    ];
-    let stub = stub_candidates.into_iter().find(|p| probe.is_file(p))?;
+    let self_contained_dir = join_segments(
+        host_os,
+        cached_root,
+        &["lib", "rustlib", target_triple, "lib", "self-contained"],
+    );
+    let stub = join_segments(host_os, &self_contained_dir, &["crt2.o"]);
+    if !probe.is_file(&stub) {
+        return None;
+    }
 
-    let stub_dirs = [
-        join_segments(
-            host_os,
-            cached_root,
-            &["lib", "rustlib", target_triple, "lib", "self-contained"],
-        ),
-        join_segments(host_os, cached_root, &["lib", "rustlib", target_triple, "lib"]),
-        join_segments(host_os, cached_root, &["mingw-w64", "lib"]),
-    ];
-    let all_win32_stubs_present = WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS.iter().all(|name| {
-        stub_dirs
-            .iter()
-            .any(|dir| probe.is_file(&join_segments(host_os, dir, &[name])))
-    });
+    // `rustc -C link-self-contained=yes` searches `lib/rustlib/<triple>/lib/self-contained/`
+    // (NOT `<sysroot>/mingw-w64/lib`), so every required Win32 `.a` import stub must live there.
+    let all_win32_stubs_present = WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS
+        .iter()
+        .all(|name| probe.is_file(&join_segments(host_os, &self_contained_dir, &[name])));
     if !all_win32_stubs_present {
         return None;
     }
@@ -2524,6 +2510,35 @@ mod tests {
             plan2.detected_tools.linker.as_ref().unwrap().path.as_deref(),
             Some(Path::new(&rustlib_lld))
         );
+
+        // Stubs placed only under unreachable `<sysroot>\mingw-w64\lib\` (not `self-contained\`)
+        // must be rejected because `rustc -C link-self-contained=yes` does not search `mingw-w64\lib`.
+        let unreachable_dir = format!(r"{cached_root}\mingw-w64\lib");
+        let mut probe_unreachable = MockProbe::new(HostOs::Windows, HostArch::X86_64)
+            .with_file(&cached_rustc, "stub")
+            .with_cmd(
+                &cached_rustc,
+                &["--version"],
+                true,
+                "rustc 1.100.0 (cached 2026-06-01)\n",
+                "",
+            )
+            .with_file(&rustlib_lld, "stub")
+            .with_file(&cached_crt, "stub")
+            .with_file(&format!(r"{unreachable_dir}\crt2.o"), "stub")
+            .with_file(&format!(r"{unreachable_dir}\libkernel32.a"), "stub");
+        for stub_name in WINDOWS_GNULLVM_REQUIRED_WIN32_STUBS {
+            probe_unreachable =
+                probe_unreachable.with_file(&format!(r"{unreachable_dir}\{stub_name}"), "stub");
+        }
+        let unreachable_plan =
+            probe_native_setup_with(&probe_unreachable, Path::new(data), None, Some(REV));
+        assert_eq!(unreachable_plan.status, SetupStatus::NeedsSetup);
+        assert!(unreachable_plan.detected_tools.linker.is_none());
+        assert!(unreachable_plan
+            .missing_layers
+            .iter()
+            .any(|layer| layer.id == LayerId::WindowsGnullvmStubs));
     }
 
     #[test]
