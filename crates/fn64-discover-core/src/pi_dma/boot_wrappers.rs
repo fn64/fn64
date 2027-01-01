@@ -223,26 +223,36 @@ fn is_zero_fill_leaf(words: &[u32]) -> bool {
         if word == 0 {
             return true;
         }
+        // Restrict ALU destination registers to temporaries + argument/return
+        // registers (`$zero`, `$at`, `$v0..$v1`, `$a0..$a3`, `$t0..$t9`),
+        // matching sibling leaf verifiers and rejecting writes to callee-saved
+        // registers (`$s0..$s7`, `$gp`, `$sp`, `$fp`, `$ra`).
+        let allowed_dst = |r: u8| matches!(r, 0..=15 | 24..=25);
         let op = word >> 26;
         match op {
             // Pure ALU / shift / compare / lui / move instructions (no calls,
             // no traps, no COP0/MMIO side effects).
             0x00 => {
                 let funct = word & 0x3f;
-                matches!(
-                    funct,
-                    0x00 | 0x02
-                        | 0x03
-                        | 0x04
-                        | 0x06
-                        | 0x07
-                        | 0x20..=0x27
-                        | 0x2a
-                        | 0x2b
-                        | 0x2c..=0x2f
-                )
+                let rd = ((word >> 11) & 0x1f) as u8;
+                allowed_dst(rd)
+                    && matches!(
+                        funct,
+                        0x00 | 0x02
+                            | 0x03
+                            | 0x04
+                            | 0x06
+                            | 0x07
+                            | 0x20..=0x27
+                            | 0x2a
+                            | 0x2b
+                            | 0x2c..=0x2f
+                    )
             }
-            0x08..=0x0f | 0x18..=0x19 => true,
+            0x08..=0x0f | 0x18..=0x19 => {
+                let rt = ((word >> 16) & 0x1f) as u8;
+                allowed_dst(rt)
+            }
             // Memory stores are permitted ONLY when storing `$zero` (`rt == 0`).
             0x28 | 0x29 | 0x2a | 0x2b | 0x2e | 0x3f => {
                 let rt = ((word >> 16) & 0x1f) as u8;
@@ -9650,6 +9660,20 @@ mod tests {
         assert!(
             !bad_inferred.iter().any(|w| w.entry_va == l2_va),
             "helper with non-zero store must reject L2 wrapper"
+        );
+
+        // Negative 2: zero-fill leaf writing a callee-saved register (`$s0`) must reject.
+        let mut bad_callee_saved = words.clone();
+        bad_callee_saved[bzero_idx + 2] = i_type(0x09, 0, 16, 1); // delay: addiu $s0, $zero, 1
+        let bad_cs_inferred = infer_pi_start_dma_wrappers_with_context(
+            &bad_callee_saved,
+            base,
+            VirtualAddress::new(pi_va),
+            DmaWrapperContext::default(),
+        );
+        assert!(
+            !bad_cs_inferred.iter().any(|w| w.entry_va == l2_va),
+            "zero-fill leaf clobbering callee-saved $s0 must reject L2 wrapper"
         );
     }
 }

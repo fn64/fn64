@@ -3344,7 +3344,7 @@ generic, fail-closed mechanisms across `overlay_regions`, `overlay_load_mapping`
 7. **Supplementary disjoint `boot_pi_dma` composition under `RecoveredOverlays` (`banks`, `lib`, `gate_rom_recompile`):**
    when `RecoveredOverlays` wins with proven overlay banks, runs
    `scan_supplementary_boot_pi_dma_banks` strictly excluding all proven and
-   admitted overlay ROM and RDRAM (including `.bss`) spans and composes every
+   admitted overlay ROM and RDRAM (including declared `.bss`) spans and composes every
    admitted supplementary bank through the same `GenerationTopologyV1` +
    `BackedPrecompiledGenerationCatalogV1` live SHA-256 verification and
    write-watch invalidation path.

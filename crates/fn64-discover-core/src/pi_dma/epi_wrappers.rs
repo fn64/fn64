@@ -1552,7 +1552,11 @@ fn verify_chunked_epi_level1_wrapper(
                 if d != 0 {
                     let bound = i32::from(imm(word)) as u32;
                     regs[d] = match regs[rs(word) as usize] {
-                        CVal::Arg(size_reg) if bound > 1 && bound - 1 <= MAX_CHUNK_CAP && (bound - 1) % 4 == 0 => {
+                        CVal::Arg(size_reg) | CVal::ReducedRem { size_reg, .. }
+                            if bound > 1
+                                && bound - 1 <= MAX_CHUNK_CAP
+                                && (bound - 1) % 4 == 0 =>
+                        {
                             CVal::LtCapPlusOne {
                                 size_reg,
                                 cap: bound - 1,
@@ -1652,6 +1656,8 @@ fn verify_chunked_epi_level1_wrapper(
     let mut exit_idx: Option<usize> = None;
     let mut rem_gpr: Option<u8> = None;
     let mut size_arg_reg: Option<u8> = None;
+    let mut entry_sltiu_reg: Option<u8> = None;
+    let mut entry_delay_word: u32 = 0;
     while i < window.len() {
         let word = window[i];
         let pc = entry_va.wrapping_add((i as u32).wrapping_mul(4));
@@ -1695,6 +1701,9 @@ fn verify_chunked_epi_level1_wrapper(
                 } else {
                     return None;
                 };
+                if !is_callee_saved(tested) {
+                    return None;
+                }
                 let CVal::Arg(sz_arg) = regs[tested as usize] else {
                     return None;
                 };
@@ -1706,9 +1715,32 @@ fn verify_chunked_epi_level1_wrapper(
                 if !matches!(classify_control(delay), ControlOp::Plain) {
                     return None;
                 }
+                // Clear tracked stack slots and caller-saved registers at the
+                // loop head so pre-loop temporaries or stack slots cannot feed
+                // `OSIoMesg` or survive across iterations. Only a live `sltiu`
+                // result computed by `delay` itself is preserved into Phase 2.
+                stack.clear();
+                for r in 1..32u8 {
+                    if !is_callee_saved(r) {
+                        regs[r as usize] = CVal::Unknown;
+                    }
+                }
                 step_c(delay, &mut regs, &mut stack);
-                // If delay slot already executed `sltiu`, the loop body begins at `i + 2`
-                // and the backedge must also execute the same `sltiu` in its delay slot.
+                stack.clear();
+                if op(delay) == 0x0b {
+                    let dst = rt(delay);
+                    if dst != 0
+                        && matches!(regs[dst as usize], CVal::LtCapPlusOne { size_reg, .. } if size_reg == sz_arg)
+                    {
+                        entry_sltiu_reg = Some(dst);
+                    }
+                }
+                for r in 1..32u8 {
+                    if !is_callee_saved(r) && entry_sltiu_reg != Some(r) {
+                        regs[r as usize] = CVal::Unknown;
+                    }
+                }
+                entry_delay_word = delay;
                 rem_gpr = Some(tested);
                 size_arg_reg = Some(sz_arg);
                 loop_head = Some(i + 2);
@@ -1722,13 +1754,38 @@ fn verify_chunked_epi_level1_wrapper(
     let (loop_head, exit_idx, rem_gpr, size_arg_reg) =
         (loop_head?, exit_idx?, rem_gpr?, size_arg_reg?);
 
-    // Phase 2: clamp `chunk = min(rem, cap)` at `loop_head`:
-    // Expect either `sltiu $cmp, $rem, cap+1` already evaluated in delay slot or at `i`,
-    // followed by `bne $cmp, $zero, after_cap; move $chunk, $rem; addiu $chunk, $zero, cap`.
-    if i < exit_idx && matches!(classify_control(window[i]), ControlOp::Plain) && op(window[i]) == 0x0b {
-        step_c(window[i], &mut regs, &mut stack);
-        i += 1;
+    // Refuse duplicate callee-saved copies of the same argument at `loop_head`
+    // so an `OSIoMesg` field cannot be populated from a non-advancing alias.
+    let mut arg_holder: [Option<u8>; 8] = [None; 8];
+    for r in 1..32u8 {
+        if !is_callee_saved(r) {
+            continue;
+        }
+        if let CVal::Arg(arg) = regs[r as usize] {
+            let slot = arg_holder.get_mut(arg as usize)?;
+            if slot.is_some() {
+                return None;
+            }
+            *slot = Some(r);
+        }
     }
+    if arg_holder[size_arg_reg as usize] != Some(rem_gpr) {
+        return None;
+    }
+    let loop_sp = regs[29];
+
+    // Phase 2: clamp `chunk = min(rem, cap)` at `loop_head`:
+    // Expect `sltiu $cmp, $rem, cap+1` either inside `loop_head` itself OR in
+    // BOTH the entry delay slot AND the backedge delay slot, followed by
+    // `bne $cmp, $zero, after_cap; move $chunk, $rem; addiu $chunk, $zero, cap`.
+    let sltiu_in_loop_header =
+        if i < exit_idx && matches!(classify_control(window[i]), ControlOp::Plain) && op(window[i]) == 0x0b {
+            step_c(window[i], &mut regs, &mut stack);
+            i += 1;
+            true
+        } else {
+            false
+        };
     let branch_word = *window.get(i)?;
     if op(branch_word) != 0x05 {
         return None;
@@ -1740,6 +1797,9 @@ fn verify_chunked_epi_level1_wrapper(
     } else {
         return None;
     };
+    if !sltiu_in_loop_header && entry_sltiu_reg != Some(cmp_reg) {
+        return None;
+    }
     let CVal::LtCapPlusOne {
         size_reg: cmp_sz,
         cap,
@@ -1849,32 +1909,27 @@ fn verify_chunked_epi_level1_wrapper(
                     {
                         return None;
                     }
-                    // Verify both cursors were advanced by `chunk` and `rem` reduced by `chunk`
-                    // in callee-saved registers that survive across the calls.
-                    let mut found_dev = None;
-                    let mut found_dram = None;
-                    for r in 16..=23u8 {
-                        if regs[r as usize]
-                            == (CVal::AdvancedCursor {
-                                base_reg: dev_arg,
-                                cap,
-                            })
-                        {
-                            found_dev = Some(r);
-                        }
-                        if regs[r as usize]
-                            == (CVal::AdvancedCursor {
+                    // Verify the unique callee-saved holders of `dev_arg` and
+                    // `dram_arg` were advanced by `chunk` and `rem_gpr` reduced
+                    // by `chunk`.
+                    let expected_dev = arg_holder[dev_arg as usize]?;
+                    let expected_dram = arg_holder[dram_arg as usize]?;
+                    if expected_dev == expected_dram
+                        || expected_dev == rem_gpr
+                        || expected_dram == rem_gpr
+                    {
+                        return None;
+                    }
+                    if regs[expected_dev as usize]
+                        != (CVal::AdvancedCursor {
+                            base_reg: dev_arg,
+                            cap,
+                        })
+                        || regs[expected_dram as usize]
+                            != (CVal::AdvancedCursor {
                                 base_reg: dram_arg,
                                 cap,
                             })
-                        {
-                            found_dram = Some(r);
-                        }
-                    }
-                    dev_gpr = found_dev;
-                    dram_gpr = found_dram;
-                    if dev_gpr.is_none()
-                        || dram_gpr.is_none()
                         || regs[rem_gpr as usize]
                             != (CVal::ReducedRem {
                                 size_reg: size_arg_reg,
@@ -1883,6 +1938,8 @@ fn verify_chunked_epi_level1_wrapper(
                     {
                         return None;
                     }
+                    dev_gpr = Some(expected_dev);
+                    dram_gpr = Some(expected_dram);
                     dma_obs = Some((pc, dram_arg, dev_arg));
                 } else if target == os_recv_mesg && dma_obs.is_some() && !saw_recv {
                     saw_recv = true;
@@ -1916,16 +1973,49 @@ fn verify_chunked_epi_level1_wrapper(
                 if !matches!(classify_control(delay), ControlOp::Plain) {
                     return None;
                 }
-                // Verify the backedge delay slot preserves dev/dram/rem and (if
-                // `loop_head` did not start with `sltiu`) recomputes the exact
-                // same `sltiu` as the entry branch delay slot.
-                let entry_delay = window[loop_head - 1];
-                if delay != entry_delay && delay != 0 {
+                let (_, dram_arg, dev_arg) = dma_obs?;
+                let dev_r = dev_gpr?;
+                let dram_r = dram_gpr?;
+                if !is_callee_saved(rem_gpr)
+                    || !is_callee_saved(dev_r)
+                    || !is_callee_saved(dram_r)
+                {
                     return None;
                 }
-                if !is_callee_saved(rem_gpr)
-                    || dev_gpr.is_none_or(|r| !is_callee_saved(r))
-                    || dram_gpr.is_none_or(|r| !is_callee_saved(r))
+                // Apply the backedge delay slot before verifying inductive
+                // preservation of `dev_r`, `dram_r`, `rem_gpr`, and `$sp`, so
+                // any post-`osRecvMesg` or delay-slot mutation fails closed.
+                step_c(delay, &mut regs, &mut stack);
+                if regs[29] != loop_sp
+                    || regs[dev_r as usize]
+                        != (CVal::AdvancedCursor {
+                            base_reg: dev_arg,
+                            cap,
+                        })
+                    || regs[dram_r as usize]
+                        != (CVal::AdvancedCursor {
+                            base_reg: dram_arg,
+                            cap,
+                        })
+                    || regs[rem_gpr as usize]
+                        != (CVal::ReducedRem {
+                            size_reg: size_arg_reg,
+                            cap,
+                        })
+                {
+                    return None;
+                }
+                // When `sltiu` is not inside `loop_head`, the backedge delay
+                // slot MUST recompute the exact same `sltiu` into `cmp_reg` on
+                // every iteration (never `NOP` or a stale clamp flag).
+                if !sltiu_in_loop_header
+                    && (delay != entry_delay_word
+                        || op(delay) != 0x0b
+                        || regs[cmp_reg as usize]
+                            != (CVal::LtCapPlusOne {
+                                size_reg: size_arg_reg,
+                                cap,
+                            }))
                 {
                     return None;
                 }
@@ -1990,7 +2080,7 @@ fn verify_epi_level2_wrapper(
     ) {
         return Some(straight);
     }
-    verify_epi_level2_small_guard_fast_path(words, image_va_start, entry_idx, window_end, l1, proven)
+    verify_epi_level2_small_guard_fast_path(words, image_va_start, entry_idx, window_end, l1)
 }
 
 fn verify_epi_level2_straight(
@@ -2094,7 +2184,6 @@ fn verify_epi_level2_small_guard_fast_path(
     entry_idx: usize,
     window_end: usize,
     l1: &EpiLevel1Wrapper,
-    proven: &ProvenCartHandles,
 ) -> Option<EpiCartReadWrapper> {
     if l1.handle != EpiHandleSource::ProvenCart || l1.direction != EpiDirectionSource::FixedRead {
         return None;
@@ -2296,7 +2385,6 @@ fn verify_epi_level2_small_guard_fast_path(
             _ => return None,
         }
     }
-    let _ = proven;
     None
 }
 
@@ -2431,19 +2519,6 @@ mod tests {
         let l2 = [
             i_type(0x09, 29, 29, -0x20),
             i_type(0x2b, 29, 31, 0x1c),
-            i_type(0x0b, 6, 8, 16), // sltiu $t0, $a2, 16
-            i_type(0x04, 8, 0, 3),  // beq $t0, $zero, fast_path (+3 -> idx 7)
-            NOP,
-            // Slow path (< 16 bytes): just return
-            i_type(0x23, 29, 31, 0x1c),
-            JR_RA,
-            i_type(0x09, 29, 29, 0x20),
-            // Fast path (>= 16 bytes): idx 8? Wait: 3 + 1 + 3 = idx 7! Let's fix offset to +4!
-        ];
-        let _ = l2;
-        let l2 = [
-            i_type(0x09, 29, 29, -0x20),
-            i_type(0x2b, 29, 31, 0x1c),
             i_type(0x0b, 6, 8, 16),  // idx 2: sltiu $t0, $a2, 16
             i_type(0x04, 8, 0, 4),   // idx 3: beq $t0, $zero, +4 -> idx 8
             NOP,                     // idx 4
@@ -2522,5 +2597,153 @@ mod tests {
             &proven,
         );
         assert!(!bm_cart.iter().any(|w| w.entry_va == l2_va));
+    }
+
+    #[test]
+    fn chunked_epi_loop_backedge_inductiveness_rejects_post_recv_mutations_and_stale_sltiu() {
+        let base = 0x8000_0400u32;
+        let epi_idx = 0x200usize;
+        let epi_va = base + (epi_idx as u32) * 4;
+        let recv_idx = 0x220usize;
+        let recv_va = base + (recv_idx as u32) * 4;
+        let mq_idx = 0x240usize;
+        let mq_va = base + (mq_idx as u32) * 4;
+        let l1_idx = 0x40usize;
+        let l1_va = base + (l1_idx as u32) * 4;
+
+        let cart_slot = 0x800f_1000u32;
+        let mut proven = ProvenCartHandles::default();
+        proven.global_slots.insert(cart_slot);
+
+        let mq_body = [
+            i_type(0x2b, 4, 0, 0x00),
+            i_type(0x2b, 4, 0, 0x04),
+            i_type(0x2b, 4, 0, 0x08),
+            i_type(0x2b, 4, 0, 0x0c),
+            i_type(0x2b, 4, 6, 0x10),
+            i_type(0x2b, 4, 5, 0x14),
+            JR_RA,
+            NOP,
+        ];
+
+        // Parameterized chunked EPI L1 builder for testing inductive backedge invariants.
+        let build_variant = |sltiu_in_entry_delay: bool,
+                             backedge_delay: u32,
+                             post_recv_insn: Option<u32>,
+                             duplicate_dev_copy: bool| {
+            let mut words = vec![NOP; 0x300];
+            words[mq_idx..mq_idx + mq_body.len()].copy_from_slice(&mq_body);
+            words[epi_idx] = JR_RA;
+            words[recv_idx] = JR_RA;
+
+            let sltiu_word = i_type(0x0b, 18, 8, 0x201); // sltiu $t0, $s2, 0x201
+            let mut l1 = Vec::new();
+            l1.push(i_type(0x09, 29, 29, -0x50));
+            l1.push(i_type(0x2b, 29, 31, 0x4c));
+            l1.push(r_type(4, 0, 16, 0x21)); // $s0 = dev
+            if duplicate_dev_copy {
+                l1.push(r_type(4, 0, 20, 0x21)); // $s4 = duplicate dev copy!
+            }
+            l1.push(r_type(5, 0, 17, 0x21)); // $s1 = dram
+            l1.push(r_type(6, 0, 18, 0x21)); // $s2 = rem
+            l1.push(i_type(0x09, 29, 4, 0x28));
+            l1.push(jal(mq_va));
+            l1.push(NOP);
+            let zero_br_idx = l1.len();
+            l1.push(NOP); // patched beq $s2, $zero, epilogue
+            l1.push(if sltiu_in_entry_delay { sltiu_word } else { NOP });
+            let loop_idx = l1.len();
+            if !sltiu_in_entry_delay {
+                l1.push(sltiu_word);
+            }
+            l1.push(i_type(0x05, 8, 0, 2)); // bne $t0, $zero, +2
+            l1.push(r_type(18, 0, 19, 0x21)); // delay: $s3 = $s2
+            l1.push(i_type(0x09, 0, 19, 0x200)); // clamped: $s3 = 0x200
+            l1.push(i_type(0x2b, 29, 17, 0x18)); // mb.dramAddr = $s1
+            // When testing duplicate copy, populate mb.devAddr from the non-advancing $s4.
+            l1.push(i_type(0x2b, 29, if duplicate_dev_copy { 20 } else { 16 }, 0x1c));
+            l1.push(i_type(0x2b, 29, 19, 0x20)); // mb.size = $s3
+            l1.push(r_type(16, 19, 16, 0x21)); // $s0 += $s3
+            l1.push(r_type(17, 19, 17, 0x21)); // $s1 += $s3
+            l1.push(r_type(18, 19, 18, 0x23)); // $s2 -= $s3
+            l1.push(u_type(0x0f, 0, 4, 0x800f));
+            l1.push(i_type(0x23, 4, 4, 0x1000));
+            l1.push(i_type(0x09, 29, 5, 0x10));
+            l1.push(jal(epi_va));
+            l1.push(r_type(0, 0, 6, 0x21));
+            l1.push(i_type(0x09, 29, 4, 0x28));
+            l1.push(jal(recv_va));
+            l1.push(NOP);
+            if let Some(extra) = post_recv_insn {
+                l1.push(extra);
+            }
+            let back_idx = l1.len();
+            let back_disp = (loop_idx as isize - (back_idx as isize + 1)) as i16;
+            l1.push(i_type(0x05, 18, 0, back_disp)); // bne $s2, $zero, loop_idx
+            l1.push(backedge_delay);
+            let epi_label = l1.len();
+            l1[zero_br_idx] =
+                i_type(0x04, 18, 0, (epi_label as isize - (zero_br_idx as isize + 1)) as i16);
+            l1.push(i_type(0x23, 29, 31, 0x4c));
+            l1.push(JR_RA);
+            l1.push(i_type(0x09, 29, 29, 0x50));
+            words[l1_idx..l1_idx + l1.len()].copy_from_slice(&l1);
+            words[0] = jal(l1_va);
+            words[1] = NOP;
+            words[2] = JR_RA;
+
+            let (level1, _) = infer_epi_start_dma_wrappers(
+                &words,
+                base,
+                VirtualAddress::new(epi_va),
+                Some(VirtualAddress::new(recv_va)),
+                &proven,
+            );
+            level1.iter().any(|w| w.entry_va == l1_va)
+        };
+
+        let sltiu_word = i_type(0x0b, 18, 8, 0x201);
+
+        // Positive 1: contiguous control with `sltiu` inside loop header.
+        assert!(
+            build_variant(false, NOP, None, false),
+            "contiguous chunked EPI loop with sltiu in header must admit"
+        );
+        // Positive 2: legal IDO loop with `sltiu` in BOTH entry and backedge delay slots.
+        assert!(
+            build_variant(true, sltiu_word, None, false),
+            "legal chunked EPI loop with sltiu in both delay slots must admit"
+        );
+
+        // Negative 1 (B1.1): ROM gap `addiu $s0, $s0, 0x100` after `osRecvMesg`.
+        assert!(
+            !build_variant(false, NOP, Some(i_type(0x09, 16, 16, 0x100)), false),
+            "post-osRecvMesg ROM cursor gap mutation must fail closed"
+        );
+        // Negative 2 (B1.2): RDRAM gap `addiu $s1, $s1, 0x100` after `osRecvMesg`.
+        assert!(
+            !build_variant(false, NOP, Some(i_type(0x09, 17, 17, 0x100)), false),
+            "post-osRecvMesg RDRAM cursor gap mutation must fail closed"
+        );
+        // Negative 3 (B1.3): skipped half `addiu $s2, $s2, -0x200` after `osRecvMesg`.
+        assert!(
+            !build_variant(false, NOP, Some(i_type(0x09, 18, 18, -0x200)), false),
+            "post-osRecvMesg remainder mutation must fail closed"
+        );
+        // Negative 4 (B1.4): stale clamp test (`sltiu` only in entry delay slot, `NOP` in backedge delay slot).
+        assert!(
+            !build_variant(true, NOP, None, false),
+            "sltiu only in entry delay slot with NOP in backedge delay slot must fail closed"
+        );
+        // Negative 5: mutation hidden inside backedge delay slot itself.
+        assert!(
+            !build_variant(false, i_type(0x09, 16, 16, 0x100), None, false),
+            "backedge delay-slot ROM cursor mutation must fail closed"
+        );
+        // Negative 6: duplicate callee-saved copy of `dev` feeding non-advancing mb.devAddr.
+        assert!(
+            !build_variant(false, NOP, None, true),
+            "duplicate callee-saved argument copy must fail closed"
+        );
     }
 }
