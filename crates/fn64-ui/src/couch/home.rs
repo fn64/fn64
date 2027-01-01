@@ -4850,15 +4850,16 @@ fn draw_native_setup_card(
                     total_bytes,
                     step_index,
                     step_count,
+                    cancelling,
                 } => {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
                         ui.label(
-                            RichText::new(phase_label)
+                            RichText::new(if cancelling { "Cancelling..." } else { phase_label })
                                 .font(ui_medium(12.5))
                                 .color(TEXT),
                         );
-                        if step_count > 1 {
+                        if step_count > 1 && !cancelling {
                             paint_meta_dot(ui);
                             ui.label(
                                 RichText::new(format!("Step {step_index}/{step_count}"))
@@ -4866,7 +4867,7 @@ fn draw_native_setup_card(
                                     .color(TEXT_MUTED),
                             );
                         }
-                        if total_bytes > 0 {
+                        if total_bytes > 0 && !cancelling {
                             let pct = ((received_bytes as f64 / total_bytes as f64) * 100.0)
                                 .clamp(0.0, 100.0)
                                 .round() as u32;
@@ -4900,13 +4901,24 @@ fn draw_native_setup_card(
                     }
 
                     ui.add_space(2.0);
-                    let cancel = form_secondary_button(ui, "Cancel");
-                    zone.register_with_rect(cancel.id, cancel.rect);
-                    if cancel.clicked() {
+                    let cancel = ui
+                        .add_enabled_ui(!cancelling, |ui| {
+                            form_secondary_button(
+                                ui,
+                                if cancelling { "Cancelling..." } else { "Cancel" },
+                            )
+                        })
+                        .inner;
+                    zone.register_enabled_with_rect(cancel.id, !cancelling, cancel.rect);
+                    if !cancelling && cancel.clicked() {
                         commands.push(CouchCommand::CancelNativeSpeedInstall);
                     }
                 }
-                NativeSetupState::Failed { error, retry_label } => {
+                NativeSetupState::Failed {
+                    error,
+                    retry_label,
+                    retry_launches_clt,
+                } => {
                     ui.label(
                         RichText::new(error)
                             .font(ui_regular(12.0))
@@ -4918,7 +4930,11 @@ fn draw_native_setup_card(
                         let retry = form_primary_button(ui, retry_label);
                         zone.register_with_rect(retry.id, retry.rect);
                         if retry.clicked() {
-                            commands.push(CouchCommand::StartNativeSpeedInstall);
+                            commands.push(if retry_launches_clt {
+                                CouchCommand::InstallAppleCommandLineTools
+                            } else {
+                                CouchCommand::StartNativeSpeedInstall
+                            });
                         }
                         let recheck = form_secondary_button(ui, "Re-check");
                         zone.register_with_rect(recheck.id, recheck.rect);

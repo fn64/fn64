@@ -1938,6 +1938,27 @@ fn is_refresh_standing(standing: &Standing) -> bool {
     )
 }
 
+pub(super) fn engine_revision_use_lock_path(engine_root: &Path, revision: &str) -> PathBuf {
+    engine_root.join(format!(".{revision}.use.lock"))
+}
+
+fn acquire_engine_use_lock(engine_dir: &Path, revision: &str) -> Option<Arc<File>> {
+    let parent = engine_dir.parent()?;
+    if engine_dir.file_name().and_then(|n| n.to_str()) != Some(revision) {
+        return None;
+    }
+    let lock_path = engine_revision_use_lock_path(parent, revision);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .ok()?;
+    file.lock_shared().ok()?;
+    Some(Arc::new(file))
+}
+
 #[derive(Clone)]
 struct Engine {
     dir: PathBuf,
@@ -1949,6 +1970,10 @@ struct Engine {
     free_space_floor: u64,
     free_space: fn(&Path) -> std::io::Result<u64>,
     trial_patience: Duration,
+    /// Shared advisory lock on `<aot-engine>/.<revision>.use.lock` held while
+    /// this process uses `dir`, preventing peer instances from pruning an
+    /// active revision.
+    _in_use_lock: Option<Arc<File>>,
 }
 
 impl Engine {
@@ -1957,6 +1982,7 @@ impl Engine {
     }
 
     fn open_dir(dir: PathBuf, revision: &str) -> Result<Self, String> {
+        let in_use_lock = acquire_engine_use_lock(&dir, revision);
         let resolved = ResolvedEngineManifest::load(&dir, revision)?;
         Ok(Self {
             dir,
@@ -1967,6 +1993,7 @@ impl Engine {
             free_space_floor: FREE_SPACE_FLOOR,
             free_space,
             trial_patience: TRIAL_PATIENCE,
+            _in_use_lock: in_use_lock,
         })
     }
 
@@ -1976,6 +2003,7 @@ impl Engine {
         revision: &str,
         probe: &dyn setup_plan::EnvProbe,
     ) -> Result<Self, String> {
+        let in_use_lock = acquire_engine_use_lock(&dir, revision);
         let resolved = ResolvedEngineManifest::load_with_probe(&dir, revision, probe)?;
         Ok(Self {
             dir,
@@ -1986,6 +2014,7 @@ impl Engine {
             free_space_floor: FREE_SPACE_FLOOR,
             free_space,
             trial_patience: TRIAL_PATIENCE,
+            _in_use_lock: in_use_lock,
         })
     }
 
@@ -6073,6 +6102,7 @@ pub(crate) mod tests {
             } else {
                 Duration::from_secs(3600)
             },
+            _in_use_lock: None,
         };
         AotManager::with_engine(cache, Ok(engine), profile_in(bench), beside, play, notify)
     }
@@ -7695,6 +7725,7 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
                 free_space_floor,
                 free_space,
                 trial_patience: TRIAL_PATIENCE,
+                _in_use_lock: None,
             };
             let manager = AotManager::with_engine(
                 bench.cache(REVISION),
@@ -10292,6 +10323,7 @@ target_sha256 = "{derived_sha}"
                 free_space_floor: 1,
                 free_space: |_| Ok(1),
                 trial_patience: Duration::from_secs(3600),
+                _in_use_lock: None,
             };
             AotManager::with_engine_paths_and_cores(
                 bench.cache(REVISION),
@@ -10721,6 +10753,7 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
                 free_space_floor: 1,
                 free_space: |_| Ok(1),
                 trial_patience: Duration::from_secs(3600),
+                _in_use_lock: None,
             };
             AotManager::with_engine_paths_and_cores(
                 bench.cache(REVISION),
@@ -10840,6 +10873,7 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
             free_space_floor: 1,
             free_space: |_| Ok(1),
             trial_patience: Duration::from_secs(3600),
+            _in_use_lock: None,
         };
         let manager = AotManager::with_engine_paths_and_cores(
             bench.cache(REVISION),

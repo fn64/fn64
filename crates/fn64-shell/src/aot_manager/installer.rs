@@ -11,22 +11,24 @@
 //!     `toolchains/rustc-1.100.0-<target>/` and reused across updates) + Layer 1.
 //!   - macOS missing Apple CLT -> launches `xcode-select --install` behind a
 //!     testable `CltLauncher` trait without touching the network.
-//! - Strict HTTPS-only, zero-redirect, pinned-host transport policy in
-//!   production (`fn64.app`, `github.com`, `objects.githubusercontent.com`,
-//!   `release-assets.githubusercontent.com`). Loopback HTTP is strictly
-//!   `#[cfg(test)]`-only.
+//! - Strict HTTPS-only, zero-redirect, direct pinned-host transport policy in
+//!   production (`fn64.app`). Loopback HTTP is strictly `#[cfg(test)]`-only.
 //! - Pre-flight disk space check (`size_bytes + uncompressed_bytes + margin`)
 //!   before downloading pack archives.
 //! - Streaming download with hard `size_bytes` cap, cooperative cancellation
 //!   (`AtomicBool`), and streaming SHA-256 verification before extraction.
-//! - Safe atomic staging under `<data_dir>/.staging/aot-install-*`, verified
-//!   via `engine.json` v2 / `rustc 1.100.0` before atomic move into destination.
-//! - Age-gated staging sweep (never races active installs) and stale
-//!   `aot-engine/<old-rev>` pruning after activating the new revision (never
-//!   touching the active revision or Layer 2 toolchains).
+//! - Safe atomic staging under `<data_dir>/.staging/aot-install-*` guarded by
+//!   an exclusive advisory lockfile, extracting strictly under the manifest's
+//!   `extract_subdir`, verifying strict `engine.json` v2 / `rustc 1.100.0`,
+//!   checking cancellation right before commit, and atomically moving
+//!   `<staging>/<extract_subdir>` into destination under an installer lock.
+//! - Lock-coordinated age-gated staging sweep (never races active or suspended
+//!   installs) and post-activation stale `aot-engine/<old-rev>` pruning (40-char
+//!   hex revisions only, respecting peer shared use-locks, never touching the
+//!   active revision or Layer 2 toolchains).
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
@@ -50,7 +52,7 @@ use super::setup_plan::{
     cached_toolchain_dir_name, verify_exact_rustc_in_bin, AbiLane, EnvProbe, LayerId, LinkerKind,
     NativeSetupPlan, SetupStatus, SystemProbe, PINNED_RUSTC_VERSION,
 };
-use super::zstd_tar::{extract_tar_zst_safely, ArchiveError};
+use super::zstd_tar::{extract_tar_zst_safely_with_prefix, ArchiveError};
 
 pub const ENGINE_PACK_MANIFEST_SCHEMA: &str = "fn64.aot-engine-packs.v1";
 pub const TOOLCHAIN_PACK_MANIFEST_SCHEMA: &str = "fn64.aot-toolchain-packs.v1";
@@ -66,15 +68,20 @@ pub const MANIFEST_TIMEOUT: Duration = Duration::from_secs(15);
 pub const PACK_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 pub const STAGING_ROOT_DIR: &str = ".staging";
 pub const STAGING_DIR_PREFIX: &str = "aot-install-";
+pub const INSTALLER_PUBLISH_LOCK: &str = "installer.lock";
 pub const STALE_STAGING_AGE: Duration = Duration::from_secs(30 * 60);
 
+/// Direct static asset host for manifests and packs under strict zero-redirect
+/// HTTPS policy (redirecting hosts such as `github.com` are rejected up front).
 pub const MANIFEST_ALLOWED_HOSTS: &[&str] = &["fn64.app"];
-pub const PACK_DOWNLOAD_ALLOWED_HOSTS: &[&str] = &[
-    "fn64.app",
-    "github.com",
-    "objects.githubusercontent.com",
-    "release-assets.githubusercontent.com",
-];
+pub const PACK_DOWNLOAD_ALLOWED_HOSTS: &[&str] = &["fn64.app"];
+
+/// Single authoritative engine revision source for the in-app installer,
+/// setup planner, and `AotManager` hot activation (`FN64_AOT_CACHE_REVISION`
+/// only; never falls back to dev `FN64_BUILD_SHA`).
+pub fn authoritative_engine_revision() -> Option<&'static str> {
+    super::engine_revision()
+}
 
 pub const fn production_manifest_policy() -> HttpPolicy<'static> {
     HttpPolicy {
@@ -290,7 +297,7 @@ pub struct InstallProgress {
 pub struct InstallOutcome {
     pub downloaded_layer1: bool,
     pub downloaded_layer2: bool,
-    pub pruned_old_revisions: Vec<String>,
+    pub installed_revision: Option<String>,
     pub engine_dir: Option<PathBuf>,
     pub toolchain_dir: Option<PathBuf>,
 }
@@ -373,9 +380,19 @@ pub fn plan_install_delta(plan: &NativeSetupPlan, revision: Option<&str>) -> Ins
     }
 
     let Some(rev) = revision.filter(|r| !r.is_empty()) else {
+        let cmd = match plan.abi_lane {
+            AbiLane::WindowsMsvc | AbiLane::WindowsGnullvm => {
+                "python scripts/install-desktop-app.py"
+            }
+            AbiLane::Aarch64AppleDarwin
+            | AbiLane::X86_64AppleDarwin
+            | AbiLane::X86_64UnknownLinuxGnu
+            | AbiLane::Aarch64UnknownLinuxGnu => "scripts/install-desktop-app.sh",
+        };
         return InstallAction::ManualRequired {
-            reason: "This development build has no stamped release revision.".to_owned(),
-            command_hint: None,
+            reason: "This development build has no stamped release revision (FN64_AOT_CACHE_REVISION); install the local engine from your checkout to enable Native Speed."
+                .to_owned(),
+            command_hint: Some(cmd.to_owned()),
         };
     };
 
@@ -791,10 +808,80 @@ pub fn parse_toolchain_pack_manifest(
     Ok(manifest)
 }
 
-// -- Age-Gated Staging Sweep & Stale Engine Pruning --------------------------
+// -- Lock-Coordinated Staging Sweep & Post-Activation Revision Pruning -------
+
+fn staging_lock_path(staging_root: &Path, dir_name: &str) -> PathBuf {
+    staging_root.join(format!("{dir_name}.lock"))
+}
+
+struct ActiveStagingDir {
+    dir: Option<tempfile::TempDir>,
+    lock_path: PathBuf,
+    _lock: File,
+}
+
+impl ActiveStagingDir {
+    fn create(staging_root: &Path) -> io::Result<Self> {
+        fs::create_dir_all(staging_root)?;
+        let dir = tempfile::Builder::new()
+            .prefix(STAGING_DIR_PREFIX)
+            .tempdir_in(staging_root)?;
+        let dir_name = dir
+            .path()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| io::Error::other("non-UTF8 staging directory name"))?;
+        let lock_path = staging_lock_path(staging_root, dir_name);
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        lock.try_lock().map_err(|err| match err {
+            TryLockError::WouldBlock => io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "staging directory lock already held",
+            ),
+            TryLockError::Error(io_err) => io_err,
+        })?;
+        Ok(Self {
+            dir: Some(dir),
+            lock_path,
+            _lock: lock,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.as_ref().expect("staging dir active").path()
+    }
+}
+
+impl Drop for ActiveStagingDir {
+    fn drop(&mut self) {
+        // Drop and remove the staging directory while the sibling lockfile is
+        // still exclusively held, then remove the lockfile best-effort.
+        drop(self.dir.take());
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+fn acquire_publish_lock(staging_root: &Path) -> io::Result<File> {
+    fs::create_dir_all(staging_root)?;
+    let lock_path = staging_root.join(INSTALLER_PUBLISH_LOCK);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    file.lock()?;
+    Ok(file)
+}
 
 /// Remove orphaned `<data_dir>/.staging/aot-install-*` directories older than
-/// `STALE_STAGING_AGE` without racing active installs or following symlinks.
+/// `STALE_STAGING_AGE` without racing active or suspended installs (skips any
+/// staging dir whose sibling advisory lock is held) or following symlinks.
 pub fn sweep_stale_staging_dirs(data_dir: &Path) -> usize {
     sweep_stale_staging_dirs_older_than(data_dir, STALE_STAGING_AGE, SystemTime::now())
 }
@@ -814,7 +901,7 @@ pub fn sweep_stale_staging_dirs_older_than(
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.starts_with(STAGING_DIR_PREFIX) {
+        if !name_str.starts_with(STAGING_DIR_PREFIX) || name_str.ends_with(".lock") {
             continue;
         }
         let path = entry.path();
@@ -830,16 +917,36 @@ pub fn sweep_stale_staging_dirs_older_than(
         let is_stale = now
             .duration_since(modified)
             .is_ok_and(|age| age >= max_age);
-        if is_stale && fs::remove_dir_all(&path).is_ok() {
+        if !is_stale {
+            continue;
+        }
+        let lock_path = staging_lock_path(&staging_root, name_str);
+        let Ok(lock_file) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+        else {
+            continue;
+        };
+        if lock_file.try_lock().is_err() {
+            // Active or suspended installer still holds this staging lock.
+            continue;
+        }
+        if fs::remove_dir_all(&path).is_ok() {
             removed += 1;
+            drop(lock_file);
+            let _ = fs::remove_file(&lock_path);
         }
     }
     removed
 }
 
-/// Prune old `<data_dir>/aot-engine/<old-rev>` directories after activating
-/// `active_revision`. Never deletes `active_revision`, symlinks, or Layer 2
-/// `<data_dir>/toolchains/`.
+/// Prune old `<data_dir>/aot-engine/<old-rev>` directories AFTER activating
+/// `active_revision`. Strictly restricted to valid 40-char lowercase hex
+/// revision directories whose peer shared use-lock is not held. Never deletes
+/// `active_revision`, non-revision folders, symlinks, or Layer 2 toolchains.
 pub fn prune_stale_engine_revisions(data_dir: &Path, active_revision: &str) -> Vec<String> {
     let engine_root = data_dir.join("aot-engine");
     let Ok(entries) = fs::read_dir(&engine_root) else {
@@ -851,7 +958,7 @@ pub fn prune_stale_engine_revisions(data_dir: &Path, active_revision: &str) -> V
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if name_str == active_revision || name_str.starts_with('.') {
+        if name_str == active_revision || !is_lowercase_hex(name_str, 40) {
             continue;
         }
         let path = entry.path();
@@ -861,8 +968,24 @@ pub fn prune_stale_engine_revisions(data_dir: &Path, active_revision: &str) -> V
         if meta.file_type().is_symlink() || !meta.is_dir() {
             continue;
         }
+        let use_lock_path = super::engine_revision_use_lock_path(&engine_root, name_str);
+        let Ok(lock_file) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&use_lock_path)
+        else {
+            continue;
+        };
+        if lock_file.try_lock().is_err() {
+            // Another running fn64 process holds a shared use-lock on this revision.
+            continue;
+        }
         if fs::remove_dir_all(&path).is_ok() {
             pruned.push(name_str.to_owned());
+            drop(lock_file);
+            let _ = fs::remove_file(&use_lock_path);
         }
     }
     pruned.sort();
@@ -937,7 +1060,35 @@ pub fn install_native_speed_with<F>(
 where
     F: FnMut(InstallProgress) + Send + 'static,
 {
-    if cancel.load(Ordering::Relaxed) {
+    install_native_speed_inner(
+        plan,
+        data_dir,
+        expected_revision,
+        config,
+        probe,
+        free_space_fn,
+        cancel,
+        None,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_native_speed_inner<F>(
+    plan: &NativeSetupPlan,
+    data_dir: &Path,
+    expected_revision: Option<&str>,
+    config: &InstallerConfig<'_>,
+    probe: &dyn EnvProbe,
+    free_space_fn: fn(&Path) -> io::Result<u64>,
+    cancel: Arc<AtomicBool>,
+    before_commit_hook: Option<&dyn Fn()>,
+    on_progress: F,
+) -> Result<InstallOutcome, InstallerError>
+where
+    F: FnMut(InstallProgress) + Send + 'static,
+{
+    if cancel.load(Ordering::Acquire) {
         return Err(InstallerError::Cancelled);
     }
 
@@ -947,7 +1098,7 @@ where
             return Ok(InstallOutcome {
                 downloaded_layer1: false,
                 downloaded_layer2: false,
-                pruned_old_revisions: Vec::new(),
+                installed_revision: expected_revision.map(str::to_owned),
                 engine_dir: plan
                     .detected_tools
                     .layer1_engine
@@ -977,6 +1128,7 @@ where
     fs::create_dir_all(data_dir)?;
     let _ = sweep_stale_staging_dirs(data_dir);
 
+    let expected_abi_lane = plan.abi_lane.as_str();
     let step_count = u8::from(need_layer1) + u8::from(need_layer2);
     let progress = Arc::new(Mutex::new(on_progress));
     let emit = |phase: InstallPhase, received: u64, total: u64, step_idx: u8| {
@@ -1013,6 +1165,12 @@ where
             .ok_or_else(|| InstallerError::MissingArtifact {
                 pack_id: pack_id.to_owned(),
             })?;
+        if artifact.abi_lane != expected_abi_lane {
+            return Err(InstallerError::InvalidManifest(format!(
+                "Layer 2 artifact abi_lane {:?} does not match host {:?}",
+                artifact.abi_lane, expected_abi_lane
+            )));
+        }
         if artifact.target_triple != target_triple {
             return Err(InstallerError::InvalidManifest(format!(
                 "Layer 2 artifact target_triple {:?} does not match host {:?}",
@@ -1048,6 +1206,12 @@ where
             .ok_or_else(|| InstallerError::MissingArtifact {
                 pack_id: pack_id.to_owned(),
             })?;
+        if artifact.abi_lane != expected_abi_lane {
+            return Err(InstallerError::InvalidManifest(format!(
+                "Layer 1 artifact abi_lane {:?} does not match host {:?}",
+                artifact.abi_lane, expected_abi_lane
+            )));
+        }
         if artifact.target_triple != target_triple {
             return Err(InstallerError::InvalidManifest(format!(
                 "Layer 1 artifact target_triple {:?} does not match host {:?}",
@@ -1085,12 +1249,9 @@ where
         });
     }
 
-    // 3. Create isolated atomic staging directory under `<data_dir>/.staging/`.
+    // 3. Create lock-protected isolated staging directory under `<data_dir>/.staging/`.
     let staging_root = data_dir.join(STAGING_ROOT_DIR);
-    fs::create_dir_all(&staging_root)?;
-    let staging_dir = tempfile::Builder::new()
-        .prefix(STAGING_DIR_PREFIX)
-        .tempdir_in(&staging_root)?;
+    let staging_dir = ActiveStagingDir::create(&staging_root)?;
 
     let mut current_step = 0u8;
     let mut installed_toolchain_dir = None;
@@ -1099,8 +1260,18 @@ where
     // 4. Install Layer 2 first (if needed) so Layer 1 verification finds it immediately.
     if let Some((artifact, download_url)) = layer2_spec {
         current_step += 1;
+        let expected_subdir = format!(
+            "toolchains/{}",
+            cached_toolchain_dir_name(&artifact.target_triple)
+        );
+        if artifact.extract_subdir != expected_subdir {
+            return Err(InstallerError::InvalidManifest(format!(
+                "Layer 2 extract_subdir {:?} does not match {:?}",
+                artifact.extract_subdir, expected_subdir
+            )));
+        }
         let archive_path = staging_dir.path().join("layer2.tar.zst");
-        let extract_dir = staging_dir.path().join("layer2-extract");
+        let extract_root = staging_dir.path().join("layer2-extract");
 
         download_and_verify_pack(
             &download_url,
@@ -1130,31 +1301,64 @@ where
 
         emit(InstallPhase::VerifyingToolchain, 0, 0, current_step);
         let archive_file = File::open(&archive_path)?;
-        extract_tar_zst_safely(
+        let stats = extract_tar_zst_safely_with_prefix(
             BufReader::new(archive_file),
-            &extract_dir,
+            &extract_root,
+            Some(&expected_subdir),
             artifact.uncompressed_bytes,
             artifact.file_count,
             &cancel,
         )?;
         let _ = fs::remove_file(&archive_path);
+        if stats.files_extracted == 0 {
+            return Err(InstallerError::VerificationFailed(
+                "Layer 2 archive extracted zero files".to_owned(),
+            ));
+        }
 
-        verify_staged_layer2(&extract_dir, &artifact, probe)?;
+        let staged_subtree = resolve_engine_relative_path(
+            &extract_root,
+            "extract_subdir",
+            &expected_subdir,
+        )
+        .map_err(InstallerError::VerificationFailed)?;
+        if !staged_subtree.is_dir() {
+            return Err(InstallerError::VerificationFailed(format!(
+                "Layer 2 archive missing expected extract_subdir {expected_subdir:?}"
+            )));
+        }
+        verify_staged_layer2(&staged_subtree, &artifact, probe)?;
+
+        // Close cancellation-vs-commit race: check `cancel` under the
+        // installer publication lock immediately before atomic rename.
+        if let Some(hook) = before_commit_hook {
+            hook();
+        }
+        let _publish_lock = acquire_publish_lock(&staging_root)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(InstallerError::Cancelled);
+        }
 
         emit(InstallPhase::InstallingToolchain, 0, 0, current_step);
         let final_dir = data_dir
             .join("toolchains")
             .join(cached_toolchain_dir_name(&artifact.target_triple));
-        atomic_replace_dir(&extract_dir, &final_dir, staging_dir.path())?;
+        atomic_replace_dir(&staged_subtree, &final_dir, staging_dir.path())?;
         installed_toolchain_dir = Some(final_dir);
     }
 
     // 5. Install Layer 1 (if needed).
-    let mut pruned_old_revisions = Vec::new();
     if let Some((artifact, download_url)) = layer1_spec {
         current_step += 1;
+        let expected_subdir = format!("aot-engine/{revision}");
+        if artifact.extract_subdir != expected_subdir {
+            return Err(InstallerError::InvalidManifest(format!(
+                "Layer 1 extract_subdir {:?} does not match {:?}",
+                artifact.extract_subdir, expected_subdir
+            )));
+        }
         let archive_path = staging_dir.path().join("layer1.tar.zst");
-        let extract_dir = staging_dir.path().join("layer1-extract");
+        let extract_root = staging_dir.path().join("layer1-extract");
 
         download_and_verify_pack(
             &download_url,
@@ -1184,45 +1388,71 @@ where
 
         emit(InstallPhase::VerifyingEngine, 0, 0, current_step);
         let archive_file = File::open(&archive_path)?;
-        extract_tar_zst_safely(
+        let stats = extract_tar_zst_safely_with_prefix(
             BufReader::new(archive_file),
-            &extract_dir,
+            &extract_root,
+            Some(&expected_subdir),
             artifact.uncompressed_bytes,
             artifact.file_count,
             &cancel,
         )?;
         let _ = fs::remove_file(&archive_path);
+        if stats.files_extracted == 0 {
+            return Err(InstallerError::VerificationFailed(
+                "Layer 1 archive extracted zero files".to_owned(),
+            ));
+        }
 
-        // Verify `engine.json` v2 and exact `rustc 1.100.0` BEFORE moving to final destination.
-        ResolvedEngineManifest::load_with_probe_and_data_dir(
-            &extract_dir,
+        let staged_subtree = resolve_engine_relative_path(
+            &extract_root,
+            "extract_subdir",
+            &expected_subdir,
+        )
+        .map_err(InstallerError::VerificationFailed)?;
+        if !staged_subtree.is_dir() {
+            return Err(InstallerError::VerificationFailed(format!(
+                "Layer 1 archive missing expected extract_subdir {expected_subdir:?}"
+            )));
+        }
+
+        // Verify strict `engine.json` v2 (rejecting legacy schema-less v1) and
+        // exact `rustc 1.100.0` BEFORE moving to final destination.
+        ResolvedEngineManifest::load_strict_v2_with_probe_and_data_dir(
+            &staged_subtree,
             &revision,
             Some(data_dir),
             probe,
         )
         .map_err(InstallerError::VerificationFailed)?;
 
+        // Close cancellation-vs-commit race: check `cancel` under the
+        // installer publication lock immediately before atomic rename.
+        if let Some(hook) = before_commit_hook {
+            hook();
+        }
+        let _publish_lock = acquire_publish_lock(&staging_root)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(InstallerError::Cancelled);
+        }
+
         emit(InstallPhase::InstallingEngine, 0, 0, current_step);
         let final_dir = data_dir.join("aot-engine").join(&revision);
-        atomic_replace_dir(&extract_dir, &final_dir, staging_dir.path())?;
-        pruned_old_revisions = prune_stale_engine_revisions(data_dir, &revision);
+        atomic_replace_dir(&staged_subtree, &final_dir, staging_dir.path())?;
         installed_engine_dir = Some(final_dir);
     }
 
     emit(InstallPhase::Activating, 0, 0, step_count.max(1));
-    // `staging_dir` drops here and removes the temporary staging directory cleanly.
+    // `staging_dir` drops here, deleting staging contents and releasing its lock.
     drop(staging_dir);
 
     Ok(InstallOutcome {
         downloaded_layer1: need_layer1,
         downloaded_layer2: need_layer2,
-        pruned_old_revisions,
+        installed_revision: Some(revision),
         engine_dir: installed_engine_dir,
         toolchain_dir: installed_toolchain_dir,
     })
 }
-
-use std::fs::File;
 
 fn map_http_err(err: HttpGetError) -> InstallerError {
     match err {
@@ -1409,6 +1639,12 @@ fn verify_staged_layer2(
                 .join("rustlib")
                 .join(&artifact.target_triple)
                 .join("bin")
+                .join("rust-lld.exe"),
+            extract_dir
+                .join("lib")
+                .join("rustlib")
+                .join(&artifact.target_triple)
+                .join("bin")
                 .join("gcc-ld")
                 .join("ld.lld.exe"),
         ];
@@ -1476,12 +1712,20 @@ mod tests {
     const TEST_REV: &str = "0123456789abcdef0123456789abcdef01234567";
     const OLD_REV: &str = "fedcba9876543210fedcba9876543210fedcba98";
 
-    fn host_tuple() -> (HostOs, HostArch, &'static str, &'static str, &'static str) {
+    fn host_tuple() -> (
+        HostOs,
+        HostArch,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    ) {
         #[cfg(windows)]
         {
             (
                 HostOs::Windows,
                 HostArch::X86_64,
+                "windows-gnullvm",
                 "windows-gnullvm",
                 "x86_64-pc-windows-gnullvm",
                 "bin/rustc.exe",
@@ -1496,6 +1740,7 @@ mod tests {
                     HostArch::Aarch64,
                     "macos-arm64",
                     "aarch64-apple-darwin",
+                    "aarch64-apple-darwin",
                     "bin/rustc",
                 )
             }
@@ -1505,6 +1750,7 @@ mod tests {
                     HostOs::MacOs,
                     HostArch::X86_64,
                     "macos-x64",
+                    "x86_64-apple-darwin",
                     "x86_64-apple-darwin",
                     "bin/rustc",
                 )
@@ -1519,6 +1765,7 @@ mod tests {
                     HostArch::Aarch64,
                     "linux-arm64",
                     "aarch64-unknown-linux-gnu",
+                    "aarch64-unknown-linux-gnu",
                     "bin/rustc",
                 )
             }
@@ -1529,9 +1776,49 @@ mod tests {
                     HostArch::X86_64,
                     "linux-x64",
                     "x86_64-unknown-linux-gnu",
+                    "x86_64-unknown-linux-gnu",
                     "bin/rustc",
                 )
             }
+        }
+    }
+
+    /// Seed a complete cached Layer 2 toolchain (including bundled Windows
+    /// gnullvm lld + crt2.o + Win32 stub) so Layer-1-only tests always probe
+    /// as `SetupStatus::NeedsLayer1` on every OS including Windows.
+    fn seed_complete_cached_layer2(data_dir: &Path, os: HostOs, target_triple: &str) {
+        let tc_root = data_dir
+            .join("toolchains")
+            .join(cached_toolchain_dir_name(target_triple));
+        let bin_dir = tc_root.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(
+            bin_dir.join(if os == HostOs::Windows {
+                "rustc.exe"
+            } else {
+                "rustc"
+            }),
+            b"stub",
+        )
+        .unwrap();
+        if os == HostOs::Windows {
+            let lld_dir = tc_root
+                .join("lib")
+                .join("rustlib")
+                .join(target_triple)
+                .join("bin");
+            let sc_dir = tc_root
+                .join("lib")
+                .join("rustlib")
+                .join(target_triple)
+                .join("lib")
+                .join("self-contained");
+            fs::create_dir_all(&lld_dir).unwrap();
+            fs::create_dir_all(&sc_dir).unwrap();
+            fs::write(bin_dir.join("rust-lld.exe"), b"lld").unwrap();
+            fs::write(lld_dir.join("rust-lld.exe"), b"lld").unwrap();
+            fs::write(sc_dir.join("crt2.o"), b"crt2").unwrap();
+            fs::write(sc_dir.join("libd3dcompiler_47.a"), b"win32-stub").unwrap();
         }
     }
 
@@ -1764,7 +2051,10 @@ mod tests {
         }
     }
 
+    /// Build a Layer 1 `.tar.zst` matching #1414's real prefixed layout
+    /// (`aot-engine/<rev>/...`).
     fn build_layer1_archive(revision: &str) -> (Vec<u8>, u64, u64) {
+        let prefix = format!("aot-engine/{revision}");
         let manifest_json = serde_json::to_vec(&serde_json::json!({
             "schema": ENGINE_MANIFEST_SCHEMA_V2,
             "revision": revision,
@@ -1778,30 +2068,61 @@ mod tests {
         let rlib = b"stub-rlib-bytes";
 
         let mut tb = TarBuilder::new();
-        tb.add_dir("target/release/deps", 0o755);
-        tb.add_file(ENGINE_MANIFEST, 0o644, &manifest_json);
-        tb.add_file(BUILDER, 0o755, discover);
-        tb.add_file(HOST_RECORDS, 0o644, shell_jsonl);
-        tb.add_file("target/release/deps/libfn64_shell.rlib", 0o644, rlib);
+        tb.add_dir("aot-engine", 0o755);
+        tb.add_dir(&prefix, 0o755);
+        tb.add_dir(&format!("{prefix}/target/release/deps"), 0o755);
+        tb.add_file(&format!("{prefix}/{ENGINE_MANIFEST}"), 0o644, &manifest_json);
+        tb.add_file(&format!("{prefix}/{BUILDER}"), 0o755, discover);
+        tb.add_file(&format!("{prefix}/{HOST_RECORDS}"), 0o644, shell_jsonl);
+        tb.add_file(
+            &format!("{prefix}/target/release/deps/libfn64_shell.rlib"),
+            0o644,
+            rlib,
+        );
         let tar = tb.finish();
         let zst = encode_zstd_raw_frame(&tar);
-        let total_files = (manifest_json.len() + discover.len() + shell_jsonl.len() + rlib.len()) as u64;
+        let total_files =
+            (manifest_json.len() + discover.len() + shell_jsonl.len() + rlib.len()) as u64;
         (zst, total_files, 4)
     }
 
-    fn build_layer2_archive(rustc_relpath: &str, target_triple: &str, bundles_linker: bool) -> (Vec<u8>, u64, u64) {
+    /// Build a Layer 2 `.tar.zst` matching #1414's real prefixed layout
+    /// (`toolchains/rustc-1.100.0-<target_triple>/...`), including a >100-char
+    /// PAX extended-header path when `bundles_linker` is true (or long rustlib path).
+    fn build_layer2_archive(
+        rustc_relpath: &str,
+        target_triple: &str,
+        bundles_linker: bool,
+    ) -> (Vec<u8>, u64, u64) {
+        let prefix = format!("toolchains/{}", cached_toolchain_dir_name(target_triple));
         let rustc_stub = b"rustc-1.100.0-stub";
+        let long_rlib_stub = b"pax-long-path-stub";
+        let long_pax_path = format!(
+            "{prefix}/lib/rustlib/{target_triple}/lib/self-contained/libd3dcompiler_47.a"
+        );
+        assert!(
+            long_pax_path.len() > 100,
+            "test fixture must exercise >100-char PAX path: {long_pax_path}"
+        );
+
         let mut tb = TarBuilder::new();
-        tb.add_dir("bin", 0o755);
-        tb.add_file(rustc_relpath, 0o755, rustc_stub);
-        let mut total = rustc_stub.len() as u64;
-        let mut count = 1u64;
+        tb.add_dir("toolchains", 0o755);
+        tb.add_dir(&prefix, 0o755);
+        tb.add_dir(&format!("{prefix}/bin"), 0o755);
+        tb.add_file(&format!("{prefix}/{rustc_relpath}"), 0o755, rustc_stub);
+        tb.add_pax_file(&long_pax_path, 0o644, long_rlib_stub);
+        let mut total = (rustc_stub.len() + long_rlib_stub.len()) as u64;
+        let mut count = 2u64;
         if bundles_linker {
             let lld = b"lld-stub";
             let crt = b"crt2-stub";
-            tb.add_file("bin/rust-lld.exe", 0o755, lld);
-            tb.add_file(
-                &format!("lib/rustlib/{target_triple}/lib/self-contained/crt2.o"),
+            tb.add_pax_file(
+                &format!("{prefix}/lib/rustlib/{target_triple}/bin/rust-lld.exe"),
+                0o755,
+                lld,
+            );
+            tb.add_pax_file(
+                &format!("{prefix}/lib/rustlib/{target_triple}/lib/self-contained/crt2.o"),
                 0o644,
                 crt,
             );
@@ -1812,9 +2133,11 @@ mod tests {
         (encode_zstd_raw_frame(&tar), total, count)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn engine_manifest_json(
         revision: &str,
         pack_id: &str,
+        abi_lane: &str,
         target_triple: &str,
         os: &str,
         arch: &str,
@@ -1831,7 +2154,7 @@ mod tests {
             "artifacts": {
                 pack_id: {
                     "pack_id": pack_id,
-                    "abi_lane": target_triple,
+                    "abi_lane": abi_lane,
                     "target_triple": target_triple,
                     "os": os,
                     "arch": arch,
@@ -1849,8 +2172,10 @@ mod tests {
         .unwrap()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn toolchain_manifest_json(
         pack_id: &str,
+        abi_lane: &str,
         target_triple: &str,
         os: &str,
         arch: &str,
@@ -1867,7 +2192,7 @@ mod tests {
             "artifacts": {
                 pack_id: {
                     "pack_id": pack_id,
-                    "abi_lane": target_triple,
+                    "abi_lane": abi_lane,
                     "target_triple": target_triple,
                     "os": os,
                     "arch": arch,
@@ -1923,7 +2248,7 @@ mod tests {
     // 1. Detect-first minimal delta (Layer 1 only vs Layer 1 + Layer 2) + 8. Zero startup network calls.
     #[test]
     fn installer_detect_first_minimal_delta_and_zero_startup_network_calls() {
-        let (os, arch, pack_id, target_triple, rustc_relpath) = host_tuple();
+        let (os, arch, pack_id, abi_lane, target_triple, rustc_relpath) = host_tuple();
         let bundles_linker = os == HostOs::Windows;
         let (l1_archive, l1_uncomp, l1_files) = build_layer1_archive(TEST_REV);
         let (l2_archive, l2_uncomp, l2_files) =
@@ -1938,6 +2263,7 @@ mod tests {
             MockResponse::Ok(engine_manifest_json(
                 TEST_REV,
                 pack_id,
+                abi_lane,
                 target_triple,
                 "test",
                 "test",
@@ -1952,6 +2278,7 @@ mod tests {
             format!("/toolchain-{PINNED_RUSTC_VERSION}-manifest.json"),
             MockResponse::Ok(toolchain_manifest_json(
                 pack_id,
+                abi_lane,
                 target_triple,
                 "test",
                 "test",
@@ -1968,63 +2295,47 @@ mod tests {
 
         // Case A: Local rustc 1.100.0 + linker already present -> ONLY Layer 1 downloaded.
         let data_a = tempfile::tempdir().unwrap();
-        let path_bin = data_a.path().join("local-bin");
-        fs::create_dir_all(&path_bin).unwrap();
-        let local_rustc = path_bin.join(if os == HostOs::Windows { "rustc.exe" } else { "rustc" });
-        fs::write(&local_rustc, b"stub").unwrap();
-        let mut inner_a = probe_with_host_linker(os, arch)
-            .with_path_dir(&path_bin.to_string_lossy())
-            .with_file(&local_rustc.to_string_lossy(), "stub")
-            .with_cmd(
-                &local_rustc.to_string_lossy(),
-                &["--version"],
-                true,
-                "rustc 1.100.0 (local)\n",
-                "",
-            );
-        if os == HostOs::Windows {
-            inner_a = inner_a
-                .with_cmd(
-                    &local_rustc.to_string_lossy(),
-                    &["-vV"],
-                    true,
-                    "host: x86_64-pc-windows-gnullvm\n",
-                    "",
-                )
-                .with_env("VCToolsInstallDir", r"C:\VS\VC")
-                .with_file(r"C:\VS\VC\bin\Hostx64\x64\link.exe", "stub")
-                .with_env("WindowsSdkDir", r"C:\Kits\10")
-                .with_env("WindowsSDKVersion", "10.0.22621.0")
-                .with_file(r"C:\Kits\10\Lib\10.0.22621.0\ucrt\x64\ucrt.lib", "stub");
-        }
-        let probe_a = RealFsMockToolProbe::new(os, arch, inner_a);
+        seed_complete_cached_layer2(data_a.path(), os, target_triple);
+        let probe_a = RealFsMockToolProbe::new(os, arch, probe_with_host_linker(os, arch));
 
         // Probing setup plan makes ZERO network calls!
         let plan_a = probe_native_setup_with(&probe_a, data_a.path(), None, Some(TEST_REV));
         assert_eq!(server.requests(), 0, "probe must make zero network calls");
-        if os != HostOs::Windows {
-            assert_eq!(plan_a.status, SetupStatus::NeedsLayer1);
-            assert_eq!(
-                plan_a.detected_tools.rustc.as_ref().map(|r| r.source),
-                Some(ToolchainSource::PathPinned)
-            );
-            let outcome_a = install_native_speed_with(
-                &plan_a,
-                data_a.path(),
-                Some(TEST_REV),
-                &test_config(&server.base_url),
-                &probe_a,
-                |_| Ok(10_000_000_000),
-                Arc::new(AtomicBool::new(false)),
-                |_| {},
-            )
-            .unwrap();
-            assert!(outcome_a.downloaded_layer1);
-            assert!(!outcome_a.downloaded_layer2);
-            let paths_a = server.paths();
-            assert!(paths_a.iter().any(|p| p.contains("aot-engine-")));
-            assert!(!paths_a.iter().any(|p| p.contains("toolchain-")));
-        }
+        assert_eq!(plan_a.status, SetupStatus::NeedsLayer1);
+        assert_eq!(
+            plan_a.detected_tools.rustc.as_ref().map(|r| r.source),
+            Some(ToolchainSource::Fn64CachedLayer2)
+        );
+        let outcome_a = install_native_speed_with(
+            &plan_a,
+            data_a.path(),
+            Some(TEST_REV),
+            &test_config(&server.base_url),
+            &probe_a,
+            |_| Ok(10_000_000_000),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .unwrap();
+        assert!(outcome_a.downloaded_layer1);
+        assert!(!outcome_a.downloaded_layer2);
+        let paths_a = server.paths();
+        assert!(paths_a.iter().any(|p| p.contains("aot-engine-")));
+        assert!(!paths_a.iter().any(|p| p.contains("toolchain-")));
+        // Real #1414 subtree landed directly at `<data>/aot-engine/<rev>/engine.json`
+        // (never double-nested `<data>/aot-engine/<rev>/aot-engine/<rev>`).
+        assert!(data_a
+            .path()
+            .join("aot-engine")
+            .join(TEST_REV)
+            .join(ENGINE_MANIFEST)
+            .is_file());
+        assert!(!data_a
+            .path()
+            .join("aot-engine")
+            .join(TEST_REV)
+            .join("aot-engine")
+            .exists());
 
         // Case B: Missing both rustc 1.100.0 and Layer 1 -> downloads Layer 2 + Layer 1.
         let data_b = tempfile::tempdir().unwrap();
@@ -2057,12 +2368,21 @@ mod tests {
             .join(TEST_REV)
             .join(ENGINE_MANIFEST)
             .is_file());
-        assert!(data_b
+        let installed_tc = data_b
             .path()
             .join("toolchains")
-            .join(cached_toolchain_dir_name(target_triple))
-            .join(rustc_relpath)
+            .join(cached_toolchain_dir_name(target_triple));
+        assert!(installed_tc.join(rustc_relpath).is_file());
+        // Verify >100-char PAX long-path entry extracted cleanly under final subtree.
+        assert!(installed_tc
+            .join("lib")
+            .join("rustlib")
+            .join(target_triple)
+            .join("lib")
+            .join("self-contained")
+            .join("libd3dcompiler_47.a")
             .is_file());
+        assert!(!installed_tc.join("toolchains").exists());
 
         // Re-probing now reports Ready with zero further network calls.
         let after_install = server.requests();
@@ -2086,7 +2406,7 @@ mod tests {
     // 2. Fail-closed SHA-256 mismatch rejection (destination untouched, staging cleaned).
     #[test]
     fn installer_rejects_sha256_mismatch_and_leaves_destination_untouched() {
-        let (os, arch, pack_id, target_triple, _) = host_tuple();
+        let (os, arch, pack_id, abi_lane, target_triple, _) = host_tuple();
         let (l1_archive, l1_uncomp, l1_files) = build_layer1_archive(TEST_REV);
         let l1_file = format!("aot-engine-{TEST_REV}-{pack_id}.tar.zst");
 
@@ -2099,6 +2419,7 @@ mod tests {
             MockResponse::Ok(engine_manifest_json(
                 TEST_REV,
                 pack_id,
+                abi_lane,
                 target_triple,
                 "test",
                 "test",
@@ -2112,19 +2433,10 @@ mod tests {
         let server = MockServer::start(routes);
 
         let data = tempfile::tempdir().unwrap();
-        let tc_dir = data
-            .path()
-            .join("toolchains")
-            .join(cached_toolchain_dir_name(target_triple))
-            .join("bin");
-        fs::create_dir_all(&tc_dir).unwrap();
-        fs::write(
-            tc_dir.join(if os == HostOs::Windows { "rustc.exe" } else { "rustc" }),
-            b"stub",
-        )
-        .unwrap();
+        seed_complete_cached_layer2(data.path(), os, target_triple);
         let probe = RealFsMockToolProbe::new(os, arch, probe_with_host_linker(os, arch));
         let plan = probe_native_setup_with(&probe, data.path(), None, Some(TEST_REV));
+        assert_eq!(plan.status, SetupStatus::NeedsLayer1);
 
         let err = install_native_speed_with(
             &plan,
@@ -2143,43 +2455,72 @@ mod tests {
         let staging_left: Vec<_> = fs::read_dir(data.path().join(STAGING_ROOT_DIR))
             .unwrap()
             .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(STAGING_DIR_PREFIX))
+            })
             .collect();
         assert!(staging_left.is_empty(), "staging must be clean after failure");
     }
 
-    // 3. HTTPS-only + pinned-host + redirect rejection in production policy.
+    // 3. HTTPS-only + strict direct pinned-host (fn64.app) + redirect rejection (B2).
     #[test]
     fn installer_enforces_https_only_pinned_hosts_and_zero_redirects_in_production() {
         let m_pol = production_manifest_policy();
         let d_pol = production_pack_download_policy();
 
         assert!(validate_url_with_policy("https://fn64.app/aot/manifest.json", m_pol).is_ok());
-        assert!(validate_url_with_policy(
-            "https://objects.githubusercontent.com/pack.tar.zst",
-            d_pol
-        )
-        .is_ok());
-        assert!(validate_url_with_policy(
-            "https://release-assets.githubusercontent.com/pack.tar.zst",
-            d_pol
-        )
-        .is_ok());
-        assert!(validate_url_with_policy("https://github.com/fn64/fn64/releases/a.tar.zst", d_pol)
-            .is_ok());
+        assert!(validate_url_with_policy("https://fn64.app/aot/aot-engine.tar.zst", d_pol).is_ok());
 
-        // Plain HTTP, loopback, non-443 port, and untrusted hosts are rejected.
+        // Plain HTTP, loopback, non-443 port, redirecting github.com, and untrusted hosts are rejected.
         for bad in [
             "http://fn64.app/aot/manifest.json",
             "http://127.0.0.1:8080/aot/manifest.json",
             "https://127.0.0.1/aot/manifest.json",
             "https://fn64.app:8443/aot/manifest.json",
+            "https://github.com/fn64/fn64/releases/download/v0.1.0/aot-engine.tar.zst",
+            "https://objects.githubusercontent.com/pack.tar.zst",
             "https://evil.example.com/aot/manifest.json",
         ] {
             assert!(
                 validate_url_with_policy(bad, d_pol).is_err(),
-                "production policy must reject {bad}"
+                "production direct-host zero-redirect policy must reject {bad}"
             );
         }
+
+        // Manifest containing a redirecting GitHub release download URL is rejected cleanly.
+        let (l1_archive, l1_uncomp, l1_files) = build_layer1_archive(TEST_REV);
+        let github_manifest = serde_json::to_vec(&serde_json::json!({
+            "schema": ENGINE_PACK_MANIFEST_SCHEMA,
+            "revision": TEST_REV,
+            "rustc_version": PINNED_RUSTC_VERSION,
+            "engine_manifest_schema": ENGINE_MANIFEST_SCHEMA_V2,
+            "artifacts": {
+                "macos-arm64": {
+                    "pack_id": "macos-arm64",
+                    "abi_lane": "aarch64-apple-darwin",
+                    "target_triple": "aarch64-apple-darwin",
+                    "os": "macos",
+                    "arch": "aarch64",
+                    "filename": format!("aot-engine-{TEST_REV}-macos-arm64.tar.zst"),
+                    "sha256": sha256_hex(&l1_archive),
+                    "size_bytes": l1_archive.len(),
+                    "uncompressed_bytes": l1_uncomp,
+                    "file_count": l1_files,
+                    "extract_subdir": format!("aot-engine/{TEST_REV}"),
+                    "engine_manifest_schema": ENGINE_MANIFEST_SCHEMA_V2,
+                    "rustc_version": PINNED_RUSTC_VERSION,
+                    "url": "https://github.com/fn64/fn64/releases/download/aot-v1/aot-engine-macos-arm64.tar.zst"
+                }
+            }
+        }))
+        .unwrap();
+        let err = parse_engine_pack_manifest(&github_manifest, TEST_REV, d_pol).unwrap_err();
+        assert!(
+            matches!(err, InstallerError::Http(HttpGetError::DisallowedHost)),
+            "expected DisallowedHost for github.com redirect URL, got {err:?}"
+        );
 
         // Redirect response is rejected when max_redirects == 0.
         let mut routes = HashMap::new();
@@ -2199,11 +2540,13 @@ mod tests {
         assert!(matches!(err, HttpGetError::RedirectDisallowed), "{err:?}");
     }
 
-    // 4. Safe extraction rejects traversal, symlinks, and uncompressed-size overflow end-to-end.
+    // 4. Safe extraction rejects traversal, symlinks, stray files outside
+    //    `extract_subdir/`, and uncompressed-size overflow end-to-end (B1).
     #[test]
     fn installer_rejects_malicious_tar_archives_end_to_end() {
-        let (os, arch, pack_id, target_triple, _) = host_tuple();
+        let (os, arch, pack_id, abi_lane, target_triple, _) = host_tuple();
         let l1_file = format!("aot-engine-{TEST_REV}-{pack_id}.tar.zst");
+        let prefix = format!("aot-engine/{TEST_REV}");
 
         let bad_archives: Vec<(&str, Vec<u8>, u64)> = vec![
             (
@@ -2216,10 +2559,20 @@ mod tests {
                 4096,
             ),
             (
+                "stray-outside-extract-subdir",
+                {
+                    let mut tb = TarBuilder::new();
+                    tb.add_file("stray-root.txt", 0o644, b"outside");
+                    tb.add_file(&format!("{prefix}/{ENGINE_MANIFEST}"), 0o644, b"{}");
+                    encode_zstd_raw_frame(&tb.finish())
+                },
+                4096,
+            ),
+            (
                 "symlink",
                 {
                     let mut tb = TarBuilder::new();
-                    tb.add_symlink("fn64-discover", "/bin/sh");
+                    tb.add_symlink(&format!("{prefix}/fn64-discover"), "/bin/sh");
                     encode_zstd_raw_frame(&tb.finish())
                 },
                 4096,
@@ -2228,7 +2581,7 @@ mod tests {
                 "overflow",
                 {
                     let mut tb = TarBuilder::new();
-                    tb.add_file("engine.json", 0o644, &vec![b'x'; 2048]);
+                    tb.add_file(&format!("{prefix}/{ENGINE_MANIFEST}"), 0o644, &vec![b'x'; 2048]);
                     encode_zstd_raw_frame(&tb.finish())
                 },
                 100, // manifest claims only 100 uncompressed bytes
@@ -2242,6 +2595,7 @@ mod tests {
                 MockResponse::Ok(engine_manifest_json(
                     TEST_REV,
                     pack_id,
+                    abi_lane,
                     target_triple,
                     "test",
                     "test",
@@ -2255,19 +2609,10 @@ mod tests {
             let server = MockServer::start(routes);
 
             let data = tempfile::tempdir().unwrap();
-            let tc_dir = data
-                .path()
-                .join("toolchains")
-                .join(cached_toolchain_dir_name(target_triple))
-                .join("bin");
-            fs::create_dir_all(&tc_dir).unwrap();
-            fs::write(
-                tc_dir.join(if os == HostOs::Windows { "rustc.exe" } else { "rustc" }),
-                b"stub",
-            )
-            .unwrap();
+            seed_complete_cached_layer2(data.path(), os, target_triple);
             let probe = RealFsMockToolProbe::new(os, arch, probe_with_host_linker(os, arch));
             let plan = probe_native_setup_with(&probe, data.path(), None, Some(TEST_REV));
+            assert_eq!(plan.status, SetupStatus::NeedsLayer1);
 
             let err = install_native_speed_with(
                 &plan,
@@ -2286,13 +2631,14 @@ mod tests {
             );
             assert!(!data.path().join("aot-engine").join(TEST_REV).exists());
             assert!(!data.path().join("pwned.txt").exists());
+            assert!(!data.path().join("stray-root.txt").exists());
         }
     }
 
-    // 5. Cooperative mid-download cancellation cleans up staging and allows clean retry.
+    // 5. Cooperative mid-download cancellation cleans up staging and allows clean retry (B6 bounded wait).
     #[test]
     fn installer_mid_download_cancel_cleans_staging_and_allows_retry() {
-        let (os, arch, pack_id, target_triple, _) = host_tuple();
+        let (os, arch, pack_id, abi_lane, target_triple, _) = host_tuple();
         let (l1_archive, l1_uncomp, l1_files) = build_layer1_archive(TEST_REV);
         let l1_file = format!("aot-engine-{TEST_REV}-{pack_id}.tar.zst");
 
@@ -2304,6 +2650,7 @@ mod tests {
             MockResponse::Ok(engine_manifest_json(
                 TEST_REV,
                 pack_id,
+                abi_lane,
                 target_triple,
                 "test",
                 "test",
@@ -2324,27 +2671,29 @@ mod tests {
         let slow_server = MockServer::start(slow_routes);
 
         let data = tempfile::tempdir().unwrap();
-        let tc_dir = data
-            .path()
-            .join("toolchains")
-            .join(cached_toolchain_dir_name(target_triple))
-            .join("bin");
-        fs::create_dir_all(&tc_dir).unwrap();
-        fs::write(
-            tc_dir.join(if os == HostOs::Windows { "rustc.exe" } else { "rustc" }),
-            b"stub",
-        )
-        .unwrap();
+        seed_complete_cached_layer2(data.path(), os, target_triple);
         let probe = RealFsMockToolProbe::new(os, arch, probe_with_host_linker(os, arch));
         let plan = probe_native_setup_with(&probe, data.path(), None, Some(TEST_REV));
+        assert_eq!(plan.status, SetupStatus::NeedsLayer1);
 
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_trigger = Arc::clone(&cancel);
+        let worker_done = Arc::new(AtomicBool::new(false));
+        let worker_done_watch = Arc::clone(&worker_done);
         let watcher = std::thread::spawn(move || {
-            while !first_chunk_sent.load(Ordering::SeqCst) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !first_chunk_sent.load(Ordering::Acquire) {
+                if worker_done_watch.load(Ordering::Acquire) {
+                    return false;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for mock server first chunk"
+                );
                 std::thread::sleep(Duration::from_millis(5));
             }
-            cancel_trigger.store(true, Ordering::SeqCst);
+            cancel_trigger.store(true, Ordering::Release);
+            true
         });
 
         let err = install_native_speed_with(
@@ -2358,12 +2707,18 @@ mod tests {
             |_| {},
         )
         .unwrap_err();
-        watcher.join().unwrap();
+        worker_done.store(true, Ordering::Release);
+        assert!(watcher.join().unwrap(), "worker exited before first chunk was sent");
         assert!(matches!(err, InstallerError::Cancelled), "{err:?}");
         assert!(!data.path().join("aot-engine").join(TEST_REV).exists());
         let staging_left: Vec<_> = fs::read_dir(data.path().join(STAGING_ROOT_DIR))
             .unwrap()
             .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(STAGING_DIR_PREFIX))
+            })
             .collect();
         assert!(staging_left.is_empty());
 
@@ -2374,6 +2729,7 @@ mod tests {
             MockResponse::Ok(engine_manifest_json(
                 TEST_REV,
                 pack_id,
+                abi_lane,
                 target_triple,
                 "test",
                 "test",
@@ -2409,7 +2765,7 @@ mod tests {
     // 6. Pre-flight insufficient disk space fails cleanly before downloading any pack.
     #[test]
     fn installer_preflight_disk_space_fails_before_pack_download() {
-        let (os, arch, pack_id, target_triple, _) = host_tuple();
+        let (os, arch, pack_id, abi_lane, target_triple, _) = host_tuple();
         let (l1_archive, l1_uncomp, l1_files) = build_layer1_archive(TEST_REV);
         let l1_file = format!("aot-engine-{TEST_REV}-{pack_id}.tar.zst");
 
@@ -2419,6 +2775,7 @@ mod tests {
             MockResponse::Ok(engine_manifest_json(
                 TEST_REV,
                 pack_id,
+                abi_lane,
                 target_triple,
                 "test",
                 "test",
@@ -2432,19 +2789,10 @@ mod tests {
         let server = MockServer::start(routes);
 
         let data = tempfile::tempdir().unwrap();
-        let tc_dir = data
-            .path()
-            .join("toolchains")
-            .join(cached_toolchain_dir_name(target_triple))
-            .join("bin");
-        fs::create_dir_all(&tc_dir).unwrap();
-        fs::write(
-            tc_dir.join(if os == HostOs::Windows { "rustc.exe" } else { "rustc" }),
-            b"stub",
-        )
-        .unwrap();
+        seed_complete_cached_layer2(data.path(), os, target_triple);
         let probe = RealFsMockToolProbe::new(os, arch, probe_with_host_linker(os, arch));
         let plan = probe_native_setup_with(&probe, data.path(), None, Some(TEST_REV));
+        assert_eq!(plan.status, SetupStatus::NeedsLayer1);
 
         let err = install_native_speed_with(
             &plan,
@@ -2466,10 +2814,11 @@ mod tests {
     }
 
     // 7. Atomic install + hot activation transitions AotManager to Ready without
-    //    restart + prunes stale `aot-engine/<old-rev>` while preserving Layer 2.
+    //    restart + post-activation pruning respects 40-hex filter, peer shared
+    //    use-locks, and locked active staging dirs (B5).
     #[test]
     fn installer_hot_activates_aot_manager_and_prunes_old_revisions_preserving_layer2() {
-        let (os, arch, pack_id, target_triple, rustc_relpath) = host_tuple();
+        let (os, arch, pack_id, abi_lane, target_triple, rustc_relpath) = host_tuple();
         let bundles_linker = os == HostOs::Windows;
         let (l1_archive, l1_uncomp, l1_files) = build_layer1_archive(TEST_REV);
         let (l2_archive, l2_uncomp, l2_files) =
@@ -2483,6 +2832,7 @@ mod tests {
             MockResponse::Ok(engine_manifest_json(
                 TEST_REV,
                 pack_id,
+                abi_lane,
                 target_triple,
                 "test",
                 "test",
@@ -2497,6 +2847,7 @@ mod tests {
             format!("/toolchain-{PINNED_RUSTC_VERSION}-manifest.json"),
             MockResponse::Ok(toolchain_manifest_json(
                 pack_id,
+                abi_lane,
                 target_triple,
                 "test",
                 "test",
@@ -2514,16 +2865,17 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let paths = ProfilePaths::resolve(Some(root.path()));
 
-        // Seed a stale old engine revision directory AND a fresh active staging dir.
+        // Seed an old 40-char revision, a non-revision folder, and a locked active staging dir.
         let old_rev_dir = root.path().join("aot-engine").join(OLD_REV);
         fs::create_dir_all(&old_rev_dir).unwrap();
         fs::write(old_rev_dir.join("stale.txt"), b"old").unwrap();
 
-        let fresh_staging = root
-            .path()
-            .join(STAGING_ROOT_DIR)
-            .join("aot-install-active-peer");
-        fs::create_dir_all(&fresh_staging).unwrap();
+        let custom_dir = root.path().join("aot-engine").join("custom-notes");
+        fs::create_dir_all(&custom_dir).unwrap();
+        fs::write(custom_dir.join("keep.txt"), b"keep").unwrap();
+
+        let active_staging = ActiveStagingDir::create(&root.path().join(STAGING_ROOT_DIR)).unwrap();
+        let active_staging_path = active_staging.path().to_path_buf();
 
         // Start AotManager BEFORE installation: it is unavailable!
         let notified = Arc::new(AtomicUsize::new(0));
@@ -2554,10 +2906,66 @@ mod tests {
             |_| {},
         )
         .unwrap();
+        assert_eq!(outcome.installed_revision.as_deref(), Some(TEST_REV));
 
-        // Old revision was pruned, active revision + Layer 2 preserved, fresh sibling staging untouched.
-        assert_eq!(outcome.pruned_old_revisions, vec![OLD_REV.to_owned()]);
+        // B5: Installer does NOT prune old revisions before hot activation succeeds!
+        assert!(old_rev_dir.is_dir(), "old revision must remain until hot activation succeeds");
+        assert!(
+            active_staging_path.is_dir(),
+            "locked active staging dir must never be swept"
+        );
+        // Even with age=0, a locked staging dir MUST NOT be swept (suspended installer protection).
+        assert_eq!(
+            sweep_stale_staging_dirs_older_than(root.path(), Duration::ZERO, SystemTime::now()),
+            0
+        );
+        assert!(active_staging_path.is_dir());
+
+        // Release the active staging lock, recreate an unlocked orphan dir, and sweep with age=0.
+        drop(active_staging);
+        let orphan = root
+            .path()
+            .join(STAGING_ROOT_DIR)
+            .join("aot-install-orphan-dir");
+        fs::create_dir_all(&orphan).unwrap();
+        assert_eq!(
+            sweep_stale_staging_dirs_older_than(root.path(), Duration::ZERO, SystemTime::now()),
+            1
+        );
+        assert!(!orphan.exists());
+
+        // Hot-activate AotManager in-session without restart!
+        manager
+            .reprobe_engine_with_probe(TEST_REV, &probe)
+            .expect("hot activation must succeed");
+        assert!(manager.unavailable().is_none());
+        let report = manager.build_center_report();
+        assert!(report.engine.available);
+        assert!(notified.load(Ordering::SeqCst) > 0);
+
+        // B5: While a peer process holds a shared use-lock on OLD_REV, pruning skips OLD_REV.
+        let old_use_lock_path =
+            crate::aot_manager::engine_revision_use_lock_path(&root.path().join("aot-engine"), OLD_REV);
+        let peer_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&old_use_lock_path)
+            .unwrap();
+        peer_lock.lock_shared().unwrap();
+        assert!(
+            prune_stale_engine_revisions(root.path(), TEST_REV).is_empty(),
+            "in-use peer revision must not be pruned"
+        );
+        assert!(old_rev_dir.is_dir());
+        drop(peer_lock);
+
+        // Once peer releases lock, post-activation prune removes ONLY OLD_REV (never custom-notes, active rev, or Layer 2).
+        let pruned = prune_stale_engine_revisions(root.path(), TEST_REV);
+        assert_eq!(pruned, vec![OLD_REV.to_owned()]);
         assert!(!old_rev_dir.exists());
+        assert!(custom_dir.is_dir(), "non-revision folder must never be pruned");
         assert!(root
             .path()
             .join("aot-engine")
@@ -2570,26 +2978,297 @@ mod tests {
             .join(cached_toolchain_dir_name(target_triple))
             .join(rustc_relpath)
             .is_file());
+    }
+
+    // B3: Barrier-controlled cancellation during post-download verification prevents publication.
+    #[test]
+    fn installer_post_verification_cancel_prevents_commit_and_cleans_staging() {
+        let (os, arch, pack_id, abi_lane, target_triple, _) = host_tuple();
+        let (l1_archive, l1_uncomp, l1_files) = build_layer1_archive(TEST_REV);
+        let l1_file = format!("aot-engine-{TEST_REV}-{pack_id}.tar.zst");
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            format!("/aot-engine-{TEST_REV}-manifest.json"),
+            MockResponse::Ok(engine_manifest_json(
+                TEST_REV,
+                pack_id,
+                abi_lane,
+                target_triple,
+                "test",
+                "test",
+                &l1_file,
+                &l1_archive,
+                l1_uncomp,
+                l1_files,
+            )),
+        );
+        routes.insert(format!("/{l1_file}"), MockResponse::Ok(l1_archive));
+        let server = MockServer::start(routes);
+
+        let data = tempfile::tempdir().unwrap();
+        seed_complete_cached_layer2(data.path(), os, target_triple);
+        let probe = RealFsMockToolProbe::new(os, arch, probe_with_host_linker(os, arch));
+        let plan = probe_native_setup_with(&probe, data.path(), None, Some(TEST_REV));
+        assert_eq!(plan.status, SetupStatus::NeedsLayer1);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+
+        let entered_c = Arc::clone(&entered);
+        let release_c = Arc::clone(&release);
+        let cancel_c = Arc::clone(&cancel);
+        let canceller = std::thread::spawn(move || {
+            entered_c.wait();
+            cancel_c.store(true, Ordering::Release);
+            release_c.wait();
+        });
+
+        let hook = || {
+            entered.wait();
+            release.wait();
+        };
+        let err = install_native_speed_inner(
+            &plan,
+            data.path(),
+            Some(TEST_REV),
+            &test_config(&server.base_url),
+            &probe,
+            |_| Ok(10_000_000_000),
+            cancel,
+            Some(&hook),
+            |_| {},
+        )
+        .unwrap_err();
+        canceller.join().unwrap();
+
+        assert!(matches!(err, InstallerError::Cancelled), "{err:?}");
         assert!(
-            fresh_staging.is_dir(),
-            "age-gated staging sweep must not delete fresh sibling staging dir"
+            !data.path().join("aot-engine").join(TEST_REV).exists(),
+            "cancelled worker must never publish destination"
         );
+    }
 
-        // Sweeping with age=0 removes orphaned staging dirs deterministically.
-        assert_eq!(
-            sweep_stale_staging_dirs_older_than(root.path(), Duration::ZERO, SystemTime::now()),
-            1
+    // B4: When Layer 2 succeeds and Layer 1 fails, fresh re-probe + Retry downloads Layer 1 only.
+    #[test]
+    fn installer_retry_after_layer1_failure_reprobes_and_skips_installed_layer2() {
+        let (os, arch, pack_id, abi_lane, target_triple, rustc_relpath) = host_tuple();
+        let bundles_linker = os == HostOs::Windows;
+        let (l1_archive, l1_uncomp, l1_files) = build_layer1_archive(TEST_REV);
+        let (l2_archive, l2_uncomp, l2_files) =
+            build_layer2_archive(rustc_relpath, target_triple, bundles_linker);
+        let l1_file = format!("aot-engine-{TEST_REV}-{pack_id}.tar.zst");
+        let l2_file = format!("toolchain-{PINNED_RUSTC_VERSION}-{pack_id}.tar.zst");
+
+        // Attempt 1: Layer 2 succeeds, Layer 1 fails with tampered SHA-256.
+        let mut tampered_l1 = l1_archive.clone();
+        tampered_l1[0] ^= 0xAA;
+        let mut routes_1 = HashMap::new();
+        routes_1.insert(
+            format!("/aot-engine-{TEST_REV}-manifest.json"),
+            MockResponse::Ok(engine_manifest_json(
+                TEST_REV,
+                pack_id,
+                abi_lane,
+                target_triple,
+                "test",
+                "test",
+                &l1_file,
+                &l1_archive,
+                l1_uncomp,
+                l1_files,
+            )),
         );
-        assert!(!fresh_staging.exists());
+        routes_1.insert(format!("/{l1_file}"), MockResponse::Ok(tampered_l1));
+        routes_1.insert(
+            format!("/toolchain-{PINNED_RUSTC_VERSION}-manifest.json"),
+            MockResponse::Ok(toolchain_manifest_json(
+                pack_id,
+                abi_lane,
+                target_triple,
+                "test",
+                "test",
+                &l2_file,
+                rustc_relpath,
+                bundles_linker,
+                &l2_archive,
+                l2_uncomp,
+                l2_files,
+            )),
+        );
+        routes_1.insert(format!("/{l2_file}"), MockResponse::Ok(l2_archive.clone()));
+        let server_1 = MockServer::start(routes_1);
 
-        // Hot-activate AotManager in-session without restart!
-        manager
-            .reprobe_engine_with_probe(TEST_REV, &probe)
-            .expect("hot activation must succeed");
-        assert!(manager.unavailable().is_none());
-        let report = manager.build_center_report();
-        assert!(report.engine.available);
-        assert!(notified.load(Ordering::SeqCst) > 0);
+        let data = tempfile::tempdir().unwrap();
+        let probe = RealFsMockToolProbe::new(os, arch, probe_with_host_linker(os, arch));
+        let plan_1 = probe_native_setup_with(&probe, data.path(), None, Some(TEST_REV));
+        assert_eq!(plan_1.status, SetupStatus::NeedsSetup);
+
+        let err = install_native_speed_with(
+            &plan_1,
+            data.path(),
+            Some(TEST_REV),
+            &test_config(&server_1.base_url),
+            &probe,
+            |_| Ok(10_000_000_000),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, InstallerError::DigestMismatch { .. }), "{err:?}");
+
+        // Attempt 2 (Retry): fresh re-probe sees installed Layer 2 -> downloads Layer 1 ONLY.
+        let mut routes_2 = HashMap::new();
+        routes_2.insert(
+            format!("/aot-engine-{TEST_REV}-manifest.json"),
+            MockResponse::Ok(engine_manifest_json(
+                TEST_REV,
+                pack_id,
+                abi_lane,
+                target_triple,
+                "test",
+                "test",
+                &l1_file,
+                &l1_archive,
+                l1_uncomp,
+                l1_files,
+            )),
+        );
+        routes_2.insert(format!("/{l1_file}"), MockResponse::Ok(l1_archive));
+        let server_2 = MockServer::start(routes_2);
+
+        let fresh_plan = probe_native_setup_with(&probe, data.path(), None, Some(TEST_REV));
+        assert_eq!(fresh_plan.status, SetupStatus::NeedsLayer1);
+        let outcome = install_native_speed_with(
+            &fresh_plan,
+            data.path(),
+            Some(TEST_REV),
+            &test_config(&server_2.base_url),
+            &probe,
+            |_| Ok(10_000_000_000),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .unwrap();
+        assert!(outcome.downloaded_layer1);
+        assert!(!outcome.downloaded_layer2);
+        assert!(
+            !server_2.paths().iter().any(|p| p.contains("toolchain-")),
+            "Retry must not re-download already-installed Layer 2: {:?}",
+            server_2.paths()
+        );
+    }
+
+    // B7 + Quick Polish 1: Unstamped dev build disables auto-install; schema-less v1
+    // engine.json and abi_lane mismatches are rejected.
+    #[test]
+    fn installer_rejects_unstamped_dev_builds_v1_engine_packs_and_abi_lane_mismatch() {
+        let (os, arch, pack_id, abi_lane, target_triple, _) = host_tuple();
+        let data = tempfile::tempdir().unwrap();
+        seed_complete_cached_layer2(data.path(), os, target_triple);
+        let probe = RealFsMockToolProbe::new(os, arch, probe_with_host_linker(os, arch));
+
+        // 1. Unstamped dev build (`expected_revision == None`) returns ManualRequired and makes 0 requests.
+        let unstamped_plan = probe_native_setup_with(&probe, data.path(), None, None);
+        assert!(matches!(
+            plan_install_delta(&unstamped_plan, None),
+            InstallAction::ManualRequired { .. }
+        ));
+        let server = MockServer::start(HashMap::new());
+        let err = install_native_speed_with(
+            &unstamped_plan,
+            data.path(),
+            None,
+            &test_config(&server.base_url),
+            &probe,
+            |_| Ok(10_000_000_000),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, InstallerError::NotAutoInstallable(_)), "{err:?}");
+        assert_eq!(server.requests(), 0);
+
+        // 2. Schema-less v1 engine.json inside a downloaded Layer 1 pack is rejected.
+        let prefix = format!("aot-engine/{TEST_REV}");
+        let v1_manifest = serde_json::to_vec(&serde_json::json!({
+            "revision": TEST_REV,
+            "toolchain_bin": data.path().join("toolchains").join(cached_toolchain_dir_name(target_triple)).join("bin"),
+        }))
+        .unwrap();
+        let mut tb = TarBuilder::new();
+        tb.add_file(&format!("{prefix}/{ENGINE_MANIFEST}"), 0o644, &v1_manifest);
+        tb.add_file(&format!("{prefix}/{BUILDER}"), 0o755, b"stub");
+        tb.add_file(&format!("{prefix}/{HOST_RECORDS}"), 0o644, b"{}\n");
+        let v1_archive = encode_zstd_raw_frame(&tb.finish());
+        let l1_file = format!("aot-engine-{TEST_REV}-{pack_id}.tar.zst");
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            format!("/aot-engine-{TEST_REV}-manifest.json"),
+            MockResponse::Ok(engine_manifest_json(
+                TEST_REV,
+                pack_id,
+                abi_lane,
+                target_triple,
+                "test",
+                "test",
+                &l1_file,
+                &v1_archive,
+                4096,
+                4,
+            )),
+        );
+        routes.insert(format!("/{l1_file}"), MockResponse::Ok(v1_archive.clone()));
+        let v1_server = MockServer::start(routes);
+
+        let plan = probe_native_setup_with(&probe, data.path(), None, Some(TEST_REV));
+        let err = install_native_speed_with(
+            &plan,
+            data.path(),
+            Some(TEST_REV),
+            &test_config(&v1_server.base_url),
+            &probe,
+            |_| Ok(10_000_000_000),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, InstallerError::VerificationFailed(_)), "{err:?}");
+        assert!(!data.path().join("aot-engine").join(TEST_REV).exists());
+
+        // 3. Mismatched `abi_lane` is rejected before downloading pack.
+        let mut mismatch_routes = HashMap::new();
+        mismatch_routes.insert(
+            format!("/aot-engine-{TEST_REV}-manifest.json"),
+            MockResponse::Ok(engine_manifest_json(
+                TEST_REV,
+                pack_id,
+                "wrong-abi-lane",
+                target_triple,
+                "test",
+                "test",
+                &l1_file,
+                &v1_archive,
+                4096,
+                4,
+            )),
+        );
+        let mismatch_server = MockServer::start(mismatch_routes);
+        let err = install_native_speed_with(
+            &plan,
+            data.path(),
+            Some(TEST_REV),
+            &test_config(&mismatch_server.base_url),
+            &probe,
+            |_| Ok(10_000_000_000),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, InstallerError::InvalidManifest(_)), "{err:?}");
+        assert!(!mismatch_server.paths().iter().any(|p| p.ends_with(".tar.zst")));
     }
 
     #[test]

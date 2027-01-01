@@ -63,6 +63,27 @@ impl ResolvedEngineManifest {
         data_dir: Option<&Path>,
         probe: &dyn EnvProbe,
     ) -> Result<Self, String> {
+        Self::load_inner(dir, revision, data_dir, probe, false)
+    }
+
+    /// Strict v2 loader used when verifying newly downloaded Layer 1 engine
+    /// packs: rejects legacy schema-less v1 `engine.json` files.
+    pub(super) fn load_strict_v2_with_probe_and_data_dir(
+        dir: &Path,
+        revision: &str,
+        data_dir: Option<&Path>,
+        probe: &dyn EnvProbe,
+    ) -> Result<Self, String> {
+        Self::load_inner(dir, revision, data_dir, probe, true)
+    }
+
+    fn load_inner(
+        dir: &Path,
+        revision: &str,
+        data_dir: Option<&Path>,
+        probe: &dyn EnvProbe,
+        require_v2: bool,
+    ) -> Result<Self, String> {
         let bytes = std::fs::read(dir.join(ENGINE_MANIFEST))
             .map_err(|_| format!("the native engine is not installed: {INSTALL_REMEDY}"))?;
         let raw: RawEngineManifest = serde_json::from_slice(&bytes)
@@ -74,6 +95,9 @@ impl ResolvedEngineManifest {
         }
 
         match raw.schema.as_deref() {
+            None if require_v2 => Err(format!(
+                "downloaded native engine manifest must declare schema {ENGINE_MANIFEST_SCHEMA_V2:?}: {INSTALL_REMEDY}"
+            )),
             None => Self::resolve_v1(dir, raw, probe),
             Some(ENGINE_MANIFEST_SCHEMA_V2) => Self::resolve_v2(dir, raw, data_dir, probe),
             Some(other) => Err(format!(

@@ -401,11 +401,13 @@ pub enum NativeSetupState<'a> {
         total_bytes: u64,
         step_index: u8,
         step_count: u8,
+        cancelling: bool,
     },
     /// Previous setup attempt failed or was cancelled; user can retry cleanly.
     Failed {
         error: &'a str,
         retry_label: &'a str,
+        retry_launches_clt: bool,
     },
 }
 

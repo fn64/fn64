@@ -497,6 +497,7 @@ struct ActiveHomebrewDownload {
 struct ActiveNativeInstall {
     seq: u64,
     cancel: Arc<AtomicBool>,
+    cancelling: bool,
     progress: crate::aot_manager::installer::InstallProgress,
     done: std::sync::mpsc::Receiver<()>,
 }
@@ -912,6 +913,7 @@ struct RomDropApp {
     native_install: Option<ActiveNativeInstall>,
     native_install_seq: u64,
     native_install_error: Option<String>,
+    native_install_failed_clt: bool,
     pending_select_sha: Option<String>,
     lobby_seq: u64,
     open_rooms: Vec<PublicLobbyEntry>,
@@ -1675,16 +1677,39 @@ impl RomDropApp {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| paths.aot_engine_dir());
             let _ = crate::aot_manager::installer::sweep_stale_staging_dirs(&data_dir);
-            let plan = crate::aot_manager::setup_plan::probe_native_setup(&paths);
+            let sibling_engine_dir = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf));
+            let plan = crate::aot_manager::setup_plan::probe_native_setup_with(
+                &crate::aot_manager::setup_plan::SystemProbe,
+                &data_dir,
+                sibling_engine_dir.as_deref(),
+                crate::aot_manager::installer::authoritative_engine_revision(),
+            );
             Wake::NativeSetupProbed { seq, plan }
         });
     }
 
     fn start_native_speed_install(&mut self) {
+        // Never allow overlapping installer workers (including while a previous
+        // cancelled worker is still draining/cleaning up staging).
         if self.native_install.is_some() {
             return;
         }
+        let expected_rev = crate::aot_manager::installer::authoritative_engine_revision();
+        let needs_clt = self.native_install_failed_clt
+            || self.native_setup_plan.as_ref().is_some_and(|plan| {
+                matches!(
+                    crate::aot_manager::installer::plan_install_delta(plan, expected_rev),
+                    crate::aot_manager::installer::InstallAction::InstallAppleClt
+                )
+            });
+        if needs_clt {
+            self.launch_apple_clt_install();
+            return;
+        }
         self.native_install_error = None;
+        self.native_install_failed_clt = false;
         self.native_install_seq = self.native_install_seq.wrapping_add(1);
         let seq = self.native_install_seq;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1692,6 +1717,7 @@ impl RomDropApp {
         self.native_install = Some(ActiveNativeInstall {
             seq,
             cancel: Arc::clone(&cancel),
+            cancelling: false,
             progress: crate::aot_manager::installer::InstallProgress {
                 phase: crate::aot_manager::installer::InstallPhase::CheckingManifest,
                 received_bytes: 0,
@@ -1702,18 +1728,26 @@ impl RomDropApp {
             done: done_rx,
         });
         let paths = self.paths.clone();
-        let existing_plan = self.native_setup_plan.clone();
         let proxy = self.proxy.clone();
         self.spawn("fn64-native-speed-install", move || {
             let _signal = SignalOnDrop(Some(done_tx));
-            let plan = existing_plan
-                .unwrap_or_else(|| crate::aot_manager::setup_plan::probe_native_setup(&paths));
             let data_dir = paths
                 .aot_engine_dir()
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| paths.aot_engine_dir());
-            let expected_rev = crate::aot_manager::cli_build::expected_revision();
+            let sibling_engine_dir = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf));
+            let expected_rev = crate::aot_manager::installer::authoritative_engine_revision();
+            // Always re-probe fresh local state before computing the delta so
+            // Retry skips any layer that already succeeded in an earlier attempt.
+            let plan = crate::aot_manager::setup_plan::probe_native_setup_with(
+                &crate::aot_manager::setup_plan::SystemProbe,
+                &data_dir,
+                sibling_engine_dir.as_deref(),
+                expected_rev,
+            );
             let result = crate::aot_manager::installer::install_native_speed(
                 &plan,
                 &data_dir,
@@ -1729,17 +1763,19 @@ impl RomDropApp {
     }
 
     fn cancel_native_speed_install(&mut self) {
-        if let Some(active) = self.native_install.take() {
-            active.cancel.store(true, Ordering::Relaxed);
-            self.homebrew_draining.push(active.done);
-            self.native_install_seq = self.native_install_seq.wrapping_add(1);
-            self.native_install_error = Some("Native Speed setup cancelled.".to_owned());
-            self.status = Some("Cancelled Native Speed setup.".to_owned());
+        if let Some(active) = self.native_install.as_mut() {
+            // Keep the active worker registered in `Cancelling` state until its
+            // thread finishes and sends `Wake::NativeSpeedFinished`, preventing
+            // overlapping Retry workers or late publication races.
+            active.cancel.store(true, Ordering::Release);
+            active.cancelling = true;
+            self.status = Some("Cancelling Native Speed setup...".to_owned());
         }
     }
 
     fn launch_apple_clt_install(&mut self) {
         self.native_install_error = None;
+        self.native_install_failed_clt = false;
         self.spawn("fn64-apple-clt-install", move || {
             use crate::aot_manager::installer::CltLauncher as _;
             let result = crate::aot_manager::installer::SystemCltLauncher.launch_install();
@@ -2057,6 +2093,7 @@ impl RomDropApp {
             }
             CouchCommand::RecheckNativeSetup => {
                 self.native_install_error = None;
+                self.native_install_failed_clt = false;
                 let _ = self.native.reprobe_engine();
                 self.probe_native_setup_async();
                 self.refresh_shelf();
@@ -3107,7 +3144,7 @@ impl RomDropApp {
             Play::Solo => "Solo game active — builds use background pace or hold",
             Play::Match => "Online match active — native builds paused",
         };
-        let expected_rev = crate::aot_manager::cli_build::expected_revision();
+        let expected_rev = crate::aot_manager::installer::authoritative_engine_revision();
         let native_setup_copy = self.native_setup_plan.as_ref().map(|plan| {
             crate::aot_manager::installer::describe_setup_plan(plan, expected_rev)
         });
@@ -3123,11 +3160,22 @@ impl RomDropApp {
                         total_bytes: active.progress.total_bytes,
                         step_index: active.progress.step_index,
                         step_count: active.progress.step_count,
+                        cancelling: active.cancelling,
                     }
                 } else if let Some(ref err) = self.native_install_error {
+                    let retry_launches_clt = self.native_install_failed_clt
+                        || matches!(
+                            action,
+                            crate::aot_manager::installer::InstallAction::InstallAppleClt
+                        );
                     NativeSetupState::Failed {
                         error: err,
-                        retry_label: "Retry",
+                        retry_label: if retry_launches_clt {
+                            "Retry Command Line Tools"
+                        } else {
+                            "Retry"
+                        },
+                        retry_launches_clt,
                     }
                 } else {
                     match action {
@@ -3850,10 +3898,26 @@ impl ApplicationHandler<Wake> for RomDropApp {
                 if seq == self.native_install_seq {
                     self.native_install = None;
                     match result {
-                        Ok(_outcome) => {
+                        Ok(outcome) => {
                             self.native_install_error = None;
+                            self.native_install_failed_clt = false;
                             match self.native.reprobe_engine() {
                                 Ok(()) => {
+                                    // Defer stale revision pruning strictly until AFTER
+                                    // hot activation succeeds (B5).
+                                    if let Some(active_rev) = outcome.installed_revision.as_deref()
+                                    {
+                                        let data_dir = self
+                                            .paths
+                                            .aot_engine_dir()
+                                            .parent()
+                                            .map(Path::to_path_buf)
+                                            .unwrap_or_else(|| self.paths.aot_engine_dir());
+                                        let _ = crate::aot_manager::installer::prune_stale_engine_revisions(
+                                            &data_dir,
+                                            active_rev,
+                                        );
+                                    }
                                     self.status = Some(
                                         "Native Speed enabled! Ready to compile games on this machine."
                                             .to_owned(),
@@ -3870,6 +3934,9 @@ impl ApplicationHandler<Wake> for RomDropApp {
                         }
                         Err(err) => {
                             self.native_install_error = Some(err);
+                            // Re-probe fresh state so Retry immediately reflects any
+                            // layer (e.g. Layer 2) that already succeeded.
+                            self.probe_native_setup_async();
                         }
                     }
                     self.request_redraw();
@@ -3879,10 +3946,12 @@ impl ApplicationHandler<Wake> for RomDropApp {
                 match result {
                     Ok(msg) => {
                         self.native_install_error = None;
+                        self.native_install_failed_clt = false;
                         self.status = Some(msg);
                     }
                     Err(err) => {
                         self.native_install_error = Some(err);
+                        self.native_install_failed_clt = true;
                     }
                 }
                 self.probe_native_setup_async();
@@ -5073,6 +5142,7 @@ pub fn run(
         native_install: None,
         native_install_seq: 0,
         native_install_error: None,
+        native_install_failed_clt: false,
         pending_select_sha: None,
         lobby_seq: 0,
         open_rooms: Vec::new(),

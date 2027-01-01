@@ -69,6 +69,7 @@ pub struct ExtractStats {
 /// Safely decompress and extract a `.tar.zst` archive from `reader` into
 /// `dest_dir` with strict security validation, hard uncompressed-size and
 /// file-count caps, and cooperative cancellation.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn extract_tar_zst_safely<R: Read>(
     reader: R,
     dest_dir: &Path,
@@ -76,9 +77,36 @@ pub fn extract_tar_zst_safely<R: Read>(
     max_file_count: u64,
     cancel: &AtomicBool,
 ) -> Result<ExtractStats, ArchiveError> {
-    if cancel.load(Ordering::Relaxed) {
+    extract_tar_zst_safely_with_prefix(
+        reader,
+        dest_dir,
+        None,
+        max_uncompressed_bytes,
+        max_file_count,
+        cancel,
+    )
+}
+
+/// Safely decompress and extract a `.tar.zst` archive from `reader` into
+/// `dest_dir`. When `required_prefix` is `Some(prefix)` (e.g.
+/// `"aot-engine/<rev>"` or `"toolchains/rustc-1.100.0-<triple>"`), every
+/// regular file must reside strictly under `<prefix>/` and every directory
+/// entry must be `<prefix>`, an ancestor of `<prefix>`, or under `<prefix>/`.
+pub fn extract_tar_zst_safely_with_prefix<R: Read>(
+    reader: R,
+    dest_dir: &Path,
+    required_prefix: Option<&str>,
+    max_uncompressed_bytes: u64,
+    max_file_count: u64,
+    cancel: &AtomicBool,
+) -> Result<ExtractStats, ArchiveError> {
+    if cancel.load(Ordering::Acquire) {
         return Err(ArchiveError::Cancelled);
     }
+    let normalized_prefix = match required_prefix {
+        Some(raw) => Some(validate_tar_entry_path(raw, true)?.0),
+        None => None,
+    };
     fs::create_dir_all(dest_dir)?;
 
     // Bound total decompressed tar stream (payload + 512-byte headers/padding/PAX)
@@ -89,7 +117,13 @@ pub fn extract_tar_zst_safely<R: Read>(
         .saturating_add(64 * 1024);
     let max_tar_stream_bytes = max_uncompressed_bytes.saturating_add(tar_overhead);
 
-    let mut extractor = SafeTarSink::new(dest_dir, max_uncompressed_bytes, max_file_count, cancel);
+    let mut extractor = SafeTarSink::new(
+        dest_dir,
+        normalized_prefix.as_deref(),
+        max_uncompressed_bytes,
+        max_file_count,
+        cancel,
+    );
     let tar_bytes_decoded =
         decode_zstd_stream(reader, max_tar_stream_bytes, cancel, &mut |chunk| {
             extractor.push(chunk)
@@ -1641,6 +1675,7 @@ enum MetaKind {
 
 struct SafeTarSink<'a> {
     dest_dir: &'a Path,
+    required_prefix: Option<&'a str>,
     max_file_bytes: u64,
     max_file_count: u64,
     cancel: &'a AtomicBool,
@@ -1661,12 +1696,14 @@ struct SafeTarSink<'a> {
 impl<'a> SafeTarSink<'a> {
     fn new(
         dest_dir: &'a Path,
+        required_prefix: Option<&'a str>,
         max_file_bytes: u64,
         max_file_count: u64,
         cancel: &'a AtomicBool,
     ) -> Self {
         Self {
             dest_dir,
+            required_prefix,
             max_file_bytes,
             max_file_count,
             cancel,
@@ -1869,6 +1906,19 @@ impl<'a> SafeTarSink<'a> {
         match typeflag {
             b'0' | b'\0' => {
                 let (norm_key, rel_path) = validate_tar_entry_path(&raw_path, false)?;
+                if let Some(prefix) = self.required_prefix {
+                    let allowed = norm_key
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.starts_with('/'));
+                    if !allowed {
+                        return Err(ArchiveError::UnsafePath {
+                            path: raw_path,
+                            reason: format!(
+                                "file entry lies outside required extract_subdir `{prefix}/`"
+                            ),
+                        });
+                    }
+                }
                 if self.seen_files.contains(&norm_key) || self.seen_dirs.contains(&norm_key) {
                     return Err(ArchiveError::DuplicatePath { path: raw_path });
                 }
@@ -1914,6 +1964,23 @@ impl<'a> SafeTarSink<'a> {
                     return Ok(());
                 }
                 let (norm_key, rel_path) = validate_tar_entry_path(&raw_path, true)?;
+                if let Some(prefix) = self.required_prefix {
+                    let is_exact = norm_key == prefix;
+                    let is_under = norm_key
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.starts_with('/'));
+                    let is_ancestor = prefix
+                        .strip_prefix(&norm_key)
+                        .is_some_and(|rest| rest.starts_with('/'));
+                    if !(is_exact || is_under || is_ancestor) {
+                        return Err(ArchiveError::UnsafePath {
+                            path: raw_path,
+                            reason: format!(
+                                "directory entry lies outside required extract_subdir `{prefix}/`"
+                            ),
+                        });
+                    }
+                }
                 if self.seen_files.contains(&norm_key) {
                     return Err(ArchiveError::DuplicatePath { path: raw_path });
                 }
@@ -2208,6 +2275,30 @@ pub(crate) mod test_helpers {
 
         pub fn add_file(&mut self, path: &str, mode: u32, data: &[u8]) {
             self.push_entry(path, b'0', mode, data, "");
+        }
+
+        /// Add a regular file using a POSIX.1-2001 PAX `x` extended header
+        /// (`path=...`), matching Python `tarfile.PAX_FORMAT` for >100-char paths.
+        pub fn add_pax_file(&mut self, path: &str, mode: u32, data: &[u8]) {
+            let record_body = format!("path={path}\n");
+            let mut total_len = record_body.len() + 2;
+            loop {
+                let candidate = format!("{total_len} {record_body}");
+                if candidate.len() == total_len {
+                    let pax_bytes = candidate.as_bytes();
+                    self.push_single_header("PaxHeaders.0/entry", b'x', 0o644, pax_bytes.len() as u64, "");
+                    self.buf.extend_from_slice(pax_bytes);
+                    let pad = (512 - (pax_bytes.len() % 512)) % 512;
+                    self.buf.resize(self.buf.len() + pad, 0);
+                    break;
+                }
+                total_len = candidate.len();
+            }
+            let short_name = &path[..path.len().min(100)];
+            self.push_single_header(short_name, b'0', mode, data.len() as u64, "");
+            self.buf.extend_from_slice(data);
+            let pad = (512 - (data.len() % 512)) % 512;
+            self.buf.resize(self.buf.len() + pad, 0);
         }
 
         pub fn add_dir(&mut self, path: &str, mode: u32) {

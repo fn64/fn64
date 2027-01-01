@@ -8708,6 +8708,7 @@ fn native_speed_setup_ui_renders_states_emits_commands_and_transitions_to_ready(
                 total_bytes: 38_000_000,
                 step_index: 2,
                 step_count: 2,
+                cancelling: false,
             },
         },
     );
@@ -8721,7 +8722,32 @@ fn native_speed_setup_ui_renders_states_emits_commands_and_transitions_to_ready(
         [CouchCommand::CancelNativeSpeedInstall]
     );
 
-    // 4. Failed -> actionable error message + Retry -> StartNativeSpeedInstall.
+    // 3b. Cancelling (B3) -> disables Cancel button and shows Cancelling... while worker drains.
+    let cancelling_snap = make_snap(
+        false,
+        NativeSetupUi {
+            summary: "Download Native Engine + Compiler (compiler reused across updates).",
+            detail: None,
+            state: NativeSetupState::Installing {
+                phase_label: "Downloading Engine...",
+                received_bytes: 19_000_000,
+                total_bytes: 38_000_000,
+                step_index: 2,
+                step_count: 2,
+                cancelling: true,
+            },
+        },
+    );
+    let frame = home_frame(&mut ui, &cancelling_snap);
+    assert!(has_text_containing(&frame, "Cancelling..."));
+    assert!(label(&frame, "Enable Native Speed").is_none());
+    click(&mut ui, &frame, "Cancelling...");
+    assert!(
+        home_frame(&mut ui, &cancelling_snap).commands.is_empty(),
+        "disabled Cancelling... button must emit zero commands"
+    );
+
+    // 4. Failed (pack download) -> actionable error + Retry -> StartNativeSpeedInstall.
     let failed_snap = make_snap(
         false,
         NativeSetupUi {
@@ -8730,6 +8756,7 @@ fn native_speed_setup_ui_renders_states_emits_commands_and_transitions_to_ready(
             state: NativeSetupState::Failed {
                 error: "Security check failed: pack SHA-256 mismatch. Retry to download again.",
                 retry_label: "Retry",
+                retry_launches_clt: false,
             },
         },
     );
@@ -8739,6 +8766,27 @@ fn native_speed_setup_ui_renders_states_emits_commands_and_transitions_to_ready(
     assert_eq!(
         home_frame(&mut ui, &failed_snap).commands,
         [CouchCommand::StartNativeSpeedInstall]
+    );
+
+    // 4b. Failed Apple CLT launch (B4) -> Retry dispatches InstallAppleCommandLineTools!
+    let failed_clt_snap = make_snap(
+        false,
+        NativeSetupUi {
+            summary: "Install Apple Command Line Tools to enable Native Speed.",
+            detail: None,
+            state: NativeSetupState::Failed {
+                error: "xcode-select --install failed: user cancelled",
+                retry_label: "Retry Command Line Tools",
+                retry_launches_clt: true,
+            },
+        },
+    );
+    let frame = home_frame(&mut ui, &failed_clt_snap);
+    assert!(has_text_containing(&frame, "xcode-select --install failed"));
+    click(&mut ui, &frame, "Retry Command Line Tools");
+    assert_eq!(
+        home_frame(&mut ui, &failed_clt_snap).commands,
+        [CouchCommand::InstallAppleCommandLineTools]
     );
 
     // 5. Transition smoothly to Ready (no stale Enable/Cancel/Retry buttons).
@@ -8759,11 +8807,31 @@ fn native_speed_setup_ui_renders_states_emits_commands_and_transitions_to_ready(
 #[test]
 fn native_speed_setup_dpad_focus_and_unclipped_layout_across_desk_couch_tv_scales() {
     use crate::couch::focus::FocusZoneId;
-    use crate::couch::{BuildCenterUi, HomeSettingsUi, NativeSetupState, NativeSetupUi};
+    use crate::couch::{
+        BuildCenterUi, BuildQueueRow, BuildTrialUi, HomeSettingsUi, NativeSetupState,
+        NativeSetupUi, NativeStatus,
+    };
 
-    let states: [(&str, bool, NativeSetupUi<'_>, Option<&str>); 4] = [
+    let populated_rows = [BuildQueueRow {
+        id: "alpha",
+        title: "Alpenglow GP",
+        status: NativeStatus::Failed {
+            reason: "linker missing",
+        },
+        work_label: "Build",
+        pace_label: Some("Idle"),
+        trial: BuildTrialUi::NotTested,
+        failure_reason: Some("linker missing"),
+        time_to_input_label: "Instant",
+        native_readiness_label: "Failed",
+        cache_bytes: 1_048_576,
+        can_retry: true,
+        can_stop: false,
+    }];
+
+    let states: [(&str, bool, NativeSetupUi<'_>, Option<&str>, bool); 6] = [
         (
-            "ready",
+            "ready-with-queue",
             true,
             NativeSetupUi {
                 summary: "Native Speed ready (Rust 1.100.0 + Apple CLT detected).",
@@ -8771,6 +8839,7 @@ fn native_speed_setup_dpad_focus_and_unclipped_layout_across_desk_couch_tv_scale
                 state: NativeSetupState::Ready,
             },
             None,
+            true,
         ),
         (
             "needs-install",
@@ -8784,6 +8853,34 @@ fn native_speed_setup_dpad_focus_and_unclipped_layout_across_desk_couch_tv_scale
                 },
             },
             Some("Enable Native Speed"),
+            false,
+        ),
+        (
+            "needs-apple-clt",
+            false,
+            NativeSetupUi {
+                summary: "Install Apple Command Line Tools to enable Native Speed.",
+                detail: Some("macOS needs Apple's linker. Select Re-check after finishing."),
+                state: NativeSetupState::NeedsAppleClt {
+                    action_label: "Install Command Line Tools",
+                    recheck_label: "Re-check",
+                },
+            },
+            Some("Install Command Line Tools"),
+            false,
+        ),
+        (
+            "manual-required",
+            false,
+            NativeSetupUi {
+                summary: "Install system C compiler and linker to enable Native Speed.",
+                detail: None,
+                state: NativeSetupState::ManualRequired {
+                    command_hint: Some("sudo apt-get install build-essential"),
+                },
+            },
+            Some("Re-check Setup"),
+            false,
         ),
         (
             "downloading",
@@ -8797,22 +8894,26 @@ fn native_speed_setup_dpad_focus_and_unclipped_layout_across_desk_couch_tv_scale
                     total_bytes: 38_000_000,
                     step_index: 1,
                     step_count: 2,
+                    cancelling: false,
                 },
             },
             Some("Cancel"),
+            true,
         ),
         (
-            "failed",
+            "failed-clt",
             false,
             NativeSetupUi {
-                summary: "Download Native Engine + Compiler (compiler reused across updates).",
+                summary: "Install Apple Command Line Tools to enable Native Speed.",
                 detail: None,
                 state: NativeSetupState::Failed {
                     error: "Not enough free disk space: need 350 MB free, only 120 MB available.",
-                    retry_label: "Retry",
+                    retry_label: "Retry Command Line Tools",
+                    retry_launches_clt: true,
                 },
             },
-            Some("Retry"),
+            Some("Retry Command Line Tools"),
+            false,
         ),
     ];
 
@@ -8826,7 +8927,7 @@ fn native_speed_setup_dpad_focus_and_unclipped_layout_across_desk_couch_tv_scale
     ] {
         let logical_w = viewport.0 as f32 / mode.factor();
         let logical_h = viewport.1 as f32 / mode.factor();
-        for (state_tag, engine_ready, setup, expected_button) in states {
+        for (state_tag, engine_ready, setup, expected_button, with_rows) in states {
             let snap = CouchHomeSnapshot {
                 home_settings: Some(HomeSettingsUi {
                     volume_percent: 75,
@@ -8844,10 +8945,10 @@ fn native_speed_setup_dpad_focus_and_unclipped_layout_across_desk_couch_tv_scale
                         "Native Speed setup required."
                     },
                     play_state_label: "Idle",
-                    cache_total_bytes: 0,
-                    cache_entry_count: 0,
-                    active_count: 0,
-                    rows: &[],
+                    cache_total_bytes: if with_rows { 1_048_576 } else { 0 },
+                    cache_entry_count: usize::from(with_rows),
+                    active_count: usize::from(with_rows),
+                    rows: if with_rows { &populated_rows } else { &[] },
                     native_setup: Some(setup),
                 }),
                 ..home()
@@ -8880,11 +8981,12 @@ fn native_speed_setup_dpad_focus_and_unclipped_layout_across_desk_couch_tv_scale
             }
 
             // Traverse Settings controls with D-pad Down so ScrollArea brings Native
-            // Build Center and its action button into view with zero clipping.
+            // Build Center and its action button into view with FULL vertical and
+            // horizontal containment (zero clipping, zero offscreen focus).
             let mut visited = std::collections::HashSet::new();
             let mut saw_build_center = false;
             let mut saw_expected_btn = expected_button.is_none();
-            for _ in 0..48 {
+            for _ in 0..54 {
                 let _ = ui.handle_gamepad_nav(GamepadNavEvent::Down);
                 let _ = home_frame_at(&mut ui, &snap, viewport);
                 let _ = home_frame_at(&mut ui, &snap, viewport);
@@ -8911,8 +9013,8 @@ fn native_speed_setup_dpad_focus_and_unclipped_layout_across_desk_couch_tv_scale
                                 "{scale_tag}/{state_tag}: focused control {fid:?} clipped horizontally: {rect:?}"
                             );
                             assert!(
-                                rect.bottom() >= 0.0 && rect.top() <= logical_h + 1.0,
-                                "{scale_tag}/{state_tag}: focused control {fid:?} offscreen vertically: {rect:?}, logical_h={logical_h}"
+                                rect.top() >= -0.5 && rect.bottom() <= logical_h + 1.0,
+                                "{scale_tag}/{state_tag}: focused control {fid:?} not fully contained vertically: {rect:?}, logical_h={logical_h}"
                             );
                         }
                     }
@@ -8934,4 +9036,72 @@ fn native_speed_setup_dpad_focus_and_unclipped_layout_across_desk_couch_tv_scale
             }
         }
     }
+
+    // Keyboard traversal (ArrowDown + Enter) reaches and activates Enable Native Speed cleanly.
+    let kb_snap = CouchHomeSnapshot {
+        build_center: Some(BuildCenterUi {
+            automatic: None,
+            play_while_building: None,
+            engine_ready: false,
+            engine_requirement: "Native Speed setup required.",
+            play_state_label: "Idle",
+            cache_total_bytes: 0,
+            cache_entry_count: 0,
+            active_count: 0,
+            rows: &[],
+            native_setup: Some(NativeSetupUi {
+                summary: "Download Native Engine + Compiler (compiler reused across updates).",
+                detail: None,
+                state: NativeSetupState::NeedsInstall {
+                    action_label: "Enable Native Speed",
+                    download_bytes: 113_000_000,
+                },
+            }),
+        }),
+        ..home()
+    };
+    let mut kb_ui = CouchUi::new();
+    kb_ui.context().global_style_mut(|s| {
+        s.animation_time = 0.0;
+        s.scroll_animation = egui::style::ScrollAnimation::none();
+    });
+    kb_ui.set_ui_scale_mode(UiScaleMode::Couch);
+    kb_ui.select_home_tab(HomeTab::Settings);
+    let _ = home_frame_at(&mut kb_ui, &kb_snap, (1280, 720));
+
+    let mut activated_install = false;
+    for _ in 0..32 {
+        kb_ui.push_key(egui::Key::Tab, egui::Modifiers::NONE);
+        let _ = home_frame_at(&mut kb_ui, &kb_snap, (1280, 720));
+        let frame = home_frame_at(&mut kb_ui, &kb_snap, (1280, 720));
+        if let Some(btn_pos) = label(&frame, "Enable Native Speed") {
+            if let Some(fid) = kb_ui.context().memory(|m| m.focused()) {
+                if let Some(zone) = kb_ui
+                    .focus_graph()
+                    .zones()
+                    .iter()
+                    .find(|z| z.id() == FocusZoneId::HOME_SETTINGS)
+                {
+                    if zone
+                        .control_rect(fid)
+                        .is_some_and(|r| r.contains(btn_pos))
+                    {
+                        kb_ui.push_key(egui::Key::Enter, egui::Modifiers::NONE);
+                        let act = home_frame_at(&mut kb_ui, &kb_snap, (1280, 720));
+                        if act
+                            .commands
+                            .contains(&CouchCommand::StartNativeSpeedInstall)
+                        {
+                            activated_install = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        activated_install,
+        "keyboard Tab + Enter must reach and activate Enable Native Speed"
+    );
 }
