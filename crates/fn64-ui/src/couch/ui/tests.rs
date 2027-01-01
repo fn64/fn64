@@ -612,6 +612,8 @@ fn drawer_visuals_actions_and_disabled_reasons() {
         fps: Some(119.5),
         textures: Some(LocalTextures {
             folder: "/folder",
+            pack_name: Some("community_hd.rtz"),
+            pack_format: Some("RT64 .rtz"),
             default_folder: false,
             dumps: "/folder/dumps",
             overrides_enabled: true,
@@ -658,9 +660,10 @@ fn drawer_visuals_actions_and_disabled_reasons() {
     click(&mut ui, &more_open, "Advanced");
     let frame = game_frame(&mut ui, &snapshot);
     for name in [
+        "community_hd.rtz (RT64 .rtz)",
         "2 indexed overrides (1 loaded) / gen 3",
         "Couldn't load this pack. See Advanced for details.",
-        "Drop folder or .nrm archive to inspect/load textures",
+        "Drop folder, .zip, .rtz, or .nrm to load textures",
         "Dumped: 5 tiles / 1 existing",
         "Dumps in /folder/dumps",
         "Changed overscan",
@@ -675,6 +678,10 @@ fn drawer_visuals_actions_and_disabled_reasons() {
         (
             "Enable overrides",
             CouchCommand::Texture(TextureAction::SetOverridesEnabled(false)),
+        ),
+        (
+            "Add Pack...",
+            CouchCommand::Texture(TextureAction::AddPack),
         ),
         (
             "Choose Folder...",

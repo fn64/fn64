@@ -2651,6 +2651,25 @@ mod game {
                                                 .filter(|_| !mod_profile_pinned)
                                             {
                                                 tex_cfg.override_dir.clone_from(path);
+                                            } else if !mod_profile_pinned {
+                                                if let Some(persisted) =
+                                                    window::textures::load_persisted_pack_for_rom(
+                                                        &textures_root,
+                                                        &rom_sha,
+                                                    )
+                                                {
+                                                    if persisted.active_pack_path.exists() {
+                                                        tex_cfg.override_dir =
+                                                            persisted.active_pack_path;
+                                                        tex_cfg.overrides_enabled =
+                                                            persisted.overrides_enabled;
+                                                    } else {
+                                                        eprintln!(
+                                                            "[fn64-shell] WARNING: persisted texture pack {} no longer exists; falling back to default folder",
+                                                            persisted.active_pack_path.display()
+                                                        );
+                                                    }
+                                                }
                                             }
                                             let export = knobs.debug.rt64_dump_dir.as_ref();
                                             tex_cfg.dump_enabled =

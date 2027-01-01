@@ -1,5 +1,6 @@
 pub(super) mod import;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,10 +8,12 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 
 use fn64_render_wgpu::texture_pack::{
+    is_supported_pack_archive_extension, looks_like_texture_pack_zip,
     unsupported_archive_extension, StagedTexturePack, TextureOverrideFormat,
-    TexturePackDiagnostics, TexturePackError, TexturePackScanReport,
+    TexturePackDiagnostics, TexturePackError, TexturePackFormat, TexturePackScanReport,
 };
 use fn64_render_wgpu::{PresentationGeometryControl, RomSha256, TexturePackConfig};
+use serde::{Deserialize, Serialize};
 use fn64_ui::couch::{
     LocalTextures, TextureAction, TextureConflictItem, TextureImportAction, TextureImportNrmInfo,
     TextureImportPreview, TextureImportRowItem, TextureInvalidItem, TextureMatchedItem,
@@ -27,6 +30,87 @@ use crate::video_config::{RenderResolution, VideoConfig};
 
 const PREVIEW_LIMIT: usize = 8;
 const IMPORT_PAGE_SIZE: usize = 8;
+const PACK_REGISTRY_FILE: &str = "pack-registry.json";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PersistedPackEntry {
+    pub active_pack_path: PathBuf,
+    pub pack_name: String,
+    pub pack_format: String,
+    pub overrides_enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PersistedPackRegistry {
+    packs: BTreeMap<String, PersistedPackEntry>,
+}
+
+fn read_pack_registry(textures_root: &Path) -> PersistedPackRegistry {
+    let path = textures_root.join(PACK_REGISTRY_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Err(_) => PersistedPackRegistry::default(),
+    }
+}
+
+fn write_pack_registry(textures_root: &Path, registry: &PersistedPackRegistry) {
+    if std::fs::create_dir_all(textures_root).is_err() {
+        return;
+    }
+    let Ok(json) = serde_json::to_string_pretty(registry) else {
+        return;
+    };
+    let final_path = textures_root.join(PACK_REGISTRY_FILE);
+    let tmp_path = textures_root.join(format!(
+        ".{PACK_REGISTRY_FILE}.{}.tmp",
+        std::process::id()
+    ));
+    if std::fs::write(&tmp_path, json).is_ok() {
+        let _ = std::fs::rename(&tmp_path, &final_path);
+    }
+}
+
+pub(crate) fn load_persisted_pack_for_rom(
+    textures_root: &Path,
+    rom_sha: &RomSha256,
+) -> Option<PersistedPackEntry> {
+    read_pack_registry(textures_root)
+        .packs
+        .remove(rom_sha.as_str())
+}
+
+fn save_persisted_pack_for_rom(
+    textures_root: &Path,
+    rom_sha: &RomSha256,
+    entry: PersistedPackEntry,
+) {
+    let mut reg = read_pack_registry(textures_root);
+    reg.packs.insert(rom_sha.as_str().to_owned(), entry);
+    write_pack_registry(textures_root, &reg);
+}
+
+fn clear_persisted_pack_for_rom(textures_root: &Path, rom_sha: &RomSha256) {
+    let mut reg = read_pack_registry(textures_root);
+    if reg.packs.remove(rom_sha.as_str()).is_some() {
+        write_pack_registry(textures_root, &reg);
+    }
+}
+
+pub(super) fn is_pack_archive_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    if ext.eq_ignore_ascii_case("rtz") {
+        return true;
+    }
+    if ext.eq_ignore_ascii_case("zip") {
+        return looks_like_texture_pack_zip(path);
+    }
+    false
+}
 
 pub(super) fn is_rom_file(path: &Path) -> bool {
     !path.is_dir()
@@ -76,6 +160,8 @@ struct PendingJob {
 struct PreviewCache {
     initialized: bool,
     synced_revision: u64,
+    pack_name: Option<String>,
+    pack_format: Option<&'static str>,
     matched: Vec<(String, String, &'static str, u32, u32)>,
     matched_total: usize,
     invalid: Vec<(String, &'static str, String)>,
@@ -89,6 +175,8 @@ impl PreviewCache {
     fn update_from_diagnostics(&mut self, revision: u64, diag: &TexturePackDiagnostics) {
         self.initialized = true;
         self.synced_revision = revision;
+        self.pack_name = None;
+        self.pack_format = None;
         self.matched.clear();
         self.invalid.clear();
         self.conflicts.clear();
@@ -96,14 +184,19 @@ impl PreviewCache {
         // Keep matched keys and format conflicts tied to the currently active
         // working pack so a rejected scan never obscures active pack state.
         if let Some(active) = diag.active_report.as_ref() {
+            if !active.pack_name.is_empty() {
+                self.pack_name = Some(active.pack_name.clone());
+            }
+            self.pack_format = Some(active.pack_format.label());
             self.matched_total = active.matched.len();
             self.matched
                 .extend(active.matched.iter().take(PREVIEW_LIMIT).map(|m| {
                     let fmt = match m.format {
                         TextureOverrideFormat::Ktx2 => "KTX2",
+                        TextureOverrideFormat::Dds => "DDS",
                         TextureOverrideFormat::Png => "PNG",
                     };
-                    (m.hash.to_hex(), m.file_name.clone(), fmt, m.width, m.height)
+                    (m.display_key(), m.file_name.clone(), fmt, m.width, m.height)
                 }));
             self.conflicts_total = active.conflicts.len();
             self.conflicts
@@ -245,6 +338,8 @@ impl ImportPreviewView {
 
 pub(super) struct TextureSnapshot<'a> {
     folder: &'a str,
+    pack_name: Option<&'a str>,
+    pack_format: Option<&'a str>,
     default_folder: bool,
     dumps: &'a str,
     overrides_enabled: bool,
@@ -326,6 +421,8 @@ impl TextureSnapshot<'_> {
         });
         LocalTextures {
             folder: self.folder,
+            pack_name: self.pack_name,
+            pack_format: self.pack_format,
             default_folder: self.default_folder,
             dumps: self.dumps,
             overrides_enabled: self.overrides_enabled,
@@ -569,12 +666,18 @@ impl TextureFolder {
             (Vec::new(), None)
         };
 
+        let default_folder = self.active_folder == self.default_folder;
+        let show_pack_meta = !default_folder || self.preview.matched_total > 0;
         TextureSnapshot {
             folder: self
                 .active_folder
                 .to_str()
                 .unwrap_or("Path is not valid Unicode"),
-            default_folder: self.active_folder == self.default_folder,
+            pack_name: show_pack_meta
+                .then(|| self.preview.pack_name.as_deref())
+                .flatten(),
+            pack_format: show_pack_meta.then(|| self.preview.pack_format).flatten(),
+            default_folder,
             dumps: self.dumps.to_str().unwrap_or("Path is not valid Unicode"),
             overrides_enabled: stats.as_ref().is_some_and(|s| s.overrides_enabled),
             indexed: stats.as_ref().map(|s| s.indexed_overrides),
@@ -618,6 +721,7 @@ impl TextureFolder {
             && matches!(
                 action,
                 TextureAction::ChooseFolder
+                    | TextureAction::AddPack
                     | TextureAction::ResetFolder
                     | TextureAction::Reload
                     | TextureAction::SetOverridesEnabled(_)
@@ -647,6 +751,14 @@ impl TextureFolder {
                 return false;
             };
             control.set_texture_overrides_enabled(enabled);
+            if self.active_folder != self.default_folder {
+                if let Some(mut entry) =
+                    load_persisted_pack_for_rom(&self.textures_root, &self.rom_sha)
+                {
+                    entry.overrides_enabled = enabled;
+                    save_persisted_pack_for_rom(&self.textures_root, &self.rom_sha, entry);
+                }
+            }
             self.set_info_message(if enabled {
                 "Texture overrides enabled."
             } else {
@@ -922,13 +1034,14 @@ impl TextureFolder {
         }
         if let Some(ext) = unsupported_archive_extension(&path) {
             self.set_error_message(format!(
-                "Archive .{ext} files are not supported; drop an unpacked folder of fn64-keyed PNG/KTX2 files or a .nrm archive."
+                "Archive .{ext} files are not supported; drop a Rice/RT64/fn64 folder, .zip, .rtz, or .nrm archive."
             ));
             return;
         }
-        if !path.is_dir() {
+        let is_supported_archive = path.is_file() && is_supported_pack_archive_extension(&path);
+        if !path.is_dir() && !is_supported_archive {
             self.set_error_message(
-                "Drop a directory containing fn64-keyed PNG/KTX2 textures or a .nrm archive.",
+                "Drop a texture pack folder, .zip, .rtz, or .nrm archive.",
             );
             return;
         }
@@ -1012,6 +1125,23 @@ impl TextureFolder {
                         if set_active_dir {
                             self.active_folder = std::path::absolute(&report.pack_dir)
                                 .unwrap_or_else(|_| report.pack_dir.clone());
+                            if self.active_folder == self.default_folder {
+                                clear_persisted_pack_for_rom(&self.textures_root, &self.rom_sha);
+                            } else {
+                                if !control.texture_overrides_enabled() {
+                                    control.set_texture_overrides_enabled(true);
+                                }
+                                save_persisted_pack_for_rom(
+                                    &self.textures_root,
+                                    &self.rom_sha,
+                                    PersistedPackEntry {
+                                        active_pack_path: self.active_folder.clone(),
+                                        pack_name: report.pack_name.clone(),
+                                        pack_format: report.pack_format.label().to_owned(),
+                                        overrides_enabled: control.texture_overrides_enabled(),
+                                    },
+                                );
+                            }
                         }
                         self.set_info_message(format_commit_summary(verb, &report));
                         true
@@ -1102,7 +1232,19 @@ impl TextureFolder {
 }
 
 fn format_commit_summary(verb: &str, report: &TexturePackScanReport) -> String {
-    let mut parts = vec![format!("{verb} {} indexed overrides", report.matched.len())];
+    let header = if report.pack_format != TexturePackFormat::Fn64Native
+        && !report.pack_name.is_empty()
+    {
+        format!(
+            "{verb} {} ({}): {} indexed overrides",
+            report.pack_name,
+            report.pack_format.label(),
+            report.matched.len()
+        )
+    } else {
+        format!("{verb} {} indexed overrides", report.matched.len())
+    };
+    let mut parts = vec![header];
     if !report.conflicts.is_empty() {
         parts.push(format!("{} format conflict(s)", report.conflicts.len()));
     }
@@ -1119,7 +1261,7 @@ fn stage_dropped_path(
 ) -> WorkerOutcome {
     if let Some(ext) = unsupported_archive_extension(&path) {
         return WorkerOutcome::Error(format!(
-            "Archive .{ext} files are not supported; drop an unpacked folder of fn64-keyed PNG/KTX2 files."
+            "Archive .{ext} files are not supported; drop a Rice/RT64/fn64 folder, .zip, or .rtz pack."
         ));
     }
     let Some(control) = control else {
@@ -1136,7 +1278,7 @@ fn stage_dropped_path(
             invalidate: false,
         },
         Err(TexturePackError::UnsupportedArchive { extension, .. }) => WorkerOutcome::Error(format!(
-            "Archive .{extension} files are not supported; drop an unpacked folder of fn64-keyed PNG/KTX2 files."
+            "Archive .{extension} files are not supported; drop a Rice/RT64/fn64 folder, .zip, or .rtz pack."
         )),
         Err(err) => WorkerOutcome::Error(format!(
             "Cannot load pack; previous pack kept active. {err}"
@@ -1287,6 +1429,70 @@ fn pick_file(extension: &str, prompt: &str) -> Result<Option<PathBuf>, String> {
     ))
 }
 
+#[cfg(target_os = "macos")]
+fn pick_pack_archive() -> Result<Option<PathBuf>, String> {
+    let script = "POSIX path of (choose file with prompt \"Choose a community HD texture pack (.zip or .rtz)\" of type {\"zip\", \"rtz\"})";
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-e", script])
+        .output()
+        .map_err(|err| format!("Cannot open pack dialog: {err}"))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let path = String::from_utf8(output.stdout)
+        .map_err(|_| "Chosen pack path is not UTF-8; drop the pack instead.".to_owned())?;
+    let path = path.trim_end_matches('\n');
+    Ok((!path.is_empty()).then(|| PathBuf::from(path)))
+}
+
+#[cfg(windows)]
+fn pick_pack_archive() -> Result<Option<PathBuf>, String> {
+    let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+        Add-Type -AssemblyName System.Windows.Forms; \
+        $d = New-Object System.Windows.Forms.OpenFileDialog; \
+        $d.Title = 'Choose a community HD texture pack (.zip or .rtz)'; \
+        $d.Filter = 'Texture Packs (*.zip;*.rtz)|*.zip;*.rtz|All files|*.*'; \
+        if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }";
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .output()
+        .map_err(|_| {
+            "Cannot open pack dialog: drop a texture pack folder, .zip, or .rtz onto the window."
+                .to_owned()
+        })?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let path = String::from_utf8(output.stdout)
+        .map_err(|_| "Chosen pack path is not UTF-8; drop the pack instead.".to_owned())?;
+    let path = path.trim();
+    Ok((!path.is_empty()).then(|| PathBuf::from(path)))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn pick_pack_archive() -> Result<Option<PathBuf>, String> {
+    if let Ok(output) = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--title=Choose a community HD texture pack (.zip or .rtz)",
+            "--file-filter=Texture Packs (*.zip *.rtz) | *.zip *.rtz",
+        ])
+        .output()
+    {
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let text = String::from_utf8(output.stdout)
+            .map_err(|_| "Chosen pack path is not UTF-8; drop the pack instead.".to_owned())?;
+        let path = text.trim();
+        return Ok((!path.is_empty()).then(|| PathBuf::from(path)));
+    }
+    Err(
+        "No pack dialog available: drop a texture pack folder, .zip, or .rtz onto the window."
+            .to_owned(),
+    )
+}
+
 fn run(
     action: TextureAction,
     active_path: PathBuf,
@@ -1325,6 +1531,17 @@ fn run(
                 Ok(Some(chosen)) => stage_dropped_path(chosen, control, cancel),
                 Ok(None) => WorkerOutcome::Message {
                     message: "Folder selection canceled.".into(),
+                    invalidate: false,
+                },
+                Err(err) => WorkerOutcome::Error(err),
+            };
+            (outcome, None)
+        }
+        TextureAction::AddPack => {
+            let outcome = match pick_pack_archive() {
+                Ok(Some(chosen)) => stage_dropped_path(chosen, control, cancel),
+                Ok(None) => WorkerOutcome::Message {
+                    message: "Pack selection canceled.".into(),
                     invalidate: false,
                 },
                 Err(err) => WorkerOutcome::Error(err),
@@ -1715,12 +1932,13 @@ mod tests {
             assert_eq!(ui.conflicts_total, 0);
         }
 
-        // Dropping an unsupported archive (.zip / .htc / .hts) rejects loudly
-        // and preserves the active external pack generation; dropping a .nrm
-        // routes through M3 read-only inspection (rejecting invalid .nrm ZIP
-        // structure loudly while preserving active pack generation).
+        // Dropping an unsupported archive (.htc / .hts) rejects loudly
+        // and preserves the active external pack generation; dropping a
+        // malformed .zip or .rtz fails loudly with archive diagnostics while
+        // preserving active pack generation; dropping a .nrm routes through M3
+        // read-only inspection.
         let active_gen = control.texture_pack().overrides_generation();
-        for archive_name in ["pack.zip", "pack.htc", "pack.hts"] {
+        for archive_name in ["pack.htc", "pack.hts"] {
             let archive_path = dir.path().join(archive_name);
             fs::write(&archive_path, b"PK\x03\x04").unwrap();
             assert!(!complete_drop(&mut folder, &control, archive_path));
@@ -1731,6 +1949,18 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .contains("are not supported"));
+        }
+        for bad_pack_name in ["corrupt.zip", "corrupt.rtz"] {
+            let bad_pack = dir.path().join(bad_pack_name);
+            fs::write(&bad_pack, b"PK\x03\x04").unwrap();
+            assert!(!complete_drop(&mut folder, &control, bad_pack));
+            assert_eq!(control.texture_pack().overrides_generation(), active_gen);
+            assert_eq!(folder.snapshot(&video).as_ui().indexed, Some(2));
+            assert!(folder
+                .message
+                .as_ref()
+                .unwrap()
+                .contains("previous pack kept active"));
         }
         let bad_nrm = dir.path().join("mod.nrm");
         fs::write(&bad_nrm, b"PK\x03\x04").unwrap();
@@ -1752,12 +1982,12 @@ mod tests {
             assert_eq!(ui.indexed, Some(0));
         }
 
-        // Accidental non-directory or archive drops during an in-flight scan
-        // must NOT cancel the active scan.
+        // Accidental non-directory or unsupported archive drops during an
+        // in-flight scan must NOT cancel the active scan.
         let stray_file = dir.path().join("notes.txt");
         fs::write(&stray_file, b"hello").unwrap();
-        let stray_zip = dir.path().join("ignored.zip");
-        fs::write(&stray_zip, b"PK\x03\x04").unwrap();
+        let stray_htc = dir.path().join("ignored.htc");
+        fs::write(&stray_htc, b"HTC!").unwrap();
 
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -1781,8 +2011,8 @@ mod tests {
         folder.drop_path(stray_file, Some(control.clone()), || {});
         assert!(folder.pending.is_some(), "non-dir drop must not cancel in-flight scan");
         assert!(folder.message_is_error);
-        folder.drop_path(stray_zip, Some(control.clone()), || {});
-        assert!(folder.pending.is_some(), "archive drop must not cancel in-flight scan");
+        folder.drop_path(stray_htc, Some(control.clone()), || {});
+        assert!(folder.pending.is_some(), "unsupported archive drop must not cancel in-flight scan");
         let _ = release_tx.send(());
         done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(folder.poll(Some(&control)));
@@ -1981,5 +2211,121 @@ mod tests {
         );
         assert_ne!(folder.active_folder, initial_folder);
         assert_eq!(folder.snapshot(&video).as_ui().indexed, Some(1));
+    }
+
+    #[test]
+    fn community_rice_folder_zip_and_rtz_drop_persists_per_game_and_toggles_live() {
+        use fn64_render_wgpu::texture_pack::encode_dds_rgba8;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(dir.path()));
+        let id = "c".repeat(64);
+        let sha = RomSha256::try_new(&id).unwrap();
+        let control = PresentationGeometryControl::default();
+        let config = TexturePackConfig::for_rom(&paths.textures_dir(), &sha);
+        assert_eq!(control.configure_texture_pack(config).unwrap(), 0);
+        let video = VideoConfig {
+            rom_sha: Some(id),
+            resolution_override: Some(RenderResolution::Double),
+            staged_render_scale: 2,
+            geometry_control: Some(control.clone()),
+            ..Default::default()
+        };
+        let mut folder = TextureFolder::new(
+            &video,
+            &ProfilePaths::from_config_override(paths.config_dir()),
+        )
+        .unwrap();
+
+        // 1. Drop a nested Rice folder with paired _rgb + _a PNGs.
+        let rice_dir = dir.path().join("synth_rice_folder");
+        fs::create_dir_all(rice_dir.join("ui/badges")).unwrap();
+        fs::write(
+            rice_dir.join("ui/badges/SYNTH#11223344#0#2_rgb.png"),
+            valid_png_bytes([220, 40, 80, 255]),
+        )
+        .unwrap();
+        fs::write(
+            rice_dir.join("ui/badges/SYNTH#11223344#0#2_a.png"),
+            valid_png_bytes([200, 200, 200, 255]),
+        )
+        .unwrap();
+
+        assert!(complete_drop(&mut folder, &control, rice_dir.clone()));
+        {
+            let snap = folder.snapshot(&video);
+            let ui = snap.as_ui();
+            assert_eq!(ui.pack_name, Some("synth_rice_folder"));
+            assert_eq!(ui.pack_format, Some("Rice folder"));
+            assert_eq!(ui.indexed, Some(1));
+            assert!(!ui.default_folder);
+        }
+        let persisted = load_persisted_pack_for_rom(&paths.textures_dir(), &sha)
+            .expect("Rice folder persisted for ROM");
+        assert_eq!(persisted.pack_format, "Rice folder");
+        assert!(persisted.overrides_enabled);
+
+        // 2. Drop a Rice .zip archive.
+        let rice_zip_path = dir.path().join("synth_rice_pack.zip");
+        let zip_bytes = crate::zip_fixture::build_zip(&[(
+            "nested/SYNTH#AABBCCDD#0#2_all.png",
+            &valid_png_bytes([10, 240, 120, 255]),
+            8,
+        )]);
+        fs::write(&rice_zip_path, &zip_bytes).unwrap();
+        assert!(is_pack_archive_file(&rice_zip_path));
+        assert!(complete_drop(&mut folder, &control, rice_zip_path.clone()));
+        {
+            let snap = folder.snapshot(&video);
+            let ui = snap.as_ui();
+            assert_eq!(ui.pack_name, Some("synth_rice_pack.zip"));
+            assert_eq!(ui.pack_format, Some("Rice .zip"));
+            assert_eq!(ui.indexed, Some(1));
+        }
+
+        // A zipped ROM must NOT be misclassified as a texture pack archive.
+        let rom_zip = dir.path().join("synth_rom.zip");
+        fs::write(
+            &rom_zip,
+            crate::zip_fixture::build_zip(&[("synth.z64", &[0x80, 0x37, 0x12, 0x40], 0)]),
+        )
+        .unwrap();
+        assert!(!is_pack_archive_file(&rom_zip));
+
+        // 3. Drop an RT64 .rtz archive with rt64.json + .dds texture.
+        let dds = encode_dds_rgba8(4, 4, &[&[0, 120, 255, 255].repeat(16)]).unwrap();
+        let rt64_json = br#"{"configuration":{"configurationVersion":3,"hashVersion":5,"autoPath":"rt64"},"textures":[{"hashes":{"rt64":"0123456789abcdef"},"path":"tex/hero"}]}"#;
+        let rtz_path = dir.path().join("synth_hd.rtz");
+        fs::write(
+            &rtz_path,
+            crate::zip_fixture::build_zip(&[
+                ("rt64.json", rt64_json, 8),
+                ("tex/hero.dds", &dds, 0),
+            ]),
+        )
+        .unwrap();
+        assert!(is_pack_archive_file(&rtz_path));
+        assert!(complete_drop(&mut folder, &control, rtz_path.clone()));
+        {
+            let snap = folder.snapshot(&video);
+            let ui = snap.as_ui();
+            assert_eq!(ui.pack_name, Some("synth_hd.rtz"));
+            assert_eq!(ui.pack_format, Some("RT64 .rtz"));
+            assert_eq!(ui.indexed, Some(1));
+        }
+
+        // Live toggle off updates both runtime state and per-game persisted preference.
+        assert!(complete(
+            &mut folder,
+            &control,
+            TextureAction::SetOverridesEnabled(false)
+        ));
+        assert!(!control.texture_overrides_enabled());
+        let persisted_off = load_persisted_pack_for_rom(&paths.textures_dir(), &sha).unwrap();
+        assert!(!persisted_off.overrides_enabled);
+
+        // ResetFolder clears custom persisted pack back to default per-ROM directory.
+        assert!(complete(&mut folder, &control, TextureAction::ResetFolder));
+        assert!(load_persisted_pack_for_rom(&paths.textures_dir(), &sha).is_none());
     }
 }

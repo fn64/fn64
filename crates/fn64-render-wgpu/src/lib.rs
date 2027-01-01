@@ -368,8 +368,9 @@ pub(crate) use targets::{ComputeCoverageTriangle, TMEM_SAMPLE_STATUS_NO_TILE_BIN
 #[cfg(test)]
 pub(crate) use targets::{TexrectDraw, TexrectTileBinding};
 pub use texture_pack::{
-    DecodedTexture, RomSha256, TextureHash, TextureOverrideFormat, TextureOverrideImage,
-    TexturePackConfig, TexturePackControl, TexturePackError, TexturePackIndex, TexturePackStats,
+    DecodedTexture, OverrideLookupKey, RiceTextureKey, RomSha256, TextureHash,
+    TextureOverrideFormat, TextureOverrideImage, TexturePackConfig, TexturePackControl,
+    TexturePackError, TexturePackFormat, TexturePackIndex, TexturePackStats,
 };
 pub use tmem::{
     decode_direct_texel, DecodedTexel, DirectTexelDecodeError, RawTexel, RawTexelError,

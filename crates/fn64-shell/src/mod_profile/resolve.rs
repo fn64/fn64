@@ -1753,6 +1753,11 @@ fn resolve_strict_f1_pack(
                 .map_err(|detail| err(format!("invalid PNG `{file_name}`: {detail}")))?,
             TextureOverrideFormat::Ktx2 => preflight_ktx2_decoded_bytes(&bytes)
                 .map_err(|detail| err(format!("invalid KTX2 `{file_name}`: {detail}")))?,
+            TextureOverrideFormat::Dds => {
+                return Err(err(format!(
+                    "DDS `{file_name}` is not supported in mod-profile texture packs"
+                )))
+            }
         };
         if cumulative_decoded.saturating_add(preflight_decoded) > MAX_PACK_DECODED_BYTES {
             return Err(err(format!(
@@ -1776,6 +1781,11 @@ fn resolve_strict_f1_pack(
                 })?;
                 let total_bytes: u64 = img.mip_levels().iter().map(|m| m.len() as u64).sum();
                 (img.width(), img.height(), img.mip_level_count(), total_bytes)
+            }
+            TextureOverrideFormat::Dds => {
+                return Err(err(format!(
+                    "DDS `{file_name}` is not supported in mod-profile texture packs"
+                )))
             }
         };
 

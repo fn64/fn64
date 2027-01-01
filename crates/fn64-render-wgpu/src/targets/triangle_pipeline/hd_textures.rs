@@ -8,7 +8,8 @@ use std::collections::{HashMap, HashSet};
 
 use super::{TriangleFixture, COLOR_FORMAT};
 use crate::texture_pack::{
-    decode_tmem_tile, DumpEnqueueStatus, OverrideLoadStatus, ResolvedTileGeometry, TextureHash,
+    compute_admitted_rt64_v5_hash, compute_rice_tile_key, decode_tmem_tile, DumpEnqueueStatus,
+    OverrideLoadStatus, OverrideLookupKey, ResolvedTileGeometry, RiceTileHash, TextureHash,
     TextureOverrideImage, TexturePackControl,
 };
 use crate::tmem::TileBindingParams;
@@ -33,9 +34,17 @@ struct HdSamplerKey {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct HdBindGroupKey {
-    hash: TextureHash,
+    lookup_key: OverrideLookupKey,
     sampler: HdSamplerKey,
     geometry: ResolvedTileGeometry,
+}
+
+#[derive(Clone, Copy)]
+struct CachedTileHashes {
+    native_hash: TextureHash,
+    geometry: ResolvedTileGeometry,
+    rt64_hash: Option<Option<u64>>,
+    rice_hash: Option<Option<RiceTileHash>>,
 }
 
 struct CachedHdTexture {
@@ -48,11 +57,10 @@ pub(super) struct HdTextureGpuCache {
     pub(super) bind_group_layout: wgpu::BindGroupLayout,
     pub(super) default_bind_group: wgpu::BindGroup,
     samplers: HashMap<HdSamplerKey, wgpu::Sampler>,
-    tile_hash_cache:
-        HashMap<(u32, u64, TileBindingParams), Option<(TextureHash, ResolvedTileGeometry)>>,
-    uploaded_textures: HashMap<TextureHash, CachedHdTexture>,
+    tile_hash_cache: HashMap<(u32, u64, TileBindingParams), Option<CachedTileHashes>>,
+    uploaded_textures: HashMap<OverrideLookupKey, CachedHdTexture>,
     bind_groups: HashMap<HdBindGroupKey, wgpu::BindGroup>,
-    failed_hashes: HashSet<TextureHash>,
+    failed_keys: HashSet<OverrideLookupKey>,
     observed_in_gen: HashSet<(u32, u64, TileBindingParams)>,
     overrides_generation: u64,
     dump_generation: u64,
@@ -199,7 +207,7 @@ impl HdTextureGpuCache {
             tile_hash_cache: HashMap::new(),
             uploaded_textures: HashMap::new(),
             bind_groups: HashMap::new(),
-            failed_hashes: HashSet::new(),
+            failed_keys: HashSet::new(),
             observed_in_gen: HashSet::new(),
             overrides_generation: 0,
             dump_generation: 0,
@@ -211,7 +219,7 @@ impl HdTextureGpuCache {
         if self.overrides_generation != overrides_generation {
             self.uploaded_textures.clear();
             self.bind_groups.clear();
-            self.failed_hashes.clear();
+            self.failed_keys.clear();
             self.overrides_generation = overrides_generation;
         }
         if self.dump_generation != dump_generation {
@@ -267,28 +275,50 @@ impl HdTextureGpuCache {
                 self.observed_in_gen.insert(original_obs_key);
             }
         };
-        let resolved = if let Some(&cached) = self.tile_hash_cache.get(&cache_key) {
-            // A cache hit can be the first draw after enabling export, or
-            // the first chance to retry a full dump channel.
-            if capture {
-                if let Some((hash, _)) = cached {
+        let need_rt64 = pack.has_rt64_overrides();
+        let need_rice = pack.has_rice_overrides();
+        let resolved = if let Some(cached_slot) = self.tile_hash_cache.get_mut(&cache_key) {
+            if let Some(cached) = cached_slot.as_mut() {
+                if capture {
                     if let Ok((decoded, _)) = decode_tmem_tile(&fixture.tmem, tile) {
-                        record(hash, decoded);
+                        record(cached.native_hash, decoded);
                     }
                 }
+                if need_rt64 && cached.rt64_hash.is_none() {
+                    cached.rt64_hash = Some(
+                        compute_admitted_rt64_v5_hash(&fixture.tmem, original_tile)
+                            .ok()
+                            .map(|h| h.hash),
+                    );
+                }
+                if need_rice && cached.rice_hash.is_none() {
+                    cached.rice_hash = Some(compute_rice_tile_key(&fixture.tmem, tile).ok());
+                }
             }
-            cached
+            *cached_slot
         } else {
             if self.tile_hash_cache.len() >= MAX_TILE_HASH_CACHE_ENTRIES {
                 self.tile_hash_cache.clear();
             }
             let computed = match decode_tmem_tile(&fixture.tmem, tile) {
                 Ok((decoded, geom)) => {
-                    let hash = TextureHash::from_decoded(&decoded);
+                    let native_hash = TextureHash::from_decoded(&decoded);
                     if capture {
-                        record(hash, decoded);
+                        record(native_hash, decoded);
                     }
-                    Some((hash, geom))
+                    let rt64_hash = need_rt64.then(|| {
+                        compute_admitted_rt64_v5_hash(&fixture.tmem, original_tile)
+                            .ok()
+                            .map(|h| h.hash)
+                    });
+                    let rice_hash =
+                        need_rice.then(|| compute_rice_tile_key(&fixture.tmem, tile).ok());
+                    Some(CachedTileHashes {
+                        native_hash,
+                        geometry: geom,
+                        rt64_hash,
+                        rice_hash,
+                    })
                 }
                 Err(_) => None,
             };
@@ -296,32 +326,42 @@ impl HdTextureGpuCache {
             computed
         };
 
-        let Some((hash, geom)) = resolved else {
+        let Some(tile_hashes) = resolved else {
             return self.default_bind_group.clone();
         };
-        if !pack.overrides_enabled() || self.failed_hashes.contains(&hash) {
+        let geom = tile_hashes.geometry;
+        if !pack.overrides_enabled() {
+            return self.default_bind_group.clone();
+        }
+
+        let (lookup_key, status) = pack.poll_or_request_tile_override(
+            tile_hashes.native_hash,
+            tile_hashes.rt64_hash.flatten(),
+            tile_hashes.rice_hash.flatten(),
+        );
+        if self.failed_keys.contains(&lookup_key) {
             return self.default_bind_group.clone();
         }
 
         self.use_tick = self.use_tick.wrapping_add(1);
         let tick = self.use_tick;
-        if let Some(entry) = self.uploaded_textures.get_mut(&hash) {
+        if let Some(entry) = self.uploaded_textures.get_mut(&lookup_key) {
             entry.last_use = tick;
         } else {
-            match pack.poll_or_request_override(&hash) {
+            match status {
                 OverrideLoadStatus::Ready(image) => {
                     self.evict_if_full();
-                    let uploaded = upload_override_texture(device, queue, hash, &image, tick);
-                    self.uploaded_textures.insert(hash, uploaded);
+                    let uploaded = upload_override_texture(device, queue, lookup_key, &image, tick);
+                    self.uploaded_textures.insert(lookup_key, uploaded);
                 }
                 OverrideLoadStatus::Pending | OverrideLoadStatus::NotIndexed => {
                     return self.default_bind_group.clone();
                 }
                 OverrideLoadStatus::Failed(err) => {
                     eprintln!(
-                        "[fn64-render-wgpu] failed to load HD texture override {hash}: {err}"
+                        "[fn64-render-wgpu] failed to load HD texture override {lookup_key}: {err}"
                     );
-                    self.failed_hashes.insert(hash);
+                    self.failed_keys.insert(lookup_key);
                     return self.default_bind_group.clone();
                 }
             }
@@ -363,7 +403,7 @@ impl HdTextureGpuCache {
             anisotropy_clamp: if linear { anisotropy_clamp } else { 1 },
         };
         let bg_key = HdBindGroupKey {
-            hash,
+            lookup_key,
             sampler: sampler_key,
             geometry: geom,
         };
@@ -403,7 +443,7 @@ impl HdTextureGpuCache {
         });
         queue.write_buffer(&params_buf, 0, &hd_texture_params_bytes(true, geom));
 
-        let view = &self.uploaded_textures[&hash].view;
+        let view = &self.uploaded_textures[&lookup_key].view;
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("fn64-presentation-hd-override-bind-group"),
             layout: &self.bind_group_layout,
@@ -433,13 +473,13 @@ impl HdTextureGpuCache {
         if self.uploaded_textures.len() < MAX_CACHED_HD_TEXTURES {
             return;
         }
-        if let Some((&oldest_hash, _)) = self
+        if let Some((&oldest_key, _)) = self
             .uploaded_textures
             .iter()
             .min_by_key(|(_, entry)| entry.last_use)
         {
-            self.uploaded_textures.remove(&oldest_hash);
-            self.bind_groups.retain(|key, _| key.hash != oldest_hash);
+            self.uploaded_textures.remove(&oldest_key);
+            self.bind_groups.retain(|key, _| key.lookup_key != oldest_key);
         }
     }
 }
@@ -447,11 +487,11 @@ impl HdTextureGpuCache {
 fn upload_override_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    hash: TextureHash,
+    lookup_key: OverrideLookupKey,
     image: &TextureOverrideImage,
     last_use: u64,
 ) -> CachedHdTexture {
-    let label = format!("fn64-hd-texture-{hash}");
+    let label = format!("fn64-hd-texture-{lookup_key}");
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(&label),
         size: wgpu::Extent3d {

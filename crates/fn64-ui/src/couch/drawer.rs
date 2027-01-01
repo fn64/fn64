@@ -2254,9 +2254,9 @@ fn draw_textures_section(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let prompt = if pack.drop_hovered {
-                "Drop folder or .nrm archive to inspect/load textures"
+                "Drop folder, .zip, .rtz, or .nrm to load textures"
             } else {
-                "Drop a texture folder or .nrm archive here."
+                "Drop a Rice folder, .zip, .rtz, or .nrm here."
             };
             let color = if pack.drop_hovered { READY } else { TEXT_MUTED };
             ui.label(RichText::new(prompt).font(ui_regular(12.0)).color(color));
@@ -2279,6 +2279,17 @@ fn draw_textures_section(
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        let add_pack = ui
+            .add_enabled_ui(can_edit, |ui| {
+                form_compact_button(ui, "Add Pack...", 30.0, false)
+            })
+            .inner;
+        if let Some(z) = zone.as_deref_mut() {
+            z.register_enabled_with_rect(add_pack.id, can_edit, add_pack.rect);
+        }
+        if add_pack.clicked() {
+            commands.push(CouchCommand::Texture(TextureAction::AddPack));
+        }
         let choose = ui
             .add_enabled_ui(can_edit, |ui| {
                 form_compact_button(ui, "Choose Folder...", 30.0, false)
@@ -2300,6 +2311,17 @@ fn draw_textures_section(
             }
         }
     });
+    if let Some(pack_name) = pack.pack_name.filter(|n| !n.is_empty()) {
+        let label = match pack.pack_format {
+            Some(fmt) if !fmt.is_empty() => format!("{pack_name} ({fmt})"),
+            _ => pack_name.to_owned(),
+        };
+        ui.label(
+            RichText::new(label)
+                .font(ui_medium(12.0))
+                .color(TEXT),
+        );
+    }
     if pack.busy {
         ui.label(RichText::new("Working...").font(ui_regular(12.0)).color(TEXT_MUTED));
     } else if pack.import_preview.is_some() {
@@ -2317,8 +2339,13 @@ fn draw_textures_section(
     } else if let Some(reason) = pack.inactive_reason {
         ui.label(RichText::new(reason).font(ui_regular(12.0)).color(TEXT_MUTED));
     } else if let Some(count) = pack.indexed {
+        let summary = if pack.loaded_on_gpu > 0 {
+            format!("{count} textures available ({} loaded)", pack.loaded_on_gpu)
+        } else {
+            format!("{count} textures available")
+        };
         ui.label(
-            RichText::new(format!("{count} textures available"))
+            RichText::new(summary)
                 .font(mono_medium(11.5))
                 .color(TEXT_SECONDARY),
         );

@@ -228,6 +228,7 @@ impl TexturePackWatcher {
                             TextureOverrideFormat::Png => decode_png_strict(&bytes)
                                 .map(TextureOverrideImage::from_decoded_with_mipmaps),
                             TextureOverrideFormat::Ktx2 => decode_ktx2(&bytes),
+                            TextureOverrideFormat::Dds => decode_dds(&bytes),
                         };
                         let image =
                             result.map_err(|err| rejected(format!("{}: {err}", path.display())))?;

@@ -227,13 +227,50 @@ Implemented in `crates/fn64-shell/src/game/window/textures/import/proof.rs`,
      generation, folder, and active diagnostics intact on failure or late
      cancellation.
 
+## Direct community HD texture pack loading (Rice / GlideN64 & RT64 `.rtz` / `.dds`)
+
+In addition to M3 evidence-backed offline conversion into canonical `<K>.png`
+trees, `fn64-render-wgpu::texture_pack` (`rice.rs`, `dds_codec.rs`,
+`zip_pack.rs`, `community.rs`) supports direct, strictly `Presentation`-only
+runtime loading of community packs dropped onto `fn64` or selected via
+**Add Pack...** / **Choose Folder...** in the Couch drawer:
+
+- **Rice / GlideN64 loose folders and `.zip` archives:**
+  - Walks nested subdirectories cleanly (depth `<= 16`, up to `65,536` files),
+    rejects symlink escapes and zip-slip traversal (`..`, leading `/`/`\`,
+    Windows drive prefixes, NUL/control bytes), and enforces `64 MiB`
+    per-entry, `4 GiB` total archive, and `4096×4096` dimension caps.
+  - Parses standard Rice filenames
+    `<INTERNAL_NAME>#<CRC>#<FMT>#<SIZ>[#<PAL_CRC>][_all|_ciByRGBA|_allciByRGBA|_rgb|_a].{png,dds}`,
+    including merging paired `_rgb` + `_a` files into RGBA8 off the render
+    thread (with dimension-mismatch rejection at staging time).
+  - Computes clean-room IEEE 802.3 CRC-32 (`crc32fast`) over logical row-major
+    N64 tile bytes (unswapping odd-row TMEM exchange and split-bank RGBA32)
+    plus canonical 16-bit big-endian CI4/CI8 TLUT palette CRC-32 alongside
+    `fn64.texture.v1` and MIT RT64 v5 hashes — zero guest RDRAM writes and zero
+    `SimulationStateDigest` perturbation.
+- **RT64 `.rtz` archives, `rt64.json` folders, and `.dds` textures:**
+  - Reads `.rtz` / `.zip` Central Directories lazily without unpacking multi-GB
+    packs into memory; individual textures stream and decode off the render
+    thread on `"fn64-texture-loader"`.
+  - Pure-Rust clean-room DDS decoder (`dds_codec.rs`, Microsoft DDS spec +
+    Khronos DFS v1.3) supports uncompressed `RGBA8`/`BGRA8`/`RGBX8`/`BGRX8`/
+    `RGB24`/`BGR24` and block-compressed **BC1/DXT1**, **BC2/DXT3**,
+    **BC3/DXT5**, and **BC7** (modes `0..=7`), failing cleanly with typed
+    `TexturePackError::DdsCodec` on unsupported DXGI formats.
+- **Per-game persistence & live toggle:**
+  - Active custom packs register per ROM in `<textures-root>/pack-registry.json`
+    and reload automatically on next launch; toggling **Enable overrides** off
+    restores exact native 1× textures immediately.
+
 ## Nonclaims
 
 - A single runtime observation proves only the local observed association for
   active ROM `D` and never claims corpus coverage.
-- A valid ZIP can still be inspection-only. Only observed, uniquely proven
-  rows in eligible packs can be converted automatically. Raw-TMEM and
-  unresolved geometry require separate evidence or manual pairing.
-- Standalone Rice hash computation, DDS/RTZ/HTC/HTS/HTP decoding, half-texel
-  RT64 shift compensation, and `.nrm` code/patch activation are deliberately
-  outside M3.
+- A valid ZIP can still be inspection-only under M3 `.nrm` inspection. Only
+  observed, uniquely proven rows in eligible `.nrm` packs can be converted
+  automatically into canonical `<K>.png` trees. Raw-TMEM and unresolved
+  geometry require separate evidence or manual pairing.
+- `.htc`/`.hts`/`.htp` cache containers, unsupported DDS DXGI formats (such as
+  BC4/BC5/BC6H), half-texel RT64 shift compensation, and `.nrm` code/patch
+  activation remain outside scope.

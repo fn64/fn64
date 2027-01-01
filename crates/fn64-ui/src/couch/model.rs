@@ -1791,6 +1791,7 @@ pub enum TextureAction {
     OpenFolder,
     CopyPath,
     ChooseFolder,
+    AddPack,
     ResetFolder,
     Reload,
     Cancel,
@@ -1871,6 +1872,8 @@ pub struct TextureConflictItem<'a> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LocalTextures<'a> {
     pub folder: &'a str,
+    pub pack_name: Option<&'a str>,
+    pub pack_format: Option<&'a str>,
     pub default_folder: bool,
     pub dumps: &'a str,
     pub overrides_enabled: bool,

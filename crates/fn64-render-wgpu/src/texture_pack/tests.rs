@@ -1295,25 +1295,37 @@ fn staged_index_validates_keys_dimensions_bounds_malformed_symlinks_archives_and
 }
 
 #[test]
-fn staging_rejects_rtz_as_unsupported_archive() {
+fn staging_rejects_unsupported_archives_and_nested_rtz() {
     let dir = TempDir::new("staged-rtz");
     let control = TexturePackControl::new();
     assert_eq!(
-        unsupported_archive_extension(Path::new("pack.rtz")).as_deref(),
-        Some("rtz")
+        unsupported_archive_extension(Path::new("pack.htc")).as_deref(),
+        Some("htc")
     );
     assert_eq!(
-        unsupported_archive_extension(Path::new("PACK.RTZ")).as_deref(),
-        Some("rtz")
+        unsupported_archive_extension(Path::new("PACK.7Z")).as_deref(),
+        Some("7z")
     );
+    assert!(is_supported_pack_archive_extension(Path::new("pack.rtz")));
+    assert!(is_supported_pack_archive_extension(Path::new("PACK.ZIP")));
 
-    let rtz_file = dir.path().join("community.rtz");
-    fs::write(&rtz_file, b"PK\x03\x04").unwrap();
+    // Unsupported archive (.htc) fails loudly with UnsupportedArchive.
+    let htc_file = dir.path().join("community.htc");
+    fs::write(&htc_file, b"HTC!").unwrap();
     assert!(matches!(
-        control.stage_override_dir(&rtz_file, None, false),
-        Err(TexturePackError::UnsupportedArchive { ref extension, .. }) if extension == "rtz"
+        control.stage_override_dir(&htc_file, None, false),
+        Err(TexturePackError::UnsupportedArchive { ref extension, .. }) if extension == "htc"
     ));
 
+    // Malformed .rtz archive fails loudly with ZipArchive error (never silently ignored).
+    let bad_rtz = dir.path().join("broken.rtz");
+    fs::write(&bad_rtz, b"PK\x03\x04").unwrap();
+    assert!(matches!(
+        control.stage_override_dir(&bad_rtz, None, false),
+        Err(TexturePackError::ZipArchive(_))
+    ));
+
+    // Nested .rtz inside a directory is never auto-extracted.
     let pack_dir = dir.path().join("folder");
     fs::create_dir(&pack_dir).unwrap();
     fs::write(pack_dir.join("nested.rtz"), b"PK\x03\x04").unwrap();
@@ -2529,5 +2541,569 @@ fn workshop_worker_publishes_and_wakes_presentation_without_lazy_reads() {
         if expected == 1 {
             fs::write(&path, encode_rgba8_png(2, 1, &[2; 8]).unwrap()).unwrap();
         }
+    }
+}
+
+fn build_synthetic_dds_dx10(
+    width: u32,
+    height: u32,
+    dxgi_format: u32,
+    mip_count: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(148 + payload.len());
+    out.extend_from_slice(b"DDS ");
+    let mut header = [0u8; 124];
+    header[0..4].copy_from_slice(&124u32.to_le_bytes());
+    header[4..8].copy_from_slice(&0x0002_100Fu32.to_le_bytes());
+    header[8..12].copy_from_slice(&height.to_le_bytes());
+    header[12..16].copy_from_slice(&width.to_le_bytes());
+    header[24..28].copy_from_slice(&mip_count.to_le_bytes());
+    header[72..76].copy_from_slice(&32u32.to_le_bytes());
+    header[76..80].copy_from_slice(&0x4u32.to_le_bytes()); // DDPF_FOURCC
+    header[80..84].copy_from_slice(b"DX10");
+    header[104..108].copy_from_slice(&0x1000u32.to_le_bytes());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&dxgi_format.to_le_bytes());
+    out.extend_from_slice(&3u32.to_le_bytes()); // TEXTURE2D
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn build_synthetic_dds_fourcc(
+    width: u32,
+    height: u32,
+    fourcc: &[u8; 4],
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128 + payload.len());
+    out.extend_from_slice(b"DDS ");
+    let mut header = [0u8; 124];
+    header[0..4].copy_from_slice(&124u32.to_le_bytes());
+    header[4..8].copy_from_slice(&0x0000_1007u32.to_le_bytes());
+    header[8..12].copy_from_slice(&height.to_le_bytes());
+    header[12..16].copy_from_slice(&width.to_le_bytes());
+    header[24..28].copy_from_slice(&1u32.to_le_bytes());
+    header[72..76].copy_from_slice(&32u32.to_le_bytes());
+    header[76..80].copy_from_slice(&0x4u32.to_le_bytes());
+    header[80..84].copy_from_slice(fourcc);
+    header[104..108].copy_from_slice(&0x1000u32.to_le_bytes());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(payload);
+    out
+}
+
+#[test]
+fn rice_tmem_hash_matches_rdram_parity_across_formats_and_palettes() {
+    // 1. RGBA16 (4x2 with odd-row XOR4 swap in TMEM).
+    let rgba16_rows: [[u8; 8]; 2] = [
+        [0xF8, 0x01, 0x07, 0xC1, 0x00, 0x3F, 0xFF, 0xFF],
+        [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF1],
+    ];
+    let mut tmem = empty_tmem();
+    write_tmem_row_bytes(&mut tmem, 0, 1, 0, &rgba16_rows[0], false);
+    write_tmem_row_bytes(&mut tmem, 0, 1, 1, &rgba16_rows[1], false);
+    let tile = make_tile_binding(0, 1, 4, 2, 0, 2, 0, TLUT_MODE_DISABLED);
+    let tmem_hash = compute_rice_tile_key(&tmem, tile).unwrap();
+    let rdram_flat: Vec<u8> = rgba16_rows.concat();
+    let rdram_hash = compute_rice_rdram_key(
+        &rdram_flat,
+        ImageFormat::Rgba,
+        PixelSize::Bits16,
+        4,
+        2,
+        8,
+        None,
+        0,
+    )
+    .unwrap();
+    assert_eq!(tmem_hash.primary, rdram_hash);
+    assert_eq!(tmem_hash.fallback_no_pal, None);
+
+    // 2. RGBA32 (4x2 split across low/high TMEM banks with odd-row XOR4).
+    let mut tmem32 = empty_tmem();
+    let mut rdram32 = Vec::new();
+    for row in 0..2u32 {
+        let mut lo_row = [0u8; 8];
+        let mut hi_row = [0u8; 8];
+        for col in 0..4usize {
+            let r = (row as u8) * 40 + (col as u8) * 10 + 1;
+            let g = r + 2;
+            let b = r + 3;
+            let a = 0xFF;
+            lo_row[col * 2] = r;
+            lo_row[col * 2 + 1] = g;
+            hi_row[col * 2] = b;
+            hi_row[col * 2 + 1] = a;
+            rdram32.extend_from_slice(&[r, g, b, a]);
+        }
+        write_tmem_row_bytes(&mut tmem32, 0, 1, row, &lo_row, true);
+        let row_base = row as usize * 8;
+        for (i, &val) in hi_row.iter().enumerate() {
+            let linear = (row_base + i) & 0x07FF;
+            let phys = 0x0800 + (if (row & 1) != 0 { linear ^ 4 } else { linear } & 0x07FF);
+            write_tmem_byte(&mut tmem32, phys, val);
+        }
+    }
+    let tile32 = make_tile_binding(0, 1, 4, 2, 0, 3, 0, TLUT_MODE_DISABLED);
+    let h32_tmem = compute_rice_tile_key(&tmem32, tile32).unwrap();
+    let h32_rdram = compute_rice_rdram_key(
+        &rdram32,
+        ImageFormat::Rgba,
+        PixelSize::Bits32,
+        4,
+        2,
+        16,
+        None,
+        0,
+    )
+    .unwrap();
+    assert_eq!(h32_tmem.primary, h32_rdram);
+
+    // 3. CI4 with palette bank 2 -> computes both tex_crc and pal_crc + fallback.
+    let mut tmem_ci4 = empty_tmem();
+    let ci4_row0 = [0x01u8, 0x23, 0x45, 0x67];
+    let ci4_row1 = [0x89u8, 0xAB, 0xCD, 0xEF];
+    write_tmem_row_bytes(&mut tmem_ci4, 0, 1, 0, &ci4_row0, true);
+    write_tmem_row_bytes(&mut tmem_ci4, 0, 1, 1, &ci4_row1, true);
+    let mut full_tlut = [0u16; 256];
+    for i in 0..16u8 {
+        let entry = 0x8001u16.wrapping_add(u16::from(i) * 0x0420);
+        full_tlut[32 + usize::from(i)] = entry;
+        write_tmem_tlut_entry(&mut tmem_ci4, 32 + i, entry);
+    }
+    let tile_ci4 = make_tile_binding(0, 1, 8, 2, 2, 0, 2, TLUT_MODE_RGBA16);
+    let h_ci4_tmem = compute_rice_tile_key(&tmem_ci4, tile_ci4).unwrap();
+    let rdram_ci4 = [ci4_row0, ci4_row1].concat();
+    let h_ci4_rdram = compute_rice_rdram_key(
+        &rdram_ci4,
+        ImageFormat::ColorIndex,
+        PixelSize::Bits4,
+        8,
+        2,
+        4,
+        Some((TextureLutMode::Rgba16, &full_tlut)),
+        2,
+    )
+    .unwrap();
+    assert_eq!(h_ci4_tmem.primary, h_ci4_rdram);
+    assert!(h_ci4_tmem.primary.pal_crc.is_some());
+    assert_eq!(
+        h_ci4_tmem.fallback_no_pal,
+        Some(h_ci4_tmem.primary.without_palette())
+    );
+
+    // 4. Unwritten TMEM byte fails loudly with InvalidTmemByte.
+    let partial = empty_tmem();
+    assert!(matches!(
+        compute_rice_tile_key(&partial, tile),
+        Err(TexturePackError::InvalidTmemByte { .. })
+    ));
+}
+
+#[test]
+fn rice_filename_parser_and_rgb_alpha_merger() {
+    let p_all = parse_rice_texture_filename("SYNTHPACK#A1B2C3D4#0#2_all.png").unwrap();
+    assert_eq!(p_all.internal_name, "SYNTHPACK");
+    assert_eq!(p_all.key.tex_crc, 0xA1B2_C3D4);
+    assert_eq!(p_all.key.fmt, 0);
+    assert_eq!(p_all.key.siz, 2);
+    assert_eq!(p_all.key.pal_crc, None);
+    assert_eq!(p_all.variant, RiceImageVariant::All);
+    assert_eq!(p_all.format, TextureOverrideFormat::Png);
+
+    let p_ci = parse_rice_texture_filename("SYNTHPACK#01020304#2#0#DEADBEEF_ciByRGBA.png").unwrap();
+    assert_eq!(p_ci.key.pal_crc, Some(0xDEAD_BEEF));
+    assert_eq!(p_ci.variant, RiceImageVariant::CiByRgba);
+
+    let p_bare = parse_rice_texture_filename("SYNTHPACK#11223344#3#1.dds").unwrap();
+    assert_eq!(p_bare.variant, RiceImageVariant::Bare);
+    assert_eq!(p_bare.format, TextureOverrideFormat::Dds);
+
+    let p_rgb = parse_rice_texture_filename("SYNTHPACK#55667788#0#2_rgb.png").unwrap();
+    let p_a = parse_rice_texture_filename("SYNTHPACK#55667788#0#2_a.png").unwrap();
+    assert_eq!(p_rgb.key, p_a.key);
+    assert_eq!(p_rgb.variant, RiceImageVariant::Rgb);
+    assert_eq!(p_a.variant, RiceImageVariant::Alpha);
+
+    assert!(parse_rice_texture_filename("not_rice.png").is_none());
+    assert!(parse_rice_texture_filename("#11223344#0#2_all.png").is_none());
+
+    // Merge _rgb + _a into exact RGBA8.
+    let rgb = DecodedTexture::try_new(2, 1, vec![200, 100, 50, 255, 10, 20, 30, 255]).unwrap();
+    let alpha = DecodedTexture::try_new(2, 1, vec![128, 128, 128, 255, 0, 0, 0, 255]).unwrap();
+    let merged = merge_rice_rgb_and_alpha(rgb, alpha).unwrap();
+    assert_eq!(merged.rgba8(), &[200, 100, 50, 128, 10, 20, 30, 0]);
+
+    // Mismatched dimensions fail cleanly with typed error.
+    let bad_alpha = DecodedTexture::try_new(1, 1, vec![255, 255, 255, 255]).unwrap();
+    let rgb2 = DecodedTexture::try_new(2, 1, vec![200, 100, 50, 255, 10, 20, 30, 255]).unwrap();
+    assert!(matches!(
+        merge_rice_rgb_and_alpha(rgb2, bad_alpha),
+        Err(TexturePackError::RiceCodec(_))
+    ));
+}
+
+#[test]
+fn rice_folder_nested_subdirs_and_zip_archive_with_security_negatives() {
+    let dir = TempDir::new("community-rice");
+    let rice_root = dir.path().join("synth_rice_pack");
+    fs::create_dir_all(rice_root.join("hud/icons")).unwrap();
+    fs::create_dir_all(rice_root.join("world/walls")).unwrap();
+
+    let key_all = RiceTextureKey {
+        tex_crc: 0x1234_5678,
+        fmt: 0,
+        siz: 2,
+        pal_crc: None,
+    };
+    let key_pair = RiceTextureKey {
+        tex_crc: 0x89AB_CDEF,
+        fmt: 2,
+        siz: 0,
+        pal_crc: Some(0xCAFE_BABE),
+    };
+    let key_cibyrgba = RiceTextureKey {
+        tex_crc: 0x0102_0304,
+        fmt: 2,
+        siz: 1,
+        pal_crc: None,
+    };
+
+    let png_all = encode_rgba8_png(4, 4, &[240, 30, 90, 255].repeat(16)).unwrap();
+    let png_rgb = encode_rgba8_png(4, 4, &[20, 200, 240, 255].repeat(16)).unwrap();
+    let png_a = encode_rgba8_png(4, 4, &[120, 120, 120, 255].repeat(16)).unwrap();
+    let png_ci = encode_rgba8_png(4, 4, &[50, 250, 50, 255].repeat(16)).unwrap();
+
+    fs::write(
+        rice_root.join("hud/icons/SYNTH#12345678#0#2_all.png"),
+        &png_all,
+    )
+    .unwrap();
+    fs::write(
+        rice_root.join("world/walls/SYNTH#89ABCDEF#2#0#CAFEBABE_rgb.png"),
+        &png_rgb,
+    )
+    .unwrap();
+    fs::write(
+        rice_root.join("world/walls/SYNTH#89ABCDEF#2#0#CAFEBABE_a.png"),
+        &png_a,
+    )
+    .unwrap();
+    fs::write(
+        rice_root.join("SYNTH#01020304#2#1_ciByRGBA.png"),
+        &png_ci,
+    )
+    .unwrap();
+
+    // 1. Nested Rice folder auto-detects as RiceFolder and merges _rgb + _a lazily off-thread.
+    let control = TexturePackControl::new();
+    let staged = control
+        .stage_override_dir(&rice_root, None, false)
+        .expect("stage nested Rice folder");
+    assert_eq!(staged.report().pack_format, TexturePackFormat::RiceFolder);
+    assert_eq!(staged.report().matched.len(), 3);
+    assert!(!staged.has_blocking_errors());
+    control.commit_staged(staged).unwrap();
+    assert!(control.has_rice_overrides());
+
+    let dummy_hash = TextureHash::from_rgba8(1, 1, &[0, 0, 0, 255]).unwrap();
+    let tile_pair = RiceTileHash {
+        primary: key_pair,
+        fallback_no_pal: Some(key_pair.without_palette()),
+        geometry: ResolvedTileGeometry {
+            width: 4,
+            height: 4,
+            clamp_width: 4,
+            clamp_height: 4,
+        },
+    };
+    let (lk, st) = control.poll_or_request_tile_override(dummy_hash, None, Some(tile_pair));
+    assert_eq!(lk, OverrideLookupKey::Rice(key_pair));
+    assert!(matches!(st, OverrideLoadStatus::Pending));
+    assert!(control.wait_for_pending_overrides(Duration::from_secs(5)));
+    let (_, st2) = control.poll_or_request_tile_override(dummy_hash, None, Some(tile_pair));
+    match st2 {
+        OverrideLoadStatus::Ready(img) => {
+            assert_eq!(img.width(), 4);
+            assert_eq!(img.height(), 4);
+            assert_eq!(&img.mip_levels()[0][0..4], &[20, 200, 240, 120]);
+        }
+        other => panic!("expected Ready merged _rgb+_a image, got {other:?}"),
+    }
+
+    // Palette-less _ciByRGBA fallback matches a CI tile even when tile has a palette CRC.
+    let tile_ci_with_pal = RiceTileHash {
+        primary: RiceTextureKey {
+            pal_crc: Some(0x1111_2222),
+            ..key_cibyrgba
+        },
+        fallback_no_pal: Some(key_cibyrgba),
+        geometry: tile_pair.geometry,
+    };
+    let (lk_ci, _) = control.poll_or_request_tile_override(dummy_hash, None, Some(tile_ci_with_pal));
+    assert_eq!(lk_ci, OverrideLookupKey::Rice(key_cibyrgba));
+
+    // 2. Rice .zip archive (Stored + Deflate + nested subdirs + __MACOSX metadata ignored).
+    let zip_bytes = zip_pack::build_synthetic_zip(&[
+        ("__MACOSX/._SYNTH.png", b"junk", false),
+        ("nested/SYNTH#12345678#0#2_all.png", &png_all, true),
+        ("nested/SYNTH#89ABCDEF#2#0#CAFEBABE_rgb.png", &png_rgb, true),
+        ("nested/SYNTH#89ABCDEF#2#0#CAFEBABE_a.png", &png_a, false),
+    ]);
+    let zip_path = dir.path().join("synth_rice.zip");
+    fs::write(&zip_path, &zip_bytes).unwrap();
+    assert!(looks_like_texture_pack_zip(&zip_path));
+
+    let staged_zip = control
+        .stage_override_dir(&zip_path, None, false)
+        .expect("stage Rice .zip");
+    assert_eq!(staged_zip.report().pack_format, TexturePackFormat::RiceZip);
+    assert_eq!(staged_zip.report().matched.len(), 2);
+    control.commit_staged(staged_zip).unwrap();
+
+    let tile_all = RiceTileHash {
+        primary: key_all,
+        fallback_no_pal: None,
+        geometry: tile_pair.geometry,
+    };
+    let _ = control.poll_or_request_tile_override(dummy_hash, None, Some(tile_all));
+    let _ = control.poll_or_request_tile_override(dummy_hash, None, Some(tile_pair));
+    assert!(control.wait_for_pending_overrides(Duration::from_secs(5)));
+    match control.poll_or_request_tile_override(dummy_hash, None, Some(tile_pair)).1 {
+        OverrideLoadStatus::Ready(img) => {
+            assert_eq!(&img.mip_levels()[0][0..4], &[20, 200, 240, 120]);
+        }
+        other => panic!("expected Ready from Rice .zip, got {other:?}"),
+    }
+
+    // 3. Negative security tests: zip-slip traversal, absolute path, drive prefix, oversize dims.
+    for evil_name in [
+        "../escape.png",
+        "sub/../../escape.png",
+        "/etc/passwd.png",
+        "C:\\windows\\system32\\evil.png",
+    ] {
+        let evil_zip = zip_pack::build_synthetic_zip(&[(evil_name, &png_all, false)]);
+        let evil_path = dir.path().join("evil.zip");
+        fs::write(&evil_path, &evil_zip).unwrap();
+        assert!(
+            matches!(
+                control.stage_override_dir(&evil_path, None, false),
+                Err(TexturePackError::ZipArchive(_))
+            ),
+            "zip-slip path {evil_name:?} must be rejected"
+        );
+    }
+
+    let oversize_png = make_raw_png(MAX_OVERRIDE_TEXTURE_DIM + 1, 4, 8, 6, 0, None, None, &[0]);
+    let oversize_zip = zip_pack::build_synthetic_zip(&[(
+        "SYNTH#12345678#0#2_all.png",
+        &oversize_png,
+        false,
+    )]);
+    let oversize_path = dir.path().join("oversize.zip");
+    fs::write(&oversize_path, &oversize_zip).unwrap();
+    let staged_over = control.stage_override_dir(&oversize_path, None, false).unwrap();
+    assert!(staged_over.has_blocking_errors());
+    assert!(matches!(
+        control.commit_staged(staged_over),
+        Err(TexturePackError::ValidationRejected { .. })
+    ));
+
+    // Tight entry count / byte caps reject cleanly.
+    let small_limits = ZipPackLimits {
+        max_entries: 1,
+        ..Default::default()
+    };
+    assert!(matches!(
+        ZipPackArchive::open(&zip_path, small_limits),
+        Err(TexturePackError::ZipArchive(_))
+    ));
+}
+
+#[test]
+fn dds_codec_decodes_rgba8_bgra8_bc1_bc2_bc3_bc7_and_rejects_unsupported_dxgi() {
+    // 1. Uncompressed DX10 RGBA8 with 2 mip levels.
+    let mip0 = [10u8, 20, 30, 255].repeat(4 * 4);
+    let mip1 = [40u8, 50, 60, 255].repeat(2 * 2);
+    let dds_rgba = encode_dds_rgba8(4, 4, &[&mip0, &mip1]).unwrap();
+    let decoded = decode_dds(&dds_rgba).unwrap();
+    assert_eq!(decoded.width(), 4);
+    assert_eq!(decoded.height(), 4);
+    assert_eq!(decoded.mip_level_count(), 2);
+    assert_eq!(&decoded.mip_levels()[0][0..4], &[10, 20, 30, 255]);
+    assert_eq!(&decoded.mip_levels()[1][0..4], &[40, 50, 60, 255]);
+
+    // 2. Uncompressed DX10 BGRA8 (single mip -> auto mipmap chain).
+    let bgra = [30u8, 20, 10, 200].repeat(4 * 4);
+    let dds_bgra = build_synthetic_dds_dx10(4, 4, DXGI_FORMAT_B8G8R8A8_UNORM, 1, &bgra);
+    let dec_bgra = decode_dds(&dds_bgra).unwrap();
+    assert_eq!(dec_bgra.mip_level_count(), 3);
+    assert_eq!(&dec_bgra.mip_levels()[0][0..4], &[10, 20, 30, 200]);
+
+    // 3. BC1 / DXT1 opaque (c0 = pure red 0xF800 > c1 = pure blue 0x001F, all index 0).
+    let mut bc1 = [0u8; 8];
+    bc1[0..2].copy_from_slice(&0xF800u16.to_le_bytes());
+    bc1[2..4].copy_from_slice(&0x001Fu16.to_le_bytes());
+    bc1[4..8].copy_from_slice(&0x0000_0000u32.to_le_bytes());
+    let dds_bc1 = build_synthetic_dds_fourcc(4, 4, b"DXT1", &bc1);
+    let dec_bc1 = decode_dds(&dds_bc1).unwrap();
+    assert_eq!(&dec_bc1.mip_levels()[0][0..4], &[255, 0, 0, 255]);
+
+    // BC1 punch-through transparent (c0 <= c1, index 3 -> [0,0,0,0]).
+    let mut bc1_alpha = [0u8; 8];
+    bc1_alpha[0..2].copy_from_slice(&0x001Fu16.to_le_bytes());
+    bc1_alpha[2..4].copy_from_slice(&0xF800u16.to_le_bytes());
+    bc1_alpha[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    let dec_bc1_a = decode_dds(&build_synthetic_dds_fourcc(4, 4, b"DXT1", &bc1_alpha)).unwrap();
+    assert_eq!(&dec_bc1_a.mip_levels()[0][0..4], &[0, 0, 0, 0]);
+
+    // 4. BC2 / DXT3 (4-bit explicit alpha = 0x8 -> 0x88, pure green c0 = 0x07E0).
+    let mut bc2 = [0u8; 16];
+    bc2[0..8].fill(0x88);
+    bc2[8..10].copy_from_slice(&0x07E0u16.to_le_bytes());
+    bc2[10..12].copy_from_slice(&0x0000u16.to_le_bytes());
+    let dec_bc2 = decode_dds(&build_synthetic_dds_fourcc(4, 4, b"DXT3", &bc2)).unwrap();
+    assert_eq!(&dec_bc2.mip_levels()[0][0..4], &[0, 255, 0, 0x88]);
+
+    // 5. BC3 / DXT5 (a0 = 200, a1 = 100, index 0 -> 200; color c0 = pure blue 0x001F).
+    let mut bc3 = [0u8; 16];
+    bc3[0] = 200;
+    bc3[1] = 100;
+    bc3[8..10].copy_from_slice(&0x001Fu16.to_le_bytes());
+    bc3[10..12].copy_from_slice(&0x0000u16.to_le_bytes());
+    let dec_bc3 = decode_dds(&build_synthetic_dds_fourcc(4, 4, b"DXT5", &bc3)).unwrap();
+    assert_eq!(&dec_bc3.mip_levels()[0][0..4], &[0, 0, 255, 200]);
+
+    // 6. BC7 Mode 6 (1 subset, 7-bit RGBA + 1 p-bit = exact 8-bit endpoints, all index 0).
+    // Build exact Mode 6 block for RGBA = (0xA0, 0x60, 0xE0, 0xC0) with p0=0, p1=0.
+    let mut bits: u128 = 1u128 << 6; // mode 6: 0b0100_0000
+    let mut pos = 7u32;
+    let push = |bits: &mut u128, pos: &mut u32, val: u32, count: u32| {
+        *bits |= u128::from(val & ((1u32 << count) - 1)) << *pos;
+        *pos += count;
+    };
+    // R0, R1, G0, G1, B0, B1, A0, A1 (7 bits each; shifted left by 1 with p-bit 0).
+    for v in [0x50, 0x50, 0x30, 0x30, 0x70, 0x70, 0x60, 0x60] {
+        push(&mut bits, &mut pos, v, 7);
+    }
+    push(&mut bits, &mut pos, 0, 1); // p0
+    push(&mut bits, &mut pos, 0, 1); // p1
+    // Indices all 0 -> picks endpoint 0 identically for all 16 pixels.
+    let bc7_block = bits.to_le_bytes();
+    let dds_bc7 = build_synthetic_dds_dx10(4, 4, DXGI_FORMAT_BC7_UNORM, 1, &bc7_block);
+    let dec_bc7 = decode_dds(&dds_bc7).unwrap();
+    assert_eq!(&dec_bc7.mip_levels()[0][0..4], &[0xA0, 0x60, 0xE0, 0xC0]);
+
+    // BC7 reserved mode byte 0x00 -> transparent black without panicking.
+    let dec_bc7_res = decode_dds(&build_synthetic_dds_dx10(
+        4,
+        4,
+        DXGI_FORMAT_BC7_UNORM,
+        1,
+        &[0u8; 16],
+    ))
+    .unwrap();
+    assert_eq!(&dec_bc7_res.mip_levels()[0][0..4], &[0, 0, 0, 0]);
+
+    // 7. Unsupported DXGI format (e.g. BC6H = 95) fails cleanly with DdsCodec error.
+    let bad_dxgi = build_synthetic_dds_dx10(4, 4, 95, 1, &[0u8; 16]);
+    assert!(matches!(
+        decode_dds(&bad_dxgi),
+        Err(TexturePackError::DdsCodec(msg)) if msg.contains("95")
+    ));
+
+    // Oversized DDS dimensions fail cleanly.
+    let huge_dds = build_synthetic_dds_dx10(
+        MAX_OVERRIDE_TEXTURE_DIM + 1,
+        4,
+        DXGI_FORMAT_BC1_UNORM,
+        1,
+        &[0u8; 8],
+    );
+    assert!(matches!(
+        decode_dds(&huge_dds),
+        Err(TexturePackError::DimensionsExceedLimit { .. })
+    ));
+}
+
+#[test]
+fn rt64_rtz_pack_with_rt64_json_and_dds_matches_rt64_v5_and_rice_keys() {
+    let dir = TempDir::new("community-rtz");
+    // Build a 4x2 RGBA16 tile and compute both its RT64 v5 hash and Rice key.
+    let pixels: [u8; 16] = [
+        0xF8, 0x01, 0x07, 0xC1, 0x00, 0x3F, 0xFF, 0xFF, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE,
+        0xF1,
+    ];
+    let mut tmem = empty_tmem();
+    write_tmem_row_bytes(&mut tmem, 0, 1, 0, &pixels[0..8], false);
+    write_tmem_row_bytes(&mut tmem, 0, 1, 1, &pixels[8..16], false);
+    let tile = make_tile_binding(0, 1, 4, 2, 0, 2, 0, TLUT_MODE_DISABLED);
+    let rt64 = compute_admitted_rt64_v5_hash(&tmem, tile).unwrap();
+    let rice = compute_rice_tile_key(&tmem, tile).unwrap();
+
+    // Pure cyan BC1 DDS for the RT64-keyed texture, magenta RGBA8 DDS for a Rice-keyed texture.
+    let mut bc1_cyan = [0u8; 8];
+    bc1_cyan[0..2].copy_from_slice(&0x07FFu16.to_le_bytes()); // cyan RGB565
+    bc1_cyan[2..4].copy_from_slice(&0x0000u16.to_le_bytes());
+    let dds_cyan = build_synthetic_dds_fourcc(4, 4, b"DXT1", &bc1_cyan);
+    let dds_magenta = encode_dds_rgba8(4, 4, &[&[255, 0, 255, 255].repeat(16)]).unwrap();
+
+    let rt64_json = format!(
+        r#"{{"configuration":{{"configurationVersion":3,"hashVersion":5,"autoPath":"rt64"}},"textures":[{{"hashes":{{"rt64":"{}"}},"path":"tex/cyan_tile"}}]}}"#,
+        rt64.to_hex()
+    );
+    let rice_dds_name = format!("assets/SYNTH#{}#0#2_all.dds", format!("{:08X}", rice.primary.tex_crc));
+    let rtz_bytes = zip_pack::build_synthetic_zip(&[
+        ("rt64.json", rt64_json.as_bytes(), true),
+        ("tex/cyan_tile.dds", &dds_cyan, true),
+        (&rice_dds_name, &dds_magenta, false),
+    ]);
+    let rtz_path = dir.path().join("synth_pack.rtz");
+    fs::write(&rtz_path, &rtz_bytes).unwrap();
+
+    let control = TexturePackControl::new();
+    let staged = control
+        .stage_override_dir(&rtz_path, None, false)
+        .expect("stage .rtz pack");
+    assert_eq!(staged.report().pack_format, TexturePackFormat::Rt64Rtz);
+    assert_eq!(staged.report().pack_name, "synth_pack.rtz");
+    assert_eq!(staged.report().matched.len(), 2);
+    control.commit_staged(staged).unwrap();
+    assert!(control.has_rt64_overrides());
+    assert!(control.has_rice_overrides());
+
+    let dummy_native = TextureHash::from_rgba8(1, 1, &[1, 2, 3, 255]).unwrap();
+    // RT64 v5 takes precedence over Rice when both are present.
+    let (lk, st) = control.poll_or_request_tile_override(dummy_native, Some(rt64.hash), Some(rice));
+    assert_eq!(lk, OverrideLookupKey::Rt64(rt64.hash));
+    assert!(matches!(st, OverrideLoadStatus::Pending));
+    assert!(control.wait_for_pending_overrides(Duration::from_secs(5)));
+    match control
+        .poll_or_request_tile_override(dummy_native, Some(rt64.hash), Some(rice))
+        .1
+    {
+        OverrideLoadStatus::Ready(img) => {
+            assert_eq!(&img.mip_levels()[0][0..4], &[0, 255, 255, 255]);
+        }
+        other => panic!("expected Ready cyan BC1 DDS from .rtz, got {other:?}"),
+    }
+
+    // Without RT64 hash, Rice .dds entry resolves cleanly.
+    let (lk_r, _) = control.poll_or_request_tile_override(dummy_native, None, Some(rice));
+    assert_eq!(lk_r, OverrideLookupKey::Rice(rice.primary));
+    assert!(control.wait_for_pending_overrides(Duration::from_secs(5)));
+    match control
+        .poll_or_request_tile_override(dummy_native, None, Some(rice))
+        .1
+    {
+        OverrideLoadStatus::Ready(img) => {
+            assert_eq!(&img.mip_levels()[0][0..4], &[255, 0, 255, 255]);
+        }
+        other => panic!("expected Ready magenta DDS from .rtz, got {other:?}"),
     }
 }

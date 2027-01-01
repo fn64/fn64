@@ -2294,6 +2294,321 @@ fn hd_texture_override_sampler_cache_handles_all_aniso_and_filter_combos_without
     let _ = std::fs::remove_dir_all(&temp_root);
 }
 
+/// Community Rice `.zip` (paired `_rgb` + `_a`) and RT64 `.rtz` (`rt64.json` +
+/// BC1 `.dds`) packs replace rendered pixels asynchronously off the render
+/// thread, restore byte-exact native 1x pixels immediately when toggled off,
+/// and never perturb guest TMEM/RDRAM bytes.
+#[test]
+fn community_rice_zip_and_rt64_rtz_dds_replace_pixels_and_restore_on_toggle_off() {
+    use crate::texture_pack::{
+        compute_admitted_rt64_v5_hash, compute_rice_tile_key, encode_rgba8_png, TexturePackConfig,
+        TexturePackControl,
+    };
+    use crate::{
+        PresentationFidelity, TrianglePipelineDeviceOutcome, UninitializedTrianglePipeline,
+    };
+
+    let mut pipe = match pollster::block_on(
+        UninitializedTrianglePipeline::new(crate::HeadlessBackend::default()).request(),
+    )
+    .expect("request headless pipeline")
+    {
+        TrianglePipelineDeviceOutcome::Ready(pipe) => pipe,
+        TrianglePipelineDeviceOutcome::NoAdapter(no) => panic!("host GPU required: {no:?}"),
+    };
+
+    // Synthetic 4x4 green RGBA16 TMEM tile.
+    let mut tmem = crate::TmemGpuProjection {
+        bytes: [0; 4096],
+        validity_words: [u32::MAX; crate::tmem::TMEM_VALIDITY_WORDS],
+    };
+    let green16: u16 = (31 << 6) | 1;
+    for row in 0..4usize {
+        for col in 0..4usize {
+            let off = row * 8 + col * 2;
+            tmem.bytes[off..off + 2].copy_from_slice(&green16.to_be_bytes());
+        }
+    }
+    let tmem_snapshot_before = tmem.bytes;
+    let tile = crate::tmem::TileBindingParams {
+        tmem_word_address: 0,
+        line_words: 1,
+        mask_s: 2,
+        shift_s: 0,
+        mode_s_mirror: 0,
+        mode_s_clamp: 0,
+        mask_t: 2,
+        shift_t: 0,
+        mode_t_mirror: 0,
+        mode_t_clamp: 0,
+        low_s: 0,
+        low_t: 0,
+        high_s: 3 * 4,
+        high_t: 3 * 4,
+        bound: 1,
+        format: 0,
+        pixel_size: 2,
+        palette: 0,
+        lut_mode: 0,
+        reserved_zero: 0,
+    };
+    let rice_key = compute_rice_tile_key(&tmem, tile).expect("rice key").primary;
+    let rt64_hash = compute_admitted_rt64_v5_hash(&tmem, tile).expect("rt64 v5 hash");
+
+    let temp_root = std::env::temp_dir().join(format!(
+        "fn64-community-render-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_root);
+    std::fs::create_dir_all(&temp_root).unwrap();
+
+    // Minimal Stored ZIP writer for clean-IP synthetic archives.
+    let build_zip = |files: &[(&str, &[u8])]| -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data) in files {
+            let off = out.len() as u32;
+            let crc = crc32fast::hash(data);
+            out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+
+            cd.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&off.to_le_bytes());
+            cd.extend_from_slice(name.as_bytes());
+        }
+        let cd_off = out.len() as u32;
+        let cd_len = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        let n = files.len() as u16;
+        out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(&cd_len.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    };
+
+    // 1. Rice .zip with paired _rgb.png (magenta) + _a.png (opaque).
+    let magenta_rgb = encode_rgba8_png(8, 8, &[255, 0, 255, 255].repeat(64)).unwrap();
+    let opaque_a = encode_rgba8_png(8, 8, &[255, 255, 255, 255].repeat(64)).unwrap();
+    let rice_rgb_name = format!("nested/SYNTH#{:08X}#0#2_rgb.png", rice_key.tex_crc);
+    let rice_a_name = format!("nested/SYNTH#{:08X}#0#2_a.png", rice_key.tex_crc);
+    let rice_zip_path = temp_root.join("synth_rice.zip");
+    std::fs::write(
+        &rice_zip_path,
+        build_zip(&[
+            (&rice_rgb_name, &magenta_rgb),
+            (&rice_a_name, &opaque_a),
+        ]),
+    )
+    .unwrap();
+
+    // 2. RT64 .rtz with rt64.json + pure blue BC1 .dds.
+    let mut dds_blue = Vec::with_capacity(136);
+    dds_blue.extend_from_slice(b"DDS ");
+    let mut hdr = [0u8; 124];
+    hdr[0..4].copy_from_slice(&124u32.to_le_bytes());
+    hdr[4..8].copy_from_slice(&0x1007u32.to_le_bytes());
+    hdr[8..12].copy_from_slice(&4u32.to_le_bytes());
+    hdr[12..16].copy_from_slice(&4u32.to_le_bytes());
+    hdr[24..28].copy_from_slice(&1u32.to_le_bytes());
+    hdr[72..76].copy_from_slice(&32u32.to_le_bytes());
+    hdr[76..80].copy_from_slice(&4u32.to_le_bytes());
+    hdr[80..84].copy_from_slice(b"DXT1");
+    hdr[104..108].copy_from_slice(&0x1000u32.to_le_bytes());
+    dds_blue.extend_from_slice(&hdr);
+    let mut bc1_blue = [0u8; 8];
+    bc1_blue[0..2].copy_from_slice(&0x001Fu16.to_le_bytes()); // pure blue RGB565
+    bc1_blue[2..4].copy_from_slice(&0x0000u16.to_le_bytes());
+    dds_blue.extend_from_slice(&bc1_blue);
+    let rt64_json = format!(
+        r#"{{"configuration":{{"configurationVersion":3,"hashVersion":5,"autoPath":"rt64"}},"textures":[{{"hashes":{{"rt64":"{}"}},"path":"tex/blue"}}]}}"#,
+        rt64_hash.to_hex()
+    );
+    let rtz_path = temp_root.join("synth_rt64.rtz");
+    std::fs::write(
+        &rtz_path,
+        build_zip(&[
+            ("rt64.json", rt64_json.as_bytes()),
+            ("tex/blue.dds", &dds_blue),
+        ]),
+    )
+    .unwrap();
+
+    let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x10_0000).unwrap();
+    let key = crate::ColorTargetKey::try_new(
+        layout.address(0x1000).unwrap(),
+        crate::ColorTargetExtent::try_new(8, 8).unwrap(),
+        crate::ColorTargetFormat::Rgba16,
+    )
+    .unwrap();
+    let extent = crate::TriangleTargetExtent {
+        width: 16,
+        height: 16,
+    };
+    let v = |x, y, u, vv| crate::targets::RasterVertex {
+        position: [x, y, 0.5, 1.0],
+        uv: [u, vv],
+        color: [1.0; 4],
+    };
+    let fixture = crate::targets::TriangleFixture {
+        vertices: [
+            v(0.0, 0.0, 0.0, 0.0),
+            v(8.0, 0.0, 128.0, 0.0),
+            v(0.0, 8.0, 0.0, 128.0),
+        ],
+        raster_params: crate::TriangleRasterParams {
+            resolution: [8.0, 8.0],
+            screen_scale: [1.0, 1.0],
+            screen_offset: [0.0, 0.0],
+        },
+        combine_params: crate::CombineParams::from_wire(0x00ff_ffff, 0xffff_f279),
+        extent,
+        tmem,
+        tile_binding: tile,
+        point_sampling: false,
+        alpha_compare_mode: crate::AlphaCompare::None,
+        blend_color: crate::Color4::from_wire(0),
+        env_color: crate::Color4::from_wire(0),
+        prim_color: crate::PrimColor::from_wire(0, 0),
+        blend_params: crate::targets::ResolvedFragmentBlendParams {
+            cycle_count: 1,
+            cycle0: crate::ResolvedBlendCycle {
+                p: crate::BlendColorInput::Combined,
+                a: crate::BlendAlphaInput::Combined,
+                m: crate::BlendColorInput::Combined,
+                b: crate::BlendBInput::Zero,
+            },
+            cycle1: crate::ResolvedBlendCycle {
+                p: crate::BlendColorInput::Combined,
+                a: crate::BlendAlphaInput::Combined,
+                m: crate::BlendColorInput::Combined,
+                b: crate::BlendBInput::Zero,
+            },
+            blend_color: crate::Color4::from_wire(0),
+            fog_color: crate::Color4::from_wire(0),
+            reads_framebuffer_color: false,
+        },
+        depth_compare_enabled: false,
+        depth_update_enabled: false,
+        coverage_destination: crate::state::CoverageDestination::Full,
+        image_read_enabled: false,
+        force_blend: false,
+        antialias_enabled: false,
+        coverage_times_alpha: false,
+        alpha_coverage_select: false,
+        is_rect: false,
+        sprite_filter: crate::PresentationSpriteFilter::Off,
+    };
+
+    let mut render_once = |pack: Option<&TexturePackControl>| -> Vec<u8> {
+        pipe.begin_geometry_span(
+            key,
+            extent,
+            crate::targets::GeometrySpanSeed::Uniform([0; 4]),
+        );
+        let raster = pipe
+            .draw_presentation_resident_with_policy(
+                &[fixture.clone()],
+                PresentationMsaa::Off,
+                pack,
+                PresentationFidelity::default(),
+                crate::vi_scanout::pass::ReadbackPolicy::SyncDiagnostic,
+                |_, _| {},
+            )
+            .expect("draw presentation");
+        pipe.reset_geometry_span();
+        raster.rgba8
+    };
+
+    // Pixel (2, 2) lies squarely inside the triangle.
+    let sample_px = |buf: &[u8]| -> [u8; 4] {
+        let off = (2 * 16 + 2) * 4;
+        [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+    };
+
+    // Baseline native 1x render (green).
+    let baseline = render_once(None);
+    let base_px = sample_px(&baseline);
+    assert!(base_px[1] > 200 && base_px[0] < 20 && base_px[2] < 20, "expected native green, got {base_px:?}");
+
+    // Load Rice .zip (paired _rgb+_a magenta) -> async prime -> replaced pixels!
+    let pack = TexturePackControl::default();
+    assert_eq!(
+        pack.configure(TexturePackConfig {
+            override_dir: rice_zip_path,
+            dump_dir: temp_root.join("dumps"),
+            overrides_enabled: true,
+            dump_enabled: false,
+            rom_sha: None,
+        })
+        .unwrap(),
+        1
+    );
+    let _ = render_once(Some(&pack));
+    assert!(pack.wait_for_pending_overrides(std::time::Duration::from_secs(5)));
+    let rice_frame = render_once(Some(&pack));
+    let rice_px = sample_px(&rice_frame);
+    assert!(
+        rice_px[0] > 200 && rice_px[1] < 20 && rice_px[2] > 200,
+        "expected Rice .zip magenta override, got {rice_px:?}"
+    );
+
+    // Hot-swap to RT64 .rtz (BC1 DDS blue) -> async prime -> replaced pixels!
+    let staged_rtz = pack.stage_override_dir(&rtz_path, None, false).unwrap();
+    pack.commit_staged(staged_rtz).unwrap();
+    let _ = render_once(Some(&pack));
+    assert!(pack.wait_for_pending_overrides(std::time::Duration::from_secs(5)));
+    let rtz_frame = render_once(Some(&pack));
+    let rtz_px = sample_px(&rtz_frame);
+    assert!(
+        rtz_px[2] > 200 && rtz_px[0] < 20 && rtz_px[1] < 20,
+        "expected RT64 .rtz BC1 DDS blue override, got {rtz_px:?}"
+    );
+
+    // Toggle overrides OFF -> exact byte-for-byte restoration to native 1x baseline!
+    pack.set_overrides_enabled(false);
+    let restored = render_once(Some(&pack));
+    assert_eq!(
+        restored, baseline,
+        "toggling overrides off must restore exact native 1x rendered pixels"
+    );
+
+    // Guest TMEM bytes remain completely untouched.
+    assert_eq!(fixture.tmem.bytes, tmem_snapshot_before);
+    assert!(pipe.poisoned().is_none());
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
 /// High-precision HLE geometry (`Standard / Float Vertex + 32-bit Z`) preserves
 /// sub-quarter-pixel float coordinates and 32-bit Z depth ordering on the 4x HD
 /// host path while keeping guest RDRAM 100% bit-identical (zero simulation or

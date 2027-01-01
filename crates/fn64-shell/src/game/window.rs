@@ -41,7 +41,7 @@ use winit::keyboard::KeyCode;
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 pub(super) mod motion;
-mod textures;
+pub(super) mod textures;
 
 pub(super) type EmuSession = EmulationSession<ReadyInfo, FramePayload, EmuCommand, ExitReport>;
 
@@ -3803,7 +3803,8 @@ impl WindowApp {
                         if !textures::is_rom_file(path)
                             && (dock.showing_visuals()
                                 || path.is_dir()
-                                || textures::is_nrm_file(path)) =>
+                                || textures::is_nrm_file(path)
+                                || textures::is_pack_archive_file(path)) =>
                     {
                         dock.open_visuals_tab();
                         let wake_window = Arc::downgrade(window);

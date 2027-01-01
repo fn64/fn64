@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::community::{pack_display_name, TexturePackFormat};
 use super::ktx2_codec::decode_ktx2;
 use super::png_codec::decode_png;
 use super::{
@@ -15,16 +16,28 @@ use super::{
     MAX_OVERRIDE_FILE_BYTES, MAX_OVERRIDE_TEXTURE_DIM,
 };
 
-/// Archive extensions explicitly recognized as out-of-scope for F1 local folder
-/// packs (no archive extraction).
+/// Archive extensions explicitly recognized as unsupported for direct loading.
+/// (`.zip` and `.rtz` are supported community pack archives via `community.rs`.)
 pub const UNSUPPORTED_ARCHIVE_EXTENSIONS: &[&str] =
-    &["zip", "htc", "hts", "nrm", "rtz", "7z", "rar", "tar", "gz"];
+    &["htc", "hts", "nrm", "7z", "rar", "tar", "gz"];
+
+/// Archive extensions that are never auto-extracted when found nested inside a
+/// loose pack directory.
+const NESTED_ARCHIVE_EXTENSIONS: &[&str] =
+    &["zip", "rtz", "htc", "hts", "nrm", "7z", "rar", "tar", "gz"];
 
 /// Return the lowercase archive extension if `path` looks like an unsupported
-/// archive container rather than a local directory or PNG/KTX2 override.
+/// archive container rather than a local directory or supported `.zip`/`.rtz` pack.
 pub fn unsupported_archive_extension(path: &Path) -> Option<String> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     UNSUPPORTED_ARCHIVE_EXTENSIONS
+        .contains(&ext.as_str())
+        .then_some(ext)
+}
+
+pub(crate) fn is_nested_archive_extension(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    NESTED_ARCHIVE_EXTENSIONS
         .contains(&ext.as_str())
         .then_some(ext)
 }
@@ -107,6 +120,9 @@ impl InvalidTextureFileReason {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MatchedTextureEntry {
     pub hash: TextureHash,
+    /// Human-readable community key (`<8hex>#<fmt>#<siz>[#<8hex>]` for Rice,
+    /// `<16hex>` for RT64), or `None` for native fn64 `hash`.
+    pub key_label: Option<String>,
     pub file_name: String,
     pub format: TextureOverrideFormat,
     pub width: u32,
@@ -114,6 +130,14 @@ pub struct MatchedTextureEntry {
     pub mip_levels: u32,
     pub file_len: u64,
     pub file_sha256: Option<[u8; 32]>,
+}
+
+impl MatchedTextureEntry {
+    pub fn display_key(&self) -> String {
+        self.key_label
+            .clone()
+            .unwrap_or_else(|| self.hash.to_hex())
+    }
 }
 
 /// Invalid file recorded in a staged scan preview with its diagnostic reason.
@@ -134,10 +158,12 @@ pub struct TextureFormatConflict {
     pub shadowed_format: TextureOverrideFormat,
 }
 
-/// Complete deterministic preview of a scanned local texture pack directory.
+/// Complete deterministic preview of a scanned local or community texture pack.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TexturePackScanReport {
     pub pack_dir: PathBuf,
+    pub pack_name: String,
+    pub pack_format: TexturePackFormat,
     pub matched: Vec<MatchedTextureEntry>,
     pub invalid: Vec<InvalidTextureFile>,
     pub conflicts: Vec<TextureFormatConflict>,
@@ -203,7 +229,10 @@ impl StagedTexturePack {
                     expected_sha256,
                     ..
                 } => (*expected_len, Some(*expected_sha256)),
-                TextureOverrideSource::FilePath(_) => (0, None),
+                TextureOverrideSource::FilePath(_)
+                | TextureOverrideSource::ZipMember { .. }
+                | TextureOverrideSource::PairedRiceFiles { .. }
+                | TextureOverrideSource::PairedRiceZipMembers { .. } => (0, None),
             };
             index_entries.insert(
                 item.hash,
@@ -212,10 +241,12 @@ impl StagedTexturePack {
                     format: item.format,
                     expected_sha256: file_sha256,
                     source: item.source,
+                    rice_channel_mode: super::community::RiceChannelMode::Rgba,
                 },
             );
             matched.push(MatchedTextureEntry {
                 hash: item.hash,
+                key_label: None,
                 file_name: item.file_name,
                 format: item.format,
                 width: item.width,
@@ -226,6 +257,7 @@ impl StagedTexturePack {
             });
         }
         matched.sort_by(|a, b| a.hash.cmp(&b.hash));
+        let pack_name = pack_display_name(&pack_dir);
         Ok(Self {
             index: TexturePackIndex {
                 entries: index_entries,
@@ -233,6 +265,8 @@ impl StagedTexturePack {
             },
             report: TexturePackScanReport {
                 pack_dir,
+                pack_name,
+                pack_format: TexturePackFormat::Fn64Native,
                 matched,
                 invalid: Vec::new(),
                 conflicts: Vec::new(),
@@ -270,8 +304,10 @@ fn is_canceled(cancel: Option<&AtomicBool>) -> bool {
 fn format_priority(format: TextureOverrideFormat, ext_raw: &str) -> u8 {
     let lowercase = ext_raw == ext_raw.to_ascii_lowercase();
     match (format, lowercase) {
-        (TextureOverrideFormat::Ktx2, true) => 4,
-        (TextureOverrideFormat::Ktx2, false) => 3,
+        (TextureOverrideFormat::Ktx2, true) => 6,
+        (TextureOverrideFormat::Ktx2, false) => 5,
+        (TextureOverrideFormat::Dds, true) => 4,
+        (TextureOverrideFormat::Dds, false) => 3,
         (TextureOverrideFormat::Png, true) => 2,
         (TextureOverrideFormat::Png, false) => 1,
     }
@@ -301,6 +337,8 @@ pub(super) fn stage_dir_inner(
                     index: TexturePackIndex::default(),
                     report: TexturePackScanReport {
                         pack_dir: override_dir.to_path_buf(),
+                        pack_name: pack_display_name(override_dir),
+                        pack_format: TexturePackFormat::Fn64Native,
                         ..Default::default()
                     },
                 });
@@ -456,7 +494,7 @@ pub(super) fn stage_dir_inner(
             continue;
         }
 
-        if let Some(extension) = unsupported_archive_extension(&path) {
+        if let Some(extension) = is_nested_archive_extension(&path) {
             invalid.push(InvalidTextureFile {
                 file_name,
                 reason: InvalidTextureFileReason::UnsupportedArchive { extension },
@@ -562,6 +600,8 @@ pub(super) fn stage_dir_inner(
                 TextureOverrideFormat::Ktx2 => {
                     decode_ktx2(&bytes).map(|img| (img.width(), img.height(), img.mip_level_count()))
                 }
+                TextureOverrideFormat::Dds => super::dds_codec::decode_dds(&bytes)
+                    .map(|img| (img.width(), img.height(), img.mip_level_count())),
             };
             match validated {
                 Ok((w, h, mips)) => (w, h, mips, len, Some(sha)),
@@ -603,6 +643,7 @@ pub(super) fn stage_dir_inner(
         entry.expected_sha256 = file_sha256;
         let matched_entry = MatchedTextureEntry {
             hash,
+            key_label: None,
             file_name: file_name.clone(),
             format,
             width,
@@ -670,6 +711,8 @@ pub(super) fn stage_dir_inner(
         },
         report: TexturePackScanReport {
             pack_dir: override_dir.to_path_buf(),
+            pack_name: pack_display_name(override_dir),
+            pack_format: TexturePackFormat::Fn64Native,
             matched,
             invalid,
             conflicts,
