@@ -778,3 +778,23 @@ Proposals only; none is in this PR.
    equivalents; RT64 oracle on Windows; per-target release goldens; Linux packaging and signed Windows distribution.
 
 Open issues are the `cross-platform` label: `scripts/ci-main-status.sh --issues`.
+
+## Flagship play measurements
+
+Generated K10 drivers accept `--flagship ROM SCRIPT PINS REPORT [PACK]` on macOS.
+Use the release artifacts from `scripts/build-aot-gate.sh` and its `--k10` mode
+with native overlays. SCRIPT contains one `[buttons, stick_x, stick_y]` row per VI.
+PINS is a JSON array of five increasing one-based fields ending at the last row.
+The presentation and cost window runs from the first to the last pin inclusive.
+
+The shared session boot enables 4× geometry and 16:9. At each pin the probe
+hashes the exact 1× post-VI width and height (big-endian u32) and RGBA bytes,
+then writes a strip of those pictures beside the JSON. The HD and wide counts
+come from delivered geometry, including completion of pending GPU work.
+Native counts and shares cover both the entire session and the play window.
+Some mapped programs run native code only during boot. Native share divides
+generated guest instructions by canonical guest instructions
+less batched inert spins (`retire_inert_idle_spin` in the ABI). Darwin's
+`proc_pid_rusage` (`RUSAGE_INFO_V4`, SDK sys/resource.h) counts retired host
+instructions across the process. This is a headless cost proxy. It cannot
+certify interactive frame pacing, sound or the app's settings wiring.

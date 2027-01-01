@@ -6,6 +6,8 @@
 #[path = "../../corpus-reel/src/boot.rs"]
 mod boot;
 mod cpu_trace;
+#[cfg(target_os = "macos")]
+mod flagship;
 mod panic_counters;
 #[cfg(feature = "turn-check")]
 pub mod turn_check;
@@ -376,6 +378,10 @@ pub fn run_generated(probe: GeneratedProbe) {
         probe.dirty, FN64_DIRTY,
         "generator and K10 tree states differ"
     );
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some("--flagship") {
+        return flagship::run(probe);
+    }
     run_tapped(Some(probe));
 }
 

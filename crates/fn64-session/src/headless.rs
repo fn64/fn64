@@ -155,6 +155,16 @@ pub fn boot_prepared_with_wgpu_knobs(
     generated: Option<GeneratedProgram>,
     wgpu_knobs: fn64_render_wgpu::WgpuKnobs,
 ) -> BootInfo {
+    boot_with_presentation(prepared, options, generated, wgpu_knobs).0
+}
+
+/// Keep the same boot path for callers measuring enhanced post-VI deliveries.
+pub fn boot_with_presentation(
+    prepared: PreparedRom,
+    options: BootOptions,
+    generated: Option<GeneratedProgram>,
+    wgpu_knobs: fn64_render_wgpu::WgpuKnobs,
+) -> (BootInfo, fn64_render_wgpu::PresentationGeometryControl) {
     let tv_type = prepared.tv_type();
     let inference = prepared.save_inference();
     let save_type = match options.save_type {
@@ -265,6 +275,7 @@ pub fn boot_prepared_with_wgpu_knobs(
     }
 
     let (mut backend, session) = new_headless_wgpu_backend(&wgpu_knobs);
+    let control = backend.presentation_geometry_control();
     backend
         .enable_presented_post_vi_field_delivery()
         .expect("enable post-VI delivery");
@@ -284,7 +295,7 @@ pub fn boot_prepared_with_wgpu_knobs(
             caches: options.caches,
         })
         .unwrap_or_else(|error| panic!("{error}"));
-    info
+    (info, control)
 }
 
 fn new_headless_wgpu_backend(

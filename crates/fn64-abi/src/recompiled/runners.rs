@@ -1655,6 +1655,7 @@ fn retire_inert_idle_spin(
     }
     let extra = iterations.get() * IDLE_SPIN_ITERATION_INSTRUCTIONS;
     dispatched.instructions += extra;
+    IDLE_INSTRUCTIONS.with(|n| n.set(n.get() + u64::from(extra)));
     ctx.advance_cop0_random(extra);
 }
 
@@ -2988,7 +2989,17 @@ pub(crate) fn take_pending_osthread_status() -> Option<u32> {
     PENDING_OSTHREAD_STATUS.with(std::cell::Cell::take)
 }
 
+thread_local! {
+    static IDLE_INSTRUCTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Canonical instructions charged for batched inert spins without executing guest code.
+pub fn batched_idle_instructions() -> u64 {
+    IDLE_INSTRUCTIONS.with(std::cell::Cell::get)
+}
+
 pub(super) fn reset_for_session() {
+    IDLE_INSTRUCTIONS.with(|n| n.set(0));
     PENDING_OSTHREAD_STATUS.with(|pending| pending.set(None));
     SHARED_TLB.with(|shared| shared.set(None));
     #[cfg(feature = "dynamic-mapped-runtime")]
