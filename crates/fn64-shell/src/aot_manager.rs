@@ -2042,6 +2042,8 @@ impl Engine {
         if let Some(store) = observed_store.filter(|_| build.overlays == "native") {
             command.arg("--observed-store").arg(store);
         }
+        let rustc_exe = self.toolchain_bin.join(native_executable_name("rustc"));
+        command.env("RUSTC", &rustc_exe);
         let mut path = vec![self.toolchain_bin.clone()];
         if let Some(existing) = std::env::var_os("PATH") {
             path.extend(std::env::split_paths(&existing));
@@ -11210,6 +11212,10 @@ mod cross_platform_tests {
         let path_entries: Vec<PathBuf> =
             std::env::split_paths(envs.get("PATH").expect("PATH set")).collect();
         assert_eq!(path_entries.first(), Some(&toolchain_bin));
+        assert_eq!(
+            envs.get("RUSTC").map(PathBuf::from),
+            Some(toolchain_bin.join(native_executable_name("rustc")))
+        );
     }
 
     #[test]

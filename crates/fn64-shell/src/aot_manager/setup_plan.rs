@@ -1302,6 +1302,11 @@ fn probe_windows_gnullvm_bundled_linker(
     probe: &dyn EnvProbe,
 ) -> Option<DetectedLinker> {
     let lld_candidates = [
+        join_segments(
+            host_os,
+            cached_root,
+            &["lib", "rustlib", target_triple, "bin", "rust-lld.exe"],
+        ),
         join_segments(host_os, cached_root, &["bin", "rust-lld.exe"]),
         join_segments(host_os, cached_root, &["bin", "lld.exe"]),
         join_segments(
@@ -2420,6 +2425,32 @@ mod tests {
         assert_eq!(plan.missing_layers.len(), 1);
         assert_eq!(plan.missing_layers[0].id, LayerId::Layer1Engine);
         assert_eq!(plan.total_download_bytes, ESTIMATED_LAYER1_ENGINE_BYTES);
+
+        // Also verify official Rust 1.100.0 rustlib `<target>/bin/rust-lld.exe` path.
+        let rustlib_lld = format!(
+            r"{data}\toolchains\rustc-1.100.0-x86_64-pc-windows-gnullvm\lib\rustlib\x86_64-pc-windows-gnullvm\bin\rust-lld.exe"
+        );
+        let probe_rustlib_lld = MockProbe::new(HostOs::Windows, HostArch::X86_64)
+            .with_file(&cached_rustc, "stub")
+            .with_cmd(
+                &cached_rustc,
+                &["--version"],
+                true,
+                "rustc 1.100.0 (cached 2026-06-01)\n",
+                "",
+            )
+            .with_file(&rustlib_lld, "stub")
+            .with_file(&cached_crt, "stub");
+        let plan2 = probe_native_setup_with(&probe_rustlib_lld, Path::new(data), None, Some(REV));
+        assert_eq!(plan2.status, SetupStatus::NeedsLayer1);
+        assert_eq!(
+            plan2.detected_tools.linker.as_ref().unwrap().kind,
+            LinkerKind::WindowsGnullvmBundled
+        );
+        assert_eq!(
+            plan2.detected_tools.linker.as_ref().unwrap().path.as_deref(),
+            Some(Path::new(&rustlib_lld))
+        );
     }
 
     #[test]

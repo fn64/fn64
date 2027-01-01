@@ -378,6 +378,14 @@ class PreviewWorkflowContractTests(unittest.TestCase):
         for key in ("macos-arm64", "windows-x64", "windows-gnullvm-layer1", "linux-x64"):
             self.assertIn(f"shared-key: {key}\n", workflow)
         self.assertEqual(workflow.count("uses: rui314/setup-mold@v1"), 1)
+        pwsh_blocks = re.findall(
+            r"(?m)^([ ]*)shell:\s*pwsh\n\1run:\s*\|\n((?:\1[ ]+.*\n|\n)+)",
+            workflow,
+        )
+        self.assertEqual(len(pwsh_blocks), 2)
+        for _indent, body in pwsh_blocks:
+            self.assertIn('$ErrorActionPreference = "Stop"', body)
+            self.assertIn("$PSNativeCommandUseErrorActionPreference = $true", body)
         # Ensure inputs are only referenced in env:/with:/if: fields, never interpolated inside run: blocks.
         in_run_block = False
         run_indent = 0

@@ -2744,8 +2744,9 @@ impl ShardCacheContext {
                 cache_dir.display()
             )
         })?;
-        let rustc_vv_out = Command::new("rustc")
+        let rustc_vv_out = Command::new(rustc_program())
             .arg("-vV")
+            .env("RUSTUP_AUTO_INSTALL", "0")
             .output()
             .map_err(|error| format!("invoking `rustc -vV`: {error}"))?;
         if !rustc_vv_out.status.success() {
@@ -3223,24 +3224,219 @@ where
     })
 }
 
-fn link_driver(
-    temp: &TempDirGuard,
-    driver_source: &str,
-    shard_rlibs: &[PathBuf],
+fn rustc_program() -> std::ffi::OsString {
+    std::env::var_os("RUSTC")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from("rustc"))
+}
+
+fn parse_rustc_host_triple(vv_stdout: &str) -> Option<String> {
+    vv_stdout.lines().find_map(|line| {
+        let trimmed = line.trim();
+        let rest = trimmed.strip_prefix("host:")?;
+        let triple = rest.trim();
+        (!triple.is_empty()).then(|| triple.to_owned())
+    })
+}
+
+fn is_windows_gnullvm_triple(triple: &str) -> bool {
+    triple.ends_with("-pc-windows-gnullvm")
+}
+
+fn extract_explicit_target_arg(args: &[std::ffi::OsString]) -> Option<String> {
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index].to_string_lossy();
+        if arg == "--target" {
+            if let Some(next) = args.get(index + 1) {
+                let value = next.to_string_lossy();
+                if !value.is_empty() {
+                    return Some(value.into_owned());
+                }
+            }
+            index += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--target=") {
+            if !value.is_empty() {
+                return Some(value.to_owned());
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+fn has_explicit_linker_override(args: &[std::ffi::OsString]) -> bool {
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index].to_string_lossy();
+        if arg == "-C" {
+            if let Some(next) = args.get(index + 1) {
+                let value = next.to_string_lossy();
+                if value.starts_with("linker=") || value.starts_with("linker-flavor=") {
+                    return true;
+                }
+            }
+            index += 2;
+            continue;
+        }
+        if arg.starts_with("-Clinker=") || arg.starts_with("-Clinker-flavor=") {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Emit stable Rust 1.100.0 self-contained LLD linking flags for `*-pc-windows-gnullvm`
+/// so clean Windows hosts without Visual Studio or `x86_64-w64-mingw32-clang` link
+/// directly through the Layer 2 sysroot's bundled `rust-lld.exe` / `ld.lld.exe` and
+/// `lib/rustlib/<target>/lib/self-contained/` MinGW UCRT stubs.
+///
+/// Notes verified against `rustc 1.100.0`:
+/// - `rust-lld.exe` / `lld.exe` require `-flavor gnu` (injected by `-C linker-flavor=ld.lld`).
+/// - `gcc-ld/ld.lld.exe` already injects `-flavor gnu` internally and rejects `-flavor`,
+///   so it pairs with `-C linker-flavor=ld`.
+/// - Non-`windows-gnullvm` targets return an empty vec (zero impact on macOS/Linux/MSVC).
+fn resolve_gnullvm_self_contained_link_args_with(
+    target_triple: &str,
+    host_triple: Option<&str>,
+    sysroot: Option<&Path>,
+    is_file: impl Fn(&Path) -> bool,
+) -> Vec<std::ffi::OsString> {
+    if !is_windows_gnullvm_triple(target_triple) {
+        return Vec::new();
+    }
+
+    let push_pair = |flavor: &str, linker: std::ffi::OsString| -> Vec<std::ffi::OsString> {
+        let mut linker_opt = std::ffi::OsString::from("linker=");
+        linker_opt.push(linker);
+        vec![
+            std::ffi::OsString::from("-C"),
+            std::ffi::OsString::from(format!("linker-flavor={flavor}")),
+            std::ffi::OsString::from("-C"),
+            linker_opt,
+            std::ffi::OsString::from("-C"),
+            std::ffi::OsString::from("link-self-contained=yes"),
+        ]
+    };
+
+    if let Some(root) = sysroot {
+        let mut multi_flavor_candidates = vec![
+            root.join("lib")
+                .join("rustlib")
+                .join(target_triple)
+                .join("bin")
+                .join("rust-lld.exe"),
+        ];
+        if let Some(host) = host_triple.filter(|h| *h != target_triple) {
+            multi_flavor_candidates.push(
+                root.join("lib")
+                    .join("rustlib")
+                    .join(host)
+                    .join("bin")
+                    .join("rust-lld.exe"),
+            );
+        }
+        multi_flavor_candidates.push(root.join("bin").join("rust-lld.exe"));
+        multi_flavor_candidates.push(root.join("bin").join("lld.exe"));
+
+        for candidate in multi_flavor_candidates {
+            if is_file(&candidate) {
+                return push_pair("ld.lld", candidate.into_os_string());
+            }
+        }
+
+        let mut gnu_wrapper_candidates = vec![
+            root.join("lib")
+                .join("rustlib")
+                .join(target_triple)
+                .join("bin")
+                .join("gcc-ld")
+                .join("ld.lld.exe"),
+        ];
+        if let Some(host) = host_triple.filter(|h| *h != target_triple) {
+            gnu_wrapper_candidates.push(
+                root.join("lib")
+                    .join("rustlib")
+                    .join(host)
+                    .join("bin")
+                    .join("gcc-ld")
+                    .join("ld.lld.exe"),
+            );
+        }
+        for candidate in gnu_wrapper_candidates {
+            if is_file(&candidate) {
+                return push_pair("ld", candidate.into_os_string());
+            }
+        }
+    }
+
+    // `rustc` prepends `<sysroot>/lib/rustlib/<host>/bin` to linker PATH, so
+    // `rust-lld.exe` resolves from the active gnullvm toolchain even when the
+    // sysroot path could not be probed directly.
+    push_pair("ld.lld", std::ffi::OsString::from("rust-lld.exe"))
+}
+
+fn query_rustc_host_and_sysroot() -> Result<(String, PathBuf), String> {
+    let program = rustc_program();
+    let vv = Command::new(&program)
+        .arg("-vV")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .output()
+        .map_err(|error| format!("invoking `rustc -vV`: {error}"))?;
+    if !vv.status.success() {
+        return Err(format!(
+            "`rustc -vV` exited {}: {}",
+            vv.status,
+            String::from_utf8_lossy(&vv.stderr).trim()
+        ));
+    }
+    let host = parse_rustc_host_triple(&String::from_utf8_lossy(&vv.stdout))
+        .ok_or_else(|| "could not parse `host:` triple from `rustc -vV`".to_owned())?;
+
+    let sysroot_out = Command::new(&program)
+        .args(["--print", "sysroot"])
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .output()
+        .map_err(|error| format!("invoking `rustc --print sysroot`: {error}"))?;
+    if !sysroot_out.status.success() {
+        return Err(format!(
+            "`rustc --print sysroot` exited {}: {}",
+            sysroot_out.status,
+            String::from_utf8_lossy(&sysroot_out.stderr).trim()
+        ));
+    }
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot_out.stdout).trim());
+    Ok((host, sysroot))
+}
+
+fn build_driver_link_args(
     driver_flags: &[&str],
     runtime_link_args: &[std::ffi::OsString],
-) -> Result<PathBuf, String> {
-    let driver_source_path = temp.path().join("generated_runner.rs");
-    std::fs::write(&driver_source_path, driver_source)
-        .map_err(|error| format!("writing generated runner source: {error}"))?;
-    let binary = temp
-        .path()
-        .join(format!("generated_runner{}", std::env::consts::EXE_SUFFIX));
+    shard_rlibs: &[PathBuf],
+    binary: &Path,
+    driver_source_path: &Path,
+    rustc_host: &str,
+    rustc_sysroot: Option<&Path>,
+    is_file: impl Fn(&Path) -> bool,
+) -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = Vec::with_capacity(
-        driver_flags.len() + runtime_link_args.len() + shard_rlibs.len() * 2 + 3,
+        driver_flags.len() + runtime_link_args.len() + shard_rlibs.len() * 2 + 10,
     );
     args.extend(driver_flags.iter().map(std::ffi::OsString::from));
     args.extend(runtime_link_args.iter().cloned());
+    if !has_explicit_linker_override(&args) {
+        let explicit_target = extract_explicit_target_arg(&args);
+        let effective_target = explicit_target.as_deref().unwrap_or(rustc_host);
+        args.extend(resolve_gnullvm_self_contained_link_args_with(
+            effective_target,
+            Some(rustc_host),
+            rustc_sysroot,
+            is_file,
+        ));
+    }
     for (unit_index, shard_rlib_path) in shard_rlibs.iter().enumerate() {
         if shard_rlib_path
             .extension()
@@ -3260,6 +3456,33 @@ fn link_driver(
     args.push("-o".into());
     args.push(binary.as_os_str().to_os_string());
     args.push(driver_source_path.as_os_str().to_os_string());
+    args
+}
+
+fn link_driver(
+    temp: &TempDirGuard,
+    driver_source: &str,
+    shard_rlibs: &[PathBuf],
+    driver_flags: &[&str],
+    runtime_link_args: &[std::ffi::OsString],
+) -> Result<PathBuf, String> {
+    let driver_source_path = temp.path().join("generated_runner.rs");
+    std::fs::write(&driver_source_path, driver_source)
+        .map_err(|error| format!("writing generated runner source: {error}"))?;
+    let binary = temp
+        .path()
+        .join(format!("generated_runner{}", std::env::consts::EXE_SUFFIX));
+    let (rustc_host, rustc_sysroot) = query_rustc_host_and_sysroot()?;
+    let args = build_driver_link_args(
+        driver_flags,
+        runtime_link_args,
+        shard_rlibs,
+        &binary,
+        &driver_source_path,
+        &rustc_host,
+        Some(&rustc_sysroot),
+        |path| path.is_file(),
+    );
     let mut command =
         rustc_command_with_args(temp.path(), &temp.path().join("driver.rsp"), &args)?;
     let output = command
@@ -3400,7 +3623,8 @@ fn rustc_command_with_args(
         .iter()
         .map(|arg| arg.as_encoded_bytes().len() + 3)
         .sum();
-    let mut command = Command::new("rustc");
+    let mut command = Command::new(rustc_program());
+    command.env("RUSTUP_AUTO_INSTALL", "0");
     if cfg!(windows) || total_bytes > RUSTC_RESPONSE_FILE_THRESHOLD {
         let body = format_rustc_response_file(&full_args)?;
         std::fs::write(response_file_path, body).map_err(|error| {
@@ -3423,7 +3647,8 @@ fn generated_rustc(source_dir: &Path) -> Command {
     // Rust panic locations and rlib metadata would otherwise embed the per-run directory.
     let mut remap = source_dir.as_os_str().to_owned();
     remap.push("=/fn64-generated");
-    let mut command = Command::new("rustc");
+    let mut command = Command::new(rustc_program());
+    command.env("RUSTUP_AUTO_INSTALL", "0");
     command.arg("--remap-path-prefix").arg(remap);
     command
 }
@@ -7052,5 +7277,176 @@ mod tests {
             .images
             .iter()
             .all(|image| image.bank.bank.starts_with("evaluated_boot_stage2_")));
+    }
+
+    #[test]
+    fn gnullvm_driver_link_args_select_bundled_rust_lld_and_self_contained_without_clang() {
+        let sysroot = Path::new("/data/toolchains/rustc-1.100.0-x86_64-pc-windows-gnullvm");
+        let bundled_rust_lld = sysroot
+            .join("lib")
+            .join("rustlib")
+            .join("x86_64-pc-windows-gnullvm")
+            .join("bin")
+            .join("rust-lld.exe");
+        let driver_flags = ["--edition=2021", "-C", "opt-level=2"];
+        let runtime_args = vec![
+            std::ffi::OsString::from("--extern"),
+            std::ffi::OsString::from("fn64_shell_play=target/libfn64_shell_play.rlib"),
+        ];
+        let shards = vec![PathBuf::from("shard_0.rlib")];
+        let bin = Path::new("generated_runner.exe");
+        let src = Path::new("generated_runner.rs");
+
+        // 1. Official Rust 1.100.0 layout (`lib/rustlib/<triple>/bin/rust-lld.exe`)
+        //    selects `-C linker-flavor=ld.lld -C linker=<rust-lld.exe> -C link-self-contained=yes`.
+        let argv = build_driver_link_args(
+            &driver_flags,
+            &runtime_args,
+            &shards,
+            bin,
+            src,
+            "x86_64-pc-windows-gnullvm",
+            Some(sysroot),
+            |p| p == bundled_rust_lld,
+        );
+        let strs: Vec<String> = argv
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let expected_linker = format!("linker={}", bundled_rust_lld.display());
+        assert!(strs.windows(2).any(|w| w == ["-C", "linker-flavor=ld.lld"]), "{strs:?}");
+        assert!(strs.windows(2).any(|w| w == ["-C", expected_linker.as_str()]), "{strs:?}");
+        assert!(strs.windows(2).any(|w| w == ["-C", "link-self-contained=yes"]), "{strs:?}");
+
+        // 2. `gcc-ld/ld.lld.exe` only -> selects `-C linker-flavor=ld` (NOT `ld.lld`,
+        //    because the `gcc-ld/ld.lld` wrapper already passes `-flavor gnu` internally).
+        let gcc_ld_wrapper = sysroot
+            .join("lib")
+            .join("rustlib")
+            .join("x86_64-pc-windows-gnullvm")
+            .join("bin")
+            .join("gcc-ld")
+            .join("ld.lld.exe");
+        let wrapper_argv = build_driver_link_args(
+            &driver_flags,
+            &runtime_args,
+            &shards,
+            bin,
+            src,
+            "x86_64-pc-windows-gnullvm",
+            Some(sysroot),
+            |p| p == gcc_ld_wrapper,
+        );
+        let wrapper_strs: Vec<String> = wrapper_argv
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let expected_wrapper = format!("linker={}", gcc_ld_wrapper.display());
+        assert!(wrapper_strs.windows(2).any(|w| w == ["-C", "linker-flavor=ld"]), "{wrapper_strs:?}");
+        assert!(
+            wrapper_strs.windows(2).any(|w| w == ["-C", expected_wrapper.as_str()]),
+            "{wrapper_strs:?}"
+        );
+        assert!(
+            wrapper_strs.windows(2).any(|w| w == ["-C", "link-self-contained=yes"]),
+            "{wrapper_strs:?}"
+        );
+
+        // 3. Fallback when sysroot files are not directly visible -> `rust-lld.exe` via rustc PATH.
+        let fallback_argv = build_driver_link_args(
+            &driver_flags,
+            &runtime_args,
+            &shards,
+            bin,
+            src,
+            "x86_64-pc-windows-gnullvm",
+            Some(sysroot),
+            |_| false,
+        );
+        let fallback_strs: Vec<String> = fallback_argv
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(fallback_strs.windows(2).any(|w| w == ["-C", "linker-flavor=ld.lld"]), "{fallback_strs:?}");
+        assert!(fallback_strs.windows(2).any(|w| w == ["-C", "linker=rust-lld.exe"]), "{fallback_strs:?}");
+        assert!(
+            fallback_strs.windows(2).any(|w| w == ["-C", "link-self-contained=yes"]),
+            "{fallback_strs:?}"
+        );
+
+        // 4. Explicit caller linker override is preserved without duplicate flags.
+        let explicit_override = vec![
+            std::ffi::OsString::from("-C"),
+            std::ffi::OsString::from("linker=custom-lld.exe"),
+        ];
+        let override_argv = build_driver_link_args(
+            &driver_flags,
+            &explicit_override,
+            &shards,
+            bin,
+            src,
+            "x86_64-pc-windows-gnullvm",
+            Some(sysroot),
+            |p| p == bundled_rust_lld,
+        );
+        let override_strs: Vec<String> = override_argv
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!override_strs.iter().any(|s| s == "link-self-contained=yes"), "{override_strs:?}");
+
+        // 5. Zero impact on macOS, Linux, and Windows MSVC hosts.
+        for host in [
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-gnu",
+            "x86_64-pc-windows-msvc",
+        ] {
+            let native_argv = build_driver_link_args(
+                &driver_flags,
+                &runtime_args,
+                &shards,
+                bin,
+                src,
+                host,
+                Some(sysroot),
+                |_| true,
+            );
+            let native_strs: Vec<String> = native_argv
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                !native_strs.iter().any(|s| s.starts_with("linker-flavor=")
+                    || s.starts_with("linker=")
+                    || s.starts_with("link-self-contained=")),
+                "unexpected gnullvm linker flags on {host}: {native_strs:?}"
+            );
+        }
+
+        // 6. Explicit `--target x86_64-pc-windows-gnullvm` activates self-contained flags even on non-gnullvm host.
+        let cross_args = vec![
+            std::ffi::OsString::from("--target"),
+            std::ffi::OsString::from("x86_64-pc-windows-gnullvm"),
+        ];
+        let cross_argv = build_driver_link_args(
+            &driver_flags,
+            &cross_args,
+            &shards,
+            bin,
+            src,
+            "x86_64-pc-windows-msvc",
+            Some(sysroot),
+            |p| p == bundled_rust_lld,
+        );
+        let cross_strs: Vec<String> = cross_argv
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(cross_strs.windows(2).any(|w| w == ["-C", "link-self-contained=yes"]), "{cross_strs:?}");
+        assert_eq!(
+            parse_rustc_host_triple("rustc 1.100.0 (abc)\nbinary: rustc\nhost: x86_64-pc-windows-gnullvm\n"),
+            Some("x86_64-pc-windows-gnullvm".to_owned())
+        );
     }
 }

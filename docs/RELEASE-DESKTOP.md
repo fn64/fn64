@@ -337,9 +337,9 @@ app updates never re-download the pinned Rust compiler toolchain:
 - **Layer 2 (per `rust-toolchain.toml` compiler pin, e.g. `1.100.0`):** packaged
   by [`scripts/package-aot-layer2.py`](../scripts/package-aot-layer2.py) via the
   manual [`Layer 2 compiler toolchain packs`](../.github/workflows/release-toolchain-packs.yml)
-  workflow (`workflow_dispatch`, default `draft: true`, `prerelease: true`) when
-  `rust-toolchain.toml` bumps:
-  - `toolchain-1.100.0-windows-gnullvm.tar.zst` (self-contained `rustc` + `rust-std` + `lld` + ZPL-2.1 `mingw-w64` UCRT link stubs; zero Visual Studio Build Tools required)
+  workflow (`workflow_dispatch`, unconditionally published as a draft prerelease
+  so public release flips remain owner-only) when `rust-toolchain.toml` bumps:
+  - `toolchain-1.100.0-windows-gnullvm.tar.zst` (self-contained `rustc` + `rust-std` + bundled `rust-lld.exe` + ZPL-2.1 `mingw-w64` UCRT link stubs; zero Visual Studio Build Tools or external `clang` required — `fn64-discover` links directly with `-C linker-flavor=ld.lld -C linker=<sysroot>/lib/rustlib/x86_64-pc-windows-gnullvm/bin/rust-lld.exe -C link-self-contained=yes`)
   - `toolchain-1.100.0-windows-msvc.tar.zst` (minimal `rustc` + `rust-std` for hosts with MSVC SDK)
   - `toolchain-1.100.0-macos-arm64.tar.zst`
   - `toolchain-1.100.0-linux-x64.tar.zst`
@@ -370,4 +370,27 @@ python3 scripts/clean-ip-bundle-audit.py --aot-layer2 --bundle <layer2-stage-dir
 # Verify packed archives and manifests (SHA-256, tar safety, layout, notices, toolchain pin)
 python3 scripts/package-aot-layer1.py verify --manifest aot-engine-<rev>-manifest.json --dir <dist-dir>
 python3 scripts/package-aot-layer2.py verify --manifest toolchain-1.100.0-manifest.json --dir <dist-dir>
+```
+
+### Clean Windows `windows-gnullvm` End-to-End Verification (Zero Visual Studio / Clang on PATH)
+
+On a clean Windows x64 host (or a scrubbed PowerShell session with `PATH=C:\Windows\System32;C:\Windows` and MSVC/VS/MSYS2/clang absent):
+
+```powershell
+$ErrorActionPreference = "Stop"
+$PSNativeCommandUseErrorActionPreference = $true
+# 1. Verify and extract Layer 1 + Layer 2 packs into a fresh FN64_DATA_DIR
+python scripts/package-aot-layer1.py verify --archive <dist>/aot-engine-<rev>-windows-gnullvm.tar.zst
+python scripts/package-aot-layer2.py verify --archive <dist>/toolchain-1.100.0-windows-gnullvm.tar.zst
+zstd -d -c <dist>/aot-engine-<rev>-windows-gnullvm.tar.zst | tar -xf - -C <data-dir>
+zstd -d -c <dist>/toolchain-1.100.0-windows-gnullvm.tar.zst | tar -xf - -C <data-dir>
+
+# 2. Run fn64-discover with ONLY the extracted Layer 2 bin/ on PATH (zero VS/MSVC/clang)
+$env:PATH = "<data-dir>\toolchains\rustc-1.100.0-x86_64-pc-windows-gnullvm\bin;C:\Windows\System32;C:\Windows"
+$env:RUSTC = "<data-dir>\toolchains\rustc-1.100.0-x86_64-pc-windows-gnullvm\bin\rustc.exe"
+& "<data-dir>\aot-engine\<rev>\fn64-discover.exe" build-aot-probe `
+  --host shell --overlays native --profile play `
+  --rom <rom.z64> `
+  --probe-artifacts "<data-dir>\aot-engine\<rev>\shell.jsonl" `
+  --out <out\game.exe>
 ```

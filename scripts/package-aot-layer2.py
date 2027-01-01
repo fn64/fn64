@@ -102,6 +102,7 @@ def rustc_relpath_for(target: common.PackTarget) -> str:
 def _windows_gnullvm_lld_candidates(target_triple: str) -> tuple[str, ...]:
     """Mirror setup_plan.rs::probe_windows_gnullvm_bundled_linker lld_candidates."""
     return (
+        f"lib/rustlib/{target_triple}/bin/rust-lld.exe",
         "bin/rust-lld.exe",
         "bin/lld.exe",
         f"lib/rustlib/{target_triple}/bin/gcc-ld/ld.lld.exe",

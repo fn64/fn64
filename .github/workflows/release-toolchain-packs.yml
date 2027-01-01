@@ -7,15 +7,7 @@ on:
         type: string
         default: toolchain-1.100.0
         required: true
-        description: GitHub Release tag for independently cached Layer 2 compiler packs
-      draft:
-        type: boolean
-        default: true
-        description: Keep the GitHub Release as a draft until verified
-      prerelease:
-        type: boolean
-        default: true
-        description: Mark the GitHub Release as a prerelease
+        description: GitHub Release tag for independently cached Layer 2 compiler packs (always published as draft prerelease)
 
 permissions:
   contents: read
@@ -156,6 +148,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           if (-not (Get-Command zstd -ErrorAction SilentlyContinue)) {
             if (Test-Path "C:\msys64\usr\bin\zstd.exe") {
               $env:PATH = "C:\msys64\usr\bin;$env:PATH"
@@ -213,6 +206,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           if (-not (Get-Command zstd -ErrorAction SilentlyContinue)) {
             if (Test-Path "C:\msys64\usr\bin\zstd.exe") {
               $env:PATH = "C:\msys64\usr\bin;$env:PATH"
@@ -264,8 +258,10 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       RELEASE_TAG: ${{ inputs.tag }}
-      RELEASE_DRAFT: ${{ inputs.draft }}
-      RELEASE_PRERELEASE: ${{ inputs.prerelease }}
+      # Unconditional draft prerelease gate: workflow dispatch can never flip a
+      # Layer 2 release to public; publishing stays an explicit owner-only step.
+      RELEASE_DRAFT: "true"
+      RELEASE_PRERELEASE: "true"
       RELEASE_COMMIT: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v7
@@ -332,12 +328,8 @@ jobs:
             echo "Invalid release tag" >&2
             exit 2
           fi
-          if [[ "$RELEASE_DRAFT" != "true" && "$RELEASE_DRAFT" != "false" ]]; then
-            echo "Invalid draft flag" >&2
-            exit 2
-          fi
-          if [[ "$RELEASE_PRERELEASE" != "true" && "$RELEASE_PRERELEASE" != "false" ]]; then
-            echo "Invalid prerelease flag" >&2
+          if [[ "$RELEASE_DRAFT" != "true" || "$RELEASE_PRERELEASE" != "true" ]]; then
+            echo "Refusing non-draft or non-prerelease Layer 2 publish (owner-only public flip)" >&2
             exit 2
           fi
 
@@ -374,9 +366,7 @@ jobs:
 
           title="fn64 Native AOT Layer 2 Toolchain (${rustc_ver})"
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            if [[ "$RELEASE_DRAFT" == "true" ]]; then
-              gh release edit "$RELEASE_TAG" --draft=true
-            fi
+            gh release edit "$RELEASE_TAG" --draft=true --prerelease=true
             gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
             if gh api "repos/${GH_REPO}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
               gh api --method PATCH "repos/${GH_REPO}/git/refs/tags/${RELEASE_TAG}" \
@@ -387,13 +377,13 @@ jobs:
               --target "$RELEASE_COMMIT" \
               --title "$title" \
               --notes-file "$notes_file" \
-              --draft="$RELEASE_DRAFT" \
-              --prerelease="$RELEASE_PRERELEASE"
+              --draft=true \
+              --prerelease=true
           else
             gh release create "$RELEASE_TAG" "${assets[@]}" \
               --target "$RELEASE_COMMIT" \
               --title "$title" \
               --notes-file "$notes_file" \
-              --draft="$RELEASE_DRAFT" \
-              --prerelease="$RELEASE_PRERELEASE"
+              --draft \
+              --prerelease
           fi

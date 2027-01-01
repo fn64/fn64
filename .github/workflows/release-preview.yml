@@ -312,6 +312,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           if (-not (Get-Command zstd -ErrorAction SilentlyContinue)) {
             if (Test-Path "C:\msys64\usr\bin\zstd.exe") {
               $env:PATH = "C:\msys64\usr\bin;$env:PATH"
@@ -396,6 +397,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           if (-not (Get-Command zstd -ErrorAction SilentlyContinue)) {
             if (Test-Path "C:\msys64\usr\bin\zstd.exe") {
               $env:PATH = "C:\msys64\usr\bin;$env:PATH"

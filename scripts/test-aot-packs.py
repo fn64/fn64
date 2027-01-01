@@ -50,25 +50,52 @@ def create_staged_layer1(
     target = common.get_target(pack_id)
     discover_name = f"fn64-discover{target.exe_suffix}"
     rlib_out = stage_dir / rlib_dir / "fn64_shell_play" / "abc123" / "out"
+    cpu_out = stage_dir / rlib_dir / "fn64_cpu_runtime" / "def456" / "out"
+    abi_out = stage_dir / rlib_dir / "fn64_abi" / "ghi789" / "out"
     rlib_out.mkdir(parents=True, exist_ok=True)
+    cpu_out.mkdir(parents=True, exist_ok=True)
+    abi_out.mkdir(parents=True, exist_ok=True)
     discover_path = stage_dir / discover_name
     discover_path.write_bytes(b"synthetic-fn64-discover-binary")
     if target.os_name != "windows":
         discover_path.chmod(0o755)
+    (cpu_out / "libfn64_cpu_runtime-def456.rlib").write_bytes(b"synthetic-cpu-rlib")
+    (abi_out / "libfn64_abi-ghi789.rlib").write_bytes(b"synthetic-abi-rlib")
     (rlib_out / "libfn64_shell_play-abc123.rlib").write_bytes(b"synthetic-rlib-bytes")
+    records = [
+        {
+            "reason": "compiler-artifact",
+            "manifest_path": "crates/fn64-cpu-runtime/Cargo.toml",
+            "target": {"name": "fn64-cpu-runtime", "kind": ["lib"]},
+            "filenames": [f"{rlib_dir}/fn64_cpu_runtime/def456/out/libfn64_cpu_runtime-def456.rlib"],
+            "executable": None,
+            "features": ["default"],
+        },
+        {
+            "reason": "compiler-artifact",
+            "manifest_path": "crates/fn64-abi/Cargo.toml",
+            "target": {"name": "fn64-abi", "kind": ["lib"]},
+            "filenames": [f"{rlib_dir}/fn64_abi/ghi789/out/libfn64_abi-ghi789.rlib"],
+            "executable": None,
+            "features": ["default"],
+        },
+        {
+            "reason": "build-script-executed",
+            "package_id": "path+file:///src/crates/fn64-shell/play#0.1.0",
+            "linked_paths": [f"native={rlib_dir}/fn64_shell_play/abc123/out"],
+        },
+        {
+            "reason": "compiler-artifact",
+            "manifest_path": "crates/fn64-shell/play/Cargo.toml",
+            "target": {"name": "fn64_shell_play", "kind": ["lib"]},
+            "filenames": [f"{rlib_dir}/fn64_shell_play/abc123/out/libfn64_shell_play-abc123.rlib"],
+            "executable": None,
+            "features": ["default"],
+        },
+        {"reason": "build-finished", "success": True},
+    ]
     (stage_dir / "shell.jsonl").write_text(
-        json.dumps(
-            {
-                "reason": "compiler-artifact",
-                "manifest_path": "crates/fn64-shell/play/Cargo.toml",
-                "target": {"name": "fn64_shell_play", "kind": ["rlib"]},
-                "filenames": [f"{rlib_dir}/fn64_shell_play/abc123/out/libfn64_shell_play-abc123.rlib"],
-                "executable": None,
-            }
-        )
-        + "\n"
-        + json.dumps({"reason": "build-finished", "success": True})
-        + "\n",
+        "\n".join(json.dumps(rec) for rec in records) + "\n",
         encoding="utf-8",
     )
     (stage_dir / "engine.json").write_text(
@@ -103,8 +130,10 @@ def create_staged_layer2(stage_dir: Path, pack_id: str) -> Path:
     std_lib.mkdir(parents=True, exist_ok=True)
     (std_lib / "libstd-123456.rlib").write_bytes(b"synthetic-std-rlib")
     if target.bundles_linker:
-        lld_dir = stage_dir / "lib" / "rustlib" / target.target_triple / "bin" / "gcc-ld"
+        bin_dir = stage_dir / "lib" / "rustlib" / target.target_triple / "bin"
+        lld_dir = bin_dir / "gcc-ld"
         lld_dir.mkdir(parents=True, exist_ok=True)
+        (bin_dir / "rust-lld.exe").write_bytes(b"synthetic-rust-lld")
         (lld_dir / "ld.lld.exe").write_bytes(b"synthetic-lld")
         sc_dir = std_lib / "self-contained"
         sc_dir.mkdir(parents=True, exist_ok=True)
@@ -333,9 +362,16 @@ class Layer2PackagingTests(unittest.TestCase):
 
         # 2. windows-gnullvm missing lld or mingw-w64 stubs.
         no_lld = create_staged_layer2(self.root / "no-lld", "windows-gnullvm")
+        (no_lld / "lib/rustlib/x86_64-pc-windows-gnullvm/bin/rust-lld.exe").unlink()
         (no_lld / "lib/rustlib/x86_64-pc-windows-gnullvm/bin/gcc-ld/ld.lld.exe").unlink()
         with self.assertRaisesRegex(ValueError, "bundled lld"):
             layer2.pack_layer2(no_lld, pack_id="windows-gnullvm", output_dir=out_dir)
+
+        # Official Rust 1.100.0 rustlib `bin/rust-lld.exe` alone (without gcc-ld wrapper) passes.
+        rust_lld_only = create_staged_layer2(self.root / "rust-lld-only", "windows-gnullvm")
+        (rust_lld_only / "lib/rustlib/x86_64-pc-windows-gnullvm/bin/gcc-ld/ld.lld.exe").unlink()
+        meta_only = layer2.pack_layer2(rust_lld_only, pack_id="windows-gnullvm", output_dir=self.root / "out-rust-lld")
+        self.assertTrue(meta_only["bundles_linker"])
 
         no_stubs = create_staged_layer2(self.root / "no-stubs", "windows-gnullvm")
         (no_stubs / "lib/rustlib/x86_64-pc-windows-gnullvm/lib/self-contained/crt2.o").unlink()
@@ -476,14 +512,44 @@ class WorkflowAndSetupPlanParityTests(unittest.TestCase):
         self.assertIn("permissions:\n  contents: read\n", wf)
         self.assertIn("  workflow_dispatch:\n    inputs:\n", wf)
         self.assertRegex(wf, rf"(?m)^      tag:\n(?:        .*\n)*?        default: toolchain-{re.escape(pinned)}$")
-        self.assertRegex(wf, r"(?m)^      draft:\n(?:        .*\n)*?        default: true$")
-        self.assertRegex(wf, r"(?m)^      prerelease:\n(?:        .*\n)*?        default: true$")
+        # Blocker 2: workflow_dispatch must NOT expose draft/prerelease override inputs;
+        # Layer 2 packs always publish strictly as draft prereleases.
+        inputs_block = wf.split("  workflow_dispatch:\n    inputs:\n", 1)[1].split("\npermissions:\n", 1)[0]
+        self.assertNotIn("draft:", inputs_block)
+        self.assertNotIn("prerelease:", inputs_block)
+        self.assertIn('RELEASE_DRAFT: "true"', wf)
+        self.assertIn('RELEASE_PRERELEASE: "true"', wf)
+        self.assertNotIn("${{ inputs.draft", wf)
+        self.assertNotIn("${{ inputs.prerelease", wf)
+        self.assertIn("--draft=true", wf)
+        self.assertIn("--prerelease=true", wf)
+        self.assertIn("--draft \\", wf)
+        self.assertIn("--prerelease\n", wf)
         self.assertEqual(wf.count(f"uses: dtolnay/rust-toolchain@{pinned}"), 4)
         self.assertEqual(wf.count("--aot-layer2"), 5)
         self.assertGreaterEqual(wf.count("scripts/clean-ip-bundle-audit.py"), 5)
         self.assertIn("uses: actions/attest-build-provenance@v2", wf)
         self.assertIn("package-aot-layer2.py manifest", wf)
         self.assertIn("package-aot-layer2.py verify", wf)
+
+        # Blocker 3: every `shell: pwsh` block in both workflows must fail on nonzero native exit codes.
+        for wf_file in (
+            REPO_ROOT / ".github/workflows/release-toolchain-packs.yml",
+            REPO_ROOT / ".github/workflows/release-preview.yml",
+        ):
+            text = wf_file.read_text(encoding="ascii")
+            pwsh_blocks = re.findall(
+                r"(?m)^([ ]*)shell:\s*pwsh\n\1run:\s*\|\n((?:\1[ ]+.*\n|\n)+)",
+                text,
+            )
+            self.assertGreaterEqual(len(pwsh_blocks), 2, f"expected >=2 pwsh blocks in {wf_file.name}")
+            for _indent, body in pwsh_blocks:
+                self.assertIn('$ErrorActionPreference = "Stop"', body, f"missing ErrorActionPreference in {wf_file.name}")
+                self.assertIn(
+                    "$PSNativeCommandUseErrorActionPreference = $true",
+                    body,
+                    f"missing PSNativeCommandUseErrorActionPreference in {wf_file.name}",
+                )
 
         # Ensure zero ${{ inputs.* }} shell injection inside run: blocks.
         in_run = False
