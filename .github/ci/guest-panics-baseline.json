@@ -128,7 +128,7 @@
     "crates/fn64-abi/src/task_dispatch/lifecycle.rs::ScheduledRawDpcTaskBatch::into_parts": 2,
     "crates/fn64-abi/src/task_dispatch/lifecycle.rs::ThreadedRenderBackend::accept_completion": 1,
     "crates/fn64-abi/src/task_dispatch/lifecycle.rs::ThreadedRenderBackend::backend_mut": 1,
-    "crates/fn64-abi/src/task_dispatch/lifecycle.rs::ThreadedRenderBackend::new": 4,
+    "crates/fn64-abi/src/task_dispatch/lifecycle.rs::ThreadedRenderBackend::new": 3,
     "crates/fn64-abi/src/task_dispatch/lifecycle.rs::ThreadedRenderBackend::resume_worker_panic": 2,
     "crates/fn64-abi/src/task_dispatch/lifecycle.rs::ThreadedRenderBackend::start_raw_dpc_task_batch": 2,
     "crates/fn64-abi/src/task_dispatch/lifecycle.rs::audio_frames_remaining": 1,
