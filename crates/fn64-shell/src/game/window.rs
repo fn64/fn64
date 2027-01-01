@@ -3791,7 +3791,9 @@ impl WindowApp {
             if let Some(folder) = self.textures.as_mut() {
                 match &event {
                     WindowEvent::HoveredFile(path)
-                        if dock.showing_visuals() && !textures::is_rom_file(path) =>
+                        if dock.showing_visuals()
+                            && !textures::is_rom_file(path)
+                            && !textures::is_zipped_rom_file(path) =>
                     {
                         folder.set_drop_hovered(true);
                         window.request_redraw();
@@ -3801,6 +3803,7 @@ impl WindowApp {
                     }
                     WindowEvent::DroppedFile(path)
                         if !textures::is_rom_file(path)
+                            && !textures::is_zipped_rom_file(path)
                             && (dock.showing_visuals()
                                 || path.is_dir()
                                 || textures::is_nrm_file(path)

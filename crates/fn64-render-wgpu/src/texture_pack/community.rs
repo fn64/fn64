@@ -1,11 +1,11 @@
-//! Auto-detecting community N64 HD texture pack staging for Rice / GlideN64
-//! folders, Rice `.zip` archives, and RT64 `.rtz` / `rt64.json` packs.
+//! Auto-detecting Presentation-only texture pack staging for native fn64
+//! folders and MIT-clean-room RT64 `.rtz` / `.zip` / `rt64.json` packs.
 //!
 //! Strictly `Presentation`-scoped: zero writes to guest RDRAM, zero effect on
 //! `SimulationStateDigest`, and lazy off-render-thread streaming for archive
 //! and loose-file entries.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::Read;
@@ -23,7 +23,9 @@ use super::staging::{
     InvalidTextureFileReason, MatchedTextureEntry, StagedTexturePack, TextureFormatConflict,
     TexturePackScanReport,
 };
-use super::zip_pack::{sanitize_zip_member_path, ZipPackArchive, ZipPackLimits};
+use super::zip_pack::{
+    sanitize_zip_member_path, ZipPackArchive, ZipPackLimits, ZIP_METHOD_ZSTD,
+};
 use super::{
     TextureHash, TextureOverrideEntry, TextureOverrideFormat, TextureOverrideSource,
     TexturePackError, TexturePackIndex, MAX_OVERRIDE_FILE_BYTES, MAX_OVERRIDE_TEXTURE_DIM,
@@ -34,6 +36,12 @@ const MAX_COMMUNITY_PACK_FILES: usize = 65_536;
 const MAX_RT64_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_JSON_DEPTH: usize = 32;
 const HEADER_PREFLIGHT_BYTES: usize = 256;
+/// Upfront Zstd prefix preflight threshold: small archives (including all test
+/// packs) validate every header at staging time; multi-thousand-entry Zstd `.rtz`
+/// packs validate Central Directory + `rt64.json` upfront and stream individual
+/// texture headers/payloads lazily on `"fn64-texture-loader"` so drop-to-play
+/// stays well under 1 second.
+const MAX_UPFRONT_ZSTD_PREFLIGHT_ENTRIES: usize = 64;
 
 /// Detected format of a staged texture pack.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -41,13 +49,11 @@ pub enum TexturePackFormat {
     /// Native fn64 `<32-hex-hash>.{ktx2,png}` directory.
     #[default]
     Fn64Native,
-    /// Loose Rice / GlideN64 folder (flat or nested subdirectories).
-    RiceFolder,
-    /// Community Rice / GlideN64 `.zip` archive.
-    RiceZip,
-    /// RT64 `.rtz` archive (with `rt64.json` and/or RT64/Rice textures).
+    /// RT64 `.rtz` archive (with `rt64.json` and/or RT64 v5 textures).
     Rt64Rtz,
-    /// Loose RT64 folder containing `rt64.json`.
+    /// Community `.zip` archive containing `rt64.json`, RT64 v5, or fn64 overrides.
+    Rt64Zip,
+    /// Loose RT64 folder containing `rt64.json` or RT64 v5 `<16-hex>` textures.
     Rt64Folder,
 }
 
@@ -55,20 +61,18 @@ impl TexturePackFormat {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Fn64Native => "fn64",
-            Self::RiceFolder => "Rice folder",
-            Self::RiceZip => "Rice .zip",
             Self::Rt64Rtz => "RT64 .rtz",
+            Self::Rt64Zip => "RT64 .zip",
             Self::Rt64Folder => "RT64 folder",
         }
     }
 }
 
-/// Strong lookup key distinguishing native fn64, RT64 v5, and Rice overrides.
+/// Strong lookup key distinguishing native fn64 and MIT RT64 v5 overrides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum OverrideLookupKey {
     Fn64(TextureHash),
     Rt64(u64),
-    Rice(RiceTextureKey),
 }
 
 impl fmt::Display for OverrideLookupKey {
@@ -76,12 +80,12 @@ impl fmt::Display for OverrideLookupKey {
         match self {
             Self::Fn64(hash) => write!(f, "{hash}"),
             Self::Rt64(hash) => write!(f, "{hash:016x}"),
-            Self::Rice(key) => write!(f, "{key}"),
         }
     }
 }
 
-/// Channel adjustment applied when loading an unpaired Rice `_rgb` or `_a` file.
+/// Channel adjustment applied when loading an unpaired Rice `_rgb` or `_a` file
+/// referenced through an RT64 `rt64.json` `autoPath: "rice"` mapping.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum RiceChannelMode {
     #[default]
@@ -355,7 +359,7 @@ pub fn stage_pack_path(
             .map(|e| e.to_ascii_lowercase());
         return match ext.as_deref() {
             Some("rtz") => stage_community_archive(path, TexturePackFormat::Rt64Rtz, cancel),
-            Some("zip") => stage_community_archive(path, TexturePackFormat::RiceZip, cancel),
+            Some("zip") => stage_community_archive(path, TexturePackFormat::Rt64Zip, cancel),
             _ => {
                 if let Some(unsupported) = unsupported_archive_extension(path) {
                     Err(TexturePackError::UnsupportedArchive {
@@ -378,14 +382,12 @@ pub fn stage_pack_path(
         });
     }
 
-    // Auto-detect directory layout: RT64 folder (`rt64.json`) -> Rice folder
-    // (Rice-named files, `.dds`, or nested texture subdirs) -> Native fn64 folder.
     match detect_directory_pack_format(path, dump_dir, cancel)? {
         TexturePackFormat::Fn64Native => {
             stage_dir_inner(path, dump_dir, cancel, allow_missing, true, None)
         }
-        other @ (TexturePackFormat::Rt64Folder | TexturePackFormat::RiceFolder) => {
-            stage_community_dir(path, dump_dir, other, cancel)
+        TexturePackFormat::Rt64Folder => {
+            stage_community_dir(path, dump_dir, TexturePackFormat::Rt64Folder, cancel)
         }
         _ => unreachable!(),
     }
@@ -398,8 +400,7 @@ fn detect_directory_pack_format(
 ) -> Result<TexturePackFormat, TexturePackError> {
     let canonical_dump = dump_dir.and_then(|d| fs::canonicalize(d).ok());
     let mut stack = vec![(root.to_path_buf(), 0usize)];
-    let mut saw_rice_or_dds = false;
-    let mut saw_nested_textures = false;
+    let mut saw_rt64_or_nested = false;
     let mut visited = 0usize;
 
     while let Some((dir, depth)) = stack.pop() {
@@ -442,24 +443,22 @@ fn detect_directory_pack_format(
             if name.eq_ignore_ascii_case("rt64.json") && depth <= 1 {
                 return Ok(TexturePackFormat::Rt64Folder);
             }
-            if parse_rice_texture_filename(&name).is_some()
-                || name.to_ascii_lowercase().ends_with(".dds")
-            {
-                saw_rice_or_dds = true;
-            } else if depth > 0 && extension_format(&name).is_some() {
+            if extension_format(&name).is_some() {
                 let stem = Path::new(&name)
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or_default();
-                if TextureHash::from_str(stem).is_ok() || parse_rt64_hex16(stem).is_some() {
-                    saw_nested_textures = true;
+                if parse_rt64_hex16(stem).is_some()
+                    || (depth > 0 && TextureHash::from_str(stem).is_ok())
+                {
+                    saw_rt64_or_nested = true;
                 }
             }
         }
     }
 
-    if saw_rice_or_dds || saw_nested_textures {
-        Ok(TexturePackFormat::RiceFolder)
+    if saw_rt64_or_nested {
+        Ok(TexturePackFormat::Rt64Folder)
     } else {
         Ok(TexturePackFormat::Fn64Native)
     }
@@ -520,10 +519,10 @@ struct RiceSlots {
     alpha: Option<(u8, CommunityAsset)>,
 }
 
-fn community_format_priority(format: TextureOverrideFormat, variant: RiceImageVariant) -> u8 {
+fn rice_slot_priority(format: TextureOverrideFormat, variant: RiceImageVariant) -> u8 {
     let fmt_rank = match format {
-        TextureOverrideFormat::Ktx2 => 3,
-        TextureOverrideFormat::Dds => 2,
+        TextureOverrideFormat::Dds => 3,
+        TextureOverrideFormat::Ktx2 => 2,
         TextureOverrideFormat::Png => 1,
     };
     let var_rank = match variant {
@@ -535,10 +534,131 @@ fn community_format_priority(format: TextureOverrideFormat, variant: RiceImageVa
     var_rank + fmt_rank
 }
 
+impl RiceSlots {
+    fn insert(&mut self, variant: RiceImageVariant, asset: CommunityAsset) {
+        let prio = rice_slot_priority(asset.format, variant);
+        let target = match variant {
+            RiceImageVariant::All | RiceImageVariant::CiByRgba | RiceImageVariant::Bare => {
+                &mut self.full
+            }
+            RiceImageVariant::Rgb => &mut self.rgb,
+            RiceImageVariant::Alpha => &mut self.alpha,
+        };
+        match target {
+            None => *target = Some((prio, asset)),
+            Some((cur_prio, cur_asset)) if prio > *cur_prio => {
+                *cur_prio = prio;
+                *cur_asset = asset;
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn resolve_override(
+        &self,
+    ) -> Result<Option<(TextureOverrideEntry, String, TextureOverrideFormat, u32, u32, u32, u64)>, InvalidTextureFile>
+    {
+        if let Some((_, full)) = &self.full {
+            return Ok(Some((
+                full.to_entry(RiceChannelMode::Rgba),
+                full.rel_path.clone(),
+                full.format,
+                full.width,
+                full.height,
+                full.mip_levels,
+                full.file_len,
+            )));
+        }
+        match (&self.rgb, &self.alpha) {
+            (Some((_, rgb)), Some((_, alpha))) => {
+                if rgb.width != 0
+                    && alpha.width != 0
+                    && (rgb.width != alpha.width || rgb.height != alpha.height)
+                {
+                    return Err(InvalidTextureFile {
+                        file_name: format!("{} + {}", rgb.rel_path, alpha.rel_path),
+                        reason: InvalidTextureFileReason::MalformedImage {
+                            detail: format!(
+                                "paired Rice _rgb ({}x{}) and _a ({}x{}) dimensions do not match",
+                                rgb.width, rgb.height, alpha.width, alpha.height
+                            ),
+                        },
+                    });
+                }
+                let combined_name = format!("{} + {}", rgb.rel_path, alpha.file_name);
+                let (path, source) = match (&rgb.backing, &alpha.backing) {
+                    (AssetBacking::File(rp), AssetBacking::File(ap)) => (
+                        rp.clone(),
+                        TextureOverrideSource::PairedRiceFiles {
+                            rgb_path: rp.clone(),
+                            rgb_format: rgb.format,
+                            alpha_path: ap.clone(),
+                            alpha_format: alpha.format,
+                        },
+                    ),
+                    (
+                        AssetBacking::Zip {
+                            archive,
+                            index: rgb_idx,
+                        },
+                        AssetBacking::Zip {
+                            index: alpha_idx, ..
+                        },
+                    ) => (
+                        archive.path().join(&rgb.rel_path),
+                        TextureOverrideSource::PairedRiceZipMembers {
+                            archive: Arc::clone(archive),
+                            rgb_index: *rgb_idx,
+                            rgb_format: rgb.format,
+                            alpha_index: *alpha_idx,
+                            alpha_format: alpha.format,
+                        },
+                    ),
+                    _ => unreachable!("mixed backing within one pack"),
+                };
+                let entry = TextureOverrideEntry {
+                    path,
+                    format: rgb.format,
+                    expected_sha256: None,
+                    source,
+                    rice_channel_mode: RiceChannelMode::Rgba,
+                };
+                Ok(Some((
+                    entry,
+                    combined_name,
+                    rgb.format,
+                    rgb.width,
+                    rgb.height,
+                    rgb.mip_levels,
+                    rgb.file_len.saturating_add(alpha.file_len),
+                )))
+            }
+            (Some((_, rgb)), None) => Ok(Some((
+                rgb.to_entry(RiceChannelMode::RgbOnly),
+                rgb.rel_path.clone(),
+                rgb.format,
+                rgb.width,
+                rgb.height,
+                rgb.mip_levels,
+                rgb.file_len,
+            ))),
+            (None, Some((_, alpha))) => Ok(Some((
+                alpha.to_entry(RiceChannelMode::AlphaOnly),
+                alpha.rel_path.clone(),
+                alpha.format,
+                alpha.width,
+                alpha.height,
+                alpha.mip_levels,
+                alpha.file_len,
+            ))),
+            (None, None) => Ok(None),
+        }
+    }
+}
+
 struct CommunityIndexBuilder {
     fn64_winners: HashMap<TextureHash, (u8, TextureOverrideEntry, MatchedTextureEntry)>,
     rt64_winners: HashMap<u64, (u8, TextureOverrideEntry, MatchedTextureEntry)>,
-    rice_slots: BTreeMap<RiceTextureKey, RiceSlots>,
     invalid: Vec<InvalidTextureFile>,
     conflicts: Vec<TextureFormatConflict>,
 }
@@ -548,7 +668,6 @@ impl CommunityIndexBuilder {
         Self {
             fn64_winners: HashMap::new(),
             rt64_winners: HashMap::new(),
-            rice_slots: BTreeMap::new(),
             invalid: Vec::new(),
             conflicts: Vec::new(),
         }
@@ -595,8 +714,19 @@ impl CommunityIndexBuilder {
         }
     }
 
-    fn insert_rt64(&mut self, rt64_hash: u64, priority: u8, asset: &CommunityAsset) {
-        let entry = asset.to_entry(RiceChannelMode::Rgba);
+    #[allow(clippy::too_many_arguments)]
+    fn insert_rt64_entry(
+        &mut self,
+        rt64_hash: u64,
+        priority: u8,
+        entry: TextureOverrideEntry,
+        file_name: String,
+        format: TextureOverrideFormat,
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        file_len: u64,
+    ) {
         let synthetic_hash = TextureHash::from_full_sha256(synthetic_key_digest(
             b"rt64",
             &rt64_hash.to_be_bytes(),
@@ -604,12 +734,12 @@ impl CommunityIndexBuilder {
         let matched = MatchedTextureEntry {
             hash: synthetic_hash,
             key_label: Some(format!("{rt64_hash:016x}")),
-            file_name: asset.rel_path.clone(),
-            format: asset.format,
-            width: asset.width,
-            height: asset.height,
-            mip_levels: asset.mip_levels,
-            file_len: asset.file_len,
+            file_name,
+            format,
+            width,
+            height,
+            mip_levels,
+            file_len,
             file_sha256: None,
         };
         match self.rt64_winners.get_mut(&rt64_hash) {
@@ -624,37 +754,24 @@ impl CommunityIndexBuilder {
         }
     }
 
-    fn insert_rice(
-        &mut self,
-        key: RiceTextureKey,
-        variant: RiceImageVariant,
-        asset: CommunityAsset,
-    ) {
-        let prio = community_format_priority(asset.format, variant);
-        let slots = self.rice_slots.entry(key).or_default();
-        let target = match variant {
-            RiceImageVariant::All | RiceImageVariant::CiByRgba | RiceImageVariant::Bare => {
-                &mut slots.full
-            }
-            RiceImageVariant::Rgb => &mut slots.rgb,
-            RiceImageVariant::Alpha => &mut slots.alpha,
-        };
-        match target {
-            None => *target = Some((prio, asset)),
-            Some((cur_prio, cur_asset)) if prio > *cur_prio => {
-                *cur_prio = prio;
-                *cur_asset = asset;
-            }
-            Some(_) => {}
-        }
+    fn insert_rt64(&mut self, rt64_hash: u64, priority: u8, asset: &CommunityAsset) {
+        self.insert_rt64_entry(
+            rt64_hash,
+            priority,
+            asset.to_entry(RiceChannelMode::Rgba),
+            asset.rel_path.clone(),
+            asset.format,
+            asset.width,
+            asset.height,
+            asset.mip_levels,
+            asset.file_len,
+        );
     }
 
     fn finish(mut self, pack_path: PathBuf, pack_format: TexturePackFormat) -> StagedTexturePack {
         let mut entries = HashMap::with_capacity(self.fn64_winners.len());
         let mut rt64_entries = HashMap::with_capacity(self.rt64_winners.len());
-        let mut rice_entries = HashMap::with_capacity(self.rice_slots.len());
-        let mut matched =
-            Vec::with_capacity(self.fn64_winners.len() + self.rt64_winners.len() + self.rice_slots.len());
+        let mut matched = Vec::with_capacity(self.fn64_winners.len() + self.rt64_winners.len());
 
         for (hash, (_, entry, m)) in self.fn64_winners {
             entries.insert(hash, entry);
@@ -663,126 +780,6 @@ impl CommunityIndexBuilder {
         for (rt64_hash, (_, entry, m)) in self.rt64_winners {
             rt64_entries.insert(rt64_hash, entry);
             matched.push(m);
-        }
-
-        for (key, slots) in self.rice_slots {
-            let synthetic_hash = TextureHash::from_full_sha256(synthetic_key_digest(
-                b"rice",
-                key.canonical_string().as_bytes(),
-            ));
-            if let Some((_, full)) = slots.full {
-                let entry = full.to_entry(RiceChannelMode::Rgba);
-                rice_entries.insert(key, entry);
-                matched.push(MatchedTextureEntry {
-                    hash: synthetic_hash,
-                    key_label: Some(key.canonical_string()),
-                    file_name: full.rel_path,
-                    format: full.format,
-                    width: full.width,
-                    height: full.height,
-                    mip_levels: full.mip_levels,
-                    file_len: full.file_len,
-                    file_sha256: None,
-                });
-            } else {
-                match (slots.rgb, slots.alpha) {
-                    (Some((_, rgb)), Some((_, alpha))) => {
-                        if rgb.width != alpha.width || rgb.height != alpha.height {
-                            self.invalid.push(InvalidTextureFile {
-                                file_name: format!("{} + {}", rgb.rel_path, alpha.rel_path),
-                                reason: InvalidTextureFileReason::MalformedImage {
-                                    detail: format!(
-                                        "paired Rice _rgb ({}x{}) and _a ({}x{}) dimensions do not match",
-                                        rgb.width, rgb.height, alpha.width, alpha.height
-                                    ),
-                                },
-                            });
-                            continue;
-                        }
-                        let combined_name = format!("{} + {}", rgb.rel_path, alpha.file_name);
-                        let (path, source) = match (&rgb.backing, &alpha.backing) {
-                            (AssetBacking::File(rp), AssetBacking::File(ap)) => (
-                                rp.clone(),
-                                TextureOverrideSource::PairedRiceFiles {
-                                    rgb_path: rp.clone(),
-                                    rgb_format: rgb.format,
-                                    alpha_path: ap.clone(),
-                                    alpha_format: alpha.format,
-                                },
-                            ),
-                            (
-                                AssetBacking::Zip {
-                                    archive,
-                                    index: rgb_idx,
-                                },
-                                AssetBacking::Zip {
-                                    index: alpha_idx, ..
-                                },
-                            ) => (
-                                archive.path().join(&rgb.rel_path),
-                                TextureOverrideSource::PairedRiceZipMembers {
-                                    archive: Arc::clone(archive),
-                                    rgb_index: *rgb_idx,
-                                    rgb_format: rgb.format,
-                                    alpha_index: *alpha_idx,
-                                    alpha_format: alpha.format,
-                                },
-                            ),
-                            _ => unreachable!("mixed backing within one pack"),
-                        };
-                        let entry = TextureOverrideEntry {
-                            path,
-                            format: rgb.format,
-                            expected_sha256: None,
-                            source,
-                            rice_channel_mode: RiceChannelMode::Rgba,
-                        };
-                        rice_entries.insert(key, entry);
-                        matched.push(MatchedTextureEntry {
-                            hash: synthetic_hash,
-                            key_label: Some(key.canonical_string()),
-                            file_name: combined_name,
-                            format: rgb.format,
-                            width: rgb.width,
-                            height: rgb.height,
-                            mip_levels: rgb.mip_levels,
-                            file_len: rgb.file_len.saturating_add(alpha.file_len),
-                            file_sha256: None,
-                        });
-                    }
-                    (Some((_, rgb)), None) => {
-                        let entry = rgb.to_entry(RiceChannelMode::RgbOnly);
-                        rice_entries.insert(key, entry);
-                        matched.push(MatchedTextureEntry {
-                            hash: synthetic_hash,
-                            key_label: Some(key.canonical_string()),
-                            file_name: rgb.rel_path,
-                            format: rgb.format,
-                            width: rgb.width,
-                            height: rgb.height,
-                            mip_levels: rgb.mip_levels,
-                            file_len: rgb.file_len,
-                            file_sha256: None,
-                        });
-                    }
-                    (None, Some((_, alpha))) => {
-                        let entry = alpha.to_entry(RiceChannelMode::AlphaOnly);
-                        rice_entries.insert(key, entry);
-                        matched.push(MatchedTextureEntry {
-                            hash: synthetic_hash,
-                            key_label: Some(key.canonical_string()),
-                            file_name: alpha.rel_path,
-                            format: alpha.format,
-                            width: alpha.width,
-                            height: alpha.height,
-                            mip_levels: alpha.mip_levels,
-                            file_len: alpha.file_len,
-                            file_sha256: None,
-                        });
-                    }
-                    (None, None) => {}
-                }
-            }
         }
 
         matched.sort_by(|a, b| a.display_key().cmp(&b.display_key()));
@@ -798,7 +795,6 @@ impl CommunityIndexBuilder {
             index: TexturePackIndex {
                 entries,
                 rt64_entries,
-                rice_entries,
                 ready: HashMap::new(),
             },
             report: TexturePackScanReport {
@@ -824,7 +820,7 @@ fn synthetic_key_digest(domain: &[u8], payload: &[u8]) -> [u8; 32] {
 }
 
 // ---------------------------------------------------------------------------
-// Community folder staging (Rice / GlideN64 folders & RT64 folders)
+// Community folder staging (RT64 `rt64.json` folders & nested fn64/RT64 dirs)
 // ---------------------------------------------------------------------------
 
 fn stage_community_dir(
@@ -1033,7 +1029,7 @@ fn stage_community_dir(
 }
 
 // ---------------------------------------------------------------------------
-// Community archive staging (`.zip` and `.rtz`)
+// Community archive staging (`.rtz` and `.zip`)
 // ---------------------------------------------------------------------------
 
 fn stage_community_archive(
@@ -1048,6 +1044,18 @@ fn stage_community_archive(
     let mut builder = CommunityIndexBuilder::new();
     let mut assets_by_rel: HashMap<String, CommunityAsset> = HashMap::new();
     let mut rt64_json_entry: Option<(String, usize)> = None;
+
+    let zstd_texture_count = archive
+        .entries()
+        .iter()
+        .filter(|e| {
+            !e.is_dir
+                && e.compression_method == ZIP_METHOD_ZSTD
+                && extension_format(e.name.rsplit('/').next().unwrap_or(&e.name)).is_some()
+        })
+        .count();
+    let preflight_zstd_upfront = zstd_texture_count <= MAX_UPFRONT_ZSTD_PREFLIGHT_ENTRIES;
+    let mut shared_file = archive.open_file_handle()?;
 
     for (index, entry) in archive.entries().iter().enumerate() {
         if is_canceled(cancel) {
@@ -1091,24 +1099,38 @@ fn stage_community_archive(
             });
             continue;
         }
-        let prefix = match archive.read_entry_prefix(index, HEADER_PREFLIGHT_BYTES) {
-            Ok(p) => p,
-            Err(err) => {
-                builder.invalid.push(InvalidTextureFile {
-                    file_name: entry.name.clone(),
-                    reason: map_preflight_error(err),
-                });
-                continue;
-            }
-        };
-        let (width, height, mip_levels) = match preflight_texture_header(format, &prefix) {
-            Ok(dims) => dims,
-            Err(err) => {
-                builder.invalid.push(InvalidTextureFile {
-                    file_name: entry.name.clone(),
-                    reason: map_preflight_error(err),
-                });
-                continue;
+
+        let (width, height, mip_levels) = if entry.compression_method == ZIP_METHOD_ZSTD
+            && !preflight_zstd_upfront
+        {
+            // Large Zstd `.rtz` packs validate Central Directory + `rt64.json`
+            // upfront and validate/decode individual textures lazily off the
+            // render thread on `"fn64-texture-loader"`.
+            (0, 0, 0)
+        } else {
+            let prefix = match archive.read_entry_prefix_with_file(
+                &mut shared_file,
+                index,
+                HEADER_PREFLIGHT_BYTES,
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    builder.invalid.push(InvalidTextureFile {
+                        file_name: entry.name.clone(),
+                        reason: map_preflight_error(err),
+                    });
+                    continue;
+                }
+            };
+            match preflight_texture_header(format, &prefix) {
+                Ok(dims) => dims,
+                Err(err) => {
+                    builder.invalid.push(InvalidTextureFile {
+                        file_name: entry.name.clone(),
+                        reason: map_preflight_error(err),
+                    });
+                    continue;
+                }
             }
         };
         let asset = CommunityAsset {
@@ -1143,10 +1165,8 @@ fn stage_community_archive(
 
     let pack_format = if default_format == TexturePackFormat::Rt64Rtz {
         TexturePackFormat::Rt64Rtz
-    } else if rt64_db.is_some() {
-        TexturePackFormat::Rt64Rtz
     } else {
-        TexturePackFormat::RiceZip
+        TexturePackFormat::Rt64Zip
     };
 
     populate_community_builder(&mut builder, &assets_by_rel, rt64_db.as_ref());
@@ -1158,31 +1178,24 @@ fn populate_community_builder(
     assets_by_rel: &HashMap<String, CommunityAsset>,
     rt64_db: Option<&(String, Rt64PackJson)>,
 ) {
-    // 1. Apply explicit `rt64.json` texture mappings first (highest priority).
-    if let Some((base_prefix, db)) = rt64_db {
-        for row in &db.textures {
-            let Some(raw_path) = row.path.as_deref() else {
-                continue;
-            };
-            let Some(asset) = resolve_rt64_asset_path(assets_by_rel, base_prefix, raw_path) else {
-                continue;
-            };
-            if let Some(rt64_hash) = row.rt64_hash {
-                builder.insert_rt64(rt64_hash, 100, asset);
-            }
-            if let Some(rice_key) = row.rice_key {
-                builder.insert_rice(rice_key, RiceImageVariant::All, asset.clone());
-            }
-        }
-    }
+    // Build auxiliary lookup tables in deterministic sorted order:
+    // - Rice filename key -> RiceSlots (used ONLY to satisfy RT64 `rt64.json`
+    //   `autoPath: "rice"` empty-path joins into verified MIT RT64 v5 keys).
+    // - 16-hex stem -> CommunityAsset (for RT64 `autoPath: "rt64"` and
+    //   standalone `<16-hex>.{dds,ktx2,png}` files).
+    let mut sorted_keys: Vec<&String> = assets_by_rel.keys().collect();
+    sorted_keys.sort();
 
-    // 2. Auto-index assets by filename (deterministic sorted order).
-    let mut keys: Vec<&String> = assets_by_rel.keys().collect();
-    keys.sort();
-    for key_lower in keys {
-        let asset = &assets_by_rel[key_lower];
+    let mut rice_slots_by_key: HashMap<RiceTextureKey, RiceSlots> = HashMap::new();
+    let mut rt64_auto_by_hash: HashMap<u64, (u8, &CommunityAsset)> = HashMap::new();
+
+    for key_lower in &sorted_keys {
+        let asset = &assets_by_rel[*key_lower];
         if let Some(parsed) = parse_rice_texture_filename(&asset.file_name) {
-            builder.insert_rice(parsed.key, parsed.variant, asset.clone());
+            rice_slots_by_key
+                .entry(parsed.key)
+                .or_default()
+                .insert(parsed.variant, asset.clone());
             continue;
         }
         let stem = Path::new(&asset.file_name)
@@ -1204,8 +1217,65 @@ fn populate_community_builder(
                 TextureOverrideFormat::Ktx2 => 20,
                 TextureOverrideFormat::Png => 10,
             };
-            builder.insert_rt64(rt64_hash, prio, asset);
+            match rt64_auto_by_hash.get_mut(&rt64_hash) {
+                None => {
+                    rt64_auto_by_hash.insert(rt64_hash, (prio, asset));
+                }
+                Some(existing) if prio > existing.0 => {
+                    *existing = (prio, asset);
+                }
+                Some(_) => {}
+            }
         }
+    }
+
+    // 1. Resolve `rt64.json` texture rows into verified MIT RT64 v5 keys.
+    if let Some((base_prefix, db)) = rt64_db {
+        for row in &db.textures {
+            let Some(rt64_hash) = row.rt64_hash else {
+                continue;
+            };
+            let explicit_path = row.path.as_deref().filter(|p| !p.is_empty());
+            if let Some(raw_path) = explicit_path {
+                if let Some(asset) = resolve_rt64_asset_path(assets_by_rel, base_prefix, raw_path) {
+                    builder.insert_rt64(rt64_hash, 100, asset);
+                    continue;
+                }
+            }
+            // Empty/missing `path` (or explicit path fallback): resolve via `autoPath`.
+            match db.auto_path {
+                Rt64AutoPath::Rice => {
+                    if let Some(rice_key) = row.rice_key {
+                        let slot = rice_slots_by_key.get(&rice_key).or_else(|| {
+                            rice_key
+                                .pal_crc
+                                .and_then(|_| rice_slots_by_key.get(&rice_key.without_palette()))
+                        });
+                        if let Some(slot) = slot {
+                            match slot.resolve_override() {
+                                Ok(Some((entry, name, fmt, w, h, mips, len))) => {
+                                    builder.insert_rt64_entry(
+                                        rt64_hash, 90, entry, name, fmt, w, h, mips, len,
+                                    );
+                                }
+                                Ok(None) => {}
+                                Err(bad) => builder.invalid.push(bad),
+                            }
+                        }
+                    }
+                }
+                Rt64AutoPath::Rt64 => {
+                    if let Some(&(_, asset)) = rt64_auto_by_hash.get(&rt64_hash) {
+                        builder.insert_rt64(rt64_hash, 90, asset);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Also index any standalone `<16-hex>.{dds,ktx2,png}` RT64 v5 assets.
+    for (rt64_hash, (prio, asset)) in rt64_auto_by_hash {
+        builder.insert_rt64(rt64_hash, prio, asset);
     }
 }
 
@@ -1227,9 +1297,16 @@ fn resolve_rt64_asset_path<'a>(
     if let Some(exact) = assets_by_rel.get(&full_lower) {
         return Some(exact);
     }
-    // RT64 allows extensionless paths in `rt64.json`; probe `.dds`, `.ktx2`, `.png`.
+    // RT64 packs frequently list `.png` (or extensionless stems) in `rt64.json`
+    // while shipping `.dds` (or `.ktx2` / `.png`) inside `.rtz`. Strip any known
+    // texture extension and probe `.dds`, `.ktx2`, `.png` deterministically.
+    let stem = full_lower
+        .strip_suffix(".png")
+        .or_else(|| full_lower.strip_suffix(".dds"))
+        .or_else(|| full_lower.strip_suffix(".ktx2"))
+        .unwrap_or(&full_lower);
     for ext in [".dds", ".ktx2", ".png"] {
-        let candidate = format!("{full_lower}{ext}");
+        let candidate = format!("{stem}{ext}");
         if let Some(found) = assets_by_rel.get(&candidate) {
             return Some(found);
         }
@@ -1271,10 +1348,17 @@ fn read_bounded_json(path: &Path) -> Result<Vec<u8>, TexturePackError> {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal zero-dependency strict JSON parser for RT64 `rt64.json`
+// O(n) zero-dependency strict JSON parser for RT64 `rt64.json`
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rt64AutoPath {
+    Rt64,
+    Rice,
+}
+
 struct Rt64PackJson {
+    auto_path: Rt64AutoPath,
     textures: Vec<Rt64PackTextureRow>,
 }
 
@@ -1318,6 +1402,7 @@ impl MiniJson {
 }
 
 struct JsonCursor<'a> {
+    text: &'a str,
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
@@ -1403,12 +1488,22 @@ impl<'a> JsonCursor<'a> {
         }
         self.pos += 1;
         let mut out = String::new();
+        let mut chunk_start = self.pos;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
-            self.pos += 1;
             match b {
-                b'"' => return Ok(out),
+                b'"' => {
+                    if chunk_start < self.pos {
+                        out.push_str(&self.text[chunk_start..self.pos]);
+                    }
+                    self.pos += 1;
+                    return Ok(out);
+                }
                 b'\\' => {
+                    if chunk_start < self.pos {
+                        out.push_str(&self.text[chunk_start..self.pos]);
+                    }
+                    self.pos += 1;
                     let &esc = self.bytes.get(self.pos).ok_or_else(|| {
                         TexturePackError::ZipArchive("unterminated escape in rt64.json".into())
                     })?;
@@ -1428,12 +1523,7 @@ impl<'a> JsonCursor<'a> {
                                     "truncated \\u escape in rt64.json".into(),
                                 ));
                             }
-                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                                .map_err(|_| {
-                                    TexturePackError::ZipArchive(
-                                        "invalid \\u escape in rt64.json".into(),
-                                    )
-                                })?;
+                            let hex = &self.text[self.pos..self.pos + 4];
                             let code = u16::from_str_radix(hex, 16).map_err(|_| {
                                 TexturePackError::ZipArchive(
                                     "invalid \\u hex in rt64.json".into(),
@@ -1450,24 +1540,17 @@ impl<'a> JsonCursor<'a> {
                             ));
                         }
                     }
+                    chunk_start = self.pos;
                 }
                 0..=0x1F => {
                     return Err(TexturePackError::ZipArchive(
                         "unescaped control character in rt64.json".into(),
                     ));
                 }
-                _ if b < 0x80 => out.push(b as char),
                 _ => {
-                    // Decode UTF-8 sequence starting at `self.pos - 1`.
-                    let start = self.pos - 1;
-                    let s = std::str::from_utf8(&self.bytes[start..]).map_err(|_| {
-                        TexturePackError::ZipArchive("invalid UTF-8 in rt64.json".into())
-                    })?;
-                    let ch = s.chars().next().ok_or_else(|| {
-                        TexturePackError::ZipArchive("invalid UTF-8 in rt64.json".into())
-                    })?;
-                    out.push(ch);
-                    self.pos = start + ch.len_utf8();
+                    // `self.text` is already validated UTF-8 once upfront, so
+                    // multi-byte UTF-8 sequences copy in O(1) slice chunks.
+                    self.pos += 1;
                 }
             }
         }
@@ -1483,7 +1566,7 @@ impl<'a> JsonCursor<'a> {
                 "rt64.json nesting depth limit exceeded".into(),
             ));
         }
-        self.pos += 1; // '['
+        self.pos += 1;
         let mut items = Vec::new();
         self.skip_ws();
         if self.bytes.get(self.pos) == Some(&b']') {
@@ -1519,7 +1602,7 @@ impl<'a> JsonCursor<'a> {
                 "rt64.json nesting depth limit exceeded".into(),
             ));
         }
-        self.pos += 1; // '{'
+        self.pos += 1;
         let mut entries = Vec::new();
         self.skip_ws();
         if self.bytes.get(self.pos) == Some(&b'}') {
@@ -1560,9 +1643,11 @@ impl<'a> JsonCursor<'a> {
 }
 
 fn parse_rt64_pack_json(bytes: &[u8]) -> Result<Rt64PackJson, TexturePackError> {
-    // Strip optional UTF-8 BOM.
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| TexturePackError::ZipArchive("invalid UTF-8 in rt64.json".into()))?;
     let mut cursor = JsonCursor {
+        text,
         bytes,
         pos: 0,
         depth: 0,
@@ -1580,19 +1665,31 @@ fn parse_rt64_pack_json(bytes: &[u8]) -> Result<Rt64PackJson, TexturePackError> 
         ));
     }
 
+    let auto_path = match root
+        .get("configuration")
+        .and_then(|c| c.get("autoPath"))
+        .and_then(MiniJson::as_str)
+    {
+        Some(s) if s.eq_ignore_ascii_case("rice") => Rt64AutoPath::Rice,
+        _ => Rt64AutoPath::Rt64,
+    };
+
     let mut textures = Vec::new();
     if let Some(MiniJson::Array(arr)) = root.get("textures") {
         for item in arr {
             let Some(hashes) = item.get("hashes") else {
                 continue;
             };
-            let rt64_hash = hashes.get("rt64").and_then(MiniJson::as_str).and_then(parse_rt64_hex16);
+            let rt64_hash = hashes
+                .get("rt64")
+                .and_then(MiniJson::as_str)
+                .and_then(parse_rt64_hex16);
             let rice_key = hashes
                 .get("rice")
                 .and_then(MiniJson::as_str)
                 .and_then(|raw| parse_rice_database_key(raw).ok());
             let path = item.get("path").and_then(MiniJson::as_str).map(str::to_owned);
-            if path.is_some() && (rt64_hash.is_some() || rice_key.is_some()) {
+            if rt64_hash.is_some() {
                 textures.push(Rt64PackTextureRow {
                     rt64_hash,
                     rice_key,
@@ -1602,5 +1699,8 @@ fn parse_rt64_pack_json(bytes: &[u8]) -> Result<Rt64PackJson, TexturePackError> 
         }
     }
 
-    Ok(Rt64PackJson { textures })
+    Ok(Rt64PackJson {
+        auto_path,
+        textures,
+    })
 }

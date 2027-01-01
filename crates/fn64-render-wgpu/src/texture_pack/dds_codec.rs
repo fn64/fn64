@@ -5,7 +5,7 @@
 //! - Container framing: Microsoft DirectDraw Surface (DDS) File Format
 //!   Specification (`DDS_HEADER`, `DDS_PIXELFORMAT`, `DDS_HEADER_DXT10`).
 //! - Block decompression: Khronos *Data Format Specification* v1.3
-//!   (S3TC/BC1/BC2/BC3 §17 and BPTC/BC7 §19).
+//!   (S3TC/BC1/BC2/BC3 sec. 17 and BPTC/BC7 sec. 19).
 //!
 //! ## Supported DDS formats (all decoded to RGBA8 mip chains)
 //! - Uncompressed 32-bit: `RGBA8_UNORM`, `RGBA8_UNORM_SRGB`, `BGRA8_UNORM`,
@@ -18,7 +18,7 @@
 //!   - **BC7** (`DXGI_FORMAT_BC7_UNORM` / `_SRGB`, modes 0..=7)
 //!
 //! Unsupported DXGI formats, 3D/cubemap/array surfaces, oversized dimensions
-//! (`> 4096×4096`), or truncated payloads fail loudly with typed
+//! (`> 4096x4096`), or truncated payloads fail loudly with typed
 //! `TexturePackError::DdsCodec` errors and never panic.
 //!
 //! Color-space note: matching `ktx2_codec.rs`, both `*_UNORM` and `*_SRGB`
@@ -518,7 +518,7 @@ fn decode_bc3_block(block: &[u8], out: &mut [[u8; 4]; 16]) {
 }
 
 // ---------------------------------------------------------------------------
-// BC7 (BPTC UNORM, Khronos Data Format Specification v1.3 §19)
+// BC7 (BPTC UNORM, Khronos Data Format Specification v1.3 sec. 19)
 // ---------------------------------------------------------------------------
 
 struct Bc7ModeInfo {
@@ -633,7 +633,7 @@ const BC7_MODES: [Bc7ModeInfo; 8] = [
     },
 ];
 
-// Khronos DFS §19 Table: 2-subset partition assignments (1 bit per texel, bit i = texel i).
+// Khronos DFS sec. 19 Table: 2-subset partition assignments (1 bit per texel, bit i = texel i).
 const BC7_PART2: [u16; 64] = [
     0xCCCC, 0x8888, 0xEEEE, 0xECC8, 0xC880, 0xFEEC, 0xFEC8, 0xEC80, 0xC800, 0xFFEC, 0xFE80,
     0xE800, 0xFFE8, 0xFF00, 0xFFF0, 0xF000, 0xF710, 0x008E, 0x7100, 0x08CE, 0x008C, 0x7310,
@@ -643,18 +643,16 @@ const BC7_PART2: [u16; 64] = [
     0x639C, 0x9336, 0x9CC6, 0x817E, 0xE718, 0xCCF0, 0x0FCC, 0x7744, 0xEE22,
 ];
 
-// Khronos DFS §19 Table: 3-subset partition assignments (2 bits per texel, bits 2*i..2*i+2).
+// Khronos DFS sec. 19 Table: 3-subset partition assignments (2 bits per texel, bits 2*i..2*i+2).
 const BC7_PART3: [u32; 64] = [
-    0xAA68_5050, 0x6A5A_5040, 0x5A5A_4200, 0x5450_A0A8, 0xA5A5_0000, 0xA0A0_5050, 0x5555_A0A0,
-    0x5A5A_5050, 0xAA55_0000, 0xAA55_5500, 0xAAAA_5500, 0x9090_9090, 0x9494_9494, 0xA4A4_A4A4,
-    0xA9A5_9450, 0x2A0A_4250, 0xA594_5040, 0x0A42_5054, 0xA5A5_A500, 0x55AA_AA00, 0xAAAA_A5A5,
-    0x55A5_A555, 0x5A55_A5A5, 0x5A5A_AA55, 0xA55A_A5A5, 0x55AA_55AA, 0xA5A5_55AA, 0xAAAA_0055,
-    0x5555_00AA, 0xAA00_5555, 0x5500_AAAA, 0xA0A0_5555, 0x5050_AAAA, 0x5555_A0A0, 0xAAAA_5050,
-    0x9555_4000, 0xA955_0000, 0xAA95_0000, 0xAA94_4000, 0x9554_4000, 0xA954_0000, 0x5594_4000,
-    0xA594_4000, 0x5595_5000, 0xAA54_4000, 0x9594_4000, 0xA994_4000, 0x5994_4000, 0x5595_4000,
-    0x5955_4000, 0x9955_4000, 0x9555_5000, 0xAA55_4000, 0x5A55_4000, 0xA555_4000, 0x55A5_4000,
-    0x555A_4000, 0xA5A5_4000, 0x5A5A_4000, 0x9090_9090, 0xA4A4_A4A4, 0x9494_9494, 0x5A5A_5050,
-    0xAA55_5500,
+    0xAA68_5050, 0x6A5A_5040, 0x5A5A_4200, 0x5450_A0A8, 0xA5A5_0000, 0xA0A0_5050, 0x5555_A0A0, 0x5A5A_5050,
+    0xAA55_0000, 0xAA55_5500, 0xAAAA_5500, 0x9090_9090, 0x9494_9494, 0xA4A4_A4A4, 0xA9A5_9450, 0x2A0A_4250,
+    0xA594_5040, 0x0A42_5054, 0xA5A5_A500, 0x55A0_A0A0, 0xA8A8_5454, 0x6A6A_4040, 0xA4A4_5000, 0x1A1A_0500,
+    0x0050_A4A4, 0xAAA5_9090, 0x1469_6914, 0x6969_1400, 0xA085_85A0, 0xAA82_1414, 0x50A4_A450, 0x6A5A_0200,
+    0xA9A5_8000, 0x5090_A0A8, 0xA8A0_9050, 0x2424_2424, 0x00AA_5500, 0x2492_4924, 0x2449_9224, 0x50A5_0A50,
+    0x500A_A550, 0xAAAA_4444, 0x6666_0000, 0xA5A0_A5A0, 0x50A0_50A0, 0x6928_6928, 0x44AA_AA44, 0x6666_6600,
+    0xAA44_4444, 0x54A8_54A8, 0x9580_9580, 0x9696_9600, 0xA854_54A8, 0x8095_9580, 0xAA14_1414, 0x9696_0000,
+    0xAAAA_1414, 0xA050_50A0, 0xA0A5_A5A0, 0x9600_0000, 0x4080_4080, 0xA9A8_A9A8, 0xAAAA_AA44, 0x2A4A_5254,
 ];
 
 const BC7_ANCHOR2: [u8; 64] = [
@@ -726,7 +724,7 @@ fn bc7_weight(idx: u32, bits: u32) -> u32 {
 fn decode_bc7_block(block: &[u8], out: &mut [[u8; 4]; 16]) {
     let mode_byte = block[0];
     if mode_byte == 0 {
-        // Reserved mode in Khronos DFS §19: decodes to transparent black.
+        // Reserved mode in Khronos DFS sec. 19: decodes to transparent black.
         out.fill([0, 0, 0, 0]);
         return;
     }

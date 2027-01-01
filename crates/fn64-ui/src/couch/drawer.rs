@@ -2256,7 +2256,7 @@ fn draw_textures_section(
             let prompt = if pack.drop_hovered {
                 "Drop folder, .zip, .rtz, or .nrm to load textures"
             } else {
-                "Drop a Rice folder, .zip, .rtz, or .nrm here."
+                "Drop an RT64/fn64 folder, .rtz, .zip, or .nrm here."
             };
             let color = if pack.drop_hovered { READY } else { TEXT_MUTED };
             ui.label(RichText::new(prompt).font(ui_regular(12.0)).color(color));

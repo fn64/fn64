@@ -26,6 +26,7 @@ mod staging;
 mod tests;
 mod watcher;
 mod zip_pack;
+mod zstd_decode;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -70,13 +71,13 @@ pub use observations::{
 };
 pub use png_codec::{decode_png, encode_rgba8_png};
 pub use rice::{
-    compute_rice_rdram_key, compute_rice_tile_key, merge_rice_rgb_and_alpha,
-    parse_rice_database_key, parse_rice_texture_filename, rice_alpha_only_to_rgba,
-    rice_rgb_only_to_rgba, ParsedRiceTextureName, RiceImageVariant, RiceTextureKey, RiceTileHash,
+    merge_rice_rgb_and_alpha, parse_rice_database_key, parse_rice_texture_filename,
+    rice_alpha_only_to_rgba, rice_rgb_only_to_rgba, ParsedRiceTextureName, RiceImageVariant,
+    RiceTextureKey,
 };
 pub use watcher::TexturePackWatcher;
 pub use zip_pack::{
-    looks_like_texture_pack_zip, ZipPackArchive, ZipPackEntry, ZipPackLimits,
+    is_rom_zip_archive, looks_like_texture_pack_zip, ZipPackArchive, ZipPackEntry, ZipPackLimits,
     MAX_ZIP_PACK_CENTRAL_DIR_BYTES, MAX_ZIP_PACK_ENTRIES, MAX_ZIP_PACK_TOTAL_BYTES,
 };
 
@@ -816,7 +817,7 @@ impl TexturePackConfig {
     }
 }
 
-/// In-memory index of override files in a native fn64, Rice/GlideN64, or RT64 pack.
+/// In-memory index of override files in a native fn64 or MIT RT64 pack.
 ///
 /// Built once on startup/reload so the render path performs zero filesystem
 /// syscalls for non-overridden textures.
@@ -824,7 +825,6 @@ impl TexturePackConfig {
 pub struct TexturePackIndex {
     entries: HashMap<TextureHash, TextureOverrideEntry>,
     rt64_entries: HashMap<u64, TextureOverrideEntry>,
-    rice_entries: HashMap<RiceTextureKey, TextureOverrideEntry>,
     ready: HashMap<TextureHash, TextureOverrideImage>,
 }
 
@@ -880,7 +880,7 @@ impl TexturePackIndex {
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len() + self.rt64_entries.len() + self.rice_entries.len()
+        self.entries.len() + self.rt64_entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -895,16 +895,8 @@ impl TexturePackIndex {
         self.rt64_entries.get(&hash)
     }
 
-    pub fn get_rice(&self, key: &RiceTextureKey) -> Option<&TextureOverrideEntry> {
-        self.rice_entries.get(key)
-    }
-
     pub fn has_rt64(&self) -> bool {
         !self.rt64_entries.is_empty()
-    }
-
-    pub fn has_rice(&self) -> bool {
-        !self.rice_entries.is_empty()
     }
 
     pub fn contains(&self, hash: &TextureHash) -> bool {
@@ -915,7 +907,6 @@ impl TexturePackIndex {
         match key {
             OverrideLookupKey::Fn64(h) => self.entries.get(&h),
             OverrideLookupKey::Rt64(h) => self.rt64_entries.get(&h),
-            OverrideLookupKey::Rice(k) => self.rice_entries.get(&k),
         }
     }
 
@@ -1187,6 +1178,7 @@ struct LoaderShared {
     idle_cv: Condvar,
     shutdown: AtomicBool,
     loaded_count: Arc<AtomicUsize>,
+    decode_count: Arc<AtomicU64>,
     on_ready: RwLock<Option<OnOverrideReadyCallback>>,
 }
 
@@ -1200,6 +1192,7 @@ impl AsyncOverrideLoader {
     fn spawn(
         on_ready: Option<OnOverrideReadyCallback>,
         loaded_count: Arc<AtomicUsize>,
+        decode_count: Arc<AtomicU64>,
     ) -> std::io::Result<Self> {
         let (sender, receiver) =
             mpsc::sync_channel::<OverrideLoadJob>(OVERRIDE_LOADER_CHANNEL_CAPACITY);
@@ -1213,6 +1206,7 @@ impl AsyncOverrideLoader {
             idle_cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
             loaded_count,
+            decode_count,
             on_ready: RwLock::new(on_ready),
         });
         let worker_shared = Arc::clone(&shared);
@@ -1357,6 +1351,7 @@ fn override_loader_loop(receiver: mpsc::Receiver<OverrideLoadJob>, shared: Arc<L
             shared.idle_cv.notify_all();
             break;
         }
+        shared.decode_count.fetch_add(1, Ordering::Relaxed);
         let result = load_override_entry(&job.entry);
         let notify = {
             let mut state = shared
@@ -1440,7 +1435,6 @@ struct TexturePackInner {
     dump_enabled: AtomicBool,
     indexed_count: AtomicUsize,
     has_rt64_overrides: AtomicBool,
-    has_rice_overrides: AtomicBool,
     overrides_generation: AtomicU64,
     dump_generation: AtomicU64,
     /// Monotonic revision bumped whenever `active_report` or
@@ -1449,6 +1443,9 @@ struct TexturePackInner {
     diagnostics_revision: AtomicU64,
     /// Shared with `AsyncOverrideLoader` for lock-free UI telemetry reads.
     loaded_override_count: Arc<AtomicUsize>,
+    /// Total decode jobs executed by `"fn64-texture-loader"` (used for telemetry
+    /// and GPU-cache hit regression tests).
+    loader_decode_count: Arc<AtomicU64>,
     /// True when `configure()` skipped scanning because `overrides_enabled`
     /// started `false`; triggers background staging on first enable.
     initial_stage_pending: AtomicBool,
@@ -1482,11 +1479,11 @@ impl Default for TexturePackInner {
             dump_enabled: AtomicBool::new(false),
             indexed_count: AtomicUsize::new(0),
             has_rt64_overrides: AtomicBool::new(false),
-            has_rice_overrides: AtomicBool::new(false),
             overrides_generation: AtomicU64::new(1),
             dump_generation: AtomicU64::new(1),
             diagnostics_revision: AtomicU64::new(1),
             loaded_override_count: Arc::new(AtomicUsize::new(0)),
+            loader_decode_count: Arc::new(AtomicU64::new(0)),
             initial_stage_pending: AtomicBool::new(false),
             hot_replacement_pinned: AtomicBool::new(false),
             commit_lock: Mutex::new(()),
@@ -1764,9 +1761,6 @@ impl TexturePackControl {
         self.0
             .has_rt64_overrides
             .store(index.has_rt64(), Ordering::Release);
-        self.0
-            .has_rice_overrides
-            .store(index.has_rice(), Ordering::Release);
         guard.index = index;
         self.0.indexed_count.store(count, Ordering::Release);
         next_ov_gen
@@ -2317,8 +2311,9 @@ impl TexturePackControl {
         self.0.has_rt64_overrides.load(Ordering::Acquire)
     }
 
-    pub fn has_rice_overrides(&self) -> bool {
-        self.0.has_rice_overrides.load(Ordering::Acquire)
+    /// Total override decode jobs executed by `"fn64-texture-loader"`.
+    pub fn loader_decode_count(&self) -> u64 {
+        self.0.loader_decode_count.load(Ordering::Acquire)
     }
 
     pub fn overrides_generation(&self) -> u64 {
@@ -2386,62 +2381,47 @@ impl TexturePackControl {
         self.poll_or_request_lookup(OverrideLookupKey::Fn64(*hash))
     }
 
-    /// Non-blocking poll or background enqueue across native fn64, RT64 v5, and
-    /// Rice/GlideN64 keys (with deterministic precedence: fn64 > RT64 > Rice
-    /// with palette > Rice without palette).
+    /// Resolve the winning indexed [`OverrideLookupKey`] (fn64 native > MIT
+    /// RT64 v5) WITHOUT touching `AsyncOverrideLoader`, so callers can check
+    /// their resident GPU texture cache before ever requesting a decode job.
+    pub fn resolve_tile_override_key(
+        &self,
+        native_hash: TextureHash,
+        rt64_hash: Option<u64>,
+    ) -> Option<OverrideLookupKey> {
+        if !self.overrides_enabled() || self.indexed_override_count() == 0 {
+            return None;
+        }
+        let guard = self
+            .0
+            .index_state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.index.ready.contains_key(&native_hash)
+            || guard.index.entries.contains_key(&native_hash)
+        {
+            return Some(OverrideLookupKey::Fn64(native_hash));
+        }
+        if let Some(h) = rt64_hash {
+            if guard.index.rt64_entries.contains_key(&h) {
+                return Some(OverrideLookupKey::Rt64(h));
+            }
+        }
+        None
+    }
+
+    /// Non-blocking poll or background enqueue across native fn64 and MIT RT64
+    /// v5 keys (with deterministic precedence: fn64 > RT64 v5).
     pub fn poll_or_request_tile_override(
         &self,
         native_hash: TextureHash,
         rt64_hash: Option<u64>,
-        rice_hash: Option<RiceTileHash>,
     ) -> (OverrideLookupKey, OverrideLoadStatus) {
         let default_key = OverrideLookupKey::Fn64(native_hash);
-        if !self.overrides_enabled() || self.indexed_override_count() == 0 {
-            return (default_key, OverrideLoadStatus::NotIndexed);
-        }
-        let resolved: Option<(u64, OverrideLookupKey, TextureOverrideEntry)> = {
-            let guard = self
-                .0
-                .index_state
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(image) = guard.index.ready.get(&native_hash) {
-                return (default_key, OverrideLoadStatus::Ready(image.clone()));
-            }
-            if let Some(entry) = guard.index.entries.get(&native_hash) {
-                Some((guard.generation, default_key, entry.clone()))
-            } else if let Some(entry) = rt64_hash.and_then(|h| guard.index.rt64_entries.get(&h)) {
-                Some((
-                    guard.generation,
-                    OverrideLookupKey::Rt64(rt64_hash.unwrap()),
-                    entry.clone(),
-                ))
-            } else if let Some(rice) = rice_hash {
-                if let Some(entry) = guard.index.rice_entries.get(&rice.primary) {
-                    Some((
-                        guard.generation,
-                        OverrideLookupKey::Rice(rice.primary),
-                        entry.clone(),
-                    ))
-                } else if let Some(fallback) = rice.fallback_no_pal {
-                    guard.index.rice_entries.get(&fallback).map(|entry| {
-                        (
-                            guard.generation,
-                            OverrideLookupKey::Rice(fallback),
-                            entry.clone(),
-                        )
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        let Some((generation, lookup_key, entry)) = resolved else {
+        let Some(lookup_key) = self.resolve_tile_override_key(native_hash, rt64_hash) else {
             return (default_key, OverrideLoadStatus::NotIndexed);
         };
-        let status = self.dispatch_loader_request(generation, lookup_key, entry);
+        let status = self.poll_or_request_lookup(lookup_key);
         (lookup_key, status)
     }
 
@@ -2487,7 +2467,11 @@ impl TexturePackControl {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            match AsyncOverrideLoader::spawn(cb, Arc::clone(&self.0.loaded_override_count)) {
+            match AsyncOverrideLoader::spawn(
+                cb,
+                Arc::clone(&self.0.loaded_override_count),
+                Arc::clone(&self.0.loader_decode_count),
+            ) {
                 Ok(loader) => *loader_slot = Some(loader),
                 Err(err) => {
                     return OverrideLoadStatus::Failed(format!(

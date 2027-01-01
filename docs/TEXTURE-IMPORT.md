@@ -227,41 +227,48 @@ Implemented in `crates/fn64-shell/src/game/window/textures/import/proof.rs`,
      generation, folder, and active diagnostics intact on failure or late
      cancellation.
 
-## Direct community HD texture pack loading (Rice / GlideN64 & RT64 `.rtz` / `.dds`)
+## Direct community HD texture pack loading (native fn64 & MIT RT64 `.rtz` / `.zip` / `.dds`)
 
 In addition to M3 evidence-backed offline conversion into canonical `<K>.png`
 trees, `fn64-render-wgpu::texture_pack` (`rice.rs`, `dds_codec.rs`,
-`zip_pack.rs`, `community.rs`) supports direct, strictly `Presentation`-only
-runtime loading of community packs dropped onto `fn64` or selected via
-**Add Pack...** / **Choose Folder...** in the Couch drawer:
+`zip_pack.rs`, `zstd_decode.rs`, `community.rs`) supports direct, strictly
+`Presentation`-only runtime loading of native `fn64` packs (`.ktx2`/`.png`)
+and MIT-clean-room **RT64 `.rtz` / `.zip` / `rt64.json` packs** dropped onto
+`fn64` or selected via **Add Pack...** / **Choose Folder...** in the Couch
+drawer:
 
-- **Rice / GlideN64 loose folders and `.zip` archives:**
+- **RT64 `.rtz` / `.zip` / `rt64.json` packs (Stored, Deflate, and Zstd method 93):**
+  - Reads `.rtz` / `.zip` Central Directories lazily without unpacking multi-GB
+    packs into memory; decompresses Stored (0), raw Deflate (8), and
+    Zstandard (93, via fn64's clean-room RFC 8878 streaming decoder in
+    `zstd_decode.rs`) off the render thread on `"fn64-texture-loader"`.
   - Walks nested subdirectories cleanly (depth `<= 16`, up to `65,536` files),
     rejects symlink escapes and zip-slip traversal (`..`, leading `/`/`\`,
     Windows drive prefixes, NUL/control bytes), and enforces `64 MiB`
-    per-entry, `4 GiB` total archive, and `4096×4096` dimension caps.
-  - Parses standard Rice filenames
-    `<INTERNAL_NAME>#<CRC>#<FMT>#<SIZ>[#<PAL_CRC>][_all|_ciByRGBA|_allciByRGBA|_rgb|_a].{png,dds}`,
-    including merging paired `_rgb` + `_a` files into RGBA8 off the render
-    thread (with dimension-mismatch rejection at staging time).
-  - Computes clean-room IEEE 802.3 CRC-32 (`crc32fast`) over logical row-major
-    N64 tile bytes (unswapping odd-row TMEM exchange and split-bank RGBA32)
-    plus canonical 16-bit big-endian CI4/CI8 TLUT palette CRC-32 alongside
-    `fn64.texture.v1` and MIT RT64 v5 hashes — zero guest RDRAM writes and zero
-    `SimulationStateDigest` perturbation.
-- **RT64 `.rtz` archives, `rt64.json` folders, and `.dds` textures:**
-  - Reads `.rtz` / `.zip` Central Directories lazily without unpacking multi-GB
-    packs into memory; individual textures stream and decode off the render
-    thread on `"fn64-texture-loader"`.
+    per-entry, `4 GiB` total archive, and `4096x4096` dimension caps.
+  - Honors `rt64.json` `autoPath` (`"rice"` and `"rt64"`): empty `"path": ""`
+    rows join `hashes.rice` to Rice-named files (`.dds`/`.png`, including
+    merging paired `_rgb` + `_a` files into RGBA8 off the render thread) and
+    index them under their verified MIT RT64 v5 `hashes.rt64` key; explicit
+    `.png` or extensionless paths automatically probe shipped `.dds`, `.ktx2`,
+    and `.png` assets.
   - Pure-Rust clean-room DDS decoder (`dds_codec.rs`, Microsoft DDS spec +
     Khronos DFS v1.3) supports uncompressed `RGBA8`/`BGRA8`/`RGBX8`/`BGRX8`/
     `RGB24`/`BGR24` and block-compressed **BC1/DXT1**, **BC2/DXT3**,
-    **BC3/DXT5**, and **BC7** (modes `0..=7`), failing cleanly with typed
-    `TexturePackError::DdsCodec` on unsupported DXGI formats.
+    **BC3/DXT5**, and **BC7** (modes `0..=7`, all 64 2-subset and 3-subset
+    partitions), failing cleanly with typed `TexturePackError::DdsCodec` on
+    unsupported DXGI formats.
+- **Clean-room boundary on standalone Rice packs:**
+  - `fn64` does **not** ship the GPL Rice runtime texture hasher. Rice
+    filename parsing is used strictly to resolve Rice-named assets inside
+    MIT RT64 `rt64.json` (`autoPath: "rice"`) packs into verified RT64 v5 keys.
+    Standalone Rice folders or `.zip` archives without `rt64.json` index zero
+    overrides and are refused cleanly without disturbing the active pack.
 - **Per-game persistence & live toggle:**
   - Active custom packs register per ROM in `<textures-root>/pack-registry.json`
     and reload automatically on next launch; toggling **Enable overrides** off
-    restores exact native 1× textures immediately.
+    restores exact native 1x textures immediately with zero guest RDRAM writes
+    and zero `SimulationStateDigest` perturbation.
 
 ## Nonclaims
 
@@ -271,6 +278,6 @@ runtime loading of community packs dropped onto `fn64` or selected via
   observed, uniquely proven rows in eligible `.nrm` packs can be converted
   automatically into canonical `<K>.png` trees. Raw-TMEM and unresolved
   geometry require separate evidence or manual pairing.
-- `.htc`/`.hts`/`.htp` cache containers, unsupported DDS DXGI formats (such as
-  BC4/BC5/BC6H), half-texel RT64 shift compensation, and `.nrm` code/patch
-  activation remain outside scope.
+- Standalone GPL Rice runtime hashing, `.htc`/`.hts`/`.htp` cache containers,
+  unsupported DDS DXGI formats (such as BC4/BC5/BC6H), half-texel RT64 shift
+  compensation, and `.nrm` code/patch activation remain outside scope.

@@ -2,8 +2,9 @@
 //! community texture packs.
 //!
 //! ## Clean-room provenance
-//! - Framing: PKWARE APPNOTE §§4.3–4.5 (Stored=0 and raw Deflate=8 via locked
-//!   `flate2` + `crc32fast`, plus optional ZIP64 EOCD/extra fields).
+//! - Framing: PKWARE APPNOTE sec. 4.3-4.5 (Stored=0, raw Deflate=8 via locked
+//!   `flate2` + `crc32fast`, and Zstandard=93 via fn64's clean-room RFC 8878
+//!   decoder in `zstd_decode.rs`, plus optional ZIP64 EOCD/extra fields).
 //!
 //! ## Security & resource invariants
 //! - Indexes ONLY the Central Directory on open (never loads full multi-GB packs
@@ -22,6 +23,7 @@ use std::path::{Path, PathBuf};
 use crc32fast::Hasher as Crc32Hasher;
 use flate2::read::DeflateDecoder;
 
+use super::zstd_decode::{decode_zstd_prefix, decode_zstd_to_vec};
 use super::{TexturePackError, MAX_OVERRIDE_FILE_BYTES};
 
 const ZIP_LFH_SIG: u32 = 0x0403_4B50;
@@ -30,8 +32,9 @@ const ZIP_EOCD_SIG: u32 = 0x0605_4B50;
 const ZIP64_EOCD_SIG: u32 = 0x0606_4B50;
 const ZIP64_EOCD_LOC_SIG: u32 = 0x0706_4B50;
 
-const ZIP_METHOD_STORED: u16 = 0;
-const ZIP_METHOD_DEFLATE: u16 = 8;
+pub(crate) const ZIP_METHOD_STORED: u16 = 0;
+pub(crate) const ZIP_METHOD_DEFLATE: u16 = 8;
+pub(crate) const ZIP_METHOD_ZSTD: u16 = 93;
 
 /// Maximum number of entries admitted in a community `.zip` / `.rtz` texture pack.
 pub const MAX_ZIP_PACK_ENTRIES: usize = 65_536;
@@ -341,9 +344,9 @@ impl ZipPackArchive {
             }
 
             if !is_dir {
-                if method != ZIP_METHOD_STORED && method != ZIP_METHOD_DEFLATE {
+                if !matches!(method, ZIP_METHOD_STORED | ZIP_METHOD_DEFLATE | ZIP_METHOD_ZSTD) {
                     return Err(TexturePackError::ZipArchive(format!(
-                        "archive entry {name:?} uses unsupported compression method {method} (supported: Stored=0, Deflate=8)"
+                        "archive entry {name:?} uses unsupported compression method {method} (supported: Stored=0, Deflate=8, Zstd=93)"
                     )));
                 }
                 if uncomp_size > limits.max_entry_uncompressed_bytes {
@@ -400,6 +403,14 @@ impl ZipPackArchive {
         &self.entries
     }
 
+    /// Open a reusable file handle for batched prefix reads during staging.
+    pub(crate) fn open_file_handle(&self) -> Result<File, TexturePackError> {
+        File::open(&self.path).map_err(|source| TexturePackError::Io {
+            path: self.path.clone(),
+            source,
+        })
+    }
+
     /// Read at most `max_bytes` decompressed prefix bytes of entry `index` for
     /// fast header preflighting during staging without inflating full textures.
     pub fn read_entry_prefix(
@@ -407,10 +418,20 @@ impl ZipPackArchive {
         index: usize,
         max_bytes: usize,
     ) -> Result<Vec<u8>, TexturePackError> {
+        let mut file = self.open_file_handle()?;
+        self.read_entry_prefix_with_file(&mut file, index, max_bytes)
+    }
+
+    pub(crate) fn read_entry_prefix_with_file(
+        &self,
+        file: &mut File,
+        index: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, TexturePackError> {
         let entry = self.entries.get(index).ok_or_else(|| {
             TexturePackError::ZipArchive(format!("archive entry index {index} out of bounds"))
         })?;
-        let file = self.seek_to_entry_data(entry)?;
+        self.seek_file_to_entry_data(file, entry)?;
         let cap = (max_bytes as u64).min(entry.uncompressed_size) as usize;
         let mut out = Vec::with_capacity(cap);
         match entry.compression_method {
@@ -431,6 +452,14 @@ impl ZipPackArchive {
                         entry.name
                     ))
                 })?;
+            }
+            ZIP_METHOD_ZSTD => {
+                let comp_stream = file.take(entry.compressed_size);
+                out = decode_zstd_prefix(
+                    comp_stream,
+                    cap,
+                    self.limits.max_entry_uncompressed_bytes,
+                )?;
             }
             other => {
                 return Err(TexturePackError::ZipArchive(format!(
@@ -454,11 +483,10 @@ impl ZipPackArchive {
                 entry.name, entry.uncompressed_size, self.limits.max_entry_uncompressed_bytes
             )));
         }
-        let file = self.seek_to_entry_data(entry)?;
+        let mut file = self.open_file_handle()?;
+        self.seek_file_to_entry_data(&mut file, entry)?;
         let limit = entry.uncompressed_size;
-        let mut out = Vec::with_capacity(limit.min(8 * 1024 * 1024) as usize);
-
-        match entry.compression_method {
+        let out = match entry.compression_method {
             ZIP_METHOD_STORED => {
                 if entry.compressed_size != entry.uncompressed_size {
                     return Err(TexturePackError::ZipArchive(format!(
@@ -466,22 +494,30 @@ impl ZipPackArchive {
                         entry.name, entry.compressed_size, entry.uncompressed_size
                     )));
                 }
+                let mut buf = Vec::with_capacity(limit.min(8 * 1024 * 1024) as usize);
                 file.take(limit)
-                    .read_to_end(&mut out)
+                    .read_to_end(&mut buf)
                     .map_err(|source| TexturePackError::Io {
                         path: self.path.clone(),
                         source,
                     })?;
+                buf
             }
             ZIP_METHOD_DEFLATE => {
                 let comp_stream = file.take(entry.compressed_size);
                 let mut decoder = DeflateDecoder::new(comp_stream).take(limit.saturating_add(1));
-                decoder.read_to_end(&mut out).map_err(|e| {
+                let mut buf = Vec::with_capacity(limit.min(8 * 1024 * 1024) as usize);
+                decoder.read_to_end(&mut buf).map_err(|e| {
                     TexturePackError::ZipArchive(format!(
                         "deflate decompression failed for {:?}: {e}",
                         entry.name
                     ))
                 })?;
+                buf
+            }
+            ZIP_METHOD_ZSTD => {
+                let comp_stream = file.take(entry.compressed_size);
+                decode_zstd_to_vec(comp_stream, limit)?
             }
             other => {
                 return Err(TexturePackError::ZipArchive(format!(
@@ -489,7 +525,7 @@ impl ZipPackArchive {
                     entry.name
                 )));
             }
-        }
+        };
 
         if out.len() as u64 != limit {
             return Err(TexturePackError::ZipArchive(format!(
@@ -510,11 +546,11 @@ impl ZipPackArchive {
         Ok(out)
     }
 
-    fn seek_to_entry_data(&self, entry: &ZipPackEntry) -> Result<File, TexturePackError> {
-        let mut file = File::open(&self.path).map_err(|source| TexturePackError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
+    fn seek_file_to_entry_data(
+        &self,
+        file: &mut File,
+        entry: &ZipPackEntry,
+    ) -> Result<(), TexturePackError> {
         file.seek(SeekFrom::Start(entry.local_header_offset))
             .map_err(|source| TexturePackError::Io {
                 path: self.path.clone(),
@@ -547,7 +583,7 @@ impl ZipPackArchive {
                 path: self.path.clone(),
                 source,
             })?;
-        Ok(file)
+        Ok(())
     }
 }
 
@@ -665,8 +701,31 @@ fn apply_zip64_extra(
     ))
 }
 
+/// Return `true` when `path` is a readable `.zip` archive containing an N64 ROM
+/// file (`.z64`, `.n64`, or `.v64`), so drag-and-drop never hijacks zipped ROMs
+/// into texture-pack loading even while the Visuals drawer tab is open.
+pub fn is_rom_zip_archive(path: &Path) -> bool {
+    let Ok(archive) = ZipPackArchive::open(path, ZipPackLimits::default()) else {
+        return false;
+    };
+    archive.entries().iter().any(|entry| {
+        if entry.is_dir {
+            return false;
+        }
+        let lower = entry.name.to_ascii_lowercase();
+        if lower.starts_with("__macosx/") {
+            return false;
+        }
+        let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+        !file_name.starts_with('.')
+            && (file_name.ends_with(".z64")
+                || file_name.ends_with(".n64")
+                || file_name.ends_with(".v64"))
+    })
+}
+
 /// Fast central-directory peek used by drag-and-drop routing to distinguish a
-/// community texture pack `.zip` from a zipped N64 ROM archive.
+/// community texture pack `.zip` from a zipped N64 ROM or `.nrm` archive.
 pub fn looks_like_texture_pack_zip(path: &Path) -> bool {
     let Ok(archive) = ZipPackArchive::open(path, ZipPackLimits::default()) else {
         return false;
@@ -702,27 +761,48 @@ pub fn looks_like_texture_pack_zip(path: &Path) -> bool {
     has_texture_asset
 }
 
-/// Minimal clean-room ZIP archive builder for synthetic tests (Stored or Deflate).
+/// Minimal clean-room ZIP archive builder for synthetic tests (Stored=0, Deflate=8, or Zstd=93).
 #[cfg(test)]
 pub(crate) fn build_synthetic_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+    let typed: Vec<(&str, &[u8], u16)> = entries
+        .iter()
+        .map(|&(name, data, deflate)| {
+            (
+                name,
+                data,
+                if deflate {
+                    ZIP_METHOD_DEFLATE
+                } else {
+                    ZIP_METHOD_STORED
+                },
+            )
+        })
+        .collect();
+    build_synthetic_zip_with_methods(&typed)
+}
+
+#[cfg(test)]
+pub(crate) fn build_synthetic_zip_with_methods(entries: &[(&str, &[u8], u16)]) -> Vec<u8> {
     use flate2::{write::DeflateEncoder, Compression};
     use std::io::Write;
 
     let mut out = Vec::new();
     let mut cd = Vec::new();
 
-    for &(name, data, deflate) in entries {
+    for &(name, data, method) in entries {
         let lfh_offset = out.len() as u32;
         let mut crc_hasher = Crc32Hasher::new();
         crc_hasher.update(data);
         let crc = crc_hasher.finalize();
 
-        let (method, payload): (u16, Vec<u8>) = if deflate {
-            let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
-            enc.write_all(data).unwrap();
-            (ZIP_METHOD_DEFLATE, enc.finish().unwrap())
-        } else {
-            (ZIP_METHOD_STORED, data.to_vec())
+        let payload: Vec<u8> = match method {
+            ZIP_METHOD_DEFLATE => {
+                let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+                enc.write_all(data).unwrap();
+                enc.finish().unwrap()
+            }
+            ZIP_METHOD_ZSTD => super::zstd_decode::encode_zstd_raw_frame_for_test(data),
+            _ => data.to_vec(),
         };
 
         // Local File Header

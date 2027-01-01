@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 
 use fn64_render_wgpu::texture_pack::{
-    is_supported_pack_archive_extension, looks_like_texture_pack_zip,
+    is_rom_zip_archive, is_supported_pack_archive_extension, looks_like_texture_pack_zip,
     unsupported_archive_extension, StagedTexturePack, TextureOverrideFormat,
     TexturePackDiagnostics, TexturePackError, TexturePackFormat, TexturePackScanReport,
 };
@@ -94,6 +94,15 @@ fn clear_persisted_pack_for_rom(textures_root: &Path, rom_sha: &RomSha256) {
     if reg.packs.remove(rom_sha.as_str()).is_some() {
         write_pack_registry(textures_root, &reg);
     }
+}
+
+pub(super) fn is_zipped_rom_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+        && is_rom_zip_archive(path)
 }
 
 pub(super) fn is_pack_archive_file(path: &Path) -> bool {
@@ -1034,14 +1043,25 @@ impl TextureFolder {
         }
         if let Some(ext) = unsupported_archive_extension(&path) {
             self.set_error_message(format!(
-                "Archive .{ext} files are not supported; drop a Rice/RT64/fn64 folder, .zip, .rtz, or .nrm archive."
+                "Archive .{ext} files are not supported; drop an RT64/fn64 folder, .rtz, .zip, or .nrm archive."
             ));
+            return;
+        }
+        let is_zip = path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+        if is_zip && is_rom_zip_archive(&path) {
+            self.set_error_message(
+                "This .zip contains an N64 ROM, not a texture pack.",
+            );
             return;
         }
         let is_supported_archive = path.is_file() && is_supported_pack_archive_extension(&path);
         if !path.is_dir() && !is_supported_archive {
             self.set_error_message(
-                "Drop a texture pack folder, .zip, .rtz, or .nrm archive.",
+                "Drop an RT64/fn64 folder, .rtz, .zip, or .nrm archive.",
             );
             return;
         }
@@ -1261,13 +1281,44 @@ fn stage_dropped_path(
 ) -> WorkerOutcome {
     if let Some(ext) = unsupported_archive_extension(&path) {
         return WorkerOutcome::Error(format!(
-            "Archive .{ext} files are not supported; drop a Rice/RT64/fn64 folder, .zip, or .rtz pack."
+            "Archive .{ext} files are not supported; drop an RT64/fn64 folder, .rtz, or .zip pack."
         ));
+    }
+    let is_zip = path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+    if is_zip && is_rom_zip_archive(&path) {
+        return WorkerOutcome::Error(
+            "This .zip contains an N64 ROM, not a texture pack; previous pack kept active.".into(),
+        );
+    }
+    if is_zip && !looks_like_texture_pack_zip(&path) {
+        // Distinguish a corrupt/unreadable ZIP (surfaced by `stage_texture_pack_dir`)
+        // from a valid ZIP that holds no supported texture pack files.
+        if fn64_render_wgpu::texture_pack::ZipPackArchive::open(
+            &path,
+            fn64_render_wgpu::texture_pack::ZipPackLimits::default(),
+        )
+        .is_ok()
+        {
+            return WorkerOutcome::Error(
+                "This .zip does not contain a supported RT64 or fn64 texture pack; previous pack kept active."
+                    .into(),
+            );
+        }
     }
     let Some(control) = control else {
         return WorkerOutcome::Error("Texture packs require the wgpu renderer.".into());
     };
     match control.stage_texture_pack_dir(&path, Some(cancel), false) {
+        Ok(staged) if !staged.has_blocking_errors() && staged.matched_count() == 0 => {
+            let name = staged.report().pack_name.clone();
+            WorkerOutcome::Error(format!(
+                "No supported fn64 or RT64 textures found in {name} (standalone Rice folders without rt64.json are not supported); previous pack kept active."
+            ))
+        }
         Ok(staged) => WorkerOutcome::Staged {
             staged,
             set_active_dir: true,
@@ -1278,7 +1329,7 @@ fn stage_dropped_path(
             invalidate: false,
         },
         Err(TexturePackError::UnsupportedArchive { extension, .. }) => WorkerOutcome::Error(format!(
-            "Archive .{extension} files are not supported; drop a Rice/RT64/fn64 folder, .zip, or .rtz pack."
+            "Archive .{extension} files are not supported; drop an RT64/fn64 folder, .rtz, or .zip pack."
         )),
         Err(err) => WorkerOutcome::Error(format!(
             "Cannot load pack; previous pack kept active. {err}"
@@ -2214,7 +2265,7 @@ mod tests {
     }
 
     #[test]
-    fn community_rice_folder_zip_and_rtz_drop_persists_per_game_and_toggles_live() {
+    fn community_rt64_folder_zip_and_rtz_drop_persists_per_game_and_refuses_empty_or_rom_zips() {
         use fn64_render_wgpu::texture_pack::encode_dds_rgba8;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2237,53 +2288,64 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Drop a nested Rice folder with paired _rgb + _a PNGs.
-        let rice_dir = dir.path().join("synth_rice_folder");
-        fs::create_dir_all(rice_dir.join("ui/badges")).unwrap();
+        // 1. Drop an RT64 folder using `autoPath: "rice"` + empty path + paired _rgb/_a PNGs.
+        let rt64_dir = dir.path().join("synth_rt64_folder");
+        fs::create_dir_all(rt64_dir.join("ui/badges")).unwrap();
         fs::write(
-            rice_dir.join("ui/badges/SYNTH#11223344#0#2_rgb.png"),
+            rt64_dir.join("rt64.json"),
+            br#"{"configuration":{"configurationVersion":3,"hashVersion":5,"autoPath":"rice"},"textures":[{"hashes":{"rt64":"1122334455667788","rice":"11223344#0#2"},"path":""}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            rt64_dir.join("ui/badges/SYNTH#11223344#0#2_rgb.png"),
             valid_png_bytes([220, 40, 80, 255]),
         )
         .unwrap();
         fs::write(
-            rice_dir.join("ui/badges/SYNTH#11223344#0#2_a.png"),
+            rt64_dir.join("ui/badges/SYNTH#11223344#0#2_a.png"),
             valid_png_bytes([200, 200, 200, 255]),
         )
         .unwrap();
 
-        assert!(complete_drop(&mut folder, &control, rice_dir.clone()));
+        assert!(complete_drop(&mut folder, &control, rt64_dir.clone()));
         {
             let snap = folder.snapshot(&video);
             let ui = snap.as_ui();
-            assert_eq!(ui.pack_name, Some("synth_rice_folder"));
-            assert_eq!(ui.pack_format, Some("Rice folder"));
+            assert_eq!(ui.pack_name, Some("synth_rt64_folder"));
+            assert_eq!(ui.pack_format, Some("RT64 folder"));
             assert_eq!(ui.indexed, Some(1));
             assert!(!ui.default_folder);
         }
         let persisted = load_persisted_pack_for_rom(&paths.textures_dir(), &sha)
-            .expect("Rice folder persisted for ROM");
-        assert_eq!(persisted.pack_format, "Rice folder");
+            .expect("RT64 folder persisted for ROM");
+        assert_eq!(persisted.pack_format, "RT64 folder");
         assert!(persisted.overrides_enabled);
 
-        // 2. Drop a Rice .zip archive.
-        let rice_zip_path = dir.path().join("synth_rice_pack.zip");
-        let zip_bytes = crate::zip_fixture::build_zip(&[(
-            "nested/SYNTH#AABBCCDD#0#2_all.png",
-            &valid_png_bytes([10, 240, 120, 255]),
-            8,
-        )]);
-        fs::write(&rice_zip_path, &zip_bytes).unwrap();
-        assert!(is_pack_archive_file(&rice_zip_path));
-        assert!(complete_drop(&mut folder, &control, rice_zip_path.clone()));
+        // 2. Drop an RT64 .zip archive (`rt64.json` inside wrapper folder + `.png` -> `.dds` probe).
+        let dds_zip = encode_dds_rgba8(4, 4, &[&[10, 240, 120, 255].repeat(16)]).unwrap();
+        let rt64_zip_path = dir.path().join("synth_rt64_pack.zip");
+        let zip_bytes = crate::zip_fixture::build_zip(&[
+            (
+                "PackRoot/rt64.json",
+                br#"{"configuration":{"configurationVersion":3,"hashVersion":5,"autoPath":"rice"},"textures":[{"hashes":{"rt64":"aabbccdd11223344"},"path":"nested/hero.png"}]}"#,
+                8,
+            ),
+            ("PackRoot/nested/hero.dds", &dds_zip, 0),
+        ]);
+        fs::write(&rt64_zip_path, &zip_bytes).unwrap();
+        assert!(is_pack_archive_file(&rt64_zip_path));
+        assert!(!is_zipped_rom_file(&rt64_zip_path));
+        assert!(complete_drop(&mut folder, &control, rt64_zip_path.clone()));
         {
             let snap = folder.snapshot(&video);
             let ui = snap.as_ui();
-            assert_eq!(ui.pack_name, Some("synth_rice_pack.zip"));
-            assert_eq!(ui.pack_format, Some("Rice .zip"));
+            assert_eq!(ui.pack_name, Some("synth_rt64_pack.zip"));
+            assert_eq!(ui.pack_format, Some("RT64 .zip"));
             assert_eq!(ui.indexed, Some(1));
         }
 
-        // A zipped ROM must NOT be misclassified as a texture pack archive.
+        // 3. A zipped ROM must be recognized as a zipped ROM and refused even if dropped into `drop_path`.
+        let gen_before_rom_zip = control.texture_pack().overrides_generation();
         let rom_zip = dir.path().join("synth_rom.zip");
         fs::write(
             &rom_zip,
@@ -2291,8 +2353,37 @@ mod tests {
         )
         .unwrap();
         assert!(!is_pack_archive_file(&rom_zip));
+        assert!(is_zipped_rom_file(&rom_zip));
+        assert!(!complete_drop(&mut folder, &control, rom_zip.clone()));
+        assert_eq!(control.texture_pack().overrides_generation(), gen_before_rom_zip);
+        assert!(folder.message.as_ref().unwrap().contains("N64 ROM"));
+        // Also refused through `stage_dropped_path` (the `Add Pack...` code path).
+        assert!(matches!(
+            stage_dropped_path(rom_zip, Some(control.clone()), &AtomicBool::new(false)),
+            WorkerOutcome::Error(msg) if msg.contains("N64 ROM")
+        ));
 
-        // 3. Drop an RT64 .rtz archive with rt64.json + .dds texture.
+        // 4. A 0-match pack (e.g., standalone Rice folder with no `rt64.json` or empty folder)
+        // must be refused cleanly without replacing the active pack or overwriting persistence.
+        let empty_pack = dir.path().join("standalone_rice_no_json");
+        fs::create_dir_all(&empty_pack).unwrap();
+        fs::write(
+            empty_pack.join("SYNTH#AABBCCDD#0#2_all.png"),
+            valid_png_bytes([1, 2, 3, 255]),
+        )
+        .unwrap();
+        assert!(!complete_drop(&mut folder, &control, empty_pack));
+        assert_eq!(control.texture_pack().overrides_generation(), gen_before_rom_zip);
+        assert_eq!(folder.snapshot(&video).as_ui().pack_name, Some("synth_rt64_pack.zip"));
+        assert!(folder.message.as_ref().unwrap().contains("No supported"));
+        assert_eq!(
+            load_persisted_pack_for_rom(&paths.textures_dir(), &sha)
+                .unwrap()
+                .pack_name,
+            "synth_rt64_pack.zip"
+        );
+
+        // 5. Drop an RT64 .rtz archive with rt64.json + .dds texture.
         let dds = encode_dds_rgba8(4, 4, &[&[0, 120, 255, 255].repeat(16)]).unwrap();
         let rt64_json = br#"{"configuration":{"configurationVersion":3,"hashVersion":5,"autoPath":"rt64"},"textures":[{"hashes":{"rt64":"0123456789abcdef"},"path":"tex/hero"}]}"#;
         let rtz_path = dir.path().join("synth_hd.rtz");

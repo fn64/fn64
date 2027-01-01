@@ -2294,15 +2294,15 @@ fn hd_texture_override_sampler_cache_handles_all_aniso_and_filter_combos_without
     let _ = std::fs::remove_dir_all(&temp_root);
 }
 
-/// Community Rice `.zip` (paired `_rgb` + `_a`) and RT64 `.rtz` (`rt64.json` +
-/// BC1 `.dds`) packs replace rendered pixels asynchronously off the render
-/// thread, restore byte-exact native 1x pixels immediately when toggled off,
+/// Community RT64 `.zip` (`autoPath: "rice"` paired `_rgb` + `_a`) and `.rtz`
+/// (`rt64.json` + BC1 `.dds`) packs replace rendered pixels asynchronously off
+/// the render thread, hit the GPU texture cache without re-decoding on
+/// subsequent frames, restore byte-exact native 1x pixels when toggled off,
 /// and never perturb guest TMEM/RDRAM bytes.
 #[test]
-fn community_rice_zip_and_rt64_rtz_dds_replace_pixels_and_restore_on_toggle_off() {
+fn community_rt64_zip_and_rtz_dds_replace_pixels_hit_gpu_cache_and_restore_on_toggle_off() {
     use crate::texture_pack::{
-        compute_admitted_rt64_v5_hash, compute_rice_tile_key, encode_rgba8_png, TexturePackConfig,
-        TexturePackControl,
+        compute_admitted_rt64_v5_hash, encode_rgba8_png, TexturePackConfig, TexturePackControl,
     };
     use crate::{
         PresentationFidelity, TrianglePipelineDeviceOutcome, UninitializedTrianglePipeline,
@@ -2352,7 +2352,6 @@ fn community_rice_zip_and_rt64_rtz_dds_replace_pixels_and_restore_on_toggle_off(
         lut_mode: 0,
         reserved_zero: 0,
     };
-    let rice_key = compute_rice_tile_key(&tmem, tile).expect("rice key").primary;
     let rt64_hash = compute_admitted_rt64_v5_hash(&tmem, tile).expect("rt64 v5 hash");
 
     let temp_root = std::env::temp_dir().join(format!(
@@ -2417,22 +2416,25 @@ fn community_rice_zip_and_rt64_rtz_dds_replace_pixels_and_restore_on_toggle_off(
         out
     };
 
-    // 1. Rice .zip with paired _rgb.png (magenta) + _a.png (opaque).
+    // 1. RT64 .zip with `autoPath: "rice"` empty path joining paired _rgb.png + _a.png (magenta).
     let magenta_rgb = encode_rgba8_png(8, 8, &[255, 0, 255, 255].repeat(64)).unwrap();
     let opaque_a = encode_rgba8_png(8, 8, &[255, 255, 255, 255].repeat(64)).unwrap();
-    let rice_rgb_name = format!("nested/SYNTH#{:08X}#0#2_rgb.png", rice_key.tex_crc);
-    let rice_a_name = format!("nested/SYNTH#{:08X}#0#2_a.png", rice_key.tex_crc);
-    let rice_zip_path = temp_root.join("synth_rice.zip");
+    let zip_json = format!(
+        r#"{{"configuration":{{"configurationVersion":3,"hashVersion":5,"autoPath":"rice"}},"textures":[{{"hashes":{{"rt64":"{}","rice":"11223344#0#2"}},"path":""}}]}}"#,
+        rt64_hash.to_hex()
+    );
+    let rt64_zip_path = temp_root.join("synth_rt64_autopath.zip");
     std::fs::write(
-        &rice_zip_path,
+        &rt64_zip_path,
         build_zip(&[
-            (&rice_rgb_name, &magenta_rgb),
-            (&rice_a_name, &opaque_a),
+            ("rt64.json", zip_json.as_bytes()),
+            ("nested/SYNTH#11223344#0#2_rgb.png", &magenta_rgb),
+            ("nested/SYNTH#11223344#0#2_a.png", &opaque_a),
         ]),
     )
     .unwrap();
 
-    // 2. RT64 .rtz with rt64.json + pure blue BC1 .dds.
+    // 2. RT64 .rtz with `.png` -> `.dds` resolution + pure blue BC1 .dds.
     let mut dds_blue = Vec::with_capacity(136);
     dds_blue.extend_from_slice(b"DDS ");
     let mut hdr = [0u8; 124];
@@ -2447,11 +2449,11 @@ fn community_rice_zip_and_rt64_rtz_dds_replace_pixels_and_restore_on_toggle_off(
     hdr[104..108].copy_from_slice(&0x1000u32.to_le_bytes());
     dds_blue.extend_from_slice(&hdr);
     let mut bc1_blue = [0u8; 8];
-    bc1_blue[0..2].copy_from_slice(&0x001Fu16.to_le_bytes()); // pure blue RGB565
+    bc1_blue[0..2].copy_from_slice(&0x001Fu16.to_le_bytes());
     bc1_blue[2..4].copy_from_slice(&0x0000u16.to_le_bytes());
     dds_blue.extend_from_slice(&bc1_blue);
     let rt64_json = format!(
-        r#"{{"configuration":{{"configurationVersion":3,"hashVersion":5,"autoPath":"rt64"}},"textures":[{{"hashes":{{"rt64":"{}"}},"path":"tex/blue"}}]}}"#,
+        r#"{{"configuration":{{"configurationVersion":3,"hashVersion":5,"autoPath":"rt64"}},"textures":[{{"hashes":{{"rt64":"{}"}},"path":"tex/blue.png"}}]}}"#,
         rt64_hash.to_hex()
     );
     let rtz_path = temp_root.join("synth_rt64.rtz");
@@ -2536,6 +2538,13 @@ fn community_rice_zip_and_rt64_rtz_dds_replace_pixels_and_restore_on_toggle_off(
             extent,
             crate::targets::GeometrySpanSeed::Uniform([0; 4]),
         );
+        let padded_bpr = (extent.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback = pipe.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("community-pack-test-readback"),
+            size: u64::from(padded_bpr) * u64::from(extent.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
         let raster = pipe
             .draw_presentation_resident_with_policy(
                 &[fixture.clone()],
@@ -2543,11 +2552,49 @@ fn community_rice_zip_and_rt64_rtz_dds_replace_pixels_and_restore_on_toggle_off(
                 pack,
                 PresentationFidelity::default(),
                 crate::vi_scanout::pass::ReadbackPolicy::SyncDiagnostic,
-                |_, _| {},
+                |encoder, color| {
+                    encoder.copy_texture_to_buffer(
+                        color.as_image_copy(),
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &readback,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(padded_bpr),
+                                rows_per_image: Some(extent.height),
+                            },
+                        },
+                        color.size(),
+                    );
+                },
             )
             .expect("draw presentation");
         pipe.reset_geometry_span();
-        raster.rgba8
+        assert_eq!(
+            raster.status,
+            crate::targets::PresentationStatusCheck::Checked(None)
+        );
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let timeout = pipe.poll_timeout();
+        pipe.device()
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(timeout),
+            })
+            .unwrap();
+        rx.recv_timeout(timeout).unwrap().unwrap();
+        let mapped = slice.get_mapped_range().unwrap();
+        let mut rgba = Vec::with_capacity((extent.width * extent.height * 4) as usize);
+        for row in 0..extent.height as usize {
+            let start = row * padded_bpr as usize;
+            rgba.extend_from_slice(&mapped[start..start + (extent.width as usize * 4)]);
+        }
+        drop(mapped);
+        readback.unmap();
+        rgba
     };
 
     // Pixel (2, 2) lies squarely inside the triangle.
@@ -2559,13 +2606,16 @@ fn community_rice_zip_and_rt64_rtz_dds_replace_pixels_and_restore_on_toggle_off(
     // Baseline native 1x render (green).
     let baseline = render_once(None);
     let base_px = sample_px(&baseline);
-    assert!(base_px[1] > 200 && base_px[0] < 20 && base_px[2] < 20, "expected native green, got {base_px:?}");
+    assert!(
+        base_px[1] > 200 && base_px[0] < 20 && base_px[2] < 20,
+        "expected native green, got {base_px:?}"
+    );
 
-    // Load Rice .zip (paired _rgb+_a magenta) -> async prime -> replaced pixels!
+    // Load RT64 .zip (autoPath: "rice" paired _rgb+_a magenta) -> async prime -> replaced pixels!
     let pack = TexturePackControl::default();
     assert_eq!(
         pack.configure(TexturePackConfig {
-            override_dir: rice_zip_path,
+            override_dir: rt64_zip_path,
             dump_dir: temp_root.join("dumps"),
             overrides_enabled: true,
             dump_enabled: false,
@@ -2576,14 +2626,27 @@ fn community_rice_zip_and_rt64_rtz_dds_replace_pixels_and_restore_on_toggle_off(
     );
     let _ = render_once(Some(&pack));
     assert!(pack.wait_for_pending_overrides(std::time::Duration::from_secs(5)));
-    let rice_frame = render_once(Some(&pack));
-    let rice_px = sample_px(&rice_frame);
+    let zip_frame = render_once(Some(&pack));
+    let zip_px = sample_px(&zip_frame);
     assert!(
-        rice_px[0] > 200 && rice_px[1] < 20 && rice_px[2] > 200,
-        "expected Rice .zip magenta override, got {rice_px:?}"
+        zip_px[0] > 200 && zip_px[1] < 20 && zip_px[2] > 200,
+        "expected RT64 .zip magenta override, got {zip_px:?}"
+    );
+    // B5 regression: subsequent frames MUST hit the GPU texture cache and NEVER re-queue decodes!
+    let decodes_after_upload = pack.loader_decode_count();
+    assert_eq!(decodes_after_upload, 1);
+    for _ in 0..8 {
+        let repeat = render_once(Some(&pack));
+        assert_eq!(sample_px(&repeat), zip_px);
+    }
+    assert!(pack.wait_for_pending_overrides(std::time::Duration::from_secs(5)));
+    assert_eq!(
+        pack.loader_decode_count(),
+        decodes_after_upload,
+        "resident GPU texture must not re-queue background decode jobs"
     );
 
-    // Hot-swap to RT64 .rtz (BC1 DDS blue) -> async prime -> replaced pixels!
+    // Hot-swap to RT64 .rtz (.png -> .dds BC1 blue) -> async prime -> replaced pixels!
     let staged_rtz = pack.stage_override_dir(&rtz_path, None, false).unwrap();
     pack.commit_staged(staged_rtz).unwrap();
     let _ = render_once(Some(&pack));
