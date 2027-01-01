@@ -494,9 +494,10 @@ impl TrianglePipelineRenderer {
                     )
                 });
             if index == self.compute_hot_color_buffers.len() || replacement {
+                let compute_pipeline = self.compute_triangle_color_pipeline();
                 let buffers = ComputeHotColorBuffers::new(
                     &self.gpu.device,
-                    &self.compute_triangle_color_pipeline,
+                    compute_pipeline,
                     batch.triangle_bytes,
                     batch.target_bytes,
                     combined_status_bytes,
@@ -581,7 +582,7 @@ impl TrianglePipelineRenderer {
         {
             let shared_target = &self.compute_hot_color_buffers[0].target;
             let layout = self
-                .compute_triangle_color_pipeline
+                .compute_triangle_color_pipeline()
                 .get_bind_group_layout(1);
             self.compute_hot_color_chain_groups.clear();
             self.compute_hot_color_chain_groups
@@ -677,7 +678,7 @@ impl TrianglePipelineRenderer {
                     timestamp_writes,
                 });
                 let buffers = &self.compute_hot_color_buffers[index];
-                pass.set_pipeline(&self.compute_triangle_color_pipeline);
+                pass.set_pipeline(self.compute_triangle_color_pipeline());
                 pass.set_bind_group(0, &buffers.tmem_group, &[]);
                 pass.set_bind_group(1, &self.compute_hot_color_chain_groups[index], &[]);
                 pass.dispatch_workgroups(batch.workgroups, 1, 1);

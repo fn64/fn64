@@ -155,9 +155,10 @@ impl TrianglePipelineRenderer {
                     )
                 });
             if index == self.compute_hot_color_buffers.len() || replacement {
+                let compute_pipeline = self.compute_triangle_color_pipeline();
                 let buffers = ComputeHotColorBuffers::new(
                     &self.gpu.device,
-                    &self.compute_triangle_color_pipeline,
+                    compute_pipeline,
                     batch.triangle_bytes,
                     batch.target_bytes,
                     batch.status_bytes,
@@ -219,7 +220,7 @@ impl TrianglePipelineRenderer {
                 label: Some("fn64-compute-hot-color"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.compute_triangle_color_pipeline);
+            pass.set_pipeline(self.compute_triangle_color_pipeline());
             for (index, batch) in prepared.iter().enumerate() {
                 let buffers = &self.compute_hot_color_buffers[index];
                 pass.set_bind_group(0, &buffers.tmem_group, &[]);

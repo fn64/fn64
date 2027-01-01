@@ -249,9 +249,9 @@ pub(crate) struct GpuComposer {
     device_token: GpuDeviceToken,
     queue: wgpu::Queue,
     readback_timeout: Duration,
-    native_mean: wgpu::ComputePipeline,
-    direct: wgpu::ComputePipeline,
-    hud_copy: wgpu::ComputePipeline,
+    native_mean: std::sync::OnceLock<wgpu::ComputePipeline>,
+    direct: std::sync::OnceLock<wgpu::ComputePipeline>,
+    hud_copy: std::sync::OnceLock<wgpu::ComputePipeline>,
     params: wgpu::Buffer,
     native: StorageBuffer,
     xs: StorageBuffer,
@@ -280,35 +280,6 @@ impl GpuComposer {
         queue: &wgpu::Queue,
         readback_timeout: Duration,
     ) -> Self {
-        let pipeline = |label, source: &str, entry_point| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            });
-            device.recorded_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(label),
-                layout: None,
-                module: &module,
-                entry_point: Some(entry_point),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
-            })
-        };
-        let native_mean = pipeline(
-            "fn64-presentation-detail-compose",
-            PRESENTATION_DETAIL_COMPOSE_WGSL,
-            PRESENTATION_DETAIL_COMPOSE_ENTRY_POINT,
-        );
-        let direct = pipeline(
-            "fn64-presentation-direct-compose",
-            PRESENTATION_DIRECT_COMPOSE_WGSL,
-            PRESENTATION_DIRECT_COMPOSE_ENTRY_POINT,
-        );
-        let hud_copy = pipeline(
-            "fn64-presentation-motion-hud-copy",
-            PRESENTATION_MOTION_HUD_COPY_WGSL,
-            PRESENTATION_MOTION_HUD_COPY_ENTRY_POINT,
-        );
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fn64-presentation-detail-compose-params"),
             size: 32,
@@ -327,9 +298,9 @@ impl GpuComposer {
             device_token,
             queue: queue.clone(),
             readback_timeout,
-            native_mean,
-            direct,
-            hud_copy,
+            native_mean: std::sync::OnceLock::new(),
+            direct: std::sync::OnceLock::new(),
+            hud_copy: std::sync::OnceLock::new(),
             params,
             native: StorageBuffer::new("fn64-presentation-detail-compose-native"),
             xs: StorageBuffer::new("fn64-presentation-detail-compose-axis-x"),
@@ -558,6 +529,59 @@ impl GpuComposer {
     /// evaluated at exact output-resolution Direct resampling taps. Runs after
     /// Direct compose and before shared post-processing.
     #[allow(clippy::too_many_arguments)]
+    fn build_compute_pipeline(
+        device: &wgpu::Device,
+        label: &'static str,
+        source: &'static str,
+        entry_point: &'static str,
+    ) -> wgpu::ComputePipeline {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        device.recorded_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(label),
+            layout: None,
+            module: &module,
+            entry_point: Some(entry_point),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        })
+    }
+
+    fn native_mean_pipeline(&self) -> &wgpu::ComputePipeline {
+        self.native_mean.get_or_init(|| {
+            Self::build_compute_pipeline(
+                &self.device,
+                "fn64-presentation-detail-compose",
+                PRESENTATION_DETAIL_COMPOSE_WGSL,
+                PRESENTATION_DETAIL_COMPOSE_ENTRY_POINT,
+            )
+        })
+    }
+
+    fn direct_pipeline(&self) -> &wgpu::ComputePipeline {
+        self.direct.get_or_init(|| {
+            Self::build_compute_pipeline(
+                &self.device,
+                "fn64-presentation-direct-compose",
+                PRESENTATION_DIRECT_COMPOSE_WGSL,
+                PRESENTATION_DIRECT_COMPOSE_ENTRY_POINT,
+            )
+        })
+    }
+
+    fn hud_copy_pipeline(&self) -> &wgpu::ComputePipeline {
+        self.hud_copy.get_or_init(|| {
+            Self::build_compute_pipeline(
+                &self.device,
+                "fn64-presentation-motion-hud-copy",
+                PRESENTATION_MOTION_HUD_COPY_WGSL,
+                PRESENTATION_MOTION_HUD_COPY_ENTRY_POINT,
+            )
+        })
+    }
+
     pub(super) fn encode_protected_hud_copy(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -576,7 +600,7 @@ impl GpuComposer {
             .create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("fn64-presentation-motion-hud-copy"),
-            layout: &self.hud_copy.get_bind_group_layout(0),
+            layout: &self.hud_copy_pipeline().get_bind_group_layout(0),
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -612,7 +636,7 @@ impl GpuComposer {
             label: Some("fn64-presentation-motion-hud-copy"),
             timestamp_writes: None,
         });
-        pass.set_pipeline(&self.hud_copy);
+        pass.set_pipeline(self.hud_copy_pipeline());
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(
             output.texture.width().div_ceil(8),
@@ -855,8 +879,8 @@ impl GpuComposer {
             );
         }
         let pipeline = match prepared.mode {
-            PresentationComposeMode::NativeMean => &self.native_mean,
-            PresentationComposeMode::Direct => &self.direct,
+            PresentationComposeMode::NativeMean => self.native_mean_pipeline(),
+            PresentationComposeMode::Direct => self.direct_pipeline(),
         };
         let geometry_view = geometry.create_view(&wgpu::TextureViewDescriptor::default());
         let output_view = prepared

@@ -1,6 +1,6 @@
 use std::sync::mpsc;
 
-use super::device::create_triangle_pipelines;
+use super::device::{alpha_only_sprite_kept, create_triangle_pipelines, prepare_triangle_fragment_wgsl};
 use super::fixture_upload::FixtureLayout;
 use super::hd_textures::HdTextureGpuCache;
 use super::host_replay::{HostDrawState, HostPipelines, HostReplay};
@@ -551,21 +551,75 @@ pub(super) struct PresentationRasterResources {
 /// presentation-only `@group(1)` HD texture cache, and the pass that
 /// replicates a single-sample seed into every 4× sample.
 pub(super) struct PresentationPipelines {
-    pub(super) triangles_4x: [wgpu::RenderPipeline; 4],
-    pub(super) triangles_1x: [wgpu::RenderPipeline; 4],
+    triangles_vertex: Option<wgpu::ShaderModule>,
+    triangles_fragment: Option<wgpu::ShaderModule>,
+    triangles_4x: Option<[wgpu::RenderPipeline; 4]>,
+    triangles_1x: Option<[wgpu::RenderPipeline; 4]>,
     pub(super) hd_textures: HdTextureGpuCache,
     seed: wgpu::RenderPipeline,
     layout: wgpu::PipelineLayout,
     host_vertex: Option<wgpu::ShaderModule>,
     host_solid: Option<wgpu::ShaderModule>,
     host_fast: Option<wgpu::ShaderModule>,
-    host_full: Option<wgpu::ShaderModule>,
+    /// Per-`PresentationSpriteFilter` specialized full/status fragment modules
+    /// (`[Off, Smooth, EdgeSmooth, Smart2d]`) so unused sprite filters are dead-
+    /// stripped instead of compiling all three into every pipeline.
+    host_sprite: [Option<wgpu::ShaderModule>; 4],
     /// Host-replay pipelines for `(multisampled, with_status)` combinations,
     /// each built at its first use and kept for the renderer's life.
     host: [Option<HostPipelines>; 4],
 }
 
 impl PresentationPipelines {
+    pub(super) fn ensure_triangle_pipelines(&mut self, device: &wgpu::Device, multisampled: bool) {
+        let target = if multisampled {
+            &mut self.triangles_4x
+        } else {
+            &mut self.triangles_1x
+        };
+        if target.is_some() {
+            return;
+        }
+        let vertex_shader = self.triangles_vertex.get_or_insert_with(|| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("fn64-presentation-triangle-vertex"),
+                source: wgpu::ShaderSource::Wgsl(
+                    centroid_varyings(TRIANGLE_PIPELINE_VERTEX_WGSL).into(),
+                ),
+            })
+        });
+        let fragment_shader = self.triangles_fragment.get_or_insert_with(|| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("fn64-presentation-triangle-fragment"),
+                source: wgpu::ShaderSource::Wgsl(compact_presentation_triangle_wgsl().into()),
+            })
+        });
+        let sample_count = if multisampled {
+            PRESENTATION_SAMPLE_COUNT
+        } else {
+            1
+        };
+        *target = Some(create_triangle_pipelines(
+            device,
+            &self.layout,
+            vertex_shader,
+            fragment_shader,
+            sample_count,
+            PRESENTATION_STATUS_FORMAT,
+        ));
+    }
+
+    pub(super) fn triangle_pipelines(&self, multisampled: bool) -> &[wgpu::RenderPipeline; 4] {
+        let target = if multisampled {
+            &self.triangles_4x
+        } else {
+            &self.triangles_1x
+        };
+        target
+            .as_ref()
+            .expect("presentation triangle pipelines ensured before render pass")
+    }
+
     fn host_slot(multisampled: bool, with_status: bool) -> usize {
         usize::from(multisampled) * 2 + usize::from(with_status)
     }
@@ -585,31 +639,21 @@ impl PresentationPipelines {
         });
         let slot = &mut self.host[Self::host_slot(multisampled, with_status)];
         if slot.is_none() {
-            let mut pipelines = HostPipelines::new(
+            *slot = Some(HostPipelines::new(
                 if multisampled {
                     PRESENTATION_SAMPLE_COUNT
                 } else {
                     1
                 },
                 with_status.then_some(PRESENTATION_STATUS_FORMAT),
-            );
-            if with_status {
-                let vertex = self.host_vertex.as_ref().expect("vertex shader ensured");
-                let full = self.host_full.get_or_insert_with(|| {
-                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("fn64-host-replay-fragment"),
-                        source: wgpu::ShaderSource::Wgsl(host_replay_fragment_wgsl().into()),
-                    })
-                });
-                pipelines.prewarm_status(device, &self.layout, vertex, full);
-            }
-            *slot = Some(pipelines);
+            ));
         }
     }
 
     pub(super) fn ensure_host_slot(
         &mut self,
         device: &wgpu::Device,
+        backend: wgpu::Backend,
         multisampled: bool,
         with_status: bool,
         fixture: &TriangleFixture,
@@ -621,9 +665,12 @@ impl PresentationPipelines {
             .as_mut()
             .expect("host pipelines ensured");
         let module_kind = if with_status {
-            super::host_replay::HostShaderModule::Full
+            super::host_replay::HostShaderModule::Sprite(
+                super::host_replay::effective_sprite_filter(fixture, state),
+            )
         } else {
-            super::host_replay::HostColorVariant::classify(fixture, state).module()
+            super::host_replay::HostColorVariant::classify(fixture, state)
+                .module(fixture, state)
         };
         let fragment = match module_kind {
             super::host_replay::HostShaderModule::Solid => self.host_solid.get_or_insert_with(|| {
@@ -638,15 +685,203 @@ impl PresentationPipelines {
                     source: wgpu::ShaderSource::Wgsl(host_replay_fragment_fast_wgsl().into()),
                 })
             }),
-            super::host_replay::HostShaderModule::Full => self.host_full.get_or_insert_with(|| {
-                device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("fn64-host-replay-fragment"),
-                    source: wgpu::ShaderSource::Wgsl(host_replay_fragment_wgsl().into()),
+            super::host_replay::HostShaderModule::Sprite(filter) => {
+                let idx = super::host_replay::HostShaderModule::sprite_index(filter);
+                self.host_sprite[idx].get_or_insert_with(|| {
+                    let label = match filter {
+                        crate::PresentationSpriteFilter::Off => {
+                            "fn64-host-replay-fragment-nosprite"
+                        }
+                        crate::PresentationSpriteFilter::Smooth => {
+                            "fn64-host-replay-fragment-smooth"
+                        }
+                        crate::PresentationSpriteFilter::EdgeSmooth => {
+                            "fn64-host-replay-fragment-edge"
+                        }
+                        crate::PresentationSpriteFilter::Smart2d => {
+                            "fn64-host-replay-fragment-smart2d"
+                        }
+                    };
+                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some(label),
+                        source: wgpu::ShaderSource::Wgsl(
+                            compact_host_sprite_wgsl(filter).into(),
+                        ),
+                    })
                 })
-            }),
+            }
         };
-        pipelines.ensure_slot(device, &self.layout, vertex, fragment, module_kind, fixture, state)
+        pipelines.ensure_slot(
+            device,
+            backend,
+            &self.layout,
+            vertex,
+            fragment,
+            module_kind,
+            fixture,
+            state,
+        )
     }
+}
+
+/// Replace the 11 straight-line `sprite_tap` + `sprite_key` calls in
+/// `sprite_smart_2d` with a single loop hoisting tile scale/origin/bounds so
+/// SPIR-V/HLSL backends do not inline 12 copies of TMEM decode + combiner
+/// evaluation into every `HostShaderModule::Full` and presentation triangle
+/// pipeline (which took 10–12 s per cold PSO on NVIDIA RTX 5070 Vulkan).
+pub(super) fn compact_smart_2d_loop(source: String) -> String {
+    const FROM: &str = r#"    let n_f = sprite_tap(e_texel + vec2<i32>(sx, 0));
+    let n_h = sprite_tap(e_texel + vec2<i32>(0, sy));
+    let n_i = sprite_tap(e_texel + vec2<i32>(sx, sy));
+    let n_d = sprite_tap(e_texel + vec2<i32>(-sx, 0));
+    let n_b = sprite_tap(e_texel + vec2<i32>(0, -sy));
+    let n_c = sprite_tap(e_texel + vec2<i32>(sx, -sy));
+    let n_g = sprite_tap(e_texel + vec2<i32>(-sx, sy));
+    let n_f4 = sprite_tap(e_texel + vec2<i32>(2 * sx, 0));
+    let n_i4 = sprite_tap(e_texel + vec2<i32>(2 * sx, sy));
+    let n_h5 = sprite_tap(e_texel + vec2<i32>(0, 2 * sy));
+    let n_i5 = sprite_tap(e_texel + vec2<i32>(sx, 2 * sy));
+
+    let tap_status = sprite_status(
+        sprite_status(
+            sprite_status(sprite_status(e.status, n_f.status), sprite_status(n_h.status, n_i.status)),
+            sprite_status(sprite_status(n_d.status, n_b.status), sprite_status(n_c.status, n_g.status)),
+        ),
+        sprite_status(
+            sprite_status(n_f4.status, n_i4.status),
+            sprite_status(n_h5.status, n_i5.status),
+        ),
+    );
+    if tap_status != TMEM_SAMPLE_STATUS_OK {
+        return TmemSampleResult(tap_status, vec4<f32>(0.0));
+    }
+
+    let cutout = sprite_cutout();
+    let ke = sprite_key(e.color, cutout, shade_color);
+    let kf = sprite_key(n_f.color, cutout, shade_color);
+    let kh = sprite_key(n_h.color, cutout, shade_color);
+    let ki = sprite_key(n_i.color, cutout, shade_color);
+    let kd = sprite_key(n_d.color, cutout, shade_color);
+    let kb = sprite_key(n_b.color, cutout, shade_color);
+    let kc = sprite_key(n_c.color, cutout, shade_color);
+    let kg = sprite_key(n_g.color, cutout, shade_color);
+    let kf4 = sprite_key(n_f4.color, cutout, shade_color);
+    let ki4 = sprite_key(n_i4.color, cutout, shade_color);
+    let kh5 = sprite_key(n_h5.color, cutout, shade_color);
+    let ki5 = sprite_key(n_i5.color, cutout, shade_color);"#;
+    const TO: &str = r#"    let scale = sprite_scale();
+    let centre = select(vec2<f32>(0.0), vec2<f32>(0.5), scale <= vec2<f32>(1.0));
+    let origin = sprite_origin();
+    let has_bounds = (fragment_combine_params.sampling_flags & 16u) != 0u;
+    var min_texel = vec2<i32>(0);
+    var max_texel = vec2<i32>(0);
+    if has_bounds {
+        let lo = vec2<i32>(floor(sprite_texel_position(fragment_combine_params.uv_bounds.xy)));
+        let hi = vec2<i32>(floor(sprite_texel_position(fragment_combine_params.uv_bounds.zw)));
+        min_texel = min(lo, hi);
+        max_texel = max(lo, hi);
+    }
+    let cutout = sprite_cutout();
+    let ke = sprite_key(e.color, cutout, shade_color);
+    var offsets = array<vec2<i32>, 11>(
+        vec2<i32>(sx, 0),
+        vec2<i32>(0, sy),
+        vec2<i32>(sx, sy),
+        vec2<i32>(-sx, 0),
+        vec2<i32>(0, -sy),
+        vec2<i32>(sx, -sy),
+        vec2<i32>(-sx, sy),
+        vec2<i32>(2 * sx, 0),
+        vec2<i32>(2 * sx, sy),
+        vec2<i32>(0, 2 * sy),
+        vec2<i32>(sx, 2 * sy),
+    );
+    var keys = array<vec4<f32>, 11>();
+    var n_f = e;
+    var n_h = e;
+    var tap_status = e.status;
+    // Uniform-guarded bound (always 11u since `sampling_flags` only uses bits
+    // 0..5) keeps SPIR-V/HLSL backends from unrolling 11 full TMEM decoders.
+    let tap_count = select(11u, 0u, fragment_combine_params.sampling_flags == 0xffffffffu);
+    for (var idx = 0u; idx < tap_count; idx = idx + 1u) {
+        var t_pos = e_texel + offsets[idx];
+        if has_bounds {
+            t_pos = clamp(t_pos, min_texel, max_texel);
+        }
+        let shifted = (vec2<f32>(t_pos) + centre) * f32(TEXEL_FRACTION_SCALE) + origin;
+        let raw = vec2<i32>(ceil(shifted / scale));
+        let tap = sample_committed_rgba16_point_bound(raw.x, raw.y);
+        tap_status = sprite_status(tap_status, tap.status);
+        if idx == 0u {
+            n_f = tap;
+        } else if idx == 1u {
+            n_h = tap;
+        }
+        keys[idx] = sprite_key(tap.color, cutout, shade_color);
+    }
+    if tap_status != TMEM_SAMPLE_STATUS_OK {
+        return TmemSampleResult(tap_status, vec4<f32>(0.0));
+    }
+    let kf = keys[0];
+    let kh = keys[1];
+    let ki = keys[2];
+    let kd = keys[3];
+    let kb = keys[4];
+    let kc = keys[5];
+    let kg = keys[6];
+    let kf4 = keys[7];
+    let ki4 = keys[8];
+    let kh5 = keys[9];
+    let ki5 = keys[10];"#;
+    assert_eq!(
+        source.matches(FROM).count(),
+        1,
+        "sprite_smart_2d neighbor gather seam must occur exactly once"
+    );
+    source.replacen(FROM, TO, 1)
+}
+
+pub(super) fn compact_presentation_triangle_wgsl() -> String {
+    compact_smart_2d_loop(prepare_triangle_fragment_wgsl(centroid_varyings(
+        &presentation_triangle_fragment_wgsl(),
+    )))
+}
+
+pub(super) fn compact_host_sprite_wgsl(filter: crate::PresentationSpriteFilter) -> String {
+    const SPRITE_DISPATCH_FROM: &str = r#"        } else if sprite_filter == SPRITE_FILTER_SMOOTH {
+            sample = sprite_bilinear(texel, color);
+        } else if sprite_filter == SPRITE_FILTER_EDGE {
+            sample = sprite_edge(texel, ramp, color);
+        } else if sprite_filter == SPRITE_FILTER_SMART_2D && is_rect {
+            let smart_scale = sprite_scale() / f32(TEXEL_FRACTION_SCALE);
+            sample = sprite_smart_2d(
+                texel,
+                sprite_texel_position(uv),
+                raw,
+                duv_dx * smart_scale,
+                duv_dy * smart_scale,
+                color,
+            );
+        } else if is_point {"#;
+    let dispatch_to = match filter {
+        crate::PresentationSpriteFilter::Off => "        } else if is_point {",
+        crate::PresentationSpriteFilter::Smooth => {
+            "        } else if sprite_filter == SPRITE_FILTER_SMOOTH {\n            sample = sprite_bilinear(texel, color);\n        } else if is_point {"
+        }
+        crate::PresentationSpriteFilter::EdgeSmooth => {
+            "        } else if sprite_filter == SPRITE_FILTER_EDGE {\n            sample = sprite_edge(texel, ramp, color);\n        } else if is_point {"
+        }
+        crate::PresentationSpriteFilter::Smart2d => {
+            "        } else if sprite_filter == SPRITE_FILTER_SMART_2D && is_rect {\n            let smart_scale = sprite_scale() / f32(TEXEL_FRACTION_SCALE);\n            sample = sprite_smart_2d(\n                texel,\n                sprite_texel_position(uv),\n                raw,\n                duv_dx * smart_scale,\n                duv_dy * smart_scale,\n                color,\n            );\n        } else if is_point {"
+        }
+    };
+    let source = compact_smart_2d_loop(alpha_only_sprite_kept(host_replay_fragment_wgsl()));
+    assert_eq!(
+        source.matches(SPRITE_DISPATCH_FROM).count(),
+        1,
+        "host sprite filter dispatch seam must occur exactly once"
+    );
+    source.replacen(SPRITE_DISPATCH_FROM, dispatch_to, 1)
 }
 
 /// `presentation_status_reduce.wgsl` packs the failing pixel index above an
@@ -1876,40 +2111,6 @@ impl TrianglePipelineRenderer {
                     ],
                     immediate_size: 0,
                 });
-        let vertex_shader = self
-            .gpu
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("fn64-presentation-triangle-vertex"),
-                source: wgpu::ShaderSource::Wgsl(
-                    centroid_varyings(TRIANGLE_PIPELINE_VERTEX_WGSL).into(),
-                ),
-            });
-        let fragment_shader = self
-            .gpu
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("fn64-presentation-triangle-fragment"),
-                source: wgpu::ShaderSource::Wgsl(
-                    centroid_varyings(&presentation_triangle_fragment_wgsl()).into(),
-                ),
-            });
-        let triangles_4x = create_triangle_pipelines(
-            &self.gpu.device,
-            &presentation_pipeline_layout,
-            &vertex_shader,
-            &fragment_shader,
-            PRESENTATION_SAMPLE_COUNT,
-            PRESENTATION_STATUS_FORMAT,
-        );
-        let triangles_1x = create_triangle_pipelines(
-            &self.gpu.device,
-            &presentation_pipeline_layout,
-            &vertex_shader,
-            &fragment_shader,
-            1,
-            PRESENTATION_STATUS_FORMAT,
-        );
         let seed_shader = self
             .gpu
             .device
@@ -1949,15 +2150,17 @@ impl TrianglePipelineRenderer {
                 cache: None,
             });
         PresentationPipelines {
-            triangles_4x,
-            triangles_1x,
+            triangles_vertex: None,
+            triangles_fragment: None,
+            triangles_4x: None,
+            triangles_1x: None,
             hd_textures,
             seed,
             layout: presentation_pipeline_layout,
             host_vertex: None,
             host_solid: None,
             host_fast: None,
-            host_full: None,
+            host_sprite: [None, None, None, None],
             host: [None, None, None, None],
         }
     }

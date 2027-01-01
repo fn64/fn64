@@ -313,7 +313,37 @@ impl HostReplay {
 pub(super) enum HostShaderModule {
     Solid,
     Fast,
-    Full,
+    /// Status-checked `fs_host` or sprite-filtered color-only shader
+    /// specialized to a single active [`crate::PresentationSpriteFilter`] so
+    /// unused sprite filters are never compiled into the pipeline.
+    Sprite(crate::PresentationSpriteFilter),
+}
+
+impl HostShaderModule {
+    pub(super) const fn sprite_index(filter: crate::PresentationSpriteFilter) -> usize {
+        match filter {
+            crate::PresentationSpriteFilter::Off => 0,
+            crate::PresentationSpriteFilter::Smooth => 1,
+            crate::PresentationSpriteFilter::EdgeSmooth => 2,
+            crate::PresentationSpriteFilter::Smart2d => 3,
+        }
+    }
+}
+
+pub(super) fn effective_sprite_filter(
+    fixture: &TriangleFixture,
+    state: &HostDrawState,
+) -> crate::PresentationSpriteFilter {
+    let flags = state.words[0];
+    let uses_sprite = (flags & HOST_FLAG_TEXEL0) != 0
+        && fixture.point_sampling
+        && fixture.sprite_filter != crate::PresentationSpriteFilter::Off
+        && (fixture.is_rect || fixture.sprite_filter != crate::PresentationSpriteFilter::Smart2d);
+    if uses_sprite {
+        fixture.sprite_filter
+    } else {
+        crate::PresentationSpriteFilter::Off
+    }
 }
 
 /// Pipeline specialization for color-only host replay (`store_status == false`).
@@ -323,12 +353,18 @@ pub(super) enum HostShaderModule {
 /// and Early-Z, while splitting single-tile / fast 3D draws into stripped shader
 /// modules cuts both compile time and fragment register pressure.
 #[cfg(all(test, feature = "host-gpu-tests"))]
-static LAST_HOST_COLOR_VARIANTS: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
+static LAST_HOST_COLOR_VARIANTS_BY_ADDR: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<u32, u32>>,
+> = std::sync::OnceLock::new();
 
 #[cfg(all(test, feature = "host-gpu-tests"))]
-pub(crate) fn take_recorded_host_color_variants_mask() -> u32 {
-    LAST_HOST_COLOR_VARIANTS.swap(0, std::sync::atomic::Ordering::AcqRel)
+pub(crate) fn take_recorded_host_color_variants_mask(addr: u32) -> u32 {
+    LAST_HOST_COLOR_VARIANTS_BY_ADDR
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&addr)
+        .unwrap_or(0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -345,6 +381,7 @@ pub(crate) enum HostColorVariant {
 }
 
 impl HostColorVariant {
+    #[cfg(all(test, feature = "host-gpu-tests"))]
     const COUNT: usize = 9;
     #[cfg(all(test, feature = "host-gpu-tests"))]
     pub(crate) const ALL_MASK: u32 = (1u32 << Self::COUNT) - 1;
@@ -399,7 +436,11 @@ impl HostColorVariant {
         }
     }
 
-    pub(super) const fn module(self) -> HostShaderModule {
+    pub(super) fn module(
+        self,
+        fixture: &TriangleFixture,
+        state: &HostDrawState,
+    ) -> HostShaderModule {
         match self {
             Self::SolidOpaque | Self::SolidDepthOnly => HostShaderModule::Solid,
             Self::SingleTileOpaqueFast
@@ -407,7 +448,9 @@ impl HostColorVariant {
             | Self::OpaqueFast
             | Self::BlendFast
             | Self::DiscardFast => HostShaderModule::Fast,
-            Self::OpaqueSprite | Self::Full => HostShaderModule::Full,
+            Self::OpaqueSprite | Self::Full => {
+                HostShaderModule::Sprite(effective_sprite_filter(fixture, state))
+            }
         }
     }
 
@@ -500,131 +543,156 @@ pub(super) struct HostPipelines {
     sample_count: u32,
     status_format: Option<wgpu::TextureFormat>,
     /// Tracks which color-only shader modules have already prewarmed their
-    /// dominant slots so each title only compiles the shader family it uses.
+    /// dominant slots on Metal so each title only compiles the shader family
+    /// it uses.
     prewarmed_solid: bool,
     prewarmed_fast: bool,
-    prewarmed_full: bool,
-    /// Lazily compiled pipelines indexed by `depth_slot * HostColorVariant::COUNT + variant`
-    /// when `status_format.is_none()`, or `depth_slot` (`variant = 0`) when `status_format.is_some()`.
+    prewarmed_sprite: [bool; 4],
+    /// Lazily compiled pipelines indexed by `depth_slot * Self::COLOR_SLOTS_PER_DEPTH + sub_slot`
+    /// when `status_format.is_none()`, or `depth_slot * 4 + sprite_idx` when `status_format.is_some()`.
     slots: Vec<Option<wgpu::RenderPipeline>>,
 }
 
 impl HostPipelines {
+    /// 7 non-sprite color variants + 2 sprite variants (`OpaqueSprite`, `Full`)
+    /// × 4 `PresentationSpriteFilter` specializations = 15 slots per depth state.
+    const COLOR_SLOTS_PER_DEPTH: usize = 15;
+    const STATUS_SLOTS_PER_DEPTH: usize = 4;
+
     pub(super) fn new(sample_count: u32, status_format: Option<wgpu::TextureFormat>) -> Self {
         let count = if status_format.is_some() {
-            8
+            8 * Self::STATUS_SLOTS_PER_DEPTH
         } else {
-            8 * HostColorVariant::COUNT
+            8 * Self::COLOR_SLOTS_PER_DEPTH
         };
         Self {
             sample_count,
             status_format,
             prewarmed_solid: false,
             prewarmed_fast: false,
-            prewarmed_full: false,
+            prewarmed_sprite: [false; 4],
             slots: vec![None; count],
         }
     }
 
-    fn slot_index(&self, fixture: &TriangleFixture, state: &HostDrawState) -> (usize, HostColorVariant) {
+    fn color_sub_slot(variant: HostColorVariant, filter: crate::PresentationSpriteFilter) -> usize {
+        let sprite_idx = HostShaderModule::sprite_index(filter);
+        match variant {
+            HostColorVariant::SolidOpaque => 0,
+            HostColorVariant::SolidDepthOnly => 1,
+            HostColorVariant::SingleTileOpaqueFast => 2,
+            HostColorVariant::SingleTileBlendFast => 3,
+            HostColorVariant::OpaqueFast => 4,
+            HostColorVariant::BlendFast => 5,
+            HostColorVariant::DiscardFast => 6,
+            HostColorVariant::OpaqueSprite => 7 + sprite_idx,
+            HostColorVariant::Full => 11 + sprite_idx,
+        }
+    }
+
+    fn slot_index(
+        &self,
+        fixture: &TriangleFixture,
+        state: &HostDrawState,
+    ) -> (usize, HostColorVariant) {
         let compare = HostDepthCompare::ALL
             .iter()
             .position(|held| *held == state.compare)
             .expect("every comparison has a pipeline");
         let depth_slot = compare * 2 + usize::from(state.depth_write);
+        let filter = effective_sprite_filter(fixture, state);
         if self.status_format.is_some() {
-            (depth_slot, HostColorVariant::Full)
+            (
+                depth_slot * Self::STATUS_SLOTS_PER_DEPTH + HostShaderModule::sprite_index(filter),
+                HostColorVariant::Full,
+            )
         } else {
             let variant = HostColorVariant::classify(fixture, state);
-            (depth_slot * HostColorVariant::COUNT + variant as usize, variant)
-        }
-    }
-
-    pub(super) fn prewarm_status(
-        &mut self,
-        device: &wgpu::Device,
-        layout: &wgpu::PipelineLayout,
-        vertex: &wgpu::ShaderModule,
-        full: &wgpu::ShaderModule,
-    ) {
-        if self.status_format.is_none() {
-            return;
-        }
-        for depth_slot in 0..8 {
-            let compare = HostDepthCompare::ALL[depth_slot / 2];
-            let depth_write = depth_slot % 2 == 1;
-            self.compile_slot(
-                device,
-                layout,
-                vertex,
-                full,
-                depth_slot,
-                compare,
-                depth_write,
-                HostColorVariant::Full,
-            );
+            (
+                depth_slot * Self::COLOR_SLOTS_PER_DEPTH + Self::color_sub_slot(variant, filter),
+                variant,
+            )
         }
     }
 
     fn prewarm_module_if_needed(
         &mut self,
         device: &wgpu::Device,
+        backend: wgpu::Backend,
         layout: &wgpu::PipelineLayout,
         vertex: &wgpu::ShaderModule,
         fragment: &wgpu::ShaderModule,
         module_kind: HostShaderModule,
     ) {
-        if self.status_format.is_some() {
+        // Batch prewarming is fast on Metal (shared compiled MTLLibrary) and
+        // avoids mid-gameplay hitches there. On Vulkan and DX12 each PSO
+        // variant runs a separate backend compile, so synchronously compiling
+        // 4-10 speculative variants stalls frame 0 or runtime toggles and drops
+        // 4x HD frames; compile only the requested slot on demand instead.
+        if self.status_format.is_some() || backend != wgpu::Backend::Metal {
             return;
         }
         // Prewarm only the shader family this title actually invokes so 3D
         // titles never compile sprite-edge pipelines and 2D sprite titles
         // never compile multi-tile/LOD 3D pipelines, while eliminating
         // mid-gameplay pipeline compile stalls after warmup.
-        let targets: &[(HostDepthCompare, bool, HostColorVariant)] = match module_kind {
+        let (filter, targets): (
+            crate::PresentationSpriteFilter,
+            &[(HostDepthCompare, bool, HostColorVariant)],
+        ) = match module_kind {
             HostShaderModule::Solid => {
                 if self.prewarmed_solid {
                     return;
                 }
                 self.prewarmed_solid = true;
-                &[
-                    (HostDepthCompare::Always, false, HostColorVariant::SolidOpaque),
-                    (HostDepthCompare::Nearer, true, HostColorVariant::SolidOpaque),
-                    (HostDepthCompare::Nearer, false, HostColorVariant::SolidOpaque),
-                    (HostDepthCompare::Nearer, true, HostColorVariant::SolidDepthOnly),
-                ]
+                (
+                    crate::PresentationSpriteFilter::Off,
+                    &[
+                        (HostDepthCompare::Always, false, HostColorVariant::SolidOpaque),
+                        (HostDepthCompare::Nearer, true, HostColorVariant::SolidOpaque),
+                        (HostDepthCompare::Nearer, false, HostColorVariant::SolidOpaque),
+                        (HostDepthCompare::Nearer, true, HostColorVariant::SolidDepthOnly),
+                    ],
+                )
             }
             HostShaderModule::Fast => {
                 if self.prewarmed_fast {
                     return;
                 }
                 self.prewarmed_fast = true;
-                &[
-                    (HostDepthCompare::Always, false, HostColorVariant::SingleTileOpaqueFast),
-                    (HostDepthCompare::Always, false, HostColorVariant::SingleTileBlendFast),
-                    (HostDepthCompare::Nearer, true, HostColorVariant::SingleTileOpaqueFast),
-                    (HostDepthCompare::Nearer, true, HostColorVariant::SingleTileBlendFast),
-                    (HostDepthCompare::Nearer, false, HostColorVariant::SingleTileOpaqueFast),
-                    (HostDepthCompare::Nearer, false, HostColorVariant::SingleTileBlendFast),
-                    (HostDepthCompare::Nearer, true, HostColorVariant::OpaqueFast),
-                    (HostDepthCompare::Nearer, true, HostColorVariant::DiscardFast),
-                    (HostDepthCompare::Nearer, false, HostColorVariant::BlendFast),
-                    (HostDepthCompare::Always, false, HostColorVariant::DiscardFast),
-                ]
+                (
+                    crate::PresentationSpriteFilter::Off,
+                    &[
+                        (HostDepthCompare::Always, false, HostColorVariant::SingleTileOpaqueFast),
+                        (HostDepthCompare::Always, false, HostColorVariant::SingleTileBlendFast),
+                        (HostDepthCompare::Nearer, true, HostColorVariant::SingleTileOpaqueFast),
+                        (HostDepthCompare::Nearer, true, HostColorVariant::SingleTileBlendFast),
+                        (HostDepthCompare::Nearer, false, HostColorVariant::SingleTileOpaqueFast),
+                        (HostDepthCompare::Nearer, false, HostColorVariant::SingleTileBlendFast),
+                        (HostDepthCompare::Nearer, true, HostColorVariant::OpaqueFast),
+                        (HostDepthCompare::Nearer, true, HostColorVariant::DiscardFast),
+                        (HostDepthCompare::Nearer, false, HostColorVariant::BlendFast),
+                        (HostDepthCompare::Always, false, HostColorVariant::DiscardFast),
+                    ],
+                )
             }
-            HostShaderModule::Full => {
-                if self.prewarmed_full {
+            HostShaderModule::Sprite(filter) => {
+                let sprite_idx = HostShaderModule::sprite_index(filter);
+                if self.prewarmed_sprite[sprite_idx] {
                     return;
                 }
-                self.prewarmed_full = true;
-                &[
-                    (HostDepthCompare::Always, false, HostColorVariant::OpaqueSprite),
-                    (HostDepthCompare::Always, false, HostColorVariant::Full),
-                    (HostDepthCompare::Nearer, true, HostColorVariant::Full),
-                    (HostDepthCompare::Nearer, false, HostColorVariant::Full),
-                    (HostDepthCompare::Decal, false, HostColorVariant::Full),
-                    (HostDepthCompare::Nearer, true, HostColorVariant::OpaqueSprite),
-                ]
+                self.prewarmed_sprite[sprite_idx] = true;
+                (
+                    filter,
+                    &[
+                        (HostDepthCompare::Always, false, HostColorVariant::OpaqueSprite),
+                        (HostDepthCompare::Always, false, HostColorVariant::Full),
+                        (HostDepthCompare::Nearer, true, HostColorVariant::Full),
+                        (HostDepthCompare::Nearer, false, HostColorVariant::Full),
+                        (HostDepthCompare::Decal, false, HostColorVariant::Full),
+                        (HostDepthCompare::Nearer, true, HostColorVariant::OpaqueSprite),
+                    ],
+                )
             }
         };
         for &(compare, depth_write, variant) in targets {
@@ -634,7 +702,8 @@ impl HostPipelines {
                 .expect("every comparison has a slot")
                 * 2
                 + usize::from(depth_write);
-            let index = depth_slot * HostColorVariant::COUNT + variant as usize;
+            let index = depth_slot * Self::COLOR_SLOTS_PER_DEPTH
+                + Self::color_sub_slot(variant, filter);
             self.compile_slot(
                 device,
                 layout,
@@ -652,6 +721,7 @@ impl HostPipelines {
     pub(super) fn ensure_slot(
         &mut self,
         device: &wgpu::Device,
+        backend: wgpu::Backend,
         layout: &wgpu::PipelineLayout,
         vertex: &wgpu::ShaderModule,
         fragment: &wgpu::ShaderModule,
@@ -659,15 +729,15 @@ impl HostPipelines {
         fixture: &TriangleFixture,
         state: &HostDrawState,
     ) -> usize {
-        self.prewarm_module_if_needed(device, layout, vertex, fragment, module_kind);
+        self.prewarm_module_if_needed(device, backend, layout, vertex, fragment, module_kind);
         let (index, variant) = self.slot_index(fixture, state);
         if self.slots[index].is_some() {
             return index;
         }
         let depth_slot = if self.status_format.is_some() {
-            index
+            index / Self::STATUS_SLOTS_PER_DEPTH
         } else {
-            index / HostColorVariant::COUNT
+            index / Self::COLOR_SLOTS_PER_DEPTH
         };
         let compare = HostDepthCompare::ALL[depth_slot / 2];
         let depth_write = depth_slot % 2 == 1;
@@ -805,6 +875,10 @@ impl TrianglePipelineRenderer {
             .expect("a host replay binds HD textures");
         let multisampled = targets.resolve_view.is_some();
         let batch_pipelines: Vec<usize> = {
+            #[cfg(all(test, feature = "host-gpu-tests"))]
+            let recorded_addr = self
+                .geometry_span_key()
+                .map_or(0, |key| key.address().get());
             let presentation_pipelines = self
                 .presentation_pipelines
                 .as_mut()
@@ -816,13 +890,16 @@ impl TrianglePipelineRenderer {
                     #[cfg(all(test, feature = "host-gpu-tests"))]
                     if !store_status {
                         let v = HostColorVariant::classify(&fixtures[rep_idx], &states[rep_idx]);
-                        LAST_HOST_COLOR_VARIANTS.fetch_or(
-                            1u32 << (v as u32),
-                            std::sync::atomic::Ordering::AcqRel,
-                        );
+                        *LAST_HOST_COLOR_VARIANTS_BY_ADDR
+                            .get_or_init(Default::default)
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .entry(recorded_addr)
+                            .or_insert(0) |= 1u32 << (v as u32);
                     }
                     presentation_pipelines.ensure_host_slot(
                         &self.gpu.device,
+                        self.gpu.backend,
                         multisampled,
                         store_status,
                         &fixtures[rep_idx],

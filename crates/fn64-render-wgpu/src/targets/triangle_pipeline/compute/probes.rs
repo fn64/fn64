@@ -99,7 +99,7 @@ impl TrianglePipelineRenderer {
             .create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("fn64-compute-raster-rgba16-round-trip-bind-group"),
                 layout: &self
-                    .compute_raster_round_trip_pipeline
+                    .compute_raster_round_trip_pipeline()
                     .get_bind_group_layout(0),
                 entries: &[
                     wgpu::BindGroupEntry {
@@ -123,7 +123,7 @@ impl TrianglePipelineRenderer {
                 label: Some("fn64-compute-raster-rgba16-round-trip"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.compute_raster_round_trip_pipeline);
+            pass.set_pipeline(self.compute_raster_round_trip_pipeline());
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(workgroups as u32, 1, 1);
         }
@@ -246,7 +246,7 @@ impl TrianglePipelineRenderer {
             .create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("fn64-compute-triangle-coverage-bind-group"),
                 layout: &self
-                    .compute_triangle_coverage_pipeline
+                    .compute_triangle_coverage_pipeline()
                     .get_bind_group_layout(1),
                 entries: &[
                     wgpu::BindGroupEntry {
@@ -274,7 +274,7 @@ impl TrianglePipelineRenderer {
                 label: Some("fn64-compute-triangle-coverage"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.compute_triangle_coverage_pipeline);
+            pass.set_pipeline(self.compute_triangle_coverage_pipeline());
             pass.set_bind_group(1, &bind_group, &[]);
             pass.dispatch_workgroups(workgroups, 1, 1);
         }

@@ -492,6 +492,59 @@ fn combined_fragment_wgsl_parses_and_validates_under_closed_naga_profile() {
 }
 
 #[test]
+fn prepared_triangle_and_compact_sprite_wgsl_modules_validate_under_naga() {
+    for (name, source) in [
+        (
+            "exact_triangle_fragment",
+            super::device::prepare_exact_triangle_fragment_wgsl(
+                crate::shader_manifest::triangle_pipeline_fragment_wgsl(),
+            ),
+        ),
+        (
+            "presentation_triangle_fragment",
+            super::presentation::compact_presentation_triangle_wgsl(),
+        ),
+        (
+            "host_sprite_off",
+            super::presentation::compact_host_sprite_wgsl(crate::PresentationSpriteFilter::Off),
+        ),
+        (
+            "host_sprite_smooth",
+            super::presentation::compact_host_sprite_wgsl(crate::PresentationSpriteFilter::Smooth),
+        ),
+        (
+            "host_sprite_edge",
+            super::presentation::compact_host_sprite_wgsl(
+                crate::PresentationSpriteFilter::EdgeSmooth,
+            ),
+        ),
+        (
+            "host_sprite_smart2d",
+            super::presentation::compact_host_sprite_wgsl(crate::PresentationSpriteFilter::Smart2d),
+        ),
+    ] {
+        let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|err| panic!("{name} WGSL parse failed: {}", err.emit_to_string(&source)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|err| panic!("{name} WGSL validation failed: {err}"));
+        assert!(
+            !source.contains("let raw = vec2<i32>(floor(coord));"),
+            "{name} must apply the S10.5 floor-snap epsilon"
+        );
+        if name != "exact_triangle_fragment" {
+            assert!(
+                !source.contains("let combined = run_one_cycle(params, tap_inputs).combiner_color;"),
+                "{name} must evaluate alpha-only combiner in sprite_kept"
+            );
+        }
+    }
+}
+
+#[test]
 fn compute_raster_rgba16_round_trip_wgsl_parses_and_validates() {
     let module =
         naga::front::wgsl::parse_str(crate::shader_manifest::COMPUTE_RASTER_RGBA16_ROUND_TRIP_WGSL)

@@ -219,15 +219,15 @@ pub struct TrianglePipelineRenderer {
     /// Precreated transport-only compute pipeline for qualifying a dynamic
     /// packed-RGBA16 target before raster arithmetic is admitted.
     #[cfg(all(test, feature = "host-gpu-tests"))]
-    compute_raster_round_trip_pipeline: wgpu::ComputePipeline,
+    compute_raster_round_trip_pipeline: std::sync::OnceLock<wgpu::ComputePipeline>,
     /// Exact integer coverage prototype. It writes one 0..=8 count per
     /// target pixel and triangle; no color or production state reaches it.
     #[cfg(all(test, feature = "host-gpu-tests"))]
-    compute_triangle_coverage_pipeline: wgpu::ComputePipeline,
+    compute_triangle_coverage_pipeline: std::sync::OnceLock<wgpu::ComputePipeline>,
     /// Complete color-producing prototype for the leading WM2000 census
     /// state. It remains outside production dispatch until byte differential
     /// and the >=3 ms live kill gate pass.
-    compute_triangle_color_pipeline: wgpu::ComputePipeline,
+    compute_triangle_color_pipeline: std::sync::OnceLock<wgpu::ComputePipeline>,
     /// Binding 9's shared dummy resource for every fixture in a submission
     /// whose `reads_framebuffer_color` is false -- one always-allocated
     /// buffer reused across every non-reading fixture and every submission,

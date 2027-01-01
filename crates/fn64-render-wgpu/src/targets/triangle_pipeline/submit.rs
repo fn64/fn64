@@ -377,6 +377,21 @@ impl TrianglePipelineRenderer {
             } else {
                 wgpu::LoadOp::Load
             };
+            match targets.pipeline_kind {
+                FixturePipelineKind::Presentation4x => {
+                    self.presentation_pipelines
+                        .as_mut()
+                        .expect("presentation resources build their pipelines")
+                        .ensure_triangle_pipelines(&self.gpu.device, true);
+                }
+                FixturePipelineKind::Presentation1x => {
+                    self.presentation_pipelines
+                        .as_mut()
+                        .expect("presentation resources build their pipelines")
+                        .ensure_triangle_pipelines(&self.gpu.device, false);
+                }
+                FixturePipelineKind::ExactSingleSample => {}
+            }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("fn64-triangle-pipeline-pass"),
                 color_attachments: &[
@@ -423,20 +438,16 @@ impl TrianglePipelineRenderer {
                 multiview_mask: None,
             });
             let pipelines = match targets.pipeline_kind {
-                FixturePipelineKind::Presentation4x => {
-                    &self
-                        .presentation_pipelines
-                        .as_ref()
-                        .expect("presentation resources build their pipelines")
-                        .triangles_4x
-                }
-                FixturePipelineKind::Presentation1x => {
-                    &self
-                        .presentation_pipelines
-                        .as_ref()
-                        .expect("presentation resources build their pipelines")
-                        .triangles_1x
-                }
+                FixturePipelineKind::Presentation4x => self
+                    .presentation_pipelines
+                    .as_ref()
+                    .expect("presentation resources build their pipelines")
+                    .triangle_pipelines(true),
+                FixturePipelineKind::Presentation1x => self
+                    .presentation_pipelines
+                    .as_ref()
+                    .expect("presentation resources build their pipelines")
+                    .triangle_pipelines(false),
                 FixturePipelineKind::ExactSingleSample => &self.pipelines,
             };
             if let Some(HdBindGroups::Shared(shared)) = targets.hd_bind_groups {

@@ -49,6 +49,15 @@ fn ensure_directory(dir: &Path) -> io::Result<()> {
     let mut path = PathBuf::new();
     for (index, part) in components.iter().enumerate() {
         path.push(part);
+        // On Windows, a bare volume or share prefix (`\\?\C:`, `C:`, `\\server\share`)
+        // without its following `RootDir` addresses the raw device or per-drive CWD;
+        // `symlink_metadata("\\?\C:")` fails with `ERROR_INVALID_FUNCTION`. Combine
+        // `Prefix + RootDir` before probing.
+        if matches!(part, Component::Prefix(_))
+            && matches!(components.get(index + 1), Some(Component::RootDir))
+        {
+            continue;
+        }
         let has_descendant = components[index + 1..]
             .iter()
             .any(|next| matches!(next, Component::Normal(_)));
@@ -292,5 +301,32 @@ mod tests {
         assert_eq!(export.rows.len(), 2);
         assert_eq!(metrics.snapshot().dumped_count, 2);
         assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn workshop_dump_creates_nested_dirs_and_overwrites_manifest_on_second_flush() {
+        let dir = TempDir::new("export-nested");
+        let canonical_root = dir.path().canonicalize().unwrap();
+        let nested = canonical_root.join("nested").join("deep");
+        let mut export = Associations::new(&nested, Arc::default()).unwrap();
+        let metrics = DumperMetrics::default();
+        let tile = make_tile_binding(0, 1, 1, 1, 4, 1, 0, 0);
+        for value in [1u8, 2u8] {
+            let tmem = TmemGpuProjection {
+                bytes: [value; 4096],
+                validity_words: [u32::MAX; 128],
+            };
+            let (decoded, _) = decode_tmem_tile(&tmem, tile).unwrap();
+            export.record(&tmem, tile, &decoded, &metrics).unwrap();
+            export.flush().unwrap();
+        }
+        assert_eq!(export.rows.len(), 2);
+        assert_eq!(metrics.snapshot().dumped_count, 2);
+        assert_eq!(fs::read_dir(&nested).unwrap().count(), 3);
+
+        // Also verify non-canonicalized paths (e.g. `C:\...` on Windows).
+        let direct = dir.path().join("direct").join("child");
+        ensure_directory(&direct).unwrap();
+        assert!(direct.is_dir());
     }
 }

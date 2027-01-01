@@ -1,6 +1,6 @@
 use crate::pipeline_timing::PipelineDevice;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::compute::compute_gpu_timing_enabled;
 use super::params::{
@@ -36,11 +36,68 @@ pub(super) struct GpuDevice {
     pub(super) device: wgpu::Device,
     pub(super) device_token: crate::GpuDeviceToken,
     pub(super) queue: wgpu::Queue,
+    pub(super) backend: wgpu::Backend,
     pub(super) device_type: wgpu::DeviceType,
     pub(super) max_anisotropy: u16,
     #[cfg(all(test, feature = "host-gpu-tests"))]
     adapter_info: wgpu::AdapterInfo,
     errors: Arc<BoundedErrorSink>,
+}
+
+/// Apply S10.5 floor-snap epsilon and strip unreachable presentation sprite
+/// filters for the exact single-sample triangle pipeline (`allow_sprite_filter
+/// == false`, so `sprite_filter` is always 0).
+///
+/// 1. Adds `1.0 / 256.0` (matching `presentation_host_fragment.wgsl`'s
+///    `HOST_S10_5_SNAP_EPS`) before `floor(coord)` so hardware perspective
+///    interpolation undershoot (`32.0 -> 31.999998` on NVIDIA Vulkan/DX12 when
+///    `w = 65536000.0 / w_rdp` is non-power-of-two) does not drop a texel step.
+/// 2. Drops the unreachable `SPRITE_FILTER_SMOOTH` / `SPRITE_FILTER_EDGE`
+///    branches so DX12 FXC does not spend ~27 s compiling 13 dead inlined
+///    TMEM/combiner taps during every `TrianglePipelineRenderer` setup.
+pub(super) fn prepare_exact_triangle_fragment_wgsl(source: String) -> String {
+    const SPRITE_FROM: &str = r#"        if sprite_filter == SPRITE_FILTER_SMOOTH {
+            sample = sprite_bilinear(texel, color);
+        } else if sprite_filter == SPRITE_FILTER_EDGE {
+            sample = sprite_edge(texel, ramp, color);
+        } else if is_point {"#;
+    const SPRITE_TO: &str = "        if is_point {";
+    let source = snap_s10_5_floor(source);
+    assert_eq!(
+        source.matches(SPRITE_FROM).count(),
+        1,
+        "exact triangle sprite filter seam must occur exactly once"
+    );
+    source.replacen(SPRITE_FROM, SPRITE_TO, 1)
+}
+
+/// Apply S10.5 floor-snap epsilon and alpha-only `sprite_kept` compaction to
+/// the presentation triangle wrapper (`presentation_triangle_fragment_wgsl`).
+pub(super) fn prepare_triangle_fragment_wgsl(source: String) -> String {
+    let source = snap_s10_5_floor(source);
+    alpha_only_sprite_kept(source)
+}
+
+pub(super) fn snap_s10_5_floor(source: String) -> String {
+    const FROM: &str = "        let raw = vec2<i32>(floor(coord));";
+    const TO: &str = "        let raw = vec2<i32>(floor(coord + vec2<f32>(1.0 / 256.0)));";
+    assert_eq!(
+        source.matches(FROM).count(),
+        1,
+        "triangle pipeline S10.5 floor seam must occur exactly once"
+    );
+    source.replacen(FROM, TO, 1)
+}
+
+pub(super) fn alpha_only_sprite_kept(source: String) -> String {
+    const FROM: &str = "    let combined = run_one_cycle(params, tap_inputs).combiner_color;\n    let alpha_u32 = u32(clamp(combined.a, 0.0, 1.0) * 255.0 + 0.5);";
+    const TO: &str = "    let aa = decode_alpha(params, SLOT_A, true);\n    let ab = decode_alpha(params, SLOT_B, true);\n    let ac = decode_alpha(params, SLOT_C, true);\n    let ad = decode_alpha(params, SLOT_D, true);\n    let aa_v = resolve_alpha_input(tap_inputs, false, 0.0, aa);\n    let ab_v = resolve_alpha_input(tap_inputs, false, 0.0, ab);\n    let ac_v = resolve_alpha_input(tap_inputs, false, 0.0, ac);\n    let ad_v = resolve_alpha_input(tap_inputs, false, 0.0, ad);\n    let combined_a = wrap_clamp((aa_v - ab_v) * ac_v + ad_v);\n    let alpha_u32 = u32(clamp(combined_a, 0.0, 1.0) * 255.0 + 0.5);";
+    assert_eq!(
+        source.matches(FROM).count(),
+        1,
+        "sprite_kept alpha combiner seam must occur exactly once"
+    );
+    source.replacen(FROM, TO, 1)
 }
 
 fn max_anisotropy_for_downlevel(caps: wgpu::DownlevelCapabilities) -> u16 {
@@ -182,6 +239,7 @@ impl UninitializedTrianglePipeline {
             device,
             device_token: crate::GpuDeviceToken::mint(),
             queue,
+            backend: adapter_info.backend,
             device_type: adapter_info.device_type,
             max_anisotropy,
             #[cfg(all(test, feature = "host-gpu-tests"))]
@@ -259,6 +317,7 @@ impl TrianglePipelineRenderer {
             device,
             device_token,
             queue,
+            backend: adapter_info.backend,
             device_type: adapter_info.device_type,
             max_anisotropy,
             #[cfg(all(test, feature = "host-gpu-tests"))]
@@ -305,61 +364,12 @@ impl TrianglePipelineRenderer {
             label: Some("fn64-triangle-pipeline-vertex"),
             source: wgpu::ShaderSource::Wgsl(TRIANGLE_PIPELINE_VERTEX_WGSL.into()),
         });
-        let fragment_source = triangle_pipeline_fragment_wgsl();
+        let fragment_source =
+            prepare_exact_triangle_fragment_wgsl(triangle_pipeline_fragment_wgsl());
         let fragment_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("fn64-triangle-pipeline-fragment"),
             source: wgpu::ShaderSource::Wgsl(fragment_source.into()),
         });
-        #[cfg(all(test, feature = "host-gpu-tests"))]
-        let compute_raster_round_trip_shader =
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("fn64-compute-raster-rgba16-round-trip"),
-                source: wgpu::ShaderSource::Wgsl(COMPUTE_RASTER_RGBA16_ROUND_TRIP_WGSL.into()),
-            });
-        #[cfg(all(test, feature = "host-gpu-tests"))]
-        let compute_raster_round_trip_pipeline =
-            device.recorded_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("fn64-compute-raster-rgba16-round-trip"),
-                layout: None,
-                module: &compute_raster_round_trip_shader,
-                entry_point: Some(COMPUTE_RASTER_RGBA16_ROUND_TRIP_ENTRY_POINT),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
-            });
-        #[cfg(all(test, feature = "host-gpu-tests"))]
-        let compute_triangle_coverage_shader =
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("fn64-compute-triangle-coverage"),
-                source: wgpu::ShaderSource::Wgsl(
-                    crate::shader_manifest::compute_triangle_color_wgsl().into(),
-                ),
-            });
-        #[cfg(all(test, feature = "host-gpu-tests"))]
-        let compute_triangle_coverage_pipeline =
-            device.recorded_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("fn64-compute-triangle-coverage"),
-                layout: None,
-                module: &compute_triangle_coverage_shader,
-                entry_point: Some(COMPUTE_TRIANGLE_COVERAGE_ENTRY_POINT),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
-            });
-        let compute_triangle_color_shader =
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("fn64-compute-triangle-hot-color"),
-                source: wgpu::ShaderSource::Wgsl(
-                    crate::shader_manifest::compute_triangle_color_wgsl().into(),
-                ),
-            });
-        let compute_triangle_color_pipeline =
-            device.recorded_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("fn64-compute-triangle-hot-color"),
-                layout: None,
-                module: &compute_triangle_color_shader,
-                entry_point: Some(COMPUTE_TRIANGLE_HOT_COLOR_ENTRY_POINT),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
-            });
 
         let raster_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fn64-triangle-pipeline-raster-params"),
@@ -641,10 +651,10 @@ impl TrianglePipelineRenderer {
             pipelines,
             bind_group_layout,
             #[cfg(all(test, feature = "host-gpu-tests"))]
-            compute_raster_round_trip_pipeline,
+            compute_raster_round_trip_pipeline: OnceLock::new(),
             #[cfg(all(test, feature = "host-gpu-tests"))]
-            compute_triangle_coverage_pipeline,
-            compute_triangle_color_pipeline,
+            compute_triangle_coverage_pipeline: OnceLock::new(),
+            compute_triangle_color_pipeline: OnceLock::new(),
             framebuffer_color_dummy_buffer,
             geometry_span: None,
             retained_span_targets: None,
@@ -663,6 +673,78 @@ impl TrianglePipelineRenderer {
             sync_wait_count: 0,
             vi_scanout_pass: None,
         }))
+    }
+
+    #[cfg(all(test, feature = "host-gpu-tests"))]
+    pub(super) fn compute_raster_round_trip_pipeline(&self) -> &wgpu::ComputePipeline {
+        self.compute_raster_round_trip_pipeline.get_or_init(|| {
+            let shader = self
+                .gpu
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("fn64-compute-raster-rgba16-round-trip"),
+                    source: wgpu::ShaderSource::Wgsl(COMPUTE_RASTER_RGBA16_ROUND_TRIP_WGSL.into()),
+                });
+            self.gpu
+                .device
+                .recorded_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("fn64-compute-raster-rgba16-round-trip"),
+                    layout: None,
+                    module: &shader,
+                    entry_point: Some(COMPUTE_RASTER_RGBA16_ROUND_TRIP_ENTRY_POINT),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: None,
+                })
+        })
+    }
+
+    #[cfg(all(test, feature = "host-gpu-tests"))]
+    pub(super) fn compute_triangle_coverage_pipeline(&self) -> &wgpu::ComputePipeline {
+        self.compute_triangle_coverage_pipeline.get_or_init(|| {
+            let shader = self
+                .gpu
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("fn64-compute-triangle-coverage"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        crate::shader_manifest::compute_triangle_color_wgsl().into(),
+                    ),
+                });
+            self.gpu
+                .device
+                .recorded_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("fn64-compute-triangle-coverage"),
+                    layout: None,
+                    module: &shader,
+                    entry_point: Some(COMPUTE_TRIANGLE_COVERAGE_ENTRY_POINT),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: None,
+                })
+        })
+    }
+
+    pub(super) fn compute_triangle_color_pipeline(&self) -> &wgpu::ComputePipeline {
+        self.compute_triangle_color_pipeline.get_or_init(|| {
+            let shader = self
+                .gpu
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("fn64-compute-triangle-hot-color"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        crate::shader_manifest::compute_triangle_color_wgsl().into(),
+                    ),
+                });
+            self.gpu
+                .device
+                .recorded_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("fn64-compute-triangle-hot-color"),
+                    layout: None,
+                    module: &shader,
+                    entry_point: Some(COMPUTE_TRIANGLE_HOT_COLOR_ENTRY_POINT),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: None,
+                })
+        })
     }
 
     #[cfg(all(test, feature = "host-gpu-tests"))]

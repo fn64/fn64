@@ -3437,6 +3437,9 @@ fn host_replay_fast_variants_and_rect_batching_match_status_path_on_gpu() {
 
     let run = |bind_mip1: bool, msaa: PresentationMsaa| {
         let mut guest = CustomGuest::new(w, h, PresentationGeometryScale::X4);
+        // Use a test-unique color target address so parallel `cargo test`
+        // threads never collide on the recorded variant mask.
+        guest.fb_addr = 0x0007_1000;
         guest
             .backend
             .presentation_geometry_control()
@@ -3459,10 +3462,11 @@ fn host_replay_fast_variants_and_rect_batching_match_status_path_on_gpu() {
             }
         }
         let words = build_scene(guest.fb_addr, guest.z_addr, bind_mip1);
-        let _ = crate::targets::take_recorded_host_color_variants_mask();
+        let _ = crate::targets::take_recorded_host_color_variants_mask(guest.fb_addr);
         guest.submit(words);
         let img = guest.present().1;
-        let variants_mask = crate::targets::take_recorded_host_color_variants_mask();
+        let variants_mask =
+            crate::targets::take_recorded_host_color_variants_mask(guest.fb_addr);
         (img, variants_mask)
     };
 
