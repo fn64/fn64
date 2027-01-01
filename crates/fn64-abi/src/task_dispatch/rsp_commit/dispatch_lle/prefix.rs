@@ -65,7 +65,7 @@ impl Stream {
         let mut words = Vec::with_capacity((end - start) as usize / 4);
         for submission in &machine.pending_dp_submissions()[..count] {
             let RspDpCommandSource::RdramWords(payload) = submission.source() else {
-                unreachable!("contiguous FIFO prefix changed source")
+                return;
             };
             words.extend_from_slice(payload);
         }
@@ -83,12 +83,19 @@ impl Stream {
         let Some(storage) = machine.rdram.get(..fn64_runtime::rdram::DEFAULT_RDRAM_SIZE) else {
             return;
         };
+        let Ok(submission) =
+            fn64_render::OwnedRawDpcSubmission::from_rdram_words(start, end, words)
+        else {
+            return;
+        };
+        let Ok(layout) = fn64_render::ir::PhysicalMemoryLayout::try_new(storage.len() as u32)
+        else {
+            return;
+        };
         // A scratch queue owns this sequence. No fabric event is reserved.
         let capture = fn64_render::OwnedRawDpcCapture::new(
-            fn64_render::OwnedRawDpcSubmission::from_rdram_words(start, end, words)
-                .expect("complete RSP FIFO range"),
-            fn64_render::ir::PhysicalMemoryLayout::try_new(storage.len() as u32)
-                .expect("physical RDRAM layout"),
+            submission,
+            layout,
             1,
             fn64_render::ir::TemporalBoundary::new(1, fn64_render::ir::DpInterruptState::Clear),
         );
