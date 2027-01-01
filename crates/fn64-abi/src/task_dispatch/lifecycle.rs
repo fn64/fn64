@@ -2859,8 +2859,12 @@ pub fn audio_ucode_timing() -> (u64, u64) {
 pub(crate) fn notify_audio_sample_period(period: fn64_runtime::device::AiSamplePeriod) {
     let sample_rate_hz = period.floor_hz();
     AUDIO_GUEST_RATE.with(|cell| cell.set(sample_rate_hz));
-    AUDIO_SAMPLE_PERIOD.with(|cell| cell.set(Some(period)));
-    AUDIO_IDLE_CYCLE_REMAINDER.with(|cell| cell.set(0));
+    let changed = AUDIO_SAMPLE_PERIOD.with(|cell| cell.replace(Some(period)) != Some(period));
+    if changed {
+        // The carried remainder uses denominator `CPU_CLOCK_HZ * dacrate_plus_one`,
+        // so reset it only on an actual sample-rate discontinuity.
+        AUDIO_IDLE_CYCLE_REMAINDER.with(|cell| cell.set(0));
+    }
     AUDIO_BACKEND.with(|cell| {
         if let Some(backend) = cell.borrow_mut().as_mut() {
             backend.set_sample_period(period);
@@ -2868,8 +2872,15 @@ pub(crate) fn notify_audio_sample_period(period: fn64_runtime::device::AiSampleP
     });
 }
 
-/// Clear host-only AI-idle silence pacing cursors on timeline reset,
-/// save-state load, or backend replacement.
+/// Clear only the active AI-idle start cursor across ordinary DMA boundaries,
+/// preserving the exact fractional remainder so repeated short idle gaps do
+/// not lose sub-sample audio time.
+fn clear_audio_idle_cursor() {
+    AUDIO_IDLE_SINCE_CYCLE.with(|cell| cell.set(None));
+}
+
+/// Clear host-only AI-idle silence pacing cursors and rational remainder on
+/// timeline reset, save-state load, or backend replacement.
 pub(crate) fn reset_audio_idle_silence_tracking() {
     AUDIO_IDLE_SINCE_CYCLE.with(|cell| cell.set(None));
     AUDIO_IDLE_CYCLE_REMAINDER.with(|cell| cell.set(0));
@@ -2884,13 +2895,13 @@ pub(crate) fn note_audio_dma_completed_idle(cycle: u64) {
             cell.set(Some(cycle));
         }
     });
-    AUDIO_IDLE_CYCLE_REMAINDER.with(|cell| cell.set(0));
 }
 
 /// Deliver host-only digital silence covering `[idle_since, until_cycle]`
 /// whenever the guest AI FIFO has been idle. When `end_idle` is true (a new
-/// AI DMA is about to be admitted), clears the idle cursor after flushing so
-/// chronological order remains `[prior DMA] -> [idle silence] -> [new DMA]`.
+/// AI DMA is about to be admitted), clears the idle cursor after flushing while
+/// retaining the fractional remainder so chronological order remains
+/// `[prior DMA] -> [idle silence] -> [new DMA]` without cumulative drift.
 pub(crate) fn flush_audio_idle_silence_to(until_cycle: u64, end_idle: bool) {
     let Some(idle_since) = AUDIO_IDLE_SINCE_CYCLE.with(Cell::get) else {
         return;
@@ -2913,7 +2924,7 @@ pub(crate) fn flush_audio_idle_silence_to(until_cycle: u64, end_idle: bool) {
         0
     };
     if end_idle {
-        reset_audio_idle_silence_tracking();
+        clear_audio_idle_cursor();
     } else if until_cycle > idle_since {
         AUDIO_IDLE_SINCE_CYCLE.with(|cell| cell.set(Some(until_cycle)));
     }
@@ -2929,7 +2940,7 @@ pub(crate) fn flush_audio_idle_silence_to(until_cycle: u64, end_idle: bool) {
 }
 
 pub(crate) fn notify_audio_dma_started(start: fn64_runtime::AiDmaStart) {
-    reset_audio_idle_silence_tracking();
+    clear_audio_idle_cursor();
     AUDIO_BACKEND.with(|cell| {
         if let Some(backend) = cell.borrow_mut().as_mut() {
             backend.notify_dma_started(start).unwrap_or_else(|error| {

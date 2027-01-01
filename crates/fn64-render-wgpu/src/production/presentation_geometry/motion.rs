@@ -1014,6 +1014,18 @@ impl MotionScratchRenderer {
         }
 
         let has_hud = curr_sample.replay_pass.has_opaque_hud_suffix();
+        // Guard against cross-instance `wgpu::Device` ID aliasing before
+        // touching `curr_endpoint.texture()` in the protected HUD copy pass.
+        if has_hud
+            && (curr_endpoint.device_token() != pipeline.device_token()
+                || curr_endpoint.device() != pipeline.device())
+        {
+            return Err(MotionRenderError::without_submission(
+                MotionRenderRefusal::GpuRenderFailed(
+                    "motion endpoint texture belongs to a different GPU device".to_owned(),
+                ),
+            ));
+        }
         // V1 refuses MSAA X4 combined with a protected HUD suffix to avoid
         // per-slot 4x/1x `presentation_resources` reallocations and status
         // ring contention between the 3D and 1x HUD mask passes.

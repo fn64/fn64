@@ -811,6 +811,28 @@ pub fn copy_presented_source_field(
     }
 }
 
+/// Ensure CPU RGBA staging storage matches `(target_width, target_height)`,
+/// resizing whenever the actual byte length differs even if `fb_width` and
+/// `fb_height` were already updated on a zero-readback resident GPU field
+/// (for example after a live overscan change before a heartbeat CPU fallback).
+/// Returns `true` if the logical dimensions changed.
+pub fn ensure_cpu_rgba_storage(
+    fb_width: &mut usize,
+    fb_height: &mut usize,
+    rgba: &mut Vec<u8>,
+    target_width: usize,
+    target_height: usize,
+) -> bool {
+    let dims_changed = target_width != *fb_width || target_height != *fb_height;
+    let required_len = target_width * target_height * 4;
+    *fb_width = target_width;
+    *fb_height = target_height;
+    if rgba.len() != required_len {
+        rgba.resize(required_len, 0);
+    }
+    dims_changed
+}
+
 /// Copy the left `dst_width` columns of each post-VI output row into the
 /// shell's tightly packed display buffer. Any right-edge overscan crop remains
 /// host policy; the field itself retains the guest's complete active output.
@@ -1830,5 +1852,66 @@ mod tests {
         assert_eq!(first, rgba_hash(&rgba));
         assert_eq!(presented.exact, Some(first));
         assert_eq!(presented.exact(), first);
+    }
+
+    #[test]
+    fn overscan_change_on_resident_field_resizes_rgba_before_heartbeat_copy() {
+        let mut words = [0u32; fn64_render::ViScanoutRegisters::WORD_COUNT];
+        words[0] = 0x0000_0002; // 16-bit RGBA5551
+        words[2] = 320;
+        words[9] = 320;
+        words[10] = 480;
+        let presentation = fn64_render::ViPresentation {
+            scanout: fn64_render::ViScanoutState::Registers(
+                fn64_render::ViScanoutRegisters::from_words(words),
+            ),
+            ..Default::default()
+        };
+        let src_width = 320usize;
+        let height = 240usize;
+        let mut pixels = vec![0u8; src_width * height * 4];
+        for row in 0..height {
+            for col in 0..src_width {
+                let o = (row * src_width + col) * 4;
+                pixels[o] = (col & 0xff) as u8;
+                pixels[o + 1] = (row & 0xff) as u8;
+                pixels[o + 2] = 0xaa;
+                pixels[o + 3] = 0xff;
+            }
+        }
+        let field = fn64_render::PresentedPostViField::rgba8888(
+            presentation,
+            src_width as u32,
+            height as u32,
+            pixels,
+        )
+        .unwrap();
+
+        // Initial first-frame CPU copy at overscan 4 allocates 316 * 240 * 4 = 303,360 bytes.
+        let mut fb_width = crate::present_policy::presented_width(src_width, 4);
+        let mut fb_height = height;
+        let mut rgba = vec![0u8; fb_width * fb_height * 4];
+        assert_eq!(rgba.len(), 303_360);
+        copy_presented_post_vi_field(&field, fb_width, fb_height, &mut rgba);
+
+        // Live overscan change 4 -> 8 on a zero-readback resident GPU field
+        // updates logical dimensions (312 x 240) without touching `rgba`.
+        let new_width = crate::present_policy::presented_width(src_width, 8);
+        assert_eq!(new_width, 312);
+        fb_width = new_width;
+        fb_height = height;
+        assert_eq!(rgba.len(), 303_360, "resident fast path leaves stale CPU length");
+
+        // Next heartbeat falls back to CPU copy: even though logical dimensions
+        // already match (312 x 240), `ensure_cpu_rgba_storage` must resize
+        // `rgba` to 299,520 bytes before `copy_presented_post_vi_field`.
+        let dims_changed =
+            ensure_cpu_rgba_storage(&mut fb_width, &mut fb_height, &mut rgba, new_width, height);
+        assert!(!dims_changed);
+        assert_eq!(rgba.len(), 299_520);
+        copy_presented_post_vi_field(&field, fb_width, fb_height, &mut rgba);
+        // Verify last kept column (col 311) on row 17 matches source pixel.
+        let o = (17 * new_width + 311) * 4;
+        assert_eq!(&rgba[o..o + 4], &[(311 & 0xff) as u8, 17, 0xaa, 0xff]);
     }
 }

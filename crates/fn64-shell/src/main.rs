@@ -4496,11 +4496,13 @@ mod game {
                     blank = false;
                     dependency = None;
                 } else {
-                    if target_width != self.fb_width || target_height != self.fb_height {
-                        self.fb_width = target_width;
-                        self.fb_height = target_height;
-                        self.rgba = vec![0u8; target_width * target_height * 4];
-                    }
+                    framebuffer::ensure_cpu_rgba_storage(
+                        &mut self.fb_width,
+                        &mut self.fb_height,
+                        &mut self.rgba,
+                        target_width,
+                        target_height,
+                    );
                     framebuffer::copy_presented_post_vi_field(
                         field,
                         self.fb_width,
@@ -4525,11 +4527,13 @@ mod game {
                     src_stride,
                     self.video.overscan as usize,
                 );
-                if target_width != self.fb_width || target_height != self.fb_height {
-                    self.fb_width = target_width;
-                    self.fb_height = target_height;
-                    self.rgba = vec![0u8; target_width * target_height * 4];
-                }
+                framebuffer::ensure_cpu_rgba_storage(
+                    &mut self.fb_width,
+                    &mut self.fb_height,
+                    &mut self.rgba,
+                    target_width,
+                    target_height,
+                );
                 if !vi_blanked {
                     self.guest_source_size = (target_width as u32, target_height as u32);
                 }
@@ -4560,11 +4564,13 @@ mod game {
                         self.video.overscan as usize,
                     );
                     let target_height = field.height() as usize;
-                    if target_width != self.fb_width || target_height != self.fb_height {
-                        self.fb_width = target_width;
-                        self.fb_height = target_height;
-                        self.rgba = vec![0u8; target_width * target_height * 4];
-                    }
+                    framebuffer::ensure_cpu_rgba_storage(
+                        &mut self.fb_width,
+                        &mut self.fb_height,
+                        &mut self.rgba,
+                        target_width,
+                        target_height,
+                    );
                     framebuffer::copy_presented_post_vi_field(
                         &field,
                         self.fb_width,
@@ -4631,10 +4637,13 @@ mod game {
                     src_stride,
                     self.video.overscan as usize,
                 );
-                if target_width != self.fb_width || target_height != self.fb_height {
-                    self.fb_width = target_width;
-                    self.fb_height = target_height;
-                    self.rgba = vec![0u8; target_width * target_height * 4];
+                if framebuffer::ensure_cpu_rgba_storage(
+                    &mut self.fb_width,
+                    &mut self.fb_height,
+                    &mut self.rgba,
+                    target_width,
+                    target_height,
+                ) {
                     println!(
                         "[fn64-shell] resized present surface to {target_width}x{target_height} \
                      (stride {src_stride} minus {overscan} overscan col(s) x active output \
@@ -6218,7 +6227,11 @@ mod game {
                 .map(|netplay| netplay.next_poll_deadline(now));
             if let Some(netplay) = &self.netplay {
                 if netplay.is_stalled() {
-                    return Schedule::At(netplay.next_poll_deadline(now));
+                    return Schedule::for_poll_or_frame(
+                        true,
+                        Some(netplay.next_poll_deadline(now)),
+                        None,
+                    );
                 }
             }
             if fast_forward || self.in_flight_field.is_some() || self.boot_held_advance.is_some() {
@@ -6229,7 +6242,7 @@ mod game {
                     && fn64_abi::next_device_deadline().is_none()
                     && fn64_abi::controller_input_wait().is_none()
                 {
-                    return network_deadline.map_or(Schedule::Idle, Schedule::At);
+                    return Schedule::for_poll_or_frame(false, network_deadline, None);
                 }
                 return Schedule::Now;
             };
@@ -6238,7 +6251,7 @@ mod game {
                 .emulated_wall_clock
                 .get_or_insert_with(|| crate::timing::EmulatedWallClock::new(current, now));
             let deadline = wall_clock.deadline(next_vi);
-            Schedule::At(network_deadline.map_or(deadline, |network| deadline.min(network)))
+            Schedule::for_poll_or_frame(false, network_deadline, Some(deadline))
         }
 
         fn pump(&mut self, endpoint: &Endpoint) -> Flow {

@@ -1035,6 +1035,8 @@ fn try_advance_device_time_step_inner(
             .then_some((host.runtime_rdram as *const u8, host.runtime_rdram_len));
         let pi_dma_epoch =
             std::cell::Cell::new(host.device_fabric.completed_rom_to_rdram_dmas());
+        let ai_busy_before =
+            (host.device_fabric.ai_status() & fn64_runtime::AI_STATUS_BUSY) != 0;
         let fabric = &mut host.device_fabric;
         let sections = &mut host.sections;
         let pending_pi_completions = &host.pending_pi_completions;
@@ -1382,31 +1384,43 @@ fn try_advance_device_time_step_inner(
                 }
             }
         }
-        let ai_busy = (host.device_fabric.ai_status() & fn64_runtime::AI_STATUS_BUSY) != 0;
+        let ai_busy_after =
+            (host.device_fabric.ai_status() & fn64_runtime::AI_STATUS_BUSY) != 0;
         Ok((
             events,
             overlays,
             raw_committed_polls,
             saw_ai_complete,
             vi_retrace_at,
-            ai_busy,
+            ai_busy_before,
+            ai_busy_after,
         ))
     });
-    let (events, overlays, committed_polls, saw_ai_complete, vi_retrace_at, ai_busy) =
-        match host_advance {
-            Ok(result) => result,
-            Err(message) => {
-                return Err(crate::guest_crash::raise_or_return_fault(
-                    "advance_virtual_time",
-                    message,
-                ));
-            }
-        };
-    if saw_ai_complete && !ai_busy {
+    let (
+        events,
+        overlays,
+        committed_polls,
+        saw_ai_complete,
+        vi_retrace_at,
+        ai_busy_before,
+        ai_busy_after,
+    ) = match host_advance {
+        Ok(result) => result,
+        Err(message) => {
+            return Err(crate::guest_crash::raise_or_return_fault(
+                "advance_virtual_time",
+                message,
+            ));
+        }
+    };
+    // Detect AI FIFO BUSY -> idle transitions independently of nonzero
+    // `AiDmaComplete` notifications so a queued masked-zero-length transfer
+    // retiring silently still arms host-only idle silence pacing.
+    if (ai_busy_before || saw_ai_complete) && !ai_busy_after {
         crate::task_dispatch::note_audio_dma_completed_idle(now);
     }
     if let Some(at) = vi_retrace_at {
-        if !ai_busy {
+        if !ai_busy_after {
             crate::task_dispatch::flush_audio_idle_silence_to(at, false);
         }
     }

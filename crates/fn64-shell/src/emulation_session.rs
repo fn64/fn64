@@ -714,12 +714,31 @@ impl<R, F, C> EmulationEndpoint<R, F, C> {
         }
     }
 
+    /// Block until `deadline` or a command arrives using plain OS wait
+    /// primitives (zero spin-wait CPU burn). Suitable for idle polling,
+    /// shutdown drains, and stalled netplay deadlines.
     pub fn command_until(&self, deadline: Instant) -> CommandPoll<C> {
-        // macOS `mpsc::recv_timeout` routinely oversleeps 2-7 ms under OS timer
-        // coalescing, consuming up to 40% of a 60 Hz frame budget before the
-        // next field pump begins. Step down coarse sleeps before a short
-        // yield/spin finish so commands still wake immediately while deadlines
-        // land within sub-millisecond accuracy.
+        self.command_for(deadline.saturating_duration_since(Instant::now()))
+    }
+
+    fn command_for(&self, wait: std::time::Duration) -> CommandPoll<C> {
+        match self.commands.recv_timeout(wait) {
+            Ok(command) => CommandPoll::Command(command),
+            Err(RecvTimeoutError::Timeout) => CommandPoll::Idle,
+            Err(RecvTimeoutError::Disconnected) => CommandPoll::Disconnected,
+        }
+    }
+
+    /// Frame-paced wait until `deadline` or a command arrives.
+    ///
+    /// macOS `mpsc::recv_timeout` routinely oversleeps 2-7 ms under OS timer
+    /// coalescing, consuming up to 40% of a 60 Hz frame budget before the next
+    /// field pump begins. Step down coarse sleeps before a short yield/spin
+    /// finish so commands still wake immediately while active frame deadlines
+    /// land within sub-millisecond accuracy. Callers waiting on stalled-netplay
+    /// or non-paced polls must use [`Schedule::PollAt`] / [`Self::command_until`]
+    /// so short `<= 2 ms` poll deadlines never spin-burn CPU.
+    pub fn command_until_paced(&self, deadline: Instant) -> CommandPoll<C> {
         const SPIN_FINISH_MARGIN: std::time::Duration = std::time::Duration::from_millis(2);
         const SHORT_YIELD_THRESHOLD: std::time::Duration = std::time::Duration::from_micros(250);
         const LONG_WAIT_MARGIN: std::time::Duration = std::time::Duration::from_millis(8);
@@ -997,10 +1016,36 @@ where
 pub enum Schedule {
     /// Work is runnable now (e.g. pre-VI boot steps).
     Now,
-    /// Sleep until this wall deadline unless a command arrives first.
+    /// Frame-paced wall deadline (uses tight spin/yield finish to prevent OS
+    /// timer-coalescing overshoot on active 60 Hz field pacing).
     At(Instant),
+    /// Blocking poll deadline (uses plain `recv_timeout` without spin-wait;
+    /// used for stalled netplay or idle network polling so `<= 2 ms` poll
+    /// intervals never burn CPU).
+    PollAt(Instant),
     /// Nothing to do until a command arrives (not started, or paused).
     Idle,
+}
+
+impl Schedule {
+    /// Select blocking [`Schedule::PollAt`] for stalled/idle network poll
+    /// deadlines and paced [`Schedule::At`] only when an active frame deadline
+    /// is the earliest wake event.
+    pub fn for_poll_or_frame(
+        netplay_stalled: bool,
+        network_deadline: Option<Instant>,
+        frame_deadline: Option<Instant>,
+    ) -> Self {
+        if netplay_stalled {
+            return network_deadline.map_or(Self::Idle, Self::PollAt);
+        }
+        match (frame_deadline, network_deadline) {
+            (None, None) => Self::Idle,
+            (None, Some(network)) => Self::PollAt(network),
+            (Some(frame), Some(network)) if network < frame => Self::PollAt(network),
+            (Some(frame), _) => Self::At(frame),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1046,8 +1091,20 @@ pub fn run_paced<R, F, C>(
         }
         let polled = match emulator.schedule() {
             Schedule::Now => None,
-            Schedule::At(deadline) if Instant::now() >= deadline => None,
+            Schedule::At(deadline) | Schedule::PollAt(deadline) if Instant::now() >= deadline => {
+                None
+            }
             Schedule::At(deadline) => {
+                emulator.before_wait();
+                let start = Instant::now();
+                let polled = endpoint.command_until_paced(deadline);
+                if let Some(sample) = TimedWait::sample(start, deadline, Instant::now(), &polled) {
+                    emulator.timed_wait(sample);
+                }
+                emulator.after_wait();
+                Some(polled)
+            }
+            Schedule::PollAt(deadline) => {
                 emulator.before_wait();
                 let start = Instant::now();
                 let polled = endpoint.command_until(deadline);
@@ -1638,5 +1695,100 @@ mod tests {
             assert!(!ff.is_active());
             assert!(reason.reason_text().is_some());
         }
+    }
+
+    #[test]
+    fn stalled_netplay_poll_schedule_uses_blocking_poll_at_and_command_until_does_not_spin() {
+        let now = Instant::now();
+        let net_2ms = now + Duration::from_millis(2);
+        let frame_16ms = now + Duration::from_millis(16);
+
+        // Stalled netplay always selects blocking PollAt, never frame-paced At.
+        assert_eq!(
+            Schedule::for_poll_or_frame(true, Some(net_2ms), Some(frame_16ms)),
+            Schedule::PollAt(net_2ms)
+        );
+        assert_eq!(
+            Schedule::for_poll_or_frame(true, Some(net_2ms), None),
+            Schedule::PollAt(net_2ms)
+        );
+        // Idle network poll with no VI armed also uses PollAt.
+        assert_eq!(
+            Schedule::for_poll_or_frame(false, Some(net_2ms), None),
+            Schedule::PollAt(net_2ms)
+        );
+        // Earlier network poll deadline before next VI uses PollAt; active VI
+        // deadline as earliest event uses paced At.
+        assert_eq!(
+            Schedule::for_poll_or_frame(false, Some(net_2ms), Some(frame_16ms)),
+            Schedule::PollAt(net_2ms)
+        );
+        assert_eq!(
+            Schedule::for_poll_or_frame(false, Some(frame_16ms + Duration::from_millis(2)), Some(frame_16ms)),
+            Schedule::At(frame_16ms)
+        );
+        assert_eq!(
+            Schedule::for_poll_or_frame(false, None, Some(frame_16ms)),
+            Schedule::At(frame_16ms)
+        );
+
+        // Exercise `Schedule::PollAt` through `run_paced` on a <= 2 ms stalled
+        // netplay poll deadline and verify both timeout wakeup and immediate
+        // command wakeup work cleanly via blocking `command_until`.
+        struct StalledPollEmu {
+            polls: usize,
+            waits: Vec<TimedWait>,
+            got_cmd: bool,
+        }
+        impl PacedEmulator<(), (), u32> for StalledPollEmu {
+            fn schedule(&mut self) -> Schedule {
+                if self.polls == 0 {
+                    Schedule::PollAt(Instant::now() + Duration::from_millis(2))
+                } else {
+                    Schedule::PollAt(Instant::now() + Duration::from_secs(5))
+                }
+            }
+            fn pump(&mut self, _endpoint: &EmulationEndpoint<(), (), u32>) -> Flow {
+                self.polls += 1;
+                Flow::Continue
+            }
+            fn command(&mut self, _endpoint: &EmulationEndpoint<(), (), u32>, cmd: u32) -> Flow {
+                assert_eq!(cmd, 42);
+                self.got_cmd = true;
+                Flow::Exit
+            }
+            fn timed_wait(&mut self, sample: TimedWait) {
+                self.waits.push(sample);
+            }
+        }
+
+        let wakes = Arc::new(Wakes::default());
+        let session = EmulationSession::<(), (), u32, StalledPollEmu>::spawn(
+            wakes.waker(),
+            |mut endpoint| {
+                endpoint.announce_ready(());
+                let mut emu = StalledPollEmu {
+                    polls: 0,
+                    waits: Vec::new(),
+                    got_cmd: false,
+                };
+                run_paced(&mut emu, &endpoint);
+                emu
+            },
+        )
+        .unwrap();
+        session.wait_ready().unwrap();
+        // Wait briefly for the first 2 ms stalled poll timeout to fire, then send exit command.
+        std::thread::sleep(Duration::from_millis(25));
+        session.send(42).unwrap();
+        let emu = session.join().unwrap();
+        assert!(emu.got_cmd);
+        assert!(emu.polls >= 1, "stalled PollAt deadline must wake and pump");
+        assert!(
+            emu.waits
+                .iter()
+                .any(|w| w.wake_reason == WakeReason::Timeout),
+            "first 2 ms PollAt wait should record a timeout wake"
+        );
     }
 }

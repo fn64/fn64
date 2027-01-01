@@ -1640,6 +1640,14 @@ impl WindowApp {
         let (Some(window), Some(presenter)) = (&self.window, &mut self.presenter) else {
             return;
         };
+        if !presenter.owns_resident_image(resident) {
+            self.motion.note_subframe_present_outcome(
+                alpha,
+                false,
+                self.video.geometry_control.as_ref(),
+            );
+            return;
+        }
         let frame_presenter = self
             .frame_presenter
             .get_or_insert_with(|| crate::zoom_fill::FramePresenter::new(presenter));

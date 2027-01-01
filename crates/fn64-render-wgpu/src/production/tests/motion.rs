@@ -1132,8 +1132,9 @@ mod host_gpu_motion_tests {
         else {
             return None;
         };
-        let composer = GpuComposer::new(
+        let composer = GpuComposer::new_with_token(
             pipeline.device(),
+            pipeline.device_token(),
             pipeline.queue(),
             pipeline.poll_timeout(),
         );
@@ -1848,8 +1849,9 @@ mod host_gpu_motion_tests {
             384 * 1024 * 1024,
             1024,
         ));
-        let mut fresh_composer = GpuComposer::new(
+        let mut fresh_composer = GpuComposer::new_with_token(
             pipeline.device(),
+            pipeline.device_token(),
             pipeline.queue(),
             pipeline.poll_timeout(),
         );
@@ -2533,5 +2535,106 @@ mod host_gpu_motion_tests {
         oracle_end
             .verify_candidate_against_truth(&end_pixels, script.clear_rgba)
             .expect("fidelity-enabled motion slot at alpha=1 matches 2x f64 oracle");
+    }
+
+    #[test]
+    fn motion_scratch_replay_rejects_cross_instance_endpoint_device_token() {
+        let Some((mut pipeline, mut composer)) = open_gpu_renderer() else {
+            return;
+        };
+        // Allocate a second independent wgpu::Instance/Device (distinct GpuDeviceToken)
+        // to simulate a cross-instance resident endpoint texture.
+        let Some((mut foreign_pipeline, mut foreign_composer)) = open_gpu_renderer() else {
+            return;
+        };
+        assert_ne!(
+            pipeline.device_token(),
+            foreign_pipeline.device_token(),
+            "separate wgpu instances must mint distinct GpuDeviceTokens"
+        );
+
+        let mut script = scene_translated_camera_and_occluded_markers(0);
+        script.hud_prev_rect = Some((12, 12, 52, 28, [255, 255, 255, 255]));
+        script.hud_curr_rect = Some((240, 12, 300, 32, [255, 0, 255, 255]));
+        let (prev_sample, curr_sample, native_prev, native_curr) =
+            capture_two_hle_samples(&script, false, true);
+        let pair = plan_frame_pair(
+            Arc::clone(&prev_sample.snapshot),
+            Arc::clone(&curr_sample.snapshot),
+            &MotionGuardPolicy::v1(),
+            &mut PlannerScratch::new(),
+            &mut InterpTelemetryCounters::new(),
+        )
+        .expect("HUD scene pair accepted");
+
+        let mut local_motion = MotionScratchRenderer::default();
+        let (prev_ep, sub_p) = local_motion
+            .render_unmodified_hle_endpoint(
+                &mut pipeline,
+                &mut composer,
+                &prev_sample,
+                &native_prev,
+                PresentationGeometryScale::X2,
+                PresentationMsaa::Off,
+                0..320,
+                None,
+                crate::PresentationFidelity::default(),
+                0,
+                false,
+            )
+            .unwrap();
+        sub_p.retire().unwrap();
+
+        let mut foreign_motion = MotionScratchRenderer::default();
+        let (foreign_curr_ep, sub_c) = foreign_motion
+            .render_unmodified_hle_endpoint(
+                &mut foreign_pipeline,
+                &mut foreign_composer,
+                &curr_sample,
+                &native_curr,
+                PresentationGeometryScale::X2,
+                PresentationMsaa::Off,
+                0..320,
+                None,
+                crate::PresentationFidelity::default(),
+                0,
+                false,
+            )
+            .unwrap();
+        sub_c.retire().unwrap();
+
+        let err = match local_motion.render_motion_slot(
+            &mut pipeline,
+            &mut composer,
+            &pair,
+            &prev_sample,
+            &curr_sample,
+            &prev_ep,
+            &foreign_curr_ep,
+            &native_curr,
+            RationalAlpha::try_new(1, 2).unwrap(),
+            curr_sample.snapshot.overlay_rev,
+            PresentationGeometryScale::X2,
+            PresentationMsaa::Off,
+            0..320,
+            None,
+            crate::PresentationFidelity::default(),
+            0,
+            true,
+            false,
+        ) {
+            Ok(_) => panic!("foreign-device endpoint texture must be refused before GPU encoding"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err.refusal, MotionRenderRefusal::GpuRenderFailed(_)),
+            "expected GpuRenderFailed on cross-instance endpoint, got {:?}",
+            err.refusal
+        );
+        assert!(
+            err.pending_submission.is_none(),
+            "device token check must refuse before submitting GPU work"
+        );
+        assert!(pipeline.poisoned().is_none());
     }
 }

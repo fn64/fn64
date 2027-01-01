@@ -1718,4 +1718,201 @@ mod tests {
         );
         assert_eq!(full_after.guest.ai_status, full_before.guest.ai_status);
     }
+
+    #[test]
+    fn ai_idle_silence_preserves_fractional_remainder_across_repeated_gaps() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        struct SilenceCounter(Arc<AtomicUsize>);
+        impl AudioBackend for SilenceCounter {
+            fn create(
+                &mut self,
+                _cfg: &fn64_audio::AudioConfig,
+            ) -> Result<(), fn64_audio::AudioError> {
+                Ok(())
+            }
+            fn queue_samples(
+                &mut self,
+                _pcm: fn64_audio::GuestPcm16<'_>,
+            ) -> Result<(), fn64_audio::AudioError> {
+                Ok(())
+            }
+            fn queue_idle_silence(
+                &mut self,
+                guest_frames: usize,
+            ) -> Result<(), fn64_audio::AudioError> {
+                self.0.fetch_add(guest_frames, Ordering::Relaxed);
+                Ok(())
+            }
+            fn frames_remaining(
+                &self,
+            ) -> Result<fn64_audio::HostFrameCount, fn64_audio::AudioError> {
+                Ok(fn64_audio::HostFrameCount::ZERO)
+            }
+            fn set_frequency(&mut self, _sample_rate_hz: fn64_audio::GuestSampleRateHz) {}
+        }
+
+        let _ = crate::teardown_and_reset_session();
+        let silence_frames = Arc::new(AtomicUsize::new(0));
+        set_audio_backend(Box::new(SilenceCounter(Arc::clone(&silence_frames))), 4096);
+        let period = fn64_runtime::device::AiSamplePeriod::new(48_681_812, 1_520);
+        crate::task_dispatch::notify_audio_sample_period(period);
+
+        // 1,000 separate idle gaps of 2,000 master cycles each (~0.683 frames per gap).
+        // Discarding the fractional remainder at DMA boundaries drops all 683 frames!
+        let mut cycle = 10_000u64;
+        for i in 1..=1_000u64 {
+            crate::task_dispatch::note_audio_dma_completed_idle(cycle);
+            cycle += 2_000;
+            crate::task_dispatch::flush_audio_idle_silence_to(cycle, true);
+            // Simulate an ordinary DMA start between gaps (must keep remainder).
+            crate::task_dispatch::notify_audio_dma_started(fn64_runtime::AiDmaStart {
+                id: fn64_runtime::AiDmaId::new(i),
+                request: fn64_runtime::AiDmaRequest {
+                    dram_addr: fn64_runtime::RdramAddr::from_offset(0),
+                    len: 128,
+                    sample_rate_hz: period.floor_hz(),
+                },
+                started_at: fn64_runtime::EmulatedInstant::new(cycle),
+                dacrate: 1_519,
+            });
+            cycle += 5_000;
+        }
+        let expected = ((1_000u128 * 2_000u128 * u128::from(period.video_clock_hz()))
+            / (u128::from(fn64_runtime::CPU_CLOCK_HZ) * u128::from(period.dacrate_plus_one())))
+            as usize;
+        assert_eq!(expected, 683);
+        assert_eq!(
+            silence_frames.load(Ordering::Relaxed),
+            expected,
+            "fractional audio time remainder must survive ordinary DMA boundaries"
+        );
+
+        // Explicit timeline reset clears the carried remainder.
+        crate::task_dispatch::reset_audio_idle_silence_tracking();
+        crate::task_dispatch::note_audio_dma_completed_idle(cycle);
+        crate::task_dispatch::flush_audio_idle_silence_to(cycle + 2_000, true);
+        assert_eq!(
+            silence_frames.load(Ordering::Relaxed),
+            expected,
+            "after timeline reset a single sub-frame 2,000-cycle gap emits 0 frames"
+        );
+    }
+
+    #[test]
+    fn ai_dma_queued_zero_length_transfer_arms_idle_silence_on_retirement() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        struct SilenceCounter(Arc<AtomicUsize>);
+        impl AudioBackend for SilenceCounter {
+            fn create(
+                &mut self,
+                _cfg: &fn64_audio::AudioConfig,
+            ) -> Result<(), fn64_audio::AudioError> {
+                Ok(())
+            }
+            fn queue_samples(
+                &mut self,
+                _pcm: fn64_audio::GuestPcm16<'_>,
+            ) -> Result<(), fn64_audio::AudioError> {
+                Ok(())
+            }
+            fn queue_idle_silence(
+                &mut self,
+                guest_frames: usize,
+            ) -> Result<(), fn64_audio::AudioError> {
+                self.0.fetch_add(guest_frames, Ordering::Relaxed);
+                Ok(())
+            }
+            fn frames_remaining(
+                &self,
+            ) -> Result<fn64_audio::HostFrameCount, fn64_audio::AudioError> {
+                Ok(fn64_audio::HostFrameCount::ZERO)
+            }
+            fn set_frequency(&mut self, _sample_rate_hz: fn64_audio::GuestSampleRateHz) {}
+        }
+
+        let _ = crate::teardown_and_reset_session();
+        crate::load_rom_with_fixed_pi_latency(Vec::new(), 1);
+        let rdram = crate::test_support::process_lifetime_rdram_with_len(
+            fn64_runtime::rdram::DEFAULT_RDRAM_SIZE,
+        );
+        let _ = install_capture_audio_backend(rdram);
+        crate::test_support::install_complete_render_backend(rdram.len());
+
+        let silence_frames = Arc::new(AtomicUsize::new(0));
+        set_audio_backend(
+            Box::new(SilenceCounter(Arc::clone(&silence_frames))),
+            rdram.len(),
+        );
+
+        // Configure NTSC video clock + live VI mode timing, set ~32 kHz DAC
+        // rate (DACRATE=1519, BITRATE=15), and enable DMA via raw MMIO.
+        configure_ntsc();
+        crate::vi::program_vi_mode_timing(3093, 525);
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0010, 1_519));
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0014, 15));
+        assert!(crate::pi::write_raw_mmio_word(
+            AI_CONTROL_REG,
+            AI_CONTROL_DMA_ON
+        ));
+
+        // Slot 0: playing nonzero DMA (64 bytes = 16 stereo frames).
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0000, 0x1000));
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0004, 64));
+
+        // Slot 1: queued masked-zero-length transfer behind slot 0.
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0000, 0x1040));
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0004, 4)); // masks to 0 bytes
+
+        let slot0_deadline = with_host(|host| {
+            host.device_fabric
+                .evidence_snapshot()
+                .current_ai
+                .expect("slot 0 active")
+                .deadline
+                .get()
+        });
+        // Advance to slot 0 completion: promotes masked-zero slot 1 so BUSY stays set.
+        crate::advance_virtual_time(slot0_deadline);
+        let status_after_slot0 = with_host(|host| host.device_fabric.ai_status());
+        assert_ne!(
+            status_after_slot0 & fn64_runtime::AI_STATUS_BUSY,
+            0,
+            "promoted masked-zero slot keeps AI_STATUS_BUSY asserted"
+        );
+        assert_eq!(silence_frames.load(Ordering::Relaxed), 0);
+
+        // Advance to slot 1 retirement: emits NO AiDmaComplete, clears BUSY,
+        // and MUST arm idle-silence tracking.
+        let slot1_deadline = with_host(|host| {
+            host.device_fabric
+                .evidence_snapshot()
+                .current_ai
+                .expect("masked-zero slot 1 active")
+                .deadline
+                .get()
+        });
+        crate::advance_virtual_time(slot1_deadline);
+        let status_after_slot1 = with_host(|host| host.device_fabric.ai_status());
+        assert_eq!(
+            status_after_slot1 & fn64_runtime::AI_STATUS_BUSY,
+            0,
+            "AI_STATUS_BUSY clears on zero-length slot retirement"
+        );
+
+        // Advance across the next VI retrace: idle silence must now be emitted.
+        let next_vi = crate::next_vi_instant().expect("VI retrace scheduled").get();
+        crate::advance_virtual_time(next_vi);
+        assert!(
+            silence_frames.load(Ordering::Relaxed) > 0,
+            "retiring a queued zero-length AI transfer must start idle silence pacing"
+        );
+    }
 }

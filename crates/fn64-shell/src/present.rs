@@ -1006,6 +1006,17 @@ impl Presenter {
         })
     }
 
+    /// True only when `resident` was allocated on this presenter's exact `wgpu`
+    /// device instance (matching both process-unique `GpuDeviceToken` and
+    /// `wgpu::Device` handle, guarding against `wgpu 30` cross-instance ID
+    /// aliasing).
+    pub(crate) fn owns_resident_image(
+        &self,
+        resident: &fn64_render_wgpu::GpuComposedImage,
+    ) -> bool {
+        resident.device_token() == self.device_token && resident.device() == &self.device
+    }
+
     /// The CPU-side RGBA8888 staging buffer for the next presented field;
     /// writing it makes the host bytes the staged field again.
     pub fn frame_mut(&mut self) -> &mut [u8] {

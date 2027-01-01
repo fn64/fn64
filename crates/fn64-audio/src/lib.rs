@@ -3933,7 +3933,7 @@ impl AudioBackend for CpalBackend {
             if self.resample_output.capacity() < reserve {
                 self.resample_output.reserve(reserve);
             }
-            let _ = self.resampler.process_tagged(
+            let mut output_landmarks = self.resampler.process_tagged(
                 pcm,
                 guest_sample_period,
                 stream_rate_hz,
@@ -3947,18 +3947,35 @@ impl AudioBackend for CpalBackend {
                 .then(|| self.ring.len() / slots_per_frame);
             self.depth_control
                 .set_preset(self.output_controls.latency_preset());
-            let _ = self.depth_control.steer(
+            output_landmarks.shift(self.depth_control.steer(
                 &mut self.resample_output,
                 depth,
                 channels,
                 stream_rate_hz,
-            );
-            // Idle silence must never evict buffered real audio or drop A/V
-            // presentation/sync landmarks (for example during unpaced runs).
+            ));
+            // Idle silence must never evict buffered real audio or silently
+            // drop A/V presentation/sync landmarks (for example during unpaced
+            // runs). Preserve landmarks emitted from earlier DMA sinc support,
+            // and account explicitly for any landmark that falls into a
+            // pre-push truncated tail.
             let allowed_slots = ((self.ring.capacity().saturating_sub(self.ring.len())
                 / slots_per_frame)
                 * slots_per_frame)
                 .min(self.resample_output.len());
+            if allowed_slots < self.resample_output.len() {
+                if let Some((_, offset)) = output_landmarks.sync {
+                    if offset >= allowed_slots {
+                        self.sync_probe_shared.dropped.store(1, Ordering::Release);
+                        output_landmarks.sync = None;
+                    }
+                }
+                if let Some((_, offset)) = output_landmarks.presentation {
+                    if offset >= allowed_slots {
+                        self.presentation_shared.invalidate();
+                        output_landmarks.presentation = None;
+                    }
+                }
+            }
             if allowed_slots == 0 {
                 break;
             }
@@ -3969,7 +3986,7 @@ impl AudioBackend for CpalBackend {
             let dropped = self.ring.push_dma(
                 slice,
                 GuestDmaByteCount::ZERO,
-                OutputLandmarks::default(),
+                output_landmarks,
             );
             if dropped.dropped_sync_landmark.is_some() {
                 self.sync_probe_shared.dropped.store(1, Ordering::Release);
@@ -6276,6 +6293,98 @@ mod tests {
                 backend.dropped_sample_slots, dropped_before,
                 "idle silence must never overflow the ring or drop buffered samples"
             );
+        }
+
+        #[test]
+        fn queue_idle_silence_preserves_pending_sinc_landmarks_and_accounts_for_truncation() {
+            // Part A: a short active DMA leaves a trailing sync landmark inside
+            // the sinc resampler's future-support window. Subsequent idle
+            // silence must preserve and forward that landmark into the ring
+            // rather than discarding it.
+            let (mut backend, _script) = scripted_backend();
+            let (producer, mut consumer) = realtime_output_transport(backend.ring.capacity());
+            backend.ring = producer;
+            let period = AiSamplePeriod::new(32_000, 1);
+            backend.set_sample_period(period);
+            backend.sync_probe = Some(AudioSyncProbeProducer {
+                threshold: 100,
+                quiet_ms: 0,
+                quiet_frames: 0,
+                selected: false,
+            });
+
+            // 20 stereo frames: quiet except loud spike at frame 18 (inside the
+            // sinc tail so it waits for future support from the next input).
+            let mut short_pcm = vec![0i16; 20 * 2];
+            short_pcm[18 * 2] = 12_000;
+            short_pcm[18 * 2 + 1] = 12_000;
+            backend.queue_dma(id(7), stereo(&short_pcm)).unwrap();
+            backend.notify_dma_started(dma_start(id(7), 100)).unwrap();
+            assert_eq!(backend.sync_probe_shared.dma_id.load(Ordering::Acquire), 7);
+
+            // Drain what the first DMA already emitted: the trailing sync
+            // landmark must not have crossed yet.
+            let mut drain_buf = vec![0.0f32; 256];
+            let first_outcome = consumer.drain_into_f32(&mut drain_buf);
+            assert_eq!(
+                first_outcome.landmarks.sync, None,
+                "trailing sync landmark waits for future sinc support"
+            );
+
+            // Feed idle silence: supplies future support so the pending sync
+            // landmark crosses into the ring intact.
+            backend.queue_idle_silence(32).unwrap();
+            let second_outcome = consumer.drain_into_f32(&mut drain_buf);
+            let crossed = second_outcome
+                .landmarks
+                .sync
+                .expect("idle silence must preserve pending sinc sync landmark");
+            assert_eq!(crossed.0, id(7));
+            assert_eq!(crossed.1 % 2, 0, "stereo landmark stays frame aligned");
+            assert_eq!(backend.sync_probe_shared.dropped.load(Ordering::Acquire), 0);
+
+            // Part B: when pre-push truncation trims the tail where a crossed
+            // landmark lands, the dropped sync probe counter must be marked
+            // explicitly instead of silently disappearing.
+            let (mut tight_backend, _script2) = scripted_backend();
+            let (tight_producer, _tight_consumer) = realtime_output_transport(64);
+            tight_backend.ring = tight_producer;
+            tight_backend.set_sample_period(period);
+            tight_backend.sync_probe = Some(AudioSyncProbeProducer {
+                threshold: 100,
+                quiet_ms: 0,
+                quiet_frames: 0,
+                selected: false,
+            });
+            // Pre-fill 60 of 64 slots so only 4 slots remain free (2 stereo frames).
+            let prefill = vec![0i16; 20 * 2];
+            tight_backend.queue_dma(id(10), stereo(&prefill)).unwrap();
+            tight_backend.notify_dma_started(dma_start(id(10), 100)).unwrap();
+            // Queue the trailing-landmark DMA (sync at frame 18; needs >2 frames
+            // of future output, so its crossed offset exceeds remaining free space).
+            let mut short_pcm2 = vec![0i16; 20 * 2];
+            short_pcm2[18 * 2] = 12_000;
+            short_pcm2[18 * 2 + 1] = 12_000;
+            tight_backend.queue_dma(id(11), stereo(&short_pcm2)).unwrap();
+            tight_backend.notify_dma_started(dma_start(id(11), 200)).unwrap();
+            // Leave exactly 2 stereo slots free before calling queue_idle_silence.
+            let (_p, mut c) = realtime_output_transport(64);
+            let _ = &mut c;
+            let (fill_p, mut fill_c) = realtime_output_transport(64);
+            tight_backend.ring = fill_p;
+            let filler = vec![0i16; 60];
+            tight_backend
+                .ring
+                .push_dma(&filler, GuestDmaByteCount::ZERO, OutputLandmarks::default());
+            assert_eq!(tight_backend.ring.capacity() - tight_backend.ring.len(), 4);
+            tight_backend.queue_idle_silence(32).unwrap();
+            assert_eq!(
+                tight_backend.sync_probe_shared.dropped.load(Ordering::Acquire),
+                1,
+                "pre-push truncation of a crossed sync landmark must explicitly mark dropped"
+            );
+            let mut out = vec![0.0f32; 64];
+            let _ = fill_c.drain_into_f32(&mut out);
         }
     }
 }
