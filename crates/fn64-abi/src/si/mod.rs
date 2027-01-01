@@ -1233,29 +1233,10 @@ pub unsafe extern "C" fn __osSiDeviceBusy_recomp(_rdram: *mut u8, ctx: *mut Reco
 pub unsafe extern "C" fn __osSiRawStartDma_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
     crate::guest_crash::guest_boundary("__osSiRawStartDma_recomp", || {
         // SAFETY: the ABI provides the live process allocation and exclusive context.
-        unsafe { start_raw_si_dma(rdram, &mut *ctx, crate::boot_probe_enabled()) };
-    })
-}
-
-unsafe fn start_raw_si_dma(rdram: *mut u8, ctx: &mut RecompContext, probe: bool) {
-        let block = GuestSource::new("__osSiRawStartDma_recomp", ctx.r5, 64);
+        let ctx = unsafe { &mut *ctx };
+        // SAFETY: the live backing is readable for any admitted 64-byte SI block.
+        let block = unsafe { admit_raw_si_block(rdram, ctx, crate::boot_probe_enabled()) };
         let dram_addr = block.start();
-        if probe {
-            use std::sync::atomic::{AtomicU32, Ordering};
-            static CALLS: AtomicU32 = AtomicU32::new(0);
-            let n = CALLS.fetch_add(1, Ordering::Relaxed);
-            if n < 24 || n.is_multiple_of(512) {
-                eprintln!(
-                    "[boot-probe] __osSiRawStartDma #{n} dir={} dram={:#010x}",
-                    ctx.r4 as u32,
-                    dram_addr.to_kseg0()
-                );
-                let mut bytes = [0; 64];
-                // SAFETY: the live, admitted block is borrowed only before DMA starts.
-                unsafe { block.read_into(rdram, &mut bytes) };
-                eprintln!("[boot-probe]   block: {:02x?}", bytes);
-            }
-        }
         let kind = match ctx.r4 as u32 {
             0 => fn64_runtime::SiDmaKind::PifToDram,
             1 => fn64_runtime::SiDmaKind::DramToPif,
@@ -1270,6 +1251,28 @@ unsafe fn start_raw_si_dma(rdram: *mut u8, ctx: &mut RecompContext, probe: bool)
             Err(DeviceFault::SiBusy) => u64::MAX,
             Err(error) => panic!("__osSiRawStartDma_recomp: {error}"),
         };
+    })
+}
+
+unsafe fn admit_raw_si_block(rdram: *const u8, ctx: &RecompContext, probe: bool) -> GuestSource {
+    let block = GuestSource::new("__osSiRawStartDma_recomp", ctx.r5, 64);
+    if probe {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        let n = CALLS.fetch_add(1, Ordering::Relaxed);
+        if n < 24 || n.is_multiple_of(512) {
+            eprintln!(
+                "[boot-probe] __osSiRawStartDma #{n} dir={} dram={:#010x}",
+                ctx.r4 as u32,
+                block.start().to_kseg0()
+            );
+            let mut bytes = [0; 64];
+            // SAFETY: the live, admitted block is borrowed only before DMA starts.
+            unsafe { block.read_into(rdram, &mut bytes) };
+            eprintln!("[boot-probe]   block: {:02x?}", bytes);
+        }
+    }
+    block
 }
 
 type ControllerReadSource = Box<dyn FnMut(fn64_runtime::ControllerPort) -> fn64_runtime::ContInput>;
@@ -2791,7 +2794,13 @@ mod span_tests {
                 let base = rdram.as_mut_ptr();
                 spawn_test_thread(1, 10, move || {
                     // SAFETY: backing includes a guard word beyond the announced guest limit.
-                    unsafe { start_raw_si_dma(base, &mut ctx, probe) };
+                    unsafe {
+                        if probe {
+                            let _ = admit_raw_si_block(base, &ctx, true);
+                        } else {
+                            __osSiRawStartDma_recomp(base, &mut ctx);
+                        }
+                    }
                 });
                 let crash = crate::try_run_one_step().expect_err("short SI block must fault");
                 assert!(crash.message.contains("exceeds RDRAM"), "{crash}");

@@ -760,6 +760,7 @@ pub unsafe extern "C" fn osEepromProbe_recomp(_rdram: *mut u8, ctx: *mut RecompC
 fn eeprom_device_len(shim: &str) -> Result<usize, i32> {
     // with_pi_dma drains pending operation evidence. Admission must be read-only.
     with_host(|host| {
+        // host-invariant: host harness must call load_rom before executing guest save shims
         assert!(host.rom_installed, "{shim}: no ROM installed");
         host.device_fabric.pi_dma().save_len()
             .filter(|len| fn64_runtime::EepromKind::from_byte_len(*len).is_some())
