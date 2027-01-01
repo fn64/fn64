@@ -8256,8 +8256,15 @@ enum CVal {
     FlagArg(u8),
     /// Alignment check (`andi $r, $arg, mask`) for pre-loop aligned fast path.
     AlignTest { arg: u8, mask: u32 },
-    /// `rem < bound` boolean from `slti`/`sltiu`/`sltu`.
-    LtCapPlusOne { size_reg: u8, cap: u32, bound: u32 },
+    /// `rem < bound` boolean from `slti`/`sltiu`/`sltu`. `reduced` records
+    /// whether the compared operand was already `ReducedRem` (required at
+    /// loop backedges so a pre-decrement compare cannot satisfy the next iter).
+    LtCapPlusOne {
+        size_reg: u8,
+        cap: u32,
+        bound: u32,
+        reduced: bool,
+    },
     /// Verified `min(rem, cap)` chunk size.
     Chunk { size_reg: u8, cap: u32 },
     /// Cursor (`dev` or `dram`) advanced once by `chunk` (or fixed `cap`).
@@ -8324,6 +8331,7 @@ fn step_chunked_pi_word(
             if rt != 0 {
                 regs[rt] = if imm > 0 {
                     let bound = imm as u32;
+                    let reduced = matches!(regs[rs], CVal::ReducedRem { .. });
                     match regs[rs] {
                         CVal::Arg(size_reg) | CVal::ReducedRem { size_reg, .. }
                             if bound > 1
@@ -8334,6 +8342,7 @@ fn step_chunked_pi_word(
                                 size_reg,
                                 cap: bound - 1,
                                 bound,
+                                reduced,
                             }
                         }
                         _ => CVal::Unknown,
@@ -8423,6 +8432,7 @@ fn step_chunked_pi_word(
         }
         0x00 if (word & 0x7ff) == 0x2b => {
             // `sltu`
+            let reduced = matches!(regs[rs], CVal::ReducedRem { .. });
             if rd != 0 {
                 regs[rd] = match (regs[rs], regs[rt]) {
                     (CVal::Arg(size_reg) | CVal::ReducedRem { size_reg, .. }, CVal::Const(bound)) => {
@@ -8434,6 +8444,7 @@ fn step_chunked_pi_word(
                                 size_reg,
                                 cap: bound - 1,
                                 bound,
+                                reduced,
                             }
                         } else if bound > 0
                             && bound <= MAX_CHUNK_CAP_BYTES
@@ -8443,6 +8454,7 @@ fn step_chunked_pi_word(
                                 size_reg,
                                 cap: bound,
                                 bound,
+                                reduced,
                             }
                         } else {
                             CVal::Unknown
@@ -8634,6 +8646,7 @@ fn verify_chunked_pi_min_clamp_loop(
     let mut rem_holder: Option<Holder> = None;
     let mut entry_slti_reg: Option<u8> = None;
     let mut entry_delay_word: u32 = 0;
+    let mut early_zero_args: Vec<u8> = Vec::new();
 
     while i < window.len() {
         let word = window[i];
@@ -8759,6 +8772,22 @@ fn verify_chunked_pi_min_clamp_loop(
                         target_idx,
                     )
                 {
+                    if let Some(tr) = tested_zero {
+                        match (op, regs[tr as usize]) {
+                            (0x04, CVal::AlignTest { arg, mask }) => {
+                                align_checks.push((arg, mask));
+                            }
+                            (0x04, CVal::Arg(a) | CVal::FlagArg(a))
+                                if required_zero_arg.is_none_or(|z| z == a) =>
+                            {
+                                required_zero_arg = Some(a);
+                            }
+                            (_, CVal::Arg(_) | CVal::FlagArg(_) | CVal::AlignTest { .. }) => {
+                                return None;
+                            }
+                            _ => {}
+                        }
+                    }
                     if !step_chunked_pi_word(
                         delay,
                         &mut regs,
@@ -8827,6 +8856,7 @@ fn verify_chunked_pi_min_clamp_loop(
                                 (k as isize + 1 + disp as isize) == target_idx as isize
                             });
                             if has_later_zero_guard {
+                                early_zero_args.push(sz_arg);
                                 if !step_chunked_pi_word(
                                     delay,
                                     &mut regs,
@@ -8897,6 +8927,9 @@ fn verify_chunked_pi_min_clamp_loop(
     }
 
     let (exit_idx, size_arg_reg, rem_holder) = (exit_idx?, size_arg_reg?, rem_holder?);
+    if early_zero_args.iter().any(|&a| a != size_arg_reg) {
+        return None;
+    }
     let stack_spilled = matches!(rem_holder, Holder::Stack(_));
 
     // Step any hoisted loop-invariant constant setup (`lui`/`addiu`/`ori` into
@@ -9009,6 +9042,7 @@ fn verify_chunked_pi_min_clamp_loop(
         size_reg: cmp_sz,
         cap,
         bound,
+        ..
     } = regs[cmp_reg as usize]
     else {
         return None;
@@ -9024,7 +9058,8 @@ fn verify_chunked_pi_min_clamp_loop(
 
     // Evaluate both clamp arms symmetrically and identify the unique `chunk_gpr`
     // that equals `Arg(size_arg_reg)` when `rem <= cap` and `Const(cap)` when `rem > cap`.
-    let (chunk_gpr, merged_regs, merged_stack) = match branch_op {
+    let branch_idx = i;
+    let (chunk_gpr, merged_regs, merged_stack, written_both_arms) = match branch_op {
         // `bne $cmp, $0, +2; move $chunk, $rem; li $chunk, cap`
         0x05 => {
             if merge_idx != i + 3 {
@@ -9058,7 +9093,14 @@ fn verify_chunked_pi_min_clamp_loop(
                     found = Some(r);
                 }
             }
-            (found?, fall_regs, fall_stack)
+            let r = found?;
+            let written_in_prefix = window[loop_head..branch_idx]
+                .iter()
+                .any(|&w| crate::pi_dma::epi_wrappers::written_gpr_pub(w) == Some(r));
+            let both = (written_in_prefix
+                || crate::pi_dma::epi_wrappers::written_gpr_pub(d) == Some(r))
+                && crate::pi_dma::epi_wrappers::written_gpr_pub(f) == Some(r);
+            (r, fall_regs, fall_stack, both)
         }
         // `beq $cmp, $0, +2; li $chunk, cap; move $chunk, $rem`
         0x04 => {
@@ -9093,7 +9135,10 @@ fn verify_chunked_pi_min_clamp_loop(
                     found = Some(r);
                 }
             }
-            (found?, fall_regs, fall_stack)
+            let r = found?;
+            let both = crate::pi_dma::epi_wrappers::written_gpr_pub(d) == Some(r)
+                && crate::pi_dma::epi_wrappers::written_gpr_pub(f) == Some(r);
+            (r, fall_regs, fall_stack, both)
         }
         // `beql $cmp, $0, +1; li $chunk, cap` (fallthrough nullifies delay slot, keeping `rem`!)
         0x14 => {
@@ -9123,7 +9168,13 @@ fn verify_chunked_pi_min_clamp_loop(
                     found = Some(r);
                 }
             }
-            (found?, taken_regs, taken_stack)
+            let r = found?;
+            let written_in_prefix = window[loop_head..branch_idx]
+                .iter()
+                .any(|&w| crate::pi_dma::epi_wrappers::written_gpr_pub(w) == Some(r));
+            let both =
+                written_in_prefix && crate::pi_dma::epi_wrappers::written_gpr_pub(d) == Some(r);
+            (r, taken_regs, taken_stack, both)
         }
         _ => return None,
     };
@@ -9132,8 +9183,20 @@ fn verify_chunked_pi_min_clamp_loop(
         || Holder::Reg(chunk_gpr) == rem_holder
         || chunk_gpr == 29
         || !is_callee_saved_gpr(chunk_gpr)
+        || !written_both_arms
     {
         return None;
+    }
+    // Reject any read of `chunk_gpr` inside `loop_head..merge_idx` before
+    // `chunk_gpr` is unconditionally overwritten (while permitting a dead
+    // pre-loop copy in `chunk_gpr` when both clamp arms overwrite it every iter).
+    for &w in &window[loop_head..merge_idx] {
+        if word_read_gprs(w) & (1u32 << chunk_gpr) != 0 {
+            return None;
+        }
+        if crate::pi_dma::epi_wrappers::written_gpr_pub(w) == Some(chunk_gpr) {
+            break;
+        }
     }
     regs = merged_regs;
     stack = merged_stack;
@@ -9354,6 +9417,9 @@ fn verify_chunked_pi_min_clamp_loop(
                         regs[r as usize] = CVal::Unknown;
                     }
                 }
+                if !stack_spilled {
+                    stack.clear();
+                }
                 if stack_spilled {
                     if sp_escaped {
                         return None;
@@ -9429,6 +9495,11 @@ fn verify_chunked_pi_min_clamp_loop(
                         }
                         if ok_throttle {
                             regs[cnt as usize] = CVal::Unknown;
+                            for &w in &window[i + 2..target_idx] {
+                                if let Some(d) = crate::pi_dma::epi_wrappers::written_gpr_pub(w) {
+                                    regs[d as usize] = CVal::Unknown;
+                                }
+                            }
                             i = target_idx;
                             continue;
                         }
@@ -9550,6 +9621,7 @@ fn verify_chunked_pi_min_clamp_loop(
                                 size_reg: size_arg_reg,
                                 cap,
                                 bound,
+                                reduced: true,
                             }))
                 {
                     return None;
@@ -9757,6 +9829,7 @@ fn verify_chunked_pi_fixed_plus_rem_loop(
                     size_reg,
                     cap,
                     bound,
+                    ..
                 } = regs[cmp_r as usize]
                 else {
                     return None;
@@ -9944,6 +10017,7 @@ fn verify_chunked_pi_fixed_plus_rem_loop(
                         size_reg: size_arg_reg,
                         cap,
                         bound,
+                        reduced: true,
                     })
                 {
                     return None;
@@ -13341,5 +13415,331 @@ mod tests {
         };
         assert!(run_yield(false), "cross-authenticated osYieldThread throttle + slow-path guard must admit");
         assert!(!run_yield(true), "unauthenticated helper in throttle branch must fail closed");
+    }
+
+    #[test]
+    fn wave4a_r2_blockers_b1_through_b6_regression() {
+        let base = 0x8000_0400u32;
+        let pi_va = base + 0x040;
+        let recv_va = base + 0x060;
+        let hang_va = base + 0x080;
+        let dis_va = base + 0x0a0;
+        let enq_va = base + 0x0a8;
+        let res_va = base + 0x0b0;
+        let yield_va = base + 0x0c0;
+        let w_va = base + 0x140;
+        let idx = |va: u32| ((va - base) / 4) as usize;
+        let run = |body: &[u32]| {
+            let mut words = vec![NOP; 0x160];
+            words[idx(pi_va)] = JR_RA;
+            let recv = [jal(dis_va), NOP, jal(enq_va), NOP, jal(res_va), NOP];
+            words[idx(recv_va)..idx(recv_va) + 6].copy_from_slice(&recv);
+            words[idx(recv_va) + 6] = 0x4200_0018;
+            words[idx(hang_va)] = (0x02 << 26) | ((hang_va >> 2) & 0x03ff_ffff);
+            for v in [dis_va, enq_va, res_va] {
+                words[idx(v)] = JR_RA;
+            }
+            let y = [
+                i_type(0x09, 29, 29, -0x18),
+                i_type(0x2b, 29, 31, 0x14),
+                jal(dis_va),
+                NOP,
+                i_type(0x0f, 0, 9, 0x8001u16 as i16),
+                i_type(0x23, 9, 9, 0),
+                i_type(0x09, 0, 8, 2),
+                i_type(0x29, 9, 8, 16),
+                jal(enq_va),
+                NOP,
+                jal(res_va),
+                NOP,
+                i_type(0x23, 29, 31, 0x14),
+                JR_RA,
+                i_type(0x09, 29, 29, 0x18),
+            ];
+            words[idx(yield_va)..idx(yield_va) + y.len()].copy_from_slice(&y);
+            words[idx(w_va)..idx(w_va) + body.len()].copy_from_slice(body);
+            words[0] = jal(w_va);
+            words[2] = JR_RA;
+            let ctx = DmaWrapperContext {
+                os_recv_mesg: Some(VirtualAddress::new(recv_va)),
+                os_start_thread: None,
+            };
+            infer_pi_start_dma_wrappers_with_context(&words, base, VirtualAddress::new(pi_va), ctx)
+                .into_iter()
+                .find(|w| w.entry_va == w_va)
+        };
+
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum Case {
+            Control,
+            B1EarlyEnableFlag,
+            B1EarlyDevZero,
+            B2StaleChunkBne,
+            B2StaleChunkBeql,
+            B2GoodBeql,
+            B2GoodDeadSizeCopyBeqBothArms,
+            B2HeaderReadChunkBeforeWrite,
+            B3BeqAlignHang,
+            B3BeqFlagHang,
+            B3BneFlagHangRejected,
+            B4StaleMinClampSlti,
+            B5ThrottleCtl,
+            B5ThrottleTempClobber,
+            B6StackSlotAcrossRecv,
+        }
+
+        let build_min_clamp = |c: Case| -> Vec<u32> {
+            let slti = i_type(0x0b, 18, 2, 0x1001);
+            let mut b = vec![
+                i_type(0x09, 29, 29, -64),
+                i_type(0x2b, 29, 31, 60),
+                r_type(4, 0, 16, 0x21), // $s0 = dev
+                r_type(5, 0, 17, 0x21), // $s1 = dram
+                r_type(6, 0, 18, 0x21), // $s2 = rem
+            ];
+            let mut exits = Vec::new();
+            match c {
+                Case::B1EarlyEnableFlag => {
+                    exits.push((b.len(), 7u32));
+                    b.extend([NOP, NOP]);
+                }
+                Case::B1EarlyDevZero => {
+                    exits.push((b.len(), 4u32));
+                    b.extend([NOP, NOP]);
+                }
+                Case::B3BeqAlignHang => {
+                    b.extend([
+                        i_type(0x0c, 5, 8, 7),
+                        i_type(0x04, 8, 0, 3),
+                        NOP,
+                        jal(hang_va),
+                        NOP,
+                    ]);
+                }
+                Case::B3BeqFlagHang => {
+                    b.extend([i_type(0x04, 7, 0, 3), NOP, jal(hang_va), NOP]);
+                }
+                Case::B3BneFlagHangRejected => {
+                    b.extend([i_type(0x05, 7, 0, 3), NOP, jal(hang_va), NOP]);
+                }
+                Case::B2StaleChunkBne
+                | Case::B2StaleChunkBeql
+                | Case::B2GoodDeadSizeCopyBeqBothArms => {
+                    b.push(r_type(18, 0, 19, 0x21));
+                }
+                Case::B2HeaderReadChunkBeforeWrite => {
+                    b.push(r_type(4, 0, 19, 0x21));
+                }
+                Case::B4StaleMinClampSlti => {
+                    b.push(r_type(6, 0, 3, 0x21)); // $v1 = pre-decrement rem
+                }
+                _ => {}
+            }
+            exits.push((b.len(), 18));
+            b.push(NOP);
+            let stale_slti = i_type(0x0b, 3, 2, 0x1001);
+            b.push(if c == Case::B4StaleMinClampSlti {
+                stale_slti
+            } else {
+                NOP
+            });
+            let head = b.len();
+            if c == Case::B2HeaderReadChunkBeforeWrite {
+                b.push(r_type(19, 0, 20, 0x21));
+            }
+            if c != Case::B4StaleMinClampSlti {
+                b.push(slti);
+            }
+            match c {
+                Case::B2StaleChunkBne => {
+                    b.extend([i_type(0x05, 2, 0, 2), NOP, i_type(0x09, 0, 19, 0x1000)]);
+                }
+                Case::B2StaleChunkBeql => {
+                    b.extend([i_type(0x14, 2, 0, 1), i_type(0x09, 0, 19, 0x1000)]);
+                }
+                Case::B2GoodBeql => {
+                    let s = b.pop().unwrap();
+                    b.extend([
+                        r_type(18, 0, 19, 0x21),
+                        s,
+                        i_type(0x14, 2, 0, 1),
+                        i_type(0x09, 0, 19, 0x1000),
+                    ]);
+                }
+                Case::B2GoodDeadSizeCopyBeqBothArms => {
+                    b.extend([
+                        i_type(0x04, 2, 0, 2),
+                        i_type(0x09, 0, 19, 0x1000),
+                        r_type(18, 0, 19, 0x21),
+                    ]);
+                }
+                _ => {
+                    b.extend([
+                        i_type(0x05, 2, 0, 2),
+                        r_type(18, 0, 19, 0x21),
+                        i_type(0x09, 0, 19, 0x1000),
+                    ]);
+                }
+            }
+            b.extend([
+                r_type(0, 0, 6, 0x21),
+                r_type(
+                    if c == Case::B2HeaderReadChunkBeforeWrite {
+                        20
+                    } else {
+                        16
+                    },
+                    0,
+                    7,
+                    0x21,
+                ),
+                i_type(0x2b, 29, 17, 16),
+            ]);
+            if c == Case::B6StackSlotAcrossRecv {
+                b.push(i_type(0x2b, 29, 19, 40));
+            }
+            b.extend([jal(pi_va), i_type(0x2b, 29, 19, 20)]);
+            if c == Case::B6StackSlotAcrossRecv {
+                b.push(i_type(0x09, 29, 5, 40));
+            }
+            b.extend([jal(recv_va), i_type(0x09, 0, 6, 1)]);
+            if matches!(c, Case::B5ThrottleCtl | Case::B5ThrottleTempClobber) {
+                b.extend([jal(yield_va), i_type(0x09, 21, 21, 1)]);
+                if c == Case::B5ThrottleTempClobber {
+                    b.push(r_type(16, 19, 9, 0x21));
+                }
+                b.extend([
+                    i_type(0x0a, 21, 2, 17),
+                    i_type(0x05, 2, 0, 3),
+                    NOP,
+                    r_type(0, 0, 21, 0x21),
+                    i_type(0x0f, 0, 9, 0x1234),
+                ]);
+            }
+            if c == Case::B6StackSlotAcrossRecv {
+                b.push(i_type(0x23, 29, 9, 40));
+            }
+            b.push(match c {
+                Case::B5ThrottleTempClobber => r_type(9, 0, 16, 0x21),
+                Case::B6StackSlotAcrossRecv => r_type(16, 9, 16, 0x21),
+                _ => r_type(16, 19, 16, 0x21),
+            });
+            b.push(r_type(17, 19, 17, 0x21));
+            if c == Case::B4StaleMinClampSlti {
+                b.push(r_type(18, 0, 3, 0x21));
+            }
+            b.push(r_type(18, 19, 18, 0x23));
+            let bi = b.len();
+            b.push(i_type(
+                0x05,
+                18,
+                0,
+                (head as isize - (bi as isize + 1)) as i16,
+            ));
+            b.push(if c == Case::B4StaleMinClampSlti {
+                stale_slti
+            } else {
+                NOP
+            });
+            let e = b.len();
+            for (at, r) in exits {
+                b[at] = i_type(0x04, r, 0, (e - at - 1) as i16);
+            }
+            b.extend([i_type(0x23, 29, 31, 60), JR_RA, i_type(0x09, 29, 29, 64)]);
+            b
+        };
+
+        assert!(run(&build_min_clamp(Case::Control)).is_some(), "control must admit");
+        assert!(run(&build_min_clamp(Case::B2GoodBeql)).is_some(), "valid in-loop beql must admit");
+        assert!(
+            run(&build_min_clamp(Case::B2GoodDeadSizeCopyBeqBothArms)).is_some(),
+            "dead pre-loop size copy overwritten on BOTH beq clamp arms must admit"
+        );
+        assert!(run(&build_min_clamp(Case::B5ThrottleCtl)).is_some(), "valid yield throttle must admit");
+        let align_w = run(&build_min_clamp(Case::B3BeqAlignHang))
+            .expect("beq align hang must admit with required_align_mask");
+        assert_eq!(align_w.required_align_mask, 7);
+        let flag_w = run(&build_min_clamp(Case::B3BeqFlagHang))
+            .expect("beq flag hang must admit with required_zero_arg");
+        assert_eq!(flag_w.required_zero_arg, Some(7));
+
+        for bad in [
+            Case::B1EarlyEnableFlag,
+            Case::B1EarlyDevZero,
+            Case::B2StaleChunkBne,
+            Case::B2StaleChunkBeql,
+            Case::B2HeaderReadChunkBeforeWrite,
+            Case::B3BneFlagHangRejected,
+            Case::B4StaleMinClampSlti,
+            Case::B5ThrottleTempClobber,
+            Case::B6StackSlotAcrossRecv,
+        ] {
+            assert!(
+                run(&build_min_clamp(bad)).is_none(),
+                "adversarial case {bad:?} must fail closed"
+            );
+        }
+
+        // B4 on two-phase fixed+rem loop: backedge compare before decrement must fail closed.
+        let run_fixed_stale = |stale: bool| -> bool {
+            let mut b = vec![
+                i_type(0x09, 29, 29, -64),
+                i_type(0x2b, 29, 31, 60),
+                r_type(4, 0, 16, 0x21),
+                r_type(5, 0, 17, 0x21),
+                r_type(6, 0, 18, 0x21),
+                i_type(0x09, 0, 20, 0x1000),
+                r_type(18, 20, 2, 0x2b),
+            ];
+            let pre = b.len();
+            b.extend([NOP, NOP]);
+            let head = b.len();
+            b.extend([
+                r_type(0, 0, 6, 0x21),
+                r_type(16, 0, 7, 0x21),
+                i_type(0x2b, 29, 17, 16),
+                jal(pi_va),
+                i_type(0x2b, 29, 20, 20),
+                jal(recv_va),
+                i_type(0x09, 0, 6, 1),
+                r_type(16, 20, 16, 0x21),
+                r_type(17, 20, 17, 0x21),
+            ]);
+            if !stale {
+                b.push(r_type(18, 20, 18, 0x23));
+            }
+            b.push(r_type(18, 20, 2, 0x2b));
+            let bi = b.len();
+            b.push(i_type(
+                0x04,
+                2,
+                0,
+                (head as isize - (bi as isize + 1)) as i16,
+            ));
+            b.push(if stale {
+                r_type(18, 20, 18, 0x23)
+            } else {
+                NOP
+            });
+            let rp = b.len();
+            b[pre] = i_type(0x05, 2, 0, (rp - pre - 1) as i16);
+            let rb = b.len();
+            b.extend([NOP, NOP]);
+            b.extend([
+                r_type(0, 0, 6, 0x21),
+                r_type(16, 0, 7, 0x21),
+                i_type(0x2b, 29, 17, 16),
+                jal(pi_va),
+                i_type(0x2b, 29, 18, 20),
+                jal(recv_va),
+                i_type(0x09, 0, 6, 1),
+            ]);
+            let e = b.len();
+            b[rb] = i_type(0x04, 18, 0, (e - rb - 1) as i16);
+            b.extend([i_type(0x23, 29, 31, 60), JR_RA, i_type(0x09, 29, 29, 64)]);
+            run(&b).is_some()
+        };
+        assert!(run_fixed_stale(false), "fixed+rem post-decrement compare must admit");
+        assert!(!run_fixed_stale(true), "B4: fixed+rem pre-decrement backedge compare must fail closed");
     }
 }

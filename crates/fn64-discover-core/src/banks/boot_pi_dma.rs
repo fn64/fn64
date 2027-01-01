@@ -4144,132 +4144,213 @@ mod tests {
             "2-predecessor merge diamond must NOT pull predecessor $a2 constant"
         );
 
-        // 2. Call-site enforcement of required_zero_arg and required_align_mask.
-        let wrapper_va = BOOT_VA + 0x400;
-        let pi_va = BOOT_VA + 0x500;
-        let recv_va = BOOT_VA + 0x600;
-        let make_guarded_rom = |flag_val: u16, dram_va: u32| -> Vec<u32> {
+        // 2. End-to-end production `scan_boot_pi_dma_banks` enforcement of
+        //    `required_zero_arg` and `required_align_mask` (both straight-line
+        //    W4-1a and chunked W4-1b wrappers, with real `osRecvMesg` discovery).
+        let build_recv_body = |dis: u32, res: u32, yld: u32, pop: u32, start: u32| -> Vec<u32> {
+            let mut w = vec![
+                i_type(0x09, 29, 29, -40),
+                i_type(0x2b, 29, 31, 36),
+                i_type(0x2b, 29, 16, 32),
+                i_type(0x2b, 29, 4, 40),
+                i_type(0x2b, 29, 5, 44),
+                i_type(0x2b, 29, 6, 48),
+                jal(dis),
+                NOP,
+                r_type(2, 0, 16, 0x21),
+                i_type(0x23, 29, 8, 40),
+                i_type(0x23, 8, 9, 8),
+                NOP,
+                NOP,
+                i_type(0x23, 29, 10, 48),
+                NOP,
+                NOP,
+                jal(res),
+                r_type(16, 0, 4, 0x21),
+                i_type(0x09, 0, 2, -1),
+                NOP,
+                NOP,
+                jal(yld),
+                i_type(0x23, 29, 4, 40),
+                i_type(0x23, 29, 8, 40),
+                i_type(0x23, 29, 12, 44),
+                NOP,
+                NOP,
+                i_type(0x23, 8, 13, 12),
+                i_type(0x23, 8, 14, 20),
+                (13 << 16) | (15 << 11) | (2 << 6),
+                r_type(14, 15, 24, 0x21),
+                i_type(0x23, 24, 25, 0),
+                i_type(0x2b, 12, 25, 0),
+                i_type(0x23, 8, 13, 12),
+                i_type(0x09, 13, 13, 1),
+                i_type(0x23, 8, 14, 16),
+                r_type(13, 14, 0, 0x1a),
+                0x0000_7810,
+                i_type(0x2b, 8, 15, 12),
+                i_type(0x23, 8, 9, 8),
+                i_type(0x09, 9, 9, -1),
+                i_type(0x2b, 8, 9, 8),
+                i_type(0x23, 8, 10, 4),
+                i_type(0x23, 10, 11, 0),
+                NOP,
+                NOP,
+                jal(pop),
+                i_type(0x23, 8, 4, 4),
+                jal(start),
+                r_type(2, 0, 4, 0x21),
+                jal(res),
+                r_type(16, 0, 4, 0x21),
+                r_type(0, 0, 2, 0x21),
+                i_type(0x23, 29, 16, 32),
+                i_type(0x23, 29, 31, 36),
+                JR_RA,
+                i_type(0x09, 29, 29, 40),
+            ];
+            w[11] = i_type(0x05, 9, 0, 23 - 12);
+            w[14] = i_type(0x05, 10, 0, 21 - 15);
+            w[19] = i_type(0x04, 0, 0, 53 - 20);
+            w[25] = i_type(0x04, 12, 0, 33 - 26);
+            w[44] = i_type(0x04, 11, 0, 50 - 45);
+            w
+        };
+
+        let run_e2e = |chunked: bool, flag_val: u16, dram_va: u32| -> usize {
             let mut b = vec![NOP; BOOT_LEN / 4];
+            let a = |i: usize| BOOT_VA + (i as u32) * 4;
+            let (w_i, pi_i, recv_i, hang_i) = (0x100usize, 0x200usize, 0x280usize, 0x300usize);
             let mut entry = Vec::new();
-            emit_const32(&mut entry, 4, 0x0010_2000); // rom_start
-            emit_const32(&mut entry, 5, 0x0010_3000); // rom_end
-            emit_const32(&mut entry, 6, dram_va); // dram
-            entry.push(i_type(0x09, 0, 7, flag_val as i16)); // async flag ($a3)
-            entry.push(jal(wrapper_va));
-            entry.push(NOP);
-            entry.push(jal(dram_va));
-            entry.push(NOP);
-            entry.push(JR_RA);
-            entry.push(NOP);
+            emit_const32(&mut entry, 4, 0x0010_0000); // rom_start / dev
+            if chunked {
+                emit_const32(&mut entry, 5, dram_va);
+                emit_const32(&mut entry, 6, 0x1800);
+            } else {
+                emit_const32(&mut entry, 5, 0x0010_1000); // rom_end
+                emit_const32(&mut entry, 6, dram_va);
+            }
+            entry.push(i_type(0x09, 0, 7, flag_val as i16));
+            entry.extend([
+                jal(a(w_i)),
+                NOP,
+                jal(dram_va),
+                NOP,
+                jal(a(recv_i)),
+                NOP,
+                jal(a(pi_i)),
+                NOP,
+                JR_RA,
+                NOP,
+            ]);
             b[..entry.len()].copy_from_slice(&entry);
 
-            // Straight-line wrapper: end - start, alignment assert (mask 7) on dram,
-            // and `bne $s3, $zero, skip_recv` guard requiring $a3 == 0.
-            let hang_va = wrapper_va + 24 * 4;
-            let w_clean = [
-                i_type(0x09, 29, 29, -0x30),
-                i_type(0x2b, 29, 31, 0x2c),
-                i_type(0x2b, 29, 19, 0x28),
-                r_type(7, 0, 19, 0x21), // $s3 = $a3 (flag)
-                i_type(0x0c, 6, 8, 7), // andi $t0, $a2 (dram), 7
-                i_type(0x04, 8, 0, 3), // beq $t0, $0, ok (idx 9)
-                NOP,
-                jal(hang_va),
-                NOP,
-                r_type(6, 0, 10, 0x21), // $t2 = dram
-                r_type(5, 4, 9, 0x23), // $t1 = rom_end - rom_start
-                r_type(4, 0, 7, 0x21), // $a3 = rom_start
-                r_type(0, 0, 6, 0x25), // $a2 = OS_READ
-                i_type(0x2b, 29, 10, 16), // arg4 = dram
-                jal(pi_va),
-                i_type(0x2b, 29, 9, 20), // arg5 = size
-                i_type(0x05, 19, 0, 3), // bne $s3, $0, epilogue (idx 20)
-                NOP,
-                jal(recv_va),
-                i_type(0x09, 0, 6, 1),
-                i_type(0x23, 29, 31, 0x2c),
-                i_type(0x23, 29, 19, 0x28),
-                JR_RA,
-                i_type(0x09, 29, 29, 0x30),
-                // hang_va (idx 24): non-returning infinite hang
-                0x0800_0000 | ((hang_va >> 2) & 0x03ff_ffff),
-                NOP,
-            ];
-            let wi = ((wrapper_va - BOOT_VA) / 4) as usize;
-            b[wi..wi + w_clean.len()].copy_from_slice(&w_clean);
-            let pi_i = ((pi_va - BOOT_VA) / 4) as usize;
-            let pi_body = pi_start_dma_body(pi_va + 0x40);
+            if chunked {
+                // Chunked wrapper with pre-loop align-hang (`andi 7; beq; jal hang`)
+                // and pre-loop masked flag guard (`andi $a3, 2; beq`).
+                let mut w = vec![
+                    i_type(0x09, 29, 29, -64),
+                    i_type(0x2b, 29, 31, 60),
+                    r_type(4, 0, 16, 0x21),
+                    r_type(5, 0, 17, 0x21),
+                    r_type(6, 0, 18, 0x21),
+                    i_type(0x0c, 5, 8, 7),
+                    i_type(0x04, 8, 0, 3),
+                    NOP,
+                    jal(a(hang_i)),
+                    NOP,
+                    i_type(0x0c, 7, 9, 2),
+                    i_type(0x04, 9, 0, 3),
+                    NOP,
+                    NOP,
+                    NOP,
+                ];
+                let exit_br = w.len();
+                w.extend([NOP, NOP]);
+                let head = w.len();
+                w.extend([
+                    i_type(0x0b, 18, 2, 0x1001),
+                    i_type(0x05, 2, 0, 2),
+                    r_type(18, 0, 19, 0x21),
+                    i_type(0x09, 0, 19, 0x1000),
+                    r_type(0, 0, 6, 0x21),
+                    r_type(16, 0, 7, 0x21),
+                    i_type(0x2b, 29, 17, 16),
+                    jal(a(pi_i)),
+                    i_type(0x2b, 29, 19, 20),
+                    jal(a(recv_i)),
+                    i_type(0x09, 0, 6, 1),
+                    r_type(16, 19, 16, 0x21),
+                    r_type(17, 19, 17, 0x21),
+                    r_type(18, 19, 18, 0x23),
+                ]);
+                let bi = w.len();
+                w.extend([
+                    i_type(0x05, 18, 0, (head as isize - bi as isize - 1) as i16),
+                    NOP,
+                ]);
+                let ep = w.len();
+                w[exit_br] = i_type(0x04, 18, 0, (ep - exit_br - 1) as i16);
+                w.extend([i_type(0x23, 29, 31, 60), JR_RA, i_type(0x09, 29, 29, 64)]);
+                b[w_i..w_i + w.len()].copy_from_slice(&w);
+            } else {
+                // Straight-line W4-1a wrapper: end - start, align-hang (mask 7) on dram,
+                // and `bne $s3, $0, epilogue` requiring `$a3 == 0`.
+                let w_clean = [
+                    i_type(0x09, 29, 29, -0x30),
+                    i_type(0x2b, 29, 31, 0x2c),
+                    i_type(0x2b, 29, 19, 0x28),
+                    r_type(7, 0, 19, 0x21),
+                    i_type(0x0c, 6, 8, 7),
+                    i_type(0x04, 8, 0, 3),
+                    NOP,
+                    jal(a(hang_i)),
+                    NOP,
+                    r_type(6, 0, 10, 0x21),
+                    r_type(5, 4, 9, 0x23),
+                    r_type(4, 0, 7, 0x21),
+                    r_type(0, 0, 6, 0x25),
+                    i_type(0x2b, 29, 10, 16),
+                    jal(a(pi_i)),
+                    i_type(0x2b, 29, 9, 20),
+                    i_type(0x05, 19, 0, 3),
+                    NOP,
+                    jal(a(recv_i)),
+                    i_type(0x09, 0, 6, 1),
+                    i_type(0x23, 29, 31, 0x2c),
+                    i_type(0x23, 29, 19, 0x28),
+                    JR_RA,
+                    i_type(0x09, 29, 29, 0x30),
+                ];
+                b[w_i..w_i + w_clean.len()].copy_from_slice(&w_clean);
+            }
+
+            let pi_body = pi_start_dma_body(a(pi_i + 0x40));
             b[pi_i..pi_i + pi_body.len()].copy_from_slice(&pi_body);
-            b[pi_i + 0x10] = JR_RA;
-            let recv_i = ((recv_va - BOOT_VA) / 4) as usize;
-            b[recv_i] = 0x4200_0018;
-            b
+            for k in [pi_i + 0x40, 0x310, 0x318, 0x328, 0x330] {
+                b[k] = JR_RA;
+            }
+            b[0x320] = 0x4200_0018; // eret yield stub so legacy path does not bypass
+            let recv_body = build_recv_body(a(0x310), a(0x318), a(0x320), a(0x328), a(0x330));
+            b[recv_i..recv_i + recv_body.len()].copy_from_slice(&recv_body);
+            b[hang_i] = 0x0800_0000 | ((a(hang_i) >> 2) & 0x03ff_ffff);
+            assert_eq!(
+                discover_recv_mesg_host_binding(&b, BOOT_VA)
+                    .ok()
+                    .flatten()
+                    .map(|x| x.vram),
+                Some(a(recv_i))
+            );
+            let (rom, mut db) = build_rom_with_proven_boot(&b, &[(0x10_0000, &[JR_RA, NOP])]);
+            scan_boot_pi_dma_banks(&rom, &mut db).admitted_banks
         };
 
-        let boot_ok = make_guarded_rom(0, 0x8020_0000);
-        let ctx = crate::pi_dma::DmaWrapperContext {
-            os_recv_mesg: Some(VirtualAddress::new(recv_va)),
-            ..crate::pi_dma::DmaWrapperContext::default()
-        };
-        let wrappers = crate::pi_dma::infer_pi_start_dma_wrappers_with_context(
-            &boot_ok,
-            BOOT_VA,
-            VirtualAddress::new(pi_va),
-            ctx,
-        );
-        let w = wrappers
-            .iter()
-            .find(|w| w.entry_va == wrapper_va)
-            .expect("guarded wrapper must verify");
-        assert_eq!(w.required_zero_arg, Some(7));
-        assert_eq!(w.required_align_mask, 7);
+        // Straight-line W4-1a production call-site enforcement:
+        assert_eq!(run_e2e(false, 0, 0x8020_0000), 1, "aligned zero-flag straight-line call must admit");
+        assert_eq!(run_e2e(false, 1, 0x8020_0000), 0, "nonzero flag straight-line call must reject");
+        assert_eq!(run_e2e(false, 0, 0x8020_0004), 0, "unaligned dram straight-line call must reject");
 
-        let eval_call = |boot_words: &[u32]| -> Option<u32> {
-            let sliced = slice_load_request_calls(
-                &boot_words[..24],
-                VirtualAddress::new(BOOT_VA),
-                VirtualAddress::new(wrapper_va),
-                RDRAM_WINDOW_BYTES,
-                w.dram_register,
-                w.device_register,
-                w.size_register,
-            )
-            .ok()?;
-            let c = sliced.into_iter().next()?;
-            if let Some(z) = w.required_zero_arg {
-                let z_calls = slice_pointer_arg_calls(
-                    &boot_words[..24],
-                    VirtualAddress::new(BOOT_VA),
-                    VirtualAddress::new(wrapper_va),
-                    RDRAM_WINDOW_BYTES,
-                    z,
-                )
-                .ok()?;
-                if z_calls.first().and_then(|x| x.pointer.proven()).map(|v| v.get()) != Some(0) {
-                    return None;
-                }
-            }
-            let dev = c.device_address.proven()?.get();
-            let dram = c.dram_pointer.proven()?.get();
-            let end = c.byte_count.proven()?.get();
-            let len = end.checked_sub(dev)?;
-            if w.required_align_mask != 0
-                && (((dev | dram | len) & w.required_align_mask) != 0)
-            {
-                return None;
-            }
-            Some(dram)
-        };
-        assert_eq!(eval_call(&boot_ok), Some(0x8020_0000));
-        assert_eq!(
-            eval_call(&make_guarded_rom(1, 0x8020_0000)),
-            None,
-            "nonzero flag must reject"
-        );
-        assert_eq!(
-            eval_call(&make_guarded_rom(0, 0x8020_0004)),
-            None,
-            "unaligned dram must reject"
-        );
+        // Chunked W4-1b production call-site enforcement (including B3 align-hang):
+        assert_eq!(run_e2e(true, 0, 0x8020_0000), 1, "aligned zero-flag chunked call must admit");
+        assert_eq!(run_e2e(true, 2, 0x8020_0000), 0, "nonzero flag chunked call must reject");
+        assert_eq!(run_e2e(true, 0, 0x8020_0004), 0, "unaligned dram chunked call must reject");
     }
 }
