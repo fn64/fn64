@@ -152,6 +152,39 @@ pub(crate) struct Summary {
     /// `ProgramArtifactIdentity`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shard_backend: Option<String>,
+    /// SHA-256 digest of the published executable that `shard_backend`
+    /// describes. Explicit `--shard-backend c|rust` only trusts backend
+    /// metadata whose bound digest matches the active executable receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_sha256: Option<String>,
+    /// Digest-bound local backend records (`executable_sha256 -> "c"|"rust"`),
+    /// retaining both the active build and any staged `refresh/` build so
+    /// shared-cache refresh promotion preserves exact backend provenance
+    /// without altering `ProgramArtifactIdentity` or `aot_manager.rs`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub backend_by_executable_sha256: std::collections::BTreeMap<String, String>,
+}
+
+impl Summary {
+    /// Return the shard backend bound to `executable_sha256`, or `None` if no
+    /// metadata matches that exact published executable digest.
+    pub(crate) fn verified_shard_backend(&self, executable_sha256: &str) -> Option<&str> {
+        if let Some(backend) = self.backend_by_executable_sha256.get(executable_sha256) {
+            return Some(backend.as_str());
+        }
+        if self.executable_sha256.as_deref() == Some(executable_sha256) {
+            return self.shard_backend.as_deref();
+        }
+        None
+    }
+
+    fn bind_executable(&mut self, executable_sha256: String) {
+        self.executable_sha256 = Some(executable_sha256.clone());
+        if let Some(backend) = self.shard_backend.clone() {
+            self.backend_by_executable_sha256
+                .insert(executable_sha256, backend);
+        }
+    }
 }
 
 pub(crate) struct Output {
@@ -254,12 +287,20 @@ impl Compiler {
         let executable = cache.executable(sha);
         let summary_file = dir.join("summary.json");
         let expected = cache.identity_for(sha);
-        if (resume || self.shared) && cache.intact_exact(sha, &expected).is_some() {
-            let summary: Summary = std::fs::read(&summary_file)
+        if let Some(receipt) = (resume || self.shared)
+            .then(|| cache.intact_exact(sha, &expected))
+            .flatten()
+        {
+            let mut summary: Summary = std::fs::read(&summary_file)
                 .ok()
                 .and_then(|data| serde_json::from_slice(&data).ok())
                 .unwrap_or_default();
-            if cached_backend_matches(requested_backend, summary.shard_backend.as_deref()) {
+            let verified_backend = summary
+                .verified_shard_backend(&receipt.executable_sha256)
+                .map(str::to_owned);
+            if cached_backend_matches(requested_backend, verified_backend.as_deref()) {
+                summary.shard_backend = verified_backend;
+                summary.executable_sha256 = Some(receipt.executable_sha256);
                 return Ok(Output {
                     executable,
                     summary,
@@ -383,10 +424,37 @@ impl Compiler {
             }
         };
         progress("Saving executable");
+        let built_executable_sha256 = hex_digest(&std::fs::read(&out)?);
+        summary.bind_executable(built_executable_sha256.clone());
         cache.stage_with_provenance(&out, identity, build_secs, phase_timings, provenance)?;
         let _publish = lock(cache, sha, PUBLISH_LOCK)?;
         if self.shared && cache.has_working_native(sha, &expected, None).is_some() {
+            let active_sha = cache.read_receipt(sha).map(|r| r.executable_sha256);
             cache.commit_refresh(sha, &out)?;
+            // Preserve active build metadata while binding the staged refresh
+            // executable digest -> shard_backend so promotion stays bound.
+            let mut persisted: Summary = std::fs::read(&summary_file)
+                .ok()
+                .and_then(|data| serde_json::from_slice(&data).ok())
+                .unwrap_or_default();
+            if let (Some(ref active), Some(active_backend)) =
+                (&active_sha, persisted.verified_shard_backend(active_sha.as_deref().unwrap_or("")).map(str::to_owned))
+            {
+                persisted
+                    .backend_by_executable_sha256
+                    .insert(active.clone(), active_backend);
+            }
+            if let Some(ref backend) = summary.shard_backend {
+                persisted
+                    .backend_by_executable_sha256
+                    .insert(built_executable_sha256.clone(), backend.clone());
+            }
+            persisted.backend_by_executable_sha256.retain(|digest, _| {
+                digest == &built_executable_sha256 || active_sha.as_deref() == Some(digest.as_str())
+            });
+            let summary_tmp = staging.0.join("summary.json");
+            std::fs::write(&summary_tmp, serde_json::to_vec(&persisted)?)?;
+            replace_file(&summary_tmp, &summary_file)?;
             return Ok(Output {
                 executable: cache.refresh_executable(sha),
                 summary,
@@ -452,5 +520,25 @@ mod tests {
         assert!(cached_backend_matches(RequestedShardBackend::Rust, Some("rust")));
         assert!(!cached_backend_matches(RequestedShardBackend::Rust, Some("c")));
         assert!(!cached_backend_matches(RequestedShardBackend::Rust, None));
+
+        // Unbound or digest-mismatched summary metadata must NOT be trusted.
+        let legacy_unbound = Summary {
+            shard_backend: Some("rust".to_owned()),
+            executable_sha256: None,
+            ..Summary::default()
+        };
+        assert_eq!(legacy_unbound.verified_shard_backend("sha-a"), None);
+
+        let mut bound = Summary {
+            shard_backend: Some("rust".to_owned()),
+            ..Summary::default()
+        };
+        bound.bind_executable("sha-rust".to_owned());
+        assert_eq!(bound.verified_shard_backend("sha-rust"), Some("rust"));
+        assert_eq!(bound.verified_shard_backend("sha-c"), None);
+        bound
+            .backend_by_executable_sha256
+            .insert("sha-c".to_owned(), "c".to_owned());
+        assert_eq!(bound.verified_shard_backend("sha-c"), Some("c"));
     }
 }

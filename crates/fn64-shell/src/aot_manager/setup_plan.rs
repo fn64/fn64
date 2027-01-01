@@ -378,22 +378,8 @@ impl EnvProbe for SystemProbe {
         clang_cl_style: bool,
         source: &str,
     ) -> Option<Vec<u8>> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static PROBE_NONCE: AtomicU64 = AtomicU64::new(0);
-        struct TempDirDrop(PathBuf);
-        impl Drop for TempDirDrop {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let dir = std::env::temp_dir().join(format!(
-            "fn64-setup-c-probe-{}-{}",
-            std::process::id(),
-            PROBE_NONCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).ok()?;
-        let _guard = TempDirDrop(dir.clone());
-        let dir = strip_windows_verbatim_prefix(dir);
+        let temp = create_c_probe_tempdir_in(&std::env::temp_dir()).ok()?;
+        let dir = strip_windows_verbatim_prefix(temp.path().to_path_buf());
         let ext = if cfg!(windows) { "obj" } else { "o" };
         let input = dir.join("probe.c");
         let output = dir.join(format!("probe.{ext}"));
@@ -416,6 +402,15 @@ impl EnvProbe for SystemProbe {
         }
         std::fs::read(&output).ok()
     }
+}
+
+/// Create a strictly exclusive temporary directory (`O_CREAT | O_EXCL` via
+/// `tempfile::Builder`) for freestanding C99 smoke probes so cleanup can never
+/// remove a pre-existing directory or its contents.
+fn create_c_probe_tempdir_in(parent: &Path) -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("fn64-c-probe-")
+        .tempdir_in(parent)
 }
 
 fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
@@ -2798,5 +2793,29 @@ mod tests {
             plan_gn_c.detected_tools.c_shard_compiler.as_ref().unwrap().flavor,
             CShardCompilerFlavor::Clang
         );
+    }
+
+    #[test]
+    fn setup_plan_c_probe_tempdir_is_exclusive_and_preserves_preexisting_dirs() {
+        let parent = tempfile::tempdir().unwrap();
+        let preexisting = parent.path().join("fn64-c-probe-preexisting");
+        std::fs::create_dir_all(&preexisting).unwrap();
+        let sentinel = preexisting.join("sentinel.txt");
+        std::fs::write(&sentinel, "do-not-delete").unwrap();
+
+        let dir_a = create_c_probe_tempdir_in(parent.path()).unwrap();
+        let dir_b = create_c_probe_tempdir_in(parent.path()).unwrap();
+        let path_a = dir_a.path().to_path_buf();
+        let path_b = dir_b.path().to_path_buf();
+        assert_ne!(path_a, path_b);
+        assert_ne!(path_a, preexisting);
+        assert_ne!(path_b, preexisting);
+        assert!(path_a.is_dir() && path_b.is_dir());
+
+        drop(dir_a);
+        drop(dir_b);
+        assert!(!path_a.exists() && !path_b.exists());
+        assert!(preexisting.is_dir());
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "do-not-delete");
     }
 }

@@ -1026,4 +1026,89 @@ fn cli_recompile_resume_validates_shard_backend_and_rebuilds_on_mismatch() {
     assert!(reused_auto.resumed);
     assert_eq!(reused_auto.summary.shard_backend.as_deref(), Some("c"));
     assert_eq!(fs::read_to_string(&calls_log).unwrap(), "rust\nc\n");
+
+    // 6. Shared-cache refresh promotion: a Rust-built working active entry
+    //    refreshed by a C-shard build and then promoted must NOT be reused by
+    //    explicit `--shard-backend rust`, and MUST be recognized/reused by
+    //    explicit `--shard-backend c` via its digest-bound metadata.
+    let shared_rust =
+        Compiler::open_with_shard_backend_and_env(&paths, None, 1, Some("rust"), None).unwrap();
+    let shared_first = shared_rust
+        .compile_with_provenance_and_env(&image, None, false, None, |_| {})
+        .unwrap();
+    assert!(!shared_first.resumed);
+    assert_eq!(shared_first.summary.shard_backend.as_deref(), Some("rust"));
+    let shared_dir = paths.aot_cache_dir().join(&image.sha256);
+    let active_exe = shared_dir.join(format!("fn64-{}", image.sha256));
+    let active_receipt = shared_dir.join(format!("fn64-{}.json", image.sha256));
+    let active_trial = shared_dir.join("trial.json");
+    let rust_exe_sha = format!("{:x}", Sha256::digest(fs::read(&active_exe).unwrap()));
+    // Mark the active Rust build as trial-passed so a shared C rebuild takes
+    // the refresh staging branch (`commit_refresh`).
+    fs::write(
+        &active_trial,
+        json!({
+            "schema": "fn64.native-game-trial.v1",
+            "executable_sha256": rust_exe_sha,
+            "attempts": 1,
+            "passed": { "fields": 120, "flat": false },
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let shared_c =
+        Compiler::open_with_shard_backend_and_env(&paths, None, 1, Some("c"), None).unwrap();
+    let staged_refresh = shared_c
+        .compile_with_provenance_and_env(&image, None, true, None, |_| {})
+        .unwrap();
+    assert!(!staged_refresh.resumed);
+    assert_eq!(staged_refresh.summary.shard_backend.as_deref(), Some("c"));
+    assert!(staged_refresh.executable.starts_with(shared_dir.join("refresh")));
+
+    // Simulate `Cache::promote_refresh`: swap refresh executable + receipt over
+    // the active build and clear `refresh/` without rewriting `summary.json`.
+    let refresh_dir = shared_dir.join("refresh");
+    let refresh_exe = refresh_dir.join(format!("fn64-{}", image.sha256));
+    let refresh_receipt = refresh_dir.join(format!("fn64-{}.json", image.sha256));
+    let c_exe_sha = format!("{:x}", Sha256::digest(fs::read(&refresh_exe).unwrap()));
+    assert_ne!(rust_exe_sha, c_exe_sha);
+    fs::rename(&refresh_exe, &active_exe).unwrap();
+    fs::rename(&refresh_receipt, &active_receipt).unwrap();
+    fs::write(
+        &active_trial,
+        json!({
+            "schema": "fn64.native-game-trial.v1",
+            "executable_sha256": c_exe_sha,
+            "attempts": 1,
+            "passed": { "fields": 120, "flat": false },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::remove_dir_all(&refresh_dir).unwrap();
+
+    // After promotion, explicit `--shard-backend c` recognizes & reuses the promoted C build!
+    let calls_before = fs::read_to_string(&calls_log).unwrap();
+    let reused_promoted_c = shared_c
+        .compile_with_provenance_and_env(&image, None, true, None, |_| {})
+        .unwrap();
+    assert!(reused_promoted_c.resumed);
+    assert_eq!(reused_promoted_c.summary.shard_backend.as_deref(), Some("c"));
+    assert_eq!(
+        reused_promoted_c.summary.executable_sha256.as_deref(),
+        Some(c_exe_sha.as_str())
+    );
+    assert_eq!(fs::read_to_string(&calls_log).unwrap(), calls_before);
+
+    // And explicit `--shard-backend rust` MUST NOT reuse the promoted C build!
+    let rebuild_rust = shared_rust
+        .compile_with_provenance_and_env(&image, None, true, None, |_| {})
+        .unwrap();
+    assert!(!rebuild_rust.resumed);
+    assert_eq!(rebuild_rust.summary.shard_backend.as_deref(), Some("rust"));
+    assert_eq!(
+        fs::read_to_string(&calls_log).unwrap(),
+        format!("{calls_before}rust\n")
+    );
 }
