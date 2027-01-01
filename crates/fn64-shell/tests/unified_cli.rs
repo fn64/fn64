@@ -690,3 +690,63 @@ future-game-knob = 1
         }
     }
 }
+
+#[test]
+fn play_script_cli_fails_fast_on_invalid_inputs_before_opening_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let rom = root.join("cart.z64");
+    fs::write(&rom, image(7)).unwrap();
+    let bad_script = root.join("bad.play.json");
+    fs::write(&bad_script, "[]").unwrap();
+    let ok_script = root.join("ok.play.json");
+    fs::write(&ok_script, "[[0,0,0],[32768,10,-10]]").unwrap();
+
+    // 1. Missing --rom exits with code 2.
+    let missing_rom = invoke(root, &["--play-script", ok_script.to_str().unwrap()]);
+    assert_eq!(missing_rom.status.code(), Some(2), "{missing_rom:?}");
+
+    // 2. Malformed/empty play script exits with code 2 before creating any GUI window.
+    let bad = invoke(
+        root,
+        &[
+            "--rom",
+            rom.to_str().unwrap(),
+            "--play-script",
+            bad_script.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+
+    // 3. --fields exceeding script length exits with code 2.
+    let too_many = invoke(
+        root,
+        &[
+            "--rom",
+            rom.to_str().unwrap(),
+            "--play-script",
+            ok_script.to_str().unwrap(),
+            "--fields",
+            "999",
+        ],
+    );
+    assert_eq!(too_many.status.code(), Some(2), "{too_many:?}");
+
+    // 4. --play-report pointing at --play-script is refused without clobbering the script.
+    let clobber = invoke(
+        root,
+        &[
+            "--rom",
+            rom.to_str().unwrap(),
+            "--play-script",
+            ok_script.to_str().unwrap(),
+            "--play-report",
+            ok_script.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(clobber.status.code(), Some(2), "{clobber:?}");
+    assert_eq!(
+        fs::read_to_string(&ok_script).unwrap(),
+        "[[0,0,0],[32768,10,-10]]"
+    );
+}

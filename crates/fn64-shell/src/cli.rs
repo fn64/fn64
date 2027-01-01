@@ -100,6 +100,8 @@ pub struct FieldReplayPaths {
 /// whichever mode the entrypoint happens to check first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchConflict {
+    PlayScriptWithoutRom,
+    PlayScriptWith(&'static str),
     FieldReplayWith(&'static str),
     CaptureWithDemo,
     CaptureWithInputProbe,
@@ -120,6 +122,12 @@ pub enum LaunchConflict {
 impl std::fmt::Display for LaunchConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let other = match self {
+            Self::PlayScriptWithoutRom => {
+                return write!(f, "--play-script <PATH> requires --rom <PATH>");
+            }
+            Self::PlayScriptWith(flag) => {
+                return write!(f, "--play-script cannot be combined with {flag}");
+            }
             Self::FieldReplayWith(flag) => {
                 return write!(f, "--field-replay cannot be combined with {flag}")
             }
@@ -602,6 +610,46 @@ pub struct Cli {
     /// New JSON file for field delivery hashes and emulation-thread CPU nanoseconds.
     #[arg(long, requires = "field_replay")]
     pub field_record: Option<PathBuf>,
+
+    /// Replay a field-indexed JSON play script through the real desktop app
+    /// (bare `[[buttons, x, y], ...]` array, stamped `{"timing_stamp", "pads"}`
+    /// object, or compact `{"fields", "holds"}` object).
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = [
+            "controller_replay",
+            "field_replay",
+            "demo",
+            "input_probe",
+            "print_config",
+            "print_build_info",
+            "export_app_identity",
+            "room_invite",
+            "settings",
+        ]
+    )]
+    pub play_script: Option<PathBuf>,
+
+    /// Write the structured real-play JSON scorecard (`fn64.app-play-report.v1`)
+    /// to PATH on clean completion or exit.
+    #[arg(long, value_name = "PATH", requires = "play_script")]
+    pub play_report: Option<PathBuf>,
+
+    /// Stop `--play-script` replay after N VI fields (must be within the
+    /// script's field count; defaults to the full script length).
+    #[arg(long, value_name = "N", requires = "play_script")]
+    pub fields: Option<u64>,
+
+    /// Comma-separated 1-based VI field numbers at which to compute
+    /// deterministic picture hashes for `--play-report` (e.g. `60,180,300`).
+    #[arg(
+        long,
+        value_name = "FIELDS",
+        requires = "play_script",
+        value_parser = crate::play_script::parse_pin_field_list
+    )]
+    pub play_pin_fields: Option<crate::play_script::PinFieldList>,
 
     #[command(flatten)]
     pub netplay: NetplayCliRaw,
@@ -1780,6 +1828,7 @@ pub struct Knobs {
     pub print_build_info: bool,
     pub controller_replay: Option<PathBuf>,
     pub field_replay: Option<FieldReplayPaths>,
+    pub play_script: Option<crate::play_script::PlayScriptKnobs>,
     pub netplay: Option<NetplayConfig>,
     /// The app whose room this runner plays in.
     pub room_link: Option<SocketAddr>,
@@ -1883,6 +1932,7 @@ impl PartialEq for Knobs {
             && self.print_build_info == other.print_build_info
             && self.controller_replay == other.controller_replay
             && self.field_replay == other.field_replay
+            && self.play_script == other.play_script
             && self.netplay == other.netplay
             && self.room_link == other.room_link
             && self.export_app_identity == other.export_app_identity
@@ -2261,6 +2311,7 @@ impl Default for Knobs {
             print_build_info: false,
             controller_replay: None,
             field_replay: None,
+            play_script: None,
             netplay: None,
             room_link: None,
             export_app_identity: None,
@@ -2631,7 +2682,7 @@ impl Knobs {
                 .unwrap_or(default.diagnostics.demo_zoom_fill)
         };
 
-        let input_probe = if cli.controller_replay.is_some() {
+        let input_probe = if cli.controller_replay.is_some() || cli.play_script.is_some() {
             // A requested playthrough takes precedence over a saved headless input probe.
             None
         } else {
@@ -2979,6 +3030,14 @@ impl Knobs {
                 .field_replay
                 .zip(cli.field_record)
                 .map(|(input, output)| FieldReplayPaths { input, output }),
+            play_script: cli
+                .play_script
+                .map(|script| crate::play_script::PlayScriptKnobs {
+                    script,
+                    report: cli.play_report,
+                    fields: cli.fields,
+                    pin_fields: cli.play_pin_fields.map_or_else(Vec::new, |list| list.0),
+                }),
             netplay,
             room_link: cli.room_link,
             export_app_identity: cli.export_app_identity,
@@ -3253,6 +3312,7 @@ impl Knobs {
         self.netplay.is_some()
             || self.field_replay.is_some()
             || self.controller_replay.is_some()
+            || self.play_script.is_some()
             || self.debug.record_flight.is_some()
             || self.debug.replay_flight.is_some()
             || self.diagnostics.input_probe.is_some()
@@ -3283,6 +3343,7 @@ impl Knobs {
             && !self.demo
             && self.field_replay.is_none()
             && self.controller_replay.is_none()
+            && self.play_script.is_none()
             && self.debug.record_flight.is_none()
             && self.debug.replay_flight.is_none()
             && self.debug.export_video.is_none()
@@ -3513,6 +3574,32 @@ impl Knobs {
             if let Some(ref raw) = self.approved_mod_receipt {
                 if !fn64_boot_harness::is_valid_sha256_hex(raw) {
                     return Err(LaunchConflict::InvalidApprovedModReceipt);
+                }
+            }
+        }
+        if self.play_script.is_some() {
+            if self.rom.is_none() && cfg!(not(fn64_game_linked)) {
+                return Err(LaunchConflict::PlayScriptWithoutRom);
+            }
+            for (enabled, flag) in [
+                (self.controller_replay.is_some(), "--controller-replay"),
+                (self.field_replay.is_some(), "--field-replay"),
+                (self.netplay.is_some(), "--netplay-*"),
+                (self.room_link.is_some(), "--room-link"),
+                (self.patch.is_some(), "--patch"),
+                (self.mod_profile.is_some(), "--mod-profile"),
+                (self.memory_rules.is_some(), "--memory-rules"),
+                (self.debug.record_flight.is_some(), "--record-flight"),
+                (self.debug.replay_flight.is_some(), "--replay-flight"),
+                (self.debug.export_video.is_some(), "--export-video"),
+                (self.demo, "--demo"),
+                (self.settings, "--settings"),
+                (self.diagnostics.input_probe.is_some(), "--input-probe"),
+                capture,
+                (self.export_app_identity.is_some(), "--export-app-identity"),
+            ] {
+                if enabled {
+                    return Err(LaunchConflict::PlayScriptWith(flag));
                 }
             }
         }
@@ -7454,5 +7541,132 @@ future-game = "extra"
                 "{label}: user's unreadable fn64.toml must remain byte-for-byte untouched"
             );
         }
+    }
+
+    #[test]
+    fn play_script_cli_parses_options_and_enforces_conflicts_without_breaking_existing_replays() {
+        // Companion flags require --play-script.
+        assert!(Cli::try_parse_from(["fn64", "--play-report", "out.json"]).is_err());
+        assert!(Cli::try_parse_from(["fn64", "--fields", "60"]).is_err());
+        assert!(Cli::try_parse_from(["fn64", "--play-pin-fields", "60,120"]).is_err());
+        // Invalid pin fields rejected at parse time.
+        assert!(
+            Cli::try_parse_from([
+                "fn64",
+                "--rom",
+                "game.z64",
+                "--play-script",
+                "play.json",
+                "--play-pin-fields",
+                "0,60",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "fn64",
+                "--rom",
+                "game.z64",
+                "--play-script",
+                "play.json",
+                "--play-pin-fields",
+                "abc",
+            ])
+            .is_err()
+        );
+
+        let knobs = Knobs::resolve(
+            Cli::parse_from([
+                "fn64",
+                "--rom",
+                "game.z64",
+                "--play-script",
+                "play.json",
+                "--play-report",
+                "report.json",
+                "--fields",
+                "300",
+                "--play-pin-fields",
+                "60,180,300",
+                "--render-scale",
+                "4x",
+                "--widescreen-mode",
+                "16:9",
+            ]),
+            Some(FileConfig {
+                diagnostics: FileDiagnostics {
+                    input_probe: Some("KeyA".to_owned()),
+                    ..FileDiagnostics::default()
+                },
+                ..FileConfig::default()
+            }),
+            |_| None,
+        );
+        let ps = knobs.play_script.as_ref().expect("play_script resolved");
+        assert_eq!(ps.script, PathBuf::from("play.json"));
+        assert_eq!(ps.report.as_deref(), Some(Path::new("report.json")));
+        assert_eq!(ps.fields, Some(300));
+        assert_eq!(ps.pin_fields, vec![60, 180, 300]);
+        assert!(knobs.diagnostics.input_probe.is_none());
+        assert!(knobs.is_scripted());
+        assert!(!knobs.is_attended());
+        assert!(!knobs.is_interactive_desktop_play());
+        assert!(knobs.check_launch_mode().is_ok());
+
+        // Requires --rom on unlinked builds.
+        let no_rom = Knobs::resolve(
+            Cli::parse_from(["fn64", "--play-script", "play.json"]),
+            None,
+            |_| None,
+        );
+        if cfg!(not(fn64_game_linked)) {
+            assert_eq!(
+                no_rom.check_launch_mode(),
+                Err(LaunchConflict::PlayScriptWithoutRom)
+            );
+        }
+
+        // Clap rejects conflicting launch modes.
+        for flag in [
+            "--controller-replay=pad.sched",
+            "--demo",
+            "--settings",
+            "--print-config",
+            "--print-build-info",
+            "--input-probe=KeyA",
+        ] {
+            assert!(
+                Cli::try_parse_from([
+                    "fn64",
+                    "--rom",
+                    "game.z64",
+                    "--play-script",
+                    "play.json",
+                    flag,
+                ])
+                .is_err(),
+                "must reject --play-script with {flag}"
+            );
+        }
+
+        // Config/env conflicts caught by check_launch_mode.
+        let mut with_patch = knobs.clone();
+        with_patch.patch = Some(PathBuf::from("mod.bps"));
+        assert_eq!(
+            with_patch.check_launch_mode(),
+            Err(LaunchConflict::PlayScriptWith("--patch"))
+        );
+
+        // Existing --controller-replay and --field-replay remain intact.
+        let ctrl = Knobs::resolve(
+            Cli::parse_from(["fn64", "--controller-replay", "match.sched"]),
+            None,
+            |_| None,
+        );
+        assert!(ctrl.play_script.is_none());
+        assert_eq!(
+            ctrl.controller_replay.as_deref(),
+            Some(Path::new("match.sched"))
+        );
     }
 }

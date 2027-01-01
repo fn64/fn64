@@ -205,7 +205,10 @@ pub struct GeometryPlayback {
     warming: u64,
     last_sharp: Option<bool>,
     switches: u64,
+    last_selected_sharp: Option<bool>,
+    selected_switches: u64,
     shown: u64,
+    refusal_counts: std::collections::BTreeMap<&'static str, u64>,
     pub eligible: u64,
     pub last_native_reason: Option<PresentationGeometryUnavailable>,
     current_fallback: Option<ScaleFallbackReason>,
@@ -301,6 +304,39 @@ impl GeometryPlayback {
             self.switches += 1;
         }
         self.shown += 1;
+    }
+
+    fn record_refusal(&mut self, reason: PresentationGeometryUnavailable) {
+        *self.refusal_counts.entry(reason.label()).or_insert(0) += 1;
+    }
+
+    fn record_selected(&mut self, sharp: bool) {
+        if self
+            .last_selected_sharp
+            .replace(sharp)
+            .is_some_and(|was| was != sharp)
+        {
+            self.selected_switches += 1;
+        }
+    }
+
+    /// Total HD<->SD transitions across the session: prefers actual submitted
+    /// game-surface transitions when presentations occurred, falling back to
+    /// selected field transitions when no surface submission was reported.
+    pub fn hd_sd_switches(&self) -> u64 {
+        if self.shown > 0 {
+            self.switches
+        } else {
+            self.selected_switches
+        }
+    }
+
+    /// Cumulative per-reason presentation geometry refusal counts across the session.
+    pub fn refusal_reasons(&self) -> std::collections::BTreeMap<String, u64> {
+        self.refusal_counts
+            .iter()
+            .map(|(&k, &v)| (k.to_owned(), v))
+            .collect()
     }
 
     pub fn final_counters(&self, finished: u64, overwrites: u64, distinct: u64) -> String {
@@ -437,6 +473,7 @@ impl GeometryPlayback {
                 FieldHdOutcome::Suppressed
             };
             self.coverage.record(current_tick, outcome);
+            self.record_selected(false);
             return FrameChoice::Current;
         };
 
@@ -456,6 +493,7 @@ impl GeometryPlayback {
                 self.miss(ScaleFallbackReason::Resyncing);
             }
             self.coverage.record(current_tick, FieldHdOutcome::Suppressed);
+            self.record_selected(false);
             return FrameChoice::Current;
         }
 
@@ -465,6 +503,7 @@ impl GeometryPlayback {
         let due_tick = tick(&due);
         if let Some(reason) = refusal {
             self.unavailable += 1;
+            self.record_refusal(reason);
             self.last_native_reason = Some(reason);
             self.miss(ScaleFallbackReason::Unavailable(reason));
             self.coverage.record(due_tick, FieldHdOutcome::Refused);
@@ -477,6 +516,7 @@ impl GeometryPlayback {
                         self.enhanced += 1;
                         self.current_fallback = None;
                         self.coverage.record(due_tick, FieldHdOutcome::Enhanced);
+                        self.record_selected(true);
                         return FrameChoice::Buffered(field);
                     }
                     self.warming += 1;
@@ -498,6 +538,7 @@ impl GeometryPlayback {
                     };
                     *completion = code;
                     self.rejected += 1;
+                    self.record_refusal(reason);
                     self.last_native_reason = Some(reason);
                     self.miss(ScaleFallbackReason::Unavailable(reason));
                     self.coverage.record(due_tick, FieldHdOutcome::Refused);
@@ -505,6 +546,7 @@ impl GeometryPlayback {
             }
         } else {
             self.late += 1;
+            self.record_refusal(Reason::TimedOut);
             self.last_native_reason = Some(Reason::TimedOut);
             self.miss(ScaleFallbackReason::Unavailable(Reason::TimedOut));
             self.coverage.record(due_tick, FieldHdOutcome::Refused);
@@ -516,6 +558,7 @@ impl GeometryPlayback {
         }
         self.displayed_tick = Some(due_tick);
         self.native += 1;
+        self.record_selected(false);
         FrameChoice::Buffered(due)
     }
 }
@@ -1420,5 +1463,50 @@ pub(crate) mod tests {
             assert_eq!(enhanced(&choice), i == u64::from(PRIME));
             prev = cur;
         }
+    }
+
+    #[test]
+    fn refusal_reasons_and_hd_sd_switches_accumulate_across_session() {
+        use PresentationGeometryUnavailable::{GpuRenderFailed, TimedOut, UnsupportedTask};
+        let mut buffer = GeometryPlayback::default();
+        let initial = field(0);
+        choose(&mut buffer, &initial, None);
+        let mut tick = 0u64;
+        for _ in 0..PRIME {
+            tick += 10;
+            let next = field(tick);
+            let done = buffer.due().map(complete);
+            choose(&mut buffer, &next, done);
+        }
+        // Now enhanced (`hd_sd_switches == 1`: SD -> HD).
+        assert_eq!(buffer.enhanced, 1);
+        assert_eq!(buffer.hd_sd_switches(), 1);
+
+        // 1. Timed-out completion -> HD -> SD switch + TimedOut refusal.
+        tick += 10;
+        let next = field(tick);
+        choose(&mut buffer, &next, None);
+        assert_eq!(buffer.hd_sd_switches(), 2);
+
+        // 2. Rejected completion -> GpuRenderFailed refusal.
+        tick += 10;
+        let next = field(tick);
+        let failed = buffer.due().map(|d| rejected(d, GpuRenderFailed));
+        choose(&mut buffer, &next, failed);
+
+        // 3. Unavailable field -> queued with UnsupportedTask, counted when popped next field.
+        tick += 10;
+        let mut unsupported = field(tick);
+        unsupported.set_presentation_geometry(Err(UnsupportedTask));
+        let done = buffer.due().map(complete);
+        choose(&mut buffer, &unsupported, done);
+        tick += 10;
+        let after = field(tick);
+        choose(&mut buffer, &after, None);
+
+        let reasons = buffer.refusal_reasons();
+        assert_eq!(reasons.get(TimedOut.label()), Some(&1));
+        assert_eq!(reasons.get(GpuRenderFailed.label()), Some(&1));
+        assert_eq!(reasons.get(UnsupportedTask.label()), Some(&1));
     }
 }

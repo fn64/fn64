@@ -206,6 +206,8 @@ mod overlay;
 #[cfg(any(fn64_game_linked, fn64_runtime_rom, test))]
 #[cfg_attr(not(any(fn64_game_linked, fn64_runtime_rom)), allow(dead_code))]
 mod perf;
+#[allow(dead_code)]
+mod play_script;
 /// The window presentation surface: one wgpu surface, one texture upload per
 /// presented field, one fullscreen blit.
 #[allow(dead_code)]
@@ -313,7 +315,8 @@ fn should_check_launch_mode_early(knobs: &cli::Knobs) -> bool {
     knobs.netplay.is_some()
         || ((knobs.patch.is_some()
             || knobs.mod_profile.is_some()
-            || knobs.approved_mod_receipt.is_some())
+            || knobs.approved_mod_receipt.is_some()
+            || knobs.play_script.is_some())
             && !knobs.print_config
             && !knobs.print_build_info)
 }
@@ -725,6 +728,14 @@ fn run_unlinked() {
     println!("{}", stack::banner(&knobs, None));
     if knobs.field_replay.is_some() {
         eprintln!("[fn64-shell] --field-replay requires a linked game");
+        std::process::exit(2);
+    }
+    #[cfg(not(fn64_runtime_rom))]
+    if knobs.play_script.is_some() {
+        eprintln!(
+            "[fn64-shell] --play-script requires the runtime-rom feature or a linked game; {}",
+            intake::contract_notice()
+        );
         std::process::exit(2);
     }
     if knobs.controller_replay.is_some() {
@@ -1291,6 +1302,13 @@ mod game {
         /// Held until the process ends: see [`BootedShell`].
         _save_lock: Option<SaveLock>,
         controller_replay: Option<crate::controller_replay::InstalledReplay>,
+        play_script: Option<crate::play_script::PlayScriptSession>,
+        play_audio_metrics: Option<Arc<crate::play_script::AudioPlayMetrics>>,
+        play_script_field_audio_obs: Vec<fn64_audio::AudioUnderrunObservation>,
+        play_last_ai_buffers: u64,
+        #[cfg(any(fn64_runtime_rom, fn64_cpu_runtime))]
+        play_cpu_receipt: Option<fn64_cpu_runtime::CpuRunReceipt>,
+        play_execution_lane: crate::netplay::ExecutionLane,
         netplay: Option<NetplaySession>,
         in_flight_field: Option<InFlightFieldPump>,
         boot_held_advance: Option<u64>,
@@ -1577,6 +1595,7 @@ mod game {
     #[cfg(not(fn64_game_linked))]
     struct PreloadedSourceRom {
         ingested: fn64_rom_intake::NormalizedRomImage,
+        raw_file_sha256: Option<String>,
         #[cfg(feature = "play-recording")]
         recorded_file: Option<String>,
     }
@@ -1586,14 +1605,23 @@ mod game {
         knobs: &crate::cli::Knobs,
         rom_path: &std::path::Path,
     ) -> PreloadedSourceRom {
+        let mut raw_file_sha256 = None;
         #[cfg(feature = "play-recording")]
         let mut recorded_file = None;
         let ingested = fn64_rom_intake::read_rom_file(rom_path)
             .and_then(|raw| {
-                #[cfg(feature = "play-recording")]
-                if knobs.debug.record_flight.is_some() {
+                let need_raw_sha = knobs.play_script.is_some()
+                    || cfg!(feature = "play-recording") && knobs.debug.record_flight.is_some();
+                if need_raw_sha {
                     use sha2::Digest as _;
-                    recorded_file = Some(format!("{:x}", sha2::Sha256::digest(&raw)));
+                    let digest = format!("{:x}", sha2::Sha256::digest(&raw));
+                    #[cfg(feature = "play-recording")]
+                    if knobs.debug.record_flight.is_some() {
+                        recorded_file = Some(digest.clone());
+                    }
+                    if knobs.play_script.is_some() {
+                        raw_file_sha256 = Some(digest);
+                    }
                 }
                 fn64_rom_intake::ingest_rom_payload(raw)
             })
@@ -1621,6 +1649,7 @@ mod game {
         }
         PreloadedSourceRom {
             ingested,
+            raw_file_sha256,
             #[cfg(feature = "play-recording")]
             recorded_file,
         }
@@ -1762,6 +1791,8 @@ mod game {
                 )
             });
             println!("[fn64-shell] loading ROM from {}", rom_path.display());
+            let play_script_active = knobs.play_script.is_some();
+            let mut play_script_raw_file_sha: Option<String> = None;
             #[cfg(fn64_game_linked)]
             let mut replay_file_sha = None;
             #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
@@ -1887,6 +1918,7 @@ mod game {
             } else {
                 let preloaded =
                     preloaded_rom.unwrap_or_else(|| load_source_rom_or_exit(knobs, &rom_path));
+                play_script_raw_file_sha = preloaded.raw_file_sha256;
                 #[cfg(feature = "play-recording")]
                 {
                     recorded_file = preloaded.recorded_file;
@@ -1945,9 +1977,15 @@ mod game {
             let (profile_paths, ingested, _patch_provenance) = {
                 let source_ingested = fn64_rom_intake::read_rom_file(&rom_path)
                     .and_then(|raw| {
-                        if knobs.field_replay.is_some() {
+                        if knobs.field_replay.is_some() || play_script_active {
                             use sha2::Digest as _;
-                            replay_file_sha = Some(format!("{:x}", sha2::Sha256::digest(&raw)));
+                            let digest = format!("{:x}", sha2::Sha256::digest(&raw));
+                            if knobs.field_replay.is_some() {
+                                replay_file_sha = Some(digest.clone());
+                            }
+                            if play_script_active {
+                                play_script_raw_file_sha = Some(digest);
+                            }
                         }
                         fn64_rom_intake::ingest_rom_payload(raw)
                     })
@@ -2343,9 +2381,10 @@ mod game {
             // 32 KiB SRAM migration from `<stem>.sav`). For offline flight
             // export, save installation happens right after manifest validation
             // below so a `SaveTypeMismatch` surfaces before `BootSaveLengthMismatch`.
+            let isolated_storage = capture || play_script_active;
             if !mod_profile_pinned {
                 if let Err(error) = profile_paths
-                    .ensure_game_dirs(knobs, capture || offline_flight.is_some())
+                    .ensure_game_dirs(knobs, isolated_storage || offline_flight.is_some())
                 {
                     eprintln!(
                         "[fn64-shell] cannot make profile save/state folders under {}: {error}",
@@ -2360,7 +2399,7 @@ mod game {
             if offline_flight.is_none() {
                 match save_chip.save_type() {
                     None => {
-                        if !capture {
+                        if !isolated_storage {
                             let existing_save = crate::save_file::save_path_for_sha(
                                 profile_paths.saves_dir(),
                                 identity.id(),
@@ -2377,7 +2416,7 @@ mod game {
                         }
                         crate::title::install_save_for_chip(save_chip, None);
                     }
-                    Some(save_type) if capture => {
+                    Some(save_type) if isolated_storage => {
                         crate::title::install_save_for_chip(
                             save_chip,
                             Some(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
@@ -2902,7 +2941,7 @@ mod game {
                 knobs.session_audio_overrides(profile_paths.config_dir()),
             );
             let offline_bundle_for_input = offline_flight.as_ref().map(|(bundle, _)| *bundle);
-            let (audio_controls, fast_forward_audio) =
+            let (audio_controls, fast_forward_audio, play_audio_metrics) =
                 if let Some((_, mut offline_audio)) = offline_flight.take() {
                     use fn64_audio::AudioBackend as _;
                     offline_audio
@@ -2916,13 +2955,14 @@ mod game {
                             )
                         })?;
                     fn64_abi::set_audio_backend(Box::new(offline_audio), rdram_len);
-                    (None, None)
+                    (None, None, None)
                 } else {
                     wire_audio(
                         knobs.audio.enabled,
                         rdram_len,
                         presentation_trace.is_enabled(),
                         audio_underrun_seq.is_enabled(),
+                        play_script_active,
                         &audio,
                     )
                 };
@@ -2996,13 +3036,15 @@ mod game {
             }
 
             let saves_dir = profile_paths
-                .saves_dir_at_game_start(knobs, capture || offline_bundle_for_input.is_some());
+                .saves_dir_at_game_start(knobs, isolated_storage || offline_bundle_for_input.is_some());
 
             // Taken before the Controller Pak: on Windows it waits for the process
             // this one replaces, which holds both.
             #[cfg(not(fn64_game_linked))]
             let states_lock = if knobs.netplay.is_some() {
                 Err("Save states are disabled during netplay.".to_owned())
+            } else if play_script_active {
+                Err("Save states are disabled during play-script replay.".to_owned())
             } else {
                 let rom_digest = crate::netplay::parse_hex(identity.id())
                     .expect("a game identity is its ROM's SHA-256");
@@ -3032,7 +3074,7 @@ mod game {
                 warning: no_controller_pak,
             } = crate::controller_pak::at_game_start(
                 enable_controller_pak,
-                capture,
+                isolated_storage,
                 saves_dir,
                 identity.id(),
                 knobs.netplay.is_some(),
@@ -3071,6 +3113,34 @@ mod game {
                     eprintln!(
                         "[fn64-shell] cannot replay controller schedule {}: {error}",
                         path.display()
+                    );
+                    std::process::exit(2)
+                })
+            });
+            let play_script = knobs.play_script.as_ref().map(|ps| {
+                let script = crate::play_script::PlayScript::load(
+                    &ps.script,
+                    play_script_raw_file_sha.as_deref(),
+                )
+                .unwrap_or_else(|error| {
+                    eprintln!(
+                        "[fn64-shell] cannot load play script {}: {error}",
+                        ps.script.display()
+                    );
+                    std::process::exit(2)
+                });
+                crate::play_script::PlayScriptSession::install(
+                    script,
+                    ps.report.clone(),
+                    ps.fields,
+                    &ps.pin_fields,
+                    knobs.audio.enabled && audio_controls.is_some(),
+                    play_audio_metrics.clone(),
+                )
+                .unwrap_or_else(|error| {
+                    eprintln!(
+                        "[fn64-shell] invalid play script plan {}: {error}",
+                        ps.script.display()
                     );
                     std::process::exit(2)
                 })
@@ -3277,6 +3347,10 @@ mod game {
                 .unwrap_or_else(|error| {
                     panic!("fn64-shell: cannot start {}: {error}", rom_path.display())
                 });
+            #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+            if play_script.is_some() {
+                fn64_abi::recompiled::set_dynamic_mapped_execution_telemetry_enabled(true);
+            }
             #[cfg(not(fn64_game_linked))]
             if let Some(group) = parsed_memory_rules {
                 let group_label = group.label().to_owned();
@@ -3445,6 +3519,7 @@ mod game {
             });
 
             let applied_port_mask = if controller_replay.is_none()
+                && play_script.is_none()
                 && netplay.is_none()
                 && offline_replay.is_none()
             {
@@ -3464,6 +3539,7 @@ mod game {
             } else if active_p1_accessory
                 == crate::cartridge_accessories::PortOneAccessory::None
                 && controller_replay.is_none()
+                && play_script.is_none()
                 && netplay.is_none()
                 && offline_replay.is_none()
             {
@@ -3547,6 +3623,13 @@ mod game {
                 replay_identity,
                 save_chip,
                 controller_replay,
+                play_script,
+                play_audio_metrics,
+                play_script_field_audio_obs: Vec::new(),
+                play_last_ai_buffers: fn64_abi::audio_output_stats().ai_buffers,
+                #[cfg(any(fn64_runtime_rom, fn64_cpu_runtime))]
+                play_cpu_receipt: None,
+                play_execution_lane: lane,
                 netplay,
                 in_flight_field: None,
                 boot_held_advance: None,
@@ -3629,6 +3712,7 @@ mod game {
                     knobs.players_game
                         && knobs.netplay.is_none()
                         && !capture_mode
+                        && !play_script_active
                         && !mod_profile_pinned
                 }),
                 reported_first_frame: false,
@@ -3803,13 +3887,17 @@ mod game {
             #[cfg(any(not(feature = "play-recording"), fn64_game_linked))]
             let recording = false;
             self.controller_replay.is_none()
+                && self.play_script.is_none()
                 && self.netplay.is_none()
                 && !recording
                 && !self.capture_mode
         }
 
         fn sync_live_ports(&mut self) {
-            if self.controller_replay.is_none() && self.netplay.is_none() {
+            if self.controller_replay.is_none()
+                && self.play_script.is_none()
+                && self.netplay.is_none()
+            {
                 self.applied_port_mask = sync_pif_ports(
                     self.applied_port_mask,
                     self.port_mask.load_mask(),
@@ -3929,6 +4017,9 @@ mod game {
         fn push_live_pads(&mut self) {
             #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
             if self.recording.is_some() {
+                return;
+            }
+            if self.play_script.is_some() {
                 return;
             }
             for port in 0..4 {
@@ -4126,6 +4217,10 @@ mod game {
         }
 
         fn record_audio_underrun_drain(&mut self, dropped: u64) {
+            if self.play_script.is_some() {
+                self.play_script_field_audio_obs
+                    .extend_from_slice(&self.audio_underrun_observation_scratch);
+            }
             self.audio_underrun_seq
                 .record(&self.audio_underrun_observation_scratch, dropped);
             self.presentation_trace
@@ -4448,6 +4543,10 @@ mod game {
             }
             let swap_count = fn64_abi::vi_swap_count();
             let heartbeat_due = self.reported_first_frame && self.heartbeat_cadence.due(swap_count);
+            let play_wants_pin = self
+                .play_script
+                .as_ref()
+                .is_some_and(|ps| ps.wants_pin_hash(ps.current_field_number()));
             let blank;
             let dependency;
             let mut resident_post_vi_fast: Option<fn64_render::PresentedPostViField> = None;
@@ -4475,6 +4574,7 @@ mod game {
                 let needs_cpu_rgba = vi_blanked
                     || field.resident_image().is_none()
                     || native_diagnostic
+                    || play_wants_pin
                     || self.frame_dump_dir.is_some()
                     || self.frame_trip.is_some()
                     || self.av_sync_frame_dump_dir.is_some()
@@ -4549,6 +4649,7 @@ mod game {
                 dependency = None;
             } else if reuse_resident_post_vi {
                 let needs_cpu_rgba = native_diagnostic
+                    || play_wants_pin
                     || self.frame_dump_dir.is_some()
                     || self.frame_trip.is_some()
                     || self.av_sync_frame_dump_dir.is_some()
@@ -4677,6 +4778,24 @@ mod game {
                 }
                 self.last_resident_post_vi = None;
                 self.rgba_holds_a_frame = true;
+            }
+            if let Some(ps) = self.play_script.as_mut() {
+                let field_num = ps.current_field_number();
+                if self.rgba_holds_a_frame {
+                    ps.observe_materialized_picture(
+                        field_num,
+                        self.fb_width as u32,
+                        self.fb_height as u32,
+                        &self.rgba,
+                    );
+                } else if let Some(field) = resident_post_vi_fast.as_ref() {
+                    let origin = field
+                        .presentation()
+                        .scanout
+                        .registers()
+                        .map_or(0, |r| r.origin());
+                    ps.observe_resident_picture(origin, field.width(), field.height(), swap_count);
+                }
             }
             if let Some(rom) = crate::box_art::take_boot_request(
                 &mut self.boot_art,
@@ -4955,6 +5074,12 @@ mod game {
             // The identity consumers of a successful submission, decided now:
             // the window reports success later, and only this thread holds
             // the bytes. Ordinary fields still skip the serial FNV pass.
+            if let Some(ps) = self.play_script.as_mut() {
+                if self.video.field_camera != crate::video_config::CameraAspect::Original {
+                    let field_num = ps.current_field_number();
+                    ps.note_widescreen_field(field_num);
+                }
+            }
             let hash_required = (presentation_identity.is_some()
                 && self.presentation_trace.is_enabled())
                 || (presentation_identity.is_some()
@@ -5158,6 +5283,9 @@ mod game {
             };
             let presented_at = report.ended;
             self.perf.submitted(presented_at, record.picture_at);
+            if let Some(ps) = self.play_script.as_mut() {
+                ps.note_submitted_present();
+            }
             let game_surface = !report.overlay_open_before && !report.overlay_active_after;
             #[cfg(all(feature = "play-recording", not(fn64_game_linked)))]
             if game_surface {
@@ -5607,6 +5735,7 @@ mod game {
                 || self.pump_census.armed()
                 || self.needs_every_presentation()
                 || self.controller_replay.is_some()
+                || self.play_script.is_some()
             {
                 FastForwardBlockReason::Diagnostics
             } else {
@@ -5724,6 +5853,9 @@ mod game {
                 self.boot_held_advance.is_none()
                     && (self.in_flight_field.is_some() || fn64_abi::controller_input_wait().is_none())
             }) else {
+                if let Some(ps) = &self.play_script {
+                    ps.prepare_next_field();
+                }
                 return match self.boot_step() {
                     Ok(AdvanceDisposition::Ready) => {
                         self.resume_netplay_clock(now_t);
@@ -5755,6 +5887,13 @@ mod game {
                 self.pump_census.before_pump(now_t, scheduled_deadline);
             }
             let perf_start = self.perf.begin(now_t, scheduled_deadline);
+            if let Some(ps) = &self.play_script {
+                ps.prepare_next_field();
+            }
+            let play_cpu_start = self
+                .play_script
+                .as_ref()
+                .and_then(|_| fn64_abi::thread_cpu_time());
             let outcome = match self.pump_field() {
                 Ok(Some(outcome)) => outcome,
                 Ok(None) => {
@@ -5794,7 +5933,34 @@ mod game {
             // pump so suppression cannot retain unbounded observations.
             self.drain_vi_scanout_trace();
             self.drain_audio_underrun_trace();
-            let pump_wall = now_t.elapsed();
+            let completed_at = std::time::Instant::now();
+            let pump_wall = completed_at.saturating_duration_since(now_t);
+            if let Some(ps) = self.play_script.as_mut() {
+                let play_cpu_dur = play_cpu_start
+                    .zip(fn64_abi::thread_cpu_time())
+                    .map(|(start, end)| end.saturating_sub(start));
+                let ai_buffers_now = fn64_abi::audio_output_stats().ai_buffers;
+                let ai_buffers_grew = ai_buffers_now > self.play_last_ai_buffers;
+                self.play_last_ai_buffers = ai_buffers_now;
+                let ai_busy = ai_buffers_grew
+                    || self
+                        .play_audio_metrics
+                        .as_ref()
+                        .is_some_and(|m| m.ever_activated() && !m.in_idle_gap());
+                let obs = std::mem::take(&mut self.play_script_field_audio_obs);
+                ps.finish_field(
+                    pump_wall,
+                    play_cpu_dur,
+                    completed_at,
+                    self.ui.window_open,
+                    self.ui.surface_occluded,
+                    self.ui.window_minimized,
+                    self.ui.occlusion_epoch,
+                    fn64_abi::audio_stream_health(),
+                    &obs,
+                    ai_busy,
+                );
+            }
             // A stopped beam has no next deadline. Budget the completed
             // pump at its old rate and re-anchor wall time on restart.
             let following_field =
@@ -5858,13 +6024,21 @@ mod game {
                 );
             }
             self.report_av_sync_landmarks();
+            let play_wants_pin = self
+                .play_script
+                .as_ref()
+                .is_some_and(|ps| ps.wants_pin_hash(ps.current_field_number()));
             if self.ui.surface_occluded {
                 // Hidden windows can stop receiving RedrawRequested. CPU-side
                 // diagnostics still consume each completed field.
                 if self.needs_every_presentation() {
                     self.publish_frame(endpoint);
+                } else if self.play_script.is_some() {
+                    // Observe pin hashes, unique presents, and HD counters even
+                    // on occluded runs while `window_visible_all_seconds` stays false.
+                    let _ = self.prepare_frame();
                 }
-            } else if !suppress_pump_redraw
+            } else if (!suppress_pump_redraw || play_wants_pin)
                 && self
                     .fast_forward_present_gate
                     .should_publish(std::time::Instant::now(), fast_forward)
@@ -5877,6 +6051,11 @@ mod game {
                 if states.poll() {
                     self.invalidate_present_cache();
                 }
+            }
+            if self.play_script.as_ref().is_some_and(|ps| ps.is_complete()) {
+                self.exit_path = "play-script-complete";
+                self.drain_reports_on_exit = true;
+                return Flow::Exit;
             }
             self.settle_frame_trip()
         }
@@ -6311,6 +6490,8 @@ mod game {
             match command {
                 EmuCommand::Start {
                     worker_presentation,
+                    gpu_backend,
+                    gpu_adapter,
                 } => {
                     // Start follows the window's first controller sync. At ABI boot
                     // the port latch still contains only the keyboard default.
@@ -6334,9 +6515,22 @@ mod game {
                     }
                     self.started = true;
                     self.worker_presentation = worker_presentation;
+                    if let Some(ps) = self.play_script.as_mut() {
+                        ps.set_gpu_info(gpu_backend.to_owned(), gpu_adapter);
+                    }
                 }
                 EmuCommand::UserInput => {}
-                EmuCommand::Ui(ui) => self.ui = ui,
+                EmuCommand::Ui(ui) => {
+                    self.ui = ui;
+                    if let Some(ps) = self.play_script.as_mut() {
+                        ps.observe_ui(
+                            ui.window_open,
+                            ui.surface_occluded,
+                            ui.window_minimized,
+                            ui.occlusion_epoch,
+                        );
+                    }
+                }
                 EmuCommand::Video(video) => self.update_video(*video),
                 EmuCommand::InvalidatePresentCache => self.invalidate_present_cache(),
                 EmuCommand::SaveState { slot, thumbnail } => self.save_state(slot, thumbnail),
@@ -6565,6 +6759,14 @@ mod game {
                     }
                     EmuCommand::Ui(ui) => {
                         self.ui = ui;
+                        if let Some(ps) = self.play_script.as_mut() {
+                            ps.observe_ui(
+                                ui.window_open,
+                                ui.surface_occluded,
+                                ui.window_minimized,
+                                ui.occlusion_epoch,
+                            );
+                        }
                         false
                     }
                     command @ EmuCommand::Debug(_) => {
@@ -6621,6 +6823,15 @@ mod game {
         // a source file (see `intake::hotkey_hint`).
         println!("{}", crate::intake::hotkey_hint(&ready.screenshot_dir));
         endpoint.announce_ready(ready);
+        #[cfg(any(fn64_runtime_rom, fn64_cpu_runtime))]
+        if shell.play_script.is_some() {
+            let ((), receipt) =
+                fn64_cpu_runtime::measure_cpu_run(|| run_paced(&mut *shell, &endpoint));
+            shell.play_cpu_receipt = Some(receipt);
+        } else {
+            run_paced(&mut *shell, &endpoint);
+        }
+        #[cfg(not(any(fn64_runtime_rom, fn64_cpu_runtime)))]
         run_paced(&mut *shell, &endpoint);
         #[cfg(not(fn64_game_linked))]
         if let Some(states) = &mut shell.save_states {
@@ -6905,6 +7116,47 @@ mod game {
             None
         };
 
+        // Pre-validate `--play-script`, `--play-report`, `--fields`, and
+        // `--play-pin-fields` BEFORE building the GUI EventLoop so invalid
+        // scripts fail fast with exit code 2 on headless hosts.
+        if let Some(ps) = effective_knobs.play_script.as_ref() {
+            if let Some(report) = ps.report.as_deref() {
+                if let Err(err) = crate::play_script::validate_report_path_distinct(
+                    report,
+                    effective_knobs.rom.as_deref(),
+                    &ps.script,
+                ) {
+                    eprintln!("[fn64-shell] {err}");
+                    std::process::exit(2);
+                }
+            }
+            #[cfg(not(fn64_game_linked))]
+            let raw_sha = preloaded_rom
+                .as_ref()
+                .and_then(|p| p.raw_file_sha256.as_deref());
+            #[cfg(fn64_game_linked)]
+            let raw_sha_owned = effective_knobs.rom.as_deref().and_then(|path| {
+                use sha2::Digest as _;
+                fn64_rom_intake::read_rom_file(path)
+                    .ok()
+                    .map(|raw| format!("{:x}", sha2::Sha256::digest(&raw)))
+            });
+            #[cfg(fn64_game_linked)]
+            let raw_sha = raw_sha_owned.as_deref();
+            match crate::play_script::PlayScript::load(&ps.script, raw_sha)
+                .and_then(|script| script.resolve_run_plan(ps.fields, &ps.pin_fields))
+            {
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!(
+                        "[fn64-shell] --play-script {} invalid: {err}",
+                        ps.script.display()
+                    );
+                    std::process::exit(2);
+                }
+            }
+        }
+
         #[cfg(not(fn64_game_linked))]
         let mut playing = crate::profile_state::play_begins(&effective_knobs);
         let event_loop = EventLoop::<SessionEvent>::with_user_event()
@@ -6966,7 +7218,10 @@ mod game {
             }
         };
         #[cfg(not(fn64_game_linked))]
-        if effective_knobs.patch.is_none() && effective_knobs.mod_profile.is_none() {
+        if effective_knobs.patch.is_none()
+            && effective_knobs.mod_profile.is_none()
+            && effective_knobs.play_script.is_none()
+        {
             if let Some(rom) = &effective_knobs.rom {
                 if let Err(error) = crate::rom_shelf::remember(&effective_knobs.profile_paths(), rom) {
                     eprintln!("[fn64-shell] cannot record the recent ROM: {error}");
@@ -6991,6 +7246,7 @@ mod game {
         app.standalone = effective_knobs.standalone;
         #[cfg(not(fn64_game_linked))]
         if effective_knobs.memory_rules.is_none()
+            && effective_knobs.play_script.is_none()
             && (!cfg!(feature = "play-recording") || effective_knobs.debug.record_flight.is_none())
         {
             if let Some(target) = crate::aot_manager::EffectiveRomSource::from_knobs(&effective_knobs)
@@ -7140,6 +7396,128 @@ mod game {
         }
         // Stop the measurement at the last guest field. Formatting a long census can
         // outlast the device's remaining audio and introduce a teardown-only underrun.
+        if let Some(ps) = shell.play_script.take() {
+            let final_audio_health = fn64_abi::audio_stream_health();
+            let audio_stream_hz = fn64_abi::audio_rates().map(|(_, stream)| stream);
+            let outcome = if shell.guest_crash.is_some() || fn64_abi::session_crash().is_some() {
+                "guest_crash"
+            } else if ps.is_complete() {
+                "completed"
+            } else {
+                "interrupted"
+            };
+            let (engine_mode, execution_lane) = match shell.play_execution_lane {
+                crate::netplay::ExecutionLane::Dynamic => ("dynamic", "dynamic"),
+                crate::netplay::ExecutionLane::NativeResident => ("native", "native-resident"),
+                crate::netplay::ExecutionLane::NativeOverlays => ("native", "native-overlays"),
+                crate::netplay::ExecutionLane::LinkedRust => ("native", "linked-rs"),
+                crate::netplay::ExecutionLane::LinkedC => ("native", "linked-c"),
+            };
+            let widescreen = match shell.video.effective_widescreen_mode() {
+                crate::video_config::WidescreenMode::Wide16x9 => "16:9",
+                crate::video_config::WidescreenMode::Ultra21x9 => "21:9",
+                crate::video_config::WidescreenMode::Classic => {
+                    match crate::widescreen::requested_aspect() {
+                        crate::video_config::CameraAspect::Widescreen => "16:9",
+                        crate::video_config::CameraAspect::Ultrawide => "21:9",
+                        crate::video_config::CameraAspect::Original => "classic",
+                    }
+                }
+            };
+            #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
+            let native_share = {
+                let canonical =
+                    fn64_abi::recompiled::canonical_block_charged_instructions_v1().unwrap_or(0);
+                let telem = fn64_abi::recompiled::copy_dynamic_mapped_execution_telemetry_v1();
+                let rdram = shell.rdram.bytes();
+                if let Some(receipt) = shell.play_cpu_receipt.as_ref() {
+                    crate::play_script::native_share_from_cpu_receipt(
+                        canonical,
+                        receipt,
+                        Some((&telem, rdram)),
+                    )
+                } else {
+                    let (dyn_total, dyn_idle) =
+                        crate::play_script::classify_dynamic_telemetry(&telem, rdram);
+                    crate::play_script::compute_native_shares(
+                        canonical,
+                        0,
+                        dyn_total,
+                        dyn_idle,
+                        std::collections::BTreeMap::new(),
+                    )
+                }
+            };
+            #[cfg(all(fn64_cpu_runtime, fn64_game_linked))]
+            let native_share = {
+                if let Some(receipt) = shell.play_cpu_receipt.as_ref() {
+                    let native_total = receipt.counts().native.total_instructions();
+                    let canonical = fn64_abi::recompiled::canonical_block_charged_instructions_v1()
+                        .unwrap_or(native_total);
+                    crate::play_script::native_share_from_cpu_receipt(canonical, receipt, None)
+                } else {
+                    crate::play_script::NativeShareSummary::default()
+                }
+            };
+            #[cfg(not(any(fn64_runtime_rom, fn64_cpu_runtime)))]
+            let native_share = crate::play_script::NativeShareSummary::default();
+            let report = ps.build_report(
+                outcome,
+                shell.identity.id(),
+                shell.active_renderer,
+                engine_mode,
+                execution_lane,
+                shell.video.effective_scale_factor(),
+                widescreen,
+                native_share,
+                shell.geometry_playback.enhanced,
+                shell.geometry_playback.hd_sd_switches(),
+                shell.geometry_playback.refusal_reasons(),
+                final_audio_health,
+                audio_stream_hz,
+            );
+            println!(
+                "[fn64-play-script] outcome={} fields={}/{} unique_presents={} visible_all={} \
+                 mode={} backend={} scale={}x ws={} emu_p50={:.3}ms emu_p95={:.3}ms \
+                 worst_fps={:.2} native_share={:.4} non_idle_native_share={:.4} \
+                 hd_fields={} hd_sd_switches={} ws_fields={} \
+                 audio_underrun_slots={} audio_active_underrun_slots={} \
+                 audio_idle_silence_ms={:.3}",
+                report.outcome,
+                report.fields_run,
+                report.target_fields,
+                report.unique_presents,
+                report.window_visible_all_seconds,
+                report.engine_mode,
+                report.gpu_backend,
+                report.scale,
+                report.widescreen,
+                report.emulation_ms.p50,
+                report.emulation_ms.p95,
+                report.wall_ms.worst_second_fps,
+                report.play_native_share,
+                report.non_idle_native_share,
+                report.hd_fields,
+                report.hd_sd_switches,
+                report.ws_fields,
+                report.audio_underrun_slots,
+                report.audio_active_underrun_slots,
+                report.audio_idle_silence_ms,
+            );
+            if let Some(report_path) = ps.report_path() {
+                if let Err(err) = report.write_json(report_path) {
+                    eprintln!(
+                        "[fn64-shell] FAILED to write play report {}: {err}",
+                        report_path.display()
+                    );
+                    if shell.exit_code.is_none() {
+                        shell.exit_code = Some(1);
+                    }
+                } else {
+                    println!("[fn64-play-script] wrote report {}", report_path.display());
+                }
+            }
+        }
         if let Some(output) = &shell.perf_report {
             if let Err(err) = shell.perf.save(
                 output,
@@ -7359,6 +7737,7 @@ mod game {
     struct FastForwardAudioBackend<B> {
         inner: B,
         control: FastForwardAudioControl,
+        metrics: Option<Arc<crate::play_script::AudioPlayMetrics>>,
         /// `AiDmaId`s admitted to `inner.queue_dma` since the last
         /// `inner.restart_timeline()`. Any `notify_dma_started` whose id is
         /// absent here belonged to a DMA dropped during fast-forward or cleared
@@ -7376,14 +7755,26 @@ mod game {
             Self {
                 inner,
                 control,
+                metrics: None,
                 admitted_dmas: std::collections::BTreeSet::new(),
                 last_forwarded_start: None,
                 inner_waiting_for_start: true,
             }
         }
 
+        fn with_play_metrics(
+            mut self,
+            metrics: Option<Arc<crate::play_script::AudioPlayMetrics>>,
+        ) -> Self {
+            self.metrics = metrics;
+            self
+        }
+
         fn restart_inner_timeline(&mut self) {
             self.inner.restart_timeline();
+            if let Some(m) = &self.metrics {
+                m.on_restart_timeline();
+            }
             self.admitted_dmas.clear();
             self.last_forwarded_start = None;
             self.inner_waiting_for_start = true;
@@ -7395,6 +7786,9 @@ mod game {
             self.admitted_dmas.clear();
             self.last_forwarded_start = None;
             self.inner_waiting_for_start = true;
+            if let Some(m) = &self.metrics {
+                m.on_create(cfg.sample_rate_hz.get(), cfg.channels.get());
+            }
             self.inner.create(cfg)
         }
 
@@ -7408,7 +7802,11 @@ mod game {
             if self.control.is_active() {
                 return Ok(());
             }
-            self.inner.queue_samples(pcm)
+            self.inner.queue_samples(pcm)?;
+            if let Some(m) = &self.metrics {
+                m.on_active_audio();
+            }
+            Ok(())
         }
 
         fn queue_dma(
@@ -7429,6 +7827,9 @@ mod game {
                 self.restart_inner_timeline();
             }
             self.inner.queue_dma(id, pcm)?;
+            if let Some(m) = &self.metrics {
+                m.on_active_audio();
+            }
             self.admitted_dmas.insert(id);
             Ok(())
         }
@@ -7440,7 +7841,11 @@ mod game {
             if self.control.is_active() || self.inner_waiting_for_start {
                 return Ok(());
             }
-            self.inner.queue_idle_silence(guest_frames)
+            self.inner.queue_idle_silence(guest_frames)?;
+            if let Some(m) = &self.metrics {
+                m.on_idle_silence(guest_frames);
+            }
+            Ok(())
         }
 
         fn notify_dma_started(
@@ -7464,6 +7869,9 @@ mod game {
                 return Ok(());
             }
             self.inner.notify_dma_started(start)?;
+            if let Some(m) = &self.metrics {
+                m.on_dma_started();
+            }
             self.inner_waiting_for_start = false;
             self.last_forwarded_start = Some(start.id);
             self.admitted_dmas.retain(|&queued| queued > start.id);
@@ -7498,10 +7906,16 @@ mod game {
         }
 
         fn set_frequency(&mut self, sample_rate_hz: fn64_audio::GuestSampleRateHz) {
+            if let Some(m) = &self.metrics {
+                m.on_set_frequency(sample_rate_hz.get());
+            }
             self.inner.set_frequency(sample_rate_hz);
         }
 
         fn set_sample_period(&mut self, period: fn64_runtime::device::AiSamplePeriod) {
+            if let Some(m) = &self.metrics {
+                m.on_set_sample_period(period);
+            }
             self.inner.set_sample_period(period);
         }
 
@@ -7750,6 +8164,39 @@ mod game {
             backend.notify_dma_started(dma_start(6, 6000)).unwrap();
             assert_eq!(backend.inner.started_ids, [1, 5, 6]);
         }
+
+        #[test]
+        fn play_audio_metrics_tracks_active_dmas_and_idle_silence_through_backend_wrapper() {
+            let control = FastForwardAudioControl::default();
+            let metrics = std::sync::Arc::new(crate::play_script::AudioPlayMetrics::default());
+            let mut backend = FastForwardAudioBackend::new(CpalContractAudio::default(), control)
+                .with_play_metrics(Some(metrics.clone()));
+            backend.create(&AudioConfig::new(32_000, 2)).unwrap();
+            assert!(!metrics.ever_activated());
+
+            let samples = [0i16; 8];
+            let pcm = GuestPcm16::new(&samples, fn64_audio::ChannelCount::STEREO);
+            let id = fn64_runtime::AiDmaId::new;
+            // Idle silence before first DMA start is suppressed by inner_waiting_for_start.
+            backend.queue_idle_silence(320).unwrap();
+            assert_eq!(metrics.idle_silence_frames(), 0);
+
+            backend.queue_dma(id(1), pcm).unwrap();
+            backend.notify_dma_started(dma_start(1, 1000)).unwrap();
+            assert!(metrics.ever_activated());
+            assert!(!metrics.in_idle_gap());
+            assert!(metrics.active_dma_events() >= 2);
+
+            // After DMA starts, AI-idle silence accumulates exact duration at 32 kHz (16000 frames = 500ms).
+            backend.queue_idle_silence(16_000).unwrap();
+            assert!(metrics.in_idle_gap());
+            assert_eq!(metrics.idle_silence_frames(), 16_000);
+            assert_eq!(metrics.idle_silence_ns(), 500_000_000);
+
+            // Next active DMA leaves the idle gap cleanly.
+            backend.queue_dma(id(2), pcm).unwrap();
+            assert!(!metrics.in_idle_gap());
+        }
     }
 
     /// Register the cpal output stream as the audio backend. A create()
@@ -7761,15 +8208,17 @@ mod game {
         rdram_len: usize,
         host_trace_enabled: bool,
         underrun_seq_enabled: bool,
+        play_script_active: bool,
         saved_audio: &crate::audio_config::AudioConfig,
     ) -> (
         Option<fn64_audio::AudioPresentationControls>,
         Option<FastForwardAudioControl>,
+        Option<Arc<crate::play_script::AudioPlayMetrics>>,
     ) {
         if !enabled {
             crate::runtime_log::info("audio", "audio_disabled reason=no_audio_flag");
             println!("[fn64-shell] --no-audio -- audio output disabled");
-            return (None, None);
+            return (None, None, None);
         }
         use fn64_audio::{AudioBackend as _, AudioConfig, CpalBackend};
         // Request the guest's own rate; `CpalBackend::create` negotiates
@@ -7785,7 +8234,7 @@ mod game {
         let mut backend = CpalBackend::new();
         let controls = backend.presentation_controls();
         saved_audio.apply_to(&controls, true);
-        if host_trace_enabled || underrun_seq_enabled {
+        if host_trace_enabled || underrun_seq_enabled || play_script_active {
             backend.install_host_execution_probe(fn64_audio::HostExecutionProbe::new());
         }
         if host_trace_enabled {
@@ -7800,7 +8249,13 @@ mod game {
                     .stream_rate_hz()
                     .unwrap_or_else(|| fn64_audio::HostSampleRateHz::new(N64_BOOT_AI_RATE_HZ));
                 let ff_audio = FastForwardAudioControl::default();
-                let wrapped = FastForwardAudioBackend::new(backend, ff_audio.clone());
+                let play_metrics = play_script_active.then(|| {
+                    let metrics = Arc::new(crate::play_script::AudioPlayMetrics::default());
+                    metrics.on_create(N64_BOOT_AI_RATE_HZ, 2);
+                    metrics
+                });
+                let wrapped = FastForwardAudioBackend::new(backend, ff_audio.clone())
+                    .with_play_metrics(play_metrics.clone());
                 fn64_abi::set_audio_backend(Box::new(wrapped), rdram_len);
                 let mute_note = if saved_audio.muted {
                     " [MUTED by saved audio config]"
@@ -7819,7 +8274,7 @@ mod game {
                      {N64_BOOT_AI_RATE_HZ} Hz -> stream {stream_rate} Hz stereo, volume {:.0}%){mute_note}",
                     saved_audio.master_volume * 100.0
                 );
-                (Some(controls), Some(ff_audio))
+                (Some(controls), Some(ff_audio), play_metrics)
             }
             Err(e) => {
                 crate::runtime_log::warn(
@@ -7830,7 +8285,7 @@ mod game {
                     "[fn64-shell] audio output unavailable ({e}) -- continuing SILENT \
                      (window/input unaffected). Set FN64_NO_AUDIO to silence this."
                 );
-                (None, None)
+                (None, None, None)
             }
         }
     }

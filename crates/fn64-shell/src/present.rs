@@ -785,6 +785,17 @@ impl Presenter {
         }
     }
 
+    pub(crate) fn backend_key(&self) -> &'static str {
+        match self.backend {
+            wgpu::Backend::Metal => "metal",
+            wgpu::Backend::Vulkan => "vulkan",
+            wgpu::Backend::Dx12 => "dx12",
+            wgpu::Backend::Gl => "opengl",
+            wgpu::Backend::BrowserWebGpu => "webgpu",
+            wgpu::Backend::Noop => "noop",
+        }
+    }
+
     pub(crate) fn set_occluded(&mut self, occluded: bool) {
         self.occluded = occluded;
         if let SurfaceAccess::Nonblocking(worker) = &self.surface {

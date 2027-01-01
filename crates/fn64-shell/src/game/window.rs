@@ -568,6 +568,7 @@ pub(super) struct WindowApp {
     overlay: Overlay,
     window: Option<Arc<Window>>,
     surface_occluded: bool,
+    window_minimized: bool,
     occlusion_epoch: u64,
     presenter: Option<Presenter>,
     frame_presenter: Option<crate::zoom_fill::FramePresenter>,
@@ -858,6 +859,7 @@ impl WindowApp {
             overlay,
             window: None,
             surface_occluded: false,
+            window_minimized: false,
             occlusion_epoch: 0,
             presenter: None,
             frame_presenter: None,
@@ -1562,6 +1564,7 @@ impl WindowApp {
         let ui = UiState {
             overlay_active: self.overlay.active(&self.video),
             surface_occluded: self.surface_occluded,
+            window_minimized: self.window_minimized,
             window_open: self.window.is_some(),
             occlusion_epoch: self.occlusion_epoch,
         };
@@ -1720,12 +1723,18 @@ impl WindowApp {
         }
         self.started = true;
         self.sync();
-        let worker_presentation = self
-            .presenter
-            .as_ref()
-            .is_some_and(Presenter::supports_worker_presentation);
+        let (worker_presentation, gpu_backend, gpu_adapter) = match self.presenter.as_ref() {
+            Some(px) => (
+                px.supports_worker_presentation(),
+                px.backend_key(),
+                Some(px.adapter_info().name.clone()),
+            ),
+            None => (false, self.active_renderer, None),
+        };
         self.send(EmuCommand::Start {
             worker_presentation,
+            gpu_backend,
+            gpu_adapter,
         });
         self.start_game_surface(event_loop);
     }
@@ -3642,8 +3651,10 @@ impl WindowApp {
             self.audio.apply_to(controls, self.window_focused);
         }
         self.surface_occluded = initially_occluded(&window);
-        self.cover_warnings(self.surface_occluded);
         let win_size = window.inner_size();
+        self.window_minimized =
+            window.is_minimized() == Some(true) || win_size.width == 0 || win_size.height == 0;
+        self.cover_warnings(self.surface_occluded || self.window_minimized);
         match Presenter::new(Arc::clone(&window), FB_WIDTH as u32, FB_HEIGHT as u32) {
             Ok(mut px) => {
                 diagnostics_export::record(DiagnosticEvent::AdapterSelected);
@@ -3961,7 +3972,12 @@ impl WindowApp {
                 }
                 // How Windows reports a minimized window.
                 let gone = new_size.width == 0 || new_size.height == 0;
-                self.cover_warnings(gone || self.surface_occluded);
+                self.window_minimized = gone
+                    || self
+                        .window
+                        .as_ref()
+                        .is_some_and(|w| w.is_minimized() == Some(true));
+                self.cover_warnings(gone || self.window_minimized || self.surface_occluded);
                 if !gone {
                     self.note_auto_scale_viewport(Instant::now());
                 }

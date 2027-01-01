@@ -136,6 +136,7 @@ pub(super) struct PresentReport {
 pub(super) struct UiState {
     pub overlay_active: bool,
     pub surface_occluded: bool,
+    pub window_minimized: bool,
     pub window_open: bool,
     pub occlusion_epoch: u64,
 }
@@ -144,7 +145,11 @@ pub(super) enum EmuCommand {
     UserInput,
     /// The window and presenter exist and the presentation path is warm:
     /// guest/host wall time may begin.
-    Start { worker_presentation: bool },
+    Start {
+        worker_presentation: bool,
+        gpu_backend: &'static str,
+        gpu_adapter: Option<String>,
+    },
     Ui(UiState),
     Video(Box<VideoConfig>),
     InvalidatePresentCache,

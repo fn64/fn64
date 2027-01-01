@@ -342,6 +342,8 @@ fn child() {
                     &endpoint,
                     EmuCommand::Start {
                         worker_presentation: false,
+                        gpu_backend: "reference",
+                        gpu_adapter: None,
                     },
                 );
                 assert!(shell.sync_fast_forward(Instant::now()));
@@ -514,6 +516,9 @@ fn child() {
         "soft patch native aot" => run_soft_patch_native_aot_scene(&dir, false),
         "soft patch native invalidated" => run_soft_patch_native_aot_scene(&dir, true),
         "mod profile memory rules gate" => run_mod_profile_memory_rules_gate_scene(&dir),
+        "play script visible native" => run_play_script_scene(&dir, true, false, false),
+        "play script dynamic occluded" => run_play_script_scene(&dir, false, true, false),
+        "play script dynamic minimized" => run_play_script_scene(&dir, false, false, true),
         other => panic!("no scene {other}"),
     }
     // Guest threads outlive the shell; see `BootedShell`.
@@ -2047,4 +2052,348 @@ target_sha256 = "{derived_sha}"
         stdout.contains("engine: dynamic"),
         "expected dynamic lane when mod profile declares memory rules:\n{stdout}"
     );
+}
+
+/// Synthetic N64 ROM that fills a 320x240 framebuffer, enables NTSC VI, and
+/// continuously polls P1 via SI DMA writing the controller state word into
+/// pixel 0 so field-indexed input changes deterministically alter the picture.
+/// Returns `(rom_bytes, loop_vi_ack_lui_pc)` where `loop_vi_ack_lui_pc` is the
+/// guest PC of `lui $t0, 0xa440` executed every loop iteration across all fields.
+fn controller_polling_rom() -> (Vec<u8>, u32) {
+    use asm::*;
+    const ZERO: u32 = 0;
+    const T3: u32 = 11;
+    const PIF_BUF: u32 = 0x0012_0000;
+    const FB_PHYS: u32 = FRAMEBUFFER & 0x1fff_ffff;
+    let ori = |rt: u32, rs: u32, imm: u32| 13 << 26 | rs << 21 | rt << 16 | (imm & 0xffff);
+    let andi = |rt: u32, rs: u32, imm: u32| 12 << 26 | rs << 21 | rt << 16 | (imm & 0xffff);
+    let lw = |rt: u32, at: i32, rs: u32| 35 << 26 | rs << 21 | rt << 16 | (at as u32 & 0xffff);
+    let lui = |rt: u32, hi: u32| 15 << 26 | rt << 16 | (hi & 0xffff);
+    let store = |code: &mut Vec<u32>, address: u32, value: u32| {
+        code.extend(li(T0, address));
+        code.extend(li(T1, value));
+        code.push(sw(T1, 0, T0));
+    };
+    let si_dma = |code: &mut Vec<u32>, offset: u32, reg: u32| {
+        store(code, 0xa480_0000, PIF_BUF + offset);
+        store(code, 0xa480_0000 + reg, 0x1fc0_07c0);
+        code.extend([
+            lui(T0, 0xa480),
+            lw(T1, 0x18, T0),
+            andi(T1, T1, 3),
+            bne(T1, ZERO, -3),
+            NOP,
+            sw(ZERO, 0x18, T0),
+        ]);
+    };
+
+    let mut code = Vec::new();
+    code.push(lui(T0, (FRAMEBUFFER >> 16) & 0xffff));
+    code.push(ori(T0, T0, FRAMEBUFFER & 0xffff));
+    code.extend(li(T1, u32::from(RED) << 16 | u32::from(RED)));
+    code.extend(li(T2, FRAMEBUFFER + PIXELS * 2));
+    code.extend([addiu(T0, T0, 4), bne(T0, T2, -2), sw(T1, -4, T0)]);
+    for (register, value) in [
+        (0x04, FB_PHYS),
+        (0x08, 320),
+        (0x0c, 2),
+        (0x14, 0x03e5_2239),
+        (0x18, 0x20d),
+        (0x1c, 0xc15),
+        (0x20, 0x0c15_0c15),
+        (0x24, 0x006c_02ec),
+        (0x28, 0x0025_01ff),
+        (0x2c, 0x000e_0204),
+        (0x30, 0x200),
+        (0x34, 0x400),
+        (0x00, 0x3202),
+    ] {
+        store(&mut code, 0xa440_0000 + register, value);
+    }
+    for (index, word) in [0xff01_0401u32, 0xffff_ffff, 0xfe00_0000]
+        .into_iter()
+        .enumerate()
+    {
+        store(&mut code, 0xa000_0000 + PIF_BUF + 4 * index as u32, word);
+    }
+    store(&mut code, 0xa000_0000 + PIF_BUF + 60, 1);
+
+    let loop_start = code.len();
+    si_dma(&mut code, 0, 0x10);
+    si_dma(&mut code, 0x40, 0x04);
+    code.extend([
+        lui(T0, 0xa000 + (PIF_BUF >> 16)),
+        lw(T3, 0x44, T0),
+        lui(T0, (FRAMEBUFFER >> 16) & 0xffff),
+        sw(T3, 0, T0),
+    ]);
+    let loop_vi_ack_lui_pc = ENTRY + (code.len() as u32) * 4;
+    code.extend([lui(T0, 0xa440), sw(ZERO, 0x10, T0)]);
+    let back = -((code.len() - loop_start + 1) as i32);
+    code.extend([bne(T0, ZERO, back), NOP]);
+
+    let mut rom = vec![0u8; (ROM_START + BANK_LEN) as usize];
+    rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+    rom[8..12].copy_from_slice(&ENTRY.to_be_bytes());
+    rom[0x3b..0x3f].copy_from_slice(b"NTSE");
+    assert!(code.len() * 4 <= BANK_LEN as usize);
+    for (word, at) in code.iter().zip((ROM_START as usize..).step_by(4)) {
+        rom[at..at + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    (rom, loop_vi_ack_lui_pc)
+}
+
+static PLAY_SCRIPT_LOOP_PC: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+fn play_script_native_build() -> GeneratedProgram {
+    let (rom, target_pc) = controller_polling_rom();
+    let _ = PLAY_SCRIPT_LOOP_PC.set(target_pc);
+    let words: Vec<u32> = rom[ROM_START as usize..(ROM_START + BANK_LEN) as usize]
+        .chunks_exact(4)
+        .map(|chunk| u32::from_be_bytes(chunk.try_into().unwrap()))
+        .collect();
+    GeneratedProgram {
+        timing_revision: fn64_runtime::TimingRevision::PLAY,
+        rom_digest: sha2::Sha256::digest(&rom).into(),
+        code: CodeBank::new(BankId::new(1), GuestPc::new(ENTRY), words).unwrap(),
+        runner: |entry, _, ctx, _| {
+            let loop_pc = *PLAY_SCRIPT_LOOP_PC.get().expect("loop PC initialized");
+            if entry.pc.get() == ENTRY {
+                let high = FRAMEBUFFER & 0xffff_0000;
+                ctx.set_r(asm::T0 as u8, i64::from(high as i32) as u64);
+                let next = BlockExit::ResolveTransfer {
+                    source_bank: entry.bank,
+                    target_pc: GuestPc::new(ENTRY + 4),
+                };
+                BlockRun::new(next, 1)
+            } else if entry.pc.get() == loop_pc {
+                ctx.set_r(asm::T0 as u8, i64::from(0xa440_0000u32 as i32) as u64);
+                let next = BlockExit::ResolveTransfer {
+                    source_bank: entry.bank,
+                    target_pc: GuestPc::new(loop_pc + 4),
+                };
+                BlockRun::new(next, 1)
+            } else {
+                BlockRun::new(
+                    BlockExit::Fault(fn64_cpu_runtime::CpuFault {
+                        at: entry,
+                        kind: fn64_cpu_runtime::CpuFaultKind::MissingAotEntry,
+                    }),
+                    0,
+                )
+            }
+        },
+        artifact: ProgramArtifactIdentity::new([2; 32]),
+    }
+}
+
+fn run_play_script_scene(dir: &Path, native: bool, occlude_mid_run: bool, minimize_mid_run: bool) {
+    let rom_bytes = std::fs::read(dir.join("game.z64")).unwrap();
+    if native {
+        native_program::install(
+            sha2::Sha256::digest(&rom_bytes).into(),
+            NativeCode::Resident,
+            play_script_native_build,
+        );
+    }
+    let script_path = dir.join("script.play.json");
+    let report_path = dir.join("report.json");
+    let mut k = knobs(dir);
+    k.no_native = !native;
+    k.play_script = Some(crate::play_script::PlayScriptKnobs {
+        script: script_path,
+        report: Some(report_path),
+        fields: Some(6),
+        pin_fields: vec![1, 4, 6],
+    });
+    let (event_tx, event_rx) = channel();
+    let event_tx = std::sync::Mutex::new(event_tx);
+    let waker = Arc::new(move |ev| {
+        let _ = event_tx.lock().unwrap().send(ev);
+    });
+    let session = EmuSession::spawn(waker, move |mut endpoint| {
+        let (mut shell, mut abi) = Shell::boot(
+            &k,
+            false,
+            endpoint.pad(),
+            endpoint.port_mask(),
+            endpoint.rumble(),
+        );
+        let ready = shell.ready_info(&k);
+        endpoint.announce_ready(ready);
+        let ((), receipt) = fn64_cpu_runtime::measure_cpu_run(|| run_paced(&mut *shell, &endpoint));
+        shell.play_cpu_receipt = Some(receipt);
+        shell.drain_final_reports(&endpoint);
+        let path = shell.exit_path;
+        super::prepare_clean_exit(&mut shell, path, &mut abi);
+        ExitReport {
+            exit_code: shell.exit_code,
+            observed_plan_updated: false,
+            guest_crash: shell.guest_crash.take(),
+            perf_summary: shell.session_perf.summary(),
+        }
+    })
+    .unwrap();
+    let _ready = session.wait_ready().unwrap();
+    let mut ui = super::UiState {
+        overlay_active: false,
+        surface_occluded: false,
+        window_minimized: false,
+        window_open: true,
+        occlusion_epoch: 0,
+    };
+    assert!(session.send(EmuCommand::Ui(ui)).is_ok());
+    assert!(session
+        .send(EmuCommand::Start {
+            worker_presentation: false,
+            gpu_backend: if native { "metal" } else { "dx12" },
+            gpu_adapter: Some("Synthetic Test Adapter".to_owned()),
+        })
+        .is_ok());
+
+    let mut presented = 0u64;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        assert!(Instant::now() < deadline, "play-script scene timed out");
+        match event_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(SessionEvent::FrameReady) => {
+                if let Some(frame) = session.take_frame() {
+                    presented += 1;
+                    let now = Instant::now();
+                    let _ = session.send(EmuCommand::Presented(super::PresentReport {
+                        seq: frame.seq,
+                        record: Some(frame.record),
+                        started: now,
+                        ended: now,
+                        result: super::PresentResult::Submitted {
+                            before_reconfigure: false,
+                        },
+                        overlay_open_before: false,
+                        overlay_open_after: false,
+                        overlay_active_after: false,
+                        #[cfg(feature = "field-costs")]
+                        costs: None,
+                        stage_sha256: None,
+                    }));
+                    if presented == 2 && (occlude_mid_run || minimize_mid_run) {
+                        if occlude_mid_run {
+                            ui.surface_occluded = true;
+                            ui.occlusion_epoch += 1;
+                        }
+                        if minimize_mid_run {
+                            ui.window_minimized = true;
+                        }
+                        let _ = session.send(EmuCommand::Ui(ui));
+                    }
+                }
+            }
+            Ok(SessionEvent::Exited) => break,
+            Ok(SessionEvent::Ready | SessionEvent::Stays) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let exit_report = session.join().expect("play-script emu thread joined cleanly");
+    assert_eq!(exit_report.exit_code, None);
+}
+
+#[test]
+fn play_script_replays_field_indexed_inputs_and_emits_full_real_play_report() {
+    let run_once = |scene: &str, script_json: &str| -> (crate::play_script::PlayReport, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let (rom, _) = controller_polling_rom();
+        std::fs::write(dir.path().join("game.z64"), &rom).unwrap();
+        std::fs::write(dir.path().join("save-type"), "sram").unwrap();
+        std::fs::write(dir.path().join("script.play.json"), script_json).unwrap();
+        let _forks = crate::hold_test_forks();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "game::test_game::child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(SCENE, scene)
+            .env(FOLDER, dir.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "play-script scene {scene} failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let report_path = dir.path().join("report.json");
+        let report: crate::play_script::PlayReport =
+            serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
+        // Play-script runs must use in-memory isolated saves (no on-disk save created).
+        let saves_dir = knobs(dir.path()).profile_paths().saves_dir().to_path_buf();
+        assert!(
+            !saves_dir.exists(),
+            "play-script replay must not create player saves on disk: {}",
+            saves_dir.display()
+        );
+        (report, saves_dir)
+    };
+
+    // Compact holds script: neutral on fields 0..3, A+stick on fields 3..6.
+    let holds_script = serde_json::json!({
+        "fields": 8,
+        "holds": [
+            {"from": 3, "to": 6, "buttons": 0x8000, "stick": [42, -17]}
+        ],
+        "pin_fields": [1, 4]
+    })
+    .to_string();
+
+    // 1. Visible native run (twice to verify deterministic pin hashes).
+    let (native_a, _) = run_once("play script visible native", &holds_script);
+    let (native_b, _) = run_once("play script visible native", &holds_script);
+    assert_eq!(native_a.schema, crate::play_script::PLAY_REPORT_SCHEMA_V1);
+    assert_eq!(native_a.outcome, "completed");
+    assert_eq!(native_a.target_fields, 6);
+    assert_eq!(native_a.fields_run, 6);
+    assert_eq!(native_a.engine_mode, "native");
+    assert_eq!(native_a.gpu_backend, "metal");
+    assert!(native_a.window_visible_all_seconds);
+    assert_eq!(native_a.occluded_fields, 0);
+    assert_eq!(native_a.occlusion_transitions, 0);
+    assert!(native_a.submitted_presents >= 1);
+    assert!(
+        native_a.unique_presents >= 2,
+        "field-indexed input hold must change pixel 0 across fields (unique_presents={})",
+        native_a.unique_presents
+    );
+    assert!(native_a.native_instructions > 0);
+    assert!(native_a.play_native_share > 0.0);
+    assert!(native_a.non_idle_native_share > 0.0);
+    assert_eq!(native_a.pin_hashes, native_b.pin_hashes);
+    assert_ne!(
+        native_a.pin_hashes.get("1"),
+        native_a.pin_hashes.get("4"),
+        "neutral field 1 and button-held field 4 must produce distinct deterministic picture hashes"
+    );
+    assert!(native_a.pin_hashes.get("6").and_then(|v| v.as_ref()).is_some());
+
+    // 2. Occluded dynamic run: flagged window_visible_all_seconds = false, native_instructions = 0.
+    let (occluded, _) = run_once("play script dynamic occluded", &holds_script);
+    assert_eq!(occluded.outcome, "completed");
+    assert_eq!(occluded.fields_run, 6);
+    assert_eq!(occluded.engine_mode, "dynamic");
+    assert_eq!(occluded.gpu_backend, "dx12");
+    assert_eq!(occluded.native_instructions, 0);
+    assert_eq!(occluded.play_native_share, 0.0);
+    assert!(!occluded.window_visible_all_seconds);
+    assert!(occluded.occluded_fields > 0);
+    assert!(occluded.occlusion_transitions >= 1);
+    assert_eq!(
+        occluded.pin_hashes, native_a.pin_hashes,
+        "deterministic pin hashes must match between native and dynamic and stay captured when occluded"
+    );
+
+    // 3. Minimized dynamic run (Windows Resized(0x0) / is_minimized path): flagged false.
+    let (minimized, _) = run_once("play script dynamic minimized", &holds_script);
+    assert_eq!(minimized.outcome, "completed");
+    assert!(!minimized.window_visible_all_seconds);
+    assert!(minimized.occluded_fields > 0);
 }
