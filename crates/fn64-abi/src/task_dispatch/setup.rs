@@ -561,9 +561,10 @@ pub(crate) fn present_render_backend(
     // allocation live, while the higher-ranked capability prevents a backend
     // from retaining it beyond the call. No competing Rust slice is created:
     // typed recompiled execution may retain its dormant checked RDRAM borrow.
+    let used_fallback = crate::task_dispatch::async_lle_render_pending();
     let presented = unsafe {
         fn64_runtime::with_physical_rdram_read(rdram, allocation_len, |memory| {
-            if crate::task_dispatch::async_lle_render_pending() {
+            if used_fallback {
                 present_while_raw_dpc_pending(fn64_render::PresentRequest::live(vi, memory))
             } else {
                 Some(with_render_backend("present_render_backend", |backend| {
@@ -589,6 +590,10 @@ pub(crate) fn present_render_backend(
         )
     });
     let Some((source_availability, post_vi_availability)) = presented else {
+        crate::save_moment_census::on_vi_presentation_outcome(
+            retrace_at.get(),
+            crate::save_moment_census::PresentationOutcome::SkippedJoin,
+        );
         crate::task_dispatch::note_vi_join_skip();
         note_vi_attempt(started);
         return;
@@ -611,6 +616,18 @@ pub(crate) fn present_render_backend(
         &post_vi_availability,
         fn64_render::PresentedPostViFieldAvailability::Ready(_)
     );
+    let outcome = if !source_ready && !post_vi_ready {
+        crate::save_moment_census::PresentationOutcome::UnsupportedOnly
+    } else if used_fallback {
+        crate::save_moment_census::PresentationOutcome::CompletedFallback
+    } else if vi.blanked {
+        crate::save_moment_census::PresentationOutcome::CommittedBlankField
+    } else if source_ready {
+        crate::save_moment_census::PresentationOutcome::CommittedSourceField
+    } else {
+        crate::save_moment_census::PresentationOutcome::CommittedPostViField
+    };
+    crate::save_moment_census::on_vi_presentation_outcome(retrace_at.get(), outcome);
     let generation = NEXT_PRESENTED_SOURCE_FIELD_GENERATION.with(|next| {
         let value = next
             .get()

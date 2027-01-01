@@ -85,6 +85,31 @@ impl WgpuBackend {
         Ok(())
     }
 
+    pub(super) fn save_coherence_snapshot_inner(
+        &self,
+    ) -> fn64_render::RendererSaveCoherenceSnapshot {
+        let (rdp_dirty_color_keys, rdp_dirty_z_keys) = self
+            .rdp_raster_session
+            .as_ref()
+            .map_or((0, 0), |s| (s.all_dirty_color_keys().len(), s.all_dirty_z_keys().len()));
+        let (hle_dirty_color_keys, hle_dirty_z_keys) = self
+            .hle_raster_session
+            .as_ref()
+            .map_or((0, 0), |s| (s.all_dirty_color_keys().len(), s.all_dirty_z_keys().len()));
+        fn64_render::RendererSaveCoherenceSnapshot {
+            unpublished_completion: self.coordinator.has_unpublished_completion(),
+            pending_raw_dpc_task_batch: self.pending_raw_dpc_task_batch.is_some(),
+            pending_fill_publication: self.pending_fill_publication.is_some()
+                || !self.task_batch_pending_fill_publications.is_empty(),
+            stale_color_targets: self.rdram_stale_color_targets.len(),
+            stale_z_buffers: self.rdram_stale_z_buffers.len(),
+            rdp_dirty_color_keys,
+            rdp_dirty_z_keys,
+            hle_dirty_color_keys,
+            hle_dirty_z_keys,
+        }
+    }
+
     fn require_idle_for_save(&self) -> Result<(), RenderError> {
         if self.coordinator.has_unpublished_completion()
             || self.pending_raw_dpc_task_batch.is_some()

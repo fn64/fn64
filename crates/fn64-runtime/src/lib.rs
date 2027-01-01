@@ -63,7 +63,7 @@ pub use device::{
     DeviceFabric, DeviceFault, DeviceMmioWriteEffect, DeviceNotification, DeviceSnapshot,
     DeviceTraceEvent, DeviceTraceKind, DeviceTraceSummary, DpFullSyncSchedule,
     DpcRetirementCompletion, DpcRetirementTicket, DpcSubmission, DpcSubmissionSource,
-    FixedPiTiming, InterruptOccurrence, InterruptSource, MmioAddr, PendingAiSnapshot,
+    FabricQEvAudit, FabricQuietSnapshot, FixedPiTiming, InterruptOccurrence, InterruptSource, MmioAddr, PendingAiSnapshot,
     PendingDpcPublication, PendingDpcRetirement, PendingDpcSnapshot, PendingPiSnapshot,
     PendingPifExecution,
     PendingSiSnapshot, PendingSpDmaSnapshot, PiDmaRequest, PiDomain, PiDomainTiming, PiTimingModel,
@@ -92,7 +92,8 @@ pub use dpc_schedule::{
 };
 pub use executor::{
     EventRegistrationEvidenceSnapshot, Executor, ExecutorControlEvidenceSnapshot,
-    ExecutorControlInvariantError, ExecutorQueueEvidenceSnapshot, ExecutorRunningEvidenceSnapshot,
+    ExecutorControlInvariantError, ExecutorQueueEvidenceSnapshot, ExecutorQuietSnapshot,
+    ExecutorRunningEvidenceSnapshot,
     ExternalEvent, GuestCrashState, GuestKernel, HostKernel, HostKernelAdapterProfile, HostKernelServiceClass,
     HostKernelWorkEvidenceSnapshot, KernelAuthority, KernelAuthorityEvidenceSnapshot,
     LogicalThreadSwitch, PendingResumeEvidenceSnapshot, PreparedHostKernelWork, ProcessExitSummary,

@@ -1720,7 +1720,8 @@ fn note_external_rdram_writer() {
     fn64_cpu_runtime::note_external_rdram_writer();
 }
 
-pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
+#[doc(hidden)]
+pub fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
     write_live_device_mmio_at(vaddr, value, Cycles::ZERO)
 }
 

@@ -595,6 +595,21 @@ impl RegisteredRenderBackend {
         }
     }
 
+    /// Side-effect-free host-coherence peek. Returns `None` while the raw-DPC
+    /// worker thread currently owns the backend (i.e. an async batch is in
+    /// flight and has not been joined).
+    pub(crate) fn try_save_coherence_snapshot(
+        &self,
+    ) -> Option<fn64_render::RendererSaveCoherenceSnapshot> {
+        match self {
+            Self::Local(backend) => Some(backend.save_coherence_snapshot()),
+            Self::Threaded(backend) => backend
+                .ready
+                .as_deref()
+                .map(|backend| backend.save_coherence_snapshot()),
+        }
+    }
+
     pub(crate) fn backend_mut(&mut self, operation: &'static str) -> &mut dyn FullBackend {
         match self {
             Self::Local(backend) => backend.as_mut(),

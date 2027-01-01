@@ -61,7 +61,7 @@ use std::{
 
 pub use backend::{
     ConcurrentViPresentation, ConcurrentViPresenter, FullBackend, GpuRangeSyncOutcome,
-    RawDpcBackend, RenderBackend, SettingsSink,
+    RawDpcBackend, RenderBackend, RendererSaveCoherenceSnapshot, SettingsSink,
 };
 pub use fn64_render_ir as ir;
 pub use geometry_task_inspection::{

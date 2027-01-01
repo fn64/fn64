@@ -86,6 +86,23 @@ pub(crate) fn lle_poll_pending() -> bool {
     POLLING.with(|pending| pending.borrow().is_some())
 }
 
+/// Side-effect-free label describing any suspended LLE polling wait, or `None`.
+pub(crate) fn lle_poll_wait_kind_name() -> Option<&'static str> {
+    POLLING.with(|pending| {
+        pending.borrow().as_ref().map(|task| match task.wait {
+            RspWait::Poll(_) => "poll",
+            RspWait::Paced => "paced",
+            RspWait::Counted(_) => "counted",
+        })
+    })
+}
+
+/// Side-effect-free check whether any paced/counted RSP wait is due at or
+/// before `now`.
+pub(crate) fn has_due_rsp_wait_at_or_before(now: u64) -> bool {
+    paced_rsp_deadline().is_some_and(|deadline| deadline <= now)
+}
+
 /// The master clock, as the fabric sees it inside a guest store too.
 pub(super) fn now() -> u64 {
     if crate::pi::issue_clock() {

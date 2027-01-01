@@ -81,7 +81,68 @@ impl ExecutorState {
     }
 }
 
+/// Pure, side-effect-free snapshot of executor eligibility and Q-CLOCK / Q-CPU
+/// terms for the R3 save-moment census.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecutorQuietSnapshot {
+    pub sim_time: u64,
+    pub resume_epoch: u64,
+    pub guest_kernel: bool,
+    pub guest_running: bool,
+    pub sole_started_runnable_thread: bool,
+    pub no_host_owned_objects: bool,
+    pub peripherals_blocker: Option<&'static str>,
+    pub running: bool,
+    pub pending_time_target: bool,
+    pub pending_cp0_write: bool,
+    pub cp0_compare_write_at: bool,
+    pub cp0_count_write_at: bool,
+    pub host_kernel_work: bool,
+    pub pending_resume: bool,
+    pub next_timer_due_at_or_before_now: bool,
+}
+
 impl Executor {
+    /// Side-effect-free inspection of executor state for the R3 quiet predicate.
+    pub fn quiet_snapshot(&self) -> ExecutorQuietSnapshot {
+        let guest_kernel = matches!(
+            self.kernel_authority_evidence_snapshot(),
+            KernelAuthorityEvidenceSnapshot::GuestKernel
+        );
+        let guest_running = self.guest_crash == GuestCrashState::Running;
+        let sole_started_runnable_thread = self.threads.len() == 1
+            && self
+                .threads
+                .values()
+                .all(|thread| thread.state() == ThreadState::Runnable && thread.has_started());
+        let no_host_owned_objects = self.queues.is_empty()
+            && self.stopped_waits.is_empty()
+            && self.orphaned_waits.is_empty()
+            && self.event_table.is_empty()
+            && self.timers.next_deadline().is_none();
+        let next_timer_due_at_or_before_now = self
+            .timers
+            .next_deadline()
+            .is_some_and(|deadline| deadline <= self.sim_time);
+        ExecutorQuietSnapshot {
+            sim_time: self.sim_time.get(),
+            resume_epoch: self.resume_epoch,
+            guest_kernel,
+            guest_running,
+            sole_started_runnable_thread,
+            no_host_owned_objects,
+            peripherals_blocker: self.peripherals.save_blocker(),
+            running: self.running.is_some(),
+            pending_time_target: self.pending_time_target.is_some(),
+            pending_cp0_write: self.pending_cp0_write.is_some(),
+            cp0_compare_write_at: self.cp0_compare_write_at.is_some(),
+            cp0_count_write_at: self.cp0_count_write_at.is_some(),
+            host_kernel_work: self.host_kernel_work.is_some(),
+            pending_resume: !self.pending_resume.is_empty(),
+            next_timer_due_at_or_before_now,
+        }
+    }
+
     pub fn save_blocker(&self) -> Option<SaveBlocker> {
         if !matches!(
             self.kernel_authority_evidence_snapshot(),

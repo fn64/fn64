@@ -138,6 +138,23 @@ pub fn boot_prepared(
     options: BootOptions,
     generated: Option<GeneratedProgram>,
 ) -> BootInfo {
+    boot_prepared_with_wgpu_knobs(
+        prepared,
+        options,
+        generated,
+        fn64_render_wgpu::WgpuKnobs::default(),
+    )
+}
+
+/// Like [`boot_prepared`], but configures the wgpu backend with explicit
+/// [`fn64_render_wgpu::WgpuKnobs`] (e.g., to compare `MaterializeHostDigest`
+/// against `DeferredGpuResident`).
+pub fn boot_prepared_with_wgpu_knobs(
+    prepared: PreparedRom,
+    options: BootOptions,
+    generated: Option<GeneratedProgram>,
+    wgpu_knobs: fn64_render_wgpu::WgpuKnobs,
+) -> BootInfo {
     let tv_type = prepared.tv_type();
     let inference = prepared.save_inference();
     let save_type = match options.save_type {
@@ -248,7 +265,8 @@ pub fn boot_prepared(
     }
 
     let (mut backend, session) =
-        fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new");
+        fn64_render_wgpu::WgpuBackend::try_new_with_knobs(&wgpu_knobs)
+            .expect("WgpuBackend::try_new_with_knobs");
     backend
         .enable_presented_post_vi_field_delivery()
         .expect("enable post-VI delivery");

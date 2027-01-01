@@ -4491,6 +4491,10 @@ impl RawDpcBackend for WgpuBackend {
         }
     }
 
+    fn save_coherence_snapshot(&self) -> fn64_render::RendererSaveCoherenceSnapshot {
+        self.save_coherence_snapshot_inner()
+    }
+
     fn renderer_state_format(&self) -> Option<u32> {
         Some(save_state::FORMAT)
     }

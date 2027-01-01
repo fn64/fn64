@@ -2962,6 +2962,7 @@ mod pi;
 pub mod profile;
 mod rdram_view;
 mod save;
+pub mod save_moment_census;
 #[cfg(feature = "recomp-rs")]
 pub mod save_state;
 mod session_phase_census;

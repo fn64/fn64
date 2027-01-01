@@ -55,7 +55,7 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 
 ## Environment variables
 
-305 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
+306 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
 
 | Crate | Name | First site | Reads | Read kind | Class | Note |
 |---|---|---|---|---|---|---|
@@ -128,6 +128,7 @@ The `[native]` table has no flags. `automatic` (default `true`) compiles games t
 | fn64-abi | `FN64_RESUME_SPLIT` | `crates/fn64-abi/src/counter_tree.rs` | 40 | runtime | diagnostic | Enables the coroutine-resume split instrumentation Cell, paired with FN64_EXECUTOR_SPLIT. |
 | fn64-abi | `FN64_RSP_DPC_TASK_CENSUS` | `crates/fn64-abi/src/task_dispatch/rsp_commit/diagnostics.rs` | 1 | runtime | diagnostic | Census of RSP DPC task dispatch. |
 | fn64-abi | `FN64_RSP_LLE_DEBUG_DIR` | `crates/fn64-abi/src/task_dispatch/rsp_commit/dispatch_lle.rs` | 1 | runtime | diagnostic | Output directory for RSP low-level-emulation debug artifacts. |
+| fn64-abi | `FN64_SAVE_MOMENT_CENSUS` | `crates/fn64-abi/src/save_moment_census.rs` | 3 | unknown | diagnostic | Off-by-default R3 clean-save-moment census diagnostic (capture-cut ledger, pure quiet predicate, and dual save/load wait comparison); emits nothing and mutates zero guest state when off or on. |
 | fn64-abi | `FN64_SESSION_PHASE_CENSUS` | `crates/fn64-abi/src/host.rs` | 7 | unknown | diagnostic | Census of session-level phase transitions. |
 | fn64-abi | `FN64_SESSION_PHASE_CENSUS_GATE_TEST` | `crates/fn64-abi/src/session_phase_census.rs` | 1 | unknown | test-only | Name used only by session_phase_census.rs's own unit test to exercise the shared env_flag gate; never read outside that test. |
 | fn64-abi | `FN64_SKIP_AUDIO_UCODE` | `crates/fn64-abi/src/task_dispatch/setup.rs` | 1 | unknown | retired | Kept as a loud trap: task_dispatch/setup.rs's RETIRED_ENV_VARS panics if this is set, naming the fn64_abi::set_audio_task_diagnostic_skip() replacement. The read site must not be deleted -- doing so would reopen the exact silent-no-op bug AGENTS.md's 'loud traps, no silent shrugs' rule forbids. Its own value cannot change behavior beyond that panic, which is what the 'retired' class means: read only by a RETIRED_ENV_VARS-style trap. |

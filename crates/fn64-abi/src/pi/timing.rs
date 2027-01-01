@@ -1427,6 +1427,7 @@ fn try_advance_device_time_step_inner(
 
     if !crate::extension::has_installed_extension() {
         for (presentation, retrace_at) in presentations {
+            crate::save_moment_census::on_vi_opportunity(retrace_at.get());
             crate::task_dispatch::present_render_backend(presentation, retrace_at);
             crate::memory_rules::execute_on_vi_boundary(retrace_at);
         }
@@ -1448,6 +1449,7 @@ fn try_advance_device_time_step_inner(
                     crate::extension::execute_on_poll_boundary(poll.at, poll.pads);
                 }
             } else if let Some((presentation, retrace_at)) = vi_iter.next() {
+                crate::save_moment_census::on_vi_opportunity(retrace_at.get());
                 crate::task_dispatch::present_render_backend(presentation, retrace_at);
                 crate::memory_rules::execute_on_vi_boundary(retrace_at);
                 crate::extension::execute_on_vi_boundary(retrace_at);

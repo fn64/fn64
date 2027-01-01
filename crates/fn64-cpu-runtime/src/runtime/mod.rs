@@ -1199,6 +1199,15 @@ impl RecompContext {
         (count, compare)
     }
 
+    /// Pure read-only check whether pending MTC0 Count or Compare writes have
+    /// not yet been consumed into the executor.
+    pub const fn has_pending_cop0_timing_writes(&self) -> (bool, bool) {
+        (
+            self.cop0_count_write.is_some() || self.cop0_count_write_anchor.is_some(),
+            self.cop0_compare_write.is_some(),
+        )
+    }
+
     /// Drain MTC0 Count/Compare writes together with the cycle offset inside
     /// the open slice where Count was written.
     pub fn take_cop0_timing_writes_with_cycles(

@@ -11,7 +11,7 @@
 mod authority;
 mod save_state;
 
-pub use save_state::ExecutorState;
+pub use save_state::{ExecutorQuietSnapshot, ExecutorState};
 pub use authority::{GuestKernel, HostKernel, KernelAuthority, KernelAuthorityEvidenceSnapshot};
 
 use std::collections::{HashMap, HashSet};

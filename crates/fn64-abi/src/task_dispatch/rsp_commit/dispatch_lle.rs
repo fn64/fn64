@@ -67,9 +67,10 @@ use fn64_audio::rsp::{
 };
 use polling::{CountedWait, PollingTask, RspWait};
 pub(crate) use polling::{
-    abandon_lle_poll, cancel_lle_poll_on_cpu_halt, lle_poll_pending, rsp_wait_deadline,
-    take_poll_observation, try_advance_due_rsp_waits, try_advance_lle_poll,
-    wake_rsp_poll_on_cpu_write, with_suspended_rsp, SuspendedRspWait,
+    abandon_lle_poll, cancel_lle_poll_on_cpu_halt, has_due_rsp_wait_at_or_before,
+    lle_poll_pending, lle_poll_wait_kind_name, rsp_wait_deadline, take_poll_observation,
+    try_advance_due_rsp_waits, try_advance_lle_poll, wake_rsp_poll_on_cpu_write,
+    with_suspended_rsp, SuspendedRspWait,
 };
 #[cfg(test)]
 pub(crate) use polling::{advance_lle_poll, set_lle_poll_steps};

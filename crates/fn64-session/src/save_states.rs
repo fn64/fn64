@@ -510,4 +510,6 @@ pub fn restore_session_with_extension<E: From<SaveStateError>>(
 }
 
 #[cfg(test)]
+mod census_tests;
+#[cfg(test)]
 mod tests;

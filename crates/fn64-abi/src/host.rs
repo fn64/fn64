@@ -222,6 +222,7 @@ fn commit_time_target_with_settle(
         }
         if boundary == target {
             crate::si::release_reached_controller_time_target(target);
+            crate::save_moment_census::on_walk_finished();
             return Ok(vi_retrace_ticks);
         }
         let next = next_central_deadline().unwrap_or(target);
@@ -308,6 +309,7 @@ pub fn try_advance_virtual_time(now: u64) -> Result<VirtualTimeAdvance, GuestCra
             controller_input_wait: Some(wait),
         });
     }
+    crate::save_moment_census::on_step_or_advance_begin();
     // On the issue clock a chunk is a central deadline, not a host step.
     let steps_hle = !crate::pi::issue_clock();
     if steps_hle && !crate::si::take_hle_stepped_before_wait() {
@@ -334,9 +336,15 @@ pub fn try_advance_virtual_time(now: u64) -> Result<VirtualTimeAdvance, GuestCra
         crate::frame_census::install();
         crate::frame_census::observe_vi_fields(vi_retrace_ticks, now);
     }
+    let wait = crate::si::controller_input_wait();
+    crate::save_moment_census::on_external_park(
+        crate::save_moment_census::ParkKind::AdvanceVirtualTime,
+        now,
+        wait.is_some(),
+    );
     Ok(VirtualTimeAdvance {
         vi_retrace_ticks,
-        controller_input_wait: crate::si::controller_input_wait(),
+        controller_input_wait: wait,
     })
 }
 
@@ -373,14 +381,21 @@ pub fn try_resume_held_controller_time_target() -> Result<VirtualTimeAdvance, Gu
             controller_input_wait: None,
         });
     };
+    crate::save_moment_census::on_step_or_advance_begin();
     let hle_stepped = crate::si::take_hle_stepped_before_wait();
     let vi_retrace_ticks = commit_time_target(held_target)?;
     if hle_stepped && crate::si::controller_input_wait().is_some() {
         crate::si::mark_hle_stepped_before_wait();
     }
+    let wait = crate::si::controller_input_wait();
+    crate::save_moment_census::on_external_park(
+        crate::save_moment_census::ParkKind::ResumeHeldController,
+        held_target,
+        wait.is_some(),
+    );
     Ok(VirtualTimeAdvance {
         vi_retrace_ticks,
-        controller_input_wait: crate::si::controller_input_wait(),
+        controller_input_wait: wait,
     })
 }
 
@@ -726,6 +741,35 @@ pub fn with_registered_physical_rdram_read<R>(
     Some(unsafe { fn64_runtime::with_physical_rdram_read(rdram, allocation_len, read) })
 }
 
+/// Write logical guest bytes into the registered physical RDRAM image at a
+/// host boundary where no guest coroutine or device operation is running.
+#[doc(hidden)]
+pub fn write_registered_physical_rdram_logical(offset: u32, bytes: &[u8]) -> bool {
+    let (rdram, allocation_len) = with_host(|host| (host.runtime_rdram, host.runtime_rdram_len));
+    if rdram.is_null() {
+        assert_eq!(
+            allocation_len, 0,
+            "registered process RDRAM has a length but no storage pointer"
+        );
+        return false;
+    }
+    let end = (offset as usize)
+        .checked_add(bytes.len())
+        .expect("physical RDRAM write end overflow");
+    assert!(
+        end <= allocation_len.min(fn64_runtime::rdram::DEFAULT_RDRAM_SIZE),
+        "physical RDRAM write [{offset:#x}, {end:#x}) exceeds installed RAM"
+    );
+    // SAFETY: registration owns a process-lifetime allocation of `allocation_len`
+    // bytes, `end <= allocation_len` was checked above, and the host-boundary
+    // contract guarantees no guest coroutine or device operation accesses RDRAM
+    // concurrently.
+    let slice = unsafe { std::slice::from_raw_parts_mut(rdram, allocation_len) };
+    fn64_runtime::RdramViewMut::from_storage(slice)
+        .write_logical_bytes(fn64_runtime::RdramAddr::from_offset(offset), bytes);
+    true
+}
+
 /// Create and start thread 0 running `recomp_entrypoint` -- the harness's
 /// boot entry point. `recomp_entrypoint`'s own body (verified directly
 /// against `RecompiledFuncs/funcs_0.c`) computes its own jump target from
@@ -814,6 +858,7 @@ pub fn try_run_one_step() -> Result<bool, GuestCrashReport> {
     }
     crate::task_dispatch::INSIDE_RUN_ONE_STEP.with(|f| f.set(true));
     let _step_depth = StepDepth;
+    crate::save_moment_census::on_step_or_advance_begin();
     let started = crate::task_dispatch::time_pump_stages().then(std::time::Instant::now);
     if let Some(held_target) = crate::si::held_controller_time_target() {
         // A previous step's committed time target stopped at a controller poll
@@ -952,6 +997,11 @@ pub fn try_run_one_step() -> Result<bool, GuestCrashReport> {
     }
     dump_rdram_at_step(stepped);
     heartbeat(stepped, now);
+    crate::save_moment_census::on_external_park(
+        crate::save_moment_census::ParkKind::RunOneStep { stepped },
+        now,
+        crate::si::controller_input_wait().is_some(),
+    );
     Ok(stepped)
 }
 
@@ -989,6 +1039,7 @@ fn reset_step_probes_for_session() {
     RDRAM_DUMP_DONE.with(|dumped| dumped.set(false));
     HEARTBEAT_STEPS.with(|steps| steps.set(0));
     HEARTBEAT_IDLE_STEPS.with(|idle| idle.set(0));
+    crate::save_moment_census::reset_for_session();
 }
 
 fn dump_rdram_at_step(stepped: bool) {

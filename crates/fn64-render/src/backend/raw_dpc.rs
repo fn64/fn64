@@ -20,6 +20,48 @@ pub enum GpuRangeSyncOutcome {
     },
 }
 
+/// Side-effect-free host-coherence snapshot of a renderer backend for
+/// save-moment census and Q-HOST evaluation. Reading this never mutates RDRAM,
+/// GPU surfaces, residency, or publication queues.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RendererSaveCoherenceSnapshot {
+    pub unpublished_completion: bool,
+    pub pending_raw_dpc_task_batch: bool,
+    pub pending_fill_publication: bool,
+    pub stale_color_targets: usize,
+    pub stale_z_buffers: usize,
+    pub rdp_dirty_color_keys: usize,
+    pub rdp_dirty_z_keys: usize,
+    pub hle_dirty_color_keys: usize,
+    pub hle_dirty_z_keys: usize,
+}
+
+impl RendererSaveCoherenceSnapshot {
+    /// True when the renderer has no unpublished completion, raw DPC batch, or
+    /// fill publication pending.
+    pub const fn is_idle_for_save(&self) -> bool {
+        !self.unpublished_completion
+            && !self.pending_raw_dpc_task_batch
+            && !self.pending_fill_publication
+    }
+
+    /// True when any GPU-resident color or depth target is stale in RDRAM or
+    /// dirty in either raster session.
+    pub const fn has_unresolved_gpu_targets(&self) -> bool {
+        self.stale_color_targets != 0
+            || self.stale_z_buffers != 0
+            || self.rdp_dirty_color_keys != 0
+            || self.rdp_dirty_z_keys != 0
+            || self.hle_dirty_color_keys != 0
+            || self.hle_dirty_z_keys != 0
+    }
+
+    /// True when Q-HOST holds strictly (idle and zero unresolved GPU targets).
+    pub const fn is_strictly_coherent(&self) -> bool {
+        self.is_idle_for_save() && !self.has_unresolved_gpu_targets()
+    }
+}
+
 /// Raw-DPC command execution and the production plan/execute/publish seam.
 ///
 /// A backend that implements none of this still implements the trait (every
@@ -396,6 +438,12 @@ pub trait RawDpcBackend {
     ) -> Result<GpuRangeSyncOutcome, RenderError> {
         let _ = (range, rdram);
         Ok(GpuRangeSyncOutcome::AlreadyCoherent)
+    }
+
+    /// Side-effect-free host-coherence snapshot for save-moment census and
+    /// Q-HOST evaluation. Must never trigger readback or mutate state.
+    fn save_coherence_snapshot(&self) -> RendererSaveCoherenceSnapshot {
+        RendererSaveCoherenceSnapshot::default()
     }
 
     /// The format of the state this renderer saves and loads, or `None` if it

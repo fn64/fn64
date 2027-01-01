@@ -576,9 +576,59 @@ pub fn blocker() -> Option<SaveBlocker> {
     })
 }
 
+/// Pure, side-effect-free runner status for R3 Q-CPU evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ParkedRunnerQuietStatus {
+    pub parked: bool,
+    pub exit_checkpoint_or_yield: bool,
+    pub exit_wide_transfer: bool,
+    pub open_step_active: bool,
+    pub open_step_delay_slot: bool,
+    pub cop0_count_write_pending: bool,
+    pub cop0_compare_write_pending: bool,
+}
+
+pub(crate) fn parked_runner_quiet_status() -> ParkedRunnerQuietStatus {
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    let (open_step_active, open_step_delay_slot) = match open_step() {
+        Some(step) => (true, step.slot.is_some()),
+        None => (false, false),
+    };
+    #[cfg(not(feature = "dynamic-mapped-runtime"))]
+    let (open_step_active, open_step_delay_slot) = (false, false);
+
+    match with_parked(|ctx, exit| {
+        let exit_checkpoint_or_yield =
+            matches!(*exit, BlockExit::Checkpoint(_) | BlockExit::Yield(_));
+        let exit_wide_transfer = matches!(*exit, BlockExit::WideTransfer { .. });
+        let (cop0_count_write_pending, cop0_compare_write_pending) =
+            ctx.has_pending_cop0_timing_writes();
+        ParkedRunnerQuietStatus {
+            parked: true,
+            exit_checkpoint_or_yield,
+            exit_wide_transfer,
+            open_step_active,
+            open_step_delay_slot,
+            cop0_count_write_pending,
+            cop0_compare_write_pending,
+        }
+    }) {
+        Some(status) => status,
+        None => ParkedRunnerQuietStatus {
+            parked: false,
+            exit_checkpoint_or_yield: false,
+            exit_wide_transfer: false,
+            open_step_active,
+            open_step_delay_slot,
+            cop0_count_write_pending: false,
+            cop0_compare_write_pending: false,
+        },
+    }
+}
+
 /// The `FN64_EXC_*` switches keep fields, last writers and recent history for
 /// one timeline. A load would mix another one into them.
-fn diagnostics_blocker() -> Option<SaveBlocker> {
+pub(crate) fn diagnostics_blocker() -> Option<SaveBlocker> {
     crate::recompiled::exception_forensics::armed().then_some(SaveBlocker::Unsupported(
         "an FN64_EXC_* switch is on, and its records cannot follow a load; run without it to load",
     ))
@@ -939,6 +989,7 @@ fn apply(state: SessionState) -> Result<(), SaveStateError> {
         };
     })
     .expect("the runner is still parked");
+    crate::save_moment_census::bump_timeline_generation();
     Ok(())
 }
 

@@ -1770,7 +1770,9 @@ mod fabric_ops;
 mod pi_raw_trace;
 mod pif_dma;
 mod save_state;
-pub use save_state::{CartridgeSaveState, DeviceFabricState, SaveBlocker};
+pub use save_state::{
+    CartridgeSaveState, DeviceFabricState, FabricQEvAudit, FabricQuietSnapshot, SaveBlocker,
+};
 mod si_timing;
 pub use fabric::*;
 pub use fabric_ops::ReadyDpcFabricCommit;

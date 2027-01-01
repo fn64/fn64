@@ -617,7 +617,36 @@ fn64_runtime::state_owner! {
     }
 }
 
+/// Pure, allocation-free check of whether an RSP architectural image satisfies
+/// the R3 Q-SP quiet-image requirements (no DPC submissions, no before-images,
+/// `resume_address == 0`, no branch-delay continuation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RspQuietImageCheck {
+    pub has_dp_submissions: bool,
+    pub has_rdram_before_images: bool,
+    pub resume_address: u32,
+    pub resume_delay: bool,
+}
+
+impl RspQuietImageCheck {
+    pub const fn is_quiet(&self) -> bool {
+        !self.has_dp_submissions
+            && !self.has_rdram_before_images
+            && self.resume_address == 0
+            && !self.resume_delay
+    }
+}
+
 impl RspArchitecturalState {
+    pub fn quiet_image_check(&self) -> RspQuietImageCheck {
+        RspQuietImageCheck {
+            has_dp_submissions: !self.dp_submissions.is_empty(),
+            has_rdram_before_images: !self.rdram_before_images.is_empty(),
+            resume_address: self.resume_address,
+            resume_delay: self.resume_delay,
+        }
+    }
+
     pub fn save_registers(&self) -> Option<RspSavedRegisters> {
         (self.dp_submissions.is_empty() && self.rdram_before_images.is_empty())
             .then(|| RspSavedRegisters::capture(self))

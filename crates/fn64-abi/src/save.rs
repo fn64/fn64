@@ -261,6 +261,19 @@ pub fn set_flash_erase_status(status: FlashEraseStatus) {
 }
 
 impl FlashState {
+    /// Side-effect-free peek of the pending FlashRAM operation, if any.
+    pub(crate) const fn pending_operation(&self) -> Option<PendingFlashOperation> {
+        self.pending
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pending_for_test(&mut self, operation: FlashOperation, ready_at: Cycles) {
+        self.pending = Some(PendingFlashOperation {
+            operation,
+            ready_at,
+        });
+    }
+
     fn clear_status(&mut self) {
         self.erase_complete = false;
         self.status = FLASH_STATUS_READY;

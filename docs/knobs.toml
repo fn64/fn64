@@ -329,6 +329,10 @@ note = "Census of RSP DPC task dispatch."
 class = "diagnostic"
 note = "Output directory for RSP low-level-emulation debug artifacts."
 
+[FN64_SAVE_MOMENT_CENSUS]
+class = "diagnostic"
+note = "Off-by-default R3 clean-save-moment census diagnostic (capture-cut ledger, pure quiet predicate, and dual save/load wait comparison); emits nothing and mutates zero guest state when off or on."
+
 [FN64_SESSION_PHASE_CENSUS]
 class = "diagnostic"
 note = "Census of session-level phase transitions."
