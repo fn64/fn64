@@ -279,8 +279,8 @@ fn build_v26_rich_archive() -> Vec<u8> {
             size: PixelSize::Bits16,
             width: 32,
             address: PhysicalAddress {
-                layout_bytes: v26::RDRAM_BYTES as u32,
-                address: 0x0008_0000,
+                layout_bytes: v26::RDP_BUS_LAYOUT_MAX_BYTES,
+                address: 0x00C0_0000,
             },
             packet_layout_bytes: v26::RDRAM_BYTES as u32,
         }),
@@ -580,112 +580,11 @@ fn build_v99_future_machine_archive() -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// Synthetic legacy `.fn64state` fixture encoders (matching exact byte layouts
-// of commits ef8d212c8, 926b1ecf3, a589d3876, and ea58d5163).
+// Synthetic legacy v25 unfinished-EEPROM edge-case encoder (the 4 main
+// historical legacy fixtures v1_fn64stat, v1_fn64sta2, v2_fn64sta2, and
+// v25_fn64sta2 are real writer outputs captured from commits ef8d212c8,
+// 926b1ecf3, a589d3876, and ea58d5163 using fn64-session's synthetic kernel).
 // ---------------------------------------------------------------------------
-
-fn encode_legacy_v1_v2_payload(
-    cart_bytes: Option<&[u8]>,
-    paks: [Option<(u8, u8, &[u8])>; 4],
-    pending_eeprom: bool,
-) -> Vec<u8> {
-    let mut out = Vec::new();
-    // 1. SavedRunner (v1/v2)
-    out.extend_from_slice(&[0u8; 32 * 20]); // SavedTlb
-    out.extend_from_slice(&[0u8; 32 * 8 + 8 + 8 + 32 * 8]); // gprs, hi, lo, fgrs
-    out.push(0); // fpu_cond
-    out.extend_from_slice(&0u32.to_le_bytes()); // fcsr
-    out.push(0); // ll_reservation = None
-    out.extend_from_slice(&0u64.to_le_bytes()); // cop0_count + cop0_compare
-    out.push(0); // cop0_count_write = None
-    out.push(0); // cop0_compare_write = None
-    out.push(0); // cop0_cond
-    out.extend_from_slice(&[0u8; 4 * 4 + 8 + 4 + 8 + 5 * 4 + 8 + 6 * 4]); // cop0_status..os_interrupt_mask
-    out.push(0); // thread_return_pc = None
-    out.extend_from_slice(&0x8000_1000u32.to_le_bytes()); // pc
-    out.push(0); // shared_tlb = None
-    out.extend_from_slice(&512u64.to_le_bytes()); // icache_tags len
-    out.extend_from_slice(&[0u8; 512 * 4]);
-
-    // 2. ExecutorState (v1/v2)
-    out.push(0); // continuing = None
-    out.push(0); // continuing_interrupts_masked
-    out.push(0); // last_resumed_thread = None
-    out.extend_from_slice(&[0u8; 8 + 8 + 4 + 1 + 4]); // sim_time..cp0_compare
-    out.push(0); // cp0_timer_pending
-    out.extend_from_slice(&1u32.to_le_bytes()); // thread
-    out.push(0); // rcp_interrupt_mask
-    // ViState (all None/false/0)
-    out.extend_from_slice(&[0u8; 2 + 1 + 2 + 4 + 1 + 1 + 1 + 1 + 1 + 1 + 2 + 8 + 1 + 8]);
-    out.push(0); // retrace = None
-    // controller_paks: [Option<ControllerPakState>; 4]
-    for slot in paks {
-        match slot {
-            None => out.push(0),
-            Some((banks, active_bank, bytes)) => {
-                out.push(1);
-                out.push(banks);
-                out.push(active_bank);
-                out.extend_from_slice(bytes);
-            }
-        }
-    }
-
-    // 3. DeviceFabricState (v1/v2)
-    out.extend_from_slice(&[0u8; 8 + 4 + 4 + 4]); // now, pi_dram_addr, pi_cart_addr, pi_status
-    out.push(0); // cart_write = None
-    out.extend_from_slice(&[0u8; 8]); // mi_pending, mi_mask
-    out.extend_from_slice(&[0u8; 6]); // mi_interrupt_occurrences all None
-    out.extend_from_slice(&[0u8; 8]); // pi_domain1, pi_domain2
-    out.push(0); // pending_pi = None
-    out.extend_from_slice(&[0u8; 16]); // ai regs
-    out.push(0); // current_ai = None
-    out.push(0); // queued_ai = None
-    out.push(0); // ai_dma_address_carry
-    out.extend_from_slice(&1u64.to_le_bytes()); // next_ai_dma_id
-    out.extend_from_slice(&[0u8; 32]); // dpc
-    out.push(0); // stalled_dpc = None
-    out.extend_from_slice(&0u64.to_le_bytes()); // pending_dpc_retirements empty
-    out.extend_from_slice(&0u32.to_le_bytes()); // si_dram_addr
-    out.push(0); // si_dma_error
-    out.push(0); // pending_si = None
-    out.extend_from_slice(&[0u8; 64]); // pif_ram
-    out.push(0); // pif_latch
-    out.extend_from_slice(&[0u8; 4096 + 4096 + 8]); // rsp_memory
-    out.extend_from_slice(&[0u8; 2 + 4 * 5]); // sp_mem_addr(2), sp_dram_addr..sp_pc
-    out.push(0); // sp_semaphore
-    out.push(0); // active_sp_dma = None
-    out.push(0); // queued_sp_dma = None
-    out.extend_from_slice(&[0u8; 14 * 4]); // vi_registers
-    out.push(0); // tv_type = None
-    out.push(0); // vi_field_interval = None
-    out.extend_from_slice(&0u64.to_le_bytes()); // vi_epoch
-    out.push(0); // pending_vi = None
-    out.push(0); // pending_sp = None
-    out.push(0); // pending_dp = None
-    out.extend_from_slice(&0u64.to_le_bytes()); // events empty
-    out.extend_from_slice(&1u64.to_le_bytes()); // next_event_sequence
-    // CartridgeSaveState (v1/v2)
-    match cart_bytes {
-        None => out.push(0),
-        Some(raw) => {
-            out.push(1);
-            out.extend_from_slice(&(raw.len() as u64).to_le_bytes());
-            out.extend_from_slice(raw);
-        }
-    }
-    if pending_eeprom {
-        out.push(1);
-        out.extend_from_slice(&0u64.to_le_bytes());
-        out.extend_from_slice(&[0xEE; 8]);
-        out.extend_from_slice(&12345u64.to_le_bytes());
-    } else {
-        out.push(0);
-    }
-    // Tail bytes representing host/rsp_phase/mmio/renderer/rdram (ignored by recovery).
-    out.extend_from_slice(b"LEGACY_TAIL_IGNORED");
-    out
-}
 
 fn encode_legacy_v25_payload(
     cart_bytes: Option<&[u8]>,
@@ -810,20 +709,6 @@ fn encode_legacy_v25_payload(
     out
 }
 
-fn wrap_fn64stat(version: u32, rom_sha: [u8; 32], payload: &[u8]) -> Vec<u8> {
-    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
-    enc.write_all(payload).unwrap();
-    let compressed = enc.finish().unwrap();
-    [
-        b"fn64stat".as_slice(),
-        &version.to_le_bytes(),
-        &rom_sha,
-        &Sha256::digest(&compressed),
-        &compressed,
-    ]
-    .concat()
-}
-
 fn wrap_fn64sta2(version: u32, rom_sha: [u8; 32], payload: &[u8]) -> Vec<u8> {
     let meta = vec![1u8, 0u8]; // META_FORMAT_VERSION=1, flags=0
     let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
@@ -867,53 +752,29 @@ fn main() {
     fs::write(fixtures_dir.join("v26_older_clock.fn64save"), &older_clock).unwrap();
     fs::write(fixtures_dir.join("v99_future_machine.fn64save"), &future_v99).unwrap();
 
-    // 3. Write synthetic legacy dev-save fixtures (exact layouts of v1/v2/v25).
+    // 3. Read the 4 real historical legacy dev-save fixtures emitted by commits
+    // ef8d212c8, 926b1ecf3, a589d3876, and ea58d5163 (Spec R4 §6.3) using these
+    // exact synthetic patterned cartridge & Controller Pak inputs, and write the
+    // synthetic unfinished-EEPROM edge-case fixture.
     let rom = synthetic_game_sha256_bytes();
-    let leg_eep16 = synthetic_pattern(0x12, 2048);
-    let leg_sram = synthetic_pattern(0x34, 32 * 1024);
-    let leg_flash = synthetic_pattern(0x56, 128 * 1024);
-    let leg_eep4 = synthetic_pattern(0x78, 512);
-    let leg_pak_a = synthetic_pattern(0x9A, CONTROLLER_PAK_BANK_BYTES);
-    let leg_pak_b = synthetic_pattern(0xBC, 2 * CONTROLLER_PAK_BANK_BYTES);
-    let leg_pak_c = synthetic_pattern(0xDE, CONTROLLER_PAK_BANK_BYTES);
-    let leg_pak_d = synthetic_pattern(0xF0, CONTROLLER_PAK_BANK_BYTES);
+    let leg_eep16 = synthetic_pattern(0xA1, 2048);
+    let leg_sram = synthetic_pattern(0xA2, 32 * 1024);
+    let leg_flash = synthetic_pattern(0xA3, 128 * 1024);
+    let leg_eep4 = synthetic_pattern(0xA4, 512);
+    let leg_pak_a = synthetic_pattern(0xB1, CONTROLLER_PAK_BANK_BYTES);
+    let leg_pak_b = synthetic_pattern(0xB2, 2 * CONTROLLER_PAK_BANK_BYTES);
+    let leg_pak_c = synthetic_pattern(0xB3, CONTROLLER_PAK_BANK_BYTES);
+    let leg_pak_d = synthetic_pattern(0xB4, CONTROLLER_PAK_BANK_BYTES);
 
-    let leg_v1_stat = wrap_fn64stat(
-        1,
-        rom,
-        &encode_legacy_v1_v2_payload(
-            Some(&leg_eep16),
-            [Some((1, 0, &leg_pak_a)), Some((2, 1, &leg_pak_b)), None, None],
-            false,
-        ),
-    );
-    let leg_v1_sta2 = wrap_fn64sta2(
-        1,
-        rom,
-        &encode_legacy_v1_v2_payload(
-            Some(&leg_sram),
-            [Some((1, 0, &leg_pak_a)), None, Some((1, 0, &leg_pak_c)), None],
-            false,
-        ),
-    );
-    let leg_v2_sta2 = wrap_fn64sta2(
-        2,
-        rom,
-        &encode_legacy_v1_v2_payload(
-            Some(&leg_flash),
-            [None, Some((2, 0, &leg_pak_b)), None, Some((1, 0, &leg_pak_d))],
-            false,
-        ),
-    );
-    let leg_v25_sta2 = wrap_fn64sta2(
-        25,
-        rom,
-        &encode_legacy_v25_payload(
-            Some(&leg_eep4),
-            [Some((1, 0, &leg_pak_a)), Some((1, 0, &leg_pak_c)), None, None],
-            false,
-        ),
-    );
+    let leg_v1_stat = fs::read(legacy_dir.join("v1_fn64stat.fn64state"))
+        .expect("real ef8d212c8 legacy fixture v1_fn64stat.fn64state must exist");
+    let leg_v1_sta2 = fs::read(legacy_dir.join("v1_fn64sta2.fn64state"))
+        .expect("real 926b1ecf3 legacy fixture v1_fn64sta2.fn64state must exist");
+    let leg_v2_sta2 = fs::read(legacy_dir.join("v2_fn64sta2.fn64state"))
+        .expect("real a589d3876 legacy fixture v2_fn64sta2.fn64state must exist");
+    let leg_v25_sta2 = fs::read(legacy_dir.join("v25_fn64sta2.fn64state"))
+        .expect("real ea58d5163 legacy fixture v25_fn64sta2.fn64state must exist");
+
     let leg_v25_unfinished = wrap_fn64sta2(
         25,
         rom,
@@ -923,11 +784,6 @@ fn main() {
             true,
         ),
     );
-
-    fs::write(legacy_dir.join("v1_fn64stat.fn64state"), &leg_v1_stat).unwrap();
-    fs::write(legacy_dir.join("v1_fn64sta2.fn64state"), &leg_v1_sta2).unwrap();
-    fs::write(legacy_dir.join("v2_fn64sta2.fn64state"), &leg_v2_sta2).unwrap();
-    fs::write(legacy_dir.join("v25_fn64sta2.fn64state"), &leg_v25_sta2).unwrap();
     fs::write(
         legacy_dir.join("v25_unfinished_eeprom.fn64state"),
         &leg_v25_unfinished,
@@ -989,7 +845,7 @@ expected_cart_kind = "eeprom-16k"
 expected_cart_sha256 = "{leg_eep16_sha}"
 expected_paks = [
     {{ port = 1, banks = 1, active_bank = 0, sha256 = "{leg_pak_a_sha}" }},
-    {{ port = 2, banks = 2, active_bank = 1, sha256 = "{leg_pak_b_sha}" }},
+    {{ port = 2, banks = 2, active_bank = 0, sha256 = "{leg_pak_b_sha}" }},
 ]
 
 [[legacy_fixtures]]

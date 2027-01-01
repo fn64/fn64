@@ -27,6 +27,10 @@ pub const FORMAT_VERSION: u32 = 26;
 
 /// Canonical N64 expanded RDRAM byte length (8 MiB, guest byte order).
 pub const RDRAM_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum RDP bus address layout size (16 MiB; used by live RDP image addresses).
+pub const RDP_BUS_LAYOUT_MAX_BYTES: u32 = 16 * 1024 * 1024;
+/// Maximum encoded `machine.bin` payload size accepted by reader & writer (32 MiB).
+pub const MAX_MACHINE_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 pub const ICACHE_LINES: usize = 512;
 pub const DCACHE_LINES: usize = 512;
 pub const DMEM_BYTES: usize = 4096;
@@ -1634,7 +1638,7 @@ pub struct ResidualSection {
     pub rsp_boot_images: BoundedVec<RspBootImageEntry, MAX_RSP_BOOT_IMAGES, 8>,
     pub loaded_rsp_task: Option<LoadedRspTask>,
     pub next_rsp_task_admission_generation: u64,
-    pub rsp_task_lineages: BoundedVec<RspTaskLineageEntry, MAX_RSP_TASK_LINEAGES, 121>,
+    pub rsp_task_lineages: BoundedVec<RspTaskLineageEntry, MAX_RSP_TASK_LINEAGES, 78>,
     pub rsp_rdram_read_epoch: Option<u64>,
     pub rsp_overlay_registers: Option<RspOverlayRegisters>,
     pub renderer_residual: Option<Box<RendererResidual>>,
@@ -1681,7 +1685,7 @@ wire_struct!(ResidualSection {
     rsp_boot_images: BoundedVec<RspBootImageEntry, MAX_RSP_BOOT_IMAGES, 8> ["max=64"],
     loaded_rsp_task: Option<LoadedRspTask>,
     next_rsp_task_admission_generation: u64,
-    rsp_task_lineages: BoundedVec<RspTaskLineageEntry, MAX_RSP_TASK_LINEAGES, 121> ["max=64"],
+    rsp_task_lineages: BoundedVec<RspTaskLineageEntry, MAX_RSP_TASK_LINEAGES, 78> ["max=64"],
     rsp_rdram_read_epoch: Option<u64>,
     rsp_overlay_registers: Option<RspOverlayRegisters>,
     renderer_residual: Option<Box<RendererResidual>>,
@@ -1782,8 +1786,21 @@ impl Machine {
         Ok(resolution)
     }
 
+    /// Compute exact encoded `machine.bin` byte length without heap allocation.
+    pub fn encoded_payload_len(&self) -> usize {
+        let mut counter = WireWriter::counting();
+        counter.write_raw(&MACHINE_MAGIC);
+        counter.write_u32(FORMAT_VERSION);
+        self.encode(&mut counter);
+        counter.written_len()
+    }
+
     /// Validate wire-representable machine invariants (Spec R3 §11.2).
     pub fn validate(&self) -> Result<(), ValidationError> {
+        // Timing ASCII identifiers (must satisfy BoundedAscii invariants before encode).
+        validate_bounded_ascii(self.timing.clock.as_str(), 64, "timing.clock")?;
+        validate_bounded_ascii(self.timing.rdp_policy.as_str(), 96, "timing.rdp_policy")?;
+
         // CPU invariants
         if self.cpu.gprs[0] != 0 {
             return Err(ValidationError::Range {
@@ -1879,6 +1896,38 @@ impl Machine {
             });
         }
 
+        // Bounded collection limits (enforced before encode so write_archive never panics).
+        if self.residual.events.0.len() > MAX_SCHEDULED_EVENTS as usize {
+            return Err(ValidationError::Range {
+                field: "residual.events",
+                value: self.residual.events.0.len() as u64,
+                reason: "events count exceeds max 8",
+            });
+        }
+        if self.residual.rsp_boot_images.0.len() > MAX_RSP_BOOT_IMAGES as usize {
+            return Err(ValidationError::Range {
+                field: "residual.rsp_boot_images",
+                value: self.residual.rsp_boot_images.0.len() as u64,
+                reason: "rsp_boot_images count exceeds max 64",
+            });
+        }
+        for img in &self.residual.rsp_boot_images.0 {
+            if img.bytes.0.len() > MAX_RSP_BOOT_IMAGE_BYTES as usize {
+                return Err(ValidationError::Range {
+                    field: "residual.rsp_boot_images.bytes",
+                    value: img.bytes.0.len() as u64,
+                    reason: "rsp boot image exceeds max 4096 bytes",
+                });
+            }
+        }
+        if self.residual.rsp_task_lineages.0.len() > MAX_RSP_TASK_LINEAGES as usize {
+            return Err(ValidationError::Range {
+                field: "residual.rsp_task_lineages",
+                value: self.residual.rsp_task_lineages.0.len() as u64,
+                reason: "rsp_task_lineages count exceeds max 64",
+            });
+        }
+
         // Sorted & unique keys in residual maps
         validate_strictly_sorted_keys(
             self.residual.rsp_boot_images.0.iter().map(|e| e.key),
@@ -1915,7 +1964,31 @@ impl Machine {
             validate_hidden_memory(mem)?;
         }
         if let Some(res) = &self.residual.renderer_residual {
+            if res.target_rows.0.len() > MAX_COLOR_IMAGE_ROWS as usize {
+                return Err(ValidationError::Range {
+                    field: "residual.renderer_residual.target_rows",
+                    value: res.target_rows.0.len() as u64,
+                    reason: "target_rows count exceeds max 8",
+                });
+            }
+            if res.depth_surfaces.0.len() > MAX_DEPTH_SURFACES as usize {
+                return Err(ValidationError::Range {
+                    field: "residual.renderer_residual.depth_surfaces",
+                    value: res.depth_surfaces.0.len() as u64,
+                    reason: "depth_surfaces count exceeds max 64",
+                });
+            }
             validate_depth_surfaces(&res.depth_surfaces.0)?;
+        }
+
+        // Enforce the container reader's 32 MiB encoded payload cap before writing.
+        let encoded_len = self.encoded_payload_len();
+        if encoded_len > MAX_MACHINE_PAYLOAD_BYTES {
+            return Err(ValidationError::Range {
+                field: "machine.encoded_bytes",
+                value: encoded_len as u64,
+                reason: "encoded machine payload exceeds 32 MiB cap",
+            });
         }
 
         Ok(())
@@ -2226,15 +2299,37 @@ fn validate_strictly_sorted_keys(
     Ok(())
 }
 
-fn validate_physical_address(
-    addr: PhysicalAddress,
+fn validate_bounded_ascii(
+    s: &str,
+    max_len: usize,
     field: &'static str,
 ) -> Result<(), ValidationError> {
-    if addr.layout_bytes == 0 || addr.layout_bytes > RDRAM_BYTES as u32 {
+    if s.is_empty() || s.len() > max_len {
+        return Err(ValidationError::Range {
+            field,
+            value: s.len() as u64,
+            reason: "ASCII identifier length out of bounds",
+        });
+    }
+    if !s.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        return Err(ValidationError::Invariant {
+            what: field,
+            reason: "identifier must be printable ASCII (0x21..=0x7E)",
+        });
+    }
+    Ok(())
+}
+
+fn validate_physical_address(
+    addr: PhysicalAddress,
+    max_layout_bytes: u32,
+    field: &'static str,
+) -> Result<(), ValidationError> {
+    if addr.layout_bytes == 0 || addr.layout_bytes > max_layout_bytes {
         return Err(ValidationError::Range {
             field,
             value: u64::from(addr.layout_bytes),
-            reason: "layout_bytes must be in 1..=8 MiB",
+            reason: "layout_bytes must be in 1..=16 MiB",
         });
     }
     if addr.address >= addr.layout_bytes {
@@ -2249,13 +2344,25 @@ fn validate_physical_address(
 
 fn validate_rdp_renderer(r: &RdpRendererState) -> Result<(), ValidationError> {
     if let Some(ci) = r.color_image {
-        validate_physical_address(ci.address, "rdp.color_image.address")?;
+        validate_physical_address(
+            ci.address,
+            RDP_BUS_LAYOUT_MAX_BYTES,
+            "rdp.color_image.address",
+        )?;
     }
     if let Some(zi) = r.z_image {
-        validate_physical_address(zi.address, "rdp.z_image.address")?;
+        validate_physical_address(
+            zi.address,
+            RDP_BUS_LAYOUT_MAX_BYTES,
+            "rdp.z_image.address",
+        )?;
     }
     if let Some(ti) = r.texture_image {
-        validate_physical_address(ti.address, "rdp.texture_image.address")?;
+        validate_physical_address(
+            ti.address,
+            RDP_BUS_LAYOUT_MAX_BYTES,
+            "rdp.texture_image.address",
+        )?;
         if ti.packet_layout_bytes == 0 || ti.packet_layout_bytes > RDRAM_BYTES as u32 {
             return Err(ValidationError::Range {
                 field: "rdp.texture_image.packet_layout_bytes",
@@ -2307,6 +2414,13 @@ fn validate_hidden_memory(mem: &HiddenRdpMemory) -> Result<(), ValidationError> 
             field: "hidden.memory.layout_bytes",
             value: u64::from(mem.layout_bytes),
             reason: "layout_bytes must be in 1..=8 MiB",
+        });
+    }
+    if mem.coverage_pages.0.len() > MAX_HIDDEN_COVERAGE_PAGES as usize {
+        return Err(ValidationError::Range {
+            field: "hidden.memory.coverage_pages",
+            value: mem.coverage_pages.0.len() as u64,
+            reason: "coverage_pages count exceeds max 1024",
         });
     }
     let max_pages = (mem.layout_bytes as usize / 2).div_ceil(HIDDEN_COVERAGE_PAGE_SLOTS);

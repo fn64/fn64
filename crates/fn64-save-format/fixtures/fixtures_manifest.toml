@@ -17,7 +17,7 @@ rdram_nonzero_regions = [[0x1000, 0x1010]]
 path = "fixtures/v26_state_rich.fn64save"
 kind = "state"
 format = 26
-sha256 = "db7d2efe76083d1be215bd819d61c2cb0a5f9242287661d165444b21fee7b27e"
+sha256 = "60f8c127521dfbd4e091739561c92650f97fff3f53d84f1d161e0faa644aab30"
 rdram_nonzero_regions = [[0x1000, 0x1010], [0x2000, 0x2040]]
 
 [[fixtures]]
@@ -46,12 +46,12 @@ path = "fixtures/legacy/v1_fn64stat.fn64state"
 reference_commit = "ef8d212c8"
 wrapper = "fn64stat"
 format = 1
-sha256 = "6cdcf61279bf6bdac659d7bdcd18af55cfd6d9915ebd6ddd1b82f2511221e1ca"
+sha256 = "f54d4adf82e734d5cc75adf07d41222f9e099c1ec63a747843e75965348e74cd"
 expected_cart_kind = "eeprom-16k"
-expected_cart_sha256 = "dcdf10132084f9438437fcb7d00e0c96f6f92f5b0eb4b093878b5df48a419068"
+expected_cart_sha256 = "7a0b2ab06ac91a292c9b8a62b4e8a23261cf8ebde061d6690e56a7e12574f7b9"
 expected_paks = [
-    { port = 1, banks = 1, active_bank = 0, sha256 = "a0b9e0e154250aaa5f4956257d4f9eb453d01d0c5da0add3ae454f9833bbbf95" },
-    { port = 2, banks = 2, active_bank = 1, sha256 = "cb3a34c0efe6ebbb43c5fbff214f3028937db194bc8c81a4411015a4416a70c8" },
+    { port = 1, banks = 1, active_bank = 0, sha256 = "c05be5ffbc1d390fd58b3e717a9d36860a713aa60d03a034a2c0148cf996c240" },
+    { port = 2, banks = 2, active_bank = 0, sha256 = "8d570552c5ea26f6434b569041eddcf677e13f7da4687ea8d0d6fe6cc160265e" },
 ]
 
 [[legacy_fixtures]]
@@ -59,12 +59,12 @@ path = "fixtures/legacy/v1_fn64sta2.fn64state"
 reference_commit = "926b1ecf3"
 wrapper = "fn64sta2"
 format = 1
-sha256 = "e6dc8be1af42f1b9d717e0b41f6625802cfb189934dba86a57291fc75eda03f1"
+sha256 = "79cf6a6ddd623c27212fed3f27f116026aa2bde4a5bf3e5c0a49c025ddd1b5d6"
 expected_cart_kind = "sram-256k"
-expected_cart_sha256 = "23945d9ddd3a6d58e1667b0d9317e908166d42f5d1f17494680ffa0c29255e04"
+expected_cart_sha256 = "0f7dbd5917c0b295b167c9e554588463d37b802ef7860047a5f344d0ad5a81c0"
 expected_paks = [
-    { port = 1, banks = 1, active_bank = 0, sha256 = "a0b9e0e154250aaa5f4956257d4f9eb453d01d0c5da0add3ae454f9833bbbf95" },
-    { port = 3, banks = 1, active_bank = 0, sha256 = "dee24ea785c515a3cdd1a4296ea07d67d2563a3d497c8535f6a37593435f497c" },
+    { port = 1, banks = 1, active_bank = 0, sha256 = "c05be5ffbc1d390fd58b3e717a9d36860a713aa60d03a034a2c0148cf996c240" },
+    { port = 3, banks = 1, active_bank = 0, sha256 = "5cac4b20b3aa149baec6e68bbd11c5fa0a3b5682bfa65ab29e6b01554f08be83" },
 ]
 
 [[legacy_fixtures]]
@@ -72,12 +72,12 @@ path = "fixtures/legacy/v2_fn64sta2.fn64state"
 reference_commit = "a589d3876"
 wrapper = "fn64sta2"
 format = 2
-sha256 = "7abf99db09b076463a7662dabc845503ececc8e49fe32d3299d8a2250b445807"
+sha256 = "8a73309c52b0173c902bc2db6bd0a939b39a8c7ef90016e1f5a7bd3795dbfc42"
 expected_cart_kind = "flash-1m"
-expected_cart_sha256 = "593aad6060b74efe97665ef556e74ddd95d63e79a3aa14e1efff3162a0af2c27"
+expected_cart_sha256 = "dbf5ce78b1940cee76cbd9b8dbf394711890daca8f2913efe1ffc6d92ba780ee"
 expected_paks = [
-    { port = 2, banks = 2, active_bank = 0, sha256 = "cb3a34c0efe6ebbb43c5fbff214f3028937db194bc8c81a4411015a4416a70c8" },
-    { port = 4, banks = 1, active_bank = 0, sha256 = "cb26dfe8ee6bc956d0f470890c7a1ba7bd8e57a6c4b14c5e6fb52de1973400f0" },
+    { port = 2, banks = 2, active_bank = 0, sha256 = "8d570552c5ea26f6434b569041eddcf677e13f7da4687ea8d0d6fe6cc160265e" },
+    { port = 4, banks = 1, active_bank = 0, sha256 = "7c3bd1c4e4bc071b8934e22999b926620d8a7179043c4592805ef0e98ca58537" },
 ]
 
 [[legacy_fixtures]]
@@ -85,12 +85,12 @@ path = "fixtures/legacy/v25_fn64sta2.fn64state"
 reference_commit = "ea58d5163"
 wrapper = "fn64sta2"
 format = 25
-sha256 = "9ab3c4d073b4d9ad428ed21f39c8cab8785390fc75ca1bbf1abd549c7c5f4404"
+sha256 = "881f70a9b925cfad8dac4d566efa967bfd72140e2110296bef67a30be569c7a2"
 expected_cart_kind = "eeprom-4k"
-expected_cart_sha256 = "73a173bc5f447a866bebc3d50a463473c61718fccea760d4965befed6526ba53"
+expected_cart_sha256 = "04f823e87b00feea842a440e7d07921162683678050be583bfa0f731b2896806"
 expected_paks = [
-    { port = 1, banks = 1, active_bank = 0, sha256 = "a0b9e0e154250aaa5f4956257d4f9eb453d01d0c5da0add3ae454f9833bbbf95" },
-    { port = 2, banks = 1, active_bank = 0, sha256 = "dee24ea785c515a3cdd1a4296ea07d67d2563a3d497c8535f6a37593435f497c" },
+    { port = 1, banks = 1, active_bank = 0, sha256 = "c05be5ffbc1d390fd58b3e717a9d36860a713aa60d03a034a2c0148cf996c240" },
+    { port = 2, banks = 1, active_bank = 0, sha256 = "5cac4b20b3aa149baec6e68bbd11c5fa0a3b5682bfa65ab29e6b01554f08be83" },
 ]
 
 [[legacy_fixtures]]
@@ -98,9 +98,9 @@ path = "fixtures/legacy/v25_unfinished_eeprom.fn64state"
 reference_commit = "ea58d5163"
 wrapper = "fn64sta2"
 format = 25
-sha256 = "8c6354dd34d2c201e2f5623b89929c4ba43b3249fe1ba2c472d6ce72654adb3f"
+sha256 = "e871e3ea8a4c87ad3fa9f61dfa1b1c54a95d92a89dac1cd8b6ca971cc03883a7"
 expected_cart_kind = "unfinished-eeprom"
 expected_cart_sha256 = ""
 expected_paks = [
-    { port = 1, banks = 1, active_bank = 0, sha256 = "a0b9e0e154250aaa5f4956257d4f9eb453d01d0c5da0add3ae454f9833bbbf95" },
+    { port = 1, banks = 1, active_bank = 0, sha256 = "c05be5ffbc1d390fd58b3e717a9d36860a713aa60d03a034a2c0148cf996c240" },
 ]

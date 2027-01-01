@@ -19,10 +19,10 @@ A `.fn64save` file is a restricted pure-Rust ZIP32 archive (`CONTAINER_FORMAT = 
 
 | Order | Member | Compression | Required | Purpose |
 | --- | --- | --- | --- | --- |
-| 1 | `mimetype` | Stored (`0`) | Yes | Fixed ASCII `application/x-fn64-save;v=1`, uncompressed and first |
+| 1 | `mimetype` | Stored (`0`) | Yes | Fixed ASCII `application/vnd.fn64.save`, uncompressed and first |
 | 2 | `manifest.json` | Deflate (`8`) | Yes | Container metadata, game digest, media list, `machine` / `session` / `optional` descriptors with sizes and SHA-256 digests |
 | 3 | `media/cart.{eep,sra,fla}`, `media/pak1.mpk`..`media/pak4.mpk` | Deflate (`8`) | As present | Raw in-game saves in deterministic device order, outside `machine.bin` |
-| 4 | `extension.bin` | Deflate (`8`) | If named in `session` | Fixed 340-byte extension checkpoint |
+| 4 | `extension.bin` | Stored (`0`) | If named in `session` | Fixed 340-byte extension checkpoint |
 | 5 | `card.json` | Deflate (`8`) | No | Optional user metadata (`title`, `note`, `saved_at_ms`, `play_time_s`), capped at 64 KiB; over-long text is refused, never silently truncated |
 | 6 | `picture.rgba` | Deflate (`8`) | No | Optional 160x120 raw RGBA8 thumbnail (exactly 76,800 bytes) — no image parser on untrusted input |
 | 7 | `machine.bin` | Deflate (`8`) | State archives only | Versioned machine payload (`FN64MACH`) |
@@ -34,26 +34,26 @@ A `.fn64save` file is a restricted pure-Rust ZIP32 archive (`CONTAINER_FORMAT = 
 - **Read-only refusal:** files are inspected read-only. A newer `container` or `machine.format` returns a typed `NewerVersion` error while leaving the file byte-identical. For a newer `machine.format` in container 1, verified `media/*`, `card.json`, and `picture.rgba` remain accessible.
 - **Media recovery on damage:** in-game saves live outside `machine.bin`, listed by container 1 alone. Even if `machine.bin` is corrupt or truncated mid-tail (destroying the EOCD/central directory), intact media members uniquely bounded in the archive prefix and individually verified against a readable container-1 `manifest.json` are still recovered.
 - **Optional member isolation:** corrupt `card.json` or `picture.rgba` yields a per-member `OptionalOutcome::Damaged` placeholder without blocking `machine.bin` state loading or media recovery.
-- **Stream-preserving card edits:** `rewrite_card_preserving_streams` updates `card.json` and increments `manifest.revision` while copying `machine.bin`, `media/*`, `extension.bin`, and `picture.rgba` compressed byte streams verbatim.
+- **Stream-preserving card edits:** `rewrite_card_preserving_streams` updates `card.json`, increments `manifest.revision`, preserves unknown forward-compatibility keys in `manifest.json`, and copies `machine.bin`, `media/*`, `extension.bin`, and `picture.rgba` compressed byte streams verbatim.
 - **Allowlisted export:** `sanitized_export` rebuilds an archive strictly from an allowlist (stripping unknown fields, recording no usernames, host paths, machine names, or build commits). State exports refuse partial media subsets so machine state and media cannot become inconsistent; media-only exports may select specific media.
 
 ## Machine Payload Format 26 (`F26`)
 
 `machine.bin` starts with the 8-byte ASCII magic `FN64MACH` followed by `u32` little-endian `format_version` (`26`), then 11 fixed-order sections defined in `crates/fn64-save-format/src/v26.rs`:
 
-1. `timing` — recorded CPU clock name and RDP retirement policy name
-2. `cpu` — VR4300 GPRs, HI/LO, PC, LLbit, COP0/TLB, FPU registers, `PendingException`, `PendingFpuException`, `BranchDelay`, `GuestExit`, cache tags, and `predecessor`
-3. `clocks` — master cycle count, scheduled device event queue, and VI frame/field counters
-4. `rcp` — MI, VI, AI (including `PendingAi.paused_remaining`), PI (registers, transfer buffer, bus latch, `PendingPi`), RI, SI (registers, PIF RAM, `si_word_addr`/`si_word_data`, `PendingSi`), diagnostic registers, and `PendingDma`
-5. `rsp` — DMEM, IMEM, SP registers, `SpDmaReadback`, scalar/vector interpreter state, and HLE task state
-6. `rdp` — DPC/DPS registers, `RdpWork` (`drawing`), full-sync state, and raster/TMem/RDP command state
-7. `cart` — cartridge save chip kind and volatile write/command latches (raw persistent bytes sit in `media/cart.*`)
-8. `ports` — four controller port accessories, swap progress, and transfer-pak/rumble latches (raw Controller Pak bytes sit in `media/pak{1..4}.mpk`)
-9. `rdram` — RDRAM size and bytes (4 MiB or 8 MiB)
-10. `hidden` — hidden-bit coverage buffer and depth surface metadata
-11. `residual` — explicit F26 residual compatibility fields tracked in `crates/fn64-save-format/disposition.toml`
+1. `timing` — recorded CPU clock name, RDP retirement policy name, `predecessor`, and instruction/data cache tag arrays (`512` lines each)
+2. `cpu` — `pc`, `wide_pc`, VR4300 GPRs, `hi`/`lo`, `physical_fgrs`, `fcsr`, `ll_bit`, COP0 registers, and 32 TLB entries
+3. `clocks` — `sim_time`, `cpu_cycles`, `cpu_cycle_remainder`, and `cp0_count_phase`
+4. `rcp` — MI, VI, AI (including `current_ai`/`queued_ai` and `PendingAi.paused_remaining`), PI (registers, transfer buffer, bus latch, status), RI, SI (registers, PIF RAM, `si_word_addr`/`si_word_data`), `DiagnosticRegisters`, SP registers/DMEM/IMEM/`SpDmaReadback`/`sp_semaphore`, and DPC registers
+5. `rsp` — `RspInterpreter` (`Reset`, `Exact`, or `HleCompatibility`)
+6. `rdp` — `work_drawing`, `renderer_present`, and optional `RdpRendererState` (image targets up to the 16 MiB RDP bus layout, scissor, tiles, TMEM, combiner/color/depth registers)
+7. `cart` — cartridge save chip kind and volatile `FlashRegisters` (raw persistent bytes sit in `media/cart.*`)
+8. `ports` — four controller port accessories, Controller Pak metadata (`bank_count`, `active_bank`), and `pending_swap` progress (raw Controller Pak bytes sit in `media/pak{1..4}.mpk`)
+9. `rdram` — fixed 8 MiB RDRAM (`FixedBytes<8_388_608>`)
+10. `hidden` — `memory_present` and optional `HiddenRdpMemory` (`layout_bytes` up to 8 MiB and sparse 4,096-slot coverage pages)
+11. `residual` — explicit F26 residual compatibility fields (scheduler `events`, `vi_manager`, `controller_manager`, `rsp_boot_images`, `loaded_rsp_task`, `rsp_task_lineages`, `rsp_overlay_registers`, `renderer_residual` with `depth_surfaces`, etc.) tracked in `crates/fn64-save-format/disposition.toml`
 
-Every wire field uses fixed-width little-endian encoding via `crates/fn64-save-format/src/codec.rs` with explicit length bounds, tag enumerations, and range checks (`v26::Machine::validate`).
+Every wire field uses fixed-width little-endian encoding via `crates/fn64-save-format/src/codec.rs` with explicit length bounds, tag enumerations, range checks, and the 32 MiB encoded payload cap enforced by `v26::Machine::validate`.
 
 ### Timing Compatibility Decoupling
 
@@ -71,9 +71,13 @@ Every wire field uses fixed-width little-endian encoding via `crates/fn64-save-f
 - **v25 Disposition Audit (`crates/fn64-save-format/disposition.toml`):** maps every path from `crates/fn64-save-format/schema/v25_baseline_shape.txt` exactly once to either a keep/residual F26 field or an exclusion naming its capture-cut predicate term.
 - **CI & Local Gate (`scripts/check-save-format.py`):** wired into `.github/workflows/ci.yml` (`# local-gate: light`). Verifies append-only `RELEASED_FORMATS`, frozen released schemas/fixtures against `origin/main`, presence of current schema/fixtures/upgrade steps, absence of `Default::default()` and `..` in `migrate.rs` upgrade functions, and completeness of timing rules. Run `python3 scripts/check-save-format.py --self-test` to verify all failure modes.
 
-## Synthetic Fixtures
+## Synthetic & Historical Fixtures
 
-All checked-in fixtures under `crates/fn64-save-format/fixtures/` are **100% synthetic** and contain zero commercial ROM bytes, titles, or hashes. They are generated deterministically by `crates/fn64-save-format/examples/generate_fixtures.rs` and indexed with SHA-256 digests and declared non-zero RDRAM regions in `crates/fn64-save-format/fixtures/fixtures_manifest.toml`.
+All checked-in fixtures under `crates/fn64-save-format/fixtures/` contain **zero commercial ROM bytes, titles, or hashes**:
+
+- F26 `.fn64save` fixtures (`v26_state_basic`, `v26_state_rich`, `v26_media_only`, `v26_older_clock`, `v99_future_machine`) and the unfinished-EEPROM edge-case fixture (`v25_unfinished_eeprom.fn64state`) are generated deterministically by `crates/fn64-save-format/examples/generate_fixtures.rs`.
+- The four historical legacy fixtures (`v1_fn64stat.fn64state`, `v1_fn64sta2.fn64state`, `v2_fn64sta2.fn64state`, `v25_fn64sta2.fn64state`) were emitted by the real writers at commits `ef8d212c8`, `926b1ecf3`, `a589d3876`, and `ea58d5163` running `fn64-session`'s own synthetic kernel with patterned synthetic cartridge saves and Controller Paks.
+- Every fixture is indexed with its SHA-256 digest, declared non-zero RDRAM regions, and expected recovered media hashes in `crates/fn64-save-format/fixtures/fixtures_manifest.toml`.
 
 ## Removable Legacy Dev-Save Recovery
 

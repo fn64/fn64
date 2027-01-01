@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1103,4 +1103,381 @@ fn wire_decoder_rejects_huge_lengths_and_prefix_truncations_without_panicking() 
         v26::Machine::decode_payload(&huge),
         Err(WireDecodeError::LengthExceedsLimit { .. })
     ));
+}
+
+// ---------------------------------------------------------------------------
+// 9. R2 regression tests: B1 lineages min-size, B2 16 MiB RDP bus layout,
+//    32 MiB & 64-entry writer caps, and unknown-manifest-key card rewrite
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rendererless_round_trip_with_rsp_task_lineages_none_and_some() {
+    use fn64_save_format::codec::BoundedVec;
+    use fn64_save_format::v26::{
+        OsTaskHeader, RspTaskLineageEntry, RspTaskLineagePhase, TaskMicrocodeDataIdentity,
+    };
+
+    let make_entry = |key: u32, with_identity: bool| RspTaskLineageEntry {
+        key,
+        admission_generation: u64::from(key),
+        original_header: OsTaskHeader::default(),
+        data_identity: with_identity.then_some(TaskMicrocodeDataIdentity {
+            addr: 0x0000_5000 + key,
+            size: 512,
+            sha256: [0x42; 32],
+        }),
+        phase: RspTaskLineagePhase::ResumeAuthorized,
+    };
+
+    let cases: &[(&str, Vec<RspTaskLineageEntry>)] = &[
+        ("1_none", vec![make_entry(0x1000, false)]),
+        ("1_some", vec![make_entry(0x1000, true)]),
+        ("2_none_none", vec![make_entry(0x1000, false), make_entry(0x2000, false)]),
+        ("2_none_some", vec![make_entry(0x1000, false), make_entry(0x2000, true)]),
+        ("2_some_some", vec![make_entry(0x1000, true), make_entry(0x2000, true)]),
+    ];
+
+    for (label, lineages) in cases {
+        let mut machine = v26::Machine::minimal_valid();
+        // Renderer-less save: `renderer_present = false`, `renderer = None`, `renderer_residual = None`.
+        assert!(!machine.rdp.renderer_present);
+        assert!(machine.residual.renderer_residual.is_none());
+        machine.residual.rsp_task_lineages = BoundedVec(lineages.clone());
+        machine.validate().unwrap_or_else(|e| panic!("case {label} validate: {e}"));
+
+        let payload = machine.encode_payload();
+        let decoded = v26::Machine::decode_payload(&payload)
+            .unwrap_or_else(|e| panic!("case {label} decode: {e}"));
+        assert_eq!(decoded, machine, "case {label} payload round-trip");
+
+        let archive = write_archive(&SaveArchiveBuilder {
+            save_id: format!("r2-b1-{label}"),
+            revision: 1,
+            game_sha256: "a".repeat(64),
+            media: Vec::new(),
+            machine: Some(machine.clone()),
+            session: None,
+            extension_bin: None,
+            card: None,
+            picture: None,
+        })
+        .unwrap_or_else(|e| panic!("case {label} write_archive: {e}"));
+
+        let inspected = inspect_archive(&archive, None);
+        assert_eq!(
+            inspected.status,
+            ArchiveStatus::ReadyState,
+            "case {label} archive must load cleanly as ReadyState"
+        );
+        assert_eq!(inspected.machine.as_deref(), Some(&machine));
+    }
+}
+
+fn empty_rdp_renderer() -> v26::RdpRendererState {
+    use fn64_save_format::codec::FixedBytes;
+    v26::RdpRendererState {
+        other_mode_high: 0,
+        other_mode_low: 0,
+        color_image: None,
+        z_image: None,
+        fill_color: None,
+        env_color: 0,
+        prim_color: v26::PrimColor::default(),
+        blend_color: 0,
+        fog_color: 0,
+        convert: None,
+        key_r: None,
+        key_gb: None,
+        prim_depth: None,
+        combine_low: 0,
+        combine_high: 0,
+        scissor: None,
+        texture_image: None,
+        tiles: [v26::TileKeptState::default(); 8],
+        tmem_bytes: FixedBytes::zeroed(),
+    }
+}
+
+#[test]
+fn rdp_image_addresses_accept_16_mib_bus_layout_while_packet_and_hidden_stay_8_mib() {
+    use fn64_save_format::v26::{
+        ColorImage, HiddenRdpMemory, ImageFormat, PhysicalAddress, PixelSize,
+        RendererResidual, TextureImage, ZImage,
+    };
+
+    let mut machine = v26::Machine::minimal_valid();
+    machine.rdp.renderer_present = true;
+    machine.residual.renderer_residual = Some(Box::new(RendererResidual::default()));
+    let mut renderer = empty_rdp_renderer();
+    renderer.color_image = Some(ColorImage {
+        format: ImageFormat::Rgba,
+        size: PixelSize::Bits16,
+        width: 320,
+        address: PhysicalAddress {
+            layout_bytes: v26::RDP_BUS_LAYOUT_MAX_BYTES,
+            address: 0x00A0_0000,
+        },
+    });
+    renderer.z_image = Some(ZImage {
+        address: PhysicalAddress {
+            layout_bytes: v26::RDP_BUS_LAYOUT_MAX_BYTES,
+            address: 0x00B0_0000,
+        },
+    });
+    renderer.texture_image = Some(TextureImage {
+        format: ImageFormat::Rgba,
+        size: PixelSize::Bits16,
+        width: 64,
+        address: PhysicalAddress {
+            layout_bytes: v26::RDP_BUS_LAYOUT_MAX_BYTES,
+            address: 0x00C0_0000,
+        },
+        packet_layout_bytes: v26::RDRAM_BYTES as u32,
+    });
+    machine.rdp.renderer = Some(Box::new(renderer));
+
+    // 16 MiB RDP bus layout accepted for color_image, z_image, and texture_image.
+    machine.validate().expect("16 MiB RDP bus layout must validate");
+    let raw = machine.encode_payload();
+    let decoded = v26::Machine::decode_payload(&raw).expect("decode 16 MiB layout");
+    decoded.validate().expect("decoded 16 MiB layout validates");
+
+    // > 16 MiB still rejected for RDP image addresses.
+    let mut over_16 = machine.clone();
+    over_16.rdp.renderer.as_mut().unwrap().texture_image.as_mut().unwrap().address.layout_bytes =
+        v26::RDP_BUS_LAYOUT_MAX_BYTES + 1;
+    assert!(matches!(
+        over_16.validate(),
+        Err(v26::ValidationError::Range { field: "rdp.texture_image.address", .. })
+    ));
+
+    // packet_layout_bytes remains capped at 8 MiB.
+    let mut over_pkt = machine.clone();
+    over_pkt.rdp.renderer.as_mut().unwrap().texture_image.as_mut().unwrap().packet_layout_bytes =
+        v26::RDRAM_BYTES as u32 + 1;
+    assert!(matches!(
+        over_pkt.validate(),
+        Err(v26::ValidationError::Range {
+            field: "rdp.texture_image.packet_layout_bytes",
+            ..
+        })
+    ));
+
+    // hidden.memory.layout_bytes remains capped at 8 MiB.
+    let mut over_hidden = machine;
+    over_hidden.hidden.memory_present = true;
+    over_hidden.hidden.memory = Some(HiddenRdpMemory {
+        layout_bytes: v26::RDP_BUS_LAYOUT_MAX_BYTES,
+        coverage_pages: Default::default(),
+    });
+    assert!(matches!(
+        over_hidden.validate(),
+        Err(v26::ValidationError::Range { field: "hidden.memory.layout_bytes", .. })
+    ));
+}
+
+#[test]
+fn validate_and_write_archive_reject_oversized_machine_and_rsp_boot_images_without_panic() {
+    use fn64_save_format::codec::{BoundedBytes, BoundedVec};
+    use fn64_save_format::v26::{
+        DepthSurface, HiddenCoveragePage, HiddenRdpMemory, RendererResidual,
+        RspBootImageEntry,
+    };
+
+    // 1. 65 RSP boot images (> MAX_RSP_BOOT_IMAGES = 64) rejected cleanly without panicking.
+    let mut too_many_boots = v26::Machine::minimal_valid();
+    too_many_boots.residual.rsp_boot_images = BoundedVec(
+        (0u32..65)
+            .map(|k| RspBootImageEntry {
+                key: k + 1,
+                bytes: BoundedBytes(vec![0xAA; 4]),
+            })
+            .collect(),
+    );
+    assert!(matches!(
+        too_many_boots.validate(),
+        Err(v26::ValidationError::Range { field: "residual.rsp_boot_images", .. })
+    ));
+    assert!(matches!(
+        write_archive(&SaveArchiveBuilder {
+            save_id: "too-many-boots".into(),
+            revision: 1,
+            game_sha256: "b".repeat(64),
+            media: Vec::new(),
+            machine: Some(too_many_boots),
+            session: None,
+            extension_bin: None,
+            card: None,
+            picture: None,
+        }),
+        Err(ContainerError::Validation(_))
+    ));
+
+    // 2. Oversized individual RSP boot image (> 4096 bytes) rejected cleanly.
+    let mut big_boot = v26::Machine::minimal_valid();
+    big_boot.residual.rsp_boot_images = BoundedVec(vec![RspBootImageEntry {
+        key: 1,
+        bytes: BoundedBytes(vec![0xBB; v26::MAX_RSP_BOOT_IMAGE_BYTES as usize + 1]),
+    }]);
+    assert!(matches!(
+        big_boot.validate(),
+        Err(v26::ValidationError::Range { field: "residual.rsp_boot_images.bytes", .. })
+    ));
+
+    // 3. Machine whose combined RDRAM (8 MiB) + hidden coverage (1024 pages = 16 MiB) +
+    //    depth surface (2.5M cells = 10 MiB) exceeds the reader's 32 MiB cap is rejected
+    //    by BOTH validate() and write_archive() cleanly without writing an unreadable file.
+    let mut huge_machine = v26::Machine::minimal_valid();
+    huge_machine.rdp.renderer_present = true;
+    huge_machine.rdp.renderer = Some(Box::new(empty_rdp_renderer()));
+    huge_machine.hidden.memory_present = true;
+    let pages: Vec<HiddenCoveragePage> = (0u32..1024)
+        .map(|idx| HiddenCoveragePage {
+            page_index: idx,
+            slots: Box::new([0u32; v26::HIDDEN_COVERAGE_PAGE_SLOTS]),
+        })
+        .collect();
+    huge_machine.hidden.memory = Some(HiddenRdpMemory {
+        layout_bytes: v26::RDRAM_BYTES as u32,
+        coverage_pages: BoundedVec(pages),
+    });
+    huge_machine.residual.renderer_residual = Some(Box::new(RendererResidual {
+        depth_surfaces: BoundedVec(vec![DepthSurface {
+            address: 0x0010_0000,
+            width: 2500,
+            height: 1000,
+            packed_cells: BoundedVec(vec![0u32; 2_500_000]),
+        }]),
+        ..RendererResidual::default()
+    }));
+    assert!(
+        huge_machine.encoded_payload_len() > v26::MAX_MACHINE_PAYLOAD_BYTES,
+        "test machine must exceed 32 MiB cap"
+    );
+    assert!(matches!(
+        huge_machine.validate(),
+        Err(v26::ValidationError::Range { field: "machine.encoded_bytes", .. })
+    ));
+    assert!(matches!(
+        write_archive(&SaveArchiveBuilder {
+            save_id: "huge-machine".into(),
+            revision: 1,
+            game_sha256: "c".repeat(64),
+            media: Vec::new(),
+            machine: Some(huge_machine),
+            session: None,
+            extension_bin: None,
+            card: None,
+            picture: None,
+        }),
+        Err(ContainerError::Validation(_))
+    ));
+}
+
+#[test]
+fn card_rewrite_preserves_unknown_manifest_keys_while_sanitized_export_strips_them() {
+    let basic_bytes =
+        fs::read(crate_root().join("fixtures/v26_state_basic.fn64save")).unwrap();
+    let inspected = inspect_archive(&basic_bytes, None);
+    assert_eq!(inspected.status, ArchiveStatus::ReadyState);
+
+    // Rebuild an archive identical to basic_bytes except with unknown forward-compat
+    // top-level and nested keys injected into `manifest.json`.
+    let orig_manifest = inspected.manifest.unwrap();
+    let mut raw_val = serde_json::to_value(&orig_manifest).unwrap();
+    raw_val.as_object_mut().unwrap().insert(
+        "future_top_level".into(),
+        serde_json::json!({ "feature": "v2", "flags": [1, 2, 3] }),
+    );
+    raw_val["machine"]
+        .as_object_mut()
+        .unwrap()
+        .insert("future_machine_hint".into(), serde_json::json!("keep-me"));
+    let extended_manifest = serde_json::to_vec_pretty(&raw_val).unwrap();
+
+    let machine_raw = inspected.machine.unwrap().encode_payload();
+    let eeprom = &inspected.recovered_media[0].bytes;
+    let pak1 = &inspected.recovered_media[1].bytes;
+    let card_raw = match inspected.card {
+        OptionalOutcome::Present(c) => c.to_json_bytes().unwrap(),
+        _ => panic!("expected card"),
+    };
+    let pic_raw = match inspected.picture {
+        OptionalOutcome::Present(p) => p.into_bytes(),
+        _ => panic!("expected picture"),
+    };
+
+    let archive_with_unknown = build_custom_zip(&[
+        ("mimetype", MIMETYPE.as_bytes(), 0),
+        ("manifest.json", &extended_manifest, 8),
+        ("media/cart.eep", eeprom, 8),
+        ("media/pak1.mpk", pak1, 8),
+        ("card.json", &card_raw, 8),
+        ("picture.rgba", &pic_raw, 8),
+        ("machine.bin", &machine_raw, 8),
+    ]);
+
+    let before_machine_stream =
+        raw_compressed_member_slice(&archive_with_unknown, "machine.bin").unwrap();
+
+    let edited = rewrite_card_preserving_streams(
+        &archive_with_unknown,
+        Some(&Card {
+            title: Some("Edited Forward-Compat Card".into()),
+            note: Some("Unknown manifest keys must survive".into()),
+            saved_at_ms: Some(1_798_761_600_000),
+            play_time_s: Some(99),
+            request_instant: None,
+            capture_instant: None,
+            overshoot_delta: None,
+        }),
+    )
+    .expect("card rewrite succeeds");
+
+    // Compressed machine stream copied byte-for-byte.
+    let after_machine_stream = raw_compressed_member_slice(&edited, "machine.bin").unwrap();
+    assert_eq!(before_machine_stream, after_machine_stream);
+
+    // Extract raw `manifest.json` from edited archive and verify unknown keys survived!
+    let edited_manifest_comp = raw_compressed_member_slice(&edited, "manifest.json").unwrap();
+    let mut edited_manifest_raw = Vec::new();
+    flate2::read::DeflateDecoder::new(edited_manifest_comp)
+        .read_to_end(&mut edited_manifest_raw)
+        .unwrap();
+    let edited_val: serde_json::Value = serde_json::from_slice(&edited_manifest_raw).unwrap();
+    assert_eq!(
+        edited_val["future_top_level"],
+        serde_json::json!({ "feature": "v2", "flags": [1, 2, 3] }),
+        "card rewrite must preserve unknown top-level manifest keys"
+    );
+    assert_eq!(
+        edited_val["machine"]["future_machine_hint"],
+        serde_json::json!("keep-me"),
+        "card rewrite must preserve unknown nested manifest keys"
+    );
+    assert_eq!(edited_val["revision"], serde_json::json!(orig_manifest.revision + 1));
+
+    // Meanwhile sanitized_export (#1012) MUST strip unknown keys via the allowlist!
+    let exported = sanitized_export(
+        &edited,
+        &SanitizedExportOptions {
+            new_save_id: "sanitized-strip-unknown".into(),
+            include_machine: true,
+            selected_media: None,
+            include_picture: false,
+            include_title: false,
+            include_note: false,
+            include_saved_at: false,
+            include_play_time: false,
+        },
+    )
+    .expect("sanitized export succeeds");
+    let exp_manifest_comp = raw_compressed_member_slice(&exported, "manifest.json").unwrap();
+    let mut exp_manifest_raw = Vec::new();
+    flate2::read::DeflateDecoder::new(exp_manifest_comp)
+        .read_to_end(&mut exp_manifest_raw)
+        .unwrap();
+    let exp_val: serde_json::Value = serde_json::from_slice(&exp_manifest_raw).unwrap();
+    assert!(exp_val.get("future_top_level").is_none());
+    assert!(exp_val["machine"].get("future_machine_hint").is_none());
 }

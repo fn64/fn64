@@ -43,7 +43,7 @@ pub const MAX_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum number of ZIP entries parsed in one archive.
 pub const MAX_ZIP_ENTRIES: usize = 32;
 /// Maximum uncompressed `machine.bin` size (32 MiB; real F26 is ~8.5 MiB).
-pub const MAX_MACHINE_UNCOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_MACHINE_UNCOMPRESSED_BYTES: usize = v26::MAX_MACHINE_PAYLOAD_BYTES;
 /// Maximum uncompressed size of any single media file (16-bank pak = 512 KiB).
 pub const MAX_MEDIA_UNCOMPRESSED_BYTES: usize = 16 * CONTROLLER_PAK_BANK_BYTES;
 /// Maximum sum of uncompressed bytes across all members in one archive (40 MiB).
@@ -288,6 +288,12 @@ pub fn write_archive(builder: &SaveArchiveBuilder) -> Result<Vec<u8>, ContainerE
         Some(machine) => {
             machine.validate()?;
             let raw = machine.encode_payload();
+            if raw.len() > MAX_MACHINE_UNCOMPRESSED_BYTES {
+                return Err(ContainerError::InvalidArchive(format!(
+                    "encoded machine.bin size {} exceeds cap {MAX_MACHINE_UNCOMPRESSED_BYTES}",
+                    raw.len()
+                )));
+            }
             let desc = MachineDescriptor {
                 format: MACHINE_FORMAT,
                 size: raw.len() as u64,
@@ -508,7 +514,7 @@ pub fn rewrite_card_preserving_streams(
         .ok_or_else(|| ContainerError::CannotRewrite("missing manifest.json".into()))?;
     let manifest_raw = extract_member_bytes(archive_bytes, manifest_entry, MAX_MANIFEST_BYTES)
         .map_err(ContainerError::CannotRewrite)?;
-    let mut manifest = Manifest::parse_json(&manifest_raw)?;
+    let manifest = Manifest::parse_json(&manifest_raw)?;
 
     // Reject extra members before rewriting.
     let allowed = allowed_member_names(&manifest);
@@ -527,19 +533,61 @@ pub fn rewrite_card_preserving_streams(
         None => None,
     };
 
-    manifest.revision = manifest.revision.checked_add(1).ok_or_else(|| {
+    let new_revision = manifest.revision.checked_add(1).ok_or_else(|| {
         ContainerError::CannotRewrite("manifest revision counter exhausted".into())
     })?;
-    manifest.optional.retain(|o| o.name != "card.json");
+
+    // Mutate only `revision` and the `card.json` entry of `optional` on the raw
+    // JSON Value so unknown forward-compatibility keys in `manifest.json` survive
+    // card edits untouched (#1011).
+    let mut raw_manifest: serde_json::Value = serde_json::from_slice(&manifest_raw)
+        .map_err(|e| ContainerError::CannotRewrite(format!("manifest json error: {e}")))?;
+    let root_obj = raw_manifest.as_object_mut().ok_or_else(|| {
+        ContainerError::CannotRewrite("manifest root must be a JSON object".into())
+    })?;
+    root_obj.insert("revision".into(), serde_json::Value::from(new_revision));
+
+    let mut optional_arr: Vec<serde_json::Value> = match root_obj.remove("optional") {
+        Some(serde_json::Value::Array(items)) => items
+            .into_iter()
+            .filter(|v| v.get("name").and_then(|n| n.as_str()) != Some("card.json"))
+            .collect(),
+        Some(_) => {
+            return Err(ContainerError::CannotRewrite(
+                "manifest optional field must be an array".into(),
+            ));
+        }
+        None => Vec::new(),
+    };
     if let Some(cb) = &new_card_bytes {
-        manifest.optional.push(OptionalDescriptor {
+        let card_entry = serde_json::to_value(OptionalDescriptor {
             name: "card.json".into(),
             size: cb.len() as u64,
             sha256: sha256_hex(cb),
+        })
+        .map_err(|e| ContainerError::CannotRewrite(format!("card descriptor encode error: {e}")))?;
+        optional_arr.push(card_entry);
+        optional_arr.sort_by(|a, b| {
+            let na = a.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            let nb = b.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            na.cmp(nb)
         });
-        manifest.optional.sort_by(|a, b| a.name.cmp(&b.name));
     }
-    let new_manifest_bytes = manifest.to_json_bytes()?;
+    if !optional_arr.is_empty() {
+        root_obj.insert("optional".into(), serde_json::Value::Array(optional_arr));
+    }
+
+    let new_manifest_bytes = serde_json::to_vec_pretty(&raw_manifest)
+        .map_err(|e| ContainerError::CannotRewrite(format!("manifest serialize error: {e}")))?;
+    if new_manifest_bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(ManifestError::SizeExceedsLimit {
+            len: new_manifest_bytes.len(),
+            limit: MAX_MANIFEST_BYTES,
+        }
+        .into());
+    }
+    // Re-verify rewritten manifest against strict parser before emitting archive.
+    let _ = Manifest::parse_json(&new_manifest_bytes)?;
 
     // Rebuild ZIP copying raw compressed slices byte-for-byte for every non-manifest, non-card member.
     let mut out_members = Vec::<RawZipMember>::new();

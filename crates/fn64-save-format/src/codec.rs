@@ -38,69 +38,109 @@ pub enum WireDecodeError {
     InvalidValue { what: &'static str, value: u64 },
 }
 
-/// Deterministic little-endian byte writer.
+#[derive(Clone, Debug)]
+enum WriterSink {
+    Buf(Vec<u8>),
+    Count(usize),
+}
+
+impl Default for WriterSink {
+    fn default() -> Self {
+        Self::Buf(Vec::new())
+    }
+}
+
+/// Deterministic little-endian byte writer (supports zero-allocation byte counting).
 #[derive(Clone, Debug, Default)]
 pub struct WireWriter {
-    buf: Vec<u8>,
+    sink: WriterSink,
 }
 
 impl WireWriter {
     pub fn new() -> Self {
-        Self { buf: Vec::new() }
+        Self {
+            sink: WriterSink::Buf(Vec::new()),
+        }
     }
 
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            buf: Vec::with_capacity(capacity),
+            sink: WriterSink::Buf(Vec::with_capacity(capacity)),
+        }
+    }
+
+    /// Create a zero-allocation counter writer to compute exact encoded length.
+    pub fn counting() -> Self {
+        Self {
+            sink: WriterSink::Count(0),
+        }
+    }
+
+    pub fn written_len(&self) -> usize {
+        match &self.sink {
+            WriterSink::Buf(buf) => buf.len(),
+            WriterSink::Count(n) => *n,
         }
     }
 
     pub fn into_bytes(self) -> Vec<u8> {
-        self.buf
+        match self.sink {
+            WriterSink::Buf(buf) => buf,
+            WriterSink::Count(_) => Vec::new(),
+        }
     }
 
     pub fn as_slice(&self) -> &[u8] {
-        &self.buf
+        match &self.sink {
+            WriterSink::Buf(buf) => buf.as_slice(),
+            WriterSink::Count(_) => &[],
+        }
     }
 
     pub fn write_u8(&mut self, value: u8) {
-        self.buf.push(value);
+        match &mut self.sink {
+            WriterSink::Buf(buf) => buf.push(value),
+            WriterSink::Count(n) => *n = n.saturating_add(1),
+        }
     }
 
     pub fn write_bool(&mut self, value: bool) {
-        self.buf.push(u8::from(value));
+        self.write_u8(u8::from(value));
     }
 
     pub fn write_u16(&mut self, value: u16) {
-        self.buf.extend_from_slice(&value.to_le_bytes());
+        self.write_raw(&value.to_le_bytes());
     }
 
     pub fn write_u32(&mut self, value: u32) {
-        self.buf.extend_from_slice(&value.to_le_bytes());
+        self.write_raw(&value.to_le_bytes());
     }
 
     pub fn write_u64(&mut self, value: u64) {
-        self.buf.extend_from_slice(&value.to_le_bytes());
+        self.write_raw(&value.to_le_bytes());
     }
 
     pub fn write_i8(&mut self, value: i8) {
-        self.buf.extend_from_slice(&value.to_le_bytes());
+        self.write_raw(&value.to_le_bytes());
     }
 
     pub fn write_i16(&mut self, value: i16) {
-        self.buf.extend_from_slice(&value.to_le_bytes());
+        self.write_raw(&value.to_le_bytes());
     }
 
     pub fn write_i32(&mut self, value: i32) {
-        self.buf.extend_from_slice(&value.to_le_bytes());
+        self.write_raw(&value.to_le_bytes());
     }
 
     pub fn write_i64(&mut self, value: i64) {
-        self.buf.extend_from_slice(&value.to_le_bytes());
+        self.write_raw(&value.to_le_bytes());
     }
 
     pub fn write_raw(&mut self, bytes: &[u8]) {
-        self.buf.extend_from_slice(bytes);
+        match &mut self.sink {
+            WriterSink::Buf(buf) => buf.extend_from_slice(bytes),
+            WriterSink::Count(n) => *n = n.saturating_add(bytes.len()),
+        }
     }
 
     pub fn write_len_u32(&mut self, len: usize) {
