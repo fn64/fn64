@@ -34,6 +34,7 @@ const FRAMEBUFFER_COLOR_DUMMY_BUFFER_SIZE: u64 = 4;
 
 pub(super) struct GpuDevice {
     pub(super) device: wgpu::Device,
+    pub(super) device_token: crate::GpuDeviceToken,
     pub(super) queue: wgpu::Queue,
     pub(super) device_type: wgpu::DeviceType,
     pub(super) max_anisotropy: u16,
@@ -179,6 +180,7 @@ impl UninitializedTrianglePipeline {
         let max_anisotropy = max_anisotropy_for_downlevel(adapter.get_downlevel_capabilities());
         let gpu = GpuDevice {
             device,
+            device_token: crate::GpuDeviceToken::mint(),
             queue,
             device_type: adapter_info.device_type,
             max_anisotropy,
@@ -192,7 +194,7 @@ impl UninitializedTrianglePipeline {
 }
 
 impl TrianglePipelineRenderer {
-    /// The features and limits [`Self::from_shared_device`] requires, which a
+    /// The features and limits [`Self::from_shared_device_with_token`] requires, which a
     /// presenter requests when it creates the device it will share.
     pub fn shared_device_requirements() -> (wgpu::Features, wgpu::Limits) {
         let features = if compute_gpu_timing_enabled() {
@@ -209,23 +211,31 @@ impl TrianglePipelineRenderer {
     ///
     /// Uncaptured errors on the shared device are recorded by the renderer
     /// and logged for the device owner.
-    pub fn from_shared_device(
+    pub(crate) fn from_shared_device_with_token(
         device: wgpu::Device,
         queue: wgpu::Queue,
         adapter_info: wgpu::AdapterInfo,
+        device_token: crate::GpuDeviceToken,
     ) -> Result<Box<Self>, TrianglePipelineError> {
         let downlevel = fallback_downlevel_for_shared_adapter(&adapter_info);
-        Self::from_shared_device_with_downlevel(device, queue, adapter_info, downlevel)
+        Self::from_shared_device_with_downlevel_and_token(
+            device,
+            queue,
+            adapter_info,
+            downlevel,
+            device_token,
+        )
     }
 
-    /// Like [`Self::from_shared_device`], passing the owning adapter's exact
+    /// Like [`Self::from_shared_device_with_token`], passing the owning adapter's exact
     /// [`wgpu::DownlevelCapabilities`] so `DownlevelFlags::ANISOTROPIC_FILTERING`
     /// gates sampler and shader anisotropy directly.
-    pub fn from_shared_device_with_downlevel(
+    pub(crate) fn from_shared_device_with_downlevel_and_token(
         device: wgpu::Device,
         queue: wgpu::Queue,
         adapter_info: wgpu::AdapterInfo,
         downlevel: wgpu::DownlevelCapabilities,
+        device_token: crate::GpuDeviceToken,
     ) -> Result<Box<Self>, TrianglePipelineError> {
         let (features, limits) = Self::shared_device_requirements();
         if !limits.check_limits(&device.limits()) {
@@ -247,6 +257,7 @@ impl TrianglePipelineRenderer {
         let max_anisotropy = max_anisotropy_for_downlevel(downlevel);
         let gpu = GpuDevice {
             device,
+            device_token,
             queue,
             device_type: adapter_info.device_type,
             max_anisotropy,
@@ -661,6 +672,10 @@ impl TrianglePipelineRenderer {
 
     pub(crate) fn device(&self) -> &wgpu::Device {
         &self.gpu.device
+    }
+
+    pub(crate) const fn device_token(&self) -> crate::GpuDeviceToken {
+        self.gpu.device_token
     }
 
     pub(crate) fn queue(&self) -> &wgpu::Queue {

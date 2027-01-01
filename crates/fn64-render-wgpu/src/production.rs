@@ -96,7 +96,7 @@ pub(crate) mod presentation_geometry;
 mod state;
 
 pub use presentation_geometry::{
-    GeometryTraceSelect, GpuComposedImage, MotionEndpointKey, MotionEndpoints,
+    GeometryTraceSelect, GpuComposedImage, GpuDeviceToken, MotionEndpointKey, MotionEndpoints,
     MotionRenderRefusal, MotionSlotKey, MotionSlotRequest, PresentationAnisotropy,
     PresentationComposeMode, PresentationFallbackDiagnostic, PresentationGeometryControl,
     PresentationGeometryPrecision, PresentationGeometryScale, PresentationMsaa,

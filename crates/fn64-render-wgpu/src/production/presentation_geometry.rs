@@ -18,7 +18,7 @@ pub(crate) fn detail_tables_for_test(
         .expect("valid test scanout tables")
 }
 
-pub use gpu_compose::GpuComposedImage;
+pub use gpu_compose::{GpuComposedImage, GpuDeviceToken};
 #[cfg(all(test, feature = "host-gpu-tests"))]
 pub(crate) use gpu_compose::GpuComposer;
 pub use motion::{MotionRenderRefusal, MotionSlotKey, VramBudgetSnapshot};
@@ -578,7 +578,13 @@ impl PresentationGeometryControl {
         queue: wgpu::Queue,
         adapter_info: wgpu::AdapterInfo,
     ) -> bool {
-        self.attach_shared_device_inner(device, queue, adapter_info, None)
+        self.attach_shared_device_inner(
+            device,
+            queue,
+            adapter_info,
+            None,
+            GpuDeviceToken::mint(),
+        )
     }
 
     /// Like [`Self::attach_shared_device`], supplying the owning adapter's
@@ -592,7 +598,29 @@ impl PresentationGeometryControl {
         adapter_info: wgpu::AdapterInfo,
         downlevel: wgpu::DownlevelCapabilities,
     ) -> bool {
-        self.attach_shared_device_inner(device, queue, adapter_info, Some(downlevel))
+        self.attach_shared_device_inner(
+            device,
+            queue,
+            adapter_info,
+            Some(downlevel),
+            GpuDeviceToken::mint(),
+        )
+    }
+
+    /// Like [`Self::attach_shared_device_with_downlevel`], binding the
+    /// caller's process-unique [`GpuDeviceToken`] so composed images can be
+    /// verified against the caller's device without cross-instance `DeviceId`
+    /// collisions.
+    #[must_use]
+    pub fn attach_shared_device_with_downlevel_and_token(
+        &self,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter_info: wgpu::AdapterInfo,
+        downlevel: wgpu::DownlevelCapabilities,
+        device_token: GpuDeviceToken,
+    ) -> bool {
+        self.attach_shared_device_inner(device, queue, adapter_info, Some(downlevel), device_token)
     }
 
     fn attach_shared_device_inner(
@@ -601,6 +629,7 @@ impl PresentationGeometryControl {
         queue: wgpu::Queue,
         adapter_info: wgpu::AdapterInfo,
         downlevel: Option<wgpu::DownlevelCapabilities>,
+        device_token: GpuDeviceToken,
     ) -> bool {
         let mut slot = self
             .0
@@ -615,6 +644,7 @@ impl PresentationGeometryControl {
             queue,
             adapter_info,
             downlevel,
+            device_token,
         });
         true
     }
@@ -1198,6 +1228,7 @@ pub(super) struct SharedDevice {
     queue: wgpu::Queue,
     adapter_info: wgpu::AdapterInfo,
     downlevel: Option<wgpu::DownlevelCapabilities>,
+    device_token: GpuDeviceToken,
 }
 
 /// A presenter's device, adopted when the worker opens its pipeline. Once the
@@ -2542,19 +2573,22 @@ fn open_worker_pipeline(
         queue,
         adapter_info,
         downlevel,
+        device_token,
     }) = device
     {
         let opened = match downlevel {
-            Some(caps) => crate::TrianglePipelineRenderer::from_shared_device_with_downlevel(
+            Some(caps) => crate::TrianglePipelineRenderer::from_shared_device_with_downlevel_and_token(
                 device,
                 queue,
                 adapter_info,
                 caps,
+                device_token,
             ),
-            None => crate::TrianglePipelineRenderer::from_shared_device(
+            None => crate::TrianglePipelineRenderer::from_shared_device_with_token(
                 device,
                 queue,
                 adapter_info,
+                device_token,
             ),
         };
         return opened.map_err(|error| {
@@ -2711,8 +2745,9 @@ fn worker_renderer(
                         motion::MotionRenderRefusal::GpuRenderFailed(format!("{err:?}"))
                     })?;
                 let composer = composer.get_or_insert_with(|| {
-                    gpu_compose::GpuComposer::new(
+                    gpu_compose::GpuComposer::new_with_token(
                         pipeline.device(),
+                        pipeline.device_token(),
                         pipeline.queue(),
                         pipeline.poll_timeout(),
                     )
@@ -2849,8 +2884,9 @@ fn worker_renderer(
                 return Err(Refusal::UnsupportedScanout);
             }
             let composer = composer.get_or_insert_with(|| {
-                gpu_compose::GpuComposer::new(
+                gpu_compose::GpuComposer::new_with_token(
                     pipeline.device(),
+                    pipeline.device_token(),
                     pipeline.queue(),
                     pipeline.poll_timeout(),
                 )
@@ -2867,7 +2903,8 @@ fn worker_renderer(
                 .resident_image()
                 .and_then(|img| img.as_any().downcast_ref::<GpuComposedImage>())
                 .filter(|img| {
-                    img.device() == pipeline.device()
+                    img.device_token() == pipeline.device_token()
+                        && img.device() == pipeline.device()
                         && img.texture().usage().contains(wgpu::TextureUsages::COPY_SRC)
                         && (tables.native_width * 4)
                             .is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)

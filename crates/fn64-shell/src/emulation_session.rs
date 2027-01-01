@@ -715,14 +715,44 @@ impl<R, F, C> EmulationEndpoint<R, F, C> {
     }
 
     pub fn command_until(&self, deadline: Instant) -> CommandPoll<C> {
-        self.command_for(deadline.saturating_duration_since(Instant::now()))
-    }
-
-    fn command_for(&self, wait: std::time::Duration) -> CommandPoll<C> {
-        match self.commands.recv_timeout(wait) {
-            Ok(command) => CommandPoll::Command(command),
-            Err(RecvTimeoutError::Timeout) => CommandPoll::Idle,
-            Err(RecvTimeoutError::Disconnected) => CommandPoll::Disconnected,
+        // macOS `mpsc::recv_timeout` routinely oversleeps 2-7 ms under OS timer
+        // coalescing, consuming up to 40% of a 60 Hz frame budget before the
+        // next field pump begins. Step down coarse sleeps before a short
+        // yield/spin finish so commands still wake immediately while deadlines
+        // land within sub-millisecond accuracy.
+        const SPIN_FINISH_MARGIN: std::time::Duration = std::time::Duration::from_millis(2);
+        const SHORT_YIELD_THRESHOLD: std::time::Duration = std::time::Duration::from_micros(250);
+        const LONG_WAIT_MARGIN: std::time::Duration = std::time::Duration::from_millis(8);
+        const LONG_WAIT_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(16);
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return self.try_command();
+            }
+            let remaining = deadline - now;
+            if remaining > SPIN_FINISH_MARGIN {
+                let coarse = if remaining > LONG_WAIT_THRESHOLD {
+                    remaining - LONG_WAIT_MARGIN
+                } else {
+                    (remaining - SPIN_FINISH_MARGIN).min(remaining / 2)
+                };
+                match self.commands.recv_timeout(coarse) {
+                    Ok(command) => return CommandPoll::Command(command),
+                    Err(RecvTimeoutError::Disconnected) => return CommandPoll::Disconnected,
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+            } else {
+                match self.try_command() {
+                    CommandPoll::Idle => {
+                        if remaining > SHORT_YIELD_THRESHOLD {
+                            std::thread::yield_now();
+                        } else {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    other => return other,
+                }
+            }
         }
     }
 
@@ -1020,7 +1050,7 @@ pub fn run_paced<R, F, C>(
             Schedule::At(deadline) => {
                 emulator.before_wait();
                 let start = Instant::now();
-                let polled = endpoint.command_for(deadline.saturating_duration_since(start));
+                let polled = endpoint.command_until(deadline);
                 if let Some(sample) = TimedWait::sample(start, deadline, Instant::now(), &polled) {
                     emulator.timed_wait(sample);
                 }

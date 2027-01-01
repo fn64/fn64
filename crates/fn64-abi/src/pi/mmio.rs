@@ -1336,6 +1336,19 @@ fn read_live_si_dma_write_bytes(
     bytes
 }
 
+fn si_dma_rdram_range(
+    request: fn64_runtime::SiDmaRequest,
+    rdram_len: usize,
+) -> Option<fn64_render::ir::PhysicalRange> {
+    let count = request.installed_bytes(rdram_len);
+    if count == 0 {
+        return None;
+    }
+    let start = request.dram_addr.offset();
+    let end = start.checked_add(u32::try_from(count).ok()?)?;
+    fn64_render::ir::PhysicalRange::try_new(start, end).ok()
+}
+
 pub(crate) fn start_live_si_dma(
     request: fn64_runtime::SiDmaRequest,
     owner: PendingSiCompletionOwner,
@@ -1348,22 +1361,37 @@ pub(crate) fn start_live_si_dma(
         "Controller Manager SI request {:?} must stage its frame through start_live_controller_si_dma",
         request.kind
     );
-    with_host(|host| {
+    let deferred_stage = with_host(|host| {
         host.device_fabric.start_si_dma(request)?;
-        if request.kind == fn64_runtime::SiDmaKind::DramToPif {
+        let deferred_stage = if request.kind == fn64_runtime::SiDmaKind::DramToPif {
             let PendingSiCompletionOwner::ProcessRdram { rdram, rdram_len } = owner else {
                 panic!("DramToPif SI DMA requires ProcessRdram completion ownership");
             };
-            let staged = read_live_si_dma_write_bytes(rdram, rdram_len, request);
-            host.device_fabric.stage_pending_si_write(staged);
-        }
+            if crate::has_gpu_resident_ranges() {
+                Some((rdram, rdram_len))
+            } else {
+                let staged = read_live_si_dma_write_bytes(rdram, rdram_len, request);
+                host.device_fabric.stage_pending_si_write(staged);
+                None
+            }
+        } else {
+            None
+        };
         assert!(
             host.pending_si_completion.is_none(),
             "SI hardware accepted a request while prior completion ownership remained live"
         );
         host.pending_si_completion = Some(PendingSiCompletion { request, owner });
-        Ok(())
-    })
+        Ok(deferred_stage)
+    })?;
+    if let Some((rdram, rdram_len)) = deferred_stage {
+        if let Some(range) = si_dma_rdram_range(request, rdram_len) {
+            let _ = crate::sync_gpu_resident_rdram_range(range);
+        }
+        let staged = read_live_si_dma_write_bytes(rdram, rdram_len, request);
+        with_host(|host| host.device_fabric.stage_pending_si_write(staged));
+    }
+    Ok(())
 }
 
 pub(crate) fn start_live_controller_si_dma(
@@ -1776,6 +1804,7 @@ pub(crate) fn write_live_device_mmio_at(vaddr: u64, value: u32, elapsed: Cycles)
                         rdram,
                         rdram_len,
                         None,
+                        None,
                     ))
                 }
                 Ok(Some(_)) => Ok(fn64_runtime::DeviceMmioWriteEffect::None),
@@ -1792,10 +1821,12 @@ pub(crate) fn write_live_device_mmio_at(vaddr: u64, value: u32, elapsed: Cycles)
                 rdram,
                 rdram_len,
                 None,
+                None,
             ));
         }
         let effect = write_result.map_err(|error| format!("raw MMIO write failed: {error}"))?;
         let mut raw_pi_sync = None;
+        let mut raw_si_sync = None;
         if is_pi_dma_start {
             let request = fabric
                 .pending_pi_request()
@@ -1830,8 +1861,12 @@ pub(crate) fn write_live_device_mmio_at(vaddr: u64, value: u32, elapsed: Cycles)
                 .pending_si_request()
                 .expect("SI start register write succeeded without a pending transfer");
             if request.kind == fn64_runtime::SiDmaKind::DramToPif {
-                let staged = read_live_si_dma_write_bytes(rdram, rdram_len, request);
-                fabric.stage_pending_si_write(staged);
+                if crate::has_gpu_resident_ranges() {
+                    raw_si_sync = Some(request);
+                } else {
+                    let staged = read_live_si_dma_write_bytes(rdram, rdram_len, request);
+                    fabric.stage_pending_si_write(staged);
+                }
             }
             host.pending_si_completion = Some(PendingSiCompletion {
                 request,
@@ -1841,9 +1876,9 @@ pub(crate) fn write_live_device_mmio_at(vaddr: u64, value: u32, elapsed: Cycles)
             host.pending_pi_completions.clear();
             fn64_runtime::device_history::forget_early_pi_copies();
         }
-        Ok((effect, rdram, rdram_len, raw_pi_sync))
+        Ok((effect, rdram, rdram_len, raw_pi_sync, raw_si_sync))
     });
-    let (effect, rdram, rdram_len, raw_pi_sync) = match write_outcome {
+    let (effect, rdram, rdram_len, raw_pi_sync, raw_si_sync) = match write_outcome {
         Ok(outcome) => outcome,
         Err(message) => crate::guest_crash::raise_guest_fault("raw_mmio_write", message),
     };
@@ -1857,6 +1892,13 @@ pub(crate) fn write_live_device_mmio_at(vaddr: u64, value: u32, elapsed: Cycles)
                 crate::sync_and_invalidate_gpu_resident_rdram_range(range);
             }
         }
+    }
+    if let Some(request) = raw_si_sync {
+        if let Some(range) = si_dma_rdram_range(request, rdram_len) {
+            let _ = crate::sync_gpu_resident_rdram_range(range);
+        }
+        let staged = read_live_si_dma_write_bytes(rdram, rdram_len, request);
+        with_host(|host| host.device_fabric.stage_pending_si_write(staged));
     }
     if addr.get() == 0xA404_0010 && fn64_runtime::device::sp_status_command_sets_halt(value) {
         note_external_rdram_writer();

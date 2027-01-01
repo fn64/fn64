@@ -140,6 +140,7 @@ struct PooledCpuUploadResources {
 /// Pooled zero-readback GPU VI scanout pass.
 pub(crate) struct GpuViScanoutPass {
     device: wgpu::Device,
+    device_token: crate::GpuDeviceToken,
     queue: wgpu::Queue,
     uniform_buf: wgpu::Buffer,
     uniform_bg: wgpu::BindGroup,
@@ -170,6 +171,14 @@ pub(crate) struct GpuViScanoutPass {
 impl GpuViScanoutPass {
     #[cfg_attr(not(all(test, feature = "host-gpu-tests")), allow(dead_code))]
     pub(crate) fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
+        Self::new_with_token(device, crate::GpuDeviceToken::mint(), queue)
+    }
+
+    pub(crate) fn new_with_token(
+        device: wgpu::Device,
+        device_token: crate::GpuDeviceToken,
+        queue: wgpu::Queue,
+    ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("fn64-vi-scanout-wgsl"),
             source: wgpu::ShaderSource::Wgsl(VI_SCANOUT_WGSL.into()),
@@ -311,6 +320,7 @@ impl GpuViScanoutPass {
 
         Self {
             device,
+            device_token,
             queue,
             uniform_buf,
             uniform_bg,
@@ -368,6 +378,7 @@ impl GpuViScanoutPass {
         let image = Arc::new(crate::GpuComposedImage::from_parts(
             texture,
             self.device.clone(),
+            self.device_token,
             self.queue.clone(),
             READBACK_TIMEOUT,
         ));

@@ -1688,9 +1688,20 @@ impl WgpuBackend {
         .map_err(WgpuCreateError::Request)?;
         match outcome {
             TrianglePipelineDeviceOutcome::Ready(renderer) => {
+                let prewarm_deferred =
+                    self.probes.dpc_readback_mode == crate::DpcReadbackMode::DeferredGpuResident;
+                let device_for_vi = prewarm_deferred.then(|| {
+                    (
+                        renderer.device().clone(),
+                        renderer.queue().clone(),
+                        renderer.device_token(),
+                    )
+                });
                 self.triangle_pipeline = Some(renderer);
                 // Reset any prior session tied to an older `wgpu::Device`; the
-                // new session is created lazily on first `submit_gpu_rdp_batch`.
+                // new session is created lazily on first `submit_gpu_rdp_batch`
+                // (or prewarmed below in `DeferredGpuResident` mode to keep
+                // compute-shader compilation off the first gameplay frame).
                 self.rdp_raster_session = None;
                 self.rdram_stale_color_targets.clear();
                 self.rdram_stale_z_buffers.clear();
@@ -1702,6 +1713,12 @@ impl WgpuBackend {
                     width: cfg.width,
                     height: cfg.height,
                 });
+                if let Some((device, queue, device_token)) = device_for_vi {
+                    let _ = self.ensure_rdp_raster_session();
+                    self.committed_vi
+                        .lock()
+                        .prewarm_gpu_vi_scanout(&device, &queue, device_token);
+                }
                 Ok(())
             }
             TrianglePipelineDeviceOutcome::NoAdapter(no_adapter) => {
@@ -5003,7 +5020,12 @@ impl RawDpcBackend for WgpuBackend {
                 }
             }
             if let Some((buf, sg, device, queue)) = committed_gpu_vi_surface {
-                committed.publish_gpu_color_target(target_key, buf, sg, &device, &queue);
+                let device_token = self
+                    .triangle_pipeline
+                    .as_ref()
+                    .map(|p| p.device_token())
+                    .unwrap_or_else(crate::GpuDeviceToken::mint);
+                committed.publish_gpu_color_target(target_key, buf, sg, &device, &queue, device_token);
             } else if self.rdram_stale_color_targets.contains(&target_key) {
                 if let Some(resident) = registry
                     .residents()

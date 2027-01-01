@@ -205,7 +205,8 @@ impl RingDepthControl {
         channels: ChannelCount,
         host_rate: HostSampleRateHz,
     ) -> isize {
-        const MAX_SPLICES: usize = 3;
+        const MAX_NORMAL_SPLICES: usize = 3;
+        const MAX_URGENT_SPLICES: usize = 5;
         let params = self.preset.params();
         let slots = channels.as_usize();
         let splicer = self
@@ -218,13 +219,18 @@ impl RingDepthControl {
             self.correction = self
                 .rate
                 .observe(depth, dma.len() / slots, host_rate, params.target_depth_secs);
-            for _ in 0..MAX_SPLICES {
+            for step in 0..MAX_URGENT_SPLICES {
                 match splice_for(depth + dma.len() / slots, host_rate, params) {
                     Splice::Keep => break,
-                    Splice::Stretch(policy) => match splicer.stretch(dma, policy) {
-                        0 => break,
-                        frames => added += frames * slots,
-                    },
+                    Splice::Stretch(policy) => {
+                        if policy == MatchPolicy::GoodOnly && step >= MAX_NORMAL_SPLICES {
+                            break;
+                        }
+                        match splicer.stretch(dma, policy) {
+                            0 => break,
+                            frames => added += frames * slots,
+                        }
+                    }
                     Splice::Squeeze(policy) => {
                         removed = splicer.squeeze(dma, policy) * slots;
                         break;
@@ -665,6 +671,38 @@ mod tests {
         assert!(
             low_mean < 55.0 && safe_mean > 65.0 && safe_mean - low_mean >= 20.0,
             "live preset switch did not converge: low={low_mean:.1} ms, safe={safe_mean:.1} ms"
+        );
+    }
+
+    #[test]
+    fn safe_preset_absorbs_isolated_slow_gpu_frame_without_dropouts() {
+        let ntsc = crate::AiSamplePeriod::new(48_681_812, 1690);
+        // Inject an isolated 65 ms producer stall (e.g. a slow GPU present or
+        // shader compilation hitch) into the Safe (~80 ms) preset and verify
+        // zero dropouts plus clean depth recovery afterward.
+        let run = simulate_with_config(
+            24.0,
+            ntsc,
+            480,
+            |_| AudioLatencyPreset::Safe,
+            |i, t| {
+                if (8.0..8.02).contains(&t) {
+                    0.065
+                } else if i % 2 == 1 {
+                    0.004
+                } else {
+                    0.0
+                }
+            },
+        );
+        assert_eq!(
+            run.dropouts, 0,
+            "Safe preset must absorb an isolated 65 ms frame hitch without dropouts"
+        );
+        let recovered_ms = mean_tail(&run.depth_samples_ms);
+        assert!(
+            (65.0..=95.0).contains(&recovered_ms),
+            "Safe preset should settle back near 80 ms after hitch recovery, got {recovered_ms:.1} ms"
         );
     }
 }

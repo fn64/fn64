@@ -856,10 +856,11 @@ impl TrianglePipelineRenderer {
         filters: ViFilterConfig,
     ) -> Result<(), fn64_render::RenderError> {
         let device = self.gpu.device.clone();
+        let device_token = self.gpu.device_token;
         let queue = self.gpu.queue.clone();
         let pass = self
             .vi_scanout_pass
-            .get_or_insert_with(|| GpuViScanoutPass::new(device, queue));
+            .get_or_insert_with(|| GpuViScanoutPass::new_with_token(device, device_token, queue));
         let request = ViScanoutRequest {
             source: ViScanoutSource::Gpu(GpuFramebufferHandle::from_rgba8_texture(
                 source_view,
@@ -896,10 +897,11 @@ impl TrianglePipelineRenderer {
         filters: ViFilterConfig,
     ) -> Result<(), fn64_render::RenderError> {
         let device = self.gpu.device.clone();
+        let device_token = self.gpu.device_token;
         let queue = self.gpu.queue.clone();
         let pass = self
             .vi_scanout_pass
-            .get_or_insert_with(|| GpuViScanoutPass::new(device, queue));
+            .get_or_insert_with(|| GpuViScanoutPass::new_with_token(device, device_token, queue));
         let handle = GpuFramebufferHandle::from_rdp_color_cov_buffer(
             color_cov_buffer,
             target_key,

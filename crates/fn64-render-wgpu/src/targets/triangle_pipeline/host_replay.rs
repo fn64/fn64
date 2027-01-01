@@ -501,6 +501,7 @@ pub(super) struct HostPipelines {
     status_format: Option<wgpu::TextureFormat>,
     /// Tracks which color-only shader modules have already prewarmed their
     /// dominant slots so each title only compiles the shader family it uses.
+    prewarmed_solid: bool,
     prewarmed_fast: bool,
     prewarmed_full: bool,
     /// Lazily compiled pipelines indexed by `depth_slot * HostColorVariant::COUNT + variant`
@@ -518,6 +519,7 @@ impl HostPipelines {
         Self {
             sample_count,
             status_format,
+            prewarmed_solid: false,
             prewarmed_fast: false,
             prewarmed_full: false,
             slots: vec![None; count],
@@ -580,7 +582,18 @@ impl HostPipelines {
         // never compile multi-tile/LOD 3D pipelines, while eliminating
         // mid-gameplay pipeline compile stalls after warmup.
         let targets: &[(HostDepthCompare, bool, HostColorVariant)] = match module_kind {
-            HostShaderModule::Solid => return,
+            HostShaderModule::Solid => {
+                if self.prewarmed_solid {
+                    return;
+                }
+                self.prewarmed_solid = true;
+                &[
+                    (HostDepthCompare::Always, false, HostColorVariant::SolidOpaque),
+                    (HostDepthCompare::Nearer, true, HostColorVariant::SolidOpaque),
+                    (HostDepthCompare::Nearer, false, HostColorVariant::SolidOpaque),
+                    (HostDepthCompare::Nearer, true, HostColorVariant::SolidDepthOnly),
+                ]
+            }
             HostShaderModule::Fast => {
                 if self.prewarmed_fast {
                     return;
@@ -593,6 +606,10 @@ impl HostPipelines {
                     (HostDepthCompare::Nearer, true, HostColorVariant::SingleTileBlendFast),
                     (HostDepthCompare::Nearer, false, HostColorVariant::SingleTileOpaqueFast),
                     (HostDepthCompare::Nearer, false, HostColorVariant::SingleTileBlendFast),
+                    (HostDepthCompare::Nearer, true, HostColorVariant::OpaqueFast),
+                    (HostDepthCompare::Nearer, true, HostColorVariant::DiscardFast),
+                    (HostDepthCompare::Nearer, false, HostColorVariant::BlendFast),
+                    (HostDepthCompare::Always, false, HostColorVariant::DiscardFast),
                 ]
             }
             HostShaderModule::Full => {
@@ -603,6 +620,10 @@ impl HostPipelines {
                 &[
                     (HostDepthCompare::Always, false, HostColorVariant::OpaqueSprite),
                     (HostDepthCompare::Always, false, HostColorVariant::Full),
+                    (HostDepthCompare::Nearer, true, HostColorVariant::Full),
+                    (HostDepthCompare::Nearer, false, HostColorVariant::Full),
+                    (HostDepthCompare::Decal, false, HostColorVariant::Full),
+                    (HostDepthCompare::Nearer, true, HostColorVariant::OpaqueSprite),
                 ]
             }
         };

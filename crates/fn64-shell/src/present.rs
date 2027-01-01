@@ -241,6 +241,7 @@ pub struct Presenter {
     surface: SurfaceAccess,
     backend: wgpu::Backend,
     device: wgpu::Device,
+    device_token: fn64_render_wgpu::GpuDeviceToken,
     queue: wgpu::Queue,
     surface_format: wgpu::TextureFormat,
     surface_color_space: wgpu::SurfaceColorSpace,
@@ -651,6 +652,7 @@ impl Presenter {
             staged: Staged::Host { dirty: true },
             weave_buffer: None,
             device,
+            device_token: fn64_render_wgpu::GpuDeviceToken::mint(),
             queue,
             surface_format,
             surface_color_space: selected.color_space,
@@ -991,6 +993,7 @@ impl Presenter {
         wgpu::Queue,
         wgpu::AdapterInfo,
         wgpu::DownlevelCapabilities,
+        fn64_render_wgpu::GpuDeviceToken,
     )> {
         self.geometry_device.then(|| {
             (
@@ -998,6 +1001,7 @@ impl Presenter {
                 self.queue.clone(),
                 self.adapter_info.clone(),
                 self.adapter_downlevel.clone(),
+                self.device_token,
             )
         })
     }
@@ -1015,7 +1019,7 @@ impl Presenter {
 
     pub(crate) fn stage_geometry(&mut self, picture: field::WindowField) {
         let height = picture.height();
-        if picture.textures(&self.device).is_some() {
+        if picture.textures(&self.device, self.device_token).is_some() {
             self.resize_texture_for_device(picture.width, height);
             self.staged = Staged::PendingCopy(picture);
         } else {
@@ -1039,7 +1043,7 @@ impl Presenter {
     fn encode_pending_copy(&mut self, encoder: &mut wgpu::CommandEncoder) {
         if let Staged::PendingCopy(picture) = &self.staged {
             let sources = picture
-                .textures(&self.device)
+                .textures(&self.device, self.device_token)
                 .expect("staged on this device");
             picture.encode(
                 encoder,

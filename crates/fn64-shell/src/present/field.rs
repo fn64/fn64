@@ -180,10 +180,15 @@ impl WindowField {
         }
     }
 
-    pub(super) fn textures(&self, device: &wgpu::Device) -> Option<[&wgpu::Texture; 2]> {
+    pub(super) fn textures(
+        &self,
+        device: &wgpu::Device,
+        device_token: fn64_render_wgpu::GpuDeviceToken,
+    ) -> Option<[&wgpu::Texture; 2]> {
         fn texture<'a>(
             field: &'a PresentedPostViField,
             device: &wgpu::Device,
+            device_token: fn64_render_wgpu::GpuDeviceToken,
         ) -> Option<&'a wgpu::Texture> {
             let resident = match field.presentation_geometry() {
                 Ok(image) => image.resident_image()?,
@@ -192,17 +197,17 @@ impl WindowField {
             let composed = resident
                 .as_any()
                 .downcast_ref::<fn64_render_wgpu::GpuComposedImage>()
-                .filter(|image| image.device() == device);
+                .filter(|image| image.device_token() == device_token && image.device() == device);
             #[cfg(feature = "field-costs")]
             if composed.is_none() {
                 fn64_runtime::field_costs::host_fallback();
             }
             composed.map(|image| image.texture())
         }
-        let current = texture(&self.field, device)?;
+        let current = texture(&self.field, device, device_token)?;
         let mut pair = [current, current];
         if let Layout::Weave { previous, .. } = &self.layout {
-            pair[1] = texture(previous, device)?;
+            pair[1] = texture(previous, device, device_token)?;
         }
         Some(pair)
     }

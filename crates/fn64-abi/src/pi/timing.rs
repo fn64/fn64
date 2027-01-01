@@ -919,6 +919,80 @@ fn try_advance_device_time_step_inner(
 
     let pending_vi_framebuffer =
         with_executor(|exec| exec.vi().next_framebuffer.map(RdramAddr::offset));
+    if crate::has_gpu_resident_ranges() {
+        let (due_sp_dmas, due_si_write_range) = with_host(|host| {
+            let sp_busy = host.device_fabric.sp_dma_busy();
+            let si_writes_rdram = host
+                .pending_si_completion
+                .is_some_and(|pending| pending.request.kind != fn64_runtime::SiDmaKind::DramToPif);
+            if !sp_busy && !si_writes_rdram {
+                return ([None; 2], None);
+            }
+            let snap = host.device_fabric.evidence_snapshot();
+            let rdram_len = host.runtime_rdram_len;
+            let sp_due = sp_busy
+                && snap.scheduled_events.iter().any(|ev| {
+                    ev.kind == fn64_runtime::ScheduledDeviceEventKind::SpDma && ev.at.get() <= now
+                });
+            let sp_requests = if sp_due {
+                [
+                    snap.active_sp_dma
+                        .map(|active| (active.request, rdram_len)),
+                    snap.queued_sp_dma.map(|queued| (queued, rdram_len)),
+                ]
+            } else {
+                [None; 2]
+            };
+            let si_due = si_writes_rdram
+                && snap.scheduled_events.iter().any(|ev| {
+                    ev.kind == fn64_runtime::ScheduledDeviceEventKind::Si && ev.at.get() <= now
+                });
+            let si_range = if si_due {
+                host.pending_si_completion.and_then(|pending| {
+                    let count = pending.request.installed_bytes(rdram_len);
+                    let start = pending.request.dram_addr.offset();
+                    let end = start.checked_add(u32::try_from(count).ok()?)?;
+                    (count > 0)
+                        .then(|| fn64_render::ir::PhysicalRange::try_new(start, end).ok())
+                        .flatten()
+                })
+            } else {
+                None
+            };
+            (sp_requests, si_range)
+        });
+        for (request, rdram_len) in due_sp_dmas.into_iter().flatten() {
+            let installed_cap = rdram_len.min(fn64_runtime::rdram::DEFAULT_RDRAM_SIZE);
+            let line_len = request.line_len();
+            let row_stride = line_len + request.skip();
+            for row in 0..request.line_count() {
+                let offset = request.dram_addr.offset() as usize + row * row_stride;
+                let installed = installed_cap.saturating_sub(offset).min(line_len);
+                if installed == 0 {
+                    continue;
+                }
+                let (Ok(start), Ok(len)) = (u32::try_from(offset), u32::try_from(installed)) else {
+                    continue;
+                };
+                let Some(end) = start.checked_add(len) else {
+                    continue;
+                };
+                if let Ok(range) = fn64_render::ir::PhysicalRange::try_new(start, end) {
+                    match request.direction {
+                        fn64_runtime::SpDmaDirection::RdramToRsp => {
+                            let _ = crate::sync_gpu_resident_rdram_range(range);
+                        }
+                        fn64_runtime::SpDmaDirection::RspToRdram => {
+                            crate::sync_and_invalidate_gpu_resident_rdram_range(range);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(range) = due_si_write_range {
+            crate::sync_and_invalidate_gpu_resident_rdram_range(range);
+        }
+    }
     let host_advance = with_host(|host| -> Result<_, String> {
         let pending_pi = host.pending_pi_completions.front().copied();
         let pending_si = host.pending_si_completion;
@@ -1098,6 +1172,8 @@ fn try_advance_device_time_step_inner(
         host.save_operations.extend(raw_save_operations);
         host.controller_operations.extend(raw_controller_operations);
         let mut events = Vec::new();
+        let mut saw_ai_complete = false;
+        let mut vi_retrace_at = None;
         let mut overlays = Vec::new();
         for notification in notifications {
             match notification {
@@ -1170,6 +1246,7 @@ fn try_advance_device_time_step_inner(
                     }
                 }
                 DeviceNotification::AiDmaComplete(request) => {
+                    saw_ai_complete = true;
                     crate::ai_stages::note_ai_completed(host, request);
                     if host_owns_interrupts {
                         const OS_EVENT_AI: u32 = 6;
@@ -1283,6 +1360,7 @@ fn try_advance_device_time_step_inner(
                         );
                     }
                     let scanout = fn64_render::ViScanoutState::Registers(vi_registers);
+                    vi_retrace_at = Some(at.get());
                     events.push(ReadyNotification::ViRetrace {
                         scanout,
                         retrace_at: at,
@@ -1304,17 +1382,34 @@ fn try_advance_device_time_step_inner(
                 }
             }
         }
-        Ok((events, overlays, raw_committed_polls))
+        let ai_busy = (host.device_fabric.ai_status() & fn64_runtime::AI_STATUS_BUSY) != 0;
+        Ok((
+            events,
+            overlays,
+            raw_committed_polls,
+            saw_ai_complete,
+            vi_retrace_at,
+            ai_busy,
+        ))
     });
-    let (events, overlays, committed_polls) = match host_advance {
-        Ok(result) => result,
-        Err(message) => {
-            return Err(crate::guest_crash::raise_or_return_fault(
-                "advance_virtual_time",
-                message,
-            ));
+    let (events, overlays, committed_polls, saw_ai_complete, vi_retrace_at, ai_busy) =
+        match host_advance {
+            Ok(result) => result,
+            Err(message) => {
+                return Err(crate::guest_crash::raise_or_return_fault(
+                    "advance_virtual_time",
+                    message,
+                ));
+            }
+        };
+    if saw_ai_complete && !ai_busy {
+        crate::task_dispatch::note_audio_dma_completed_idle(now);
+    }
+    if let Some(at) = vi_retrace_at {
+        if !ai_busy {
+            crate::task_dispatch::flush_audio_idle_silence_to(at, false);
         }
-    };
+    }
 
     #[cfg(feature = "recomp-rs")]
     crate::recompiled::process_live_executable_writes_from_host();

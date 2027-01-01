@@ -4468,9 +4468,12 @@ mod game {
                 }
                 let target_width =
                     crate::present_policy::presented_width(src_width, self.video.overscan as usize);
+                // `WindowField` crops right-edge overscan columns (`target_width`)
+                // directly on the GPU in `copy_texture_to_texture` (and in
+                // `copy_host` on fallback), so nonzero overscan no longer forces
+                // a per-frame CPU readback on resident GPU post-VI fields.
                 let needs_cpu_rgba = vi_blanked
                     || field.resident_image().is_none()
-                    || self.video.overscan != 0
                     || native_diagnostic
                     || self.frame_dump_dir.is_some()
                     || self.frame_trip.is_some()
@@ -7415,6 +7418,16 @@ mod game {
             self.inner.queue_dma(id, pcm)?;
             self.admitted_dmas.insert(id);
             Ok(())
+        }
+
+        fn queue_idle_silence(&mut self, guest_frames: usize) -> Result<(), fn64_audio::AudioError> {
+            if self.control.take_flush_pending() {
+                self.restart_inner_timeline();
+            }
+            if self.control.is_active() || self.inner_waiting_for_start {
+                return Ok(());
+            }
+            self.inner.queue_idle_silence(guest_frames)
         }
 
         fn notify_dma_started(

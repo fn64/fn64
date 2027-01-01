@@ -169,26 +169,32 @@ fn save_moment_census_changes_zero_guest_state_off_vs_on() {
     );
 }
 
-/// R3 §13.3 Experiment E2:
+/// R3 §13.3 + R4 §3.3 Experiment E2:
 /// Leave distinct bytes in backing RDRAM vs a deferred GPU-resident color target
-/// over one 64-byte aligned region, then test all four normal guest consumers:
+/// over one 64-byte aligned region, then test all six guest consumers:
 ///   1. SI `DramToPif` transfer -> first PIF word
 ///   2. Raw SP `RdramToRsp` DMA -> first DMEM word
-///   3. CPU read (through `sync_gpu_resident_rdram_range`) -> first RDRAM word
+///   3. Explicit CPU-sync helper (`sync_gpu_resident_rdram_range`) -> first RDRAM word
 ///   4. PI `FromRdram` DMA into SRAM -> first SRAM word
+///   5. Bare guest CPU `LW` instruction (unhooked) -> loaded word
+///   6. Bare guest CPU `SW` instruction (unhooked) followed by sync -> observed word
 /// across all five timelines:
 ///   (1) never-saved, (2) capture-only, (3) failed capture (readback before abort),
 ///   (4) same-session restore, (5) fresh restore,
-/// plus `SimulationStateDigest` comparison after SI/SP transfers.
+/// plus `SimulationStateDigest` comparison across timelines.
 #[test]
 fn experiment_e2_gpu_readback_at_capture_perturbation_matrix() {
     const TARGET_ADDR: u32 = 0x0028_0000; // 64-byte aligned unused region inside 8 MiB RDRAM
     const DL_ADDR: u32 = 0x0029_0000;
+    const TRAMPOLINE_ADDR: u32 = 0x002A_0000;
+    const RESULT_ADDR: u32 = 0x002A_0100;
     const WIDTH: u32 = 64;
     const HEIGHT: u32 = 16;
-    // Distinct 32-bit big-endian patterns: backing RDRAM vs GPU FillRectangle color (RGBA5551).
+    // Distinct 32-bit big-endian patterns: backing RDRAM, GPU FillRectangle color
+    // (RGBA5551), and a bare guest CPU store sentinel.
     const BACKING_WORD: u32 = 0x1122_3344;
     const GPU_FILL_WORD: u32 = 0xF801_F801; // bright red pixels (0xF801 repeated)
+    const CPU_STORE_WORD: u32 = 0xCAFE_BABE;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Timeline {
@@ -205,6 +211,8 @@ fn experiment_e2_gpu_readback_at_capture_perturbation_matrix() {
         SpRdramToDmem,
         CpuRead,
         PiFromRdram,
+        BareGuestCpuLoad,
+        BareGuestCpuStore,
     }
 
     fn setup_deferred_gpu_divergence() {
@@ -368,6 +376,99 @@ fn experiment_e2_gpu_readback_at_capture_perturbation_matrix() {
                 let word = u32::from_be_bytes([sram[0], sram[1], sram[2], sram[3]]);
                 (word, settle_to_digest())
             }
+            Consumer::BareGuestCpuLoad => {
+                // Install a real MIPS trampoline at TRAMPOLINE_ADDR executed by
+                // the guest exception vector on the next interrupt: bare `LW`
+                // from 0x8028_0000 stored to 0x802A_0100, then jump to HANDLER
+                // (0x8000_4000). Uses only K0/K1 which HANDLER clobbers first.
+                let trampoline: [u32; 9] = [
+                    (15u32 << 26) | (26u32 << 16) | 0x8028, // lui  $k0, 0x8028
+                    (35u32 << 26) | (26u32 << 21) | (27u32 << 16), // lw $k1, 0($k0)
+                    (15u32 << 26) | (26u32 << 16) | 0x802A, // lui  $k0, 0x802A
+                    (43u32 << 26) | (26u32 << 21) | (27u32 << 16) | 0x0100, // sw $k1, 0x0100($k0)
+                    (2u32 << 26) | ((0x8000_4000u32 >> 2) & 0x03ff_ffff), // j 0x8000_4000
+                    0, // nop
+                    0,
+                    0,
+                    0,
+                ];
+                let tramp_bytes: Vec<u8> =
+                    trampoline.iter().flat_map(|w| w.to_be_bytes()).collect();
+                assert!(fn64_abi::recompiled::write_guest_physical(
+                    TRAMPOLINE_ADDR,
+                    &tramp_bytes
+                ));
+                assert!(fn64_abi::recompiled::write_guest_physical(
+                    RESULT_ADDR,
+                    &0u32.to_be_bytes()
+                ));
+                let vec_jump: [u32; 2] = [
+                    (2u32 << 26) | (((0x8000_0000u32 | TRAMPOLINE_ADDR) >> 2) & 0x03ff_ffff),
+                    0,
+                ];
+                let vec_bytes: Vec<u8> = vec_jump.iter().flat_map(|w| w.to_be_bytes()).collect();
+                assert!(fn64_abi::recompiled::write_guest_physical(
+                    0x0180, &vec_bytes
+                ));
+                step_one_field();
+                let word = fn64_abi::with_registered_physical_rdram_read(|view| {
+                    view.read_u32(RdramAddr::from_offset(RESULT_ADDR))
+                })
+                .expect("read bare guest LW result");
+                (word, settle_to_digest())
+            }
+            Consumer::BareGuestCpuStore => {
+                // Install a real MIPS trampoline executing a bare guest `SW` of
+                // CPU_STORE_WORD into 0x8028_0000 on the next interrupt, then
+                // restore vector and materialize any remaining GPU target.
+                let trampoline: [u32; 8] = [
+                    (15u32 << 26) | (26u32 << 16) | 0x8028, // lui  $k0, 0x8028
+                    (15u32 << 26) | (27u32 << 16) | (CPU_STORE_WORD >> 16), // lui $k1, hi
+                    (13u32 << 26) | (27u32 << 21) | (27u32 << 16) | (CPU_STORE_WORD & 0xffff), // ori $k1, lo
+                    (43u32 << 26) | (26u32 << 21) | (27u32 << 16), // sw $k1, 0($k0)
+                    (2u32 << 26) | ((0x8000_4000u32 >> 2) & 0x03ff_ffff), // j 0x8000_4000
+                    0, // nop
+                    0,
+                    0,
+                ];
+                let tramp_bytes: Vec<u8> =
+                    trampoline.iter().flat_map(|w| w.to_be_bytes()).collect();
+                assert!(fn64_abi::recompiled::write_guest_physical(
+                    TRAMPOLINE_ADDR,
+                    &tramp_bytes
+                ));
+                let vec_jump: [u32; 2] = [
+                    (2u32 << 26) | (((0x8000_0000u32 | TRAMPOLINE_ADDR) >> 2) & 0x03ff_ffff),
+                    0,
+                ];
+                let vec_bytes: Vec<u8> = vec_jump.iter().flat_map(|w| w.to_be_bytes()).collect();
+                assert!(fn64_abi::recompiled::write_guest_physical(
+                    0x0180, &vec_bytes
+                ));
+                step_one_field();
+                // Restore original exception vector before settling so subsequent
+                // interrupts do not re-store CPU_STORE_WORD.
+                let orig_vec: [u32; 2] = [
+                    (2u32 << 26) | ((0x8000_4000u32 >> 2) & 0x03ff_ffff),
+                    0,
+                ];
+                let orig_bytes: Vec<u8> = orig_vec.iter().flat_map(|w| w.to_be_bytes()).collect();
+                assert!(fn64_abi::recompiled::write_guest_physical(
+                    0x0180,
+                    &orig_bytes
+                ));
+                // Now trigger a coherent sync over TARGET_ADDR (as a later
+                // readback/DMA/save does): if the bare guest SW did not
+                // invalidate GPU residency, the stale GPU target overwrites it.
+                let range = fn64_render::ir::PhysicalRange::try_new(TARGET_ADDR, TARGET_ADDR + 64)
+                    .expect("valid range");
+                let _ = fn64_abi::sync_gpu_resident_rdram_range(range);
+                let word = fn64_abi::with_registered_physical_rdram_read(|view| {
+                    view.read_u32(RdramAddr::from_offset(TARGET_ADDR))
+                })
+                .expect("read post-SW word");
+                (word, settle_to_digest())
+            }
         }
     }
 
@@ -448,49 +549,135 @@ fn experiment_e2_gpu_readback_at_capture_perturbation_matrix() {
         Timeline::FreshRestore,
     ];
 
-    // 1. CPU read and PI FromRdram already synchronize GPU targets before reading:
-    //    all 5 timelines observe GPU_FILL_WORD identically.
-    for consumer in [Consumer::CpuRead, Consumer::PiFromRdram] {
-        let results: Vec<(Timeline, u32)> = timelines
+    // 1. CPU-sync helper, PI FromRdram, SI DramToPif, and raw SP RdramToDmem
+    //    all synchronize overlapping GPU targets before reading: all 5 timelines
+    //    observe GPU_FILL_WORD identically with ZERO SimulationStateDigest
+    //    divergence across timelines (materializing unrelated GPU targets after
+    //    the consumer completes so the digest compares canonical architectural
+    //    state including PIF RAM, DMEM, SRAM, and RDRAM).
+    let settle_canonical_digest = || -> SimulationStateDigest {
+        let full = fn64_render::ir::PhysicalRange::try_new(0, GUEST_RDRAM_LEN as u32).unwrap();
+        let _ = fn64_abi::sync_gpu_resident_rdram_range(full);
+        settle_to_digest()
+    };
+    let run_cell_canonical = |timeline: Timeline, consumer: Consumer| -> (u32, SimulationStateDigest) {
+        let blob = saved_blob.clone();
+        on_session_thread(move || {
+            match timeline {
+                Timeline::NeverSaved => {
+                    setup_deferred_gpu_divergence();
+                }
+                Timeline::CaptureOnly => {
+                    setup_deferred_gpu_divergence();
+                    let _ = capture_session().expect("capture-only");
+                }
+                Timeline::FailedCaptureAfterReadback => {
+                    setup_deferred_gpu_divergence();
+                    let full = fn64_render::ir::PhysicalRange::try_new(
+                        0,
+                        GUEST_RDRAM_LEN as u32,
+                    )
+                    .unwrap();
+                    let _ = fn64_abi::sync_gpu_resident_rdram_range(full);
+                }
+                Timeline::SameSessionRestore => {
+                    setup_deferred_gpu_divergence();
+                    let bytes = capture_session().expect("capture before same-session restore");
+                    let loadable = LoadableState::decode(&bytes).expect("decode");
+                    restore_session(loadable, |_| Ok::<(), SaveStateError>(())).expect("restore");
+                }
+                Timeline::FreshRestore => {
+                    boot_synthetic_with_readback_mode(
+                        fn64_render_wgpu::DpcReadbackMode::DeferredGpuResident,
+                    );
+                    step_one_field();
+                    let _ = settle_to_digest();
+                    let loadable = LoadableState::decode(&blob).expect("decode fresh");
+                    restore_session(loadable, |_| Ok::<(), SaveStateError>(()))
+                        .expect("fresh restore");
+                }
+            }
+            let (word, _) = execute_consumer(consumer);
+            (word, settle_canonical_digest())
+        })
+    };
+
+    for consumer in [
+        Consumer::CpuRead,
+        Consumer::PiFromRdram,
+        Consumer::SiDramToPif,
+        Consumer::SpRdramToDmem,
+    ] {
+        let results: Vec<(Timeline, u32, SimulationStateDigest)> = timelines
             .into_iter()
-            .map(|tl| (tl, run_cell(tl, consumer).0))
+            .map(|tl| {
+                let (word, digest) = run_cell_canonical(tl, consumer);
+                (tl, word, digest)
+            })
             .collect();
-        for (tl, word) in &results {
+        let (_, never_word, never_digest) = results[0];
+        assert_eq!(
+            never_word, GPU_FILL_WORD,
+            "E2 {consumer:?} never-saved must observe GPU_FILL_WORD (0x{GPU_FILL_WORD:08x}), got 0x{never_word:08x}"
+        );
+        for (tl, word, digest) in &results {
             assert_eq!(
                 *word, GPU_FILL_WORD,
                 "E2 {consumer:?} on {tl:?} must observe GPU_FILL_WORD (0x{GPU_FILL_WORD:08x}), got 0x{word:08x}"
             );
+            assert_eq!(
+                *digest, never_digest,
+                "E2 {consumer:?} on {tl:?} must match never-saved SimulationStateDigest with zero perturbation"
+            );
         }
     }
 
-    // 2. SI DramToPif and raw SP RdramToDmem read backing RDRAM directly without
-    //    synchronizing overlapping GPU targets. Today's capture readback mutates
-    //    RDRAM and therefore PERTURBS both transfers AND SimulationStateDigest!
-    for consumer in [Consumer::SiDramToPif, Consumer::SpRdramToDmem] {
-        let (never_word, never_digest) = run_cell(Timeline::NeverSaved, consumer);
-        let (cap_word, cap_digest) = run_cell(Timeline::CaptureOnly, consumer);
-        let (fail_word, fail_digest) = run_cell(Timeline::FailedCaptureAfterReadback, consumer);
-        let (same_word, same_digest) = run_cell(Timeline::SameSessionRestore, consumer);
-        let (fresh_word, fresh_digest) = run_cell(Timeline::FreshRestore, consumer);
+    // 2. R4 §3.3 bare guest CPU load and store rows: direct unhooked MIPS `LW`
+    //    and `SW` instructions access backing RDRAM directly without GPU-residency
+    //    interception, so DeferredGpuResident STILL diverges on both bare CPU
+    //    consumers (proving DeferredGpuResident must remain opt-in until bare
+    //    guest CPU accesses are coherent).
+    {
+        let (never_load, never_load_digest) = run_cell(Timeline::NeverSaved, Consumer::BareGuestCpuLoad);
+        let (cap_load, cap_load_digest) = run_cell(Timeline::CaptureOnly, Consumer::BareGuestCpuLoad);
+        let (fail_load, _) = run_cell(Timeline::FailedCaptureAfterReadback, Consumer::BareGuestCpuLoad);
+        let (same_load, _) = run_cell(Timeline::SameSessionRestore, Consumer::BareGuestCpuLoad);
+        let (fresh_load, _) = run_cell(Timeline::FreshRestore, Consumer::BareGuestCpuLoad);
 
         assert_eq!(
-            never_word, BACKING_WORD,
-            "E2 {consumer:?} never-saved reads stale backing RDRAM (0x{BACKING_WORD:08x}), got 0x{never_word:08x}"
+            never_load, BACKING_WORD,
+            "E2 BareGuestCpuLoad never-saved reads stale backing RDRAM (0x{BACKING_WORD:08x}), got 0x{never_load:08x}"
         );
-        assert_eq!(
-            cap_word, GPU_FILL_WORD,
-            "E2 {consumer:?} capture-only observes readback-perturbed GPU bytes (0x{GPU_FILL_WORD:08x}), got 0x{cap_word:08x}"
-        );
-        assert_eq!(fail_word, GPU_FILL_WORD);
-        assert_eq!(same_word, GPU_FILL_WORD);
-        assert_eq!(fresh_word, GPU_FILL_WORD);
-
+        assert_eq!(cap_load, GPU_FILL_WORD);
+        assert_eq!(fail_load, GPU_FILL_WORD);
+        assert_eq!(same_load, GPU_FILL_WORD);
+        assert_eq!(fresh_load, GPU_FILL_WORD);
         assert_ne!(
-            never_digest, cap_digest,
-            "E2 {consumer:?}: capture readback perturbs SimulationStateDigest vs never-saved"
+            never_load_digest, cap_load_digest,
+            "E2 BareGuestCpuLoad: unhooked MIPS LW diverges between never-saved and capture under DeferredGpuResident"
         );
-        assert_ne!(never_digest, fail_digest);
-        assert_ne!(never_digest, same_digest);
-        assert_ne!(never_digest, fresh_digest);
+    }
+    {
+        let (never_store, never_store_digest) = run_cell(Timeline::NeverSaved, Consumer::BareGuestCpuStore);
+        let (cap_store, cap_store_digest) = run_cell(Timeline::CaptureOnly, Consumer::BareGuestCpuStore);
+        let (fail_store, _) = run_cell(Timeline::FailedCaptureAfterReadback, Consumer::BareGuestCpuStore);
+        let (same_store, _) = run_cell(Timeline::SameSessionRestore, Consumer::BareGuestCpuStore);
+        let (fresh_store, _) = run_cell(Timeline::FreshRestore, Consumer::BareGuestCpuStore);
+
+        assert_eq!(
+            never_store, GPU_FILL_WORD,
+            "E2 BareGuestCpuStore never-saved is clobbered by stale GPU target readback (0x{GPU_FILL_WORD:08x}), got 0x{never_store:08x}"
+        );
+        assert_eq!(
+            cap_store, CPU_STORE_WORD,
+            "E2 BareGuestCpuStore capture-only preserves bare MIPS SW (0x{CPU_STORE_WORD:08x}), got 0x{cap_store:08x}"
+        );
+        assert_eq!(fail_store, CPU_STORE_WORD);
+        assert_eq!(same_store, CPU_STORE_WORD);
+        assert_eq!(fresh_store, CPU_STORE_WORD);
+        assert_ne!(
+            never_store_digest, cap_store_digest,
+            "E2 BareGuestCpuStore: unhooked MIPS SW diverges between never-saved and capture under DeferredGpuResident"
+        );
     }
 }

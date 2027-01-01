@@ -786,6 +786,9 @@ struct LifecycleCells {
     #[cfg(all(test, feature = "recomp-rs"))]
     image_checks: Cell<u64>,
     audio_guest_rate: Cell<u32>,
+    audio_sample_period: Cell<Option<fn64_runtime::device::AiSamplePeriod>>,
+    audio_idle_since_cycle: Cell<Option<u64>>,
+    audio_idle_cycle_remainder: Cell<u128>,
     audio_ucode_fn: Cell<Option<AudioUcodeFn>>,
 }
 
@@ -868,6 +871,9 @@ impl LifecycleCells {
             #[cfg(all(test, feature = "recomp-rs"))]
             image_checks: Cell::new(0),
             audio_guest_rate: Cell::new(0),
+            audio_sample_period: Cell::new(None),
+            audio_idle_since_cycle: Cell::new(None),
+            audio_idle_cycle_remainder: Cell::new(0),
             audio_ucode_fn: Cell::new(None),
         }
     }
@@ -1104,6 +1110,19 @@ pub(crate) static IMAGE_CHECKS: LifecycleCell<u64> = LifecycleCell(|c| &c.image_
 /// (0 = the game has not set a frequency yet). Exact resampling authority
 /// stays in the backend's typed period.
 pub(crate) static AUDIO_GUEST_RATE: LifecycleCell<u32> = LifecycleCell(|c| &c.audio_guest_rate);
+/// Exact AI DAC sample period last forwarded by `notify_audio_sample_period`,
+/// used to translate AI-idle master cycles into exact silence frames without
+/// rounding drift.
+static AUDIO_SAMPLE_PERIOD: LifecycleCell<Option<fn64_runtime::device::AiSamplePeriod>> =
+    LifecycleCell(|c| &c.audio_sample_period);
+/// Emulated master cycle at which the AI FIFO last drained idle (host-only
+/// pacing state; never affects guest-visible AI registers or digests).
+static AUDIO_IDLE_SINCE_CYCLE: LifecycleCell<Option<u64>> =
+    LifecycleCell(|c| &c.audio_idle_since_cycle);
+/// Exact sub-frame remainder (`numerator mod (CPU_CLOCK_HZ * dacrate_plus_one)`)
+/// carried across AI-idle silence flushes so multi-field pauses stay frame-exact.
+static AUDIO_IDLE_CYCLE_REMAINDER: LifecycleCell<u128> =
+    LifecycleCell(|c| &c.audio_idle_cycle_remainder);
 /// The out-of-tree translated audio ucode paired atomically with the
 /// installed ROM's `Translated` policy. All other policies own `None`.
 static AUDIO_UCODE_FN: LifecycleCell<Option<AudioUcodeFn>> = LifecycleCell(|c| &c.audio_ucode_fn);
@@ -2840,6 +2859,8 @@ pub fn audio_ucode_timing() -> (u64, u64) {
 pub(crate) fn notify_audio_sample_period(period: fn64_runtime::device::AiSamplePeriod) {
     let sample_rate_hz = period.floor_hz();
     AUDIO_GUEST_RATE.with(|cell| cell.set(sample_rate_hz));
+    AUDIO_SAMPLE_PERIOD.with(|cell| cell.set(Some(period)));
+    AUDIO_IDLE_CYCLE_REMAINDER.with(|cell| cell.set(0));
     AUDIO_BACKEND.with(|cell| {
         if let Some(backend) = cell.borrow_mut().as_mut() {
             backend.set_sample_period(period);
@@ -2847,7 +2868,68 @@ pub(crate) fn notify_audio_sample_period(period: fn64_runtime::device::AiSampleP
     });
 }
 
+/// Clear host-only AI-idle silence pacing cursors on timeline reset,
+/// save-state load, or backend replacement.
+pub(crate) fn reset_audio_idle_silence_tracking() {
+    AUDIO_IDLE_SINCE_CYCLE.with(|cell| cell.set(None));
+    AUDIO_IDLE_CYCLE_REMAINDER.with(|cell| cell.set(0));
+}
+
+/// Record the emulated cycle at which the AI FIFO drained empty so host audio
+/// playback receives digital silence matching hardware DAC output during
+/// guest scene transitions instead of starving the output ring.
+pub(crate) fn note_audio_dma_completed_idle(cycle: u64) {
+    AUDIO_IDLE_SINCE_CYCLE.with(|cell| {
+        if cell.get().is_none() {
+            cell.set(Some(cycle));
+        }
+    });
+    AUDIO_IDLE_CYCLE_REMAINDER.with(|cell| cell.set(0));
+}
+
+/// Deliver host-only digital silence covering `[idle_since, until_cycle]`
+/// whenever the guest AI FIFO has been idle. When `end_idle` is true (a new
+/// AI DMA is about to be admitted), clears the idle cursor after flushing so
+/// chronological order remains `[prior DMA] -> [idle silence] -> [new DMA]`.
+pub(crate) fn flush_audio_idle_silence_to(until_cycle: u64, end_idle: bool) {
+    let Some(idle_since) = AUDIO_IDLE_SINCE_CYCLE.with(Cell::get) else {
+        return;
+    };
+    let elapsed_cycles = until_cycle.saturating_sub(idle_since);
+    let guest_frames = if elapsed_cycles == 0 {
+        0
+    } else if let Some(period) = AUDIO_SAMPLE_PERIOD.with(Cell::get) {
+        let remainder = AUDIO_IDLE_CYCLE_REMAINDER.with(Cell::get);
+        let num = u128::from(elapsed_cycles)
+            .saturating_mul(u128::from(period.video_clock_hz()))
+            .saturating_add(remainder);
+        let den = u128::from(fn64_runtime::CPU_CLOCK_HZ)
+            .saturating_mul(u128::from(period.dacrate_plus_one()));
+        let frames = usize::try_from(num / den).unwrap_or(usize::MAX);
+        let next_remainder = num % den;
+        AUDIO_IDLE_CYCLE_REMAINDER.with(|cell| cell.set(next_remainder));
+        frames
+    } else {
+        0
+    };
+    if end_idle {
+        reset_audio_idle_silence_tracking();
+    } else if until_cycle > idle_since {
+        AUDIO_IDLE_SINCE_CYCLE.with(|cell| cell.set(Some(until_cycle)));
+    }
+    if guest_frames > 0 {
+        AUDIO_BACKEND.with(|cell| {
+            if let Some(backend) = cell.borrow_mut().as_mut() {
+                if let Err(error) = backend.queue_idle_silence(guest_frames) {
+                    AUDIO_LAST_ERROR.with(|last| last.replace(Some(error.to_string())));
+                }
+            }
+        });
+    }
+}
+
 pub(crate) fn notify_audio_dma_started(start: fn64_runtime::AiDmaStart) {
+    reset_audio_idle_silence_tracking();
     AUDIO_BACKEND.with(|cell| {
         if let Some(backend) = cell.borrow_mut().as_mut() {
             backend.notify_dma_started(start).unwrap_or_else(|error| {
@@ -2883,6 +2965,7 @@ pub fn set_audio_backend(backend: Box<dyn AudioBackend>, rdram_len: usize) {
         enabled.set(backend.host_execution_probe_enabled());
     });
     AUDIO_BACKEND.with(|cell| cell.replace(Some(backend)));
+    reset_audio_idle_silence_tracking();
     set_audio_rdram_len(rdram_len);
 }
 
@@ -2903,6 +2986,7 @@ pub struct TerminalAudioProbes {
 
 pub fn stop_audio_backend_for_process_exit() -> TerminalAudioProbes {
     HOST_EXECUTION_PROBE_ENABLED.with(|enabled| enabled.set(false));
+    reset_audio_idle_silence_tracking();
     let backend = AUDIO_BACKEND.with(|cell| cell.borrow_mut().take());
     let probes = backend
         .as_ref()
@@ -3218,6 +3302,8 @@ pub(crate) fn reset_task_dispatch_for_session() {
     AUDIO_DIGEST_CAPTURE.with(|cell| cell.borrow_mut().take());
     AUDIO_SAMPLE_SCRATCH.with(|cell| *cell.borrow_mut() = Vec::new());
     AUDIO_GUEST_RATE.with(|cell| cell.set(0));
+    AUDIO_SAMPLE_PERIOD.with(|cell| cell.set(None));
+    reset_audio_idle_silence_tracking();
     AUDIO_UCODE_FN.with(|cell| cell.set(None));
 
     RSP_SEGMENTS.set(RspSegments::default());

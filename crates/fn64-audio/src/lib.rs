@@ -556,6 +556,16 @@ pub trait AudioBackend {
         self.queue_samples(pcm)
     }
 
+    /// Deliver `guest_frames` of host-side digital silence covering emulated
+    /// time during which the guest's AI hardware FIFO is idle (empty/disabled)
+    /// after host playback has started. Keeps the host output stream fed and
+    /// synchronized across intentional guest silence (e.g. scene/level loads)
+    /// without altering guest AI registers or DMA timing.
+    fn queue_idle_silence(&mut self, guest_frames: usize) -> Result<(), AudioError> {
+        let _ = guest_frames;
+        Ok(())
+    }
+
     /// Observe the exact guest cycle at which an accepted FIFO entry became
     /// the active DAC transfer. Submission and start are deliberately split.
     fn notify_dma_started(&mut self, start: fn64_runtime::AiDmaStart) -> Result<(), AudioError> {
@@ -3878,6 +3888,102 @@ impl AudioBackend for CpalBackend {
         self.queue_admitted_samples(pcm)
     }
 
+    fn queue_idle_silence(&mut self, guest_frames: usize) -> Result<(), AudioError> {
+        if guest_frames == 0 {
+            return Ok(());
+        }
+        self.poll_device_recovery();
+        // Never leak silence into the ring before the first authoritative AI
+        // DMA activates host playback (preserves content-neutral startup gate).
+        if self.stream.is_none() || !self.pcm_delivery_gate.is_active() {
+            return Ok(());
+        }
+        let guest_sample_period = self
+            .guest_sample_period
+            .expect("created stream must retain its exact guest sample period");
+        let stream_rate_hz = self
+            .stream_rate_hz
+            .expect("created stream must retain its host sample rate");
+        let channels = self.channels;
+        let slots_per_frame = channels.as_usize();
+        const MAX_CHUNK_FRAMES: usize = 1024;
+        let mut zero_chunk = Vec::new();
+        let mut remaining = guest_frames;
+        while remaining > 0 {
+            let free_slots = (self.ring.capacity().saturating_sub(self.ring.len())
+                / slots_per_frame)
+                * slots_per_frame;
+            if free_slots == 0 {
+                break;
+            }
+            let chunk_frames = remaining.min(MAX_CHUNK_FRAMES);
+            remaining -= chunk_frames;
+            let chunk_slots = chunk_frames * slots_per_frame;
+            if zero_chunk.len() != chunk_slots {
+                zero_chunk.resize(chunk_slots, 0i16);
+            }
+            let pcm = GuestPcm16::new(&zero_chunk, channels);
+            let reserve = BandlimitedResampler::output_samples_hint_for_period(
+                pcm,
+                guest_sample_period,
+                stream_rate_hz,
+                self.depth_control.correction(),
+            );
+            self.resample_output.clear();
+            if self.resample_output.capacity() < reserve {
+                self.resample_output.reserve(reserve);
+            }
+            let _ = self.resampler.process_tagged(
+                pcm,
+                guest_sample_period,
+                stream_rate_hz,
+                self.depth_control.correction(),
+                OutputLandmarks::default(),
+                &mut self.resample_output,
+            );
+            let depth = self
+                .pcm_delivery_gate
+                .is_draining()
+                .then(|| self.ring.len() / slots_per_frame);
+            self.depth_control
+                .set_preset(self.output_controls.latency_preset());
+            let _ = self.depth_control.steer(
+                &mut self.resample_output,
+                depth,
+                channels,
+                stream_rate_hz,
+            );
+            // Idle silence must never evict buffered real audio or drop A/V
+            // presentation/sync landmarks (for example during unpaced runs).
+            let allowed_slots = ((self.ring.capacity().saturating_sub(self.ring.len())
+                / slots_per_frame)
+                * slots_per_frame)
+                .min(self.resample_output.len());
+            if allowed_slots == 0 {
+                break;
+            }
+            let slice = &self.resample_output[..allowed_slots];
+            if let Some(dump) = self.output_dump.as_mut() {
+                dump.write_samples(slice);
+            }
+            let dropped = self.ring.push_dma(
+                slice,
+                GuestDmaByteCount::ZERO,
+                OutputLandmarks::default(),
+            );
+            if dropped.dropped_sync_landmark.is_some() {
+                self.sync_probe_shared.dropped.store(1, Ordering::Release);
+            }
+            if dropped.dropped_presentation {
+                self.presentation_shared.invalidate();
+            }
+            self.dropped_sample_slots = self
+                .dropped_sample_slots
+                .saturating_add(u64::try_from(dropped.dropped_sample_slots).unwrap_or(u64::MAX));
+        }
+        Ok(())
+    }
+
     fn notify_dma_started(&mut self, start: fn64_runtime::AiDmaStart) -> Result<(), AudioError> {
         self.poll_device_recovery();
         let start_authorization = self.stream_start_gate.notify_dma_started(start);
@@ -6115,6 +6221,61 @@ mod tests {
 
             // Non-finite sample zeroes cleanly.
             assert_eq!(apply_presentation_sample(f32::NAN, 1.0, false, true), 0.0);
+        }
+
+        #[test]
+        fn queue_idle_silence_is_noop_before_activation_and_prevents_idle_gap_underruns() {
+            let (mut backend, _script) = scripted_backend();
+            let (producer, consumer) = realtime_output_transport(backend.ring.capacity());
+            backend.ring = producer;
+            let mut consumer = consumer.with_declick(ChannelCount::STEREO, host_rate(48_000));
+            let ntsc_32k = AiSamplePeriod::new(48_681_812, 1_520);
+            backend.set_sample_period(ntsc_32k);
+
+            // Preactivation neutrality: idle silence before the first active AI
+            // DMA must never write to the ring or open the delivery gate.
+            backend.queue_idle_silence(534).unwrap();
+            assert_eq!(backend.ring.len(), 0);
+            assert!(!backend.pcm_delivery_gate.is_active());
+
+            // Activate playback with a real DMA (16.7 ms at ~32 kHz -> 534 stereo frames).
+            let active_pcm = vec![12_000i16; 534 * 2];
+            backend.queue_dma(id(1), stereo(&active_pcm)).unwrap();
+            backend.notify_dma_started(dma_start(id(1), 100)).unwrap();
+            assert!(backend.pcm_delivery_gate.is_active());
+
+            // Simulate a 6-field (~100 ms) guest AI-idle transition where the
+            // host callback drains 48 kHz stereo audio every 16.7 ms while the
+            // emulator feeds exact idle silence at each VI retrace.
+            let mut callback_buf = vec![1.0f32; 800 * 2];
+            let mut underrun_slots = 0usize;
+            for _ in 0..6 {
+                backend.queue_idle_silence(534).unwrap();
+                let outcome = consumer.drain_into_f32(&mut callback_buf);
+                underrun_slots += outcome.underrun_sample_slots;
+            }
+            assert_eq!(
+                underrun_slots, 0,
+                "AI-idle silence pacing must prevent ring underruns across 100 ms scene transitions"
+            );
+            assert_eq!(
+                backend.current_dma_bytes_remaining(),
+                Some(GuestDmaByteCount::ZERO),
+                "idle silence carries GuestDmaByteCount::ZERO and must not fabricate DMA bytes"
+            );
+
+            // Verify idle silence never overflows the ring or evicts buffered
+            // audio / presentation landmarks during unpaced runs.
+            let dropped_before = backend.dropped_sample_slots;
+            backend.queue_dma(id(2), stereo(&active_pcm)).unwrap();
+            backend.notify_dma_started(dma_start(id(2), 200)).unwrap();
+            for _ in 0..40 {
+                backend.queue_idle_silence(1024).unwrap();
+            }
+            assert_eq!(
+                backend.dropped_sample_slots, dropped_before,
+                "idle silence must never overflow the ring or drop buffered samples"
+            );
         }
     }
 }

@@ -311,7 +311,8 @@ pub use post_process::{
 #[doc(hidden)]
 pub use production::renderer_state_shape;
 pub use production::{
-    task_cpu_phase_running_totals, GeometryTraceSelect, GpuComposedImage, MotionEndpointKey,
+    task_cpu_phase_running_totals, GeometryTraceSelect, GpuComposedImage, GpuDeviceToken,
+    MotionEndpointKey,
     MotionEndpoints, MotionRenderRefusal, MotionSlotKey, MotionSlotRequest,
     PresentationAnisotropy, PresentationComposeMode, PresentationFallbackDiagnostic,
     PresentationGeometryControl, PresentationGeometryPrecision, PresentationGeometryScale,

@@ -47,6 +47,26 @@ impl Submission {
     }
 }
 
+/// Process-unique identity of one live `wgpu::Device` instance.
+///
+/// `wgpu::Device::PartialEq` only compares `DeviceId` (index + epoch), which
+/// collides across distinct `wgpu::Instance`s (`DeviceId(0, 1)` on both).
+/// Pairing each device with a process-unique token prevents cross-instance
+/// texture sharing from passing a `Device` equality check and panicking inside
+/// `wgpu-core`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GpuDeviceToken(std::num::NonZeroU64);
+
+impl GpuDeviceToken {
+    /// Mint a new process-unique token for a newly created `wgpu::Device`.
+    pub fn mint() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self(std::num::NonZeroU64::new(id).expect("GpuDeviceToken counter overflow"))
+    }
+}
+
 /// One composed RGBA8 image in device memory.
 ///
 /// The texture is `Rgba8Unorm` holding sRGB-encoded bytes, exactly the CPU
@@ -57,6 +77,7 @@ impl Submission {
 pub struct GpuComposedImage {
     texture: wgpu::Texture,
     device: wgpu::Device,
+    device_token: GpuDeviceToken,
     queue: wgpu::Queue,
     readback_timeout: Duration,
 }
@@ -65,12 +86,14 @@ impl GpuComposedImage {
     pub(crate) fn from_parts(
         texture: wgpu::Texture,
         device: wgpu::Device,
+        device_token: GpuDeviceToken,
         queue: wgpu::Queue,
         readback_timeout: Duration,
     ) -> Self {
         Self {
             texture,
             device,
+            device_token,
             queue,
             readback_timeout,
         }
@@ -82,6 +105,10 @@ impl GpuComposedImage {
 
     pub fn device(&self) -> &wgpu::Device {
         &self.device
+    }
+
+    pub const fn device_token(&self) -> GpuDeviceToken {
+        self.device_token
     }
 }
 
@@ -219,6 +246,7 @@ pub(crate) struct PreparedCompose {
 
 pub(crate) struct GpuComposer {
     device: wgpu::Device,
+    device_token: GpuDeviceToken,
     queue: wgpu::Queue,
     readback_timeout: Duration,
     native_mean: wgpu::ComputePipeline,
@@ -237,8 +265,18 @@ pub(crate) struct GpuComposer {
 }
 
 impl GpuComposer {
+    #[cfg(all(test, feature = "host-gpu-tests"))]
     pub(crate) fn new(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        readback_timeout: Duration,
+    ) -> Self {
+        Self::new_with_token(device, GpuDeviceToken::mint(), queue, readback_timeout)
+    }
+
+    pub(crate) fn new_with_token(
+        device: &wgpu::Device,
+        device_token: GpuDeviceToken,
         queue: &wgpu::Queue,
         readback_timeout: Duration,
     ) -> Self {
@@ -286,6 +324,7 @@ impl GpuComposer {
         queue.write_buffer(&dummy_overlay_mask, 0, &[0u8; 4]);
         Self {
             device: device.clone(),
+            device_token,
             queue: queue.clone(),
             readback_timeout,
             native_mean,
@@ -387,6 +426,7 @@ impl GpuComposer {
                 view_formats: &[],
             }),
             device: self.device.clone(),
+            device_token: self.device_token,
             queue: self.queue.clone(),
             readback_timeout: self.readback_timeout,
         });
@@ -623,6 +663,7 @@ impl GpuComposer {
                 view_formats: &[],
             }),
             device: self.device.clone(),
+            device_token: self.device_token,
             queue: self.queue.clone(),
             readback_timeout: self.readback_timeout,
         });
@@ -1354,6 +1395,7 @@ mod tests {
         let staged = GpuComposedImage {
             texture: staging,
             device: device.clone(),
+            device_token: GpuDeviceToken::mint(),
             queue: queue.clone(),
             readback_timeout: poll_timeout,
         }
@@ -1633,5 +1675,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gpu_device_token_distinguishes_separate_wgpu_instances() {
+        let (device_a, queue_a, timeout_a) = device();
+        let (device_b, queue_b, timeout_b) = device();
+        let composer_a = GpuComposer::new(&device_a, &queue_a, timeout_a);
+        let composer_b = GpuComposer::new(&device_b, &queue_b, timeout_b);
+        assert_ne!(
+            composer_a.device_token, composer_b.device_token,
+            "separate wgpu::Instance devices must never share a GpuDeviceToken even when DeviceId collides"
+        );
     }
 }

@@ -3608,11 +3608,16 @@ impl WindowApp {
             Ok(mut px) => {
                 diagnostics_export::record(DiagnosticEvent::AdapterSelected);
                 px.set_occluded(self.surface_occluded);
-                if let (Some(control), Some((device, queue, info, downlevel))) =
+                if let (Some(control), Some((device, queue, info, downlevel, device_token))) =
                     (self.video.geometry_control.as_ref(), px.geometry_device())
                 {
-                    if !control.attach_shared_device_with_downlevel(device, queue, info, downlevel)
-                    {
+                    if !control.attach_shared_device_with_downlevel_and_token(
+                        device,
+                        queue,
+                        info,
+                        downlevel,
+                        device_token,
+                    ) {
                         println!(
                             "[fn64-shell] presentation geometry opened its own device first; \
                              enhanced fields will be read back"

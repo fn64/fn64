@@ -301,6 +301,10 @@ pub(crate) unsafe fn deliver_ai_buffer(
     // DMAs to expose periodic clicks/buzz before host resampling.
     dump_audio_pcm_stream(&samples);
 
+    // Flush any pending host-only AI-idle silence up to this DMA admission so
+    // chronological order stays [prior DMA] -> [exact idle silence] -> [this DMA].
+    super::lifecycle::flush_audio_idle_silence_to(crate::emulated_now().get(), true);
+
     AUDIO_BACKEND.with(|cell| {
         if let Some(backend) = cell.borrow_mut().as_mut() {
             let pcm = fn64_audio::GuestPcm16::new(&samples, fn64_audio::ChannelCount::STEREO);

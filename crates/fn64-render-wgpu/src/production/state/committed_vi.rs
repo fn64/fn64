@@ -50,7 +50,7 @@ pub(in crate::production) struct CommittedViState {
     hidden_coverage: Option<Arc<RdramHiddenCoverage>>,
     scanout_cache: crate::vi_scanout::ViScanoutCache,
     scanout_pass: crate::vi_scanout::CpuViScanoutPass,
-    gpu_device_queue: Option<(wgpu::Device, wgpu::Queue)>,
+    gpu_device_queue: Option<(wgpu::Device, wgpu::Queue, crate::GpuDeviceToken)>,
     gpu_vi_scanout: Option<GpuViScanoutPass>,
     deferred_targets: HashMap<ColorTargetKey, CommittedDeferredSurface>,
 }
@@ -89,6 +89,26 @@ impl CommittedViState {
         self.hidden_coverage = hidden;
     }
 
+    pub(in crate::production) fn prewarm_gpu_vi_scanout(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        device_token: crate::GpuDeviceToken,
+    ) {
+        let same_device = matches!(
+            &self.gpu_device_queue,
+            Some((existing, _, existing_token))
+                if existing == device && *existing_token == device_token
+        );
+        if !same_device {
+            self.gpu_vi_scanout = None;
+            self.gpu_device_queue = Some((device.clone(), queue.clone(), device_token));
+        }
+        let _ = self.gpu_vi_scanout.get_or_insert_with(|| {
+            GpuViScanoutPass::new_with_token(device.clone(), device_token, queue.clone())
+        });
+    }
+
     pub(in crate::production) fn publish_gpu_color_target(
         &mut self,
         key: ColorTargetKey,
@@ -96,13 +116,15 @@ impl CommittedViState {
         surface_generation: SurfaceGeneration,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        device_token: crate::GpuDeviceToken,
     ) {
         match &self.gpu_device_queue {
-            Some((existing, _)) if existing == device => {}
+            Some((existing, _, existing_token))
+                if existing == device && *existing_token == device_token => {}
             _ => {
                 // Device was recreated: discard any scanout pass bound to the old device.
                 self.gpu_vi_scanout = None;
-                self.gpu_device_queue = Some((device.clone(), queue.clone()));
+                self.gpu_device_queue = Some((device.clone(), queue.clone(), device_token));
             }
         }
         self.deferred_targets.retain(|existing_key, _| {
@@ -234,7 +256,7 @@ impl CommittedViState {
                     .expect("overlapping key exists in deferred_targets");
                 match surface {
                     CommittedDeferredSurface::GpuBuffer { buffer, .. } => {
-                        let (device, queue) =
+                        let (device, queue, _) =
                             self.gpu_device_queue.as_ref().ok_or_else(|| {
                                 RenderError::Backend {
                                     backend: "render-wgpu-vi-scanout",
@@ -321,12 +343,12 @@ impl CommittedViState {
             .geometry
             .vi_edge_blanking()
             .then(|| crate::vi_scanout::visible_columns(registers));
-        let Some((device, queue)) = self.gpu_device_queue.as_ref() else {
+        let Some((device, queue, device_token)) = self.gpu_device_queue.as_ref() else {
             return Ok(None);
         };
-        let pass = self
-            .gpu_vi_scanout
-            .get_or_insert_with(|| GpuViScanoutPass::new(device.clone(), queue.clone()));
+        let pass = self.gpu_vi_scanout.get_or_insert_with(|| {
+            GpuViScanoutPass::new_with_token(device.clone(), *device_token, queue.clone())
+        });
         let CommittedDeferredSurface::GpuBuffer { buffer, .. } = self
             .deferred_targets
             .get(&matched_key)
@@ -403,12 +425,12 @@ impl CommittedViState {
         let Some(matched_key) = matched else {
             return Ok(None);
         };
-        let Some((device, queue)) = self.gpu_device_queue.as_ref() else {
+        let Some((device, queue, device_token)) = self.gpu_device_queue.as_ref() else {
             return Ok(None);
         };
-        let pass = self
-            .gpu_vi_scanout
-            .get_or_insert_with(|| GpuViScanoutPass::new(device.clone(), queue.clone()));
+        let pass = self.gpu_vi_scanout.get_or_insert_with(|| {
+            GpuViScanoutPass::new_with_token(device.clone(), *device_token, queue.clone())
+        });
         let CommittedDeferredSurface::GpuBuffer { buffer, .. } = self
             .deferred_targets
             .get(&matched_key)

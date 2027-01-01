@@ -811,6 +811,7 @@ fn restart_audio() {
             host.device_fabric.ai_dmas_in_flight(),
         )
     });
+    task_dispatch::reset_audio_idle_silence_tracking();
     let registered = task_dispatch::AUDIO_BACKEND.with_borrow_mut(|backend| {
         backend.as_mut().map(|backend| backend.restart_timeline()).is_some()
     });
