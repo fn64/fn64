@@ -723,6 +723,32 @@ pub fn validate_static_boot_tail_trim(
     overlays: &[OverlaySlice<'_>],
     boot_executed_max_pa: Option<u32>,
 ) -> Result<ResidentBootPrefixCheck, BootTailTrimRefusal> {
+    validate_static_boot_tail_trim_with_rom_spans(
+        rom,
+        facts,
+        boot,
+        split,
+        overlays,
+        &[],
+        boot_executed_max_pa,
+    )
+}
+
+/// Like [`validate_static_boot_tail_trim`], additionally accepting each
+/// physical ROM-backed overlay's `(rom_start, rom_end, va_start)` span so a
+/// stale IPL3 1 MiB tail byte range that lies inside a relocated overlay's
+/// cartridge ROM image (strictly after all proven resident `boot` prefix code
+/// in ROM, linked at a different delta than `boot`) is recognized as stale
+/// IPL3 spillover rather than genuine resident `boot` code.
+pub fn validate_static_boot_tail_trim_with_rom_spans(
+    rom: &NormalizedRom,
+    facts: &FactDb,
+    boot: BootRomSpan,
+    split: u32,
+    overlays: &[OverlaySlice<'_>],
+    overlay_rom_spans: &[(u32, u32, u32)],
+    boot_executed_max_pa: Option<u32>,
+) -> Result<ResidentBootPrefixCheck, BootTailTrimRefusal> {
     let check = validate_resident_boot_prefix_trim_with_overwrites(
         rom,
         facts,
@@ -736,10 +762,12 @@ pub fn validate_static_boot_tail_trim(
         return Ok(check);
     }
 
+    let mut clean_tail_overlays: BTreeSet<usize> = BTreeSet::new();
     for &target in &check.tail_targets {
-        let covered_cleanly = overlays.iter().any(|overlay| {
+        let mut covered_cleanly = false;
+        for (ov_idx, overlay) in overlays.iter().enumerate() {
             if !overlay.contains(target) {
-                return false;
+                continue;
             }
             let closure = build_cfg_value_set_closed(
                 "boot_tail_overlay_probe",
@@ -747,11 +775,83 @@ pub fn validate_static_boot_tail_trim(
                 overlay.va_start,
                 &[target],
             );
-            cfg_blocks_decode_cleanly(&closure.cfg, overlay.bytes, overlay.va_start)
+            if cfg_blocks_decode_cleanly(&closure.cfg, overlay.bytes, overlay.va_start)
                 && entry_has_nonzero_word(&closure.cfg, overlay.bytes, overlay.va_start, target)
-        });
+            {
+                covered_cleanly = true;
+                clean_tail_overlays.insert(ov_idx);
+            }
+        }
         if !covered_cleanly {
             return Err(BootTailTrimRefusal::UncoveredTailTarget { target });
+        }
+    }
+
+    let boot_delta = boot.va_start.wrapping_sub(boot.rom_start);
+    let mut boot_max_prefix_va_end = boot.va_start;
+    for (&va, &class) in &check.prefix_cfg.word_class {
+        if class == WordClass::ProvenCode {
+            boot_max_prefix_va_end = boot_max_prefix_va_end.max(va.saturating_add(4));
+        }
+    }
+    for block in &check.prefix_cfg.blocks {
+        boot_max_prefix_va_end = boot_max_prefix_va_end.max(block.end_va);
+    }
+    for pc in facts.proven_function_entries(BOOT_BANK) {
+        if pc >= boot.va_start && pc < split {
+            boot_max_prefix_va_end = boot_max_prefix_va_end.max(pc.saturating_add(4));
+        }
+    }
+    for (start, end) in facts.proven_executable_ranges(BOOT_BANK) {
+        if start >= boot.va_start && end <= split {
+            boot_max_prefix_va_end = boot_max_prefix_va_end.max(end);
+        }
+    }
+    let boot_max_prefix_rom_end = boot
+        .rom_start
+        .saturating_add(boot_max_prefix_va_end.saturating_sub(boot.va_start));
+
+    let mut relocated_overlay_rom_spans: Vec<(u32, u32)> = Vec::new();
+    for &(ov_rom_start, ov_rom_end, ov_va_start) in overlay_rom_spans {
+        if ov_rom_start >= ov_rom_end
+            || (ov_rom_end as usize) > rom.bytes.len()
+            || !ov_rom_start.is_multiple_of(4)
+            || !ov_rom_end.is_multiple_of(4)
+            || !ov_va_start.is_multiple_of(4)
+            || ov_va_start.wrapping_sub(ov_rom_start) == boot_delta
+            || boot_max_prefix_rom_end > ov_rom_start
+        {
+            continue;
+        }
+        let Some(ov_bytes) = rom.bytes.get(ov_rom_start as usize..ov_rom_end as usize) else {
+            continue;
+        };
+        let matching_clean_tail = overlays.iter().enumerate().any(|(ov_idx, ov)| {
+            clean_tail_overlays.contains(&ov_idx)
+                && ov.va_start == ov_va_start
+                && ov.bytes == ov_bytes
+        });
+        let corroborated_at_ov_va = matching_clean_tail
+            || crate::overlay_regions::descriptor_mapping_corroborated_probe(
+                ov_bytes,
+                ov_rom_start,
+                ov_rom_end,
+                ov_va_start,
+            )
+            .is_ok()
+            || matches!(
+                crate::delta_vote::infer_region_delta(
+                    ov_bytes,
+                    ov_rom_start,
+                    &[],
+                    &crate::delta_vote::DeltaVoteConfig::default(),
+                )
+                .outcome,
+                crate::delta_vote::DeltaVoteOutcome::Admitted { va_start, .. }
+                    if va_start == ov_va_start
+            );
+        if corroborated_at_ov_va {
+            relocated_overlay_rom_spans.push((ov_rom_start, ov_rom_end));
         }
     }
 
@@ -761,6 +861,15 @@ pub fn validate_static_boot_tail_trim(
     };
 
     for &target in &check.tail_targets {
+        let target_boot_rom = boot.rom_start.checked_add(target.wrapping_sub(boot.va_start));
+        let in_relocated_overlay_rom = target_boot_rom.is_some_and(|rom_off| {
+            relocated_overlay_rom_spans
+                .iter()
+                .any(|&(s, e)| s <= rom_off && rom_off < e)
+        });
+        if in_relocated_overlay_rom {
+            continue;
+        }
         let raw_target_cfg =
             build_cfg_value_set_closed(BOOT_BANK, boot_bytes, boot.va_start, &[target]).cfg;
         let target_clean_decode = cfg_decodes_cleanly(&raw_target_cfg, boot_bytes, boot.va_start);
@@ -1268,5 +1377,122 @@ mod tests {
             va: SPLIT - 0x10,
         };
         assert!(overwrite_refusal.to_string().contains("0x800013f0"));
+    }
+
+    #[test]
+    fn static_boot_tail_trim_with_rom_spans_exempts_relocated_overlay_rom_and_rejects_resident_tail()
+    {
+        const BOOT_START: u32 = 0x8000_0400;
+        const BOOT_LEN: u32 = 0x2000;
+        const SPLIT: u32 = BOOT_START + 0x0800; // ROM 0x1800
+        const TAIL_TARGET: u32 = SPLIT + 0x0200; // ROM 0x1a00
+        const OV_ROM_START: u32 = 0x1900; // Strictly inside boot's 1 MiB ROM tail!
+        const OV_ROM_END: u32 = 0x2100;
+        const OV_VA_START: u32 = SPLIT; // Relocated to 0x8000_0c00 (delta != boot delta)
+
+        let put_u32 = |buf: &mut [u8], off: usize, word: u32| {
+            buf[off..off + 4].copy_from_slice(&word.to_be_bytes());
+        };
+        let jal = |target: u32| -> u32 { (3 << 26) | ((target >> 2) & 0x03ff_ffff) };
+
+        let mut raw = vec![0u8; 0x4000];
+        put_u32(&mut raw, 0x00, 0x8037_1240);
+        put_u32(&mut raw, 0x08, BOOT_START);
+        // Boot prefix at ROM 0x1000..0x1018 calls TAIL_TARGET and returns.
+        put_u32(&mut raw, 0x1000, 0x27bd_fff0);
+        put_u32(&mut raw, 0x1004, 0xafbf_000c);
+        put_u32(&mut raw, 0x1008, jal(TAIL_TARGET));
+        put_u32(&mut raw, 0x100c, 0x0000_0000);
+        put_u32(&mut raw, 0x1010, 0x8fbf_000c);
+        put_u32(&mut raw, 0x1014, 0x03e0_0008);
+        put_u32(&mut raw, 0x1018, 0x27bd_0010);
+
+        // Place clean MIPS code at ROM 0x1a00 (raw boot's TAIL_TARGET offset AND
+        // inside OV_ROM_START..OV_ROM_END) AND at OV_ROM_START + 0x200 (0x1b00,
+        // the relocated overlay's view of TAIL_TARGET).
+        put_u32(&mut raw, 0x1a00, 0x2402_0001);
+        put_u32(&mut raw, 0x1a04, 0x03e0_0008);
+        put_u32(&mut raw, 0x1a08, 0x0000_0000);
+        put_u32(&mut raw, 0x1b00, 0x2402_0002);
+        put_u32(&mut raw, 0x1b04, 0x03e0_0008);
+        put_u32(&mut raw, 0x1b08, 0x0000_0000);
+
+        let rom = normalize(&raw).unwrap();
+        let facts = FactDb::new();
+        let boot_span = BootRomSpan {
+            rom_start: 0x1000,
+            rom_end: 0x1000 + BOOT_LEN,
+            va_start: BOOT_START,
+            va_end: BOOT_START + BOOT_LEN,
+        };
+        let overlays = [OverlaySlice {
+            va_start: OV_VA_START,
+            bytes: &rom.bytes[OV_ROM_START as usize..OV_ROM_END as usize],
+        }];
+
+        // Without overlay ROM span evidence, raw boot decodes cleanly at TAIL_TARGET -> refused.
+        assert_eq!(
+            validate_static_boot_tail_trim(&rom, &facts, boot_span, SPLIT, &overlays, None)
+                .unwrap_err(),
+            BootTailTrimRefusal::TailHoldsCleanResidentCode
+        );
+
+        // Positive: relocated overlay ROM span strictly after boot prefix exempts TAIL_TARGET.
+        assert!(validate_static_boot_tail_trim_with_rom_spans(
+            &rom,
+            &facts,
+            boot_span,
+            SPLIT,
+            &overlays,
+            &[(OV_ROM_START, OV_ROM_END, OV_VA_START)],
+            None,
+        )
+        .is_ok());
+
+        // Negative 1: same link delta as boot (not relocated) MUST still refuse.
+        let same_delta_va = BOOT_START + (OV_ROM_START - 0x1000);
+        assert_eq!(
+            validate_static_boot_tail_trim_with_rom_spans(
+                &rom,
+                &facts,
+                boot_span,
+                SPLIT,
+                &overlays,
+                &[(OV_ROM_START, OV_ROM_END, same_delta_va)],
+                None,
+            )
+            .unwrap_err(),
+            BootTailTrimRefusal::TailHoldsCleanResidentCode
+        );
+
+        // Negative 2: overlay ROM span overlapping boot's proven prefix MUST still refuse.
+        assert_eq!(
+            validate_static_boot_tail_trim_with_rom_spans(
+                &rom,
+                &facts,
+                boot_span,
+                SPLIT,
+                &overlays,
+                &[(0x1008, OV_ROM_END, OV_VA_START)],
+                None,
+            )
+            .unwrap_err(),
+            BootTailTrimRefusal::TailHoldsCleanResidentCode
+        );
+
+        // Negative 3: target ROM offset strictly before overlay ROM start MUST still refuse.
+        assert_eq!(
+            validate_static_boot_tail_trim_with_rom_spans(
+                &rom,
+                &facts,
+                boot_span,
+                SPLIT,
+                &overlays,
+                &[(0x1a04, OV_ROM_END, OV_VA_START)],
+                None,
+            )
+            .unwrap_err(),
+            BootTailTrimRefusal::TailHoldsCleanResidentCode
+        );
     }
 }

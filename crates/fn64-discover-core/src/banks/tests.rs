@@ -917,3 +917,206 @@
         assert_eq!(check(Ipl3Build::Alternate6102, entry, 0, 0), None);
         assert_eq!(check(Ipl3Build::Cic6102Or7101, entry, 32, 0), None);
     }
+
+    #[test]
+    fn named_segment_shared_slot_admits_verified_ascii_table_and_fails_closed_on_violations() {
+        use crate::delta_vote::DeltaVoteConfig;
+        use crate::overlay_load_mapping::proven_overlay_load_mappings_v1;
+        use crate::overlay_regions::{
+            CandidateRecord, CandidateTable, DestinationFieldSemantics, OverlayRecovery,
+            SearchConfig, SourceEndSemantics, TableAdmission,
+        };
+
+        const BOOT_VA: u32 = 0x8000_0400;
+        const BOOT_LEN: u32 = 0x4000;
+        const SLOT_VA: u32 = 0x8017_0000;
+        const NAME_BASE_VA: u32 = BOOT_VA + 0x2000; // ROM 0x3000
+
+        let put_u32 = |buf: &mut [u8], off: usize, word: u32| {
+            buf[off..off + 4].copy_from_slice(&word.to_be_bytes());
+        };
+        let jal = |target: u32| -> u32 { (3 << 26) | ((target >> 2) & 0x03ff_ffff) };
+        let j = |target: u32| -> u32 { (2 << 26) | ((target >> 2) & 0x03ff_ffff) };
+
+        let build_case = |call_slot: bool,
+                          corrupt_ascii: bool,
+                          rom_gap: u32,
+                          competing_va: Option<u32>,
+                          target_slot: u32,
+                          bad_j_delay_slot: bool| {
+            let mut raw = vec![0u8; 0x20_000];
+            put_u32(&mut raw, 0x00, 0x8037_1240);
+            put_u32(&mut raw, 0x08, BOOT_VA);
+            // Boot calls target_slot when `call_slot == true`.
+            put_u32(&mut raw, 0x1000, 0x27bd_fff0);
+            put_u32(&mut raw, 0x1004, 0xafbf_000c);
+            put_u32(
+                &mut raw,
+                0x1008,
+                if call_slot { jal(target_slot) } else { 0x2402_0001 },
+            );
+            put_u32(&mut raw, 0x100c, 0x0000_0000);
+            put_u32(&mut raw, 0x1010, 0x8fbf_000c);
+            put_u32(&mut raw, 0x1014, 0x03e0_0008);
+            put_u32(&mut raw, 0x1018, 0x27bd_0010);
+
+            // Plant NUL-terminated ASCII segment names in resident boot at NAME_BASE_VA.
+            let names = [b"seg0\0\0\0\0", b"seg1\0\0\0\0", b"seg2\0\0\0\0", b"seg3\0\0\0\0", b"seg4\0\0\0\0"];
+            for (i, name) in names.iter().enumerate() {
+                let off = 0x3000 + i * 8;
+                raw[off..off + 8].copy_from_slice(*name);
+            }
+            if corrupt_ascii {
+                raw[0x3000] = 0xff;
+            }
+
+            // Plant 3 (or 5 with competing VA) contiguous ROM overlays.
+            let mut records = Vec::new();
+            let mut region_deltas = Vec::new();
+            let count = if competing_va.is_some() { 5 } else { 3 };
+            let mut cursor = 0x6000u32;
+            for i in 0..count {
+                let rs = if i == 1 { cursor + rom_gap } else { cursor };
+                let re = rs + 0x1000;
+                cursor = re;
+                let va = if i >= 3 {
+                    competing_va.unwrap()
+                } else {
+                    target_slot
+                };
+                // Record 1 exercises a `j` landing on `sb $a0, 2($v1)` (`0xa064_0002`),
+                // which collides with KSEG1 pointer shape in `admissible_entry_word`.
+                if i == 1 {
+                    put_u32(&mut raw, rs as usize, j(va + 0x10));
+                    put_u32(&mut raw, rs as usize + 4, 0x0000_0000);
+                    if bad_j_delay_slot {
+                        // Control transfer in delay slot must STILL fail closed!
+                        put_u32(&mut raw, rs as usize + 0x10, 0x03e0_0008);
+                        put_u32(&mut raw, rs as usize + 0x14, 0x03e0_0008);
+                    } else {
+                        put_u32(&mut raw, rs as usize + 0x10, 0xa064_0002); // sb $a0, 2($v1)
+                        put_u32(&mut raw, rs as usize + 0x14, 0x03e0_0008);
+                        put_u32(&mut raw, rs as usize + 0x18, 0x0000_0000);
+                    }
+                } else {
+                    put_u32(&mut raw, rs as usize, 0x2402_0001 + i as u32);
+                    put_u32(&mut raw, rs as usize + 4, 0x03e0_0008);
+                    put_u32(&mut raw, rs as usize + 8, 0x0000_0000);
+                }
+                let name_va = NAME_BASE_VA + (i as u32) * 8;
+                let tbl_off = 0x4000 + i * 0x10;
+                put_u32(&mut raw, tbl_off, rs);
+                put_u32(&mut raw, tbl_off + 4, re);
+                put_u32(&mut raw, tbl_off + 8, name_va);
+                records.push(CandidateRecord {
+                    rom_start: rs,
+                    rom_end: re,
+                    vram_dest: name_va,
+                });
+                region_deltas.push(Some((va.wrapping_sub(rs), va)));
+            }
+
+            let rom = crate::rom::normalize(&raw).unwrap();
+            let mut db = FactDb::new();
+            let boot_map = db.insert(Fact::RomMapping {
+                bank: BOOT_BANK.to_owned(),
+                rom_space: RomAddressSpace::Physical,
+                rom_start: 0x1000,
+                rom_end: 0x1000 + BOOT_LEN,
+                va_start: BOOT_VA,
+                va_end: BOOT_VA + BOOT_LEN,
+            });
+            db.conclude(
+                format!("bank:{BOOT_BANK}"),
+                ProofState::Proven,
+                vec![boot_map],
+                "test_boot",
+            )
+            .unwrap();
+            let table = CandidateTable {
+                table_rom_offset: 0x4000,
+                record_stride: 0x10,
+                field_rom_start: 0,
+                field_rom_end: 4,
+                field_vram_dest: 8,
+                source_end_field: SourceEndSemantics::ExclusiveEnd,
+                destination_field: DestinationFieldSemantics::Start,
+                records,
+            };
+            let recovery = OverlayRecovery {
+                config: SearchConfig::aki_family(),
+                delta_config: DeltaVoteConfig::default(),
+                min_mapped_regions: 2,
+                candidate_tables: vec![table.clone()],
+                admissions: vec![TableAdmission {
+                    table,
+                    mapped_regions: count as u32,
+                    admitted: true,
+                    region_deltas,
+                }],
+            };
+            let banks = scan_recovered_overlay_regions(
+                &rom,
+                &recovery,
+                "named_overlays",
+                &BankNamePattern::new("overlay_", 0, ""),
+                &mut db,
+            );
+            (rom, recovery, db, banks)
+        };
+
+        // Positive: chaining ASCII-named table with 3 agreeing delta_vote records
+        // (including `j -> sb` KSEG1 collision) and clean outgoing boot transfer
+        // proves all 3 banks and yields matching `proven_overlay_load_mappings_v1`.
+        let (rom, recovery, db, banks) = build_case(true, false, 0, None, SLOT_VA, false);
+        assert_eq!(banks, ["overlay_0", "overlay_1", "overlay_2"]);
+        let specs: Vec<(u32, u32, u32)> = db
+            .proven_rom_mappings()
+            .into_iter()
+            .filter_map(|f| match f {
+                Fact::RomMapping {
+                    bank,
+                    rom_start,
+                    rom_end,
+                    va_start,
+                    ..
+                } if bank != BOOT_BANK => Some((*rom_start, *rom_end, *va_start)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(specs.len(), 3);
+        let load_maps = proven_overlay_load_mappings_v1(&rom.bytes, &recovery, &specs)
+            .expect("named-segment shared-slot load mappings must recover");
+        assert_eq!(load_maps.len(), 3);
+        assert!(load_maps.iter().all(|m| m.load_start == Some(SLOT_VA)));
+
+        // Adversarial negatives: every guard fails closed with 0 proven overlay banks.
+        assert!(
+            build_case(false, false, 0, None, SLOT_VA, false).3.is_empty(),
+            "missing outgoing boot transfer must fail closed"
+        );
+        assert!(
+            build_case(true, true, 0, None, SLOT_VA, false).3.is_empty(),
+            "non-ASCII bytes at destination pointer must fail closed"
+        );
+        assert!(
+            build_case(true, false, 0x10, None, SLOT_VA, false).3.is_empty(),
+            "non-chaining ROM gap must fail closed"
+        );
+        assert!(
+            build_case(true, false, 0, Some(0x8020_0000), SLOT_VA, false)
+                .3
+                .is_empty(),
+            "competing second shared slot with >= 2 records must fail closed"
+        );
+        assert!(
+            build_case(true, false, 0, None, BOOT_VA + 0x1000, false)
+                .3
+                .is_empty(),
+            "shared slot overlapping resident boot must fail closed"
+        );
+        assert!(
+            build_case(true, false, 0, None, SLOT_VA, true).3.is_empty(),
+            "genuine control-in-delay-slot j rejection must fail closed"
+        );
+    }

@@ -40,8 +40,8 @@
 //!    `unsupported_delay_entries`.
 
 use super::boot_tail::{
-    cfg_blocks_decode_cleanly, cfg_decodes_cleanly, validate_static_boot_tail_trim, BootRomSpan,
-    OverlaySlice,
+    cfg_blocks_decode_cleanly, cfg_decodes_cleanly, validate_static_boot_tail_trim_with_rom_spans,
+    BootRomSpan, OverlaySlice,
 };
 use super::BOOT_BANK;
 use crate::cfg::{BlockTerminator, Cfg, WordClass};
@@ -222,9 +222,21 @@ impl<'a> DominatingChainIndex<'a> {
                 BlockTerminator::Branch {
                     target,
                     fallthrough,
-                    ..
+                    link,
+                } => {
+                    in_edges.entry(*target).or_default().push((block_idx, false));
+                    // A non-link, non-likely conditional branch's contiguous
+                    // fallthrough executes the delay slot on the not-taken edge
+                    // and dominates the successor whenever it is the sole
+                    // predecessor (matching `pi_dma::ordinary_branch_skips_call`).
+                    let straight_fallthrough =
+                        !*link && *fallthrough == block.end_va && *target != *fallthrough;
+                    in_edges
+                        .entry(*fallthrough)
+                        .or_default()
+                        .push((block_idx, straight_fallthrough));
                 }
-                | BlockTerminator::BranchLikely {
+                BlockTerminator::BranchLikely {
                     target,
                     fallthrough,
                     ..
@@ -276,6 +288,35 @@ impl<'a> DominatingChainIndex<'a> {
     /// Return all authoritative `Call` PCs in `boot` targeting `callee_va`,
     /// paired with their contiguous dominating straight-line slice `[start_va, end_va)`.
     fn dominating_calls_to(&self, callee_va: u32) -> Vec<(u32, u32, u32)> {
+        self.dominating_calls_to_inner(callee_va, None)
+    }
+
+    /// Variant of [`Self::dominating_calls_to`] for register-argument wrapper
+    /// calls that additionally steps across a single-entry natural loop header
+    /// into its contiguous preheader when:
+    /// 1. At least one direct `Call` lies strictly between the loop header and
+    ///    `call_pc` (so `pi_dma::slice_state_at_call` wipes every caller-saved
+    ///    register and preserves only o32 callee-saved registers),
+    /// 2. No instruction between the loop header and `call_pc` loads from or
+    ///    materializes `$sp`, so preheader stack slots cannot leak across the
+    ///    loop header, and
+    /// 3. Standard backward natural-loop BFS proves the header dominates the
+    ///    entire loop body, which contains no indirect calls and no writes to
+    ///    any o32 callee-saved register (`$s0..$s7`, `$gp`, `$sp`, `$fp`).
+    fn dominating_calls_to_with_loop_invariants(
+        &self,
+        callee_va: u32,
+        boot_words: &[u32],
+        boot_va_start: u32,
+    ) -> Vec<(u32, u32, u32)> {
+        self.dominating_calls_to_inner(callee_va, Some((boot_words, boot_va_start)))
+    }
+
+    fn dominating_calls_to_inner(
+        &self,
+        callee_va: u32,
+        loop_invariant_ctx: Option<(&[u32], u32)>,
+    ) -> Vec<(u32, u32, u32)> {
         let mut out = Vec::new();
         for (&call_pc, &block_idx) in &self.call_blocks {
             let block = &self.cfg.blocks[block_idx];
@@ -286,6 +327,7 @@ impl<'a> DominatingChainIndex<'a> {
             let slice_end = block.end_va;
             let mut slice_start = block.start_va;
             let mut visited = BTreeSet::from([block_idx]);
+            let mut seen_intervening_call = false;
             loop {
                 if self.external_entries.contains(&slice_start) {
                     break;
@@ -293,14 +335,31 @@ impl<'a> DominatingChainIndex<'a> {
                 let Some(preds) = self.in_edges.get(&slice_start) else {
                     break;
                 };
-                if preds.len() != 1 {
+                let next_pred_idx = if preds.len() == 1 {
+                    let (pred_idx, is_straight_cont) = preds[0];
+                    if !is_straight_cont || visited.contains(&pred_idx) {
+                        break;
+                    }
+                    pred_idx
+                } else if let Some((boot_words, boot_va_start)) = loop_invariant_ctx {
+                    if !seen_intervening_call {
+                        break;
+                    }
+                    let Some(preheader_idx) = self.natural_loop_invariant_preheader(
+                        slice_start,
+                        slice_end,
+                        preds,
+                        &visited,
+                        boot_words,
+                        boot_va_start,
+                    ) else {
+                        break;
+                    };
+                    preheader_idx
+                } else {
                     break;
-                }
-                let (pred_idx, is_straight_cont) = preds[0];
-                if !is_straight_cont || !visited.insert(pred_idx) {
-                    break;
-                }
-                let pred = &self.cfg.blocks[pred_idx];
+                };
+                let pred = &self.cfg.blocks[next_pred_idx];
                 if pred.end_va != slice_start {
                     break;
                 }
@@ -308,11 +367,158 @@ impl<'a> DominatingChainIndex<'a> {
                 if words > MAX_DOMINATING_SLICE_WORDS + 2 {
                     break;
                 }
+                visited.insert(next_pred_idx);
+                if matches!(pred.terminator, BlockTerminator::Call { .. }) {
+                    seen_intervening_call = true;
+                }
                 slice_start = pred.start_va;
             }
             out.push((call_pc, slice_start, slice_end));
         }
         out
+    }
+
+    fn natural_loop_invariant_preheader(
+        &self,
+        header_va: u32,
+        slice_end: u32,
+        header_preds: &[(usize, bool)],
+        visited: &BTreeSet<usize>,
+        boot_words: &[u32],
+        boot_va_start: u32,
+    ) -> Option<usize> {
+        const MAX_LOOP_BLOCKS: usize = 256;
+
+        let mut forward_preheaders = Vec::new();
+        let mut backedge_preds = Vec::new();
+        for &(pred_idx, is_straight_cont) in header_preds {
+            let pred = &self.cfg.blocks[pred_idx];
+            if pred.end_va == header_va && pred.start_va < header_va && is_straight_cont {
+                forward_preheaders.push(pred_idx);
+            } else if pred.start_va >= header_va {
+                backedge_preds.push(pred_idx);
+            } else {
+                return None;
+            }
+        }
+        if forward_preheaders.len() != 1 || backedge_preds.is_empty() {
+            return None;
+        }
+        let preheader_idx = forward_preheaders[0];
+        if visited.contains(&preheader_idx) {
+            return None;
+        }
+
+        // Ensure no instruction in `[header_va, slice_end)` loads from or
+        // materializes `$sp`, so preheader stack slots cannot leak across `header_va`.
+        let h_start_idx = header_va.checked_sub(boot_va_start)? as usize / 4;
+        let h_end_idx = slice_end.checked_sub(boot_va_start)? as usize / 4;
+        let slice_in_loop = boot_words.get(h_start_idx..h_end_idx)?;
+        if slice_in_loop.iter().any(|&w| reads_or_escapes_sp(w)) {
+            return None;
+        }
+
+        // Standard natural-loop backward BFS from all backedge predecessors,
+        // stopping at `header_va`. Every non-header block in the loop must be
+        // strictly dominated by `header_va` (no external entry and no incoming
+        // edge from outside the loop).
+        let header_idx = self
+            .cfg
+            .blocks
+            .iter()
+            .position(|b| b.start_va == header_va)?;
+        let mut loop_blocks = BTreeSet::from([header_idx]);
+        let mut worklist = Vec::new();
+        for b in backedge_preds {
+            if loop_blocks.insert(b) {
+                worklist.push(b);
+            }
+        }
+        while let Some(cur_idx) = worklist.pop() {
+            if loop_blocks.len() > MAX_LOOP_BLOCKS {
+                return None;
+            }
+            let cur = &self.cfg.blocks[cur_idx];
+            if cur.start_va < header_va || self.external_entries.contains(&cur.start_va) {
+                return None;
+            }
+            let cur_preds = self.in_edges.get(&cur.start_va)?;
+            if cur_preds.is_empty() {
+                return None;
+            }
+            for &(p_idx, _) in cur_preds {
+                if p_idx == preheader_idx {
+                    return None;
+                }
+                if loop_blocks.insert(p_idx) {
+                    worklist.push(p_idx);
+                }
+            }
+        }
+
+        // Verify every block in the closed natural loop contains no indirect
+        // call and writes no o32 callee-saved register (`$s0..$s7`, `$gp`, `$sp`, `$fp`).
+        for &blk_idx in &loop_blocks {
+            let blk = &self.cfg.blocks[blk_idx];
+            if matches!(
+                blk.terminator,
+                BlockTerminator::Indirect { via_call: true }
+                    | BlockTerminator::ResolvedIndirect { via_call: true, .. }
+            ) {
+                return None;
+            }
+            let b_start = blk.start_va.checked_sub(boot_va_start)? as usize / 4;
+            let b_end = blk.end_va.checked_sub(boot_va_start)? as usize / 4;
+            let blk_words = boot_words.get(b_start..b_end)?;
+            if blk_words.iter().any(|&w| writes_o32_callee_saved_gpr(w)) {
+                return None;
+            }
+        }
+
+        Some(preheader_idx)
+    }
+}
+
+fn reads_or_escapes_sp(word: u32) -> bool {
+    let op = word >> 26;
+    let rs = ((word >> 21) & 0x1f) as u8;
+    let rt = ((word >> 16) & 0x1f) as u8;
+    let rd = ((word >> 11) & 0x1f) as u8;
+    match op {
+        // Loads via `$sp` (GPR, FPU, LL/LLD/LD).
+        0x20..=0x27 | 0x30 | 0x31 | 0x34 | 0x35 | 0x37 => rs == 29,
+        // Frame address materialization (`addiu/daddiu/addi/daddi $r, $sp, imm`).
+        0x08 | 0x09 | 0x18 | 0x19 => rs == 29 && rt != 29,
+        // Register arithmetic/move reading `$sp` into another register.
+        0x00 => {
+            matches!(word & 0x3f, 0x20..=0x27 | 0x2c..=0x2f)
+                && (rs == 29 || rt == 29)
+                && rd != 29
+        }
+        // Storing `$sp` itself into memory.
+        0x28..=0x2f | 0x38..=0x3f => rt == 29,
+        _ => false,
+    }
+}
+
+fn writes_o32_callee_saved_gpr(word: u32) -> bool {
+    let is_callee_saved = |reg: u8| matches!(reg, 16..=23 | 28 | 29 | 30);
+    let op = word >> 26;
+    let rs = ((word >> 21) & 0x1f) as u8;
+    let rt = ((word >> 16) & 0x1f) as u8;
+    let rd = ((word >> 11) & 0x1f) as u8;
+    match op {
+        0x00 => match word & 0x3f {
+            0x08 | 0x0c | 0x0d | 0x0f | 0x11 | 0x13 | 0x18..=0x1f | 0x30..=0x37 => false,
+            _ => is_callee_saved(rd),
+        },
+        0x01..=0x07 | 0x14..=0x17 => false,
+        0x08..=0x0f | 0x18 | 0x19 | 0x20..=0x27 | 0x30 | 0x34 | 0x37 | 0x38 | 0x3c => {
+            is_callee_saved(rt)
+        }
+        0x10..=0x13 => matches!(rs, 0x00 | 0x01 | 0x02) && is_callee_saved(rt),
+        0x28..=0x2f | 0x31 | 0x35 | 0x39 | 0x3d | 0x3f => false,
+        _ => true,
     }
 }
 
@@ -347,8 +553,43 @@ fn collect_authoritative_outgoing_targets(
     }
 }
 
-fn bank_cfg_decodes_cleanly(cfg: &Cfg, bank_bytes: &[u8], va_start: u32) -> bool {
-    cfg_decodes_cleanly(cfg, bank_bytes, va_start)
+fn bank_cfg_decodes_cleanly(
+    cfg: &Cfg,
+    bank_bytes: &[u8],
+    va_start: u32,
+    seeds: &BTreeSet<u32>,
+) -> bool {
+    if !cfg_blocks_decode_cleanly(cfg, bank_bytes, va_start) {
+        return false;
+    }
+    if !seeds
+        .iter()
+        .any(|&seed| entry_block_has_nonzero_word(cfg, bank_bytes, va_start, seed))
+    {
+        return false;
+    }
+    // Permit conservative `j`-target rejections ONLY when the target word is a
+    // valid `lb`/`sb` instruction (`0x20`/`0x28`) rejected solely because its
+    // encoding collides with the KSEG0/KSEG1 RDRAM pointer window checked by
+    // `admissible_entry_word`. Genuine control-in-delay-slot or reserved-opcode
+    // rejections remain strictly fatal.
+    for rejection in &cfg.rejected_transfer_targets {
+        let Some(offset) = rejection.target.checked_sub(va_start) else {
+            return false;
+        };
+        let Some(word_bytes) = bank_bytes.get(offset as usize..offset as usize + 4) else {
+            return false;
+        };
+        let word = u32::from_be_bytes(word_bytes.try_into().expect("four-byte word"));
+        let op = word >> 26;
+        let is_lb_or_sb_kseg_collision = (op == 0x20 || op == 0x28)
+            && matches!(word >> 28, 0x8 | 0xa)
+            && (word & 0x0fff_ffff) < 0x0080_0000;
+        if !is_lb_or_sb_kseg_collision {
+            return false;
+        }
+    }
+    true
 }
 
 mod finite;
@@ -631,7 +872,12 @@ fn collect_boot_loads(rom: &NormalizedRom, db: &FactDb) -> Result<BootScan, Scan
             if boot_closure.cfg.word_class.get(&wrapper.entry_va) != Some(&WordClass::ProvenCode) {
                 continue;
             }
-            for (call_pc, slice_start, slice_end) in dom_index.dominating_calls_to(wrapper.entry_va)
+            for (call_pc, slice_start, slice_end) in dom_index
+                .dominating_calls_to_with_loop_invariants(
+                    wrapper.entry_va,
+                    &boot_words,
+                    boot_va_start,
+                )
             {
                 potential_writes += 1;
                 let start_idx = ((slice_start - boot_va_start) / 4) as usize;
@@ -806,7 +1052,12 @@ fn collect_boot_loads(rom: &NormalizedRom, db: &FactDb) -> Result<BootScan, Scan
             if boot_closure.cfg.word_class.get(&wrapper.entry_va) != Some(&WordClass::ProvenCode) {
                 continue;
             }
-            for (call_pc, slice_start, slice_end) in dom_index.dominating_calls_to(wrapper.entry_va)
+            for (call_pc, slice_start, slice_end) in dom_index
+                .dominating_calls_to_with_loop_invariants(
+                    wrapper.entry_va,
+                    &boot_words,
+                    boot_va_start,
+                )
             {
                 potential_writes += 1;
                 let start_idx = ((slice_start - boot_va_start) / 4) as usize;
@@ -834,8 +1085,11 @@ fn collect_boot_loads(rom: &NormalizedRom, db: &FactDb) -> Result<BootScan, Scan
                     else {
                         continue;
                     };
+                    let dev_addr = (byte_count.get() >= wrapper.min_size)
+                        .then(|| slice.device_address.proven().map(|d| d.get()))
+                        .flatten();
                     record_candidate(
-                        slice.device_address.proven().map(|d| d.get()),
+                        dev_addr,
                         byte_count.get(),
                         dram_ptr.get(),
                         CandidateSource::VerifiedEPiWrapper {
@@ -1093,6 +1347,17 @@ fn try_admit_boot_tail_overlays(
     db: &mut FactDb,
     scan: &BootScan,
 ) -> Option<(BootPiDmaReport, BootPiDmaTailOverlays)> {
+    try_admit_boot_tail_overlays_with_exclusions(rom, db, scan, &[], &[], &[])
+}
+
+fn try_admit_boot_tail_overlays_with_exclusions(
+    rom: &NormalizedRom,
+    db: &mut FactDb,
+    scan: &BootScan,
+    extra_hard_ineligible: &[(u32, u32)],
+    extra_overlay_slices: &[OverlaySlice<'_>],
+    extra_overlay_rom_spans: &[(u32, u32, u32)],
+) -> Option<(BootPiDmaReport, BootPiDmaTailOverlays)> {
     let boot_phys = direct_mapped_physical_span(scan.boot_va_start, scan.boot_va_end)?;
     let boot_kseg = scan.boot_va_start & 0xe000_0000;
     let boot_span = BootRomSpan {
@@ -1103,7 +1368,7 @@ fn try_admit_boot_tail_overlays(
     };
 
     let mut tail_candidates_map = BTreeMap::<CandidateKey, CandidateLoad>::new();
-    let mut hard_ineligible = Vec::new();
+    let mut hard_ineligible: Vec<(u32, u32)> = extra_hard_ineligible.to_vec();
     for write in &scan.ineligible {
         let len = write.phys_end.saturating_sub(write.phys_start);
         let Some(va_end) = write.va_start.checked_add(len) else {
@@ -1164,7 +1429,7 @@ fn try_admit_boot_tail_overlays(
         }
         slot_candidates.sort_by_key(|c| c.key);
 
-        let overlay_slices: Vec<OverlaySlice<'_>> = slot_candidates
+        let mut overlay_slices: Vec<OverlaySlice<'_>> = slot_candidates
             .iter()
             .filter_map(|c| {
                 let bytes = rom
@@ -1179,10 +1444,22 @@ fn try_admit_boot_tail_overlays(
         if overlay_slices.len() != slot_candidates.len() {
             continue;
         }
+        overlay_slices.extend_from_slice(extra_overlay_slices);
 
-        let Ok(prefix_check) =
-            validate_static_boot_tail_trim(rom, db, boot_span, split, &overlay_slices, None)
-        else {
+        let mut overlay_rom_spans: Vec<(u32, u32, u32)> = slot_candidates
+            .iter()
+            .map(|c| (c.key.rom_start, c.key.rom_end, c.key.va_start))
+            .collect();
+        overlay_rom_spans.extend_from_slice(extra_overlay_rom_spans);
+        let Ok(prefix_check) = validate_static_boot_tail_trim_with_rom_spans(
+            rom,
+            db,
+            boot_span,
+            split,
+            &overlay_slices,
+            &overlay_rom_spans,
+            None,
+        ) else {
             continue;
         };
 
@@ -1288,6 +1565,9 @@ fn try_admit_boot_tail_overlays(
             corroborated.iter().any(|&(idx, _)| {
                 let key = slot_candidates[idx].key;
                 key.va_start <= target && target < key.va_end
+            }) || extra_overlay_slices.iter().any(|ov| {
+                let end = ov.va_start.saturating_add(ov.bytes.len() as u32);
+                ov.va_start <= target && target < end
             })
         });
         if !anchors_split || !all_tail_targets_covered {
@@ -1331,14 +1611,24 @@ fn try_admit_boot_shared_slot_overlays(
     db: &mut FactDb,
     scan: &BootScan,
 ) -> Option<(BootPiDmaReport, BootPiDmaTailOverlays)> {
+    try_admit_boot_shared_slot_overlays_with_exclusions(rom, db, scan, &[])
+}
+
+fn try_admit_boot_shared_slot_overlays_with_exclusions(
+    rom: &NormalizedRom,
+    db: &mut FactDb,
+    scan: &BootScan,
+    extra_hard_ineligible: &[(u32, u32)],
+) -> Option<(BootPiDmaReport, BootPiDmaTailOverlays)> {
     let eligible: Vec<CandidateLoad> = scan
         .all_candidates
         .iter()
         .filter(|c| {
-            !scan
-                .ineligible
+            !scan.ineligible.iter().any(|other| {
+                spans_overlap(c.phys_start, c.phys_end, other.phys_start, other.phys_end)
+            }) && !extra_hard_ineligible
                 .iter()
-                .any(|other| spans_overlap(c.phys_start, c.phys_end, other.phys_start, other.phys_end))
+                .any(|&(s, e)| spans_overlap(c.phys_start, c.phys_end, s, e))
         })
         .cloned()
         .collect();
@@ -1627,6 +1917,89 @@ pub fn scan_boot_pi_dma_banks_with_tail_overlays(
     (admit_non_overlapping_boot_pi_dma_banks(rom, db, scan), None)
 }
 
+/// Recover constant `boot_pi_dma` physical code banks that are strictly
+/// disjoint from already-proven overlay banks (in both cartridge ROM and
+/// physical RDRAM) and from every ineligible `ToRdram` write.
+///
+/// Always emits flat [`OverlayLoadRecipeV1`] entries inside
+/// [`BootPiDmaTailOverlays`] so recovered-overlay composition routes every
+/// supplementary bank through `GenerationTopologyV1` +
+/// `BackedPrecompiledGenerationCatalogV1` (exact live SHA-256 verification and
+/// write-watch invalidation).
+pub fn scan_supplementary_boot_pi_dma_banks(
+    rom: &NormalizedRom,
+    db: &mut FactDb,
+    excluded_rom_spans: &[(u32, u32)],
+    excluded_phys_spans: &[(u32, u32)],
+    extra_overlay_slices: &[OverlaySlice<'_>],
+    extra_overlay_rom_spans: &[(u32, u32, u32)],
+) -> (BootPiDmaReport, Option<BootPiDmaTailOverlays>) {
+    let Ok(mut scan) = collect_boot_loads(rom, db) else {
+        return (BootPiDmaReport::default(), None);
+    };
+    let mut extra_hard_ineligible: Vec<(u32, u32)> = excluded_phys_spans.to_vec();
+    let mut filtered_candidates = Vec::with_capacity(scan.all_candidates.len());
+    for candidate in scan.all_candidates.drain(..) {
+        let overlaps_rom = excluded_rom_spans
+            .iter()
+            .any(|&(s, e)| spans_overlap(candidate.key.rom_start, candidate.key.rom_end, s, e));
+        let overlaps_phys = excluded_phys_spans
+            .iter()
+            .any(|&(s, e)| spans_overlap(candidate.phys_start, candidate.phys_end, s, e));
+        if overlaps_rom || overlaps_phys {
+            extra_hard_ineligible.push((candidate.phys_start, candidate.phys_end));
+        } else {
+            filtered_candidates.push(candidate);
+        }
+    }
+    scan.all_candidates = filtered_candidates;
+    for write in &mut scan.ineligible {
+        let overlaps_rom = write.rom_span.is_some_and(|(rs, re)| {
+            excluded_rom_spans
+                .iter()
+                .any(|&(s, e)| spans_overlap(rs, re, s, e))
+        });
+        let overlaps_phys = excluded_phys_spans
+            .iter()
+            .any(|&(s, e)| spans_overlap(write.phys_start, write.phys_end, s, e));
+        if overlaps_rom || overlaps_phys {
+            write.rom_span = None;
+        }
+    }
+    if let Some((report, tail_overlays)) = try_admit_boot_tail_overlays_with_exclusions(
+        rom,
+        db,
+        &scan,
+        &extra_hard_ineligible,
+        extra_overlay_slices,
+        extra_overlay_rom_spans,
+    ) {
+        return (report, Some(tail_overlays));
+    }
+    if let Some((report, shared_overlays)) = try_admit_boot_shared_slot_overlays_with_exclusions(
+        rom,
+        db,
+        &scan,
+        &extra_hard_ineligible,
+    ) {
+        return (report, Some(shared_overlays));
+    }
+    let boot_va_end = scan.boot_va_end;
+    let (report, recipes) =
+        admit_non_overlapping_boot_pi_dma_banks_inner(rom, db, scan, &extra_hard_ineligible, true);
+    if recipes.is_empty() {
+        (report, None)
+    } else {
+        (
+            report,
+            Some(BootPiDmaTailOverlays {
+                boot_trim_va_end: boot_va_end,
+                recipes,
+            }),
+        )
+    }
+}
+
 /// Recover non-overlapping, executable-corroborated physical code banks loaded
 /// from `boot` via constant `osPiStartDma` or verified 1-level wrapper calls.
 pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDmaReport {
@@ -1641,6 +2014,16 @@ fn admit_non_overlapping_boot_pi_dma_banks(
     db: &mut FactDb,
     scan: BootScan,
 ) -> BootPiDmaReport {
+    admit_non_overlapping_boot_pi_dma_banks_inner(rom, db, scan, &[], false).0
+}
+
+fn admit_non_overlapping_boot_pi_dma_banks_inner(
+    rom: &NormalizedRom,
+    db: &mut FactDb,
+    scan: BootScan,
+    extra_hard_ineligible: &[(u32, u32)],
+    emit_recipes: bool,
+) -> (BootPiDmaReport, Vec<(String, OverlayLoadRecipeV1)>) {
     let BootScan {
         boot_va_start,
         boot_va_end,
@@ -1651,13 +2034,13 @@ fn admit_non_overlapping_boot_pi_dma_banks(
         ..
     } = scan;
     if all_candidates.is_empty() {
-        return report;
+        return (report, Vec::new());
     }
 
     // Withhold any candidate whose physical RDRAM span overlaps another
     // distinct constant `ToRdram` load — including any ineligible `ToRdram`
-    // load (header/SRAM/unaligned/boot-overlapping) whose known destination
-    // overlaps this candidate.
+    // load (header/SRAM/unaligned/boot-overlapping/excluded-overlay) whose
+    // known destination overlaps this candidate.
     let mut non_overlapping = Vec::new();
     for (idx, candidate) in all_candidates.iter().enumerate() {
         let overlaps_other = all_candidates.iter().enumerate().any(|(other_idx, other)| {
@@ -1675,6 +2058,8 @@ fn admit_non_overlapping_boot_pi_dma_banks(
                 other.phys_start,
                 other.phys_end,
             )
+        }) || extra_hard_ineligible.iter().any(|&(s, e)| {
+            spans_overlap(candidate.phys_start, candidate.phys_end, s, e)
         });
         if overlaps_other {
             report.overlapping_candidates_withheld += 1;
@@ -1683,7 +2068,7 @@ fn admit_non_overlapping_boot_pi_dma_banks(
         }
     }
     if non_overlapping.is_empty() {
-        return report;
+        return (report, Vec::new());
     }
 
     let final_admitted = corroborate_non_overlapping_candidates(
@@ -1695,13 +2080,31 @@ fn admit_non_overlapping_boot_pi_dma_banks(
         MAX_CORROBORATION_ROUNDS,
     );
 
-    for (bank_ordinal, (idx, seeds)) in final_admitted.into_iter().enumerate() {
-        let candidate = &non_overlapping[idx];
-        publish_admitted_boot_pi_dma_bank(db, bank_ordinal, candidate, &seeds);
-        report.admitted_banks += 1;
+    if emit_recipes {
+        let mut prepared = Vec::with_capacity(final_admitted.len());
+        for (idx, seeds) in final_admitted {
+            let candidate = &non_overlapping[idx];
+            let Some(recipe) = flat_overlay_recipe_for_candidate(rom, candidate.key) else {
+                return (report, Vec::new());
+            };
+            prepared.push((idx, seeds, recipe));
+        }
+        let mut recipes = Vec::with_capacity(prepared.len());
+        for (bank_ordinal, (idx, seeds, recipe)) in prepared.into_iter().enumerate() {
+            let candidate = &non_overlapping[idx];
+            let bank_name = publish_admitted_boot_pi_dma_bank(db, bank_ordinal, candidate, &seeds);
+            recipes.push((bank_name, recipe));
+            report.admitted_banks += 1;
+        }
+        (report, recipes)
+    } else {
+        for (bank_ordinal, (idx, seeds)) in final_admitted.into_iter().enumerate() {
+            let candidate = &non_overlapping[idx];
+            publish_admitted_boot_pi_dma_bank(db, bank_ordinal, candidate, &seeds);
+            report.admitted_banks += 1;
+        }
+        (report, Vec::new())
     }
-
-    report
 }
 
 /// Bounded fixed-point executable corroboration starting from `boot`'s
@@ -1773,7 +2176,12 @@ fn corroborate_non_overlapping_candidates(
                     candidate.key.va_start,
                     &seed_vec,
                 );
-                if !bank_cfg_decodes_cleanly(&closure.cfg, bank_bytes, candidate.key.va_start) {
+                if !bank_cfg_decodes_cleanly(
+                    &closure.cfg,
+                    bank_bytes,
+                    candidate.key.va_start,
+                    &seeds,
+                ) {
                     poisoned_indices.insert(idx);
                     if admitted_seed_roots.contains_key(&idx) {
                         needs_restart = true;
@@ -3303,5 +3711,231 @@ mod tests {
             scan_boot_pi_dma_banks_with_tail_overlays(&cross_kseg_rom, &mut cross_db);
         assert_eq!(cross_report.admitted_banks, 0);
         assert!(cross_overlays.is_none());
+    }
+
+    #[test]
+    fn dominating_chain_handles_plain_branch_fallthrough_and_loop_invariants_and_rejects_violations()
+    {
+        let pi_off = 0x200usize;
+        let pi_va = BOOT_VA + (pi_off as u32) * 4;
+        let pi_callee_va = pi_va + 0x100;
+        let helper_off = 0x180usize;
+        let helper_va = BOOT_VA + (helper_off as u32) * 4;
+        let wrapper_off = 0x100usize;
+        let wrapper_va = BOOT_VA + (wrapper_off as u32) * 4;
+
+        // 1-shot wrapper(dev=$a0, dram=$a1, size=$a2) -> osPiStartDma(&mb, 0, OS_READ, dev, dram, size, mq).
+        let wrapper_body = [
+            i_type(0x09, 29, 29, -0x30),
+            i_type(0x2b, 29, 31, 0x2c),
+            i_type(0x2b, 29, 5, 0x10), // sw $a1, 0x10($sp) (dram)
+            i_type(0x2b, 29, 6, 0x14), // sw $a2, 0x14($sp) (size)
+            r_type(4, 0, 7, 0x21),     // move $a3, $a0 (dev)
+            i_type(0x09, 29, 4, 0x18), // $a0 = &mb
+            r_type(0, 0, 5, 0x21),     // $a1 = 0 (pri)
+            r_type(0, 0, 6, 0x21),     // $a2 = 0 (OS_READ)
+            jal(pi_va),
+            NOP,
+            i_type(0x23, 29, 31, 0x2c),
+            JR_RA,
+            i_type(0x09, 29, 29, 0x30),
+        ];
+
+        // 1. Plain `beq $a2, $zero, +skip` fallthrough admits; `beql` (BranchLikely) rejects.
+        for use_branch_likely in [false, true] {
+            let mut boot = vec![NOP; BOOT_LEN / 4];
+            let mut entry = Vec::new();
+            entry.push(i_type(0x09, 29, 29, -0x20));
+            entry.push(i_type(0x2b, 29, 31, 0x1c));
+            emit_const32(&mut entry, 4, 0x0010_0000); // dev
+            emit_const32(&mut entry, 5, 0x8020_0000); // dram
+            emit_const32(&mut entry, 6, 0x1000); // size
+            // Skip call if size == 0: `beq $a2, $zero, +3` vs `beql $a2, $zero, +3`.
+            let br_op = if use_branch_likely { 0x14 } else { 0x04 };
+            entry.push(i_type(br_op, 6, 0, 3));
+            entry.push(NOP);
+            entry.push(jal(wrapper_va));
+            entry.push(NOP);
+            entry.push(jal(0x8020_0000));
+            entry.push(NOP);
+            entry.push(i_type(0x23, 29, 31, 0x1c));
+            entry.push(JR_RA);
+            entry.push(i_type(0x09, 29, 29, 0x20));
+
+            boot[..entry.len()].copy_from_slice(&entry);
+            boot[wrapper_off..wrapper_off + wrapper_body.len()].copy_from_slice(&wrapper_body);
+            let pi_body = pi_start_dma_body(pi_callee_va);
+            boot[pi_off..pi_off + pi_body.len()].copy_from_slice(&pi_body);
+            boot[pi_off + 0x40] = JR_RA;
+
+            // Bank contains a `j` landing on `sb $v0, 0($v1)` (`0xa062_0000`),
+            // verifying `bank_cfg_decodes_cleanly` permits KSEG1 `sb` collisions.
+            let bank = [
+                j(0x8020_0010),
+                NOP,
+                NOP,
+                NOP,
+                0xa062_0000, // sb $v0, 0($v1)
+                JR_RA,
+                NOP,
+            ];
+            let (rom, mut db) = build_rom_with_proven_boot(&boot, &[(0x10_0000, &bank)]);
+            let report = scan_boot_pi_dma_banks(&rom, &mut db);
+            if use_branch_likely {
+                assert_eq!(
+                    report.admitted_banks, 0,
+                    "BranchLikely must not be treated as straight fallthrough"
+                );
+            } else {
+                assert_eq!(
+                    report.admitted_banks, 1,
+                    "plain Branch fallthrough + j->sb bank must admit"
+                );
+            }
+        }
+
+        // 2. Natural-loop callee-saved preheader propagation (`$s4` set before loop,
+        //    intervening `jal helper`, backedge `beq $zero, $zero, loop_hdr`):
+        //    positive admits; clobbering `$s4` in loop body or loading from `$sp`
+        //    between header and call fails closed.
+        enum LoopMode {
+            Valid,
+            ClobberS4InLoop,
+            LoadSpInHeaderToCall,
+        }
+        for mode in [
+            LoopMode::Valid,
+            LoopMode::ClobberS4InLoop,
+            LoopMode::LoadSpInHeaderToCall,
+        ] {
+            let mut boot = vec![NOP; BOOT_LEN / 4];
+            let mut entry = Vec::new();
+            entry.push(i_type(0x09, 29, 29, -0x20));
+            entry.push(i_type(0x2b, 29, 31, 0x1c));
+            emit_const32(&mut entry, 20, 0x0010_0000); // $s4 = 0x0010_0000 in preheader
+            let loop_hdr_idx = entry.len();
+            entry.push(jal(helper_va)); // intervening direct call inside loop
+            entry.push(NOP);
+            if matches!(mode, LoopMode::LoadSpInHeaderToCall) {
+                entry.push(i_type(0x23, 29, 8, 0x10)); // lw $t0, 0x10($sp)
+            }
+            entry.push(r_type(20, 0, 4, 0x21)); // move $a0, $s4
+            emit_const32(&mut entry, 5, 0x8020_0000); // dram
+            emit_const32(&mut entry, 6, 0x1000); // size
+            entry.push(jal(wrapper_va));
+            entry.push(NOP);
+            entry.push(jal(0x8020_0000));
+            entry.push(NOP);
+            if matches!(mode, LoopMode::ClobberS4InLoop) {
+                entry.push(i_type(0x09, 20, 20, 4)); // addiu $s4, $s4, 4 (clobbers $s4!)
+            }
+            let back_idx = entry.len();
+            let disp = (loop_hdr_idx as isize - (back_idx as isize + 1)) as i16;
+            entry.push(i_type(0x04, 0, 0, disp)); // b loop_hdr
+            entry.push(NOP);
+
+            boot[..entry.len()].copy_from_slice(&entry);
+            boot[helper_off] = JR_RA;
+            boot[wrapper_off..wrapper_off + wrapper_body.len()].copy_from_slice(&wrapper_body);
+            let pi_body = pi_start_dma_body(pi_callee_va);
+            boot[pi_off..pi_off + pi_body.len()].copy_from_slice(&pi_body);
+            boot[pi_off + 0x40] = JR_RA;
+
+            let bank = [i_type(0x09, 0, 2, 1), JR_RA, NOP];
+            let (rom, mut db) = build_rom_with_proven_boot(&boot, &[(0x10_0000, &bank)]);
+            let report = scan_boot_pi_dma_banks(&rom, &mut db);
+            match mode {
+                LoopMode::Valid => {
+                    assert_eq!(
+                        report.admitted_banks, 1,
+                        "loop-invariant $s4 across natural loop header must admit"
+                    );
+                }
+                LoopMode::ClobberS4InLoop => {
+                    assert_eq!(
+                        report.admitted_banks, 0,
+                        "mutating $s4 inside loop body must fail closed"
+                    );
+                }
+                LoopMode::LoadSpInHeaderToCall => {
+                    assert_eq!(
+                        report.admitted_banks, 0,
+                        "loading via $sp between loop header and call must fail closed"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn supplementary_boot_pi_dma_admits_disjoint_bank_and_withholds_overlay_overlaps() {
+        let pi_off = 0x200usize;
+        let pi_va = BOOT_VA + (pi_off as u32) * 4;
+        let pi_callee_va = pi_va + 0x100;
+
+        let mut boot = vec![NOP; BOOT_LEN / 4];
+        let mut entry = Vec::new();
+        entry.push(i_type(0x09, 29, 29, -0x30));
+        entry.push(i_type(0x2b, 29, 31, 0x2c));
+        emit_const32(&mut entry, 6, 0);
+        emit_const32(&mut entry, 7, 0x0010_0000);
+        emit_const32(&mut entry, 8, 0x8020_0000);
+        entry.push(i_type(0x2b, 29, 8, 0x10));
+        emit_const32(&mut entry, 9, 0x1000);
+        entry.push(i_type(0x2b, 29, 9, 0x14));
+        entry.push(jal(pi_va));
+        entry.push(NOP);
+        entry.push(jal(0x8020_0000));
+        entry.push(NOP);
+        entry.push(i_type(0x23, 29, 31, 0x2c));
+        entry.push(JR_RA);
+        entry.push(i_type(0x09, 29, 29, 0x30));
+
+        boot[..entry.len()].copy_from_slice(&entry);
+        let pi_body = pi_start_dma_body(pi_callee_va);
+        boot[pi_off..pi_off + pi_body.len()].copy_from_slice(&pi_body);
+        boot[pi_off + 0x40] = JR_RA;
+        let bank = [i_type(0x09, 0, 2, 7), JR_RA, NOP];
+
+        // Positive: disjoint from excluded overlay ROM and RDRAM spans -> admitted with recipe.
+        let (rom, mut db_ok) = build_rom_with_proven_boot(&boot, &[(0x10_0000, &bank)]);
+        let (rep_ok, sup_ok) = scan_supplementary_boot_pi_dma_banks(
+            &rom,
+            &mut db_ok,
+            &[(0x11_0000, 0x12_0000)],
+            &[(0x0024_0000, 0x0025_0000)],
+            &[],
+            &[],
+        );
+        assert_eq!(rep_ok.admitted_banks, 1);
+        let sup_ok = sup_ok.expect("disjoint supplementary bank must return recipe");
+        assert_eq!(sup_ok.recipes.len(), 1);
+        assert_eq!(sup_ok.recipes[0].1.load_start, 0x8020_0000);
+
+        // Negative 1: overlapping excluded ROM span fails closed.
+        let (rom, mut db_rom) = build_rom_with_proven_boot(&boot, &[(0x10_0000, &bank)]);
+        let (rep_rom, sup_rom) = scan_supplementary_boot_pi_dma_banks(
+            &rom,
+            &mut db_rom,
+            &[(0x10_0800, 0x11_0000)],
+            &[(0x0024_0000, 0x0025_0000)],
+            &[],
+            &[],
+        );
+        assert_eq!(rep_rom.admitted_banks, 0);
+        assert!(sup_rom.is_none());
+
+        // Negative 2: overlapping excluded physical RDRAM span (e.g. overlay `.bss`) fails closed.
+        let (rom, mut db_ram) = build_rom_with_proven_boot(&boot, &[(0x10_0000, &bank)]);
+        let (rep_ram, sup_ram) = scan_supplementary_boot_pi_dma_banks(
+            &rom,
+            &mut db_ram,
+            &[(0x11_0000, 0x12_0000)],
+            &[(0x001f_f000, 0x0020_0400)],
+            &[],
+            &[],
+        );
+        assert_eq!(rep_ram.admitted_banks, 0);
+        assert!(sup_ram.is_none());
     }
 }

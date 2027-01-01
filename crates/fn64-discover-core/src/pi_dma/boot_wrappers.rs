@@ -167,7 +167,8 @@ pub fn infer_pi_start_dma_wrappers_with_context(
     let mut admitted = Vec::new();
     let mut examined = 0usize;
 
-    for (entry_va, caller_sites) in callers {
+    for (entry_va, caller_sites) in &callers {
+        let entry_va = *entry_va;
         let entry_index = (entry_va.wrapping_sub(image_va_start) / 4) as usize;
         let window_end = (entry_index + MAX_WRAPPER_WORDS).min(words.len());
         // Fast pre-filter: a candidate can only be a 1-level wrapper if a
@@ -191,12 +192,403 @@ pub fn infer_pi_start_dma_wrappers_with_context(
             os_pi_start_dma.get(),
             context,
         ) {
-            wrapper.callers = caller_sites;
+            wrapper.callers = caller_sites.clone();
             admitted.push(wrapper);
         }
     }
 
+    let level2 = infer_level2_pi_start_dma_wrappers(
+        words,
+        image_va_start,
+        &admitted,
+        &callers,
+    );
+    admitted.extend(level2);
+
     admitted
+}
+
+/// Pure leaf zero-fill verifier (e.g. `bzero(dst, len)`): performs no calls,
+/// indirect jumps, traps, or non-zero memory stores; every store writes `$zero`
+/// (`rt == 0`), and every reachable exit returns via `jr $ra` within a bounded
+/// window.
+fn is_zero_fill_leaf(words: &[u32]) -> bool {
+    const MAX_ZERO_FILL_WORDS: usize = 64;
+    let mut pending = vec![0usize];
+    let mut seen = [false; MAX_ZERO_FILL_WORDS];
+    let mut returned = false;
+    let mut saw_zero_store = false;
+
+    let safe_plain = |word: u32, saw_store: &mut bool| -> bool {
+        if word == 0 {
+            return true;
+        }
+        let op = word >> 26;
+        match op {
+            // Pure ALU / shift / compare / lui / move instructions (no calls,
+            // no traps, no COP0/MMIO side effects).
+            0x00 => {
+                let funct = word & 0x3f;
+                matches!(
+                    funct,
+                    0x00 | 0x02
+                        | 0x03
+                        | 0x04
+                        | 0x06
+                        | 0x07
+                        | 0x20..=0x27
+                        | 0x2a
+                        | 0x2b
+                        | 0x2c..=0x2f
+                )
+            }
+            0x08..=0x0f | 0x18..=0x19 => true,
+            // Memory stores are permitted ONLY when storing `$zero` (`rt == 0`).
+            0x28 | 0x29 | 0x2a | 0x2b | 0x2e | 0x3f => {
+                let rt = ((word >> 16) & 0x1f) as u8;
+                if rt == 0 {
+                    *saw_store = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    };
+
+    while let Some(i) = pending.pop() {
+        let Some(&word) = words.get(i) else {
+            return false;
+        };
+        if i >= MAX_ZERO_FILL_WORDS {
+            return false;
+        }
+        if std::mem::replace(&mut seen[i], true) {
+            continue;
+        }
+        match classify_control(word) {
+            ControlOp::Plain => {
+                if !safe_plain(word, &mut saw_zero_store) {
+                    return false;
+                }
+                pending.push(i + 1);
+            }
+            ControlOp::Jr { rs: 31 } => {
+                let Some(&delay) = words.get(i + 1) else {
+                    return false;
+                };
+                if !matches!(classify_control(delay), ControlOp::Plain)
+                    || !safe_plain(delay, &mut saw_zero_store)
+                {
+                    return false;
+                }
+                returned = true;
+            }
+            ControlOp::Branch { link: false, .. } | ControlOp::BranchLikely { link: false, .. } => {
+                let Some(&delay) = words.get(i + 1) else {
+                    return false;
+                };
+                if !matches!(classify_control(delay), ControlOp::Plain)
+                    || !safe_plain(delay, &mut saw_zero_store)
+                {
+                    return false;
+                }
+                let imm = (word & 0xffff) as i16;
+                let Some(target) = (i + 1).checked_add_signed(isize::from(imm)) else {
+                    return false;
+                };
+                pending.push(target);
+                pending.push(i + 2);
+            }
+            ControlOp::UnconditionalBranch { .. } => {
+                let Some(&delay) = words.get(i + 1) else {
+                    return false;
+                };
+                if !matches!(classify_control(delay), ControlOp::Plain)
+                    || !safe_plain(delay, &mut saw_zero_store)
+                {
+                    return false;
+                }
+                let imm = (word & 0xffff) as i16;
+                let Some(target) = (i + 1).checked_add_signed(isize::from(imm)) else {
+                    return false;
+                };
+                pending.push(target);
+            }
+            _ => return false,
+        }
+    }
+    saw_zero_store && returned
+}
+
+/// Infer bounded acyclic 2-level `osPiStartDma` section-loader wrappers that
+/// invoke only pure cache-maintenance / zero-fill leaves plus exactly one
+/// verified Level-1 `PiStartDmaWrapper` with unmodified `(device, dram, size)`
+/// or `(device, dram, end - device)` arguments in distinct `$a0..$a3` slots.
+fn infer_level2_pi_start_dma_wrappers(
+    words: &[u32],
+    image_va_start: u32,
+    level1: &[PiStartDmaWrapper],
+    callers: &BTreeMap<u32, Vec<u32>>,
+) -> Vec<PiStartDmaWrapper> {
+    const MAX_LEVEL2_WORDS: usize = 64;
+    if level1.is_empty() {
+        return Vec::new();
+    }
+    let existing_entries: BTreeSet<u32> = level1.iter().map(|w| w.entry_va).collect();
+    let mut out = Vec::new();
+
+    for l1 in level1 {
+        if l1.size_is_end {
+            continue;
+        }
+        let l1_call_indices: Vec<usize> = words
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &word)| {
+                let pc = image_va_start.wrapping_add((idx as u32).wrapping_mul(4));
+                (direct_jal_target(word, VirtualAddress::new(pc)) == Some(l1.entry_va))
+                    .then_some(idx)
+            })
+            .collect();
+        if l1_call_indices.is_empty() {
+            continue;
+        }
+
+        let mut examined = 0usize;
+        for (&entry_va, caller_sites) in callers {
+            if existing_entries.contains(&entry_va) {
+                continue;
+            }
+            let entry_idx = (entry_va.wrapping_sub(image_va_start) / 4) as usize;
+            let window_end = (entry_idx + MAX_LEVEL2_WORDS).min(words.len());
+            let has_l1_in_window = l1_call_indices
+                .binary_search(&entry_idx)
+                .map_or_else(|pos| l1_call_indices.get(pos).copied(), Some)
+                .is_some_and(|idx| idx < window_end);
+            if !has_l1_in_window {
+                continue;
+            }
+            if examined >= MAX_WRAPPER_CANDIDATES {
+                break;
+            }
+            examined += 1;
+            if let Some(mut wrapper) = verify_level2_pi_wrapper(
+                words,
+                image_va_start,
+                &words[entry_idx..window_end],
+                entry_va,
+                l1,
+            ) {
+                wrapper.callers = caller_sites.clone();
+                out.push(wrapper);
+            }
+        }
+    }
+    out
+}
+
+fn verify_level2_pi_wrapper(
+    words: &[u32],
+    image_va_start: u32,
+    window: &[u32],
+    entry_va: u32,
+    l1: &PiStartDmaWrapper,
+) -> Option<PiStartDmaWrapper> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum L2Val {
+        Unknown,
+        Stack(i32),
+        Arg(u8),
+        EndMinusStart { start: u8, end: u8 },
+    }
+
+    let mut regs = [L2Val::Unknown; 32];
+    for r in 4..=7u8 {
+        regs[r as usize] = L2Val::Arg(r);
+    }
+    regs[29] = L2Val::Stack(0);
+    let mut stack = BTreeMap::<i32, L2Val>::new();
+    let mut frame_escaped = false;
+    let mut matched: Option<(u32, u8, u8, u8, bool)> = None;
+
+    let step = |word: u32,
+                regs: &mut [L2Val; 32],
+                stack: &mut BTreeMap<i32, L2Val>,
+                frame_escaped: &mut bool| {
+        match decode(word) {
+            Instruction::Nop => {}
+            Instruction::Addiu { rt, rs, imm } | Instruction::Daddiu { rt, rs, imm } => {
+                if rt != 0 {
+                    if rs == 29 && rt != 29 {
+                        *frame_escaped = true;
+                    }
+                    regs[rt as usize] = match regs[rs as usize] {
+                        L2Val::Stack(off) => {
+                            off.checked_add(i32::from(imm))
+                                .map_or(L2Val::Unknown, L2Val::Stack)
+                        }
+                        other if imm == 0 => other,
+                        _ => L2Val::Unknown,
+                    };
+                }
+            }
+            Instruction::Addu { rd, rs, rt }
+            | Instruction::Daddu { rd, rs, rt }
+            | Instruction::Or { rd, rs, rt } => {
+                if rd != 0 {
+                    if (rs == 29 || rt == 29) && rd != 29 {
+                        *frame_escaped = true;
+                    }
+                    regs[rd as usize] = if rt == 0 {
+                        regs[rs as usize]
+                    } else if rs == 0 {
+                        regs[rt as usize]
+                    } else {
+                        L2Val::Unknown
+                    };
+                }
+            }
+            Instruction::Subu { rd, rs, rt } => {
+                if rd != 0 {
+                    regs[rd as usize] = match (regs[rs as usize], regs[rt as usize]) {
+                        (L2Val::Arg(end), L2Val::Arg(start)) if end != start => {
+                            L2Val::EndMinusStart { start, end }
+                        }
+                        _ => L2Val::Unknown,
+                    };
+                }
+            }
+            Instruction::Sw { rt, base, off } => {
+                if rt == 29 {
+                    *frame_escaped = true;
+                }
+                if let L2Val::Stack(sp) = regs[base as usize] {
+                    if let Some(slot) = sp.checked_add(i32::from(off)) {
+                        stack.insert(slot, regs[rt as usize]);
+                    } else {
+                        stack.clear();
+                    }
+                }
+            }
+            Instruction::Lw { rt, base, off } => {
+                if rt != 0 {
+                    regs[rt as usize] = match regs[base as usize] {
+                        L2Val::Stack(sp) => sp
+                            .checked_add(i32::from(off))
+                            .and_then(|slot| stack.get(&slot).copied())
+                            .unwrap_or(L2Val::Unknown),
+                        _ => L2Val::Unknown,
+                    };
+                }
+            }
+            _ => {
+                let op = word >> 26;
+                if matches!(op, 0x28 | 0x29 | 0x2a | 0x2c | 0x2d | 0x2e | 0x38..=0x3f) {
+                    stack.clear();
+                }
+                if let Some(dst) = crate::pi_dma::epi_wrappers::written_gpr_pub(word) {
+                    regs[dst as usize] = L2Val::Unknown;
+                }
+            }
+        }
+        regs[0] = L2Val::Unknown;
+    };
+
+    let mut i = 0usize;
+    while i < window.len() {
+        let word = window[i];
+        let pc = entry_va.wrapping_add((i as u32).wrapping_mul(4));
+        match classify_control(word) {
+            ControlOp::Plain => {
+                step(word, &mut regs, &mut stack, &mut frame_escaped);
+                i += 1;
+            }
+            ControlOp::Jr { rs: 31 } => {
+                let delay = *window.get(i + 1)?;
+                if !is_valid_delay_slot(delay) {
+                    return None;
+                }
+                step(delay, &mut regs, &mut stack, &mut frame_escaped);
+                if regs[29] != L2Val::Stack(0) {
+                    return None;
+                }
+                let (nested_dma_call_pc, dram_register, device_register, size_register, size_is_end) =
+                    matched?;
+                return Some(PiStartDmaWrapper {
+                    entry_va,
+                    dram_register,
+                    device_register,
+                    size_register,
+                    size_is_end,
+                    chunked: l1.chunked,
+                    nested_dma_call_pc,
+                    callers: Vec::new(),
+                    relies_on_thread_global_trust: l1.relies_on_thread_global_trust,
+                });
+            }
+            ControlOp::Jal { .. } => {
+                let delay = *window.get(i + 1)?;
+                if !is_valid_delay_slot(delay) {
+                    return None;
+                }
+                let target = direct_jal_target(word, VirtualAddress::new(pc))?;
+                step(delay, &mut regs, &mut stack, &mut frame_escaped);
+                if target == l1.entry_va {
+                    if matched.is_some() {
+                        return None;
+                    }
+                    let L2Val::Arg(dev_reg) = regs[l1.device_register as usize] else {
+                        return None;
+                    };
+                    let L2Val::Arg(dram_reg) = regs[l1.dram_register as usize] else {
+                        return None;
+                    };
+                    let (size_reg, size_is_end) = match regs[l1.size_register as usize] {
+                        L2Val::Arg(sz) => (sz, false),
+                        L2Val::EndMinusStart { start, end } if start == dev_reg => (end, true),
+                        _ => return None,
+                    };
+                    if dev_reg == dram_reg || dev_reg == size_reg || dram_reg == size_reg {
+                        return None;
+                    }
+                    matched = Some((pc, dram_reg, dev_reg, size_reg, size_is_end));
+                } else {
+                    let helper_delta = target.checked_sub(image_va_start)?;
+                    if !helper_delta.is_multiple_of(4) {
+                        return None;
+                    }
+                    let helper_idx = (helper_delta / 4) as usize;
+                    let helper_slice = words.get(helper_idx..)?;
+                    if !(crate::pi_dma::epi_wrappers::is_cache_maintenance_leaf(helper_slice)
+                        || is_zero_fill_leaf(helper_slice))
+                    {
+                        return None;
+                    }
+                }
+                for r in 1..32u8 {
+                    if !matches!(r, 16..=23 | 28 | 29 | 30) {
+                        regs[r as usize] = L2Val::Unknown;
+                    }
+                }
+                if frame_escaped {
+                    stack.clear();
+                } else if let L2Val::Stack(sp) = regs[29] {
+                    if let Some(floor) = sp.checked_add(16) {
+                        stack.retain(|&slot, _| slot >= floor);
+                    } else {
+                        stack.clear();
+                    }
+                } else {
+                    stack.clear();
+                }
+                i += 2;
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Identifies a wrapper's total-length parameter (`Arg(reg)` or
@@ -9155,6 +9547,109 @@ mod tests {
             )
             .is_empty(),
             "reloading osPiStartDma home-area slot 0($sp) and subtracting before osRecvMesg must reject"
+        );
+    }
+
+    #[test]
+    fn level2_section_loader_wrapper_with_bzero_admits_and_rejects_nonzero_helper() {
+        let base = 0x8000_0400u32;
+        let mut words = vec![NOP; 0x300];
+        let pi_idx = 0x200usize;
+        let pi_va = base + (pi_idx as u32) * 4;
+        let bzero_idx = 0x180usize;
+        let bzero_va = base + (bzero_idx as u32) * 4;
+        let l1_idx = 0x80usize;
+        let l1_va = base + (l1_idx as u32) * 4;
+        let l2_idx = 0x100usize;
+        let l2_va = base + (l2_idx as u32) * 4;
+
+        // Verified Level-1 wrapper(dev=$a0, dram=$a1, size=$a2) -> osPiStartDma
+        let l1 = [
+            i_type(0x09, 29, 29, -0x30),
+            i_type(0x2b, 29, 31, 0x2c),
+            i_type(0x2b, 29, 5, 0x10), // dram
+            i_type(0x2b, 29, 6, 0x14), // size
+            r_type(4, 0, 7, 0x21),     // dev -> $a3
+            i_type(0x09, 29, 4, 0x18), // &mb
+            r_type(0, 0, 5, 0x21),     // pri = 0
+            r_type(0, 0, 6, 0x21),     // OS_READ = 0
+            jal(pi_va),
+            NOP,
+            i_type(0x23, 29, 31, 0x2c),
+            JR_RA,
+            i_type(0x09, 29, 29, 0x30),
+        ];
+        words[l1_idx..l1_idx + l1.len()].copy_from_slice(&l1);
+
+        // Zero-fill leaf (bzero): only stores `$zero`.
+        let bzero = [
+            i_type(0x2b, 4, 0, 0), // sw $zero, 0($a0)
+            JR_RA,
+            NOP,
+        ];
+        words[bzero_idx..bzero_idx + bzero.len()].copy_from_slice(&bzero);
+
+        // Level-2 wrapper(rom_start=$a0, rom_end=$a1, dram=$a2, bss=$a3):
+        // calls bzero(bss, 0x10), then calls L1(rom_start, dram, rom_end - rom_start).
+        let l2 = [
+            i_type(0x09, 29, 29, -0x28),
+            i_type(0x2b, 29, 31, 0x24),
+            i_type(0x2b, 29, 16, 0x18), // save $s0
+            i_type(0x2b, 29, 17, 0x1c), // save $s1
+            i_type(0x2b, 29, 18, 0x20), // save $s2
+            r_type(4, 0, 16, 0x21),     // $s0 = rom_start ($a0)
+            r_type(5, 0, 17, 0x21),     // $s1 = rom_end ($a1)
+            r_type(6, 0, 18, 0x21),     // $s2 = dram ($a2)
+            r_type(7, 0, 4, 0x21),      // $a0 = bss ($a3)
+            jal(bzero_va),
+            i_type(0x09, 0, 5, 0x10),
+            r_type(16, 0, 4, 0x21),     // $a0 = rom_start
+            r_type(18, 0, 5, 0x21),     // $a1 = dram
+            r_type(17, 16, 6, 0x23),    // $a2 = rom_end - rom_start
+            jal(l1_va),
+            NOP,
+            i_type(0x23, 29, 16, 0x18),
+            i_type(0x23, 29, 17, 0x1c),
+            i_type(0x23, 29, 18, 0x20),
+            i_type(0x23, 29, 31, 0x24),
+            JR_RA,
+            i_type(0x09, 29, 29, 0x28),
+        ];
+        words[l2_idx..l2_idx + l2.len()].copy_from_slice(&l2);
+        words[pi_idx] = JR_RA;
+        // Direct caller so `l2_va` enters the candidate caller index.
+        words[0] = jal(l2_va);
+        words[1] = NOP;
+        words[2] = JR_RA;
+
+        let inferred = infer_pi_start_dma_wrappers_with_context(
+            &words,
+            base,
+            VirtualAddress::new(pi_va),
+            DmaWrapperContext::default(),
+        );
+        let found_l2 = inferred
+            .iter()
+            .find(|w| w.entry_va == l2_va)
+            .expect("2-level section-loader wrapper over verified L1 + bzero must admit");
+        assert!(found_l2.size_is_end);
+        assert_eq!(found_l2.device_register, 4);
+        assert_eq!(found_l2.size_register, 5);
+        assert_eq!(found_l2.dram_register, 6);
+
+        // Negative: helper storing a non-zero register (`sw $a1, 0($a0)`) is NOT a
+        // zero-fill leaf, so the L2 wrapper must fail closed.
+        let mut bad = words.clone();
+        bad[bzero_idx] = i_type(0x2b, 4, 5, 0); // sw $a1, 0($a0)
+        let bad_inferred = infer_pi_start_dma_wrappers_with_context(
+            &bad,
+            base,
+            VirtualAddress::new(pi_va),
+            DmaWrapperContext::default(),
+        );
+        assert!(
+            !bad_inferred.iter().any(|w| w.entry_va == l2_va),
+            "helper with non-zero store must reject L2 wrapper"
         );
     }
 }

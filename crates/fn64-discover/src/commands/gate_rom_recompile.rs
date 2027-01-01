@@ -53,9 +53,8 @@ use fn64_cpu_runtime_codegen::{
     emit_dense_bank_shard_runner_function_with_guarded_exits, DenseBankShardInput, LinkCallLowering,
 };
 use fn64_discover::banks::{
-    validate_resident_boot_prefix_trim_with_overwrites, validate_static_boot_tail_trim,
-    BootRomSpan, OverlaySlice,
-    BOOT_BANK,
+    validate_resident_boot_prefix_trim_with_overwrites,
+    validate_static_boot_tail_trim_with_rom_spans, BootRomSpan, OverlaySlice, BOOT_BANK,
 };
 use fn64_discover::block_pack::{
     emit_validated_block_pack_v3_with_cache, materialize_block_pack_with_facts, BlockPackError,
@@ -724,9 +723,11 @@ fn prepare_rom_recompile(
             elf = Some(image);
             (facts, None, None)
         }
-        fn64_discover::DiscoveryOutcome::RecoveredOverlays { facts, recovery } => {
-            (facts, Some(recovery), None)
-        }
+        fn64_discover::DiscoveryOutcome::RecoveredOverlays {
+            facts,
+            recovery,
+            supplementary_pi_dma,
+        } => (facts, Some(recovery), supplementary_pi_dma),
         fn64_discover::DiscoveryOutcome::BootPiDma {
             facts,
             tail_overlays,
@@ -796,8 +797,13 @@ fn prepare_rom_recompile(
     // captured in-boot-shadow overlays, `boot_pi_dma` tail overlays, or
     // recovered overlays supersede `boot`'s unexecuted stale IPL3 tail.
     let mut boot_trim_va_end = capture_boot_trim_va_end;
+    let mut supplementary_pi_recipes = Vec::new();
     if let Some(tail) = boot_pi_dma_tail_overlays {
-        pi_recipes.extend(tail.recipes);
+        if overlay_recovery.is_some() {
+            supplementary_pi_recipes.extend(tail.recipes);
+        } else {
+            pi_recipes.extend(tail.recipes);
+        }
         boot_trim_va_end = Some(match boot_trim_va_end {
             Some(cur) => cur.min(tail.boot_trim_va_end),
             None => tail.boot_trim_va_end,
@@ -835,18 +841,24 @@ fn prepare_rom_recompile(
                         va_start: bank.va_start,
                         bytes: bank.bytes.as_slice(),
                     }));
+                    let overlay_rom_spans: Vec<(u32, u32, u32)> = physical
+                        .iter()
+                        .filter(|bank| bank.bank != BOOT_BANK && bank.rom_end > bank.rom_start)
+                        .map(|bank| (bank.rom_start, bank.rom_end, bank.va_start))
+                        .collect();
                     let boot_span = BootRomSpan {
                         rom_start: boot.rom_start,
                         rom_end: boot.rom_end,
                         va_start: boot.va_start,
                         va_end: boot.va_end,
                     };
-                    if validate_static_boot_tail_trim(
+                    if validate_static_boot_tail_trim_with_rom_spans(
                         rom,
                         &facts,
                         boot_span,
                         candidate_split,
                         &overlay_slices,
+                        &overlay_rom_spans,
                         capture_boot_executed_max_pa,
                     )
                     .is_ok()
@@ -1060,6 +1072,7 @@ fn prepare_rom_recompile(
                     &physical,
                     &inputs,
                     recovery,
+                    &supplementary_pi_recipes,
                     &admitted_capture_banks,
                     has_catalog_capture_banks,
                 )?;
@@ -1428,6 +1441,7 @@ fn compose_catalog_bound_overlay_snapshots(
     physical: &[PhysicalBank],
     inputs: &[MaterializedBankInput<'_>],
     recovery: &OverlayRecovery,
+    supplementary_pi_recipes: &[(String, OverlayLoadRecipeV1)],
     captured_banks: &[BootCaptureBankV1],
     mut use_guarded_catalog_for_captures: bool,
 ) -> Result<
@@ -1446,12 +1460,27 @@ fn compose_catalog_bound_overlay_snapshots(
         .iter()
         .filter(|bank| bank.bank != BOOT_BANK)
         .collect();
-    let composed_intervals: BTreeSet<(u32, u32)> = overlay_banks
+    let supplementary_by_bank: BTreeMap<&str, &OverlayLoadRecipeV1> = supplementary_pi_recipes
+        .iter()
+        .map(|(name, recipe)| (name.as_str(), recipe))
+        .collect();
+    let recovered_overlay_banks: Vec<&PhysicalBank> = overlay_banks
+        .iter()
+        .copied()
+        .filter(|bank| !supplementary_by_bank.contains_key(bank.bank.as_str()))
+        .collect();
+    let composed_intervals: BTreeSet<(u32, u32)> = recovered_overlay_banks
         .iter()
         .map(|bank| (bank.rom_start, bank.rom_end))
         .collect();
-    let GateOverlayRecipes { recipes, source } =
-        recover_gate_overlay_recipes(&rom.bytes, &recovery, &overlay_banks)?;
+    let GateOverlayRecipes { recipes, source } = if recovered_overlay_banks.is_empty() {
+        GateOverlayRecipes {
+            recipes: Vec::new(),
+            source: GateOverlayRecipeSource::LoadOnlyFallback,
+        }
+    } else {
+        recover_gate_overlay_recipes(&rom.bytes, &recovery, &recovered_overlay_banks)?
+    };
     if !captured_banks.is_empty() && !use_guarded_catalog_for_captures {
         // Promote captured banks into guarded catalog composition whenever
         // load-only overlay arenas are unbounded or a captured bank conflicts
@@ -1460,27 +1489,47 @@ fn compose_catalog_bound_overlay_snapshots(
         // `boot` physical immutability (`ResidentAliasConflict`) and
         // `BackedPrecompiledGenerationCatalogV1` guards every activation with
         // live SHA-256 verification and write-watch invalidation.
-        let needs_guarded_promotion = match source {
-            GateOverlayRecipeSource::AdmittedSectionRecipes => captured_banks.iter().any(|captured| {
-                admitted_overlay_span_conflict_v1(&recipes, captured.va_start, captured.va_end)
-                    .is_some()
-            }),
-            GateOverlayRecipeSource::LoadOnlyFallback => {
-                match admitted_load_only_arenas(&rom.bytes, &recovery) {
-                    AdmittedOverlayArenas::Unbounded => true,
-                    AdmittedOverlayArenas::Bounded(bounded) => {
-                        captured_banks.iter().any(|captured| {
-                            admitted_overlay_span_conflict_v1(
-                                &bounded,
-                                captured.va_start,
-                                captured.va_end,
-                            )
-                            .is_some()
-                        })
+        let supplementary_list: Vec<OverlayLoadRecipeV1> = supplementary_pi_recipes
+            .iter()
+            .map(|(_, recipe)| recipe.clone())
+            .collect();
+        let overlaps_supplementary = !supplementary_list.is_empty()
+            && captured_banks.iter().any(|captured| {
+                admitted_overlay_span_conflict_v1(
+                    &supplementary_list,
+                    captured.va_start,
+                    captured.va_end,
+                )
+                .is_some()
+            });
+        let needs_guarded_promotion = overlaps_supplementary
+            || match source {
+                GateOverlayRecipeSource::AdmittedSectionRecipes => {
+                    captured_banks.iter().any(|captured| {
+                        admitted_overlay_span_conflict_v1(
+                            &recipes,
+                            captured.va_start,
+                            captured.va_end,
+                        )
+                        .is_some()
+                    })
+                }
+                GateOverlayRecipeSource::LoadOnlyFallback => {
+                    match admitted_load_only_arenas(&rom.bytes, &recovery) {
+                        AdmittedOverlayArenas::Unbounded => true,
+                        AdmittedOverlayArenas::Bounded(bounded) => {
+                            captured_banks.iter().any(|captured| {
+                                admitted_overlay_span_conflict_v1(
+                                    &bounded,
+                                    captured.va_start,
+                                    captured.va_end,
+                                )
+                                .is_some()
+                            })
+                        }
                     }
                 }
-            }
-        };
+            };
         if needs_guarded_promotion {
             use_guarded_catalog_for_captures = true;
         }
@@ -1535,10 +1584,10 @@ fn compose_catalog_bound_overlay_snapshots(
         .into_iter()
         .filter(|recipe| composed_intervals.contains(&(recipe.rom_start, recipe.rom_end)))
         .collect();
-    if overlay_banks.len() != recipes.len() {
+    if recovered_overlay_banks.len() != recipes.len() {
         return Err(format!(
             "recovered {} overlay bank(s) but {} admitted load recipe(s)",
-            overlay_banks.len(),
+            recovered_overlay_banks.len(),
             recipes.len()
         ));
     }
@@ -1552,6 +1601,23 @@ fn compose_catalog_bound_overlay_snapshots(
     let mut matched_recipes = Vec::with_capacity(overlay_banks.len());
     let mut text = TextExtents::new();
     for bank in &overlay_banks {
+        if let Some(&sup_recipe) = supplementary_by_bank.get(bank.bank.as_str()) {
+            if sup_recipe.rom_start != bank.rom_start
+                || sup_recipe.rom_end != bank.rom_end
+                || sup_recipe.load_start != bank.va_start
+            {
+                return Err(format!(
+                    "supplementary boot_pi_dma bank {} does not match its recipe",
+                    bank.bank
+                ));
+            }
+            dense_inputs.push(DenseAotGenerationInput::from((
+                bank.bank.as_str(),
+                sup_recipe,
+            )));
+            matched_recipes.push(sup_recipe.clone());
+            continue;
+        }
         let recipe = recipes
             .iter()
             .find(|recipe| recipe.rom_start == bank.rom_start && recipe.rom_end == bank.rom_end)
@@ -5183,6 +5249,7 @@ mod tests {
             fn64_discover::DiscoveryOutcome::RecoveredOverlays {
                 facts: make_boot_facts(),
                 recovery: Box::new(empty_recovery.clone()),
+                supplementary_pi_dma: None,
             },
             Some(&loaded),
         )
@@ -5212,6 +5279,7 @@ mod tests {
             fn64_discover::DiscoveryOutcome::RecoveredOverlays {
                 facts: facts_with_overlay,
                 recovery: Box::new(empty_recovery),
+                supplementary_pi_dma: None,
             },
             Some(&loaded),
         )
@@ -5353,6 +5421,7 @@ mod tests {
                 outcome = fn64_discover::DiscoveryOutcome::RecoveredOverlays {
                     facts: outcome.into_facts(),
                     recovery: Box::new(recomputed),
+                    supplementary_pi_dma: None,
                 };
             }
 
@@ -6231,6 +6300,7 @@ mod tests {
             let outcome = fn64_discover::DiscoveryOutcome::RecoveredOverlays {
                 facts,
                 recovery: Box::new(recovery),
+                supplementary_pi_dma: None,
             };
             (rom, outcome)
         };
@@ -6423,6 +6493,7 @@ mod tests {
             fn64_discover::DiscoveryOutcome::RecoveredOverlays {
                 facts: ov_facts,
                 recovery: Box::new(recovery),
+                supplementary_pi_dma: None,
             }
         };
 
@@ -6722,6 +6793,7 @@ mod tests {
             fn64_discover::DiscoveryOutcome::RecoveredOverlays {
                 facts,
                 recovery: Box::new(recovery),
+                supplementary_pi_dma: None,
             }
         };
 

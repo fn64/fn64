@@ -459,7 +459,10 @@ pub(crate) const DESCRIPTOR_FIELD_LAYOUTS: [DescriptorFieldLayout; 6] = [
             DestinationFieldSemantics::ExclusiveEnd,
         ],
     },
-    // 4. (vram_start, vram_end, rom_start, rom_end) -- makerom segment linker descriptor
+    // 4. (vram_start, vram_end, rom_start, rom_end) -- makerom segment linker descriptor;
+    //    also (vram_data_end, vram_bss_end, rom_start, rom_end) under ExclusiveEnd
+    //    semantics where word[0] = vram_start + (rom_end - rom_start) and
+    //    word[1] = vram_bss_end >= word[0].
     DescriptorFieldLayout {
         span: 16,
         rel_rom_start: 8,
@@ -467,7 +470,10 @@ pub(crate) const DESCRIPTOR_FIELD_LAYOUTS: [DescriptorFieldLayout; 6] = [
         rel_vram_dest: 0,
         rel_vram_end_bound: Some(4),
         source_end_field: SourceEndSemantics::ExclusiveEnd,
-        destination_fields: &[DestinationFieldSemantics::Start],
+        destination_fields: &[
+            DestinationFieldSemantics::Start,
+            DestinationFieldSemantics::ExclusiveEnd,
+        ],
     },
     // 5. (rom_start, rom_len, vram_dest)
     DescriptorFieldLayout {
@@ -491,13 +497,16 @@ pub(crate) const DESCRIPTOR_FIELD_LAYOUTS: [DescriptorFieldLayout; 6] = [
     },
 ];
 
-fn parse_valid_layout_record(
+const MIN_BRIDGED_SUBFLOOR_REGION_LEN: u32 = 0x80;
+
+fn parse_valid_layout_record_with_floor(
     rom_bytes: &[u8],
     rom_len: u32,
     config: &SearchConfig,
     tuple_offset: u32,
     layout: &DescriptorFieldLayout,
     destination_field: DestinationFieldSemantics,
+    allow_subfloor_bridge: bool,
 ) -> Option<CandidateRecord> {
     let rom_start = read_u32_be(
         rom_bytes,
@@ -534,11 +543,14 @@ fn parse_valid_layout_record(
         && layout.rel_vram_end_bound.is_none()
         && layout.source_end_field == SourceEndSemantics::ExclusiveEnd
         && destination_field == DestinationFieldSemantics::Start;
-    if !record_valid(&record, rom_len, config, rom_bytes)
-        && !(is_section_tuple
+    let passes_floor = record_valid(&record, rom_len, config, rom_bytes)
+        || (is_section_tuple
             && record_structurally_valid(&record, rom_len, config)
             && descriptor_declares_section_layout(rom_bytes, tuple_offset, &record, config))
-    {
+        || (allow_subfloor_bridge
+            && record_structurally_valid(&record, rom_len, config)
+            && record.byte_len() >= MIN_BRIDGED_SUBFLOOR_REGION_LEN);
+    if !passes_floor {
         return None;
     }
     if let Some(rel_vram_end) = layout.rel_vram_end_bound {
@@ -549,6 +561,25 @@ fn parse_valid_layout_record(
         }
     }
     Some(record)
+}
+
+fn parse_valid_layout_record(
+    rom_bytes: &[u8],
+    rom_len: u32,
+    config: &SearchConfig,
+    tuple_offset: u32,
+    layout: &DescriptorFieldLayout,
+    destination_field: DestinationFieldSemantics,
+) -> Option<CandidateRecord> {
+    parse_valid_layout_record_with_floor(
+        rom_bytes,
+        rom_len,
+        config,
+        tuple_offset,
+        layout,
+        destination_field,
+        false,
+    )
 }
 
 /// Records are non-overlapping when, sorted by start, no interval reaches into
@@ -664,6 +695,8 @@ pub fn enumerate_family_tables(rom_bytes: &[u8], config: &SearchConfig) -> Vec<C
 
                         let mut records = Vec::new();
                         let mut base = offset;
+                        let mut regular_count = 0u32;
+                        let mut bridged_short = false;
                         while base <= rom_len.saturating_sub(stride) {
                             match parse_valid_layout_record(
                                 rom_bytes,
@@ -675,14 +708,98 @@ pub fn enumerate_family_tables(rom_bytes: &[u8], config: &SearchConfig) -> Vec<C
                             ) {
                                 Some(rec) => {
                                     records.push(rec);
+                                    regular_count += 1;
                                     base += stride;
                                 }
-                                None => break,
+                                None => {
+                                    // A single sub-floor record (`0x80 <= len < min_region_len`)
+                                    // can sit in the middle of a contiguous descriptor array.
+                                    // Bridge across it only when followed by another regular
+                                    // record, then require exact contiguous ROM chaining
+                                    // (`records_chain`) across the full bridged table below.
+                                    let next_base = base.checked_add(stride);
+                                    let bridged = parse_valid_layout_record_with_floor(
+                                        rom_bytes,
+                                        rom_len,
+                                        config,
+                                        base + base_field,
+                                        layout,
+                                        destination_field,
+                                        true,
+                                    )
+                                    .filter(|_| {
+                                        !records.is_empty()
+                                            && next_base.is_some_and(|nb| {
+                                                nb <= rom_len.saturating_sub(stride)
+                                                    && parse_valid_layout_record(
+                                                        rom_bytes,
+                                                        rom_len,
+                                                        config,
+                                                        nb + base_field,
+                                                        layout,
+                                                        destination_field,
+                                                    )
+                                                    .is_some()
+                                            })
+                                    });
+                                    if let Some(rec) = bridged {
+                                        records.push(rec);
+                                        bridged_short = true;
+                                        base += stride;
+                                    } else {
+                                        break;
+                                    }
+                                }
                             }
                         }
 
+                        // If bridging crossed a short record, accept the bridged
+                        // table ONLY when all records form one exact contiguous
+                        // ROM partition (`records_chain`); otherwise revert to the
+                        // unbridged prefix before the first short record.
+                        if bridged_short {
+                            let bridged_table = CandidateTable {
+                                table_rom_offset: offset,
+                                record_stride: stride,
+                                field_rom_start,
+                                field_rom_end,
+                                field_vram_dest,
+                                source_end_field: layout.source_end_field,
+                                destination_field,
+                                records: records.clone(),
+                            };
+                            if !(intervals_non_overlapping(&records)
+                                && records_chain(&bridged_table)
+                                && regular_count >= config.min_records)
+                            {
+                                records.clear();
+                                base = offset;
+                                while base <= rom_len.saturating_sub(stride) {
+                                    match parse_valid_layout_record(
+                                        rom_bytes,
+                                        rom_len,
+                                        config,
+                                        base + base_field,
+                                        layout,
+                                        destination_field,
+                                    ) {
+                                        Some(rec) => {
+                                            records.push(rec);
+                                            base += stride;
+                                        }
+                                        None => break,
+                                    }
+                                }
+                            }
+                        }
+
+                        let exclusive_end_shared_slot_ok = !(layout.rel_vram_end_bound.is_some()
+                            && destination_field == DestinationFieldSemantics::ExclusiveEnd)
+                            || records.windows(2).all(|w| w[0].vram_dest == w[1].vram_dest);
+
                         if records.len() as u32 >= config.min_records
                             && intervals_non_overlapping(&records)
+                            && exclusive_end_shared_slot_ok
                         {
                             raw.push(CandidateTable {
                                 table_rom_offset: offset,
@@ -832,7 +949,7 @@ fn borrows_from(
 
 /// Whether every record's end opens the next record's start -- the shape of a
 /// descriptor array that partitions one contiguous ROM span.
-fn records_chain(table: &CandidateTable) -> bool {
+pub(crate) fn records_chain(table: &CandidateTable) -> bool {
     let mut intervals = table.interval_set();
     intervals.sort_unstable();
     intervals.len() > 1 && intervals.windows(2).all(|pair| pair[0].1 == pair[1].0)
@@ -949,7 +1066,7 @@ pub fn descriptor_mapping_corroborated_probe(
     rom_end: u32,
     vram_dest: u32,
 ) -> Result<(), DescriptorCfgFailure> {
-    descriptor_mapping_corroborated(
+    descriptor_mapping_corroborated_inner(
         region_bytes,
         MappingHypothesis {
             source_start: rom_start,
@@ -957,12 +1074,39 @@ pub fn descriptor_mapping_corroborated_probe(
             va_start: vram_dest,
             va_end: vram_dest.wrapping_add(rom_end - rom_start),
         },
+        false,
+    )
+}
+
+pub(crate) fn descriptor_mapping_corroborated_probe_allowing_lb_sb_j(
+    region_bytes: &[u8],
+    rom_start: u32,
+    rom_end: u32,
+    vram_dest: u32,
+) -> Result<(), DescriptorCfgFailure> {
+    descriptor_mapping_corroborated_inner(
+        region_bytes,
+        MappingHypothesis {
+            source_start: rom_start,
+            source_end: rom_end,
+            va_start: vram_dest,
+            va_end: vram_dest.wrapping_add(rom_end - rom_start),
+        },
+        true,
     )
 }
 
 fn descriptor_mapping_corroborated(
     region_bytes: &[u8],
     hypothesis: MappingHypothesis,
+) -> Result<(), DescriptorCfgFailure> {
+    descriptor_mapping_corroborated_inner(region_bytes, hypothesis, false)
+}
+
+fn descriptor_mapping_corroborated_inner(
+    region_bytes: &[u8],
+    hypothesis: MappingHypothesis,
+    allow_lb_sb_j_kseg_collision: bool,
 ) -> Result<(), DescriptorCfgFailure> {
     if region_bytes.is_empty() || !region_bytes.len().is_multiple_of(4) {
         return Err(DescriptorCfgFailure::EmptyOrMisalignedRegion);
@@ -1005,11 +1149,25 @@ fn descriptor_mapping_corroborated(
             word,
         });
     }
-    if let Some(rejection) = cfg.rejected_transfer_targets.first() {
-        return Err(DescriptorCfgFailure::RejectedTransferTarget {
-            source_pc: rejection.source_pc,
-            target: rejection.target,
-        });
+    for rejection in &cfg.rejected_transfer_targets {
+        let allowed_lb_sb_collision = allow_lb_sb_j_kseg_collision
+            && rejection
+                .target
+                .checked_sub(hypothesis.va_start)
+                .and_then(|off| region_bytes.get(off as usize..off as usize + 4))
+                .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
+                .is_some_and(|word| {
+                    let op = word >> 26;
+                    (op == 0x20 || op == 0x28)
+                        && matches!(word >> 28, 0x8 | 0xa)
+                        && (word & 0x0fff_ffff) < 0x0080_0000
+                });
+        if !allowed_lb_sb_collision {
+            return Err(DescriptorCfgFailure::RejectedTransferTarget {
+                source_pc: rejection.source_pc,
+                target: rejection.target,
+            });
+        }
     }
     for block in &cfg.blocks {
         let has_delay_slot = matches!(
@@ -1294,10 +1452,12 @@ fn apply_unique_descriptor_fallbacks<A>(
     region_deltas: impl FnMut(&mut A) -> &mut Vec<Option<(u32, u32)>>,
     mapped_regions: impl FnMut(&mut A) -> &mut u32,
 ) -> BTreeSet<(usize, usize)> {
+    let empty_shared_slots = BTreeSet::new();
     apply_unique_descriptor_fallbacks_with_swap_pairs(
         admissions,
         raw_mappings,
         &fallbacks,
+        &empty_shared_slots,
         region_deltas,
         mapped_regions,
         false,
@@ -1315,11 +1475,17 @@ fn apply_unique_descriptor_fallbacks_with_swap_pairs<A>(
     admissions: &mut [A],
     raw_mappings: &BTreeSet<MappingHypothesis>,
     fallbacks: &[DescriptorFallback],
+    proven_shared_slots: &BTreeSet<u32>,
     mut region_deltas: impl FnMut(&mut A) -> &mut Vec<Option<(u32, u32)>>,
     mut mapped_regions: impl FnMut(&mut A) -> &mut u32,
     allow_small_swap_pairs: bool,
 ) -> BTreeSet<(usize, usize)> {
-    let admitted = unique_descriptor_fallbacks(raw_mappings, fallbacks, allow_small_swap_pairs);
+    let admitted = unique_descriptor_fallbacks(
+        raw_mappings,
+        fallbacks,
+        proven_shared_slots,
+        allow_small_swap_pairs,
+    );
     let admitted_keys: BTreeSet<_> = admitted
         .iter()
         .map(|candidate| (candidate.admission_index, candidate.record_index))
@@ -1344,6 +1510,7 @@ fn apply_unique_descriptor_fallbacks_with_swap_pairs<A>(
 fn unique_descriptor_fallbacks(
     raw_mappings: &BTreeSet<MappingHypothesis>,
     fallbacks: &[DescriptorFallback],
+    proven_shared_slots: &BTreeSet<u32>,
     allow_small_swap_pairs: bool,
 ) -> Vec<DescriptorFallback> {
     // Shape detection spans BOTH evidence sets. A two-overlay swap pair
@@ -1359,26 +1526,29 @@ fn unique_descriptor_fallbacks(
     fallbacks
         .iter()
         .filter(|candidate| {
+            let in_proven_shared_slot = allow_small_swap_pairs
+                && proven_shared_slots.contains(&candidate.mapping.va_start);
             // A delta-vote mapping is independently derived evidence, so it
             // outranks a declared destination -- except where the overlap IS
-            // the design. In a swap pair the raw mapping and the declared
-            // destination agree about the slot and differ only in which ROM
-            // image occupies it, so treating the raw claim as exclusive
-            // discards the sibling that shares it by construction.
+            // the design. In a swap pair or a delta-proven shared slot (>= 2
+            // raw delta-agreeing records in one table at the same VA), the raw
+            // mapping and the declared destination agree about the slot and
+            // differ only in which ROM image occupies it, so treating the raw
+            // claim as exclusive discards siblings that share it by construction.
             let conflicts_with_raw = raw_mappings.iter().any(|mapping| {
                 *mapping != candidate.mapping
                     && mapping.overlaps_va(candidate.mapping)
-                    // ...unless the two ROM images abut. A swap pair's members
-                    // tile one contiguous ROM span and share one slot by
-                    // design, so the raw claim does not contradict its
-                    // sibling; an unrelated source landing on the same VA is
-                    // still a contradiction and still rejects.
-                    && !(allow_small_swap_pairs && swapping_engine && sources_abut(*mapping, candidate.mapping))
+                    && !(allow_small_swap_pairs
+                        && swapping_engine
+                        && sources_abut(*mapping, candidate.mapping))
+                    && !(in_proven_shared_slot && mapping.va_start == candidate.mapping.va_start)
             });
             let conflicts_with_fallback = !swapping_engine
                 && fallbacks.iter().any(|other| {
                     other.mapping != candidate.mapping
                         && other.mapping.overlaps_va(candidate.mapping)
+                        && !(in_proven_shared_slot
+                            && other.mapping.va_start == candidate.mapping.va_start)
                 });
             !conflicts_with_raw && !conflicts_with_fallback
         })
@@ -1665,6 +1835,32 @@ pub fn admit_overlay_region_tables(
     // VA, and `min_mapped_regions` is re-checked below against the total.
     let mut raw_mappings = BTreeSet::new();
     let mut fallbacks = Vec::new();
+    let mut proven_shared_slots: BTreeSet<u32> = BTreeSet::new();
+    let raw_agreements_per_table: Vec<usize> = admissions
+        .iter()
+        .map(|admission| {
+            if Some((
+                admission.table.source_end_field,
+                admission.table.destination_field,
+            )) != selected_field_semantics
+            {
+                0
+            } else {
+                delta_destination_agreements(admission)
+            }
+        })
+        .collect();
+    let intervals_per_table: Vec<BTreeSet<(u32, u32)>> = admissions
+        .iter()
+        .map(|admission| {
+            admission
+                .table
+                .records
+                .iter()
+                .map(|r| (r.rom_start, r.rom_end))
+                .collect()
+        })
+        .collect();
     for (admission_index, admission) in admissions.iter().enumerate() {
         if Some((
             admission.table.source_end_field,
@@ -1673,6 +1869,18 @@ pub fn admit_overlay_region_tables(
         {
             continue;
         }
+        // A phase-shifted sibling table (e.g. a 3-word layout reading a 4-word
+        // table's `vram_bss_end` column as `vram_data_end`) shares ROM intervals
+        // with a strictly better raw-delta-agreeing table and must not inject
+        // conflicting column-misread fallbacks against it.
+        let dominated_by_agreeing_sibling = (0..admissions.len()).any(|other_idx| {
+            other_idx != admission_index
+                && raw_agreements_per_table[other_idx] > raw_agreements_per_table[admission_index]
+                && !intervals_per_table[admission_index]
+                    .is_disjoint(&intervals_per_table[other_idx])
+        });
+        let mut raw_slot_sources: BTreeMap<u32, BTreeSet<(u32, u32)>> = BTreeMap::new();
+        let mut corroborated_slot_lens: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
         for (record_index, (record, outcome)) in admission
             .table
             .records
@@ -1685,8 +1893,21 @@ pub fn admit_overlay_region_tables(
                     if let Some(mapping) = MappingHypothesis::from_delta(*record, va_start) {
                         raw_mappings.insert(mapping);
                     }
+                    if va_start == record.vram_dest {
+                        raw_slot_sources
+                            .entry(va_start)
+                            .or_default()
+                            .insert((record.rom_start, record.rom_end));
+                        corroborated_slot_lens
+                            .entry(va_start)
+                            .or_default()
+                            .insert(record.byte_len());
+                    }
                 }
                 None => {
+                    if dominated_by_agreeing_sibling {
+                        continue;
+                    }
                     let Some(mapping) = MappingHypothesis::from_descriptor(*record, config) else {
                         continue;
                     };
@@ -1696,6 +1917,10 @@ pub fn admit_overlay_region_tables(
                         continue;
                     };
                     if descriptor_mapping_corroborated(region_bytes, mapping).is_ok() {
+                        corroborated_slot_lens
+                            .entry(mapping.va_start)
+                            .or_default()
+                            .insert(record.byte_len());
                         fallbacks.push(DescriptorFallback {
                             admission_index,
                             record_index,
@@ -1705,11 +1930,24 @@ pub fn admit_overlay_region_tables(
                 }
             }
         }
+        let is_exclusive_end =
+            admission.table.destination_field == DestinationFieldSemantics::ExclusiveEnd;
+        for (slot_va, sources) in raw_slot_sources {
+            let exclusive_end_algebraic_lock = is_exclusive_end
+                && !sources.is_empty()
+                && corroborated_slot_lens
+                    .get(&slot_va)
+                    .is_some_and(|lens| lens.len() >= 2);
+            if sources.len() >= 2 || exclusive_end_algebraic_lock {
+                proven_shared_slots.insert(slot_va);
+            }
+        }
     }
     let fallback_keys = apply_unique_descriptor_fallbacks_with_swap_pairs(
         &mut admissions,
         &raw_mappings,
         &fallbacks,
+        &proven_shared_slots,
         |admission| &mut admission.region_deltas,
         |admission| &mut admission.mapped_regions,
         true,
@@ -1786,10 +2024,15 @@ pub fn admit_overlay_region_tables(
                 );
             }
         }
-        let retained: BTreeSet<_> = unique_descriptor_fallbacks(&raw_mappings, &fallbacks, true)
-            .into_iter()
-            .map(|candidate| (candidate.admission_index, candidate.record_index))
-            .collect();
+        let retained: BTreeSet<_> = unique_descriptor_fallbacks(
+            &raw_mappings,
+            &fallbacks,
+            &proven_shared_slots,
+            true,
+        )
+        .into_iter()
+        .map(|candidate| (candidate.admission_index, candidate.record_index))
+        .collect();
         for &(index, record) in fallback_keys.difference(&retained) {
             let admission = &mut recovery.admissions[index];
             admission.region_deltas[record] = None;

@@ -27,7 +27,8 @@ use crate::overlay_regions::admitted_layout::{
     reconcile_admitted_layouts, AdmittedLayoutRefusal, OverlayExtent, OverlayLayout,
 };
 use crate::overlay_regions::{
-    normalize_record_source_end, CandidateTable, DestinationFieldSemantics, OverlayRecovery,
+    normalize_record_source_end, records_chain, CandidateTable, DestinationFieldSemantics,
+    OverlayRecovery, TableAdmission,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -271,7 +272,7 @@ pub enum OverlayLoadMappingError {
 ///
 /// Returns false only for that partial-overlap shape, so the check costs
 /// nothing for tables that are genuinely load descriptors.
-fn destinations_are_loadable(table: &CandidateTable) -> bool {
+pub(crate) fn destinations_are_loadable(table: &CandidateTable) -> bool {
     let mut ends: BTreeMap<u32, u32> = BTreeMap::new();
     for record in &table.records {
         let Some(len) = record.rom_end.checked_sub(record.rom_start) else {
@@ -292,8 +293,62 @@ fn destinations_are_loadable(table: &CandidateTable) -> bool {
     images.windows(2).all(|pair| pair[1].0 >= pair[0].1)
 }
 
+/// Unique shared-slot VA independently inferred by `delta_vote` for a
+/// named-segment chaining table whose destination column is provably not a
+/// load address (e.g. a table carrying segment-name string pointers).
+///
+/// Requires ALL of:
+/// - `admission.admitted` is true,
+/// - `records_chain(&admission.table)` (contiguous ROM partition, zero gaps),
+/// - `!destinations_are_loadable(&admission.table)` (destination column cannot
+///   be load addresses),
+/// - `>= 3` distinct records independently win `delta_vote` at one unique
+///   word-aligned direct-mapped KSEG0 RDRAM VA `slot_va`, with NO other VA
+///   winning `>= 2` distinct records in the table.
+pub(crate) fn named_segment_shared_slot_va(admission: &TableAdmission) -> Option<u32> {
+    if !admission.admitted
+        || !records_chain(&admission.table)
+        || destinations_are_loadable(&admission.table)
+        || admission.table.records.len() != admission.region_deltas.len()
+    {
+        return None;
+    }
+    let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+    for (record, delta_outcome) in admission
+        .table
+        .records
+        .iter()
+        .zip(&admission.region_deltas)
+    {
+        let Some((delta, va_start)) = *delta_outcome else {
+            continue;
+        };
+        if record.rom_start.wrapping_add(delta) != va_start || !va_start.is_multiple_of(4) {
+            continue;
+        }
+        let Some(va_end) = va_start.checked_add(record.byte_len()) else {
+            continue;
+        };
+        if !(0x8000_0000..0xa000_0000).contains(&va_start)
+            || direct_mapped_physical_span(va_start, va_end).is_none()
+        {
+            continue;
+        }
+        *counts.entry(va_start).or_insert(0) += 1;
+    }
+    let multi: Vec<(u32, usize)> = counts
+        .into_iter()
+        .filter(|&(_, count)| count >= 2)
+        .collect();
+    match multi.as_slice() {
+        [(slot_va, count)] if *count >= 3 => Some(*slot_va),
+        _ => None,
+    }
+}
+
 /// The `[start, start, end]` allocation triple a record opens with, if it has
-/// one.
+/// one, OR the `vram_bss_end` word in a four-word Layout-4 `(vram_data_end,
+/// vram_bss_end, rom_start, rom_end)` ExclusiveEnd descriptor.
 ///
 /// The repeated first word is the whole evidence. One address sitting above
 /// another proves nothing -- any two unrelated pointers do that -- but a value
@@ -307,10 +362,21 @@ fn destinations_are_loadable(table: &CandidateTable) -> bool {
 fn allocation_extent<F>(
     read: &F,
     table: &CandidateTable,
+    raw_dest: u32,
 ) -> Result<Option<u32>, OverlayLoadMappingError>
 where
     F: Fn(u32) -> Result<u32, OverlayLoadMappingError>,
 {
+    // Layout 4 ExclusiveEnd: `(vram_data_end, vram_bss_end, rom_start, rom_end)`.
+    if table.destination_field == DestinationFieldSemantics::ExclusiveEnd
+        && table.field_vram_dest.checked_add(8) == Some(table.field_rom_start)
+        && table.field_rom_start.checked_add(4) == Some(table.field_rom_end)
+    {
+        let bss_end = read(table.field_vram_dest + 4)?;
+        if bss_end.is_multiple_of(4) && bss_end >= raw_dest && bss_end <= 0x8080_0000 {
+            return Ok(Some(bss_end));
+        }
+    }
     // The triple occupies words 0..3; the record must also still contain the
     // ROM/destination fields the table already names.
     const TRIPLE_WORDS: u32 = 3;
@@ -417,7 +483,7 @@ pub fn parse_overlay_load_mappings_v1(
         // Recovered only from words the stride actually spans, and only from a
         // record whose first two words agree. Anything else leaves this None
         // rather than promoting an arbitrary word to a memory bound.
-        let allocation_end = allocation_extent(&read, table)?;
+        let allocation_end = allocation_extent(&read, table, raw_dest)?;
 
         // `overlay_regions` has already normalized the destination to a start
         // address under the table's semantics, so the normalized value -- not a
@@ -571,6 +637,7 @@ pub fn proven_overlay_load_mappings_v1(
     let mut resolved: BTreeMap<(u32, u32), OverlayLoadMappingV1> = BTreeMap::new();
     for admission in &admitted {
         let table = &admission.table;
+        let named_shared_slot = named_segment_shared_slot_va(admission);
         for (record_index, candidate) in table.records.iter().enumerate() {
             let key = (candidate.rom_start, candidate.rom_end);
             let Some(&expected_va) = requested.get(&key) else {
@@ -630,11 +697,20 @@ pub fn proven_overlay_load_mappings_v1(
                     record: record_index,
                 });
             }
-            if candidate.vram_dest != expected_va {
+            let named_slot_matches = named_shared_slot == Some(expected_va)
+                && admission
+                    .region_deltas
+                    .get(record_index)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|(delta, va)| {
+                        va == expected_va && rom_start.wrapping_add(delta) == expected_va
+                    });
+            if candidate.vram_dest != expected_va && !named_slot_matches {
                 return Err(refuse(AdmittedLayoutRefusal::UnprovenLoadDestination));
             }
 
-            let allocation_end = allocation_extent(&read, table)?;
+            let allocation_end = allocation_extent(&read, table, raw_dest)?;
             let image_end = expected_va
                 .checked_add(rom_end - rom_start)
                 .ok_or_else(|| refuse(AdmittedLayoutRefusal::OutsideAddressWindow))?;

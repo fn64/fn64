@@ -1195,6 +1195,10 @@ pub enum DiscoveryOutcome {
     RecoveredOverlays {
         facts: FactDb,
         recovery: Box<overlay_regions::OverlayRecovery>,
+        /// Optional constant `boot_pi_dma` code banks strictly disjoint from
+        /// all proven recovered overlay ROM and RDRAM spans (including `.bss`),
+        /// composed through the same guarded generation topology & catalog.
+        supplementary_pi_dma: Option<banks::BootPiDmaTailOverlays>,
     },
     BootPiDma {
         facts: FactDb,
@@ -1627,15 +1631,98 @@ pub fn run_discovery_auto_with_options_detailed(
         ));
     }
 
-    let overlay_mappings = overlay_db.proven_rom_mappings().len();
+    let mut overlay_db = overlay_db;
+    let mut overlay_mappings = overlay_db.proven_rom_mappings().len();
+    let overlay_admitted = overlay_recovery
+        .admissions
+        .iter()
+        .filter(|admission| admission.admitted)
+        .count();
+    let mut supplementary_pi_dma = None;
+    let mut supplementary_thread_global_trust = 0usize;
+    if overlay_mappings > baseline_mappings
+        && best
+            .as_ref()
+            .is_none_or(|(_, best_mappings, best_admitted)| {
+                (overlay_mappings, overlay_admitted) > (*best_mappings, *best_admitted)
+            })
+    {
+        let mut excluded_rom_spans: Vec<(u32, u32)> = Vec::new();
+        let mut excluded_phys_spans: Vec<(u32, u32)> = Vec::new();
+        let mut extra_overlay_slices: Vec<banks::OverlaySlice<'_>> = Vec::new();
+        let mut extra_overlay_rom_spans: Vec<(u32, u32, u32)> = Vec::new();
+        for fact in overlay_db.proven_rom_mappings() {
+            if let Fact::RomMapping {
+                bank,
+                rom_space: RomAddressSpace::Physical,
+                rom_start,
+                rom_end,
+                va_start,
+                va_end,
+            } = fact
+            {
+                if bank != banks::BOOT_BANK {
+                    excluded_rom_spans.push((*rom_start, *rom_end));
+                    if let Some(phys) =
+                        hardware_address::direct_mapped_physical_span(*va_start, *va_end)
+                    {
+                        excluded_phys_spans.push((phys.start, phys.end));
+                    }
+                    if let Some(bytes) = rom.bytes.get(*rom_start as usize..*rom_end as usize) {
+                        extra_overlay_slices.push(banks::OverlaySlice {
+                            va_start: *va_start,
+                            bytes,
+                        });
+                        extra_overlay_rom_spans.push((*rom_start, *rom_end, *va_start));
+                    }
+                }
+            }
+        }
+        if let Ok(recipes) =
+            overlay_recipe::admitted_overlay_load_recipes_v1(&rom.bytes, &overlay_recovery)
+        {
+            for recipe in &recipes {
+                excluded_rom_spans.push((recipe.rom_start, recipe.rom_end));
+                if let Some(phys) =
+                    hardware_address::direct_mapped_physical_span(recipe.load_start, recipe.bss_end)
+                {
+                    excluded_phys_spans.push((phys.start, phys.end));
+                }
+            }
+        } else if let Ok(mappings) =
+            overlay_load_mapping::admitted_overlay_load_mappings_v1(&rom.bytes, &overlay_recovery)
+        {
+            for mapping in &mappings {
+                excluded_rom_spans.push((mapping.rom_start, mapping.rom_end));
+                if let (Some(load_start), Some(reach_end)) =
+                    (mapping.load_start, mapping.proven_reach_end())
+                {
+                    if let Some(phys) =
+                        hardware_address::direct_mapped_physical_span(load_start, reach_end)
+                    {
+                        excluded_phys_spans.push((phys.start, phys.end));
+                    }
+                }
+            }
+        }
+        let (sup_report, sup_overlays) = banks::scan_supplementary_boot_pi_dma_banks(
+            &rom,
+            &mut overlay_db,
+            &excluded_rom_spans,
+            &excluded_phys_spans,
+            &extra_overlay_slices,
+            &extra_overlay_rom_spans,
+        );
+        if sup_overlays.is_some() {
+            overlay_mappings = overlay_db.proven_rom_mappings().len();
+            supplementary_thread_global_trust = sup_report.thread_global_trust_wrappers;
+            supplementary_pi_dma = sup_overlays;
+        }
+    }
     outcomes.push(StrategyOutcome {
         strategy: DiscoveryStrategy::RecoveredOverlays,
         candidate_tables: overlay_recovery.candidate_tables.len(),
-        admitted_tables: overlay_recovery
-            .admissions
-            .iter()
-            .filter(|admission| admission.admitted)
-            .count(),
+        admitted_tables: overlay_admitted,
         admitted_intervals: overlay_recovery.admitted_intervals().len(),
         decoded_file_limit_hits: 0,
         proven_mappings: overlay_mappings,
@@ -1647,13 +1734,8 @@ pub fn run_discovery_auto_with_options_detailed(
         wrapper_semantic_proof_unavailable: 0,
         physical_wrapper_candidate_limit_hit: false,
         wrapper_shape_rejections: WrapperRejectionCounts::default(),
-        thread_global_trust_wrappers: 0,
+        thread_global_trust_wrappers: supplementary_thread_global_trust,
     });
-    let overlay_admitted = overlay_recovery
-        .admissions
-        .iter()
-        .filter(|admission| admission.admitted)
-        .count();
     // Admitted tables also clear the baseline gate: a table admitted from ROM
     // bytes is corroborated geometry even when its regions have not yet become
     // proven mappings, and discarding it leaves the ROM with strictly less
@@ -1669,6 +1751,7 @@ pub fn run_discovery_auto_with_options_detailed(
             DiscoveryOutcome::RecoveredOverlays {
                 facts: overlay_db,
                 recovery: Box::new(overlay_recovery),
+                supplementary_pi_dma,
             },
             overlay_mappings,
             overlay_admitted,

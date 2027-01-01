@@ -3297,3 +3297,54 @@ An aligned-pointer-run experiment (four or more words targeting one load image)
 was measured and rejected from the canonical harvest: it produced only 3.10%
 precision on NW4E and 2.34% on NWXE. Pointer runs remain exploratory until
 conditioned on stronger table-shape and code-target evidence.
+
+### Static AOT Wave 3: Recovered-Overlay & Boot PI-DMA Composition Hardening
+
+The cold static discovery and catalog-bound composition pipeline adds seven
+generic, fail-closed mechanisms across `overlay_regions`, `overlay_load_mapping`,
+`banks`, `pi_dma`, and `gate_rom_recompile`:
+
+1. **Relocated-overlay ROM-span boot-tail exemption (`validate_static_boot_tail_trim_with_rom_spans`):**
+   when `boot`'s 1 MiB IPL3 copy includes raw bytes belonging to a corroborated
+   overlay whose link delta differs from `boot`'s delta and whose cartridge ROM
+   span lies strictly after all proven resident `boot` prefix code, clean
+   decodes in raw `boot` inside that overlay's ROM span do not trigger
+   `TailHoldsCleanResidentCode`; genuine resident `boot` code before the
+   overlay ROM span still fails closed.
+2. **Layout-4 `ExclusiveEnd` shared-slot recovery and BSS extent (`overlay_regions`, `overlay_load_mapping`):**
+   enumerates four-word `(vram_data_end, vram_bss_end, rom_start, rom_end)`
+   descriptors only when `vram_bss_end >= vram_data_end` and every record in
+   the run resolves to the same shared load start (`vram_data_end - byte_len`),
+   propagates `vram_bss_end` as `allocation_end`, and admits same-slot
+   CFG-corroborated sibling fallbacks once raw `delta_vote` independently locks
+   the shared slot.
+3. **Exact contiguous-chain sub-floor bridging (`overlay_regions`):** bridges a
+   single sub-floor record (`0x80 <= len < min_region_len`) between regular
+   records only when the full bridged table is non-overlapping, satisfies exact
+   `records_chain`, and meets `min_records` regular-sized records.
+4. **Named-segment shared-slot promotion (`banks`, `overlay_load_mapping`):**
+   for a uniquely admitted contiguous-chain table whose raw destination column
+   holds NUL-terminated ASCII identifier pointers inside resident `boot`,
+   promotes records that independently win `delta_vote` at one unique non-boot
+   KSEG0 slot (`>= 3` winners, zero competing slots with `>= 2` winners),
+   corroborated by clean CFG decode and outgoing `boot` transfers.
+5. **KSEG-window `lb`/`sb` `j`-target tolerance (`boot_pi_dma`, `overlay_regions`):**
+   permits `cfg.rejected_transfer_targets` entries during clean-decode
+   corroboration only when the target word is a valid `lb`/`sb` instruction
+   (`0x20`/`0x28`) rejected solely by `admissible_entry_word`'s KSEG0/KSEG1
+   pointer-window filter; reserved opcodes and delay-slot control transfers
+   remain fatal.
+6. **Two-level `osPiStartDma` and chunked/guarded `osEPiStartDma` wrappers (`pi_dma`, `boot_pi_dma`):**
+   verifies acyclic two-level `osPiStartDma` section loaders (permitting
+   cache-maintenance and zero-fill leaves), single-loop chunked `osEPiStartDma`
+   Cartridge-ROM readers (`min(rem, cap)`, `osCreateMesgQueue`, `osRecvMesg`),
+   and small-size-guarded even-rounding two-level EPI wrappers (`min_size`
+   enforced per call site), alongside plain non-likely `Branch` fallthroughs
+   and natural-loop callee-saved preheader propagation in `DominatingChainIndex`.
+7. **Supplementary disjoint `boot_pi_dma` composition under `RecoveredOverlays` (`banks`, `lib`, `gate_rom_recompile`):**
+   when `RecoveredOverlays` wins with proven overlay banks, runs
+   `scan_supplementary_boot_pi_dma_banks` strictly excluding all proven and
+   admitted overlay ROM and RDRAM (including `.bss`) spans and composes every
+   admitted supplementary bank through the same `GenerationTopologyV1` +
+   `BackedPrecompiledGenerationCatalogV1` live SHA-256 verification and
+   write-watch invalidation path.

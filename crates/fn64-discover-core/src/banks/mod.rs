@@ -868,6 +868,162 @@ fn declared_image_load_address(
     Some(declared_load)
 }
 
+fn is_boot_ascii_identifier_pointer(
+    rom: &NormalizedRom,
+    boot_rom_start: u32,
+    boot_va_start: u32,
+    boot_va_end: u32,
+    va: u32,
+) -> bool {
+    if va < boot_va_start || va >= boot_va_end {
+        return false;
+    }
+    let Some(off) = boot_rom_start.checked_add(va - boot_va_start) else {
+        return false;
+    };
+    let Some(slice) = rom.bytes.get(off as usize..) else {
+        return false;
+    };
+    let max_len = slice.len().min(33);
+    let mut len = 0usize;
+    while len < max_len {
+        let b = slice[len];
+        if b == 0 {
+            return (2..=32).contains(&len);
+        }
+        if !(0x21..=0x7e).contains(&b) {
+            return false;
+        }
+        len += 1;
+    }
+    false
+}
+
+/// Verify a chaining named-segment table whose destination column holds ASCII
+/// name pointers in resident `boot` rather than load addresses, while `>= 3`
+/// distinct records independently win `delta_vote` at one unique non-boot KSEG0
+/// shared slot corroborated by clean CFG decode and outgoing `boot` transfers.
+fn verified_named_segment_shared_slot(
+    rom: &NormalizedRom,
+    db: &FactDb,
+    admission: &crate::overlay_regions::TableAdmission,
+) -> Option<u32> {
+    let slot_va = crate::overlay_load_mapping::named_segment_shared_slot_va(admission)?;
+    let (boot_rom_start, boot_rom_end, boot_va_start, boot_va_end) =
+        db.proven_rom_mappings().into_iter().find_map(|fact| {
+            let Fact::RomMapping {
+                bank,
+                rom_space: RomAddressSpace::Physical,
+                rom_start,
+                rom_end,
+                va_start,
+                va_end,
+            } = fact
+            else {
+                return None;
+            };
+            (bank == BOOT_BANK).then_some((*rom_start, *rom_end, *va_start, *va_end))
+        })?;
+    let boot_phys = crate::hardware_address::direct_mapped_physical_span(boot_va_start, boot_va_end)?;
+
+    // Every record's raw destination word must be a NUL-terminated ASCII
+    // identifier inside resident `boot`, positively proving a name table.
+    if !admission.table.records.iter().all(|rec| {
+        is_boot_ascii_identifier_pointer(
+            rom,
+            boot_rom_start,
+            boot_va_start,
+            boot_va_end,
+            rec.vram_dest,
+        )
+    }) {
+        return None;
+    }
+
+    let boot_bytes = rom
+        .bytes
+        .get(boot_rom_start as usize..boot_rom_end as usize)?;
+    let entry_point = fn64_runtime::Ipl3Build::identify(&rom.bytes)
+        .checked_effective_boot_entry(rom.header.entry_point)?;
+    let boot_roots =
+        crate::snapshot::derive_boot_authority_roots(boot_bytes, boot_va_start, boot_va_end, entry_point)?;
+    let boot_closure =
+        crate::resolve::build_cfg_value_set_closed(BOOT_BANK, boot_bytes, boot_va_start, &boot_roots);
+    let mut boot_outgoing = std::collections::BTreeSet::new();
+    for block in &boot_closure.cfg.blocks {
+        match &block.terminator {
+            crate::cfg::BlockTerminator::Call { target, .. }
+            | crate::cfg::BlockTerminator::Tail { target }
+            | crate::cfg::BlockTerminator::UnconditionalBranch { target }
+            | crate::cfg::BlockTerminator::Branch { target, .. }
+            | crate::cfg::BlockTerminator::BranchLikely { target, .. } => {
+                if target.is_multiple_of(4) && !(boot_va_start <= *target && *target < boot_va_end) {
+                    boot_outgoing.insert(*target);
+                }
+            }
+            crate::cfg::BlockTerminator::ResolvedIndirect {
+                targets,
+                via_call: true,
+            } => {
+                for &target in targets {
+                    if target.is_multiple_of(4) && !(boot_va_start <= target && target < boot_va_end) {
+                        boot_outgoing.insert(target);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut corroborated_records = 0usize;
+    let mut any_boot_target_clean = false;
+    for (record, delta_outcome) in admission
+        .table
+        .records
+        .iter()
+        .zip(&admission.region_deltas)
+    {
+        let Some((delta, va_start)) = *delta_outcome else {
+            continue;
+        };
+        if va_start != slot_va || record.rom_start.wrapping_add(delta) != slot_va {
+            continue;
+        }
+        let va_end = slot_va.checked_add(record.byte_len())?;
+        let ov_phys = crate::hardware_address::direct_mapped_physical_span(slot_va, va_end)?;
+        if ov_phys.start < boot_phys.end && boot_phys.start < ov_phys.end {
+            return None;
+        }
+        let bytes = rom
+            .bytes
+            .get(record.rom_start as usize..record.rom_end as usize)?;
+        if crate::overlay_regions::descriptor_mapping_corroborated_probe_allowing_lb_sb_j(
+            bytes,
+            record.rom_start,
+            record.rom_end,
+            slot_va,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        corroborated_records += 1;
+        for &target in boot_outgoing.range(slot_va..va_end) {
+            let closure = crate::resolve::build_cfg_value_set_closed(
+                "named_segment_probe",
+                bytes,
+                slot_va,
+                &[target],
+            );
+            if boot_tail::cfg_blocks_decode_cleanly(&closure.cfg, bytes, slot_va) {
+                any_boot_target_clean = true;
+                break;
+            }
+        }
+    }
+    (corroborated_records >= 3 && any_boot_target_clean).then_some(slot_va)
+}
+
 pub fn scan_recovered_overlay_regions(
     rom: &NormalizedRom,
     recovery: &crate::overlay_regions::OverlayRecovery,
@@ -960,6 +1116,16 @@ pub fn scan_recovered_overlay_regions(
     // first occurrence is the whole claim. Keeping the resolved delta means a
     // fragment that mapped a record is not lost to one that left it open.
     let merged = merge_admitted_overlay_records(&admitted);
+
+    // When exactly one chaining table is admitted whose destination column is
+    // provably a table of NUL-terminated ASCII segment-name pointers inside
+    // resident `boot`, verify whether `delta_vote` independently converged on
+    // one unique non-boot KSEG0 shared slot corroborated by clean CFG decode
+    // and authoritative outgoing calls from `boot`.
+    let named_shared_slot = match admitted.as_slice() {
+        [only] => verified_named_segment_shared_slot(rom, db, only),
+        _ => None,
+    };
 
     let mut accepted_banks = Vec::new();
     let mut table_evidence = vec![selection];
@@ -1104,7 +1270,20 @@ pub fn scan_recovered_overlay_regions(
                 evidence.push(note);
                 declared
             }
-            _ => record.vram_dest,
+            _ => match named_shared_slot {
+                Some(slot_va) if va_start == slot_va && record.rom_start.wrapping_add(delta) == slot_va => {
+                    let note = db.insert(Fact::Evidence {
+                        subject: BankAddr::new(&bank, record.rom_start),
+                        note: format!(
+                            "chaining named-segment descriptor table carries ASCII name pointers in boot (0x{:08x}); >=3 sibling records independently won delta_vote at unique shared slot 0x{slot_va:08x} corroborated by resident boot outgoing transfers",
+                            record.vram_dest,
+                        ),
+                    });
+                    evidence.push(note);
+                    slot_va
+                }
+                _ => record.vram_dest,
+            },
         };
         if record.rom_start.wrapping_add(delta) != va_start || va_start != destination {
             conclude_record_and_bank(
@@ -1884,14 +2063,15 @@ pub(crate) mod boot_tail;
 pub use boot_tail::{
     validate_resident_boot_overwrites, validate_resident_boot_prefix_trim,
     validate_resident_boot_prefix_trim_with_overwrites, validate_static_boot_tail_trim,
-    BootRomSpan, BootTailTrimRefusal, OverlaySlice, ResidentBootPrefixCheck,
+    validate_static_boot_tail_trim_with_rom_spans, BootRomSpan, BootTailTrimRefusal, OverlaySlice,
+    ResidentBootPrefixCheck,
 };
 
 mod boot_pi_dma;
 pub(crate) use boot_pi_dma::recover_finite_pi;
 pub use boot_pi_dma::{
     diagnose_boot_pi_dma_pairs, scan_boot_pi_dma_banks, scan_boot_pi_dma_banks_with_tail_overlays,
-    BootPiDmaPairs, BootPiDmaReport, BootPiDmaTailOverlays,
+    scan_supplementary_boot_pi_dma_banks, BootPiDmaPairs, BootPiDmaReport, BootPiDmaTailOverlays,
 };
 
 mod boot_tlb_alias;

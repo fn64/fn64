@@ -572,6 +572,10 @@ fn step_const_regs(consts: &mut [Option<u32>; 32], word: u32) {
     consts[0] = Some(0);
 }
 
+pub(crate) fn written_gpr_pub(word: u32) -> Option<u8> {
+    written_gpr(word)
+}
+
 fn written_gpr(word: u32) -> Option<u8> {
     let opcode = op(word);
     match opcode {
@@ -816,6 +820,47 @@ pub struct EpiLevel1Wrapper {
     pub size: EpiParamSlot,
 }
 
+/// Pure leaf message-queue initializer (`osCreateMesgQueue(mq, msg, count)`):
+/// writes only struct fields of `$a0` (`$a0 + 0..+24`), modifies only
+/// temporaries, performs zero calls or indirect jumps, and returns via `jr $ra`.
+fn is_create_mesg_queue_leaf(words: &[u32]) -> bool {
+    const MAX_MQ_LEAF_WORDS: usize = 20;
+    let mut saw_a0_store = false;
+    for (i, &word) in words.iter().take(MAX_MQ_LEAF_WORDS).enumerate() {
+        let ok_plain = |w: u32, saw_store: &mut bool| -> bool {
+            if w == 0 {
+                return true;
+            }
+            match op(w) {
+                0x0f | 0x09 | 0x0d => is_temporary_or_at(rt(w)),
+                0x00 if matches!(w & 0x7ff, 0x21 | 0x25 | 0x2d) => is_temporary_or_at(rd(w)),
+                0x2b if rs(w) == 4 => {
+                    let off = imm(w);
+                    if (0..=20).contains(&off) && off % 4 == 0 {
+                        *saw_store = true;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        };
+        if is_jr_ra(word) {
+            return words
+                .get(i + 1)
+                .is_some_and(|&delay| ok_plain(delay, &mut saw_a0_store))
+                && saw_a0_store;
+        }
+        if !matches!(classify_control(word), ControlOp::Plain)
+            || !ok_plain(word, &mut saw_a0_store)
+        {
+            return false;
+        }
+    }
+    false
+}
+
 /// Verified Cartridge-ROM read wrapper (either 1-level over `osEPiStartDma`
 /// or 2-level over a verified [`EpiLevel1Wrapper`]) with `dram`, `device`,
 /// and `size` in distinct o32 argument registers `$a0..$a3`.
@@ -827,6 +872,9 @@ pub struct EpiCartReadWrapper {
     pub device_register: u8,
     pub size_register: u8,
     pub two_level_target: Option<u32>,
+    /// Minimum transfer byte length required for the verified fast path (0 when
+    /// unconditional; > 0 when a small-length bounce guard handles `len < min_size`).
+    pub min_size: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1142,7 +1190,18 @@ pub fn infer_epi_start_dma_wrappers(
             os_epi_start_dma.get(),
             os_recv_mesg.map(|v| v.get()),
             proven_handles,
-        ) {
+        )
+        .or_else(|| {
+            verify_chunked_epi_level1_wrapper(
+                words,
+                image_va_start,
+                entry_idx,
+                window_end,
+                os_epi_start_dma.get(),
+                os_recv_mesg.map(|v| v.get()),
+                proven_handles,
+            )
+        }) {
             level1.push(wrapper);
         }
     }
@@ -1164,13 +1223,14 @@ pub fn infer_epi_start_dma_wrappers(
                     device_register,
                     size_register,
                     two_level_target: None,
+                    min_size: 0,
                 });
             }
-            continue;
         }
 
-        // Level-2 wrappers calling this parameterized Level-1 wrapper with a
-        // proven Cartridge-ROM handle and fixed `OS_READ (0)` direction.
+        // Level-2 wrappers calling this Level-1 wrapper with a proven
+        // Cartridge-ROM handle and fixed `OS_READ (0)` direction (including
+        // small-size bounce-guard / even-rounding fast-path wrappers).
         let l1_call_indices: Vec<usize> = words
             .iter()
             .enumerate()
@@ -1402,7 +1462,538 @@ fn verify_epi_level1_wrapper(
     })
 }
 
+/// Verify a single-loop chunked `osEPiStartDma(..., OS_READ)` Cartridge-ROM
+/// wrapper that:
+/// 1. Accepts `(dev, dram, size)` in distinct o32 argument registers `$a0..$a3`,
+/// 2. Optionally initializes a local message queue (`is_create_mesg_queue_leaf`)
+///    and invalidates caches (`is_cache_maintenance_leaf`),
+/// 3. Exits cleanly when `size == 0`,
+/// 4. Loops with `chunk = min(rem, cap)` (`0 < cap <= 0x0010_0000`, `cap % 4 == 0`),
+///    stores `(dram_cursor, dev_cursor, chunk)` into a local `OSIoMesg`, calls
+///    `osEPiStartDma(ProvenCart, &mb, OS_READ)` + `osRecvMesg`, advances both
+///    `dev_cursor` and `dram_cursor` by `chunk`, reduces `rem` by `chunk`, and
+///    loops back strictly while `rem != 0`, restoring `$sp == 0` at `jr $ra`.
+fn verify_chunked_epi_level1_wrapper(
+    words: &[u32],
+    image_va_start: u32,
+    entry_idx: usize,
+    window_end: usize,
+    os_epi_start_dma: u32,
+    os_recv_mesg: Option<u32>,
+    proven: &ProvenCartHandles,
+) -> Option<EpiLevel1Wrapper> {
+    const MAX_CHUNK_CAP: u32 = 0x0010_0000;
+    let os_recv_mesg = os_recv_mesg?;
+    let window = &words[entry_idx..window_end];
+    let entry_va = image_va_start.wrapping_add((entry_idx as u32).wrapping_mul(4));
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CVal {
+        Unknown,
+        Const(u32),
+        Stack(i32),
+        Arg(u8),
+        CartHandle,
+        /// `rem < cap + 1` boolean from `sltiu`.
+        LtCapPlusOne { size_reg: u8, cap: u32 },
+        /// Verified `min(rem, cap)` chunk size.
+        Chunk { size_reg: u8, cap: u32 },
+        /// Cursor (`dev` or `dram`) advanced once by `chunk` in current iter.
+        AdvancedCursor { base_reg: u8, cap: u32 },
+        /// Remainder reduced once by `chunk` in current iter.
+        ReducedRem { size_reg: u8, cap: u32 },
+    }
+
+    let mut regs = [CVal::Unknown; 32];
+    regs[0] = CVal::Const(0);
+    for r in 4..=7u8 {
+        regs[r as usize] = CVal::Arg(r);
+    }
+    regs[29] = CVal::Stack(0);
+    let mut stack = BTreeMap::<i32, CVal>::new();
+
+    let step_c = |word: u32, regs: &mut [CVal; 32], stack: &mut BTreeMap<i32, CVal>| {
+        let opcode = op(word);
+        match opcode {
+            0x0f => {
+                let d = rt(word) as usize;
+                if d != 0 {
+                    regs[d] = CVal::Const(u32::from(word as u16) << 16);
+                }
+            }
+            0x09 => {
+                let d = rt(word) as usize;
+                if d != 0 {
+                    let delta = i32::from(imm(word));
+                    regs[d] = match regs[rs(word) as usize] {
+                        CVal::Const(v) => CVal::Const(v.wrapping_add(delta as u32)),
+                        CVal::Stack(off) => {
+                            off.checked_add(delta).map_or(CVal::Unknown, CVal::Stack)
+                        }
+                        other if delta == 0 => other,
+                        _ => CVal::Unknown,
+                    };
+                }
+            }
+            0x0d => {
+                let d = rt(word) as usize;
+                if d != 0 {
+                    let mask = u32::from(word as u16);
+                    regs[d] = match regs[rs(word) as usize] {
+                        CVal::Const(v) => CVal::Const(v | mask),
+                        other if mask == 0 => other,
+                        _ => CVal::Unknown,
+                    };
+                }
+            }
+            0x0b => {
+                // `sltiu $rt, $rs, imm`
+                let d = rt(word) as usize;
+                if d != 0 {
+                    let bound = i32::from(imm(word)) as u32;
+                    regs[d] = match regs[rs(word) as usize] {
+                        CVal::Arg(size_reg) if bound > 1 && bound - 1 <= MAX_CHUNK_CAP && (bound - 1) % 4 == 0 => {
+                            CVal::LtCapPlusOne {
+                                size_reg,
+                                cap: bound - 1,
+                            }
+                        }
+                        _ => CVal::Unknown,
+                    };
+                }
+            }
+            0x00 if matches!(word & 0x7ff, 0x21 | 0x25 | 0x2d) => {
+                let d = rd(word) as usize;
+                if d != 0 {
+                    let a = regs[rs(word) as usize];
+                    let b = regs[rt(word) as usize];
+                    regs[d] = if rt(word) == 0 {
+                        a
+                    } else if rs(word) == 0 {
+                        b
+                    } else if (word & 0x3f) == 0x21 {
+                        match (a, b) {
+                            (CVal::Arg(base_reg), CVal::Chunk { cap, .. })
+                            | (CVal::Chunk { cap, .. }, CVal::Arg(base_reg)) => {
+                                CVal::AdvancedCursor { base_reg, cap }
+                            }
+                            _ => CVal::Unknown,
+                        }
+                    } else {
+                        CVal::Unknown
+                    };
+                }
+            }
+            0x00 if (word & 0x7ff) == 0x23 => {
+                // `subu`
+                let d = rd(word) as usize;
+                if d != 0 {
+                    regs[d] = match (regs[rs(word) as usize], regs[rt(word) as usize]) {
+                        (CVal::Arg(size_reg), CVal::Chunk { size_reg: c_sz, cap })
+                            if size_reg == c_sz =>
+                        {
+                            CVal::ReducedRem { size_reg, cap }
+                        }
+                        _ => CVal::Unknown,
+                    };
+                }
+            }
+            0x23 => {
+                let d = rt(word) as usize;
+                if d != 0 {
+                    let delta = i32::from(imm(word));
+                    regs[d] = match regs[rs(word) as usize] {
+                        CVal::Const(base) => {
+                            let addr = base.wrapping_add(delta as u32);
+                            if proven.contains_global_slot(addr) {
+                                CVal::CartHandle
+                            } else {
+                                CVal::Unknown
+                            }
+                        }
+                        CVal::Stack(sp) => sp
+                            .checked_add(delta)
+                            .and_then(|slot| stack.get(&slot).copied())
+                            .unwrap_or(CVal::Unknown),
+                        _ => CVal::Unknown,
+                    };
+                }
+            }
+            0x2b => {
+                let delta = i32::from(imm(word));
+                if let CVal::Stack(sp) = regs[rs(word) as usize] {
+                    if let Some(slot) = sp.checked_add(delta) {
+                        stack.insert(slot, regs[rt(word) as usize]);
+                    }
+                }
+            }
+            0x28 | 0x29 => {
+                let delta = i32::from(imm(word));
+                if let CVal::Stack(sp) = regs[rs(word) as usize] {
+                    if let Some(slot) = sp.checked_add(delta) {
+                        stack.remove(&(slot & !3));
+                    }
+                }
+            }
+            _ => {
+                if let Some(d) = written_gpr(word) {
+                    regs[d as usize] = CVal::Unknown;
+                }
+            }
+        }
+        regs[0] = CVal::Const(0);
+    };
+
+    // Phase 1: walk straight-line prologue until the zero-length entry guard
+    // `beq $rem, $zero, exit_idx` (with delay slot setting up the first `sltiu`
+    // or plain instruction).
+    let mut i = 0usize;
+    let mut loop_head: Option<usize> = None;
+    let mut exit_idx: Option<usize> = None;
+    let mut rem_gpr: Option<u8> = None;
+    let mut size_arg_reg: Option<u8> = None;
+    while i < window.len() {
+        let word = window[i];
+        let pc = entry_va.wrapping_add((i as u32).wrapping_mul(4));
+        match classify_control(word) {
+            ControlOp::Plain => {
+                step_c(word, &mut regs, &mut stack);
+                i += 1;
+            }
+            ControlOp::Jal { .. } => {
+                let delay = *window.get(i + 1)?;
+                if !matches!(classify_control(delay), ControlOp::Plain) {
+                    return None;
+                }
+                let target = direct_jal_target(word, VirtualAddress::new(pc))?;
+                step_c(delay, &mut regs, &mut stack);
+                let helper_delta = target.checked_sub(image_va_start)?;
+                if !helper_delta.is_multiple_of(4) {
+                    return None;
+                }
+                let helper_slice = words.get((helper_delta / 4) as usize..)?;
+                if !(is_cache_maintenance_leaf(helper_slice)
+                    || is_create_mesg_queue_leaf(helper_slice))
+                {
+                    return None;
+                }
+                for r in 1..32u8 {
+                    if !is_callee_saved(r) {
+                        regs[r as usize] = CVal::Unknown;
+                    }
+                }
+                i += 2;
+            }
+            ControlOp::Branch { link: false, .. } if op(word) == 0x04 => {
+                // `beq $rem, $zero, exit_idx`
+                let r_a = rs(word);
+                let r_b = rt(word);
+                let tested = if r_b == 0 && r_a != 0 {
+                    r_a
+                } else if r_a == 0 && r_b != 0 {
+                    r_b
+                } else {
+                    return None;
+                };
+                let CVal::Arg(sz_arg) = regs[tested as usize] else {
+                    return None;
+                };
+                let target = (i + 1).checked_add_signed(isize::from(imm(word)))?;
+                if target <= i + 1 || target >= window.len() {
+                    return None;
+                }
+                let delay = *window.get(i + 1)?;
+                if !matches!(classify_control(delay), ControlOp::Plain) {
+                    return None;
+                }
+                step_c(delay, &mut regs, &mut stack);
+                // If delay slot already executed `sltiu`, the loop body begins at `i + 2`
+                // and the backedge must also execute the same `sltiu` in its delay slot.
+                rem_gpr = Some(tested);
+                size_arg_reg = Some(sz_arg);
+                loop_head = Some(i + 2);
+                exit_idx = Some(target);
+                i += 2;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    let (loop_head, exit_idx, rem_gpr, size_arg_reg) =
+        (loop_head?, exit_idx?, rem_gpr?, size_arg_reg?);
+
+    // Phase 2: clamp `chunk = min(rem, cap)` at `loop_head`:
+    // Expect either `sltiu $cmp, $rem, cap+1` already evaluated in delay slot or at `i`,
+    // followed by `bne $cmp, $zero, after_cap; move $chunk, $rem; addiu $chunk, $zero, cap`.
+    if i < exit_idx && matches!(classify_control(window[i]), ControlOp::Plain) && op(window[i]) == 0x0b {
+        step_c(window[i], &mut regs, &mut stack);
+        i += 1;
+    }
+    let branch_word = *window.get(i)?;
+    if op(branch_word) != 0x05 {
+        return None;
+    }
+    let cmp_reg = if rt(branch_word) == 0 && rs(branch_word) != 0 {
+        rs(branch_word)
+    } else if rs(branch_word) == 0 && rt(branch_word) != 0 {
+        rt(branch_word)
+    } else {
+        return None;
+    };
+    let CVal::LtCapPlusOne {
+        size_reg: cmp_sz,
+        cap,
+    } = regs[cmp_reg as usize]
+    else {
+        return None;
+    };
+    if cmp_sz != size_arg_reg {
+        return None;
+    }
+    let merge_idx = (i + 1).checked_add_signed(isize::from(imm(branch_word)))?;
+    if merge_idx != i + 3 || merge_idx >= exit_idx {
+        return None;
+    }
+    let delay_move = window[i + 1];
+    let fallthrough_cap = window[i + 2];
+    if !matches!(classify_control(delay_move), ControlOp::Plain)
+        || !matches!(classify_control(fallthrough_cap), ControlOp::Plain)
+    {
+        return None;
+    }
+    // Check taken arm (`move $chunk, $rem`) and not-taken arm (`addiu $chunk, $zero, cap`).
+    let mut taken_regs = regs;
+    let mut taken_stack = stack.clone();
+    step_c(delay_move, &mut taken_regs, &mut taken_stack);
+    let mut fall_regs = taken_regs;
+    let mut fall_stack = taken_stack.clone();
+    step_c(fallthrough_cap, &mut fall_regs, &mut fall_stack);
+    let mut chunk_gpr = None;
+    for r in 1..32u8 {
+        if taken_regs[r as usize] == CVal::Arg(size_arg_reg)
+            && fall_regs[r as usize] == CVal::Const(cap)
+        {
+            if chunk_gpr.is_some() {
+                return None;
+            }
+            chunk_gpr = Some(r);
+        }
+    }
+    let chunk_gpr = chunk_gpr?;
+    regs = fall_regs;
+    stack = fall_stack;
+    regs[chunk_gpr as usize] = CVal::Chunk {
+        size_reg: size_arg_reg,
+        cap,
+    };
+    i = merge_idx;
+
+    // Phase 3: straight-line loop body through `jal osEPiStartDma`, `jal osRecvMesg`,
+    // and backedge `bne $rem, $zero, loop_head`.
+    let mut dma_obs: Option<(u32, u8, u8)> = None;
+    let mut saw_recv = false;
+    let mut dev_gpr: Option<u8> = None;
+    let mut dram_gpr: Option<u8> = None;
+    while i < exit_idx {
+        let word = window[i];
+        let pc = entry_va.wrapping_add((i as u32).wrapping_mul(4));
+        match classify_control(word) {
+            ControlOp::Plain => {
+                step_c(word, &mut regs, &mut stack);
+                i += 1;
+            }
+            ControlOp::Jal { .. } => {
+                let delay = *window.get(i + 1)?;
+                if !matches!(classify_control(delay), ControlOp::Plain) {
+                    return None;
+                }
+                let target = direct_jal_target(word, VirtualAddress::new(pc))?;
+                step_c(delay, &mut regs, &mut stack);
+                if target == os_epi_start_dma {
+                    if dma_obs.is_some() {
+                        return None;
+                    }
+                    let is_cart = match regs[4] {
+                        CVal::CartHandle => true,
+                        CVal::Const(va) => proven.contains_direct_handle(va),
+                        _ => false,
+                    };
+                    if !is_cart || regs[6] != CVal::Const(0) {
+                        return None;
+                    }
+                    let CVal::Stack(mb_off) = regs[5] else {
+                        return None;
+                    };
+                    let CVal::Arg(dram_arg) =
+                        stack.get(&mb_off.checked_add(8)?).copied()?
+                    else {
+                        return None;
+                    };
+                    let CVal::Arg(dev_arg) =
+                        stack.get(&mb_off.checked_add(12)?).copied()?
+                    else {
+                        return None;
+                    };
+                    let CVal::Chunk {
+                        size_reg: mb_sz,
+                        cap: mb_cap,
+                    } = stack.get(&mb_off.checked_add(16)?).copied()?
+                    else {
+                        return None;
+                    };
+                    if mb_sz != size_arg_reg
+                        || mb_cap != cap
+                        || dram_arg == dev_arg
+                        || dram_arg == size_arg_reg
+                        || dev_arg == size_arg_reg
+                    {
+                        return None;
+                    }
+                    // Verify both cursors were advanced by `chunk` and `rem` reduced by `chunk`
+                    // in callee-saved registers that survive across the calls.
+                    let mut found_dev = None;
+                    let mut found_dram = None;
+                    for r in 16..=23u8 {
+                        if regs[r as usize]
+                            == (CVal::AdvancedCursor {
+                                base_reg: dev_arg,
+                                cap,
+                            })
+                        {
+                            found_dev = Some(r);
+                        }
+                        if regs[r as usize]
+                            == (CVal::AdvancedCursor {
+                                base_reg: dram_arg,
+                                cap,
+                            })
+                        {
+                            found_dram = Some(r);
+                        }
+                    }
+                    dev_gpr = found_dev;
+                    dram_gpr = found_dram;
+                    if dev_gpr.is_none()
+                        || dram_gpr.is_none()
+                        || regs[rem_gpr as usize]
+                            != (CVal::ReducedRem {
+                                size_reg: size_arg_reg,
+                                cap,
+                            })
+                    {
+                        return None;
+                    }
+                    dma_obs = Some((pc, dram_arg, dev_arg));
+                } else if target == os_recv_mesg && dma_obs.is_some() && !saw_recv {
+                    saw_recv = true;
+                } else {
+                    return None;
+                }
+                for r in 1..32u8 {
+                    if !is_callee_saved(r) {
+                        regs[r as usize] = CVal::Unknown;
+                    }
+                }
+                i += 2;
+            }
+            ControlOp::Branch { link: false, .. } if op(word) == 0x05 => {
+                // `bne $rem, $zero, loop_head`
+                let tested = if rt(word) == 0 && rs(word) != 0 {
+                    rs(word)
+                } else if rs(word) == 0 && rt(word) != 0 {
+                    rt(word)
+                } else {
+                    return None;
+                };
+                if tested != rem_gpr {
+                    return None;
+                }
+                let target = (i + 1).checked_add_signed(isize::from(imm(word)))?;
+                if target != loop_head || i + 2 != exit_idx {
+                    return None;
+                }
+                let delay = *window.get(i + 1)?;
+                if !matches!(classify_control(delay), ControlOp::Plain) {
+                    return None;
+                }
+                // Verify the backedge delay slot preserves dev/dram/rem and (if
+                // `loop_head` did not start with `sltiu`) recomputes the exact
+                // same `sltiu` as the entry branch delay slot.
+                let entry_delay = window[loop_head - 1];
+                if delay != entry_delay && delay != 0 {
+                    return None;
+                }
+                if !is_callee_saved(rem_gpr)
+                    || dev_gpr.is_none_or(|r| !is_callee_saved(r))
+                    || dram_gpr.is_none_or(|r| !is_callee_saved(r))
+                {
+                    return None;
+                }
+                i += 2;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    let (nested_dma_call_pc, dram_arg, dev_arg) = dma_obs?;
+    if !saw_recv || i != exit_idx {
+        return None;
+    }
+
+    // Phase 4: epilogue at `exit_idx` restores `$sp == 0` and returns via `jr $ra`.
+    while i < window.len() {
+        let word = window[i];
+        if is_jr_ra(word) {
+            let delay = *window.get(i + 1)?;
+            if !matches!(classify_control(delay), ControlOp::Plain) {
+                return None;
+            }
+            step_c(delay, &mut regs, &mut stack);
+            if regs[29] != CVal::Stack(0) {
+                return None;
+            }
+            return Some(EpiLevel1Wrapper {
+                entry_va,
+                nested_dma_call_pc,
+                handle: EpiHandleSource::ProvenCart,
+                direction: EpiDirectionSource::FixedRead,
+                dram: EpiParamSlot::Reg(dram_arg),
+                device: EpiParamSlot::Reg(dev_arg),
+                size: EpiParamSlot::Reg(size_arg_reg),
+            });
+        }
+        if !matches!(classify_control(word), ControlOp::Plain) {
+            return None;
+        }
+        step_c(word, &mut regs, &mut stack);
+        i += 1;
+    }
+    None
+}
+
 fn verify_epi_level2_wrapper(
+    words: &[u32],
+    image_va_start: u32,
+    entry_idx: usize,
+    window_end: usize,
+    l1: &EpiLevel1Wrapper,
+    proven: &ProvenCartHandles,
+) -> Option<EpiCartReadWrapper> {
+    if let Some(straight) = verify_epi_level2_straight(
+        words,
+        image_va_start,
+        entry_idx,
+        window_end,
+        l1,
+        proven,
+    ) {
+        return Some(straight);
+    }
+    verify_epi_level2_small_guard_fast_path(words, image_va_start, entry_idx, window_end, l1, proven)
+}
+
+fn verify_epi_level2_straight(
     words: &[u32],
     image_va_start: u32,
     entry_idx: usize,
@@ -1436,6 +2027,7 @@ fn verify_epi_level2_wrapper(
                 device_register,
                 size_register,
                 two_level_target: Some(l1.entry_va),
+                min_size: 0,
             });
         }
         match classify_control(word) {
@@ -1490,6 +2082,224 @@ fn verify_epi_level2_wrapper(
     None
 }
 
+/// Verify a Level-2 Cartridge-ROM wrapper whose prologue tests `size < N`
+/// (`sltiu $cmp, $size, N`, `N <= 32`) for a small-copy bounce buffer and
+/// branches (`beq $cmp, $zero, fast_path`) to a straight-line fast path that
+/// calls `l1(dev, dram, size_or_even_rounded)` and returns with `$sp == 0`.
+/// For any 4-byte-aligned transfer with `size >= N`, `(size + 1) & !1 == size`
+/// is an exact identity.
+fn verify_epi_level2_small_guard_fast_path(
+    words: &[u32],
+    image_va_start: u32,
+    entry_idx: usize,
+    window_end: usize,
+    l1: &EpiLevel1Wrapper,
+    proven: &ProvenCartHandles,
+) -> Option<EpiCartReadWrapper> {
+    if l1.handle != EpiHandleSource::ProvenCart || l1.direction != EpiDirectionSource::FixedRead {
+        return None;
+    }
+    let window = &words[entry_idx..window_end];
+    let entry_va = image_va_start.wrapping_add((entry_idx as u32).wrapping_mul(4));
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FVal {
+        Unknown,
+        Const(u32),
+        Stack(i32),
+        Arg(u8),
+        LtMinSize { size_reg: u8, min_size: u32 },
+        ArgPlusOne(u8),
+        ArgEvenRounded(u8),
+    }
+
+    let mut regs = [FVal::Unknown; 32];
+    regs[0] = FVal::Const(0);
+    for r in 4..=7u8 {
+        regs[r as usize] = FVal::Arg(r);
+    }
+    regs[29] = FVal::Stack(0);
+
+    let step_f = |word: u32, regs: &mut [FVal; 32]| {
+        match op(word) {
+            0x09 => {
+                let d = rt(word) as usize;
+                if d != 0 {
+                    let delta = i32::from(imm(word));
+                    regs[d] = match regs[rs(word) as usize] {
+                        FVal::Const(v) => FVal::Const(v.wrapping_add(delta as u32)),
+                        FVal::Stack(off) => {
+                            off.checked_add(delta).map_or(FVal::Unknown, FVal::Stack)
+                        }
+                        FVal::Arg(arg) if delta == 1 => FVal::ArgPlusOne(arg),
+                        other if delta == 0 => other,
+                        _ => FVal::Unknown,
+                    };
+                }
+            }
+            0x0b => {
+                let d = rt(word) as usize;
+                if d != 0 {
+                    let bound = i32::from(imm(word)) as u32;
+                    regs[d] = match regs[rs(word) as usize] {
+                        FVal::Arg(size_reg) if (2..=32).contains(&bound) => FVal::LtMinSize {
+                            size_reg,
+                            min_size: bound,
+                        },
+                        _ => FVal::Unknown,
+                    };
+                }
+            }
+            0x00 if matches!(word & 0x7ff, 0x21 | 0x25 | 0x2d) => {
+                let d = rd(word) as usize;
+                if d != 0 {
+                    regs[d] = if rt(word) == 0 {
+                        regs[rs(word) as usize]
+                    } else if rs(word) == 0 {
+                        regs[rt(word) as usize]
+                    } else {
+                        FVal::Unknown
+                    };
+                }
+            }
+            0x00 if (word & 0x7ff) == 0x24 => {
+                // `and rd, rs, rt`: `(arg + 1) & 0xffff_fffe`
+                let d = rd(word) as usize;
+                if d != 0 {
+                    regs[d] = match (regs[rs(word) as usize], regs[rt(word) as usize]) {
+                        (FVal::ArgPlusOne(arg), FVal::Const(0xffff_fffe))
+                        | (FVal::Const(0xffff_fffe), FVal::ArgPlusOne(arg)) => {
+                            FVal::ArgEvenRounded(arg)
+                        }
+                        _ => FVal::Unknown,
+                    };
+                }
+            }
+            _ => {
+                if let Some(d) = written_gpr(word) {
+                    regs[d as usize] = FVal::Unknown;
+                }
+            }
+        }
+        regs[0] = FVal::Const(0);
+    };
+
+    let mut i = 0usize;
+    let mut fast_path_idx: Option<usize> = None;
+    let mut min_size = 0u32;
+    let mut guarded_size_reg = 0u8;
+    while i < window.len() {
+        let word = window[i];
+        match classify_control(word) {
+            ControlOp::Plain => {
+                step_f(word, &mut regs);
+                i += 1;
+            }
+            ControlOp::Branch { link: false, .. } if op(word) == 0x04 => {
+                let cmp_reg = if rt(word) == 0 && rs(word) != 0 {
+                    rs(word)
+                } else if rs(word) == 0 && rt(word) != 0 {
+                    rt(word)
+                } else {
+                    return None;
+                };
+                let FVal::LtMinSize {
+                    size_reg,
+                    min_size: ms,
+                } = regs[cmp_reg as usize]
+                else {
+                    return None;
+                };
+                let target = (i + 1).checked_add_signed(isize::from(imm(word)))?;
+                if target <= i + 1 || target >= window.len() {
+                    return None;
+                }
+                let delay = *window.get(i + 1)?;
+                if !matches!(classify_control(delay), ControlOp::Plain) {
+                    return None;
+                }
+                step_f(delay, &mut regs);
+                fast_path_idx = Some(target);
+                min_size = ms;
+                guarded_size_reg = size_reg;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    let mut i = fast_path_idx?;
+    let mut matched: Option<(u32, u8, u8, u8)> = None;
+    while i < window.len() {
+        let word = window[i];
+        let pc = entry_va.wrapping_add((i as u32).wrapping_mul(4));
+        if is_jr_ra(word) {
+            let delay = *window.get(i + 1)?;
+            if !matches!(classify_control(delay), ControlOp::Plain) {
+                return None;
+            }
+            step_f(delay, &mut regs);
+            if regs[29] != FVal::Stack(0) {
+                return None;
+            }
+            let (nested_call_pc, dram_register, device_register, size_register) = matched?;
+            return Some(EpiCartReadWrapper {
+                entry_va,
+                nested_call_pc,
+                dram_register,
+                device_register,
+                size_register,
+                two_level_target: Some(l1.entry_va),
+                min_size,
+            });
+        }
+        match classify_control(word) {
+            ControlOp::Plain => {
+                step_f(word, &mut regs);
+                i += 1;
+            }
+            ControlOp::Jal { .. } => {
+                let delay = *window.get(i + 1)?;
+                if !matches!(classify_control(delay), ControlOp::Plain) {
+                    return None;
+                }
+                let target = direct_jal_target(word, VirtualAddress::new(pc))?;
+                if target != l1.entry_va || matched.is_some() {
+                    return None;
+                }
+                step_f(delay, &mut regs);
+                let (EpiParamSlot::Reg(l1_dram), EpiParamSlot::Reg(l1_dev), EpiParamSlot::Reg(l1_sz)) =
+                    (l1.dram, l1.device, l1.size)
+                else {
+                    return None;
+                };
+                let FVal::Arg(dram_reg) = regs[l1_dram as usize] else {
+                    return None;
+                };
+                let FVal::Arg(dev_reg) = regs[l1_dev as usize] else {
+                    return None;
+                };
+                let size_reg = match regs[l1_sz as usize] {
+                    FVal::Arg(r) | FVal::ArgEvenRounded(r) if r == guarded_size_reg => r,
+                    _ => return None,
+                };
+                if dram_reg == dev_reg || dram_reg == size_reg || dev_reg == size_reg {
+                    return None;
+                }
+                matched = Some((pc, dram_reg, dev_reg, size_reg));
+                for r in 1..32u8 {
+                    if !is_callee_saved(r) {
+                        regs[r as usize] = FVal::Unknown;
+                    }
+                }
+                i += 2;
+            }
+            _ => return None,
+        }
+    }
+    let _ = proven;
+    None
+}
+
 fn merge_state(
     states: &mut BTreeMap<usize, EpiState>,
     target: usize,
@@ -1505,5 +2315,212 @@ fn merge_state(
             states.insert(target, joined);
             Some(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOP: u32 = 0;
+    const JR_RA: u32 = 0x03e0_0008;
+
+    fn i_type(op: u32, rs: u32, rt: u32, imm: i16) -> u32 {
+        (op << 26) | (rs << 21) | (rt << 16) | (imm as u16 as u32)
+    }
+
+    fn u_type(op: u32, rs: u32, rt: u32, imm: u16) -> u32 {
+        (op << 26) | (rs << 21) | (rt << 16) | u32::from(imm)
+    }
+
+    fn r_type(rs: u32, rt: u32, rd: u32, funct: u32) -> u32 {
+        (rs << 21) | (rt << 16) | (rd << 11) | funct
+    }
+
+    fn jal(target: u32) -> u32 {
+        (3 << 26) | ((target >> 2) & 0x03ff_ffff)
+    }
+
+    #[test]
+    fn chunked_epi_level1_and_small_guard_level2_admit_and_reject_violations() {
+        let base = 0x8000_0400u32;
+        let mut words = vec![NOP; 0x300];
+        let epi_idx = 0x200usize;
+        let epi_va = base + (epi_idx as u32) * 4;
+        let recv_idx = 0x220usize;
+        let recv_va = base + (recv_idx as u32) * 4;
+        let mq_idx = 0x240usize;
+        let mq_va = base + (mq_idx as u32) * 4;
+        let l1_idx = 0x40usize;
+        let l1_va = base + (l1_idx as u32) * 4;
+        let l2_idx = 0xc0usize;
+        let l2_va = base + (l2_idx as u32) * 4;
+
+        // Global cart handle slot at 0x800f_1000.
+        let cart_slot = 0x800f_1000u32;
+        let mut proven = ProvenCartHandles::default();
+        proven.global_slots.insert(cart_slot);
+
+        // Minimal osCreateMesgQueue leaf (writes fields 0..0x14 on $a0).
+        let mq_body = [
+            i_type(0x2b, 4, 0, 0x00),
+            i_type(0x2b, 4, 0, 0x04),
+            i_type(0x2b, 4, 0, 0x08),
+            i_type(0x2b, 4, 0, 0x0c),
+            i_type(0x2b, 4, 6, 0x10),
+            i_type(0x2b, 4, 5, 0x14),
+            JR_RA,
+            NOP,
+        ];
+        words[mq_idx..mq_idx + mq_body.len()].copy_from_slice(&mq_body);
+        words[epi_idx] = JR_RA;
+        words[recv_idx] = JR_RA;
+
+        // Chunked L1 wrapper(dev=$a0, dram=$a1, size=$a2):
+        // loops with cap = 0x200, osCreateMesgQueue, osEPiStartDma(gCartHandle, &mb, 0), osRecvMesg.
+        let mut l1 = Vec::new();
+        l1.push(i_type(0x09, 29, 29, -0x50));
+        l1.push(i_type(0x2b, 29, 31, 0x4c));
+        l1.push(r_type(4, 0, 16, 0x21)); // $s0 = dev
+        l1.push(r_type(5, 0, 17, 0x21)); // $s1 = dram
+        l1.push(r_type(6, 0, 18, 0x21)); // $s2 = rem
+        l1.push(i_type(0x09, 29, 4, 0x28)); // $a0 = &mq
+        l1.push(jal(mq_va));
+        l1.push(NOP);
+        // Zero-exit branch: `beq $s2, $zero, epilogue` (patched below)
+        let zero_br_idx = l1.len();
+        l1.push(NOP);
+        l1.push(NOP);
+        // Loop header
+        let loop_idx = l1.len();
+        l1.push(i_type(0x0b, 18, 8, 0x201)); // sltiu $t0, $s2, 0x201 (rem <= 0x200)
+        l1.push(i_type(0x05, 8, 0, 2)); // bne $t0, $zero, +2 (skip cap clamp)
+        l1.push(r_type(18, 0, 19, 0x21)); // delay: $s3 = $s2 (chunk = rem)
+        l1.push(i_type(0x09, 0, 19, 0x200)); // clamped: $s3 = 0x200
+        // Fill OSIoMesg at $sp + 0x10: dram (+0x08), dev (+0x0c), size (+0x10)
+        l1.push(i_type(0x2b, 29, 17, 0x18)); // sw $s1, 0x18($sp)
+        l1.push(i_type(0x2b, 29, 16, 0x1c)); // sw $s0, 0x1c($sp)
+        l1.push(i_type(0x2b, 29, 19, 0x20)); // sw $s3, 0x20($sp)
+        // Advance cursors & reduce rem before calling osEPiStartDma (IDO schedule)
+        let dev_advance_offset = l1.len();
+        l1.push(r_type(16, 19, 16, 0x21)); // $s0 += $s3
+        l1.push(r_type(17, 19, 17, 0x21)); // $s1 += $s3
+        l1.push(r_type(18, 19, 18, 0x23)); // $s2 -= $s3
+        // Load gCartHandle -> $a0, &mb -> $a1, OS_READ (0) -> $a2
+        l1.push(u_type(0x0f, 0, 4, 0x800f));
+        l1.push(i_type(0x23, 4, 4, 0x1000));
+        l1.push(i_type(0x09, 29, 5, 0x10));
+        l1.push(jal(epi_va));
+        l1.push(r_type(0, 0, 6, 0x21)); // $a2 = 0 (OS_READ)
+        l1.push(i_type(0x09, 29, 4, 0x28));
+        l1.push(jal(recv_va));
+        l1.push(NOP);
+        let back_idx = l1.len();
+        let back_disp = (loop_idx as isize - (back_idx as isize + 1)) as i16;
+        l1.push(i_type(0x05, 18, 0, back_disp)); // bne $s2, $zero, loop_idx
+        l1.push(NOP);
+        let epi_label = l1.len();
+        l1[zero_br_idx] = i_type(0x04, 18, 0, (epi_label as isize - (zero_br_idx as isize + 1)) as i16);
+        l1.push(i_type(0x23, 29, 31, 0x4c));
+        l1.push(JR_RA);
+        l1.push(i_type(0x09, 29, 29, 0x50));
+        words[l1_idx..l1_idx + l1.len()].copy_from_slice(&l1);
+
+        // Level-2 wrapper(dev=$a0, dram=$a1, size=$a2) with `< 16` guard and
+        // `(size + 1) & !1` fast path calling L1.
+        let l2 = [
+            i_type(0x09, 29, 29, -0x20),
+            i_type(0x2b, 29, 31, 0x1c),
+            i_type(0x0b, 6, 8, 16), // sltiu $t0, $a2, 16
+            i_type(0x04, 8, 0, 3),  // beq $t0, $zero, fast_path (+3 -> idx 7)
+            NOP,
+            // Slow path (< 16 bytes): just return
+            i_type(0x23, 29, 31, 0x1c),
+            JR_RA,
+            i_type(0x09, 29, 29, 0x20),
+            // Fast path (>= 16 bytes): idx 8? Wait: 3 + 1 + 3 = idx 7! Let's fix offset to +4!
+        ];
+        let _ = l2;
+        let l2 = [
+            i_type(0x09, 29, 29, -0x20),
+            i_type(0x2b, 29, 31, 0x1c),
+            i_type(0x0b, 6, 8, 16),  // idx 2: sltiu $t0, $a2, 16
+            i_type(0x04, 8, 0, 4),   // idx 3: beq $t0, $zero, +4 -> idx 8
+            NOP,                     // idx 4
+            i_type(0x23, 29, 31, 0x1c), // idx 5
+            JR_RA,                   // idx 6
+            i_type(0x09, 29, 29, 0x20), // idx 7
+            i_type(0x09, 6, 6, 1),   // idx 8: addiu $a2, $a2, 1
+            i_type(0x09, 0, 9, -2),  // idx 9: addiu $t1, $zero, -2
+            r_type(6, 9, 6, 0x24),   // idx 10: and $a2, $a2, $t1
+            jal(l1_va),              // idx 11: jal L1
+            NOP,                     // idx 12
+            i_type(0x23, 29, 31, 0x1c), // idx 13
+            JR_RA,                   // idx 14
+            i_type(0x09, 29, 29, 0x20), // idx 15
+        ];
+        words[l2_idx..l2_idx + l2.len()].copy_from_slice(&l2);
+        // Callers so both L1 and L2 enter the candidate caller index.
+        words[0] = jal(l2_va);
+        words[1] = NOP;
+        words[2] = JR_RA;
+
+        // Positive: both chunked L1 and small-size-guard L2 (`min_size == 16`) verify.
+        let (level1, cart_wrappers) = infer_epi_start_dma_wrappers(
+            &words,
+            base,
+            VirtualAddress::new(epi_va),
+            Some(VirtualAddress::new(recv_va)),
+            &proven,
+        );
+        assert!(
+            level1.iter().any(|w| w.entry_va == l1_va),
+            "chunked osEPiStartDma L1 wrapper must verify"
+        );
+        let found_l2 = cart_wrappers
+            .iter()
+            .find(|w| w.entry_va == l2_va)
+            .expect("small-size-guard L2 wrapper must verify");
+        assert_eq!(found_l2.two_level_target, Some(l1_va));
+        assert_eq!(found_l2.min_size, 16);
+        assert_eq!(found_l2.device_register, 4);
+        assert_eq!(found_l2.dram_register, 5);
+        assert_eq!(found_l2.size_register, 6);
+
+        // Negative 1: unproven cart handle rejects chunked L1 (and therefore L2).
+        let (no_handle_l1, no_handle_cart) = infer_epi_start_dma_wrappers(
+            &words,
+            base,
+            VirtualAddress::new(epi_va),
+            Some(VirtualAddress::new(recv_va)),
+            &ProvenCartHandles::default(),
+        );
+        assert!(no_handle_l1.is_empty());
+        assert!(no_handle_cart.is_empty());
+
+        // Negative 2: missing cursor advance in chunked L1 rejects.
+        let mut no_advance = words.clone();
+        no_advance[l1_idx + dev_advance_offset] = NOP; // remove `$s0 += $s3`
+        let (na_l1, na_cart) = infer_epi_start_dma_wrappers(
+            &no_advance,
+            base,
+            VirtualAddress::new(epi_va),
+            Some(VirtualAddress::new(recv_va)),
+            &proven,
+        );
+        assert!(!na_l1.iter().any(|w| w.entry_va == l1_va));
+        assert!(!na_cart.iter().any(|w| w.entry_va == l2_va));
+
+        // Negative 3: wrong rounding mask (`-4` instead of `-2`) in L2 rejects L2.
+        let mut bad_mask = words.clone();
+        bad_mask[l2_idx + 9] = i_type(0x09, 0, 9, -4);
+        let (_, bm_cart) = infer_epi_start_dma_wrappers(
+            &bad_mask,
+            base,
+            VirtualAddress::new(epi_va),
+            Some(VirtualAddress::new(recv_va)),
+            &proven,
+        );
+        assert!(!bm_cart.iter().any(|w| w.entry_va == l2_va));
     }
 }

@@ -268,8 +268,13 @@
                                     None => break,
                                 }
                             }
+                            let exclusive_end_shared_slot_ok =
+                                !(layout.rel_vram_end_bound.is_some()
+                                    && destination_field == DestinationFieldSemantics::ExclusiveEnd)
+                                    || records.windows(2).all(|w| w[0].vram_dest == w[1].vram_dest);
                             if records.len() as u32 >= config.min_records
                                 && intervals_non_overlapping(&records)
+                                && exclusive_end_shared_slot_ok
                             {
                                 raw.push(CandidateTable {
                                     table_rom_offset: offset,
@@ -2040,5 +2045,178 @@
                 .iter()
                 .any(|t| t.records.iter().any(|r| r.vram_dest == 0x8030_0000)),
             "mismatched section layout must not waive min_region_len"
+        );
+    }
+
+    #[test]
+    fn layout4_exclusive_end_shared_slot_and_allocation_extent_admits_and_rejects_bad_bounds() {
+        const SLOT_VA: u32 = 0x8012_0000;
+        let regions = [
+            (0x10000u32, 0x4000u32, 0x200u32), // raw delta_vote winner
+            (0x18000u32, 0x1800u32, 0x0u32),   // non-abutting CFG-corroborated fallback
+            (0x1c000u32, 0x2400u32, 0x400u32), // non-abutting CFG-corroborated fallback
+        ];
+        let mut rom = RomBuilder::new(0x28_000);
+        // Region 0 wins raw delta_vote at SLOT_VA.
+        rom.plant_admissible_region(regions[0].0, regions[0].1, SLOT_VA);
+        // Regions 1 and 2 decode cleanly as leaf functions at SLOT_VA without internal jals.
+        for &(rs, _len, _) in &regions[1..] {
+            rom.put_u32(rs, 0x2402_0001); // addiu $v0, $zero, 1
+            rom.put_u32(rs + 4, 0x03e0_0008); // jr $ra
+            rom.put_u32(rs + 8, 0x0000_0000); // nop
+        }
+        // Write Layout 4 ExclusiveEnd table `(vram_data_end, vram_bss_end, rom_start, rom_end)`.
+        for (i, &(rs, len, bss)) in regions.iter().enumerate() {
+            let base = 0x2000 + i as u32 * 0x10;
+            let data_end = SLOT_VA + len;
+            let bss_end = data_end + bss;
+            rom.put_u32(base, data_end);
+            rom.put_u32(base + 4, bss_end);
+            rom.put_u32(base + 8, rs);
+            rom.put_u32(base + 12, rs + len);
+        }
+        let config = SearchConfig::aki_family();
+        let recovery = recover_overlay_regions(&rom.bytes, &config, &DeltaVoteConfig::default(), 2);
+        let admitted: Vec<_> = recovery.admissions.iter().filter(|a| a.admitted).collect();
+        assert_eq!(admitted.len(), 1, "Layout 4 ExclusiveEnd shared slot must uniquely admit");
+        assert_eq!(
+            admitted[0].table.destination_field,
+            DestinationFieldSemantics::ExclusiveEnd
+        );
+        assert_eq!(admitted[0].mapped_regions, 3);
+        for rec in &admitted[0].table.records {
+            assert_eq!(rec.vram_dest, SLOT_VA);
+        }
+        let mappings =
+            crate::overlay_load_mapping::admitted_overlay_load_mappings_v1(&rom.bytes, &recovery)
+                .expect("Layout 4 ExclusiveEnd mappings must recover");
+        assert_eq!(mappings.len(), 3);
+        assert_eq!(mappings[0].allocation_end, Some(SLOT_VA + 0x4200));
+        assert_eq!(mappings[1].allocation_end, Some(SLOT_VA + 0x1800));
+        assert_eq!(mappings[2].allocation_end, Some(SLOT_VA + 0x2800));
+
+        // Negative 1: vram_bss_end < vram_data_end must not enumerate Layout 4 ExclusiveEnd.
+        let mut bad_bss = rom.bytes.clone();
+        bad_bss[0x2004..0x2008].copy_from_slice(&(SLOT_VA + 0x3f00).to_be_bytes());
+        let bad_tables = enumerate_family_tables(&bad_bss, &config);
+        assert!(
+            !bad_tables.iter().any(|t| {
+                t.destination_field == DestinationFieldSemantics::ExclusiveEnd
+                    && t.field_vram_dest == 0
+                    && t.field_rom_start == 8
+                    && t.field_rom_end == 12
+                    && t.records.len() == 3
+            }),
+            "vram_bss_end < vram_data_end must fail closed for Layout 4 ExclusiveEnd"
+        );
+
+        // Negative 2: records resolving to different load starts must not enumerate as Layout 4 ExclusiveEnd.
+        let mut bad_slot = rom.bytes.clone();
+        bad_slot[0x2010..0x2014].copy_from_slice(&(SLOT_VA + 0x1900).to_be_bytes());
+        bad_slot[0x2014..0x2018].copy_from_slice(&(SLOT_VA + 0x1900).to_be_bytes());
+        let bad_slot_tables = enumerate_family_tables(&bad_slot, &config);
+        assert!(
+            !bad_slot_tables.iter().any(|t| {
+                t.destination_field == DestinationFieldSemantics::ExclusiveEnd
+                    && t.field_vram_dest == 0
+                    && t.field_rom_start == 8
+                    && t.field_rom_end == 12
+                    && t.records.len() == 3
+            }),
+            "divergent Layout 4 ExclusiveEnd load starts must fail closed"
+        );
+    }
+
+    #[test]
+    fn contiguous_chain_bridges_single_subfloor_record_and_rejects_gapped_subfloor() {
+        let config = SearchConfig::aki_family();
+        let make_rom = |gap: u32| {
+            let mut rom = vec![0u8; 0x30_000];
+            let write_u32 = |buf: &mut [u8], off: u32, val: u32| {
+                buf[off as usize..off as usize + 4].copy_from_slice(&val.to_be_bytes());
+            };
+            let records = [
+                (0x10000u32, 0x12000u32, 0x8020_0000u32),
+                // Sub-floor record (`0x400 < 0x1000`, `>= 0x80`).
+                (0x12000u32 + gap, 0x12400u32 + gap, 0x8020_0000u32),
+                (0x12400u32 + gap, 0x14400u32 + gap, 0x8020_0000u32),
+                (0x14400u32 + gap, 0x16400u32 + gap, 0x8020_0000u32),
+            ];
+            for (i, &(rs, re, va)) in records.iter().enumerate() {
+                let base = 0x2000 + i as u32 * 0x10;
+                write_u32(&mut rom, base, rs);
+                write_u32(&mut rom, base + 4, re);
+                write_u32(&mut rom, base + 8, va);
+            }
+            rom
+        };
+
+        // Positive: exact contiguous chain bridges across the 0x400-byte record.
+        let chained = make_rom(0);
+        let tables = enumerate_family_tables(&chained, &config);
+        let bridged = tables
+            .iter()
+            .find(|t| t.record_stride == 0x10 && t.records.len() == 4)
+            .expect("contiguous chain must bridge single sub-floor record");
+        assert_eq!(bridged.records.len(), 4);
+        assert_eq!(bridged.records[1].byte_len(), 0x400);
+
+        // Negative: a 0x10-byte ROM gap breaks chaining and must refuse bridging.
+        let gapped = make_rom(0x10);
+        let gapped_tables = enumerate_family_tables(&gapped, &config);
+        assert!(
+            !gapped_tables
+                .iter()
+                .any(|t| t.records.iter().any(|r| r.byte_len() == 0x400)),
+            "non-chaining gap must not bridge a sub-floor record"
+        );
+    }
+
+    #[test]
+    fn proven_shared_slot_admits_same_va_fallback_and_rejects_partial_overlap() {
+        const SLOT_VA: u32 = 0x8020_0000;
+        let mut rom = RomBuilder::new(0x30_000);
+        // Two raw delta_vote winners at SLOT_VA (non-abutting).
+        rom.plant_admissible_region(0x10000, 0x4000, SLOT_VA);
+        rom.plant_admissible_region(0x16000, 0x4000, SLOT_VA);
+        // Third record: leaf function at SLOT_VA (no internal jals -> fallback).
+        rom.put_u32(0x1c000, 0x2402_0007);
+        rom.put_u32(0x1c004, 0x03e0_0008);
+        rom.put_u32(0x1c008, 0x0000_0000);
+        let build_with_third_va = |third_va: u32| {
+            let mut copy = rom.bytes.clone();
+            let recs = [
+                (0x10000u32, 0x14000u32, SLOT_VA),
+                (0x16000u32, 0x1a000u32, SLOT_VA),
+                (0x1c000u32, 0x1d000u32, third_va),
+            ];
+            for (i, &(rs, re, va)) in recs.iter().enumerate() {
+                let base = 0x2000 + i * 0x10;
+                copy[base..base + 4].copy_from_slice(&rs.to_be_bytes());
+                copy[base + 4..base + 8].copy_from_slice(&re.to_be_bytes());
+                copy[base + 8..base + 12].copy_from_slice(&va.to_be_bytes());
+            }
+            recover_overlay_regions(
+                &copy,
+                &SearchConfig::aki_family(),
+                &DeltaVoteConfig::default(),
+                2,
+            )
+        };
+
+        // Positive: fallback at exact SLOT_VA is admitted alongside the two raw winners.
+        let ok_rec = build_with_third_va(SLOT_VA);
+        let ok_adm: Vec<_> = ok_rec.admissions.iter().filter(|a| a.admitted).collect();
+        assert_eq!(ok_adm.len(), 1);
+        assert_eq!(ok_adm[0].mapped_regions, 3);
+        assert_eq!(ok_adm[0].region_deltas[2].map(|(_, va)| va), Some(SLOT_VA));
+
+        // Negative: partial overlap at SLOT_VA + 0x100 MUST fail closed.
+        let bad_rec = build_with_third_va(SLOT_VA + 0x100);
+        let bad_adm: Vec<_> = bad_rec.admissions.iter().filter(|a| a.admitted).collect();
+        assert_eq!(bad_adm.len(), 1);
+        assert_eq!(
+            bad_adm[0].region_deltas[2], None,
+            "partial VA overlap at a different start address must remain rejected"
         );
     }
