@@ -403,15 +403,13 @@ impl Manifest {
                         });
                     }
                     seen_cart = true;
-                    let expected_name = m.kind.expected_cart_name().expect("cart kind");
-                    let expected_size = m.kind.expected_cart_size().expect("cart kind");
-                    if m.name != expected_name {
+                    if Some(m.name.as_str()) != m.kind.expected_cart_name() {
                         return Err(ManifestError::InvalidField {
                             field: "media.name",
                             reason: "cartridge media name does not match chip kind",
                         });
                     }
-                    if m.size != expected_size {
+                    if Some(m.size) != m.kind.expected_cart_size() {
                         return Err(ManifestError::InvalidField {
                             field: "media.size",
                             reason: "cartridge media size does not match chip kind",

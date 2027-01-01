@@ -41,18 +41,6 @@ unsafe fn read_logical<const N: usize>(storage: fn64_runtime::RdramPtr, raw: u64
     })
 }
 
-unsafe fn copy_from_guest(storage: fn64_runtime::RdramPtr, raw: u64, len: usize) -> Vec<u8> {
-    let base = crate::checked_guest_rdram_span("pfs.copy_from_guest", raw, len);
-    (0..len)
-        .map(|index| unsafe {
-            storage.read_u8(
-                base.checked_add(u32::try_from(index).expect("PFS transfer exceeds u32"))
-                    .expect("PFS guest source address overflow"),
-            )
-        })
-        .collect()
-}
-
 unsafe fn copy_to_guest(storage: fn64_runtime::RdramPtr, raw: u64, bytes: &[u8]) {
     let base = crate::checked_guest_rdram_span("pfs.copy_to_guest", raw, bytes.len());
     for (index, &byte) in bytes.iter().enumerate() {
@@ -450,56 +438,82 @@ pub unsafe extern "C" fn osPfsFileState_recomp(rdram: *mut u8, ctx: *mut RecompC
     })
 }
 
+fn transfer_buffer(len: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).unwrap_or_else(|error| {
+        crate::guest_crash::raise_guest_fault(
+            "osPfsReadWriteFile_recomp",
+            format!("Controller Pak transfer allocation failed for {len} bytes: {error}"),
+        )
+    });
+    bytes.resize(len, 0);
+    bytes
+}
+
 /// `osPfsReadWriteFile(OSPfs*, s32, u8, int, int, u8*) -> s32`.
 ///
 /// # Safety
-/// Guest pointers and the o32 argument area must cover the requested transfer in `rdram`.
+/// The ABI must supply the live process RDRAM allocation and exclusive context.
 #[no_mangle]
 pub unsafe extern "C" fn osPfsReadWriteFile_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    crate::guest_crash::guest_boundary("osPfsReadWriteFile_recomp", || {
-        let ctx = unsafe { &mut *ctx };
-        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-        let nbytes = unsafe { read_stack_word(rdram, ctx.r29, 0x10) } as usize;
-        let data = unsafe { read_stack_word(rdram, ctx.r29, 0x14) } as u64;
-        let channel = match pfs_channel(storage, ctx.r4) {
-            Ok(channel) => channel,
-            Err(error) => {
-                set_result(ctx, Err(error));
-                return;
-            }
+    use fn64_runtime::pfs::PFS_BLOCK_SIZE;
+    use fn64_runtime::SaveOperationKind;
+    const SHIM: &str = "osPfsReadWriteFile_recomp";
+
+    crate::guest_crash::guest_boundary(SHIM, || {
+        // SAFETY: the ABI supplies a live context, RDRAM base and o32 stack.
+        // Each stack read checks its complete word before access.
+        let (ctx, storage, nbytes, data) = unsafe {
+            let ctx = &mut *ctx;
+            let storage = fn64_runtime::RdramPtr::from_storage_ptr(rdram);
+            let nbytes = read_stack_word(rdram, ctx.r29, 0x10) as usize;
+            let data = u64::from(read_stack_word(rdram, ctx.r29, 0x14));
+            (ctx, storage, nbytes, data)
         };
-        let operation = match ctx.r6 as u32 {
-            PFS_READ => Some(fn64_runtime::SaveOperationKind::Read),
-            PFS_WRITE => Some(fn64_runtime::SaveOperationKind::Write),
-            _ => None,
-        };
-        let result = match operation {
-            Some(fn64_runtime::SaveOperationKind::Read) => {
-                let mut bytes = vec![0; nbytes];
-                with_controller_pak(channel, |pak| {
-                    pak.read(ctx.r5 as usize, ctx.r7 as usize, &mut bytes)
-                })
-                .map(|_| unsafe { copy_to_guest(storage, data, &bytes) })
+        let result = (|| {
+            let channel = pfs_channel(storage, ctx.r4)?;
+            let slot = ctx.r5 as usize;
+            let offset = ctx.r7 as usize;
+            let direction = ctx.r6 as u32;
+            if !matches!(direction, PFS_READ | PFS_WRITE) {
+                return Err(PFS_ERR_INVALID);
             }
-            Some(fn64_runtime::SaveOperationKind::Write) => {
-                let bytes = unsafe { copy_from_guest(storage, data, nbytes) };
-                with_controller_pak(channel, |pak| {
-                    pak.write(ctx.r5 as usize, ctx.r7 as usize, &bytes)
-                })
-            }
-            Some(fn64_runtime::SaveOperationKind::Erase) => {
-                unreachable!("PFS read/write ABI does not expose erase")
-            }
-            None => Err(PFS_ERR_INVALID),
-        };
-        if result.is_ok() {
-            crate::record_save_operation(
-                fn64_runtime::SaveType::ControllerPak,
-                operation.expect("successful PFS operation has a typed direction"),
-                ctx.r7 as usize,
-                nbytes,
-            );
-        }
+            // The mounted note's decoded page chain accounts for all banks.
+            // Leave the executor borrow before admitting a guest address that can fault.
+            with_controller_pak(channel, |pak| {
+                let file_len = pak.state(slot)?.file_size as usize;
+                if !offset.is_multiple_of(PFS_BLOCK_SIZE)
+                    || !nbytes.is_multiple_of(PFS_BLOCK_SIZE)
+                    || offset.checked_add(nbytes).is_none_or(|end| end > file_len)
+                {
+                    return Err(fn64_runtime::PfsError::Invalid);
+                }
+                Ok(())
+            })?;
+            let operation = if direction == PFS_READ {
+                let destination = GuestDestination::new(SHIM, data, nbytes);
+                let mut bytes = transfer_buffer(nbytes);
+                with_executor(|exec| {
+                    exec.controller_pak(channel).expect("admitted Controller Pak")
+                        .read(slot, offset, &mut bytes)
+                }).map_err(pfs_error_code)?;
+                // SAFETY: the full destination was admitted and the executor borrow ended.
+                unsafe { destination.write(rdram, &bytes) };
+                SaveOperationKind::Read
+            } else {
+                let source = GuestSource::new(SHIM, data, nbytes);
+                let mut bytes = transfer_buffer(nbytes);
+                // SAFETY: the admitted source is live and stable through the copy.
+                unsafe { source.read_into(rdram, &mut bytes) };
+                with_executor(|exec| {
+                    exec.controller_pak_mut(channel).expect("admitted Controller Pak")
+                        .write(slot, offset, &bytes)
+                }).map_err(pfs_error_code)?;
+                SaveOperationKind::Write
+            };
+            crate::record_save_operation(fn64_runtime::SaveType::ControllerPak, operation, offset, nbytes);
+            Ok(())
+        })();
         set_result(ctx, result);
     })
 }
@@ -803,6 +817,57 @@ mod tests {
             completed.runtime_peripherals.completed_pfs_is_plug,
             vec![transaction.into()]
         );
+    }
+
+    #[test]
+    fn pfs_validates_file_and_guest_extents_before_allocation() {
+        for direction in [PFS_WRITE, PFS_READ] {
+            crate::si::set_controller_port_state(0, fn64_runtime::PortState::StandardControllerControllerPak);
+            let mut rdram = [0xa5; 0x104];
+            with_host(|host| host.runtime_rdram_len = 0x100);
+            let key = fn64_runtime::PfsKey {
+                company_code: 1, game_code: 1, game_name: [1; 16], ext_name: [0; 4],
+            };
+            let slot = with_controller_pak(0, |pak| pak.allocate(key, 256)).unwrap();
+            let mut ctx = ctx_zeroed();
+            ctx.r4 = 0x8000_0040;
+            ctx.r5 = slot as u64;
+            ctx.r6 = direction as u64;
+            ctx.r29 = 0x8000_0080;
+            stack_word(&mut rdram, 0x40, 0, PFS_INITIALIZED);
+            stack_word(&mut rdram, 0x40, 8, 0);
+            stack_word(&mut rdram, 0x80, 0x14, 0x8000_00e0);
+            for (offset, count) in [(224, 64), (1, 32), (0, 33), (0, u32::MAX & !31)] {
+                ctx.r7 = offset;
+                stack_word(&mut rdram, 0x80, 0x10, count);
+                // SAFETY: the live handle and stack are complete. Invalid geometry must reject before data access.
+                unsafe { osPfsReadWriteFile_recomp(rdram.as_mut_ptr(), &mut ctx) };
+                assert_eq!(ctx.r2, PFS_ERR_INVALID as u64);
+                assert!(crate::copy_save_operations().is_empty());
+            }
+            ctx.r7 = 224;
+            stack_word(&mut rdram, 0x80, 0x10, 32);
+            // SAFETY: the final block fits both the file and guest memory exactly.
+            unsafe { osPfsReadWriteFile_recomp(rdram.as_mut_ptr(), &mut ctx) };
+            assert_eq!(ctx.r2, 0);
+            assert_eq!(crate::copy_save_operations().len(), 1);
+            assert_eq!(rdram[0xdf], 0xa5);
+            assert_eq!(&rdram[0x100..], &[0xa5; 4]);
+            stack_word(&mut rdram, 0x80, 0x14, 0x8000_00e1);
+            let before = rdram;
+            let pak = with_controller_pak(0, |pak| Ok(pak.raw_image().to_vec())).unwrap();
+            let base = rdram.as_mut_ptr();
+            spawn_test_thread(1, 10, move || {
+                // SAFETY: a live guard word follows the active guest extent.
+                unsafe { osPfsReadWriteFile_recomp(base, &mut ctx) };
+            });
+            let crash = crate::try_run_one_step().expect_err("one byte short");
+            assert!(crash.message.contains("exceeds RDRAM"), "{crash}");
+            assert_eq!(rdram, before);
+            assert_eq!(crate::copy_save_operations().len(), 1);
+            with_executor(|exec| assert_eq!(exec.controller_pak(0).unwrap().raw_image(), pak));
+            crate::teardown_and_reset_session();
+        }
     }
 
     #[test]

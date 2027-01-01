@@ -731,59 +731,7 @@ fn checked_eeprom_range(device_len: usize, block: u8, nbytes: usize) -> Option<u
     (end <= device_len).then_some(offset)
 }
 
-unsafe fn copy_from_guest(storage: fn64_runtime::RdramPtr, addr: RdramAddr, len: usize) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(len);
-    for index in 0..len {
-        let offset = u32::try_from(index).expect("EEPROM transfer length exceeds u32");
-        bytes.push(unsafe {
-            storage.read_u8(
-                addr.checked_add(offset)
-                    .expect("EEPROM guest source address overflow"),
-            )
-        });
-    }
-    bytes
-}
-
-/// Copy save-device bytes into the guest's destination buffer, declaring the
-/// span to the canonical mutation journal.
-///
-/// The declaration is not bookkeeping. Every other writer of guest RDRAM
-/// already announces itself -- guest stores through `notify_cpu_instruction_
-/// store`, DMA through `notify_committed_dma_write` -- and a host adapter that
-/// writes without declaring is invisible until the next dispatch trips
-/// "executable mutation ... outside every attributed writer declaration"
-/// naming an address and no writer.
-///
-/// This path reached that tripwire once `osFlashReadArray` was bound as a host
-/// shim: it copies whole 128-byte pages into a guest buffer, and the only
-/// declaration in flight was the twelve-byte queue post from
-/// `post_flash_completion`, so the page landed unattributed. The EEPROM long-
-/// read path shares this helper and had the same latent gap; it simply had not
-/// yet written into a watched executable range.
-///
-/// Declaring here rather than at each call site keeps the guarantee with the
-/// bytes: every caller of this helper is attributed by construction.
-unsafe fn copy_to_guest(storage: fn64_runtime::RdramPtr, addr: RdramAddr, bytes: &[u8]) {
-    for (index, &byte) in bytes.iter().enumerate() {
-        let offset = u32::try_from(index).expect("EEPROM transfer length exceeds u32");
-        unsafe {
-            storage.write_u8(
-                addr.checked_add(offset)
-                    .expect("EEPROM guest destination address overflow"),
-                byte,
-            );
-        }
-    }
-    declare_guest_write(addr, u32::try_from(bytes.len()).unwrap_or(u32::MAX));
-}
-
-/// Declare a host-adapter write of `len` bytes at `addr` to the canonical
-/// mutation journal.
-///
-/// Companion to [`copy_to_guest`] for the shims that write typed fields
-/// directly rather than copying a buffer. Same reasoning: an undeclared host
-/// write is invisible until a later dispatch reports an unattributed mutation.
+/// Field writes need the same journal attribution as GuestDestination::write.
 fn declare_guest_write(addr: RdramAddr, len: u32) {
     #[cfg(feature = "recomp-rs")]
     crate::recompiled::declare_guest_physical_write(addr.offset(), len);
@@ -810,8 +758,10 @@ pub unsafe extern "C" fn osEepromProbe_recomp(_rdram: *mut u8, ctx: *mut RecompC
 }
 
 fn eeprom_device_len(shim: &str) -> Result<usize, i32> {
-    with_pi_dma(shim, |dma| {
-        dma.save_len()
+    // with_pi_dma drains pending operation evidence. Admission must be read-only.
+    with_host(|host| {
+        assert!(host.rom_installed, "{shim}: no ROM installed");
+        host.device_fabric.pi_dma().save_len()
             .filter(|len| fn64_runtime::EepromKind::from_byte_len(*len).is_some())
             .ok_or(CONT_NO_RESPONSE_ERROR)
     })
@@ -837,12 +787,12 @@ fn wait_for_eeprom_ready(shim: &str) -> Result<(), i32> {
     }
 }
 
-fn eeprom_read(rdram: *mut u8, ctx: &mut RecompContext, nbytes: usize, shim: &str) {
+unsafe fn eeprom_read(rdram: *mut u8, ctx: &mut RecompContext, nbytes: usize, shim: &'static str) {
     let block = ctx.r5 as u8;
-    let destination = RdramAddr::from_gpr(ctx.r6);
     let result = (|| {
         let device_len = eeprom_device_len(shim)?;
         checked_eeprom_range(device_len, block, nbytes).ok_or(-1)?;
+        let destination = GuestDestination::new(shim, ctx.r6, nbytes);
         wait_for_eeprom_ready(shim)?;
         let now = Cycles::new(crate::sim_time());
         with_pi_dma(shim, |dma| {
@@ -861,34 +811,36 @@ fn eeprom_read(rdram: *mut u8, ctx: &mut RecompContext, nbytes: usize, shim: &st
                     ),
                 }
             }
-            Ok(bytes)
+            Ok((destination, bytes))
         })
     })();
 
     match result {
-        Ok(bytes) => {
-            let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-            unsafe { copy_to_guest(storage, destination, &bytes) };
+        Ok((destination, bytes)) => {
+            // SAFETY: the admitted destination remains live across the wait.
+            // All DMA borrows ended before the exclusive copy.
+            unsafe { destination.write(rdram, &bytes) };
             set_result(ctx, 0);
         }
         Err(code) => set_result(ctx, code),
     }
 }
 
-fn eeprom_write(
+unsafe fn eeprom_write(
     rdram: *mut u8,
     ctx: &mut RecompContext,
     nbytes: usize,
     wait_after_each_block: bool,
-    shim: &str,
+    shim: &'static str,
 ) {
     let block = ctx.r5 as u8;
-    let source = RdramAddr::from_gpr(ctx.r6);
     let result = (|| {
         let device_len = eeprom_device_len(shim)?;
         checked_eeprom_range(device_len, block, nbytes).ok_or(-1)?;
-        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-        let bytes = unsafe { copy_from_guest(storage, source, nbytes) };
+        let source = GuestSource::new(shim, ctx.r6, nbytes);
+        let mut bytes = vec![0; nbytes];
+        // SAFETY: the caller supplies live RDRAM. The read ends before any wait.
+        unsafe { source.read_into(rdram, &mut bytes) };
         for (block_index, chunk) in bytes.chunks_exact(EEPROM_BLOCK_SIZE).enumerate() {
             wait_for_eeprom_ready(shim)?;
             let physical_block = u8::try_from(usize::from(block) + block_index)
@@ -934,12 +886,11 @@ fn eeprom_write(
 #[no_mangle]
 pub unsafe extern "C" fn osEepromRead_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
     crate::guest_crash::guest_boundary("osEepromRead_recomp", || {
-        eeprom_read(
-            rdram,
-            unsafe { &mut *ctx },
-            EEPROM_BLOCK_SIZE,
-            "osEepromRead_recomp",
-        );
+        // SAFETY: the ABI supplies an exclusive context and stable process RDRAM.
+        unsafe {
+            let ctx = &mut *ctx;
+            eeprom_read(rdram, ctx, EEPROM_BLOCK_SIZE, "osEepromRead_recomp");
+        }
     })
 }
 
@@ -950,13 +901,11 @@ pub unsafe extern "C" fn osEepromRead_recomp(rdram: *mut u8, ctx: *mut RecompCon
 #[no_mangle]
 pub unsafe extern "C" fn osEepromWrite_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
     crate::guest_crash::guest_boundary("osEepromWrite_recomp", || {
-        eeprom_write(
-            rdram,
-            unsafe { &mut *ctx },
-            EEPROM_BLOCK_SIZE,
-            false,
-            "osEepromWrite_recomp",
-        );
+        // SAFETY: the ABI supplies an exclusive context and stable process RDRAM.
+        unsafe {
+            let ctx = &mut *ctx;
+            eeprom_write(rdram, ctx, EEPROM_BLOCK_SIZE, false, "osEepromWrite_recomp");
+        }
     })
 }
 
@@ -968,13 +917,11 @@ pub unsafe extern "C" fn osEepromWrite_recomp(rdram: *mut u8, ctx: *mut RecompCo
 #[no_mangle]
 pub unsafe extern "C" fn osEepromLongRead_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
     crate::guest_crash::guest_boundary("osEepromLongRead_recomp", || {
-        let ctx = unsafe { &mut *ctx };
-        eeprom_read(
-            rdram,
-            ctx,
-            ctx.r7 as u32 as usize,
-            "osEepromLongRead_recomp",
-        );
+        // SAFETY: the ABI supplies an exclusive context and stable process RDRAM.
+        unsafe {
+            let ctx = &mut *ctx;
+            eeprom_read(rdram, ctx, ctx.r7 as u32 as usize, "osEepromLongRead_recomp");
+        }
     })
 }
 
@@ -985,14 +932,11 @@ pub unsafe extern "C" fn osEepromLongRead_recomp(rdram: *mut u8, ctx: *mut Recom
 #[no_mangle]
 pub unsafe extern "C" fn osEepromLongWrite_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
     crate::guest_crash::guest_boundary("osEepromLongWrite_recomp", || {
-        let ctx = unsafe { &mut *ctx };
-        eeprom_write(
-            rdram,
-            ctx,
-            ctx.r7 as u32 as usize,
-            true,
-            "osEepromLongWrite_recomp",
-        );
+        // SAFETY: the ABI supplies an exclusive context and stable process RDRAM.
+        unsafe {
+            let ctx = &mut *ctx;
+            eeprom_write(rdram, ctx, ctx.r7 as u32 as usize, true, "osEepromLongWrite_recomp");
+        }
     })
 }
 
@@ -1395,11 +1339,12 @@ pub unsafe extern "C" fn osFlashWriteBuffer_recomp(rdram: *mut u8, ctx: *mut Rec
     crate::guest_crash::guest_boundary("osFlashWriteBuffer_recomp", || {
         const SHIM: &str = "osFlashWriteBuffer_recomp";
         require_flash_ready(SHIM);
+        // SAFETY: the ABI provides exclusive access to the context.
         let ctx = unsafe { &mut *ctx };
-        let source = flash_guest_span(SHIM, ctx.r6, FLASH_PAGE_SIZE);
-        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-        let bytes = unsafe { copy_from_guest(storage, source, FLASH_PAGE_SIZE) };
-        let page: [u8; FLASH_PAGE_SIZE] = bytes.try_into().expect("fixed Flash page size");
+        let source = GuestSource::new(SHIM, ctx.r6, FLASH_PAGE_SIZE);
+        let mut page = [0; FLASH_PAGE_SIZE];
+        // SAFETY: the admitted page is live and cannot change during this read.
+        unsafe { source.read_into(rdram, &mut page) };
         with_host(|host| host.flash.write_buffer = Some(page));
         post_flash_completion(ctx.r7 as u32);
         set_result(ctx, 0);
@@ -1439,6 +1384,7 @@ pub unsafe extern "C" fn osFlashReadArray_recomp(rdram: *mut u8, ctx: *mut Recom
     crate::guest_crash::guest_boundary("osFlashReadArray_recomp", || {
         const SHIM: &str = "osFlashReadArray_recomp";
         require_flash_ready(SHIM);
+        // SAFETY: the ABI provides exclusive access to the context.
         let ctx = unsafe { &mut *ctx };
         let first_page = ctx.r6 as u32 as usize;
         if first_page > FLASH_PAGE_COUNT {
@@ -1447,8 +1393,10 @@ pub unsafe extern "C" fn osFlashReadArray_recomp(rdram: *mut u8, ctx: *mut Recom
         }
         flash_guest_span(SHIM, ctx.r29, 0x18);
         assert!(ctx.r29.is_multiple_of(4), "{SHIM}: unaligned stack");
-        let page_count = unsafe { read_stack_word(rdram, ctx.r29, 0x10) } as usize;
-        let queue = unsafe { read_stack_word(rdram, ctx.r29, 0x14) };
+        // SAFETY: the aligned argument area above covers both words in live RDRAM.
+        let (page_count, queue) = unsafe {
+            (read_stack_word(rdram, ctx.r29, 0x10) as usize, read_stack_word(rdram, ctx.r29, 0x14))
+        };
         if page_count > FLASH_PAGE_COUNT - first_page {
             set_result(ctx, -1);
             return;
@@ -1460,11 +1408,11 @@ pub unsafe extern "C" fn osFlashReadArray_recomp(rdram: *mut u8, ctx: *mut Recom
         }
         let len = page_count * FLASH_PAGE_SIZE;
         let offset = first_page * FLASH_PAGE_SIZE;
-        let destination = flash_guest_span(SHIM, ctx.r7, len);
+        let destination = GuestDestination::new(SHIM, ctx.r7, len);
         let mut bytes = vec![0; len];
         with_pi_dma(SHIM, |dma| dma.save_read_into(offset, &mut bytes));
-        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-        unsafe { copy_to_guest(storage, destination, &bytes) };
+        // SAFETY: the full destination was admitted and DMA access ended before this write.
+        unsafe { destination.write(rdram, &bytes) };
         crate::record_save_operation(
             fn64_runtime::SaveType::FlashRam,
             fn64_runtime::SaveOperationKind::Read,
@@ -1615,6 +1563,87 @@ mod tests {
         for (index, expected) in payload.iter().copied().enumerate() {
             assert_eq!(rdram[(0x80 + index) ^ 3], expected);
         }
+    }
+
+    #[test]
+    fn eeprom_checks_complete_spans_before_waiting() {
+        for len in [8, 16] {
+            for reading in [false, true] {
+                install_eeprom(fn64_runtime::SaveType::Eeprom4k);
+                with_host(|host| host.runtime_rdram_len = 0x80);
+                let mut rdram = [0xa5; 0x84];
+                let mut ctx = ctx_zeroed();
+                ctx.r6 = 0xffff_ffff_a000_0080 - len;
+                ctx.r7 = len;
+                // SAFETY: the live array covers the complete exact-fit guest buffer.
+                unsafe {
+                    if len == 8 {
+                        osEepromWrite_recomp(rdram.as_mut_ptr(), &mut ctx);
+                    } else {
+                        osEepromLongWrite_recomp(rdram.as_mut_ptr(), &mut ctx);
+                    }
+                }
+                assert_eq!(ctx.r2, 0);
+                rdram[..0x80].fill(0x5a);
+                // SAFETY: the destination is the same exact-fit buffer.
+                unsafe {
+                    if len == 8 {
+                        osEepromRead_recomp(rdram.as_mut_ptr(), &mut ctx);
+                    } else {
+                        osEepromLongRead_recomp(rdram.as_mut_ptr(), &mut ctx);
+                    }
+                }
+                assert_eq!(ctx.r2, 0);
+                let start = 0x80 - len as usize;
+                assert_eq!(&rdram[start..0x80], vec![0xa5; len as usize]);
+                assert_eq!(rdram[start - 1], 0x5a);
+                // SAFETY: the same complete source starts a pending program operation.
+                unsafe { osEepromWrite_recomp(rdram.as_mut_ptr(), &mut ctx) };
+                let before = crate::copy_save_operations();
+                let now = crate::sim_time();
+                rdram.fill(0x3c);
+                ctx.r6 += 1;
+                let base = rdram.as_mut_ptr();
+                crate::test_support::spawn_test_thread(1, 10, move || {
+                    // SAFETY: backing includes a guard word beyond the guest limit.
+                    unsafe {
+                        match (reading, len) {
+                            (true, 8) => osEepromRead_recomp(base, &mut ctx),
+                            (false, 8) => osEepromWrite_recomp(base, &mut ctx),
+                            (true, _) => osEepromLongRead_recomp(base, &mut ctx),
+                            (false, _) => osEepromLongWrite_recomp(base, &mut ctx),
+                        }
+                    }
+                });
+                let crash = crate::try_run_one_step().expect_err("one byte short");
+                assert!(crash.message.contains("exceeds RDRAM"), "{crash}");
+                assert_eq!(rdram, [0x3c; 0x84]);
+                assert_eq!(crate::sim_time(), now);
+                assert_eq!(crate::copy_save_operations(), before);
+                assert!(with_pi_dma("pending write", |dma| dma.eeprom_status(Cycles::new(now)).unwrap().busy));
+                crate::teardown_and_reset_session();
+            }
+        }
+    }
+
+    #[test]
+    fn empty_eeprom_transfers_ignore_pointers_and_preserve_wait_semantics() {
+        install_eeprom(fn64_runtime::SaveType::Eeprom4k);
+        let mut rdram = [0u8; 8];
+        let mut ctx = ctx_zeroed();
+        ctx.r6 = 0x8000_0000;
+        // SAFETY: the program operation reads the live block. Empty transfers access no guest bytes.
+        unsafe {
+            osEepromWrite_recomp(rdram.as_mut_ptr(), &mut ctx);
+            ctx.r6 = 0;
+            osEepromLongWrite_recomp(rdram.as_mut_ptr(), &mut ctx);
+            assert_eq!(ctx.r2, 0);
+            assert_eq!(crate::sim_time(), 0);
+            osEepromLongRead_recomp(rdram.as_mut_ptr(), &mut ctx);
+        }
+        assert_eq!(ctx.r2, 0);
+        assert_eq!(crate::sim_time(), fn64_runtime::EEPROM_WRITE_CYCLES.get());
+        assert_eq!(crate::copy_save_operations().len(), 1);
     }
 
     #[test]

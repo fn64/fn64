@@ -31,29 +31,30 @@ pub fn take_debug_packets() -> Vec<DebugPacket> {
     with_host(|host| std::mem::take(&mut host.debug_packets))
 }
 
-fn copy_guest_bytes(rdram: *mut u8, raw: u64, len: usize) -> Vec<u8> {
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let base = RdramAddr::from_gpr(raw);
-    (0..len)
-        .map(|index| unsafe {
-            storage.read_u8(
-                base.checked_add(u32::try_from(index).expect("debug output length exceeds u32"))
-                    .expect("debug output guest address overflow"),
-            )
-        })
-        .collect()
-}
+// Host retention policy between drains, including a bound on empty packets.
+const MAX_DEBUG_BYTES: usize = 1024 * 1024;
+const MAX_DEBUG_PACKETS: usize = 4096;
 
-fn push_packet(packet_type: u32, bytes: Vec<u8>) {
+unsafe fn collect_packet(shim: &'static str, rdram: *mut u8, raw: u64, len: usize, packet_type: u32) {
+    let source = GuestSource::new(shim, raw, len);
     assert!(
         packet_type <= 63,
         "RDB packet type {packet_type} exceeds the public six-bit field"
     );
+    let (count, used) = with_host(|host| {
+        (host.debug_packets.len(), host.debug_packets.iter().map(|p| p.bytes.len()).sum::<usize>())
+    });
+    if count >= MAX_DEBUG_PACKETS || used + len > MAX_DEBUG_BYTES {
+        crate::guest_crash::raise_guest_fault(shim, format!(
+            "{shim}: debug packet log overflow ({count} packets, {used} bytes retained, {len} requested; limits {MAX_DEBUG_PACKETS} packets, {MAX_DEBUG_BYTES} bytes)"
+        ));
+    }
+    let mut bytes = vec![0; len];
+    // SAFETY: the ABI provides live RDRAM, with the entire source admitted
+    // and no guest execution during the copy.
+    unsafe { source.read_into(rdram, &mut bytes) };
     with_host(|host| {
-        host.debug_packets.push(DebugPacket {
-            packet_type: packet_type as u8,
-            bytes,
-        });
+        host.debug_packets.push(DebugPacket { packet_type: packet_type as u8, bytes });
     });
 }
 
@@ -64,9 +65,10 @@ fn push_packet(packet_type: u32, bytes: Vec<u8>) {
 #[no_mangle]
 pub unsafe extern "C" fn is_proutSyncPrintf_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
     crate::guest_crash::guest_boundary("is_proutSyncPrintf_recomp", || {
+        // SAFETY: the ABI supplies an exclusive context and live process RDRAM.
         let ctx = unsafe { &mut *ctx };
-        let bytes = copy_guest_bytes(rdram, ctx.r5, ctx.r6 as u32 as usize);
-        push_packet(1, bytes);
+        // SAFETY: no guest code can run while copying this callback's bytes.
+        unsafe { collect_packet("is_proutSyncPrintf_recomp", rdram, ctx.r5, ctx.r6 as u32 as usize, 1) };
         ctx.r2 = ctx.r4;
     })
 }
@@ -78,10 +80,11 @@ pub unsafe extern "C" fn is_proutSyncPrintf_recomp(rdram: *mut u8, ctx: *mut Rec
 #[no_mangle]
 pub unsafe extern "C" fn __osRdbSend_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
     crate::guest_crash::guest_boundary("__osRdbSend_recomp", || {
+        // SAFETY: the ABI supplies an exclusive context and live process RDRAM.
         let ctx = unsafe { &mut *ctx };
         let len = ctx.r5 as u32 as usize;
-        let bytes = copy_guest_bytes(rdram, ctx.r4, len);
-        push_packet(ctx.r6 as u32, bytes);
+        // SAFETY: no guest code can run during the packet read.
+        unsafe { collect_packet("__osRdbSend_recomp", rdram, ctx.r4, len, ctx.r6 as u32) };
         ctx.r2 = len as u64;
     })
 }
@@ -166,6 +169,77 @@ pub unsafe extern "C" fn __osInitialize_isv_recomp(_rdram: *mut u8, _ctx: *mut R
 mod tests {
     use super::*;
     use crate::test_support::ctx_zeroed;
+
+    #[test]
+    fn debug_buffers_reject_short_spans_and_log_overflow() {
+        for printf in [false, true] {
+            let mut rdram = [0x5a; 0x84];
+            with_host(|host| host.runtime_rdram_len = 0x80);
+            let mut ctx = ctx_zeroed();
+            ctx.r4 = 0x8000_007b;
+            ctx.r5 = 5;
+            ctx.r6 = 7;
+            // SAFETY: five readable bytes end exactly at the active limit.
+            unsafe { __osRdbSend_recomp(rdram.as_mut_ptr(), &mut ctx) };
+            assert_eq!(ctx.r2, 5);
+            let base = rdram.as_mut_ptr();
+            crate::test_support::spawn_test_thread(1, 10, move || {
+                // SAFETY: the live backing includes guard bytes past the guest limit.
+                unsafe {
+                    if printf {
+                        ctx.r5 = ctx.r4;
+                        ctx.r6 = 6;
+                        is_proutSyncPrintf_recomp(base, &mut ctx);
+                    } else {
+                        ctx.r5 = 6;
+                        __osRdbSend_recomp(base, &mut ctx);
+                    }
+                }
+            });
+            let crash = crate::try_run_one_step().expect_err("short debug span");
+            assert!(crash.message.contains("exceeds RDRAM"), "{crash}");
+            assert_eq!(take_debug_packets(), [DebugPacket { packet_type: 7, bytes: vec![0x5a; 5] }]);
+            assert_eq!(rdram, [0x5a; 0x84]);
+            crate::teardown_and_reset_session();
+        }
+
+        let mut rdram = vec![0x7f; MAX_DEBUG_BYTES];
+        with_host(|host| host.runtime_rdram_len = rdram.len());
+        let mut ctx = ctx_zeroed();
+        ctx.r4 = 0x8000_0000;
+        ctx.r5 = MAX_DEBUG_BYTES as u64;
+        // SAFETY: this live buffer fills the log exactly.
+        unsafe { __osRdbSend_recomp(rdram.as_mut_ptr(), &mut ctx) };
+        let base = rdram.as_mut_ptr();
+        crate::test_support::spawn_test_thread(1, 10, move || {
+            ctx.r5 = 1;
+            // SAFETY: the same backing is live through the step.
+            unsafe { __osRdbSend_recomp(base, &mut ctx) };
+        });
+        let crash = crate::try_run_one_step().expect_err("debug log overflow");
+        assert!(crash.message.contains("debug packet log overflow"), "{crash}");
+        let packets = take_debug_packets();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].bytes, rdram);
+        crate::teardown_and_reset_session();
+    }
+
+    #[test]
+    fn empty_debug_packets_are_bounded_and_ignore_the_pointer() {
+        let mut ctx = ctx_zeroed();
+        for _ in 0..MAX_DEBUG_PACKETS {
+            // SAFETY: empty packets never access guest memory.
+            unsafe { __osRdbSend_recomp(std::ptr::null_mut(), &mut ctx) };
+        }
+        crate::test_support::spawn_test_thread(1, 10, move || {
+            // SAFETY: empty packets never access guest memory.
+            unsafe { __osRdbSend_recomp(std::ptr::null_mut(), &mut ctx) };
+        });
+        let crash = crate::try_run_one_step().expect_err("empty packet overflow");
+        assert!(crash.message.contains("debug packet log overflow"), "{crash}");
+        assert_eq!(take_debug_packets().len(), MAX_DEBUG_PACKETS);
+        crate::teardown_and_reset_session();
+    }
 
     #[test]
     fn printf_and_rdb_preserve_exact_guest_bytes_and_packet_type() {

@@ -2862,6 +2862,74 @@ pub(crate) fn checked_guest_rdram_span(shim: &'static str, raw: u64, len: usize)
     RdramAddr::from_gpr(raw)
 }
 
+// A checked range can cross a blocking shim wait. A borrow of RDRAM cannot.
+mod guest_span {
+    use super::{checked_guest_rdram_span, guest_crash, guest_rdram_limit, RdramAddr};
+    use crate::rdram_view::ProcessRdram;
+
+    pub(super) type GuestSource = GuestSpan<false>;
+    pub(super) type GuestDestination = GuestSpan<true>;
+
+    pub(super) struct GuestSpan<const WRITABLE: bool> {
+        start: RdramAddr,
+        len: usize,
+    }
+
+    impl<const WRITABLE: bool> GuestSpan<WRITABLE> {
+        pub(super) fn new(shim: &'static str, raw: u64, len: usize) -> Self {
+            if len == 0 {
+                return Self { start: RdramAddr::from_offset(0), len };
+            }
+            let span = Self { start: checked_guest_rdram_span(shim, raw, len), len };
+            // The final logical byte can map to any lane of its native word.
+            if span.storage_len() > guest_rdram_limit() {
+                guest_crash::raise_guest_fault(shim, format!("{shim}: guest buffer {raw:#x} ({len} bytes) ends in an incomplete RDRAM word"));
+            }
+            span
+        }
+
+        pub(super) fn start(&self) -> RdramAddr {
+            self.start
+        }
+
+        pub(super) fn storage_len(&self) -> usize {
+            (self.start.offset() as usize + self.len).next_multiple_of(4)
+        }
+
+        /// # Safety
+        /// The active process allocation must remain live and unmodified during the copy.
+        pub(super) unsafe fn read_into(&self, rdram: *const u8, out: &mut [u8]) {
+            assert_eq!(out.len(), self.len);
+            if self.len != 0 {
+                // SAFETY: admission covered every storage word. The caller excludes
+                // guest execution until this local view has been dropped.
+                let storage = unsafe { ProcessRdram::new(rdram, self.storage_len()) };
+                storage.view().copy_logical_bytes(self.start, out);
+            }
+        }
+    }
+
+    impl GuestDestination {
+        /// # Safety
+        /// The caller must have exclusive access to the live process allocation during the copy.
+        pub(super) unsafe fn write(self, rdram: *mut u8, bytes: &[u8]) {
+            assert_eq!(bytes.len(), self.len);
+            if self.len == 0 {
+                return;
+            }
+            assert!(!rdram.is_null(), "missing guest RDRAM for host write");
+            // SAFETY: the aligned extent was admitted against the active allocation.
+            // No borrow survives the synchronous write or reaches the journal.
+            let storage = unsafe { std::slice::from_raw_parts_mut(rdram, self.storage_len()) };
+            fn64_runtime::RdramViewMut::from_storage(storage).write_logical_bytes(self.start, bytes);
+            #[cfg(feature = "recomp-rs")]
+            crate::recompiled::declare_guest_physical_write(self.start.offset(), self.len as u32);
+        }
+    }
+}
+
+use guest_span::{GuestDestination, GuestSource};
+
 /// Validate an already-translated RDRAM byte offset plus extra byte offset and
 /// byte length against [`guest_rdram_limit`].
 pub(crate) fn checked_guest_rdram_offset_span(

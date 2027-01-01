@@ -159,17 +159,17 @@ fn build_v26_rich_archive() -> Vec<u8> {
     };
     machine.residual.rsp_rdram_read_epoch = Some(7);
     machine.residual.rsp_overlay_registers = Some(RspOverlayRegisters::default());
-    machine.residual.rsp_boot_images = BoundedVec(vec![RspBootImageEntry {
+    machine.residual.rsp_boot_images = BoundedVec::try_from_vec(vec![RspBootImageEntry {
         key: 0x0000_1000,
-        bytes: BoundedBytes(vec![0xAA, 0xBB, 0xCC, 0xDD]),
-    }]);
+        bytes: BoundedBytes::try_from_vec(vec![0xAA, 0xBB, 0xCC, 0xDD]).unwrap(),
+    }]).unwrap();
     machine.residual.loaded_rsp_task = Some(LoadedRspTask {
         task_addr: 0x0000_4000,
         admission_generation: 3,
         header: OsTaskHeader::default(),
         resumed_data_identity: None,
     });
-    machine.residual.rsp_task_lineages = BoundedVec(vec![RspTaskLineageEntry {
+    machine.residual.rsp_task_lineages = BoundedVec::try_from_vec(vec![RspTaskLineageEntry {
         key: 0x0000_4000,
         admission_generation: 3,
         original_header: OsTaskHeader::default(),
@@ -179,7 +179,7 @@ fn build_v26_rich_archive() -> Vec<u8> {
             sha256: [0x3C; 32],
         }),
         phase: RspTaskLineagePhase::ResumeAuthorized,
-    }]);
+    }]).unwrap();
     machine.residual.separate_fpc_csr = Some(0x0100_0000);
     machine.residual.continuing = SoleThreadRef::SoleThread;
 
@@ -294,27 +294,27 @@ fn build_v26_rich_archive() -> Vec<u8> {
     machine.hidden.memory_present = true;
     machine.hidden.memory = Some(HiddenRdpMemory {
         layout_bytes: v26::RDRAM_BYTES as u32,
-        coverage_pages: BoundedVec(vec![HiddenCoveragePage {
+        coverage_pages: BoundedVec::try_from_vec(vec![HiddenCoveragePage {
             page_index: 0,
             slots: cov_slots,
-        }]),
+        }]).unwrap(),
     });
 
     let mut tmem_valid = FixedBools::zeroed();
-    tmem_valid.0[0] = true;
+    tmem_valid.as_mut_slice()[0] = true;
     machine.residual.renderer_residual = Some(Box::new(RendererResidual {
         tile_last_load_epochs: [Some(1), None, None, None, None, None, None, None],
         tmem_next_load_epoch: 2,
         tmem_armed_load_sync: Some(1),
         tmem_valid,
         tmem_last_load_epoch: Some(1),
-        target_rows: BoundedVec(vec![(0x0010_0000, 320, 240)]),
-        depth_surfaces: BoundedVec(vec![DepthSurface {
+        target_rows: BoundedVec::try_from_vec(vec![(0x0010_0000, 320, 240)]).unwrap(),
+        depth_surfaces: BoundedVec::try_from_vec(vec![DepthSurface {
             address: 0x0020_0000,
             width: 4,
             height: 2,
-            packed_cells: BoundedVec(vec![0x0040_0010; 8]),
-        }]),
+            packed_cells: BoundedVec::try_from_vec(vec![0x0040_0010; 8]).unwrap(),
+        }]).unwrap(),
         host_target_height: Some(240),
     }));
 

@@ -142,12 +142,9 @@ impl MediaItem {
     }
 
     pub fn canonical_name(&self) -> String {
-        match self.kind {
-            MediaKind::ControllerPak => format!("media/pak{}.mpk", self.port.unwrap_or(1)),
-            other => other
-                .expected_cart_name()
-                .expect("cartridge kind has canonical name")
-                .to_owned(),
+        match self.kind.expected_cart_name() {
+            Some(name) => name.to_owned(),
+            None => format!("media/pak{}.mpk", self.port.unwrap_or(1)),
         }
     }
 
@@ -983,10 +980,18 @@ fn inspect_parsed_zip(
 
     // State archive: check newer machine format BEFORE checking media failure so a newer
     // build's save reports `NeedsNewerMachine` cleanly while still offering recovered media.
-    let machine_desc = manifest
-        .machine
-        .as_ref()
-        .expect("validated state manifest has machine");
+    let Some(machine_desc) = manifest.machine.as_ref() else {
+        return ArchiveInspection {
+            status: ArchiveStatus::Damaged("state manifest lacks machine descriptor".into()),
+            manifest: Some(manifest),
+            card,
+            picture,
+            recovered_media,
+            failed_media,
+            machine: None,
+            extension_bin: None,
+        };
+    };
     if machine_desc.format > MACHINE_FORMAT {
         return ArchiveInspection {
             status: ArchiveStatus::NeedsNewerMachine {

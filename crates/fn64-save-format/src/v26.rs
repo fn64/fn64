@@ -1797,10 +1797,6 @@ impl Machine {
 
     /// Validate wire-representable machine invariants (Spec R3 §11.2).
     pub fn validate(&self) -> Result<(), ValidationError> {
-        // Timing ASCII identifiers (must satisfy BoundedAscii invariants before encode).
-        validate_bounded_ascii(self.timing.clock.as_str(), 64, "timing.clock")?;
-        validate_bounded_ascii(self.timing.rdp_policy.as_str(), 96, "timing.rdp_policy")?;
-
         // CPU invariants
         if self.cpu.gprs[0] != 0 {
             return Err(ValidationError::Range {
@@ -1896,45 +1892,13 @@ impl Machine {
             });
         }
 
-        // Bounded collection limits (enforced before encode so write_archive never panics).
-        if self.residual.events.0.len() > MAX_SCHEDULED_EVENTS as usize {
-            return Err(ValidationError::Range {
-                field: "residual.events",
-                value: self.residual.events.0.len() as u64,
-                reason: "events count exceeds max 8",
-            });
-        }
-        if self.residual.rsp_boot_images.0.len() > MAX_RSP_BOOT_IMAGES as usize {
-            return Err(ValidationError::Range {
-                field: "residual.rsp_boot_images",
-                value: self.residual.rsp_boot_images.0.len() as u64,
-                reason: "rsp_boot_images count exceeds max 64",
-            });
-        }
-        for img in &self.residual.rsp_boot_images.0 {
-            if img.bytes.0.len() > MAX_RSP_BOOT_IMAGE_BYTES as usize {
-                return Err(ValidationError::Range {
-                    field: "residual.rsp_boot_images.bytes",
-                    value: img.bytes.0.len() as u64,
-                    reason: "rsp boot image exceeds max 4096 bytes",
-                });
-            }
-        }
-        if self.residual.rsp_task_lineages.0.len() > MAX_RSP_TASK_LINEAGES as usize {
-            return Err(ValidationError::Range {
-                field: "residual.rsp_task_lineages",
-                value: self.residual.rsp_task_lineages.0.len() as u64,
-                reason: "rsp_task_lineages count exceeds max 64",
-            });
-        }
-
         // Sorted & unique keys in residual maps
         validate_strictly_sorted_keys(
-            self.residual.rsp_boot_images.0.iter().map(|e| e.key),
+            self.residual.rsp_boot_images.as_slice().iter().map(|e| e.key),
             "residual.rsp_boot_images",
         )?;
         validate_strictly_sorted_keys(
-            self.residual.rsp_task_lineages.0.iter().map(|e| e.key),
+            self.residual.rsp_task_lineages.as_slice().iter().map(|e| e.key),
             "residual.rsp_task_lineages",
         )?;
 
@@ -1964,21 +1928,7 @@ impl Machine {
             validate_hidden_memory(mem)?;
         }
         if let Some(res) = &self.residual.renderer_residual {
-            if res.target_rows.0.len() > MAX_COLOR_IMAGE_ROWS as usize {
-                return Err(ValidationError::Range {
-                    field: "residual.renderer_residual.target_rows",
-                    value: res.target_rows.0.len() as u64,
-                    reason: "target_rows count exceeds max 8",
-                });
-            }
-            if res.depth_surfaces.0.len() > MAX_DEPTH_SURFACES as usize {
-                return Err(ValidationError::Range {
-                    field: "residual.renderer_residual.depth_surfaces",
-                    value: res.depth_surfaces.0.len() as u64,
-                    reason: "depth_surfaces count exceeds max 64",
-                });
-            }
-            validate_depth_surfaces(&res.depth_surfaces.0)?;
+            validate_depth_surfaces(res.depth_surfaces.as_slice())?;
         }
 
         // Enforce the container reader's 32 MiB encoded payload cap before writing.
@@ -1996,7 +1946,7 @@ impl Machine {
 
     fn validate_q_ev(&self) -> Result<(), ValidationError> {
         let now = self.clocks.sim_time;
-        let events = &self.residual.events.0;
+        let events = self.residual.events.as_slice();
 
         // Strictly ordered by (at, sequence), unique sequences < next_event_sequence.
         let mut seen_seq = BTreeSet::new();
@@ -2121,9 +2071,8 @@ impl Machine {
         rdram.as_mut_slice()[0x1000..0x1010].copy_from_slice(b"FN64SYNTHETICV26");
         Self {
             timing: TimingSection {
-                clock: BoundedAscii::try_new(CURRENT_DEFAULT_CLOCK).expect("valid clock name"),
-                rdp_policy: BoundedAscii::try_new(CURRENT_DEFAULT_RDP_POLICY)
-                    .expect("valid policy name"),
+                clock: const { BoundedAscii::literal(CURRENT_DEFAULT_CLOCK) },
+                rdp_policy: const { BoundedAscii::literal(CURRENT_DEFAULT_RDP_POLICY) },
                 predecessor: None,
                 icache_tags: Box::new([0; ICACHE_LINES]),
                 dcache_tags: Box::new([0; DCACHE_LINES]),
@@ -2242,11 +2191,11 @@ impl Machine {
                 mi_interrupt_occurrences: [None; 6],
                 next_ai_dma_id: 1,
                 pending_vi: Some(1),
-                events: BoundedVec(vec![ScheduledEventEntry {
+                events: BoundedVec::singleton(ScheduledEventEntry {
                     at: 3_125_000,
                     sequence: 1,
                     event: QuietDeviceEvent::Vi { token: 1 },
-                }]),
+                }),
                 next_event_sequence: 2,
                 imem_generation: 0,
                 completed_rom_to_rdram_dmas: 0,
@@ -2295,27 +2244,6 @@ fn validate_strictly_sorted_keys(
             }
         }
         prev = Some(key);
-    }
-    Ok(())
-}
-
-fn validate_bounded_ascii(
-    s: &str,
-    max_len: usize,
-    field: &'static str,
-) -> Result<(), ValidationError> {
-    if s.is_empty() || s.len() > max_len {
-        return Err(ValidationError::Range {
-            field,
-            value: s.len() as u64,
-            reason: "ASCII identifier length out of bounds",
-        });
-    }
-    if !s.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
-        return Err(ValidationError::Invariant {
-            what: field,
-            reason: "identifier must be printable ASCII (0x21..=0x7E)",
-        });
     }
     Ok(())
 }
@@ -2416,16 +2344,9 @@ fn validate_hidden_memory(mem: &HiddenRdpMemory) -> Result<(), ValidationError> 
             reason: "layout_bytes must be in 1..=8 MiB",
         });
     }
-    if mem.coverage_pages.0.len() > MAX_HIDDEN_COVERAGE_PAGES as usize {
-        return Err(ValidationError::Range {
-            field: "hidden.memory.coverage_pages",
-            value: mem.coverage_pages.0.len() as u64,
-            reason: "coverage_pages count exceeds max 1024",
-        });
-    }
     let max_pages = (mem.layout_bytes as usize / 2).div_ceil(HIDDEN_COVERAGE_PAGE_SLOTS);
     let mut prev: Option<u32> = None;
-    for page in &mem.coverage_pages.0 {
+    for page in mem.coverage_pages.as_slice() {
         if (page.page_index as usize) >= max_pages {
             return Err(ValidationError::Range {
                 field: "hidden.memory.coverage_pages.page_index",
@@ -2461,7 +2382,7 @@ fn validate_depth_surfaces(surfaces: &[DepthSurface]) -> Result<(), ValidationEr
                 what: "depth_surfaces",
                 reason: "pixel count overflow",
             })?;
-        if pixels != surf.packed_cells.0.len() as u64 {
+        if pixels != surf.packed_cells.as_slice().len() as u64 {
             return Err(ValidationError::Invariant {
                 what: "depth_surfaces",
                 reason: "packed_cells length must equal width * height",
@@ -2480,7 +2401,7 @@ fn validate_depth_surfaces(surfaces: &[DepthSurface]) -> Result<(), ValidationEr
                 reason: "aggregate depth surface pixels exceed budget",
             });
         }
-        for &cell in &surf.packed_cells.0 {
+        for &cell in surf.packed_cells.as_slice() {
             // bits 0..18 = z, bits 18..22 = dz, bits 22..24 = source (0..=2), bits 24..32 = 0
             let source = (cell >> 22) & 0x3;
             let high = cell >> 24;

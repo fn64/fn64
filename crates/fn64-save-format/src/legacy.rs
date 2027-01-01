@@ -319,8 +319,11 @@ impl<'a> LegacyReader<'a> {
     }
 
     fn read_u64(&mut self, what: &'static str) -> Result<u64, LegacyRecoveryError> {
-        let b = self.take(8, what)?;
-        Ok(u64::from_le_bytes(b.try_into().expect("8 bytes")))
+        let (bytes, rest) = self.bytes.split_first_chunk::<8>().ok_or_else(|| {
+            LegacyRecoveryError::Damaged(format!("truncated while reading {what}"))
+        })?;
+        self.bytes = rest;
+        Ok(u64::from_le_bytes(*bytes))
     }
 
     fn read_count(

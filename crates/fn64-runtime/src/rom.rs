@@ -959,21 +959,19 @@ mod tests {
     #[test]
     fn process_dma_memory_maps_lanes_and_reports_only_after_commit() {
         let mut storage = [0u8; 8];
-        let storage_address = storage.as_mut_ptr() as usize;
+        let base = storage.as_mut_ptr();
+        let len = storage.len();
         let mut calls = Vec::new();
         {
             let mut committed = |channel, offset, len| {
-                let bytes = unsafe { std::slice::from_raw_parts(storage_address as *const u8, 8) };
+                // SAFETY: the callback runs after the DMA write borrow ends. Both
+                // accesses use the same pointer into the live test array.
+                let bytes = unsafe { std::slice::from_raw_parts(base, 8) };
                 assert_eq!(bytes, [0x12, 0x11, 0x10, 0, 0, 0, 0x14, 0x13]);
                 calls.push((channel, offset, len));
             };
-            let mut memory = unsafe {
-                ProcessDmaMemory::from_raw_parts(
-                    storage.as_mut_ptr(),
-                    storage.len(),
-                    &mut committed,
-                )
-            };
+            // SAFETY: storage outlives memory and the callback reads only after commit.
+            let mut memory = unsafe { ProcessDmaMemory::from_raw_parts(base, len, &mut committed) };
             memory.dma_write_bytes(DmaWriterChannel::Pi, 1, &[0x10, 0x11, 0x12, 0x13, 0x14]);
             assert_eq!(
                 memory.dma_read_bytes_flat(1, 5),

@@ -1142,7 +1142,7 @@ fn rendererless_round_trip_with_rsp_task_lineages_none_and_some() {
         // Renderer-less save: `renderer_present = false`, `renderer = None`, `renderer_residual = None`.
         assert!(!machine.rdp.renderer_present);
         assert!(machine.residual.renderer_residual.is_none());
-        machine.residual.rsp_task_lineages = BoundedVec(lineages.clone());
+        machine.residual.rsp_task_lineages = BoundedVec::try_from_vec(lineages.clone()).unwrap();
         machine.validate().unwrap_or_else(|e| panic!("case {label} validate: {e}"));
 
         let payload = machine.encode_payload();
@@ -1284,47 +1284,21 @@ fn validate_and_write_archive_reject_oversized_machine_and_rsp_boot_images_witho
         RspBootImageEntry,
     };
 
-    // 1. 65 RSP boot images (> MAX_RSP_BOOT_IMAGES = 64) rejected cleanly without panicking.
-    let mut too_many_boots = v26::Machine::minimal_valid();
-    too_many_boots.residual.rsp_boot_images = BoundedVec(
-        (0u32..65)
-            .map(|k| RspBootImageEntry {
-                key: k + 1,
-                bytes: BoundedBytes(vec![0xAA; 4]),
-            })
-            .collect(),
-    );
-    assert!(matches!(
-        too_many_boots.validate(),
-        Err(v26::ValidationError::Range { field: "residual.rsp_boot_images", .. })
-    ));
-    assert!(matches!(
-        write_archive(&SaveArchiveBuilder {
-            save_id: "too-many-boots".into(),
-            revision: 1,
-            game_sha256: "b".repeat(64),
-            media: Vec::new(),
-            machine: Some(too_many_boots),
-            session: None,
-            extension_bin: None,
-            card: None,
-            picture: None,
-        }),
-        Err(ContainerError::Validation(_))
-    ));
+    // Individual limits are now enforced before an invalid machine can exist.
+    let mut images = BoundedVec::<RspBootImageEntry, { v26::MAX_RSP_BOOT_IMAGES }, 8>::default();
+    for key in 1..=v26::MAX_RSP_BOOT_IMAGES {
+        images.try_push(RspBootImageEntry {
+            key,
+            bytes: BoundedBytes::try_from_vec(vec![0xaa; 4]).unwrap(),
+        }).unwrap();
+    }
+    assert!(images.try_push(images.as_slice()[0].clone()).is_err());
+    assert_eq!(images.as_slice().len(), v26::MAX_RSP_BOOT_IMAGES as usize);
+    assert!(BoundedBytes::<{ v26::MAX_RSP_BOOT_IMAGE_BYTES }>::try_from_vec(
+        vec![0xbb; v26::MAX_RSP_BOOT_IMAGE_BYTES as usize + 1],
+    ).is_err());
 
-    // 2. Oversized individual RSP boot image (> 4096 bytes) rejected cleanly.
-    let mut big_boot = v26::Machine::minimal_valid();
-    big_boot.residual.rsp_boot_images = BoundedVec(vec![RspBootImageEntry {
-        key: 1,
-        bytes: BoundedBytes(vec![0xBB; v26::MAX_RSP_BOOT_IMAGE_BYTES as usize + 1]),
-    }]);
-    assert!(matches!(
-        big_boot.validate(),
-        Err(v26::ValidationError::Range { field: "residual.rsp_boot_images.bytes", .. })
-    ));
-
-    // 3. Machine whose combined RDRAM (8 MiB) + hidden coverage (1024 pages = 16 MiB) +
+    // A machine whose combined RDRAM (8 MiB) + hidden coverage (1024 pages = 16 MiB) +
     //    depth surface (2.5M cells = 10 MiB) exceeds the reader's 32 MiB cap is rejected
     //    by BOTH validate() and write_archive() cleanly without writing an unreadable file.
     let mut huge_machine = v26::Machine::minimal_valid();
@@ -1339,15 +1313,15 @@ fn validate_and_write_archive_reject_oversized_machine_and_rsp_boot_images_witho
         .collect();
     huge_machine.hidden.memory = Some(HiddenRdpMemory {
         layout_bytes: v26::RDRAM_BYTES as u32,
-        coverage_pages: BoundedVec(pages),
+        coverage_pages: BoundedVec::try_from_vec(pages).unwrap(),
     });
     huge_machine.residual.renderer_residual = Some(Box::new(RendererResidual {
-        depth_surfaces: BoundedVec(vec![DepthSurface {
+        depth_surfaces: BoundedVec::try_from_vec(vec![DepthSurface {
             address: 0x0010_0000,
             width: 2500,
             height: 1000,
-            packed_cells: BoundedVec(vec![0u32; 2_500_000]),
-        }]),
+            packed_cells: BoundedVec::try_from_vec(vec![0u32; 2_500_000]).unwrap(),
+        }]).unwrap(),
         ..RendererResidual::default()
     }));
     assert!(
@@ -1480,4 +1454,12 @@ fn card_rewrite_preserves_unknown_manifest_keys_while_sanitized_export_strips_th
     let exp_val: serde_json::Value = serde_json::from_slice(&exp_manifest_raw).unwrap();
     assert!(exp_val.get("future_top_level").is_none());
     assert!(exp_val["machine"].get("future_machine_hint").is_none());
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn wire_length_overflow_does_not_write_or_panic() {
+    let mut writer = fn64_save_format::codec::WireWriter::new();
+    assert!(writer.write_len_u32(u32::MAX as usize + 1).is_err());
+    assert_eq!(writer.written_len(), 0);
 }

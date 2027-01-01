@@ -8,6 +8,8 @@
 //! - Released formats registry: [`RELEASED_FORMATS`] (empty until lock; once a
 //!   format is added, its schema and fixtures never change)
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 pub mod codec;
 pub mod container;
 pub mod legacy;

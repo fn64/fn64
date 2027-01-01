@@ -1232,9 +1232,15 @@ pub unsafe extern "C" fn __osSiDeviceBusy_recomp(_rdram: *mut u8, ctx: *mut Reco
 #[no_mangle]
 pub unsafe extern "C" fn __osSiRawStartDma_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
     crate::guest_crash::guest_boundary("__osSiRawStartDma_recomp", || {
-        let ctx = unsafe { &mut *ctx };
-        let dram_addr = RdramAddr::from_gpr(ctx.r5);
-        if crate::boot_probe_enabled() {
+        // SAFETY: the ABI provides the live process allocation and exclusive context.
+        unsafe { start_raw_si_dma(rdram, &mut *ctx, crate::boot_probe_enabled()) };
+    })
+}
+
+unsafe fn start_raw_si_dma(rdram: *mut u8, ctx: &mut RecompContext, probe: bool) {
+        let block = GuestSource::new("__osSiRawStartDma_recomp", ctx.r5, 64);
+        let dram_addr = block.start();
+        if probe {
             use std::sync::atomic::{AtomicU32, Ordering};
             static CALLS: AtomicU32 = AtomicU32::new(0);
             let n = CALLS.fetch_add(1, Ordering::Relaxed);
@@ -1244,15 +1250,9 @@ pub unsafe extern "C" fn __osSiRawStartDma_recomp(rdram: *mut u8, ctx: *mut Reco
                     ctx.r4 as u32,
                     dram_addr.to_kseg0()
                 );
-                let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-                let bytes: Vec<u8> = (0..64)
-                    .map(|offset| {
-                        let address = dram_addr
-                            .checked_add(offset)
-                            .expect("SI boot-probe block address overflow");
-                        unsafe { storage.read_u8(address) }
-                    })
-                    .collect();
+                let mut bytes = [0; 64];
+                // SAFETY: the live, admitted block is borrowed only before DMA starts.
+                unsafe { block.read_into(rdram, &mut bytes) };
                 eprintln!("[boot-probe]   block: {:02x?}", bytes);
             }
         }
@@ -1261,14 +1261,7 @@ pub unsafe extern "C" fn __osSiRawStartDma_recomp(rdram: *mut u8, ctx: *mut Reco
             1 => fn64_runtime::SiDmaKind::DramToPif,
             direction => panic!("__osSiRawStartDma_recomp: invalid direction {direction}"),
         };
-        let logical_end = dram_addr
-            .offset()
-            .checked_add(64)
-            .expect("SI DMA RDRAM range overflow") as usize;
-        let rdram_len = logical_end
-            .checked_add(3)
-            .expect("SI DMA RDRAM storage extent overflow")
-            & !3;
+        let rdram_len = block.storage_len();
         ctx.r2 = match crate::pi::start_live_si_dma(
             fn64_runtime::SiDmaRequest { kind, dram_addr },
             PendingSiCompletionOwner::ProcessRdram { rdram, rdram_len },
@@ -1277,7 +1270,6 @@ pub unsafe extern "C" fn __osSiRawStartDma_recomp(rdram: *mut u8, ctx: *mut Reco
             Err(DeviceFault::SiBusy) => u64::MAX,
             Err(error) => panic!("__osSiRawStartDma_recomp: {error}"),
         };
-    })
 }
 
 type ControllerReadSource = Box<dyn FnMut(fn64_runtime::ControllerPort) -> fn64_runtime::ContInput>;
@@ -2176,47 +2168,29 @@ fn start_controller_poll(
 #[no_mangle]
 pub unsafe extern "C" fn osContGetQuery_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
     crate::guest_crash::guest_boundary("osContGetQuery_recomp", || {
+        // SAFETY: the ABI grants exclusive context access during this call.
         let ctx = unsafe { &mut *ctx };
-        let data_addr = RdramAddr::from_gpr(ctx.r4).offset() as usize;
-        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-        for (port, channel) in completed_controller_packet(ControllerPollKind::Query)
-            .into_iter()
-            .enumerate()
-        {
-            let resp = channel.response;
-            let absent = channel.error != 0 || (resp[2] & fn64_runtime::si::CONT_ABSENT) != 0;
-            // `query_response` returns the PIF wire bytes `[typeh, typel,
-            // status]`. `__osContGetInitData` assembles the game-visible
-            // `OSContStatus.type` u16 as `typel << 8 | typeh`
-            // (`controller.c:72`), i.e. `(resp[1] << 8) | resp[0]` -- so a
-            // standard controller (`[0x05, 0x00, ..]`) becomes `0x0005 =
-            // CONT_TYPE_NORMAL`, which is what `PadSetup_Init` compares against.
-            // The 4 logical N64 struct bytes are `type` (u16, big-endian: hi @0,
-            // lo @1), `status` @2, `errno` @3. An absent port reports no-response
-            // in `errno` with type/status left zero (matching the decomp's
-            // `if (data->errno) continue;`, which never writes them on error).
-            let type_u16: u16 = ((resp[1] as u16) << 8) | resp[0] as u16;
-            let entry: [u8; 4] = if absent {
-                [0, 0, 0, CONT_NO_RESPONSE_ERROR]
-            } else {
-                [(type_u16 >> 8) as u8, (type_u16 & 0xFF) as u8, resp[2], 0]
-            };
-            let base = data_addr + port * 4;
-            // Store each logical byte at its `^3`-swizzled host position so the
-            // game's MEM_HU/MEM_BU reads (recomp.h) recover the right values --
-            // see the doc comment above for the byte-order derivation.
-            for (o, &b) in entry.iter().enumerate() {
-                unsafe {
-                    storage.write_u8(
-                        RdramAddr::from_offset(
-                            u32::try_from(base + o).expect("OSContStatus RDRAM address exceeds u32"),
-                        ),
-                        b,
-                    );
-                }
-            }
-        }
+        let channels = completed_controller_packet(ControllerPollKind::Query);
+        let out = GuestDestination::new("osContGetQuery_recomp", ctx.r4, channels.len() * 4);
+        let (_, statuses) = controller_statuses(&channels);
+        // SAFETY: the active guest is suspended and the completed prefix was admitted.
+        unsafe { out.write(rdram, statuses[..channels.len()].as_flattened()) };
     })
+}
+
+fn controller_statuses(channels: &[CompletedControllerChannel]) -> (u8, [[u8; 4]; MAXCONTROLLERS]) {
+    let mut mask = 0;
+    let mut statuses = [[0; 4]; MAXCONTROLLERS];
+    for (port, channel) in channels.iter().enumerate() {
+        let [type_lo, type_hi, status, _] = channel.response;
+        statuses[port] = if channel.error != 0 || status & fn64_runtime::si::CONT_ABSENT != 0 {
+            [0, 0, 0, CONT_NO_RESPONSE_ERROR]
+        } else {
+            mask |= 1 << port;
+            [type_hi, type_lo, status, 0]
+        };
+    }
+    (mask, statuses)
 }
 
 /// `CONT_NO_RESPONSE_ERROR` (`oot-decomp/include/ultra64/controller.h:66`):
@@ -2260,10 +2234,11 @@ const CONT_NO_RESPONSE_ERROR: u8 = 0x08;
 #[no_mangle]
 pub unsafe extern "C" fn osContGetReadData_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
     crate::guest_crash::guest_boundary("osContGetReadData_recomp", || {
+        // SAFETY: the ABI grants exclusive context access during this call.
         let ctx = unsafe { &mut *ctx };
-        let base_addr = RdramAddr::from_gpr(ctx.r4).offset() as usize;
-        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
         let channels = completed_controller_packet(ControllerPollKind::Read);
+        let out = GuestDestination::new("osContGetReadData_recomp", ctx.r4, channels.len() * 6);
+        let base_addr = out.start().offset();
         // Diagnostic (opt-in via FN64_TRACE_CONT): proves PadMgr actually polls
         // input, and echoes what port-0 state the game is about to see -- the
         // observable evidence a scripted press reaches the game.
@@ -2277,38 +2252,16 @@ pub unsafe extern "C" fn osContGetReadData_recomp(rdram: *mut u8, ctx: *mut Reco
                 );
             }
         }
-        for (port, channel) in channels.into_iter().enumerate() {
-            // A present standard controller reports errno == 0 and its live input;
-            // an absent port reports no-response, matching the decomp's
-            // `errno = CHNL_ERR(read)` branch (button/stick left zero here).
-            let absent = channel.error != 0;
-            // `read_data_response` is the `[button_hi, button_lo, stick_x, stick_y]`
-            // PIF wire shape filled from the fed input (idle default).
-            let resp = channel.response;
-            // Assemble the 6-byte OSContPad in LOGICAL struct-offset order:
-            // button hi@0, button lo@1, stick_x@2, stick_y@3, errno@4, pad@5.
-            let (button_hi, button_lo, stick_x, stick_y, errno) = if absent {
-                (0, 0, 0, 0, CONT_NO_RESPONSE_ERROR)
+        let mut pads = [[0; 6]; MAXCONTROLLERS];
+        for (pad, channel) in pads.iter_mut().zip(&channels) {
+            if channel.error == 0 {
+                pad[..4].copy_from_slice(&channel.response);
             } else {
-                (resp[0], resp[1], resp[2], resp[3], 0)
-            };
-            let pad: [u8; 6] = [button_hi, button_lo, stick_x, stick_y, errno, 0];
-            let base = base_addr + port * 6;
-            // Store each logical byte at its `^3`-swizzled host position so the
-            // game's MEM_HU(button)/MEM_BU(stick,errno) reads recover the right
-            // values -- see the doc comment for the byte-order derivation.
-            for (o, &b) in pad.iter().enumerate() {
-                unsafe {
-                    storage.write_u8(
-                        RdramAddr::from_offset(
-                            u32::try_from(base + o).expect("OSContPad RDRAM address exceeds u32"),
-                        ),
-                        b,
-                    );
-                }
+                pad[4] = CONT_NO_RESPONSE_ERROR;
             }
         }
-        // osContGetReadData returns void; leave $v0 as the decomp does (unset).
+        // SAFETY: no guest code runs during the admitted completed-prefix write.
+        unsafe { out.write(rdram, pads[..channels.len()].as_flattened()) };
     })
 }
 
@@ -2335,6 +2288,7 @@ fn controller_trace_enabled() -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn osContInit_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
     crate::guest_crash::guest_boundary("osContInit_recomp", || {
+        // SAFETY: the ABI gives this shim exclusive access to its calling context.
         let ctx = unsafe { &mut *ctx };
         if with_host(|host| host.controller_manager.initialized) {
             // The public Controller Manager manual specifies that only the first
@@ -2345,9 +2299,8 @@ pub unsafe extern "C" fn osContInit_recomp(rdram: *mut u8, ctx: *mut RecompConte
         }
         let mq_addr = RdramAddr::from_gpr(ctx.r4);
         let completion_message = controller_completion_message(mq_addr, true, "osContInit_recomp");
-        let bitpattern_addr = RdramAddr::from_gpr(ctx.r5).offset() as usize;
-        let data_addr = RdramAddr::from_gpr(ctx.r6).offset() as usize;
-        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        let bitmap = GuestDestination::new("osContInit_recomp", ctx.r5, 1);
+        let data = GuestDestination::new("osContInit_recomp", ctx.r6, MAXCONTROLLERS * 4);
         assert!(
             with_host(|host| host.controller_manager.initialize()),
             "osContInit_recomp: Controller Manager initialization raced after queue validation"
@@ -2380,51 +2333,12 @@ pub unsafe extern "C" fn osContInit_recomp(rdram: *mut u8, ctx: *mut RecompConte
             MAXCONTROLLERS,
             "osContInit_recomp: completed initialization did not probe all four ports"
         );
-        let mut mask: u8 = 0;
-        for (port, channel) in channels.into_iter().enumerate() {
-            let resp = channel.response;
-            let absent = channel.error != 0 || (resp[2] & fn64_runtime::si::CONT_ABSENT) != 0;
-            if !absent {
-                mask |= 1 << port;
-            }
-            // Write each OSContStatus entry SWIZZLED (`^3`), exactly like
-            // osContGetQuery_recomp -- the game reads type/status/errno back
-            // via MEM_HU/MEM_BU (recomp.h), so flat stores would transpose
-            // them. type u16 = (resp[1]<<8)|resp[0] (controller.c:72);
-            // absent ports report no-response in errno with type/status 0.
-            let type_u16: u16 = ((resp[1] as u16) << 8) | resp[0] as u16;
-            let entry: [u8; 4] = if absent {
-                [0, 0, 0, CONT_NO_RESPONSE_ERROR]
-            } else {
-                [(type_u16 >> 8) as u8, (type_u16 & 0xFF) as u8, resp[2], 0]
-            };
-            let base = data_addr + port * 4;
-            for (o, &b) in entry.iter().enumerate() {
-                unsafe {
-                    storage.write_u8(
-                        RdramAddr::from_offset(
-                            u32::try_from(base + o).expect("OSContStatus RDRAM address exceeds u32"),
-                        ),
-                        b,
-                    );
-                }
-            }
-        }
+        let (mask, statuses) = controller_statuses(&channels);
+        // SAFETY: both spans were admitted before initialization. The process
+        // allocation is stable across suspension and no borrow crossed the wait.
         unsafe {
-            // ctlBitfield is a `u8*`: the decomp writes a SINGLE byte
-            // `*ctlBitfield = bits` (controller.c:96), bits<=0x0F. Write one
-            // swizzled byte (^3). A second byte at +1 would (a) be always 0 for a
-            // u16 hi-byte and (b) clobber the adjacent variable -- and the flat
-            // +0 store misses the swizzled sentinel address PadSetup_Init checks
-            // (funcs_55.c 0x800CD414 `bnel $t7,0xFF`), so it would bail and skip
-            // all controller-present stores.
-            storage.write_u8(
-                RdramAddr::from_offset(
-                    u32::try_from(bitpattern_addr)
-                        .expect("controller bitpattern RDRAM address exceeds u32"),
-                ),
-                mask,
-            );
+            data.write(rdram, statuses.as_flattened());
+            bitmap.write(rdram, &[mask]);
         }
         ctx.r2 = 0;
     })
@@ -2526,6 +2440,14 @@ fn rumble_error_code(error: fn64_runtime::RumbleError) -> u32 {
     }
 }
 
+fn motor_record<const WRITE: bool>(shim: &'static str, raw: u64) -> guest_span::GuestSpan<WRITE> {
+    let record = guest_span::GuestSpan::new(shim, raw, 12);
+    if !record.start().offset().is_multiple_of(4) {
+        crate::guest_crash::raise_guest_fault(shim, format!("{shim}: unaligned OSPfs record {raw:#x}"));
+    }
+    record
+}
+
 /// `osMotorInit(OSMesgQueue *mq, OSPfs *pfs, int channel) -> s32`.
 /// Public `os_motor.h` defines the signature and `MOTOR_INITIALIZED`; the
 /// function manual defines `PFS_ERR_NOPACK` and `PFS_ERR_DEVICE`. Successful
@@ -2536,27 +2458,16 @@ fn rumble_error_code(error: fn64_runtime::RumbleError) -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn osMotorInit_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
     crate::guest_crash::guest_boundary("osMotorInit_recomp", || {
+        // SAFETY: the ABI grants exclusive context access during this call.
         let ctx = unsafe { &mut *ctx };
         let queue = ctx.r4 as u32;
-        let pfs = RdramAddr::from_gpr(ctx.r5);
+        let pfs: GuestDestination = motor_record("osMotorInit_recomp", ctx.r5);
         let channel = ctx.r6 as usize;
-        let result = with_executor(|exec| exec.init_motor(channel));
-        match result {
+        match with_executor(|exec| exec.init_motor(channel)) {
             Ok(()) => {
-                let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-                unsafe {
-                    storage.write_u32(pfs, MOTOR_INITIALIZED);
-                    storage.write_u32(
-                        pfs.checked_add(4)
-                            .expect("OSPfs queue field address overflow"),
-                        queue,
-                    );
-                    storage.write_u32(
-                        pfs.checked_add(8)
-                            .expect("OSPfs channel field address overflow"),
-                        channel as u32,
-                    );
-                }
+                let fields = [MOTOR_INITIALIZED, queue, channel as u32].map(u32::to_be_bytes);
+                // SAFETY: the active shim exclusively owns the admitted record during this copy.
+                unsafe { pfs.write(rdram, fields.as_flattened()) };
                 ctx.r2 = 0;
             }
             Err(error) => ctx.r2 = rumble_error_code(error) as u64,
@@ -2564,25 +2475,23 @@ pub unsafe extern "C" fn osMotorInit_recomp(rdram: *mut u8, ctx: *mut RecompCont
     })
 }
 
-fn motor_access(rdram: *mut u8, ctx: &mut RecompContext) {
-    let pfs = RdramAddr::from_gpr(ctx.r4);
+unsafe fn motor_access(rdram: *mut u8, ctx: &mut RecompContext, shim: &'static str) {
+    let pfs: GuestSource = motor_record(shim, ctx.r4);
     let active = match ctx.r5 as u32 {
         0 => false,
         1 => true,
         access => panic!("__osMotorAccess_recomp: invalid MOTOR access value {access}"),
     };
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let status = unsafe { storage.read_u32(pfs) };
+    let mut record = [0; 12];
+    // SAFETY: all three aligned words were admitted and no guest code runs during this copy.
+    unsafe { pfs.read_into(rdram, &mut record) };
+    let (words, _) = record.as_chunks::<4>();
+    let status = u32::from_be_bytes(words[0]);
     assert!(
         status & MOTOR_INITIALIZED != 0,
         "__osMotorAccess_recomp: OSPfs was not initialized by osMotorInit"
     );
-    let channel = unsafe {
-        storage.read_u32(
-            pfs.checked_add(8)
-                .expect("OSPfs channel field address overflow"),
-        )
-    } as usize;
+    let channel = u32::from_be_bytes(words[2]) as usize;
     // The libultra manual: `osMotorStart` checks no Rumble Pak status, and
     // after a removal and reinsertion the motor cannot run until `osMotorInit`
     // is called again. `PFS_ERR_CONTRFAIL` is the only error it documents.
@@ -2612,8 +2521,10 @@ fn motor_access(rdram: *mut u8, ctx: &mut RecompContext) {
 #[no_mangle]
 pub unsafe extern "C" fn __osMotorAccess_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
     crate::guest_crash::guest_boundary("__osMotorAccess_recomp", || {
+        // SAFETY: the ABI grants exclusive access to this context.
         let ctx = unsafe { &mut *ctx };
-        motor_access(rdram, ctx);
+        // SAFETY: the ABI supplies live RDRAM for the synchronous record read.
+        unsafe { motor_access(rdram, ctx, "__osMotorAccess_recomp") };
     })
 }
 
@@ -2624,9 +2535,11 @@ pub unsafe extern "C" fn __osMotorAccess_recomp(rdram: *mut u8, ctx: *mut Recomp
 #[no_mangle]
 pub unsafe extern "C" fn osMotorStart_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
     crate::guest_crash::guest_boundary("osMotorStart_recomp", || {
+        // SAFETY: the ABI grants exclusive access to this context.
         let ctx = unsafe { &mut *ctx };
         ctx.r5 = 1;
-        motor_access(rdram, ctx);
+        // SAFETY: the ABI supplies live RDRAM for the synchronous record read.
+        unsafe { motor_access(rdram, ctx, "osMotorStart_recomp") };
     })
 }
 
@@ -2637,9 +2550,11 @@ pub unsafe extern "C" fn osMotorStart_recomp(rdram: *mut u8, ctx: *mut RecompCon
 #[no_mangle]
 pub unsafe extern "C" fn osMotorStop_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
     crate::guest_crash::guest_boundary("osMotorStop_recomp", || {
+        // SAFETY: the ABI grants exclusive access to this context.
         let ctx = unsafe { &mut *ctx };
         ctx.r5 = 0;
-        motor_access(rdram, ctx);
+        // SAFETY: the ABI supplies live RDRAM for the synchronous record read.
+        unsafe { motor_access(rdram, ctx, "osMotorStop_recomp") };
     })
 }
 
@@ -2745,4 +2660,145 @@ fn read_override_samples_each_completed_poll_and_restores_live_controllers() {
         with_executor(|e| e.pif().port_state(2)),
         PortState::StandardControllerRumblePak
     );
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::*;
+    use crate::test_support::{ctx_with, spawn_test_thread};
+    use fn64_runtime::RdramView;
+
+    const END: u64 = 0x8000_0080;
+    const QUEUE: u64 = 0x8000_0008;
+
+    fn setup() {
+        with_host(|host| host.runtime_rdram_len = 0x80);
+        let queue = RdramAddr::from_gpr(QUEUE);
+        with_executor(|exec| {
+            exec.create_mesg_queue(queue, 1);
+            exec.set_event_mesg(OS_EVENT_SI, queue, 0xcafe);
+        });
+    }
+
+    fn rejected(
+        rdram: &mut [u8],
+        mut ctx: RecompContext,
+        shim: unsafe extern "C" fn(*mut u8, *mut RecompContext),
+    ) {
+        let before = rdram.to_vec();
+        let base = rdram.as_mut_ptr();
+        spawn_test_thread(1, 10, move || {
+            // SAFETY: the test owns the backing, including guard bytes, through this step.
+            unsafe { shim(base, &mut ctx) };
+        });
+        let crash = crate::try_run_one_step().expect_err("invalid guest span must fault");
+        assert!(crash.message.contains("RDRAM") || crash.message.contains("aligned"), "{crash}");
+        assert_eq!(rdram, before);
+    }
+
+    #[test]
+    fn controller_outputs_admit_only_complete_prefixes() {
+        for (kind, stride, shim) in [
+            (ControllerPollKind::Query, 4, osContGetQuery_recomp as unsafe extern "C" fn(_, _)),
+            (ControllerPollKind::Read, 6, osContGetReadData_recomp),
+        ] {
+            for count in [1, 3, 4] {
+                setup();
+                with_host(|host| assert!(host.controller_manager.initialize()));
+                let queue = RdramAddr::from_gpr(QUEUE);
+                start_controller_poll(queue, kind, count).unwrap();
+                crate::advance_virtual_time(crate::next_device_deadline().unwrap());
+                let mut rdram = [0xa5; 0x84];
+                let start = END - (count * stride) as u64;
+                let mut ctx = ctx_with(start, 0, 0);
+                // SAFETY: the completed prefix ends exactly at the test's guest limit.
+                unsafe { shim(rdram.as_mut_ptr(), &mut ctx) };
+                let view = RdramView::from_storage(&rdram);
+                assert_eq!(view.read_u8(RdramAddr::from_gpr(start - 1)), 0xa5);
+                assert_ne!(view.read_u8(RdramAddr::from_gpr(END - 1)), 0xa5);
+                assert_eq!(&rdram[0x80..], &[0xa5; 4]);
+                rdram.fill(0x5a);
+                rejected(&mut rdram, ctx_with(start + 1, 0, 0), shim);
+                crate::teardown_and_reset_session();
+            }
+        }
+    }
+
+    #[test]
+    fn init_checks_both_outputs_before_starting_si() {
+        for (mask, statuses) in [(END, END - 16), (END - 17, END - 15)] {
+            setup();
+            let mut rdram = [0xa5; 0x84];
+            rejected(&mut rdram, ctx_with(QUEUE, mask, statuses), osContInit_recomp);
+            assert!(!with_host(|host| host.controller_manager.initialized));
+            assert!(crate::copy_device_trace().is_empty());
+            crate::teardown_and_reset_session();
+        }
+        setup();
+        let mut rdram = [0xa5; 0x84];
+        let base = rdram.as_mut_ptr();
+        spawn_test_thread(1, 10, move || {
+            let mut ctx = ctx_with(QUEUE, END - 17, END - 16);
+            // SAFETY: both outputs are within the live test buffer through completion.
+            unsafe { osContInit_recomp(base, &mut ctx) };
+        });
+        assert!(crate::run_one_step());
+        assert_eq!(rdram, [0xa5; 0x84]);
+        crate::advance_virtual_time(crate::next_device_deadline().unwrap());
+        crate::run_to_idle();
+        let view = RdramView::from_storage(&rdram);
+        assert_eq!(view.read_u8(RdramAddr::from_gpr(END - 18)), 0xa5);
+        assert_eq!(view.read_u8(RdramAddr::from_gpr(END - 17)), 1);
+        assert_eq!(view.read_u8(RdramAddr::from_gpr(END - 1)), CONT_NO_RESPONSE_ERROR);
+        assert_eq!(&rdram[0x80..], &[0xa5; 4]);
+        crate::teardown_and_reset_session();
+    }
+
+    #[test]
+    fn motor_record_requires_twelve_aligned_bytes() {
+        for (addr, limit) in [(END - 12, 0x7f), (END - 13, 0x80)] {
+            for init in [true, false] {
+                let mut rdram = [0xa5; 0x84];
+                setup();
+                set_controller_port_state(0, fn64_runtime::PortState::StandardControllerRumblePak);
+                let mut ctx = ctx_with(QUEUE, END - 12, 0);
+                // SAFETY: the aligned record ends exactly at the current limit.
+                unsafe { osMotorInit_recomp(rdram.as_mut_ptr(), &mut ctx) };
+                assert_eq!(ctx.r2, 0);
+                assert_eq!(rdram[0x73], 0xa5);
+                assert_eq!(&rdram[0x80..], &[0xa5; 4]);
+                with_executor(|exec| exec.set_rumble(0, init).unwrap());
+                with_host(|host| host.runtime_rdram_len = limit);
+                if init {
+                    rdram.fill(0x5a);
+                    rejected(&mut rdram, ctx_with(QUEUE, addr, 0), osMotorInit_recomp);
+                } else {
+                    rejected(&mut rdram, ctx_with(addr, 1, 0), __osMotorAccess_recomp);
+                }
+                assert_eq!(rumble_active(0), init);
+                crate::teardown_and_reset_session();
+            }
+        }
+    }
+
+    #[test]
+    fn raw_si_rejects_short_block_with_and_without_probe() {
+        for probe in [false, true] {
+            for direction in [0, 1] {
+                let mut rdram = [0xa5; 0x84];
+                with_host(|host| host.runtime_rdram_len = 0x80);
+                let mut ctx = ctx_with(direction, END - 63, 0);
+                let base = rdram.as_mut_ptr();
+                spawn_test_thread(1, 10, move || {
+                    // SAFETY: backing includes a guard word beyond the announced guest limit.
+                    unsafe { start_raw_si_dma(base, &mut ctx, probe) };
+                });
+                let crash = crate::try_run_one_step().expect_err("short SI block must fault");
+                assert!(crash.message.contains("exceeds RDRAM"), "{crash}");
+                assert!(crate::copy_device_trace().is_empty());
+                assert_eq!(rdram, [0xa5; 0x84]);
+                crate::teardown_and_reset_session();
+            }
+        }
+    }
 }
