@@ -1205,6 +1205,10 @@ impl DepthLineage {
         } = entry.op
         {
             if count > 1 {
+                let whole = Rect {
+                    y1: whole.y1.max(entry.covers.max_y1()),
+                    ..whole
+                };
                 let mut run_start: Option<usize> = None;
                 let mut run_bounds = Rect::EMPTY;
                 let mut trimmed: Vec<DepthOp> = Vec::new();
@@ -1847,7 +1851,9 @@ impl Histories {
             return;
         }
         let depth = decode_z_normalized(halves[0] >> 2);
-        if rect.contains(whole) {
+        if rect.contains(whole)
+            && rect.contains(self.z_drawn.get(&address).copied().unwrap_or(Rect::EMPTY))
+        {
             self.z_drawn.remove(&address);
         }
         let drawn = self.z_drawn.get(&address).copied().unwrap_or(Rect::EMPTY);
@@ -4094,6 +4100,147 @@ mod tests {
                 [0, 0, 0],
                 "bottom half of border (0x1000) must reject 0x1800 GREEN"
             );
+        }
+
+        #[test]
+        fn host_4x_evicted_tall_z_cleared_at_shorter_height_preserves_lower_rows() {
+            let tall = Rect { x0: 0, y0: 0, x1: W, y1: 2 * H };
+            let top = Rect { x0: 0, y0: 0, x1: W, y1: H };
+            let sub_tall = Rect { x0: 0, y0: 0, x1: W, y1: 2 * H - 1 };
+            let present_at = |host: &mut SplitScreenHost, row: u32| {
+                let mut storage = vec![0; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+                fn64_runtime::RdramViewMut::from_storage(&mut storage)
+                    .write_logical_bytes(fn64_runtime::RdramAddr::from_offset(0), &host.memory);
+                let mut regs = [0; ViScanoutRegisters::WORD_COUNT];
+                regs[0] = 0x0202;
+                regs[1] = FB_ADDR + row * W * 2;
+                regs[2] = W;
+                regs[9] = W;
+                regs[10] = H * 2;
+                regs[12] = 1024;
+                regs[13] = 1024;
+                host.backend
+                    .present(PresentRequest::live(
+                        ViPresentation {
+                            scanout: ViScanoutState::Registers(ViScanoutRegisters::from_words(
+                                regs,
+                            )),
+                            ..Default::default()
+                        },
+                        fn64_runtime::PhysicalRdramRead::from_storage(&storage),
+                    ))
+                    .unwrap();
+                let PresentedPostViFieldAvailability::Ready(native) =
+                    host.backend.take_presented_post_vi_field()
+                else {
+                    panic!("expected presented post-VI field");
+                };
+                let field = host.backend.presentation_geometry_control().wait_for_field(
+                    &native,
+                    host.backend.diagnostic_wait_timeout(Duration::from_secs(10)),
+                )?;
+                field
+                    .presentation_geometry()
+                    .map(|g| (g.width(), g.height(), g.rgba8().to_vec()))
+            };
+
+            // Case 1: Tall 16-row Z is drawn with near red (0x2000), evicted from
+            // `ColorImageRows` by 7+ other tall targets, cleared at shorter
+            // configured height (rows 0..8), then drawn with far cyan (0x6000).
+            // Lower rows 8..16 must retain near depth (stay black matching guest).
+            for evictors in [0u32, 7, 8] {
+                let mut host = SplitScreenHost::new();
+                let mut p = Vec::new();
+                p.extend(set_scissor(0, 0, W, 2 * H));
+                p.extend(fill_rect_cmd(FB_ADDR, 1, tall));
+                p.extend(fill_rect_cmd(Z_ADDR, 0xfffc, tall));
+                p.extend(solid_depth(RED));
+                p.extend(depth_rect_triangles(tall, 0x2000));
+                host.submit(p);
+                for k in 0..evictors {
+                    let mut ev = Vec::new();
+                    ev.extend(set_scissor(0, 0, W, 2 * H));
+                    ev.extend(fill_rect_cmd(0x8000 + k * 0x1000, 1, tall));
+                    host.submit(ev);
+                }
+                let mut short_clear = Vec::new();
+                short_clear.extend(set_scissor(0, 0, W, H));
+                short_clear.extend(fill_rect_cmd(Z_ADDR, 0xfffc, top));
+                host.submit(short_clear);
+
+                let mut far_draw = Vec::new();
+                far_draw.extend(set_scissor(0, 0, W, 2 * H));
+                far_draw.extend(fill_rect_cmd(FB_ADDR, 1, tall));
+                far_draw.extend(solid_depth(CYAN));
+                far_draw.extend(depth_rect_triangles(tall, 0x6000));
+                host.submit(far_draw);
+
+                for row in [0, H] {
+                    let img = present_at(&mut host, row).unwrap_or_else(|e| {
+                        panic!("evictors={evictors} row={row} dropped 4x: {e:?}")
+                    });
+                    for dy in 0..H {
+                        for gx in 0..W {
+                            let off = (FB_ADDR + ((row + dy) * W + gx) * 2) as usize;
+                            let g = u16::from_be_bytes([host.memory[off], host.memory[off + 1]]);
+                            let e = fn64_render::presented_rgba5551_to_rgba8888(g);
+                            let got = SplitScreenHost::sample_rgb(&img, gx * 4 + 2, dy * 4 + 2);
+                            assert_eq!(
+                                got,
+                                [e[0], e[1], e[2]],
+                                "evictors={evictors} row={row} mismatch at ({gx},{dy})"
+                            );
+                        }
+                    }
+                    if row == H {
+                        assert_eq!(
+                            SplitScreenHost::sample_rgb(&img, 34, 18),
+                            [0, 0, 0],
+                            "lower rows 8..16 must stay black under far cyan draw"
+                        );
+                    }
+                }
+            }
+
+            // Case 2: A short clear after `ColorImageRows` eviction must not wipe
+            // `z_drawn` taint on rows 8..16 before a subsequent sub-full 15-row clear.
+            for evictors in [7u32, 8] {
+                let mut host = SplitScreenHost::new();
+                let mut p = set_scissor(0, 0, W, 2 * H).to_vec();
+                p.extend(fill_rect_cmd(FB_ADDR, 1, tall));
+                p.extend(fill_rect_cmd(Z_ADDR, 0xfffc, tall));
+                p.extend(solid_depth(RED));
+                p.extend(depth_rect_triangles(tall, 0x2000));
+                host.submit(p);
+                for k in 0..evictors {
+                    let mut ev = set_scissor(0, 0, W, 2 * H).to_vec();
+                    ev.extend(fill_rect_cmd(0x8000 + k * 0x1000, 1, tall));
+                    host.submit(ev);
+                }
+                let mut short_clear = set_scissor(0, 0, W, H).to_vec();
+                short_clear.extend(fill_rect_cmd(Z_ADDR, 0xfffc, top));
+                host.submit(short_clear);
+                let mut sub_clear = set_scissor(0, 0, W, 2 * H).to_vec();
+                sub_clear.extend(fill_rect_cmd(Z_ADDR, 0xfffc, sub_tall));
+                host.submit(sub_clear);
+                let mut far_draw = set_scissor(0, 0, W, 2 * H).to_vec();
+                far_draw.extend(fill_rect_cmd(FB_ADDR, 1, tall));
+                far_draw.extend(solid_depth(CYAN));
+                far_draw.extend(depth_rect_triangles(tall, 0x6000));
+                host.submit(far_draw);
+
+                if let Ok(img) = present_at(&mut host, H) {
+                    let off = (FB_ADDR + (2 * H - 1) * W * 2 + 16) as usize;
+                    let g = u16::from_be_bytes([host.memory[off], host.memory[off + 1]]);
+                    let e = fn64_render::presented_rgba5551_to_rgba8888(g);
+                    let got = SplitScreenHost::sample_rgb(&img, 34, (H - 1) * 4 + 2);
+                    assert_eq!(
+                        got,
+                        [e[0], e[1], e[2]],
+                        "taint evictors={evictors} row15 must match guest"
+                    );
+                }
+            }
         }
     }
 
