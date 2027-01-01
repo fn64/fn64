@@ -322,8 +322,17 @@ pub(super) enum HostShaderModule {
 /// alpha-discarding draws re-enables Apple Silicon TBDR Hidden Surface Removal
 /// and Early-Z, while splitting single-tile / fast 3D draws into stripped shader
 /// modules cuts both compile time and fragment register pressure.
+#[cfg(all(test, feature = "host-gpu-tests"))]
+static LAST_HOST_COLOR_VARIANTS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(all(test, feature = "host-gpu-tests"))]
+pub(crate) fn take_recorded_host_color_variants_mask() -> u32 {
+    LAST_HOST_COLOR_VARIANTS.swap(0, std::sync::atomic::Ordering::AcqRel)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HostColorVariant {
+pub(crate) enum HostColorVariant {
     SolidOpaque = 0,
     SolidDepthOnly = 1,
     SingleTileOpaqueFast = 2,
@@ -337,6 +346,8 @@ pub(super) enum HostColorVariant {
 
 impl HostColorVariant {
     const COUNT: usize = 9;
+    #[cfg(all(test, feature = "host-gpu-tests"))]
+    pub(crate) const ALL_MASK: u32 = (1u32 << Self::COUNT) - 1;
 
     pub(super) fn classify(fixture: &TriangleFixture, state: &HostDrawState) -> Self {
         let flags = state.words[0];
@@ -781,6 +792,14 @@ impl TrianglePipelineRenderer {
                 .host_batches()
                 .iter()
                 .map(|&(rep_idx, _, _)| {
+                    #[cfg(all(test, feature = "host-gpu-tests"))]
+                    if !store_status {
+                        let v = HostColorVariant::classify(&fixtures[rep_idx], &states[rep_idx]);
+                        LAST_HOST_COLOR_VARIANTS.fetch_or(
+                            1u32 << (v as u32),
+                            std::sync::atomic::Ordering::AcqRel,
+                        );
+                    }
                     presentation_pipelines.ensure_host_slot(
                         &self.gpu.device,
                         multisampled,

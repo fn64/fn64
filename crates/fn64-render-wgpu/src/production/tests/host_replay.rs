@@ -2854,27 +2854,70 @@ fn upscaled_clamped_triangle_does_not_bleed_unreached_trailing_tile_row_at_2x_an
     }
 }
 
-/// Differential GPU regression test verifying that the specialized color-only
-/// host replay pipelines (`SolidOpaque`, `SingleTileOpaqueFast`, `DiscardFast`,
-/// `OpaqueSprite`, and batched `TextureRectangle` quads) produce bit-identical
-/// 4x MSAA output to the full status-checked `fs_host` path.
+/// Differential GPU regression test verifying that all 9 specialized color-only
+/// host replay pipelines (`SolidOpaque`, `SolidDepthOnly`, `SingleTileOpaqueFast`,
+/// `SingleTileBlendFast`, `OpaqueFast`, `OpaqueSprite`, `BlendFast`, `DiscardFast`,
+/// `Full`) and batched `TextureRectangle` quads execute on the GPU and produce
+/// bit-identical output to the full status-checked `fs_host` path at both
+/// MSAA Off and 4x MSAA.
 #[test]
 fn host_replay_fast_variants_and_rect_batching_match_status_path_on_gpu() {
     const TEX_ADDR: u32 = 0x4000;
     const COMBINE_TEXEL0: [u32; 2] = [word(0x3c, 0x00ff_ffff), 0xfffc_f279];
+    const COMBINE_TEXEL0_PRIM_ALPHA: [u32; 2] = [word(0x3c, 0x00ff_ffff), 0xfffc_f67b];
+    const COMBINE_PRIM: [u32; 2] = [word(0x3c, 0x00ff_ffff), 0xfffd_f6db];
     const BILINEAR_HIGH: u32 = 2 << 12;
     const RED_5551: u16 = 0xf801;
     const GREEN_5551: u16 = 0x07c1;
     const CLEAR_5551: u16 = 0x0000;
+    const YELLOW_FILL: u32 = 0xffc1_ffc1;
 
     let (w, h) = (32u32, 32u32);
-    let build_scene = |fb_addr: u32, bind_mip1: bool| -> Vec<u32> {
+    let build_scene = |fb_addr: u32, z_addr: u32, bind_mip1: bool| -> Vec<u32> {
         let mut words = Vec::new();
-        words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (w - 1)), fb_addr]);
-        // 1) Solid fill background (`SolidOpaque` / folded clear).
+        // Clear Z to far (0xfffc) and color to blue [0, 0, 255] (folded uniform seed).
+        words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (w - 1)), z_addr]);
         words.extend(fill_cycle_other_mode(0));
+        words.extend(set_fill_color(0xfffc_fffc));
+        words.extend(fill_rectangle(0, 0, w - 1, h - 1));
+        words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (w - 1)), fb_addr]);
         words.extend(set_fill_color(0x003f_003f));
         words.extend(fill_rectangle(0, 0, w - 1, h - 1));
+
+        // 1) Non-full-screen color FillRectangle (`SolidOpaque`) at [0..8, 0..8] -> yellow.
+        words.extend(set_fill_color(YELLOW_FILL));
+        words.extend(fill_rectangle(0, 0, 7, 7));
+
+        // 2) Non-full-screen Z FillRectangle (`SolidDepthOnly`) at [8..16, 0..8] -> Z = 0,
+        //    then a farther red Z-compared triangle (Z = 0x4000) across [8..16, 0..8]
+        //    which must be occluded so color stays blue [0, 0, 255].
+        words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (w - 1)), z_addr]);
+        words.extend(set_fill_color(0x0000_0000));
+        words.extend(fill_rectangle(8, 0, 15, 7));
+        words.extend([word(0x3e, 0), z_addr]);
+        words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (w - 1)), fb_addr]);
+        words.extend(crate::wire_words::set_other_mode_bits(
+            ONE_CYCLE,
+            0,
+            Z_COMPARE_UPDATE,
+        ));
+        words.extend(COMBINE_PRIM);
+        words.extend(set_prim_color(0, 0, 0xff00_00ff));
+        let mut z_probe = crate::wire_words::EdgeWords {
+            lft: true,
+            yh: crate::wire_words::line(0),
+            ym: crate::wire_words::line(4),
+            yl: crate::wire_words::line(8),
+            xh: crate::wire_words::px(8),
+            xm: crate::wire_words::px(16),
+            xl: crate::wire_words::px(16),
+            ..crate::wire_words::EdgeWords::zeroed()
+        }
+        .words(0, 0x09)
+        .to_vec();
+        z_probe.extend([0x4000u32 << 16, 0, 0, 0]);
+        words.extend(z_probe);
+
         // Load an 8x8 RGBA16 checkerboard into TMEM tile 0.
         words.extend(set_texture_image(0, 2, 8, TEX_ADDR));
         words.extend([word(SET_TILE, (2 << 19) | (2 << 9)), 7 << 24]);
@@ -2888,43 +2931,73 @@ fn host_replay_fast_variants_and_rect_batching_match_status_path_on_gpu() {
             words.extend(set_tile_size_words(1, 7 * 4, 7 * 4));
         }
         words.extend(COMBINE_TEXEL0);
-        // 2) Opaque bilinear TextureRectangle (`SingleTileOpaqueFast` + 2-tri rect batch).
+
+        // 3) Opaque bilinear TextureRectangle (`SingleTileOpaqueFast` + 2-tri rect batch) at [16..24, 0..8].
         words.extend(crate::wire_words::set_other_mode_bits(
             ONE_CYCLE,
             BILINEAR_HIGH,
             0,
         ));
         words.extend([
-            word(0x24, ((16 * 4) << 12) | (16 * 4)),
+            word(0x24, ((24 * 4) << 12) | (8 * 4)),
+            (16 * 4) << 12,
             0,
-            0,
-            (0x0200 << 16) | 0x0200,
+            (0x0400 << 16) | 0x0400,
         ]);
-        // 3) Opaque point-sampled COPY TextureRectangle (`OpaqueSprite` under EdgeSmooth).
+
+        // 4) Translucent bilinear TextureRectangle (`SingleTileBlendFast`) at [24..32, 0..8].
+        //    Use `COMBINE_PRIM` with 50% red alpha (0x80) over blue background.
+        words.extend(COMBINE_PRIM);
+        words.extend(set_prim_color(0, 0, 0xff00_0080));
+        words.extend(crate::wire_words::set_other_mode_bits(
+            ONE_CYCLE,
+            BILINEAR_HIGH,
+            TRANSLUCENT,
+        ));
+        words.extend([
+            word(0x24, ((32 * 4) << 12) | (8 * 4)),
+            (24 * 4) << 12,
+            0,
+            (0x0400 << 16) | 0x0400,
+        ]);
+        words.extend(COMBINE_TEXEL0);
+
+        // 5) Opaque point-sampled COPY TextureRectangle (`OpaqueSprite` under EdgeSmooth) at [0..12, 8..16].
         words.extend(crate::wire_words::set_other_mode_bits(2, 0, 0));
         words.extend([
-            word(0x24, ((31 * 4) << 12) | (15 * 4)),
-            (16 * 4) << 12,
+            word(0x24, ((11 * 4) << 12) | (15 * 4)),
+            8 * 4,
             0,
             (0x1000 << 16) | 0x0400,
         ]);
-        // 4) Alpha-compare cutout bilinear TextureRectangle (`DiscardFast`).
+
+        // 6) Point-sampled cutout TextureRectangle (`Full` color-only under EdgeSmooth) at [12..24, 8..16].
+        words.extend([word(0x39, 0), 0x0000_0080]);
+        words.extend(crate::wire_words::set_other_mode_bits(ONE_CYCLE, 0, 1));
+        words.extend([
+            word(0x24, ((24 * 4) << 12) | (16 * 4)),
+            ((12 * 4) << 12) | (8 * 4),
+            0,
+            (0x0200 << 16) | 0x0200,
+        ]);
+
+        // 7) Alpha-compare cutout bilinear TextureRectangle (`DiscardFast`) at [0..12, 16..28].
         //    Square 12x12 bounds keep the internal quad diagonal symmetric so
         //    4x MSAA centroid derivatives do not depend on coarse-vs-fine
         //    `dpdx`/`dpdy` backend selection.
-        words.extend([word(0x39, 0), 0x0000_0080]);
         words.extend(crate::wire_words::set_other_mode_bits(
             ONE_CYCLE,
             BILINEAR_HIGH,
             1,
         ));
         words.extend([
-            word(0x24, ((16 * 4) << 12) | (28 * 4)),
-            ((4 * 4) << 12) | (16 * 4),
+            word(0x24, ((12 * 4) << 12) | (28 * 4)),
+            16 * 4,
             0,
             (0x0200 << 16) | 0x0200,
         ]);
-        // 5) Magnified LOD triangle (`level = 1`, `footprint < 1.0` -> samples tile 0 only).
+
+        // 8) Magnified opaque LOD triangle (`OpaqueFast`, `level = 1`, `footprint < 1.0` -> tile 0).
         //    When `bind_mip1 == false`, tile 1 is unbound so `needs_status_check()`
         //    forces the full `fs_host` reference path without changing any sampled pixel.
         words.extend(crate::wire_words::set_other_mode_bits(
@@ -2932,26 +3005,55 @@ fn host_replay_fast_variants_and_rect_batching_match_status_path_on_gpu() {
             (1 << 16) | BILINEAR_HIGH,
             0,
         ));
-        let mut tri = crate::wire_words::EdgeWords {
+        let mut lod_opaque = crate::wire_words::EdgeWords {
             lft: true,
             level: 1,
-            yh: crate::wire_words::line(20),
-            ym: crate::wire_words::line(24),
-            yl: crate::wire_words::line(28),
-            xh: crate::wire_words::px(20),
-            xm: crate::wire_words::px(28),
-            xl: crate::wire_words::px(28),
+            yh: crate::wire_words::line(16),
+            ym: crate::wire_words::line(20),
+            yl: crate::wire_words::line(24),
+            xh: crate::wire_words::px(16),
+            xm: crate::wire_words::px(24),
+            xl: crate::wire_words::px(24),
             ..crate::wire_words::EdgeWords::zeroed()
         }
         .words(0, 0x0a)
         .to_vec();
-        tri.extend(crate::wire_words::coefficient_halves(
-            [0, 0, 16_384 << 16, 0],
+        lod_opaque.extend(crate::wire_words::coefficient_halves(
+            [1 << 21, 0, 16_384 << 16, 0],
             [0, 0, 0, 0],
             [0, 0, 0, 0],
             [0, 0, 0, 0],
         ));
-        words.extend(tri);
+        words.extend(lod_opaque);
+
+        // 9) Magnified translucent LOD triangle (`BlendFast`, `level = 1`, texel0 RGB at 50% prim alpha over blue).
+        words.extend(COMBINE_TEXEL0_PRIM_ALPHA);
+        words.extend(set_prim_color(0, 0, 0x0000_0080));
+        words.extend(crate::wire_words::set_other_mode_bits(
+            ONE_CYCLE,
+            (1 << 16) | BILINEAR_HIGH,
+            TRANSLUCENT,
+        ));
+        let mut lod_blend = crate::wire_words::EdgeWords {
+            lft: true,
+            level: 1,
+            yh: crate::wire_words::line(16),
+            ym: crate::wire_words::line(20),
+            yl: crate::wire_words::line(24),
+            xh: crate::wire_words::px(24),
+            xm: crate::wire_words::px(32),
+            xl: crate::wire_words::px(32),
+            ..crate::wire_words::EdgeWords::zeroed()
+        }
+        .words(0, 0x0a)
+        .to_vec();
+        lod_blend.extend(crate::wire_words::coefficient_halves(
+            [1 << 21, 0, 16_384 << 16, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+        ));
+        words.extend(lod_blend);
         words
     };
 
@@ -2978,20 +3080,72 @@ fn host_replay_fast_variants_and_rect_batching_match_status_path_on_gpu() {
                 guest.memory[off..off + 2].copy_from_slice(&color.to_be_bytes());
             }
         }
-        let words = build_scene(guest.fb_addr, bind_mip1);
+        let words = build_scene(guest.fb_addr, guest.z_addr, bind_mip1);
+        let _ = crate::targets::take_recorded_host_color_variants_mask();
         guest.submit(words);
-        guest.present().1
+        let img = guest.present().1;
+        let variants_mask = crate::targets::take_recorded_host_color_variants_mask();
+        (img, variants_mask)
     };
 
     for msaa in [PresentationMsaa::Off, PresentationMsaa::X4] {
-        let fast_img = run(true, msaa);
-        let full_img = run(false, msaa);
+        let (fast_img, fast_mask) = run(true, msaa);
+        let (full_img, full_mask) = run(false, msaa);
+        assert_eq!(
+            fast_mask,
+            crate::targets::HostColorVariant::ALL_MASK,
+            "fast color-only replay ({msaa:?}) must execute all 9 HostColorVariant pipelines (got mask {fast_mask:#x})"
+        );
+        assert_eq!(
+            full_mask, 0,
+            "status-checked reference replay ({msaa:?}) must use fs_host, not color-only variants"
+        );
         assert_eq!(
             fast_img.rgba, full_img.rgba,
-            "specialized color-only host replay variants must match fs_host bit-for-bit ({msaa:?})"
+            "all 9 specialized color-only host replay variants must match fs_host bit-for-bit ({msaa:?})"
         );
-        // Sanity check that the rendered scene actually contains painted non-uniform pixels.
-        assert_ne!(fast_img.at(2, 2), [0, 0, 255]);
-        assert_eq!(fast_img.at(2, 124), [0, 0, 255]);
+
+        // Independent covered-pixel witnesses for every region:
+        // 1) SolidOpaque [0..32, 0..32]: yellow [255, 255, 0].
+        assert_eq!(fast_img.at(16, 16), [255, 255, 0], "SolidOpaque witness");
+        // 2) SolidDepthOnly [32..64, 0..32]: occluded farther red -> stays blue [0, 0, 255].
+        assert_eq!(fast_img.at(48, 16), [0, 0, 255], "SolidDepthOnly witness");
+        // 3) SingleTileOpaqueFast [64..96, 0..32]: painted non-blue checkerboard.
+        assert_ne!(fast_img.at(80, 16), [0, 0, 255], "SingleTileOpaqueFast witness");
+        // 4) SingleTileBlendFast [96..128, 0..32]: 50% red blended over blue.
+        let blend_single = fast_img.at(112, 16);
+        assert!(
+            blend_single[0] > 80 && blend_single[2] > 80,
+            "SingleTileBlendFast witness must blend red over blue: {blend_single:?}"
+        );
+        // 5) OpaqueSprite [0..48, 32..64]: painted non-blue COPY sprite.
+        assert_ne!(fast_img.at(24, 48), [0, 0, 255], "OpaqueSprite witness");
+        let img = &fast_img;
+        // 6) Full color-only cutout sprite [48..96, 32..64]: contains both painted & discarded blue pixels.
+        let full_has_paint = (48..96)
+            .flat_map(|x| (32..64).map(move |y| img.at(x, y)))
+            .any(|p| p != [0, 0, 255]);
+        let full_has_discard = (48..96)
+            .flat_map(|x| (32..64).map(move |y| img.at(x, y)))
+            .any(|p| p == [0, 0, 255]);
+        assert!(full_has_paint && full_has_discard, "Full cutout witness");
+        // 7) DiscardFast [0..48, 64..112]: contains both painted & discarded blue pixels.
+        let disc_has_paint = (0..48)
+            .flat_map(|x| (64..112).map(move |y| img.at(x, y)))
+            .any(|p| p != [0, 0, 255]);
+        let disc_has_discard = (0..48)
+            .flat_map(|x| (64..112).map(move |y| img.at(x, y)))
+            .any(|p| p == [0, 0, 255]);
+        assert!(disc_has_paint && disc_has_discard, "DiscardFast witness");
+        // 8) OpaqueFast LOD triangle [64..96, 64..96]: solid green texel (1, 0) -> [0, 255, 0].
+        assert_eq!(fast_img.at(76, 80), [0, 255, 0], "OpaqueFast LOD witness");
+        // 9) BlendFast LOD triangle [96..128, 64..96]: 50% green blended over blue.
+        let blend_lod = fast_img.at(108, 80);
+        assert!(
+            blend_lod[1] > 80 && blend_lod[2] > 80,
+            "BlendFast LOD witness must blend green over blue: {blend_lod:?}"
+        );
+        // Unpainted background witness.
+        assert_eq!(fast_img.at(4, 124), [0, 0, 255], "background witness");
     }
 }

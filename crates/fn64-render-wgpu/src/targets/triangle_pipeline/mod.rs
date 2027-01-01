@@ -153,6 +153,8 @@ pub use error::TrianglePipelineError;
 pub(crate) use host_replay::{
     HostDepthCompare, HostDrawState, HostReplay, EMPTY_EXTRA_TRIANGLES, HOST_WORDS,
 };
+#[cfg(all(test, feature = "host-gpu-tests"))]
+pub(crate) use host_replay::{take_recorded_host_color_variants_mask, HostColorVariant};
 #[cfg(test)]
 pub use params::fixed_fixture_other_mode;
 pub(crate) use params::{admitted_triangle_fixture, ResolvedFragmentBlendParams};

@@ -1944,12 +1944,11 @@ impl Bank {
             self.touched = whole;
             self.depth = None;
             self.scene = None;
-            self.opaque_overwrite = None;
         } else if !is_uniform_seed_bytes(self.key, &self.seed) {
             self.lineage = Arc::default();
             self.seed = Arc::new(vec![0u8; self.seed.len()]);
-            self.opaque_overwrite = None;
         }
+        self.opaque_overwrite = None;
     }
 
     const fn within_limit(&self) -> Result<(), Loss> {
@@ -3548,43 +3547,57 @@ mod tests {
             .collect();
         let mut bank = Bank::new(key, Arc::new(non_uniform_seed));
 
-        let make_rect_draw = |left: i32, top: i32, right: i32, bottom: i32, mode: crate::state::OtherMode| {
-            RetrievedTriangleDraw {
-                vertices: rectangle_vertices()[0],
-                source: TriangleSource::TextureRectangle,
-                viewport: Some(RectViewportPixels {
-                    left,
-                    top,
-                    right,
-                    bottom,
-                }),
-                other_mode: mode,
-                combine_params: crate::CombineParams::from_wire(0, 0),
-                tile_binding: TileBindingParams::unbound(),
-                blend_color: crate::state::Color4::from_wire(0),
-                env_color: crate::state::Color4::from_wire(0),
-                prim_color: crate::state::PrimColor::from_wire(0, 0),
-                fog_color: crate::state::Color4::from_wire(0),
-                scissor: None,
-                prim_depth: None,
-                combiner_constants: Default::default(),
+        let push_rect = |draws: &mut Vec<RetrievedTriangleDraw>,
+                         left: i32,
+                         top: i32,
+                         right: i32,
+                         bottom: i32,
+                         mode: crate::state::OtherMode,
+                         scissor: Option<crate::targets::RdpScissorRect>| {
+            for vertices in rectangle_vertices() {
+                draws.push(RetrievedTriangleDraw {
+                    vertices,
+                    source: TriangleSource::TextureRectangle,
+                    viewport: Some(RectViewportPixels {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    }),
+                    other_mode: mode,
+                    combine_params: crate::CombineParams::from_wire(0, 0),
+                    tile_binding: TileBindingParams::unbound(),
+                    blend_color: crate::state::Color4::from_wire(0),
+                    env_color: crate::state::Color4::from_wire(0),
+                    prim_color: crate::state::PrimColor::from_wire(0, 0),
+                    fog_color: crate::state::Color4::from_wire(0),
+                    scissor,
+                    prim_depth: None,
+                    combiner_constants: Default::default(),
+                });
             }
         };
         // COPY mode without alpha compare: unconditionally overwrites destination pixels.
         let copy_opaque = crate::state::OtherMode::from_wire(2 << 20, 0);
         // COPY mode with alpha compare: can discard, must NOT count as full overwrite.
         let copy_cutout = crate::state::OtherMode::from_wire(2 << 20, 1);
+        // 1-cycle translucent framebuffer blend (`force_blend = 1`, `cycle0_m = Framebuffer`).
+        let one_cycle_fb_blend =
+            crate::state::OtherMode::from_wire(0, (1 << 14) | (1 << 22));
+        // 1-cycle coverage-times-alpha discard (`CVG_X_ALPHA`).
+        let one_cycle_cvg_x_alpha = crate::state::OtherMode::from_wire(0, 1 << 12);
+        // 1-cycle depth-bearing draw (`Z_CMP | Z_UPD`).
+        let one_cycle_depth = crate::state::OtherMode::from_wire(0, (1 << 4) | (1 << 5));
 
         // Frame 0: push an opaque strip + a cutout sprite touching uncovered
         // pixels (non-full coverage -> no cut, and candidate aborts).
-        let frame0_draws = vec![
-            make_rect_draw(0, 0, 8, 8, copy_opaque),
-            make_rect_draw(10, 2, 14, 6, copy_cutout),
-        ];
+        let mut frame0_draws = Vec::new();
+        push_rect(&mut frame0_draws, 0, 0, 8, 8, copy_opaque, None);
+        push_rect(&mut frame0_draws, 10, 2, 14, 6, copy_cutout, None);
         let op0 = Op::Draws {
             inputs: Arc::new(DrawInputs::untextured(frame0_draws)),
             first: 0,
-            count: 2,
+            count: 4,
             depth_only: false,
         };
         bank.push(op0.clone());
@@ -3592,18 +3605,18 @@ mod tests {
         assert_eq!(bank.ops.len(), 1);
         assert!(!is_uniform_seed_bytes(key, &bank.seed));
 
-        // Frame 1: two opaque COPY halves cover the entire 16x8 target, followed
-        // by a cutout sprite on top. Prior frame 0 must be truncated and the
-        // non-uniform guest seed replaced with a uniform zero seed.
-        let frame1_draws = vec![
-            make_rect_draw(0, 0, 8, 8, copy_opaque),
-            make_rect_draw(8, 0, 16, 8, copy_opaque),
-            make_rect_draw(1, 1, 14, 7, copy_cutout),
-        ];
+        // Frame 1: two paired-triangle opaque COPY halves cover the entire 16x8
+        // target, followed by a cutout sprite on top. Prior frame 0 must be
+        // truncated, the non-uniform guest seed replaced with a uniform zero
+        // seed, and the completed overwrite tracker cleared.
+        let mut frame1_draws = Vec::new();
+        push_rect(&mut frame1_draws, 0, 0, 8, 8, copy_opaque, None);
+        push_rect(&mut frame1_draws, 8, 0, 16, 8, copy_opaque, None);
+        push_rect(&mut frame1_draws, 1, 1, 14, 7, copy_cutout, None);
         let op1 = Op::Draws {
             inputs: Arc::new(DrawInputs::untextured(frame1_draws)),
             first: 0,
-            count: 3,
+            count: 6,
             depth_only: false,
         };
         let op1_idx = bank.ops.len();
@@ -3614,31 +3627,80 @@ mod tests {
             1,
             "full-target opaque TextureRectangle overwrite must truncate dead prior frames"
         );
-        assert_eq!(bank.count, 3);
+        assert_eq!(bank.count, 6);
         assert!(
             is_uniform_seed_bytes(key, &bank.seed),
             "full-target opaque overwrite must switch bank seed to uniform for folded clear"
         );
+        assert!(bank.opaque_overwrite.is_none());
 
-        // Frame 2: a cutout draw touching uncovered pixels BEFORE the opaque
-        // halves aborts the opaque-cut candidate so frame 1 is preserved.
-        let frame2_draws = vec![
-            make_rect_draw(0, 0, 16, 8, copy_cutout),
-            make_rect_draw(0, 0, 16, 8, copy_opaque),
-        ];
-        let op2 = Op::Draws {
-            inputs: Arc::new(DrawInputs::untextured(frame2_draws)),
+        // When `first == 0` and the seed is already uniform, completing a
+        // full-target overwrite still clears the completed tracker.
+        let mut uniform_bank = Bank::new(key, Arc::new(vec![0u8; (EXTENT.0 * EXTENT.1 * 2) as usize]));
+        let mut full_draws = Vec::new();
+        push_rect(&mut full_draws, 0, 0, 16, 8, copy_opaque, None);
+        let full_op = Op::Draws {
+            inputs: Arc::new(DrawInputs::untextured(full_draws)),
             first: 0,
             count: 2,
             depth_only: false,
         };
-        let op2_idx = bank.ops.len();
-        bank.push(op2.clone());
-        bank.note_depth_free_draw(op2_idx, &op2, Rect::of(key));
-        assert_eq!(
-            bank.ops.len(),
-            2,
-            "non-opaque draw reading uncovered pixels before overwrite must not truncate prior frame"
+        uniform_bank.push(full_op.clone());
+        uniform_bank.note_depth_free_draw(0, &full_op, Rect::of(key));
+        assert!(
+            uniform_bank.opaque_overwrite.is_none(),
+            "completed first == 0 overwrite on an already-uniform seed must clear the tracker"
         );
+
+        // Negative cases: none of these may truncate frame 1's history.
+        let fractional_scissor = Some(
+            crate::targets::RdpScissorRect::from_wire_quarter_pixels(0, 1, 0, 16 * 4, 8 * 4),
+        );
+        for (label, draws) in [
+            ("cutout before overwrite", {
+                let mut d = Vec::new();
+                push_rect(&mut d, 0, 0, 16, 8, copy_cutout, None);
+                push_rect(&mut d, 0, 0, 16, 8, copy_opaque, None);
+                d
+            }),
+            ("fractional quarter-pixel scissor", {
+                let mut d = Vec::new();
+                push_rect(&mut d, 0, 0, 16, 8, copy_opaque, fractional_scissor);
+                d
+            }),
+            ("depth-bearing draw", {
+                let mut d = Vec::new();
+                push_rect(&mut d, 0, 0, 16, 8, one_cycle_depth, None);
+                d
+            }),
+            ("framebuffer blend selector", {
+                let mut d = Vec::new();
+                push_rect(&mut d, 0, 0, 16, 8, one_cycle_fb_blend, None);
+                d
+            }),
+            ("coverage-times-alpha discard", {
+                let mut d = Vec::new();
+                push_rect(&mut d, 0, 0, 16, 8, one_cycle_cvg_x_alpha, None);
+                d
+            }),
+        ] {
+            let mut probe = Bank::new(key, Arc::clone(&bank.seed));
+            probe.push(op1.clone());
+            let count = draws.len();
+            let neg_op = Op::Draws {
+                inputs: Arc::new(DrawInputs::untextured(draws)),
+                first: 0,
+                count,
+                depth_only: false,
+            };
+            let idx = probe.ops.len();
+            probe.push(neg_op.clone());
+            probe.note_depth_free_draw(idx, &neg_op, Rect::of(key));
+            assert_eq!(
+                probe.ops.len(),
+                2,
+                "{label} must NOT truncate prior frame history"
+            );
+        }
     }
 }

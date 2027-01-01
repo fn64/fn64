@@ -130,13 +130,15 @@ struct DisplayMode {
 }
 
 // A miss after sustained HD needs only a fresh prime. Short HD bursts
-// back off to avoid repeated sharp/native flashes on marginal scenes, while
-// capping recovery at ~1 s so transient mode switches or spikes do not trap
-// stable scenes in multi-second 1x blur.
+// back off (`20 -> 40 -> 64`) so transient mode switches or spikes recover
+// quickly (~0.33-1.07 s at 60 Hz), while missing again right after recovering
+// at `MAX_RECOVER` latches `SUPPRESS_RECOVER` (256 fields) so marginal
+// periodic scenes (e.g. 64-good / 1-missed) stop flashing at ~1 Hz.
 const PRIME: u16 = 8;
 const STABLE: u16 = 60;
 const RECOVER: u16 = 20;
 const MAX_RECOVER: u16 = 64;
+const SUPPRESS_RECOVER: u16 = 256;
 
 struct Recovery {
     raster_invalidated: bool,
@@ -164,7 +166,11 @@ impl Recovery {
     fn miss(&mut self) {
         if !self.raster_invalidated && self.consecutive >= self.required {
             self.required = if self.consecutive - self.required < STABLE {
-                (self.required * 2).clamp(RECOVER, MAX_RECOVER)
+                if self.required >= MAX_RECOVER {
+                    SUPPRESS_RECOVER
+                } else {
+                    (self.required * 2).clamp(RECOVER, MAX_RECOVER)
+                }
             } else {
                 PRIME
             };
@@ -840,14 +846,20 @@ pub(crate) mod tests {
     #[test]
     fn misses_back_off_to_a_bound_and_a_stable_run_restores_the_shorter_retry() {
         let mut recovery = Recovery::default();
-        for expected in [RECOVER, RECOVER * 2, MAX_RECOVER, MAX_RECOVER] {
+        for expected in [
+            RECOVER,
+            RECOVER * 2,
+            MAX_RECOVER,
+            SUPPRESS_RECOVER,
+            SUPPRESS_RECOVER,
+        ] {
             for _ in 0..recovery.required {
                 recovery.on_time();
             }
             recovery.miss();
             assert_eq!(recovery.required, expected);
         }
-        for _ in 0..MAX_RECOVER + STABLE {
+        for _ in 0..SUPPRESS_RECOVER + STABLE {
             recovery.on_time();
         }
         recovery.miss();
@@ -1201,9 +1213,25 @@ pub(crate) mod tests {
         assert_eq!(switches(b"NNGG", 120), 0);
         assert_eq!(switches(b"GGGGGGGGGGGGGGGG---", 380), 2);
 
-        // Two transient misses separated by < STABLE fields cap recovery at
-        // MAX_RECOVER (64 fields, ~1.07 s at 60 Hz) and reset back to PRIME
-        // after 1 s (STABLE = 60) of clean HD.
+        // Marginal periodic 64-good / 1-missed bursts escalate past the 64-field
+        // ceiling into `SUPPRESS_RECOVER` so recurring ~1 Hz 1-field HD flashes
+        // terminate cleanly instead of repeating indefinitely.
+        let mut marginal_64 = vec![b'G'; 64];
+        marginal_64.push(b'-');
+        assert_eq!(
+            switches(&marginal_64, 65 * 20),
+            8,
+            "64-good / 1-missed bursts must saturate into suppression with 0 recurring flashes"
+        );
+        assert_eq!(
+            switches(&marginal_64, 65 * 60),
+            8,
+            "longer marginal 64-good / 1-missed runs must add 0 further switches after saturation"
+        );
+
+        // Ordinary transient misses recover quickly (`RECOVER = 20`, then
+        // `40`, `64`), while a ceiling miss latches `SUPPRESS_RECOVER` (256)
+        // and a clean sustained run (`required + STABLE`) resets to `PRIME`.
         let mut recovery = Recovery::default();
         for _ in 0..PRIME {
             recovery.on_time();

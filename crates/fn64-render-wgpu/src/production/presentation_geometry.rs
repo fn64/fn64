@@ -2575,18 +2575,23 @@ impl RasterPrefix {
     }
 }
 
-struct CachedRaster {
+struct CachedRaster<S = crate::targets::ReplaySpan> {
     epoch: worker::Epoch,
     key: ColorTargetKey,
     bytes: u64,
     prefix: Option<RasterPrefix>,
-    span: crate::targets::ReplaySpan,
+    span: S,
 }
 
-#[derive(Default)]
-struct RasterCache(Vec<CachedRaster>);
+struct RasterCache<S = crate::targets::ReplaySpan>(Vec<CachedRaster<S>>);
 
-impl RasterCache {
+impl<S> Default for RasterCache<S> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<S> RasterCache<S> {
     fn fits(banks: usize, allocated: u64, incoming: u64) -> bool {
         banks < MAX_REPLAY_BANKS
             && allocated
@@ -2601,7 +2606,7 @@ impl RasterCache {
             .fold(0u64, u64::saturating_add)
     }
 
-    fn store(&mut self, bank: CachedRaster) {
+    fn store(&mut self, bank: CachedRaster<S>) {
         debug_assert!(Self::fits(
             self.0.len(),
             self.allocated_bytes(),
@@ -2616,11 +2621,17 @@ impl RasterCache {
         key: ColorTargetKey,
         bytes: u64,
         scratch_bytes: u64,
-    ) -> Option<CachedRaster> {
+    ) -> Option<CachedRaster<S>> {
         self.0.retain(|bank| bank.epoch == epoch);
-        if let Some(index) = self.0.iter().position(|bank| bank.key == key) {
-            return Some(self.0.remove(index));
-        }
+        // Remove any matching bank before checking the byte cap so its old
+        // footprint is not double-counted while a same-key bank that grew
+        // (e.g. 4:3 -> 16:9 widescreen) still evicts older banks to stay
+        // strictly within `MAX_ATTACHMENT_BYTES`.
+        let matched = self
+            .0
+            .iter()
+            .position(|bank| bank.key == key)
+            .map(|index| self.0.remove(index));
         while !self.0.is_empty()
             && !Self::fits(
                 self.0.len(),
@@ -2630,7 +2641,7 @@ impl RasterCache {
         {
             self.0.remove(0);
         }
-        None
+        matched.filter(|bank| bank.bytes == bytes)
     }
 }
 
@@ -2639,7 +2650,7 @@ fn worker_renderer(
 ) -> impl FnMut(worker::WorkerTask) -> (worker::WorkerOutput, Option<gpu_compose::Submission>) {
     let mut pipe: Option<Result<Box<crate::TrianglePipelineRenderer>, Refusal>> = None;
     let mut composer: Option<gpu_compose::GpuComposer> = None;
-    let mut cache = RasterCache::default();
+    let mut cache: RasterCache = RasterCache::default();
     let mut motion_renderer = motion::MotionScratchRenderer::default();
     // Newest 3 unmodified ordinary 2x Direct GPU endpoints retained on the
     // worker for the active scene epoch while motion capture is enabled.
@@ -3013,9 +3024,9 @@ mod tests {
         let single = attachment_bytes(extent, PresentationMsaa::Off);
         let sampled = attachment_bytes(extent, PresentationMsaa::X4);
         assert_eq!(sampled, single * 5);
-        assert!(RasterCache::fits(1, sampled, sampled));
-        assert!(RasterCache::fits(2, 2 * single, single));
-        assert!(!RasterCache::fits(3, 3 * single, single));
+        assert!(RasterCache::<()>::fits(1, sampled, sampled));
+        assert!(RasterCache::<()>::fits(2, 2 * single, single));
+        assert!(!RasterCache::<()>::fits(3, 3 * single, single));
         let largest = attachment_bytes(
             TriangleTargetExtent {
                 width: 4096,
@@ -3023,8 +3034,87 @@ mod tests {
             },
             PresentationMsaa::X4,
         );
-        assert!(RasterCache::fits(0, 0, largest));
-        assert!(!RasterCache::fits(1, sampled, largest));
+        assert!(RasterCache::<()>::fits(0, 0, largest));
+        assert!(!RasterCache::<()>::fits(1, sampled, largest));
+    }
+
+    #[test]
+    fn raster_cache_same_key_growth_evicts_to_stay_within_384_mib_cap() {
+        let epoch = worker::Epoch {
+            scale: 4,
+            scene: 0,
+        };
+        let key = |addr: u32| {
+            ColorTargetKey::try_new(
+                fn64_render_ir::PhysicalAddress::try_new(addr).unwrap(),
+                crate::ColorTargetExtent::try_new(512, 384).unwrap(),
+                crate::ColorTargetFormat::Rgba16,
+            )
+            .unwrap()
+        };
+        let k0 = key(0x0010_0000);
+        let k1 = key(0x0020_0000);
+        let k2 = key(0x0030_0000);
+        // 3 banks at 512x384 @ 4x (2048x1536) + 4x MSAA = 3 * 120 MiB = 360 MiB.
+        let pillarboxed_bytes = attachment_bytes(
+            TriangleTargetExtent {
+                width: 512 * 4,
+                height: 384 * 4,
+            },
+            PresentationMsaa::X4,
+        );
+        let widescreen_bytes = attachment_bytes(
+            TriangleTargetExtent {
+                width: 682 * 4,
+                height: 384 * 4,
+            },
+            PresentationMsaa::X4,
+        );
+        assert_eq!(pillarboxed_bytes * 3, 360 * 1024 * 1024);
+        assert!(pillarboxed_bytes * 2 + widescreen_bytes > MAX_ATTACHMENT_BYTES);
+
+        let mut cache: RasterCache<()> = RasterCache::default();
+        for k in [k0, k1, k2] {
+            assert!(cache.take(epoch, k, pillarboxed_bytes, 0).is_none());
+            cache.store(CachedRaster {
+                epoch,
+                key: k,
+                bytes: pillarboxed_bytes,
+                prefix: None,
+                span: (),
+            });
+        }
+        assert_eq!(cache.0.len(), 3);
+        assert_eq!(cache.allocated_bytes(), pillarboxed_bytes * 3);
+
+        // Same-size reuse on k0 returns the existing bank and keeps all 3 resident.
+        let reused = cache.take(epoch, k0, pillarboxed_bytes, 0);
+        assert!(reused.is_some());
+        cache.store(reused.unwrap());
+        assert_eq!(cache.0.len(), 3);
+
+        // Same-key growth on k0 (512x384 -> 682x384 widescreen) must drop the
+        // undersized span, evict older bank(s) so total stays <= 384 MiB, and
+        // allow storing the enlarged bank without tripping debug_assert.
+        let grown = cache.take(epoch, k0, widescreen_bytes, 0);
+        assert!(
+            grown.is_none(),
+            "resized bank must not reuse an attachment of different byte size"
+        );
+        cache.store(CachedRaster {
+            epoch,
+            key: k0,
+            bytes: widescreen_bytes,
+            prefix: None,
+            span: (),
+        });
+        assert!(
+            cache.allocated_bytes() <= MAX_ATTACHMENT_BYTES,
+            "allocated {} exceeded cap {}",
+            cache.allocated_bytes(),
+            MAX_ATTACHMENT_BYTES
+        );
+        assert_eq!(cache.0.len(), 2);
     }
 
     #[test]
