@@ -3377,12 +3377,11 @@ fn push_controls_action_as_couch_command(
             commands.push(CouchCommand::ResetControlsToDefault);
         }
         ControlsAction::ArmCapture(cap) => match cap {
-            crate::model::Capture::Pad(btn)
-            | crate::model::Capture::Key(crate::model::BindTarget::Button(btn)) => {
+            crate::model::Capture::Pad(btn) => {
                 commands.push(CouchCommand::BeginButtonRemap(btn));
             }
-            crate::model::Capture::Key(crate::model::BindTarget::Stick(dir)) => {
-                commands.push(CouchCommand::BeginStickKeyRemap(dir));
+            crate::model::Capture::Key(target) => {
+                commands.push(CouchCommand::BeginKeyRemap(target));
             }
         },
         ControlsAction::ClearKeyBind(target) => match target {

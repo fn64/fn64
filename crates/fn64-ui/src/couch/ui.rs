@@ -377,12 +377,27 @@ impl CouchUi {
         false
     }
 
+    /// Cancel Phase A of "Change a button" back to Main (triggered by Circle/Back).
+    pub fn cancel_controls_physical_pick(&mut self) -> bool {
+        if self.home.controls_open && self.home.controls_state.awaiting_physical_button() {
+            self.home.controls_state.screen = crate::controls::OnePadScreen::Main;
+            self.home.controls_state.request_initial_focus = true;
+            self.release_focus();
+            self.focus_nav_sync_pending = true;
+            return true;
+        }
+        false
+    }
+
     pub fn set_controls_open(&mut self, open: bool) {
         if self.home.controls_open != open {
             self.home.controls_open = open;
             if !open {
                 self.home.controls_capture = None;
+                self.home.controls_state.clear_draft();
                 self.home.controls_state.reset_subscreen();
+            } else {
+                self.home.controls_state.request_initial_focus = true;
             }
             self.release_focus();
             if open {
@@ -1200,16 +1215,32 @@ impl CouchUi {
                     return true;
                 }
                 GamepadNavEvent::Up => {
-                    self.push_key(egui::Key::Tab, egui::Modifiers::SHIFT);
+                    if !self
+                        .home
+                        .controls_state
+                        .step_target_grid_focus(self.context(), 0, -1)
+                    {
+                        self.push_key(egui::Key::Tab, egui::Modifiers::SHIFT);
+                    }
                 }
                 GamepadNavEvent::Down => {
-                    self.push_key(egui::Key::Tab, egui::Modifiers::NONE);
+                    if !self
+                        .home
+                        .controls_state
+                        .step_target_grid_focus(self.context(), 0, 1)
+                    {
+                        self.push_key(egui::Key::Tab, egui::Modifiers::NONE);
+                    }
                 }
                 GamepadNavEvent::Left => {
                     if self.home.controls_state.screen == crate::controls::OnePadScreen::StickAndPak
                     {
                         self.push_key(egui::Key::ArrowLeft, egui::Modifiers::NONE);
-                    } else {
+                    } else if !self
+                        .home
+                        .controls_state
+                        .step_target_grid_focus(self.context(), -1, 0)
+                    {
                         self.push_key(egui::Key::Tab, egui::Modifiers::SHIFT);
                     }
                 }
@@ -1217,7 +1248,11 @@ impl CouchUi {
                     if self.home.controls_state.screen == crate::controls::OnePadScreen::StickAndPak
                     {
                         self.push_key(egui::Key::ArrowRight, egui::Modifiers::NONE);
-                    } else {
+                    } else if !self
+                        .home
+                        .controls_state
+                        .step_target_grid_focus(self.context(), 1, 0)
+                    {
                         self.push_key(egui::Key::Tab, egui::Modifiers::NONE);
                     }
                 }
@@ -2076,6 +2111,18 @@ impl CouchUi {
                 HarvestBounds::Any,
                 None,
                 false,
+            )
+        } else if self.home.controls_open
+            && !self.launching
+            && !self.ftue_active
+            && !self.game_settings_open
+        {
+            (
+                FocusZoneId::CONTROLLERS,
+                ZoneLayout::VerticalList,
+                HarvestBounds::Any,
+                None,
+                true,
             )
         } else if build_queue_drawn {
             let top_h = if screen_rect.width() < 960.0 {
@@ -3352,5 +3399,75 @@ mod dual_input_nav_tests {
         // Back closes Controls cleanly back to Settings.
         assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
         assert!(!ui.controls_open());
+    }
+
+    #[test]
+    fn n1_home_controls_initial_focus_and_down_activate_selects_classic_without_leaking() {
+        let mut ui = CouchUi::new();
+        ui.select_home_tab(HomeTab::Settings);
+        ui.set_controls_open(true);
+
+        let mut inspector = crate::controls::ControlsInspectorSnapshot::default();
+        inspector.ports[0].connected = true;
+        inspector.ports[0].detected_profile = crate::controls::ControllerProfile::PlayStation;
+        inspector.ports[0].effective_profile = crate::controls::ControllerProfile::PlayStation;
+        let mut snap = sample_home(InputGlyphSet::ShapeButtons);
+        snap.controls_inspector = Some(inspector);
+
+        // First frame places initial focus cleanly on `Modern` (inside CONTROLLERS),
+        // NOT `< Settings`.
+        let _ = step_home(&mut ui, &snap);
+        assert!(
+            ui.focus_graph()
+                .zones()
+                .iter()
+                .any(|z| z.id() == FocusZoneId::CONTROLLERS),
+            "Live focus graph must register FocusZoneId::CONTROLLERS while Controls is open"
+        );
+
+        // Down moves from Modern -> Classic, Activate (A) emits SelectControlPresetById("classic-wrestling").
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Down));
+        let _ = step_home(&mut ui, &snap);
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Activate));
+        let frame = step_home(&mut ui, &snap);
+        assert!(
+            frame.commands.contains(&CouchCommand::SelectControlPresetById(
+                crate::controls::BuiltInPreset::ClassicWrestling
+                    .id()
+                    .to_owned()
+            )),
+            "Down + A from Modern must select Classic; got {:?}",
+            frame.commands
+        );
+
+        // B8 still holds: LB/RB + A never leaks to Home tabs or launches a game.
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::NextTab));
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::PrevTab));
+        assert_eq!(ui.home_tab(), HomeTab::Settings);
+    }
+
+    #[test]
+    fn n3_gamepad_cancel_exits_change_button_back_to_main() {
+        let mut ui = CouchUi::new();
+        ui.select_home_tab(HomeTab::Settings);
+        ui.set_controls_open(true);
+        ui.controls_state_mut().screen = crate::controls::OnePadScreen::ChangeButton;
+        ui.controls_state_mut().selected_physical = None;
+
+        // Phase A: Circle / cancel_controls_physical_pick exits back to Main.
+        assert!(ui.controls_wants_raw_input());
+        assert!(ui.cancel_controls_physical_pick());
+        assert_eq!(
+            ui.controls_state_mut().screen,
+            crate::controls::OnePadScreen::Main
+        );
+
+        // Also GamepadNavEvent::Back from Phase A exits back to Main.
+        ui.controls_state_mut().screen = crate::controls::OnePadScreen::ChangeButton;
+        assert!(ui.handle_gamepad_nav(GamepadNavEvent::Back));
+        assert_eq!(
+            ui.controls_state_mut().screen,
+            crate::controls::OnePadScreen::Main
+        );
     }
 }

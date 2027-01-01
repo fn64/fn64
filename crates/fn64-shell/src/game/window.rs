@@ -3125,6 +3125,7 @@ impl WindowApp {
             | CouchCommand::DeleteCustomControlPreset { .. }
             | CouchCommand::ResetControlsToDefault
             | CouchCommand::ClearButtonBinding { .. }
+            | CouchCommand::BeginKeyRemap(_)
             | CouchCommand::BeginStickKeyRemap(_)
             | CouchCommand::ClearStickKeyBinding(_)) => {
                 if matches!(
@@ -4914,6 +4915,7 @@ fn apply_controller_studio_command_for_port(
         }
         CouchCommand::KeepControlsForEveryGame => {
             config.promote_port_controls_to_global(port);
+            let _ = config.reset_active_game_profile();
             config.save();
             Some("Saved layout for every game.")
         }
@@ -4942,6 +4944,9 @@ fn apply_controller_studio_command_for_port(
             None
         }
         CouchCommand::SelectControlPresetById(id) => {
+            if config.active_game_id().is_some() {
+                let _ = config.enable_active_game_profile();
+            }
             if crate::input_presets::apply_preset_by_id(config, port, id) {
                 config.save();
             }

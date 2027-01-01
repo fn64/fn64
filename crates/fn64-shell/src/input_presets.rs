@@ -242,6 +242,7 @@ pub struct OwnedControlsInspector {
     pub can_use_per_game: bool,
     pub has_game_override: bool,
     pub active_preset_id: String,
+    pub global_preset_label: String,
     pub custom_presets: Vec<(String, String, usize, String)>,
     pub key_labels: [Option<String>; 14],
     pub pad_buttons: [Option<PhysicalButton>; 14],
@@ -305,6 +306,7 @@ impl OwnedControlsInspector {
             can_use_per_game: self.can_use_per_game,
             has_game_override: self.has_game_override,
             active_preset_id: self.active_preset_id.as_str(),
+            global_preset_label: self.global_preset_label.as_str(),
             custom_presets: custom_buf.as_slice(),
             bindings,
             stick_key_labels,
@@ -434,6 +436,15 @@ pub fn build_controls_inspector(
         ControlScope::Global
     };
 
+    let global_preset_id = config.global_active_preset_id_for_port(port_idx);
+    let global_preset_label = if let Some(builtin) = BuiltInPreset::from_id(&global_preset_id) {
+        builtin.one_pad_title().to_owned()
+    } else if let Some(custom) = config.custom_presets.iter().find(|p| p.id == global_preset_id) {
+        custom.name.clone()
+    } else {
+        BuiltInPreset::Modern.one_pad_title().to_owned()
+    };
+
     OwnedControlsInspector {
         selected_port: (port_idx + 1) as u8,
         port_names,
@@ -449,6 +460,7 @@ pub fn build_controls_inspector(
         can_use_per_game,
         has_game_override,
         active_preset_id: config.effective_active_preset_id_for_port(port_idx),
+        global_preset_label,
         custom_presets,
         key_labels,
         pad_buttons,
@@ -1224,6 +1236,168 @@ mod tests {
         assert_eq!(
             cfg.effective_active_preset_id_for_port(1),
             BuiltInPreset::Modern.id()
+        );
+    }
+
+    #[test]
+    fn n2_ingame_only_in_game_keeps_global_intact_and_in_every_game_clears_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let fn64_toml = dir.path().join("fn64.toml");
+        let mut cfg = InputConfig::load_in(Some(dir.path()));
+        cfg.fn64_toml_path = Some(fn64_toml.clone());
+        assert!(apply_preset_by_id(&mut cfg, 0, BuiltInPreset::Modern.id()));
+        cfg.save();
+
+        let game_a = "1".repeat(64);
+        let game_b = "2".repeat(64);
+        let mut video = crate::video_config::VideoConfig::default();
+        let mut audio = crate::audio_config::AudioConfig::default();
+
+        // Launch Game A -> switch to Shooter -> KeepControlsForGameOnly.
+        cfg.set_active_game(Some(game_a.clone()));
+        crate::overlay::apply_commands_with_lock_and_port(
+            &[
+                fn64_ui::UiCommand::SelectControlPreset(
+                    BuiltInPreset::DualStickShooter.id().to_owned(),
+                ),
+                fn64_ui::UiCommand::KeepControlsForGameOnly,
+            ],
+            &mut cfg,
+            &mut video,
+            &mut audio,
+            None,
+            true,
+            None,
+            false,
+            0,
+        );
+
+        // Global preset stays Modern ("Other games stay on Modern"), Game A uses Shooter.
+        assert_eq!(
+            cfg.global_active_preset_id_for_port(0),
+            BuiltInPreset::Modern.id()
+        );
+        assert_eq!(
+            cfg.effective_active_preset_id_for_port(0),
+            BuiltInPreset::DualStickShooter.id()
+        );
+
+        // Reload fresh from disk: Game A uses Shooter, Game B still uses Modern!
+        let mut reloaded = InputConfig::load_in(Some(dir.path()));
+        reloaded.fn64_toml_path = Some(fn64_toml.clone());
+        reloaded.set_active_game(Some(game_a.clone()));
+        assert_eq!(
+            reloaded.effective_active_preset_id_for_port(0),
+            BuiltInPreset::DualStickShooter.id()
+        );
+        reloaded.set_active_game(Some(game_b.clone()));
+        assert_eq!(
+            reloaded.effective_active_preset_id_for_port(0),
+            BuiltInPreset::Modern.id()
+        );
+
+        // Choose "Same as other games" on Game A -> returns to Modern.
+        reloaded.set_active_game(Some(game_a.clone()));
+        crate::overlay::apply_commands_with_lock_and_port(
+            &[fn64_ui::UiCommand::UseGlobalControlsForGame],
+            &mut reloaded,
+            &mut video,
+            &mut audio,
+            None,
+            true,
+            None,
+            false,
+            0,
+        );
+        assert!(!reloaded.has_active_game_profile());
+        assert_eq!(
+            reloaded.effective_active_preset_id_for_port(0),
+            BuiltInPreset::Modern.id()
+        );
+
+        // Switch to Classic -> "In every game" promotes globally AND clears Game A override
+        // so Game B inherits Classic and future global edits reach Game A too.
+        crate::overlay::apply_commands_with_lock_and_port(
+            &[
+                fn64_ui::UiCommand::SelectControlPreset(
+                    BuiltInPreset::ClassicWrestling.id().to_owned(),
+                ),
+                fn64_ui::UiCommand::KeepControlsForEveryGame,
+            ],
+            &mut reloaded,
+            &mut video,
+            &mut audio,
+            None,
+            true,
+            None,
+            false,
+            0,
+        );
+        assert!(!reloaded.has_active_game_profile());
+        reloaded.set_active_game(Some(game_b));
+        assert_eq!(
+            reloaded.effective_active_preset_id_for_port(0),
+            BuiltInPreset::ClassicWrestling.id()
+        );
+    }
+
+    #[test]
+    fn n4_undo_after_saving_custom_layout_preserves_saved_custom_preset_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let fn64_toml = dir.path().join("fn64.toml");
+        let mut cfg = InputConfig::load_in(Some(dir.path()));
+        cfg.fn64_toml_path = Some(fn64_toml.clone());
+        assert!(apply_preset_by_id(&mut cfg, 0, BuiltInPreset::Modern.id()));
+
+        let before_first_swap = cfg.clone();
+        cfg.swap_physical_pad_button_for_port(0, GamepadButton::LeftTrigger2, Some(N64Button::R));
+        let saved = cfg.save_custom_preset("Mine", 0);
+        cfg.save();
+        assert_eq!(cfg.custom_presets.len(), 1);
+
+        // Swap again, then Undo using restore_bindings_from_snapshot: custom preset "Mine" MUST survive!
+        let before_second_swap = cfg.clone();
+        cfg.swap_physical_pad_button_for_port(0, GamepadButton::South, Some(N64Button::B));
+        cfg.restore_bindings_from_snapshot(&before_second_swap);
+        // Even restoring an older pre-save snapshot must never delete saved custom presets!
+        cfg.restore_bindings_from_snapshot(&before_first_swap);
+        cfg.save();
+
+        assert_eq!(cfg.custom_presets.len(), 1);
+        assert_eq!(cfg.custom_presets[0].id, saved.id);
+
+        let reloaded = InputConfig::load_in(Some(dir.path()));
+        assert_eq!(reloaded.custom_presets.len(), 1);
+        assert_eq!(reloaded.custom_presets[0].name, "Mine");
+    }
+
+    #[test]
+    fn b7_deleting_active_custom_preset_resets_live_bindings_back_to_modern() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = InputConfig::load_in(Some(dir.path()));
+        cfg.fn64_toml_path = Some(dir.path().join("fn64.toml"));
+        assert!(apply_preset_by_id(
+            &mut cfg,
+            0,
+            BuiltInPreset::DualStickShooter.id()
+        ));
+        // Z is currently RightTrigger2 in Shooter. Save as custom & activate.
+        let custom = cfg.save_custom_preset("CustomZ", 0);
+        assert_eq!(cfg.effective_active_preset_id_for_port(0), custom.id);
+        assert_eq!(
+            cfg.effective_gamepad_map_for_port(0).get(&N64Button::Z),
+            Some(&GamepadButton::RightTrigger2)
+        );
+
+        // Deleting the active custom preset must fall back to Modern ID AND Modern bindings (Z = LeftTrigger2).
+        assert!(cfg.delete_custom_preset(&custom.id));
+        assert_eq!(
+            cfg.effective_active_preset_id_for_port(0),
+            BuiltInPreset::Modern.id()
+        );
+        assert_eq!(
+            cfg.effective_gamepad_map_for_port(0).get(&N64Button::Z),
+            Some(&GamepadButton::LeftTrigger2)
         );
     }
 }

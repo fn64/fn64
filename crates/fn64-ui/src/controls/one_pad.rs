@@ -851,14 +851,17 @@ fn draw_keyboard_pad(
     let mut out = OnePadInteraction::default();
     let painter = ui.painter().clone();
 
-    let gap = if spec.compact { 3.5 } else { 7.0 };
-    // Row widths in unit key widths (11.6 units wide, 3 rows tall)
-    let unit_w = ((rect.width() - gap * 11.0) / 11.4).clamp(18.0, 62.0);
-    let key_h = (unit_w * 0.96).min((rect.height() - gap * 2.0) / 3.0);
-    let total_w = unit_w * 11.4 + gap * 10.0;
+    let gap = if spec.compact { 3.5 } else { 6.0 };
+    // Row 0 = 11.4u, Row 1 = 12.4u (1.7 + 9*1.0 + 1.7), Row 2 = 12.1u (2.1 + 10*1.0).
+    // Size from the true widest row (12.4 units + 10 gaps) so Enter and `/`
+    // never clip at Couch 1.25x or Tv scales.
+    let max_units = 12.4_f32;
+    let unit_w = ((rect.width() - gap * 10.0) / max_units).clamp(14.0, 56.0);
+    let key_h = (unit_w * 0.98).min((rect.height() - gap * 2.0) / 3.0);
+    let total_w = unit_w * max_units + gap * 10.0;
     let total_h = key_h * 3.0 + gap * 2.0;
     let origin = Pos2::new(
-        rect.center().x - total_w * 0.5,
+        (rect.center().x - total_w * 0.5).max(rect.left()),
         rect.center().y - total_h * 0.5,
     );
 
@@ -910,7 +913,7 @@ fn draw_keyboard_pad(
         let mut x = origin.x;
         let y = origin.y + r_idx as f32 * (key_h + gap);
         for &(key_id, mult) in *row {
-            let kw = unit_w * mult + if mult > 1.0 { gap * (mult - 1.0) * 0.5 } else { 0.0 };
+            let kw = unit_w * mult;
             let krect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(kw, key_h));
             x += kw + gap;
 

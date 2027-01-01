@@ -122,6 +122,8 @@ pub struct Overlay {
     reset_armed: bool,
     /// Persistent presentation state for the Comp B + Comp C Controls Inspector.
     controls_state: ControlsInspectorState,
+    /// True when the latest Controls snapshot had an active game for per-game scope.
+    last_can_use_per_game: bool,
     /// Whether the opt-in Debug tab is enabled by the host (`UiSnapshot::debug`).
     debug_tab_enabled: bool,
 }
@@ -191,6 +193,7 @@ impl Overlay {
             started: std::time::Instant::now(),
             reset_armed: false,
             controls_state: ControlsInspectorState::default(),
+            last_can_use_per_game: false,
             debug_tab_enabled: false,
         }
     }
@@ -253,6 +256,12 @@ impl Overlay {
         self.open = !self.open;
         self.capture = None;
         self.reset_armed = false;
+        if !self.open {
+            self.controls_state.clear_draft();
+            self.controls_state.reset_subscreen();
+        } else {
+            self.controls_state.request_initial_focus = true;
+        }
         // Undrained input events from the closing frame must not replay into
         // the next open.
         self.events.clear();
@@ -263,6 +272,8 @@ impl Overlay {
         self.open = false;
         self.capture = None;
         self.reset_armed = false;
+        self.controls_state.clear_draft();
+        self.controls_state.reset_subscreen();
     }
 
     /// Jump to a tab (F1/F2/F3 while the panel is open). Drops any pending
@@ -315,33 +326,69 @@ impl Overlay {
                 if self.capture.take().is_some() {
                     return true;
                 }
-                if self.tab == Tab::Input && self.controls_state.screen != OnePadScreen::Main {
-                    if self.controls_state.screen == OnePadScreen::ChangeButton
-                        && self.controls_state.selected_physical.is_some()
-                    {
-                        self.controls_state.selected_physical = None;
-                        self.controls_state.preview_target = None;
-                    } else {
-                        self.controls_state.screen = OnePadScreen::Main;
+                if self.tab == Tab::Input {
+                    if self.controls_state.profile_picker_open {
+                        self.controls_state.profile_picker_open = false;
+                        return true;
                     }
-                    return true;
+                    if self.controls_state.screen != OnePadScreen::Main {
+                        if self.controls_state.screen == OnePadScreen::ChangeButton
+                            && self.controls_state.selected_physical.is_some()
+                        {
+                            self.controls_state.selected_physical = None;
+                            self.controls_state.preview_target = None;
+                        } else {
+                            self.controls_state.screen = OnePadScreen::Main;
+                            self.controls_state.request_initial_focus = true;
+                        }
+                        return true;
+                    }
+                    if self.controls_state.draft_dirty && self.last_can_use_per_game {
+                        self.controls_state.screen = OnePadScreen::KeepLayout;
+                        self.controls_state.request_initial_focus = true;
+                        return true;
+                    }
                 }
                 self.close();
                 true
             }
             GamepadNavEvent::Up if self.open && self.capture.is_none() => {
+                if self.tab == Tab::Input
+                    && self
+                        .controls_state
+                        .step_target_grid_focus(&self.ctx, 0, -1)
+                {
+                    return true;
+                }
                 self.push_nav_key(egui::Key::Tab, egui::Modifiers::SHIFT);
                 true
             }
             GamepadNavEvent::Down if self.open && self.capture.is_none() => {
+                if self.tab == Tab::Input
+                    && self.controls_state.step_target_grid_focus(&self.ctx, 0, 1)
+                {
+                    return true;
+                }
                 self.push_nav_key(egui::Key::Tab, egui::Modifiers::NONE);
                 true
             }
             GamepadNavEvent::Left if self.open && self.capture.is_none() => {
+                if self.tab == Tab::Input
+                    && self
+                        .controls_state
+                        .step_target_grid_focus(&self.ctx, -1, 0)
+                {
+                    return true;
+                }
                 self.push_nav_key(egui::Key::ArrowLeft, egui::Modifiers::NONE);
                 true
             }
             GamepadNavEvent::Right if self.open && self.capture.is_none() => {
+                if self.tab == Tab::Input
+                    && self.controls_state.step_target_grid_focus(&self.ctx, 1, 0)
+                {
+                    return true;
+                }
                 self.push_nav_key(egui::Key::ArrowRight, egui::Modifiers::NONE);
                 true
             }
@@ -445,6 +492,16 @@ impl Overlay {
         false
     }
 
+    /// Cancel Phase A of "Change a button" back to Main (triggered by Circle/Back).
+    pub fn cancel_controls_physical_pick(&mut self) -> bool {
+        if self.controls_awaiting_physical_button() {
+            self.controls_state.screen = OnePadScreen::Main;
+            self.controls_state.request_initial_focus = true;
+            return true;
+        }
+        false
+    }
+
     /// Access the controls presentation state (for tests and snapshot setup).
     pub fn controls_state_mut(&mut self) -> &mut ControlsInspectorState {
         &mut self.controls_state
@@ -490,6 +547,11 @@ impl Overlay {
             .native_pixels_per_point = Some(scale);
 
         self.set_debug_tab_enabled(snapshot.debug.is_some());
+        self.last_can_use_per_game = snapshot
+            .input
+            .inspector
+            .as_ref()
+            .is_some_and(|i| i.can_use_per_game);
 
         let mut capture = self.capture;
         let mut reset_armed = self.reset_armed;
@@ -1299,6 +1361,7 @@ fn synthesize_inspector_from_input<'a>(input: &'a InputSnapshot<'a>) -> Controls
         can_use_per_game: false,
         has_game_override: false,
         active_preset_id: BuiltInPreset::Modern.id(),
+        global_preset_label: BuiltInPreset::Modern.one_pad_title(),
         custom_presets: &[],
         bindings,
         stick_key_labels,

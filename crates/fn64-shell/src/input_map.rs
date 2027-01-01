@@ -1255,6 +1255,61 @@ impl InputConfig {
             .into()
     }
 
+    /// Active global (all-games) preset id for 0-based `port in 0..4`, ignoring
+    /// any per-game override. Used by "Keep this layout?" so `"Other games stay
+    /// on ..."` names the true global layout.
+    pub fn global_active_preset_id_for_port(&self, port: usize) -> String {
+        if let Some(p) = PlayerPort::any_from_zero_based(port) {
+            if let Some(id) = self.port_preset_ids.get(&p) {
+                return id.clone();
+            }
+        }
+        if port == 0 {
+            if let Some(id) = self.active_preset_id.as_deref() {
+                return id.to_owned();
+            }
+            return fn64_ui::BuiltInPreset::from_legacy_preset(self.controller_preset.into())
+                .id()
+                .to_owned();
+        }
+        let base = self.gamepad_map_for_port(port);
+        for builtin in fn64_ui::BuiltInPreset::ALL {
+            if *base == crate::input_presets::gamepad_map_for_builtin(builtin) {
+                return builtin.id().to_owned();
+            }
+        }
+        for custom in &self.custom_presets {
+            if *base == custom.gamepad {
+                return custom.id.clone();
+            }
+        }
+        self.active_preset_id.clone().unwrap_or_else(|| {
+            fn64_ui::BuiltInPreset::from_legacy_preset(self.controller_preset.into())
+                .id()
+                .to_owned()
+        })
+    }
+
+    /// Restore live bindings, tuning, presets, and per-game profiles from a
+    /// pre-edit undo snapshot WITHOUT wiping any user-saved `custom_presets`.
+    pub fn restore_bindings_from_snapshot(&mut self, prev: &InputConfig) {
+        self.keyboard = prev.keyboard.clone();
+        self.keyboard_stick = prev.keyboard_stick.clone();
+        self.gamepad = prev.gamepad.clone();
+        self.port_gamepads = prev.port_gamepads.clone();
+        self.deadzone = prev.deadzone;
+        self.stick_sensitivity = prev.stick_sensitivity;
+        self.octagonal_gate = prev.octagonal_gate;
+        self.right_stick = prev.right_stick;
+        self.controller_preset = prev.controller_preset;
+        self.active_preset_id = prev.active_preset_id.clone();
+        self.port_preset_ids = prev.port_preset_ids.clone();
+        self.profile_overrides = prev.profile_overrides.clone();
+        self.rumble_enabled = prev.rumble_enabled;
+        self.rumble_intensity = prev.rumble_intensity;
+        self.game_profiles = prev.game_profiles.clone();
+    }
+
     /// Active preset id (`"modern"`, `"classic-wrestling"`, `"dual-stick-shooter"`,
     /// `"nso-n64"`, or a custom preset id) for 0-based `port in 0..4`.
     pub fn effective_active_preset_id_for_port(&self, port: usize) -> String {
@@ -1488,7 +1543,8 @@ impl InputConfig {
         true
     }
 
-    /// Delete a custom user preset, falling back to `"modern"` wherever it was selected.
+    /// Delete a custom user preset, falling back to `"modern"` AND restoring
+    /// Modern gamepad bindings wherever the deleted preset was active.
     pub fn delete_custom_preset(&mut self, id: &str) -> bool {
         let before = self.custom_presets.len();
         self.custom_presets.retain(|p| p.id != id);
@@ -1496,21 +1552,53 @@ impl InputConfig {
             return false;
         }
         let fallback = fn64_ui::BuiltInPreset::Modern.id().to_owned();
-        if self.active_preset_id.as_deref() == Some(id) {
+        let modern_map = crate::input_presets::modern_gamepad_map();
+        let modern_stored = StoredControllerPreset::from(
+            fn64_ui::BuiltInPreset::Modern.to_legacy_preset(),
+        );
+        if self.active_preset_id.as_deref() == Some(id)
+            || self.port_preset_ids.get(&PlayerPort::P1).map(String::as_str) == Some(id)
+        {
             self.active_preset_id = Some(fallback.clone());
+            self.port_preset_ids.insert(PlayerPort::P1, fallback.clone());
+            self.controller_preset = modern_stored;
+            self.gamepad = modern_map.clone();
         }
-        for preset_id in self.port_preset_ids.values_mut() {
+        for (&port, preset_id) in self.port_preset_ids.iter_mut() {
             if preset_id == id {
                 *preset_id = fallback.clone();
+                if port != PlayerPort::P1 {
+                    self.port_gamepads.insert(port, modern_map.clone());
+                }
             }
         }
         for profile in self.game_profiles.values_mut() {
-            if profile.active_preset_id.as_deref() == Some(id) {
+            if profile.active_preset_id.as_deref() == Some(id)
+                || profile
+                    .port_preset_ids
+                    .get(&PlayerPort::P1)
+                    .map(String::as_str)
+                    == Some(id)
+            {
                 profile.active_preset_id = Some(fallback.clone());
+                profile
+                    .port_preset_ids
+                    .insert(PlayerPort::P1, fallback.clone());
+                profile.controller_preset = Some(modern_stored);
+                profile.gamepad = modern_map.clone();
+                profile.gamepad_unbound.clear();
+                for btn in N64Button::ALL {
+                    if !profile.gamepad.contains_key(&btn) {
+                        profile.gamepad_unbound.insert(btn);
+                    }
+                }
             }
-            for preset_id in profile.port_preset_ids.values_mut() {
+            for (&port, preset_id) in profile.port_preset_ids.iter_mut() {
                 if preset_id == id {
                     *preset_id = fallback.clone();
+                    if port != PlayerPort::P1 {
+                        profile.port_gamepads.insert(port, modern_map.clone());
+                    }
                 }
             }
         }
@@ -1744,9 +1832,11 @@ impl InputConfig {
             Err(_) => Self::default(),
         };
         loaded.config_dir_override = config_dir_override.map(std::path::Path::to_path_buf);
-        let paths =
-            crate::profile_paths::ProfilePaths::from_config_override(config_dir_override);
-        if let Some(fn64_path) = paths.fn64_toml_path() {
+        let fn64_path = match config_dir_override {
+            Some(dir) => Some(dir.join("fn64.toml")),
+            None => crate::profile_paths::ProfilePaths::resolve(None).fn64_toml_path(),
+        };
+        if let Some(fn64_path) = fn64_path {
             crate::cli::load_controls_from_fn64_toml(&fn64_path, &mut loaded);
         }
         loaded
@@ -1765,11 +1855,9 @@ impl InputConfig {
         if !self.persist {
             return;
         }
-        let path = self.fn64_toml_path.clone().or_else(|| {
-            let paths = crate::profile_paths::ProfilePaths::from_config_override(
-                self.config_dir_override.as_deref(),
-            );
-            paths.fn64_toml_path()
+        let path = self.fn64_toml_path.clone().or_else(|| match self.config_dir_override.as_deref() {
+            Some(dir) => Some(dir.join("fn64.toml")),
+            None => crate::profile_paths::ProfilePaths::resolve(None).fn64_toml_path(),
         });
         let Some(path) = path else {
             return;

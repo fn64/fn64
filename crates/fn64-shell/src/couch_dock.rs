@@ -130,6 +130,7 @@ pub const fn classify_additive_command(command: &CouchCommand) -> Option<Command
         | CouchCommand::DeleteCustomControlPreset { .. }
         | CouchCommand::ResetControlsToDefault
         | CouchCommand::ClearButtonBinding { .. }
+        | CouchCommand::BeginKeyRemap(_)
         | CouchCommand::BeginStickKeyRemap(_)
         | CouchCommand::ClearStickKeyBinding(_) => Some(CommandRoute::InputPresets),
 
@@ -5113,6 +5114,7 @@ mod tests {
             can_use_per_game: false,
             has_game_override: false,
             active_preset_id: BuiltInPreset::Modern.id(),
+            global_preset_label: BuiltInPreset::Modern.one_pad_title(),
             custom_presets: &custom_presets,
             bindings: make_modern_bindings(),
             stick_key_labels: [Some("W"), Some("S"), Some("A"), Some("D")],
@@ -5156,8 +5158,10 @@ mod tests {
         }
         render_home_png("02-one-pad-change-button-swap.png", &mut ui2, &home1);
 
-        // 3. Stick and pak sub-screen with large octagonal gate
+        // 3. Stick and pak sub-screen with large octagonal gate (in-game context showing Pak)
         let mut snap3_inspector = snap1_inspector.clone();
+        snap3_inspector.can_use_per_game = true;
+        snap3_inspector.game_title = Some("Alpenglow GP");
         snap3_inspector.raw_stick = (0.58, 0.62);
         snap3_inspector.n64_stick = (46, 50);
         let mut ui3 = CouchUi::new();
@@ -5173,6 +5177,71 @@ mod tests {
         };
         render_home_png("03-one-pad-stick-and-pak.png", &mut ui3, &home3);
 
+        // 5. Keyboard mode at Couch 1.25x (1280x760) proving Enter & `/` never clip
+        let kb_inspector = ControlsInspectorSnapshot {
+            selected_port: 1,
+            ports: [
+                PortControlsStatus {
+                    port: 1,
+                    connected: false,
+                    device_name: None,
+                    detected_profile: ControllerProfile::Keyboard,
+                    effective_profile: ControllerProfile::Keyboard,
+                    profile_is_auto: true,
+                    rumble_ready: false,
+                    guest_motor_active: false,
+                    test_rumble_active: false,
+                },
+                PortControlsStatus {
+                    port: 2,
+                    ..Default::default()
+                },
+                PortControlsStatus {
+                    port: 3,
+                    ..Default::default()
+                },
+                PortControlsStatus {
+                    port: 4,
+                    ..Default::default()
+                },
+            ],
+            scope: ControlScope::Global,
+            game_title: None,
+            can_use_per_game: false,
+            has_game_override: false,
+            active_preset_id: BuiltInPreset::Modern.id(),
+            global_preset_label: BuiltInPreset::Modern.one_pad_title(),
+            custom_presets: &[],
+            bindings: make_modern_bindings(),
+            stick_key_labels: [Some("W"), Some("S"), Some("A"), Some("D")],
+            raw_stick: (0.0, 0.0),
+            n64_stick: (0, 0),
+            raw_right_stick: (0.0, 0.0),
+            live_n64_buttons: 0,
+            live_physical_buttons: 0,
+            deadzone: 0.15,
+            octagonal_gate: true,
+            calibration: StickCalibration::Hidden,
+            pak_choice: P1AccessoryChoice::RumblePak,
+            pak_active: P1AccessoryChoice::RumblePak,
+            pak_restart_required: false,
+            pak_locked_reason: None,
+            rumble_enabled: true,
+            right_stick_threshold_percent: 50,
+            status_notice: None,
+        };
+        let mut ui5 = CouchUi::new();
+        ui5.set_ui_scale_mode(UiScaleMode::Couch);
+        ui5.set_controls_open(true);
+        let home5 = CouchHomeSnapshot {
+            profiles: &players,
+            active_player: Some("default"),
+            controls_inspector: Some(kb_inspector),
+            glyph_set: InputGlyphSet::KeyboardMouse,
+            ..CouchHomeSnapshot::default()
+        };
+        render_home_png("05-one-pad-keyboard-couch-125.png", &mut ui5, &home5);
+
         // 4. In-game Side Rail pause overlay (1280x760) over a scenic backdrop
         let snap4_inspector = ControlsInspectorSnapshot {
             selected_port: 1,
@@ -5182,6 +5251,7 @@ mod tests {
             can_use_per_game: true,
             has_game_override: false,
             active_preset_id: BuiltInPreset::Modern.id(),
+            global_preset_label: BuiltInPreset::Modern.one_pad_title(),
             custom_presets: &custom_presets,
             bindings: make_modern_bindings(),
             stick_key_labels: [Some("W"), Some("S"), Some("A"), Some("D")],
@@ -5300,5 +5370,92 @@ mod tests {
             &rgba,
         )
         .expect("write side rail PNG");
+
+        // 6. Side Rail with a 45-char game title + "Keep this layout?" proving zero overflow
+        let snap6_inspector = ControlsInspectorSnapshot {
+            selected_port: 1,
+            ports: single_dualsense_ports,
+            scope: ControlScope::PerGame,
+            game_title: Some("Super Alpenglow Championship Touring Edition"),
+            can_use_per_game: true,
+            has_game_override: true,
+            active_preset_id: BuiltInPreset::DualStickShooter.id(),
+            global_preset_label: BuiltInPreset::Modern.one_pad_title(),
+            custom_presets: &custom_presets,
+            bindings: make_modern_bindings(),
+            stick_key_labels: [Some("W"), Some("S"), Some("A"), Some("D")],
+            raw_stick: (0.0, 0.0),
+            n64_stick: (0, 0),
+            raw_right_stick: (0.0, 0.0),
+            live_n64_buttons: 0,
+            live_physical_buttons: 0,
+            deadzone: 0.15,
+            octagonal_gate: true,
+            calibration: StickCalibration::Hidden,
+            pak_choice: P1AccessoryChoice::RumblePak,
+            pak_active: P1AccessoryChoice::RumblePak,
+            pak_restart_required: false,
+            pak_locked_reason: None,
+            rumble_enabled: true,
+            right_stick_threshold_percent: 50,
+            status_notice: None,
+        };
+        let mut overlay6 = fn64_ui::Overlay::new();
+        overlay6.open = true;
+        overlay6.before_game = false;
+        {
+            let st = overlay6.controls_state_mut();
+            st.screen = fn64_ui::OnePadScreen::KeepLayout;
+            st.draft_dirty = true;
+            st.draft_summary = Some("You swapped L2 and R1.".to_owned());
+            st.changed_physicals_mask =
+                PhysicalButton::LeftTrigger.bit() | PhysicalButton::RightBumper.bit();
+        }
+        let overlay6_snap = UiSnapshot {
+            input: InputSnapshot {
+                active_pad_name: Some("DualSense Wireless Controller"),
+                deadzone: 0.15,
+                inspector: Some(snap6_inspector),
+                ..InputSnapshot::default()
+            },
+            ..UiSnapshot::default()
+        };
+        for _ in 0..4 {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &bg_rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let frame = overlay6.run_frame(extent, 1.0, &overlay6_snap);
+            let prepared =
+                overlay6.prepare_gpu_frame(&device, &queue, format, frame.full_output, extent);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            overlay6.encode_gpu_frame(&device, &queue, &mut encoder, &view, &prepared);
+            queue.submit(std::iter::once(encoder.finish()));
+            overlay6.finish_gpu_frame(prepared);
+        }
+        let rgba6 = crate::present::read_texture_rgba8(&device, &queue, &tex, width, height)
+            .expect("readback side rail long-title PNG");
+        fn64_render_reference::png_dump::write_png(
+            &std::path::Path::new(&out_dir).join("06-side-rail-long-title.png"),
+            width,
+            height,
+            &rgba6,
+        )
+        .expect("write side rail long-title PNG");
     }
 }

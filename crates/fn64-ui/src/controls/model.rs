@@ -651,6 +651,9 @@ pub struct ControlsInspectorSnapshot<'a> {
     /// Active preset id (`"modern"`, `"classic-wrestling"`, `"dual-stick-shooter"`,
     /// `"nso-n64"`, or a custom preset id).
     pub active_preset_id: &'a str,
+    /// Human label of the global (all-games) preset so "Keep this layout?"
+    /// accurately says "Other games stay on <global_preset_label>".
+    pub global_preset_label: &'a str,
     pub custom_presets: &'a [CustomPresetSummary<'a>],
     pub bindings: [BindingRowData<'a>; 14],
     pub stick_key_labels: [Option<&'a str>; 4],
@@ -703,6 +706,7 @@ impl Default for ControlsInspectorSnapshot<'_> {
             can_use_per_game: false,
             has_game_override: false,
             active_preset_id: BuiltInPreset::Modern.id(),
+            global_preset_label: BuiltInPreset::Modern.one_pad_title(),
             custom_presets: &[],
             bindings: std::array::from_fn(|i| BindingRowData::empty(N64Button::ALL[i])),
             stick_key_labels: [None; 4],
@@ -815,6 +819,15 @@ pub struct ControlsInspectorState {
     pub confirm_reset_armed: bool,
     /// Focused custom preset id showing inline Rename / Delete actions.
     pub managing_preset_id: Option<String>,
+    /// Requests initial focus on the primary control (active layout card) on
+    /// the next rendered frame rather than landing on `< Settings`.
+    pub request_initial_focus: bool,
+    /// Widget IDs of the 15-item 5x3 N64 target grid in `ChangeButton` so
+    /// D-pad Up/Down steps by 5 (one row) and Left/Right steps by 1.
+    pub target_grid_ids: [Option<egui::Id>; 15],
+    /// When true in Keyboard `Change a key`, clicking any mapped key on the
+    /// visual keyboard unbinds it immediately.
+    pub key_unbind_mode: bool,
 }
 
 impl Default for ControlsInspectorState {
@@ -842,6 +855,9 @@ impl Default for ControlsInspectorState {
             confirm_delete_preset_id: None,
             confirm_reset_armed: false,
             managing_preset_id: None,
+            request_initial_focus: true,
+            target_grid_ids: [None; 15],
+            key_unbind_mode: false,
         }
     }
 }
@@ -886,6 +902,33 @@ impl ControlsInspectorState {
         self.confirm_delete_preset_id = None;
         self.confirm_reset_armed = false;
         self.managing_preset_id = None;
+        self.request_initial_focus = true;
+        self.target_grid_ids = [None; 15];
+        self.key_unbind_mode = false;
+    }
+
+    /// Move 2D focus inside the 5x3 N64 target grid (`dx` in `-1..=1`, `dy` in `-1..=1`).
+    /// Returns `true` when focus was inside the grid and moved cleanly.
+    pub fn step_target_grid_focus(&self, ctx: &egui::Context, dx: isize, dy: isize) -> bool {
+        if self.screen != OnePadScreen::ChangeButton {
+            return false;
+        }
+        let Some(focused) = ctx.memory(|m| m.focused()) else {
+            return false;
+        };
+        let Some(idx) = self.target_grid_ids.iter().position(|&id| id == Some(focused)) else {
+            return false;
+        };
+        let row = (idx / 5) as isize;
+        let col = (idx % 5) as isize;
+        let next_row = (row + dy).rem_euclid(3) as usize;
+        let next_col = (col + dx).rem_euclid(5) as usize;
+        let next_idx = next_row * 5 + next_col;
+        if let Some(next_id) = self.target_grid_ids[next_idx] {
+            ctx.memory_mut(|m| m.request_focus(next_id));
+            return true;
+        }
+        false
     }
 
     /// Clear draft state after Keep or Undo completes.

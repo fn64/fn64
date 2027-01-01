@@ -131,7 +131,15 @@ fn draw_one_pad_full_screen(
         OnePadScreen::Main => snapshot
             .game_title
             .filter(|t| !t.is_empty())
-            .map(|t| format!("<  {t}"))
+            .map(|t| {
+                let trunc = truncate_text_to_width(
+                    ui,
+                    t,
+                    ui_medium(if tight { 12.5 } else { 14.0 }),
+                    (total_w * 0.45).max(160.0),
+                );
+                format!("<  {trunc}")
+            })
             .unwrap_or_else(|| "<  Settings".to_owned()),
         OnePadScreen::ChangeButton | OnePadScreen::KeepLayout | OnePadScreen::StickAndPak => {
             "<  Controls".to_owned()
@@ -158,10 +166,12 @@ fn draw_one_pad_full_screen(
 
     // Reserve bottom legend height so the two-column main canvas never overflows vertically.
     let legend_h = if tight { 28.0 } else { 34.0 };
-    let body_h = (total_h - if tight { 64.0 } else { 80.0 } - legend_h).max(260.0);
-    let left_w = (total_w * 0.34).clamp(250.0, 360.0);
+    let body_h = (total_h - if tight { 64.0 } else { 80.0 } - legend_h).max(240.0);
+    let left_w = (total_w * 0.34).clamp(245.0, 360.0);
     let col_gap = if tight { 20.0 } else { 36.0 };
     let right_w = (total_w - left_w - col_gap).max(240.0);
+
+    state.target_grid_ids = [None; 15];
 
     ui.allocate_ui_with_layout(
         Vec2::new(total_w, body_h),
@@ -169,55 +179,65 @@ fn draw_one_pad_full_screen(
         |ui| {
             ui.spacing_mut().item_spacing.x = col_gap;
 
-            // Left column: words + one calm vertical list.
+            // Left column: words + one calm vertical list (scrolls cleanly if
+            // controller picker + custom layouts exceed compact/TV height).
             ui.allocate_ui_with_layout(
                 Vec2::new(left_w, body_h),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(left_w);
                     ui.set_max_width(left_w);
-                    match state.screen {
-                        OnePadScreen::Main => draw_left_main(
-                            ui,
-                            left_w,
-                            tight,
-                            profile,
-                            snapshot,
-                            state,
-                            zone.as_deref_mut(),
-                            actions,
-                        ),
-                        OnePadScreen::ChangeButton => draw_left_change_button(
-                            ui,
-                            left_w,
-                            tight,
-                            profile,
-                            snapshot,
-                            state,
-                            capture,
-                            zone.as_deref_mut(),
-                            actions,
-                        ),
-                        OnePadScreen::KeepLayout => draw_left_keep_layout(
-                            ui,
-                            left_w,
-                            tight,
-                            snapshot,
-                            state,
-                            zone.as_deref_mut(),
-                            actions,
-                        ),
-                        OnePadScreen::StickAndPak => draw_left_stick_and_pak(
-                            ui,
-                            left_w,
-                            tight,
-                            profile,
-                            snapshot,
-                            state,
-                            zone.as_deref_mut(),
-                            actions,
-                        ),
-                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt(("one-pad-left-scroll", state.screen))
+                        .max_height(body_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            let inner_w = (left_w - 6.0).max(200.0);
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            match state.screen {
+                                OnePadScreen::Main => draw_left_main(
+                                    ui,
+                                    inner_w,
+                                    tight,
+                                    profile,
+                                    snapshot,
+                                    state,
+                                    zone.as_deref_mut(),
+                                    actions,
+                                ),
+                                OnePadScreen::ChangeButton => draw_left_change_button(
+                                    ui,
+                                    inner_w,
+                                    tight,
+                                    profile,
+                                    snapshot,
+                                    state,
+                                    capture,
+                                    zone.as_deref_mut(),
+                                    actions,
+                                ),
+                                OnePadScreen::KeepLayout => draw_left_keep_layout(
+                                    ui,
+                                    inner_w,
+                                    tight,
+                                    snapshot,
+                                    state,
+                                    zone.as_deref_mut(),
+                                    actions,
+                                ),
+                                OnePadScreen::StickAndPak => draw_left_stick_and_pak(
+                                    ui,
+                                    inner_w,
+                                    tight,
+                                    profile,
+                                    snapshot,
+                                    state,
+                                    zone.as_deref_mut(),
+                                    actions,
+                                ),
+                            }
+                        });
                 },
             );
 
@@ -315,12 +335,13 @@ pub fn draw_controls_side_rail(
     let rail_w = ui.available_width().max(260.0);
     let avail_h = max_body_height.unwrap_or_else(|| ui.available_height().max(400.0));
     let tight = avail_h < 560.0;
+    state.target_grid_ids = [None; 15];
 
     // 1. Compact One Pad mini visual at top of the Side Rail.
     let pad_h = if state.screen == OnePadScreen::StickAndPak && profile.is_gamepad() {
-        (avail_h * 0.28).clamp(130.0, 190.0)
+        (avail_h * 0.26).clamp(120.0, 176.0)
     } else {
-        (avail_h * 0.28).clamp(124.0, 185.0)
+        (avail_h * 0.26).clamp(120.0, 176.0)
     };
     if state.screen == OnePadScreen::StickAndPak && profile.is_gamepad() {
         ui.vertical_centered(|ui| {
@@ -341,118 +362,136 @@ pub fn draw_controls_side_rail(
 
     ui.add_space(if tight { 8.0 } else { 14.0 });
 
-    // 2. Controller heading + Player subtitle (or sub-screen header).
-    match state.screen {
-        OnePadScreen::Main => {
-            draw_controller_heading(
-                ui,
-                rail_w,
-                true,
-                profile,
-                snapshot,
-                state,
-                zone.as_deref_mut(),
-                actions,
-            );
-            ui.add_space(if tight { 10.0 } else { 16.0 });
+    // 2. Scrollable Side Rail body above the pinned bottom action row.
+    let body_max_h = (ui.available_height() - 38.0).max(120.0);
+    egui::ScrollArea::vertical()
+        .id_salt(("side-rail-body-scroll", state.screen))
+        .max_height(body_max_h)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            let inner_w = (rail_w - 4.0).max(220.0);
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            match state.screen {
+                OnePadScreen::Main => {
+                    draw_controller_heading(
+                        ui,
+                        inner_w,
+                        true,
+                        profile,
+                        snapshot,
+                        state,
+                        zone.as_deref_mut(),
+                        actions,
+                    );
+                    ui.add_space(if tight { 10.0 } else { 14.0 });
 
-            // Ivory Layout Switcher Card (`<  Modern  >`)
-            draw_side_rail_layout_switcher(
-                ui,
-                rail_w,
-                profile,
-                snapshot,
-                state,
-                zone.as_deref_mut(),
-                actions,
-            );
-            ui.add_space(if tight { 10.0 } else { 16.0 });
+                    // Ivory Layout Switcher Card (`<  Modern  >`)
+                    draw_side_rail_layout_switcher(
+                        ui,
+                        inner_w,
+                        profile,
+                        snapshot,
+                        state,
+                        zone.as_deref_mut(),
+                        actions,
+                    );
+                    ui.add_space(if tight { 10.0 } else { 14.0 });
 
-            let change_lbl = if profile == ControllerProfile::Keyboard {
-                "Change a key"
-            } else {
-                "Change a button"
-            };
-            let change_resp = one_pad_quiet_row(ui, rail_w, change_lbl, None, false, false);
-            if let Some(z) = zone.as_deref_mut() {
-                z.register_with_rect(change_resp.id, change_resp.rect);
-            }
-            if change_resp.clicked() {
-                state.screen = OnePadScreen::ChangeButton;
-                state.selected_physical = None;
-                state.preview_target = None;
-            }
+                    let change_lbl = if profile == ControllerProfile::Keyboard {
+                        "Change a key"
+                    } else {
+                        "Change a button"
+                    };
+                    let change_resp =
+                        one_pad_quiet_row(ui, inner_w, change_lbl, None, false, false);
+                    if let Some(z) = zone.as_deref_mut() {
+                        z.register_with_rect(change_resp.id, change_resp.rect);
+                    }
+                    if change_resp.clicked() {
+                        state.screen = OnePadScreen::ChangeButton;
+                        state.selected_physical = None;
+                        state.preview_target = None;
+                        state.key_unbind_mode = false;
+                        state.request_initial_focus = true;
+                    }
 
-            ui.add_space(4.0);
-            let pak_lbl = if profile == ControllerProfile::Keyboard {
-                "Pak"
-            } else {
-                "Stick and pak"
-            };
-            let pak_resp = one_pad_quiet_row(ui, rail_w, pak_lbl, None, false, false);
-            if let Some(z) = zone.as_deref_mut() {
-                z.register_with_rect(pak_resp.id, pak_resp.rect);
-            }
-            if pak_resp.clicked() {
-                state.screen = OnePadScreen::StickAndPak;
-            }
+                    if profile.is_gamepad() || snapshot.can_use_per_game {
+                        ui.add_space(4.0);
+                        let pak_lbl = if profile == ControllerProfile::Keyboard {
+                            "Pak"
+                        } else if snapshot.can_use_per_game {
+                            "Stick and pak"
+                        } else {
+                            "Stick and vibration"
+                        };
+                        let pak_resp = one_pad_quiet_row(ui, inner_w, pak_lbl, None, false, false);
+                        if let Some(z) = zone.as_deref_mut() {
+                            z.register_with_rect(pak_resp.id, pak_resp.rect);
+                        }
+                        if pak_resp.clicked() {
+                            state.screen = OnePadScreen::StickAndPak;
+                            state.request_initial_focus = true;
+                        }
+                    }
 
-            if snapshot.can_use_per_game && snapshot.has_game_override {
-                ui.add_space(6.0);
-                let reset_resp = one_pad_quiet_row(
-                    ui,
-                    rail_w,
-                    "Same as other games",
-                    None,
-                    false,
-                    true,
-                );
-                if let Some(z) = zone.as_deref_mut() {
-                    z.register_with_rect(reset_resp.id, reset_resp.rect);
+                    if snapshot.can_use_per_game && snapshot.has_game_override {
+                        ui.add_space(6.0);
+                        let reset_resp = one_pad_quiet_row(
+                            ui,
+                            inner_w,
+                            "Same as other games",
+                            None,
+                            false,
+                            true,
+                        );
+                        if let Some(z) = zone.as_deref_mut() {
+                            z.register_with_rect(reset_resp.id, reset_resp.rect);
+                        }
+                        if reset_resp.clicked() {
+                            state.clear_draft();
+                            actions.push(ControlsAction::UseGlobalForGame);
+                        }
+                    }
                 }
-                if reset_resp.clicked() {
-                    state.clear_draft();
-                    actions.push(ControlsAction::UseGlobalForGame);
+                OnePadScreen::ChangeButton => {
+                    draw_left_change_button(
+                        ui,
+                        inner_w,
+                        true,
+                        profile,
+                        snapshot,
+                        state,
+                        capture,
+                        zone.as_deref_mut(),
+                        actions,
+                    );
+                }
+                OnePadScreen::KeepLayout => {
+                    draw_left_keep_layout(
+                        ui,
+                        inner_w,
+                        true,
+                        snapshot,
+                        state,
+                        zone.as_deref_mut(),
+                        actions,
+                    );
+                }
+                OnePadScreen::StickAndPak => {
+                    draw_left_stick_and_pak(
+                        ui,
+                        inner_w,
+                        true,
+                        profile,
+                        snapshot,
+                        state,
+                        zone.as_deref_mut(),
+                        actions,
+                    );
                 }
             }
-        }
-        OnePadScreen::ChangeButton => {
-            draw_left_change_button(
-                ui,
-                rail_w,
-                true,
-                profile,
-                snapshot,
-                state,
-                capture,
-                zone.as_deref_mut(),
-                actions,
-            );
-        }
-        OnePadScreen::KeepLayout => {
-            draw_left_keep_layout(
-                ui,
-                rail_w,
-                true,
-                snapshot,
-                state,
-                zone.as_deref_mut(),
-                actions,
-            );
-        }
-        OnePadScreen::StickAndPak => {
-            draw_left_stick_and_pak(
-                ui,
-                rail_w,
-                true,
-                profile,
-                snapshot,
-                state,
-                zone.as_deref_mut(),
-                actions,
-            );
-        }
-    }
+        });
 
     // Bottom action (`(O) Resume game` or `(O) Back`) pinned cleanly at bottom-right.
     let remaining_h = (ui.available_height() - 34.0).max(8.0);
@@ -532,15 +571,13 @@ fn draw_controller_heading(
                 3.6,
                 if port.connected { READY } else { TEXT_MUTED },
             );
-            let sub = match snapshot.game_title.filter(|t| !t.is_empty()) {
+            let sub_font = ui_regular(if tight { 13.0 } else { 14.5 });
+            let sub_raw = match snapshot.game_title.filter(|t| !t.is_empty()) {
                 Some(game) => format!("Player {} in {game}", snapshot.selected_port),
                 None => format!("Player {}", snapshot.selected_port),
             };
-            ui.label(
-                RichText::new(sub)
-                    .font(ui_regular(if tight { 13.0 } else { 14.5 }))
-                    .color(TEXT_MUTED),
-            );
+            let sub = truncate_text_to_width(ui, &sub_raw, sub_font.clone(), (width - 22.0).max(120.0));
+            ui.label(RichText::new(sub).font(sub_font).color(TEXT_MUTED));
         }
 
         // Player switcher pills appear ONLY when a second controller connects
@@ -669,7 +706,7 @@ fn draw_left_main(
     let mut next_preview: Option<String> = None;
 
     if profile == ControllerProfile::Keyboard {
-        // Keyboard mode: clean `Standard` card + `Change a key` + `Pak`
+        // Keyboard mode: clean `Standard` card + `Change a key` (+ `Pak` in-game only)
         let card = one_pad_active_card(
             ui,
             width,
@@ -678,6 +715,10 @@ fn draw_left_main(
             "WASD moves, IJKL is the C buttons",
             true,
         );
+        if state.request_initial_focus {
+            ui.memory_mut(|m| m.request_focus(card.id));
+            state.request_initial_focus = false;
+        }
         if let Some(z) = zone.as_deref_mut() {
             z.register_with_rect(card.id, card.rect);
         }
@@ -691,18 +732,25 @@ fn draw_left_main(
             state.screen = OnePadScreen::ChangeButton;
             state.selected_physical = None;
             state.preview_target = None;
+            state.key_unbind_mode = false;
+            state.request_initial_focus = true;
         }
-        ui.add_space(4.0);
-        let pak_resp = one_pad_quiet_row(ui, width, "Pak", None, false, false);
-        if let Some(z) = zone.as_deref_mut() {
-            z.register_with_rect(pak_resp.id, pak_resp.rect);
-        }
-        if pak_resp.clicked() {
-            state.screen = OnePadScreen::StickAndPak;
+        if snapshot.can_use_per_game {
+            ui.add_space(4.0);
+            let pak_resp = one_pad_quiet_row(ui, width, "Pak", None, false, false);
+            if let Some(z) = zone.as_deref_mut() {
+                z.register_with_rect(pak_resp.id, pak_resp.rect);
+            }
+            if pak_resp.clicked() {
+                state.screen = OnePadScreen::StickAndPak;
+                state.request_initial_focus = true;
+            }
         }
         state.preview_preset_id = None;
         return;
     }
+
+    let mut primary_focus_target: Option<egui::Id> = None;
 
     // Per-game view (`v2-concept-1-one-pad-game-view.png`):
     // When opened for a game that has its own override, offer "Same as other games"
@@ -723,6 +771,7 @@ fn draw_left_main(
             .as_deref()
             .unwrap_or("Custom layout for this game");
         let game_card = one_pad_active_card(ui, width, tight, game_name, game_sub, true);
+        primary_focus_target = Some(game_card.id);
         if let Some(z) = zone.as_deref_mut() {
             z.register_with_rect(game_card.id, game_card.rect);
         }
@@ -754,6 +803,9 @@ fn draw_left_main(
                 false,
             )
         };
+        if active && primary_focus_target.is_none() {
+            primary_focus_target = Some(resp.id);
+        }
         if let Some(z) = zone.as_deref_mut() {
             z.register_with_rect(resp.id, resp.rect);
         }
@@ -777,6 +829,9 @@ fn draw_left_main(
         } else {
             one_pad_quiet_row(ui, width, custom.name, None, false, false)
         };
+        if active && primary_focus_target.is_none() {
+            primary_focus_target = Some(resp.id);
+        }
         if let Some(z) = zone.as_deref_mut() {
             z.register_with_rect(resp.id, resp.rect);
         }
@@ -857,17 +912,31 @@ fn draw_left_main(
         state.selected_physical = None;
         state.preview_target = None;
         state.preview_preset_id = None;
+        state.request_initial_focus = true;
     }
 
     ui.add_space(if tight { 2.0 } else { 4.0 });
 
-    let stick_resp = one_pad_quiet_row(ui, width, "Stick and pak", None, false, true);
+    let stick_lbl = if snapshot.can_use_per_game {
+        "Stick and pak"
+    } else {
+        "Stick and vibration"
+    };
+    let stick_resp = one_pad_quiet_row(ui, width, stick_lbl, None, false, true);
     if let Some(z) = zone.as_deref_mut() {
         z.register_with_rect(stick_resp.id, stick_resp.rect);
     }
     if stick_resp.clicked() {
         state.screen = OnePadScreen::StickAndPak;
         state.preview_preset_id = None;
+        state.request_initial_focus = true;
+    }
+
+    if state.request_initial_focus {
+        if let Some(focus_id) = primary_focus_target {
+            ui.memory_mut(|m| m.request_focus(focus_id));
+            state.request_initial_focus = false;
+        }
     }
 
     state.preview_preset_id = next_preview;
@@ -912,28 +981,51 @@ fn draw_left_change_button(
                 actions.push(ControlsAction::ClearKeyBind(target));
             }
         } else {
+            let hint = if state.key_unbind_mode {
+                "Click any colored key on the keyboard to clear it, or pick an N64 button to clear."
+            } else {
+                "Click any highlighted key on the keyboard, or pick an N64 button below."
+            };
             ui.label(
-                RichText::new("Click any highlighted key on the keyboard, or pick an N64 button below.")
+                RichText::new(hint)
                     .font(ui_regular(13.5))
-                    .color(TEXT_MUTED),
+                    .color(if state.key_unbind_mode { TEXT } else { TEXT_MUTED }),
             );
             ui.add_space(12.0);
+            let mut key_unbind_mode = state.key_unbind_mode;
+            let mut key_preview: Option<Option<N64Button>> = if key_unbind_mode {
+                Some(None)
+            } else {
+                None
+            };
+            let mut grid_ids = state.target_grid_ids;
             draw_n64_target_grid(
                 ui,
                 width,
                 tight,
                 None,
-                None,
-                &mut None,
+                key_preview,
+                &mut key_preview,
+                &mut grid_ids,
                 zone.as_deref_mut(),
-                |picked| {
-                    if let Some(n64) = picked {
+                |picked| match picked {
+                    Some(n64) if key_unbind_mode => {
+                        key_unbind_mode = false;
+                        actions.push(ControlsAction::ClearKeyBind(BindTarget::Button(n64)));
+                    }
+                    Some(n64) => {
                         let cap = Capture::Key(BindTarget::Button(n64));
                         *capture = Some(cap);
                         actions.push(ControlsAction::ArmCapture(cap));
                     }
+                    None => {
+                        // Clicking `—` toggles unbind mode (click any key or N64 button to unbind).
+                        key_unbind_mode = !key_unbind_mode;
+                    }
                 },
             );
+            state.target_grid_ids = grid_ids;
+            state.key_unbind_mode = key_unbind_mode;
         }
         return;
     }
@@ -985,6 +1077,7 @@ fn draw_left_change_button(
 
     let mut next_preview = state.preview_target;
     let mut chosen: Option<Option<N64Button>> = None;
+    let mut grid_ids = state.target_grid_ids;
     draw_n64_target_grid(
         ui,
         width,
@@ -992,11 +1085,13 @@ fn draw_left_change_button(
         current_n64,
         state.preview_target,
         &mut next_preview,
+        &mut grid_ids,
         zone.as_deref_mut(),
         |picked| {
             chosen = Some(picked);
         },
     );
+    state.target_grid_ids = grid_ids;
     state.preview_target = next_preview;
 
     // Live swap preview sentences (`L2 becomes R.` / `R1 takes over Z.`)
@@ -1108,7 +1203,7 @@ fn draw_left_keep_layout(
     // 1. Only in [Game] (when opened from a game)
     if snapshot.can_use_per_game {
         let game = snapshot.game_title.unwrap_or("this game");
-        let base_lbl = snapshot.active_preset_label();
+        let base_lbl = snapshot.global_preset_label;
         let only_card = one_pad_active_card(
             ui,
             width,
@@ -1117,6 +1212,10 @@ fn draw_left_keep_layout(
             &format!("Other games stay on {base_lbl}"),
             true,
         );
+        if state.request_initial_focus {
+            ui.memory_mut(|m| m.request_focus(only_card.id));
+            state.request_initial_focus = false;
+        }
         if let Some(z) = zone.as_deref_mut() {
             z.register_with_rect(only_card.id, only_card.rect);
         }
@@ -1124,6 +1223,7 @@ fn draw_left_keep_layout(
             actions.push(ControlsAction::KeepForGameOnly);
             state.clear_draft();
             state.screen = OnePadScreen::Main;
+            state.request_initial_focus = true;
         }
         ui.add_space(if tight { 5.0 } else { 8.0 });
     }
@@ -1210,10 +1310,12 @@ fn draw_left_keep_layout(
     // Subtle pre-filled `Name   Alpenglow GP` footer row matching the v2 comp.
     if let Some(game) = snapshot.game_title.filter(|t| !t.is_empty()) {
         ui.add_space(if tight { 12.0 } else { 24.0 });
+        let font = ui_medium(13.0);
+        let trunc_game = truncate_text_to_width(ui, game, font.clone(), (width - 64.0).max(90.0));
         ui.horizontal(|ui| {
             ui.label(RichText::new("Name").font(ui_regular(13.0)).color(TEXT_MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(game).font(ui_medium(13.0)).color(TEXT_SECONDARY));
+                ui.label(RichText::new(trunc_game).font(font).color(TEXT_SECONDARY));
             });
         });
     }
@@ -1226,14 +1328,16 @@ fn draw_left_stick_and_pak(
     tight: bool,
     profile: ControllerProfile,
     snapshot: &ControlsInspectorSnapshot<'_>,
-    _state: &mut ControlsInspectorState,
+    state: &mut ControlsInspectorState,
     mut zone: Option<&mut FocusZone>,
     actions: &mut Vec<ControlsAction>,
 ) {
     let heading = if profile == ControllerProfile::Keyboard {
         "Pak"
-    } else {
+    } else if snapshot.can_use_per_game {
         "Stick and pak"
+    } else {
+        "Stick and vibration"
     };
     ui.label(
         RichText::new(heading)
@@ -1249,14 +1353,15 @@ fn draw_left_stick_and_pak(
         );
         ui.add_space(if tight { 12.0 } else { 22.0 });
 
-        // Dead zone card (ivory active card with crisp slider bar)
-        let mut dz_pct = (snapshot.deadzone.clamp(0.0, 0.35) * 100.0).round() as u32;
+        // Dead zone card (ivory active card with full-width slider bar, 5%..=25%)
+        let mut dz_pct = (snapshot.deadzone.clamp(0.05, 0.25) * 100.0).round() as u32;
         egui::Frame::new()
             .fill(IVORY)
             .corner_radius(CornerRadius::same(12))
             .inner_margin(egui::Margin::symmetric(14, if tight { 10 } else { 13 }))
             .show(ui, |ui| {
-                ui.set_width((width - 28.0).max(180.0));
+                let inner_w = (width - 28.0).max(180.0);
+                ui.set_width(inner_w);
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Dead zone")
@@ -1273,23 +1378,23 @@ fn draw_left_stick_and_pak(
                 });
                 ui.add_space(if tight { 6.0 } else { 10.0 });
                 let prev = dz_pct;
-                let slider_resp = ui.add_sized(
-                    Vec2::new((width - 30.0).max(160.0), 20.0),
-                    egui::Slider::new(&mut dz_pct, 0..=35).show_value(false),
-                );
+                // `egui::Slider` sizes its track from `spacing.slider_width`.
+                ui.spacing_mut().slider_width = (inner_w - 8.0).max(140.0);
+                let slider_resp = ui.add(egui::Slider::new(&mut dz_pct, 5..=25).show_value(false));
+                if state.request_initial_focus {
+                    ui.memory_mut(|m| m.request_focus(slider_resp.id));
+                    state.request_initial_focus = false;
+                }
                 if let Some(z) = zone.as_deref_mut() {
                     z.register_with_rect(slider_resp.id, slider_resp.rect);
                 }
-                if slider_resp.changed() && dz_pct != prev {
+                // Commit on pointer drag stop OR any non-drag change (D-pad / keyboard arrows!).
+                let commit_now =
+                    slider_resp.drag_stopped() || (slider_resp.changed() && !slider_resp.dragged());
+                if (slider_resp.changed() && dz_pct != prev) || slider_resp.drag_stopped() {
                     actions.push(ControlsAction::SetDeadzone {
                         deadzone: dz_pct as f32 / 100.0,
-                        commit: false,
-                    });
-                }
-                if slider_resp.drag_stopped() {
-                    actions.push(ControlsAction::SetDeadzone {
-                        deadzone: dz_pct as f32 / 100.0,
-                        commit: true,
+                        commit: commit_now,
                     });
                 }
             });
@@ -1325,45 +1430,47 @@ fn draw_left_stick_and_pak(
         ui.add_space(16.0);
     }
 
-    // Pak row (cycles Rumble Pak -> Controller Pak -> None cleanly)
-    let pak_val = match snapshot.pak_choice {
-        P1AccessoryChoice::RumblePak => "Rumble Pak",
-        P1AccessoryChoice::ControllerPak => "Controller Pak",
-        P1AccessoryChoice::None => "None",
-    };
-    let pak_locked = snapshot.pak_locked_reason.is_some();
-    let pak_resp = one_pad_quiet_row(ui, width, "Pak", Some(pak_val), pak_locked, false);
-    if let Some(z) = zone.as_deref_mut() {
-        z.register_with_rect(pak_resp.id, pak_resp.rect);
-    }
-    if pak_resp.clicked() && !pak_locked {
-        let next_pak = match snapshot.pak_choice {
-            P1AccessoryChoice::RumblePak => P1AccessoryChoice::ControllerPak,
-            P1AccessoryChoice::ControllerPak => P1AccessoryChoice::None,
-            P1AccessoryChoice::None => P1AccessoryChoice::RumblePak,
+    // Pak row is strictly per-game (only shown when a game/cartridge is active).
+    if snapshot.can_use_per_game {
+        let pak_val = match snapshot.pak_choice {
+            P1AccessoryChoice::RumblePak => "Rumble Pak",
+            P1AccessoryChoice::ControllerPak => "Controller Pak",
+            P1AccessoryChoice::None => "None",
         };
-        actions.push(ControlsAction::SetPak(next_pak));
-    }
-
-    // Restart note appears ONLY when a pak change requires a restart.
-    if snapshot.pak_restart_required {
-        ui.add_space(6.0);
-        let restart_btn = ui.add(
-            egui::Button::new(
-                RichText::new("Restart game to apply Pak")
-                    .font(ui_semibold(12.5))
-                    .color(DARK_INK),
-            )
-            .fill(IVORY)
-            .corner_radius(CornerRadius::same(8))
-            .min_size(Vec2::new(width, 30.0)),
-        );
-        paint_focus_ring_with_radius(ui, &restart_btn, 8);
+        let pak_locked = snapshot.pak_locked_reason.is_some();
+        let pak_resp = one_pad_quiet_row(ui, width, "Pak", Some(pak_val), pak_locked, false);
         if let Some(z) = zone.as_deref_mut() {
-            z.register_with_rect(restart_btn.id, restart_btn.rect);
+            z.register_with_rect(pak_resp.id, pak_resp.rect);
         }
-        if restart_btn.clicked() {
-            actions.push(ControlsAction::RestartForPak);
+        if pak_resp.clicked() && !pak_locked {
+            let next_pak = match snapshot.pak_choice {
+                P1AccessoryChoice::RumblePak => P1AccessoryChoice::ControllerPak,
+                P1AccessoryChoice::ControllerPak => P1AccessoryChoice::None,
+                P1AccessoryChoice::None => P1AccessoryChoice::RumblePak,
+            };
+            actions.push(ControlsAction::SetPak(next_pak));
+        }
+
+        // Restart note appears ONLY when a pak change requires a restart.
+        if snapshot.pak_restart_required {
+            ui.add_space(6.0);
+            let restart_btn = ui.add(
+                egui::Button::new(
+                    RichText::new("Restart game to apply Pak")
+                        .font(ui_semibold(12.5))
+                        .color(DARK_INK),
+                )
+                .fill(IVORY)
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(width, 30.0)),
+            );
+            paint_focus_ring_with_radius(ui, &restart_btn, 8);
+            if let Some(z) = zone.as_deref_mut() {
+                z.register_with_rect(restart_btn.id, restart_btn.rect);
+            }
+            if restart_btn.clicked() {
+                actions.push(ControlsAction::RestartForPak);
+            }
         }
     }
 
@@ -1504,6 +1611,7 @@ fn draw_n64_target_grid(
     current_n64: Option<N64Button>,
     current_preview: Option<Option<N64Button>>,
     next_preview: &mut Option<Option<N64Button>>,
+    grid_ids: &mut [Option<egui::Id>; 15],
     mut zone: Option<&mut FocusZone>,
     mut on_pick: impl FnMut(Option<N64Button>),
 ) {
@@ -1534,14 +1642,15 @@ fn draw_n64_target_grid(
     let gap = if tight { 8.0 } else { 12.0 };
     let diam = ((width - gap * 4.0) / 5.0).clamp(34.0, if tight { 44.0 } else { 52.0 });
 
-    for row in ROWS {
+    for (row_idx, row) in ROWS.iter().enumerate() {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            for target in row {
+            for (col_idx, &target) in row.iter().enumerate() {
                 let (rect, resp) = ui.allocate_exact_size(
                     Vec2::splat(diam),
                     Sense::CLICK | Sense::FOCUSABLE,
                 );
+                grid_ids[row_idx * 5 + col_idx] = Some(resp.id);
                 if let Some(z) = zone.as_deref_mut() {
                     z.register_with_rect(resp.id, rect);
                 }
@@ -1617,6 +1726,28 @@ fn target_circle_style(btn: N64Button) -> (Color32, Color32, &'static str, Optio
 // Shared Primitives & Live Preview Helpers
 // ---------------------------------------------------------------------------
 
+fn truncate_text_to_width(ui: &Ui, text: &str, font: egui::FontId, max_width: f32) -> String {
+    if max_width <= 8.0 || text.is_empty() {
+        return String::new();
+    }
+    let measure = |s: &str| {
+        ui.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), font.clone(), TEXT).size().x)
+    };
+    if measure(text) <= max_width {
+        return text.to_owned();
+    }
+    let ellipsis = "\u{2026}";
+    let mut chars: Vec<char> = text.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let candidate: String = chars.iter().collect::<String>() + ellipsis;
+        if measure(&candidate) <= max_width {
+            return candidate;
+        }
+    }
+    ellipsis.to_owned()
+}
+
 fn one_pad_active_card(
     ui: &mut Ui,
     width: f32,
@@ -1634,6 +1765,12 @@ fn one_pad_active_card(
     } else {
         CARD_BG
     };
+    let title_font = ui_bold(if tight { 15.0 } else { 17.0 });
+    let sub_font = ui_regular(if tight { 12.0 } else { 13.0 });
+    let text_max_w = (width - 32.0).max(80.0);
+    let trunc_title = truncate_text_to_width(ui, title, title_font.clone(), text_max_w);
+    let trunc_sub = truncate_text_to_width(ui, subtitle, sub_font.clone(), text_max_w);
+
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(11), fill);
     if resp.has_focus() {
@@ -1649,15 +1786,15 @@ fn one_pad_active_card(
     painter.text(
         Pos2::new(rect.left() + 16.0, rect.top() + if tight { 16.0 } else { 21.0 }),
         Align2::LEFT_CENTER,
-        title,
-        ui_bold(if tight { 15.0 } else { 17.0 }),
+        trunc_title,
+        title_font,
         title_col,
     );
     painter.text(
         Pos2::new(rect.left() + 16.0, rect.top() + if tight { 36.0 } else { 44.0 }),
         Align2::LEFT_CENTER,
-        subtitle,
-        ui_regular(if tight { 12.0 } else { 13.0 }),
+        trunc_sub,
+        sub_font,
         sub_col,
     );
     resp
@@ -1678,6 +1815,14 @@ fn one_pad_quiet_row(
         Sense::CLICK | Sense::FOCUSABLE
     };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), sense);
+    let label_font = ui_medium(15.5);
+    let val_reserve = right_value.map_or(0.0, |_| 110.0);
+    let trunc_label = truncate_text_to_width(
+        ui,
+        label,
+        label_font.clone(),
+        (width - 28.0 - val_reserve).max(80.0),
+    );
     let painter = ui.painter();
     if resp.has_focus() && !disabled {
         painter.rect_filled(rect, CornerRadius::same(9), IVORY);
@@ -1697,8 +1842,8 @@ fn one_pad_quiet_row(
     painter.text(
         Pos2::new(rect.left() + 14.0, rect.center().y),
         Align2::LEFT_CENTER,
-        label,
-        ui_medium(15.5),
+        trunc_label,
+        label_font,
         text_col,
     );
     if let Some(val) = right_value {
@@ -1843,9 +1988,14 @@ fn apply_pad_interaction(
     }
     if let Some(key_target) = interaction.clicked_key_target {
         let _ = snapshot;
-        let cap = Capture::Key(key_target);
-        *capture = Some(cap);
-        actions.push(ControlsAction::ArmCapture(cap));
+        if state.key_unbind_mode {
+            state.key_unbind_mode = false;
+            actions.push(ControlsAction::ClearKeyBind(key_target));
+        } else {
+            let cap = Capture::Key(key_target);
+            *capture = Some(cap);
+            actions.push(ControlsAction::ArmCapture(cap));
+        }
     }
 }
 
@@ -2125,6 +2275,394 @@ mod tests {
                 );
             });
         });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn n5_deadzone_slider_keyboard_right_commits_immediately() {
+        let snap = dualsense_snapshot(&[]);
+        let ctx = egui::Context::default();
+        crate::couch::theme::apply_couch_theme(&ctx);
+        let mut state = ControlsInspectorState {
+            screen: OnePadScreen::StickAndPak,
+            request_initial_focus: true,
+            ..Default::default()
+        };
+        let mut capture = None;
+        let mut actions = Vec::new();
+
+        // Frame 1: lands initial focus on the Dead zone slider.
+        let raw1 = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 608.0))),
+            ..Default::default()
+        };
+        let mut out1 = ctx.run_ui(raw1, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                draw_controls_inspector(
+                    ui,
+                    ControlsInspectorMode::CouchFullScreen,
+                    &snap,
+                    &mut state,
+                    &mut capture,
+                    Some(580.0),
+                    None,
+                    &mut actions,
+                );
+            });
+        });
+        out1.textures_delta.clear();
+
+        // Frame 2: ArrowRight adjusts slider without pointer drag -> must commit immediately!
+        actions.clear();
+        let raw2 = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 608.0))),
+            events: vec![
+                egui::Event::Key {
+                    key: egui::Key::ArrowRight,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key: egui::Key::ArrowRight,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut out2 = ctx.run_ui(raw2, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                draw_controls_inspector(
+                    ui,
+                    ControlsInspectorMode::CouchFullScreen,
+                    &snap,
+                    &mut state,
+                    &mut capture,
+                    Some(580.0),
+                    None,
+                    &mut actions,
+                );
+            });
+        });
+        out2.textures_delta.clear();
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                ControlsAction::SetDeadzone { commit: true, .. }
+            )),
+            "Gamepad/keyboard ArrowRight on Dead zone must emit commit: true; got {actions:?}"
+        );
+    }
+
+    #[test]
+    fn n6_keyboard_mode_change_key_and_unbind_work_even_with_pad_connected() {
+        let mut snap = dualsense_snapshot(&[]);
+        // Pad connected on P1, but user switched profile to Keyboard!
+        snap.ports[0].effective_profile = ControllerProfile::Keyboard;
+        snap.ports[0].profile_is_auto = false;
+
+        let ctx = egui::Context::default();
+        crate::couch::theme::apply_couch_theme(&ctx);
+        let mut state = ControlsInspectorState {
+            screen: OnePadScreen::ChangeButton,
+            edit_mode: InputEditMode::Keys,
+            edit_mode_pinned: true,
+            ..Default::default()
+        };
+        let mut capture = None;
+        let mut actions = Vec::new();
+        let mut zone = FocusZone::new(FocusZoneId::CONTROLLERS);
+
+        // Render frame 1 to locate the `A` target button (index 0) and `—` unbind button (index 14).
+        let raw1 = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 608.0))),
+            ..Default::default()
+        };
+        let mut out1 = ctx.run_ui(raw1, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                draw_controls_inspector(
+                    ui,
+                    ControlsInspectorMode::CouchFullScreen,
+                    &snap,
+                    &mut state,
+                    &mut capture,
+                    Some(580.0),
+                    Some(&mut zone),
+                    &mut actions,
+                );
+            });
+        });
+        out1.textures_delta.clear();
+
+        let a_rect = zone
+            .control_rect(state.target_grid_ids[0].expect("A grid id"))
+            .expect("A rect");
+        let unbind_rect = zone
+            .control_rect(state.target_grid_ids[14].expect("Unbind grid id"))
+            .expect("Unbind rect");
+
+        // Click `—` (toggle unbind mode), then click `A` -> must emit ClearKeyBind(Button(A)).
+        let click_at = |pos: Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        for pos in [unbind_rect.center(), a_rect.center()] {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 608.0))),
+                events: click_at(pos),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    draw_controls_inspector(
+                        ui,
+                        ControlsInspectorMode::CouchFullScreen,
+                        &snap,
+                        &mut state,
+                        &mut capture,
+                        Some(580.0),
+                        None,
+                        &mut actions,
+                    );
+                });
+            });
+            out.textures_delta.clear();
+        }
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlsAction::ClearKeyBind(BindTarget::Button(N64Button::A)))),
+            "Keyboard `—` + A must emit ClearKeyBind(A); got {actions:?}"
+        );
+
+        // Clicking `A` again (outside unbind mode) arms Capture::Key (NOT Pad!).
+        actions.clear();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 608.0))),
+            events: click_at(a_rect.center()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                draw_controls_inspector(
+                    ui,
+                    ControlsInspectorMode::CouchFullScreen,
+                    &snap,
+                    &mut state,
+                    &mut capture,
+                    Some(580.0),
+                    None,
+                    &mut actions,
+                );
+            });
+        });
+        out.textures_delta.clear();
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                ControlsAction::ArmCapture(Capture::Key(BindTarget::Button(N64Button::A)))
+            )),
+            "Keyboard mode must arm Capture::Key even when pad is connected; got {actions:?}"
+        );
+    }
+
+    #[test]
+    fn n7_n8_keyboard_picker_long_title_and_home_pak_hiding_stay_within_bounds() {
+        let custom = [
+            CustomPresetSummary {
+                id: "my-1",
+                name: "My Layout One",
+                bind_count: 14,
+                subtitle: "Custom layout",
+            },
+            CustomPresetSummary {
+                id: "my-2",
+                name: "My Layout Two",
+                bind_count: 14,
+                subtitle: "Custom layout",
+            },
+        ];
+
+        // 1. Open controller type picker + 2 custom layouts at Couch 1.25x & Tv 1.45x
+        let snap_home = {
+            let mut s = dualsense_snapshot(&custom);
+            s.can_use_per_game = false;
+            s.game_title = None;
+            s
+        };
+        for (vw, vh) in [(1024.0, 608.0), (882.0, 524.0)] {
+            let ctx = egui::Context::default();
+            crate::couch::theme::apply_couch_theme(&ctx);
+            let mut state = ControlsInspectorState {
+                profile_picker_open: true,
+                ..Default::default()
+            };
+            let mut capture = None;
+            let mut actions = Vec::new();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(vw, vh))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    draw_controls_inspector(
+                        ui,
+                        ControlsInspectorMode::CouchFullScreen,
+                        &snap_home,
+                        &mut state,
+                        &mut capture,
+                        Some(vh - 24.0),
+                        None,
+                        &mut actions,
+                    );
+                });
+            });
+            for shape in &out.shapes {
+                assert!(
+                    shape.clip_rect.right() <= vw + 1.0 && shape.clip_rect.bottom() <= vh + 1.0,
+                    "Clipped shape rect {:?} outside {vw}x{vh}",
+                    shape.clip_rect
+                );
+            }
+            out.textures_delta.clear();
+        }
+
+        // 2. Keyboard mode at Couch 1.25x & Tv 1.45x: verify all painted rects fit inside viewport
+        let mut snap_kb = dualsense_snapshot(&[]);
+        snap_kb.ports[0].connected = false;
+        snap_kb.ports[0].detected_profile = ControllerProfile::Keyboard;
+        snap_kb.ports[0].effective_profile = ControllerProfile::Keyboard;
+        for (vw, vh) in [(1024.0, 608.0), (882.0, 524.0)] {
+            let ctx = egui::Context::default();
+            crate::couch::theme::apply_couch_theme(&ctx);
+            let mut state = ControlsInspectorState::default();
+            let mut capture = None;
+            let mut actions = Vec::new();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(vw, vh))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    draw_controls_inspector(
+                        ui,
+                        ControlsInspectorMode::CouchFullScreen,
+                        &snap_kb,
+                        &mut state,
+                        &mut capture,
+                        Some(vh - 24.0),
+                        None,
+                        &mut actions,
+                    );
+                });
+            });
+            for shape in &out.shapes {
+                let bb = shape.shape.visual_bounding_rect();
+                if bb.is_positive() {
+                    assert!(
+                        bb.right() <= vw + 1.0,
+                        "Keyboard shape right edge {} exceeded viewport width {vw}",
+                        bb.right()
+                    );
+                }
+            }
+            out.textures_delta.clear();
+        }
+
+        // 3. 45-char game title in Side Rail (380x760) on Main and KeepLayout: zero right overflow
+        let mut snap_long = dualsense_snapshot(&[]);
+        snap_long.game_title = Some("Super Alpenglow Championship Touring Edition");
+        snap_long.can_use_per_game = true;
+        for screen in [OnePadScreen::Main, OnePadScreen::KeepLayout] {
+            let ctx = egui::Context::default();
+            crate::couch::theme::apply_couch_theme(&ctx);
+            let mut state = ControlsInspectorState {
+                screen,
+                draft_dirty: true,
+                draft_summary: Some("You swapped L2 and R1.".to_owned()),
+                ..Default::default()
+            };
+            let mut capture = None;
+            let mut actions = Vec::new();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(380.0, 760.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    draw_controls_inspector(
+                        ui,
+                        ControlsInspectorMode::DesktopOverlay,
+                        &snap_long,
+                        &mut state,
+                        &mut capture,
+                        Some(720.0),
+                        None,
+                        &mut actions,
+                    );
+                });
+            });
+            for shape in &out.shapes {
+                let bb = shape.shape.visual_bounding_rect();
+                if bb.is_positive() {
+                    assert!(
+                        bb.right() <= 381.0,
+                        "Side Rail long-title shape right edge {} exceeded 380px",
+                        bb.right()
+                    );
+                }
+            }
+            out.textures_delta.clear();
+        }
+
+        // 4. N8: Home StickAndPak (`can_use_per_game == false`) hides Pak row (no "Pak" text painted).
+        let ctx = egui::Context::default();
+        crate::couch::theme::apply_couch_theme(&ctx);
+        let mut state = ControlsInspectorState {
+            screen: OnePadScreen::StickAndPak,
+            ..Default::default()
+        };
+        let mut capture = None;
+        let mut actions = Vec::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 608.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                draw_controls_inspector(
+                    ui,
+                    ControlsInspectorMode::CouchFullScreen,
+                    &snap_home,
+                    &mut state,
+                    &mut capture,
+                    Some(580.0),
+                    None,
+                    &mut actions,
+                );
+            });
+        });
+        let has_pak_label = out.shapes.iter().any(|cs| {
+            matches!(&cs.shape, egui::Shape::Text(t) if t.galley.text() == "Pak" || t.galley.text() == "Rumble Pak")
+        });
+        assert!(!has_pak_label, "Home Stick & vibration screen must hide per-game Pak row");
         out.textures_delta.clear();
     }
 }

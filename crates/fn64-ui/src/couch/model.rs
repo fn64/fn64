@@ -2595,6 +2595,9 @@ pub enum CouchCommand {
         button: crate::model::N64Button,
         gamepad: bool,
     },
+    /// Begin listening for a keyboard key to bind to an N64 button or stick
+    /// direction (always captures keyboard keys even if a gamepad is connected).
+    BeginKeyRemap(crate::model::BindTarget),
     /// Begin listening for a keyboard key to bind to an analog stick direction.
     BeginStickKeyRemap(crate::model::StickDir),
     /// Clear the keyboard binding for an analog stick direction.

@@ -346,6 +346,11 @@ impl Overlay {
         let Some(resolution) = self.inner.resolve_key_capture(clear) else {
             return false;
         };
+        self.controls_draft_snapshot
+            .get_or_insert_with(|| config.clone());
+        if config.active_game_id().is_some() {
+            let _ = config.enable_active_game_profile();
+        }
         match resolution {
             fn64_ui::CaptureResolution::UnbindKey(target) => {
                 config.unbind_key(bind_target_from_ui(target));
@@ -373,6 +378,12 @@ impl Overlay {
     /// button" physical-button pick was armed.
     pub fn apply_pad_capture(&mut self, config: &mut InputConfig, button: gilrs::Button) {
         if self.inner.controls_awaiting_physical_button() {
+            // Circle / B (East) obeys the `(O) Cancel` legend so gamepad users
+            // can always cancel out of Phase A without being trapped.
+            if button == gilrs::Button::East {
+                let _ = self.inner.cancel_controls_physical_pick();
+                return;
+            }
             if let Some(phys) = crate::gamepad::physical_button_from_gilrs(button) {
                 let _ = self.inner.select_controls_physical_button(phys);
             }
@@ -381,7 +392,11 @@ impl Overlay {
         let Some(target) = self.inner.resolve_pad_capture() else {
             return;
         };
-        self.controls_draft_snapshot.get_or_insert_with(|| config.clone());
+        self.controls_draft_snapshot
+            .get_or_insert_with(|| config.clone());
+        if config.active_game_id().is_some() {
+            let _ = config.enable_active_game_profile();
+        }
         config.bind_pad_for_port(
             self.selected_control_port,
             n64_button_from_ui(target),
@@ -395,6 +410,9 @@ impl Overlay {
     }
 
     pub fn poll_gamepads(&mut self, gamepads: &mut Gamepads) {
+        if !self.inner.open {
+            self.controls_draft_snapshot = None;
+        }
         gamepads.sticks.sync_overlay(&mut self.inner);
         gamepads.poll();
     }
@@ -495,6 +513,9 @@ impl Overlay {
         snapshot.diagnostics = self.diagnostics.status();
         snapshot.video.motion_active = self.motion_active;
         snapshot.video.motion_inactive_reason = self.motion_inactive_reason.as_deref();
+        if !self.inner.open {
+            self.controls_draft_snapshot = None;
+        }
         gamepads.sticks.sync_overlay(&mut self.inner);
         snapshot.input.calibration = gamepads.sticks.status();
         if let Some(insp) = snapshot.input.inspector.as_mut() {
@@ -522,18 +543,24 @@ impl Overlay {
                     self.pending_pak_restart = true;
                 }
                 fn64_ui::UiCommand::SwapPhysicalPadButton { .. }
-                | fn64_ui::UiCommand::SelectControlPreset(_) => {
+                | fn64_ui::UiCommand::SelectControlPreset(_)
+                | fn64_ui::UiCommand::SetDeadzone { .. }
+                | fn64_ui::UiCommand::ClearKeyBinding(_)
+                | fn64_ui::UiCommand::ClearPadBinding(_) => {
                     self.controls_draft_snapshot
                         .get_or_insert_with(|| config.clone());
                 }
                 fn64_ui::UiCommand::KeepControlsForGameOnly
                 | fn64_ui::UiCommand::KeepControlsForEveryGame
-                | fn64_ui::UiCommand::UseGlobalControlsForGame => {
+                | fn64_ui::UiCommand::UseGlobalControlsForGame
+                | fn64_ui::UiCommand::SaveCustomControlPreset { .. }
+                | fn64_ui::UiCommand::RestoreInputDefaults
+                | fn64_ui::UiCommand::CloseOverlay => {
                     self.controls_draft_snapshot = None;
                 }
                 fn64_ui::UiCommand::UndoControlsDraft => {
                     if let Some(prev) = self.controls_draft_snapshot.take() {
-                        *config = prev;
+                        config.restore_bindings_from_snapshot(&prev);
                         config.save();
                     }
                 }
@@ -562,6 +589,9 @@ impl Overlay {
                 }
                 _ => {}
             }
+        }
+        if !self.inner.open {
+            self.controls_draft_snapshot = None;
         }
         gamepads.sticks.sync_overlay(&mut self.inner);
         if apply_commands_with_lock_and_port(
@@ -846,6 +876,9 @@ pub fn apply_commands_with_lock_and_port(
     for command in commands {
         match command {
             fn64_ui::UiCommand::SetDeadzone { deadzone, commit } => {
+                if config.active_game_id().is_some() {
+                    let _ = config.enable_active_game_profile();
+                }
                 config.set_deadzone(*deadzone);
                 if *commit {
                     input_dirty = true;
@@ -877,6 +910,7 @@ pub fn apply_commands_with_lock_and_port(
             }
             fn64_ui::UiCommand::KeepControlsForEveryGame => {
                 config.promote_port_controls_to_global(selected_port);
+                let _ = config.reset_active_game_profile();
                 input_dirty = true;
             }
             fn64_ui::UiCommand::SwapPhysicalPadButton {
@@ -898,10 +932,16 @@ pub fn apply_commands_with_lock_and_port(
                 }
             }
             fn64_ui::UiCommand::SetControllerProfile { port, profile } => {
+                if config.active_game_id().is_some() {
+                    let _ = config.enable_active_game_profile();
+                }
                 config.set_profile_override(*port, *profile);
                 input_dirty = true;
             }
             fn64_ui::UiCommand::SelectControlPreset(id) => {
+                if config.active_game_id().is_some() {
+                    let _ = config.enable_active_game_profile();
+                }
                 if crate::input_presets::apply_preset_by_id(config, selected_port, id) {
                     input_dirty = true;
                 }
@@ -915,6 +955,9 @@ pub fn apply_commands_with_lock_and_port(
                 new_name,
             } => {
                 if let Some(created) = config.duplicate_preset(source_id, new_name, selected_port) {
+                    if config.active_game_id().is_some() {
+                        let _ = config.enable_active_game_profile();
+                    }
                     let _ = crate::input_presets::apply_preset_by_id(
                         config,
                         selected_port,
@@ -934,14 +977,23 @@ pub fn apply_commands_with_lock_and_port(
                 }
             }
             fn64_ui::UiCommand::ClearKeyBinding(target) => {
+                if config.active_game_id().is_some() {
+                    let _ = config.enable_active_game_profile();
+                }
                 config.unbind_key(bind_target_from_ui(*target));
                 input_dirty = true;
             }
             fn64_ui::UiCommand::ClearPadBinding(button) => {
+                if config.active_game_id().is_some() {
+                    let _ = config.enable_active_game_profile();
+                }
                 config.unbind_pad_for_port(selected_port, n64_button_from_ui(*button));
                 input_dirty = true;
             }
             fn64_ui::UiCommand::SetRumbleEnabled(enabled) => {
+                if config.active_game_id().is_some() {
+                    let _ = config.enable_active_game_profile();
+                }
                 config.set_rumble_enabled(*enabled);
                 input_dirty = true;
             }

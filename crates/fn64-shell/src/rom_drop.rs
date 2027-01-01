@@ -2703,13 +2703,14 @@ impl RomDropApp {
             CouchCommand::KeepControlsForEveryGame => {
                 self.pad_preview_config
                     .promote_port_controls_to_global(self.selected_control_port);
+                let _ = self.pad_preview_config.reset_active_game_profile();
                 self.pad_preview_config.save();
                 self.controls_draft_snapshot = None;
                 self.status = Some("Saved layout for every game.".to_owned());
             }
             CouchCommand::UndoControlsDraft => {
                 if let Some(prev) = self.controls_draft_snapshot.take() {
-                    self.pad_preview_config = prev;
+                    self.pad_preview_config.restore_bindings_from_snapshot(&prev);
                     self.pad_preview_config.save();
                     self.status = Some("Undid layout changes.".to_owned());
                 }
@@ -2732,16 +2733,12 @@ impl RomDropApp {
                 }
             }
             CouchCommand::BeginButtonRemap(button) => {
-                let use_pad = self
-                    .gamepads
-                    .port_detected_profile(self.selected_control_port)
-                    .is_gamepad();
-                let cap = if use_pad {
-                    fn64_ui::Capture::Pad(button)
-                } else {
-                    fn64_ui::Capture::Key(fn64_ui::BindTarget::Button(button))
-                };
-                self.couch.set_controls_capture(Some(cap));
+                self.couch
+                    .set_controls_capture(Some(fn64_ui::Capture::Pad(button)));
+            }
+            CouchCommand::BeginKeyRemap(target) => {
+                self.couch
+                    .set_controls_capture(Some(fn64_ui::Capture::Key(target)));
             }
             CouchCommand::BeginStickKeyRemap(dir) => {
                 self.couch.set_controls_capture(Some(fn64_ui::Capture::Key(
@@ -2752,6 +2749,10 @@ impl RomDropApp {
                 self.couch.set_controls_capture(None);
             }
             CouchCommand::SetP1Accessory(choice) => {
+                let Some(sha) = self.pad_preview_config.active_game_id().map(str::to_owned) else {
+                    // Pak choice is strictly per-game; never report success without a game identity.
+                    return;
+                };
                 self.home_p1_accessory = choice;
                 let accessory = match choice {
                     fn64_ui::couch::P1AccessoryChoice::RumblePak => {
@@ -2764,16 +2765,15 @@ impl RomDropApp {
                         crate::cartridge_accessories::PortOneAccessory::None
                     }
                 };
-                if let Some(sha) = self.pad_preview_config.active_game_id().map(str::to_owned) {
-                    if let Err(err) = crate::cartridge_accessories::save_p1_accessory(
-                        self.paths.config_dir(),
-                        &sha,
-                        accessory,
-                    ) {
-                        self.error = Some(format!("Cannot save Port 1 accessory: {err}"));
-                    }
+                if let Err(err) = crate::cartridge_accessories::save_p1_accessory(
+                    self.paths.config_dir(),
+                    &sha,
+                    accessory,
+                ) {
+                    self.error = Some(format!("Cannot save Port 1 accessory: {err}"));
+                } else {
+                    self.status = Some(format!("Port 1 accessory set to {}.", accessory.label()));
                 }
-                self.status = Some(format!("Port 1 accessory set to {}.", accessory.label()));
             }
             CouchCommand::SetControllerProfileOverride { port, profile } => {
                 self.pad_preview_config.set_profile_override(port, profile);
@@ -4657,12 +4657,19 @@ impl ApplicationHandler<Wake> for RomDropApp {
         }
         self.room_y_copy_held = y_now;
 
+        if !self.couch.controls_open() {
+            self.controls_draft_snapshot = None;
+        }
         let mut consumed = self.couch.sync_gamepad_ptt(
             window_focused && self.gamepads.is_pressed(gilrs::Button::South),
         );
         if self.couch.controls_wants_raw_input() {
             if let Some(button) = pad_press {
-                if let Some(phys) = crate::gamepad::physical_button_from_gilrs(button) {
+                // Circle / B (East) obeys the `(O) Cancel` legend so gamepad
+                // users can always leave Phase A cleanly.
+                if button == gilrs::Button::East && self.couch.cancel_controls_physical_pick() {
+                    consumed = true;
+                } else if let Some(phys) = crate::gamepad::physical_button_from_gilrs(button) {
                     if self.couch.select_controls_physical_button(phys) {
                         consumed = true;
                     } else if let Some(fn64_ui::Capture::Pad(target)) = self.couch.controls_capture()
