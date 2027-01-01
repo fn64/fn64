@@ -4711,6 +4711,7 @@ mod tests {
                     cache_entry_count: 2,
                     active_count: 1,
                     rows: &build_rows,
+                    native_setup: None,
                 }),
                 ..home_snap.clone()
             };

@@ -2602,6 +2602,7 @@ fn f5_f8_f9_home_ui_build_center_library_favorites_covers_repair_and_preflight()
         cache_entry_count: 1,
         active_count: 1,
         rows: &rows,
+        native_setup: None,
     };
     let snap = CouchHomeSnapshot {
         games: &games,
@@ -7258,6 +7259,7 @@ fn home_settings_volume_slider_locks_horizontal_arrows_across_repeated_presses()
             cache_entry_count: 0,
             active_count: 0,
             rows: &build_rows,
+            native_setup: None,
         }),
         ..home()
     };
@@ -8612,4 +8614,324 @@ fn launch_overlay_over_open_build_queue_keeps_launch_focus_and_stops_immediate_r
         Some(FocusZoneId::HOME_BUILD_QUEUE)
     );
     assert!(ui.focus_graph().active_control().is_some());
+}
+
+#[test]
+fn native_speed_setup_ui_renders_states_emits_commands_and_transitions_to_ready() {
+    use crate::couch::{BuildCenterUi, NativeSetupState, NativeSetupUi};
+
+    let has_text_containing = |frame: &CouchFrame, needle: &str| -> bool {
+        frame.full_output.shapes.iter().any(|clipped| match &clipped.shape {
+            egui::Shape::Text(shape) => shape.galley.text().contains(needle),
+            _ => false,
+        })
+    };
+
+    let make_snap = |engine_ready: bool, setup: NativeSetupUi<'static>| CouchHomeSnapshot {
+        build_center: Some(BuildCenterUi {
+            automatic: engine_ready.then_some(true),
+            play_while_building: engine_ready.then_some(false),
+            engine_ready,
+            engine_requirement: if engine_ready {
+                "Local native engine ready."
+            } else {
+                "Native Speed setup required."
+            },
+            play_state_label: "Idle",
+            cache_total_bytes: 0,
+            cache_entry_count: 0,
+            active_count: 0,
+            rows: &[],
+            native_setup: Some(setup),
+        }),
+        ..home()
+    };
+
+    let mut ui = CouchUi::new();
+    ui.select_home_tab(HomeTab::Settings);
+
+    // 1. NeedsInstall -> displays plain-English copy + Enable Native Speed -> StartNativeSpeedInstall.
+    let needs_snap = make_snap(
+        false,
+        NativeSetupUi {
+            summary: "Rust 1.100.0 + MSVC detected -- download Native Engine.",
+            detail: Some("Your local compiler and linker will be reused automatically."),
+            state: NativeSetupState::NeedsInstall {
+                action_label: "Enable Native Speed",
+                download_bytes: 38_000_000,
+            },
+        },
+    );
+    let frame = home_frame(&mut ui, &needs_snap);
+    assert!(label(&frame, "Native Build Center").is_some());
+    assert!(has_text_containing(&frame, "Rust 1.100.0 + MSVC detected"));
+    click(&mut ui, &frame, "Enable Native Speed");
+    assert_eq!(
+        home_frame(&mut ui, &needs_snap).commands,
+        [CouchCommand::StartNativeSpeedInstall]
+    );
+
+    // 2. NeedsAppleClt -> Install Command Line Tools + Re-check.
+    let clt_snap = make_snap(
+        false,
+        NativeSetupUi {
+            summary: "Install Apple Command Line Tools to enable Native Speed.",
+            detail: Some("macOS needs Apple's linker."),
+            state: NativeSetupState::NeedsAppleClt {
+                action_label: "Install Command Line Tools",
+                recheck_label: "Re-check",
+            },
+        },
+    );
+    let frame = home_frame(&mut ui, &clt_snap);
+    click(&mut ui, &frame, "Install Command Line Tools");
+    assert_eq!(
+        home_frame(&mut ui, &clt_snap).commands,
+        [CouchCommand::InstallAppleCommandLineTools]
+    );
+    let frame = home_frame(&mut ui, &clt_snap);
+    click(&mut ui, &frame, "Re-check");
+    assert_eq!(
+        home_frame(&mut ui, &clt_snap).commands,
+        [CouchCommand::RecheckNativeSetup]
+    );
+
+    // 3. Downloading -> live progress + phase label + Cancel -> CancelNativeSpeedInstall.
+    let downloading_snap = make_snap(
+        false,
+        NativeSetupUi {
+            summary: "Download Native Engine + Compiler (compiler reused across updates).",
+            detail: Some("Compiler is cached independently and reused across app updates."),
+            state: NativeSetupState::Installing {
+                phase_label: "Downloading Engine...",
+                received_bytes: 19_000_000,
+                total_bytes: 38_000_000,
+                step_index: 2,
+                step_count: 2,
+            },
+        },
+    );
+    let frame = home_frame(&mut ui, &downloading_snap);
+    assert!(has_text_containing(&frame, "Downloading Engine..."));
+    assert!(has_text_containing(&frame, "Step 2/2"));
+    assert!(has_text_containing(&frame, "50%"));
+    click(&mut ui, &frame, "Cancel");
+    assert_eq!(
+        home_frame(&mut ui, &downloading_snap).commands,
+        [CouchCommand::CancelNativeSpeedInstall]
+    );
+
+    // 4. Failed -> actionable error message + Retry -> StartNativeSpeedInstall.
+    let failed_snap = make_snap(
+        false,
+        NativeSetupUi {
+            summary: "Download Native Engine + Compiler (compiler reused across updates).",
+            detail: None,
+            state: NativeSetupState::Failed {
+                error: "Security check failed: pack SHA-256 mismatch. Retry to download again.",
+                retry_label: "Retry",
+            },
+        },
+    );
+    let frame = home_frame(&mut ui, &failed_snap);
+    assert!(has_text_containing(&frame, "Security check failed"));
+    click(&mut ui, &frame, "Retry");
+    assert_eq!(
+        home_frame(&mut ui, &failed_snap).commands,
+        [CouchCommand::StartNativeSpeedInstall]
+    );
+
+    // 5. Transition smoothly to Ready (no stale Enable/Cancel/Retry buttons).
+    let ready_snap = make_snap(
+        true,
+        NativeSetupUi {
+            summary: "Native Speed ready (Rust 1.100.0 + MSVC detected).",
+            detail: None,
+            state: NativeSetupState::Ready,
+        },
+    );
+    let frame = home_frame(&mut ui, &ready_snap);
+    assert!(has_text_containing(&frame, "Native Speed ready"));
+    assert!(label(&frame, "Enable Native Speed").is_none());
+    assert!(label(&frame, "Cancel").is_none());
+}
+
+#[test]
+fn native_speed_setup_dpad_focus_and_unclipped_layout_across_desk_couch_tv_scales() {
+    use crate::couch::focus::FocusZoneId;
+    use crate::couch::{BuildCenterUi, HomeSettingsUi, NativeSetupState, NativeSetupUi};
+
+    let states: [(&str, bool, NativeSetupUi<'_>, Option<&str>); 4] = [
+        (
+            "ready",
+            true,
+            NativeSetupUi {
+                summary: "Native Speed ready (Rust 1.100.0 + Apple CLT detected).",
+                detail: None,
+                state: NativeSetupState::Ready,
+            },
+            None,
+        ),
+        (
+            "needs-install",
+            false,
+            NativeSetupUi {
+                summary: "Download Native Engine + Compiler (compiler reused across updates).",
+                detail: Some("Compiler is cached independently and reused across app updates."),
+                state: NativeSetupState::NeedsInstall {
+                    action_label: "Enable Native Speed",
+                    download_bytes: 113_000_000,
+                },
+            },
+            Some("Enable Native Speed"),
+        ),
+        (
+            "downloading",
+            false,
+            NativeSetupUi {
+                summary: "Download Native Engine + Compiler (compiler reused across updates).",
+                detail: None,
+                state: NativeSetupState::Installing {
+                    phase_label: "Downloading Engine...",
+                    received_bytes: 12_500_000,
+                    total_bytes: 38_000_000,
+                    step_index: 1,
+                    step_count: 2,
+                },
+            },
+            Some("Cancel"),
+        ),
+        (
+            "failed",
+            false,
+            NativeSetupUi {
+                summary: "Download Native Engine + Compiler (compiler reused across updates).",
+                detail: None,
+                state: NativeSetupState::Failed {
+                    error: "Not enough free disk space: need 350 MB free, only 120 MB available.",
+                    retry_label: "Retry",
+                },
+            },
+            Some("Retry"),
+        ),
+    ];
+
+    for (scale_tag, mode, viewport) in [
+        ("desk-720p", UiScaleMode::Compact, (1280, 720)),
+        ("couch-720p", UiScaleMode::Couch, (1280, 720)),
+        ("tv-720p", UiScaleMode::Tv, (1280, 720)),
+        ("desk-1080p", UiScaleMode::Compact, (1920, 1080)),
+        ("couch-1080p", UiScaleMode::Couch, (1920, 1080)),
+        ("tv-1080p", UiScaleMode::Tv, (1920, 1080)),
+    ] {
+        let logical_w = viewport.0 as f32 / mode.factor();
+        let logical_h = viewport.1 as f32 / mode.factor();
+        for (state_tag, engine_ready, setup, expected_button) in states {
+            let snap = CouchHomeSnapshot {
+                home_settings: Some(HomeSettingsUi {
+                    volume_percent: 75,
+                    deadzone_percent: 12,
+                    rumble_enabled: true,
+                    ..HomeSettingsUi::default()
+                }),
+                build_center: Some(BuildCenterUi {
+                    automatic: engine_ready.then_some(true),
+                    play_while_building: engine_ready.then_some(false),
+                    engine_ready,
+                    engine_requirement: if engine_ready {
+                        "Local native engine ready."
+                    } else {
+                        "Native Speed setup required."
+                    },
+                    play_state_label: "Idle",
+                    cache_total_bytes: 0,
+                    cache_entry_count: 0,
+                    active_count: 0,
+                    rows: &[],
+                    native_setup: Some(setup),
+                }),
+                ..home()
+            };
+
+            let mut ui = CouchUi::new();
+            ui.context().global_style_mut(|s| {
+                s.animation_time = 0.0;
+                s.scroll_animation = egui::style::ScrollAnimation::none();
+            });
+            ui.set_ui_scale_mode(mode);
+            ui.select_home_tab(HomeTab::Settings);
+            let _ = home_frame_at(&mut ui, &snap, viewport);
+
+            let zone = ui
+                .focus_graph()
+                .zones()
+                .iter()
+                .find(|z| z.id() == FocusZoneId::HOME_SETTINGS)
+                .unwrap_or_else(|| panic!("{scale_tag}/{state_tag}: HOME_SETTINGS zone missing"));
+            for ctrl in zone.enabled_controls() {
+                let rect = zone.control_rect(ctrl.id).unwrap_or_else(|| {
+                    panic!("{scale_tag}/{state_tag}: missing rect for {:?}", ctrl.id)
+                });
+                assert!(
+                    rect.left() >= -0.5 && rect.right() <= logical_w + 1.0,
+                    "{scale_tag}/{state_tag}: control {:?} horizontally clipped: rect={rect:?}, logical_w={logical_w}",
+                    ctrl.id
+                );
+            }
+
+            // Traverse Settings controls with D-pad Down so ScrollArea brings Native
+            // Build Center and its action button into view with zero clipping.
+            let mut visited = std::collections::HashSet::new();
+            let mut saw_build_center = false;
+            let mut saw_expected_btn = expected_button.is_none();
+            for _ in 0..48 {
+                let _ = ui.handle_gamepad_nav(GamepadNavEvent::Down);
+                let _ = home_frame_at(&mut ui, &snap, viewport);
+                let _ = home_frame_at(&mut ui, &snap, viewport);
+                let frame = home_frame_at(&mut ui, &snap, viewport);
+                if label(&frame, "Native Build Center").is_some() {
+                    saw_build_center = true;
+                }
+                if let Some(btn_label) = expected_button {
+                    if label(&frame, btn_label).is_some() {
+                        saw_expected_btn = true;
+                    }
+                }
+                if let Some(fid) = ui.context().memory(|m| m.focused()) {
+                    visited.insert(fid);
+                    if let Some(zone) = ui
+                        .focus_graph()
+                        .zones()
+                        .iter()
+                        .find(|z| z.id() == FocusZoneId::HOME_SETTINGS)
+                    {
+                        if let Some(rect) = zone.control_rect(fid) {
+                            assert!(
+                                rect.left() >= -0.5 && rect.right() <= logical_w + 1.0,
+                                "{scale_tag}/{state_tag}: focused control {fid:?} clipped horizontally: {rect:?}"
+                            );
+                            assert!(
+                                rect.bottom() >= 0.0 && rect.top() <= logical_h + 1.0,
+                                "{scale_tag}/{state_tag}: focused control {fid:?} offscreen vertically: {rect:?}, logical_h={logical_h}"
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(
+                !visited.is_empty(),
+                "{scale_tag}/{state_tag}: D-pad Down visited zero controls in Settings"
+            );
+            assert!(
+                saw_expected_btn,
+                "{scale_tag}/{state_tag}: D-pad traversal never scrolled button {expected_button:?} into view"
+            );
+            if expected_button.is_some() {
+                assert!(
+                    saw_build_center,
+                    "{scale_tag}/{state_tag}: Native Build Center never became visible during D-pad traversal"
+                );
+            }
+        }
+    }
 }

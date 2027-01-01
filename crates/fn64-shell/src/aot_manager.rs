@@ -62,7 +62,9 @@ use crate::relaunch::PLAYERS_GAME_FLAG;
 pub(crate) mod cli_build;
 mod disk_space;
 mod engine_manifest;
+pub(crate) mod installer;
 pub(crate) mod setup_plan;
+pub(crate) mod zstd_tar;
 
 use self::disk_space::free_space;
 use self::engine_manifest::ResolvedEngineManifest;
@@ -1936,6 +1938,7 @@ fn is_refresh_standing(standing: &Standing) -> bool {
     )
 }
 
+#[derive(Clone)]
 struct Engine {
     dir: PathBuf,
     discover_bin: PathBuf,
@@ -2822,7 +2825,7 @@ struct Shared {
     notify: Box<dyn Fn() + Send + Sync>,
     cache: Cache,
     outer_paths: ProfilePaths,
-    engine: Result<Engine, String>,
+    engine: std::sync::RwLock<Result<Engine, String>>,
     profile: ProfileState,
     beside_game: BesideGame,
     cores: usize,
@@ -3556,7 +3559,8 @@ impl Shared {
 
     fn engine_readiness(&self, free_space_bytes: Option<u64>) -> EngineReadiness {
         let revision = (!self.cache.revision.is_empty()).then(|| self.cache.revision.clone());
-        match &self.engine {
+        let engine_guard = self.engine.read().unwrap_or_else(|e| e.into_inner());
+        match &*engine_guard {
             Ok(engine) => {
                 // `Engine::open` already validated `toolchain_bin/rustc` at startup;
                 // never block the UI thread with synchronous filesystem `stat` calls.
@@ -3631,7 +3635,13 @@ impl Shared {
         work: Work,
         pace: Pace,
     ) -> Result<Standing, Stop> {
-        let engine = self.engine.as_ref().map_err(Clone::clone)?;
+        let engine = self
+            .engine
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .map_err(Stop::Failed)?;
+        let engine = &engine;
         self.progress(
             target,
             match work {
@@ -4555,7 +4565,7 @@ impl AotManager {
             notify: Box::new(notify),
             cache,
             outer_paths,
-            engine,
+            engine: std::sync::RwLock::new(engine),
             profile,
             beside_game,
             cores: cores.max(1),
@@ -4581,9 +4591,74 @@ impl AotManager {
         manager
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_with_revision_for_test(
+        paths: &ProfilePaths,
+        revision: &str,
+        beside_game: BesideGame,
+        play: Play,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let engine = Engine::open(&paths.aot_engine_dir(), revision);
+        let cache = Cache::new(paths.aot_cache_dir(), revision);
+        let profile = ProfileState::new(paths, None);
+        Self::with_engine_and_paths(
+            cache,
+            paths.clone(),
+            engine,
+            profile,
+            beside_game,
+            play,
+            notify,
+        )
+    }
+
+    /// Re-probe the local Layer 1 engine and Layer 2 toolchain without
+    /// restarting the app, hot-activating Native AOT compilation immediately
+    /// once verified.
+    pub fn reprobe_engine(&self) -> Result<(), String> {
+        let next = open_engine(&self.shared.outer_paths);
+        self.apply_reprobed_engine(next)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reprobe_engine_with_probe(
+        &self,
+        revision: &str,
+        probe: &dyn setup_plan::EnvProbe,
+    ) -> Result<(), String> {
+        let dir = self.shared.outer_paths.aot_engine_dir().join(revision);
+        let next = Engine::open_dir_with_probe(dir, revision, probe);
+        self.apply_reprobed_engine(next)
+    }
+
+    fn apply_reprobed_engine(&self, next: Result<Engine, String>) -> Result<(), String> {
+        let result = next.as_ref().map(|_| ()).map_err(Clone::clone);
+        {
+            let mut guard = self.shared.engine.write().unwrap_or_else(|e| e.into_inner());
+            *guard = next;
+        }
+        let free = self.shared.probe_free_space();
+        let mut state = self.shared.state();
+        state.free_space_bytes = free;
+        if result.is_ok() {
+            self.shared.advance(&mut state);
+        }
+        drop(state);
+        self.shared.changed.notify_all();
+        (self.shared.notify)();
+        result
+    }
+
     /// Why nothing can be compiled, if so.
-    pub fn unavailable(&self) -> Option<&str> {
-        self.shared.engine.as_ref().err().map(String::as_str)
+    pub fn unavailable(&self) -> Option<String> {
+        self.shared
+            .engine
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .err()
+            .cloned()
     }
 
     /// Plain-English 1-line note explaining why this build cannot compile
@@ -7056,7 +7131,7 @@ echo "{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\
         let rom = bench.rom("a.z64", 1);
         manager.request([rom.clone()]);
         manager.shelve(shelf(&[(&rom, Source::Played)]));
-        assert_eq!(manager.unavailable(), Some(error.as_str()));
+        assert_eq!(manager.unavailable().as_deref(), Some(error.as_str()));
         assert_eq!(manager.phase(&rom), None);
         assert_eq!(manager.automatic(), None, "no switch is shown");
         assert!(!bench.cache(REVISION).root.exists(), "nothing was touched");
@@ -9962,7 +10037,14 @@ target_sha256 = "{derived_sha}"
         let cache = bench.cache(REVISION);
         let build = cache.intact(&sha).unwrap();
         let manager = bench.automatic(REVISION);
-        let engine = manager.shared.engine.as_ref().expect("bench engine");
+        let engine = manager
+            .shared
+            .engine
+            .read()
+            .unwrap()
+            .clone()
+            .expect("bench engine");
+        let engine = &engine;
         let target = EffectiveRomSource::BaseRom(rom.clone());
         let image = RomImage::read(&rom).unwrap();
 

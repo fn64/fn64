@@ -18,7 +18,8 @@ use super::model::{
     BuildCenterUi, BuildConcurrency, BuildQueueUi, BuildTrialUi, ControllerPreset, CouchCommand,
     CouchGame, CouchHomeSnapshot, EngineMode, EnginePillTone, EngineStatusPill, GameAspect,
     GameAudioChange, GameSettingsModalState, HomeSettingsUi, HomeTab, InputGlyphSet,
-    LatencyPresetChoice, LaunchCard, LaunchStage, ModProfilePreviewUi, NativeStatus, OpenRoomItem,
+    LatencyPresetChoice, LaunchCard, LaunchStage, ModProfilePreviewUi, NativeSetupState,
+    NativeSetupUi, NativeStatus, OpenRoomItem,
     OpenRoomStatus, SaveChipChoice, ViewFilter, LOCAL_RELAY_URL, PRODUCTION_RELAY_URL,
 };
 use super::profile_picker::{draw_compact_avatar_chip, UserProfile};
@@ -2797,6 +2798,14 @@ fn draw_settings_tab(
         draw_build_center(ui, center, &mut settings_zone, commands);
     }
 
+    if let Some(focused_id) = ui.ctx().memory(|m| m.focused()) {
+        if let Some(rect) = settings_zone.control_rect(focused_id) {
+            if !ui.clip_rect().contains_rect(rect) {
+                ui.scroll_to_rect(rect, Some(egui::Align::Center));
+            }
+        }
+    }
+
     ui.add_space(12.0);
     state.focus.register_zone(settings_zone);
 }
@@ -3160,6 +3169,11 @@ fn draw_settings_controllers_section(
                         .corner_radius(CornerRadius::same(FORM_RADIUS_CONTROL))
                         .min_size(Vec2::splat(32.0)),
                 );
+                if plus.gained_focus()
+                    || (plus.has_focus() && !ui.clip_rect().contains_rect(plus.rect))
+                {
+                    plus.scroll_to_me(Some(egui::Align::Center));
+                }
                 paint_focus_ring_with_radius(ui, &plus, FORM_RADIUS_CONTROL);
                 let (val_rect, _) =
                     ui.allocate_exact_size(Vec2::new(40.0, 32.0), Sense::hover());
@@ -3178,6 +3192,11 @@ fn draw_settings_controllers_section(
                         .corner_radius(CornerRadius::same(FORM_RADIUS_CONTROL))
                         .min_size(Vec2::splat(32.0)),
                 );
+                if minus.gained_focus()
+                    || (minus.has_focus() && !ui.clip_rect().contains_rect(minus.rect))
+                {
+                    minus.scroll_to_me(Some(egui::Align::Center));
+                }
                 paint_focus_ring_with_radius(ui, &minus, FORM_RADIUS_CONTROL);
                 zone.register_enabled_with_rect(minus.id, can_dec, minus.rect);
                 zone.register_enabled_with_rect(plus.id, can_inc, plus.rect);
@@ -4588,6 +4607,10 @@ fn draw_build_center(
                         .color(TEXT_MUTED),
                 );
             });
+            if let Some(setup) = center.native_setup {
+                ui.add_space(4.0);
+                draw_native_setup_card(ui, setup, zone, commands);
+            }
             if center.rows.is_empty() {
                 ui.label(
                     RichText::new("No games in the native build queue yet.")
@@ -4709,6 +4732,201 @@ fn draw_build_center(
                             );
                         }
                     });
+            }
+        });
+}
+
+fn draw_native_setup_card(
+    ui: &mut Ui,
+    setup: NativeSetupUi<'_>,
+    zone: &mut FocusZone,
+    commands: &mut Vec<CouchCommand>,
+) {
+    let (dot_color, border_color) = match setup.state {
+        NativeSetupState::Ready => (READY, HAIRLINE),
+        NativeSetupState::NeedsInstall { .. }
+        | NativeSetupState::NeedsAppleClt { .. }
+        | NativeSetupState::Installing { .. } => (BUILDING, HAIRLINE_STRONG),
+        NativeSetupState::ManualRequired { .. } => (TEXT_MUTED, HAIRLINE),
+        NativeSetupState::Failed { .. } => (ALERT, ALERT.gamma_multiply(0.55)),
+    };
+
+    egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, border_color))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(7.0, 4.0);
+                status_dot(ui, dot_color);
+                ui.label(
+                    RichText::new(setup.summary)
+                        .font(ui_semibold(13.0))
+                        .color(TEXT),
+                );
+            });
+
+            if let Some(detail) = setup.detail {
+                ui.label(
+                    RichText::new(detail)
+                        .font(ui_regular(11.5))
+                        .color(TEXT_SECONDARY),
+                );
+            }
+
+            match setup.state {
+                NativeSetupState::Ready => {}
+                NativeSetupState::NeedsInstall {
+                    action_label,
+                    download_bytes,
+                } => {
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
+                        let enable = form_primary_button(ui, action_label);
+                        zone.register_with_rect(enable.id, enable.rect);
+                        if enable.clicked() {
+                            commands.push(CouchCommand::StartNativeSpeedInstall);
+                        }
+                        if download_bytes > 0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Est. download: {}",
+                                    format_bytes(download_bytes)
+                                ))
+                                .font(mono_medium(11.0))
+                                .color(TEXT_MUTED),
+                            );
+                        }
+                    });
+                }
+                NativeSetupState::NeedsAppleClt {
+                    action_label,
+                    recheck_label,
+                } => {
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                        let install = form_primary_button(ui, action_label);
+                        zone.register_with_rect(install.id, install.rect);
+                        if install.clicked() {
+                            commands.push(CouchCommand::InstallAppleCommandLineTools);
+                        }
+                        let recheck = form_secondary_button(ui, recheck_label);
+                        zone.register_with_rect(recheck.id, recheck.rect);
+                        if recheck.clicked() {
+                            commands.push(CouchCommand::RecheckNativeSetup);
+                        }
+                    });
+                }
+                NativeSetupState::ManualRequired { command_hint } => {
+                    if let Some(cmd) = command_hint {
+                        egui::Frame::new()
+                            .fill(RAIL_CARD_BG)
+                            .stroke(Stroke::new(1.0, HAIRLINE))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(cmd)
+                                        .font(mono_medium(11.0))
+                                        .color(TEXT_SECONDARY),
+                                );
+                            });
+                    }
+                    let recheck = form_secondary_button(ui, "Re-check Setup");
+                    zone.register_with_rect(recheck.id, recheck.rect);
+                    if recheck.clicked() {
+                        commands.push(CouchCommand::RecheckNativeSetup);
+                    }
+                }
+                NativeSetupState::Installing {
+                    phase_label,
+                    received_bytes,
+                    total_bytes,
+                    step_index,
+                    step_count,
+                } => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                        ui.label(
+                            RichText::new(phase_label)
+                                .font(ui_medium(12.5))
+                                .color(TEXT),
+                        );
+                        if step_count > 1 {
+                            paint_meta_dot(ui);
+                            ui.label(
+                                RichText::new(format!("Step {step_index}/{step_count}"))
+                                    .font(mono_medium(11.0))
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                        if total_bytes > 0 {
+                            let pct = ((received_bytes as f64 / total_bytes as f64) * 100.0)
+                                .clamp(0.0, 100.0)
+                                .round() as u32;
+                            paint_meta_dot(ui);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{pct}% ({} / {})",
+                                    format_bytes(received_bytes),
+                                    format_bytes(total_bytes)
+                                ))
+                                .font(mono_medium(11.0))
+                                .color(TEXT_SECONDARY),
+                            );
+                        }
+                    });
+
+                    let bar_w = ui.available_width().max(80.0);
+                    let (bar, _) = ui.allocate_exact_size(Vec2::new(bar_w, 4.0), Sense::hover());
+                    ui.painter().rect_filled(bar, CornerRadius::same(2), RAISED);
+                    let frac = if total_bytes > 0 {
+                        (received_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.3
+                    };
+                    if frac > 0.0 {
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(bar.min, Vec2::new(bar.width() * frac, bar.height())),
+                            CornerRadius::same(2),
+                            BUILDING,
+                        );
+                    }
+
+                    ui.add_space(2.0);
+                    let cancel = form_secondary_button(ui, "Cancel");
+                    zone.register_with_rect(cancel.id, cancel.rect);
+                    if cancel.clicked() {
+                        commands.push(CouchCommand::CancelNativeSpeedInstall);
+                    }
+                }
+                NativeSetupState::Failed { error, retry_label } => {
+                    ui.label(
+                        RichText::new(error)
+                            .font(ui_regular(12.0))
+                            .color(ALERT),
+                    );
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                        let retry = form_primary_button(ui, retry_label);
+                        zone.register_with_rect(retry.id, retry.rect);
+                        if retry.clicked() {
+                            commands.push(CouchCommand::StartNativeSpeedInstall);
+                        }
+                        let recheck = form_secondary_button(ui, "Re-check");
+                        zone.register_with_rect(recheck.id, recheck.rect);
+                        if recheck.clicked() {
+                            commands.push(CouchCommand::RecheckNativeSetup);
+                        }
+                    });
+                }
             }
         });
 }

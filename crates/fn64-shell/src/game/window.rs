@@ -3449,6 +3449,10 @@ impl WindowApp {
             | CouchCommand::SetBuildConcurrency(_)
             | CouchCommand::SetPlayWhileBuilding(_)
             | CouchCommand::RetryNativeBuild { .. }
+            | CouchCommand::StartNativeSpeedInstall
+            | CouchCommand::CancelNativeSpeedInstall
+            | CouchCommand::InstallAppleCommandLineTools
+            | CouchCommand::RecheckNativeSetup
             | CouchCommand::ToggleFavorite { .. }
             | CouchCommand::ChooseCustomCover { .. }
             | CouchCommand::ClearCustomCover { .. }

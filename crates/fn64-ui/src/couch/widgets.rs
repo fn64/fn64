@@ -87,6 +87,13 @@ pub(crate) fn paint_focus_ring(ui: &Ui, response: &egui::Response) {
 
 /// Obsidian Cinema primary CTA button: titanium-ivory fill (`CTA_BG`), dark ink
 /// (`CTA_FG`), 36 pt height, 9 px radius, and radius-matched outer focus ring.
+pub(crate) fn scroll_focused_into_view(ui: &Ui, response: &egui::Response, rect: Rect) {
+    let focused = response.has_focus() || ui.ctx().memory(|m| m.has_focus(response.id));
+    if response.gained_focus() || (focused && !ui.clip_rect().contains_rect(rect)) {
+        ui.scroll_to_rect(rect, Some(egui::Align::Center));
+    }
+}
+
 #[allow(dead_code)]
 pub(crate) fn form_primary_button(ui: &mut Ui, label: &str) -> egui::Response {
     ui.scope(|ui| {
@@ -107,11 +114,7 @@ pub(crate) fn form_primary_button(ui: &mut Ui, label: &str) -> egui::Response {
                 .min_size(Vec2::new(0.0, FORM_BUTTON_HEIGHT))
                 .corner_radius(CornerRadius::same(FORM_RADIUS_TRACK)),
         );
-        if response.gained_focus()
-            || (response.has_focus() && !ui.clip_rect().contains_rect(response.rect))
-        {
-            response.scroll_to_me(Some(egui::Align::Center));
-        }
+        scroll_focused_into_view(ui, &response, response.rect);
         paint_focus_ring_with_radius(ui, &response, FORM_RADIUS_TRACK);
         response
     })
@@ -140,11 +143,7 @@ pub(crate) fn form_secondary_button(ui: &mut Ui, label: &str) -> egui::Response 
                 .min_size(Vec2::new(0.0, FORM_BUTTON_HEIGHT))
                 .corner_radius(CornerRadius::same(FORM_RADIUS_TRACK)),
         );
-        if response.gained_focus()
-            || (response.has_focus() && !ui.clip_rect().contains_rect(response.rect))
-        {
-            response.scroll_to_me(Some(egui::Align::Center));
-        }
+        scroll_focused_into_view(ui, &response, response.rect);
         paint_focus_ring_with_radius(ui, &response, FORM_RADIUS_TRACK);
         response
     })
@@ -238,11 +237,7 @@ pub(crate) fn form_compact_button_enabled(
             StrokeKind::Inside,
         );
     }
-    if response.gained_focus()
-        || (response.has_focus() && !ui.clip_rect().contains_rect(response.rect))
-    {
-        response.scroll_to_me(Some(egui::Align::Center));
-    }
+    scroll_focused_into_view(ui, &response, response.rect);
     paint_focus_ring_with_radius(ui, &response, FORM_RADIUS_CONTROL);
     response
 }
@@ -722,6 +717,7 @@ pub(crate) fn form_segmented<T: Copy + PartialEq>(
                 if resp.gained_focus() {
                     resp.scroll_to_me(None);
                 }
+                scroll_focused_into_view(ui, &resp, rect);
                 if let Some(z) = zone.as_deref_mut() {
                     z.register_enabled_with_rect(resp.id, enabled, rect);
                 }
@@ -998,11 +994,7 @@ pub(crate) fn form_toggle_row(
             response = response.on_hover_text(reason);
         }
     }
-    if response.gained_focus()
-        || (response.has_focus() && !ui.clip_rect().contains_rect(rect))
-    {
-        response.scroll_to_me(Some(egui::Align::Center));
-    }
+    scroll_focused_into_view(ui, &response, rect);
     if let Some(z) = zone {
         z.register_enabled_with_rect(response.id, enabled, rect);
     }
@@ -2180,11 +2172,7 @@ pub(crate) fn form_menu_row(
         })
         .inner;
 
-    if response.gained_focus()
-        || (response.has_focus() && !ui.clip_rect().contains_rect(rect))
-    {
-        response.scroll_to_me(Some(egui::Align::Center));
-    }
+    scroll_focused_into_view(ui, &response, rect);
     if let Some(z) = zone {
         z.register_enabled_with_rect(response.id, enabled, rect);
     }

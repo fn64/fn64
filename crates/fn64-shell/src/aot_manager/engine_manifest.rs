@@ -53,6 +53,16 @@ impl ResolvedEngineManifest {
         revision: &str,
         probe: &dyn EnvProbe,
     ) -> Result<Self, String> {
+        let data_dir = dir.parent().and_then(Path::parent);
+        Self::load_with_probe_and_data_dir(dir, revision, data_dir, probe)
+    }
+
+    pub(super) fn load_with_probe_and_data_dir(
+        dir: &Path,
+        revision: &str,
+        data_dir: Option<&Path>,
+        probe: &dyn EnvProbe,
+    ) -> Result<Self, String> {
         let bytes = std::fs::read(dir.join(ENGINE_MANIFEST))
             .map_err(|_| format!("the native engine is not installed: {INSTALL_REMEDY}"))?;
         let raw: RawEngineManifest = serde_json::from_slice(&bytes)
@@ -65,7 +75,7 @@ impl ResolvedEngineManifest {
 
         match raw.schema.as_deref() {
             None => Self::resolve_v1(dir, raw, probe),
-            Some(ENGINE_MANIFEST_SCHEMA_V2) => Self::resolve_v2(dir, raw, probe),
+            Some(ENGINE_MANIFEST_SCHEMA_V2) => Self::resolve_v2(dir, raw, data_dir, probe),
             Some(other) => Err(format!(
                 "unsupported native engine manifest schema {other:?}: {INSTALL_REMEDY}"
             )),
@@ -119,6 +129,7 @@ impl ResolvedEngineManifest {
     fn resolve_v2(
         dir: &Path,
         raw: RawEngineManifest,
+        data_dir: Option<&Path>,
         probe: &dyn EnvProbe,
     ) -> Result<Self, String> {
         let canonical_dir = std::fs::canonicalize(dir).map_err(|error| {
@@ -171,7 +182,6 @@ impl ResolvedEngineManifest {
             setup_plan::verify_exact_rustc_in_bin(&bin, probe)?;
             bin
         } else {
-            let data_dir = dir.parent().and_then(Path::parent);
             setup_plan::discover_verified_toolchain_bin(data_dir, probe)?.bin_dir
         };
 

@@ -1691,7 +1691,7 @@ mod tests {
             native.phase(&found_rom).as_ref(),
             native.crashed_early(&found_rom),
             native.automatic(),
-            native.unavailable(),
+            native.unavailable().as_deref(),
             false,
             true,
         );

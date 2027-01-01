@@ -34,8 +34,8 @@ use fn64_ui::couch::{
     CouchUi, FtueState, GameAspect, GameAudioChange, HomeSettingsUi, HomeTab,
     HomebrewCatalogState, HomebrewGameItem, HomebrewInstallStatus, HomebrewShelfUi,
     InvitePreflightUi, LatencyPresetChoice, LivePadPreview, ModProfilePackageUi,
-    ModProfilePreviewUi, PortOccupant, PreflightCheckRow, PreflightCheckStatus, ThumbnailImage,
-    ViewFilter,
+    ModProfilePreviewUi, NativeSetupState, NativeSetupUi, PortOccupant, PreflightCheckRow,
+    PreflightCheckStatus, ThumbnailImage, ViewFilter,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -494,6 +494,13 @@ struct ActiveHomebrewDownload {
     done: std::sync::mpsc::Receiver<()>,
 }
 
+struct ActiveNativeInstall {
+    seq: u64,
+    cancel: Arc<AtomicBool>,
+    progress: crate::aot_manager::installer::InstallProgress,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
 /// Signal completion on `Drop` so shutdown always unblocks even if a worker
 /// returns early or unwinds.
 struct SignalOnDrop(Option<std::sync::mpsc::Sender<()>>);
@@ -610,6 +617,23 @@ enum Wake {
         total: u64,
         verifying: bool,
     },
+    /// Offline local native toolchain/linker probe completed off-thread (zero network).
+    NativeSetupProbed {
+        seq: u64,
+        plan: crate::aot_manager::setup_plan::NativeSetupPlan,
+    },
+    /// Live layered Native Speed installer progress.
+    NativeSpeedProgress {
+        seq: u64,
+        progress: crate::aot_manager::installer::InstallProgress,
+    },
+    /// Layered Native Speed installer completed or failed.
+    NativeSpeedFinished {
+        seq: u64,
+        result: Result<crate::aot_manager::installer::InstallOutcome, String>,
+    },
+    /// macOS `xcode-select --install` launcher returned.
+    AppleCltLaunched(Result<String, String>),
     /// Verified free open-source game install completed off-thread.
     HomebrewInstalled {
         seq: u64,
@@ -883,6 +907,11 @@ struct RomDropApp {
     homebrew_draining: Vec<std::sync::mpsc::Receiver<()>>,
     homebrew_errors: HashMap<String, String>,
     homebrew_notice: Option<String>,
+    native_setup_plan: Option<crate::aot_manager::setup_plan::NativeSetupPlan>,
+    native_setup_probe_seq: u64,
+    native_install: Option<ActiveNativeInstall>,
+    native_install_seq: u64,
+    native_install_error: Option<String>,
     pending_select_sha: Option<String>,
     lobby_seq: u64,
     open_rooms: Vec<PublicLobbyEntry>,
@@ -1613,9 +1642,9 @@ impl RomDropApp {
         }
     }
 
-    /// Cancel any active free-game catalog/download and wait up to `grace` for
-    /// in-flight install workers to finish unlinking their staging files before
-    /// process exit or relaunch.
+    /// Cancel any active free-game catalog/download and Native Speed installer,
+    /// waiting up to `grace` for in-flight workers to clean up staging files
+    /// before process exit or relaunch.
     fn shutdown_free_game(&mut self, grace: Duration) {
         self.cancel_homebrew_cover_fetches();
         if let Some(cancel) = self.homebrew_catalog_cancel.take() {
@@ -1627,7 +1656,95 @@ impl RomDropApp {
             self.homebrew_draining.push(active.done);
             self.homebrew_download_seq = self.homebrew_download_seq.wrapping_add(1);
         }
+        if let Some(active) = self.native_install.take() {
+            active.cancel.store(true, Ordering::Relaxed);
+            self.homebrew_draining.push(active.done);
+            self.native_install_seq = self.native_install_seq.wrapping_add(1);
+        }
         let _ = wait_for_draining_downloads(&mut self.homebrew_draining, grace);
+    }
+
+    fn probe_native_setup_async(&mut self) {
+        self.native_setup_probe_seq = self.native_setup_probe_seq.wrapping_add(1);
+        let seq = self.native_setup_probe_seq;
+        let paths = self.paths.clone();
+        self.spawn("fn64-native-setup-probe", move || {
+            let data_dir = paths
+                .aot_engine_dir()
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| paths.aot_engine_dir());
+            let _ = crate::aot_manager::installer::sweep_stale_staging_dirs(&data_dir);
+            let plan = crate::aot_manager::setup_plan::probe_native_setup(&paths);
+            Wake::NativeSetupProbed { seq, plan }
+        });
+    }
+
+    fn start_native_speed_install(&mut self) {
+        if self.native_install.is_some() {
+            return;
+        }
+        self.native_install_error = None;
+        self.native_install_seq = self.native_install_seq.wrapping_add(1);
+        let seq = self.native_install_seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        self.native_install = Some(ActiveNativeInstall {
+            seq,
+            cancel: Arc::clone(&cancel),
+            progress: crate::aot_manager::installer::InstallProgress {
+                phase: crate::aot_manager::installer::InstallPhase::CheckingManifest,
+                received_bytes: 0,
+                total_bytes: 0,
+                step_index: 1,
+                step_count: 1,
+            },
+            done: done_rx,
+        });
+        let paths = self.paths.clone();
+        let existing_plan = self.native_setup_plan.clone();
+        let proxy = self.proxy.clone();
+        self.spawn("fn64-native-speed-install", move || {
+            let _signal = SignalOnDrop(Some(done_tx));
+            let plan = existing_plan
+                .unwrap_or_else(|| crate::aot_manager::setup_plan::probe_native_setup(&paths));
+            let data_dir = paths
+                .aot_engine_dir()
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| paths.aot_engine_dir());
+            let expected_rev = crate::aot_manager::cli_build::expected_revision();
+            let result = crate::aot_manager::installer::install_native_speed(
+                &plan,
+                &data_dir,
+                expected_rev,
+                cancel,
+                move |progress| {
+                    let _ = proxy.send_event(Wake::NativeSpeedProgress { seq, progress });
+                },
+            )
+            .map_err(|err| err.user_message());
+            Wake::NativeSpeedFinished { seq, result }
+        });
+    }
+
+    fn cancel_native_speed_install(&mut self) {
+        if let Some(active) = self.native_install.take() {
+            active.cancel.store(true, Ordering::Relaxed);
+            self.homebrew_draining.push(active.done);
+            self.native_install_seq = self.native_install_seq.wrapping_add(1);
+            self.native_install_error = Some("Native Speed setup cancelled.".to_owned());
+            self.status = Some("Cancelled Native Speed setup.".to_owned());
+        }
+    }
+
+    fn launch_apple_clt_install(&mut self) {
+        self.native_install_error = None;
+        self.spawn("fn64-apple-clt-install", move || {
+            use crate::aot_manager::installer::CltLauncher as _;
+            let result = crate::aot_manager::installer::SystemCltLauncher.launch_install();
+            Wake::AppleCltLaunched(result)
+        });
     }
 
     fn run_invite_preflight(&mut self, raw_code: String) {
@@ -1928,6 +2045,21 @@ impl RomDropApp {
                 if let Some(rom) = self.available_shelf_path(&id) {
                     self.native.retry(rom);
                 }
+            }
+            CouchCommand::StartNativeSpeedInstall => {
+                self.start_native_speed_install();
+            }
+            CouchCommand::CancelNativeSpeedInstall => {
+                self.cancel_native_speed_install();
+            }
+            CouchCommand::InstallAppleCommandLineTools => {
+                self.launch_apple_clt_install();
+            }
+            CouchCommand::RecheckNativeSetup => {
+                self.native_install_error = None;
+                let _ = self.native.reprobe_engine();
+                self.probe_native_setup_async();
+                self.refresh_shelf();
             }
             CouchCommand::ToggleFavorite { id } => {
                 if let Some(rom) = self.shelf_entry(&id).cloned() {
@@ -2895,7 +3027,7 @@ impl RomDropApp {
                     crashed_early,
                     automatic,
                     play_now,
-                    unavailable,
+                    unavailable.as_deref(),
                     in_room,
                     rom.available,
                 )
@@ -2975,6 +3107,62 @@ impl RomDropApp {
             Play::Solo => "Solo game active — builds use background pace or hold",
             Play::Match => "Online match active — native builds paused",
         };
+        let expected_rev = crate::aot_manager::cli_build::expected_revision();
+        let native_setup_copy = self.native_setup_plan.as_ref().map(|plan| {
+            crate::aot_manager::installer::describe_setup_plan(plan, expected_rev)
+        });
+        let native_setup_action = self.native_setup_plan.as_ref().map(|plan| {
+            crate::aot_manager::installer::plan_install_delta(plan, expected_rev)
+        });
+        let native_setup = match (&native_setup_copy, &native_setup_action) {
+            (Some(copy), Some(action)) => {
+                let state = if let Some(ref active) = self.native_install {
+                    NativeSetupState::Installing {
+                        phase_label: active.progress.phase.label(),
+                        received_bytes: active.progress.received_bytes,
+                        total_bytes: active.progress.total_bytes,
+                        step_index: active.progress.step_index,
+                        step_count: active.progress.step_count,
+                    }
+                } else if let Some(ref err) = self.native_install_error {
+                    NativeSetupState::Failed {
+                        error: err,
+                        retry_label: "Retry",
+                    }
+                } else {
+                    match action {
+                        crate::aot_manager::installer::InstallAction::AlreadyReady => {
+                            NativeSetupState::Ready
+                        }
+                        crate::aot_manager::installer::InstallAction::InstallAppleClt => {
+                            NativeSetupState::NeedsAppleClt {
+                                action_label: "Install Command Line Tools",
+                                recheck_label: "Re-check",
+                            }
+                        }
+                        crate::aot_manager::installer::InstallAction::DownloadLayers {
+                            estimated_bytes,
+                            ..
+                        } => NativeSetupState::NeedsInstall {
+                            action_label: "Enable Native Speed",
+                            download_bytes: *estimated_bytes,
+                        },
+                        crate::aot_manager::installer::InstallAction::ManualRequired {
+                            command_hint,
+                            ..
+                        } => NativeSetupState::ManualRequired {
+                            command_hint: command_hint.as_deref(),
+                        },
+                    }
+                };
+                Some(NativeSetupUi {
+                    summary: &copy.summary,
+                    detail: copy.detail.as_deref(),
+                    state,
+                })
+            }
+            _ => None,
+        };
         let build_center = Some(BuildCenterUi {
             automatic: center_report.automatic,
             play_while_building: center_report.play_while_building,
@@ -2985,6 +3173,7 @@ impl RomDropApp {
             cache_entry_count: center_report.cache_entry_count,
             active_count: center_report.queue.len(),
             rows: &ui_rows,
+            native_setup,
         });
         let preflight_rows: Vec<PreflightCheckRow<'_>> = match &self.invite_preflight {
             Some(PreflightUiState::Ready { report, .. }) => report
@@ -3644,6 +3833,60 @@ impl ApplicationHandler<Wake> for RomDropApp {
                     }
                     self.request_redraw();
                 }
+            }
+            Wake::NativeSetupProbed { seq, plan } => {
+                if seq == self.native_setup_probe_seq {
+                    self.native_setup_plan = Some(plan);
+                    self.request_redraw();
+                }
+            }
+            Wake::NativeSpeedProgress { seq, progress } => {
+                if let Some(active) = self.native_install.as_mut().filter(|a| a.seq == seq) {
+                    active.progress = progress;
+                    self.request_redraw();
+                }
+            }
+            Wake::NativeSpeedFinished { seq, result } => {
+                if seq == self.native_install_seq {
+                    self.native_install = None;
+                    match result {
+                        Ok(_outcome) => {
+                            self.native_install_error = None;
+                            match self.native.reprobe_engine() {
+                                Ok(()) => {
+                                    self.status = Some(
+                                        "Native Speed enabled! Ready to compile games on this machine."
+                                            .to_owned(),
+                                    );
+                                }
+                                Err(err) => {
+                                    self.native_install_error = Some(format!(
+                                        "Installed Native Speed files, but engine activation failed: {err}"
+                                    ));
+                                }
+                            }
+                            self.probe_native_setup_async();
+                            self.refresh_shelf();
+                        }
+                        Err(err) => {
+                            self.native_install_error = Some(err);
+                        }
+                    }
+                    self.request_redraw();
+                }
+            }
+            Wake::AppleCltLaunched(result) => {
+                match result {
+                    Ok(msg) => {
+                        self.native_install_error = None;
+                        self.status = Some(msg);
+                    }
+                    Err(err) => {
+                        self.native_install_error = Some(err);
+                    }
+                }
+                self.probe_native_setup_async();
+                self.request_redraw();
             }
             Wake::OpenRooms { seq, result } => {
                 if seq == self.lobby_seq {
@@ -4825,6 +5068,11 @@ pub fn run(
         homebrew_draining: Vec::new(),
         homebrew_errors: HashMap::new(),
         homebrew_notice: None,
+        native_setup_plan: None,
+        native_setup_probe_seq: 0,
+        native_install: None,
+        native_install_seq: 0,
+        native_install_error: None,
         pending_select_sha: None,
         lobby_seq: 0,
         open_rooms: Vec::new(),
@@ -4878,6 +5126,7 @@ pub fn run(
     let has_explicit_launch = given.is_some() || knobs.room_invite.is_some() || app.error.is_some();
     app.waiting = given.map(|held| Waiting::begin_held(&app.native, held, StartedBy::CommandLine));
     app.refresh_shelf();
+    app.probe_native_setup_async();
     app.ftue_visible = initial_ftue_visible(
         &app.profile_state,
         app.shelf.iter().filter(|rom| rom.available).count(),

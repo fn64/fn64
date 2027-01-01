@@ -373,6 +373,50 @@ pub struct BuildQueueRow<'a> {
     pub can_stop: bool,
 }
 
+/// Actionable state of the in-app layered Native Speed setup card inside the
+/// Native Build Center.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NativeSetupState<'a> {
+    /// Local Native Engine, pinned compiler, and host linker are all ready.
+    #[default]
+    Ready,
+    /// One or more layers can be installed in-app on explicit user action.
+    NeedsInstall {
+        action_label: &'a str,
+        download_bytes: u64,
+    },
+    /// macOS host is missing Apple Command Line Tools (`xcode-select --install`).
+    NeedsAppleClt {
+        action_label: &'a str,
+        recheck_label: &'a str,
+    },
+    /// Prerequisites require manual host packages or a stamped release build.
+    ManualRequired {
+        command_hint: Option<&'a str>,
+    },
+    /// In-app layered download, verification, or atomic install is in flight.
+    Installing {
+        phase_label: &'a str,
+        received_bytes: u64,
+        total_bytes: u64,
+        step_index: u8,
+        step_count: u8,
+    },
+    /// Previous setup attempt failed or was cancelled; user can retry cleanly.
+    Failed {
+        error: &'a str,
+        retry_label: &'a str,
+    },
+}
+
+/// Layered Native Speed setup summary rendered inside the Native Build Center.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NativeSetupUi<'a> {
+    pub summary: &'a str,
+    pub detail: Option<&'a str>,
+    pub state: NativeSetupState<'a>,
+}
+
 /// Native Build Center snapshot rendered in the Home view.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BuildCenterUi<'a> {
@@ -385,6 +429,7 @@ pub struct BuildCenterUi<'a> {
     pub cache_entry_count: usize,
     pub active_count: usize,
     pub rows: &'a [BuildQueueRow<'a>],
+    pub native_setup: Option<NativeSetupUi<'a>>,
 }
 
 /// Outcome of one pre-join netplay invite preflight check.
@@ -2272,6 +2317,14 @@ pub enum CouchCommand {
     RetryNativeBuild {
         id: String,
     },
+    /// Trigger explicit in-app layered Native Speed download and installation.
+    StartNativeSpeedInstall,
+    /// Cooperatively cancel an active Native Speed download.
+    CancelNativeSpeedInstall,
+    /// Launch macOS `xcode-select --install` for Apple Command Line Tools.
+    InstallAppleCommandLineTools,
+    /// Re-probe local native setup readiness without network I/O.
+    RecheckNativeSetup,
     /// Star or unstar a game in the active profile's library.
     ToggleFavorite {
         id: String,
