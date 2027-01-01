@@ -320,6 +320,166 @@ pub const PRESENTATION_HOST_VERTEX_WGSL: &str =
 const PRESENTATION_HOST_FRAGMENT_WGSL: &str =
     include_str!("shaders/presentation_host_fragment.wgsl");
 
+const HOST_SPRITE_EDGE_FAST_WGSL: &str = r#"fn sprite_tap_cached(
+    texel_in: vec2<i32>,
+    has_bounds: bool,
+    min_texel: vec2<i32>,
+    max_texel: vec2<i32>,
+    scale: vec2<f32>,
+    centre: vec2<f32>,
+    origin: vec2<f32>,
+) -> TmemSampleResult {
+    var texel = texel_in;
+    if has_bounds {
+        texel = clamp(texel, min_texel, max_texel);
+    }
+    let shifted = (vec2<f32>(texel) + centre) * f32(TEXEL_FRACTION_SCALE) + origin;
+    let raw = vec2<i32>(ceil(shifted / scale));
+    return sample_committed_rgba16_point_bound(raw.x, raw.y);
+}
+
+fn sprite_edge(p: vec2<f32>, ramp: f32, shade_color: vec4<f32>) -> TmemSampleResult {
+    let e_texel = vec2<i32>(floor(p));
+    let scale = sprite_scale();
+    let centre = select(vec2<f32>(0.0), vec2<f32>(0.5), scale <= vec2<f32>(1.0));
+    let origin = sprite_origin();
+    let has_bounds = (fragment_combine_params.sampling_flags & 16u) != 0u;
+    var min_texel = vec2<i32>(0);
+    var max_texel = vec2<i32>(0);
+    if has_bounds {
+        let lo = vec2<i32>(floor(sprite_texel_position(fragment_combine_params.uv_bounds.xy)));
+        let hi = vec2<i32>(floor(sprite_texel_position(fragment_combine_params.uv_bounds.zw)));
+        min_texel = min(lo, hi);
+        max_texel = max(lo, hi);
+    }
+    let e = sprite_tap_cached(e_texel, has_bounds, min_texel, max_texel, scale, centre, origin);
+    // Minified non-rect 3D surfaces (`ramp >= 1.0`) span >= 1 whole texel per
+    // host pixel, so no magnified staircase exists to bevel.
+    if e.status != TMEM_SAMPLE_STATUS_OK
+        || ((fragment_combine_params.sampling_flags & 2u) == 0u && ramp >= 1.0)
+    {
+        return e;
+    }
+    let f = p - floor(p);
+    let t = vec2<i32>(select(1, -1, f.x < 0.5), select(1, -1, f.y < 0.5));
+    let local = select(f, 1.0 - f, t > vec2<i32>(0));
+    let geometric_weight = clamp((0.5 - (local.x + local.y)) / ramp + 0.5, 0.0, 1.0);
+    if geometric_weight <= 0.0 {
+        return e;
+    }
+    let n_h = sprite_tap_cached(
+        e_texel + vec2<i32>(t.x, 0),
+        has_bounds,
+        min_texel,
+        max_texel,
+        scale,
+        centre,
+        origin,
+    );
+    if all(n_h.color == e.color) {
+        return e;
+    }
+    let n_v = sprite_tap_cached(
+        e_texel + vec2<i32>(0, t.y),
+        has_bounds,
+        min_texel,
+        max_texel,
+        scale,
+        centre,
+        origin,
+    );
+    if all(n_v.color == e.color) {
+        return e;
+    }
+    let cutout = sprite_cutout();
+    let ke = sprite_key(e.color, cutout, shade_color);
+    let kh = sprite_key(n_h.color, cutout, shade_color);
+    let kv = sprite_key(n_v.color, cutout, shade_color);
+    if !sprite_same(kh, kv) || sprite_same(kh, ke) {
+        return e;
+    }
+    let o_h = sprite_tap_cached(
+        e_texel - vec2<i32>(t.x, 0),
+        has_bounds,
+        min_texel,
+        max_texel,
+        scale,
+        centre,
+        origin,
+    );
+    if sprite_same(kh, sprite_key(o_h.color, cutout, shade_color)) {
+        return e;
+    }
+    let o_v = sprite_tap_cached(
+        e_texel - vec2<i32>(0, t.y),
+        has_bounds,
+        min_texel,
+        max_texel,
+        scale,
+        centre,
+        origin,
+    );
+    if sprite_same(kv, sprite_key(o_v.color, cutout, shade_color)) {
+        return e;
+    }
+    let d_h = sprite_tap_cached(
+        e_texel + vec2<i32>(t.x, -t.y),
+        has_bounds,
+        min_texel,
+        max_texel,
+        scale,
+        centre,
+        origin,
+    );
+    let d_v = sprite_tap_cached(
+        e_texel + vec2<i32>(-t.x, t.y),
+        has_bounds,
+        min_texel,
+        max_texel,
+        scale,
+        centre,
+        origin,
+    );
+    let diagonal_h = sprite_same(sprite_key(d_h.color, cutout, shade_color), ke);
+    let diagonal_v = sprite_same(sprite_key(d_v.color, cutout, shade_color), ke);
+    if !diagonal_h && !diagonal_v {
+        return e;
+    }
+    var staircase = diagonal_h && diagonal_v;
+    if !staircase && diagonal_h {
+        let s_h = sprite_tap_cached(
+            e_texel + vec2<i32>(2 * t.x, -t.y),
+            has_bounds,
+            min_texel,
+            max_texel,
+            scale,
+            centre,
+            origin,
+        );
+        staircase = sprite_same(sprite_key(s_h.color, cutout, shade_color), kh);
+    }
+    if !staircase && diagonal_v {
+        let s_v = sprite_tap_cached(
+            e_texel + vec2<i32>(-t.x, 2 * t.y),
+            has_bounds,
+            min_texel,
+            max_texel,
+            scale,
+            centre,
+            origin,
+        );
+        staircase = sprite_same(sprite_key(s_v.color, cutout, shade_color), kh);
+    }
+    if !staircase {
+        return e;
+    }
+    var blend = SpriteBlend(TMEM_SAMPLE_STATUS_OK, 0.0, 0.0, vec4<f32>(0.0), vec4<f32>(0.0));
+    sprite_add(&blend, e, 1.0 - geometric_weight, cutout, shade_color);
+    sprite_add(&blend, n_h, 0.5 * geometric_weight, cutout, shade_color);
+    sprite_add(&blend, n_v, 0.5 * geometric_weight, cutout, shade_color);
+    return sprite_finish(blend, cutout);
+}"#;
+
 /// The host-resolution replay's fragment shader: the presentation sampling
 /// path as a function, then `presentation_host_fragment.wgsl`. The tile
 /// binding becomes a private variable so one draw can sample two tiles.
@@ -333,6 +493,23 @@ pub fn host_replay_fragment_wgsl() -> String {
         );
         source.replacen(from, to, 1)
     };
+    // In `fs_host`, TMEM validity is unconditionally true and every tap in
+    // `sprite_edge` reads the same tile, so short-circuiting after `e`, `n_h`,
+    // `n_v` avoids 6-8 TMEM decodes and combiner evaluations on >95% of pixels
+    // with bit-identical output.
+    let sprite_edge_start = source
+        .find("fn sprite_edge(p: vec2<f32>, ramp: f32, shade_color: vec4<f32>) -> TmemSampleResult {")
+        .expect("sprite_edge seam must exist");
+    let sprite_edge_end = sprite_edge_start
+        + source[sprite_edge_start..]
+            .find("\n\n// Presentation-only")
+            .or_else(|| source[sprite_edge_start..].find("\n@fragment\n"))
+            .expect("sprite_edge end seam must exist");
+    let source = format!(
+        "{}{HOST_SPRITE_EDGE_FAST_WGSL}{}",
+        &source[..sprite_edge_start],
+        &source[sprite_edge_end..],
+    );
     let source = replace_once(
         source,
         "var<uniform> tmem_tile_binding: TileBindingParams;",

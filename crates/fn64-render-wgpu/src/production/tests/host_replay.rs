@@ -590,6 +590,146 @@ fn lod_tiles_unbound_mip_refuses_frame_n_synchronously_without_publishing_black(
     crate::PresentationGeometryControl::trace_flush();
 }
 
+/// Regression test for `#1450`: a mipmapped (`LOD_TILES`) scene where all
+/// reachable mip tiles are bound renders cleanly at 4x MSAA with batched
+/// identical-state triangles through the single-target `fs_host_color_only`
+/// pipeline without forcing a synchronous status readback.
+#[test]
+fn bound_lod_tiles_and_batched_triangles_render_cleanly_at_4x_msaa() {
+    const TEX_ADDR: u32 = 0x2000;
+    const OTHER_MODE_TEXTURE_LOD: u32 = 1 << 16;
+    // SetCombine 1-cycle: output TEXEL0 directly.
+    const COMBINE_TEXEL0: [u32; 2] = [word(0x3c, 0x00ff_ffff), 0xfffc_f279];
+
+    let mut guest = Guest::new(PresentationGeometryScale::X4);
+    let control = guest.backend.presentation_geometry_control();
+    control.set_msaa(crate::PresentationMsaa::X4);
+    control.set_sprite_filter(crate::PresentationSpriteFilter::EdgeSmooth);
+
+    // Populate an 8x8 RGBA16 solid green texture in guest RDRAM.
+    for texel in 0..(8 * 8usize) {
+        let off = TEX_ADDR as usize + texel * 2;
+        guest.memory[off..off + 2].copy_from_slice(&0x07c1u16.to_be_bytes());
+    }
+
+    let present_raw = |guest: &mut Guest, tick: u64| {
+        let mut storage = vec![0; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+        fn64_runtime::RdramViewMut::from_storage(&mut storage)
+            .write_logical_bytes(fn64_runtime::RdramAddr::from_offset(0), &guest.memory);
+        let mut words = [0; ViScanoutRegisters::WORD_COUNT];
+        words[0] = 0x0202;
+        words[1] = FILL_TARGET_ADDRESS;
+        words[2] = FILL_TARGET_WIDTH;
+        words[9] = FILL_TARGET_WIDTH;
+        words[10] = FILL_TARGET_HEIGHT * 2;
+        words[12] = 1024;
+        words[13] = 1024;
+        guest
+            .backend
+            .present(PresentRequest::live(
+                ViPresentation {
+                    noise_seed: tick,
+                    scanout: ViScanoutState::Registers(ViScanoutRegisters::from_words(words)),
+                    ..Default::default()
+                },
+                fn64_runtime::PhysicalRdramRead::from_storage(&storage),
+            ))
+            .unwrap();
+        let PresentedPostViFieldAvailability::Ready(native) =
+            guest.backend.take_presented_post_vi_field()
+        else {
+            panic!("native field delivered");
+        };
+        guest
+            .backend
+            .presentation_geometry_control()
+            .wait_for_field(
+                &native,
+                guest.backend.diagnostic_wait_timeout(Duration::from_secs(10)),
+            )
+            .unwrap()
+    };
+
+    let mut words = Vec::new();
+    words.extend(clear(FILL_TARGET_ADDRESS, 1));
+    words.extend(set_texture_image(0, 2, 8, TEX_ADDR));
+    words.extend([word(SET_TILE, (2 << 19) | (2 << 9)), 7 << 24]);
+    words.extend(load_sync());
+    words.extend([word(0x34, 0), (7 << 24) | ((7 * 4) << 12) | (7 * 4)]);
+    // Bind BOTH tile 0 and tile 1 (all reachable mip tiles for base=0, level=1).
+    for tile in 0..=1u32 {
+        words.extend([
+            word(SET_TILE, (2 << 19) | (2 << 9)),
+            (tile << 24) | (3 << 14) | (3 << 4),
+        ]);
+        words.extend(set_tile_size_words(tile, 7 * 4, 7 * 4));
+    }
+    words.extend(color_target());
+    words.extend(crate::wire_words::set_other_mode_bits(
+        ONE_CYCLE,
+        OTHER_MODE_TEXTURE_LOD,
+        0,
+    ));
+    words.extend(COMBINE_TEXEL0);
+    // Emit two consecutive identical-state textured triangles covering the full
+    // target so both state-batching and bound-LOD single-target rendering run.
+    let bot = crate::wire_words::line(FILL_TARGET_HEIGHT as i16);
+    let upper = crate::wire_words::EdgeWords {
+        lft: true,
+        level: 1,
+        tile: 0,
+        yl: bot,
+        ym: 0,
+        yh: 0,
+        xh: crate::wire_words::px(0),
+        dxhdy: 0,
+        xm: crate::wire_words::px(FILL_TARGET_WIDTH as i32),
+        dxmdy: 0,
+        xl: crate::wire_words::px(FILL_TARGET_WIDTH as i32),
+        dxldy: -((FILL_TARGET_WIDTH as i32) << 16) / FILL_TARGET_HEIGHT as i32,
+    };
+    let lower = crate::wire_words::EdgeWords {
+        lft: false,
+        level: 1,
+        tile: 0,
+        yl: bot,
+        ym: 0,
+        yh: 0,
+        xh: crate::wire_words::px(FILL_TARGET_WIDTH as i32),
+        dxhdy: 0,
+        xm: crate::wire_words::px(0),
+        dxmdy: 0,
+        xl: crate::wire_words::px(0),
+        dxldy: ((FILL_TARGET_WIDTH as i32) << 16) / FILL_TARGET_HEIGHT as i32,
+    };
+    for tri in [upper, lower] {
+        words.extend(tri.words(0, 0x0a));
+        words.extend(crate::wire_words::coefficient_halves(
+            [0, 0, 0, 0],
+            [256 << 16, 0, 0, 0],
+            [0, 256 << 16, 0, 0],
+            [0, 256 << 16, 0, 0],
+        ));
+    }
+    guest.submit(words);
+
+    let field = present_raw(&mut guest, 1);
+    let geo = field
+        .presentation_geometry()
+        .expect("bound LOD_TILES batched triangles must succeed at 4x MSAA");
+    assert_eq!(geo.scale(), 4);
+    let rgba = geo.rgba8();
+    assert_eq!(&rgba[0..3], &[0, 255, 0], "top-left triangle must render green");
+    let lower_x = (geo.width() - 4) as usize;
+    let lower_y = (geo.height() - 4) as usize;
+    let lower_px = (lower_y * geo.width() as usize + lower_x) * 4;
+    assert_eq!(
+        &rgba[lower_px..lower_px + 3],
+        &[0, 255, 0],
+        "bottom-right batched triangle interior must render green"
+    );
+}
+
 /// Build a Guest with custom framebuffer dimensions and RDRAM layout size for
 /// exact resolution / aspect-ratio seam reproduction (e.g. 320x240 4:3).
 struct CustomGuest {

@@ -385,11 +385,10 @@ fn host_texel1(
     return sample_committed_rgba16_three_nearest_bound(raw.x, raw.y);
 }
 
-@fragment
-fn fs_host(
-    @builtin(position) position: vec4<f32>,
-    @location(0) @interpolate(linear, centroid) stw: vec3<f32>,
-    @location(1) @interpolate(linear, centroid) color: vec4<f32>,
+fn fs_host_eval(
+    position: vec4<f32>,
+    stw: vec3<f32>,
+    color: vec4<f32>,
 ) -> FragmentOutput {
     let flags = framebuffer_color_snapshot[0];
     let keep = (flags & HOST_KEEP_COLOR) != 0u;
@@ -537,4 +536,26 @@ fn fs_host(
         vec4<f32>(clamp(result.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(result.memory, 0.0, 1.0)),
         vec4<f32>(0.0),
     );
+}
+
+@fragment
+fn fs_host(
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(linear, centroid) stw: vec3<f32>,
+    @location(1) @interpolate(linear, centroid) color: vec4<f32>,
+) -> FragmentOutput {
+    return fs_host_eval(position, stw, color);
+}
+
+// Single-target entry point used when `HostReplay::needs_status_check()` proves
+// no reachable tile can emit a non-OK TMEM status. Dropping the unused 4x MSAA
+// `R8Unorm` status attachment keeps 4x MSAA tile memory at 32 bytes/pixel
+// (Rgba8Unorm x4 + Depth32Float x4) on Apple Silicon TBDR.
+@fragment
+fn fs_host_color_only(
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(linear, centroid) stw: vec3<f32>,
+    @location(1) @interpolate(linear, centroid) color: vec4<f32>,
+) -> @location(0) vec4<f32> {
+    return fs_host_eval(position, stw, color).color;
 }

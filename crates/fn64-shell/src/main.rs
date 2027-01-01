@@ -1367,6 +1367,10 @@ mod game {
         /// once V_START is latched, so the window shows exactly the
         /// scanned-out rectangle and never rows the game did not render.
         fb_height: usize,
+        /// Guest framebuffer sample dimensions (before VI horizontal/vertical
+        /// resampling) fed to `AutoScaleController` so Auto display-fit scales
+        /// against the real 3D raster size instead of 640-wide post-VI scanout.
+        guest_source_size: (u32, u32),
         /// True once `prepare_frame()` has unpacked a VI framebuffer into `rgba`.
         /// Distinct from `reported_first_frame` (a logging latch): a capture
         /// needs to know the buffer holds a real frame, because a freshly
@@ -3561,6 +3565,7 @@ mod game {
                 staged_geometry_field: None,
                 last_geometry_submission: None,
                 fb_height: FB_HEIGHT,
+                guest_source_size: (FB_WIDTH as u32, FB_HEIGHT as u32),
                 rgba_holds_a_frame: false,
                 last_resident_post_vi: None,
                 screenshotter: crate::screenshot::Screenshotter::new(),
@@ -4402,6 +4407,9 @@ mod game {
                         presentation.scanout.filters().pixel_type,
                         fn64_render::ViPixelType::Blank
                     );
+                if !vi_blanked {
+                    self.guest_source_size = crate::zoom_fill::logical_guest_source_size(field);
+                }
                 let target_width =
                     crate::present_policy::presented_width(src_width, self.video.overscan as usize);
                 let needs_cpu_rgba = vi_blanked
@@ -4462,6 +4470,9 @@ mod game {
                     self.fb_width = target_width;
                     self.fb_height = target_height;
                     self.rgba = vec![0u8; target_width * target_height * 4];
+                }
+                if !vi_blanked {
+                    self.guest_source_size = (target_width as u32, target_height as u32);
                 }
                 framebuffer::copy_presented_source_field(
                     source,
@@ -4570,6 +4581,9 @@ mod game {
                      (stride {src_stride} minus {overscan} overscan col(s) x active output \
                      lines); window shows the scanned-out rectangle less cropped overscan."
                     );
+                }
+                if !vi_blanked {
+                    self.guest_source_size = (target_width as u32, target_height as u32);
                 }
                 dependency = self.present_cache_mode.samples_dependencies().then(|| {
                     framebuffer::PresentDependency::capture(
@@ -4944,7 +4958,7 @@ mod game {
                 stage,
                 field_camera: self.video.field_camera,
                 staged_render_scale: self.staged_render_scale,
-                native_source_size: (self.fb_width as u32, self.fb_height as u32),
+                native_source_size: self.guest_source_size,
                 motion_pair,
                 hd_coverage: (requested > 1).then(|| self.geometry_playback.coverage()),
                 scale_fallback: self.staged_scale_fallback,

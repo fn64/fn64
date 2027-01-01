@@ -43,6 +43,43 @@ pub fn predicted_raster_size(source_size: (u32, u32), scale: ResolvedScale) -> (
     (sw.saturating_mul(factor), sh.saturating_mul(factor))
 }
 
+/// Derive the guest framebuffer's logical sample dimensions from a post-VI
+/// field so [`AutoScaleController`] and predicted-raster telemetry evaluate
+/// display fit against the guest's 3D raster extent rather than the VI's
+/// horizontally resampled output width (for example, a 320x240 guest field
+/// scanned out to 640x237 with `x_scale = 0x200` has logical size 320x237,
+/// a 440x330 field with `x_scale = 0x2c0, y_scale = 0x580` has 440x326, and
+/// an interlaced doubled-stride 640x480i mode has 640x474).
+pub fn logical_guest_source_size(field: &fn64_render::PresentedPostViField) -> (u32, u32) {
+    let out_w = field.width().max(1);
+    let out_h = field.height().max(1);
+    let Some(regs) = field.presentation().scanout.registers() else {
+        return (out_w, out_h);
+    };
+    let resample = regs.resample();
+    let x_step = u64::from(resample.x.step_u2_10());
+    let y_step = u64::from(resample.y.step_u2_10());
+    let guest_w = if x_step > 0 {
+        ((u64::from(out_w) * x_step + 512) / 1024).max(1) as u32
+    } else {
+        out_w
+    };
+    let guest_h = if y_step > 0 {
+        let field_h = ((u64::from(out_h) * y_step + 512) / 1024).max(1) as u32;
+        if resample.field.interlaced()
+            && regs.width() > guest_w
+            && regs.width() == guest_w.saturating_mul(2)
+        {
+            field_h.saturating_mul(2)
+        } else {
+            field_h
+        }
+    } else {
+        out_h
+    };
+    (guest_w, guest_h)
+}
+
 /// Choose the highest legal `{1×, 2×, 4×}` presentation scale whose raster
 /// fits both `viewport_size` and [`MAX_PRESENTATION_RASTER_PIXELS`].
 pub fn compute_display_fit(
@@ -901,6 +938,106 @@ mod tests {
             assert_eq!(controller.next_deadline(), None);
         }
         assert_eq!(controller.recomputations(), 2);
+    }
+
+    #[test]
+    fn logical_guest_source_size_recovers_guest_extent_from_post_vi_scanout() {
+        use super::{
+            compute_display_fit, logical_guest_source_size, AutoScaleController, ResolvedScale,
+            AUTO_SCALE_RESIZE_DEBOUNCE,
+        };
+        use fn64_render::{
+            PresentedPostViField, ViPresentation, ViScanoutRegisters, ViScanoutState,
+        };
+        use std::time::Instant;
+
+        let make_field = |out_w: u32,
+                          out_h: u32,
+                          vi_width: u32,
+                          x_scale: u32,
+                          y_scale: u32,
+                          interlaced: bool| {
+            let mut words = [0u32; ViScanoutRegisters::WORD_COUNT];
+            words[0] = 2 | if interlaced { 1 << 6 } else { 0 };
+            words[2] = vi_width;
+            words[9] = out_w;
+            words[10] = out_h * 2;
+            words[12] = x_scale;
+            words[13] = y_scale;
+            let presentation = ViPresentation {
+                scanout: ViScanoutState::Registers(ViScanoutRegisters::from_words(words)),
+                ..Default::default()
+            };
+            PresentedPostViField::rgba8888(
+                presentation,
+                out_w,
+                out_h,
+                vec![0u8; (out_w * out_h * 4) as usize],
+            )
+            .unwrap()
+        };
+
+        // Standard 320x240 progressive scanned out to 640x237 (x_scale=0x200, y_scale=0x400).
+        let std_field = make_field(640, 237, 320, 0x200, 0x400, false);
+        assert_eq!(logical_guest_source_size(&std_field), (320, 237));
+        assert_eq!(
+            compute_display_fit((1920, 1440), logical_guest_source_size(&std_field)).scale,
+            ResolvedScale::X4
+        );
+        assert_eq!(
+            compute_display_fit((1440, 1080), logical_guest_source_size(&std_field)).scale,
+            ResolvedScale::X4
+        );
+        assert_eq!(
+            compute_display_fit((960, 720), logical_guest_source_size(&std_field)).scale,
+            ResolvedScale::X2
+        );
+
+        // 440x330 progressive scanned out to 640x237 (x_scale=0x2c0, y_scale=0x580).
+        let wide_guest_field = make_field(640, 237, 440, 0x2c0, 0x580, false);
+        assert_eq!(logical_guest_source_size(&wide_guest_field), (440, 326));
+        assert_eq!(
+            compute_display_fit((1920, 1440), logical_guest_source_size(&wide_guest_field)).scale,
+            ResolvedScale::X4
+        );
+        assert_eq!(
+            compute_display_fit((1440, 1080), logical_guest_source_size(&wide_guest_field)).scale,
+            ResolvedScale::X2
+        );
+
+        // Genuine hi-res 640x480i interlaced doubled-stride (vi_width=1280, x_scale=0x400).
+        let hires_field = make_field(640, 237, 1280, 0x400, 0x400, true);
+        assert_eq!(logical_guest_source_size(&hires_field), (640, 474));
+        assert_eq!(
+            compute_display_fit((1920, 1440), logical_guest_source_size(&hires_field)).scale,
+            ResolvedScale::X2
+        );
+        assert_eq!(
+            compute_display_fit((2880, 2160), logical_guest_source_size(&hires_field)).scale,
+            ResolvedScale::X4
+        );
+
+        // AutoScaleController on a 2560x1440 (1920x1440 4:3) display opens at 4x
+        // and must stay locked at 4x after post-VI fields arrive (zero 4x -> 2x drop).
+        let mut controller = AutoScaleController::default();
+        let t0 = Instant::now();
+        let initial = controller.commit_now((1920, 1440), (320, 240));
+        assert_eq!(initial.scale, ResolvedScale::X4);
+        assert_eq!(controller.recomputations(), 1);
+
+        controller.note_viewport_change((1920, 1440), logical_guest_source_size(&std_field), t0);
+        assert_eq!(controller.poll(t0 + AUTO_SCALE_RESIZE_DEBOUNCE), None);
+        assert_eq!(controller.current().unwrap().scale, ResolvedScale::X4);
+
+        let t1 = t0 + AUTO_SCALE_RESIZE_DEBOUNCE * 2;
+        controller.note_viewport_change(
+            (1920, 1440),
+            logical_guest_source_size(&wide_guest_field),
+            t1,
+        );
+        assert_eq!(controller.poll(t1 + AUTO_SCALE_RESIZE_DEBOUNCE), None);
+        assert_eq!(controller.current().unwrap().scale, ResolvedScale::X4);
+        assert_eq!(controller.recomputations(), 1);
     }
 
     #[test]

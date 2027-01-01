@@ -556,20 +556,24 @@ pub(super) struct PresentationPipelines {
     seed: wgpu::RenderPipeline,
     layout: wgpu::PipelineLayout,
     host_shaders: Option<[wgpu::ShaderModule; 2]>,
-    /// Host-replay pipelines for single-sample and 4x attachments, each built
-    /// at its first use and kept for the renderer's life.
-    host: [Option<HostPipelines>; 2],
+    /// Host-replay pipelines for `(multisampled, with_status)` combinations,
+    /// each built at its first use and kept for the renderer's life.
+    host: [Option<HostPipelines>; 4],
 }
 
 impl PresentationPipelines {
-    pub(super) fn host(&self, multisampled: bool) -> &HostPipelines {
-        self.host[usize::from(multisampled)]
+    fn host_slot(multisampled: bool, with_status: bool) -> usize {
+        usize::from(multisampled) * 2 + usize::from(with_status)
+    }
+
+    pub(super) fn host(&self, multisampled: bool, with_status: bool) -> &HostPipelines {
+        self.host[Self::host_slot(multisampled, with_status)]
             .as_ref()
             .expect("a host replay ensures its pipelines")
     }
 
-    fn ensure_host(&mut self, device: &wgpu::Device, multisampled: bool) {
-        let slot = &mut self.host[usize::from(multisampled)];
+    fn ensure_host(&mut self, device: &wgpu::Device, multisampled: bool, with_status: bool) {
+        let slot = &mut self.host[Self::host_slot(multisampled, with_status)];
         if slot.is_some() {
             return;
         }
@@ -598,7 +602,7 @@ impl PresentationPipelines {
             } else {
                 1
             },
-            PRESENTATION_STATUS_FORMAT,
+            with_status.then_some(PRESENTATION_STATUS_FORMAT),
         ));
     }
 }
@@ -1170,19 +1174,18 @@ impl TrianglePipelineRenderer {
 
         let layout = FixtureLayout::new(&self.gpu.device.limits());
         if !replay.fixtures.is_empty() {
-            self.fixture_upload.upload(
+            self.fixture_upload.upload_host_batched(
                 &layout,
                 &self.gpu,
                 &replay.fixtures,
-                Some(&replay.states),
+                &replay.states,
                 padded_bytes_per_row / 4,
-                true,
             );
         }
         self.presentation_pipelines
             .as_mut()
             .expect("presentation pipelines were just ensured")
-            .ensure_host(&self.gpu.device, want_msaa);
+            .ensure_host(&self.gpu.device, want_msaa, run_status_reduce);
 
         enum OwnedHdGroups {
             Shared(wgpu::BindGroup),
@@ -1199,18 +1202,18 @@ impl TrianglePipelineRenderer {
                 OwnedHdGroups::Shared(hd_cache.default_bind_group.clone())
             } else {
                 OwnedHdGroups::PerDraw(
-                    replay
-                        .fixtures
+                    self.fixture_upload
+                        .host_batches()
                         .iter()
                         .enumerate()
-                        .map(|(index, fixture)| {
-                            let pool_key = self.fixture_upload.entry_key(index);
+                        .map(|(batch_idx, &(rep_idx, _, _))| {
+                            let pool_key = self.fixture_upload.entry_key(batch_idx);
                             hd_cache.resolve_for_draw(
                                 &self.gpu.device,
                                 &self.gpu.queue,
                                 texture_pack,
                                 pool_key,
-                                fixture,
+                                &replay.fixtures[rep_idx],
                                 fidelity,
                                 max_aniso,
                             )
@@ -1304,7 +1307,6 @@ impl TrianglePipelineRenderer {
             };
             self.encode_host_replay(
                 &mut encoder,
-                &replay.fixtures,
                 &replay.states,
                 &layout,
                 targets,
@@ -1494,21 +1496,31 @@ impl TrianglePipelineRenderer {
         let padded_bytes_per_row =
             (extent.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let layout = FixtureLayout::new(&self.gpu.device.limits());
-        self.fixture_upload.upload(
-            &layout,
-            &self.gpu,
-            fixtures,
-            host,
-            padded_bytes_per_row / 4,
-            true,
-        );
+        if let Some(states) = host {
+            self.fixture_upload.upload_host_batched(
+                &layout,
+                &self.gpu,
+                fixtures,
+                states,
+                padded_bytes_per_row / 4,
+            );
+        } else {
+            self.fixture_upload.upload(
+                &layout,
+                &self.gpu,
+                fixtures,
+                None,
+                padded_bytes_per_row / 4,
+                true,
+            );
+        }
         let drained_on_realloc =
             self.ensure_presentation_resources(extent, msaa, padded_bytes_per_row)?;
         if host.is_some() {
             self.presentation_pipelines
                 .as_mut()
                 .expect("presentation pipelines were just ensured")
-                .ensure_host(&self.gpu.device, want_msaa);
+                .ensure_host(&self.gpu.device, want_msaa, run_status_reduce);
         }
         enum OwnedHdGroups {
             Shared(wgpu::BindGroup),
@@ -1523,6 +1535,26 @@ impl TrianglePipelineRenderer {
                 .hd_textures;
             if texture_pack.is_none_or(|pack| !pack.has_active_work()) {
                 OwnedHdGroups::Shared(hd_cache.default_bind_group.clone())
+            } else if host.is_some() {
+                OwnedHdGroups::PerDraw(
+                    self.fixture_upload
+                        .host_batches()
+                        .iter()
+                        .enumerate()
+                        .map(|(batch_idx, &(rep_idx, _, _))| {
+                            let pool_key = self.fixture_upload.entry_key(batch_idx);
+                            hd_cache.resolve_for_draw(
+                                &self.gpu.device,
+                                &self.gpu.queue,
+                                texture_pack,
+                                pool_key,
+                                &fixtures[rep_idx],
+                                fidelity,
+                                max_aniso,
+                            )
+                        })
+                        .collect(),
+                )
             } else {
                 OwnedHdGroups::PerDraw(
                     fixtures
@@ -1771,7 +1803,6 @@ impl TrianglePipelineRenderer {
         match host {
             Some(states) => self.encode_host_replay(
                 encoder,
-                fixtures,
                 states,
                 layout,
                 targets,
@@ -1876,7 +1907,7 @@ impl TrianglePipelineRenderer {
             seed,
             layout: presentation_pipeline_layout,
             host_shaders: None,
-            host: [None, None],
+            host: [None, None, None, None],
         }
     }
 

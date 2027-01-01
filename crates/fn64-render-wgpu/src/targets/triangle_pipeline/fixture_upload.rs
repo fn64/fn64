@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 
 use super::device::GpuDevice;
-use super::host_replay::{HostDrawState, HOST_BLOCK_BYTES};
+use super::host_replay::{can_batch_host_draws, HostDrawState, HOST_BLOCK_BYTES};
 use super::params::{
     fragment_alpha_compare_params_bytes, fragment_blend_params_bytes,
     fragment_combine_params_bytes, fragment_coverage_params_bytes, fragment_material_params_bytes,
@@ -310,7 +310,8 @@ pub(super) struct FixtureUpload {
     pool: TmemPool,
     scratch: Vec<u8>,
     host_vertices: Option<wgpu::Buffer>,
-    host_vertex_ranges: Vec<Option<(u64, u32)>>,
+    /// Merged host draw runs `(representative_index, first_vertex, vertex_count)`.
+    host_batches: Vec<(usize, u32, u32)>,
     host_vertex_scratch: Vec<u8>,
 }
 
@@ -321,7 +322,7 @@ impl FixtureUpload {
             pool: TmemPool::with_hash(content_hash),
             scratch: Vec::new(),
             host_vertices: None,
-            host_vertex_ranges: Vec::new(),
+            host_batches: Vec::new(),
             host_vertex_scratch: Vec::new(),
         }
     }
@@ -419,50 +420,24 @@ impl FixtureUpload {
         self.pool.flush(layout, device, queue);
     }
 
-    /// Upload one host-replay block per draw of the last [`Self::upload`], plus
-    /// packed multi-triangle vertex slices for tessellated `RawTriangle` draws.
-    pub(super) fn upload_host(
+    /// Coalesce consecutive identical-state non-rect host draws into
+    /// multi-triangle vertex runs, uploading one fixture/host-block slot per
+    /// merged batch and one contiguous vertex buffer for the entire pass.
+    pub(super) fn upload_host_batched(
         &mut self,
         layout: &FixtureLayout,
         gpu: &GpuDevice,
         fixtures: &[TriangleFixture],
         states: &[HostDrawState],
+        row_stride_words: u32,
     ) {
-        let stride = layout.host_stride as usize;
-        for (page, draws) in self.pages.iter_mut().zip(states.chunks(DRAWS_PER_PAGE)) {
-            let host = page.host.get_or_insert_with(|| {
-                let capacity = page.nonreading_groups.len();
-                HostPage {
-                    buffer: gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("fn64-host-replay-page"),
-                        size: layout.host_stride * capacity as u64,
-                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    }),
-                    groups: vec![None; capacity].into_boxed_slice(),
-                }
-            });
-            self.scratch.resize(draws.len() * stride, 0);
-            for (bytes, state) in self.scratch.chunks_exact_mut(stride).zip(draws) {
-                for (out, word) in bytes.chunks_exact_mut(4).zip(state.words) {
-                    out.copy_from_slice(&word.to_le_bytes());
-                }
-            }
-            gpu.queue.write_buffer(&host.buffer, 0, &self.scratch);
-        }
-
-        self.host_vertex_ranges.clear();
-        self.host_vertex_ranges.reserve(states.len());
+        self.host_batches.clear();
         self.host_vertex_scratch.clear();
-        for (fixture, state) in fixtures.iter().zip(states) {
+        let mut vertex_cursor = 0u32;
+        for (idx, (fixture, state)) in fixtures.iter().zip(states).enumerate() {
             let extra = usize::from(state.extra_triangle_count);
-            if extra == 0 {
-                self.host_vertex_ranges.push(None);
-                continue;
-            }
             debug_assert!(extra <= state.extra_triangles.len());
-            let offset = self.host_vertex_scratch.len() as u64;
-            let vertex_count = (1 + extra as u32) * 3;
+            let added_vertices = (1 + extra as u32) * 3;
             for vertex in fixture.vertices {
                 self.host_vertex_scratch
                     .extend_from_slice(&vertex.to_bytes());
@@ -473,7 +448,15 @@ impl FixtureUpload {
                         .extend_from_slice(&vertex.to_bytes());
                 }
             }
-            self.host_vertex_ranges.push(Some((offset, vertex_count)));
+            if let Some(last) = self.host_batches.last_mut() {
+                if can_batch_host_draws(&fixtures[last.0], &states[last.0], fixture, state) {
+                    last.2 += added_vertices;
+                    vertex_cursor += added_vertices;
+                    continue;
+                }
+            }
+            self.host_batches.push((idx, vertex_cursor, added_vertices));
+            vertex_cursor += added_vertices;
         }
         if !self.host_vertex_scratch.is_empty() {
             let needed = (self.host_vertex_scratch.len() as u64).next_multiple_of(4);
@@ -484,16 +467,103 @@ impl FixtureUpload {
             {
                 let size = needed.next_power_of_two().max(4096);
                 self.host_vertices = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("fn64-host-replay-extra-vertices"),
+                    label: Some("fn64-host-replay-vertices"),
                     size,
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }));
             }
             let buf = self.host_vertices.as_ref().expect("buffer ensured");
-            gpu.queue
-                .write_buffer(buf, 0, &self.host_vertex_scratch);
+            gpu.queue.write_buffer(buf, 0, &self.host_vertex_scratch);
         }
+
+        let device = &gpu.device;
+        let queue = &gpu.queue;
+        self.pool.begin_field();
+        let mut previous: Option<(&TmemGpuProjection, u32)> = None;
+        for (i, batch_chunk) in self.host_batches.chunks(DRAWS_PER_PAGE).enumerate() {
+            if self
+                .pages
+                .get(i)
+                .is_none_or(|p| p.nonreading_groups.len() < batch_chunk.len())
+            {
+                let capacity = batch_chunk.len().next_power_of_two();
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("fn64-triangle-fixture-page"),
+                    size: layout.stride * capacity as u64,
+                    usage: wgpu::BufferUsages::VERTEX
+                        | wgpu::BufferUsages::UNIFORM
+                        | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let page = FixturePage {
+                    buffer,
+                    entries: vec![0; capacity].into_boxed_slice(),
+                    nonreading_groups: vec![None; capacity].into_boxed_slice(),
+                    host: None,
+                };
+                if i == self.pages.len() {
+                    self.pages.push(page);
+                } else {
+                    self.pages[i] = page;
+                }
+            }
+            let page = &mut self.pages[i];
+            let stride = layout.stride as usize;
+            self.scratch.resize(batch_chunk.len() * stride, 0);
+            for (slot, (bytes, &(rep_idx, _, _))) in
+                self.scratch.chunks_exact_mut(stride).zip(batch_chunk).enumerate()
+            {
+                let fixture = &fixtures[rep_idx];
+                let tile_override = states[rep_idx].tile_binding_override;
+                layout.encode(
+                    bytes,
+                    fixture,
+                    tile_override,
+                    row_stride_words,
+                    true,
+                );
+                let entry = match previous {
+                    Some((image, entry)) if *image == fixture.tmem => entry,
+                    _ => self.pool.intern(layout, &fixture.tmem),
+                };
+                previous = Some((&fixture.tmem, entry));
+                page.entries[slot] = entry;
+            }
+            queue.write_buffer(&page.buffer, 0, &self.scratch);
+
+            let host = page.host.get_or_insert_with(|| {
+                let capacity = page.nonreading_groups.len();
+                HostPage {
+                    buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("fn64-host-replay-page"),
+                        size: layout.host_stride * capacity as u64,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                    groups: vec![None; capacity].into_boxed_slice(),
+                }
+            });
+            let host_stride = layout.host_stride as usize;
+            self.scratch.resize(batch_chunk.len() * host_stride, 0);
+            for (bytes, &(rep_idx, _, _)) in
+                self.scratch.chunks_exact_mut(host_stride).zip(batch_chunk)
+            {
+                for (out, word) in bytes.chunks_exact_mut(4).zip(states[rep_idx].words) {
+                    out.copy_from_slice(&word.to_le_bytes());
+                }
+            }
+            queue.write_buffer(&host.buffer, 0, &self.scratch);
+        }
+        self.pool.flush(layout, device, queue);
+    }
+
+    pub(super) fn host_batches(&self) -> &[(usize, u32, u32)] {
+        &self.host_batches
+    }
+
+    pub(super) fn host_vertex_buffer(&self) -> Option<&wgpu::Buffer> {
+        self.host_vertices.as_ref()
     }
 
     pub(super) fn host_bind_group(
@@ -624,13 +694,6 @@ impl FixtureUpload {
         let page = &self.pages[index / DRAWS_PER_PAGE];
         let at = layout.stride * (index % DRAWS_PER_PAGE) as u64 + layout.offsets[VERTICES];
         page.buffer.slice(at..at + SIZES[VERTICES])
-    }
-
-    pub(super) fn host_extra_vertices(&self, index: usize) -> Option<(wgpu::BufferSlice<'_>, u32)> {
-        let (offset, vertex_count) = self.host_vertex_ranges.get(index).copied().flatten()?;
-        let buf = self.host_vertices.as_ref()?;
-        let byte_len = u64::from(vertex_count) * VERTEX_BYTES as u64;
-        Some((buf.slice(offset..offset + byte_len), vertex_count))
     }
 }
 

@@ -22,7 +22,7 @@ pub(crate) fn poll_until<T>(
         // Present needs the write lock, so sleep only after Poll returns.
         poll(wgpu::PollType::Poll)?;
         let remaining = timeout.saturating_sub(start.elapsed());
-        match receiver.recv_timeout(remaining.min(Duration::from_millis(1))) {
+        match receiver.recv_timeout(remaining.min(Duration::from_micros(250))) {
             Ok(result) => return Ok(result),
             Err(RecvTimeoutError::Disconnected) => return Err(CallbackError::Disconnected),
             Err(RecvTimeoutError::Timeout) if start.elapsed() >= timeout => {
