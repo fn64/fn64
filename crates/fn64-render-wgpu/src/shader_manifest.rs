@@ -489,11 +489,54 @@ fn sprite_edge(p: vec2<f32>, ramp: f32, shade_color: vec4<f32>) -> TmemSampleRes
     return sprite_finish(blend, cutout);
 }"#;
 
-/// The host-resolution replay's fragment shader: the presentation sampling
-/// path as a function, then `presentation_host_fragment.wgsl`. The tile
-/// binding becomes a private variable so one draw can sample two tiles.
-pub fn host_replay_fragment_wgsl() -> String {
-    let source = presentation_triangle_fragment_wgsl();
+/// Minimal fragment shader module for `HOST_SOLID` color fills and
+/// non-discarding depth-only passes. Kept in its own tiny module so Metal
+/// compiles it in <1 ms with zero TMEM or combiner register overhead.
+pub const PRESENTATION_HOST_SOLID_FRAGMENT_WGSL: &str = r#"struct FragmentMaterialParams {
+    env_color: vec4<f32>,
+    prim_color: vec4<f32>,
+    prim_lod_frac: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+}
+
+@group(0) @binding(7)
+var<uniform> fragment_material_params: FragmentMaterialParams;
+
+@fragment
+fn fs_host_color_only_solid() -> @location(0) vec4<f32> {
+    return vec4<f32>(fragment_material_params.prim_color.rgb, 0.0);
+}
+"#;
+
+const HOST_FILTER_THREE_NEAREST_ORIG_WGSL: &str = r#"    let base_255 = base * 255.0;
+    let ur_255 = upper_right * 255.0;
+    let ll_255 = lower_left * 255.0;
+
+    var out = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    for (var channel = 0u; channel < 4u; channel = channel + 1u) {
+        let a = i32(base_255[channel]);
+        let b = i32(ur_255[channel]);
+        let c = i32(ll_255[channel]);
+        let value = a * TEXEL_FRACTION_SCALE + weight_ur * (b - a) + weight_ll * (c - a);
+        let rounded = clamp((value + TEXEL_FRACTION_HALF_SCALE) / TEXEL_FRACTION_SCALE, 0i, 255i);
+        out[channel] = f32(rounded) / 255.0;
+    }
+    return out;"#;
+
+const HOST_FILTER_THREE_NEAREST_SIMD_WGSL: &str = r#"    let a = vec4<i32>(base * 255.0);
+    let b = vec4<i32>(upper_right * 255.0);
+    let c = vec4<i32>(lower_left * 255.0);
+    let value = a * TEXEL_FRACTION_SCALE + (b - a) * weight_ur + (c - a) * weight_ll;
+    let rounded = clamp(
+        (value + vec4<i32>(TEXEL_FRACTION_HALF_SCALE)) / TEXEL_FRACTION_SCALE,
+        vec4<i32>(0i),
+        vec4<i32>(255i),
+    );
+    return vec4<f32>(rounded) / 255.0;"#;
+
+fn apply_host_tmem_transforms(source: String) -> String {
     let replace_once = |source: String, from: &str, to: &str| {
         assert_eq!(
             source.matches(from).count(),
@@ -502,22 +545,10 @@ pub fn host_replay_fragment_wgsl() -> String {
         );
         source.replacen(from, to, 1)
     };
-    // In `fs_host`, TMEM validity is unconditionally true and every tap in
-    // `sprite_edge` reads the same tile, so short-circuiting after `e`, `n_h`,
-    // `n_v` avoids 6-8 TMEM decodes and combiner evaluations on >95% of pixels
-    // with bit-identical output.
-    let sprite_edge_start = source
-        .find("fn sprite_edge(p: vec2<f32>, ramp: f32, shade_color: vec4<f32>) -> TmemSampleResult {")
-        .expect("sprite_edge seam must exist");
-    let sprite_edge_end = sprite_edge_start
-        + source[sprite_edge_start..]
-            .find("\n\n// Presentation-only")
-            .or_else(|| source[sprite_edge_start..].find("\n@fragment\n"))
-            .expect("sprite_edge end seam must exist");
-    let source = format!(
-        "{}{HOST_SPRITE_EDGE_FAST_WGSL}{}",
-        &source[..sprite_edge_start],
-        &source[sprite_edge_end..],
+    let source = replace_once(
+        source,
+        HOST_FILTER_THREE_NEAREST_ORIG_WGSL,
+        HOST_FILTER_THREE_NEAREST_SIMD_WGSL,
     );
     let source = replace_once(
         source,
@@ -555,11 +586,95 @@ pub fn host_replay_fragment_wgsl() -> String {
     );
     // The RDP reads whatever TMEM holds. The projection stores zero for a byte
     // no load has written, which is what the native raster reads there too.
-    let source = replace_once(
+    replace_once(
         source,
         "fn tmem_byte_valid(address: u32) -> bool {",
         "fn tmem_byte_valid(address: u32) -> bool {\n    if true { return true; }",
+    )
+}
+
+/// Stripped host-resolution fragment shader for non-sprite-filtered draws
+/// (3D geometry, bilinear rectangles, and single-tile draws). Omits all
+/// `sprite_edge` / `sprite_smart_2d` / `sprite_bilinear` / `sprite_kept`
+/// functions so Metal compiles fast pipelines with low register pressure.
+pub fn host_replay_fragment_fast_wgsl() -> String {
+    let replace_once = |source: String, from: &str, to: &str| {
+        assert_eq!(
+            source.matches(from).count(),
+            1,
+            "host replay fast seam {from:?} must occur exactly once"
+        );
+        source.replacen(from, to, 1)
+    };
+    let source = replace_once(
+        triangle_pipeline_fragment_wgsl(),
+        "struct FragmentOutput {",
+        PRESENTATION_HD_TEXTURE_DECLS_WGSL,
     );
+    let strip_start = source
+        .find("// Continuous texel coordinate")
+        .expect("sprite helper strip start seam must exist");
+    let strip_end = source
+        .find("fn sprite_status(a: u32, b: u32) -> u32 {")
+        .expect("sprite_status seam must exist");
+    let edge_start = source
+        .find("fn sprite_edge(p: vec2<f32>, ramp: f32, shade_color: vec4<f32>) -> TmemSampleResult {")
+        .expect("sprite_edge seam must exist");
+    let main_start = source
+        .find("@fragment\nfn fs_main(")
+        .expect("fs_main seam must exist");
+    let stripped = format!(
+        "{}{}{}",
+        &source[..strip_start],
+        &source[strip_end..edge_start],
+        &source[main_start..main_start],
+    );
+    let prefix = apply_host_tmem_transforms(stripped);
+    let fast_tail = PRESENTATION_HOST_FRAGMENT_WGSL
+        .split("// --- HOST_SPRITE_ENTRY_POINTS ---")
+        .next()
+        .expect("HOST_SPRITE_ENTRY_POINTS marker must exist");
+    format!("{prefix}\n{fast_tail}")
+}
+
+/// The host-resolution replay's fragment shader: the presentation sampling
+/// path as a function, then `presentation_host_fragment.wgsl`. The tile
+/// binding becomes a private variable so one draw can sample two tiles.
+pub fn host_replay_fragment_wgsl() -> String {
+    let source = presentation_triangle_fragment_wgsl();
+    let replace_once = |source: String, from: &str, to: &str| {
+        assert_eq!(
+            source.matches(from).count(),
+            1,
+            "host replay seam {from:?} must occur exactly once"
+        );
+        source.replacen(from, to, 1)
+    };
+    // Avoid WGSL `select(...)` eagerly invoking `sprite_kept` -> `run_one_cycle`
+    // on non-cutout sprite draws.
+    let source = replace_once(
+        source,
+        "    let k = select(tap.color.a, select(0.0, 1.0, sprite_kept(tap.color, shade_color)), cutout);",
+        "    var k = tap.color.a;\n    if cutout {\n        k = select(0.0, 1.0, sprite_kept(tap.color, shade_color));\n    }",
+    );
+    // In `fs_host`, TMEM validity is unconditionally true and every tap in
+    // `sprite_edge` reads the same tile, so short-circuiting after `e`, `n_h`,
+    // `n_v` avoids 6-8 TMEM decodes and combiner evaluations on >95% of pixels
+    // with bit-identical output.
+    let sprite_edge_start = source
+        .find("fn sprite_edge(p: vec2<f32>, ramp: f32, shade_color: vec4<f32>) -> TmemSampleResult {")
+        .expect("sprite_edge seam must exist");
+    let sprite_edge_end = sprite_edge_start
+        + source[sprite_edge_start..]
+            .find("\n\n// Presentation-only")
+            .or_else(|| source[sprite_edge_start..].find("\n@fragment\n"))
+            .expect("sprite_edge end seam must exist");
+    let source = format!(
+        "{}{HOST_SPRITE_EDGE_FAST_WGSL}{}",
+        &source[..sprite_edge_start],
+        &source[sprite_edge_end..],
+    );
+    let source = apply_host_tmem_transforms(source);
     let source = replace_once(
         source,
         "@fragment\nfn fs_main(\n    @builtin(position) position: vec4<f32>,\n    \

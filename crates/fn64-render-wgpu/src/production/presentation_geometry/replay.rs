@@ -338,6 +338,121 @@ pub(super) fn scissor_rect(scissor: Option<crate::targets::RdpScissorRect>, whol
     })
 }
 
+/// Strictly inner guest-pixel bounds of `draw_scissor`: any fractional
+/// quarter-pixel scissor edge is shrunk inward so opaque-overwrite detection
+/// never claims coverage of a partially clipped pixel.
+fn draw_scissor_inner(scissor: Option<crate::targets::RdpScissorRect>, whole: Rect) -> Rect {
+    scissor.map_or(whole, |s| {
+        let x0 = u32::from(s.upper_left_x()).div_ceil(4);
+        let y0 = u32::from(s.upper_left_y()).div_ceil(4);
+        let x1 = u32::from(s.lower_right_x()) / 4;
+        let y1 = u32::from(s.lower_right_y()) / 4;
+        if x0 >= x1 || y0 >= y1 {
+            return Rect::EMPTY;
+        }
+        whole.intersect(Rect { x0, y0, x1, y1 })
+    })
+}
+
+/// True iff `mode` overwrites destination color without reading framebuffer
+/// color in `presentation_host_fragment.wgsl` (ignoring `HOST_KEEP_COLOR`).
+fn host_blend_is_opaque(mode: crate::state::OtherMode) -> bool {
+    use crate::blend::{BlendColorInput, BlendModeState};
+    let copy = mode.cycle_type() == CycleType::Copy;
+    if copy {
+        return true;
+    }
+    if mode.cycle_type() == CycleType::Fill {
+        return false;
+    }
+    if mode.coverage_times_alpha() {
+        return false;
+    }
+    let blend = BlendModeState {
+        other_mode: mode,
+        blend_color_register: [0; 4],
+        fog_color: [0; 4],
+    };
+    let c0 = blend.cycle(0);
+    let force = mode.force_blend();
+    if mode.cycle_type() == CycleType::TwoCycle {
+        let c1 = blend.cycle(1);
+        let mem0 =
+            c0.p == BlendColorInput::Framebuffer || c0.m == BlendColorInput::Framebuffer;
+        if force {
+            c1.p != BlendColorInput::Framebuffer
+                && c1.m != BlendColorInput::Framebuffer
+                && ((!mem0)
+                    || (c1.p != BlendColorInput::Combined && c1.m != BlendColorInput::Combined))
+        } else {
+            c1.p != BlendColorInput::Framebuffer && ((!mem0) || c1.p != BlendColorInput::Combined)
+        }
+    } else if force {
+        c0.p != BlendColorInput::Framebuffer && c0.m != BlendColorInput::Framebuffer
+    } else {
+        c0.p != BlendColorInput::Framebuffer
+    }
+}
+
+/// Strictly inner guest-pixel rectangle unconditionally overwritten by `draw`
+/// with zero dependence on prior framebuffer color or depth, or `None` if the
+/// draw can discard, blend with destination color, test depth, or is not a
+/// `TextureRectangle`.
+fn opaque_rect_overwrite_bounds(draw: &RetrievedTriangleDraw, whole: Rect) -> Option<Rect> {
+    if draw.source != TriangleSource::TextureRectangle {
+        return None;
+    }
+    let vp = draw.viewport?;
+    if vp.left >= vp.right || vp.top >= vp.bottom {
+        return None;
+    }
+    let mode = draw.other_mode;
+    let copy = mode.cycle_type() == CycleType::Copy;
+    if !copy && mode.depth_compare_enabled() {
+        return None;
+    }
+    if mode.alpha_compare() != crate::state::AlphaCompare::None {
+        return None;
+    }
+    if !host_blend_is_opaque(mode) {
+        return None;
+    }
+    let rect = Rect {
+        x0: vp.left.max(0) as u32,
+        y0: vp.top.max(0) as u32,
+        x1: vp.right.max(0) as u32,
+        y1: vp.bottom.max(0) as u32,
+    };
+    let clipped = draw_scissor_inner(draw.scissor, whole).intersect(rect);
+    (!clipped.is_empty()).then_some(clipped)
+}
+
+fn draw_conservative_bounds(draw: &RetrievedTriangleDraw, whole: Rect, fallback: Rect) -> Rect {
+    if draw.source == TriangleSource::TextureRectangle {
+        if let Some(vp) = draw.viewport {
+            if vp.left < vp.right && vp.top < vp.bottom {
+                let rect = Rect {
+                    x0: vp.left.max(0) as u32,
+                    y0: vp.top.max(0) as u32,
+                    x1: vp.right.max(0) as u32,
+                    y1: vp.bottom.max(0) as u32,
+                };
+                return draw_scissor_covers(draw.scissor, whole).intersect(rect);
+            }
+            return Rect::EMPTY;
+        }
+    }
+    fallback
+}
+
+fn is_uniform_seed_bytes(key: ColorTargetKey, seed: &[u8]) -> bool {
+    let bpp = key.format().bytes_per_pixel() as usize;
+    bpp > 0
+        && seed.len() >= bpp
+        && seed.len().is_multiple_of(bpp)
+        && seed.chunks_exact(bpp).all(|px| px == &seed[..bpp])
+}
+
 /// Conservative guest-pixel coverage for a draw clipped by `host_draw::draw_scissor`.
 ///
 /// Because `draw_scissor` scales quarter-pixel `SetScissor` bounds directly
@@ -1120,6 +1235,17 @@ impl DepthLineage {
 #[derive(Default)]
 pub(super) struct Lineage;
 
+/// Tracks a depth-free suffix of `Bank::ops` starting at `first` whose opaque,
+/// destination-independent fills/rectangles are overwriting the framebuffer.
+/// Once `covered` contains `Rect::of(bank.key)`, every earlier op in `..first`
+/// and any prior guest seed are dead and can be truncated safely.
+#[derive(Clone, Debug, Default)]
+struct OpaqueOverwrite {
+    first: usize,
+    covered: DepthRegion,
+    saturated: bool,
+}
+
 /// One color target's published host-resolution history.
 pub(super) struct Bank {
     pub key: ColorTargetKey,
@@ -1135,6 +1261,7 @@ pub(super) struct Bank {
     /// The Z image and lineage version the depth attachment holds.
     depth: Option<(u32, u64)>,
     scene: Option<Scene>,
+    opaque_overwrite: Option<OpaqueOverwrite>,
 }
 
 /// Where the draws after a presentation begin, and the image they began on.
@@ -1465,8 +1592,10 @@ impl Histories {
         if rect.contains(bank.touched) {
             *bank = Bank::new(key, Arc::clone(&bank.seed));
         }
+        let op_index = bank.ops.len();
         bank.push(Op::Fill { rect, rgba });
         bank.touched = bank.touched.union(rect);
+        bank.note_opaque_fill(op_index, rect);
         bank.within_limit()
     }
 
@@ -1569,6 +1698,11 @@ impl Histories {
         if bank.count > RESTART_DRAWS {
             bank.cut(scene);
         } else {
+            bank.opaque_overwrite = Some(OpaqueOverwrite {
+                first: bank.ops.len(),
+                covered: DepthRegion::default(),
+                saturated: false,
+            });
             bank.scene = Some(scene);
         }
     }
@@ -1663,8 +1797,14 @@ impl Histories {
                 bank.depth = Some((used.address, next));
             }
         }
+        let op_index = bank.ops.len();
         bank.push(op.clone());
         bank.touched = bank.touched.union(step.covers);
+        if step.depth.is_some() {
+            bank.opaque_overwrite = None;
+        } else {
+            bank.note_depth_free_draw(op_index, &op, step.covers);
+        }
         let fits = bank.within_limit();
         if let Some(used) = step.depth.filter(|used| used.updates) {
             let lineage = self
@@ -1715,6 +1855,7 @@ impl Bank {
             touched: Rect::EMPTY,
             depth: None,
             scene: None,
+            opaque_overwrite: None,
         }
     }
 
@@ -1726,6 +1867,89 @@ impl Bank {
         self.count -= scene.count;
         self.depth = None;
         self.scene = None;
+        self.opaque_overwrite = None;
+    }
+
+    fn note_opaque_fill(&mut self, op_index: usize, rect: Rect) {
+        if rect.is_empty() {
+            return;
+        }
+        let tracker = self.opaque_overwrite.get_or_insert(OpaqueOverwrite {
+            first: op_index,
+            covered: DepthRegion::default(),
+            saturated: false,
+        });
+        if !tracker.saturated && !tracker.covered.try_insert_bounded(rect, MAX_KNOWN_RECTS) {
+            tracker.saturated = true;
+        }
+        self.try_cut_opaque_overwrite();
+    }
+
+    fn note_depth_free_draw(&mut self, op_index: usize, op: &Op, step_covers: Rect) {
+        let Op::Draws {
+            inputs,
+            first,
+            count,
+            depth_only: false,
+        } = op
+        else {
+            self.opaque_overwrite = None;
+            return;
+        };
+        let whole = Rect::of(self.key);
+        let mut tracker = self.opaque_overwrite.take();
+        for (offset, draw) in inputs.triangles[*first..*first + *count]
+            .iter()
+            .enumerate()
+        {
+            if let Some(inner) = opaque_rect_overwrite_bounds(draw, whole) {
+                if tracker.is_none() && offset == 0 {
+                    tracker = Some(OpaqueOverwrite {
+                        first: op_index,
+                        covered: DepthRegion::default(),
+                        saturated: false,
+                    });
+                }
+                if let Some(t) = tracker.as_mut() {
+                    if !t.saturated && !t.covered.try_insert_bounded(inner, MAX_KNOWN_RECTS) {
+                        t.saturated = true;
+                    }
+                }
+            } else if let Some(t) = tracker.as_ref() {
+                let bounds = draw_conservative_bounds(draw, whole, step_covers);
+                if !t.covered.contains_rect(bounds) {
+                    tracker = None;
+                }
+            }
+        }
+        self.opaque_overwrite = tracker;
+        self.try_cut_opaque_overwrite();
+    }
+
+    fn try_cut_opaque_overwrite(&mut self) {
+        let whole = Rect::of(self.key);
+        let Some(first) = self
+            .opaque_overwrite
+            .as_ref()
+            .filter(|t| t.covered.contains_rect(whole))
+            .map(|t| t.first)
+        else {
+            return;
+        };
+        if first > 0 {
+            self.lineage = Arc::default();
+            self.seed = Arc::new(vec![0u8; self.seed.len()]);
+            Arc::make_mut(&mut self.ops).drain(..first);
+            self.count = self.ops.iter().map(Op::draws).sum();
+            self.touched = whole;
+            self.depth = None;
+            self.scene = None;
+            self.opaque_overwrite = None;
+        } else if !is_uniform_seed_bytes(self.key, &self.seed) {
+            self.lineage = Arc::default();
+            self.seed = Arc::new(vec![0u8; self.seed.len()]);
+            self.opaque_overwrite = None;
+        }
     }
 
     const fn within_limit(&self) -> Result<(), Loss> {
@@ -3314,5 +3538,107 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn opaque_texrect_full_overwrite_truncates_prior_frames_and_uses_uniform_seed() {
+        let key = image(0x1000);
+        let non_uniform_seed: Vec<u8> = (0..(EXTENT.0 * EXTENT.1 * 2))
+            .map(|i| (i & 0xff) as u8)
+            .collect();
+        let mut bank = Bank::new(key, Arc::new(non_uniform_seed));
+
+        let make_rect_draw = |left: i32, top: i32, right: i32, bottom: i32, mode: crate::state::OtherMode| {
+            RetrievedTriangleDraw {
+                vertices: rectangle_vertices()[0],
+                source: TriangleSource::TextureRectangle,
+                viewport: Some(RectViewportPixels {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                }),
+                other_mode: mode,
+                combine_params: crate::CombineParams::from_wire(0, 0),
+                tile_binding: TileBindingParams::unbound(),
+                blend_color: crate::state::Color4::from_wire(0),
+                env_color: crate::state::Color4::from_wire(0),
+                prim_color: crate::state::PrimColor::from_wire(0, 0),
+                fog_color: crate::state::Color4::from_wire(0),
+                scissor: None,
+                prim_depth: None,
+                combiner_constants: Default::default(),
+            }
+        };
+        // COPY mode without alpha compare: unconditionally overwrites destination pixels.
+        let copy_opaque = crate::state::OtherMode::from_wire(2 << 20, 0);
+        // COPY mode with alpha compare: can discard, must NOT count as full overwrite.
+        let copy_cutout = crate::state::OtherMode::from_wire(2 << 20, 1);
+
+        // Frame 0: push an opaque strip + a cutout sprite touching uncovered
+        // pixels (non-full coverage -> no cut, and candidate aborts).
+        let frame0_draws = vec![
+            make_rect_draw(0, 0, 8, 8, copy_opaque),
+            make_rect_draw(10, 2, 14, 6, copy_cutout),
+        ];
+        let op0 = Op::Draws {
+            inputs: Arc::new(DrawInputs::untextured(frame0_draws)),
+            first: 0,
+            count: 2,
+            depth_only: false,
+        };
+        bank.push(op0.clone());
+        bank.note_depth_free_draw(0, &op0, Rect::of(key));
+        assert_eq!(bank.ops.len(), 1);
+        assert!(!is_uniform_seed_bytes(key, &bank.seed));
+
+        // Frame 1: two opaque COPY halves cover the entire 16x8 target, followed
+        // by a cutout sprite on top. Prior frame 0 must be truncated and the
+        // non-uniform guest seed replaced with a uniform zero seed.
+        let frame1_draws = vec![
+            make_rect_draw(0, 0, 8, 8, copy_opaque),
+            make_rect_draw(8, 0, 16, 8, copy_opaque),
+            make_rect_draw(1, 1, 14, 7, copy_cutout),
+        ];
+        let op1 = Op::Draws {
+            inputs: Arc::new(DrawInputs::untextured(frame1_draws)),
+            first: 0,
+            count: 3,
+            depth_only: false,
+        };
+        let op1_idx = bank.ops.len();
+        bank.push(op1.clone());
+        bank.note_depth_free_draw(op1_idx, &op1, Rect::of(key));
+        assert_eq!(
+            bank.ops.len(),
+            1,
+            "full-target opaque TextureRectangle overwrite must truncate dead prior frames"
+        );
+        assert_eq!(bank.count, 3);
+        assert!(
+            is_uniform_seed_bytes(key, &bank.seed),
+            "full-target opaque overwrite must switch bank seed to uniform for folded clear"
+        );
+
+        // Frame 2: a cutout draw touching uncovered pixels BEFORE the opaque
+        // halves aborts the opaque-cut candidate so frame 1 is preserved.
+        let frame2_draws = vec![
+            make_rect_draw(0, 0, 16, 8, copy_cutout),
+            make_rect_draw(0, 0, 16, 8, copy_opaque),
+        ];
+        let op2 = Op::Draws {
+            inputs: Arc::new(DrawInputs::untextured(frame2_draws)),
+            first: 0,
+            count: 2,
+            depth_only: false,
+        };
+        let op2_idx = bank.ops.len();
+        bank.push(op2.clone());
+        bank.note_depth_free_draw(op2_idx, &op2, Rect::of(key));
+        assert_eq!(
+            bank.ops.len(),
+            2,
+            "non-opaque draw reading uncovered pixels before overwrite must not truncate prior frame"
+        );
     }
 }

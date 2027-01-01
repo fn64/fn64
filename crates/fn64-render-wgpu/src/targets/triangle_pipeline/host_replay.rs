@@ -6,19 +6,28 @@
 //! needs a snapshot of the attachment or a pass of its own.
 
 use super::fixture_upload::FixtureLayout;
+use super::presentation::rect_presentation_uv_bounds;
 use super::submit::{FixtureRunTargets, HdBindGroups};
 use super::{RasterVertex, TriangleFixture, TrianglePipelineRenderer, COLOR_FORMAT, DEPTH_FORMAT};
+use crate::blend::BlendColorInput;
 use crate::pipeline_timing::PipelineDevice;
 use crate::state::DepthMode;
 use crate::tmem::TileBindingParams;
 
 pub(crate) const HOST_WORDS: usize = 16 + 8 * 20;
 pub(super) const HOST_BLOCK_BYTES: u64 = HOST_WORDS as u64 * 4;
-/// Mirrors `LOD_TILES`, `TEXEL0`, `TEXEL1`, and `DETAIL` in
-/// `production/presentation_geometry/host_draw.rs`.
+/// Mirrors the flag bits in `production/presentation_geometry/host_draw.rs`.
+const HOST_FLAG_TWO_CYCLE: u32 = 1 << 0;
+const HOST_FLAG_COPY: u32 = 1 << 1;
 const HOST_FLAG_LOD_TILES: u32 = 1 << 2;
 const HOST_FLAG_TEXEL0: u32 = 1 << 3;
 const HOST_FLAG_TEXEL1: u32 = 1 << 4;
+const HOST_FLAG_FORCE_BLEND: u32 = 1 << 5;
+const HOST_FLAG_ALPHA_COMPARE: u32 = 1 << 6;
+const HOST_FLAG_SOLID: u32 = 1 << 8;
+const HOST_FLAG_KEEP_COLOR: u32 = 1 << 9;
+const HOST_FLAG_COVERAGE_TIMES_ALPHA: u32 = 1 << 10;
+const HOST_FLAG_LOD: u32 = 1 << 13;
 const HOST_FLAG_DETAIL: u32 = 1 << 14;
 const HOST_TEX_FILTER_BILINEAR: u32 = 2;
 const HOST_TILE_TABLE: usize = 16;
@@ -205,9 +214,14 @@ pub(super) fn can_batch_host_draws(
         tile_binding_override: sb_tile_override,
         words: sb_words,
     } = sb;
-    // `TextureRectangle` draws can carry per-rect presentation UV bounds derived
-    // from their vertices, so never merge `is_rect` draws across each other.
-    if *a_rect || *b_rect {
+    // `TextureRectangle` draws carry per-rect presentation UV bounds derived
+    // from their vertices. Merge consecutive `is_rect` draws (including the
+    // two triangles of every rectangle) iff both are rects and their derived
+    // presentation bounds match exactly.
+    if *a_rect != *b_rect {
+        return false;
+    }
+    if *a_rect && rect_presentation_uv_bounds(a) != rect_presentation_uv_bounds(b) {
         return false;
     }
     sa_compare == sb_compare
@@ -294,96 +308,435 @@ impl HostReplay {
     }
 }
 
-pub(super) struct HostPipelines([wgpu::RenderPipeline; 8]);
+/// Shader module selector for host-replay fragment specialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HostShaderModule {
+    Solid,
+    Fast,
+    Full,
+}
+
+/// Pipeline specialization for color-only host replay (`store_status == false`).
+///
+/// Separating opaque no-`discard` draws (`blend: None`) from blended and
+/// alpha-discarding draws re-enables Apple Silicon TBDR Hidden Surface Removal
+/// and Early-Z, while splitting single-tile / fast 3D draws into stripped shader
+/// modules cuts both compile time and fragment register pressure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HostColorVariant {
+    SolidOpaque = 0,
+    SolidDepthOnly = 1,
+    SingleTileOpaqueFast = 2,
+    SingleTileBlendFast = 3,
+    OpaqueFast = 4,
+    OpaqueSprite = 5,
+    BlendFast = 6,
+    DiscardFast = 7,
+    Full = 8,
+}
+
+impl HostColorVariant {
+    const COUNT: usize = 9;
+
+    pub(super) fn classify(fixture: &TriangleFixture, state: &HostDrawState) -> Self {
+        let flags = state.words[0];
+        let keep = (flags & HOST_FLAG_KEEP_COLOR) != 0;
+        let solid = (flags & HOST_FLAG_SOLID) != 0;
+        let needs_discard = (flags & (HOST_FLAG_ALPHA_COMPARE | HOST_FLAG_COVERAGE_TIMES_ALPHA)) != 0;
+        if keep && !needs_discard {
+            return Self::SolidDepthOnly;
+        }
+        if solid {
+            return if keep {
+                Self::SolidDepthOnly
+            } else {
+                Self::SolidOpaque
+            };
+        }
+        let uses_sprite_filter = (flags & HOST_FLAG_TEXEL0) != 0
+            && fixture.point_sampling
+            && fixture.sprite_filter != crate::PresentationSpriteFilter::Off
+            && (fixture.is_rect || fixture.sprite_filter != crate::PresentationSpriteFilter::Smart2d);
+        if needs_discard {
+            return if uses_sprite_filter {
+                Self::Full
+            } else {
+                Self::DiscardFast
+            };
+        }
+        let opaque_blend = !keep && host_draw_blend_is_opaque(fixture, flags);
+        if uses_sprite_filter {
+            return if opaque_blend {
+                Self::OpaqueSprite
+            } else {
+                Self::Full
+            };
+        }
+        let single_tile_authentic =
+            (flags & (HOST_FLAG_LOD_TILES | HOST_FLAG_TEXEL1 | HOST_FLAG_LOD)) == 0
+                && state.words[14] == 0;
+        if opaque_blend {
+            if single_tile_authentic {
+                Self::SingleTileOpaqueFast
+            } else {
+                Self::OpaqueFast
+            }
+        } else if single_tile_authentic {
+            Self::SingleTileBlendFast
+        } else {
+            Self::BlendFast
+        }
+    }
+
+    pub(super) const fn module(self) -> HostShaderModule {
+        match self {
+            Self::SolidOpaque | Self::SolidDepthOnly => HostShaderModule::Solid,
+            Self::SingleTileOpaqueFast
+            | Self::SingleTileBlendFast
+            | Self::OpaqueFast
+            | Self::BlendFast
+            | Self::DiscardFast => HostShaderModule::Fast,
+            Self::OpaqueSprite | Self::Full => HostShaderModule::Full,
+        }
+    }
+
+    const fn entry_point(self) -> &'static str {
+        match self {
+            Self::SolidOpaque | Self::SolidDepthOnly => "fs_host_color_only_solid",
+            Self::SingleTileOpaqueFast | Self::SingleTileBlendFast => {
+                "fs_host_color_only_single_tile_fast"
+            }
+            Self::OpaqueFast | Self::BlendFast => "fs_host_color_only_nodiscard_fast",
+            Self::OpaqueSprite => "fs_host_color_only_nodiscard_sprite",
+            Self::DiscardFast => "fs_host_color_only_discard_fast",
+            Self::Full => "fs_host_color_only",
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::SolidOpaque => "fn64-host-replay-solid",
+            Self::SolidDepthOnly => "fn64-host-replay-depth-only",
+            Self::SingleTileOpaqueFast => "fn64-host-replay-single-opaque",
+            Self::SingleTileBlendFast => "fn64-host-replay-single-blend",
+            Self::OpaqueFast => "fn64-host-replay-opaque-fast",
+            Self::OpaqueSprite => "fn64-host-replay-opaque-sprite",
+            Self::BlendFast => "fn64-host-replay-blend-fast",
+            Self::DiscardFast => "fn64-host-replay-discard-fast",
+            Self::Full => "fn64-host-replay-color-only",
+        }
+    }
+
+    const fn color_target(self) -> Option<wgpu::ColorTargetState> {
+        let blend = match self {
+            Self::SolidOpaque
+            | Self::SolidDepthOnly
+            | Self::SingleTileOpaqueFast
+            | Self::OpaqueFast
+            | Self::OpaqueSprite => None,
+            Self::SingleTileBlendFast | Self::BlendFast | Self::DiscardFast | Self::Full => {
+                Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::SrcAlpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent::REPLACE,
+                })
+            }
+        };
+        let write_mask = match self {
+            Self::SolidDepthOnly => wgpu::ColorWrites::empty(),
+            _ => wgpu::ColorWrites::COLOR,
+        };
+        Some(wgpu::ColorTargetState {
+            format: COLOR_FORMAT,
+            blend,
+            write_mask,
+        })
+    }
+}
+
+fn host_draw_blend_is_opaque(fixture: &TriangleFixture, flags: u32) -> bool {
+    if (flags & HOST_FLAG_COPY) != 0 {
+        return true;
+    }
+    if (flags & HOST_FLAG_COVERAGE_TIMES_ALPHA) != 0 {
+        return false;
+    }
+    let force = (flags & HOST_FLAG_FORCE_BLEND) != 0;
+    let c0 = fixture.blend_params.cycle0;
+    if (flags & HOST_FLAG_TWO_CYCLE) != 0 {
+        let c1 = fixture.blend_params.cycle1;
+        let mem0 =
+            c0.p == BlendColorInput::Framebuffer || c0.m == BlendColorInput::Framebuffer;
+        if force {
+            c1.p != BlendColorInput::Framebuffer
+                && c1.m != BlendColorInput::Framebuffer
+                && (!mem0
+                    || (c1.p != BlendColorInput::Combined && c1.m != BlendColorInput::Combined))
+        } else {
+            c1.p != BlendColorInput::Framebuffer && (!mem0 || c1.p != BlendColorInput::Combined)
+        }
+    } else if force {
+        c0.p != BlendColorInput::Framebuffer && c0.m != BlendColorInput::Framebuffer
+    } else {
+        c0.p != BlendColorInput::Framebuffer
+    }
+}
+
+pub(super) struct HostPipelines {
+    sample_count: u32,
+    status_format: Option<wgpu::TextureFormat>,
+    /// Tracks which color-only shader modules have already prewarmed their
+    /// dominant slots so each title only compiles the shader family it uses.
+    prewarmed_fast: bool,
+    prewarmed_full: bool,
+    /// Lazily compiled pipelines indexed by `depth_slot * HostColorVariant::COUNT + variant`
+    /// when `status_format.is_none()`, or `depth_slot` (`variant = 0`) when `status_format.is_some()`.
+    slots: Vec<Option<wgpu::RenderPipeline>>,
+}
 
 impl HostPipelines {
-    pub(super) fn new(
+    pub(super) fn new(sample_count: u32, status_format: Option<wgpu::TextureFormat>) -> Self {
+        let count = if status_format.is_some() {
+            8
+        } else {
+            8 * HostColorVariant::COUNT
+        };
+        Self {
+            sample_count,
+            status_format,
+            prewarmed_fast: false,
+            prewarmed_full: false,
+            slots: vec![None; count],
+        }
+    }
+
+    fn slot_index(&self, fixture: &TriangleFixture, state: &HostDrawState) -> (usize, HostColorVariant) {
+        let compare = HostDepthCompare::ALL
+            .iter()
+            .position(|held| *held == state.compare)
+            .expect("every comparison has a pipeline");
+        let depth_slot = compare * 2 + usize::from(state.depth_write);
+        if self.status_format.is_some() {
+            (depth_slot, HostColorVariant::Full)
+        } else {
+            let variant = HostColorVariant::classify(fixture, state);
+            (depth_slot * HostColorVariant::COUNT + variant as usize, variant)
+        }
+    }
+
+    pub(super) fn prewarm_status(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        vertex: &wgpu::ShaderModule,
+        full: &wgpu::ShaderModule,
+    ) {
+        if self.status_format.is_none() {
+            return;
+        }
+        for depth_slot in 0..8 {
+            let compare = HostDepthCompare::ALL[depth_slot / 2];
+            let depth_write = depth_slot % 2 == 1;
+            self.compile_slot(
+                device,
+                layout,
+                vertex,
+                full,
+                depth_slot,
+                compare,
+                depth_write,
+                HostColorVariant::Full,
+            );
+        }
+    }
+
+    fn prewarm_module_if_needed(
+        &mut self,
         device: &wgpu::Device,
         layout: &wgpu::PipelineLayout,
         vertex: &wgpu::ShaderModule,
         fragment: &wgpu::ShaderModule,
-        sample_count: u32,
-        status_format: Option<wgpu::TextureFormat>,
-    ) -> Self {
-        let color_target = Some(wgpu::ColorTargetState {
-            format: COLOR_FORMAT,
-            blend: Some(wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::One,
-                    dst_factor: wgpu::BlendFactor::SrcAlpha,
-                    operation: wgpu::BlendOperation::Add,
-                },
-                alpha: wgpu::BlendComponent::REPLACE,
-            }),
-            write_mask: wgpu::ColorWrites::COLOR,
-        });
-        let status_target = status_format.map(|format| {
-            Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(wgpu::BlendState {
-                    color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::One,
-                        dst_factor: wgpu::BlendFactor::One,
-                        operation: wgpu::BlendOperation::Max,
-                    },
-                    alpha: wgpu::BlendComponent::REPLACE,
-                }),
-                write_mask: wgpu::ColorWrites::RED,
-            })
-        });
-        let (entry_point, targets_with, targets_only) = match status_target {
-            Some(status) => ("fs_host", [color_target, status], None),
-            None => ("fs_host_color_only", [None, None], Some([color_target])),
+        module_kind: HostShaderModule,
+    ) {
+        if self.status_format.is_some() {
+            return;
+        }
+        // Prewarm only the shader family this title actually invokes so 3D
+        // titles never compile sprite-edge pipelines and 2D sprite titles
+        // never compile multi-tile/LOD 3D pipelines, while eliminating
+        // mid-gameplay pipeline compile stalls after warmup.
+        let targets: &[(HostDepthCompare, bool, HostColorVariant)] = match module_kind {
+            HostShaderModule::Solid => return,
+            HostShaderModule::Fast => {
+                if self.prewarmed_fast {
+                    return;
+                }
+                self.prewarmed_fast = true;
+                &[
+                    (HostDepthCompare::Always, false, HostColorVariant::SingleTileOpaqueFast),
+                    (HostDepthCompare::Always, false, HostColorVariant::SingleTileBlendFast),
+                    (HostDepthCompare::Nearer, true, HostColorVariant::SingleTileOpaqueFast),
+                    (HostDepthCompare::Nearer, true, HostColorVariant::SingleTileBlendFast),
+                    (HostDepthCompare::Nearer, false, HostColorVariant::SingleTileOpaqueFast),
+                    (HostDepthCompare::Nearer, false, HostColorVariant::SingleTileBlendFast),
+                ]
+            }
+            HostShaderModule::Full => {
+                if self.prewarmed_full {
+                    return;
+                }
+                self.prewarmed_full = true;
+                &[
+                    (HostDepthCompare::Always, false, HostColorVariant::OpaqueSprite),
+                    (HostDepthCompare::Always, false, HostColorVariant::Full),
+                ]
+            }
+        };
+        for &(compare, depth_write, variant) in targets {
+            let depth_slot = HostDepthCompare::ALL
+                .iter()
+                .position(|held| *held == compare)
+                .expect("every comparison has a slot")
+                * 2
+                + usize::from(depth_write);
+            let index = depth_slot * HostColorVariant::COUNT + variant as usize;
+            self.compile_slot(
+                device,
+                layout,
+                vertex,
+                fragment,
+                index,
+                compare,
+                depth_write,
+                variant,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ensure_slot(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        vertex: &wgpu::ShaderModule,
+        fragment: &wgpu::ShaderModule,
+        module_kind: HostShaderModule,
+        fixture: &TriangleFixture,
+        state: &HostDrawState,
+    ) -> usize {
+        self.prewarm_module_if_needed(device, layout, vertex, fragment, module_kind);
+        let (index, variant) = self.slot_index(fixture, state);
+        if self.slots[index].is_some() {
+            return index;
+        }
+        let depth_slot = if self.status_format.is_some() {
+            index
+        } else {
+            index / HostColorVariant::COUNT
+        };
+        let compare = HostDepthCompare::ALL[depth_slot / 2];
+        let depth_write = depth_slot % 2 == 1;
+        self.compile_slot(
+            device,
+            layout,
+            vertex,
+            fragment,
+            index,
+            compare,
+            depth_write,
+            variant,
+        );
+        index
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_slot(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        vertex: &wgpu::ShaderModule,
+        fragment: &wgpu::ShaderModule,
+        index: usize,
+        compare: HostDepthCompare,
+        depth_write: bool,
+        variant: HostColorVariant,
+    ) {
+        if self.slots[index].is_some() {
+            return;
+        }
+        let (entry_point, label, targets_with, targets_only) = match self.status_format {
+            Some(format) => {
+                let color_target = HostColorVariant::Full.color_target();
+                let status_target = Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Max,
+                        },
+                        alpha: wgpu::BlendComponent::REPLACE,
+                    }),
+                    write_mask: wgpu::ColorWrites::RED,
+                });
+                (
+                    "fs_host",
+                    "fn64-host-replay",
+                    [color_target, status_target],
+                    None,
+                )
+            }
+            None => (
+                variant.entry_point(),
+                variant.label(),
+                [None, None],
+                Some([variant.color_target()]),
+            ),
         };
         let targets: &[Option<wgpu::ColorTargetState>] = match &targets_only {
             Some(only) => only.as_slice(),
             None => targets_with.as_slice(),
         };
-        Self(std::array::from_fn(|index| {
-            let compare = HostDepthCompare::ALL[index / 2];
-            device.recorded_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(if status_format.is_some() {
-                    "fn64-host-replay"
-                } else {
-                    "fn64-host-replay-color-only"
-                }),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module: vertex,
-                    entry_point: Some("vs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[Some(RasterVertex::layout())],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(index % 2 == 1),
-                    depth_compare: Some(compare.function()),
-                    stencil: wgpu::StencilState::default(),
-                    bias: compare.bias(),
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: sample_count,
-                    ..wgpu::MultisampleState::default()
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: fragment,
-                    entry_point: Some(entry_point),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets,
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        }))
+        let pipeline = device.recorded_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: vertex,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(RasterVertex::layout())],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(depth_write),
+                depth_compare: Some(compare.function()),
+                stencil: wgpu::StencilState::default(),
+                bias: compare.bias(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: self.sample_count,
+                ..wgpu::MultisampleState::default()
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: fragment,
+                entry_point: Some(entry_point),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets,
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.slots[index] = Some(pipeline);
     }
 
-    fn get(&self, state: &HostDrawState) -> usize {
-        let compare = HostDepthCompare::ALL
-            .iter()
-            .position(|held| *held == state.compare)
-            .expect("every comparison has a pipeline");
-        compare * 2 + usize::from(state.depth_write)
+    fn get(&self, index: usize) -> &wgpu::RenderPipeline {
+        self.slots[index]
+            .as_ref()
+            .expect("host replay pipeline slot ensured before render pass")
     }
 }
 
@@ -397,6 +750,7 @@ impl TrianglePipelineRenderer {
     pub(super) fn encode_host_replay(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
+        fixtures: &[TriangleFixture],
         states: &[HostDrawState],
         layout: &FixtureLayout,
         targets: FixtureRunTargets<'_>,
@@ -417,11 +771,31 @@ impl TrianglePipelineRenderer {
         let hd_groups = targets
             .hd_bind_groups
             .expect("a host replay binds HD textures");
+        let multisampled = targets.resolve_view.is_some();
+        let batch_pipelines: Vec<usize> = {
+            let presentation_pipelines = self
+                .presentation_pipelines
+                .as_mut()
+                .expect("presentation resources build their pipelines");
+            self.fixture_upload
+                .host_batches()
+                .iter()
+                .map(|&(rep_idx, _, _)| {
+                    presentation_pipelines.ensure_host_slot(
+                        &self.gpu.device,
+                        multisampled,
+                        store_status,
+                        &fixtures[rep_idx],
+                        &states[rep_idx],
+                    )
+                })
+                .collect()
+        };
         let pipelines = self
             .presentation_pipelines
             .as_ref()
             .expect("presentation resources build their pipelines")
-            .host(targets.resolve_view.is_some(), store_status);
+            .host(multisampled, store_status);
         let color_load = clear_color.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear);
         let color_attachment = Some(wgpu::RenderPassColorAttachment {
             view: targets.color_view,
@@ -481,9 +855,9 @@ impl TrianglePipelineRenderer {
             self.fixture_upload.host_batches().iter().enumerate()
         {
             let state = &states[rep_idx];
-            let pipeline = pipelines.get(state);
+            let pipeline = batch_pipelines[batch_idx];
             if bound_pipeline != Some(pipeline) {
-                pass.set_pipeline(&pipelines.0[pipeline]);
+                pass.set_pipeline(pipelines.get(pipeline));
                 bound_pipeline = Some(pipeline);
             }
             if bound_scissor != Some(state.scissor) {
@@ -732,5 +1106,100 @@ mod tests {
         let mut diff_words = sb;
         diff_words.words[0] = HOST_FLAG_TEXEL0;
         assert!(!can_batch_host_draws(&a, &sa, &b, &diff_words));
+    }
+
+    #[test]
+    fn can_batch_host_draws_merges_matching_texrect_triangles_and_separates_distinct_bounds() {
+        let mut r0 = sample_fixture();
+        r0.is_rect = true;
+        r0.raster_params = TriangleRasterParams {
+            resolution: [32.0, 32.0],
+            screen_scale: [0.5, 0.5],
+            screen_offset: [0.0, 0.0],
+        };
+        r0.extent = TriangleTargetExtent {
+            width: 128,
+            height: 128,
+        };
+        let v = |x, y, u, v| RasterVertex {
+            position: [x, y, 0.0, 1.0],
+            uv: [u, v],
+            color: [1.0; 4],
+        };
+        r0.vertices = [v(-1.0, 1.0, 0.0, 0.0), v(-1.0, -1.0, 0.0, 512.0), v(1.0, 1.0, 512.0, 0.0)];
+        let mut r1 = r0;
+        r1.vertices = [v(1.0, 1.0, 512.0, 0.0), v(-1.0, -1.0, 0.0, 512.0), v(1.0, -1.0, 512.0, 512.0)];
+        let s = sample_state();
+        assert!(
+            can_batch_host_draws(&r0, &s, &r1, &s),
+            "both triangles of the same TextureRectangle share exact UV bounds and must batch"
+        );
+
+        let mut r_shifted = r1;
+        r_shifted.vertices = [
+            v(1.0, 1.0, 1024.0, 0.0),
+            v(-1.0, -1.0, 512.0, 512.0),
+            v(1.0, -1.0, 1024.0, 512.0),
+        ];
+        assert!(
+            !can_batch_host_draws(&r0, &s, &r_shifted, &s),
+            "TextureRectangles with different UV bounds must not merge"
+        );
+    }
+
+    #[test]
+    fn host_color_variant_classifies_solid_single_tile_opaque_blend_discard_and_sprite() {
+        let mut f = sample_fixture();
+        let mut s = sample_state();
+
+        s.words[0] = HOST_FLAG_SOLID;
+        assert_eq!(HostColorVariant::classify(&f, &s), HostColorVariant::SolidOpaque);
+
+        s.words[0] = HOST_FLAG_SOLID | HOST_FLAG_KEEP_COLOR;
+        assert_eq!(HostColorVariant::classify(&f, &s), HostColorVariant::SolidDepthOnly);
+
+        s.words[0] = HOST_FLAG_TEXEL0;
+        assert_eq!(
+            HostColorVariant::classify(&f, &s),
+            HostColorVariant::SingleTileOpaqueFast
+        );
+
+        // Two-cycle fog + opaque surface (neither cycle reads Framebuffer) stays opaque.
+        s.words[0] = HOST_FLAG_TEXEL0 | HOST_FLAG_TWO_CYCLE;
+        f.blend_params.cycle0.p = BlendColorInput::Fog;
+        f.blend_params.cycle0.m = BlendColorInput::Combined;
+        f.blend_params.cycle1.p = BlendColorInput::Combined;
+        assert_eq!(
+            HostColorVariant::classify(&f, &s),
+            HostColorVariant::SingleTileOpaqueFast
+        );
+
+        // Force-blending with Framebuffer switches to blended variant.
+        s.words[0] = HOST_FLAG_TEXEL0 | HOST_FLAG_FORCE_BLEND;
+        f.blend_params.cycle0.p = BlendColorInput::Combined;
+        f.blend_params.cycle0.m = BlendColorInput::Framebuffer;
+        assert_eq!(
+            HostColorVariant::classify(&f, &s),
+            HostColorVariant::SingleTileBlendFast
+        );
+
+        // Multi-tile TEXEL1 / LOD routes to OpaqueFast (not SingleTile).
+        s.words[0] = HOST_FLAG_TEXEL0 | HOST_FLAG_TEXEL1 | HOST_FLAG_TWO_CYCLE;
+        f.blend_params.cycle0.m = BlendColorInput::Combined;
+        assert_eq!(HostColorVariant::classify(&f, &s), HostColorVariant::OpaqueFast);
+
+        // Alpha-compare / CVG_X_ALPHA without sprite filter routes to DiscardFast.
+        s.words[0] = HOST_FLAG_TEXEL0 | HOST_FLAG_COVERAGE_TIMES_ALPHA;
+        assert_eq!(HostColorVariant::classify(&f, &s), HostColorVariant::DiscardFast);
+
+        // Point-sampled EdgeSmooth COPY rect routes to OpaqueSprite (no discard),
+        // and with ALPHA_COMPARE routes to Full.
+        f.point_sampling = true;
+        f.is_rect = true;
+        f.sprite_filter = crate::PresentationSpriteFilter::EdgeSmooth;
+        s.words[0] = HOST_FLAG_TEXEL0 | HOST_FLAG_COPY;
+        assert_eq!(HostColorVariant::classify(&f, &s), HostColorVariant::OpaqueSprite);
+        s.words[0] |= HOST_FLAG_ALPHA_COMPARE;
+        assert_eq!(HostColorVariant::classify(&f, &s), HostColorVariant::Full);
     }
 }

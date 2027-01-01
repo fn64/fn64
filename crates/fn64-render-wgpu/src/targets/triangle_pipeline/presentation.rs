@@ -14,8 +14,9 @@ use super::{
 };
 use crate::pipeline_timing::PipelineDevice;
 use crate::shader_manifest::{
-    host_replay_fragment_wgsl, presentation_triangle_fragment_wgsl, PRESENTATION_HOST_VERTEX_WGSL,
-    PRESENTATION_MSAA_SEED_WGSL, TRIANGLE_PIPELINE_VERTEX_WGSL,
+    host_replay_fragment_fast_wgsl, host_replay_fragment_wgsl,
+    presentation_triangle_fragment_wgsl, PRESENTATION_HOST_SOLID_FRAGMENT_WGSL,
+    PRESENTATION_HOST_VERTEX_WGSL, PRESENTATION_MSAA_SEED_WGSL, TRIANGLE_PIPELINE_VERTEX_WGSL,
 };
 use crate::targets::ColorTargetKey;
 use crate::texture_pack::TexturePackControl;
@@ -555,7 +556,10 @@ pub(super) struct PresentationPipelines {
     pub(super) hd_textures: HdTextureGpuCache,
     seed: wgpu::RenderPipeline,
     layout: wgpu::PipelineLayout,
-    host_shaders: Option<[wgpu::ShaderModule; 2]>,
+    host_vertex: Option<wgpu::ShaderModule>,
+    host_solid: Option<wgpu::ShaderModule>,
+    host_fast: Option<wgpu::ShaderModule>,
+    host_full: Option<wgpu::ShaderModule>,
     /// Host-replay pipelines for `(multisampled, with_status)` combinations,
     /// each built at its first use and kept for the renderer's life.
     host: [Option<HostPipelines>; 4],
@@ -573,37 +577,75 @@ impl PresentationPipelines {
     }
 
     fn ensure_host(&mut self, device: &wgpu::Device, multisampled: bool, with_status: bool) {
-        let slot = &mut self.host[Self::host_slot(multisampled, with_status)];
-        if slot.is_some() {
-            return;
-        }
-        let [vertex, fragment] = self.host_shaders.get_or_insert_with(|| {
-            let module = |label, source: String| {
-                device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: wgpu::ShaderSource::Wgsl(source.into()),
-                })
-            };
-            [
-                module(
-                    "fn64-host-replay-vertex",
-                    PRESENTATION_HOST_VERTEX_WGSL.to_owned(),
-                ),
-                module("fn64-host-replay-fragment", host_replay_fragment_wgsl()),
-            ]
+        let _ = self.host_vertex.get_or_insert_with(|| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("fn64-host-replay-vertex"),
+                source: wgpu::ShaderSource::Wgsl(PRESENTATION_HOST_VERTEX_WGSL.into()),
+            })
         });
-        *slot = Some(HostPipelines::new(
-            device,
-            &self.layout,
-            vertex,
-            fragment,
-            if multisampled {
-                PRESENTATION_SAMPLE_COUNT
-            } else {
-                1
-            },
-            with_status.then_some(PRESENTATION_STATUS_FORMAT),
-        ));
+        let slot = &mut self.host[Self::host_slot(multisampled, with_status)];
+        if slot.is_none() {
+            let mut pipelines = HostPipelines::new(
+                if multisampled {
+                    PRESENTATION_SAMPLE_COUNT
+                } else {
+                    1
+                },
+                with_status.then_some(PRESENTATION_STATUS_FORMAT),
+            );
+            if with_status {
+                let vertex = self.host_vertex.as_ref().expect("vertex shader ensured");
+                let full = self.host_full.get_or_insert_with(|| {
+                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("fn64-host-replay-fragment"),
+                        source: wgpu::ShaderSource::Wgsl(host_replay_fragment_wgsl().into()),
+                    })
+                });
+                pipelines.prewarm_status(device, &self.layout, vertex, full);
+            }
+            *slot = Some(pipelines);
+        }
+    }
+
+    pub(super) fn ensure_host_slot(
+        &mut self,
+        device: &wgpu::Device,
+        multisampled: bool,
+        with_status: bool,
+        fixture: &TriangleFixture,
+        state: &HostDrawState,
+    ) -> usize {
+        self.ensure_host(device, multisampled, with_status);
+        let vertex = self.host_vertex.as_ref().expect("vertex shader ensured");
+        let pipelines = self.host[Self::host_slot(multisampled, with_status)]
+            .as_mut()
+            .expect("host pipelines ensured");
+        let module_kind = if with_status {
+            super::host_replay::HostShaderModule::Full
+        } else {
+            super::host_replay::HostColorVariant::classify(fixture, state).module()
+        };
+        let fragment = match module_kind {
+            super::host_replay::HostShaderModule::Solid => self.host_solid.get_or_insert_with(|| {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("fn64-host-replay-fragment-solid"),
+                    source: wgpu::ShaderSource::Wgsl(PRESENTATION_HOST_SOLID_FRAGMENT_WGSL.into()),
+                })
+            }),
+            super::host_replay::HostShaderModule::Fast => self.host_fast.get_or_insert_with(|| {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("fn64-host-replay-fragment-fast"),
+                    source: wgpu::ShaderSource::Wgsl(host_replay_fragment_fast_wgsl().into()),
+                })
+            }),
+            super::host_replay::HostShaderModule::Full => self.host_full.get_or_insert_with(|| {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("fn64-host-replay-fragment"),
+                    source: wgpu::ShaderSource::Wgsl(host_replay_fragment_wgsl().into()),
+                })
+            }),
+        };
+        pipelines.ensure_slot(device, &self.layout, vertex, fragment, module_kind, fixture, state)
     }
 }
 
@@ -1309,6 +1351,7 @@ impl TrianglePipelineRenderer {
             };
             self.encode_host_replay(
                 &mut encoder,
+                &replay.fixtures,
                 &replay.states,
                 &layout,
                 targets,
@@ -1805,6 +1848,7 @@ impl TrianglePipelineRenderer {
         match host {
             Some(states) => self.encode_host_replay(
                 encoder,
+                fixtures,
                 states,
                 layout,
                 targets,
@@ -1908,7 +1952,10 @@ impl TrianglePipelineRenderer {
             hd_textures,
             seed,
             layout: presentation_pipeline_layout,
-            host_shaders: None,
+            host_vertex: None,
+            host_solid: None,
+            host_fast: None,
+            host_full: None,
             host: [None, None, None, None],
         }
     }

@@ -2853,3 +2853,145 @@ fn upscaled_clamped_triangle_does_not_bleed_unreached_trailing_tile_row_at_2x_an
         }
     }
 }
+
+/// Differential GPU regression test verifying that the specialized color-only
+/// host replay pipelines (`SolidOpaque`, `SingleTileOpaqueFast`, `DiscardFast`,
+/// `OpaqueSprite`, and batched `TextureRectangle` quads) produce bit-identical
+/// 4x MSAA output to the full status-checked `fs_host` path.
+#[test]
+fn host_replay_fast_variants_and_rect_batching_match_status_path_on_gpu() {
+    const TEX_ADDR: u32 = 0x4000;
+    const COMBINE_TEXEL0: [u32; 2] = [word(0x3c, 0x00ff_ffff), 0xfffc_f279];
+    const BILINEAR_HIGH: u32 = 2 << 12;
+    const RED_5551: u16 = 0xf801;
+    const GREEN_5551: u16 = 0x07c1;
+    const CLEAR_5551: u16 = 0x0000;
+
+    let (w, h) = (32u32, 32u32);
+    let build_scene = |fb_addr: u32, bind_mip1: bool| -> Vec<u32> {
+        let mut words = Vec::new();
+        words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (w - 1)), fb_addr]);
+        // 1) Solid fill background (`SolidOpaque` / folded clear).
+        words.extend(fill_cycle_other_mode(0));
+        words.extend(set_fill_color(0x003f_003f));
+        words.extend(fill_rectangle(0, 0, w - 1, h - 1));
+        // Load an 8x8 RGBA16 checkerboard into TMEM tile 0.
+        words.extend(set_texture_image(0, 2, 8, TEX_ADDR));
+        words.extend([word(SET_TILE, (2 << 19) | (2 << 9)), 7 << 24]);
+        words.extend(load_sync());
+        words.extend([word(0x34, 0), (7 << 24) | ((7 * 4) << 12) | (7 * 4)]);
+        words.extend([word(SET_TILE, (2 << 19) | (2 << 9)), 0]);
+        words.extend(set_tile_size_words(0, 7 * 4, 7 * 4));
+        if bind_mip1 {
+            // Bind tile 1 so `needs_status_check() == false` (fast color-only variants).
+            words.extend([word(SET_TILE, (2 << 19) | (2 << 9)), 1 << 24]);
+            words.extend(set_tile_size_words(1, 7 * 4, 7 * 4));
+        }
+        words.extend(COMBINE_TEXEL0);
+        // 2) Opaque bilinear TextureRectangle (`SingleTileOpaqueFast` + 2-tri rect batch).
+        words.extend(crate::wire_words::set_other_mode_bits(
+            ONE_CYCLE,
+            BILINEAR_HIGH,
+            0,
+        ));
+        words.extend([
+            word(0x24, ((16 * 4) << 12) | (16 * 4)),
+            0,
+            0,
+            (0x0200 << 16) | 0x0200,
+        ]);
+        // 3) Opaque point-sampled COPY TextureRectangle (`OpaqueSprite` under EdgeSmooth).
+        words.extend(crate::wire_words::set_other_mode_bits(2, 0, 0));
+        words.extend([
+            word(0x24, ((31 * 4) << 12) | (15 * 4)),
+            (16 * 4) << 12,
+            0,
+            (0x1000 << 16) | 0x0400,
+        ]);
+        // 4) Alpha-compare cutout bilinear TextureRectangle (`DiscardFast`).
+        //    Square 12x12 bounds keep the internal quad diagonal symmetric so
+        //    4x MSAA centroid derivatives do not depend on coarse-vs-fine
+        //    `dpdx`/`dpdy` backend selection.
+        words.extend([word(0x39, 0), 0x0000_0080]);
+        words.extend(crate::wire_words::set_other_mode_bits(
+            ONE_CYCLE,
+            BILINEAR_HIGH,
+            1,
+        ));
+        words.extend([
+            word(0x24, ((16 * 4) << 12) | (28 * 4)),
+            ((4 * 4) << 12) | (16 * 4),
+            0,
+            (0x0200 << 16) | 0x0200,
+        ]);
+        // 5) Magnified LOD triangle (`level = 1`, `footprint < 1.0` -> samples tile 0 only).
+        //    When `bind_mip1 == false`, tile 1 is unbound so `needs_status_check()`
+        //    forces the full `fs_host` reference path without changing any sampled pixel.
+        words.extend(crate::wire_words::set_other_mode_bits(
+            ONE_CYCLE,
+            (1 << 16) | BILINEAR_HIGH,
+            0,
+        ));
+        let mut tri = crate::wire_words::EdgeWords {
+            lft: true,
+            level: 1,
+            yh: crate::wire_words::line(20),
+            ym: crate::wire_words::line(24),
+            yl: crate::wire_words::line(28),
+            xh: crate::wire_words::px(20),
+            xm: crate::wire_words::px(28),
+            xl: crate::wire_words::px(28),
+            ..crate::wire_words::EdgeWords::zeroed()
+        }
+        .words(0, 0x0a)
+        .to_vec();
+        tri.extend(crate::wire_words::coefficient_halves(
+            [0, 0, 16_384 << 16, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+        ));
+        words.extend(tri);
+        words
+    };
+
+    let run = |bind_mip1: bool, msaa: PresentationMsaa| {
+        let mut guest = CustomGuest::new(w, h, PresentationGeometryScale::X4);
+        guest
+            .backend
+            .presentation_geometry_control()
+            .set_msaa(msaa);
+        guest
+            .backend
+            .presentation_geometry_control()
+            .set_sprite_filter(PresentationSpriteFilter::EdgeSmooth);
+        for row in 0..8u32 {
+            for col in 0..8u32 {
+                let color = if (row + col) % 3 == 0 {
+                    CLEAR_5551
+                } else if (row + col) % 2 == 0 {
+                    RED_5551
+                } else {
+                    GREEN_5551
+                };
+                let off = (TEX_ADDR + (row * 8 + col) * 2) as usize;
+                guest.memory[off..off + 2].copy_from_slice(&color.to_be_bytes());
+            }
+        }
+        let words = build_scene(guest.fb_addr, bind_mip1);
+        guest.submit(words);
+        guest.present().1
+    };
+
+    for msaa in [PresentationMsaa::Off, PresentationMsaa::X4] {
+        let fast_img = run(true, msaa);
+        let full_img = run(false, msaa);
+        assert_eq!(
+            fast_img.rgba, full_img.rgba,
+            "specialized color-only host replay variants must match fs_host bit-for-bit ({msaa:?})"
+        );
+        // Sanity check that the rendered scene actually contains painted non-uniform pixels.
+        assert_ne!(fast_img.at(2, 2), [0, 0, 255]);
+        assert_eq!(fast_img.at(2, 124), [0, 0, 255]);
+    }
+}

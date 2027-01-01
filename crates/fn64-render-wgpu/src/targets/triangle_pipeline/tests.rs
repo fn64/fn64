@@ -464,6 +464,22 @@ fn host_replay_fragment_wgsl_parses_and_validates_under_closed_naga_profile() {
 }
 
 #[test]
+fn host_replay_fast_and_solid_shaders_validate_under_closed_naga_profile() {
+    for source in [
+        crate::shader_manifest::PRESENTATION_HOST_SOLID_FRAGMENT_WGSL.to_owned(),
+        crate::shader_manifest::host_replay_fragment_fast_wgsl(),
+    ] {
+        let module = naga::front::wgsl::parse_str(&source).unwrap();
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap();
+    }
+}
+
+#[test]
 fn combined_fragment_wgsl_parses_and_validates_under_closed_naga_profile() {
     let source = crate::shader_manifest::triangle_pipeline_fragment_wgsl();
     let module = naga::front::wgsl::parse_str(&source).unwrap();

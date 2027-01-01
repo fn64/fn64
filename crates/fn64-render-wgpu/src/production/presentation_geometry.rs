@@ -2536,8 +2536,10 @@ fn open_worker_pipeline(
 }
 
 // RGBA8 + Depth32Float, one single-sample pair and optionally four
-// unresolved samples. Include the active bank in both limits.
-const MAX_REPLAY_BANKS: usize = 2;
+// unresolved samples. Include the active bank in both limits. Three banks keep
+// triple-buffered 240p/320p titles resident while `MAX_ATTACHMENT_BYTES` still
+// bounds total VRAM for hi-res targets.
+const MAX_REPLAY_BANKS: usize = 3;
 const MAX_ATTACHMENT_BYTES: u64 = 384 * 1024 * 1024;
 const _: () = assert!(MAX_RASTER_PIXELS * 40 <= MAX_ATTACHMENT_BYTES);
 
@@ -3012,7 +3014,8 @@ mod tests {
         let sampled = attachment_bytes(extent, PresentationMsaa::X4);
         assert_eq!(sampled, single * 5);
         assert!(RasterCache::fits(1, sampled, sampled));
-        assert!(!RasterCache::fits(2, 2 * single, single));
+        assert!(RasterCache::fits(2, 2 * single, single));
+        assert!(!RasterCache::fits(3, 3 * single, single));
         let largest = attachment_bytes(
             TriangleTargetExtent {
                 width: 4096,

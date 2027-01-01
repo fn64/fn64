@@ -130,11 +130,13 @@ struct DisplayMode {
 }
 
 // A miss after sustained HD needs only a fresh prime. Short HD bursts
-// back off to avoid repeated sharp/native flashes on marginal scenes.
+// back off to avoid repeated sharp/native flashes on marginal scenes, while
+// capping recovery at ~1 s so transient mode switches or spikes do not trap
+// stable scenes in multi-second 1x blur.
 const PRIME: u16 = 8;
-const STABLE: u16 = 120;
-const RECOVER: u16 = PRIME * 4;
-const MAX_RECOVER: u16 = RECOVER * 4;
+const STABLE: u16 = 60;
+const RECOVER: u16 = 20;
+const MAX_RECOVER: u16 = 64;
 
 struct Recovery {
     raster_invalidated: bool,
@@ -1191,5 +1193,37 @@ pub(crate) mod tests {
             );
             cur = next;
         }
+    }
+
+    #[test]
+    fn transient_mode_switch_and_spike_recover_within_bounded_window_without_strobing() {
+        // Marginal oscillating scenes still never strobe.
+        assert_eq!(switches(b"NNGG", 120), 0);
+        assert_eq!(switches(b"GGGGGGGGGGGGGGGG---", 380), 2);
+
+        // Two transient misses separated by < STABLE fields cap recovery at
+        // MAX_RECOVER (64 fields, ~1.07 s at 60 Hz) and reset back to PRIME
+        // after 1 s (STABLE = 60) of clean HD.
+        let mut recovery = Recovery::default();
+        for _ in 0..PRIME {
+            recovery.on_time();
+        }
+        recovery.miss();
+        assert_eq!(recovery.required, RECOVER);
+        for _ in 0..RECOVER {
+            recovery.on_time();
+        }
+        recovery.miss();
+        assert_eq!(recovery.required, RECOVER * 2);
+        for _ in 0..RECOVER * 2 {
+            recovery.on_time();
+        }
+        recovery.miss();
+        assert_eq!(recovery.required, MAX_RECOVER);
+        for _ in 0..MAX_RECOVER + STABLE {
+            recovery.on_time();
+        }
+        recovery.miss();
+        assert_eq!(recovery.required, PRIME);
     }
 }
