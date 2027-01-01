@@ -8,6 +8,8 @@
 //! Windows has no such steps in `std`, so there they go by path. The session's
 //! open lock file keeps Windows from moving the folder.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
@@ -446,10 +448,10 @@ mod sys {
                     renamed => return Ok(renamed.map(|()| true)?),
                 }
             }
-            if self.entry(to)?.is_some() {
-                return Err(io::ErrorKind::AlreadyExists.into());
-            }
-            self.rename(from, to).map(|()| true)
+            // A creator can take an observed-free name before renameat.
+            // linkat checks and publishes together, relative to the pinned folder.
+            rustix::fs::linkat(&*self.handle, from, &*self.handle, to, AtFlags::empty())?;
+            Ok(self.remove(from).is_ok())
         }
 
         /// Make the names in this folder durable, where the filesystem can.
@@ -555,20 +557,44 @@ mod sys {
             fs::rename(self.path.join(from), self.path.join(to))
         }
 
-        /// Rename unless `to` is taken. `true` means `from` is gone.
-        ///
-        /// `std` can only rename over a file here, but a hard link refuses a
-        /// name that is taken. exFAT has none.
+        /// A creator can claim the destination after an absence check and
+        /// before a replacing rename. Win32 MoveFileExW without REPLACE_EXISTING
+        /// or COPY_ALLOWED checks and moves in one same-volume operation.
+        #[cfg(windows)]
         pub(super) fn rename_new(&self, from: &OsStr, to: &OsStr) -> io::Result<bool> {
-            match fs::hard_link(self.path.join(from), self.path.join(to)) {
-                Ok(()) => return Ok(self.remove(from).is_ok()),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(error),
-                Err(_) => {}
+            use std::os::windows::ffi::OsStrExt;
+
+            // SAFETY: The signature matches winbase.h (LPCWSTR, LPCWSTR, DWORD)
+            // returning BOOL with the Windows system calling convention.
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
             }
-            if self.entry(to)?.is_some() {
-                return Err(io::ErrorKind::AlreadyExists.into());
+            const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+            let wide = |name: &OsStr| -> io::Result<Vec<u16>> {
+                let mut path: Vec<_> = self.path.join(name).as_os_str().encode_wide().collect();
+                if path.contains(&0) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "NUL in save path",
+                    ));
+                }
+                path.push(0);
+                Ok(path)
+            };
+            let (from, to) = (wide(from)?, wide(to)?);
+            // SAFETY: Both NUL-terminated UTF-16 buffers live through the
+            // synchronous call, which only reads them and retains no pointers.
+            if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+                return Err(io::Error::last_os_error());
             }
-            self.rename(from, to).map(|()| true)
+            Ok(true)
+        }
+
+        #[cfg(not(windows))]
+        pub(super) fn rename_new(&self, from: &OsStr, to: &OsStr) -> io::Result<bool> {
+            fs::hard_link(self.path.join(from), self.path.join(to))?;
+            Ok(self.remove(from).is_ok())
         }
 
         /// Windows cannot open a folder to sync it.
@@ -593,6 +619,54 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn creator_between_staging_and_publication_keeps_the_whole_name() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = PinnedDir::open(root.path()).unwrap();
+        let name = OsStr::new("save");
+        let staged = dir.stage(name, &[0x42; 32 * 1024], None).unwrap();
+        assert!(dir.entry(name).unwrap().is_none());
+        let winner = [0x73; 32 * 1024];
+        std::thread::scope(|scope| {
+            let (published, wait) = std::sync::mpsc::sync_channel(0);
+            let waiting = scope.spawn(move || {
+                wait.recv().unwrap();
+                staged.publish(name, None)
+            });
+            let mut file = File::create_new(root.path().join(name)).unwrap();
+            file.write_all(&winner).unwrap();
+            file.sync_all().unwrap();
+            drop(file);
+            published.send(()).unwrap();
+            let err = waiting.join().unwrap().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        });
+        assert_eq!(fs::read(root.path().join(name)).unwrap(), winner);
+        assert_eq!(listing(root.path()), ["save"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn denied_move_leaves_no_public_name_or_alias() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = PinnedDir::open(root.path()).unwrap();
+        let name = OsStr::new("save");
+        let mut staged = dir.stage(name, b"complete", None).unwrap();
+        // FILE_SHARE_READ permits copying or hard-linking but denies a move.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(staged.path())
+            .unwrap();
+        assert!(staged.keep_as(name).is_err());
+        assert!(!root.path().join(name).try_exists().unwrap());
+        assert_eq!(staged.read().unwrap(), b"complete");
+        drop(held);
+        staged.install(name).unwrap();
+        assert_eq!(listing(root.path()), ["save"]);
     }
 
     #[test]

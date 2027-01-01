@@ -33,6 +33,9 @@ pub enum SaveLockError {
     InUse,
     #[error("cannot lock the save file: {0}")]
     Io(#[from] io::Error),
+    #[cfg(any(fn64_game_linked, test))]
+    #[error(transparent)]
+    Migration(#[from] crate::save_file::MigrationError),
 }
 
 /// The right to write one cartridge save.
@@ -79,25 +82,19 @@ impl SaveLock {
         let path = save_path_for_sha(saves_dir, rom_sha256);
         let mut lock = Self::acquire(&path)?;
         let rom_path = Some(rom_path);
-        let migrated = match legacy_save_to_migrate(saves_dir, rom_sha256, rom_path, save_chip) {
-            Ok(None) => return Ok(lock),
-            Ok(Some(legacy)) => {
-                lock.hold(|| destination(&legacy), PATIENCE)?;
-                prepare_save_path(saves_dir, rom_sha256, rom_path, save_chip)
-            }
-            Err(error) => Err(error),
+        let Some(legacy) = legacy_save_to_migrate(saves_dir, rom_sha256, rom_path, save_chip)?
+        else {
+            return Ok(lock);
         };
-        match migrated {
-            Ok(SavePathOutcome::Migrated { from, to }) => println!(
+        lock.hold(|| destination(&legacy), PATIENCE)?;
+        if let SavePathOutcome::Migrated { from, to } =
+            prepare_save_path(saves_dir, rom_sha256, rom_path, save_chip)?
+        {
+            println!(
                 "[fn64-shell] migrated legacy save {} -> {}",
                 from.display(),
                 to.display()
-            ),
-            Ok(_) => {}
-            Err(error) => eprintln!(
-                "[fn64-shell] WARNING: save migration check for {rom_sha256} failed ({error}) -- \
-                 attempting direct open"
-            ),
+            );
         }
         lock.hold(|| destination(&path), PATIENCE)?;
         Ok(lock)

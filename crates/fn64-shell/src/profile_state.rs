@@ -6,8 +6,10 @@
 //! kernel drops them however the process ends, so a crash cannot leave the
 //! profile "playing". The switch is read from `fn64.toml` each time.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use std::fs::{File, TryLockError};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -194,25 +196,25 @@ impl ProfileState {
         )
     }
 
-    /// Read persistent FTUE onboarding state (`#1272`). Defaults to incomplete
-    /// with `auto_save_on_exit = true` on a fresh or corrupt profile file so
-    /// subsequent writes self-heal cleanly.
+    /// Only a new profile gets defaults. An unreadable file must survive
+    /// both the initial read and any later settings change.
     pub fn onboarding_state(&self) -> io::Result<OnboardingState> {
-        let path = self.folder.join(ONBOARDING_FILE);
-        match std::fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str(&text) {
-                Ok(state) => Ok(state),
-                Err(err) => {
-                    eprintln!(
-                        "[fn64-shell] ignoring corrupt onboarding file {}: {err}",
-                        path.display()
-                    );
-                    Ok(OnboardingState::default())
-                }
-            },
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(OnboardingState::default()),
-            Err(err) => Err(err),
-        }
+        read_json(&self.folder.join(ONBOARDING_FILE))
+    }
+
+    fn lock_update(&self, name: &str) -> io::Result<File> {
+        // If two windows read the same snapshot, the second rename loses
+        // the first window's change. The lock must survive both renames.
+        let lock = open(&self.folder.join(format!("{name}.lock")))?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    fn update_onboarding(&self, edit: impl FnOnce(&mut OnboardingState)) -> io::Result<()> {
+        let _lock = self.lock_update(ONBOARDING_FILE)?;
+        let mut state = self.onboarding_state()?;
+        edit(&mut state);
+        write_json_atomic(&self.folder.join(ONBOARDING_FILE), &state)
     }
 
     /// Whether first-launch FTUE has already been completed or skipped.
@@ -228,9 +230,7 @@ impl ProfileState {
 
     /// Persist completion or skip of the 3-step FTUE flow.
     pub fn set_ftue_completed(&self, completed: bool) -> io::Result<()> {
-        let mut state = self.onboarding_state()?;
-        state.ftue_completed = completed;
-        write_json_atomic(&self.folder.join(ONBOARDING_FILE), &state)
+        self.update_onboarding(|state| state.ftue_completed = completed)
     }
 
     /// Persistent `Auto-Save on Exit` preference surfaced in FTUE Step 03.
@@ -240,9 +240,7 @@ impl ProfileState {
 
     /// Update the `Auto-Save on Exit` preference atomically.
     pub fn set_auto_save_on_exit(&self, on: bool) -> io::Result<()> {
-        let mut state = self.onboarding_state()?;
-        state.auto_save_on_exit = on;
-        write_json_atomic(&self.folder.join(ONBOARDING_FILE), &state)
+        self.update_onboarding(|state| state.auto_save_on_exit = on)
     }
 
     /// Record a game launch for the Continue Playing hero (`#1257`), ordering
@@ -270,6 +268,7 @@ impl ProfileState {
         has_auto_save: bool,
         last_played_epoch_secs: u64,
     ) -> io::Result<()> {
+        let _lock = self.lock_update(CONTINUE_PLAYING_FILE)?;
         let mut entries = self.continue_playing_recents()?;
         let normalized = rom_path.to_path_buf();
         entries.retain(|entry| {
@@ -292,24 +291,9 @@ impl ProfileState {
         write_json_atomic(&self.folder.join(CONTINUE_PLAYING_FILE), &entries)
     }
 
-    /// Return recorded Continue Playing recents ordered most-recent-first.
-    /// Falls back cleanly to an empty list when the file is missing or corrupt.
+    /// Missing history starts empty. Damaged history remains recoverable.
     pub fn continue_playing_recents(&self) -> io::Result<Vec<ContinuePlayingEntry>> {
-        let path = self.folder.join(CONTINUE_PLAYING_FILE);
-        match std::fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str(&text) {
-                Ok(entries) => Ok(entries),
-                Err(err) => {
-                    eprintln!(
-                        "[fn64-shell] ignoring corrupt continue-playing file {}: {err}",
-                        path.display()
-                    );
-                    Ok(Vec::new())
-                }
-            },
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(err) => Err(err),
-        }
+        read_json(&self.folder.join(CONTINUE_PLAYING_FILE))
     }
 
     /// Return the most recently played ROM that is currently available on disk,
@@ -340,19 +324,25 @@ impl ProfileState {
     }
 }
 
+fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
+    let bytes = match std::fs::read(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
+        result => result?,
+    };
+    serde_json::from_slice(&bytes).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: {err}", path.display()),
+        )
+    })
+}
+
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let body = serde_json::to_vec_pretty(value)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    {
-        let mut file = File::create(&tmp)?;
-        file.write_all(&body)?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)
+    // Two writers in this process can finish staging before either renames.
+    // Each needs an exclusive file of its own, even though their PIDs match.
+    crate::save_file::write_atomic(path, &body)
 }
 
 fn is_held(file: &Path) -> io::Result<bool> {
@@ -540,35 +530,81 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_onboarding_and_continue_playing_json_fall_back_and_self_heal() {
+    fn corrupt_profile_files_survive_reads_and_updates() {
         let dir = tempfile::tempdir().unwrap();
         let paths = ProfilePaths::resolve(Some(dir.path()));
         let state = ProfileState::new(&paths, None);
 
         let folder = paths.roms_dir().with_file_name("");
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join(ONBOARDING_FILE), "{corrupt json").unwrap();
-        std::fs::write(folder.join(CONTINUE_PLAYING_FILE), "[not valid").unwrap();
+        for bytes in [b"{corrupt json".as_slice(), &[0xff, 0xfe], b""] {
+            for file in [ONBOARDING_FILE, CONTINUE_PLAYING_FILE] {
+                std::fs::write(folder.join(file), bytes).unwrap();
+            }
+            assert_eq!(
+                state.ftue_completed().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert!(state.set_ftue_completed(true).is_err());
+            assert!(state.set_auto_save_on_exit(false).is_err());
+            assert!(state.continue_playing_candidate().is_err());
+            assert!(state
+                .record_game_played_at(Path::new("game.z64"), None, "Game", true, 1)
+                .is_err());
+            for file in [ONBOARDING_FILE, CONTINUE_PLAYING_FILE] {
+                assert_eq!(std::fs::read(folder.join(file)).unwrap(), bytes);
+            }
+        }
+    }
 
-        // Corrupt files fall back cleanly to defaults instead of erroring.
-        assert!(!state.ftue_completed().unwrap());
-        assert!(state.auto_save_on_exit().unwrap());
-        assert!(state.continue_playing_recents().unwrap().is_empty());
-        assert!(state.continue_playing_candidate().unwrap().is_none());
+    #[test]
+    fn concurrent_updates_read_the_previous_commit_under_the_same_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ProfileState::new(&ProfilePaths::resolve(Some(dir.path())), None);
+        std::thread::scope(|scope| {
+            let (ready, wait) = std::sync::mpsc::sync_channel(0);
+            let (resume, blocked) = std::sync::mpsc::sync_channel(0);
+            let first = &state;
+            let writer = scope.spawn(move || {
+                first.update_onboarding(|snapshot| {
+                    snapshot.ftue_completed = true;
+                    ready.send(()).unwrap();
+                    blocked.recv().unwrap();
+                })
+            });
+            wait.recv().unwrap();
+            let lock = open(&state.folder.join(format!("{ONBOARDING_FILE}.lock"))).unwrap();
+            assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
+            assert!(!state.ftue_completed().unwrap());
+            resume.send(()).unwrap();
+            state.set_auto_save_on_exit(false).unwrap();
+            writer.join().unwrap().unwrap();
+        });
+        assert!(state.ftue_completed().unwrap());
+        assert!(!state.auto_save_on_exit().unwrap());
+    }
 
-        // Setters overwrite atomically and self-heal.
-        state.set_ftue_completed(true).unwrap();
-        state.set_auto_save_on_exit(false).unwrap();
-        let rom = dir.path().join("cinder.z64");
-        std::fs::write(&rom, b"rom").unwrap();
-        state
-            .record_game_played_at(&rom, None, "Cinder Vale", true, 5000)
-            .unwrap();
-
-        let reloaded = ProfileState::new(&paths, None);
-        assert!(reloaded.ftue_completed().unwrap());
-        assert!(!reloaded.auto_save_on_exit().unwrap());
-        let candidate = reloaded.continue_playing_candidate().unwrap().unwrap();
-        assert_eq!(candidate.title, "Cinder Vale");
+    #[test]
+    fn profile_writes_never_reuse_another_writers_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(ONBOARDING_FILE);
+        let stage = path.with_extension(format!("tmp.{}", std::process::id()));
+        use std::io::Write as _;
+        let busy = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                let mut file = File::create_new(&stage).unwrap();
+                file.write_all(b"other writer").unwrap();
+                busy.wait();
+                busy.wait();
+                std::fs::read(&stage).unwrap()
+            });
+            busy.wait();
+            let written = write_json_atomic(&path, &OnboardingState::default());
+            busy.wait();
+            written.unwrap();
+            assert_eq!(other.join().unwrap(), b"other writer");
+        });
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }

@@ -13,9 +13,13 @@
 //! (`overlay.rs`). `InputConfig::default()` is the layout the shell has
 //! always shipped.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::Path;
 use winit::event::Modifiers;
 use winit::keyboard::{KeyCode, ModifiersKeyState, ModifiersState};
 
@@ -921,6 +925,10 @@ pub struct InputConfig {
     /// the moment someone dragged the deadzone slider.
     #[serde(skip, default = "crate::input_map::persist_default")]
     pub persist: bool,
+    /// A failed read leaves this session without authority to write either
+    /// controls file, even after a reset or a transient error clears.
+    #[serde(skip)]
+    pub(crate) input_load_error: Option<std::sync::Arc<io::Error>>,
     /// Optional explicit config directory (e.g. from `--profile-dir`), isolating
     /// `input.toml` reads and writes from the host platform's default directory.
     #[serde(skip)]
@@ -1113,6 +1121,7 @@ impl Default for InputConfig {
             game_profiles: BTreeMap::new(),
             active_game_id: None,
             persist: true,
+            input_load_error: None,
             config_dir_override: None,
             fn64_toml_path: None,
         }
@@ -1834,80 +1843,108 @@ impl InputConfig {
         }
     }
 
-    /// Load the saved config, or defaults. Never fatal: a missing file is
-    /// the common first-run case, a malformed one is logged and replaced by
-    /// defaults in memory (the file is only overwritten on the next save).
+    /// Missing files start a new configuration. A failed load leaves the
+    /// controls usable in memory and blocks persistence until a clean reload.
     pub fn load() -> Self {
         Self::load_in(None)
     }
 
-    /// Load the saved config from `config_dir_override` (if set, e.g. from
-    /// `--profile-dir`) or the platform config directory, pinning future
-    /// [`Self::save`] calls to that exact directory.
-    pub fn load_in(config_dir_override: Option<&std::path::Path>) -> Self {
+    /// Only a missing file authorizes creating a new set of bindings.
+    fn read_file(path: &Path) -> io::Result<Option<Self>> {
+        let text = match std::fs::read_to_string(path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        if text.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty input file",
+            ));
+        }
+        let config: Self =
+            toml::from_str(&text).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        if config
+            .game_profiles
+            .keys()
+            .any(|id| !fn64_boot_harness::is_valid_sha256_hex(id))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid game profile key",
+            ));
+        }
+        Ok(Some(config))
+    }
+
+    /// Pin future saves to the same profile directory used for this load.
+    pub fn load_in(config_dir_override: Option<&Path>) -> Self {
         let path = match config_dir_override {
             Some(dir) => Some(dir.join("input.toml")),
             None => Self::path(),
         };
         let Some(path) = path else {
-            return Self::default();
+            eprintln!("[fn64-shell] no config directory available for input bindings");
+            return Self {
+                persist: false,
+                ..Self::default()
+            };
         };
-        let mut loaded = match std::fs::read_to_string(&path) {
-            Ok(text) => match toml::from_str::<InputConfig>(&text) {
-                Ok(mut config) => {
-                    // A hand-edited deadzone outside the slider's range
-                    // breaks apply_deadzone (1.0 divides by zero; >1.0 kills
-                    // the stick). Clamp to what the UI allows.
-                    config.deadzone = if config.deadzone.is_finite() {
-                        config.deadzone.clamp(0.0, 0.5)
-                    } else {
-                        eprintln!(
-                            "[fn64-shell] non-finite deadzone ({:?}) in {} -- using default 0.15",
-                            config.deadzone,
-                            path.display()
-                        );
-                        0.15
-                    };
-                    config.stick_sensitivity = if config.stick_sensitivity.is_finite() {
-                        config.stick_sensitivity.clamp(0.5, 2.0)
-                    } else {
-                        eprintln!(
-                            "[fn64-shell] non-finite stick_sensitivity ({:?}) in {} -- using default 1.0",
-                            config.stick_sensitivity,
-                            path.display()
-                        );
-                        default_stick_sensitivity()
-                    };
-                    config.right_stick = config.right_stick.sanitized();
-                    config.mouse_routing = config.mouse_routing.sanitized();
-                    config.rumble_intensity = if config.rumble_intensity.is_finite() {
-                        config.rumble_intensity.clamp(0.0, 1.0)
-                    } else {
-                        default_rumble_intensity()
-                    };
-                    config.game_profiles = config
-                        .game_profiles
-                        .into_iter()
-                        .filter(|(id, _)| fn64_boot_harness::is_valid_sha256_hex(id))
-                        .map(|(id, profile)| (id, profile.sanitized()))
-                        .collect();
-                    config.custom_presets = config
-                        .custom_presets
-                        .into_iter()
-                        .map(CustomControlPreset::sanitized)
-                        .collect();
-                    println!("[fn64-shell] input config loaded from {}", path.display());
-                    config
-                }
-                Err(e) => {
+        let mut loaded = match Self::read_file(&path) {
+            Ok(None) => Self::default(),
+            Ok(Some(mut config)) => {
+                // A hand-edited deadzone outside the slider's range
+                // breaks apply_deadzone (1.0 divides by zero; >1.0 kills
+                // the stick). Clamp to what the UI allows.
+                config.deadzone = if config.deadzone.is_finite() {
+                    config.deadzone.clamp(0.0, 0.5)
+                } else {
                     eprintln!(
-                        "[fn64-shell] input config {} is malformed ({e}) -- using defaults",
+                        "[fn64-shell] non-finite deadzone ({:?}) in {} -- using default 0.15",
+                        config.deadzone,
                         path.display()
                     );
-                    Self::default()
+                    0.15
+                };
+                config.stick_sensitivity = if config.stick_sensitivity.is_finite() {
+                    config.stick_sensitivity.clamp(0.5, 2.0)
+                } else {
+                    eprintln!(
+                        "[fn64-shell] non-finite stick_sensitivity ({:?}) in {} -- using default 1.0",
+                        config.stick_sensitivity,
+                        path.display()
+                    );
+                    default_stick_sensitivity()
+                };
+                config.right_stick = config.right_stick.sanitized();
+                config.mouse_routing = config.mouse_routing.sanitized();
+                config.rumble_intensity = if config.rumble_intensity.is_finite() {
+                    config.rumble_intensity.clamp(0.0, 1.0)
+                } else {
+                    default_rumble_intensity()
+                };
+                config.game_profiles = config
+                    .game_profiles
+                    .into_iter()
+                    .map(|(id, profile)| (id, profile.sanitized()))
+                    .collect();
+                config.custom_presets = config
+                    .custom_presets
+                    .into_iter()
+                    .map(CustomControlPreset::sanitized)
+                    .collect();
+                println!("[fn64-shell] input config loaded from {}", path.display());
+                config
+            }
+            Err(err) => {
+                eprintln!(
+                    "[fn64-shell] cannot load {}: {err}. Input changes will not be saved this session.",
+                    path.display()
+                );
+                Self {
+                    input_load_error: Some(err.into()),
+                    ..Self::default()
                 }
-            },
-            Err(_) => Self::default(),
+            }
         };
         loaded.config_dir_override = config_dir_override.map(std::path::Path::to_path_buf);
         let fn64_path = match config_dir_override {
@@ -1923,14 +1960,15 @@ impl InputConfig {
     /// Persist to disk. Failures are logged, never fatal -- the in-memory
     /// config stays live for this session either way.
     pub fn save(&self) {
-        self.try_save();
-        self.sync_controls_to_fn64_toml();
+        if self.try_save() {
+            self.sync_controls_to_fn64_toml();
+        }
     }
 
     /// Mirror custom presets, global control defaults, and the active game's
     /// `[game.<sha256>.controls]` section into `fn64.toml` when configured.
     pub fn sync_controls_to_fn64_toml(&self) {
-        if !self.persist {
+        if !self.persist || self.input_load_error.is_some() {
             return;
         }
         let path = self.fn64_toml_path.clone().or_else(|| match self.config_dir_override.as_deref() {
@@ -1969,7 +2007,7 @@ impl InputConfig {
     }
 
     pub(crate) fn try_save(&self) -> bool {
-        if !self.persist {
+        if !self.persist || self.input_load_error.is_some() {
             return false;
         }
         let Some(path) = self.effective_path() else {
@@ -1988,14 +2026,10 @@ impl InputConfig {
                 return false;
             }
         };
-        let Some(parent) = path.parent() else {
-            eprintln!(
-                "[fn64-shell] input config path {} has no parent directory",
-                path.display()
-            );
-            return false;
-        };
-        let result = std::fs::create_dir_all(parent).and_then(|()| std::fs::write(&path, text));
+        // An external edit can make a previously valid file unreadable while
+        // the settings window remains open.
+        let result =
+            Self::read_file(&path).and_then(|_| crate::video_config::write_atomic(&path, &text));
         if let Err(e) = result {
             eprintln!(
                 "[fn64-shell] failed to save input config {}: {e}",
@@ -2029,8 +2063,8 @@ impl InputConfig {
     /// active for the running ROM, writes to that profile without mutating
     /// global `input.toml`.
     pub fn bind_key(&mut self, target: BindTarget, key: KeyCode) {
-        if let Some(id) = self.active_game_id.clone() {
-            if self.game_profiles.contains_key(&id) {
+        if let Some(id) = self.active_game_id.as_deref() {
+            if let Some(profile) = self.game_profiles.get_mut(id) {
                 let global_button_conflict: Vec<N64Button> = self
                     .keyboard
                     .iter()
@@ -2041,10 +2075,6 @@ impl InputConfig {
                     .iter()
                     .filter_map(|(&d, &k)| (k == key).then_some(d))
                     .collect();
-                let profile = self
-                    .game_profiles
-                    .get_mut(&id)
-                    .expect("active game profile checked above");
                 profile.keyboard.retain(|_, &mut k| k != key);
                 profile.keyboard_stick.retain(|_, &mut k| k != key);
                 for b in global_button_conflict {
@@ -2109,17 +2139,13 @@ impl InputConfig {
     /// button it was bound to. (The analog stick isn't a gamepad-bind
     /// target: it's always the physical left stick.)
     pub fn bind_pad(&mut self, target: N64Button, button: gilrs::Button) {
-        if let Some(id) = self.active_game_id.clone() {
-            if self.game_profiles.contains_key(&id) {
+        if let Some(id) = self.active_game_id.as_deref() {
+            if let Some(profile) = self.game_profiles.get_mut(id) {
                 let global_conflict: Vec<N64Button> = self
                     .gamepad
                     .iter()
                     .filter_map(|(&n64, &b)| (b == button).then_some(n64))
                     .collect();
-                let profile = self
-                    .game_profiles
-                    .get_mut(&id)
-                    .expect("active game profile checked above");
                 profile.gamepad.retain(|_, &mut b| b != button);
                 for n64 in global_conflict {
                     profile.gamepad_unbound.insert(n64);
@@ -2467,6 +2493,7 @@ impl InputConfig {
         let custom_presets = std::mem::take(&mut self.custom_presets);
         *self = Self {
             persist,
+            input_load_error: self.input_load_error.clone(),
             config_dir_override,
             fn64_toml_path,
             active_game_id,
@@ -2880,6 +2907,111 @@ mod tests {
         // One release fully returns to neutral.
         pad.apply(&c, KeyCode::KeyW, false);
         assert_eq!(pad.resolve(), (0, 0, 0));
+    }
+
+    #[test]
+    fn malformed_bindings_cannot_overwrite_input_or_mirrored_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.toml");
+        let mirror = dir.path().join("fn64.toml");
+        let controls = "[controls]\ndefault_preset = \"modern\"\n";
+        let game = "a".repeat(64);
+        let profile = format!("[game_profiles.{game}]\ndeadzone = 0.25\n");
+        for broken in [
+            "[keyboard",
+            "[port_gamepads.p5]\nA = \"East\"",
+            "[game_profiles.invalid]",
+        ] {
+            let original = format!("{profile}{broken}\n");
+            std::fs::write(&input, &original).unwrap();
+            std::fs::write(&mirror, controls).unwrap();
+            let mut config = InputConfig::load_in(Some(dir.path()));
+            assert_eq!(
+                config.input_load_error.as_ref().unwrap().kind(),
+                io::ErrorKind::InvalidData
+            );
+            config.restore_defaults();
+            config.save();
+            assert_eq!(std::fs::read(&input).unwrap(), original.as_bytes());
+            assert_eq!(std::fs::read(&mirror).unwrap(), controls.as_bytes());
+            assert!(!config.save_game_profile_for_rom(&"b".repeat(64)));
+        }
+    }
+
+    #[test]
+    fn unreadable_bindings_stay_unsavable_even_after_the_io_error_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.toml");
+        std::fs::create_dir(&path).unwrap();
+        let config = InputConfig::load_in(Some(dir.path()));
+        std::fs::remove_dir(&path).unwrap();
+        let original = b"deadzone = 0.22\n";
+        std::fs::write(&path, original).unwrap();
+        assert!(!config.try_save());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        assert!(!InputConfig::load_in(Some(dir.path())).try_save());
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0xfe]);
+    }
+
+    #[test]
+    fn malformed_edit_after_loading_stops_both_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.toml");
+        let config = InputConfig::load_in(Some(dir.path()));
+        assert!(config.try_save());
+        for bad in ["", "[keyboard"] {
+            std::fs::write(&input, bad).unwrap();
+            config.save();
+            assert_eq!(std::fs::read(&input).unwrap(), bad.as_bytes());
+            assert!(!dir.path().join("fn64.toml").try_exists().unwrap());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_input_replace_preserves_the_previous_file_and_removes_its_stage() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.toml");
+        let original = b"deadzone = 0.24\n";
+        std::fs::write(&path, original).unwrap();
+        let mut config = InputConfig::load_in(Some(dir.path()));
+        config.deadzone = 0.31;
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)
+            .unwrap();
+        assert!(!config.try_save());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        drop(held);
+        assert!(config.try_save());
+        assert_eq!(InputConfig::load_in(Some(dir.path())).deadzone, 0.31);
+    }
+
+    #[test]
+    fn input_save_replaces_the_file_without_truncating_an_open_snapshot() {
+        use std::io::Read as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.toml");
+        let mut config = InputConfig::load_in(Some(dir.path()));
+        let other_game = "b".repeat(64);
+        assert!(config.save_game_profile_for_rom(&other_game));
+        let original = std::fs::read(&path).unwrap();
+        let mut snapshot = std::fs::File::open(&path).unwrap();
+        config = InputConfig::load_in(Some(dir.path()));
+        config.deadzone = 0.27;
+        assert!(config.try_save());
+        let mut previous = Vec::new();
+        snapshot.read_to_end(&mut previous).unwrap();
+        assert_eq!(previous, original);
+        let loaded = InputConfig::load_in(Some(dir.path()));
+        assert_eq!(loaded.deadzone, 0.27);
+        assert!(loaded.game_profiles.contains_key(&other_game));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

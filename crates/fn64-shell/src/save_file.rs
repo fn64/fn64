@@ -12,13 +12,15 @@
 //! separate writer lock survives atomic image replacement. Copies of the image
 //! are kept beside it: see [`crate::controller_pak`].
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use std::cell::Cell;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use fn64_boot_harness::pinned_dir::{PinnedDir, Staged};
 use fn64_boot_harness::CartridgeSaveChip;
 
 use crate::leave::Read;
@@ -289,97 +291,50 @@ impl SavePathOutcome {
     }
 }
 
-/// Atomically install `tmp` at `dst` without overwriting an existing `dst`.
-///
-/// Returns `Ok(true)` when `tmp` became `dst` (caller must not delete `tmp`),
-/// or `Ok(false)` when `dst` already existed (this helper deletes `tmp` and
-/// leaves `dst` completely untouched). Uses `renamex_np(RENAME_EXCL)` on macOS
-/// and `renameat2(RENAME_NOREPLACE)` on Linux so two racing processes can never
-/// clobber an existing file.
+/// Publish a synced config import with no replacement. TempPath owns cleanup
+/// if another writer wins or the filesystem refuses atomic installation.
 pub(crate) fn install_file_no_clobber(tmp: &Path, dst: &Path) -> io::Result<bool> {
-    #[cfg(target_os = "macos")]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let src = CString::new(tmp.as_os_str().as_bytes()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "temp path contains NUL byte")
-        })?;
-        let target = CString::new(dst.as_os_str().as_bytes()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "dest path contains NUL byte")
-        })?;
-        let rc = unsafe { libc::renamex_np(src.as_ptr(), target.as_ptr(), libc::RENAME_EXCL) };
-        if rc == 0 {
-            return Ok(true);
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::AlreadyExists {
-            let _ = fs::remove_file(tmp);
-            return Ok(false);
-        }
-        // Some filesystems (e.g. FAT32/ExFAT) return ENOTSUP for RENAME_EXCL;
-        // fall through to `create_new` below.
-        if err.raw_os_error() != Some(libc::ENOTSUP) {
-            let _ = fs::remove_file(tmp);
-            return Err(err);
-        }
+    let stage = tempfile::TempPath::try_from_path(tmp)?;
+    match stage.persist_noclobber(dst) {
+        Ok(()) => Ok(true),
+        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err.error),
     }
+}
 
-    #[cfg(target_os = "linux")]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let src = CString::new(tmp.as_os_str().as_bytes()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "temp path contains NUL byte")
-        })?;
-        let target = CString::new(dst.as_os_str().as_bytes()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "dest path contains NUL byte")
-        })?;
-        let rc = unsafe {
-            libc::renameat2(
-                libc::AT_FDCWD,
-                src.as_ptr(),
-                libc::AT_FDCWD,
-                target.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        if rc == 0 {
-            return Ok(true);
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::AlreadyExists {
-            let _ = fs::remove_file(tmp);
-            return Ok(false);
-        }
-        if err.raw_os_error() != Some(libc::EINVAL) && err.raw_os_error() != Some(libc::ENOSYS) {
-            let _ = fs::remove_file(tmp);
-            return Err(err);
-        }
-    }
+/// A failed migration must stop the caller from opening a fresh SHA save
+/// over a recoverable legacy save.
+#[derive(Debug, thiserror::Error)]
+pub enum MigrationError {
+    #[error("save migration failed: {0}")]
+    Io(#[from] io::Error),
+    #[error("invalid save {path:?}: expected {expected} bytes, found {actual}. Files preserved.")]
+    InvalidImage {
+        path: PathBuf,
+        expected: u64,
+        actual: u64,
+    },
+}
 
-    // Kernel-enforced O_CREAT | O_EXCL fallback when atomic no-replace rename
-    // is unsupported by the host OS or underlying filesystem: never clobbers an
-    // existing `dst`.
-    let bytes = fs::read(tmp)?;
-    match OpenOptions::new().write(true).create_new(true).open(dst) {
-        Ok(mut f) => {
-            let write_res = f.write_all(&bytes).and_then(|()| f.sync_all());
-            let _ = fs::remove_file(tmp);
-            if let Err(err) = write_res {
-                let _ = fs::remove_file(dst);
-                return Err(err);
-            }
-            Ok(true)
-        }
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            let _ = fs::remove_file(tmp);
-            Ok(false)
-        }
-        Err(err) => {
-            let _ = fs::remove_file(tmp);
-            Err(err)
+fn existing_save(path: &Path, chip: CartridgeSaveChip) -> Result<bool, MigrationError> {
+    let metadata = match fs::metadata(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    };
+    if !metadata.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "save is not a file").into());
+    }
+    if let Some(device) = chip.save_type() {
+        let expected = device.byte_len() as u64;
+        if metadata.len() != expected {
+            return Err(MigrationError::InvalidImage {
+                path: path.to_owned(),
+                expected,
+                actual: metadata.len(),
+            });
         }
     }
+    Ok(true)
 }
 
 /// The legacy save that [`prepare_save_path`] would migrate now, if any.
@@ -388,18 +343,23 @@ pub fn legacy_save_to_migrate(
     rom_sha256: &str,
     legacy_rom_path: Option<&Path>,
     save_chip: CartridgeSaveChip,
-) -> io::Result<Option<PathBuf>> {
+) -> Result<Option<PathBuf>, MigrationError> {
     let sha_path = save_path_for_sha(saves_dir, rom_sha256);
-    if sha_path.try_exists()? {
+    if existing_save(&sha_path, save_chip)? {
         return Ok(None);
     }
     let Some(rom_path) = legacy_rom_path else {
         return Ok(None);
     };
     let legacy_path = legacy_save_path_for_rom(saves_dir, rom_path);
-    if legacy_path == sha_path || !legacy_path.is_file() {
+    if legacy_path == sha_path {
         return Ok(None);
     }
+    let legacy_len = match fs::metadata(&legacy_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Ok(metadata) if !metadata.is_file() => return Ok(None),
+        result => result?.len(),
+    };
     if save_chip != CartridgeSaveChip::SramBanked {
         eprintln!(
             "[fn64-shell] WARNING: skipping legacy SRAM save migration from {} because this \
@@ -408,7 +368,6 @@ pub fn legacy_save_to_migrate(
         );
         return Ok(None);
     }
-    let legacy_len = fs::metadata(&legacy_path)?.len();
     if legacy_len != LEGACY_SRAM_BYTES {
         eprintln!(
             "[fn64-shell] WARNING: skipping legacy save migration from {} (expected {} bytes \
@@ -422,84 +381,84 @@ pub fn legacy_save_to_migrate(
     Ok(Some(legacy_path))
 }
 
-/// Resolve `<saves_dir>/<rom_sha256>.sav`, migrating `<saves_dir>/<stem>.sav`
-/// once if and only if the SHA-keyed save does not already exist AND the legacy
-/// save matches the old 32 KiB banked SRAM format for a `SramBanked` title.
-///
-/// Uses an atomic no-clobber hard-link + unlink on filesystems that support
-/// hard links, falling back to temp-copy + `sync_all` + kernel-enforced
-/// no-clobber install (`renamex_np(RENAME_EXCL)` / `renameat2(RENAME_NOREPLACE)`
-/// / `O_CREAT|O_EXCL`) + directory fsync so a concurrent process never loses or
-/// overwrites an existing SHA-keyed save.
+/// Resolve the cartridge path while holding both save locks. An existing
+/// image must match its chip even if it won a race during publication.
 pub fn prepare_save_path(
     saves_dir: &Path,
     rom_sha256: &str,
     legacy_rom_path: Option<&Path>,
     save_chip: CartridgeSaveChip,
-) -> io::Result<SavePathOutcome> {
-    let sha_path = save_path_for_sha(saves_dir, rom_sha256);
-    let legacy = legacy_save_to_migrate(saves_dir, rom_sha256, legacy_rom_path, save_chip)?;
-    let Some(legacy_path) = legacy else {
-        return Ok(if sha_path.try_exists()? {
-            SavePathOutcome::Existing(sha_path)
+) -> Result<SavePathOutcome, MigrationError> {
+    let sha = save_path_for_sha(saves_dir, rom_sha256);
+    let Some(legacy) = legacy_save_to_migrate(saves_dir, rom_sha256, legacy_rom_path, save_chip)?
+    else {
+        return Ok(if existing_save(&sha, save_chip)? {
+            SavePathOutcome::Existing(sha)
         } else {
-            SavePathOutcome::Fresh(sha_path)
+            SavePathOutcome::Fresh(sha)
         });
     };
-    fs::create_dir_all(saves_dir)?;
 
-    match fs::hard_link(&legacy_path, &sha_path) {
-        Ok(()) => {
-            sync_dir(saves_dir);
-            if let Err(err) = fs::remove_file(&legacy_path) {
-                if err.kind() != io::ErrorKind::NotFound {
-                    return Err(err);
-                }
-            }
-            sync_dir(saves_dir);
-            Ok(SavePathOutcome::Migrated {
-                from: legacy_path,
-                to: sha_path,
-            })
-        }
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            Ok(SavePathOutcome::Existing(sha_path))
-        }
-        Err(_) => {
-            // Filesystem without hard links (e.g. FAT32): copy to unique temp,
-            // fsync, and install with kernel-enforced no-clobber semantics.
-            let bytes = fs::read(&legacy_path)?;
-            static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-            let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-            let tmp = saves_dir.join(format!(".{rom_sha256}.{}.{serial}.tmp", std::process::id()));
-            let write_res = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)
-                .and_then(|mut f| {
-                    f.write_all(&bytes)?;
-                    f.sync_all()
-                });
-            if let Err(e) = write_res {
-                let _ = fs::remove_file(&tmp);
-                return Err(e);
-            }
-            if !install_file_no_clobber(&tmp, &sha_path)? {
-                return Ok(SavePathOutcome::Existing(sha_path));
-            }
-            sync_dir(saves_dir);
-            if let Err(err) = fs::remove_file(&legacy_path) {
-                if err.kind() != io::ErrorKind::NotFound {
-                    return Err(err);
-                }
-            }
-            sync_dir(saves_dir);
-            Ok(SavePathOutcome::Migrated {
-                from: legacy_path,
-                to: sha_path,
-            })
-        }
+    let dir = PinnedDir::open(saves_dir)?;
+    // On Unix a legacy symlink must stay a symlink so other profiles still
+    // lock and write the same backing file (save_lock::acquire_and_migrate).
+    #[cfg(unix)]
+    match fs::hard_link(&legacy, &sha) {
+        Ok(()) => return finish_migration(&dir, legacy, sha),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return winner(sha),
+        Err(err) if fs::symlink_metadata(&legacy)?.is_symlink() => return Err(err.into()),
+        Err(_) => {}
     }
+
+    let staged = stage_legacy(&dir, &legacy, &sha)?;
+    publish_legacy(staged, legacy, sha)
+}
+
+fn save_name(path: &Path) -> io::Result<&std::ffi::OsStr> {
+    path.file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing save name"))
+}
+
+fn stage_legacy(dir: &PinnedDir, legacy: &Path, sha: &Path) -> io::Result<Staged> {
+    let bytes = mounted_image(fs::File::open(legacy), fn64_runtime::SaveType::SramBanked)?
+        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+    dir.stage(save_name(sha)?, &bytes, None)
+}
+
+fn publish_legacy(
+    staged: Staged,
+    legacy: PathBuf,
+    sha: PathBuf,
+) -> Result<SavePathOutcome, MigrationError> {
+    let dir = staged.dir().clone();
+    // A competitor can create the SHA save after staging. Only a successful
+    // no-replace install authorizes removing the legacy file.
+    match staged.install(save_name(&sha)?) {
+        Ok(()) => finish_migration(&dir, legacy, sha),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => winner(sha),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn winner(sha: PathBuf) -> Result<SavePathOutcome, MigrationError> {
+    if !existing_save(&sha, CartridgeSaveChip::SramBanked)? {
+        return Err(io::Error::other("competing save disappeared during migration").into());
+    }
+    Ok(SavePathOutcome::Existing(sha))
+}
+
+fn finish_migration(
+    dir: &PinnedDir,
+    from: PathBuf,
+    to: PathBuf,
+) -> Result<SavePathOutcome, MigrationError> {
+    dir.sync()?;
+    match dir.remove(save_name(&from)?) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        result => result?,
+    }
+    dir.sync()?;
+    Ok(SavePathOutcome::Migrated { from, to })
 }
 
 #[cfg(test)]
@@ -760,6 +719,134 @@ mod tests {
             SavePathOutcome::Fresh(save_path_for_sha(saves, SHA_B))
         );
         assert!(short_legacy.exists());
+    }
+
+    #[test]
+    fn exit_after_staging_leaves_legacy_recoverable() {
+        const CHILD: &str = "SAVE_MIGRATION_TEST_FOLDER";
+        let rom = Path::new("synthetic.z64");
+        if let Some(folder) = std::env::var_os(CHILD) {
+            let saves = Path::new(&folder);
+            let dir = PinnedDir::open(saves).unwrap();
+            let legacy = legacy_save_path_for_rom(saves, rom);
+            let sha = save_path_for_sha(saves, SHA_A);
+            let _synced = stage_legacy(&dir, &legacy, &sha).unwrap();
+            // Bypass Staged::drop, as on process death before the move.
+            std::process::exit(74);
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let saves = root.path();
+        let legacy = legacy_save_path_for_rom(saves, rom);
+        let sha = save_path_for_sha(saves, SHA_A);
+        let original = synthetic_sram(0x42);
+        fs::write(&legacy, &original).unwrap();
+        let status = {
+            let _forks = crate::hold_test_forks();
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "save_file::tests::exit_after_staging_leaves_legacy_recoverable",
+                ])
+                .env(CHILD, saves)
+                .status()
+                .unwrap()
+        };
+        assert_eq!(status.code(), Some(74));
+        assert!(!sha.try_exists().unwrap());
+        assert_eq!(fs::read(&legacy).unwrap(), original);
+        let orphan = fs::read_dir(saves)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "tmp"))
+            .unwrap();
+        assert_eq!(fs::read(&orphan).unwrap(), original);
+        let outcome =
+            prepare_save_path(saves, SHA_A, Some(rom), CartridgeSaveChip::SramBanked).unwrap();
+        assert!(matches!(outcome, SavePathOutcome::Migrated { .. }));
+        assert_eq!(fs::read(sha).unwrap(), original);
+        assert!(!legacy.try_exists().unwrap());
+    }
+
+    #[test]
+    fn competitor_after_staging_must_have_a_whole_image_and_keeps_both_saves() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = PinnedDir::open(root.path()).unwrap();
+        let legacy = root.path().join("synthetic.sav");
+        let sha = save_path_for_sha(root.path(), SHA_A);
+        let original = synthetic_sram(0x41);
+        fs::write(&legacy, &original).unwrap();
+        for competing in [Vec::new(), vec![0x63; 17], synthetic_sram(0x72)] {
+            let stage = stage_legacy(&dir, &legacy, &sha).unwrap();
+            let (send, receive) = std::sync::mpsc::sync_channel(0);
+            let path = sha.clone();
+            let source = legacy.clone();
+            let publisher = std::thread::spawn(move || {
+                receive.recv().unwrap();
+                publish_legacy(stage, source, path)
+            });
+            fs::write(&sha, &competing).unwrap();
+            send.send(()).unwrap();
+            let result = publisher.join().unwrap();
+            if competing.len() == original.len() {
+                assert_eq!(result.unwrap(), SavePathOutcome::Existing(sha.clone()));
+            } else {
+                assert!(matches!(result, Err(MigrationError::InvalidImage { .. })));
+            }
+            assert_eq!(fs::read(&sha).unwrap(), competing);
+            assert_eq!(fs::read(&legacy).unwrap(), original);
+            assert_eq!(dir.names().unwrap().len(), 2);
+            fs::remove_file(&sha).unwrap();
+        }
+    }
+
+    #[test]
+    fn torn_sha_save_is_not_a_migration_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let rom = Path::new("synthetic.z64");
+        let legacy = legacy_save_path_for_rom(dir.path(), rom);
+        let sha = save_path_for_sha(dir.path(), SHA_A);
+        let original = synthetic_sram(0x41);
+        fs::write(&legacy, &original).unwrap();
+        for size in [0, 1, original.len() - 1, original.len() + 1] {
+            let torn = vec![0x62; size];
+            fs::write(&sha, &torn).unwrap();
+            let err =
+                prepare_save_path(dir.path(), SHA_A, Some(rom), CartridgeSaveChip::SramBanked)
+                    .unwrap_err();
+            assert!(matches!(err, MigrationError::InvalidImage { .. }));
+            let lock = crate::save_lock::SaveLock::acquire_and_migrate(
+                dir.path(),
+                SHA_A,
+                rom,
+                CartridgeSaveChip::SramBanked,
+            );
+            assert!(matches!(
+                lock,
+                Err(crate::save_lock::SaveLockError::Migration(_))
+            ));
+            assert_eq!(fs::read(&legacy).unwrap(), original);
+            assert_eq!(fs::read(&sha).unwrap(), torn);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_blocked_move_cannot_publish_a_copy_under_the_final_name() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("stage.tmp");
+        let dst = dir.path().join("winner.sav");
+        fs::write(&stage, synthetic_sram(0x42)).unwrap();
+        let _held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&stage)
+            .unwrap();
+        assert!(install_file_no_clobber(&stage, &dst).is_err());
+        assert!(!dst.try_exists().unwrap());
+        assert_eq!(fs::read(&stage).unwrap(), synthetic_sram(0x42));
     }
 
     #[test]
