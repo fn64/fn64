@@ -285,6 +285,16 @@ pub trait EnvProbe {
     fn read_to_string(&self, path: &Path) -> Option<String>;
     fn read_dir_names(&self, dir: &Path) -> Vec<String>;
     fn run_command(&self, program: &Path, args: &[&str]) -> Option<CommandOutput>;
+    /// Smoke-compile a small freestanding C99 probe into a native object and
+    /// return the raw object bytes (with `CL`/`_CL_`/`CCC_OVERRIDE_OPTIONS`
+    /// stripped). Returns `None` if compilation fails.
+    fn compile_c_probe(
+        &self,
+        compiler: &Path,
+        flags: &[String],
+        clang_cl_style: bool,
+        source: &str,
+    ) -> Option<Vec<u8>>;
 }
 
 /// Live local-host implementation of [`EnvProbe`]. Never touches the network.
@@ -360,14 +370,83 @@ impl EnvProbe for SystemProbe {
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })
     }
+
+    fn compile_c_probe(
+        &self,
+        compiler: &Path,
+        flags: &[String],
+        clang_cl_style: bool,
+        source: &str,
+    ) -> Option<Vec<u8>> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static PROBE_NONCE: AtomicU64 = AtomicU64::new(0);
+        struct TempDirDrop(PathBuf);
+        impl Drop for TempDirDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "fn64-setup-c-probe-{}-{}",
+            std::process::id(),
+            PROBE_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).ok()?;
+        let _guard = TempDirDrop(dir.clone());
+        let dir = strip_windows_verbatim_prefix(dir);
+        let ext = if cfg!(windows) { "obj" } else { "o" };
+        let input = dir.join("probe.c");
+        let output = dir.join(format!("probe.{ext}"));
+        std::fs::write(&input, source).ok()?;
+        let mut cmd = build_probe_command(compiler, &[]);
+        for flag in flags {
+            cmd.arg(flag);
+        }
+        cmd.arg(&input);
+        if clang_cl_style {
+            let mut out_arg = std::ffi::OsString::from("/Fo");
+            out_arg.push(output.as_os_str());
+            cmd.arg(out_arg);
+        } else {
+            cmd.arg("-o").arg(&output);
+        }
+        let out = cmd.output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        std::fs::read(&output).ok()
+    }
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(text) = path.to_str() {
+            if let Some(unc) = text
+                .strip_prefix(r"\\?\UNC\")
+                .or_else(|| text.strip_prefix(r"\\?\unc\"))
+            {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            if let Some(stripped) = text.strip_prefix(r"\\?\") {
+                return PathBuf::from(stripped);
+            }
+        }
+    }
+    path
 }
 
 /// Build an offline local probe `Command` with `RUSTUP_AUTO_INSTALL=0` so
-/// `rustup` proxy shims never trigger an unexpected toolchain download.
+/// `rustup` proxy shims never trigger an unexpected toolchain download, and
+/// strip compiler flag-injecting environment variables (`CL`, `_CL_`,
+/// `CCC_OVERRIDE_OPTIONS`).
 fn build_probe_command(program: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .env("RUSTUP_AUTO_INSTALL", "0")
+        .env_remove("CL")
+        .env_remove("_CL_")
+        .env_remove("CCC_OVERRIDE_OPTIONS")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -739,7 +818,8 @@ pub fn probe_native_setup_with(
         _ => SetupStatus::NeedsSetup,
     };
 
-    let c_shard_compiler = probe_c_shard_compiler(host_os, abi_lane, linker.as_ref(), probe);
+    let c_shard_compiler =
+        probe_c_shard_compiler(host_os, host_arch, abi_lane, linker.as_ref(), probe);
     let default_shard_backend = if c_shard_compiler.is_some() {
         ShardBackendSelection::C
     } else {
@@ -1516,83 +1596,256 @@ fn find_on_path(host_os: HostOs, name: &str, probe: &dyn EnvProbe) -> Option<Pat
     None
 }
 
+/// Freestanding C99 probe mirroring `fn64-discover`'s `c_object.rs` so `doctor`
+/// and `setup_plan` only advertise C shards when the host compiler actually
+/// compiles C99 freestanding shards for the host architecture.
+const C_SHARD_SMOKE_SOURCE: &str = r#"
+#include <stdint.h>
+typedef struct { uint64_t value; uint32_t dest, kind; } fn64_probe_effect;
+static inline __attribute__((always_inline)) uint32_t fn64_probe_load(const uint8_t *p) {
+    uint32_t v;
+    __builtin_memcpy(&v, p, 4);
+    return v;
+}
+static __attribute__((noinline)) fn64_probe_effect fn64_probe_fn(const uint8_t *p) {
+    if (!p) __builtin_trap();
+    return (fn64_probe_effect){ fn64_probe_load(p), 0, 0 };
+}
+uint64_t fn64_probe_entry(const uint8_t *p) {
+    return fn64_probe_fn(p).value;
+}
+"#;
+
+fn c_shard_flag_candidates(
+    host_os: HostOs,
+    host_arch: HostArch,
+    abi_lane: AbiLane,
+    flavor: CShardCompilerFlavor,
+) -> Vec<Vec<String>> {
+    let arch = match host_arch {
+        HostArch::X86_64 => "x86_64",
+        HostArch::Aarch64 => "aarch64",
+    };
+    let unix_clang = [
+        "-std=c99",
+        "-O2",
+        "-ffreestanding",
+        "-funwind-tables",
+        "--no-default-config",
+        "-c",
+    ];
+    let unix_no_cfg = ["-std=c99", "-O2", "-ffreestanding", "-funwind-tables", "-c"];
+    match (host_os, abi_lane, flavor) {
+        (HostOs::MacOs | HostOs::Linux, _, CShardCompilerFlavor::Clang) => vec![
+            unix_clang.iter().map(|&s| s.to_owned()).collect(),
+            unix_no_cfg.iter().map(|&s| s.to_owned()).collect(),
+        ],
+        (HostOs::Linux, _, CShardCompilerFlavor::Gcc) => {
+            vec![unix_no_cfg.iter().map(|&s| s.to_owned()).collect()]
+        }
+        (HostOs::Windows, AbiLane::WindowsMsvc, CShardCompilerFlavor::Clang) => {
+            let triple = format!("--target={arch}-pc-windows-msvc");
+            let mut primary = vec![triple.clone()];
+            primary.extend(unix_clang.iter().map(|&s| s.to_owned()));
+            let mut fallback = vec![triple];
+            fallback.extend(unix_no_cfg.iter().map(|&s| s.to_owned()));
+            vec![primary, fallback]
+        }
+        (HostOs::Windows, AbiLane::WindowsMsvc, CShardCompilerFlavor::ClangCl) => {
+            let triple = format!("--target={arch}-pc-windows-msvc");
+            vec![
+                vec![
+                    triple.clone(),
+                    "/clang:-std=c99".to_owned(),
+                    "/O2".to_owned(),
+                    "/clang:-ffreestanding".to_owned(),
+                    "/clang:-funwind-tables".to_owned(),
+                    "/clang:--no-default-config".to_owned(),
+                    "/c".to_owned(),
+                ],
+                vec![
+                    triple,
+                    "/clang:-std=c99".to_owned(),
+                    "/O2".to_owned(),
+                    "/clang:-ffreestanding".to_owned(),
+                    "/clang:-funwind-tables".to_owned(),
+                    "/c".to_owned(),
+                ],
+            ]
+        }
+        (HostOs::Windows, AbiLane::WindowsGnullvm, CShardCompilerFlavor::Clang) => {
+            let triple = format!("--target={arch}-pc-windows-gnu");
+            let mut primary = vec![triple.clone()];
+            primary.extend(unix_clang.iter().map(|&s| s.to_owned()));
+            let mut fallback = vec![triple];
+            fallback.extend(unix_no_cfg.iter().map(|&s| s.to_owned()));
+            vec![primary, fallback]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn c_shard_object_matches_host(host_os: HostOs, host_arch: HostArch, bytes: &[u8]) -> bool {
+    match host_os {
+        HostOs::MacOs => {
+            if bytes.len() < 8 {
+                return false;
+            }
+            let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            if magic != 0xfeed_facf {
+                return false;
+            }
+            let cputype = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            match host_arch {
+                HostArch::Aarch64 => cputype == 0x0100_000c,
+                HostArch::X86_64 => cputype == 0x0100_0007,
+            }
+        }
+        HostOs::Linux => {
+            if bytes.len() < 20 {
+                return false;
+            }
+            if &bytes[..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
+                return false;
+            }
+            let machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+            match host_arch {
+                HostArch::X86_64 => machine == 0x003e,
+                HostArch::Aarch64 => machine == 0x00b7,
+            }
+        }
+        HostOs::Windows => {
+            if bytes.len() < 2 {
+                return false;
+            }
+            let machine = u16::from_le_bytes([bytes[0], bytes[1]]);
+            match host_arch {
+                HostArch::X86_64 => machine == 0x8664,
+                HostArch::Aarch64 => machine == 0xaa64,
+            }
+        }
+    }
+}
+
+fn verify_c_shard_candidate(
+    host_os: HostOs,
+    host_arch: HostArch,
+    abi_lane: AbiLane,
+    flavor: CShardCompilerFlavor,
+    path: &Path,
+    probe: &dyn EnvProbe,
+) -> bool {
+    let clang_cl_style = flavor == CShardCompilerFlavor::ClangCl;
+    for flags in c_shard_flag_candidates(host_os, host_arch, abi_lane, flavor) {
+        if let Some(bytes) = probe.compile_c_probe(path, &flags, clang_cl_style, C_SHARD_SMOKE_SOURCE)
+        {
+            if c_shard_object_matches_host(host_os, host_arch, &bytes) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn probe_c_shard_compiler(
     host_os: HostOs,
+    host_arch: HostArch,
     abi_lane: AbiLane,
     linker: Option<&DetectedLinker>,
     probe: &dyn EnvProbe,
 ) -> Option<DetectedCShardCompiler> {
     match host_os {
         HostOs::MacOs => {
-            let clang = linker
+            // Never accept the `/usr/bin/clang` shim when Apple CLT is absent.
+            let mut candidates = Vec::new();
+            if let Some(clt_clang) = linker
                 .filter(|l| l.kind == LinkerKind::MacosAppleClt)
                 .and_then(|l| l.path.clone())
-                .or_else(|| find_on_path(HostOs::MacOs, "clang", probe))?;
-            Some(DetectedCShardCompiler {
-                flavor: CShardCompilerFlavor::Clang,
-                details: format!("Apple CLT / Clang C-shard compiler ({})", clang.display()),
-                path: clang,
-            })
+            {
+                candidates.push(clt_clang);
+            }
+            if let Some(path_clang) = find_on_path(HostOs::MacOs, "clang", probe) {
+                if path_clang != Path::new("/usr/bin/clang") && !candidates.contains(&path_clang) {
+                    candidates.push(path_clang);
+                }
+            }
+            for clang in candidates {
+                let Some(out) = probe.run_command(&clang, &["--version"]).filter(|o| o.success)
+                else {
+                    continue;
+                };
+                let combined = format!("{}\n{}", out.stdout, out.stderr).to_ascii_lowercase();
+                if !combined.contains("clang") {
+                    continue;
+                }
+                if verify_c_shard_candidate(
+                    host_os,
+                    host_arch,
+                    abi_lane,
+                    CShardCompilerFlavor::Clang,
+                    &clang,
+                    probe,
+                ) {
+                    return Some(DetectedCShardCompiler {
+                        flavor: CShardCompilerFlavor::Clang,
+                        details: format!("Apple CLT / Clang C-shard compiler ({})", clang.display()),
+                        path: clang,
+                    });
+                }
+            }
+            None
         }
         HostOs::Linux => {
             let candidates = [
-                ("clang", find_on_path(HostOs::Linux, "clang", probe)),
-                ("cc", find_on_path(HostOs::Linux, "cc", probe)),
-                ("gcc", find_on_path(HostOs::Linux, "gcc", probe)),
-                (
-                    "clang",
-                    Some(PathBuf::from("/usr/bin/clang")).filter(|p| probe.is_file(p)),
-                ),
-                (
-                    "cc",
-                    Some(PathBuf::from("/usr/bin/cc")).filter(|p| probe.is_file(p)),
-                ),
-                (
-                    "gcc",
-                    Some(PathBuf::from("/usr/bin/gcc")).filter(|p| probe.is_file(p)),
-                ),
+                find_on_path(HostOs::Linux, "clang", probe),
+                find_on_path(HostOs::Linux, "cc", probe),
+                find_on_path(HostOs::Linux, "gcc", probe),
+                Some(PathBuf::from("/usr/bin/clang")).filter(|p| probe.is_file(p)),
+                Some(PathBuf::from("/usr/bin/cc")).filter(|p| probe.is_file(p)),
+                Some(PathBuf::from("/usr/bin/gcc")).filter(|p| probe.is_file(p)),
             ];
-            for (name, candidate) in candidates {
-                let Some(path) = candidate else {
-                    continue;
-                };
-                if let Some(out) = probe.run_command(&path, &["--version"]).filter(|o| o.success) {
-                    let combined = format!("{}\n{}", out.stdout, out.stderr).to_ascii_lowercase();
-                    if combined.contains("clang") {
-                        return Some(DetectedCShardCompiler {
-                            flavor: CShardCompilerFlavor::Clang,
-                            details: format!("Linux Clang C-shard compiler ({})", path.display()),
-                            path,
-                        });
-                    }
-                    if combined.contains("gcc") || combined.contains("free software foundation") {
-                        return Some(DetectedCShardCompiler {
-                            flavor: CShardCompilerFlavor::Gcc,
-                            details: format!("Linux GCC C-shard compiler ({})", path.display()),
-                            path,
-                        });
-                    }
+            let mut seen = Vec::new();
+            for candidate in candidates.into_iter().flatten() {
+                if seen.contains(&candidate) {
                     continue;
                 }
-                // Fallback when a system compiler exists on Linux (e.g. MockProbe without --version stub).
-                let flavor = if name == "clang" {
-                    CShardCompilerFlavor::Clang
-                } else {
-                    CShardCompilerFlavor::Gcc
+                seen.push(candidate.clone());
+                let Some(out) = probe
+                    .run_command(&candidate, &["--version"])
+                    .filter(|o| o.success)
+                else {
+                    continue;
                 };
-                return Some(DetectedCShardCompiler {
-                    flavor,
-                    details: format!("Linux C-shard compiler ({})", path.display()),
-                    path,
-                });
+                let combined = format!("{}\n{}", out.stdout, out.stderr).to_ascii_lowercase();
+                let flavor = if combined.contains("clang") {
+                    CShardCompilerFlavor::Clang
+                } else if combined.contains("gcc") || combined.contains("free software foundation")
+                {
+                    CShardCompilerFlavor::Gcc
+                } else {
+                    continue;
+                };
+                if verify_c_shard_candidate(host_os, host_arch, abi_lane, flavor, &candidate, probe)
+                {
+                    let label = match flavor {
+                        CShardCompilerFlavor::Clang => "Linux Clang C-shard compiler",
+                        CShardCompilerFlavor::Gcc => "Linux GCC C-shard compiler",
+                        CShardCompilerFlavor::ClangCl => unreachable!(),
+                    };
+                    return Some(DetectedCShardCompiler {
+                        flavor,
+                        details: format!("{label} ({})", candidate.display()),
+                        path: candidate,
+                    });
+                }
             }
             None
         }
         HostOs::Windows => {
-            // Never select MSVC `cl.exe` for C shards; only accept verified
+            // Never select MSVC `cl.exe` for C shards; only accept smoke-verified
             // `clang.exe` (MSVC or gnullvm) or `clang-cl.exe` (MSVC only).
             if let Some(clang) = find_on_path(HostOs::Windows, "clang", probe) {
-                let verified = probe
+                let version_ok = probe
                     .run_command(&clang, &["--version"])
                     .filter(|o| o.success)
                     .is_some_and(|o| {
@@ -1600,7 +1853,16 @@ fn probe_c_shard_compiler(
                             .to_ascii_lowercase()
                             .contains("clang")
                     });
-                if verified {
+                if version_ok
+                    && verify_c_shard_candidate(
+                        host_os,
+                        host_arch,
+                        abi_lane,
+                        CShardCompilerFlavor::Clang,
+                        &clang,
+                        probe,
+                    )
+                {
                     return Some(DetectedCShardCompiler {
                         flavor: CShardCompilerFlavor::Clang,
                         details: format!(
@@ -1614,7 +1876,7 @@ fn probe_c_shard_compiler(
             }
             if abi_lane == AbiLane::WindowsMsvc {
                 if let Some(clang_cl) = find_on_path(HostOs::Windows, "clang-cl", probe) {
-                    let verified = probe
+                    let version_ok = probe
                         .run_command(&clang_cl, &["--version"])
                         .filter(|o| o.success)
                         .is_some_and(|o| {
@@ -1622,7 +1884,16 @@ fn probe_c_shard_compiler(
                                 .to_ascii_lowercase()
                                 .contains("clang")
                         });
-                    if verified {
+                    if version_ok
+                        && verify_c_shard_candidate(
+                            host_os,
+                            host_arch,
+                            abi_lane,
+                            CShardCompilerFlavor::ClangCl,
+                            &clang_cl,
+                            probe,
+                        )
+                    {
                         return Some(DetectedCShardCompiler {
                             flavor: CShardCompilerFlavor::ClangCl,
                             details: format!(
@@ -1707,6 +1978,7 @@ pub(super) mod test_support {
         pub dirs: BTreeSet<String>,
         pub dir_entries: BTreeMap<String, Vec<String>>,
         pub commands: BTreeMap<(String, Vec<String>), CommandOutput>,
+        pub c_probes: BTreeMap<String, Vec<u8>>,
     }
 
     impl MockProbe {
@@ -1720,6 +1992,7 @@ pub(super) mod test_support {
                 dirs: BTreeSet::new(),
                 dir_entries: BTreeMap::new(),
                 commands: BTreeMap::new(),
+                c_probes: BTreeMap::new(),
             }
         }
 
@@ -1809,6 +2082,12 @@ pub(super) mod test_support {
             self
         }
 
+        pub fn with_c_probe(mut self, compiler: &str, object_bytes: &[u8]) -> Self {
+            let key = self.norm(Path::new(compiler));
+            self.c_probes.insert(key, object_bytes.to_vec());
+            self
+        }
+
         pub fn with_v2_engine(self, data_dir: &str, rev: &str) -> Self {
             let sep = if self.host_os == HostOs::Windows { "\\" } else { "/" };
             let discover = if self.host_os == HostOs::Windows {
@@ -1874,6 +2153,16 @@ pub(super) mod test_support {
                 args.iter().map(|s| (*s).to_owned()).collect(),
             );
             self.commands.get(&key).cloned()
+        }
+
+        fn compile_c_probe(
+            &self,
+            compiler: &Path,
+            _flags: &[String],
+            _clang_cl_style: bool,
+            _source: &str,
+        ) -> Option<Vec<u8>> {
+            self.c_probes.get(&self.norm(compiler)).cloned()
         }
     }
 }
@@ -2307,7 +2596,28 @@ mod tests {
 
     #[test]
     fn setup_plan_c_shard_backend_selection_matches_cross_platform_matrix() {
+        let macho = |cputype: u32| -> Vec<u8> {
+            let mut b = vec![0u8; 8];
+            b[..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+            b[4..8].copy_from_slice(&cputype.to_le_bytes());
+            b
+        };
+        let elf = |machine: u16| -> Vec<u8> {
+            let mut b = vec![0u8; 20];
+            b[..4].copy_from_slice(b"\x7fELF");
+            b[4] = 2;
+            b[5] = 1;
+            b[18..20].copy_from_slice(&machine.to_le_bytes());
+            b
+        };
+        let coff = |machine: u16| -> Vec<u8> {
+            let mut b = vec![0u8; 4];
+            b[..2].copy_from_slice(&machine.to_le_bytes());
+            b
+        };
+
         let mac_data = "/Users/dev/Library/Application Support/fn64";
+        let mac_clang = "/Library/Developer/CommandLineTools/usr/bin/clang";
         let mac_probe = MockProbe::new(HostOs::MacOs, HostArch::Aarch64)
             .with_file("/usr/bin/xcode-select", "stub")
             .with_cmd(
@@ -2318,7 +2628,9 @@ mod tests {
                 "",
             )
             .with_dir("/Library/Developer/CommandLineTools")
-            .with_file("/Library/Developer/CommandLineTools/usr/bin/clang", "stub")
+            .with_file(mac_clang, "stub")
+            .with_cmd(mac_clang, &["--version"], true, "Apple clang version 21.0.0\n", "")
+            .with_c_probe(mac_clang, &macho(0x0100_000c))
             .with_file("/Library/Developer/CommandLineTools/usr/bin/ld", "stub");
         let mac_plan = probe_native_setup_with(&mac_probe, Path::new(mac_data), None, Some(REV));
         assert_eq!(mac_plan.default_shard_backend, ShardBackendSelection::C);
@@ -2326,6 +2638,37 @@ mod tests {
             mac_plan.detected_tools.c_shard_compiler.as_ref().unwrap().flavor,
             CShardCompilerFlavor::Clang
         );
+
+        // macOS without Apple CLT still has /usr/bin/clang shim -> must NOT advertise C shards.
+        let mac_no_clt = MockProbe::new(HostOs::MacOs, HostArch::Aarch64)
+            .with_path_dir("/usr/bin")
+            .with_file("/usr/bin/xcode-select", "stub")
+            .with_cmd("/usr/bin/xcode-select", &["-p"], false, "", "no developer tools")
+            .with_file("/usr/bin/clang", "shim");
+        let mac_no_clt_plan =
+            probe_native_setup_with(&mac_no_clt, Path::new(mac_data), None, Some(REV));
+        assert_eq!(mac_no_clt_plan.default_shard_backend, ShardBackendSelection::Rust);
+        assert!(mac_no_clt_plan.detected_tools.c_shard_compiler.is_none());
+
+        // macOS ARM64 compiler emitting x86_64 Mach-O must be rejected.
+        let mac_wrong_arch = MockProbe::new(HostOs::MacOs, HostArch::Aarch64)
+            .with_file("/usr/bin/xcode-select", "stub")
+            .with_cmd(
+                "/usr/bin/xcode-select",
+                &["-p"],
+                true,
+                "/Library/Developer/CommandLineTools\n",
+                "",
+            )
+            .with_dir("/Library/Developer/CommandLineTools")
+            .with_file(mac_clang, "stub")
+            .with_cmd(mac_clang, &["--version"], true, "Apple clang version 21.0.0\n", "")
+            .with_c_probe(mac_clang, &macho(0x0100_0007))
+            .with_file("/Library/Developer/CommandLineTools/usr/bin/ld", "stub");
+        let mac_wrong_arch_plan =
+            probe_native_setup_with(&mac_wrong_arch, Path::new(mac_data), None, Some(REV));
+        assert_eq!(mac_wrong_arch_plan.default_shard_backend, ShardBackendSelection::Rust);
+        assert!(mac_wrong_arch_plan.detected_tools.c_shard_compiler.is_none());
 
         let linux_data = "/home/dev/.local/share/fn64";
         let linux_gcc_probe = MockProbe::new(HostOs::Linux, HostArch::X86_64)
@@ -2338,6 +2681,7 @@ mod tests {
                 "gcc (Ubuntu 13.2.0) 13.2.0\nCopyright (C) Free Software Foundation, Inc.\n",
                 "",
             )
+            .with_c_probe("/usr/bin/gcc", &elf(0x003e))
             .with_file("/usr/bin/ld", "stub");
         let linux_plan =
             probe_native_setup_with(&linux_gcc_probe, Path::new(linux_data), None, Some(REV));
@@ -2346,6 +2690,34 @@ mod tests {
             linux_plan.detected_tools.c_shard_compiler.as_ref().unwrap().flavor,
             CShardCompilerFlavor::Gcc
         );
+
+        // Linux compiler with failing --version or wrong-arch ELF must NOT be accepted.
+        let linux_broken_gcc = MockProbe::new(HostOs::Linux, HostArch::X86_64)
+            .with_path_dir("/usr/bin")
+            .with_file("/usr/bin/gcc", "stub")
+            .with_cmd("/usr/bin/gcc", &["--version"], false, "", "exec error")
+            .with_file("/usr/bin/ld", "stub");
+        let linux_broken_plan =
+            probe_native_setup_with(&linux_broken_gcc, Path::new(linux_data), None, Some(REV));
+        assert_eq!(linux_broken_plan.default_shard_backend, ShardBackendSelection::Rust);
+        assert!(linux_broken_plan.detected_tools.c_shard_compiler.is_none());
+
+        let linux_wrong_arch = MockProbe::new(HostOs::Linux, HostArch::X86_64)
+            .with_path_dir("/usr/bin")
+            .with_file("/usr/bin/gcc", "stub")
+            .with_cmd(
+                "/usr/bin/gcc",
+                &["--version"],
+                true,
+                "gcc (Ubuntu 13.2.0) 13.2.0\nCopyright (C) Free Software Foundation, Inc.\n",
+                "",
+            )
+            .with_c_probe("/usr/bin/gcc", &elf(0x00b7))
+            .with_file("/usr/bin/ld", "stub");
+        let linux_wrong_arch_plan =
+            probe_native_setup_with(&linux_wrong_arch, Path::new(linux_data), None, Some(REV));
+        assert_eq!(linux_wrong_arch_plan.default_shard_backend, ShardBackendSelection::Rust);
+        assert!(linux_wrong_arch_plan.detected_tools.c_shard_compiler.is_none());
 
         // Windows MSVC with bare cl.exe/link.exe (no clang/clang-cl) must fall back to Rust shards.
         let win_data = r"C:\Users\dev\AppData\Roaming\fn64";
@@ -2365,7 +2737,7 @@ mod tests {
         assert_eq!(win_msvc_plan.default_shard_backend, ShardBackendSelection::Rust);
         assert!(win_msvc_plan.detected_tools.c_shard_compiler.is_none());
 
-        // Windows MSVC with clang-cl.exe selects C shards with ClangCl flavor.
+        // Windows MSVC with clang-cl.exe passing C99 smoke probe selects C shards with ClangCl flavor.
         let clang_cl = r"C:\Program Files\LLVM\bin\clang-cl.exe";
         let win_msvc_clang_cl = MockProbe::new(HostOs::Windows, HostArch::X86_64)
             .with_path_dir(msvc_bin)
@@ -2374,6 +2746,7 @@ mod tests {
             .with_file(ucrt, "stub")
             .with_file(clang_cl, "stub")
             .with_cmd(clang_cl, &["--version"], true, "clang version 19.1.0\n", "")
+            .with_c_probe(clang_cl, &coff(0x8664))
             .with_env("ProgramFiles(x86)", r"C:\Program Files (x86)");
         let win_clang_cl_plan =
             probe_native_setup_with(&win_msvc_clang_cl, Path::new(win_data), None, Some(REV));
@@ -2389,7 +2762,21 @@ mod tests {
             CShardCompilerFlavor::ClangCl
         );
 
-        // Windows gnullvm without clang.exe falls back to Rust shards; with clang.exe selects C.
+        // Windows MSVC clang-cl whose C99 smoke probe fails must NOT be accepted.
+        let win_broken_clang_cl = MockProbe::new(HostOs::Windows, HostArch::X86_64)
+            .with_path_dir(msvc_bin)
+            .with_path_dir(r"C:\Program Files\LLVM\bin")
+            .with_file(&link_exe, "stub")
+            .with_file(ucrt, "stub")
+            .with_file(clang_cl, "stub")
+            .with_cmd(clang_cl, &["--version"], true, "clang version 19.1.0\n", "")
+            .with_env("ProgramFiles(x86)", r"C:\Program Files (x86)");
+        let win_broken_plan =
+            probe_native_setup_with(&win_broken_clang_cl, Path::new(win_data), None, Some(REV));
+        assert_eq!(win_broken_plan.default_shard_backend, ShardBackendSelection::Rust);
+        assert!(win_broken_plan.detected_tools.c_shard_compiler.is_none());
+
+        // Windows gnullvm without clang.exe falls back to Rust shards; with verified clang.exe selects C.
         let win_gnullvm_no_clang = MockProbe::new(HostOs::Windows, HostArch::X86_64);
         let plan_gn_rust =
             probe_native_setup_with(&win_gnullvm_no_clang, Path::new(win_data), None, Some(REV));
@@ -2401,7 +2788,8 @@ mod tests {
         let win_gnullvm_clang = MockProbe::new(HostOs::Windows, HostArch::X86_64)
             .with_path_dir(r"C:\Program Files\LLVM\bin")
             .with_file(clang_exe, "stub")
-            .with_cmd(clang_exe, &["--version"], true, "clang version 19.1.0\n", "");
+            .with_cmd(clang_exe, &["--version"], true, "clang version 19.1.0\n", "")
+            .with_c_probe(clang_exe, &coff(0x8664));
         let plan_gn_c =
             probe_native_setup_with(&win_gnullvm_clang, Path::new(win_data), None, Some(REV));
         assert_eq!(plan_gn_c.abi_lane, AbiLane::WindowsGnullvm);

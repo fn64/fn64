@@ -2,7 +2,7 @@
 //! target compiler and its flags, independent of the final driver's rlibs.
 use super::{
     create_private_dir, refuse_killed_compiler, sha256_hex, update_len_prefixed,
-    validate_cached_artifact, CacheDisposition, ShardOutcome, TempDirGuard,
+    validate_cached_artifact, CacheDisposition, ShardOutcome, TempDirGuard, SHARD_KEY_PREFIX_LEN,
 };
 use fn64_cpu_runtime_codegen::turns::c::C_FLAGS;
 use sha2::{Digest, Sha256};
@@ -14,7 +14,13 @@ use std::{
     process::Command,
 };
 
-const CACHE_KEY_DOMAIN: &[u8] = b"fn64-c-object-v2";
+const CACHE_KEY_DOMAIN: &[u8] = b"fn64-c-object-v3";
+pub(super) const C_SHARD_STAGING_PREFIX: &str = ".cs";
+
+/// Environment variables that silently inject compiler flags outside our
+/// explicit flag list and cache key (`CL`/`_CL_` for MSVC/`clang-cl`,
+/// `CCC_OVERRIDE_OPTIONS` for Apple/LLVM Clang).
+const STRIPPED_COMPILER_ENV_VARS: &[&str] = &["CL", "_CL_", "CCC_OVERRIDE_OPTIONS"];
 
 /// Freestanding C99 probe exercising every extension and idiom emitted by
 /// `turns/c.rs` and `turns/hot.h`: `<stdint.h>`, compound literals,
@@ -60,6 +66,8 @@ impl CompilerFlavor {
 pub(in crate::commands) struct DetectedCompiler {
     pub(in crate::commands) path: PathBuf,
     pub(in crate::commands) flavor: CompilerFlavor,
+    pub(in crate::commands) target_triple: String,
+    pub(in crate::commands) version_output: String,
     pub(in crate::commands) flags: Vec<String>,
 }
 
@@ -94,6 +102,25 @@ impl DetectedCompiler {
     }
 }
 
+/// Compact object filename using the same 24-hex prefix budget as Rust shard
+/// `.rlib` files so Windows MSVC paths stay well under `MAX_PATH`. The full
+/// 64-hex key is still stored and validated in the `.sha256` sidecar.
+pub(super) fn shard_object_filename(key: &str, ext: &str) -> String {
+    assert!(
+        key.len() >= SHARD_KEY_PREFIX_LEN,
+        "C shard cache key must be at least {SHARD_KEY_PREFIX_LEN} hex chars"
+    );
+    format!("fn64_c_{}.{ext}", &key[..SHARD_KEY_PREFIX_LEN])
+}
+
+fn compiler_command(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    for var in STRIPPED_COMPILER_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum HostPlatform {
     MacOs,
@@ -122,6 +149,15 @@ impl HostTarget {
         Self {
             platform,
             arch: env::consts::ARCH,
+        }
+    }
+
+    fn triple(self) -> String {
+        match self.platform {
+            HostPlatform::MacOs => format!("{}-apple-darwin", self.arch),
+            HostPlatform::LinuxUnix => format!("{}-unknown-linux-gnu", self.arch),
+            HostPlatform::WindowsMsvc => format!("{}-pc-windows-msvc", self.arch),
+            HostPlatform::WindowsGnu => format!("{}-pc-windows-gnu", self.arch),
         }
     }
 }
@@ -191,7 +227,7 @@ fn flag_candidates(target: HostTarget, flavor: CompilerFlavor) -> Vec<Vec<String
             vec![flags]
         }
         (HostPlatform::WindowsMsvc, CompilerFlavor::Clang) => {
-            let triple = format!("--target={}-pc-windows-msvc", target.arch);
+            let triple = format!("--target={}", target.triple());
             let mut primary = vec![triple.clone()];
             primary.extend(C_FLAGS.iter().map(|&f| f.to_owned()));
             let mut fallback = vec![triple];
@@ -205,7 +241,7 @@ fn flag_candidates(target: HostTarget, flavor: CompilerFlavor) -> Vec<Vec<String
             vec![primary, fallback]
         }
         (HostPlatform::WindowsMsvc, CompilerFlavor::ClangCl) => {
-            let triple = format!("--target={}-pc-windows-msvc", target.arch);
+            let triple = format!("--target={}", target.triple());
             let primary = vec![
                 triple.clone(),
                 "/clang:-std=c99".to_owned(),
@@ -226,7 +262,7 @@ fn flag_candidates(target: HostTarget, flavor: CompilerFlavor) -> Vec<Vec<String
             vec![primary, fallback]
         }
         (HostPlatform::WindowsGnu, CompilerFlavor::Clang) => {
-            let triple = format!("--target={}-pc-windows-gnu", target.arch);
+            let triple = format!("--target={}", target.triple());
             let mut primary = vec![triple.clone()];
             primary.extend(C_FLAGS.iter().map(|&f| f.to_owned()));
             let mut fallback = vec![triple];
@@ -244,19 +280,46 @@ fn flag_candidates(target: HostTarget, flavor: CompilerFlavor) -> Vec<Vec<String
 }
 
 /// Verify that a compiled probe object matches the host's native object format
-/// and architecture so a misconfigured cross-compiler is never accepted.
+/// AND CPU architecture so a cross-compiler or overridden target arch is never
+/// accepted.
 fn object_matches_host(target: HostTarget, bytes: &[u8]) -> bool {
-    if bytes.len() < 4 {
-        return false;
-    }
     match target.platform {
         HostPlatform::MacOs => {
+            if bytes.len() < 8 {
+                return false;
+            }
+            // Little-endian 64-bit Mach-O: MH_MAGIC_64 (0xfeedfacf) followed
+            // by 32-bit little-endian `cputype`.
             let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-            // MH_MAGIC_64 (0xfeedfacf) or MH_CIGAM_64 (0xcffaedfe).
-            magic == 0xfeed_facf || magic == 0xcffa_edfe
+            if magic != 0xfeed_facf {
+                return false;
+            }
+            let cputype = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            match target.arch {
+                "aarch64" => cputype == 0x0100_000c, // CPU_TYPE_ARM64
+                "x86_64" => cputype == 0x0100_0007,  // CPU_TYPE_X86_64
+                _ => false,
+            }
         }
-        HostPlatform::LinuxUnix => &bytes[..4] == b"\x7fELF",
+        HostPlatform::LinuxUnix => {
+            if bytes.len() < 20 {
+                return false;
+            }
+            // ELF64 little-endian header: magic + EI_CLASS=2 + EI_DATA=1 + e_machine at offset 18.
+            if &bytes[..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
+                return false;
+            }
+            let machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+            match target.arch {
+                "x86_64" => machine == 0x003e,  // EM_X86_64
+                "aarch64" => machine == 0x00b7, // EM_AARCH64
+                _ => false,
+            }
+        }
         HostPlatform::WindowsMsvc | HostPlatform::WindowsGnu => {
+            if bytes.len() < 2 {
+                return false;
+            }
             let machine = u16::from_le_bytes([bytes[0], bytes[1]]);
             match target.arch {
                 "x86_64" => machine == 0x8664,
@@ -333,7 +396,7 @@ fn smoke_verify_compiler(target: HostTarget, compiler: &DetectedCompiler) -> Res
     let input = stage_path.join("probe.c");
     let output = stage_path.join(format!("probe.{}", compiler.object_extension()));
     fs::write(&input, COMPILER_SMOKE_SOURCE).map_err(|e| format!("writing C probe: {e}"))?;
-    let result = Command::new(&compiler.path)
+    let result = compiler_command(&compiler.path)
         .args(compiler.compile_args(&input, &output))
         .output()
         .map_err(|e| format!("invoking {} for probe: {e}", compiler.path.display()))?;
@@ -361,6 +424,7 @@ fn smoke_verify_compiler(target: HostTarget, compiler: &DetectedCompiler) -> Res
 /// or `gcc`/`cc` on Unix) is present or passes the freestanding C99 probe.
 pub(in crate::commands) fn detect_compiler() -> Result<DetectedCompiler, String> {
     let target = HostTarget::current();
+    let target_triple = target.triple();
     let candidates = find_candidate_paths(target.platform);
     if candidates.is_empty() {
         return Err(format!(
@@ -370,12 +434,12 @@ pub(in crate::commands) fn detect_compiler() -> Result<DetectedCompiler, String>
     }
     let mut errors = Vec::new();
     for (name, path) in candidates {
-        let ver_out = match Command::new(&path).arg("--version").output() {
+        let ver_out = match compiler_command(&path).arg("--version").output() {
             Ok(out) if out.status.success() => {
                 let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
                 text.push('\n');
                 text.push_str(&String::from_utf8_lossy(&out.stderr));
-                text
+                text.trim().to_owned()
             }
             Ok(out) => {
                 errors.push(format!(
@@ -401,6 +465,8 @@ pub(in crate::commands) fn detect_compiler() -> Result<DetectedCompiler, String>
             let candidate = DetectedCompiler {
                 path: path.clone(),
                 flavor,
+                target_triple: target_triple.clone(),
+                version_output: ver_out.clone(),
                 flags,
             };
             match smoke_verify_compiler(target, &candidate) {
@@ -432,7 +498,13 @@ impl Cache {
         create_private_dir(&dir, true).map_err(|e| format!("creating object cache: {e}"))?;
         let mut identity = Sha256::new();
         identity.update(CACHE_KEY_DOMAIN);
-        for part in [env::consts::ARCH, env::consts::OS, compiler.flavor.name()] {
+        for part in [
+            env::consts::ARCH,
+            env::consts::OS,
+            compiler.flavor.name(),
+            compiler.target_triple.as_str(),
+            compiler.version_output.as_str(),
+        ] {
             update_len_prefixed(&mut identity, part.as_bytes());
         }
         update_len_prefixed(
@@ -450,7 +522,6 @@ impl Cache {
             "MACOSX_DEPLOYMENT_TARGET",
             "DEVELOPER_DIR",
             "ARCHFLAGS",
-            "CCC_OVERRIDE_OPTIONS",
             "CPATH",
             "C_INCLUDE_PATH",
             #[cfg(windows)]
@@ -481,18 +552,18 @@ impl Cache {
     pub(super) fn compile(&self, index: usize, source: &str) -> ShardOutcome {
         let key = self.key(source, &self.compiler.flags);
         let ext = self.compiler.object_extension();
-        let object = self.dir.join(format!("fn64_shard_{key}.{ext}"));
+        let object = self.dir.join(shard_object_filename(&key, ext));
         let sidecar_ext = format!("{ext}.sha256");
         let digest = object.with_extension(&sidecar_ext);
         if validate_cached_artifact(&object, &digest, &key) {
             return Ok((object, CacheDisposition::Hit));
         }
-        let stage = TempDirGuard::create(&self.dir, ".staging")?;
+        let stage = TempDirGuard::create(&self.dir, C_SHARD_STAGING_PREFIX)?;
         let stage_path = strip_windows_verbatim(stage.path().to_path_buf());
         let input = stage_path.join("shard.c");
         let output = stage_path.join(format!("shard.{ext}"));
         fs::write(&input, source).map_err(|e| format!("writing C shard: {e}"))?;
-        let result = Command::new(&self.compiler.path)
+        let result = compiler_command(&self.compiler.path)
             .args(self.compiler.compile_args(&input, &output))
             .output()
             .map_err(|e| {
@@ -553,6 +624,45 @@ mod tests {
         assert_eq!(cache.compile(0, source).unwrap().1, CacheDisposition::Miss);
         cache.identity.update(b"different compiler");
         assert_ne!(key, cache.key(source, &flags));
+    }
+
+    #[test]
+    fn compiler_command_strips_flag_injecting_env_vars_and_hashes_version() {
+        let cmd = compiler_command(Path::new("/usr/bin/clang"));
+        let envs: Vec<_> = cmd.get_envs().collect();
+        for stripped in STRIPPED_COMPILER_ENV_VARS {
+            assert!(
+                envs.iter()
+                    .any(|(k, v)| *k == std::ffi::OsStr::new(stripped) && v.is_none()),
+                "compiler_command must explicitly remove {stripped}"
+            );
+        }
+
+        let root = TempDirGuard::create(&env::temp_dir(), "fn64-c-version-key-test").unwrap();
+        let detected = detect_compiler().unwrap();
+        let mut alt_version = detected.clone();
+        alt_version.version_output = format!("{}\n(wrapped compiler v2)", detected.version_output);
+        let mut alt_triple = detected.clone();
+        alt_triple.target_triple = "x86_64-unknown-linux-gnu".to_owned();
+        if alt_triple.target_triple == detected.target_triple {
+            alt_triple.target_triple = "aarch64-unknown-linux-gnu".to_owned();
+        }
+
+        let cache_a = Cache::with_compiler(root.path().into(), detected.clone()).unwrap();
+        let cache_b = Cache::with_compiler(root.path().into(), alt_version).unwrap();
+        let cache_c = Cache::with_compiler(root.path().into(), alt_triple).unwrap();
+        let source = "int example(void) { return 7; }";
+        let key_a = cache_a.key(source, &detected.flags);
+        let key_b = cache_b.key(source, &detected.flags);
+        let key_c = cache_c.key(source, &detected.flags);
+        assert_ne!(
+            key_a, key_b,
+            "different compiler --version outputs (e.g. wrapper/ccache upgrade) must separate cache keys"
+        );
+        assert_ne!(
+            key_a, key_c,
+            "different target triples must separate cache keys"
+        );
     }
 
     #[test]
@@ -648,6 +758,8 @@ mod tests {
         let clang_cl = DetectedCompiler {
             path: PathBuf::from("clang-cl.exe"),
             flavor: CompilerFlavor::ClangCl,
+            target_triple: "x86_64-pc-windows-msvc".to_owned(),
+            version_output: "clang version 19.1.0".to_owned(),
             flags: win_msvc_clang_cl[0].clone(),
         };
         let args = clang_cl.compile_args(Path::new("shard.c"), Path::new("shard.obj"));
@@ -670,14 +782,22 @@ mod tests {
     }
 
     #[test]
-    fn object_magic_validation_rejects_mismatched_formats() {
-        let mac = HostTarget {
+    fn object_magic_validation_rejects_mismatched_formats_and_architectures() {
+        let mac_arm64 = HostTarget {
             platform: HostPlatform::MacOs,
             arch: "aarch64",
         };
-        let linux = HostTarget {
+        let mac_x64 = HostTarget {
+            platform: HostPlatform::MacOs,
+            arch: "x86_64",
+        };
+        let linux_x64 = HostTarget {
             platform: HostPlatform::LinuxUnix,
             arch: "x86_64",
+        };
+        let linux_arm64 = HostTarget {
+            platform: HostPlatform::LinuxUnix,
+            arch: "aarch64",
         };
         let win64 = HostTarget {
             platform: HostPlatform::WindowsMsvc,
@@ -687,18 +807,56 @@ mod tests {
             platform: HostPlatform::WindowsMsvc,
             arch: "aarch64",
         };
-        let macho64 = [0xcf, 0xfa, 0xed, 0xfe];
-        let elf = [0x7f, b'E', b'L', b'F'];
+
+        let mut macho_arm64 = [0u8; 8];
+        macho_arm64[..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        macho_arm64[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+
+        let mut macho_x64 = [0u8; 8];
+        macho_x64[..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        macho_x64[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes());
+
+        let mut macho_be = [0u8; 8];
+        macho_be[..4].copy_from_slice(&0xcffa_edfeu32.to_le_bytes());
+        macho_be[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+
+        let make_elf = |class: u8, data: u8, machine: u16| {
+            let mut h = [0u8; 20];
+            h[..4].copy_from_slice(b"\x7fELF");
+            h[4] = class;
+            h[5] = data;
+            h[18..20].copy_from_slice(&machine.to_le_bytes());
+            h
+        };
+        let elf_x64 = make_elf(2, 1, 0x003e);
+        let elf_arm64 = make_elf(2, 1, 0x00b7);
+        let elf32_x64 = make_elf(1, 1, 0x003e);
+        let elf_be_x64 = make_elf(2, 2, 0x003e);
+
         let coff_x64 = [0x64, 0x86, 0x01, 0x00];
         let coff_arm64 = [0x64, 0xaa, 0x01, 0x00];
 
-        assert!(object_matches_host(mac, &macho64));
-        assert!(!object_matches_host(mac, &elf));
-        assert!(object_matches_host(linux, &elf));
-        assert!(!object_matches_host(linux, &coff_x64));
+        // Exact Mach-O architecture checks (reject cross-arch and big-endian Mach-O)
+        assert!(object_matches_host(mac_arm64, &macho_arm64));
+        assert!(!object_matches_host(mac_arm64, &macho_x64));
+        assert!(!object_matches_host(mac_arm64, &macho_be));
+        assert!(!object_matches_host(mac_arm64, &elf_arm64));
+        assert!(object_matches_host(mac_x64, &macho_x64));
+        assert!(!object_matches_host(mac_x64, &macho_arm64));
+
+        // Exact ELF64 LE architecture checks (reject cross-arch, 32-bit, and big-endian ELF)
+        assert!(object_matches_host(linux_x64, &elf_x64));
+        assert!(!object_matches_host(linux_x64, &elf_arm64));
+        assert!(!object_matches_host(linux_x64, &elf32_x64));
+        assert!(!object_matches_host(linux_x64, &elf_be_x64));
+        assert!(!object_matches_host(linux_x64, &coff_x64));
+        assert!(object_matches_host(linux_arm64, &elf_arm64));
+        assert!(!object_matches_host(linux_arm64, &elf_x64));
+
+        // Exact COFF architecture checks
         assert!(object_matches_host(win64, &coff_x64));
         assert!(!object_matches_host(win64, &coff_arm64));
         assert!(object_matches_host(win_arm, &coff_arm64));
-        assert!(!object_matches_host(win_arm, &macho64));
+        assert!(!object_matches_host(win_arm, &macho_arm64));
     }
 }

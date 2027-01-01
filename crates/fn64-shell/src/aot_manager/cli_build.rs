@@ -87,10 +87,71 @@ pub(crate) fn prune(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum RequestedShardBackend {
+    #[default]
+    Auto,
+    C,
+    Rust,
+}
+
+impl RequestedShardBackend {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::C => "c",
+            Self::Rust => "rust",
+        }
+    }
+}
+
+pub(crate) fn resolve_requested_shard_backend(
+    cli: Option<&str>,
+    env_value: Option<&std::ffi::OsStr>,
+) -> Result<RequestedShardBackend, String> {
+    if let Some(raw) = cli {
+        return parse_shard_backend_value("--shard-backend", raw);
+    }
+    let Some(raw) = env_value else {
+        return Ok(RequestedShardBackend::Auto);
+    };
+    let text = raw
+        .to_str()
+        .ok_or_else(|| "FN64_SHARD_BACKEND is not valid UTF-8".to_owned())?;
+    parse_shard_backend_value("FN64_SHARD_BACKEND", text)
+}
+
+fn parse_shard_backend_value(source: &str, text: &str) -> Result<RequestedShardBackend, String> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(RequestedShardBackend::Auto),
+        "c" => Ok(RequestedShardBackend::C),
+        "rust" => Ok(RequestedShardBackend::Rust),
+        _ => Err(format!(
+            "{source} must be one of auto, c, or rust, got {text:?}"
+        )),
+    }
+}
+
+fn cached_backend_matches(
+    requested: RequestedShardBackend,
+    cached_backend: Option<&str>,
+) -> bool {
+    match requested {
+        RequestedShardBackend::Auto => true,
+        RequestedShardBackend::C => cached_backend == Some("c"),
+        RequestedShardBackend::Rust => cached_backend == Some("rust"),
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Summary {
     pub functions: Option<u64>,
     pub native_percent: Option<f64>,
+    /// Local build metadata recording which shard backend compiled this output
+    /// (`"c"` or `"rust"`). Strictly local and excluded from netplay
+    /// `ProgramArtifactIdentity`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_backend: Option<String>,
 }
 
 pub(crate) struct Output {
@@ -103,7 +164,8 @@ pub(crate) struct Compiler {
     cache: Cache,
     engine: Engine,
     jobs: usize,
-    shard_backend: Option<&'static str>,
+    cli_shard_backend: Option<&'static str>,
+    requested_shard_backend: RequestedShardBackend,
     shared: bool,
 }
 
@@ -122,6 +184,18 @@ impl Compiler {
         jobs: usize,
         shard_backend: Option<&'static str>,
     ) -> Result<Self, String> {
+        let env_value = std::env::var_os("FN64_SHARD_BACKEND");
+        Self::open_with_shard_backend_and_env(paths, root, jobs, shard_backend, env_value.as_deref())
+    }
+
+    pub(crate) fn open_with_shard_backend_and_env(
+        paths: &ProfilePaths,
+        root: Option<&Path>,
+        jobs: usize,
+        shard_backend: Option<&'static str>,
+        env_value: Option<&std::ffi::OsStr>,
+    ) -> Result<Self, String> {
+        let requested_shard_backend = resolve_requested_shard_backend(shard_backend, env_value)?;
         let engine = locate(paths)?;
         let cache = Cache::new(
             std::path::absolute(
@@ -135,7 +209,8 @@ impl Compiler {
             cache,
             engine,
             jobs,
-            shard_backend,
+            cli_shard_backend: shard_backend,
+            requested_shard_backend,
             shared: root.is_none(),
         })
     }
@@ -147,6 +222,31 @@ impl Compiler {
         resume: bool,
         progress: impl Fn(&str),
     ) -> Result<Output, Box<dyn std::error::Error>> {
+        let env_value = std::env::var_os("FN64_SHARD_BACKEND");
+        self.compile_with_provenance_and_env(
+            image,
+            provenance,
+            resume,
+            env_value.as_deref(),
+            progress,
+        )
+    }
+
+    pub(crate) fn compile_with_provenance_and_env(
+        &self,
+        image: &fn64_rom_intake::NormalizedRomImage,
+        provenance: Option<NativeBuildProvenance>,
+        resume: bool,
+        env_value: Option<&std::ffi::OsStr>,
+        progress: impl Fn(&str),
+    ) -> Result<Output, Box<dyn std::error::Error>> {
+        // Validate explicit `--shard-backend` / `FN64_SHARD_BACKEND` BEFORE any
+        // cached executable can be reused.
+        let requested_backend = if self.cli_shard_backend.is_some() || env_value.is_some() {
+            resolve_requested_shard_backend(self.cli_shard_backend, env_value)?
+        } else {
+            self.requested_shard_backend
+        };
         let sha = &image.sha256;
         let cache = &self.cache;
         let _build = lock(cache, sha, BUILD_LOCK)?;
@@ -155,15 +255,17 @@ impl Compiler {
         let summary_file = dir.join("summary.json");
         let expected = cache.identity_for(sha);
         if (resume || self.shared) && cache.intact_exact(sha, &expected).is_some() {
-            let summary = std::fs::read(summary_file)
+            let summary: Summary = std::fs::read(&summary_file)
                 .ok()
                 .and_then(|data| serde_json::from_slice(&data).ok())
                 .unwrap_or_default();
-            return Ok(Output {
-                executable,
-                summary,
-                resumed: true,
-            });
+            if cached_backend_matches(requested_backend, summary.shard_backend.as_deref()) {
+                return Ok(Output {
+                    executable,
+                    summary,
+                    resumed: true,
+                });
+            }
         }
         if !self.shared && executable.exists() && cache.read_receipt(sha).is_none() {
             return Err(
@@ -190,8 +292,8 @@ impl Compiler {
             observed,
             self.jobs,
         );
-        if let Some(backend) = self.shard_backend {
-            command.args(["--shard-backend", backend]);
+        if requested_backend != RequestedShardBackend::Auto || self.cli_shard_backend.is_some() {
+            command.args(["--shard-backend", requested_backend.as_str()]);
         }
         progress("Discovering functions");
         let compile_started = Instant::now();
@@ -219,6 +321,10 @@ impl Compiler {
                         .zip(data["staged_words"].as_f64())
                         .filter(|(_, n)| *n > 0.)
                         .map(|(v, n)| 100. * v / n);
+                    summary.shard_backend = data
+                        .get("shard_backend")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
                     result = Some(record);
                 }
                 None => {}
@@ -301,5 +407,50 @@ impl Compiler {
             summary,
             resumed: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn shard_backend_validation_and_cache_reuse_policy() {
+        assert_eq!(
+            resolve_requested_shard_backend(None, None).unwrap(),
+            RequestedShardBackend::Auto
+        );
+        assert_eq!(
+            resolve_requested_shard_backend(None, Some(OsStr::new("c"))).unwrap(),
+            RequestedShardBackend::C
+        );
+        assert_eq!(
+            resolve_requested_shard_backend(None, Some(OsStr::new(" RUST "))).unwrap(),
+            RequestedShardBackend::Rust
+        );
+        assert_eq!(
+            resolve_requested_shard_backend(Some("c"), Some(OsStr::new("invalid"))).unwrap(),
+            RequestedShardBackend::C
+        );
+        for bad in ["", "bogus", "gcc", "clang"] {
+            assert!(
+                resolve_requested_shard_backend(None, Some(OsStr::new(bad))).is_err(),
+                "FN64_SHARD_BACKEND={bad:?} must be rejected"
+            );
+        }
+
+        // `auto` may reuse any verified valid build (c, rust, or legacy None).
+        assert!(cached_backend_matches(RequestedShardBackend::Auto, Some("c")));
+        assert!(cached_backend_matches(RequestedShardBackend::Auto, Some("rust")));
+        assert!(cached_backend_matches(RequestedShardBackend::Auto, None));
+
+        // Explicit `c` or `rust` requires a matching recorded backend.
+        assert!(cached_backend_matches(RequestedShardBackend::C, Some("c")));
+        assert!(!cached_backend_matches(RequestedShardBackend::C, Some("rust")));
+        assert!(!cached_backend_matches(RequestedShardBackend::C, None));
+        assert!(cached_backend_matches(RequestedShardBackend::Rust, Some("rust")));
+        assert!(!cached_backend_matches(RequestedShardBackend::Rust, Some("c")));
+        assert!(!cached_backend_matches(RequestedShardBackend::Rust, None));
     }
 }

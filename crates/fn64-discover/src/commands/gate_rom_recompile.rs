@@ -6881,6 +6881,15 @@ mod tests {
             let new_staged_rlib = format!(
                 r"{appdata_root}\aot-cache\{rom_sha}\s\{rev_dir}\{RLIB_CACHE_DIR_NAME}\{SHARD_STAGING_PREFIX}-999999-99\{rlib}"
             );
+            let c_obj = c_object::shard_object_filename(&shard_hash, "obj");
+            let new_shard_obj = format!(
+                r"{appdata_root}\aot-cache\{rom_sha}\s\{rev_dir}\{RLIB_CACHE_DIR_NAME}\{c_obj}"
+            );
+            let new_shard_obj_sidecar = format!("{new_shard_obj}.sha256");
+            let new_staged_obj = format!(
+                r"{appdata_root}\aot-cache\{rom_sha}\s\{rev_dir}\{RLIB_CACHE_DIR_NAME}\{}-999999-99\shard.obj",
+                c_object::C_SHARD_STAGING_PREFIX
+            );
             let driver_natvis = format!(
                 r"{appdata_root}\aot-cache\{rom_sha}\.b-999999-99\{fp}-999999-99\generated_runner-0.natvis"
             );
@@ -6898,6 +6907,9 @@ mod tests {
                 ("shard .rlib", &new_shard_rlib),
                 ("shard .rlib.sha256", &new_shard_sidecar),
                 ("staged shard .rlib", &new_staged_rlib),
+                ("shard .obj", &new_shard_obj),
+                ("shard .obj.sha256", &new_shard_obj_sidecar),
+                ("staged shard .obj", &new_staged_obj),
                 ("driver .natvis", &driver_natvis),
                 ("driver .exe", &driver_exe),
             ] {

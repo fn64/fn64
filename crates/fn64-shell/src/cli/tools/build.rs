@@ -201,12 +201,19 @@ pub(super) fn recompile(args: Recompile, paths: &ProfilePaths, json: bool) -> Re
     }
     let defaults = args.defaults.text()?;
     let jobs = resolve_compile_jobs(args.jobs)?;
+    let cli_shard_backend = args.shard_backend.map(CliShardBackend::as_str);
+    let env_shard_backend = crate::cli::process_env_os("FN64_SHARD_BACKEND");
+    crate::aot_manager::cli_build::resolve_requested_shard_backend(
+        cli_shard_backend,
+        env_shard_backend.as_deref(),
+    )?;
     let root = args.out.unwrap_or_else(|| PathBuf::from("fn64-builds"));
-    let compiler = Compiler::open_with_shard_backend(
+    let compiler = Compiler::open_with_shard_backend_and_env(
         paths,
         (!args.into_app_cache).then_some(&root),
         jobs,
-        args.shard_backend.map(CliShardBackend::as_str),
+        cli_shard_backend,
+        env_shard_backend.as_deref(),
     );
     batch(
         &args.input,
@@ -889,4 +896,134 @@ output_sha256 = "{derived_sha}"
     };
     let pack_err = pack(pack_args, &paths, true).unwrap_err();
     assert!(pack_err.contains("approval"), "{pack_err}");
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn cli_recompile_resume_validates_shard_backend_and_rebuilds_on_mismatch() {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let profile_dir = dir.path().join("profile");
+    let paths = ProfilePaths::resolve(Some(&profile_dir));
+    let rev = crate::aot_manager::cli_build::expected_revision()
+        .expect("build has revision stamp in test");
+    let engine_dir = paths.aot_engine_dir().join(rev);
+    fs::create_dir_all(&engine_dir).unwrap();
+    fs::write(engine_dir.join("shell.jsonl"), b"{}\n").unwrap();
+    let bin_dir = engine_dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let rustc = bin_dir.join("rustc");
+    fs::write(&rustc, "#!/bin/sh\necho \"rustc 1.100.0 (test 2026-06-01)\"\n").unwrap();
+    fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        engine_dir.join("engine.json"),
+        json!({
+            "revision": rev,
+            "toolchain_bin": bin_dir,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let calls_log = dir.path().join("builder-calls.log");
+    let builder = engine_dir.join("fn64-discover");
+    let builder_script = format!(
+        "#!/bin/sh\n\
+         BACKEND=auto\n\
+         while [ $# -gt 0 ]; do\n\
+           [ \"$1\" = --out ] && OUT=$2\n\
+           [ \"$1\" = --rom ] && ROM=$2\n\
+           [ \"$1\" = --profile ] && AS_PROFILE=$2\n\
+           [ \"$1\" = --overlays ] && AS_OVERLAYS=$2\n\
+           [ \"$1\" = --shard-backend ] && BACKEND=$2\n\
+           shift\n\
+         done\n\
+         RESOLVED=$BACKEND\n\
+         [ \"$RESOLVED\" = auto ] && RESOLVED=c\n\
+         echo \"$RESOLVED\" >> \"{calls}\"\n\
+         SHA=$(shasum -a 256 \"$ROM\" | cut -c1-64)\n\
+         printf '#!/bin/sh\\n# backend=%s sha=%s\\n' \"$RESOLVED\" \"$SHA\" > \"$OUT\"\n\
+         chmod +x \"$OUT\"\n\
+         echo '{{\"schema\":\"fn64.aot-probe.build.v1\",\"status\":\"built\",\"rom_sha256\":\"'\"$SHA\"'\",\"profile\":\"'\"$AS_PROFILE\"'\",\"overlay_policy\":\"'\"$AS_OVERLAYS\"'\",\"timing_revision\":\"{timing}\",\"fn64_sha\":\"{rev}\",\"dirty\":\"false\",\"build_secs\":0.1,\"functions\":4,\"native_words\":16,\"staged_words\":16,\"shard_backend\":\"'\"$RESOLVED\"'\"}}'\n",
+        calls = calls_log.display(),
+        timing = fn64_boot_harness::field_replay::TIMING_REVISION
+    );
+    fs::write(&builder, builder_script).unwrap();
+    fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut rom_bytes = vec![0x11u8; 0x2000];
+    rom_bytes[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+    let image = fn64_rom_intake::normalize_rom_bytes(rom_bytes).unwrap();
+    let out_root = dir.path().join("out");
+
+    // 1. Seed a Rust-shard build in out_root.
+    let rust_compiler =
+        Compiler::open_with_shard_backend_and_env(&paths, Some(&out_root), 1, Some("rust"), None)
+            .unwrap();
+    let first = rust_compiler
+        .compile_with_provenance_and_env(&image, None, false, None, |_| {})
+        .unwrap();
+    assert!(!first.resumed);
+    assert_eq!(first.summary.shard_backend.as_deref(), Some("rust"));
+    assert_eq!(fs::read_to_string(&calls_log).unwrap(), "rust\n");
+
+    // 2. Invalid FN64_SHARD_BACKEND must fail BEFORE reusing the cached Rust binary.
+    assert!(
+        Compiler::open_with_shard_backend_and_env(
+            &paths,
+            Some(&out_root),
+            1,
+            None,
+            Some(OsStr::new("bogus")),
+        )
+        .is_err()
+    );
+    let auto_compiler =
+        Compiler::open_with_shard_backend_and_env(&paths, Some(&out_root), 1, None, None).unwrap();
+    assert!(
+        auto_compiler
+            .compile_with_provenance_and_env(
+                &image,
+                None,
+                true,
+                Some(OsStr::new("bogus")),
+                |_| {},
+            )
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(&calls_log).unwrap(), "rust\n");
+
+    // 3. Explicit `--shard-backend rust --resume` reuses the cached Rust build without rebuilding.
+    let reused_rust = rust_compiler
+        .compile_with_provenance_and_env(&image, None, true, None, |_| {})
+        .unwrap();
+    assert!(reused_rust.resumed);
+    assert_eq!(reused_rust.summary.shard_backend.as_deref(), Some("rust"));
+    assert_eq!(fs::read_to_string(&calls_log).unwrap(), "rust\n");
+
+    // 4. Explicit `--shard-backend c --resume` against the Rust-built cache MUST trigger a rebuild.
+    let c_compiler =
+        Compiler::open_with_shard_backend_and_env(&paths, Some(&out_root), 1, Some("c"), None)
+            .unwrap();
+    let rebuilt_c = c_compiler
+        .compile_with_provenance_and_env(&image, None, true, None, |_| {})
+        .unwrap();
+    assert!(!rebuilt_c.resumed);
+    assert_eq!(rebuilt_c.summary.shard_backend.as_deref(), Some("c"));
+    assert_eq!(fs::read_to_string(&calls_log).unwrap(), "rust\nc\n");
+
+    // 5. Explicit `--shard-backend c --resume` and `auto --resume` now reuse the C build.
+    let reused_c = c_compiler
+        .compile_with_provenance_and_env(&image, None, true, None, |_| {})
+        .unwrap();
+    assert!(reused_c.resumed);
+    assert_eq!(reused_c.summary.shard_backend.as_deref(), Some("c"));
+    let reused_auto = auto_compiler
+        .compile_with_provenance_and_env(&image, None, true, None, |_| {})
+        .unwrap();
+    assert!(reused_auto.resumed);
+    assert_eq!(reused_auto.summary.shard_backend.as_deref(), Some("c"));
+    assert_eq!(fs::read_to_string(&calls_log).unwrap(), "rust\nc\n");
 }

@@ -2137,6 +2137,8 @@ mod tests {
             Ok(DetectedCompiler {
                 path: std::path::PathBuf::from("/usr/bin/clang"),
                 flavor: c_object::CompilerFlavor::Clang,
+                target_triple: "aarch64-apple-darwin".to_owned(),
+                version_output: "Apple clang version 21.0.0".to_owned(),
                 flags: vec!["-std=c99".to_owned(), "-O2".to_owned(), "-c".to_owned()],
             })
         };
