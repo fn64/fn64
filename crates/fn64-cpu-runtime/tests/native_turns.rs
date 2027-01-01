@@ -2377,6 +2377,284 @@ fn c_turn_local_jumps_match_rust_dispatch() {
     }
 }
 
+#[test]
+fn c_turn_bank_chain_matches_single_shard_turns() {
+    // Multi-shard C programs (split with `target_words = 4`) exercising cross-shard
+    // loops, calls (`jal`/`jr`), FP loads/stores/arithmetic, HI/LO ops, `mfc0 Status`,
+    // D-cache misses, clean->dirty stores, and write-observed stores through both
+    // `run_bank_binary` and `run_bank_indexed` against unchained `Shard::run`.
+    const BASE: u32 = 0x8000_1000;
+    const JAL_WORD8: u32 = 0x0c00_0000 | (((BASE + 32) >> 2) & 0x03ff_ffff);
+    const LWC1_F2_SP: u32 = 0xc7a2_0000; // lwc1 f2, 0(sp)
+    const SWC1_F4_SP4: u32 = 0xe7a4_0004; // swc1 f4, 4(sp)
+    const ADD_S_F4_F2_F2: u32 = 0x4602_1100; // add.s f4, f2, f2
+    const MULT_T1_T1: u32 = 0x0129_0018; // mult t1, t1
+    const MFLO_T0: u32 = 0x0000_4012; // mflo t0
+    const MFC0_T2_STATUS: u32 = 0x400a_6000; // mfc0 t2, Status
+    const J_WORD0: u32 = 0x0800_0000 | ((BASE >> 2) & 0x03ff_ffff);
+    let programs: Vec<_> = [
+        // 0: cross-shard loop with branches, stores, and loads
+        vec![
+            ADDIU_T1,
+            0xafa9_0004,
+            LW_T0_AGAIN,
+            ADDIU_T1,
+            0x1000_0001,
+            NOP,
+            ADDIU_T1,
+            0x1000_fff8,
+            NOP,
+        ],
+        // 1: cross-shard jal -> callee (mfc0 Status + HI/LO) -> jr ra -> loop
+        vec![
+            0x03e0_8025, // or s0, ra, zero
+            ADDIU_T1,
+            JAL_WORD8,
+            ADDIU_T1,
+            0xafa8_0004,
+            0x0200_f825, // or ra, s0, zero
+            J_WORD0,
+            ADDIU_T1,
+            MFC0_T2_STATUS,
+            MULT_T1_T1,
+            MFLO_T0,
+            JR_RA,
+            ADDIU_T1,
+        ],
+        // 2: cross-shard FP load/add.s/store + loop (exercises inline_checked_op + D-cache tags)
+        vec![
+            LWC1_F2_SP,
+            ADD_S_F4_F2_F2,
+            SWC1_F4_SP4,
+            ADDIU_T1,
+            0x1000_0001,
+            NOP,
+            0x8fa8_0004,
+            0x1000_fff8,
+            ADDIU_T1,
+        ],
+        // 3: cross-shard byte/halfword/doubleword stores + write observer
+        vec![
+            0xffa9_0000,
+            0xdfa8_0000,
+            0x1000_0001,
+            NOP,
+            0xa7a9_0002,
+            0x87a8_0002,
+            0xa3a8_0001,
+            0x93a9_0001,
+            0x1000_fff7,
+            ADDIU_T1,
+        ],
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, words)| {
+        let mut p = Program::new(&format!("chain_{i}"), BASE, &words, 0..words.len());
+        p.status = CU1;
+        p
+    })
+    .collect();
+
+    for (name, form) in [("fixed", Form::FixedC), ("resident", Form::ResidentC)] {
+        let (mut extra_rust, mut single_table, mut bin_table, mut idx_table, mut c) = (
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        );
+        for (pidx, p) in programs.iter().enumerate() {
+            let shards = match form {
+                Form::FixedC => p.fixed_shards(4, Some(&mut c)),
+                Form::ResidentC => p.resident_shards(4, Some(&mut c)),
+                _ => unreachable!(),
+            };
+            assert!(
+                shards.len() >= 2,
+                "program {} must span multiple C shards to test cross-shard chaining",
+                p.name
+            );
+            let bank_start = p.va(p.compiled.start + shards[0].0.start);
+            let bank_end = p.va(p.compiled.start + shards.last().unwrap().0.end);
+            let word_count = ((bank_end - bank_start) / 4) as usize;
+            let mut bin_rows = String::new();
+            let mut idx_rows = vec![0u16; word_count];
+            let mut single_entries = String::new();
+            for (sidx, (words, wrapper)) in shards.iter().enumerate() {
+                let sname = format!("{}_{sidx}", p.name);
+                let old_sig = format!(
+                    "pub fn {sname}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {{"
+                );
+                let new_sig = format!(
+                    "pub fn {sname}_shard() -> &'static fn64_cpu_runtime::c_turn::Shard<'static> {{"
+                );
+                let old_tail = format!("{sname}.run(entry, budget, ctx, mem)");
+                let new_tail = format!("&{sname}");
+                let transformed = wrapper
+                    .replacen(&old_sig, &new_sig, 1)
+                    .replacen(&old_tail, &new_tail, 1);
+                assert_ne!(transformed, *wrapper, "expected wrapper rewrite for {sname}");
+                extra_rust.push_str(&transformed);
+                writeln!(
+                    extra_rust,
+                    "fn {sname}_single(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {{ {sname}_shard().run(entry, budget, ctx, mem) }}"
+                )
+                .unwrap();
+                let start = p.va(p.compiled.start + words.start);
+                let end = p.va(p.compiled.start + words.end);
+                write!(bin_rows, "({start:#X}, {end:#X}, {sname}_shard()), ").unwrap();
+                for w in words.start..words.end {
+                    idx_rows[w - shards[0].0.start] = (sidx + 1) as u16;
+                }
+                write!(
+                    single_entries,
+                    "Shard {{ start: {start:#X}, end: {end:#X}, run: {sname}_single }}, "
+                )
+                .unwrap();
+            }
+            writeln!(
+                extra_rust,
+                r#"
+fn chain_table_{pidx}() -> &'static [(u32, u32, &'static fn64_cpu_runtime::c_turn::Shard<'static>)] {{
+    static TABLE: std::sync::LazyLock<Vec<(u32, u32, &'static fn64_cpu_runtime::c_turn::Shard<'static>)>> =
+        std::sync::LazyLock::new(|| vec![{bin_rows}]);
+    &TABLE
+}}
+fn chain_bin_{pidx}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {{
+    fn64_cpu_runtime::c_turn::run_bank_binary(chain_table_{pidx}(), {bank_start:#X}, {bank_end:#X}, entry, budget, ctx, mem)
+}}
+fn chain_idx_{pidx}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {{
+    static INDEX: &[u16] = &{idx_rows:?};
+    fn64_cpu_runtime::c_turn::run_bank_indexed(chain_table_{pidx}(), INDEX, {bank_start:#X}, {bank_start:#X}, {bank_end:#X}, entry, budget, ctx, mem)
+}}
+"#
+            )
+            .unwrap();
+            let proven = p.code_follows.then(|| p.va(p.compiled.end));
+            writeln!(
+                single_table,
+                "    Program {{ name: {:?}, bank: BANK, code_va: {:#X}, code: &{:?}, proven_va: {proven:?}, status: {:#X}, shards: &[{single_entries}] }},",
+                p.name, p.code_va, p.code, p.status
+            )
+            .unwrap();
+            writeln!(
+                bin_table,
+                "    Program {{ name: {:?}, bank: BANK, code_va: {:#X}, code: &{:?}, proven_va: {proven:?}, status: {:#X}, shards: &[Shard {{ start: {bank_start:#X}, end: {bank_end:#X}, run: chain_bin_{pidx} }}] }},",
+                p.name, p.code_va, p.code, p.status
+            )
+            .unwrap();
+            writeln!(
+                idx_table,
+                "    Program {{ name: {:?}, bank: BANK, code_va: {:#X}, code: &{:?}, proven_va: {proven:?}, status: {:#X}, shards: &[Shard {{ start: {bank_start:#X}, end: {bank_end:#X}, run: chain_idx_{pidx} }}] }},",
+                p.name, p.code_va, p.code, p.status
+            )
+            .unwrap();
+        }
+
+        let main = format!(
+            r#"
+        {extra_rust}
+        static SINGLE_PROGS: &[Program] = &[{single_table}];
+        static BIN_PROGS: &[Program] = &[{bin_table}];
+        static IDX_PROGS: &[Program] = &[{idx_table}];
+        thread_local! {{
+            static LOG: std::cell::RefCell<Vec<(GuestWriteEvent, u64)>> = Default::default();
+        }}
+        fn remember(event: GuestWriteEvent) {{
+            if event.range().0 >= DATA_VA - 0x8000_0000 {{
+                LOG.with(|log| log.borrow_mut().push((event, fn64_cpu_runtime::mmio_elapsed_cycles())));
+            }}
+        }}
+        for index in 0..SINGLE_PROGS.len() {{
+            let single = &SINGLE_PROGS[index];
+            let bin = &BIN_PROGS[index];
+            let idx = &IDX_PROGS[index];
+            for budget in [1, 2, 3, 4, 5, 7, 8, 15, 16, 31, 64, 257] {{
+                let mut script = form_script(single, index, 0, 0);
+                script.instructions = budget;
+                for dispatcher in [Dispatcher::Plain, Dispatcher::NativeImages, Dispatcher::NativeImagesAfterRequest] {{
+                    let observed = index == 3;
+                    if observed {{ fn64_cpu_runtime::set_write_observer(Some(remember)); }}
+                    let ref_out = Chained::with_history(single, true).run(single, &script, dispatcher);
+                    let ref_writes = LOG.take();
+
+                    RUNNER_CALLS.set(0);
+                    let bin_out = Chained::new(bin).run(bin, &script, dispatcher);
+                    let bin_calls = RUNNER_CALLS.get();
+                    let bin_writes = LOG.take();
+
+                    RUNNER_CALLS.set(0);
+                    let idx_out = Chained::new(idx).run(idx, &script, dispatcher);
+                    let idx_calls = RUNNER_CALLS.get();
+                    let idx_writes = LOG.take();
+
+                    if observed {{ fn64_cpu_runtime::set_write_observer(None); }}
+                    assert_eq!(ref_out, bin_out, "run_bank_binary mismatch case {{index}} budget {{budget}} {{dispatcher:?}}");
+                    assert_eq!(ref_out, idx_out, "run_bank_indexed mismatch case {{index}} budget {{budget}} {{dispatcher:?}}");
+                    if observed {{
+                        assert_eq!(ref_writes, bin_writes, "binary writes mismatch case {{index}} budget {{budget}}");
+                        assert_eq!(ref_writes, idx_writes, "indexed writes mismatch case {{index}} budget {{budget}}");
+                    }}
+                    #[cfg(not(feature = "diagnostic-targeted-checkpoint"))]
+                    if index == 0 && budget == 257 && dispatcher != Dispatcher::NativeImagesAfterRequest {{
+                        assert!(bin_out.1 > 20, "expected multi-block loop, saw {{}}", bin_out.1);
+                        assert!(bin_calls < bin_out.1 / 4, "expected cross-shard binary chaining: calls={{bin_calls}} blocks={{}}", bin_out.1);
+                        assert!(idx_calls < idx_out.1 / 4, "expected cross-shard indexed chaining: calls={{idx_calls}} blocks={{}}", idx_out.1);
+                    }}
+                }}
+            }}
+        }}
+        "#
+        );
+
+        let source = format!(
+            "{HARNESS}\nstatic PROGRAMS: &[Program] = &[];\n\nfn main() {{\n{main}\n}}\n"
+        );
+        let out_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        let stem = format!("fn64_c_bank_chain_{name}");
+        let source_path = out_dir.join(format!("{stem}.rs"));
+        let binary_path = out_dir.join(&stem);
+        let c_path = source_path.with_extension("c");
+        let o_path = source_path.with_extension("o");
+        std::fs::write(&source_path, source).expect("write the bank chain harness");
+        std::fs::write(&c_path, c).expect("write the bank chain C shards");
+        assert!(Command::new("clang")
+            .args(fn64_cpu_runtime_codegen::turns::c::C_FLAGS)
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&o_path)
+            .status()
+            .unwrap()
+            .success());
+        let mut compile = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()));
+        compile
+            .args(["--edition=2021", "-Cdebuginfo=0", "-Awarnings"])
+            .arg(&source_path)
+            .arg("-C")
+            .arg(format!("link-arg={}", o_path.display()));
+        #[cfg(feature = "diagnostic-targeted-checkpoint")]
+        compile.args(["--cfg", r#"feature="diagnostic-targeted-checkpoint""#]);
+        current_dev_interpreter_link_spec().apply_to_rustc(&mut compile);
+        compile.arg("-o").arg(&binary_path);
+        let compiled = compile.output().expect("run rustc on bank chain harness");
+        assert!(
+            compiled.status.success(),
+            "compiling {stem} failed:\n{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let ran = Command::new(&binary_path)
+            .output()
+            .expect("run bank chain harness");
+        assert!(
+            ran.status.success(),
+            "running {stem} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&ran.stdout),
+            String::from_utf8_lossy(&ran.stderr)
+        );
+    }
+}
+
 mod shared_turn_plan_differential {
     use super::*;
     use fn64_cpu_runtime::cpi::{self, TransferPolicy};

@@ -1567,6 +1567,9 @@ impl fn64_cpu_runtime::LateHostBindings for CanonicalLiveBlockProgramV1 {
         &self,
         range: std::ops::Range<u32>,
     ) -> Option<Option<std::sync::Arc<[u32]>>> {
+        if self.running_thread_publish_pending() {
+            return None;
+        }
         if !self.dynamic_host_bindings_installed() {
             return Some(None);
         }
@@ -1580,14 +1583,16 @@ impl fn64_cpu_runtime::LateHostBindings for CanonicalLiveBlockProgramV1 {
         if self.local_bindings_quiet() {
             return None;
         }
-        let overlays = self.install.overlays.as_ref()?;
-        if overlays.only_resident(range.clone()) {
-            return None;
-        }
+        let calls_only = self
+            .install
+            .overlays
+            .as_ref()
+            .is_none_or(|o| o.only_resident(range.clone()));
         self.kseg0_range_ready_for_per_target(range).then_some(
             fn64_cpu_runtime::LocalTargetCheck {
                 line_clean: super::dynamic_bindings::kseg0_line_is_clean,
                 span_clean: super::dynamic_bindings::kseg0_span_is_clean,
+                calls_only,
             },
         )
     }

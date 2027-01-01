@@ -661,8 +661,9 @@ impl Chained {
         };
         drop(mem);
         let state = format!(
-            "{stop} retired {done} blocks {blocks} stall {} {:?} {:?} {storage:?}",
+            "{stop} retired {done} blocks {blocks} stall {} {:?} {:?} {:?} {storage:?}",
             take_mmio_stall_cycles(),
+            cpi::dcache_tags(),
             ctx.evidence_snapshot_v1(),
             cpi::icache_tags()
         );

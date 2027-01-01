@@ -1571,6 +1571,7 @@ impl BlockProgram {
         mem: &mut Rdram<'_>,
         (run, runner_artifact_identity, origin): RunnerBinding,
     ) -> BlockRun {
+        ctx.provenance.turn_used_c_runner = false;
         let result = crate::run_evidence::generated_with_origin(
             ctx,
             entry,
@@ -1578,6 +1579,12 @@ impl BlockProgram {
             origin,
             |ctx| run(entry, budget, ctx, mem),
         );
+        if ctx.provenance.turn_used_c_runner {
+            ctx.provenance.dispatch_any_c_runner = true;
+        } else {
+            ctx.provenance.dispatch_non_c_runner = true;
+            ctx.provenance.c_runner = false;
+        }
         if !matches!(result.exit, BlockExit::ImageChanged { .. }) {
             self.observe_execution_destination(ExecutionDestinationObservation {
                 destination: entry,

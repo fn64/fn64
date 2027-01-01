@@ -66,12 +66,25 @@ pub const CHECK_NEXT: u16 = 1 << 9;
 /// Prefix stalls include the interlock with the preceding word. An entry
 /// starts with only its own stall. The last three bytes describe admission.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct Cost {
     through: u32,
     own: u8,
     writes: u8,
     prohibited: u8,
     checked: u8,
+}
+
+impl Cost {
+    pub const fn new(through: u32, own: u8, writes: u8, prohibited: u8, checked: u8) -> Self {
+        Self {
+            through,
+            own,
+            writes,
+            prohibited,
+            checked,
+        }
+    }
 }
 
 /// A write reports the size of its pure run in value. A link writes the sign-extended resume
@@ -181,6 +194,7 @@ impl Shard<'_> {
         range: Range<u32>,
     ) -> BlockRun {
         ctx.provenance.c_runner = true;
+        ctx.provenance.turn_used_c_runner = true;
         let pc = entry.pc.get();
         let len = mem.as_slice().len().min(crate::runtime::RDRAM_LEN) as u32 & !3;
         let fast = entry.bank == self.bank
@@ -1409,7 +1423,6 @@ fn continue_turn_in_hot(
                 return;
             }
             (shard.operation)(i as u32, ctx.writable_gprs(), hot.cond & 3, count as u32);
-            hot.regs = ctx.writable_gprs().as_mut_ptr();
             i += count;
             hot.prefix = (i - first) as u32;
             continue;
@@ -1502,7 +1515,6 @@ fn continue_turn_in_hot(
                 return;
             }
         }
-        hot.regs = ctx.writable_gprs().as_mut_ptr();
         hot.prefix = (i + 2 - first) as u32;
         hot.exit = edge;
         return;
@@ -1533,11 +1545,12 @@ fn configure_hot_bounds(
         hot.hi = 0;
         return;
     }
-    if target_check.is_some() || has_dynamic_blocks {
+    let needs_span_check = target_check.is_some_and(|c| !c.calls_only);
+    if needs_span_check || has_dynamic_blocks {
         let lo = shard.base.max(range.start);
         let hi = shard_entry_end(shard).min(range.end);
         let span_ok = lo < hi
-            && target_check.is_none_or(|c| (c.span_clean)(lo, hi))
+            && (!needs_span_check || target_check.is_none_or(|c| (c.span_clean)(lo, hi)))
             && local_call_hosts.is_none_or(|h| !h.overlaps_dynamic(lo, hi));
         if span_ok {
             hot.lo = lo;
@@ -1565,6 +1578,7 @@ fn run_bank_chain<'a>(
     let target_check = std::mem::take(&mut ctx.provenance.local_target_check);
     let native_disjoint = std::mem::take(&mut ctx.provenance.local_native_images_disjoint);
     ctx.provenance.c_runner = true;
+    ctx.provenance.turn_used_c_runner = true;
     if range.start >= range.end
         || entry.bank != initial_shard.bank
         || entry.pc.get() & 3 != 0
@@ -1624,8 +1638,8 @@ fn run_bank_chain<'a>(
                     let mut chain_ok =
                         (native_disjoint || !e.native_lookup_pending()) && ctx.count_is_settled();
                     let mut hot = Hot {
-                        regs: ctx.writable_gprs().as_mut_ptr(),
-                        ram: mem.c_turn_storage().as_mut_ptr(),
+                        regs: std::ptr::null_mut(),
+                        ram: std::ptr::null_mut(),
                         tags: tags.cast_mut().cast(),
                         data_tags: e.clock.dcache.as_ptr().cast(),
                         epoch,
@@ -1669,6 +1683,11 @@ fn run_bank_chain<'a>(
                             local_call_hosts.as_ref(),
                         );
                         let had_hi = hot.hi != 0;
+                        // Re-derive raw pointers immediately before entering C so
+                        // intermediate `&mut ctx` / `&mut mem` borrows never alias
+                        // or invalidate them.
+                        hot.regs = ctx.writable_gprs().as_mut_ptr();
+                        hot.ram = mem.c_turn_storage().as_mut_ptr();
                         hot.exit.kind = Kind::Write as u32;
                         (shard.hot)(&mut hot);
                         if had_hi && hot.hi == 0 {
@@ -1691,7 +1710,8 @@ fn run_bank_chain<'a>(
                                 && local_call_hosts
                                     .as_ref()
                                     .is_none_or(|h| !h.contains_dynamic(hot.pc))
-                                && target_check.is_none_or(|c| (c.line_clean)(hot.pc))
+                                && target_check
+                                    .is_none_or(|c| c.calls_only || (c.line_clean)(hot.pc))
                             {
                                 if let Some(next_shard) = lookup(hot.pc) {
                                     if !std::ptr::eq(next_shard, shard) {
@@ -1760,6 +1780,7 @@ fn run_bank_chain<'a>(
                             let turn_stalls = static_stall + fetch_stall;
                             let kind = hot.exit.kind();
                             let next_pc = hot.exit.value as u32;
+                            let is_call_edge = matches!(kind, Kind::Call | Kind::JumpLink);
                             let chainable_edge = chain_ok
                                 && next_pc >= range.start
                                 && next_pc < range.end
@@ -1794,7 +1815,9 @@ fn run_bank_chain<'a>(
                                     }
                                     Kind::Yield | Kind::Write | Kind::Checked => false,
                                 }
-                                && target_check.is_none_or(|c| (c.line_clean)(next_pc));
+                                && target_check.is_none_or(|c| {
+                                    (!is_call_edge && c.calls_only) || (c.line_clean)(next_pc)
+                                });
                             if chainable_edge {
                                 if let Some(next_shard) = lookup(next_pc) {
                                     if can_fast_shard(next_shard, len) {
@@ -1808,7 +1831,6 @@ fn run_bank_chain<'a>(
                                                 next_pc,
                                                 (kind == Kind::JumpLink).then_some(branch_pc + 8),
                                             );
-                                            hot.regs = ctx.writable_gprs().as_mut_ptr();
                                         }
                                         hot.stalls += turn_stalls;
                                         hot.completed += hot.prefix;
@@ -1880,7 +1902,8 @@ fn run_bank_chain<'a>(
                                     && local_call_hosts
                                         .as_ref()
                                         .is_none_or(|h| !h.contains_dynamic(next_pc))
-                                    && target_check.is_none_or(|c| (c.line_clean)(next_pc))
+                                    && target_check
+                                        .is_none_or(|c| c.calls_only || (c.line_clean)(next_pc))
                                 {
                                     if let Some(next_shard) = lookup(next_pc) {
                                         if can_fast_shard(next_shard, len) {
@@ -2063,14 +2086,14 @@ fn run_bank_chain<'a>(
         total_completed = prior_completed + turn_run.instructions;
         total_turns += hot_turns + 1;
 
-        let next_local_pc = match turn_run.exit {
+        let next_local_edge = match turn_run.exit {
             BlockExit::Transfer(next)
                 if next.bank == entry.bank
                     && local_call_hosts
                         .as_ref()
                         .is_none_or(|h| !h.contains_dynamic(next.pc.get())) =>
             {
-                Some(next.pc.get())
+                Some((next.pc.get(), false))
             }
             BlockExit::ResolveCall {
                 source_bank,
@@ -2081,17 +2104,18 @@ fn run_bank_chain<'a>(
                     .as_ref()
                     .is_some_and(|hosts| !hosts.contains_call_host(target_pc.get())) =>
             {
-                Some(target_pc.get())
+                Some((target_pc.get(), true))
             }
             _ => None,
         };
-        if let Some(next_pc) = next_local_pc {
+        if let Some((next_pc, is_call_edge)) = next_local_edge {
             if turn_run.instructions > 0
                 && !observing
                 && range.contains(&next_pc)
                 && ctx.translation_state_tag() == tlb_tag_before
                 && ctx.count_is_settled()
-                && target_check.is_none_or(|c| (c.line_clean)(next_pc))
+                && target_check
+                    .is_none_or(|c| (!is_call_edge && c.calls_only) || (c.line_clean)(next_pc))
                 && !crate::runtime::with_execution(|e| {
                     e.post_instruction_boundaries_pending()
                         || (!native_disjoint && e.native_lookup_pending())

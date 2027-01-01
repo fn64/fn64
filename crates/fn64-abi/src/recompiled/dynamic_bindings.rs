@@ -3361,7 +3361,16 @@ mod tests {
             host_catalog,
             ProgramArtifactIdentity::new([0x77; 32]),
         );
-        // SAFETY: `storage` lives for the entire duration of the test below.
+        boot_test_catalog_with_dynamic_mapped(storage, resolver, AOT_CALLER_PC, generations);
+    }
+
+    fn boot_test_catalog_with_dynamic_mapped(
+        storage: &mut [u8],
+        resolver: CatalogResolverInstallV1,
+        entry_pc: u32,
+        generations: bool,
+    ) {
+        // SAFETY: `storage` lives for the entire duration of the test run.
         unsafe {
             if generations {
                 let empty = BackedPrecompiledGenerationCatalogV1::new(
@@ -3373,7 +3382,7 @@ mod tests {
                     storage.as_mut_ptr(),
                     storage.len(),
                     CatalogGenerationInstallV1::new(resolver, empty).unwrap(),
-                    test_boot_context(AOT_CALLER_PC),
+                    test_boot_context(entry_pc),
                     0xd100,
                     10,
                 );
@@ -3382,7 +3391,7 @@ mod tests {
                     storage.as_mut_ptr(),
                     storage.len(),
                     resolver,
-                    test_boot_context(AOT_CALLER_PC),
+                    test_boot_context(entry_pc),
                     0xd100,
                     10,
                 );
@@ -3459,5 +3468,247 @@ mod tests {
                 "the callee must see the running thread's handle (generations: {generations})"
             );
         }
+    }
+
+    // Regression: a warm resident C-shard bank with no overlays must still
+    // run the late dynamic host-binding scan on Call/JumpLink edges to a dirty
+    // KSEG0 line instead of chaining past `late_call`.
+    use fn64_cpu_runtime::c_turn::{self, Cost, Effect, Entries, Hot, Kind, Shard};
+
+    const CHAIN_LATE_BASE: u32 = 0x8000_6000;
+    const CHAIN_LATE_CALLEE: usize = 0x40;
+    const CHAIN_LATE_LEN: usize = 0x48;
+    const CHAIN_LATE_BANK: BankId = BankId::new(0xd00a);
+    const CHAIN_LATE_OUT_PA: u32 = 0x4700;
+
+    const fn chain_late_words() -> [u32; CHAIN_LATE_LEN] {
+        let mut w = [0u32; CHAIN_LATE_LEN];
+        w[0] = 0x03e0_8025; // or s0, ra, zero
+        w[1] = 0x2408_0000; // addiu t0, zero, 0
+        w[2] = 0x2508_0001; // addiu t0, t0, 1
+        w[3] = 0x2909_0004; // slti t1, t0, 4
+        w[4] = 0x1520_fffd; // bne t1, zero, word 2
+        w[6] = 0x0c00_0000
+            | (((CHAIN_LATE_BASE + 4 * CHAIN_LATE_CALLEE as u32) >> 2) & 0x03ff_ffff); // jal callee
+        w[8] = 0x3c09_8000; // lui t1, 0x8000
+        w[9] = 0xad22_4700; // sw v0, 0x4700(t1)
+        w[10] = 0x0200_0008; // jr s0
+        w[CHAIN_LATE_CALLEE] = 0x2402_0042; // addiu v0, zero, 0x42
+        w[CHAIN_LATE_CALLEE + 1] = 0x03e0_0008; // jr ra
+        w
+    }
+
+    static CHAIN_LATE_WORDS: [u32; CHAIN_LATE_LEN] = chain_late_words();
+
+    const fn chain_late_costs() -> [Cost; CHAIN_LATE_LEN] {
+        let mut c = [Cost::new(0, 0, 1, 0, 0); CHAIN_LATE_LEN];
+        c[9] = Cost::new(0, 0, 0, 0, 1); // checked store
+        c[4] = Cost::new(0, 0, 0, 1, 0);
+        c[6] = Cost::new(0, 0, 0, 1, 0);
+        c[10] = Cost::new(0, 0, 0, 1, 0);
+        c[CHAIN_LATE_CALLEE + 1] = Cost::new(0, 0, 0, 1, 0);
+        c
+    }
+
+    static CHAIN_LATE_COSTS: [Cost; CHAIN_LATE_LEN] = chain_late_costs();
+
+    extern "C" fn chain_late_op(i: u32, r: &mut [u64; 31], _cond: u32, _limit: u32) -> Effect {
+        let wr = |value| Effect {
+            value,
+            dest: 0,
+            kind: Kind::Write as u32,
+        };
+        match i as usize {
+            0 => r[15] = r[30],
+            1 => r[7] = 0,
+            2 => r[7] += 1,
+            3 => r[8] = u64::from(r[7] < 4),
+            4 => {
+                return if r[8] != 0 {
+                    Effect {
+                        value: u64::from(CHAIN_LATE_BASE + 8),
+                        dest: 0,
+                        kind: Kind::Transfer as u32,
+                    }
+                } else {
+                    Effect {
+                        value: u64::from(CHAIN_LATE_BASE + 24),
+                        dest: 0,
+                        kind: Kind::Fallthrough as u32,
+                    }
+                };
+            }
+            6 => {
+                return Effect {
+                    value: u64::from(CHAIN_LATE_BASE + 4 * CHAIN_LATE_CALLEE as u32),
+                    dest: 31,
+                    kind: Kind::Call as u32,
+                };
+            }
+            8 => r[8] = 0xffff_ffff_8000_0000,
+            10 => {
+                return Effect {
+                    value: r[15],
+                    dest: 0,
+                    kind: Kind::Jump as u32,
+                };
+            }
+            n if n == CHAIN_LATE_CALLEE => r[1] = 0x42,
+            n if n == CHAIN_LATE_CALLEE + 1 => {
+                return Effect {
+                    value: r[30],
+                    dest: 0,
+                    kind: Kind::Jump as u32,
+                };
+            }
+            _ => {}
+        }
+        wr(1)
+    }
+
+    fn chain_late_hot(_: &mut Hot) {}
+
+    static CHAIN_LATE_SHARD: std::sync::LazyLock<Shard<'static>> =
+        std::sync::LazyLock::new(|| Shard {
+            bank: CHAIN_LATE_BANK,
+            extent: CHAIN_LATE_BASE..CHAIN_LATE_BASE + 4 * CHAIN_LATE_LEN as u32,
+            base: CHAIN_LATE_BASE,
+            words: &CHAIN_LATE_WORDS,
+            hot: chain_late_hot,
+            entries: Entries::Resident(CHAIN_LATE_LEN),
+            costs: &CHAIN_LATE_COSTS,
+            operation: chain_late_op,
+        });
+
+    thread_local! {
+        static CHAIN_LATE_ENABLED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn chain_late_runner(
+        e: ExecutionKey,
+        b: InstructionBudget,
+        c: &mut RsContext,
+        m: &mut Rdram<'_>,
+    ) -> fn64_cpu_runtime::BlockRun {
+        let shard: &'static Shard<'static> = &CHAIN_LATE_SHARD;
+        if CHAIN_LATE_ENABLED.get() {
+            c_turn::run_bank_binary(
+                &[(
+                    CHAIN_LATE_BASE,
+                    CHAIN_LATE_BASE + 4 * CHAIN_LATE_LEN as u32,
+                    shard,
+                )],
+                CHAIN_LATE_BASE,
+                CHAIN_LATE_BASE + 4 * CHAIN_LATE_LEN as u32,
+                e,
+                b,
+                c,
+                m,
+            )
+        } else {
+            shard.run(e, b, c, m)
+        }
+    }
+
+    struct ChainLateRecognizer;
+
+    impl DynamicHostBindingRecognizerV1 for ChainLateRecognizer {
+        fn recognizer_id(&self) -> &'static str {
+            "chain-late-call.v1"
+        }
+
+        fn recognize(
+            &self,
+            input: &DynamicHostBindingScanInputV1<'_>,
+        ) -> Result<DynamicHostBindingScanOutcomeV1, String> {
+            let proposals = input
+                .words
+                .windows(2)
+                .enumerate()
+                .filter(|(_, w)| *w == [0x2402_0042, 0x03e0_0008])
+                .map(|(i, _)| {
+                    let start = input.physical_start + 4 * i as u32;
+                    DynamicHostBindingProposalV1 {
+                        target_pc: input.va_start + 4 * i as u32,
+                        shim: AbiHostShimV1::OsSiDeviceBusy,
+                        backing_physical_start: start,
+                        backing_physical_end: start + 12,
+                        auxiliary_backing_ranges: Vec::new(),
+                        depends_on_targets: Vec::new(),
+                    }
+                })
+                .collect();
+            Ok(DynamicHostBindingScanOutcomeV1 {
+                proposals,
+                ambiguities: Vec::new(),
+                running_thread_global: None,
+            })
+        }
+    }
+
+    fn run_chain_late_call(chain: bool, generations: bool) -> (u32, usize) {
+        CHAIN_LATE_ENABLED.set(chain);
+        with_executor(|executor| *executor = fn64_runtime::Executor::new());
+        with_host(|host| *host = crate::HostState::default());
+        crate::configure_tv_type(fn64_runtime::TvType::Ntsc);
+        let mut storage = crate::test_support::process_lifetime_rdram_with_len(0x10000);
+        for (i, &w) in CHAIN_LATE_WORDS.iter().enumerate() {
+            put_word_storage(&mut storage, (CHAIN_LATE_BASE & 0x1fff_ffff) + 4 * i as u32, w);
+        }
+        put_word_storage(&mut storage, CHAIN_LATE_OUT_PA, 0xffff_ffff);
+        let mut program = BlockProgram::new();
+        program.set_execution_destination_history_enabled(false);
+        program
+            .register(
+                CodeBank::new(
+                    CHAIN_LATE_BANK,
+                    GuestPc::new(CHAIN_LATE_BASE),
+                    CHAIN_LATE_WORDS.to_vec(),
+                )
+                .unwrap(),
+                GeneratedBankRunner::new_with_artifact_identity(
+                    CHAIN_LATE_BANK,
+                    chain_late_runner,
+                    ProgramArtifactIdentity::new([0x55; 32]),
+                ),
+            )
+            .unwrap();
+        let entry = ExecutionKey::new(CHAIN_LATE_BANK, GuestPc::new(CHAIN_LATE_BASE));
+        let resolver = CatalogResolverInstallV1::new_with_abi_host_catalog(
+            CatalogBlockProgramV1::new(program, entry, InstructionBudget::new(4096).unwrap())
+                .unwrap(),
+            issue_abi_host_function_catalog_v1(Vec::new()).unwrap(),
+            ProgramArtifactIdentity::new([0x77; 32]),
+        );
+        boot_test_catalog_with_dynamic_mapped(&mut storage, resolver, CHAIN_LATE_BASE, generations);
+        install_dynamic_host_binding_recognizer_v1(Box::new(ChainLateRecognizer));
+        mark_line_dirty((CHAIN_LATE_BASE & 0x1fff_ffff) + 4 * CHAIN_LATE_CALLEE as u32);
+        crate::run_to_idle();
+        assert!(crate::is_thread_dead(0xd100));
+        let bound = copy_dynamic_host_binding_evidence_v1()
+            .unwrap()
+            .active_bindings
+            .len();
+        let out = Rdram::new(&mut storage)
+            .load_w(fn64_cpu_runtime::RDRAM_VBASE + u64::from(CHAIN_LATE_OUT_PA)) as u32;
+        with_executor(|executor| *executor = fn64_runtime::Executor::new());
+        with_host(|host| *host = crate::HostState::default());
+        (out, bound)
+    }
+
+    #[test]
+    fn single_shard_run_binds_late_host() {
+        assert_eq!(run_chain_late_call(false, false), (0, 1));
+        assert_eq!(run_chain_late_call(false, true), (0, 1));
+    }
+
+    #[test]
+    fn c_shard_bank_chain_binds_late_host() {
+        assert_eq!(run_chain_late_call(true, false), (0, 1));
+    }
+
+    #[test]
+    fn c_shard_bank_chain_binds_late_host_generations() {
+        assert_eq!(run_chain_late_call(true, true), (0, 1));
     }
 }

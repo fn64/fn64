@@ -1054,6 +1054,7 @@ pub(super) fn dispatch_unified_catalog_slice_within(
                 unreachable!("no catalog holds wide code at {entry}")
             }
             UnifiedCatalogTargetV1::Static(entry) => {
+                ctx.begin_dispatch_c_runner_tracking();
                 let dispatched = fn64_cpu_runtime::with_mmio_turn(instructions, || {
                     fn64_cpu_runtime::span::within(room, || {
                         live.dispatch_exposing_exceptions_at_budget(entry, turn_budget, ctx, mem)

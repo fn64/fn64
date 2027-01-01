@@ -3001,3 +3001,130 @@ fn guest_write_boundary_ranges_skip_gap_pages_between_disjoint_regions() {
 
     super::set_guest_write_boundary_observer(prev);
 }
+
+#[test]
+fn last_run_used_c_runner_clears_across_dispatches_and_mixed_slices() {
+    use crate::{
+        BankId, BlockExit, BlockProgram, BlockRun, CatalogBlockProgramV1, CodeBank, ExecutionKey,
+        GeneratedBankRunner, GuestPc, HostFunctionCatalogV1, InstructionBudget,
+        NoLateHostBindings, ProgramArtifactIdentity,
+    };
+
+    const BANK_C: BankId = BankId::new(10);
+    const BANK_LEGACY: BankId = BankId::new(11);
+    const PC_C: u32 = 0x8000_1000;
+    const PC_LEGACY: u32 = 0x8000_2000;
+
+    fn c_like_runner(
+        _entry: ExecutionKey,
+        _budget: InstructionBudget,
+        ctx: &mut RecompContext,
+        _mem: &mut Rdram<'_>,
+    ) -> BlockRun {
+        ctx.provenance.c_runner = true;
+        ctx.provenance.turn_used_c_runner = true;
+        BlockRun::new(
+            BlockExit::Transfer(ExecutionKey::new(BANK_LEGACY, GuestPc::new(PC_LEGACY))),
+            1,
+        )
+    }
+
+    fn legacy_runner(
+        _entry: ExecutionKey,
+        _budget: InstructionBudget,
+        _ctx: &mut RecompContext,
+        _mem: &mut Rdram<'_>,
+    ) -> BlockRun {
+        BlockRun::new(
+            BlockExit::Checkpoint(ExecutionKey::new(BANK_LEGACY, GuestPc::new(PC_LEGACY))),
+            1,
+        )
+    }
+
+    fn c_only_runner(
+        _entry: ExecutionKey,
+        _budget: InstructionBudget,
+        ctx: &mut RecompContext,
+        _mem: &mut Rdram<'_>,
+    ) -> BlockRun {
+        ctx.provenance.c_runner = true;
+        ctx.provenance.turn_used_c_runner = true;
+        BlockRun::new(
+            BlockExit::Checkpoint(ExecutionKey::new(BANK_C, GuestPc::new(PC_C))),
+            1,
+        )
+    }
+
+    let mut storage = vec![0u8; 0x4000];
+    let mut mem = Rdram::new(&mut storage);
+    let mut ctx = RecompContext::new();
+    let hosts = HostFunctionCatalogV1::new(Vec::new()).unwrap();
+    let entry_c = ExecutionKey::new(BANK_C, GuestPc::new(PC_C));
+    let budget = InstructionBudget::new(8).unwrap();
+
+    // Pure C-shard dispatch reports true.
+    let mut pure_c = BlockProgram::new();
+    pure_c
+        .register(
+            CodeBank::new(BANK_C, GuestPc::new(PC_C), vec![0]).unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                BANK_C,
+                c_only_runner,
+                ProgramArtifactIdentity::new([1; 32]),
+            ),
+        )
+        .unwrap();
+    let pure_c = CatalogBlockProgramV1::new(pure_c, entry_c, budget).unwrap();
+    ctx.begin_dispatch_c_runner_tracking();
+    let _ = pure_c
+        .dispatch_exposing_exceptions_at_budget(
+            entry_c,
+            &hosts,
+            &NoLateHostBindings,
+            budget,
+            &mut ctx,
+            &mut mem,
+        )
+        .unwrap();
+    assert!(ctx.last_run_used_c_runner());
+
+    // Starting a new dispatch resets the flag; a mixed C -> legacy slice must report false.
+    let mut mixed = BlockProgram::new();
+    mixed
+        .register(
+            CodeBank::new(BANK_C, GuestPc::new(PC_C), vec![0]).unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                BANK_C,
+                c_like_runner,
+                ProgramArtifactIdentity::new([2; 32]),
+            ),
+        )
+        .unwrap();
+    mixed
+        .register(
+            CodeBank::new(BANK_LEGACY, GuestPc::new(PC_LEGACY), vec![0]).unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                BANK_LEGACY,
+                legacy_runner,
+                ProgramArtifactIdentity::new([3; 32]),
+            ),
+        )
+        .unwrap();
+    let mixed = CatalogBlockProgramV1::new(mixed, entry_c, budget).unwrap();
+    ctx.begin_dispatch_c_runner_tracking();
+    assert!(!ctx.last_run_used_c_runner());
+    let _ = mixed
+        .dispatch_exposing_exceptions_at_budget(
+            entry_c,
+            &hosts,
+            &NoLateHostBindings,
+            budget,
+            &mut ctx,
+            &mut mem,
+        )
+        .unwrap();
+    assert!(
+        !ctx.last_run_used_c_runner(),
+        "mixed C + legacy dispatch must not skip external RDRAM writer notification"
+    );
+}

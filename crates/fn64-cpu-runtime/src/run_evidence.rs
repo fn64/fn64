@@ -216,11 +216,18 @@ impl LocalCallHosts {
 pub struct LocalTargetCheck {
     pub line_clean: fn(u32) -> bool,
     pub span_clean: fn(u32, u32) -> bool,
+    /// When `true`, only call edges (`Call` / `JumpLink` / `ResolveCall`)
+    /// require `line_clean`; non-call transfers and intra-shard spans in the
+    /// range cannot stand in for a dynamic block and skip dirty-line checks.
+    pub calls_only: bool,
 }
 
 #[derive(Default, Debug)]
 pub(crate) struct Provenance {
     pub c_runner: bool,
+    pub turn_used_c_runner: bool,
+    pub dispatch_any_c_runner: bool,
+    pub dispatch_non_c_runner: bool,
     pub local_range: Range<u32>,
     pub local_call_hosts: Option<LocalCallHosts>,
     pub local_target_check: Option<LocalTargetCheck>,

@@ -943,9 +943,18 @@ impl RecompContext {
         }
     }
 
+    /// Reset per-dispatch C-runner tracking before a static catalog slice so
+    /// [`Self::last_run_used_c_runner`] reports true only when every generated
+    /// turn executed during that dispatch used a C-shard runner.
+    #[inline]
+    pub fn begin_dispatch_c_runner_tracking(&mut self) {
+        self.provenance.dispatch_any_c_runner = false;
+        self.provenance.dispatch_non_c_runner = false;
+    }
+
     #[inline]
     pub fn last_run_used_c_runner(&self) -> bool {
-        self.provenance.c_runner
+        self.provenance.dispatch_any_c_runner && !self.provenance.dispatch_non_c_runner
     }
 
     #[inline]
