@@ -10,7 +10,7 @@
 # enqueueing, land.sh refuses standing landings when the latest completed authoritative main CI
 # workflow is red (--allow-red-ci / FN64_ALLOW_RED_CI=1 overrides strictly for CI-recovery commits).
 #
-# Usage: scripts/land.sh [--holder NAME] [--skip-full-gate] [--stale-ok] [--full] [--allow-revert "REASON"] [--allow-red-ci]
+# Usage: scripts/land.sh [--holder NAME] [--skip-full-gate] [--stale-ok] [--full] [--allow-revert "REASON"] [--allow-red-ci] [--allow-regression CARD REASON]
 #   The landing runs in its own process group; pidfile <git-common-dir>/fn64-gate-runs/<holder>.pid.
 #   --full  gate every crate, not just the changed ones and their reverse dependencies
 #   --skip-full-gate  the full gate already passed on this exact tree (a receipt exists)
@@ -41,6 +41,7 @@ stale_ok=0
 whole=0
 allow_red_ci=0
 revert_reason=()
+flagship_args=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --holder) holder="$2"; shift 2 ;;
@@ -48,6 +49,9 @@ while [[ $# -gt 0 ]]; do
     --stale-ok) stale_ok=1; shift ;;
     --full) whole=1; shift ;;
     --allow-red-ci) allow_red_ci=1; shift ;;
+    --allow-regression)
+      [[ $# -ge 3 ]] || { echo "expected --allow-regression CARD REASON" >&2; exit 2; }
+      flagship_args=(--allow-regression "$2" "$3"); shift 3 ;;
     --allow-revert) [[ $# -ge 2 && -n "$2" ]] || { echo "land: --allow-revert needs a reason" >&2; exit 2; }
       revert_reason=(--reason "$2"); shift 2 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
@@ -57,6 +61,7 @@ done
 # Own process group + pidfile for the whole landing (gate included); see pipeline-gate-run.py.
 if [[ -z "${FN64_GATE_RUN:-}" ]]; then
   relaunch=(--holder "$holder")
+  [[ ${#flagship_args[@]} -gt 0 ]] && relaunch+=("${flagship_args[@]}")
   [[ $skip_full -eq 1 ]] && relaunch+=(--skip-full-gate)
   [[ $stale_ok -eq 1 ]] && relaunch+=(--stale-ok)
   [[ $whole -eq 1 ]] && relaunch+=(--full)
@@ -109,6 +114,7 @@ if [[ $skip_full -eq 1 ]] && ! have_receipt; then
 fi
 if ! have_receipt; then
   gate_args=()
+  [[ ${#flagship_args[@]} -gt 0 ]] && gate_args+=("${flagship_args[@]}")
   [[ $whole -eq 1 ]] && gate_args+=(--full)
   [[ $stale_ok -eq 1 ]] && gate_args+=(--stale-ok)
   FN64_GATE_CLASS=land scripts/local-gate.sh ${gate_args[@]+"${gate_args[@]}"}

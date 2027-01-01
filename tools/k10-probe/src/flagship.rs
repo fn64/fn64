@@ -47,9 +47,13 @@ fn capture(sheet: &mut [u8], slot: usize, field: &fn64_render::PresentedPostViFi
             sheet[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
         }
     }
+    picture_hash(field.width(), field.height(), rgba)
+}
+
+fn picture_hash(width: u32, height: u32, rgba: &[u8]) -> String {
     let mut hash = Sha256::new();
-    hash.update(field.width().to_be_bytes());
-    hash.update(field.height().to_be_bytes());
+    hash.update(width.to_be_bytes());
+    hash.update(height.to_be_bytes());
     hash.update(rgba);
     format!("{:x}", hash.finalize())
 }
@@ -110,6 +114,8 @@ pub(super) fn run(probe: GeneratedProbe) {
     let mut drain = GuestDrain::default();
     let mut sheet = vec![0; WIDTH * HEIGHT * PINS * 4];
     let mut pictures = Vec::new();
+    let mut hd_pictures = Vec::new();
+    let mut hd_ranges: Vec<(u64, u64)> = Vec::new();
     let mut hd = 0;
     let mut wide = 0;
     let mut switches = 0;
@@ -149,6 +155,10 @@ pub(super) fn run(probe: GeneratedProbe) {
             Ok(g) => {
                 assert_eq!(g.scale(), 4);
                 hd += 1;
+                match hd_ranges.last_mut() {
+                    Some((_, end)) if *end + 1 == n => *end = n,
+                    _ => hd_ranges.push((n, n)),
+                }
                 if PresentationWidescreenMode::infer_from_geometry_width(
                     field.width(),
                     g.scale(),
@@ -173,6 +183,11 @@ pub(super) fn run(probe: GeneratedProbe) {
         }
         if let Ok(slot) = pins.binary_search(&n) {
             pictures.push(capture(&mut sheet, slot, &field));
+            hd_pictures.push(
+                geometry
+                    .ok()
+                    .map(|g| picture_hash(g.width(), g.height(), g.rgba8())),
+            );
         }
     }
     assert!(fn64_abi::session_crash().is_none(), "guest crashed");
@@ -184,6 +199,7 @@ pub(super) fn run(probe: GeneratedProbe) {
     let report = serde_json::json!({
         "engine_sha": FN64_SHA, "dirty": FN64_DIRTY, "rom_sha256": boot.rom_sha256_hex,
         "script_sha256": replay.input_sha256(), "pins": pins, "pictures": pictures,
+        "hd_picture_hashes": hd_pictures, "hd_ranges": hd_ranges,
         "instructions_per_field": (end - begin) as f64 / (pins[PINS-1] - pins[0] + 1) as f64,
         "native_instructions": generated, "non_idle_native_share": generated as f64 / active as f64,
         "play_native_instructions": play_native, "play_native_share": play_native as f64 / non_idle as f64,

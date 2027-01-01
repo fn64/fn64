@@ -789,7 +789,11 @@ The presentation and cost window runs from the first to the last pin inclusive.
 
 The shared session boot enables 4× geometry and 16:9. At each pin the probe
 hashes the exact 1× post-VI width and height (big-endian u32) and RGBA bytes,
-then writes a strip of those pictures beside the JSON. The HD and wide counts
+then writes a strip of those pictures beside the JSON. It separately reads
+the delivered 4× presentation image and hashes its dimensions and RGBA
+bytes at each pin. All five pins must have HD geometry. `hd_ranges` lists
+inclusive runs of enhanced fields for diagnosing a missing picture.
+The HD and wide counts
 come from delivered geometry, including completion of pending GPU work.
 Native counts and shares cover both the entire session and the play window.
 Some mapped programs run native code only during boot. Native share divides
@@ -808,19 +812,27 @@ lives in `flagship_paths` in the standalone train runner. Explicit `--full`
 and `--exhaustive` always run it. A normal non-Rust gate skips it. Hosted CI
 runs the asset-free tests and skips private play.
 
-Keep the panel, assets, baseline and run directories outside git. Set
-`FN64_FLAGSHIP_PANEL` or use
+Keep the panel, assets, baseline and run directories outside git. Production
+uses `$HOME/.local/state/pm/fn64-corpus-audit/flagship/panel.json` and requires
+six scenes with exactly one additional pack pass. For diagnostics only,
+set `FN64_FLAGSHIP_PANEL` or use
 `${XDG_STATE_HOME:-$HOME/.local/state}/pm/fn64-corpus-audit/flagship/panel.json`.
 The panel schema is `fn64.flagship.v1`. Its `scenes` object maps one to six
 normalized ROM SHA-256 keys to objects with `rom`, `script`, `pins` and an
 optional `pack` archive. Paths resolve relative to the panel. The optional
-archive adds a second playthrough that must load overrides. The input
-fingerprint binds the ROM identities, script and pack bytes and pin positions.
+archive adds a second playthrough that must load overrides and change
+at least one 4× picture relative to stock. The input fingerprint binds the
+ordered ROM identities, script and pack bytes and pin positions.
 Changing the selection or stimuli requires a new reviewed baseline.
 
 For initial setup on a clean, known-good revision, run
 `scripts/pipeline-slot.sh -- python3 scripts/flagship-card.py --write-baseline`.
 This creates `baseline.json` next to the panel and refuses to replace it.
+At the production path it also pins the panel and baseline digests in the
+HMAC-signed `fn64-gate-receipts/.flagship.json` under the common Git directory.
+All worktrees share these pins and the append-only waiver ledger in that file.
+Keep this state, its initialization marker and the receipt key together.
+A missing or damaged initialized ledger blocks signing and reinitialization.
 Inspect each contact sheet to confirm the scene. To advance the baseline
 after a passing landing, archive the previous one outside the checkout first.
 Run the same command without `--write-baseline` to compare. Each private
@@ -837,9 +849,19 @@ gain a reason and HD/SD switches cannot increase. The host instruction limit
 is 102% of the baseline for the same window. These are regression checks.
 A scene with no existing widescreen coverage can still pass.
 
-`scripts/local-gate.sh --allow-regression CARD "reason"` records a regression
-waiver in the signed receipt. The first use starts a seven-day period for
-that card. Reusing the card cannot extend it. Setup errors and invalid runs
-cannot be waived. The train checks expiry when reading the receipt and again
-before pushing. In-scope patch receipts and unsigned train markers cannot
-stand in for a measured tree.
+Both `scripts/land.sh` and `scripts/local-gate.sh` accept
+`--allow-regression CARD "reason"`. The card must be a positive decimal
+number. A leading hash or zeros do not change its identity. The first
+waived run fixes the reason, original commit, affected scenes and metrics,
+and a seven-day expiry. Coverage extends to descendants and train replays
+of that commit. The maximum loss is the observed field or switch count
+or, for host cost, the observed percentage increase rounded up to the
+next whole percent. Crashes, hangs, picture changes at either resolution,
+native regressions, new refusals, missing pack effects, invalid evidence
+and setup errors always fail.
+
+The train checks the actual landing tip against main even when its tree
+has an old receipt. It checks the signed card and expiry before pushing.
+In-scope patch receipts and unsigned train markers cannot stand in for
+a measured tip. Main-watch uses the same ledger on replays and rechecks an
+unchanged green head when its earliest waiver expires.

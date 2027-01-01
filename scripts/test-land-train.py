@@ -39,6 +39,42 @@ def load_land_train():
 lt = load_land_train()
 
 
+class FlagshipRevert(unittest.TestCase):
+    def test_reverting_engine_cannot_reuse_old_docs_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def git(*args):
+                return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=t@example.invalid",
+                                                "-c", "commit.gpgsign=false", *args], cwd=root, text=True).strip()
+
+            git("init", "-q")
+            git("commit", "--allow-empty", "-qm", "base")
+            git("update-ref", lt.MAIN_REF, "HEAD")
+            log = root / "docs.md"
+            log.touch()
+            git("add", "docs.md")
+            git("commit", "-qm", "docs")
+            train = lt.Train(root)
+            docs, tree = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
+            meta = dict(head=docs, steps=1, run_id="docs", log=str(log), holder="test")
+            train.record_receipt(tree, meta)
+            self.assertTrue(train.landable(docs))
+            git("update-ref", lt.MAIN_REF, docs)
+            code = root / "crates/fn64-runtime/src/lib.rs"
+            code.parent.mkdir(parents=True)
+            code.touch()
+            git("add", "crates")
+            git("commit", "-qm", "engine")
+            git("update-ref", lt.MAIN_REF, "HEAD")
+            git("revert", "--no-edit", "HEAD")
+            tip = git("rev-parse", "HEAD")
+            self.assertEqual(tree, git("rev-parse", "HEAD^{tree}"))
+            self.assertTrue(train.needs_flagship(tree, tip))
+            self.assertIsNone(train.landable(tip))
+            self.assertFalse(train.full_receipt(tree, tip=tip))
+            self.assertFalse(train.train_receipt(tree, tip))
+
+
 def make_run(
     run_id: int,
     workflow_name: str,

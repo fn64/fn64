@@ -305,6 +305,7 @@ class Watch:
         out = self.root / f"gate-{head[:12]}.log"
         env = dict(os.environ, FN64_GATE_TIMINGS=str(self.timings), FN64_GATE_CLASS="watch",
                    FN64_MAIN_WATCH="1", PM_SLOT_CLASS="ci")
+        env.pop("FN64_FLAGSHIP_PANEL", None)
         env.pop("FN64_GATE_RUN", None)  # its own gate run (process group, pidfile, timings)
         log(f"full gate on {head[:12]}, log {out}")
         with open(out, "w") as fh:
@@ -325,7 +326,17 @@ class Watch:
         if any("cargo" in a for a in cmd):
             cmd = ["scripts/pipeline-slot.sh", "--holder", "main-watch-bisect", "--", *cmd]
         env = dict(os.environ, FN64_MAIN_WATCH="1", PM_SLOT_CLASS="ci")
-        rc = self.run(cmd, STEP_TIMEOUT_S, env=env)
+        env.pop("FN64_FLAGSHIP_PANEL", None)
+        if "scripts/flagship-card.py" in cmd:
+            # The original gate deleted its temporary receipt before bisection.
+            with tempfile.TemporaryDirectory() as scratch:
+                env["FN64_GATE_RUN_ID"] = f"watch-replay-{os.getpid()}"
+                cmd = ["python3", "scripts/flagship-card.py", "--receipt", str(Path(scratch) / "receipt")]
+                rc = self.run(cmd, STEP_TIMEOUT_S, env=env)
+            if rc not in (0, 1):
+                raise Inconclusive("invalid flagship replay or missing private setup")
+        else:
+            rc = self.run(cmd, STEP_TIMEOUT_S, env=env)
         if rc == TIMED_OUT:
             raise Inconclusive(f"{' '.join(argv)[:120]} timed out (a build-slot wait counts)")
         return rc == 0
@@ -390,8 +401,9 @@ class Watch:
         self.settle_pending()
         head = self.fetch_main()
         st = self.state()
-        if head == st["last_checked"]:
+        if head == st["last_checked"] and time.time() < st.get("waiver_expiry", float("inf")):
             return self.passed(st, "unchanged")
+        st.pop("waiver_expiry", None)
         if self.has_receipt(head):
             ok, failed, out = True, [], "full-gate receipt"
         else:
@@ -420,6 +432,15 @@ class Watch:
             if self.red.exists():
                 self.red.unlink()
                 self.notify("green", f"main is green again at {head[:12]}", head=head)
+            # A deadline can only force another gate. Admission always checks
+            # the signed receipt and ledger through land-train.
+            tree = git("rev-parse", f"{head}^{{tree}}", cwd=self.cwd)
+            receipt = self.common / "fn64-gate-receipts" / tree
+            if receipt.is_file():
+                with contextlib.suppress(OSError, ValueError, TypeError, KeyError, AttributeError):
+                    grants = json.loads(receipt.read_bytes())["flagship"]["waivers"]
+                    if grants:
+                        st["waiver_expiry"] = min(int(w["expires"]) for w in grants)
             st.update(last_checked=head, last_green=head)
             log(f"{head[:12]} green ({out})")
             return self.passed(st, "green")
@@ -429,6 +450,7 @@ class Watch:
         # Only now: an exception above leaves last_checked behind, so the next pass gates
         # this head again instead of dropping its diagnosis.
         st = self.state()
+        st.pop("waiver_expiry", None)
         st["last_checked"] = head
         return self.passed(st, outcome)
 

@@ -815,28 +815,139 @@ def describe_reverts(cwd, sha, found):
 FLAGSHIP_PREFIXES = tuple("crates/fn64-" + name + "/" for name in (
     "abi", "app", "audio", "boot-harness", "cpu-runtime", "cpu-runtime-codegen",
     "diag", "discover", "discover-core", "extension-host", "net", "recomp", "rom-intake",
-    "runtime", "session", "shell", "timing-trace", "title", "ui",
+    "runtime", "session", "shell", "timing-trace", "title", "ui", "relay-local", "release-harness",
 )) + ("crates/fn64-render", "vendor/", ".cargo/", "tools/k10-probe/")
 
 
 def flagship_paths(paths):
-    return any(p.startswith(FLAGSHIP_PREFIXES) or p in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
-               for p in paths)
+    inputs = {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "tools/corpus-reel/src/boot.rs",
+              "scripts/build-aot-gate.sh", "scripts/flagship-card.py"}
+    return any(p.startswith(FLAGSHIP_PREFIXES) or p in inputs for p in paths)
 
 
-def valid_flagship(card, head, run_id):
-    if (not isinstance(card, dict) or card.get("engine_sha") != head or card.get("run_id") != run_id
+WEEK = 7 * 86400
+WAIVABLE = re.compile(r"scene [1-6](?: \+ pack)? (?:hd_fields|ws_fields|HD/SD switches|instructions/field)")
+
+
+def card_number(value):
+    if not re.fullmatch(r"#?[0-9]{1,80}", value) or not (number := value.lstrip("#0")):
+        raise ValueError("expected a positive card number")
+    return number
+
+
+class FlagshipPolicy:
+    """The train runs standalone. Keep the signing and admission rules together here."""
+
+    def __init__(self, directory, cwd, key):
+        self.path = directory / ".flagship.json"
+        self.cwd = cwd
+        self.key = key
+
+    def sign(self, doc):
+        return dict(doc, mac=Train.receipt_mac(self.key, doc))
+
+    def authentic(self, doc):
+        return hmac.compare_digest(str(doc.get("mac", "")), Train.receipt_mac(self.key, doc))
+
+    def read(self):
+        state = json.loads(self.path.read_bytes())
+        if not self.authentic(state) or state["schema"] != "flagship-policy-v1":
+            raise ValueError("invalid flagship policy")
+        return state
+
+    @contextlib.contextmanager
+    def edit(self, initialize=False):
+        # A separate lock survives atomic replacement. Concurrent issuers must see
+        # the first issuance before deciding whether their card already exists.
+        with self.path.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if initialize and not self.path.exists():
+                self.path.with_suffix(".initialized").touch(exist_ok=False)
+                state = dict(schema="flagship-policy-v1", waivers={}, restacks=[])
+            else:
+                state = self.read()
+            yield state
+            signed = self.sign(state)
+            if signed != state:
+                tmp = self.path.with_suffix(f".{os.getpid()}.tmp")
+                tmp.write_text(json.dumps(signed))
+                os.replace(tmp, self.path)
+
+    def pin(self, panel, baseline):
+        with self.edit(initialize=True) as state:
+            state.update(panel_sha256=panel, baseline_sha256=baseline)
+
+    @staticmethod
+    def matches(state, panel, baseline):
+        return state["panel_sha256"] == panel and state["baseline_sha256"] == baseline
+
+    def active(self, state, head):
+        now = time.time()
+        for w in state["waivers"].values():
+            if not (w["issued"] <= now < w["expires"] == w["issued"] + WEEK
+                    and self.matches(state, w["panel_sha256"], w["baseline_sha256"])):
+                continue
+            roots = [w["head"]] + [tip for card, tip in state["restacks"] if card == w["card"]]
+            if head in roots or any(git("merge-base", "--is-ancestor", root, head, cwd=self.cwd,
+                                       check=False).returncode == 0 for root in roots):
+                yield w
+
+    def restack(self, source, tip):
+        with self.edit() as state:
+            for w in self.active(state, source):
+                pair = [w["card"], tip]
+                if pair not in state["restacks"]:
+                    state["restacks"].append(pair)
+
+    @staticmethod
+    def covers(grants, limits):
+        return bool(limits) and all(WAIVABLE.fullmatch(name) and type(delta) is int and delta > 0
+                                    and any(w["limits"].get(name, 0) >= delta for w in grants)
+                                    for name, delta in limits.items())
+
+    @staticmethod
+    def check_request(request):
+        number, reason = card_number(request[0]), request[1].strip()
+        if not reason:
+            raise ValueError("expected waiver reason")
+        return number, reason
+
+    def authorize(self, head, limits, request):
+        if not limits or not all(WAIVABLE.fullmatch(name) for name in limits):
+            return []
+        with self.edit() as state:
+            if request:
+                number, reason = self.check_request(request)
+                now = int(time.time())
+                w = state["waivers"].setdefault(number, dict(
+                    card=number, reason=reason, issued=now, expires=now + WEEK, head=head, limits=limits,
+                    panel_sha256=state["panel_sha256"], baseline_sha256=state["baseline_sha256"]))
+                if w["reason"] != reason or w not in self.active(state, head):
+                    raise ValueError("expired or conflicting waiver")
+            grants = [w for w in self.active(state, head) if w["limits"].keys() & limits.keys()]
+            return grants if self.covers(grants, limits) else []
+
+
+def valid_flagship(card, head, run_id, policy=None):
+    if (not policy or not isinstance(card, dict) or not policy.authentic(card)
+            or card.get("engine_sha") != head or not run_id or card.get("run_id") != run_id
             or not re.fullmatch(r"[a-f0-9]{40}", head) or type(card.get("exit")) is not int or card["exit"] != 0
+            or card.get("scenes") != 6 or card.get("packs") != 1
             or not isinstance(card.get("failures"), list)
             or not all(re.fullmatch(r"[a-f0-9]{64}", str(card.get(k, "")))
                        for k in ("panel_sha256", "baseline_sha256", "card_sha256"))):
         return False
-    if not card["failures"]:
-        return "waiver" not in card
-    w = card.get("waiver")
-    return (isinstance(w, dict) and all(isinstance(w.get(k), str) and w[k].strip() for k in ("card", "reason"))
-            and type(w.get("issued")) is int and w.get("expires") == w["issued"] + 7 * 86400
-            and w["issued"] <= time.time() < w["expires"])
+    try:
+        state = policy.read()
+        if not policy.matches(state, card["panel_sha256"], card["baseline_sha256"]):
+            return False
+        if not card["failures"]:
+            return not card.get("waivers") and not card.get("limits")
+        grants = list(policy.active(state, head))
+        return (isinstance(card["waivers"], list) and all(w in grants for w in card["waivers"])
+                and set(card["limits"]) == set(card["failures"]) and policy.covers(card["waivers"], card["limits"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 class Train:
@@ -888,8 +999,10 @@ class Train:
             raise Stopped(self.stop[0])
 
     def run_gate(self):
+        env = dict(os.environ, FN64_GATE_CLASS="train")
+        env.pop("FN64_FLAGSHIP_PANEL", None)
         child = subprocess.Popen(["bash", "-c", self.gate], cwd=self.wt, start_new_session=True, pass_fds=_INHERIT,
-                                 env=dict(os.environ, FN64_GATE_CLASS="train"))
+                                 env=env)
         # The gate's process group, for the next train to sweep if this runner is killed
         # before its final killpg; removed once that killpg has run.
         self.write_json(self.gate_record, {"pgid": child.pid, "started": proc_start(child.pid)})
@@ -973,6 +1086,9 @@ class Train:
         body = json.dumps({k: v for k, v in doc.items() if k != "mac"}, sort_keys=True, separators=(",", ":"))
         return hmac.new(key, body.encode(), hashlib.sha256).hexdigest()
 
+    def flagship_policy(self):
+        return FlagshipPolicy(self.receipts, self.cwd, self.receipt_key())
+
     def watcher_alive(self):
         """The post-land full gate (scripts/main-watch.py) is the backstop for an affected-scope
         receipt: it re-gates main in full after every landing. Without a live watcher nothing
@@ -991,11 +1107,11 @@ class Train:
         diff = git("diff", "--no-renames", "--name-only", "-z", base, tree, cwd=self.cwd, check=False)
         return diff.returncode != 0 or flagship_paths(diff.stdout.split("\0"))
 
-    def flagship_ok(self, doc):
+    def flagship_ok(self, doc, tip):
         card = doc.get("flagship")
         if card is None:
-            return not self.needs_flagship(doc["tree"], doc["head"])
-        return (valid_flagship(card, doc["head"], doc["run_id"])
+            return not self.needs_flagship(doc["tree"], tip)
+        return (tip == doc["head"] and valid_flagship(card, tip, doc["run_id"], self.flagship_policy())
                 and git("rev-parse", "--verify", doc["head"] + "^{tree}", cwd=self.cwd,
                         check=False).stdout.strip() == doc["tree"])
 
@@ -1010,11 +1126,11 @@ class Train:
             key = (self.receipts / ".key").read_bytes()
             return (doc["tree"] == tree and doc["head"] == tip and doc["mode"] == "train"
                     and hmac.compare_digest(doc["mac"], self.receipt_mac(key, doc))
-                    and self.flagship_ok(doc))
+                    and self.flagship_ok(doc, tip))
         except (OSError, KeyError, TypeError, ValueError):
             return False
 
-    def full_receipt(self, tree, require_full_scope=False, require_exhaustive=False):
+    def full_receipt(self, tree, require_full_scope=False, require_exhaustive=False, *, tip=None):
         """A receipt counts only if the gate wrote it: it parses, names this tree, records a
         passing full run whose log exists, and carries a valid HMAC. A hand-typed file fails the
         MAC. The previous `full v2` format counts until RECEIPT_V2_ACCEPT_UNTIL; the empty
@@ -1031,7 +1147,7 @@ class Train:
         try:
             text = path.read_text()
             if text.strip() == "full v2":
-                return (not require_exhaustive) and time.time() < self.v2_until and not self.needs_flagship(tree, tree)
+                return (not require_exhaustive) and time.time() < self.v2_until and not self.needs_flagship(tree, tip or tree)
             doc = json.loads(text)
             key = (self.receipts / ".key").read_bytes()
             scope = doc.get("scope", "full")
@@ -1056,7 +1172,7 @@ class Train:
                 and isinstance(doc.get("log"), str)
                 and Path(doc["log"]).is_file()
                 and hmac.compare_digest(str(doc.get("mac", "")), self.receipt_mac(key, doc))
-                and self.flagship_ok(doc)
+                and self.flagship_ok(doc, tip or doc["head"])
             )
         except (OSError, ValueError, TypeError, KeyError):
             return False
@@ -1071,7 +1187,7 @@ class Train:
             doc["mode"] = "train"
         if "flagship" in meta:
             doc["flagship"] = meta["flagship"]
-        if not self.flagship_ok(doc):
+        if not self.flagship_ok(doc, doc["head"]):
             raise SystemExit("land-train: required flagship evidence is missing, invalid or expired")
         if meta.get("scope", "full") != "full":
             doc["scope"] = meta["scope"]
@@ -1193,7 +1309,7 @@ class Train:
     def landable(self, sha, require_full_scope=False, require_exhaustive=False):
         """SHA's gate evidence for enqueue, land.sh and the train's claim: its own tree's receipt,
         or a patch receipt (always full exhaustive scope; patch receipts never satisfy require_exhaustive)."""
-        if self.full_receipt(git("rev-parse", f"{sha}^{{tree}}", cwd=self.cwd), require_full_scope, require_exhaustive):
+        if self.full_receipt(git("rev-parse", f"{sha}^{{tree}}", cwd=self.cwd), require_full_scope, require_exhaustive, tip=sha):
             return "receipt"
         if require_exhaustive:
             return None
@@ -1347,7 +1463,7 @@ class Train:
 
     def gated(self, tip, receipts=True):
         tree = git("rev-parse", f"{tip}^{{tree}}", cwd=self.wt)
-        if receipts and (self.full_receipt(tree) or self.train_receipt(tree, tip)):
+        if receipts and (self.full_receipt(tree, tip=tip) or self.train_receipt(tree, tip)):
             log(f"tip {tip[:12]}: tree {tree[:12]} already has a receipt; no gate")
             return True
         if tree in self.gate_memo:
@@ -1427,6 +1543,8 @@ class Train:
                 self.resolve(e, "ejected", reason=why)
                 ejected_shas.append(sha)
                 continue
+            if new != sha and new != tip and self.needs_flagship(git("rev-parse", f"{sha}^{{tree}}", cwd=self.cwd), sha):
+                self.flagship_policy().restack(sha, new)
             copies.update(pairs)
             self.pairs[e["key"]] = pairs
             # new == tip: nothing new (already on main or earlier in the train); it rides
@@ -1890,7 +2008,7 @@ class Train:
                     tip = tips[good - 1][1]
                 # runtime gate
                 tree = git("rev-parse", f"{tip}^{{tree}}", cwd=self.wt)
-                if self.needs_flagship(tree, tip) and not (self.full_receipt(tree) or self.train_receipt(tree, tip)):
+                if self.needs_flagship(tree, tip) and not (self.full_receipt(tree, tip=tip) or self.train_receipt(tree, tip)):
                     raise RuntimeError("missing or expired flagship evidence at push")
                 self.write_json(self.inflight, {"tip": tip, "base": base, "at": time.time(), "entries": [
                     dict(e, landed=landed, pairs=self.pairs.get(e["key"], [])) for e, landed in tips[:good]]})

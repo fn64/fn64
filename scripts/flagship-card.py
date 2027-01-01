@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE = Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local/state")) / "pm/fn64-corpus-audit/flagship"
-WEEK = 7 * 86400
+CANONICAL = Path.home() / ".local/state/pm/fn64-corpus-audit/flagship/panel.json"
 
 
 class Invalid(Exception):
@@ -73,7 +74,7 @@ def read_panel(path):
             raise ValueError("bad controller script")
         s["script_sha256"] = digest(s["script"])
         inputs[sha] = [pins, s["script_sha256"], digest(s["pack"]) if "pack" in s else None]
-    return scenes, hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    return scenes, hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
 
 
 def validate(r, head, sha, scene, packed):
@@ -95,6 +96,9 @@ def validate(r, head, sha, scene, packed):
     if (not isinstance(r.get("pictures"), list) or len(r["pictures"]) != 5
             or not all(hex_id(h) for h in r["pictures"])):
         raise Invalid("expected five picture digests")
+    hd = r.get("hd_picture_hashes")
+    if not isinstance(hd, list) or len(hd) != 5 or not all(h is None or hex_id(h) for h in hd):
+        raise Invalid("expected five HD picture slots")
     reasons = r.get("refusal_reasons")
     if not isinstance(reasons, dict) or any(not k or type(v) is not int or v <= 0 for k, v in reasons.items()):
         raise Invalid("invalid refusal reasons")
@@ -110,6 +114,8 @@ def regressions(now, base):
         failures.append("zero native instructions")
     if now["pictures"] != base["pictures"]:
         failures.append("picture mismatch")
+    if now["hd_picture_hashes"] != base["hd_picture_hashes"]:
+        failures.append("HD picture mismatch")
     if any(now[k] + 0.01 < base[k] for k in ("non_idle_native_share", "play_native_share")):
         failures.append("native share")
     for key in ("hd_fields", "ws_fields"):
@@ -188,43 +194,54 @@ def play(index, sha, scene, binary, scratch, out, head):
         return reports, failures
 
 
-def waiver(root, args, now):
-    card, reason = args
-    if not re.fullmatch(r"#?[A-Za-z0-9][A-Za-z0-9_-]{0,79}", card) or not reason.strip():
-        raise ValueError("expected card id and reason")
-    path = root / f"waiver-{card}.json"
-    try:
-        with path.open("x") as f:
-            json.dump(dict(card=card, reason=reason, issued=now, expires=now + WEEK), f)
-    except FileExistsError:
-        pass
-    w = json.loads(path.read_bytes())
-    if (w["card"] != card or w["reason"] != reason or w["expires"] != w["issued"] + WEEK
-            or not w["issued"] <= now < w["expires"]):
-        raise ValueError("expired or conflicting waiver")
-    return w
+def policy_for_checkout():
+    return runpy.run_path(str(ROOT / "scripts/land-train.py"))["Train"](ROOT).flagship_policy()
+
+
+def severity(kind, current, baseline):
+    if kind in ("hd_fields", "ws_fields"):
+        return baseline[kind] - current[kind]
+    if kind == "HD/SD switches":
+        return current["hd_sd_switches"] - baseline["hd_sd_switches"]
+    if kind == "instructions/field":
+        return math.ceil(100 * current["instructions_per_field"] / baseline["instructions_per_field"]) - 100
+    return None
 
 
 def run(args):
     started = time.monotonic()
     root = args.panel.resolve().parent
     scenes, stamp = read_panel(args.panel)
+    canonical = args.panel.resolve() == CANONICAL.resolve()
+    packs = sum("pack" in s for s in scenes.values())
+    signing = args.receipt or (canonical and args.write_baseline)
+    if signing and (not canonical or len(scenes) != 6 or packs != 1 or os.getenv("FN64_FLAGSHIP_PANEL")):
+        raise ValueError("production requires the canonical six scenes and one pack")
+    if args.allow_regression and not args.receipt:
+        raise ValueError("waivers require a signed run")
+    policy = policy_for_checkout() if signing else None
+    if args.allow_regression:
+        policy.check_request(args.allow_regression)
     baseline = root / "baseline.json"
     if args.write_baseline:
-        if baseline.exists() or args.receipt or args.allow_regression:
+        if baseline.exists() or args.receipt:
             raise ValueError("bootstrap writes a new baseline only")
         base = None
     else:
         baseline_bytes = baseline.read_bytes()
+        baseline_sha = hashlib.sha256(baseline_bytes).hexdigest()
+        if policy and not policy.matches(policy.read(), stamp, baseline_sha):
+            raise Invalid("canonical panel or baseline changed")
         base = json.loads(baseline_bytes, object_pairs_hook=unique_keys)
         keys = set(scenes) | {k + "+pack" for k, s in scenes.items() if "pack" in s}
         if (not isinstance(base, dict) or base.get("panel_sha256") != stamp
-                or set(base["reports"]) != keys or not isinstance(base["reports"], dict)):
+                or not isinstance(base.get("reports"), dict) or set(base["reports"]) != keys):
             raise ValueError("baseline and panel differ")
         for key, report in base["reports"].items():
             sha = key.split("+")[0]
             validate(report, base["engine_sha"], sha, scenes[sha], key != sha)
-            if not report["native_instructions"] or (key != sha and not report["pack_overrides"]):
+            if (not report["native_instructions"] or None in report["hd_picture_hashes"]
+                    or (key != sha and not report["pack_overrides"])):
                 raise Invalid("bad baseline")
     if sys.platform != "darwin":
         raise ValueError("requires macOS Metal and process instruction counters")
@@ -233,6 +250,7 @@ def run(args):
         raise Invalid("expected clean stamped checkout")
     out = Path(tempfile.mkdtemp(prefix="run-", dir=root))
     failures = []
+    limits = {}
     reports = {}
     with tempfile.TemporaryDirectory(dir=out) as temp:
         scratch = Path(temp)
@@ -243,29 +261,42 @@ def run(args):
             for i, job in enumerate(jobs, 1):
                 result, errors = job.result()
                 reports.update(result)
-                for key, report in result.items():
-                    errors.extend(regressions(report, base["reports"][key] if base else report))
                 failures.extend(f"scene {i} {e}" for e in errors)
+                for key, report in result.items():
+                    label = f"scene {i}" + (" + pack" if key.endswith("+pack") else "")
+                    previous = base["reports"][key] if base else report
+                    if None in report["hd_picture_hashes"]:
+                        failures.append(f"{label} missing HD picture")
+                    if key.endswith("+pack") and report["hd_picture_hashes"] == result[key.split("+")[0]]["hd_picture_hashes"]:
+                        failures.append(f"{label} no visible pack change")
+                    for kind in regressions(report, previous):
+                        failure = f"{label} {kind}"
+                        failures.append(failure)
+                        delta = severity(kind, report, previous)
+                        if delta is not None:
+                            limits[failure] = delta
+    grants = []
+    if failures and args.receipt and set(failures) == set(limits):
+        grants = policy.authorize(head, limits, args.allow_regression)
     card = dict(engine_sha=head, panel_sha256=stamp, reports=reports, seconds=round(time.monotonic()-started, 3),
-                failures=failures)
-    if args.allow_regression:
-        card["waiver"] = waiver(root, args.allow_regression, int(time.time()))
+                failures=failures, waivers=grants, limits=limits)
     path = out / "card.json"
     path.write_text(json.dumps(card, indent=2))
     print(f"flagship: {len(scenes)} scenes in {card['seconds']}s ({out.name})")
-    receipt = dict(engine_sha=head, panel_sha256=stamp, card_sha256=digest(path),
-                   run_id=os.getenv("FN64_GATE_RUN_ID"), failures=failures)
     if failures:
         print(*failures, sep="\n", file=sys.stderr)
-        if not args.allow_regression:
+        if not grants:
             return 1
-        receipt["waiver"] = card["waiver"]
     if args.write_baseline:
-        with baseline.open("x") as f:
-            json.dump(card, f, indent=2)
+        with baseline.open("xb") as f:
+            f.write(path.read_bytes())
+        if policy:
+            policy.pin(stamp, digest(path))
     elif args.receipt:
-        receipt.update(exit=0, baseline_sha256=hashlib.sha256(baseline_bytes).hexdigest())
-        args.receipt.write_text(json.dumps(receipt))
+        receipt = dict(engine_sha=head, panel_sha256=stamp, card_sha256=digest(path), baseline_sha256=baseline_sha,
+                       run_id=os.environ["FN64_GATE_RUN_ID"], failures=failures, exit=0, scenes=len(scenes),
+                       packs=packs, waivers=grants, limits=limits)
+        args.receipt.write_text(json.dumps(policy.sign(receipt)))
     return 0
 
 
