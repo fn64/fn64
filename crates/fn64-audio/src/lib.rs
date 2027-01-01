@@ -966,7 +966,7 @@ struct RealtimeOutputSample {
 struct RealtimeOutputShared {
     samples: ArrayQueue<RealtimeOutputSample>,
     retired_through: AtomicU64,
-    /// Only the producer advances this, between draining and refilling.
+    /// Only the producer advances this, before discarding the old timeline.
     generation: AtomicU64,
 }
 
@@ -1133,18 +1133,26 @@ impl RealtimeOutputProducer {
     /// Drop everything queued and have the callback fade out and rebuild its
     /// runway before it plays what is pushed next.
     fn restart(&mut self) {
-        while self.shared.samples.pop().is_some() {}
-        self.shared
-            .retired_through
-            .fetch_max(self.next_sequence, Ordering::AcqRel);
-        self.dmas.clear();
+        self.restart_with(|| {});
+    }
+
+    fn restart_with(&mut self, mut after_discard: impl FnMut()) {
         let next = self
             .shared
             .generation
             .load(Ordering::Relaxed)
             .checked_add(1)
             .expect("realtime audio timeline generation exhausted");
+        // Invalidate old slots before the first discard. An odd number of
+        // producer pops between callback pops would reverse the stereo lanes.
         self.shared.generation.store(next, Ordering::Release);
+        while self.shared.samples.pop().is_some() {
+            after_discard();
+        }
+        self.shared
+            .retired_through
+            .fetch_max(self.next_sequence, Ordering::AcqRel);
+        self.dmas.clear();
     }
 
     fn current_dma_bytes_remaining(&self) -> GuestDmaByteCount {
@@ -1276,12 +1284,13 @@ impl RealtimeOutputConsumer {
             let Some(slot) = self.pending.take().or_else(|| pop(&self.shared.samples)) else {
                 break;
             };
-            // The producer can drain and refill after we budget, even between
-            // stereo channels. Fade the old lanes via fill_gap and replay this
-            // first new slot at channel zero only after the runway is ready.
-            if slot.generation != self.active_generation {
-                self.active_generation = slot.generation;
-                self.pending = Some(slot);
+            // A restart can begin after budgeting. Reject old slots popped
+            // during the drain, but save the first new slot for channel zero
+            // after fill_gap has faded the old lanes and the runway is ready.
+            let current = self.shared.generation.load(Ordering::Acquire);
+            if slot.generation != current || current != self.active_generation {
+                self.active_generation = current;
+                self.pending = (slot.generation == current).then_some(slot);
                 break;
             }
             output[delivered] = self
@@ -5726,6 +5735,69 @@ mod tests {
             let resumed = consumer.drain_into_f32(&mut output);
             assert_eq!(resumed.landmarks.presentation, Some((first, 0)));
             assert_eq!(&output[..4], &[-0.1, 0.05, -0.2, 0.1]);
+        }
+    }
+
+    #[test]
+    fn callback_inside_restart_drain_never_swaps_stereo_lanes() {
+        for old_slots in [0, 1] {
+            let (mut producer, mut consumer) = declicked_stereo();
+            push_constant(&mut producer, 1);
+            consumer.drain_into_f32(&mut [0.0; 2]);
+            let stale = fn64_runtime::AiDmaId::new(7);
+            producer.push_dma(
+                &[16384, -8192].repeat(64),
+                dma_bytes(256),
+                OutputLandmarks {
+                    presentation: Some((stale, old_slots + 1)),
+                    sync: Some((stale, old_slots + 2)),
+                },
+            );
+            let barrier = std::sync::Barrier::new(2);
+            let mut output = [0.0; 12];
+            let mut quiet = [1.0; 12];
+            let (result, retry) = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    let mut first = true;
+                    producer.restart_with(|| {
+                        if std::mem::take(&mut first) {
+                            // Both pulls run after the producer discards exactly one slot.
+                            barrier.wait();
+                            barrier.wait();
+                        }
+                    });
+                });
+                let mut pops = 0;
+                let result = consumer.drain_with(&mut output, |queue| {
+                    if pops == old_slots {
+                        barrier.wait();
+                        barrier.wait();
+                    }
+                    pops += 1;
+                    queue.pop()
+                });
+                // The fade is complete, but old slots still exceed the reprime floor.
+                let retry = consumer.drain_into_f32(&mut quiet);
+                barrier.wait();
+                (result, retry)
+            });
+            assert!(
+                output
+                    .chunks_exact(2)
+                    .all(|pair| pair[0] >= 0.0 && pair[1] <= 0.0),
+                "swapped stereo lanes after {old_slots} slots: {output:?}"
+            );
+            assert_eq!(result.delivered_sample_slots, old_slots);
+            assert_eq!(result.landmarks, OutputLandmarks::default());
+            assert_eq!(retry.delivered_sample_slots, 0);
+            assert_eq!(retry.landmarks, OutputLandmarks::default());
+            assert_eq!(quiet, [0.0; 12]);
+            assert!(consumer.pending.is_none());
+            assert_eq!(consumer.ring_sample_slots(), 0);
+            push_constant(&mut producer, 50);
+            consumer.drain_into_f32(&mut output);
+            assert_eq!(&output[..4], &[0.1, -0.05, 0.2, -0.1]);
         }
     }
 
