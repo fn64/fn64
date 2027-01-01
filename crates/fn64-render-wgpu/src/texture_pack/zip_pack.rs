@@ -12,9 +12,12 @@
 //! - Rejects zip-slip path traversal (`..`, absolute `/`, leading `\`, drive
 //!   prefixes like `C:`, NUL bytes), Unix symlinks, encrypted entries,
 //!   multi-disk archives, and unsupported compression methods loudly.
-//! - Enforces entry count (`65,536`), per-entry decompressed byte (`64 MiB`),
-//!   and total decompressed byte (`4 GiB`) safety caps, plus streamed `cap + 1`
-//!   deflate sentinels and full CRC-32 verification on every read.
+//! - Enforces entry count (`65,536`), central-directory (`16 MiB`), and total
+//!   decompressed byte (`4 GiB`) safety caps on open; enforces the per-entry
+//!   decompressed byte (`64 MiB`) cap on read (`read_entry_bytes` /
+//!   `read_entry_prefix`) so unused sidecar blobs such as
+//!   `rt64-low-mip-cache.bin` do not block opening valid packs, alongside
+//!   streamed `cap + 1` deflate sentinels and full CRC-32 verification.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -349,12 +352,6 @@ impl ZipPackArchive {
                         "archive entry {name:?} uses unsupported compression method {method} (supported: Stored=0, Deflate=8, Zstd=93)"
                     )));
                 }
-                if uncomp_size > limits.max_entry_uncompressed_bytes {
-                    return Err(TexturePackError::ZipArchive(format!(
-                        "archive entry {name:?} decompressed size {uncomp_size} exceeds {} byte cap",
-                        limits.max_entry_uncompressed_bytes
-                    )));
-                }
                 total_uncompressed = total_uncompressed
                     .checked_add(uncomp_size)
                     .ok_or_else(|| {
@@ -431,6 +428,12 @@ impl ZipPackArchive {
         let entry = self.entries.get(index).ok_or_else(|| {
             TexturePackError::ZipArchive(format!("archive entry index {index} out of bounds"))
         })?;
+        if entry.uncompressed_size > self.limits.max_entry_uncompressed_bytes {
+            return Err(TexturePackError::ZipArchive(format!(
+                "archive entry {:?} decompressed size {} exceeds {} byte cap",
+                entry.name, entry.uncompressed_size, self.limits.max_entry_uncompressed_bytes
+            )));
+        }
         self.seek_file_to_entry_data(file, entry)?;
         let cap = (max_bytes as u64).min(entry.uncompressed_size) as usize;
         let mut out = Vec::with_capacity(cap);
@@ -725,12 +728,15 @@ pub fn is_rom_zip_archive(path: &Path) -> bool {
 }
 
 /// Fast central-directory peek used by drag-and-drop routing to distinguish a
-/// community texture pack `.zip` from a zipped N64 ROM or `.nrm` archive.
+/// community texture pack `.zip` from a zipped N64 ROM or non-texture `.nrm` /
+/// `mod.json` archive.
 pub fn looks_like_texture_pack_zip(path: &Path) -> bool {
     let Ok(archive) = ZipPackArchive::open(path, ZipPackLimits::default()) else {
         return false;
     };
-    let mut has_texture_asset = false;
+    let mut has_mod_json = false;
+    let mut has_rt64_json = false;
+    let mut has_texture_file = false;
     for entry in archive.entries() {
         if entry.is_dir {
             continue;
@@ -746,19 +752,25 @@ pub fn looks_like_texture_pack_zip(path: &Path) -> bool {
         if file_name.ends_with(".z64")
             || file_name.ends_with(".n64")
             || file_name.ends_with(".v64")
-            || file_name == "mod.json"
         {
             return false;
         }
-        if file_name == "rt64.json"
-            || file_name.ends_with(".png")
+        if file_name == "mod.json" {
+            has_mod_json = true;
+        } else if file_name == "rt64.json" {
+            has_rt64_json = true;
+        } else if file_name.ends_with(".png")
             || file_name.ends_with(".dds")
             || file_name.ends_with(".ktx2")
         {
-            has_texture_asset = true;
+            has_texture_file = true;
         }
     }
-    has_texture_asset
+    if has_mod_json {
+        has_rt64_json && has_texture_file
+    } else {
+        has_rt64_json || has_texture_file
+    }
 }
 
 /// Minimal clean-room ZIP archive builder for synthetic tests (Stored=0, Deflate=8, or Zstd=93).
@@ -783,13 +795,24 @@ pub(crate) fn build_synthetic_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
 
 #[cfg(test)]
 pub(crate) fn build_synthetic_zip_with_methods(entries: &[(&str, &[u8], u16)]) -> Vec<u8> {
+    let with_declared: Vec<(&str, &[u8], u16, Option<u64>)> = entries
+        .iter()
+        .map(|&(name, data, method)| (name, data, method, None))
+        .collect();
+    build_synthetic_zip_with_declared_sizes(&with_declared)
+}
+
+#[cfg(test)]
+pub(crate) fn build_synthetic_zip_with_declared_sizes(
+    entries: &[(&str, &[u8], u16, Option<u64>)],
+) -> Vec<u8> {
     use flate2::{write::DeflateEncoder, Compression};
     use std::io::Write;
 
     let mut out = Vec::new();
     let mut cd = Vec::new();
 
-    for &(name, data, method) in entries {
+    for &(name, data, method, declared_uncomp_override) in entries {
         let lfh_offset = out.len() as u32;
         let mut crc_hasher = Crc32Hasher::new();
         crc_hasher.update(data);
@@ -805,6 +828,17 @@ pub(crate) fn build_synthetic_zip_with_methods(entries: &[(&str, &[u8], u16)]) -
             _ => data.to_vec(),
         };
 
+        let declared_uncomp = declared_uncomp_override.unwrap_or(data.len() as u64);
+        let (uncomp_32, z64_extra): (u32, Vec<u8>) = if declared_uncomp >= 0xFFFF_FFFF {
+            let mut extra = Vec::with_capacity(12);
+            extra.extend_from_slice(&0x0001u16.to_le_bytes());
+            extra.extend_from_slice(&8u16.to_le_bytes());
+            extra.extend_from_slice(&declared_uncomp.to_le_bytes());
+            (0xFFFF_FFFF, extra)
+        } else {
+            (declared_uncomp as u32, Vec::new())
+        };
+
         // Local File Header
         out.extend_from_slice(&ZIP_LFH_SIG.to_le_bytes());
         out.extend_from_slice(&20u16.to_le_bytes()); // version needed
@@ -814,10 +848,11 @@ pub(crate) fn build_synthetic_zip_with_methods(entries: &[(&str, &[u8], u16)]) -
         out.extend_from_slice(&0u16.to_le_bytes()); // mod date
         out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&uncomp_32.to_le_bytes());
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&(z64_extra.len() as u16).to_le_bytes());
         out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&z64_extra);
         out.extend_from_slice(&payload);
 
         // Central Directory Header
@@ -830,15 +865,16 @@ pub(crate) fn build_synthetic_zip_with_methods(entries: &[(&str, &[u8], u16)]) -
         cd.extend_from_slice(&0u16.to_le_bytes()); // mod date
         cd.extend_from_slice(&crc.to_le_bytes());
         cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&uncomp_32.to_le_bytes());
         cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        cd.extend_from_slice(&(z64_extra.len() as u16).to_le_bytes());
         cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
         cd.extend_from_slice(&0u16.to_le_bytes()); // disk start
         cd.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
         cd.extend_from_slice(&0u32.to_le_bytes()); // external attrs
         cd.extend_from_slice(&lfh_offset.to_le_bytes());
         cd.extend_from_slice(name.as_bytes());
+        cd.extend_from_slice(&z64_extra);
     }
 
     let cd_offset = out.len() as u32;

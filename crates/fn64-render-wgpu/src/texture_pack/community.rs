@@ -1099,6 +1099,16 @@ fn stage_community_archive(
             });
             continue;
         }
+        if entry.uncompressed_size > MAX_OVERRIDE_FILE_BYTES {
+            builder.invalid.push(InvalidTextureFile {
+                file_name: entry.name.clone(),
+                reason: InvalidTextureFileReason::FileTooLarge {
+                    bytes: entry.uncompressed_size,
+                    limit: MAX_OVERRIDE_FILE_BYTES,
+                },
+            });
+            continue;
+        }
 
         let (width, height, mip_levels) = if entry.compression_method == ZIP_METHOD_ZSTD
             && !preflight_zstd_upfront
@@ -1151,7 +1161,7 @@ fn stage_community_archive(
 
     let rt64_db = if let Some((base_prefix, json_idx)) = rt64_json_entry {
         let entry = &archive.entries()[json_idx];
-        if entry.uncompressed_size as usize > MAX_RT64_JSON_BYTES {
+        if entry.uncompressed_size > MAX_RT64_JSON_BYTES as u64 {
             return Err(TexturePackError::ZipArchive(format!(
                 "rt64.json size {} exceeds {MAX_RT64_JSON_BYTES}-byte cap",
                 entry.uncompressed_size

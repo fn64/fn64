@@ -3108,3 +3108,199 @@ fn rt64_json_rejects_multibyte_utf8_straddling_unicode_escape_without_panicking(
         "expected ZipArchive invalid \\u escape error, got {err:?}"
     );
 }
+
+#[test]
+fn rtz_with_unused_oversize_low_mip_cache_stages_and_refuses_direct_reads() {
+    let dir = TempDir::new("rtz-low-mip-cache");
+    let rt64_hash = 0x1234_5678_9abc_def0u64;
+    let dds = encode_dds_rgba8(4, 4, &[&[40, 180, 220, 255].repeat(16)]).unwrap();
+    let rt64_json = format!(
+        r#"{{"configuration":{{"configurationVersion":3,"hashVersion":5,"autoPath":"rt64"}},"textures":[{{"hashes":{{"rt64":"{rt64_hash:016x}"}},"path":"tex/tile.dds"}}]}}"#
+    );
+    let mod_json = br#"{"id":"synth.pack","game_id":"SYNTH","version":"1.0.0"}"#;
+    let oversized_cache_bytes = 215_264_768u64; // >64 MiB RT64 low-mip cache sidecar
+
+    let rtz_bytes = zip_pack::build_synthetic_zip_with_declared_sizes(&[
+        ("mod.json", mod_json, 8, None),
+        ("rt64.json", rt64_json.as_bytes(), 93, None),
+        ("tex/tile.dds", &dds, 93, None),
+        (
+            "rt64-low-mip-cache.bin",
+            b"placeholder",
+            93,
+            Some(oversized_cache_bytes),
+        ),
+    ]);
+    let rtz_path = dir.path().join("synth_with_cache.rtz");
+    fs::write(&rtz_path, &rtz_bytes).unwrap();
+
+    // 1. Staging succeeds cleanly, ignoring the unused >64 MiB sidecar blob.
+    let staged = stage_pack_path(&rtz_path, None, None, false)
+        .expect(".rtz with unused >64 MiB rt64-low-mip-cache.bin must stage cleanly");
+    assert_eq!(staged.report().pack_format, TexturePackFormat::Rt64Rtz);
+    assert_eq!(staged.matched_count(), 1);
+    assert!(!staged.has_blocking_errors());
+
+    let control = TexturePackControl::new();
+    control.commit_staged(staged).unwrap();
+    let _ = control.poll_or_request_lookup(OverrideLookupKey::Rt64(rt64_hash));
+    assert!(control.wait_for_pending_overrides(Duration::from_secs(5)));
+    match control.poll_or_request_lookup(OverrideLookupKey::Rt64(rt64_hash)) {
+        OverrideLoadStatus::Ready(img) => {
+            assert_eq!(&img.mip_levels()[0][0..4], &[40, 180, 220, 255]);
+        }
+        other => panic!("expected Ready texture from .rtz with sidecar cache, got {other:?}"),
+    }
+
+    // 2. Directly reading the >64 MiB entry via `read_entry_bytes` or
+    // `read_entry_prefix` is strictly refused at the per-entry cap.
+    let archive = ZipPackArchive::open(&rtz_path, ZipPackLimits::default()).unwrap();
+    let cache_idx = archive
+        .entries()
+        .iter()
+        .position(|e| e.name == "rt64-low-mip-cache.bin")
+        .expect("cache entry present in central directory");
+    let read_err = archive
+        .read_entry_bytes(cache_idx)
+        .expect_err("read_entry_bytes must reject >64 MiB entry");
+    assert!(
+        matches!(read_err, TexturePackError::ZipArchive(ref msg) if msg.contains("exceeds") && msg.contains("byte cap")),
+        "expected per-entry cap error, got {read_err:?}"
+    );
+    let prefix_err = archive
+        .read_entry_prefix(cache_idx, 256)
+        .expect_err("read_entry_prefix must reject >64 MiB entry");
+    assert!(
+        matches!(prefix_err, TexturePackError::ZipArchive(ref msg) if msg.contains("exceeds") && msg.contains("byte cap")),
+        "expected per-entry cap error on prefix read, got {prefix_err:?}"
+    );
+
+    // 3. Streaming deflate zip-bomb defense: an entry declaring 16 bytes whose
+    // compressed stream inflates to 4096 bytes fails loudly without over-reading.
+    let bomb_payload = vec![0x41u8; 4096];
+    let bomb_zip = zip_pack::build_synthetic_zip_with_declared_sizes(&[(
+        "bomb.bin",
+        &bomb_payload,
+        8,
+        Some(16),
+    )]);
+    let bomb_path = dir.path().join("bomb.zip");
+    fs::write(&bomb_path, &bomb_zip).unwrap();
+    let bomb_archive = ZipPackArchive::open(&bomb_path, ZipPackLimits::default()).unwrap();
+    assert!(
+        matches!(
+            bomb_archive.read_entry_bytes(0),
+            Err(TexturePackError::ZipArchive(ref msg)) if msg.contains("decompressed to 17 bytes (declared 16)")
+        ),
+        "lying-CDH deflate bomb must trip cap + 1 sentinel"
+    );
+
+    // 4. Total archive uncompressed cap (>4 GiB) is still rejected upfront on open.
+    let total_bomb = zip_pack::build_synthetic_zip_with_declared_sizes(&[(
+        "rt64-low-mip-cache.bin",
+        b"x",
+        93,
+        Some(MAX_ZIP_PACK_TOTAL_BYTES + 1),
+    )]);
+    let total_bomb_path = dir.path().join("total_bomb.rtz");
+    fs::write(&total_bomb_path, &total_bomb).unwrap();
+    assert!(
+        matches!(
+            ZipPackArchive::open(&total_bomb_path, ZipPackLimits::default()),
+            Err(TexturePackError::ZipArchive(ref msg)) if msg.contains("total decompressed size")
+        ),
+        "total uncompressed size above MAX_ZIP_PACK_TOTAL_BYTES must be rejected upfront"
+    );
+
+    // 5. An oversized (>64 MiB) texture entry itself is still reported invalid on staging.
+    let big_tex = zip_pack::build_synthetic_zip_with_declared_sizes(&[(
+        "tex/giant.dds",
+        &dds,
+        93,
+        Some(MAX_OVERRIDE_FILE_BYTES + 1),
+    )]);
+    let big_tex_path = dir.path().join("giant_tex.rtz");
+    fs::write(&big_tex_path, &big_tex).unwrap();
+    let staged_big = stage_pack_path(&big_tex_path, None, None, false).unwrap();
+    assert!(staged_big.has_blocking_errors());
+    assert!(matches!(
+        staged_big.report().invalid.as_slice(),
+        [InvalidTextureFile {
+            reason: InvalidTextureFileReason::FileTooLarge { .. },
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn looks_like_texture_pack_zip_accepts_rt64_with_mod_json_and_rejects_rom_or_non_texture_mod() {
+    let dir = TempDir::new("looks-like-pack-zip");
+    let dds = encode_dds_rgba8(4, 4, &[&[10, 20, 30, 255].repeat(16)]).unwrap();
+    let png = encode_rgba8_png(2, 2, &[255, 0, 0, 255].repeat(4)).unwrap();
+    let rt64_json = br#"{"configuration":{"configurationVersion":3,"hashVersion":5},"textures":[]}"#;
+    let mod_json = br#"{"id":"synth.pack","game_id":"SYNTH","version":"1.0.0"}"#;
+
+    // 1. RT64 .zip containing both `rt64.json` + `mod.json` + `.dds` (plus >64 MiB sidecar) -> true.
+    let rt64_with_mod = dir.path().join("rt64_with_mod.zip");
+    fs::write(
+        &rt64_with_mod,
+        zip_pack::build_synthetic_zip_with_declared_sizes(&[
+            ("mod.json", mod_json, 8, None),
+            ("rt64.json", rt64_json, 93, None),
+            ("tex/0123456789abcdef.dds", &dds, 93, None),
+            (
+                "rt64-low-mip-cache.bin",
+                b"cache",
+                93,
+                Some(MAX_OVERRIDE_FILE_BYTES + 4096),
+            ),
+        ]),
+    )
+    .unwrap();
+    assert!(looks_like_texture_pack_zip(&rt64_with_mod));
+
+    // 2. Pure `mod.json` archive (no `rt64.json`) -> false.
+    let mod_only = dir.path().join("mod_only.zip");
+    fs::write(
+        &mod_only,
+        zip_pack::build_synthetic_zip(&[("mod.json", mod_json, false)]),
+    )
+    .unwrap();
+    assert!(!looks_like_texture_pack_zip(&mod_only));
+
+    // 3. Non-texture code mod (`mod.json` + `thumb.png`, no `rt64.json`) -> false.
+    let code_mod_with_thumb = dir.path().join("code_mod.zip");
+    fs::write(
+        &code_mod_with_thumb,
+        zip_pack::build_synthetic_zip(&[("mod.json", mod_json, false), ("thumb.png", &png, false)]),
+    )
+    .unwrap();
+    assert!(!looks_like_texture_pack_zip(&code_mod_with_thumb));
+
+    // 4. `mod.json` + `rt64.json` with NO texture files -> false.
+    let mod_and_rt64_no_tex = dir.path().join("mod_rt64_no_tex.zip");
+    fs::write(
+        &mod_and_rt64_no_tex,
+        zip_pack::build_synthetic_zip(&[
+            ("mod.json", mod_json, false),
+            ("rt64.json", rt64_json, false),
+        ]),
+    )
+    .unwrap();
+    assert!(!looks_like_texture_pack_zip(&mod_and_rt64_no_tex));
+
+    // 5. ROM `.zip` (even if accompanied by `rt64.json`, `mod.json`, and `.dds`) -> false.
+    let rom_zip = dir.path().join("rom.zip");
+    fs::write(
+        &rom_zip,
+        zip_pack::build_synthetic_zip(&[
+            ("mod.json", mod_json, false),
+            ("rt64.json", rt64_json, false),
+            ("tex/tile.dds", &dds, false),
+            ("synthetic.z64", b"fake-rom-bytes", false),
+        ]),
+    )
+    .unwrap();
+    assert!(!looks_like_texture_pack_zip(&rom_zip));
+    assert!(is_rom_zip_archive(&rom_zip));
+}
