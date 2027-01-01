@@ -21,6 +21,7 @@ use fn64_render::{DpFullSyncStatus, OsTask, UcodeId};
 use fn64_render_ir::PhysicalAddress;
 use fn64_runtime::{RdramAddr, RdramView, RSP_MEMORY_BANK_SIZE};
 
+pub(crate) mod catalog;
 pub(crate) mod execute;
 pub(crate) mod gbi;
 pub(crate) mod provenance;
@@ -114,6 +115,18 @@ impl GraphicsHleCatalog {
     ) -> (UcodeDigest, Option<KnownGraphicsUcode>) {
         let digest = UcodeDigest::from_text(imem);
         (digest, self.identify(digest))
+    }
+
+    /// Identifies a standard public Nintendo SDK graphics microcode profile
+    /// (`Fast3D`, `F3DEX`, `F3DEX2`, `S2DEX`, `S2DEX2`) for **Presentation-only**
+    /// shadow HLE observation without admitting it to guest-mutating execution.
+    pub(crate) fn identify_presentation_ucode(
+        &self,
+        dmem: &[u8; RSP_MEMORY_BANK_SIZE],
+        rdram: &[u8],
+        task: &OsTask,
+    ) -> Option<catalog::PresentationUcodeProfile> {
+        catalog::identify_presentation_ucode(dmem, rdram, task)
     }
 
     pub fn len(&self) -> usize {
@@ -229,6 +242,13 @@ pub enum GraphicsHleOutcome {
         rdp_words_emitted: usize,
         dp_full_sync: DpFullSyncStatus,
     },
+    /// Display list lowered strictly read-only for Presentation-only 16:9 / 21:9
+    /// widescreen, 120 Hz interpolation, or High-Precision geometry while guest
+    /// RDRAM execution proceeded via bit-exact cached-IMEM LLE.
+    PresentationObserved {
+        ucode: KnownGraphicsUcode,
+        rdp_words_emitted: usize,
+    },
     /// Declined before any guest-visible mutation; caller must fall back to LLE.
     FallbackToLle {
         digest: UcodeDigest,
@@ -334,35 +354,84 @@ pub(crate) fn lower_display_list_with_presentation_hooks(
     rdram: &[u8],
     task: &OsTask,
     initial_other_mode: crate::state::OtherMode,
+    observer: Option<provenance::HleProvenanceObserver>,
+    widescreen: Option<widescreen::HleWidescreenRecorder>,
+) -> Result<LoweredDisplayList, HleFallbackReason> {
+    lower_display_list_inner(
+        catalog::PresentationUcodeProfile::standard(ucode),
+        false,
+        rdram,
+        task,
+        initial_other_mode,
+        observer,
+        widescreen,
+    )
+}
+
+/// Pure, read-only lowering for Presentation-only shadow observation of a
+/// standard Nintendo SDK microcode profile (`Fast3D`/`F3DEX`/`F3DEX2`/`S2DEX`/`S2DEX2`).
+pub(crate) fn lower_display_list_for_presentation(
+    profile: catalog::PresentationUcodeProfile,
+    rdram: &[u8],
+    task: &OsTask,
+    initial_other_mode: crate::state::OtherMode,
+    observer: Option<provenance::HleProvenanceObserver>,
+    widescreen: Option<widescreen::HleWidescreenRecorder>,
+) -> Result<LoweredDisplayList, HleFallbackReason> {
+    lower_display_list_inner(
+        profile,
+        true,
+        rdram,
+        task,
+        initial_other_mode,
+        observer,
+        widescreen,
+    )
+}
+
+fn lower_display_list_inner(
+    initial_profile: catalog::PresentationUcodeProfile,
+    presentation_only: bool,
+    rdram: &[u8],
+    task: &OsTask,
+    initial_other_mode: crate::state::OtherMode,
     mut observer: Option<provenance::HleProvenanceObserver>,
     mut widescreen: Option<widescreen::HleWidescreenRecorder>,
 ) -> Result<LoweredDisplayList, HleFallbackReason> {
+    let mut active_profile = initial_profile;
+    let mut ucode = active_profile.ucode;
     let mut pc = task.data_ptr & 0x00ff_ffff;
     let mut segments = SegmentTable::default();
     let mut call_stack: Vec<u32> = Vec::with_capacity(MAX_DL_CALL_DEPTH);
     let mut rdp_words: Vec<u32> = Vec::new();
     let (mut other_mode_h, mut other_mode_l) =
         (initial_other_mode.high(), initial_other_mode.low());
+    let mut rdp_half_1: Option<u32> = None;
     let mut reached_full_sync = false;
     let mut steps = 0usize;
 
-    let mut gbi_state = gbi::GbiGeometryState::new(ucode);
+    let mut gbi_state = if presentation_only {
+        gbi::GbiGeometryState::new_for_presentation(active_profile)
+    } else {
+        gbi::GbiGeometryState::new(ucode)
+    };
     let mut s2dex_state = s2dex::S2dexState::default();
-
-    let f3dex2 = ucode.uses_f3dex2_encoding();
-    let op_dl: u8 = if f3dex2 { 0xde } else { 0x06 };
-    let op_enddl: u8 = if f3dex2 { 0xdf } else { 0xb8 };
-    let op_moveword: u8 = if f3dex2 { 0xdb } else { 0xbc };
-    let op_setothermode_l: u8 = if f3dex2 { 0xe2 } else { 0xb9 };
-    let op_setothermode_h: u8 = if f3dex2 { 0xe3 } else { 0xba };
-    let op_rdphalf_1: u8 = if f3dex2 { 0xe1 } else { 0xb4 };
-    let op_rdphalf_2: u8 = if f3dex2 { 0xf1 } else { 0xb3 };
 
     loop {
         if steps >= MAX_GBI_COMMANDS_PER_TASK {
             return Err(HleFallbackReason::InstructionBudgetExceeded);
         }
         steps += 1;
+
+        let f3dex2 = ucode.uses_f3dex2_encoding();
+        let op_dl: u8 = if f3dex2 { 0xde } else { 0x06 };
+        let op_enddl: u8 = if f3dex2 { 0xdf } else { 0xb8 };
+        let op_moveword: u8 = if f3dex2 { 0xdb } else { 0xbc };
+        let op_setothermode_l: u8 = if f3dex2 { 0xe2 } else { 0xb9 };
+        let op_setothermode_h: u8 = if f3dex2 { 0xe3 } else { 0xba };
+        let op_rdphalf_1: u8 = if f3dex2 { 0xe1 } else { 0xb4 };
+        let op_rdphalf_2: u8 = if f3dex2 { 0xf1 } else { 0xb3 };
+        let op_load_ucode: u8 = if f3dex2 { 0xdd } else { 0xaf };
 
         let cmd_pc = pc;
         let w0 = read_rdram_u32(rdram, pc)?;
@@ -374,8 +443,15 @@ pub(crate) fn lower_display_list_with_presentation_hooks(
             obs.on_command_site(cmd_pc, opcode);
         }
 
-        if opcode == 0x00 {
-            // G_NOOP
+        if opcode == 0x00
+            || (f3dex2 && opcode == 0xe0)
+            || (!f3dex2 && opcode == 0xc0)
+            || (presentation_only && f3dex2 && matches!(opcode, 0xd3 | 0xd5 | 0xd6))
+            || (presentation_only && ucode == KnownGraphicsUcode::Fast3D && opcode == 0xb2)
+        {
+            // G_NOOP / G_SPNOOP (legacy: 0x00/0xc0; F3DEX2: 0x00/0xe0),
+            // F3DEX2 G_SPECIAL_1..3 no-op markers (0xd3/0xd5/0xd6), and
+            // legacy Fast3D G_RDPHALF_CONT (0xb2).
             continue;
         }
         // Notice: in F3DEX2 `0x06` is `G_TRI2` (not `G_DL`), while in legacy
@@ -412,6 +488,27 @@ pub(crate) fn lower_display_list_with_presentation_hooks(
             pc = target.get();
             continue;
         }
+        if presentation_only && opcode == op_load_ucode && ucode != KnownGraphicsUcode::Fast3D {
+            // Mid-task G_LOAD_UCODE (F3DEX 0xaf / F3DEX2 0xdd): resolve data
+            // address from latched G_RDPHALF_1 and switch profile cleanly.
+            let Some(data_wire) = rdp_half_1 else {
+                return Err(HleFallbackReason::UnsupportedGbiOpcode { ucode, opcode });
+            };
+            let data_phys = segments
+                .resolve(SegmentedAddress::from_wire(data_wire))
+                .map_or(data_wire & 0x00ff_ffff, PhysicalAddress::get);
+            let data_bytes = (((w0 & 0xffff) + 1) as usize).max(0x800);
+            let Some(next_profile) =
+                catalog::classify_rdram_ucode_data(rdram, data_phys, data_bytes)
+            else {
+                return Err(HleFallbackReason::UnsupportedGbiOpcode { ucode, opcode });
+            };
+            active_profile = next_profile;
+            ucode = active_profile.ucode;
+            gbi_state.switch_profile(active_profile);
+            call_stack.clear();
+            continue;
+        }
         if opcode == op_moveword {
             match gbi::GbiMoveWordTarget::decode(ucode, w0, w1, opcode)? {
                 gbi::GbiMoveWordTarget::Segment { index, base } => {
@@ -434,6 +531,12 @@ pub(crate) fn lower_display_list_with_presentation_hooks(
                 }
                 gbi::GbiMoveWordTarget::PerspNorm(scale) => {
                     gbi_state.set_persp_norm(scale);
+                }
+                gbi::GbiMoveWordTarget::ForceMtx => {
+                    gbi_state.apply_force_mtx(opcode)?;
+                }
+                gbi::GbiMoveWordTarget::ModifyVtxPoint { slot, field, value } => {
+                    gbi_state.modify_vertex(slot, field, value, opcode)?;
                 }
             }
             continue;
@@ -473,29 +576,64 @@ pub(crate) fn lower_display_list_with_presentation_hooks(
         }
         if opcode == 0xe4 || opcode == 0xe5 {
             // G_TEXRECT (0xe4 -> 0x24) / G_TEXRECTFLIP (0xe5 -> 0x25):
-            // Followed by G_RDPHALF_1 (carrying S/T) and G_RDPHALF_2 (carrying dSdX/dTdY).
+            // Supports both gSPTextureRectangle (G_RDPHALF_1 + G_RDPHALF_2)
+            // and, in presentation-only mode, raw gDPTextureRectangle (single
+            // 64-bit S/T + dSdX/dTdY continuation word, per public gbi.h).
             let next0 = read_rdram_u32(rdram, pc)?;
             let next1 = read_rdram_u32(rdram, pc.wrapping_add(4))?;
-            let next2 = read_rdram_u32(rdram, pc.wrapping_add(8))?;
-            let next3 = read_rdram_u32(rdram, pc.wrapping_add(12))?;
-            if (next0 >> 24) as u8 != op_rdphalf_1
-                || (next2 >> 24) as u8 != op_rdphalf_2
-                || (next0 & 0x00ff_ffff) != 0
-                || (next2 & 0x00ff_ffff) != 0
-            {
+            let next0_op = (next0 >> 24) as u8;
+            let rdp_op = u32::from(opcode & 0x3f);
+            if next0_op == op_rdphalf_1 {
+                let next2 = read_rdram_u32(rdram, pc.wrapping_add(8))?;
+                let next3 = read_rdram_u32(rdram, pc.wrapping_add(12))?;
+                if (next2 >> 24) as u8 != op_rdphalf_2
+                    || (!presentation_only
+                        && ((next0 & 0x00ff_ffff) != 0 || (next2 & 0x00ff_ffff) != 0))
+                {
+                    return Err(HleFallbackReason::MalformedTexRectContinuation);
+                }
+                pc = pc.wrapping_add(16);
+                rdp_words.push((rdp_op << 24) | (w0 & 0x00ff_ffff));
+                rdp_words.push(w1);
+                rdp_words.push(next1);
+                rdp_words.push(next3);
+            } else if presentation_only && !f3dex2 && next0_op == 0xb3 {
+                // Legacy Fast3D/F3DEX gSPTextureRectangle form (public gbi.h):
+                // G_TEXRECT + G_RDPHALF_2 (0xb3, S/T in w1) + G_RDPHALF_CONT (0xb2, dSdX/dTdY in w1).
+                let next2 = read_rdram_u32(rdram, pc.wrapping_add(8))?;
+                let next3 = read_rdram_u32(rdram, pc.wrapping_add(12))?;
+                if (next2 >> 24) as u8 != 0xb2 {
+                    return Err(HleFallbackReason::MalformedTexRectContinuation);
+                }
+                pc = pc.wrapping_add(16);
+                rdp_words.push((rdp_op << 24) | (w0 & 0x00ff_ffff));
+                rdp_words.push(w1);
+                rdp_words.push(next1);
+                rdp_words.push(next3);
+            } else if presentation_only {
+                // Reject wrong-family or malformed G_RDPHALF_* wrappers.
+                if matches!(next0_op, 0xb2 | 0xb3 | 0xb4 | 0xe1 | 0xf1) {
+                    return Err(HleFallbackReason::MalformedTexRectContinuation);
+                }
+                pc = pc.wrapping_add(8);
+                rdp_words.push((rdp_op << 24) | (w0 & 0x00ff_ffff));
+                rdp_words.push(w1);
+                rdp_words.push(next0);
+                rdp_words.push(next1);
+            } else {
                 return Err(HleFallbackReason::MalformedTexRectContinuation);
             }
-            pc = pc.wrapping_add(16);
-            let rdp_op = u32::from(opcode & 0x3f);
-            rdp_words.push((rdp_op << 24) | (w0 & 0x00ff_ffff));
-            rdp_words.push(w1);
-            rdp_words.push(next1);
-            rdp_words.push(next3);
             continue;
         }
-        if opcode == op_rdphalf_1 || opcode == op_rdphalf_2 {
-            // Standalone G_RDPHALF_1 / G_RDPHALF_2 (e.g. F3DEX2 0xf1) is not a
-            // direct RDP command; decline cleanly to LLE.
+        if opcode == op_rdphalf_1 {
+            // Public gbi.h: G_RDPHALF_1 latches the 32-bit target/data word
+            // consumed by a subsequent G_BRANCH_Z / G_BRANCH_W / G_LOAD_UCODE.
+            rdp_half_1 = Some(w1);
+            continue;
+        }
+        if opcode == op_rdphalf_2 {
+            // Standalone G_RDPHALF_2 (e.g. F3DEX2 0xf1) is not a direct RDP
+            // command; decline cleanly to LLE.
             return Err(HleFallbackReason::UnsupportedGbiOpcode { ucode, opcode });
         }
         if opcode >= 0xe6 {
@@ -551,11 +689,16 @@ pub(crate) fn lower_display_list_with_presentation_hooks(
             rdram,
             &segments,
             texture_perspective,
+            rdp_half_1,
             &mut rdp_words,
             observer.as_mut(),
             widescreen.as_mut(),
         )? {
             gbi::GbiCommandEffect::Continue => continue,
+            gbi::GbiCommandEffect::BranchTo(target) => {
+                pc = target;
+                continue;
+            }
             gbi::GbiCommandEffect::EndDisplayList => {
                 if let Some(return_pc) = call_stack.pop() {
                     if let Some(obs) = observer.as_mut() {
@@ -583,7 +726,7 @@ pub(crate) fn lower_display_list_with_presentation_hooks(
         DpFullSyncStatus::NotReached
     };
     Ok(LoweredDisplayList {
-        ucode,
+        ucode: initial_profile.ucode,
         rdp_words,
         dp_full_sync,
         active_3d_matrix_count: gbi_state.active_3d_matrix_count(),

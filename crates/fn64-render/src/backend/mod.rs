@@ -288,6 +288,21 @@ pub trait RenderBackend {
         None
     }
 
+    /// Presentation-only read-only observation of a raw MMIO-kicked graphics
+    /// task (`M_GFXTASK`) immediately before its LLE raw-DPC batch is planned.
+    ///
+    /// Both `rdram` and `rsp_memory` are immutable references: implementations
+    /// may extract Presentation-only 3D geometry / transform provenance (for
+    /// example 16:9 / 21:9 widescreen, 120 Hz interpolation, or High-Precision
+    /// float vertices) without ever mutating guest state or replacing LLE.
+    fn observe_raw_gfx_task(
+        &mut self,
+        _rdram: &[u8],
+        _rsp_memory: &fn64_runtime::RspMemory,
+        _task: &OsTask,
+    ) {
+    }
+
     /// Which microcode families this backend actually implements. A task
     /// using an unlisted ucode must be rejected by `process_task` with
     /// `RenderError::UnsupportedUcode` (named, not a silent black frame) --

@@ -350,6 +350,15 @@ pub struct WgpuBackend {
     pub(super) triangle_pipeline: Option<Box<TrianglePipelineRenderer>>,
     /// Exact-digest Graphics HLE admission catalog (`Fast3D`/`F3DEX`/`F3DEX2`/`S2DEX`).
     pub(super) hle_catalog: crate::hle::GraphicsHleCatalog,
+    /// Presentation-only shadow HLE passes captured read-only during
+    /// `process_task` for standard public Nintendo SDK microcodes while guest
+    /// RDRAM execution proceeds bit-identically via LLE, attached when LLE's
+    /// final `publish_raw_dpc` commits the exact framebuffer bytes.
+    pub(super) pending_shadow_hle: Option<PendingShadowHlePresentation>,
+    /// Color targets currently holding an active 3D widescreen HLE pass so
+    /// non-clearing 2D HUD tasks append only onto matching targets without
+    /// invalidating standard 4× HD 2D history on unrelated framebuffers.
+    pub(super) shadow_ws_active_targets: HashSet<ColorTargetKey>,
     /// Monotonic Presentation-only graphics task sequence for opt-in HLE
     /// transform provenance capture (never enters guest state or saves).
     pub(super) hle_task_seq: u64,
@@ -1111,6 +1120,14 @@ impl core::fmt::Display for WgpuBackendConstructionError {
 
 impl std::error::Error for WgpuBackendConstructionError {}
 
+/// Presentation-only shadow HLE capture waiting for the paired LLE raw-DPC
+/// task batch to commit exact guest framebuffer bytes in `publish_raw_dpc`.
+pub(super) struct PendingShadowHlePresentation {
+    pending_provenance: Option<crate::hle::provenance::PendingHlePass>,
+    pending_widescreen: Option<crate::hle::widescreen::PendingWidescreenPass>,
+    pipeline_obs: crate::interpolation::SceneTransformPipeline,
+}
+
 impl WgpuBackend {
     /// Construct a fresh backend and its paired ABI session together. The
     /// session is the caller's (ABI-side, per T0's role split): this
@@ -1159,6 +1176,8 @@ impl WgpuBackend {
                 pending_raw_dpc_task_batch: None,
                 triangle_pipeline: None,
                 hle_catalog: crate::hle::GraphicsHleCatalog::new(),
+                pending_shadow_hle: None,
+                shadow_ws_active_targets: HashSet::new(),
                 hle_task_seq: 0,
                 last_hle_outcome: None,
                 last_dp_full_sync: fn64_render::DpFullSyncStatus::Unidentified,
@@ -1683,6 +1702,8 @@ impl WgpuBackend {
                 self.color_targets = None;
                 self.committed_vi.lock().clear_gpu_color_targets();
                 self.hle_raster_session = None;
+                self.pending_shadow_hle = None;
+                self.shadow_ws_active_targets.clear();
                 self.triangle_target_extent = Some(TriangleTargetExtent {
                     width: cfg.width,
                     height: cfg.height,
@@ -1788,6 +1809,163 @@ impl WgpuBackend {
         self.color_targets.as_mut()
     }
 
+    /// Pure, read-only Presentation-only HLE observation for both `process_task`
+    /// fallback and raw MMIO-kicked `M_GFXTASK` (`observe_raw_gfx_task`).
+    /// Never mutates guest RDRAM, `rdp_state`, `coordinator`, or RSP memory.
+    fn observe_presentation_hle_task(
+        &mut self,
+        rdram: &[u8],
+        rsp_memory: &fn64_runtime::RspMemory,
+        task: &fn64_render::OsTask,
+        digest: crate::hle::UcodeDigest,
+    ) {
+        self.pending_shadow_hle = None;
+        let capture_enabled = self.geometry.control().hle_capture_needed();
+        let widescreen_enabled = self.geometry.control().widescreen_mode().is_widened();
+        if !capture_enabled {
+            self.committed_vi.lock().geometry.sync_capture_generation();
+        }
+        if !widescreen_enabled && self.geometry.control().has_hle_widescreen_entries() {
+            self.committed_vi.lock().geometry.clear_hle_widescreen();
+            self.shadow_ws_active_targets.clear();
+        }
+        if (capture_enabled || widescreen_enabled)
+            && !self.coordinator.has_unpublished_completion()
+        {
+            if let Some(configured_extent) = self.configured_target_extent {
+                let dmem = rsp_memory.bank(fn64_runtime::RspMemoryBank::Dmem);
+                if let Some(profile) =
+                    self.hle_catalog
+                        .identify_presentation_ucode(dmem, rdram, task)
+                {
+                    let observer = if capture_enabled {
+                        self.hle_task_seq = self.hle_task_seq.wrapping_add(1);
+                        Some(crate::hle::provenance::HleProvenanceObserver::new(
+                            crate::interpolation::scene::TaskSeq::new(self.hle_task_seq),
+                            profile.ucode,
+                            digest,
+                            task.data_ptr & 0x00ff_ffff,
+                        ))
+                    } else {
+                        None
+                    };
+                    let widescreen_recorder = widescreen_enabled
+                        .then(crate::hle::widescreen::HleWidescreenRecorder::new);
+                    match crate::hle::lower_display_list_for_presentation(
+                        profile,
+                        rdram,
+                        task,
+                        self.rdp_state.other_mode(),
+                        observer,
+                        widescreen_recorder,
+                    ) {
+                        Ok(lowered) => {
+                            match crate::hle::execute::extract_presentation_passes_readonly(
+                                &lowered,
+                                rdram,
+                                &self.rdp_state,
+                                self.coordinator.physical(),
+                                configured_extent,
+                            ) {
+                                Ok((pending_provenance, pending_widescreen)) => {
+                                    let pipeline_obs =
+                                        if let Some(pending) = pending_provenance.as_ref() {
+                                            pending.pipeline_observation.into_scene_pipeline()
+                                        } else {
+                                            match std::num::NonZeroU32::new(
+                                                lowered.active_3d_matrix_count(),
+                                            ) {
+                                                Some(active_3d_matrices) => {
+                                                    crate::interpolation::SceneTransformPipeline::Hle3d {
+                                                        active_3d_matrices,
+                                                        cpu_skinned_churn:
+                                                            crate::interpolation::VertexChurnPercent::ZERO,
+                                                        framebuffer_feedback: false,
+                                                        correspondence_unstable: false,
+                                                    }
+                                                }
+                                                None => {
+                                                    crate::interpolation::SceneTransformPipeline::HlePure2d
+                                                }
+                                            }
+                                        };
+                                    self.pending_shadow_hle = Some(PendingShadowHlePresentation {
+                                        pending_provenance,
+                                        pending_widescreen,
+                                        pipeline_obs,
+                                    });
+                                    self.last_hle_outcome = Some(
+                                        crate::hle::GraphicsHleOutcome::PresentationObserved {
+                                            ucode: profile.ucode,
+                                            rdp_words_emitted: lowered.rdp_words().len(),
+                                        },
+                                    );
+                                    return;
+                                }
+                                Err(reason) => {
+                                    if capture_enabled {
+                                        self.committed_vi
+                                            .lock()
+                                            .geometry
+                                            .record_hle_fallback(true);
+                                    }
+                                    if widescreen_enabled {
+                                        self.committed_vi
+                                            .lock()
+                                            .geometry
+                                            .clear_hle_widescreen();
+                                        self.shadow_ws_active_targets.clear();
+                                    }
+                                    self.geometry.control().interpolation().record_scene_pipeline(
+                                        crate::interpolation::SceneTransformPipeline::LleOrCustomMicrocode,
+                                    );
+                                    self.last_hle_outcome =
+                                        Some(crate::hle::GraphicsHleOutcome::FallbackToLle {
+                                            digest,
+                                            reason,
+                                        });
+                                    return;
+                                }
+                            }
+                        }
+                        Err(reason) => {
+                            if capture_enabled {
+                                self.committed_vi.lock().geometry.record_hle_fallback(true);
+                            }
+                            if widescreen_enabled {
+                                self.committed_vi.lock().geometry.clear_hle_widescreen();
+                                self.shadow_ws_active_targets.clear();
+                            }
+                            self.geometry.control().interpolation().record_scene_pipeline(
+                                crate::interpolation::SceneTransformPipeline::LleOrCustomMicrocode,
+                            );
+                            self.last_hle_outcome =
+                                Some(crate::hle::GraphicsHleOutcome::FallbackToLle {
+                                    digest,
+                                    reason,
+                                });
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        if capture_enabled {
+            self.committed_vi.lock().geometry.record_hle_fallback(true);
+        }
+        if widescreen_enabled {
+            self.committed_vi.lock().geometry.clear_hle_widescreen();
+            self.shadow_ws_active_targets.clear();
+        }
+        self.geometry.control().interpolation().record_scene_pipeline(
+            crate::interpolation::SceneTransformPipeline::LleOrCustomMicrocode,
+        );
+        self.last_hle_outcome = Some(crate::hle::GraphicsHleOutcome::FallbackToLle {
+            digest,
+            reason: crate::hle::HleFallbackReason::UnadmittedDigest,
+        });
+    }
+
     fn process_task_inner(
         &mut self,
         rdram: &mut [u8],
@@ -1798,6 +1976,7 @@ impl WgpuBackend {
     ) -> Result<fn64_render::FrameStatus, RenderError> {
         self.last_dp_full_sync = fn64_render::DpFullSyncStatus::NotReached;
         self.last_hle_outcome = None;
+        self.pending_shadow_hle = None;
         if task.task_type != fn64_render::M_GFXTASK {
             return Err(RenderError::Backend {
                 backend: "render-wgpu",
@@ -1819,22 +1998,10 @@ impl WgpuBackend {
         }
         if !widescreen_enabled && self.geometry.control().has_hle_widescreen_entries() {
             self.committed_vi.lock().geometry.clear_hle_widescreen();
+            self.shadow_ws_active_targets.clear();
         }
         let Some(ucode) = maybe_ucode else {
-            if capture_enabled {
-                self.committed_vi.lock().geometry.record_hle_fallback(true);
-            }
-            if widescreen_enabled {
-                self.committed_vi.lock().geometry.clear_hle_widescreen();
-            }
-            self.geometry
-                .control()
-                .interpolation()
-                .record_scene_pipeline(crate::interpolation::SceneTransformPipeline::LleOrCustomMicrocode);
-            self.last_hle_outcome = Some(crate::hle::GraphicsHleOutcome::FallbackToLle {
-                digest,
-                reason: crate::hle::HleFallbackReason::UnadmittedDigest,
-            });
+            self.observe_presentation_hle_task(rdram, rsp_memory, task, digest);
             return Ok(fn64_render::FrameStatus::NeedsLle {
                 ucode_sha256: digest.as_bytes(),
             });
@@ -3190,6 +3357,30 @@ impl RenderBackend for WgpuBackend {
         }
     }
 
+    fn observe_raw_gfx_task(
+        &mut self,
+        rdram: &[u8],
+        rsp_memory: &fn64_runtime::RspMemory,
+        task: &fn64_render::OsTask,
+    ) {
+        if task.task_type != fn64_render::M_GFXTASK {
+            return;
+        }
+        let capture_enabled = self.geometry.control().hle_capture_needed();
+        let widescreen_enabled = self.geometry.control().widescreen_mode().is_widened();
+        if !capture_enabled && !widescreen_enabled {
+            self.pending_shadow_hle = None;
+            if self.geometry.control().has_hle_widescreen_entries() {
+                self.committed_vi.lock().geometry.clear_hle_widescreen();
+                self.shadow_ws_active_targets.clear();
+            }
+            return;
+        }
+        let imem = rsp_memory.bank(fn64_runtime::RspMemoryBank::Imem);
+        let digest = crate::hle::UcodeDigest::from_text(imem);
+        self.observe_presentation_hle_task(rdram, rsp_memory, task, digest);
+    }
+
     fn supported_ucodes(&self) -> &[fn64_render::UcodeId] {
         &[]
     }
@@ -3579,12 +3770,14 @@ impl RawDpcBackend for WgpuBackend {
         &mut self,
         bounds: Vec<BoundSubmittedRawDpc>,
     ) -> Result<Vec<BackendPreparedRawDpc>, RenderError> {
-        self.geometry
-            .control()
-            .interpolation()
-            .record_scene_pipeline(
-                crate::interpolation::SceneTransformPipeline::LleOrCustomMicrocode,
-            );
+        if self.pending_shadow_hle.is_none() {
+            self.geometry
+                .control()
+                .interpolation()
+                .record_scene_pipeline(
+                    crate::interpolation::SceneTransformPipeline::LleOrCustomMicrocode,
+                );
+        }
         assert!(
             self.last_task_batch_execution_mechanism.is_none(),
             "raw-DPC task mechanism must be consumed before the next task batch"
@@ -4813,8 +5006,13 @@ impl RawDpcBackend for WgpuBackend {
                 }
             }
             let mut committed = self.committed_vi.lock();
+            let preserve_hle_for_shadow = self.pending_shadow_hle.is_some();
             for prior_key in &prior_keys {
-                committed.invalidate_gpu_color_overlapping(prior_key.range());
+                if preserve_hle_for_shadow {
+                    committed.invalidate_gpu_color_overlapping_for_hle_commit(prior_key.range());
+                } else {
+                    committed.invalidate_gpu_color_overlapping(prior_key.range());
+                }
             }
             if let Some((buf, sg, device, queue)) = committed_gpu_vi_surface {
                 committed.publish_gpu_color_target(target_key, buf, sg, &device, &queue);
@@ -4834,6 +5032,8 @@ impl RawDpcBackend for WgpuBackend {
                         );
                     }
                 }
+            } else if preserve_hle_for_shadow {
+                committed.invalidate_gpu_color_overlapping_for_hle_commit(target_key.range());
             } else {
                 committed.invalidate_gpu_color_overlapping(target_key.range());
             }
@@ -4913,6 +5113,75 @@ impl RawDpcBackend for WgpuBackend {
                 );
             }
             committed.set_hidden_coverage(registry.hidden_coverage());
+            // Attach Presentation-only shadow HLE passes once the LLE task batch
+            // finishes committing the exact guest framebuffer bytes.
+            if self.task_batch_pending_fill_publications.is_empty()
+                && self.pending_fill_publication.is_none()
+            {
+                if let Some(shadow) = self.pending_shadow_hle.take() {
+                    if let Some(pending_ws) = shadow.pending_widescreen {
+                        let target_key = pending_ws.target_key;
+                        let found = registry
+                            .residents()
+                            .iter()
+                            .find(|r| r.key() == target_key)
+                            .and_then(|r| r.try_device_bytes())
+                            .map(|b| Arc::new(b.device_bytes().to_vec()));
+                        if let Some(bytes) = found {
+                            // Only invoke `publish_hle_widescreen_pass` (which
+                            // invalidates standard 4:3 HD history on the target)
+                            // when this pass either carries genuine 3D
+                            // perspective geometry OR is a non-clearing Task-2
+                            // overlay appending onto an active 3D pass. Pure 2D
+                            // scenes invalidate any stale widescreen entry while
+                            // preserving standard 4x HD 2D history intact!
+                            let should_publish_ws = (pending_ws.replay_pass.has_perspective_3d
+                                && pending_ws.replay_pass.complete)
+                                || (pending_ws.replay_pass.clear_rgba.is_none()
+                                    && pending_ws.replay_pass.complete
+                                    && self.shadow_ws_active_targets.contains(&target_key));
+                            if should_publish_ws {
+                                committed
+                                    .geometry
+                                    .publish_hle_widescreen_pass(pending_ws, bytes);
+                                self.shadow_ws_active_targets.retain(|existing| {
+                                    *existing == target_key
+                                        || !crate::targets::physical_ranges_overlap(
+                                            existing.range(),
+                                            target_key.range(),
+                                        )
+                                });
+                                self.shadow_ws_active_targets.insert(target_key);
+                            } else {
+                                committed
+                                    .geometry
+                                    .invalidate_hle_widescreen_overlapping(target_key.range());
+                                self.shadow_ws_active_targets.retain(|existing| {
+                                    !crate::targets::physical_ranges_overlap(
+                                        existing.range(),
+                                        target_key.range(),
+                                    )
+                                });
+                            }
+                        }
+                    }
+                    if let Some(pending_prov) = shadow.pending_provenance {
+                        if let Some(bytes) = registry
+                            .residents()
+                            .iter()
+                            .find(|r| r.key() == pending_prov.target_key)
+                            .and_then(|r| r.try_device_bytes())
+                            .map(|b| Arc::new(b.device_bytes().to_vec()))
+                        {
+                            committed.geometry.publish_hle_pass(pending_prov, bytes);
+                        }
+                    }
+                    self.geometry
+                        .control()
+                        .interpolation()
+                        .record_scene_pipeline(shadow.pipeline_obs);
+                }
+            }
             if exact_physical_coverage {
                 PublishedVisualTargetMarker::Exact(target_key)
             } else {

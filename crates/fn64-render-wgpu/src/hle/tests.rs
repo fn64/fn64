@@ -9,8 +9,8 @@ use fn64_runtime::{
 use crate::production::WgpuBackend;
 
 use super::{
-    lower_display_list, GraphicsHleCatalog, GraphicsHleOutcome, HleFallbackReason,
-    KnownGraphicsUcode,
+    catalog, lower_display_list, lower_display_list_for_presentation, GraphicsHleCatalog,
+    GraphicsHleOutcome, HleFallbackReason, KnownGraphicsUcode,
 };
 
 fn write_dl_words(rdram: &mut [u8], base_addr: u32, pairs: &[(u32, u32)]) {
@@ -272,6 +272,83 @@ fn lower_display_list_handles_texrect_continuation_and_rejects_standalone_rdphal
     );
     let err = lower_display_list(KnownGraphicsUcode::F3dEx2, &rdram, &make_task(0, 0x3000))
         .unwrap_err();
+    assert_eq!(err, HleFallbackReason::MalformedTexRectContinuation);
+}
+
+#[test]
+fn lower_display_list_for_presentation_handles_legacy_rdphalf2_cont_and_raw_texrect() {
+    let mut rdram = vec![0u8; 0x10_000];
+    let fast3d = catalog::PresentationUcodeProfile::standard(KnownGraphicsUcode::Fast3D);
+
+    // Legacy Fast3D/F3DEX G_TEXRECT + G_RDPHALF_2 (0xb3) + G_RDPHALF_CONT (0xb2).
+    write_dl_words(
+        &mut rdram,
+        0x1000,
+        &[
+            (0xe404_0040, 0x0000_0000),
+            (0xb300_0000, 0x0010_0020),
+            (0xb200_0000, 0x0400_0400),
+            cmd_enddl(false),
+        ],
+    );
+    let lowered = lower_display_list_for_presentation(
+        fast3d,
+        &rdram,
+        &make_task(0, 0x1000),
+        crate::state::OtherMode::POWER_ON,
+        None,
+        None,
+    )
+    .expect("legacy 0xb3+0xb2 texrect lowers in presentation mode");
+    assert_eq!(
+        lowered.rdp_words(),
+        &[0x2404_0040, 0, 0x0010_0020, 0x0400_0400]
+    );
+
+    // Raw 128-bit gDPTextureRectangle (single 64-bit S/T + dSdX/dTdY continuation word).
+    write_dl_words(
+        &mut rdram,
+        0x2000,
+        &[
+            (0xe404_0040, 0x0000_0000),
+            (0x0010_0020, 0x0400_0400),
+            cmd_enddl(false),
+        ],
+    );
+    let lowered = lower_display_list_for_presentation(
+        fast3d,
+        &rdram,
+        &make_task(0, 0x2000),
+        crate::state::OtherMode::POWER_ON,
+        None,
+        None,
+    )
+    .expect("raw 128-bit texrect lowers in presentation mode");
+    assert_eq!(
+        lowered.rdp_words(),
+        &[0x2404_0040, 0, 0x0010_0020, 0x0400_0400]
+    );
+
+    // Truncated/malformed 0xb3 without 0xb2 must fail cleanly rather than
+    // being misparsed as raw S/T coordinates.
+    write_dl_words(
+        &mut rdram,
+        0x3000,
+        &[
+            (0xe404_0040, 0x0000_0000),
+            (0xb300_0000, 0x0010_0020),
+            cmd_enddl(false),
+        ],
+    );
+    let err = lower_display_list_for_presentation(
+        fast3d,
+        &rdram,
+        &make_task(0, 0x3000),
+        crate::state::OtherMode::POWER_ON,
+        None,
+        None,
+    )
+    .unwrap_err();
     assert_eq!(err, HleFallbackReason::MalformedTexRectContinuation);
 }
 

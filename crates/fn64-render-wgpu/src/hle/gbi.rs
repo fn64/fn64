@@ -23,6 +23,7 @@ use fn64_runtime::{RdramAddr, RdramView};
 use crate::interpolation::scene::{LocalVertex, RawS15_16Matrix, ViewportBounds};
 use crate::tmem::TileIndex;
 
+use super::catalog::PresentationUcodeProfile;
 use super::provenance::HleProvenanceObserver;
 use super::widescreen::{
     classify_row_vector_projection, HleWidescreenRecorder, WidescreenGbiTriangle,
@@ -32,10 +33,11 @@ use super::{
     HleFallbackReason, KnownGraphicsUcode, SegmentIndex, SegmentTable, SegmentedAddress,
 };
 
-/// Standard N64 RSP modelview matrix stack depth.
-const MAX_MODELVIEW_STACK_DEPTH: usize = 10;
-/// Maximum vertex cache slots (`F3DEX`/`F3DEX2` = 32; `Fast3D` = 16).
-const MAX_VERTEX_SLOTS: usize = 32;
+/// Standard N64 RSP modelview matrix stack depth (legacy Fast3D/F3DEX = 10; F3DEX2 = 18).
+const MAX_MODELVIEW_STACK_DEPTH_LEGACY: usize = 10;
+const MAX_MODELVIEW_STACK_DEPTH_F3DEX2: usize = 18;
+/// Maximum vertex cache slots (`Fast3D` = 16, `F3DEX`/`F3DEX2` = 32, `.Rej` = 64, `F3DZEX2` = 128).
+const MAX_VERTEX_SLOTS: usize = 128;
 /// Maximum RSP light slots (`0..=6` directional + `7` ambient, matching `gbi.h`).
 const MAX_LIGHTS: usize = 8;
 /// Byte size of one N64 `Light_t` / `LookAt` entry in RDRAM.
@@ -50,6 +52,8 @@ pub(crate) enum GbiCommandEffect {
     Continue,
     /// Command terminated the active display list (e.g. `G_CULLDL` culled).
     EndDisplayList,
+    /// Command branched to a resolved physical display-list address (`G_BRANCH_Z`/`G_BRANCH_W`).
+    BranchTo(u32),
 }
 
 /// Which frustum edge a `G_MOVEWORD(G_MW_CLIP)` command updates.
@@ -326,6 +330,43 @@ impl LightingState {
             f32::from((c[2].clamp(0.0, 1.0) * 255.0) as u8),
         ]
     }
+
+    /// Computes spherical reflection texcoords (`G_TEXTURE_GEN` /
+    /// `G_TEXTURE_GEN_LINEAR`) in S10.5 pre-scale units per Nintendo's public
+    /// *N64 Programming Manual*, Chapter 11.7.4.
+    pub(crate) fn generate_texcoords(
+        self,
+        modelview: Mat4,
+        raw_normal: [i8; 3],
+        linear: bool,
+    ) -> (f32, f32) {
+        let n = normalize3([
+            f32::from(raw_normal[0]) / 127.0,
+            f32::from(raw_normal[1]) / 127.0,
+            f32::from(raw_normal[2]) / 127.0,
+        ]);
+        let lx_world = self
+            .look_at
+            .x
+            .map_or([1.0, 0.0, 0.0], LightDirection::xyz);
+        let ly_world = self
+            .look_at
+            .y
+            .map_or([0.0, 1.0, 0.0], LightDirection::xyz);
+        let lx = normalize3(modelview.rotate_dir(lx_world));
+        let ly = normalize3(modelview.rotate_dir(ly_world));
+        let dot_x = (n[0] * lx[0] + n[1] * lx[1] + n[2] * lx[2]).clamp(-1.0, 1.0);
+        let dot_y = (n[0] * ly[0] + n[1] * ly[1] + n[2] * ly[2]).clamp(-1.0, 1.0);
+        if linear {
+            let s = (dot_x.acos() / std::f32::consts::PI) * 65536.0;
+            let t = (dot_y.acos() / std::f32::consts::PI) * 65536.0;
+            (s, t)
+        } else {
+            let s = (dot_x + 1.0) * 32768.0;
+            let t = (dot_y + 1.0) * 32768.0;
+            (s, t)
+        }
+    }
 }
 
 /// Signed `G_MW_FOG` multiplier (`fm`) and offset (`fo`).
@@ -383,6 +424,12 @@ pub(crate) enum GbiMoveWordTarget {
     },
     Fog(FogFactor),
     PerspNorm(PerspNormScale),
+    ForceMtx,
+    ModifyVtxPoint {
+        slot: u8,
+        field: u8,
+        value: u32,
+    },
 }
 
 impl GbiMoveWordTarget {
@@ -458,6 +505,28 @@ impl GbiMoveWordTarget {
                     slot,
                     rgb: LightRgb::from_rgba_word(w1),
                 })
+            }
+            // G_MW_FORCEMTX (F3DEX2 0x0c) / G_MW_POINTS (legacy Fast3D/F3DEX 0x0c)
+            0x0c if !matches!(ucode, KnownGraphicsUcode::S2dEx | KnownGraphicsUcode::S2dEx2) => {
+                if f3dex2 {
+                    if offset != 0 {
+                        return Err(unsupported());
+                    }
+                    Ok(Self::ForceMtx)
+                } else {
+                    let slot = offset / 40;
+                    let field = (offset % 40) as u8;
+                    if slot >= MAX_VERTEX_SLOTS as u16
+                        || !matches!(field, 0x10 | 0x14 | 0x18 | 0x1c)
+                    {
+                        return Err(unsupported());
+                    }
+                    Ok(Self::ModifyVtxPoint {
+                        slot: slot as u8,
+                        field,
+                        value: w1,
+                    })
+                }
             }
             // G_MW_PERSPNORM (0x0e)
             0x0e if !matches!(ucode, KnownGraphicsUcode::S2dEx | KnownGraphicsUcode::S2dEx2) => {
@@ -564,13 +633,8 @@ fn normalize3(v: [f32; 3]) -> [f32; 3] {
 pub(crate) struct GbiVertexSlot(u8);
 
 impl GbiVertexSlot {
-    pub(crate) const fn try_new(ucode: KnownGraphicsUcode, raw: u8) -> Option<Self> {
-        let limit = match ucode {
-            KnownGraphicsUcode::Fast3D => 16,
-            KnownGraphicsUcode::F3dEx | KnownGraphicsUcode::F3dEx2 => 32,
-            KnownGraphicsUcode::S2dEx | KnownGraphicsUcode::S2dEx2 => return None,
-        };
-        if raw < limit {
+    pub(crate) const fn try_new_with_limit(limit: u8, raw: u8) -> Option<Self> {
+        if raw < limit && (raw as usize) < MAX_VERTEX_SLOTS {
             Some(Self(raw))
         } else {
             None
@@ -590,12 +654,21 @@ pub(crate) struct CullDlRange {
 }
 
 impl CullDlRange {
-    pub(crate) fn try_new(ucode: KnownGraphicsUcode, start: usize, end_inclusive: usize) -> Option<Self> {
-        if start >= end_inclusive {
+    pub(crate) fn try_new_with_limit(
+        limit: u8,
+        start: usize,
+        end_inclusive: usize,
+        allow_equal: bool,
+    ) -> Option<Self> {
+        if allow_equal {
+            if start > end_inclusive {
+                return None;
+            }
+        } else if start >= end_inclusive {
             return None;
         }
-        let s = GbiVertexSlot::try_new(ucode, u8::try_from(start).ok()?)?;
-        let e = GbiVertexSlot::try_new(ucode, u8::try_from(end_inclusive).ok()?)?;
+        let s = GbiVertexSlot::try_new_with_limit(limit, u8::try_from(start).ok()?)?;
+        let e = GbiVertexSlot::try_new_with_limit(limit, u8::try_from(end_inclusive).ok()?)?;
         Some(Self {
             start: s,
             end_inclusive: e,
@@ -774,6 +847,7 @@ impl MatrixStack {
         load_mode: MatrixLoadMode,
         push_policy: MatrixPushPolicy,
         mtx: Mat4,
+        max_depth: usize,
     ) -> Result<(), HleFallbackReason> {
         match target {
             MatrixStackTarget::Projection => {
@@ -793,7 +867,7 @@ impl MatrixStack {
                 };
                 match push_policy {
                     MatrixPushPolicy::Push => {
-                        if self.modelview.len() >= MAX_MODELVIEW_STACK_DEPTH {
+                        if self.modelview.len() >= max_depth {
                             return Err(HleFallbackReason::MatrixStackOverflow);
                         }
                         self.modelview.push(next);
@@ -809,6 +883,10 @@ impl MatrixStack {
         }
         self.recompute_mvp();
         Ok(())
+    }
+
+    pub(crate) fn force_mvp(&mut self, mtx: Mat4) {
+        self.mvp = mtx;
     }
 
     pub(crate) fn pop_modelview(
@@ -968,6 +1046,14 @@ impl GeometryModeFlags {
         (self.0 & Self::FOG) != 0
     }
 
+    pub(crate) const fn texture_gen(self) -> bool {
+        (self.0 & Self::TEXTURE_GEN) != 0
+    }
+
+    pub(crate) const fn texture_gen_linear(self) -> bool {
+        (self.0 & Self::TEXTURE_GEN_LINEAR) != 0
+    }
+
     pub(crate) const fn requires_lle_fallback(self) -> bool {
         (self.0 & (Self::TEXTURE_GEN | Self::TEXTURE_GEN_LINEAR)) != 0
     }
@@ -1003,6 +1089,7 @@ struct TransformedVertex {
     screen_x: f32,
     screen_y: f32,
     screen_z: f32,
+    z_screen_fixed: u32,
     inv_w: f32,
     s_texel_q5: f32,
     t_texel_q5: f32,
@@ -1053,7 +1140,12 @@ impl ClipVertex {
 #[derive(Clone, Debug)]
 pub(crate) struct GbiGeometryState {
     ucode: KnownGraphicsUcode,
+    vertex_cache_limit: u8,
+    is_f3dzex2: bool,
+    no_near_clip: bool,
+    presentation_extensions: bool,
     matrices: MatrixStack,
+    pending_forced_mvp: Option<Mat4>,
     viewport: Option<ViewportTransform>,
     geometry_mode: GeometryModeFlags,
     texture: TextureScaleState,
@@ -1068,9 +1160,15 @@ pub(crate) struct GbiGeometryState {
 
 impl GbiGeometryState {
     pub(crate) fn new(ucode: KnownGraphicsUcode) -> Self {
+        let profile = PresentationUcodeProfile::standard(ucode);
         Self {
             ucode,
+            vertex_cache_limit: profile.vertex_cache_limit,
+            is_f3dzex2: false,
+            no_near_clip: false,
+            presentation_extensions: false,
             matrices: MatrixStack::default(),
+            pending_forced_mvp: None,
             viewport: None,
             geometry_mode: GeometryModeFlags::default(),
             texture: TextureScaleState::default(),
@@ -1082,6 +1180,118 @@ impl GbiGeometryState {
             matrix_loads_3d: 0,
             vertices_3d_loaded: 0,
         }
+    }
+
+    pub(crate) fn new_for_presentation(profile: PresentationUcodeProfile) -> Self {
+        Self {
+            ucode: profile.ucode,
+            vertex_cache_limit: profile.vertex_cache_limit,
+            is_f3dzex2: profile.is_f3dzex2,
+            no_near_clip: profile.no_near_clip,
+            presentation_extensions: true,
+            matrices: MatrixStack::default(),
+            pending_forced_mvp: None,
+            viewport: None,
+            geometry_mode: GeometryModeFlags::default(),
+            texture: TextureScaleState::default(),
+            clip_ratio: ClipRatioState::default(),
+            lighting: LightingState::default(),
+            fog: FogFactor::default(),
+            persp_norm: None,
+            vertices: [None; MAX_VERTEX_SLOTS],
+            matrix_loads_3d: 0,
+            vertices_3d_loaded: 0,
+        }
+    }
+
+    pub(crate) fn switch_profile(&mut self, profile: PresentationUcodeProfile) {
+        self.ucode = profile.ucode;
+        self.vertex_cache_limit = profile.vertex_cache_limit;
+        self.is_f3dzex2 = profile.is_f3dzex2;
+        self.no_near_clip = profile.no_near_clip;
+    }
+
+    fn max_modelview_depth(&self) -> usize {
+        if self.ucode.uses_f3dex2_encoding() {
+            MAX_MODELVIEW_STACK_DEPTH_F3DEX2
+        } else {
+            MAX_MODELVIEW_STACK_DEPTH_LEGACY
+        }
+    }
+
+    pub(crate) fn apply_force_mtx(&mut self, opcode: u8) -> Result<(), HleFallbackReason> {
+        let Some(mtx) = self.pending_forced_mvp.take() else {
+            return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                ucode: self.ucode,
+                opcode,
+            });
+        };
+        self.matrices.force_mvp(mtx);
+        Ok(())
+    }
+
+    pub(crate) fn modify_vertex(
+        &mut self,
+        slot: u8,
+        field: u8,
+        value: u32,
+        opcode: u8,
+    ) -> Result<(), HleFallbackReason> {
+        let Some(vs) = GbiVertexSlot::try_new_with_limit(self.vertex_cache_limit, slot) else {
+            return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                ucode: self.ucode,
+                opcode,
+            });
+        };
+        let Some(v) = self.vertices[vs.index()].as_mut() else {
+            if self.presentation_extensions {
+                return Ok(());
+            }
+            return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                ucode: self.ucode,
+                opcode,
+            });
+        };
+        match field {
+            // G_MWO_POINT_RGBA
+            0x10 => {
+                let [r, g, b, a] = value.to_be_bytes();
+                v.rgba = [f32::from(r), f32::from(g), f32::from(b), f32::from(a)];
+            }
+            // G_MWO_POINT_ST
+            0x14 => {
+                let s = ((value >> 16) as u16) as i16;
+                let t = (value as u16) as i16;
+                v.s_texel_q5 = f32::from(s);
+                v.t_texel_q5 = f32::from(t);
+            }
+            // G_MWO_POINT_XYSCREEN
+            0x18 => {
+                let x_q2 = ((value >> 16) as u16) as i16;
+                let y_q2 = (value as u16) as i16;
+                v.screen_x = f32::from(x_q2) / 4.0;
+                v.screen_y = f32::from(y_q2) / 4.0;
+                if let Some(vp) = self.viewport {
+                    if vp.sx.abs() > 1e-6 && vp.sy.abs() > 1e-6 {
+                        let w = v.clip[3];
+                        v.clip[0] = ((v.screen_x - vp.tx) / vp.sx) * w;
+                        v.clip[1] = ((vp.ty - v.screen_y) / vp.sy) * w;
+                    }
+                }
+            }
+            // G_MWO_POINT_ZSCREEN
+            0x1c => {
+                v.z_screen_fixed = value;
+                v.screen_z = f32::from(((value >> 16) as u16) as i16);
+            }
+            _ => {
+                return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                    ucode: self.ucode,
+                    opcode,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Count of 3D `G_MTX` loads that participated in a display list with
@@ -1156,6 +1366,9 @@ impl GbiGeometryState {
         let mut common = u8::MAX;
         for slot in &self.vertices[range.start.index()..=range.end_inclusive.index()] {
             let Some(v) = slot else {
+                if self.presentation_extensions {
+                    return Ok(GbiCommandEffect::Continue);
+                }
                 return Err(HleFallbackReason::UnsupportedGbiOpcode {
                     ucode: self.ucode,
                     opcode,
@@ -1179,6 +1392,7 @@ impl GbiGeometryState {
         rdram: &[u8],
         segments: &SegmentTable,
         texture_perspective: bool,
+        rdp_half_1: Option<u32>,
         rdp_words: &mut Vec<u32>,
         mut observer: Option<&mut HleProvenanceObserver>,
         mut widescreen: Option<&mut HleWidescreenRecorder>,
@@ -1206,6 +1420,25 @@ impl GbiGeometryState {
                     self.load_vertices(v0, count, w1, rdram, segments, opcode, observer)?;
                     Ok(GbiCommandEffect::Continue)
                 }
+                // G_MODIFYVTX (F3DEX2 0x02)
+                0x02 => {
+                    let field = ((w0 >> 16) & 0xff) as u8;
+                    let encoded = (w0 & 0xffff) as usize;
+                    if !encoded.is_multiple_of(2) {
+                        return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                            ucode: self.ucode,
+                            opcode,
+                        });
+                    }
+                    let slot = u8::try_from(encoded / 2).map_err(|_| {
+                        HleFallbackReason::UnsupportedGbiOpcode {
+                            ucode: self.ucode,
+                            opcode,
+                        }
+                    })?;
+                    self.modify_vertex(slot, field, w1, opcode)?;
+                    Ok(GbiCommandEffect::Continue)
+                }
                 // G_CULLDL (F3DEX2 0x03)
                 0x03 => {
                     let encoded_start = (w0 & 0xffff) as usize;
@@ -1216,9 +1449,15 @@ impl GbiGeometryState {
                             opcode,
                         });
                     }
-                    let Some(range) =
-                        CullDlRange::try_new(self.ucode, encoded_start / 2, encoded_end / 2)
-                    else {
+                    let Some(range) = CullDlRange::try_new_with_limit(
+                        self.vertex_cache_limit,
+                        encoded_start / 2,
+                        encoded_end / 2,
+                        self.presentation_extensions,
+                    ) else {
+                        if self.presentation_extensions {
+                            return Ok(GbiCommandEffect::Continue);
+                        }
                         return Err(HleFallbackReason::UnsupportedGbiOpcode {
                             ucode: self.ucode,
                             opcode,
@@ -1226,6 +1465,8 @@ impl GbiGeometryState {
                     };
                     self.evaluate_cull_dl(range, opcode)
                 }
+                // G_BRANCH_Z (F3DEX2 0x04) / G_BRANCH_W (F3DZEX2 0x04)
+                0x04 => self.evaluate_branch_z_or_w(w0, w1, segments, rdp_half_1, opcode),
                 // G_TRI1 (F3DEX2 0x05)
                 0x05 => {
                     let tri = self.decode_tri_indices_div2(w0, opcode)?;
@@ -1309,22 +1550,23 @@ impl GbiGeometryState {
                     let Some(addr) = segments.resolve(SegmentedAddress::from_wire(w1)) else {
                         return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
                     };
+                    let max_depth = self.max_modelview_depth();
                     if let Some(obs) = observer {
                         let Some((mtx, raw)) = Mat4::read_from_rdram_with_raw(rdram, addr) else {
                             return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
                         };
-                        self.matrices.apply(target, load, push, mtx)?;
+                        self.matrices.apply(target, load, push, mtx, max_depth)?;
                         obs.on_matrix(target, load, push, addr, raw);
                     } else {
                         let Some(mtx) = Mat4::read_from_rdram(rdram, addr) else {
                             return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
                         };
-                        self.matrices.apply(target, load, push, mtx)?;
+                        self.matrices.apply(target, load, push, mtx, max_depth)?;
                     }
                     self.matrix_loads_3d = self.matrix_loads_3d.saturating_add(1);
                     Ok(GbiCommandEffect::Continue)
                 }
-                // G_MOVEMEM (F3DEX2 0xdc): G_MV_VIEWPORT = 0x08, G_MV_LIGHT = 0x0a
+                // G_MOVEMEM (F3DEX2 0xdc): G_MV_VIEWPORT = 0x08, G_MV_LIGHT = 0x0a, G_MV_MATRIX = 0x0e
                 0xdc => {
                     let idx = (w0 & 0xff) as u8;
                     let ofs_div8 = ((w0 >> 8) & 0xff) as usize;
@@ -1347,6 +1589,15 @@ impl GbiGeometryState {
                             };
                             self.viewport = Some(vp);
                         }
+                        Ok(GbiCommandEffect::Continue)
+                    } else if idx == 0x0e && ofs_div8 == 0 && length_div8_minus_one == 7 {
+                        let Some(addr) = segments.resolve(SegmentedAddress::from_wire(w1)) else {
+                            return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
+                        };
+                        let Some(mtx) = Mat4::read_from_rdram(rdram, addr) else {
+                            return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
+                        };
+                        self.pending_forced_mvp = Some(mtx);
                         Ok(GbiCommandEffect::Continue)
                     } else if idx == 0x0a {
                         if length_div8_minus_one != 1 {
@@ -1410,17 +1661,18 @@ impl GbiGeometryState {
                     let Some(addr) = segments.resolve(SegmentedAddress::from_wire(w1)) else {
                         return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
                     };
+                    let max_depth = self.max_modelview_depth();
                     if let Some(obs) = observer {
                         let Some((mtx, raw)) = Mat4::read_from_rdram_with_raw(rdram, addr) else {
                             return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
                         };
-                        self.matrices.apply(target, load, push, mtx)?;
+                        self.matrices.apply(target, load, push, mtx, max_depth)?;
                         obs.on_matrix(target, load, push, addr, raw);
                     } else {
                         let Some(mtx) = Mat4::read_from_rdram(rdram, addr) else {
                             return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
                         };
-                        self.matrices.apply(target, load, push, mtx)?;
+                        self.matrices.apply(target, load, push, mtx, max_depth)?;
                     }
                     self.matrix_loads_3d = self.matrix_loads_3d.saturating_add(1);
                     Ok(GbiCommandEffect::Continue)
@@ -1495,6 +1747,10 @@ impl GbiGeometryState {
                     self.load_vertices(v0, count, w1, rdram, segments, opcode, observer)?;
                     Ok(GbiCommandEffect::Continue)
                 }
+                // G_BRANCH_Z (F3DEX 0xb0)
+                0xb0 if self.ucode == KnownGraphicsUcode::F3dEx => {
+                    self.evaluate_branch_z_or_w(w0, w1, segments, rdp_half_1, opcode)
+                }
                 // G_TRI2 (F3DEX 0xb1)
                 0xb1 if self.ucode == KnownGraphicsUcode::F3dEx => {
                     let tri1 = self.decode_tri_indices_div2(w0, opcode)?;
@@ -1509,6 +1765,69 @@ impl GbiGeometryState {
                     )?;
                     self.emit_triangle(
                         tri2,
+                        texture_perspective,
+                        rdp_words,
+                        opcode,
+                        observer,
+                        widescreen,
+                    )?;
+                    Ok(GbiCommandEffect::Continue)
+                }
+                // G_MODIFYVTX (F3DEX 0xb2) or legacy G_RDPHALF_CONT no-op
+                0xb2 if self.ucode == KnownGraphicsUcode::F3dEx => {
+                    let field = ((w0 >> 16) & 0xff) as u8;
+                    let encoded = (w0 & 0xffff) as usize;
+                    if self.presentation_extensions && field == 0 && encoded == 0 {
+                        return Ok(GbiCommandEffect::Continue);
+                    }
+                    if !encoded.is_multiple_of(2) {
+                        return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                            ucode: self.ucode,
+                            opcode,
+                        });
+                    }
+                    let slot = u8::try_from(encoded / 2).map_err(|_| {
+                        HleFallbackReason::UnsupportedGbiOpcode {
+                            ucode: self.ucode,
+                            opcode,
+                        }
+                    })?;
+                    self.modify_vertex(slot, field, w1, opcode)?;
+                    Ok(GbiCommandEffect::Continue)
+                }
+                // G_QUAD (F3DEX 0xb5): w1 encodes 4 vertex slots (v0, v1, v2, v3) as bytes * 2.
+                0xb5 if self.ucode == KnownGraphicsUcode::F3dEx => {
+                    let v0 = ((w1 >> 24) & 0xff) as u8;
+                    let v1 = ((w1 >> 16) & 0xff) as u8;
+                    let v2 = ((w1 >> 8) & 0xff) as u8;
+                    let v3 = (w1 & 0xff) as u8;
+                    if (v0 | v1 | v2 | v3) & 1 != 0 {
+                        return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                            ucode: self.ucode,
+                            opcode,
+                        });
+                    }
+                    let (Some(s0), Some(s1), Some(s2), Some(s3)) = (
+                        GbiVertexSlot::try_new_with_limit(self.vertex_cache_limit, v0 >> 1),
+                        GbiVertexSlot::try_new_with_limit(self.vertex_cache_limit, v1 >> 1),
+                        GbiVertexSlot::try_new_with_limit(self.vertex_cache_limit, v2 >> 1),
+                        GbiVertexSlot::try_new_with_limit(self.vertex_cache_limit, v3 >> 1),
+                    ) else {
+                        return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                            ucode: self.ucode,
+                            opcode,
+                        });
+                    };
+                    self.emit_triangle(
+                        TriangleVertexTriple(s0, s1, s2),
+                        texture_perspective,
+                        rdp_words,
+                        opcode,
+                        observer.as_deref_mut(),
+                        widescreen.as_deref_mut(),
+                    )?;
+                    self.emit_triangle(
+                        TriangleVertexTriple(s0, s2, s3),
                         texture_perspective,
                         rdp_words,
                         opcode,
@@ -1576,7 +1895,15 @@ impl GbiGeometryState {
                         }
                         _ => unreachable!(),
                     };
-                    let Some(range) = CullDlRange::try_new(self.ucode, start, end) else {
+                    let Some(range) = CullDlRange::try_new_with_limit(
+                        self.vertex_cache_limit,
+                        start,
+                        end,
+                        self.presentation_extensions,
+                    ) else {
+                        if self.presentation_extensions {
+                            return Ok(GbiCommandEffect::Continue);
+                        }
                         return Err(HleFallbackReason::UnsupportedGbiOpcode {
                             ucode: self.ucode,
                             opcode,
@@ -1599,9 +1926,9 @@ impl GbiGeometryState {
                                 });
                             }
                             let (Some(va), Some(vb), Some(vc)) = (
-                                GbiVertexSlot::try_new(self.ucode, a / 10),
-                                GbiVertexSlot::try_new(self.ucode, b / 10),
-                                GbiVertexSlot::try_new(self.ucode, c / 10),
+                                GbiVertexSlot::try_new_with_limit(self.vertex_cache_limit, a / 10),
+                                GbiVertexSlot::try_new_with_limit(self.vertex_cache_limit, b / 10),
+                                GbiVertexSlot::try_new_with_limit(self.vertex_cache_limit, c / 10),
                             ) else {
                                 return Err(HleFallbackReason::UnsupportedGbiOpcode {
                                     ucode: self.ucode,
@@ -1631,6 +1958,79 @@ impl GbiGeometryState {
                 }
                 _ => Ok(GbiCommandEffect::Unhandled),
             }
+        }
+    }
+
+    fn evaluate_branch_z_or_w(
+        &self,
+        w0: u32,
+        w1: u32,
+        segments: &SegmentTable,
+        rdp_half_1: Option<u32>,
+        opcode: u8,
+    ) -> Result<GbiCommandEffect, HleFallbackReason> {
+        let should_branch = if self.is_f3dzex2 {
+            // F3DZEX2 G_BRANCH_W: 7-bit slot at w0[7:1], compare clip_w < w1 as f32.
+            let slot = ((w0 >> 1) & 0x7f) as usize;
+            let Some(vs) = GbiVertexSlot::try_new_with_limit(self.vertex_cache_limit, slot as u8)
+            else {
+                return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                    ucode: self.ucode,
+                    opcode,
+                });
+            };
+            let Some(v) = self.vertices[vs.index()] else {
+                return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                    ucode: self.ucode,
+                    opcode,
+                });
+            };
+            v.clip[3].is_finite() && v.clip[3] < (w1 as f32)
+        } else {
+            // Standard F3DEX/F3DEX2 G_BRANCH_Z: w0[23:12] = slot*5, w0[11:0] = slot*2.
+            let encoded_v = ((w0 >> 12) & 0x0fff) as usize;
+            let encoded_z = (w0 & 0x0fff) as usize;
+            if !encoded_v.is_multiple_of(5) || !encoded_z.is_multiple_of(2) {
+                return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                    ucode: self.ucode,
+                    opcode,
+                });
+            }
+            let slot = encoded_v / 5;
+            if slot != encoded_z / 2 {
+                return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                    ucode: self.ucode,
+                    opcode,
+                });
+            }
+            let Some(vs) = GbiVertexSlot::try_new_with_limit(self.vertex_cache_limit, slot as u8)
+            else {
+                return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                    ucode: self.ucode,
+                    opcode,
+                });
+            };
+            let Some(v) = self.vertices[vs.index()] else {
+                return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                    ucode: self.ucode,
+                    opcode,
+                });
+            };
+            v.z_screen_fixed <= w1
+        };
+        if should_branch {
+            let Some(target_wire) = rdp_half_1 else {
+                return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                    ucode: self.ucode,
+                    opcode,
+                });
+            };
+            let Some(target) = segments.resolve(SegmentedAddress::from_wire(target_wire)) else {
+                return Err(HleFallbackReason::DisplayListOutOfBounds { pc: target_wire });
+            };
+            Ok(GbiCommandEffect::BranchTo(target.get()))
+        } else {
+            Ok(GbiCommandEffect::Continue)
         }
     }
 
@@ -1664,9 +2064,9 @@ impl GbiGeometryState {
             });
         }
         let (Some(va), Some(vb), Some(vc)) = (
-            GbiVertexSlot::try_new(self.ucode, a >> 1),
-            GbiVertexSlot::try_new(self.ucode, b >> 1),
-            GbiVertexSlot::try_new(self.ucode, c >> 1),
+            GbiVertexSlot::try_new_with_limit(self.vertex_cache_limit, a >> 1),
+            GbiVertexSlot::try_new_with_limit(self.vertex_cache_limit, b >> 1),
+            GbiVertexSlot::try_new_with_limit(self.vertex_cache_limit, c >> 1),
         ) else {
             return Err(HleFallbackReason::UnsupportedGbiOpcode {
                 ucode: self.ucode,
@@ -1687,7 +2087,7 @@ impl GbiGeometryState {
         opcode: u8,
         mut observer: Option<&mut HleProvenanceObserver>,
     ) -> Result<(), HleFallbackReason> {
-        if self.geometry_mode.requires_lle_fallback() {
+        if !self.presentation_extensions && self.geometry_mode.requires_lle_fallback() {
             return Err(HleFallbackReason::UnsupportedGbiOpcode {
                 ucode: self.ucode,
                 opcode,
@@ -1711,7 +2111,7 @@ impl GbiGeometryState {
                 opcode,
             }
         })?;
-        if GbiVertexSlot::try_new(self.ucode, last_slot).is_none() {
+        if GbiVertexSlot::try_new_with_limit(self.vertex_cache_limit, last_slot).is_none() {
             return Err(HleFallbackReason::UnsupportedGbiOpcode {
                 ucode: self.ucode,
                 opcode,
@@ -1735,6 +2135,8 @@ impl GbiGeometryState {
             .vertices_3d_loaded
             .saturating_add(count.min(u32::MAX as usize) as u32);
         let lighting_enabled = self.geometry_mode.lighting();
+        let texgen_enabled = self.geometry_mode.texture_gen();
+        let texgen_linear = self.geometry_mode.texture_gen_linear();
         let fog_enabled = self.geometry_mode.fog();
         let texture_enabled = self.texture.enabled;
 
@@ -1753,8 +2155,15 @@ impl GbiGeometryState {
             let x = f32::from(raw_x);
             let y = f32::from(raw_y);
             let z = f32::from(raw_z);
-            let s_texel_q5 = f32::from(raw_s);
-            let t_texel_q5 = f32::from(raw_t);
+            let (s_texel_q5, t_texel_q5) = if texgen_enabled {
+                self.lighting.generate_texcoords(
+                    modelview,
+                    [cn0 as i8, cn1 as i8, cn2 as i8],
+                    texgen_linear,
+                )
+            } else {
+                (f32::from(raw_s), f32::from(raw_t))
+            };
 
             let [r, g, b] = if lighting_enabled {
                 self.lighting
@@ -1772,7 +2181,12 @@ impl GbiGeometryState {
             let ndc_z = clip[2] * inv_w;
             let screen_x = vp.tx + ndc_x * vp.sx;
             let screen_y = vp.ty - ndc_y * vp.sy;
-            let screen_z = (vp.tz + ndc_z * vp.sz) * 32.0;
+            let screen_z_unit = vp.tz + ndc_z * vp.sz;
+            let screen_z = screen_z_unit * 32.0;
+            let z_screen_fixed = ((f64::from(screen_z_unit) * 65536.0)
+                .round()
+                .clamp(f64::from(i32::MIN), f64::from(i32::MAX))
+                as i32) as u32;
             let a = if fog_enabled {
                 self.fog.alpha_for_ndc_z(ndc_z)
             } else {
@@ -1785,6 +2199,7 @@ impl GbiGeometryState {
                 screen_x,
                 screen_y,
                 screen_z,
+                z_screen_fixed,
                 inv_w,
                 s_texel_q5,
                 t_texel_q5,
@@ -1843,12 +2258,17 @@ impl GbiGeometryState {
         if self.geometry_mode.fog() {
             rgba[3] = self.fog.alpha_for_ndc_z(ndc_z);
         }
+        let screen_z_unit = vp.tz + ndc_z * vp.sz;
+        let z_screen_fixed = ((f64::from(screen_z_unit) * 65536.0)
+            .round()
+            .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32) as u32;
         Ok(Some(TransformedVertex {
             clip: cv.clip,
             clip_code: HomogeneousClipCode::from_clip(cv.clip),
             screen_x: vp.tx + ndc_x * vp.sx,
             screen_y: vp.ty - ndc_y * vp.sy,
-            screen_z: (vp.tz + ndc_z * vp.sz) * 32.0,
+            screen_z: screen_z_unit * 32.0,
+            z_screen_fixed,
             inv_w,
             s_texel_q5: cv.s_texel_q5,
             t_texel_q5: cv.t_texel_q5,
@@ -1934,7 +2354,7 @@ impl GbiGeometryState {
         opcode: u8,
         mut observer: Option<&mut HleProvenanceObserver>,
     ) -> Result<(), HleFallbackReason> {
-        if self.geometry_mode.requires_lle_fallback() {
+        if !self.presentation_extensions && self.geometry_mode.requires_lle_fallback() {
             return Err(HleFallbackReason::UnsupportedGbiOpcode {
                 ucode: self.ucode,
                 opcode,

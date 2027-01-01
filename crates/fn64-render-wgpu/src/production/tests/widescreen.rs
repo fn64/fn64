@@ -1092,3 +1092,113 @@ fn widescreen_with_motion_capture_enabled_has_zero_endpoint_collision_or_validat
         .expect("4:3 Classic recovers cleanly after widened + motion capture");
     assert_eq!((geom_43.width(), geom_43.height()), (640, 480));
 }
+
+#[test]
+fn presentation_catalog_observes_unadmitted_sdk_banner_without_mutating_rdram() {
+    use crate::hle::{GraphicsHleOutcome, HleFallbackReason};
+
+    // Unadmitted IMEM (admit_hle_imem_text is NEVER called!) paired with a
+    // clean-room public Nintendo SDK F3DEX2 v2.08 ASCII banner in DMEM.
+    let imem_bytes = [0x9du8; RSP_MEMORY_BANK_SIZE];
+    let mut sdk_dmem = [0u8; RSP_MEMORY_BANK_SIZE];
+    let banner = b"RSP Gfx ucode F3DEX         fifo 2.08  Nintendo.\0";
+    sdk_dmem[0x138..0x138 + banner.len()].copy_from_slice(banner);
+
+    let mut rsp_mem = RspMemory::from_snapshot(RspMemorySnapshot::from_complete_banks(
+        sdk_dmem,
+        imem_bytes,
+        1,
+    ));
+    let (mut backend, _session) = WgpuBackend::try_new().expect("WgpuBackend::try_new");
+    let _ = backend.create(&RenderConfig {
+        width: 320,
+        height: 240,
+        tv_type: TvType::Ntsc,
+    });
+
+    let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+    write_widescreen_test_scene(&mut rdram, true);
+    let before_digest = sha256(&rdram);
+    let expected_imem_digest = crate::hle::UcodeDigest::from_text(&imem_bytes);
+
+    // 1. In Classic 4:3 with no motion/high-precision capture, unadmitted IMEM
+    //    declines immediately with zero HLE work.
+    let status_43 = backend
+        .process_task(&mut rdram, &mut rsp_mem, &make_task(DL_ADDR), 0)
+        .expect("classic process_task ok");
+    assert_eq!(
+        status_43,
+        FrameStatus::NeedsLle {
+            ucode_sha256: expected_imem_digest.as_bytes()
+        }
+    );
+    assert_eq!(
+        backend.last_hle_outcome(),
+        Some(&GraphicsHleOutcome::FallbackToLle {
+            digest: expected_imem_digest,
+            reason: HleFallbackReason::UnadmittedDigest,
+        })
+    );
+    assert_eq!(sha256(&rdram), before_digest);
+
+    // 2. Enabling 16:9 Wide activates Presentation-only shadow observation on
+    //    the exact same unadmitted IMEM: returns NeedsLle so LLE stays the sole
+    //    authority for guest RDRAM, leaves RDRAM 100% bit-identical, and records
+    //    PresentationObserved { ucode: F3dEx2 }.
+    backend
+        .presentation_geometry_control()
+        .set_widescreen_mode(PresentationWidescreenMode::Wide16x9);
+    let status_16 = backend
+        .process_task(&mut rdram, &mut rsp_mem, &make_task(DL_ADDR), 0)
+        .expect("widescreen shadow process_task ok");
+    assert_eq!(
+        status_16,
+        FrameStatus::NeedsLle {
+            ucode_sha256: expected_imem_digest.as_bytes()
+        }
+    );
+    assert!(
+        matches!(
+            backend.last_hle_outcome(),
+            Some(GraphicsHleOutcome::PresentationObserved {
+                ucode: KnownGraphicsUcode::F3dEx2,
+                rdp_words_emitted,
+            }) if *rdp_words_emitted > 0
+        ),
+        "expected PresentationObserved for SDK F3DEX2 banner, got {:?}",
+        backend.last_hle_outcome()
+    );
+    assert_eq!(
+        sha256(&rdram),
+        before_digest,
+        "Presentation-only shadow HLE must NEVER mutate guest RDRAM"
+    );
+
+    // 3. Raw MMIO observation seam (`observe_raw_gfx_task`) observes immutable
+    //    RDRAM identically and declines custom third-party DMEM banners cleanly.
+    backend.observe_raw_gfx_task(&rdram, &rsp_mem, &make_task(DL_ADDR));
+    assert!(matches!(
+        backend.last_hle_outcome(),
+        Some(GraphicsHleOutcome::PresentationObserved {
+            ucode: KnownGraphicsUcode::F3dEx2,
+            ..
+        })
+    ));
+
+    let mut custom_dmem = [0u8; RSP_MEMORY_BANK_SIZE];
+    let custom_banner = b"Custom Third-Party Geometry Microcode v1.0\0";
+    custom_dmem[0x100..0x100 + custom_banner.len()].copy_from_slice(custom_banner);
+    let custom_rsp = RspMemory::from_snapshot(RspMemorySnapshot::from_complete_banks(
+        custom_dmem,
+        imem_bytes,
+        2,
+    ));
+    backend.observe_raw_gfx_task(&rdram, &custom_rsp, &make_task(DL_ADDR));
+    assert_eq!(
+        backend.last_hle_outcome(),
+        Some(&GraphicsHleOutcome::FallbackToLle {
+            digest: expected_imem_digest,
+            reason: HleFallbackReason::UnadmittedDigest,
+        })
+    );
+}

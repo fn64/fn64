@@ -1160,6 +1160,25 @@ unsafe fn settle_rsp_dp_submissions(
                     == fn64_render::RawDpcTaskBatchCapability::Transactional
             })
         });
+    if !coalesced_dp_runs.is_empty() {
+        if let Some(raw_header) = RAW_GFX_PRESENTATION_HEADER.with(|cell| cell.borrow_mut().take())
+        {
+            if !rdram.is_null() {
+                let rdram_slice: &[u8] = unsafe { renderer_rdram_slice(rdram) };
+                let task = render_task(&raw_header);
+                with_host(|host| {
+                    let rsp_memory = host.device_fabric.rsp_memory();
+                    RENDER_BACKEND.with(|cell| {
+                        if let Some(registered) = cell.borrow_mut().as_mut() {
+                            if let Some(backend) = registered.try_backend_mut() {
+                                backend.observe_raw_gfx_task(rdram_slice, rsp_memory, &task);
+                            }
+                        }
+                    });
+                });
+            }
+        }
+    }
     validate_temporal_guest_read_route(
         deferred_dpc_history.before_image_count(),
         coalesced_dp_runs.len(),

@@ -4925,6 +4925,14 @@ pub unsafe extern "C" fn osSpTaskYield_recomp(_rdram: *mut u8, _ctx: *mut Recomp
     })
 }
 
+thread_local! {
+    /// Stashed `OSTask_t` header for a raw MMIO-kicked `M_GFXTASK` so
+    /// `settle_rsp_dp_submissions` can offer a read-only Presentation-only
+    /// observation to `RENDER_BACKEND` immediately before LLE raw-DPC planning.
+    pub(crate) static RAW_GFX_PRESENTATION_HEADER: RefCell<Option<fn64_runtime::OsTaskHeader>> =
+        const { RefCell::new(None) };
+}
+
 /// A guest started the RSP by clearing HALT through raw `SP_STATUS` MMIO
 /// rather than through the libultra task shim.
 ///
@@ -4960,7 +4968,14 @@ pub(crate) unsafe fn dispatch_raw_rsp_start(rdram: *mut u8, pc: u32) {
         };
         (header, admission)
     });
+    let raw_gfx_header = (header.task_type == fn64_runtime::M_GFXTASK
+        && (header.flags & fn64_runtime::OS_TASK_YIELDED) == 0
+        && GRAPHICS_TASK_EXECUTION_POLICY.with(Cell::get)
+            == GraphicsTaskExecutionPolicy::HleOptimized)
+        .then_some(header);
+    RAW_GFX_PRESENTATION_HEADER.with(|cell| cell.replace(raw_gfx_header));
     let result = unsafe { start_pollable_lle(rdram, 0, None, None, None, None, None) };
+    RAW_GFX_PRESENTATION_HEADER.with(|cell| cell.replace(None));
     // Counted only once the interpreter accepted and ran the kick.
     with_executor(|exec| exec.start_raw_kick(header, admission));
     let Some(mut lle) = result else { return };

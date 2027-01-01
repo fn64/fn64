@@ -741,11 +741,7 @@ impl<'a> WidescreenBatchJoiner<'a> {
         } else {
             TileBindingParams::unbound()
         };
-        let tmem = if tri.textured {
-            self.current_tmem(tmem_shadow)
-        } else {
-            Arc::clone(&self.zero_tmem)
-        };
+        let tmem = self.current_tmem(tmem_shadow);
         let combiner_constants = CombinerConstantRegisters {
             convert: state.convert(),
             key_r: state.key_r(),
@@ -1119,7 +1115,11 @@ pub(crate) fn expand_scissor_for_widescreen(
     let pad_q2 = u16::try_from(layout.pad_left.saturating_mul(4)).unwrap_or(u16::MAX);
     let guest_w_q2 = u16::try_from(layout.guest_width.saturating_mul(4)).unwrap_or(u16::MAX);
     let wide_w_q2 = u16::try_from(layout.wide_width.saturating_mul(4)).unwrap_or(u16::MAX);
-    let margin_q2: u16 = 16; // 4 native pixels overscan tolerance
+    // Allow up to 16 native pixels (~5% of 320px) of horizontal TV-overscan
+    // scissor inset on genuine full-width 3D perspective passes (consistent
+    // with `WidescreenViewport::is_full_width`). 2D HUD / orthographic passes
+    // call this with `expand_horizontal_edges == false` and are never widened.
+    let margin_q2: u16 = 64;
 
     let ulx = if expand_horizontal_edges && scissor.upper_left_x() <= margin_q2 {
         0
