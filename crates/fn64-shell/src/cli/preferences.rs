@@ -70,6 +70,9 @@ pub fn play_args(mut args: Vec<OsString>) -> Vec<OsString> {
         if !args.iter().any(|a| a == "--players-game") {
             args.push("--players-game".into());
         }
+        if !args.iter().any(|a| a == "--direct-play") {
+            args.push("--direct-play".into());
+        }
     }
     normalize_rom_argv(args)
 }

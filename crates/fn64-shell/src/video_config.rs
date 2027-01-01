@@ -154,10 +154,10 @@ impl FrameShape {
     }
 }
 
-/// The default right-edge crop: exactly the one uncovered overscan column on
-/// the standard 480-active NTSC framebuffer (column 479). Small enough
-/// to never eat real content, enough to hide the stale column.
-const DEFAULT_OVERSCAN: u32 = 1;
+/// The default right-edge crop: 4 native VI columns (~1.25% at 320px, ~0.83%
+/// at 480px), matching CRT overscan margin tightly enough to hide the 1–4px
+/// uncovered/smeared right-edge scanout strip while keeping HUDs unclipped.
+pub(crate) const DEFAULT_OVERSCAN: u32 = 4;
 
 /// Sampling used when the final VI field is resized to the window.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,14 +404,13 @@ impl TextureFilterMode {
 }
 
 /// Presentation-only 32-bit color output & sky debanding mode (`off`, `auto`, `on`).
-/// Defaults to `Off` so default HD output stays unchanged unless explicitly
-/// enabled; `Auto` enables 32-bit precision + debanding at 2×/4× HD while
-/// preserving authentic 16-bit VI dither at 1× native.
+/// Defaults to `Auto`, enabling 32-bit precision + sky debanding at 2×/4× HD
+/// while preserving authentic 16-bit VI dither at 1× native.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum Color32BitMode {
-    #[default]
     Off,
+    #[default]
     Auto,
     On,
 }
@@ -796,7 +795,7 @@ impl Default for VideoConfig {
             sprite_filter: SpriteFilter::EdgeSmooth,
             anisotropic_filtering: AnisotropicFiltering::Off,
             texture_filter: TextureFilterMode::Authentic,
-            color_32bit: Color32BitMode::Off,
+            color_32bit: Color32BitMode::Auto,
             geometry_precision: GeometryPrecision::Standard,
             msaa: MsaaMode::X4,
             anti_aliasing: AntiAliasing::Off,
@@ -2159,8 +2158,9 @@ mod tests {
     }
 
     #[test]
-    fn default_crops_exactly_the_one_overscan_column() {
-        assert_eq!(VideoConfig::default().overscan, 1);
+    fn default_crops_right_edge_overscan_strip() {
+        assert_eq!(VideoConfig::default().overscan, DEFAULT_OVERSCAN);
+        assert_eq!(VideoConfig::default().overscan, 4);
         assert!(!VideoConfig::default().zoom_fill);
     }
 
@@ -2612,23 +2612,17 @@ mod tests {
             AnisotropicFiltering::Off
         );
         assert_eq!(video.effective_texture_filter(), TextureFilterMode::Authentic);
-        assert_eq!(video.effective_color_32bit_mode(), Color32BitMode::Off);
+        assert_eq!(video.effective_color_32bit_mode(), Color32BitMode::Auto);
         assert_eq!(
             video.effective_geometry_precision(),
             GeometryPrecision::Standard
         );
 
-        // Default Off keeps 32-bit color & debanding disabled even at 4x HD.
+        // Default Auto enables 32-bit color & debanding at 2x/4x HD and keeps
+        // authentic 16-bit VI dither at 1x native.
         video.resolution_override = Some(RenderResolution::Quadruple);
         video.staged_render_scale = 4;
         video.apply_resolution();
-        assert!(!video.effective_color_32bit_for_geometry());
-        assert!(!video.effective_color_32bit_for_post());
-        assert!(!control.color_32bit());
-        assert!(!video.post_process_config().deband);
-
-        // Auto turns 32-bit color & debanding On at 2x/4x HD and Off at 1x native.
-        video.set_color_32bit(Color32BitMode::Auto);
         assert!(video.effective_color_32bit_for_geometry());
         assert!(video.effective_color_32bit_for_post());
         assert!(control.color_32bit());
@@ -2646,8 +2640,21 @@ mod tests {
         video.resolution_override = Some(RenderResolution::Quadruple);
         video.staged_render_scale = 4;
         video.set_color_32bit(Color32BitMode::Off);
+        assert!(!video.effective_color_32bit_for_geometry());
+        assert!(!video.effective_color_32bit_for_post());
         assert!(!control.color_32bit());
         assert!(!video.post_process_config().deband);
+
+        // Explicit user overrides in fn64.toml (`color-32bit = "off"`, `overscan = 0`)
+        // remain strictly honored over the new defaults.
+        fs::write(
+            dir.path().join("fn64.toml"),
+            "[video]\ncolor-32bit = \"off\"\noverscan = 0\n",
+        )
+        .unwrap();
+        let explicit_off = VideoConfig::load_in(Some(dir.path()), None);
+        assert_eq!(explicit_off.color_32bit, Color32BitMode::Off);
+        assert_eq!(explicit_off.overscan, 0);
 
         video.resolution_override = Some(RenderResolution::Native);
         video.staged_render_scale = 1;

@@ -51,7 +51,7 @@ pub fn hotkey_hint(screenshot_dir: &std::path::Path) -> String {
         "[fn64-shell] hotkeys: F1 settings / F2 screenshot (PNG into {}/, override with \
          --screenshot-dir <dir>) / F3 stack/fps HUD (--hud starts it open) / F5 save state / \
          F6 frame rate / F9 load state or save clip with replay on / F10 save clip / F11 fullscreen / \
-         Esc exit",
+         Esc menu / exit fullscreen",
         screenshot_dir.display(),
     )
 }
@@ -127,7 +127,7 @@ mod tests {
             hotkey_hint(std::path::Path::new("/tmp/shots")),
             "[fn64-shell] hotkeys: F1 settings / F2 screenshot (PNG into /tmp/shots/, override \
              with --screenshot-dir <dir>) / F3 stack/fps HUD (--hud starts it open) / F5 \
-             save state / F6 frame rate / F9 load state or save clip with replay on / F10 save clip / F11 fullscreen / Esc exit"
+             save state / F6 frame rate / F9 load state or save clip with replay on / F10 save clip / F11 fullscreen / Esc menu / exit fullscreen"
         );
     }
 
@@ -139,6 +139,10 @@ mod tests {
         for chord in ["F1", "F2", "F3", "F5", "F6", "F9", "F10", "F11", "Esc"] {
             assert!(hint.contains(chord), "hotkey hint omits {chord}: {hint}");
         }
+        assert!(
+            !hint.contains("Esc exit"),
+            "Esc toggles the Quick Drawer or exits fullscreen and never exits the app: {hint}"
+        );
     }
 
     /// A relative directory renders relative -- the hint reports the

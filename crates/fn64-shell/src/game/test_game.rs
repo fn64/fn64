@@ -405,6 +405,52 @@ fn child() {
             knobs.players_game = true;
             leave(knobs, Disk::Works);
         }
+        "leave, fresh direct play" => {
+            knobs.players_game = true;
+            knobs.may_create_saves_dir = true;
+            let (event, events) = channel();
+            let event = std::sync::Mutex::new(event);
+            let waker = move |said| {
+                let _ = event.lock().unwrap().send(said);
+            };
+            let (played, has_played) = channel();
+            let session = EmuSession::spawn(Arc::new(waker), move |mut endpoint| {
+                let (mut shell, mut abi) = boot(&knobs);
+                assert!(
+                    shell.save_states.is_some(),
+                    "fresh --profile-dir direct play must keep Save States active on first launch"
+                );
+                endpoint.announce_ready(shell.ready_info(&knobs));
+                let mut waiting = Some((played, shell.save_state_board.clone()));
+                let before = move |_| {
+                    if fn64_abi::device_trace_summary().vi_interrupts >= 3 {
+                        if let Some((played, board)) = waiting.take() {
+                            played.send(board).unwrap();
+                        }
+                    }
+                };
+                let mut game = Observed {
+                    shell,
+                    pumps: 0,
+                    before,
+                    disk_fails: false,
+                };
+                run_paced(&mut game, &endpoint);
+                super::prepare_clean_exit(&mut game.shell, "fresh-direct-play-exit", &mut abi);
+                ExitReport {
+                    exit_code: None,
+                    observed_plan_updated: false,
+                    guest_crash: None,
+                    perf_summary: Default::default(),
+                }
+            })
+            .unwrap();
+            let board = has_played.recv().unwrap();
+            ask_to_leave(&session, Read::all_of(&board));
+            assert_eq!(answer(&events), SessionEvent::Exited);
+            assert!(session.join().is_ok());
+            println!("FRESH DIRECT PLAY OK");
+        }
         "leave, no window" => leave_unseen(knobs),
         "clip on" | "clip off" => {
             use fn64_runtime::{
@@ -1036,6 +1082,34 @@ fn a_game_picked_in_the_app_does_not_make_a_new_saves_folder() {
     let said = String::from_utf8_lossy(&output.stdout);
     assert!(said.contains("LEFT AFTER 2\n"), "{output:?}");
     assert!(!game.save_file(&dir).parent().unwrap().exists());
+}
+
+#[test]
+fn fresh_profile_dir_direct_play_creates_saves_and_states_and_exits_cleanly() {
+    let (dir, game) = (tempfile::tempdir().unwrap(), saving("flash"));
+    let output = game.play_in(&dir, "leave, fresh direct play");
+    let said = String::from_utf8_lossy(&output.stdout);
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "expected rc=0 on fresh --profile-dir exit, got {output:?}\nstderr:\n{err}"
+    );
+    assert!(said.contains("FRESH DIRECT PLAY OK\n"), "{output:?}");
+    assert!(
+        !err.contains("FATAL:") && !err.contains("the saves folder is missing"),
+        "unexpected save/state failure on fresh profile:\n{err}"
+    );
+    let paths = knobs(dir.path()).profile_paths();
+    assert!(paths.saves_dir().is_dir(), "saves/ created");
+    assert!(paths.states_dir().is_dir(), "states/ created");
+    assert!(
+        !paths.saves_dir().with_file_name("recovered").exists(),
+        "no recovery dump on clean fresh-profile exit"
+    );
+    assert_eq!(
+        std::fs::read(game.save_file(&dir)).unwrap()[..4],
+        RED.to_be_bytes().repeat(2)
+    );
 }
 
 /// Without a lock file the save cannot be locked, and the game plays with one in

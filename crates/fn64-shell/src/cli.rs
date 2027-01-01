@@ -558,6 +558,12 @@ pub struct Cli {
     #[arg(long, hide = true)]
     pub players_game: bool,
 
+    /// Internal flag paired with `--players-game` by `fn64 play <ROM>` so a
+    /// direct CLI launch on a fresh profile creates `saves/` and `states/`
+    /// automatically, unlike a relaunch from an already-opened Home window.
+    #[arg(long, hide = true)]
+    pub direct_play: bool,
+
     /// Open Video settings before gameplay. A content-free build opens the settings editor.
     #[arg(long, conflicts_with = "demo")]
     pub settings: bool,
@@ -1439,6 +1445,10 @@ pub struct Knobs {
     pub trial_start: bool,
     /// The player picked `rom` in the app; see [`Self::is_players_own_game`].
     pub players_game: bool,
+    /// True when a direct player launch (`fn64 play`, `--standalone`, or
+    /// `--quick-launch=on` without an open Home window) may create missing
+    /// `saves/` and `states/` folders in a fresh profile.
+    pub may_create_saves_dir: bool,
     pub home_action: HomeAction,
     /// Calm notice displayed in Home after returning cleanly from a stopped game.
     pub home_notice: Option<String>,
@@ -1546,6 +1556,7 @@ impl PartialEq for Knobs {
             && self.finish_native_build == other.finish_native_build
             && self.trial_start == other.trial_start
             && self.players_game == other.players_game
+            && self.may_create_saves_dir == other.may_create_saves_dir
             && self.home_action == other.home_action
             && self.home_notice == other.home_notice
             && self.return_to_home == other.return_to_home
@@ -1923,6 +1934,7 @@ impl Default for Knobs {
             finish_native_build: false,
             trial_start: false,
             players_game: false,
+            may_create_saves_dir: false,
             home_action: HomeAction::ColdBoot,
             home_notice: None,
             return_to_home: false,
@@ -2635,6 +2647,9 @@ impl Knobs {
             finish_native_build: cli.finish_native_build,
             trial_start: cli.trial_start,
             players_game: cli.players_game || quick_launch == Some(true),
+            may_create_saves_dir: cli.direct_play
+                || cli.standalone
+                || (!cli.players_game && quick_launch == Some(true)),
             home_action: cli.home_action.unwrap_or_default(),
             home_notice: cli.home_notice,
             return_to_home: cli.return_to_home,
@@ -5100,7 +5115,11 @@ overscan = 2
             crate::video_config::VideoConfig::load_in(profile_a.config_dir(), None);
         let vid_b = crate::video_config::VideoConfig::load_in(profile_b.config_dir(), None);
         assert_eq!(vid_a_reloaded.overscan, 7);
-        assert_eq!(vid_b.overscan, 1, "peer-b must not see peer-a's video.toml");
+        assert_eq!(
+            vid_b.overscan,
+            crate::video_config::DEFAULT_OVERSCAN,
+            "peer-b must not see peer-a's video.toml"
+        );
 
         let mut in_a = crate::input_map::InputConfig::load_in(profile_a.config_dir());
         in_a.deadzone = 0.33;

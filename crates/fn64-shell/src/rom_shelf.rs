@@ -54,6 +54,9 @@ pub struct ShelfRom {
     /// Normalized `.z64` SHA-256 once asynchronously indexed (never blocks startup
     /// on full ROM discovery).
     pub canonical_sha256: Option<String>,
+    /// Normalized `.z64` SHA-1 once asynchronously indexed, used as an exact
+    /// cryptographic fallback for `art-manifest.json` entries that omit `sha256`.
+    pub canonical_sha1: Option<String>,
     /// Alternate paths on disk that share `canonical_sha256` and were collapsed
     /// into this single canonical shelf entry.
     pub duplicate_paths: Vec<PathBuf>,
@@ -195,6 +198,8 @@ pub fn covers_dir(paths: &ProfilePaths) -> PathBuf {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexedFile {
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha1: Option<String>,
     #[serde(flatten)]
     stamp: FileStamp,
 }
@@ -335,6 +340,122 @@ pub fn clear_custom_cover(paths: &ProfilePaths, rom: &ShelfRom) -> std::io::Resu
     })
 }
 
+/// Compute canonical normalized `(sha256, sha1)` digests in a single streaming
+/// pass for uncompressed aligned N64 ROMs, falling back to `fn64_rom_intake`
+/// for ZIP/gzip archives and edge-case/invalid inputs.
+fn fingerprint_rom_digests(
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<Option<(String, Option<String>)>, fn64_rom_intake::RomIntakeError> {
+    if cancel.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    if !is_zip(path) {
+        if let Some(digests) = stream_raw_rom_digests(path, cancel)? {
+            return Ok(Some((digests.0, Some(digests.1))));
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+    }
+    let Some(fp) = fn64_rom_intake::fingerprint_rom_file(path, || cancel.load(Ordering::Acquire))?
+    else {
+        return Ok(None);
+    };
+    if cancel.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let sha1 = fn64_rom_intake::ingest_rom_file(path)
+        .ok()
+        .map(|rom| crate::box_art::catalog_sha1(&rom.bytes));
+    Ok(Some((fp.sha256, sha1)))
+}
+
+fn stream_raw_rom_digests(
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<Option<(String, String)>, fn64_rom_intake::RomIntakeError> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Read as _;
+
+    const CHUNK: usize = 64 * 1024;
+    const MAX_ROM_BYTES: u64 = 64 * 1024 * 1024;
+
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let Ok(mut file) = options.open(path) else {
+        return Ok(None);
+    };
+    let Ok(meta) = file.metadata() else {
+        return Ok(None);
+    };
+    let len = meta.len();
+    if !meta.is_file() || len < 0x40 || len > MAX_ROM_BYTES || !len.is_multiple_of(4) {
+        return Ok(None);
+    }
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_err() {
+        return Ok(None);
+    }
+    let order = match magic {
+        [0x80, 0x37, 0x12, 0x40] => 0u8, // .z64 big-endian
+        [0x37, 0x80, 0x40, 0x12] => 1u8, // .v64 byte-swapped
+        [0x40, 0x12, 0x37, 0x80] => 2u8, // .n64 little-endian
+        _ => return Ok(None),
+    };
+    let normalize = |words: &mut [u8]| match order {
+        1 => {
+            for pair in words.chunks_exact_mut(2) {
+                pair.swap(0, 1);
+            }
+        }
+        2 => {
+            for word in words.chunks_exact_mut(4) {
+                word.reverse();
+            }
+        }
+        _ => {}
+    };
+
+    let mut sha256 = Sha256::new();
+    let mut sha1 = crate::box_art::CatalogSha1::new();
+    let mut pending = Vec::with_capacity(CHUNK + 4);
+    pending.extend_from_slice(&magic);
+    let mut buf = vec![0u8; CHUNK];
+    let mut total = 4u64;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let aligned = pending.len() & !3;
+        if aligned > 0 {
+            normalize(&mut pending[..aligned]);
+            sha256.update(&pending[..aligned]);
+            sha1.update(&pending[..aligned]);
+            pending.drain(..aligned);
+        }
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return Ok(None),
+        };
+        total += n as u64;
+        if total > MAX_ROM_BYTES {
+            return Ok(None);
+        }
+        pending.extend_from_slice(&buf[..n]);
+    }
+    if !pending.is_empty() || total != len {
+        return Ok(None);
+    }
+    Ok(Some((format!("{:x}", sha256.finalize()), sha1.finish())))
+}
+
 pub fn normalized_rom_sha256_cancellable(
     path: &Path,
     cancel: &AtomicBool,
@@ -444,6 +565,7 @@ pub fn relink_missing_rom(
             abs_new,
             IndexedFile {
                 sha256: new_sha.clone(),
+                sha1: None,
                 stamp,
             },
         );
@@ -630,12 +752,14 @@ fn run_index_pass(
         let Some(stamp) = file_stamp(&path) else {
             continue;
         };
-        let identity = match index.entries.get(&path).filter(|e| e.stamp == stamp) {
-            Some(entry) => Ok(entry.sha256.clone()),
-            None => match fn64_rom_intake::fingerprint_rom_file(&path, || {
-                cancel.load(Ordering::Acquire)
-            }) {
-                Ok(Some(fp)) => Ok(fp.sha256),
+        let identity = match index
+            .entries
+            .get(&path)
+            .filter(|e| e.stamp == stamp && e.sha1.is_some())
+        {
+            Some(entry) => Ok((entry.sha256.clone(), entry.sha1.clone())),
+            None => match fingerprint_rom_digests(&path, cancel) {
+                Ok(Some(digests)) => Ok(digests),
                 Ok(None) => return None,
                 Err(error) => Err(error),
             },
@@ -660,8 +784,8 @@ fn run_index_pass(
             if file_stamp(&path) != Some(stamp) {
                 continue;
             }
-            let sha = match identity {
-                Ok(sha) => sha,
+            let (sha, sha1) = match identity {
+                Ok(digests) => digests,
                 Err(error) => {
                     changed |= latest.entries.remove(&path).is_some();
                     if is_zip(&path)
@@ -685,6 +809,7 @@ fn run_index_pass(
             };
             let record = IndexedFile {
                 sha256: sha.clone(),
+                sha1,
                 stamp,
             };
             if latest.entries.get(&path) != Some(&record) {
@@ -930,6 +1055,7 @@ fn record_indexed_rom_with_homebrew_meta(
             abs,
             IndexedFile {
                 sha256: canonical_sha256.to_owned(),
+                sha1: None,
                 stamp,
             },
         );
@@ -1076,6 +1202,7 @@ fn entry(path: PathBuf, source: Source, available: bool) -> ShelfRom {
         disambiguator: None,
         available,
         canonical_sha256: None,
+        canonical_sha1: None,
         duplicate_paths: Vec::new(),
         favorite: false,
         custom_cover_path: None,
@@ -1104,20 +1231,41 @@ fn resolve_catalog_title(
 ) -> Option<String> {
     art_title
         .and_then(non_empty_trimmed)
+        .map(|title| crate::display_title::uninvert_leading_article(&title))
+        .filter(|title| !title.is_empty())
         .or_else(|| hb_meta.and_then(|m| non_empty_trimmed(&m.title)))
 }
 
+fn cached_sha1_for_sha256(
+    index: &LibraryIndex,
+    household_index: Option<&LibraryIndex>,
+    sha_lower: &str,
+) -> Option<String> {
+    let find = |idx: &LibraryIndex| {
+        idx.entries.values().find_map(|entry| {
+            (entry.sha256.eq_ignore_ascii_case(sha_lower))
+                .then(|| entry.sha1.clone())
+                .flatten()
+        })
+    };
+    find(index).or_else(|| household_index.and_then(find))
+}
+
 /// Resolve the curated player-facing title for one canonical normalized ROM
-/// SHA-256 using exact-SHA256 matching only:
+/// using exact cryptographic-digest matching (`sha256`, then `sha1` fallback):
 /// 1. Per-game `[game.<sha256>] title` override in `fn64.toml`
-/// 2. Exact-SHA256 entry in profile-cached `art-manifest.json`
+/// 2. Exact-digest entry in profile-cached `art-manifest.json`
 /// 3. Exact-SHA256 installed homebrew metadata in `library-index.json`
 ///    (falling back to the shared household index for secondary player profiles)
 ///
 /// Returns `None` when no curated metadata matches so callers fall back to the
 /// ROM header (game launch) or clean filename (shelf). Performs zero network
 /// I/O and never reads host filenames.
-pub fn curated_title_for_sha(paths: &ProfilePaths, rom_sha256: &str) -> Option<String> {
+pub fn curated_title_for_rom(
+    paths: &ProfilePaths,
+    rom_sha256: &str,
+    rom_sha1: Option<&str>,
+) -> Option<String> {
     let sha_lower = rom_sha256.to_ascii_lowercase();
     if !fn64_boot_harness::is_valid_sha256_hex(&sha_lower) {
         return None;
@@ -1127,24 +1275,33 @@ pub fn curated_title_for_sha(paths: &ProfilePaths, rom_sha256: &str) -> Option<S
     {
         return Some(title);
     }
-    if let Some(title) = crate::box_art::load_cached_manifest(paths).and_then(|manifest| {
-        manifest
-            .lookup_exact_sha256(&sha_lower)
-            .and_then(|entry| non_empty_trimmed(&entry.title))
-    }) {
-        return Some(title);
-    }
     let index = load_index(paths);
     let household = paths.household();
     let household_index = (household != *paths).then(|| load_index(&household));
+    let resolved_sha1 = rom_sha1
+        .map(str::to_owned)
+        .or_else(|| cached_sha1_for_sha256(&index, household_index.as_ref(), &sha_lower));
+    if let Some(title) = crate::box_art::load_cached_manifest(paths).and_then(|manifest| {
+        manifest
+            .lookup_exact_digest(&sha_lower, resolved_sha1.as_deref())
+            .and_then(|entry| resolve_catalog_title(Some(&entry.title), None))
+    }) {
+        return Some(title);
+    }
     let hb_meta = lookup_homebrew_meta(&index, household_index.as_ref(), &sha_lower);
     resolve_catalog_title(None, hb_meta)
 }
 
+/// Convenience wrapper for callers that only hold the normalized SHA-256
+/// digest; consults any cached SHA-1 in `library-index.json` automatically.
+pub fn curated_title_for_sha(paths: &ProfilePaths, rom_sha256: &str) -> Option<String> {
+    curated_title_for_rom(paths, rom_sha256, None)
+}
+
 /// Apply clean display titles and genre metadata to shelf entries using
-/// exact-SHA256 matching only:
+/// exact cryptographic-digest matching (`sha256`, then `sha1` fallback):
 /// 1. Per-game overrides under `[game.<sha256>]` in `fn64.toml`
-/// 2. Exact-SHA256 entry in profile-cached `art-manifest.json`
+/// 2. Exact-digest entry in profile-cached `art-manifest.json`
 /// 3. Exact-SHA256 installed homebrew metadata in `library-index.json`
 /// 4. Clean tag-stripped filename fallback (`raw_title`)
 pub fn apply_library_metadata(
@@ -1169,7 +1326,9 @@ pub fn apply_library_metadata(
             continue;
         };
         let sha_lower = sha.to_ascii_lowercase();
-        let art_entry = manifest.as_ref().and_then(|m| m.lookup_exact_sha256(sha));
+        let art_entry = manifest
+            .as_ref()
+            .and_then(|m| m.lookup_exact_digest(sha, rom.canonical_sha1.as_deref()));
         let hb_meta = lookup_homebrew_meta(index, household_index.as_ref(), &sha_lower);
         let user_override = overrides.get(&sha_lower);
 
@@ -1210,11 +1369,12 @@ fn apply_index(shelf: Vec<ShelfRom>, index: &LibraryIndex, covers_root: &Path) -
     let mut by_sha: HashMap<String, usize> = HashMap::new();
 
     for mut rom in shelf {
-        let sha = index
+        let indexed = index
             .entries
             .get(&rom.path)
-            .filter(|e| !rom.available || file_stamp(&rom.path) == Some(e.stamp))
-            .map(|e| e.sha256.clone());
+            .filter(|e| !rom.available || file_stamp(&rom.path) == Some(e.stamp));
+        let sha = indexed.map(|e| e.sha256.clone());
+        let sha1 = indexed.and_then(|e| e.sha1.clone());
         if is_zip(&rom.path) && sha.is_none() {
             continue;
         }
@@ -1233,6 +1393,7 @@ fn apply_index(shelf: Vec<ShelfRom>, index: &LibraryIndex, covers_root: &Path) -
                     .filter(|p| p.is_file())
             });
         rom.canonical_sha256 = sha.clone();
+        rom.canonical_sha1 = sha1;
         rom.favorite = fav;
         rom.custom_cover_path = cover_path;
 
@@ -1250,6 +1411,9 @@ fn apply_index(shelf: Vec<ShelfRom>, index: &LibraryIndex, covers_root: &Path) -
                     }
                 } else if !existing.duplicate_paths.contains(&rom.path) {
                     existing.duplicate_paths.push(rom.path);
+                }
+                if existing.canonical_sha1.is_none() {
+                    existing.canonical_sha1 = rom.canonical_sha1;
                 }
                 existing.favorite |= rom.favorite;
                 if existing.custom_cover_path.is_none() {
@@ -2092,6 +2256,7 @@ mod tests {
             missing.clone(),
             IndexedFile {
                 sha256: "abc".to_owned(),
+                sha1: None,
                 stamp: FileStamp {
                     size_bytes: 0x2000,
                     modified_unix_secs: 1,
@@ -2353,5 +2518,78 @@ mod tests {
             .expect("user custom cover loaded");
         assert_eq!((loaded2.width, loaded2.height), (16, 16));
         assert_eq!(&loaded2.rgba[0..4], &[230, 50, 40, 255]);
+    }
+
+    #[test]
+    fn sha1_only_art_manifest_populates_shelf_and_curated_launch_metadata_and_uninverts_title() {
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::resolve(Some(dir.path()));
+        std::fs::create_dir_all(paths.roms_dir()).unwrap();
+
+        let mut rom_z64 = vec![0x24u8; 4096];
+        rom_z64[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        rom_z64[0x20..0x34].copy_from_slice(b"STARLIGHT HARBOR    ");
+        // Write a byte-swapped .v64 on disk to prove canonicalization matches .z64 sha1.
+        let mut rom_v64 = rom_z64.clone();
+        for pair in rom_v64.chunks_exact_mut(2) {
+            pair.swap(0, 1);
+        }
+        let rom_path = paths.roms_dir().join("raw_dump (U) [!] (1).v64");
+        std::fs::write(&rom_path, &rom_v64).unwrap();
+
+        let expected_sha256 = fn64_net::hex(&Sha256::digest(&rom_z64));
+        let expected_sha1 = crate::box_art::catalog_sha1(&rom_z64);
+
+        let cache_dir = paths.roms_dir().with_file_name("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let manifest = serde_json::json!({
+            "version": 1,
+            "entries": [{
+                "sha1": expected_sha1.to_uppercase(),
+                "title": "Chronicle of Starlight, The - Moonrise",
+                "genre": "Action-Adventure",
+                "year": 1998,
+                "developer": "Starlight Studio",
+                "players": "1P",
+                "summary": "Explore moonlit ruins with exact sha1 metadata fallback.",
+                "boxart_url": "https://example.invalid/moonrise.png"
+            }]
+        });
+        std::fs::write(cache_dir.join("art-manifest.json"), manifest.to_string()).unwrap();
+
+        // Direct launch lookup works immediately from canonical ROM bytes before indexing.
+        assert_eq!(
+            curated_title_for_rom(&paths, &expected_sha256, Some(&expected_sha1)).as_deref(),
+            Some("The Chronicle of Starlight - Moonrise")
+        );
+
+        // Background index pass records both sha256 and sha1 and populates shelf metadata.
+        let cancel = AtomicBool::new(false);
+        let snap = run_index_pass(&paths, 1, &cancel, || {}).expect("index pass");
+        let item = snap
+            .shelf
+            .iter()
+            .find(|r| r.path == rom_path)
+            .expect("indexed ROM");
+        assert_eq!(item.canonical_sha256.as_deref(), Some(expected_sha256.as_str()));
+        assert_eq!(item.canonical_sha1.as_deref(), Some(expected_sha1.as_str()));
+        assert_eq!(item.raw_title, "raw dump");
+        assert_eq!(item.title, "The Chronicle of Starlight - Moonrise");
+        assert_eq!(item.genre.as_deref(), Some("Action-Adventure"));
+        assert_eq!(item.year, Some(1998));
+        assert_eq!(item.developer.as_deref(), Some("Starlight Studio"));
+        assert_eq!(item.players.as_deref(), Some("1P"));
+        assert_eq!(
+            item.summary.as_deref(),
+            Some("Explore moonlit ruins with exact sha1 metadata fallback.")
+        );
+
+        // Once indexed, sha256-only callers also resolve via the cached sha1 in library-index.json.
+        assert_eq!(
+            curated_title_for_sha(&paths, &expected_sha256).as_deref(),
+            Some("The Chronicle of Starlight - Moonrise")
+        );
     }
 }

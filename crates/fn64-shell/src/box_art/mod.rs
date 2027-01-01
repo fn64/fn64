@@ -11,6 +11,8 @@ use crate::profile_paths::ProfilePaths;
 
 #[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
 mod shelf;
+#[cfg(any(test, all(fn64_runtime_rom, not(fn64_game_linked))))]
+pub(crate) use shelf::{catalog_sha1, CatalogSha1};
 #[cfg(all(test, fn64_runtime_rom, not(fn64_game_linked)))]
 pub(crate) use shelf::RomArtKey;
 #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]

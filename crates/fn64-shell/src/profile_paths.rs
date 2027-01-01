@@ -94,25 +94,52 @@ impl ProfilePaths {
         std::fs::create_dir_all(&self.saves_dir)
     }
 
+    /// Create the profile's save-state root folder (`<profile>/states`).
+    pub fn create_states_dir(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(self.states_dir())
+    }
+
+    /// True only when a game was launched from an already-initialized Home
+    /// profile (so a missing `saves/` folder signals a disconnected drive
+    /// rather than a brand-new profile).
+    pub fn requires_existing_saves_dir(knobs: &crate::cli::Knobs) -> bool {
+        knobs.players_game && !knobs.may_create_saves_dir
+    }
+
     /// Whether a game that starts now may use the saves folder, which it creates
-    /// only if it was started by hand: see [`Self::create_saves_dir`].
+    /// only if it was started directly (not relaunched from an already-opened
+    /// Home profile): see [`Self::create_saves_dir`].
     pub fn has_saves_dir(&self, knobs: &crate::cli::Knobs) -> std::io::Result<()> {
-        if knobs.players_game && !self.saves_dir.is_dir() {
+        if Self::requires_existing_saves_dir(knobs) && !self.saves_dir.is_dir() {
             let missing = std::io::ErrorKind::NotFound;
             return Err(std::io::Error::new(missing, "the saves folder is missing"));
         }
         Ok(())
     }
 
+    /// Ensure `saves/` and `states/` exist for a direct launch on a fresh
+    /// profile before taking cartridge save or save-state locks.
+    pub fn ensure_game_dirs(
+        &self,
+        knobs: &crate::cli::Knobs,
+        keeps_nothing: bool,
+    ) -> std::io::Result<()> {
+        if !keeps_nothing && !Self::requires_existing_saves_dir(knobs) {
+            self.create_saves_dir()?;
+            self.create_states_dir()?;
+        }
+        Ok(())
+    }
+
     /// The saves folder for a game that starts now. A game the app starts has
-    /// its profile already, see [`Self::create_saves_dir`]. One started by hand
+    /// its profile already, see [`Self::create_saves_dir`]. One started directly
     /// may be the first. `keeps_nothing`: a capture or a flight replay.
     pub fn saves_dir_at_game_start(
         &self,
         knobs: &crate::cli::Knobs,
         keeps_nothing: bool,
     ) -> &Path {
-        if !keeps_nothing && !knobs.players_game {
+        if !keeps_nothing && !Self::requires_existing_saves_dir(knobs) {
             if let Err(error) = self.create_saves_dir() {
                 eprintln!(
                     "[fn64-shell] cannot make the saves folder {}: {error}",
@@ -269,5 +296,59 @@ mod tests {
         assert_eq!(headless.roms_dir(), Path::new(".fn64/roms"));
         assert_eq!(headless.textures_dir(), Path::new(".fn64/textures"));
         assert_eq!(headless.audio_packs_dir(), Path::new(".fn64/audio"));
+    }
+
+    #[test]
+    fn fresh_profile_direct_launches_create_saves_and_states_while_home_relaunch_still_refuses() {
+        use clap::Parser as _;
+
+        // Direct launches (`fn64 play`, `--rom`, `--rom --quick-launch on`, `--standalone`)
+        // on a brand-new `--profile-dir` must initialize `saves/` and `states/`.
+        let cases: &[(&str, Vec<&str>)] = &[
+            ("play subcommand", vec!["fn64", "play", "cart.z64"]),
+            ("plain --rom", vec!["fn64", "--rom", "cart.z64"]),
+            (
+                "--quick-launch on",
+                vec!["fn64", "--rom", "cart.z64", "--quick-launch", "on"],
+            ),
+            ("--standalone", vec!["fn64", "--standalone"]),
+        ];
+        for (label, raw) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let fresh = dir.path().join("fresh-profile");
+            let mut argv: Vec<std::ffi::OsString> = raw.iter().map(Into::into).collect();
+            argv.push("--profile-dir".into());
+            argv.push(fresh.as_os_str().to_owned());
+            let cli = crate::cli::Cli::parse_from(crate::cli::play_args(argv));
+            let knobs = crate::cli::Knobs::resolve(cli, None, |_| None);
+            let paths = knobs.profile_paths();
+            assert!(
+                paths.has_saves_dir(&knobs).is_ok(),
+                "{label} must allow a fresh profile"
+            );
+            paths.ensure_game_dirs(&knobs, false).unwrap();
+            assert!(paths.saves_dir().is_dir(), "{label} creates saves/");
+            assert!(paths.states_dir().is_dir(), "{label} creates states/");
+        }
+
+        // A relaunch picked in an already-opened Home window (`--players-game`
+        // without `--direct-play`) still refuses a missing `saves/` folder so
+        // a disconnected drive never silently starts a blank history.
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-drive");
+        let cli = crate::cli::Cli::parse_from([
+            "fn64",
+            "--rom",
+            "cart.z64",
+            "--players-game",
+            "--profile-dir",
+            missing.to_str().unwrap(),
+        ]);
+        let knobs = crate::cli::Knobs::resolve(cli, None, |_| None);
+        let paths = knobs.profile_paths();
+        assert!(paths.has_saves_dir(&knobs).is_err());
+        paths.ensure_game_dirs(&knobs, false).unwrap();
+        assert!(!paths.saves_dir().exists());
+        assert!(!paths.states_dir().exists());
     }
 }

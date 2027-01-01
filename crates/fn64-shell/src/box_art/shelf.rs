@@ -4,7 +4,7 @@
 //! are matched locally and never appended to requests.
 
 use super::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -73,24 +73,31 @@ pub struct RomArtKey {
     pub header_title: String,
 }
 
-// FIPS 180-4 §§5.1.1 and 6.1, for catalog identity only. As in
-// fn64-relay-local/src/ws.rs, but pad just the tail of a potentially 64 MiB ROM.
-fn catalog_sha1(bytes: &[u8]) -> String {
-    let mut state: [u32; 5] = [
-        0x6745_2301,
-        0xefcd_ab89,
-        0x98ba_dcfe,
-        0x1032_5476,
-        0xc3d2_e1f0,
-    ];
-    let (blocks, rest) = bytes.as_chunks::<64>();
-    let mut tail = [0u8; 128];
-    let end = if rest.len() < 56 { 64 } else { 128 };
-    tail[..rest.len()].copy_from_slice(rest);
-    tail[rest.len()] = 0x80;
-    tail[end - 8..end].copy_from_slice(&((bytes.len() as u64) * 8).to_be_bytes());
+// FIPS 180-4 §§5.1.1 and 6.1, for catalog identity only.
+pub(crate) struct CatalogSha1 {
+    state: [u32; 5],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
 
-    for block in blocks.iter().chain(tail[..end].as_chunks::<64>().0) {
+impl CatalogSha1 {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: [
+                0x6745_2301,
+                0xefcd_ab89,
+                0x98ba_dcfe,
+                0x1032_5476,
+                0xc3d2_e1f0,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
         let mut words = [0u32; 80];
         for (dst, src) in words.iter_mut().zip(block.as_chunks::<4>().0) {
             *dst = u32::from_be_bytes(*src);
@@ -98,7 +105,7 @@ fn catalog_sha1(bytes: &[u8]) -> String {
         for i in 16..80 {
             words[i] = (words[i - 3] ^ words[i - 8] ^ words[i - 14] ^ words[i - 16]).rotate_left(1);
         }
-        let [mut a, mut b, mut c, mut d, mut e] = state;
+        let [mut a, mut b, mut c, mut d, mut e] = *state;
         for (i, &word) in words.iter().enumerate() {
             let (f, k) = match i {
                 0..=19 => ((b & c) | (!b & d), 0x5a82_7999),
@@ -118,7 +125,47 @@ fn catalog_sha1(bytes: &[u8]) -> String {
             *h = h.wrapping_add(value);
         }
     }
-    fn64_net::hex(state.map(u32::to_be_bytes).as_flattened())
+
+    pub(crate) fn update(&mut self, mut bytes: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(bytes.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(bytes.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&bytes[..take]);
+            self.buf_len += take;
+            bytes = &bytes[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        let (blocks, rest) = bytes.as_chunks::<64>();
+        for block in blocks {
+            Self::compress(&mut self.state, block);
+        }
+        if !rest.is_empty() {
+            self.buf[..rest.len()].copy_from_slice(rest);
+            self.buf_len = rest.len();
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> String {
+        let mut tail = [0u8; 128];
+        let end = if self.buf_len < 56 { 64 } else { 128 };
+        tail[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+        tail[self.buf_len] = 0x80;
+        tail[end - 8..end].copy_from_slice(&(self.total_len.wrapping_mul(8)).to_be_bytes());
+        for block in tail[..end].as_chunks::<64>().0 {
+            Self::compress(&mut self.state, block);
+        }
+        fn64_net::hex(self.state.map(u32::to_be_bytes).as_flattened())
+    }
+}
+
+pub(crate) fn catalog_sha1(bytes: &[u8]) -> String {
+    let mut hasher = CatalogSha1::new();
+    hasher.update(bytes);
+    hasher.finish()
 }
 
 fn printable(byte: u8) -> bool {
@@ -162,6 +209,10 @@ pub struct ArtManifest {
     // index. Do not persist a configured URL which may include query tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_sha256: Option<String>,
+    #[serde(skip)]
+    by_sha256: HashMap<String, usize>,
+    #[serde(skip)]
+    by_sha1: HashMap<String, usize>,
 }
 
 fn deserialize_optional_year<'de, D: serde::Deserializer<'de>>(
@@ -232,21 +283,34 @@ impl ArtManifestEntry {
 
 impl ArtManifest {
     pub fn parse(bytes: &[u8]) -> Result<Self, BoxArtError> {
-        let manifest: Self = serde_json::from_slice(bytes)?;
+        let mut manifest: Self = serde_json::from_slice(bytes)?;
         if manifest.version != 1 || !manifest.entries.iter().all(ArtManifestEntry::valid) {
             return Err(BoxArtError::InvalidManifest);
         }
+        manifest.rebuild_indices();
         Ok(manifest)
+    }
+
+    fn rebuild_indices(&mut self) {
+        self.by_sha256.clear();
+        self.by_sha1.clear();
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if let Some(sha256) = &entry.sha256 {
+                self.by_sha256
+                    .entry(sha256.to_ascii_lowercase())
+                    .or_insert(idx);
+            }
+            if let Some(sha1) = &entry.sha1 {
+                self.by_sha1.entry(sha1.to_ascii_lowercase()).or_insert(idx);
+            }
+        }
     }
 
     pub fn lookup(&self, key: &RomArtKey) -> Option<&ArtManifestEntry> {
         let matches = |id: &Option<String>, value: &str| {
             id.as_ref().is_some_and(|s| s.eq_ignore_ascii_case(value))
         };
-        self.entries
-            .iter()
-            .find(|e| matches(&e.sha256, &key.sha256))
-            .or_else(|| self.entries.iter().find(|e| matches(&e.sha1, &key.sha1)))
+        self.lookup_exact_digest(&key.sha256, Some(&key.sha1))
             .or_else(|| self.entries.iter().find(|e| matches(&e.crc, &key.crc_pair)))
             .or_else(|| {
                 let code = key.cart_code.as_ref()?;
@@ -258,10 +322,21 @@ impl ArtManifest {
     /// Never falls back to fuzzy code or header matches so unrelated ROMs are
     /// never mislabeled.
     pub fn lookup_exact_sha256(&self, sha256: &str) -> Option<&ArtManifestEntry> {
-        self.entries.iter().find(|e| {
-            e.sha256
-                .as_ref()
-                .is_some_and(|s| s.eq_ignore_ascii_case(sha256))
+        let key = sha256.to_ascii_lowercase();
+        self.by_sha256.get(&key).map(|&idx| &self.entries[idx])
+    }
+
+    /// Exact cryptographic-digest metadata lookup: prefers `sha256`, then
+    /// falls back to exact `sha1` for catalog entries that omit `sha256`.
+    /// Never falls back to fuzzy CRC, cart-code, or header matches.
+    pub fn lookup_exact_digest(
+        &self,
+        sha256: &str,
+        sha1: Option<&str>,
+    ) -> Option<&ArtManifestEntry> {
+        self.lookup_exact_sha256(sha256).or_else(|| {
+            let key = sha1?.to_ascii_lowercase();
+            self.by_sha1.get(&key).map(|&idx| &self.entries[idx])
         })
     }
 }
@@ -810,6 +885,15 @@ mod tests {
             catalog_sha1(&vec![b'a'; 1_000_000]),
             "34aa973cd4c4daa4f61eeb2bdbad27316534016f"
         );
+        // Streaming chunked updates match single-shot hashing across boundary sizes.
+        for len in [0usize, 1, 55, 56, 63, 64, 65, 127, 128, 129, 1025] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+            let mut streaming = CatalogSha1::new();
+            for chunk in data.chunks(17) {
+                streaming.update(chunk);
+            }
+            assert_eq!(streaming.finish(), catalog_sha1(&data), "len={len}");
+        }
     }
 
     #[test]
@@ -1284,5 +1368,80 @@ mod tests {
         });
         let manifest = ArtManifest::parse(data.to_string().as_bytes()).unwrap();
         assert!(manifest.entries.iter().all(|e| e.year.is_none()));
+    }
+
+    #[test]
+    fn lookup_exact_digest_falls_back_to_sha1_without_fuzzy_crc_or_code_matches() {
+        let sha256_a = "11".repeat(32);
+        let sha256_b = "22".repeat(32);
+        let sha1_b = "33".repeat(20);
+        let data = json!({
+            "version": 1,
+            "entries": [
+                {
+                    "sha256": sha256_a,
+                    "sha1": sha1_b,
+                    "title": "Exact Sha256 Winner",
+                    "boxart_url": "https://example.invalid/a.png"
+                },
+                {
+                    "sha1": sha1_b.to_uppercase(),
+                    "title": "Chronicle of Amber, The - Dawn",
+                    "genre": "Adventure",
+                    "year": 1998,
+                    "developer": "Amber Works",
+                    "players": "1P",
+                    "summary": "A synthetic sha1-only catalog entry.",
+                    "boxart_url": "https://example.invalid/b.png"
+                },
+                {
+                    "crc": "00001111:22223333",
+                    "code": "ABCD",
+                    "title": "Fuzzy Only Entry",
+                    "boxart_url": "https://example.invalid/c.png"
+                }
+            ]
+        });
+        let manifest = ArtManifest::parse(data.to_string().as_bytes()).unwrap();
+        // Exact sha256 wins over sha1 when both are present.
+        assert_eq!(
+            manifest
+                .lookup_exact_digest(&sha256_a, Some(&sha1_b))
+                .unwrap()
+                .title,
+            "Exact Sha256 Winner"
+        );
+        // When sha256 misses, exact sha1 (case-insensitive) resolves the sha1-only entry.
+        let sha1_only = json!({
+            "version": 1,
+            "entries": [
+                {
+                    "sha1": sha1_b.to_uppercase(),
+                    "title": "Chronicle of Amber, The - Dawn",
+                    "genre": "Adventure",
+                    "year": 1998,
+                    "boxart_url": "https://example.invalid/b.png"
+                },
+                {
+                    "crc": "00001111:22223333",
+                    "code": "ABCD",
+                    "title": "Fuzzy Only Entry",
+                    "boxart_url": "https://example.invalid/c.png"
+                }
+            ]
+        });
+        let sha1_manifest = ArtManifest::parse(sha1_only.to_string().as_bytes()).unwrap();
+        assert!(sha1_manifest.lookup_exact_sha256(&sha256_b).is_none());
+        let matched = sha1_manifest
+            .lookup_exact_digest(&sha256_b, Some(&sha1_b))
+            .unwrap();
+        assert_eq!(matched.title, "Chronicle of Amber, The - Dawn");
+        assert_eq!(matched.genre.as_deref(), Some("Adventure"));
+        assert_eq!(matched.year, Some(1998));
+        // Unmatched sha256 + unmatched/absent sha1 never falls back to CRC or cart code.
+        assert!(sha1_manifest
+            .lookup_exact_digest(&sha256_b, Some(&"44".repeat(20)))
+            .is_none());
+        assert!(sha1_manifest.lookup_exact_digest(&sha256_b, None).is_none());
     }
 }

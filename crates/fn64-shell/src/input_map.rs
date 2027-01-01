@@ -593,10 +593,15 @@ impl GameInputProfile {
 
 /// Persisted hold-to-fast-forward keyboard hotkey in `input.toml`.
 ///
+/// Defaults to [`KeyCode::Backquote`] (`` ` ``) rather than `Space` so
+/// keyboard players instinctively pressing `Space` for A/Jump/Start never
+/// accidentally fast-forward the game. `Space`, `F8`, and `"off"` remain
+/// selectable in the Quick Drawer and `input.toml`.
+///
 /// Serializes [`Self::Disabled`] explicitly as `"off"` rather than omitting
 /// the key (as `Option<KeyCode>` would in TOML), so disabling fast-forward
 /// persists cleanly across save/reload while older `input.toml` files without
-/// the key still default to `Space`.
+/// the key still default to `Backquote`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FastForwardKey {
     Key(KeyCode),
@@ -605,7 +610,7 @@ pub enum FastForwardKey {
 
 impl Default for FastForwardKey {
     fn default() -> Self {
-        Self::Key(KeyCode::Space)
+        Self::Key(KeyCode::Backquote)
     }
 }
 
@@ -2401,13 +2406,16 @@ mod tests {
     #[test]
     fn f7_fast_forward_key_yields_when_rebound_and_persists_disabled_through_toml() {
         let mut cfg = InputConfig::default();
-        assert_eq!(cfg.effective_fast_forward_key(), Some(KeyCode::Space));
-        cfg.bind_key(BindTarget::Button(N64Button::A), KeyCode::Space);
+        assert_eq!(cfg.effective_fast_forward_key(), Some(KeyCode::Backquote));
+        assert_ne!(cfg.effective_fast_forward_key(), Some(KeyCode::Space));
+        cfg.bind_key(BindTarget::Button(N64Button::A), KeyCode::Backquote);
         assert_eq!(cfg.effective_fast_forward_key(), None);
+        cfg.fast_forward_key = FastForwardKey::Key(KeyCode::Space);
+        assert_eq!(cfg.effective_fast_forward_key(), Some(KeyCode::Space));
         cfg.fast_forward_key = FastForwardKey::Key(KeyCode::F8);
         assert_eq!(cfg.effective_fast_forward_key(), Some(KeyCode::F8));
 
-        // Disabling fast-forward must survive TOML save -> reload as Disabled (not Space!).
+        // Disabling fast-forward must survive TOML save -> reload as Disabled (not Backquote!).
         cfg.fast_forward_key = FastForwardKey::Disabled;
         let text = toml::to_string_pretty(&cfg).expect("serialize disabled ff key");
         assert!(
@@ -2418,10 +2426,16 @@ mod tests {
         assert_eq!(reloaded.fast_forward_key, FastForwardKey::Disabled);
         assert_eq!(reloaded.effective_fast_forward_key(), None);
 
-        // Legacy TOML files without `fast_forward_key` still default cleanly to Space.
+        // Legacy TOML files without `fast_forward_key` default cleanly to Backquote.
         let legacy: InputConfig = toml::from_str("deadzone = 0.2\n").expect("deserialize legacy");
-        assert_eq!(legacy.fast_forward_key, FastForwardKey::Key(KeyCode::Space));
-        assert_eq!(legacy.effective_fast_forward_key(), Some(KeyCode::Space));
+        assert_eq!(
+            legacy.fast_forward_key,
+            FastForwardKey::Key(KeyCode::Backquote)
+        );
+        assert_eq!(
+            legacy.effective_fast_forward_key(),
+            Some(KeyCode::Backquote)
+        );
     }
 
     #[test]

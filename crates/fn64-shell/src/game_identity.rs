@@ -219,7 +219,8 @@ impl GameIdentity {
             }
             #[cfg(all(fn64_runtime_rom, not(fn64_game_linked)))]
             {
-                crate::rom_shelf::curated_title_for_sha(profile_paths, sha)
+                let sha1 = crate::box_art::catalog_sha1(rom);
+                crate::rom_shelf::curated_title_for_rom(profile_paths, sha, Some(&sha1))
             }
             #[cfg(not(all(fn64_runtime_rom, not(fn64_game_linked))))]
             {

@@ -82,12 +82,67 @@ pub fn title_from_path(rom: &Path) -> String {
 /// extension when nothing else would be left.
 pub fn clean_display_title(name: &str) -> String {
     let stem = strip_extensions(name);
-    let untagged = strip_release_tags(stem);
-    let title = tidy(&restore_punctuation(strip_extensions(&untagged)));
+    let deduped = strip_browser_duplicate_suffixes(stem);
+    let untagged = strip_release_tags(deduped);
+    let title = uninvert_leading_article(&tidy(&restore_punctuation(strip_extensions(&untagged))));
     if title.is_empty() {
         stem.to_owned()
     } else {
         title
+    }
+}
+
+/// Un-invert No-Intro trailing definite articles (`", The - "`, `", The: "`,
+/// or trailing `", The"`), preserving the matched article's capitalization.
+pub fn uninvert_leading_article(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i + 5 <= bytes.len() {
+        if bytes[i] == b','
+            && bytes[i + 1] == b' '
+            && bytes[i + 2..i + 5].eq_ignore_ascii_case(b"the")
+        {
+            let main = trimmed[..i].trim_end();
+            let article = &trimmed[i + 2..i + 5];
+            let rest = &trimmed[i + 5..];
+            if !main.is_empty()
+                && (rest.is_empty() || rest.starts_with(" - ") || rest.starts_with(": "))
+            {
+                return format!("{article} {main}{rest}");
+            }
+        }
+        i += trimmed[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    trimmed.to_owned()
+}
+
+/// Strip trailing browser-download duplicate counters such as `" (1)"` or
+/// `" (2)"` (`1..=99`, no leading zero) from the end of a filename stem while
+/// preserving years (`"(1998)"`), titled groups (`"(Part 2)"`), and mid-title
+/// numbers.
+fn strip_browser_duplicate_suffixes(mut stem: &str) -> &str {
+    loop {
+        let trimmed = stem.trim_end();
+        let Some(without_close) = trimmed.strip_suffix(')') else {
+            return trimmed;
+        };
+        let Some((before, inside)) = without_close.rsplit_once('(') else {
+            return trimmed;
+        };
+        let is_dup_counter = !inside.is_empty()
+            && inside.len() <= 2
+            && !inside.starts_with('0')
+            && inside.bytes().all(|b| b.is_ascii_digit());
+        let separated = before.ends_with(|c: char| c.is_whitespace() || c == '_');
+        let remaining = before.trim_end_matches([' ', '\t', '_']);
+        if !is_dup_counter || !separated || remaining.is_empty() {
+            return trimmed;
+        }
+        stem = remaining;
     }
 }
 
@@ -555,10 +610,61 @@ mod tests {
             ),
             ("Lantern Harbor [Bonus].z64", "Lantern Harbor [Bonus]"),
             ("Lantern Harbor (b1).z64", "Lantern Harbor (b1)"),
-            ("Lantern Harbor (U) (2).z64", "Lantern Harbor (2)"),
+            ("Lantern Harbor (1998).z64", "Lantern Harbor (1998)"),
+            ("Lantern (2) Harbor.z64", "Lantern (2) Harbor"),
             ("Lantern Harbor (U.z64", "Lantern Harbor (U"),
             ("Lantern Harbor U).z64", "Lantern Harbor U)"),
         ]);
+    }
+
+    #[test]
+    fn browser_duplicate_suffixes_go_while_non_duplicates_stay() {
+        check(&[
+            ("Lantern Harbor (U) [!] (1).z64", "Lantern Harbor"),
+            ("Lantern Harbor (U) (2).z64", "Lantern Harbor"),
+            ("Lantern Harbor (1).z64", "Lantern Harbor"),
+            ("Lantern_Harbor_(2).z64", "Lantern Harbor"),
+            ("Lantern Harbor (1) (2).z64", "Lantern Harbor"),
+            ("Lantern Harbor (12).z64", "Lantern Harbor"),
+            ("Lantern Harbor (0).z64", "Lantern Harbor (0)"),
+            ("Lantern Harbor (01).z64", "Lantern Harbor (01)"),
+            ("Lantern Harbor (1998).z64", "Lantern Harbor (1998)"),
+            ("(1).z64", "(1)"),
+        ]);
+    }
+
+    #[test]
+    fn no_intro_trailing_the_is_uninverted_cleanly() {
+        check(&[
+            (
+                "Chronicle of Starlight, The - Moonrise (USA).z64",
+                "The Chronicle of Starlight - Moonrise",
+            ),
+            (
+                "Chronicle of Starlight, The - Moonrise",
+                "The Chronicle of Starlight - Moonrise",
+            ),
+            (
+                "Chronicle of Starlight, The: Moonrise",
+                "The Chronicle of Starlight: Moonrise",
+            ),
+            ("Lantern Harbor, The (U) [!].z64", "The Lantern Harbor"),
+            ("Lantern Harbor, The", "The Lantern Harbor"),
+            (
+                "CHRONICLE OF STARLIGHT, THE - MOONRISE",
+                "THE CHRONICLE OF STARLIGHT - MOONRISE",
+            ),
+            ("Alpha, The Beta", "Alpha, The Beta"),
+            (", The - Moonrise", "The - Moonrise"),
+        ]);
+        assert_eq!(
+            uninvert_leading_article("  Chronicle of Amber, The - Dawn  "),
+            "The Chronicle of Amber - Dawn"
+        );
+        assert_eq!(
+            uninvert_leading_article("Chronicle of Amber, The"),
+            "The Chronicle of Amber"
+        );
     }
 
     #[test]

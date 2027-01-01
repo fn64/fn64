@@ -701,6 +701,18 @@ fn run_unlinked() {
         if aot_manager::rom_sha256(&rom).as_ref() != Ok(&sha) {
             game::run_linker_or_exit(rom_linker::Target::Native(sha), paths.roms_dir());
         }
+        if let Err(error) = paths.create_saves_dir() {
+            eprintln!(
+                "[fn64-shell] cannot make the saves folder {}: {error}",
+                paths.saves_dir().display()
+            );
+        }
+        if let Err(error) = paths.create_states_dir() {
+            eprintln!(
+                "[fn64-shell] cannot make the states folder {}: {error}",
+                paths.states_dir().display()
+            );
+        }
         knobs.rom = Some(rom);
         knobs.players_game = true;
     }
@@ -2331,6 +2343,16 @@ mod game {
             // 32 KiB SRAM migration from `<stem>.sav`). For offline flight
             // export, save installation happens right after manifest validation
             // below so a `SaveTypeMismatch` surfaces before `BootSaveLengthMismatch`.
+            if !mod_profile_pinned {
+                if let Err(error) = profile_paths
+                    .ensure_game_dirs(knobs, capture || offline_flight.is_some())
+                {
+                    eprintln!(
+                        "[fn64-shell] cannot make profile save/state folders under {}: {error}",
+                        profile_paths.saves_dir().display()
+                    );
+                }
+            }
             let mut cartridge_flush = crate::save_file::CartridgeWatch::default();
             let mut mounted_cartridge = None;
             let mut volatile_save = None;

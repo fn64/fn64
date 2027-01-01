@@ -5416,6 +5416,7 @@ mod tests {
             available,
             favorite: false,
             canonical_sha256: None,
+            canonical_sha1: None,
             duplicate_paths: Vec::new(),
             custom_cover_path: None,
         };

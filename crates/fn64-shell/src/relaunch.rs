@@ -265,6 +265,7 @@ pub fn build_return_to_home_argv(
             arg.to_str(),
             Some(
                 PLAYERS_GAME_FLAG
+                    | DIRECT_PLAY_FLAG
                     | NO_BUILD_FIRST_FLAG
                     | NO_PATCH_FLAG
                     | NO_MEMORY_RULES_FLAG
@@ -1030,6 +1031,7 @@ pub fn without_option(args: &[OsString], option: &str) -> Vec<OsString> {
 /// player's defaults, and never makes a saves folder. Scripts start games
 /// without it and keep the plain ones.
 pub const PLAYERS_GAME_FLAG: &str = "--players-game";
+pub const DIRECT_PLAY_FLAG: &str = "--direct-play";
 
 /// The player does not wait for this game's native build. A restart of the
 /// same game keeps it; another game is another question.
@@ -1359,6 +1361,7 @@ fn home_argv(mut argv: Vec<OsString>, started_by: StartedBy, build_first: bool) 
 }
 
 pub fn with_players_game_flag(mut argv: Vec<OsString>) -> Vec<OsString> {
+    argv.retain(|arg| arg != DIRECT_PLAY_FLAG);
     if !argv.iter().any(|arg| arg == PLAYERS_GAME_FLAG) {
         argv.push(PLAYERS_GAME_FLAG.into());
     }
