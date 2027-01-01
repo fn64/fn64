@@ -850,18 +850,19 @@ fn sprite_edge_bevels_magnified_triangle_quad_when_ramp_exceeds_one() {
 }
 
 /// Regression test for `#1450` R1 blocker B3: on a point-sampled two-cycle
-/// draw with `CVG_X_ALPHA`, opaque identical neighbors, cycle 0 `(TEXEL0, PRIM)`
-/// (prim alpha = 0), and cycle 1 `(COMBINED, ONE)`, `sprite_edge` must preserve
-/// center-only `sprite_kept`/`sprite_finish` cutout semantics (black `[0, 0, 0]`)
-/// wherever `geometric_weight > 0.0` while returning raw `e` (red `[255, 0, 0]`)
-/// where `geometric_weight <= 0.0`.
+/// draw with `CVG_X_ALPHA`, opaque identical neighbors, cycle 0 `(TEXEL0, ONE)`,
+/// and cycle 1 `COMBINED` passthrough, `sprite_kept()` evaluates cycle 1 with
+/// `combiner_alpha_in = 0.0` so `sprite_edge` must preserve center-only
+/// `sprite_kept`/`sprite_finish` cutout semantics (black `[0, 0, 0]`) wherever
+/// `geometric_weight > 0.0` while returning raw `e` (red `[255, 0, 0]`) where
+/// `geometric_weight <= 0.0`.
 #[test]
 fn sprite_edge_preserves_two_cycle_cvg_x_alpha_cutout_on_identical_neighbors() {
     const TEX_ADDR: u32 = 0x2000;
     const CVG_X_ALPHA: u32 = 0x1000;
     const RED_5551: u16 = 0xf801;
-    // Cycle 0: RGB = TEXEL0 (1), Alpha = PRIMITIVE (3).
-    // Cycle 1: RGB = COMBINED (0), Alpha = ONE (6).
+    // Cycle 0: RGB = TEXEL0 (1), Alpha = ONE (6).
+    // Cycle 1: RGB = COMBINED (0), Alpha = COMBINED (0) (G_CC_PASS2).
     const COMBINE_TWO_CYCLE_CUTOUT: [u32; 2] = [
         word(0x3c, 0x00ff_ffff),
         (15 << 28)
@@ -870,10 +871,10 @@ fn sprite_edge_preserves_two_cycle_cvg_x_alpha_cutout_on_identical_neighbors() {
             | (7 << 18)
             | (1 << 15)
             | (7 << 12)
-            | (3 << 9)
+            | (6 << 9)
             | (0 << 6)
             | (7 << 3)
-            | 6,
+            | 0,
     ];
 
     let (w, h) = (16u32, 16u32);
@@ -892,7 +893,8 @@ fn sprite_edge_preserves_two_cycle_cvg_x_alpha_cutout_on_identical_neighbors() {
     let mut words = Vec::new();
     words.extend([word(SET_COLOR_IMAGE, (2 << 19) | (w - 1)), guest.fb_addr]);
     words.extend(fill_cycle_other_mode(0));
-    words.extend(set_fill_color(0x0001_0001));
+    // Clear to bright blue so any uncovered pixel stands out immediately.
+    words.extend(set_fill_color(0x003f_003f));
     words.extend(fill_rectangle(0, 0, w - 1, h - 1));
     words.extend(set_texture_image(0, 2, 8, TEX_ADDR));
     words.extend([word(SET_TILE, (2 << 19) | (2 << 9)), 7 << 24]);
@@ -911,10 +913,13 @@ fn sprite_edge_preserves_two_cycle_cvg_x_alpha_cutout_on_identical_neighbors() {
     words.extend(set_prim_color(0, 0, 0x0000_0000));
     words.extend(COMBINE_TWO_CYCLE_CUTOUT);
 
-    // Full 16x16 quad at 1 texel/guest-px (4x4 host pixels per texel at 4x),
-    // so every texel has both center pixels (geometric_weight == 0) and corner
-    // pixels (geometric_weight > 0).
+    // Strictly complementary triangles partitioning the full 16x16 quad across
+    // the diagonal x = w - y, at 1 texel/guest-px (4x4 host pixels per texel at
+    // 4x). In every 4x4 texel cell, the 4 center host pixels (ix, iy in {1, 2})
+    // have geometric_weight == 0 and the 12 perimeter/corner host pixels
+    // (ix in {0, 3} or iy in {0, 3}) have geometric_weight > 0.
     let bot = crate::wire_words::line(h as i16);
+    let diag = -((w as i32) << 16) / h as i32;
     let upper = crate::wire_words::EdgeWords {
         lft: true,
         yl: bot,
@@ -923,22 +928,22 @@ fn sprite_edge_preserves_two_cycle_cvg_x_alpha_cutout_on_identical_neighbors() {
         xh: crate::wire_words::px(0),
         dxhdy: 0,
         xm: crate::wire_words::px(w as i32),
-        dxmdy: 0,
+        dxmdy: diag,
         xl: crate::wire_words::px(w as i32),
-        dxldy: -((w as i32) << 16) / h as i32,
+        dxldy: diag,
         ..crate::wire_words::EdgeWords::zeroed()
     };
     let lower = crate::wire_words::EdgeWords {
         lft: false,
         yl: bot,
-        ym: 0,
+        ym: bot,
         yh: 0,
         xh: crate::wire_words::px(w as i32),
         dxhdy: 0,
-        xm: crate::wire_words::px(0),
-        dxmdy: 0,
+        xm: crate::wire_words::px(w as i32),
+        dxmdy: diag,
         xl: crate::wire_words::px(0),
-        dxldy: ((w as i32) << 16) / h as i32,
+        dxldy: 0,
         ..crate::wire_words::EdgeWords::zeroed()
     };
     let step = 32 << 16;
@@ -956,25 +961,33 @@ fn sprite_edge_preserves_two_cycle_cvg_x_alpha_cutout_on_identical_neighbors() {
 
     let (_native, img) = guest.present();
     assert_eq!((img.width, img.height), (64, 64));
-    let mut black_corners = 0usize;
-    let mut red_centers = 0usize;
-    for y in 4..(img.height - 4) {
-        for x in 4..(img.width - 4) {
-            match img.at(x, y) {
-                [0, 0, 0] => black_corners += 1,
-                [255, 0, 0] => red_centers += 1,
-                other => panic!("unexpected color {other:?} at ({x}, {y})"),
-            }
+
+    // Verify 100% quad coverage (zero uncovered blue background pixels) and the
+    // exact per-texel cutout pattern across both upper-left and lower-right
+    // triangles: positive-geometric-weight perimeter/corner pixels must be
+    // black [0, 0, 0] and zero-geometric-weight center pixels must be red
+    // [255, 0, 0].
+    for y in 0..img.height {
+        for x in 0..img.width {
+            let actual = img.at(x, y);
+            assert_ne!(
+                actual,
+                [0, 0, 255],
+                "pixel ({x}, {y}) must be covered by the complementary quad (found blue background)"
+            );
+            let is_center = matches!(x % 4, 1 | 2) && matches!(y % 4, 1 | 2);
+            let expected = if is_center { [255, 0, 0] } else { [0, 0, 0] };
+            assert_eq!(
+                actual, expected,
+                "pixel ({x}, {y}) (center={is_center}) must match exact two-cycle CVG_X_ALPHA cutout semantics"
+            );
         }
     }
-    assert!(
-        black_corners > 0,
-        "positive-geometric-weight rejected corners must preserve center-only cutout (black)"
-    );
-    assert!(
-        red_centers > 0,
-        "zero-geometric-weight texel centers must still return raw texel e (red)"
-    );
+    // Spot-check known covered coordinates in both triangles (upper-left & lower-right).
+    assert_eq!(img.at(8, 8), [0, 0, 0], "upper-left covered texel corner must be cutout black");
+    assert_eq!(img.at(9, 9), [255, 0, 0], "upper-left covered texel center must be raw red");
+    assert_eq!(img.at(52, 52), [0, 0, 0], "lower-right covered texel corner must be cutout black");
+    assert_eq!(img.at(53, 53), [255, 0, 0], "lower-right covered texel center must be raw red");
 }
 
 /// Build a Guest with custom framebuffer dimensions and RDRAM layout size for
