@@ -120,6 +120,44 @@ but it is unstable in the pinned toolchain (1.100.0). Warm per-lane targets are 
 sccache hit rate (about 55%) is also lowered by the 53k calls sccache cannot cache (bin, proc-macro and
 build-script crates).
 
+### Shared local sccache in `scripts/cargo-slot.sh`
+
+`scripts/cargo-slot.sh` auto-wires `sccache` (fail-open) whenever `sccache` is on `PATH` and
+no caller-supplied `RUSTC_WRAPPER` is set:
+
+* `FN64_SCCACHE=off` (or `0`/`false`/`no`): disables sccache and exports `RUSTC_WRAPPER=""` so
+  even a global `~/.cargo/config.toml` `rustc-wrapper` is bypassed.
+* `RUSTC_WRAPPER`: preserved verbatim when already set in the environment (including `""`).
+* `SCCACHE_DIR`: defaults to `${FN64_BUILD_ROOT:-/Volumes/External/fn64-builds}/sccache` when
+  that directory exists (Studio's warm shared cache), else `/Volumes/External/sccache` when
+  `/Volumes/External` is mounted, else `${XDG_CACHE_HOME:-$HOME/.cache}/fn64-sccache`.
+* `SCCACHE_CACHE_SIZE`: defaults to `40G`.
+* Cross-compile safety: `xwin` subcommands and `--target *windows*` invocations are left
+  untouched (no forced `RUSTC_WRAPPER`). When `sccache` is absent from `PATH`, `cargo-slot.sh`
+  fails open silently.
+
+## Fast non-Rust local gate scope
+
+When a branch changes strictly non-Rust files (only `.github/workflows/*.yml|*.yaml`,
+`scripts/**` excluding `scripts/hardware-suite.py` and compiled sources, `docs/*.md|*.txt`
+excluding `docs/rt64/**` and `docs/compat.toml`, top-level `*.md`/`*.py`/`*.sh`/`*.yml`/`*.yaml`,
+or `inert_first` CI data, with zero workspace-crate, Cargo, C/C++/ObjC, shader, vendor, or
+crate-referenced changes), `scripts/pipeline-affected.py` resolves `mode: "non-rust"` and
+`scripts/local-gate.sh` (without `--full` / `--exhaustive`) runs a fast (~2–3 min) non-Rust gate:
+
+* Runs all `ci.yml` Python lints and script self-test suites (`lint-docs.py`,
+  `lint-clean-room-names.py`, `lint-per-rom.py`, `knob-registry.py`, `test-land-train.py`,
+  `test-sync-main.py`, `test_runtime_*.py`, `test-pipeline-slot-jobs.py`,
+  `pipeline-ci-steps.py --self-test`, `land-train.py --self-test`, `main-watch.py --self-test`,
+  plus `scripts/test-local-gate-scope.py`).
+* Skips all Cargo compilation, `cargo-hack`, standalone tool workspaces, feature lanes, no-op
+  rebuild checks, and Windows MSVC cross-checks.
+* Records a scoped receipt (`scope: full`, `exhaustive: false`) accepted by `scripts/land.sh`
+  and `scripts/land-train.py`, while `scripts/main-watch.py` (`has-receipt --full --exhaustive`)
+  still runs its post-land exhaustive verification.
+* Any Rust, Cargo, C/C++, shader, vendor, crate-referenced, or unclassified file — or passing
+  `--full` / `--exhaustive` explicitly — requires the Rust gate.
+
 ## Windows CI
 
 Automatic Windows checks remain paused as of 2026-12-14. The only hosted

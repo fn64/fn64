@@ -25,6 +25,8 @@ CI_STEPS = ROOT / "scripts" / "pipeline-ci-steps.py"
 FEATURE_LANES = ROOT / "scripts" / "ci-feature-lanes.py"
 LAND_TRAIN = ROOT / "scripts" / "land-train.py"
 MAIN_WATCH = ROOT / "scripts" / "main-watch.py"
+PIPELINE_AFFECTED = ROOT / "scripts" / "pipeline-affected.py"
+CARGO_SLOT = ROOT / "scripts" / "cargo-slot.sh"
 
 GATE_ENV_KEYS = (
     "FN64_GATE_TIMINGS",
@@ -45,6 +47,7 @@ def load_module(name: str, path: Path):
 gl = load_module("gate_light_mod", GATE_LIGHT)
 lanes_mod = load_module("ci_feature_lanes_mod", FEATURE_LANES)
 mw_mod = load_module("main_watch_mod", MAIN_WATCH)
+pa_mod = load_module("pipeline_affected_mod", PIPELINE_AFFECTED)
 
 
 def load_real_workspace_graph():
@@ -773,6 +776,276 @@ class GitFailClosedReceiptAndSoundnessTests(unittest.TestCase):
         recs = [json.loads(line) for line in timings_file.read_text().splitlines() if line.strip()]
         self.assertEqual(len(recs), 3)
         self.assertTrue(all(rec["exit"] == 0 and rec["run"] == "test-run-1" for rec in recs))
+
+
+class NonRustGateScopeAndSccacheTests(unittest.TestCase):
+    """Pin fast non-Rust gate routing in pipeline-affected.py/local-gate.sh, receipt
+    compatibility, and fail-open sccache auto-wiring in scripts/cargo-slot.sh."""
+
+    @classmethod
+    def setUpClass(cls):
+        for k in GATE_ENV_KEYS:
+            os.environ.pop(k, None)
+        meta = json.loads(
+            subprocess.check_output(
+                ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                cwd=ROOT,
+                text=True,
+            )
+        )
+        cls.crate_dirs, cls.deps = pa_mod.workspace_graph(meta)
+        cls.rules = json.loads((ROOT / ".github" / "ci" / "affected-rules.json").read_text())
+        cls.full_only = pa_mod.full_only_test_crates(json.loads((ROOT / ".github" / "ci" / "feature-lanes.json").read_text()))
+        cls.nonlight, cls.light, _ = load_all_real_steps()
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="fn64-nonrust-sccache-"))
+        self.git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@t",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def make_real_plan(self, files: list[str]) -> dict:
+        return pa_mod.make_plan(files, self.rules, self.crate_dirs, self.deps, full_only=self.full_only)
+
+    def test_strictly_non_rust_diffs_route_to_fast_non_rust_scope(self):
+        cases = (
+            [".github/workflows/ci.yml"],
+            ["scripts/local-gate.sh", "scripts/pipeline-affected.py", "scripts/cargo-slot.sh"],
+            ["scripts/test_runtime_handoff.py", "scripts/test-local-gate-scope.py", "docs/CI.md"],
+            ["README.md", "docs/PIPELINE.md", ".github/workflows/portable-tests.yml"],
+        )
+        for files in cases:
+            with self.subTest(files=files):
+                pl = self.make_real_plan(files)
+                self.assertEqual(pl["mode"], "non-rust", pl)
+                self.assertEqual(pl["crates"], [])
+
+        nr_plan = self.make_real_plan([".github/workflows/ci.yml", "scripts/test_runtime_handoff.py"])
+        kept_nonlight = []
+        skipped_nonlight = []
+        for fam, cmd in self.nonlight:
+            rew = pa_mod.rewrite(cmd, nr_plan, fam)
+            if rew is None:
+                skipped_nonlight.append(cmd)
+            else:
+                kept_nonlight.append(rew)
+
+        # Zero Cargo / tool-workspace / hardware-suite commands survive non-rust rewrite
+        self.assertFalse(any(c.startswith("cargo ") for c in kept_nonlight), kept_nonlight)
+        self.assertNotIn("scripts/check-tool-workspaces.sh", kept_nonlight)
+        self.assertFalse(any("hardware-suite.py --package" in c for c in kept_nonlight), kept_nonlight)
+        self.assertIn("cargo nextest run --workspace", skipped_nonlight)
+        self.assertIn("cargo clippy --workspace --all-targets -- -D warnings -A clippy::all", skipped_nonlight)
+        self.assertIn("scripts/check-tool-workspaces.sh", skipped_nonlight)
+
+        # Core Python lints and script test suites MUST remain active
+        self.assertIn("python3 scripts/lint-docs.py", kept_nonlight)
+        self.assertIn("python3 scripts/pipeline-affected.py --self-test", kept_nonlight)
+        light_set = set(self.light)
+        for expected in (
+            "python3 scripts/lint-clean-room-names.py",
+            "python3 scripts/lint-per-rom.py",
+            "python3 scripts/knob-registry.py",
+            "python3 scripts/test-land-train.py",
+            "python3 scripts/test-sync-main.py",
+            "python3 scripts/test-pipeline-slot-jobs.py",
+            "python3 scripts/land-train.py --self-test",
+            "python3 scripts/main-watch.py --self-test",
+            "python3 -m unittest discover -s scripts -p 'test_runtime_*.py' -q",
+        ):
+            self.assertIn(expected, light_set)
+            self.assertEqual(pa_mod.rewrite(expected, nr_plan, "light"), expected)
+
+        # local-gate.sh explicitly invokes test-local-gate-scope.py in non-rust mode
+        gate_text = LOCAL_GATE.read_text()
+        self.assertIn("python3 scripts/test-local-gate-scope.py", gate_text)
+
+    def test_rust_cargo_c_shader_vendor_and_crate_referenced_diffs_never_use_non_rust(self):
+        must_require_rust = (
+            ["crates/fn64-ui/src/lib.rs"],
+            ["Cargo.toml"],
+            ["Cargo.lock"],
+            ["rust-toolchain.toml"],
+            ["deny.toml"],
+            ["docs/compat.toml"],
+            ["docs/rt64/inventory.json"],
+            ["docs/samples/aot-shell-driver.rs"],
+            ["docs/samples/aot-build-report.jsonl"],
+            ["scripts/hardware-suite.py"],
+            ["scripts/macos-game-launcher.m"],
+            ["scripts/fn64-pack.py"],
+            ["scripts/memory-guard.zsh"],
+            ["scripts/check-nmr-surface.py"],
+            [".github/ci/feature-lanes.json"],
+            [".github/ci/affected-rules.json"],
+            ["vendor/third_party/foo.c"],
+            ["shader.wgsl"],
+            ["include/foo.h"],
+            ["examples/oot-boot/src/lib.rs"],
+            ["tools/stage-d/src/main.rs"],
+            [],
+        )
+        for files in must_require_rust:
+            with self.subTest(files=files):
+                pl = self.make_real_plan(files)
+                self.assertNotEqual(pl["mode"], "non-rust", f"{files} must NOT take fast non-rust gate: {pl}")
+
+        # Mixed workflow + Rust change MUST escalate to full Rust gate
+        mixed = self.make_real_plan([".github/workflows/ci.yml", "crates/fn64-ui/src/lib.rs"])
+        self.assertEqual(mixed["mode"], "full", mixed)
+
+        # Explicit --full MUST always return full regardless of branch diff
+        forced = pa_mod.plan(base=None, force_full=True)
+        self.assertEqual(forced["mode"], "full", forced)
+
+    def test_non_rust_receipt_accepted_by_land_rejected_by_main_watch_and_new_rust_tree(self):
+        bare = self.tmp / "nr-origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], env=self.git_env, check=True)
+        repo = self.tmp / "nr-work"
+        subprocess.run(["git", "clone", "-q", str(bare), str(repo)], env=self.git_env, check=True)
+        (repo / "scripts").mkdir()
+        shutil.copy2(LAND_TRAIN, repo / "scripts" / "land-train.py")
+        (repo / "docs").mkdir()
+        (repo / "docs" / "CI.md").write_text("base\n")
+        subprocess.run(["git", "add", "."], cwd=repo, env=self.git_env, check=True)
+        subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, env=self.git_env, check=True)
+        subprocess.run(["git", "push", "-q", "origin", "main"], cwd=repo, env=self.git_env, check=True)
+
+        # Non-Rust commit gets the exact receipt shape local-gate.sh records for non-rust mode
+        (repo / "docs" / "CI.md").write_text("non-rust update\n")
+        subprocess.run(["git", "commit", "-qam", "docs update"], cwd=repo, env=self.git_env, check=True)
+        nr_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=self.git_env, text=True).strip()
+        nr_tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=repo, env=self.git_env, text=True).strip()
+        log_file = self.tmp / "nr-gate.log"
+        log_file.write_text("== gate scope: non-rust: 1 changed files\n== local gate PASS\n")
+
+        rec = subprocess.run(
+            [
+                sys.executable,
+                str(repo / "scripts" / "land-train.py"),
+                "record-receipt",
+                "--tree", nr_tree,
+                "--head", nr_head,
+                "--steps", "48",
+                "--holder", "nr-test",
+                "--run-id", "20270101T000000-1",
+                "--log", str(log_file),
+                "--scope", "full",
+                "--scoped",
+                "--crates", "",
+                "--skipped-lanes=",
+            ],
+            cwd=repo,
+            env=self.git_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(rec.returncode, 0, rec.stderr)
+
+        # land.sh accepts the non-rust receipt
+        chk = subprocess.run(
+            [sys.executable, str(repo / "scripts" / "land-train.py"), "has-receipt", "--sha", nr_head],
+            cwd=repo,
+            env=self.git_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+
+        # main-watch still rejects it so post-land exhaustive verification runs
+        watcher = mw_mod.Watch(repo)
+        self.assertFalse(watcher.receipt_for(nr_head))
+
+        # Subsequent Rust commit has a new tree and MUST NOT reuse the non-rust receipt
+        (repo / "lib.rs").write_text("pub fn x() {}\n")
+        subprocess.run(["git", "add", "lib.rs"], cwd=repo, env=self.git_env, check=True)
+        subprocess.run(["git", "commit", "-qm", "rust change"], cwd=repo, env=self.git_env, check=True)
+        rs_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=self.git_env, text=True).strip()
+        chk_rs = subprocess.run(
+            [sys.executable, str(repo / "scripts" / "land-train.py"), "has-receipt", "--sha", rs_head],
+            cwd=repo,
+            env=self.git_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(chk_rs.returncode, 0, "Rust commit must not inherit non-rust receipt")
+
+    def test_cargo_slot_sccache_wiring_fail_open_and_overrides(self):
+        fake_with = self.tmp / "bin-with-sccache"
+        fake_without = self.tmp / "bin-without-sccache"
+        fake_with.mkdir()
+        fake_without.mkdir()
+
+        cargo_stub = (
+            "#!/bin/sh\n"
+            'printf "WRAPPER=%s\\nDIR=%s\\nSIZE=%s\\n" '
+            '"${RUSTC_WRAPPER-<unset>}" "${SCCACHE_DIR-<unset>}" "${SCCACHE_CACHE_SIZE-<unset>}"\n'
+        )
+        for d in (fake_with, fake_without):
+            c = d / "cargo"
+            c.write_text(cargo_stub)
+            c.chmod(0o755)
+        fake_sccache = fake_with / "sccache"
+        fake_sccache.write_text("#!/bin/sh\nexit 0\n")
+        fake_sccache.chmod(0o755)
+
+        def run_cargo_slot(path_dir: Path, args: list[str], extra_env: dict[str, str] | None = None) -> dict[str, str]:
+            # Minimal PATH: only the stub dir + /usr/bin:/bin so host /opt/homebrew/bin/sccache never leaks in.
+            env = {
+                "HOME": str(self.tmp / "home"),
+                "XDG_CACHE_HOME": str(self.tmp / "xdg"),
+                "PATH": f"{path_dir}:/usr/bin:/bin",
+                "FN64_BUILD_SLOT": "off",
+                "CARGO_TARGET_DIR": str(self.tmp / "target"),
+            }
+            if extra_env:
+                env.update(extra_env)
+            r = subprocess.run(["bash", str(CARGO_SLOT), *args], cwd=ROOT, env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            return dict(line.split("=", 1) for line in r.stdout.strip().splitlines() if "=" in line)
+
+        # 1. Auto-enables when sccache is on PATH
+        got = run_cargo_slot(fake_with, ["check", "-p", "fn64-diag"])
+        self.assertEqual(got["WRAPPER"], str(fake_sccache))
+        self.assertNotEqual(got["DIR"], "<unset>")
+        self.assertEqual(got["SIZE"], "40G")
+
+        # 2. Fails open cleanly when sccache is absent
+        got_absent = run_cargo_slot(fake_without, ["check", "-p", "fn64-diag"])
+        self.assertEqual(got_absent["WRAPPER"], "<unset>")
+        self.assertEqual(got_absent["DIR"], "<unset>")
+
+        # 3. FN64_SCCACHE=off explicitly clears RUSTC_WRAPPER="" (bypassing global ~/.cargo/config.toml)
+        got_off = run_cargo_slot(fake_with, ["check", "-p", "fn64-diag"], {"FN64_SCCACHE": "off"})
+        self.assertEqual(got_off["WRAPPER"], "")
+
+        # 4. Preserves caller RUSTC_WRAPPER (both custom and explicit empty)
+        got_custom = run_cargo_slot(fake_with, ["check"], {"RUSTC_WRAPPER": "/custom/wrapper"})
+        self.assertEqual(got_custom["WRAPPER"], "/custom/wrapper")
+        got_empty = run_cargo_slot(fake_with, ["check"], {"RUSTC_WRAPPER": ""})
+        self.assertEqual(got_empty["WRAPPER"], "")
+
+        # 5. Preserves explicit SCCACHE_DIR and SCCACHE_CACHE_SIZE
+        got_cfg = run_cargo_slot(
+            fake_with, ["check"], {"SCCACHE_DIR": "/tmp/custom-sc", "SCCACHE_CACHE_SIZE": "16G"}
+        )
+        self.assertEqual(got_cfg["DIR"], "/tmp/custom-sc")
+        self.assertEqual(got_cfg["SIZE"], "16G")
+
+        # 6. Cross-compile / xwin safety: does not force RUSTC_WRAPPER
+        got_xwin = run_cargo_slot(fake_with, ["xwin", "check", "--target", "x86_64-pc-windows-msvc"])
+        self.assertEqual(got_xwin["WRAPPER"], "<unset>")
+        got_win = run_cargo_slot(fake_with, ["check", "--target", "x86_64-pc-windows-msvc"])
+        self.assertEqual(got_win["WRAPPER"], "<unset>")
 
 
 if __name__ == "__main__":

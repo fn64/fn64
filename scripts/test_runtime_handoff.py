@@ -79,6 +79,8 @@ class Handoff(fixtures.Approval):
     def setUp(self):
         super().setUp()
         del os.environ["FN64_GATE_RUN"]
+        # Match FIXTURE's child override so in-process screen.replay_context() never depends on host build-slot.mjs.
+        self.enterContext(patch.object(screen.stage_d, "run_slot_prefix", return_value=["fixture"]))
         os.environ["GIT_COMMITTER_DATE"] = "2026-12-22T15:00:00Z"
         self.git("switch", "-q", "main")
         self.copy_runner(screen.ROOT)

@@ -203,17 +203,27 @@ if [[ -n "${FN64_GATE_PLAN:-}" ]]; then
   cp "$FN64_GATE_PLAN" "$affected_plan"
   gate_tree=""
 else
-  if [[ $force_full -eq 0 ]] && ! python3 scripts/main-watch.py alive >/dev/null 2>&1; then
-    echo "local-gate: main-watch is not running, so nothing re-gates main in full after a landing: gating every crate" >&2
-    force_full=1
-  fi
   plan_args=(plan --out "$affected_plan")
   [[ $force_full -eq 1 ]] && plan_args+=(--full)
   [[ -n "$plan_base" ]] && plan_args+=(--base "$plan_base")
   python3 scripts/pipeline-affected.py "${plan_args[@]}" >/dev/null
+  # Without a live main-watch backstop, affected Rust gates escalate to full workspace gating
+  # (land-train.py rejects --scope affected when main-watch is down). Strictly non-Rust diffs
+  # touch zero Rust/Cargo/C/shader/vendor or crate-referenced files, so they still run the fast
+  # non-Rust gate unless --full or --exhaustive was passed explicitly.
+  if [[ $force_full -eq 0 && "$(python3 scripts/pipeline-affected.py describe --plan "$affected_plan")" != non-rust:* ]] \
+      && ! python3 scripts/main-watch.py alive >/dev/null 2>&1; then
+    echo "local-gate: main-watch is not running, so nothing re-gates main in full after a landing: gating every crate" >&2
+    force_full=1
+    plan_args=(plan --out "$affected_plan" --full)
+    [[ -n "$plan_base" ]] && plan_args+=(--base "$plan_base")
+    python3 scripts/pipeline-affected.py "${plan_args[@]}" >/dev/null
+  fi
 fi
 gate_scope="$(python3 scripts/pipeline-affected.py describe --plan "$affected_plan")"
 gate_crates="$(python3 scripts/pipeline-affected.py describe --plan "$affected_plan" --crates)"
+non_rust_mode=0
+[[ "${gate_scope%%:*}" == "non-rust" ]] && non_rust_mode=1
 printf '== gate scope: %s\n' "$gate_scope"
 python3 scripts/gate-timings.py event started mode="$mode" scope="$gate_scope" run_id="$FN64_GATE_RUN_ID" ||
   echo "local-gate: the started record was not written" >&2
@@ -310,7 +320,14 @@ while IFS=$'\t' read -r family ci_cmd; do
     fi
   else
     cmd="$(scope_cmd "$family" "$ci_cmd")"
-    if [[ -z "$cmd" ]]; then printf '\n== skipped (no affected crate): %s\n' "$ci_cmd"; continue; fi
+    if [[ -z "$cmd" ]]; then
+      if [[ $non_rust_mode -eq 1 ]]; then
+        printf '\n== skipped (non-rust gate scope): %s\n' "$ci_cmd"
+      else
+        printf '\n== skipped (no affected crate): %s\n' "$ci_cmd"
+      fi
+      continue
+    fi
   fi
   printf '\n== %s\n' "$cmd"
   step "$cmd" bash -c "$cmd" </dev/null
@@ -324,10 +341,19 @@ while IFS=$'\t' read -r family ci_cmd; do
   light_poll
 done <<< "$listing"
 
+# In non-rust gate scope, also run the gate-scope regression suite so changes to
+# pipeline-affected.py / local-gate.sh / gate-light.py / cargo-slot.sh are always pinned.
+if [[ $non_rust_mode -eq 1 && -f scripts/test-local-gate-scope.py ]]; then
+  printf '\n== python3 scripts/test-local-gate-scope.py\n'
+  step "python3 scripts/test-local-gate-scope.py" python3 scripts/test-local-gate-scope.py </dev/null
+  count=$((count + 1))
+  light_poll
+fi
+
 # The workspace nextest above just built every test target, so building them again must
 # compile nothing. A crate that rebuilds has a build script whose rerun inputs never
 # settle, and every gate step that touches it pays again (scripts/check-fresh-build.py).
-if [[ $fast -eq 0 ]]; then
+if [[ $fast -eq 0 && $non_rust_mode -eq 0 ]]; then
   python3 scripts/check-fresh-build.py --self-test >/dev/null
   fresh_cmd="$(scope_cmd test cargo test --workspace --no-run)"
   if [[ -n "$fresh_cmd" ]]; then
@@ -343,8 +369,12 @@ fi
 # CI fans out, so a lane added there runs here. --fast is the cheap subset.
 # In diff-scoped `--full` mode, gate-light.py run-lanes runs only touched/rdep feature lanes
 # and deduplicates pure default-feature passes already executed by `cargo nextest run --workspace`.
+# In non-rust gate scope, all feature lanes are skipped (zero Rust/Cargo/C/shader changes).
 skipped_lanes_file="$(mktemp "${TMPDIR:-/tmp}/fn64-gate-skipped.XXXXXX")"
-if [[ $use_full_scope -eq 1 ]]; then
+if [[ $non_rust_mode -eq 1 ]]; then
+  : > "$skipped_lanes_file"
+  printf '\n== skipped feature lanes (non-rust gate scope)\n'
+elif [[ $use_full_scope -eq 1 ]]; then
   : > "$skipped_lanes_file"
   lane_count_file="$(mktemp "${TMPDIR:-/tmp}/fn64-lane-count.XXXXXX")"
   run_lane_args=(run-lanes --plan "$full_scope_plan" --ran-standalone-file "$ran_standalone_file" --count-out "$lane_count_file")
@@ -366,7 +396,7 @@ fi
 # Windows compiles here, not on GitHub (docs/CI.md): type-check the workspace for
 # the MSVC target. It does not link or run anything, so it needs no Windows host.
 # Full mode only; the first build of a checkout is cold, later ones take seconds.
-if [[ $fast -eq 0 ]]; then
+if [[ $fast -eq 0 && $non_rust_mode -eq 0 ]]; then
   win_target=x86_64-pc-windows-msvc
   rustup target list --installed | grep -qx "$win_target" \
     || { echo "local-gate: missing rust target $win_target; run: rustup target add $win_target" >&2; exit 1; }
@@ -421,10 +451,21 @@ if [[ -n "$gate_tree" && "$(git rev-parse 'HEAD^{tree}')" == "$gate_tree" \
   [[ -n "$gate_log" ]] || { echo "local-gate: no gate log, so no receipt can be recorded" >&2; exit 1; }
   skipped_lanes="$(cat "$skipped_lanes_file")" \
     || { echo "local-gate: cannot read the skipped lanes, so no receipt can be recorded" >&2; exit 1; }
+  receipt_scope="${gate_scope%%:*}"
+  receipt_scoped=0
+  if [[ $use_full_scope -eq 1 ]]; then
+    receipt_scoped=1
+  elif [[ $non_rust_mode -eq 1 ]]; then
+    # Record a scoped full-mode receipt (`exhaustive: false`) so `land.sh` and `land-train.py`
+    # accept strictly non-Rust commits without requiring Rust compilation, while `main-watch`
+    # (`has-receipt --full --exhaustive`) still runs its post-land exhaustive verification.
+    receipt_scope="full"
+    receipt_scoped=1
+  fi
   receipt_cmd=(python3 scripts/land-train.py record-receipt --tree "$gate_tree" --head "$(git rev-parse HEAD)"
     --steps "$count" --holder "$holder" --run-id "$FN64_GATE_RUN_ID" --log "$gate_log"
-    --scope "${gate_scope%%:*}" --crates "$gate_crates" --skipped-lanes="$skipped_lanes")
-  [[ $use_full_scope -eq 1 ]] && receipt_cmd+=(--scoped)
+    --scope "$receipt_scope" --crates "$gate_crates" --skipped-lanes="$skipped_lanes")
+  [[ $receipt_scoped -eq 1 ]] && receipt_cmd+=(--scoped)
   "${receipt_cmd[@]}" \
     || { echo "local-gate: could not record the receipt" >&2; exit 1; }
   printf '== receipt recorded for tree %s\n' "$gate_tree"

@@ -8,13 +8,17 @@
 
 `plan` compares the working tree with the merge base against origin/main, maps each
 changed path to a workspace crate (`cargo metadata`), and closes the set over reverse
-dependencies (normal, dev and build edges). The result is JSON: `mode` (`affected` or
-`full`), the reason for `full`, and `crates`. It is `full` when asked (`--full`), when
-there is no origin/main to compare with, or when a changed path is one of the workspace-
-wide files or is unclassified (.github/ci/affected-rules.json: Cargo.lock, the toolchain
-pin, ci.yml, the gate scripts, ...). A change that touches only inert paths (selected docs,
-tools, scripts) is `affected` with no crates: the python lints and the tool-workspace check
-still run, the cargo steps do not.
+dependencies (normal, dev and build edges). The result is JSON: `mode` (`non-rust`,
+`affected`, or `full`), the reason, and `crates`. It is `full` when asked (`--full`), when
+there is no origin/main to compare with, or when a changed path is a workspace-wide trigger
+or is unclassified (.github/ci/affected-rules.json: Cargo.lock, the toolchain pin, ...).
+A strictly non-Rust diff (only `.github/workflows/**`, `scripts/**`, `docs/**`, top-level
+`*.md`/`*.py`/`*.sh`/`*.yml`/`*.yaml`, or `inert_first` CI data with zero Rust/Cargo/C/
+shader/vendor or crate-referenced changes) resolves to `non-rust`: all Python lints and
+script self-tests run while Cargo, `cargo-hack`, tool workspaces, feature lanes, and Windows
+cross-checks are skipped. A change that touches only inert paths outside the non-Rust set
+(such as `tools/`) is `affected` with no crates: the python lints and the tool-workspace
+check still run, the workspace cargo steps do not.
 
 `rewrite` maps one gate command onto the plan: in `full` mode it is unchanged. In `affected`
 mode `--workspace` becomes `-p <each affected crate>` (dropping `--exclude NAME` and the crate
@@ -42,6 +46,75 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 RULES = ROOT / ".github" / "ci" / "affected-rules.json"
 LANES = ROOT / ".github" / "ci" / "feature-lanes.json"
+
+# Strictly non-Rust fast-gate classifier (fail-closed): any Rust, Cargo, C/C++/ObjC,
+# shader, vendor, crate-referenced, lane-matrix, or unclassified file falls back to
+# normal crate/full gating.
+NON_RUST_FORBIDDEN_EXACT = frozenset({
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    "deny.toml",
+    "docs/compat.toml",
+    ".github/ci/feature-lanes.json",
+    ".github/ci/affected-rules.json",
+    "scripts/hardware-suite.py",
+})
+NON_RUST_FORBIDDEN_PREFIXES = (
+    "crates/",
+    "vendor/",
+    "examples/",
+    ".cargo/",
+    ".config/",
+    "infra/",
+    "docs/rt64/",
+    "tools/k10-probe/",
+)
+NON_RUST_FORBIDDEN_BASENAMES = frozenset({"Cargo.toml", "Cargo.lock", "build.rs"})
+NON_RUST_FORBIDDEN_EXTS = frozenset({
+    ".rs", ".toml", ".lock", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh",
+    ".m", ".mm", ".s", ".wgsl", ".glsl", ".hlsl", ".spv", ".inl", ".jsonl",
+})
+NON_RUST_WORKFLOW_EXTS = frozenset({".yml", ".yaml"})
+NON_RUST_SCRIPT_EXTS = frozenset({".py", ".sh", ".zsh", ".md", ".json", ".txt"})
+NON_RUST_DOC_EXTS = frozenset({".md", ".txt"})
+NON_RUST_ROOT_EXTS = frozenset({".md", ".py", ".sh", ".yml", ".yaml"})
+
+
+def is_non_rust_path(path: str, rules: dict, crate_dirs: dict[str, str]) -> bool:
+    """True only for explicitly allowlisted non-Rust workflow/script/doc/CI-data paths."""
+    if not path or ".." in Path(path).parts:
+        return False
+    if path in NON_RUST_FORBIDDEN_EXACT or Path(path).name in NON_RUST_FORBIDDEN_BASENAMES:
+        return False
+    if any(path.startswith(d + "/") for d in crate_dirs):
+        return False
+    if any(path.startswith(prefix) for prefix in NON_RUST_FORBIDDEN_PREFIXES):
+        return False
+    suffix = Path(path).suffix.lower()
+    if suffix in NON_RUST_FORBIDDEN_EXTS:
+        return False
+    if path.startswith(".github/workflows/"):
+        return suffix in NON_RUST_WORKFLOW_EXTS
+    if path.startswith("scripts/"):
+        return suffix in NON_RUST_SCRIPT_EXTS
+    if path.startswith("docs/"):
+        return suffix in NON_RUST_DOC_EXTS
+    if "/" not in path:
+        return suffix in NON_RUST_ROOT_EXTS or path == ".gitignore"
+    return any(glob_match(path, pat) for pat in rules.get("inert_first", ()))
+
+
+def is_non_rust_diff(files: list[str], rules: dict, crate_dirs: dict[str, str], refs) -> bool:
+    """True iff `files` is non-empty, every file is strictly non-Rust, and no crate code references it."""
+    if not files:
+        return False
+    for path in files:
+        if not is_non_rust_path(path, rules, crate_dirs):
+            return False
+        if not path.endswith(".md") and refs(path, crate_dirs):
+            return False
+    return True
 
 
 def glob_match(path: str, pattern: str) -> bool:
@@ -103,15 +176,29 @@ def changed_files(base: str, head: str | None = None) -> list[str]:
 
 
 def referenced_by(path: str, crate_dirs: dict[str, str]) -> set[str]:
-    """Crates whose files name `path`, or its directory below the top level, as a literal string:
-    a test that runs scripts/x.zsh or reads tools/y/Cargo.toml is affected when that file changes."""
+    """Crates whose non-markdown, non-comment source files name `path`, or its directory below
+    the top level, as a literal string: a test that runs scripts/x.zsh or embeds scripts/fn64-pack.py
+    is affected when that file changes, while doc comments or markdown references inside crates/ do not
+    falsely couple Rust builds to tooling scripts."""
     parts = path.split("/")
     needles = ["/".join(parts[:n]) for n in range(2, len(parts) + 1)]
     found: set[str] = set()
+    if not needles or not crate_dirs:
+        return found
     for needle in needles:
-        out = subprocess.run(["git", "grep", "-l", "-F", "--", needle, "--", *[d + "/" for d in crate_dirs]],
-                             cwd=ROOT, capture_output=True, text=True).stdout.split()
-        for hit in out:
+        probe = subprocess.run(["git", "grep", "-n", "-F", "--", needle, "--", *[d + "/" for d in crate_dirs]],
+                               cwd=ROOT, capture_output=True, text=True)
+        if probe.returncode not in (0, 1):
+            raise RuntimeError(f"git grep failed ({probe.returncode}): {probe.stderr.strip()}")
+        for line in probe.stdout.splitlines():
+            parts_hit = line.split(":", 2)
+            if len(parts_hit) < 3:
+                continue
+            hit, _lineno, text = parts_hit
+            if hit.endswith(".md"):
+                continue
+            if text.lstrip().startswith("//"):
+                continue
             for directory, name in crate_dirs.items():
                 if hit.startswith(directory + "/"):
                     found.add(name)
@@ -133,6 +220,19 @@ def full_only_test_crates(lanes: dict) -> set[str]:
 
 def make_plan(files: list[str], rules: dict, crate_dirs: dict[str, str], deps: dict[str, set[str]],
               refs=referenced_by, full_only: frozenset[str] | set[str] = frozenset()) -> dict:
+    try:
+        if is_non_rust_diff(files, rules, crate_dirs, refs):
+            return {
+                "mode": "non-rust",
+                "reason": "strictly non-Rust diff (zero Rust/Cargo/C/shader/vendor changes)",
+                "crates": [],
+                "changed": len(files),
+                "seeds": [],
+                "test_skip": [],
+                "files": sorted(files),
+            }
+    except RuntimeError as err:
+        return {"mode": "full", "reason": f"reference scan failed (fail-closed): {err}", "crates": [], "changed": len(files)}
     seeds: set[str] = set()
     for path in files:
         kind, detail = classify(path, rules, crate_dirs)
@@ -141,7 +241,10 @@ def make_plan(files: list[str], rules: dict, crate_dirs: dict[str, str], deps: d
         if kind == "crate":
             seeds.add(detail)
         elif kind == "inert" and not path.endswith(".md"):
-            seeds.update(refs(path, crate_dirs))
+            try:
+                seeds.update(refs(path, crate_dirs))
+            except RuntimeError as err:
+                return {"mode": "full", "reason": f"reference scan failed (fail-closed): {err}", "crates": [], "changed": len(files)}
     crates = sorted(reverse_closure(deps, seeds))
     return {"mode": "affected", "reason": "", "crates": crates, "changed": len(files), "seeds": sorted(seeds),
             "test_skip": sorted((set(crates) & full_only) - seeds)}
@@ -167,6 +270,16 @@ def plan(base: str | None, force_full: bool, head: str | None = None) -> dict:
 def rewrite_tokens(tokens: list[str], pl: dict, family: str = "") -> list[str] | None:
     """The command to run, or None to skip it."""
     if pl["mode"] == "full":
+        return tokens
+    if pl["mode"] == "non-rust":
+        if not tokens:
+            return tokens
+        if tokens[0] == "cargo":
+            return None
+        if tokens[0] == "scripts/check-tool-workspaces.sh":
+            return None
+        if any("hardware-suite.py" in t for t in tokens) and "--self-test" not in tokens:
+            return None
         return tokens
     crates = set(pl["crates"])
     if not tokens or tokens[0] != "cargo":
@@ -222,18 +335,39 @@ def self_test() -> int:
     assert plan_for("scripts/runs-b.zsh")["crates"] == ["b", "c"], "a script a crate names must affect it and its dependents"
     assert plan_for("scripts/runs-b.md")["crates"] == [], "markdown is never a test input"
     inert = plan_for(".github/ci/tracked/1.txt", ".github/ci/per-rom-allowlist.json")
-    assert (inert["mode"], inert["crates"]) == ("affected", []), "data no cargo step reads must stay inert"
+    assert (inert["mode"], inert["crates"]) == ("non-rust", []), "non-Rust CI data routes to fast non-rust gate"
     poll = ".github/ci/mbp-poll.json"
     only = plan_for(poll)
-    assert (only["mode"], only["crates"]) == ("affected", []), "only the MBP poller reads mbp-poll.json, from main"
+    assert (only["mode"], only["crates"]) == ("non-rust", []), "only the MBP poller reads mbp-poll.json, from main"
     assert plan_for(poll, "crates/a/src/lib.rs")["crates"] == ["a", "b", "c"], "a Rust change beside it still closes over dependents"
-    assert plan_for(poll, ".github/workflows/ci.yml")["mode"] == "full", "a full trigger beside it still runs everything"
+    assert plan_for(poll, ".github/workflows/ci.yml")["mode"] == "non-rust", "workflow + inert CI data stays non-rust"
+    assert plan_for("crates/a/src/lib.rs", ".github/workflows/ci.yml")["mode"] == "full", "a full trigger beside Rust still runs everything"
     assert plan_for(poll, ".github/ci/feature-lanes.json")["mode"] == "full"
     named = make_plan([poll], rules, dirs, deps, lambda path, _dirs: {"b"} if path == poll else set())
     assert named["crates"] == ["b", "c"], "a crate that names mbp-poll.json as a literal path is affected"
     assert plan_for(".github/ci/feature-lanes.json")["mode"] == "full", "feature-lanes.json decides which cargo commands run"
     assert plan_for(".github/ci/affected-rules.json")["mode"] == "full"
     assert plan_for(".github/ci/feature-lanes.json", ".github/workflows/ci.yml")["mode"] == "full"
+    # Strictly non-Rust diffs route to `non-rust`; any Rust/Cargo/C/shader/vendor/empty diff never does.
+    assert plan_for(".github/workflows/ci.yml")["mode"] == "non-rust"
+    assert plan_for("scripts/local-gate.sh", "scripts/pipeline-affected.py", "docs/CI.md")["mode"] == "non-rust"
+    assert plan_for("scripts/test_runtime_handoff.py", "README.md")["mode"] == "non-rust"
+    for must_not_be_nonrust in (
+        "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "deny.toml", "docs/compat.toml",
+        "docs/rt64/x.json", "docs/samples/aot-shell-driver.rs", "docs/samples/aot-build-report.jsonl",
+        "scripts/hardware-suite.py", "scripts/macos-game-launcher.m", "vendor/a/b.c", "foo.wgsl", "bar.h",
+    ):
+        assert plan_for(must_not_be_nonrust)["mode"] != "non-rust", must_not_be_nonrust
+    assert plan_for()["mode"] != "non-rust", "empty diff must not route to non-rust"
+    nr = {"mode": "non-rust", "crates": []}
+    assert rewrite("cargo clippy --workspace --all-targets -- -D warnings", nr, "clippy") is None
+    assert rewrite("cargo nextest run --workspace", nr, "test") is None
+    assert rewrite("cargo deny check", nr, "deny") is None
+    assert rewrite("scripts/check-tool-workspaces.sh", nr, "clippy") is None
+    assert rewrite("python3 scripts/hardware-suite.py --package fn64-session", nr, "test") is None
+    assert rewrite("python3 scripts/hardware-suite.py --self-test", nr, "light") == "python3 scripts/hardware-suite.py --self-test"
+    assert rewrite("python3 scripts/lint-docs.py", nr, "python") == "python3 scripts/lint-docs.py"
+    assert rewrite("python3 scripts/land-train.py --self-test", nr, "lightfull") == "python3 scripts/land-train.py --self-test"
     pl = {"mode": "affected", "crates": ["a", "b"]}
     full = {"mode": "full", "crates": []}
     assert rewrite("cargo clippy --workspace --all-targets -- -D warnings", pl) == "cargo clippy -p a -p b --all-targets -- -D warnings"
@@ -317,6 +451,8 @@ def main(argv: list[str]) -> int:
             print(",".join(pl["crates"]))
         elif pl["mode"] == "full":
             print(f"full: {pl['reason'] or 'whole workspace'}")
+        elif pl["mode"] == "non-rust":
+            print(f"non-rust: {pl['changed']} changed files ({pl['reason'] or 'zero Rust/Cargo/C/shader/vendor changes'})")
         else:
             owed = f"; tests left to the full gate: {', '.join(pl['test_skip'])}" if pl.get("test_skip") else ""
             print(f"affected: {len(pl['crates'])} crates from {pl['changed']} changed files ({', '.join(pl.get('seeds', []))}){owed}")
