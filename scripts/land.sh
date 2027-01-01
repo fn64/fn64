@@ -6,9 +6,11 @@
 #      the train in its own worktree: stack every queued commit on origin/main, gate the
 #      tip with --fast (skipped when its tree has a receipt), fast-forward main to it;
 #      on a failure bisect, eject the breaking commit and land the rest.
-# GitHub CI still runs on the push as a Linux signal (Windows is paused, docs/CI.md); nothing waits on it.
+# GitHub CI runs on main (and on a 3-hour schedule via scheduled-main.yml); before gating or
+# enqueueing, land.sh refuses standing landings when the latest completed authoritative main CI
+# workflow is red (--allow-red-ci / FN64_ALLOW_RED_CI=1 overrides strictly for CI-recovery commits).
 #
-# Usage: scripts/land.sh [--holder NAME] [--skip-full-gate] [--stale-ok] [--full] [--allow-revert "REASON"]
+# Usage: scripts/land.sh [--holder NAME] [--skip-full-gate] [--stale-ok] [--full] [--allow-revert "REASON"] [--allow-red-ci]
 #   The landing runs in its own process group; pidfile <git-common-dir>/fn64-gate-runs/<holder>.pid.
 #   --full  gate every crate, not just the changed ones and their reverse dependencies
 #   --skip-full-gate  the full gate already passed on this exact tree (a receipt exists)
@@ -20,6 +22,8 @@
 #          by the train (land-train.py check-revert). With it, HEAD gets an `Allow-Revert: <commit> REASON`
 #          trailer per commit undone (the tree, and so the gate receipt, is unchanged), and the receipt
 #          records the reasons. A commit saying "This reverts commit X." needs no flag for X.
+#   --allow-red-ci  (or FN64_ALLOW_RED_CI=1) allow landing while the latest completed authoritative
+#          main CI workflow is red (strictly for CI-recovery commits; always logged loudly).
 #   After a successful landing it appends {sha, main, time, holder, subject} to
 #   ~/.local/state/pm/fn64-main-landings.jsonl and updates ~/.local/state/pm/fn64-main-head.
 set -euo pipefail
@@ -35,6 +39,7 @@ holder="${USER}-$branch"
 skip_full=0
 stale_ok=0
 whole=0
+allow_red_ci=0
 revert_reason=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -42,6 +47,7 @@ while [[ $# -gt 0 ]]; do
     --skip-full-gate) skip_full=1; shift ;;
     --stale-ok) stale_ok=1; shift ;;
     --full) whole=1; shift ;;
+    --allow-red-ci) allow_red_ci=1; shift ;;
     --allow-revert) [[ $# -ge 2 && -n "$2" ]] || { echo "land: --allow-revert needs a reason" >&2; exit 2; }
       revert_reason=(--reason "$2"); shift 2 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
@@ -54,6 +60,7 @@ if [[ -z "${FN64_GATE_RUN:-}" ]]; then
   [[ $skip_full -eq 1 ]] && relaunch+=(--skip-full-gate)
   [[ $stale_ok -eq 1 ]] && relaunch+=(--stale-ok)
   [[ $whole -eq 1 ]] && relaunch+=(--full)
+  [[ $allow_red_ci -eq 1 ]] && relaunch+=(--allow-red-ci)
   [[ ${#revert_reason[@]} -gt 0 ]] && relaunch+=(--allow-revert "${revert_reason[1]}")
   exec python3 "$root/scripts/pipeline-gate-run.py" --holder "$holder" -- "$root/scripts/land.sh" "${relaunch[@]}"
 fi
@@ -86,6 +93,12 @@ head="$(git rev-parse HEAD)"
 base="$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')"
 git show "$base:scripts/runtime_main.py" | python3 -I -S - "$base" "$head"
 # runtime gate
+# Refuse standing landings while the latest completed authoritative main CI workflow is red
+# (before spending a local gate). CI-recovery commits override explicitly with --allow-red-ci
+# or FN64_ALLOW_RED_CI=1.
+ci_args=()
+[[ $allow_red_ci -eq 1 ]] && ci_args+=(--allow-red-ci)
+python3 "$root/scripts/land-train.py" check-ci ${ci_args[@]+"${ci_args[@]}"} || exit 1
 tree="$(git rev-parse "$head^{tree}")"
 # local-gate.sh records the (versioned) receipt itself, only for the tree it actually gated.
 receipt_args=(--sha "$head")

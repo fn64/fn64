@@ -95,6 +95,10 @@ jobs:
     name: known-failing (tracked) ${{ matrix.lane }} ${{ matrix.shard }} (${{ matrix.os }})
     needs: plan
     if: needs.plan.outputs.tracked != '[]'
+    # Tracked failures are already excluded from `portable tests (all)` and tied to
+    # GitHub issues in feature-lanes.json; continue-on-error keeps them visible without
+    # poisoning the overall workflow conclusion to red when every required lane passes.
+    continue-on-error: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:

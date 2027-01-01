@@ -2,6 +2,7 @@
 """Merge train for scripts/land.sh: lanes waiting on ship-lock land together on one gate.
 
     land-train.py enqueue --holder NAME --sha SHA [--pid PID]   queue SHA (needs a full-gate receipt); prints the key
+    land-train.py check-ci [--allow-red-ci] [--repo REPO] [--workflow WF]...   fail closed when main CI is red
     land-train.py run --key KEY        under ship-lock: run a train unless KEY is already resolved
     land-train.py status --key KEY     print KEY's result: exit 0 landed, 1 ejected, 2 none, 3 claimed by a running train
     land-train.py withdraw --key KEY   drop KEY if no train has claimed it (land.sh's exit path)
@@ -120,6 +121,300 @@ REJECTED = ("[rejected]", "non-fast-forward", "fetch first", "stale info", "[rem
 _INHERIT = ()  # the worktree lock, passed to every git and gate child while it is held
 ENTRY_FIELDS = {"key": str, "holder": str, "sha": str, "tree": str, "pid": int, "enqueued": (int, float)}
 
+CI_DEFAULT_REPO = "fn64/fn64"
+CI_DEFAULT_WORKFLOWS = ("scheduled-main.yml", "ci.yml", "portable-tests.yml")
+CI_DEFAULT_BRANCH = "main"
+CI_RUN_LIMIT = 30
+CI_GH_TIMEOUT_S = 20
+CI_GH_RETRIES = 1
+CI_GH_RETRY_DELAY_S = 1.0
+CI_TRACKED_MARKER = "known-failing"
+CI_GREEN_CONCLUSIONS = frozenset({"success"})
+CI_IGNORE_CONCLUSIONS = frozenset({"cancelled", "skipped", "neutral", ""})
+CI_BAD_JOB_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure", "action_required"})
+CI_EXIT_OK = 0
+CI_EXIT_RED = 1
+CI_EXIT_ERROR = 3
+_CI_AUTH_PATTERNS = (
+    "not logged into",
+    "gh auth login",
+    "authentication",
+    "bad credentials",
+    "http 401",
+    "http 403",
+    "requires authentication",
+)
+_CI_TRANSIENT_PATTERNS = (
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "http 429",
+    "connection reset",
+    "connection refused",
+    "broken pipe",
+    "timed out",
+    "timeout",
+    "temporary failure",
+    "eof",
+    "tls handshake",
+    "no such host",
+    "network is unreachable",
+    "server error",
+    "bad gateway",
+    "service unavailable",
+)
+
+
+class CIGateError(RuntimeError):
+    """Distinct from a confirmed RED CI run: gh could not be run, authenticated, or parsed."""
+
+    def __init__(self, kind, message):
+        super().__init__(message)
+        self.kind = kind
+
+
+def allow_red_ci_from_env(env=None):
+    raw = (os.environ if env is None else env).get("FN64_ALLOW_RED_CI", "")
+    val = raw.strip().lower()
+    if val in ("", "0", "false", "no", "off"):
+        return False
+    if val in ("1", "true", "yes", "on"):
+        return True
+    raise ValueError(f"land-train: invalid FN64_ALLOW_RED_CI={raw!r} (expected 0/1/true/false)")
+
+
+def _classify_gh_error(stderr):
+    low = (stderr or "").lower()
+    if any(p in low for p in _CI_AUTH_PATTERNS):
+        return "auth", False
+    if any(p in low for p in _CI_TRANSIENT_PATTERNS):
+        return "network", True
+    return "api", False
+
+
+def run_gh_json(args, *, timeout=CI_GH_TIMEOUT_S, retries=CI_GH_RETRIES, retry_delay=CI_GH_RETRY_DELAY_S, runner=None):
+    """Run `gh <args>` and parse stdout as JSON. Retries transient network/timeout errors."""
+    run_cmd = runner or subprocess.run
+    cmd = ["gh", *args]
+    for attempt in range(retries + 1):
+        try:
+            r = run_cmd(cmd, capture_output=True, text=True, timeout=timeout)
+        except FileNotFoundError as err:
+            raise CIGateError("missing_gh", "gh CLI not found on PATH (install GitHub CLI and run `gh auth login`)") from err
+        except subprocess.TimeoutExpired as err:
+            if attempt < retries:
+                if retry_delay > 0:
+                    time.sleep(retry_delay)
+                continue
+            raise CIGateError("timeout", f"`gh {' '.join(args[:4])}` timed out after {timeout}s") from err
+        except OSError as err:
+            raise CIGateError("os", f"could not execute gh: {err}") from err
+        if r.returncode == 0:
+            try:
+                return json.loads(r.stdout)
+            except ValueError as err:
+                raise CIGateError("parse", f"gh returned invalid JSON: {err}") from err
+        detail = (r.stderr or r.stdout or "").strip() or f"exit {r.returncode}"
+        kind, transient = _classify_gh_error(detail)
+        if transient and attempt < retries:
+            if retry_delay > 0:
+                time.sleep(retry_delay)
+            continue
+        raise CIGateError(kind, f"gh failed ({kind}): {detail}")
+    raise AssertionError("unreachable")
+
+
+def latest_completed_run(runs):
+    """From GitHub Actions run records, pick the newest completed non-cancelled run.
+
+    Returns (selected_run_or_None, in_progress_count, cancelled_newer_count).
+    """
+    ordered = sorted(runs, key=lambda r: (str(r.get("createdAt") or ""), int(r.get("databaseId") or 0)), reverse=True)
+    in_progress = sum(1 for r in ordered if (r.get("status") or "").lower() != "completed")
+    selected = None
+    cancelled_newer = 0
+    for r in ordered:
+        status = (r.get("status") or "").lower()
+        if status != "completed":
+            continue
+        conclusion = (r.get("conclusion") or "").lower()
+        if conclusion in CI_IGNORE_CONCLUSIONS:
+            cancelled_newer += 1
+            continue
+        selected = r
+        break
+    return selected, in_progress, cancelled_newer
+
+
+def real_failing_jobs(jobs):
+    """Partition failed jobs into (required_failures, tracked_known_failing_failures)."""
+    real, tracked = [], []
+    for j in jobs:
+        if (j.get("conclusion") or "").lower() not in CI_BAD_JOB_CONCLUSIONS:
+            continue
+        if CI_TRACKED_MARKER in (j.get("name") or ""):
+            tracked.append(j)
+        else:
+            real.append(j)
+    return real, tracked
+
+
+def evaluate_main_ci(
+    *,
+    repo=None,
+    workflows=None,
+    branch=CI_DEFAULT_BRANCH,
+    limit=CI_RUN_LIMIT,
+    allow_red_ci=False,
+    runner=None,
+    timeout=CI_GH_TIMEOUT_S,
+    retries=CI_GH_RETRIES,
+    retry_delay=CI_GH_RETRY_DELAY_S,
+):
+    """Check latest completed non-cancelled GitHub Actions runs on main for authoritative workflows.
+
+    Returns (exit_code, message) where exit_code is:
+      - CI_EXIT_OK (0): main CI is green (or overridden via allow_red_ci)
+      - CI_EXIT_RED (1): at least one authoritative workflow's latest completed run is red
+      - CI_EXIT_ERROR (3): gh auth/network/parse error or zero completed runs across all workflows
+    """
+    repo = repo or CI_DEFAULT_REPO
+    wf_list = tuple(workflows) if workflows else CI_DEFAULT_WORKFLOWS
+    ok_parts = []
+    empty_workflows = []
+    red_runs = []
+    query_errors = []
+
+    for wf in wf_list:
+        try:
+            runs = run_gh_json(
+                [
+                    "run", "list", "--repo", repo, "--branch", branch, "--workflow", wf,
+                    "--limit", str(limit),
+                    "--json", "databaseId,workflowName,headSha,status,conclusion,createdAt,url",
+                ],
+                timeout=timeout,
+                retries=retries,
+                retry_delay=retry_delay,
+                runner=runner,
+            )
+            if not isinstance(runs, list):
+                raise CIGateError("parse", f"expected list of runs for {wf}, got {type(runs).__name__}")
+        except CIGateError as err:
+            query_errors.append((wf, err))
+            continue
+
+        selected, in_progress, _cancelled = latest_completed_run(runs)
+        if selected is None:
+            note = f"{wf}: no completed run" + (f" ({in_progress} in progress)" if in_progress else "")
+            empty_workflows.append(note)
+            continue
+
+        run_id = selected.get("databaseId")
+        wf_name = selected.get("workflowName") or wf
+        sha = str(selected.get("headSha") or "")
+        conclusion = (selected.get("conclusion") or "").lower()
+        url = str(selected.get("url") or f"https://github.com/{repo}/actions/runs/{run_id}")
+        created = str(selected.get("createdAt") or "")
+        in_prog_note = f" [{in_progress} in progress]" if in_progress else ""
+
+        if conclusion in CI_GREEN_CONCLUSIONS:
+            ok_parts.append(f"{wf}: success @ {sha[:8]}{in_prog_note}")
+            continue
+
+        jobs = None
+        jobs_err = None
+        if run_id is not None:
+            try:
+                view = run_gh_json(
+                    ["run", "view", str(run_id), "--repo", repo, "--json", "jobs"],
+                    timeout=timeout,
+                    retries=retries,
+                    retry_delay=retry_delay,
+                    runner=runner,
+                )
+                if isinstance(view, dict) and isinstance(view.get("jobs"), list):
+                    jobs = view["jobs"]
+                else:
+                    jobs_err = "unexpected job payload from gh run view"
+            except CIGateError as err:
+                jobs_err = str(err)
+
+        if jobs is not None:
+            real_bad, tracked_bad = real_failing_jobs(jobs)
+            # Only a normal `failure` whose failed jobs are exclusively tracked `known-failing`
+            # lanes counts as non-red (consistent with ci-main-status.sh and ci-scheduled-report.py).
+            if jobs and conclusion == "failure" and not real_bad and tracked_bad:
+                ok_parts.append(f"{wf}: ok (tracked-only failure) @ {sha[:8]}{in_prog_note}")
+                continue
+        else:
+            real_bad = []
+
+        red_runs.append({
+            "workflow": wf,
+            "workflow_name": wf_name,
+            "run_id": run_id,
+            "head_sha": sha,
+            "created_at": created,
+            "conclusion": conclusion or "unknown",
+            "url": url,
+            "failing_jobs": real_bad,
+            "jobs_err": jobs_err,
+        })
+
+    if red_runs:
+        lines = []
+        if allow_red_ci:
+            lines.append("land-train: WARNING: allowing landing despite RED main CI (--allow-red-ci / FN64_ALLOW_RED_CI=1):")
+        else:
+            lines.append("land-train: refusing to land because main CI is RED:")
+        for r in red_runs:
+            sha_short = r["head_sha"][:12] if r["head_sha"] else "unknown"
+            when = f" ({r['created_at']})" if r["created_at"] else ""
+            lines.append(f"  workflow: {r['workflow_name']} ({r['workflow']}) — {r['conclusion']} @ {sha_short}{when}")
+            lines.append(f"  run:      {r['url']}")
+            if r["failing_jobs"]:
+                for j in r["failing_jobs"]:
+                    jurl = f"  {j['url']}" if j.get("url") else ""
+                    lines.append(f"    FAILED job: {j.get('name', '<unnamed>')} ({j.get('conclusion', 'failure')}){jurl}")
+            elif r["jobs_err"]:
+                lines.append(f"    (could not fetch job list: {r['jobs_err']})")
+            else:
+                lines.append(f"    (no failing jobs reported; workflow conclusion: {r['conclusion']})")
+        if not allow_red_ci:
+            lines.append("If this commit fixes the failing CI, land with: scripts/land.sh --allow-red-ci (or FN64_ALLOW_RED_CI=1).")
+            return CI_EXIT_RED, "\n".join(lines)
+        return CI_EXIT_OK, "\n".join(lines)
+
+    if query_errors:
+        detail = "; ".join(f"{wf}: {err}" for wf, err in query_errors)
+        if allow_red_ci:
+            return CI_EXIT_OK, (
+                f"land-train: WARNING: could not verify main CI via gh ({detail}); "
+                f"continuing because --allow-red-ci / FN64_ALLOW_RED_CI=1 is set"
+            )
+        return CI_EXIT_ERROR, (
+            f"land-train: could not verify main CI via gh ({detail}). "
+            f"Check network and `gh auth status` (this is a query error, not a confirmed red CI run). "
+            f"If landing an urgent CI-recovery commit, override with --allow-red-ci or FN64_ALLOW_RED_CI=1."
+        )
+
+    if not ok_parts:
+        detail = "; ".join(empty_workflows) or ", ".join(wf_list)
+        if allow_red_ci:
+            return CI_EXIT_OK, (
+                f"land-train: WARNING: no completed non-cancelled main CI run found ({detail}); "
+                f"continuing because --allow-red-ci / FN64_ALLOW_RED_CI=1 is set"
+            )
+        return CI_EXIT_ERROR, (
+            f"land-train: refusing to land because no completed non-cancelled main CI run was found ({detail}). "
+            f"Wait for a run to complete or override with --allow-red-ci / FN64_ALLOW_RED_CI=1."
+        )
+
+    summary = "; ".join([*ok_parts, *empty_workflows])
+    return CI_EXIT_OK, f"land-train: main CI ok ({summary})"
+
 
 class Stopped(Exception):
     def __init__(self, signum):
@@ -131,9 +426,9 @@ def log(msg):
     print(f"[land-train] {msg}", file=sys.stderr, flush=True)
 
 
-def git(*args, cwd, check=True, timeout=None):
+def git(*args, cwd, check=True, timeout=None, env=None):
     try:
-        r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, pass_fds=_INHERIT, timeout=timeout)
+        r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, pass_fds=_INHERIT, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"git {' '.join(args)} did not finish in {timeout} s") from None
     if r.returncode < 0:
@@ -1024,7 +1319,9 @@ class Train:
             if nothing:
                 git("cherry-pick", "--skip", cwd=self.wt, check=False)
             else:
-                git(*hooks, "cherry-pick", "--continue", cwd=self.wt)
+                # GIT_EDITOR in the caller's environment (e.g. GIT_EDITOR=false in agent harnesses)
+                # takes precedence over `-c core.editor=true`.
+                git(*hooks, "cherry-pick", "--continue", cwd=self.wt, env=dict(os.environ, GIT_EDITOR="true"))
         picked = git("rev-parse", "HEAD", cwd=self.wt)
         if picked == before:
             return before  # dropped as empty: HEAD is not this pick's commit, so never amend it
@@ -3332,6 +3629,13 @@ def main(argv):
     cr = sub.add_parser("check-revert", help="refuse a commit that undoes recent main commits")
     cr.add_argument("--sha", required=True)
     cr.add_argument("--reason", help="the revert is intended: add an Allow-Revert trailer with this reason to HEAD")
+    cc = sub.add_parser("check-ci", help="fail closed when the latest completed authoritative main CI workflow is red")
+    cc.add_argument("--repo", default=os.environ.get("FN64_CI_REPO") or CI_DEFAULT_REPO)
+    cc.add_argument("--branch", default=CI_DEFAULT_BRANCH)
+    cc.add_argument("--workflow", action="append", dest="workflows",
+                    help="workflow file/name/id to check (repeatable; defaults to scheduled-main.yml, ci.yml, portable-tests.yml)")
+    cc.add_argument("--allow-red-ci", action="store_true",
+                    help="allow landing despite red main CI (strictly for CI-recovery commits; always logged)")
     hr = sub.add_parser("has-receipt")
     hr.add_argument("--sha", required=True)
     hr.add_argument("--full", action="store_true", help="only a receipt whose gate covered the whole workspace")
@@ -3356,6 +3660,26 @@ def main(argv):
     fin.add_argument("--key", required=True)
     fin.add_argument("--lock-rc", type=int, required=True)
     ns = ap.parse_args(argv)
+    if ns.cmd == "check-ci":
+        try:
+            env_allow = allow_red_ci_from_env()
+        except ValueError as err:
+            print(str(err), file=sys.stderr)
+            return 2
+        if ns.workflows:
+            workflows = tuple(ns.workflows)
+        elif os.environ.get("FN64_CI_WORKFLOWS", "").strip():
+            workflows = tuple(w.strip() for w in os.environ["FN64_CI_WORKFLOWS"].split(",") if w.strip())
+        else:
+            workflows = CI_DEFAULT_WORKFLOWS
+        rc, msg = evaluate_main_ci(
+            repo=ns.repo,
+            workflows=workflows,
+            branch=ns.branch,
+            allow_red_ci=bool(ns.allow_red_ci or env_allow),
+        )
+        print(msg, file=sys.stderr)
+        return rc
     t = Train(os.getcwd())
     if ns.cmd == "enqueue":
         print(t.enqueue(ns.holder, ns.sha, ns.pid))

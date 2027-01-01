@@ -18,6 +18,12 @@ on:
   pull_request:
   # Called by scheduled-main.yml (docs/CI.md): the same jobs on main's HEAD every 3 hours.
   workflow_call:
+    inputs:
+      run_macos:
+        description: Run the self-hosted Studio macOS job (requires an online fn64-studio runner)
+        type: boolean
+        required: false
+        default: false
 
 # A scheduled run has its own group and is never cancelled by a push: back-to-back landings
 # would otherwise cancel every run on main before it finishes (github.event_name is the
@@ -148,8 +154,9 @@ jobs:
         with:
           python-version: "3.x"
       - uses: dtolnay/rust-toolchain@1.100.0
-      # lint-docs.py shells out to `rg`, which isn't on the runner image.
-      - run: sudo apt-get update && sudo apt-get install -y ripgrep zsh
+      # lint-docs.py shells out to `rg`, Ghidra tests use `zsh`, and
+      # tools/corpus-ledger/test_nightly.py decodes test PNGs via `ffmpeg`.
+      - run: sudo apt-get update && sudo apt-get install -y ripgrep zsh ffmpeg
       - run: python3 scripts/lint-docs.py
       # lint-docs anchor and symbol-citation checks (follow-up to CLEANUP-2026-09).
       # local-gate: light
@@ -314,6 +321,9 @@ jobs:
       # The train's generated-docs map against the tree (cheap; two lanes can break it together).
       # local-gate: light
       - run: python3 scripts/land-train.py --check-map
+      # land.sh / land-train.py main CI status gate unit tests (mocked gh fixtures).
+      # local-gate: light
+      - run: python3 scripts/test-land-train.py
       # land.sh's merge train: stacking, bisect-and-eject, conflicts, receipts, orphaned claims.
       # Full gate only: a self-contained script every lane's full gate already ran.
       # local-gate: full-only
@@ -359,6 +369,11 @@ jobs:
   # used to carry -- is tested on Linux by portable-tests.yml (Windows is paused, docs/CI.md).
   desktop-platforms:
     name: desktop build & test (macos-latest)
+    # Paused on GitHub while no self-hosted fn64-studio runner is registered/online
+    # (without a runner, every push hung queued for 24h until cancelled). The steps
+    # remain defined here because scripts/pipeline-ci-steps.py extracts them for
+    # Studio's local-gate.sh and main-watch.py, which run them on every landing.
+    if: ${{ github.event_name == 'workflow_call' && inputs.run_macos == true }}
     # macOS runs on the self-hosted Studio runner (label fn64-studio): GitHub's
     # hosted macOS arm64 pool repeatedly failed to acquire a runner within 15 min.
     runs-on: [self-hosted, macOS, ARM64, fn64-studio]

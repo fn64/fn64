@@ -51,7 +51,7 @@ from pathlib import Path
 
 HOLDER = "main-watch"
 GATE = f"scripts/local-gate.sh --holder {HOLDER} --full"
-LAND = "scripts/land.sh --holder main-watch-revert --full"
+LAND = "scripts/land.sh --holder main-watch-revert --full --allow-red-ci"
 HEARTBEAT_S = 60
 ALIVE_S = 600
 PASS_MAX_S = 3 * 3600  # a full gate is ~25 min; a red cycle with its revert's gate fits too

@@ -48,7 +48,7 @@ class Landing(unittest.TestCase):
             shutil.copy2(screen.ROOT / scripts / name, scripts)
         (scripts / "main-watch.py").write_text("")
         (scripts / "land-train.py").write_text(
-            "# runtime gate\n# runtime gate\nimport sys\nraise SystemExit({'check-revert': 0, 'has-receipt': 1}[sys.argv[1]])\n")
+            "# runtime gate\n# runtime gate\nimport sys\nraise SystemExit({'check-revert': 0, 'check-ci': 0, 'has-receipt': 1}[sys.argv[1]])\n")
         for source in (*receipt.SCORER_FILES, receipt.POLICY_FILE, receipt.CRITERIA_FILE):
             Path(source).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(screen.ROOT / source, source)
