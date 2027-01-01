@@ -355,10 +355,6 @@ pub struct WgpuBackend {
     /// RDRAM execution proceeds bit-identically via LLE, attached when LLE's
     /// final `publish_raw_dpc` commits the exact framebuffer bytes.
     pub(super) pending_shadow_hle: Option<PendingShadowHlePresentation>,
-    /// Color targets currently holding an active 3D widescreen HLE pass so
-    /// non-clearing 2D HUD tasks append only onto matching targets without
-    /// invalidating standard 4× HD 2D history on unrelated framebuffers.
-    pub(super) shadow_ws_active_targets: HashSet<ColorTargetKey>,
     /// Monotonic Presentation-only graphics task sequence for opt-in HLE
     /// transform provenance capture (never enters guest state or saves).
     pub(super) hle_task_seq: u64,
@@ -1177,7 +1173,6 @@ impl WgpuBackend {
                 triangle_pipeline: None,
                 hle_catalog: crate::hle::GraphicsHleCatalog::new(),
                 pending_shadow_hle: None,
-                shadow_ws_active_targets: HashSet::new(),
                 hle_task_seq: 0,
                 last_hle_outcome: None,
                 last_dp_full_sync: fn64_render::DpFullSyncStatus::Unidentified,
@@ -1703,7 +1698,6 @@ impl WgpuBackend {
                 self.committed_vi.lock().clear_gpu_color_targets();
                 self.hle_raster_session = None;
                 self.pending_shadow_hle = None;
-                self.shadow_ws_active_targets.clear();
                 self.triangle_target_extent = Some(TriangleTargetExtent {
                     width: cfg.width,
                     height: cfg.height,
@@ -1827,7 +1821,6 @@ impl WgpuBackend {
         }
         if !widescreen_enabled && self.geometry.control().has_hle_widescreen_entries() {
             self.committed_vi.lock().geometry.clear_hle_widescreen();
-            self.shadow_ws_active_targets.clear();
         }
         if (capture_enabled || widescreen_enabled)
             && !self.coordinator.has_unpublished_completion()
@@ -1914,7 +1907,6 @@ impl WgpuBackend {
                                             .lock()
                                             .geometry
                                             .clear_hle_widescreen();
-                                        self.shadow_ws_active_targets.clear();
                                     }
                                     self.geometry.control().interpolation().record_scene_pipeline(
                                         crate::interpolation::SceneTransformPipeline::LleOrCustomMicrocode,
@@ -1934,7 +1926,6 @@ impl WgpuBackend {
                             }
                             if widescreen_enabled {
                                 self.committed_vi.lock().geometry.clear_hle_widescreen();
-                                self.shadow_ws_active_targets.clear();
                             }
                             self.geometry.control().interpolation().record_scene_pipeline(
                                 crate::interpolation::SceneTransformPipeline::LleOrCustomMicrocode,
@@ -1955,7 +1946,6 @@ impl WgpuBackend {
         }
         if widescreen_enabled {
             self.committed_vi.lock().geometry.clear_hle_widescreen();
-            self.shadow_ws_active_targets.clear();
         }
         self.geometry.control().interpolation().record_scene_pipeline(
             crate::interpolation::SceneTransformPipeline::LleOrCustomMicrocode,
@@ -1998,7 +1988,6 @@ impl WgpuBackend {
         }
         if !widescreen_enabled && self.geometry.control().has_hle_widescreen_entries() {
             self.committed_vi.lock().geometry.clear_hle_widescreen();
-            self.shadow_ws_active_targets.clear();
         }
         let Some(ucode) = maybe_ucode else {
             self.observe_presentation_hle_task(rdram, rsp_memory, task, digest);
@@ -3372,7 +3361,6 @@ impl RenderBackend for WgpuBackend {
             self.pending_shadow_hle = None;
             if self.geometry.control().has_hle_widescreen_entries() {
                 self.committed_vi.lock().geometry.clear_hle_widescreen();
-                self.shadow_ws_active_targets.clear();
             }
             return;
         }
@@ -5120,50 +5108,46 @@ impl RawDpcBackend for WgpuBackend {
             {
                 if let Some(shadow) = self.pending_shadow_hle.take() {
                     if let Some(pending_ws) = shadow.pending_widescreen {
-                        let target_key = pending_ws.target_key;
+                        let ws_target_key = pending_ws.target_key;
                         let found = registry
                             .residents()
                             .iter()
-                            .find(|r| r.key() == target_key)
+                            .find(|r| r.key() == ws_target_key)
                             .and_then(|r| r.try_device_bytes())
                             .map(|b| Arc::new(b.device_bytes().to_vec()));
                         if let Some(bytes) = found {
                             // Only invoke `publish_hle_widescreen_pass` (which
                             // invalidates standard 4:3 HD history on the target)
                             // when this pass either carries genuine 3D
-                            // perspective geometry OR is a non-clearing Task-2
-                            // overlay appending onto an active 3D pass. Pure 2D
-                            // scenes invalidate any stale widescreen entry while
-                            // preserving standard 4x HD 2D history intact!
+                            // perspective geometry OR is a same-frame
+                            // non-clearing Task-2 overlay appending onto an
+                            // unpresented 3D pass still held by the widescreen
+                            // store. Once presented, pure-2D overwrites drop
+                            // the stale 3D pass cleanly while preserving
+                            // standard 4x HD 2D history intact.
                             let should_publish_ws = (pending_ws.replay_pass.has_perspective_3d
                                 && pending_ws.replay_pass.complete)
-                                || (pending_ws.replay_pass.clear_rgba.is_none()
-                                    && pending_ws.replay_pass.complete
-                                    && self.shadow_ws_active_targets.contains(&target_key));
+                                || committed
+                                    .geometry
+                                    .can_append_hle_widescreen_overlay(&pending_ws);
                             if should_publish_ws {
                                 committed
                                     .geometry
                                     .publish_hle_widescreen_pass(pending_ws, bytes);
-                                self.shadow_ws_active_targets.retain(|existing| {
-                                    *existing == target_key
-                                        || !crate::targets::physical_ranges_overlap(
-                                            existing.range(),
-                                            target_key.range(),
-                                        )
-                                });
-                                self.shadow_ws_active_targets.insert(target_key);
                             } else {
                                 committed
                                     .geometry
-                                    .invalidate_hle_widescreen_overlapping(target_key.range());
-                                self.shadow_ws_active_targets.retain(|existing| {
-                                    !crate::targets::physical_ranges_overlap(
-                                        existing.range(),
-                                        target_key.range(),
-                                    )
-                                });
+                                    .invalidate_hle_widescreen_overlapping(ws_target_key.range());
                             }
+                        } else {
+                            committed
+                                .geometry
+                                .invalidate_hle_widescreen_overlapping(target_key.range());
                         }
+                    } else {
+                        committed
+                            .geometry
+                            .invalidate_hle_widescreen_overlapping(target_key.range());
                     }
                     if let Some(pending_prov) = shadow.pending_provenance {
                         if let Some(bytes) = registry

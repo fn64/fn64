@@ -3169,6 +3169,7 @@ pub(crate) fn drop_backends() {
         epoch.set(next);
     });
     let mut render_backend = RENDER_BACKEND.with(|cell| cell.borrow_mut().take());
+    RAW_GFX_PRESENTATION_HEADER.with(|cell| cell.borrow_mut().take());
     let raw_dpc_session = RAW_DPC_SESSION.with(|cell| cell.borrow_mut().take());
     HOST_EXECUTION_PROBE_ENABLED.with(|enabled| enabled.set(false));
     let audio_backend = AUDIO_BACKEND.with(|cell| cell.borrow_mut().take());

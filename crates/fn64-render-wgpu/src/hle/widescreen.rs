@@ -16,6 +16,7 @@
 //!   widened 3D pass and fall back gracefully to pillarboxed 4:3.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use fn64_render::{NeutralTriangleVertex, RectViewportPixels, TriangleSource};
@@ -419,6 +420,11 @@ pub(crate) struct CommittedWidescreenPass {
     pub touched_ranges: Vec<PhysicalRange>,
     pub committed_target_bytes: Arc<Vec<u8>>,
     pub replay_pass: Arc<WidescreenReplayPass>,
+    /// Set once `HleWidescreenStore::committed_pass_for_origin` serves this
+    /// pass to VI presentation. Any subsequent non-clearing task targeting the
+    /// same framebuffer must invalidate/replace rather than appending across
+    /// frames.
+    presented: Arc<AtomicBool>,
 }
 
 /// Per-target committed widescreen pass store owned by `CommittedGeometry`.
@@ -455,6 +461,23 @@ impl HleWidescreenStore {
         });
     }
 
+    pub(crate) fn can_append_overlay(&self, pending: &PendingWidescreenPass) -> bool {
+        if pending.replay_pass.clear_rgba.is_some() || !pending.replay_pass.complete {
+            return false;
+        }
+        self.passes.get(&pending.target_key).is_some_and(|existing| {
+            !existing.presented.load(Ordering::Acquire)
+                && existing.replay_pass.complete
+                && existing.replay_pass.has_perspective_3d
+                && existing
+                    .replay_pass
+                    .ops
+                    .len()
+                    .saturating_add(pending.replay_pass.ops.len())
+                    <= MAX_WIDESCREEN_OPS
+        })
+    }
+
     pub(crate) fn publish_committed(
         &mut self,
         pending: PendingWidescreenPass,
@@ -464,43 +487,38 @@ impl HleWidescreenStore {
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         let generation = self.next_generation;
 
-        // If this task did not perform a full clear and an existing complete 3D
-        // pass is already resident for this exact target, append this task's
-        // ops (e.g., a second display-list task drawing 2D HUD overlays).
-        if pending.replay_pass.clear_rgba.is_none() {
-            if let Some(existing) = self.passes.get_mut(&key) {
-                if existing.replay_pass.complete
-                    && pending.replay_pass.complete
-                    && existing.replay_pass.has_perspective_3d
-                    && existing
-                        .replay_pass
-                        .ops
-                        .len()
-                        .saturating_add(pending.replay_pass.ops.len())
-                        <= MAX_WIDESCREEN_OPS
-                {
-                    let mut merged = (*existing.replay_pass).clone();
-                    merged.ops.extend(pending.replay_pass.ops);
-                    merged.has_perspective_3d |= pending.replay_pass.has_perspective_3d;
-                    existing.replay_pass = Arc::new(merged);
-                    existing.committed_target_bytes = committed_target_bytes;
-                    existing.write_generation = generation;
-                    for r in pending.touched_ranges {
-                        if !existing.touched_ranges.contains(&r) {
-                            existing.touched_ranges.push(r);
-                        }
-                    }
-                    return;
+        // If this task did not perform a full clear and an existing unpresented
+        // complete 3D pass is already resident for this exact target, append
+        // this task's ops (e.g., a same-frame second display-list task drawing
+        // 2D HUD overlays). Once `committed_pass_for_origin` has served the
+        // pass to VI, never append across frames so a subsequent pure-2D frame
+        // drops the stale 3D scene instead of retaining it in the side wings.
+        if self.can_append_overlay(&pending) {
+            let existing = self
+                .passes
+                .get_mut(&key)
+                .expect("can_append_overlay verified resident target entry");
+            let mut merged = (*existing.replay_pass).clone();
+            merged.ops.extend(pending.replay_pass.ops);
+            merged.has_perspective_3d |= pending.replay_pass.has_perspective_3d;
+            existing.replay_pass = Arc::new(merged);
+            existing.committed_target_bytes = committed_target_bytes;
+            existing.write_generation = generation;
+            for r in pending.touched_ranges {
+                if !existing.touched_ranges.contains(&r) {
+                    existing.touched_ranges.push(r);
                 }
             }
+            return;
         }
 
         // Remove any prior pass overlapping this color target's physical range.
         self.invalidate_overlapping_range(key.range());
 
         // Only retain passes that actually contain genuine 3D perspective
-        // geometry; a pure 2D/orthographic clear replaces any stale 3D pass
-        // with absence so presentation falls back cleanly to pillarboxed 4:3.
+        // geometry; a pure 2D/orthographic task (or an already-presented 3D
+        // target overwritten by pure 2D) replaces any stale 3D pass with
+        // absence so presentation falls back cleanly to pillarboxed 4:3.
         if pending.replay_pass.has_perspective_3d && pending.replay_pass.complete {
             self.passes.insert(
                 key,
@@ -510,6 +528,7 @@ impl HleWidescreenStore {
                     touched_ranges: pending.touched_ranges,
                     committed_target_bytes,
                     replay_pass: Arc::new(pending.replay_pass),
+                    presented: Arc::new(AtomicBool::new(false)),
                 },
             );
         }
@@ -520,7 +539,8 @@ impl HleWidescreenStore {
         vi_origin: u32,
         row_step_ok: impl Fn(ColorTargetKey) -> bool,
     ) -> Option<&CommittedWidescreenPass> {
-        self.passes
+        let pass = self
+            .passes
             .values()
             .filter(|pass| {
                 pass.replay_pass.has_perspective_3d
@@ -529,7 +549,9 @@ impl HleWidescreenStore {
                     && vi_origin < pass.target_key.range().end()
                     && row_step_ok(pass.target_key)
             })
-            .max_by_key(|pass| pass.target_key.address().get())
+            .max_by_key(|pass| pass.target_key.address().get())?;
+        pass.presented.store(true, Ordering::Release);
+        Some(pass)
     }
 }
 
@@ -1869,5 +1891,81 @@ mod tests {
         assert_eq!(centered.lower_right_x(), (120 + 53) * 4);
         assert_eq!(centered.upper_left_y(), 8 * 4);
         assert_eq!(centered.lower_right_y(), 32 * 4);
+    }
+
+    #[test]
+    fn store_appends_unpresented_same_frame_hud_and_drops_stale_3d_after_present() {
+        use fn64_render_ir::PhysicalAddress;
+
+        let key = ColorTargetKey::try_new(
+            PhysicalAddress::try_new(0x0010_0000).expect("valid phys addr"),
+            crate::ColorTargetExtent::try_new(320, 240).expect("valid extent"),
+            crate::ColorTargetFormat::Rgba16,
+        )
+        .expect("valid target key");
+        let bytes = Arc::new(vec![0u8; 320 * 240 * 2]);
+        let dummy_rect_op = |rgba: [u8; 4]| WidescreenReplayOp::ColorFill {
+            rect: HleReplayRect {
+                x0: 8,
+                y0: 8,
+                x1: 24,
+                y1: 24,
+            },
+            rgba,
+            is_full_clear: false,
+        };
+        let make_pass = |clear_rgba: Option<[u8; 4]>,
+                         has_perspective_3d: bool,
+                         ops: Vec<WidescreenReplayOp>| {
+            PendingWidescreenPass {
+                target_key: key,
+                touched_ranges: vec![key.range()],
+                replay_pass: WidescreenReplayPass {
+                    clear_rgba,
+                    ops,
+                    has_perspective_3d,
+                    complete: true,
+                },
+            }
+        };
+
+        // (a) Same-frame 3D + unpresented pure-2D HUD overlay appends cleanly.
+        let mut store = HleWidescreenStore::new();
+        let pass_3d = make_pass(Some([0, 0, 0, 255]), true, vec![dummy_rect_op([255, 0, 0, 255])]);
+        store.publish_committed(pass_3d, Arc::clone(&bytes));
+
+        let same_frame_hud = make_pass(None, false, vec![dummy_rect_op([0, 255, 0, 255])]);
+        assert!(
+            store.can_append_overlay(&same_frame_hud),
+            "unpresented 3D pass must accept same-frame non-clearing HUD overlay"
+        );
+        store.publish_committed(same_frame_hud, Arc::clone(&bytes));
+
+        // VI presentation serves the merged 2-op pass and marks it presented.
+        let served = store
+            .committed_pass_for_origin(0x0010_0000, |_| true)
+            .expect("merged 3D + HUD pass must be served");
+        assert_eq!(served.replay_pass.ops.len(), 2);
+
+        // Repeat VI scanout of the same presented framebuffer (e.g. 30 fps hold)
+        // continues serving cleanly until the framebuffer is overwritten.
+        let served_again = store
+            .committed_pass_for_origin(0x0010_0000, |_| true)
+            .expect("repeat VI field on presented framebuffer must still serve");
+        assert_eq!(served_again.replay_pass.ops.len(), 2);
+
+        // (b) Subsequent non-clearing pure-2D frame on the already-presented
+        // target MUST NOT append and MUST drop the stale 3D pass cleanly.
+        let next_frame_pure_2d = make_pass(None, false, vec![dummy_rect_op([0, 0, 255, 255])]);
+        assert!(
+            !store.can_append_overlay(&next_frame_pure_2d),
+            "presented 3D pass must refuse cross-frame pure-2D append"
+        );
+        store.publish_committed(next_frame_pure_2d, Arc::clone(&bytes));
+        assert!(
+            store.committed_pass_for_origin(0x0010_0000, |_| true).is_none(),
+            "stale 3D pass must be dropped rather than retained in side wings"
+        );
+        assert!(store.is_empty());
     }
 }

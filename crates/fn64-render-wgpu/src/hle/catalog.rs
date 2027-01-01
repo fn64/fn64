@@ -185,24 +185,29 @@ pub(crate) fn classify_ucode_data_banner(bytes: &[u8]) -> Option<PresentationUco
     None
 }
 
-/// Identifies a standard Nintendo graphics microcode profile from live RSP
-/// DMEM (`rsp_memory.bank(Dmem)`), falling back to logical `rdram` bytes at
-/// `task.ucode_data` when DMEM does not contain the banner.
+/// Identifies a standard Nintendo graphics microcode profile for task entry.
+///
+/// Inspects logical `rdram` bytes at `task.ucode_data` first so tasks observed
+/// after RSP execution (where mid-task `G_LOAD_UCODE` may have overwritten DMEM
+/// with a secondary microcode's data segment) still classify their initial
+/// microcode cleanly, falling back to live RSP DMEM (`rsp_memory.bank(Dmem)`)
+/// when `task.ucode_data` does not provide a recognized banner.
 pub(crate) fn identify_presentation_ucode(
     dmem: &[u8; RSP_MEMORY_BANK_SIZE],
     rdram: &[u8],
     task: &OsTask,
 ) -> Option<PresentationUcodeProfile> {
-    if let Some(profile) = classify_ucode_data_banner(dmem) {
-        return Some(profile);
+    if let Ok(size) = usize::try_from(task.ucode_data_size) {
+        let clamped = size.min(RSP_MEMORY_BANK_SIZE);
+        if clamped >= RSP_GFX_UCODE_PREFIX.len() {
+            if let Some(profile) =
+                classify_rdram_ucode_data(rdram, task.ucode_data & 0x00ff_ffff, clamped)
+            {
+                return Some(profile);
+            }
+        }
     }
-    let size = usize::try_from(task.ucode_data_size)
-        .ok()?
-        .min(RSP_MEMORY_BANK_SIZE);
-    if size < RSP_GFX_UCODE_PREFIX.len() {
-        return None;
-    }
-    classify_rdram_ucode_data(rdram, task.ucode_data & 0x00ff_ffff, size)
+    classify_ucode_data_banner(dmem)
 }
 
 /// Identifies a `ucode_data` image directly from logical RDRAM bytes (used for
@@ -349,6 +354,33 @@ mod tests {
                 no_near_clip: true,
                 is_reject: false,
             })
+        );
+
+        // When post-run DMEM holds a secondary microcode loaded mid-task via
+        // G_LOAD_UCODE (e.g. S2DEX2), RDRAM `task.ucode_data` takes precedence
+        // so task lowering starts in the initial F3DEX2 microcode profile.
+        let mut post_run_dmem = [0u8; RSP_MEMORY_BANK_SIZE];
+        let s2dex2 = b"RSP Gfx ucode S2DEX2        fifo 2.04  Nintendo.\0";
+        post_run_dmem[..s2dex2.len()].copy_from_slice(s2dex2);
+        assert_eq!(
+            identify_presentation_ucode(&post_run_dmem, &rdram, &task),
+            Some(PresentationUcodeProfile {
+                ucode: KnownGraphicsUcode::F3dEx2,
+                vertex_cache_limit: 32,
+                is_f3dzex2: false,
+                no_near_clip: true,
+                is_reject: false,
+            })
+        );
+
+        // When `task.ucode_data_size` is empty, fall back to live DMEM cleanly.
+        let mut dmem_only_task = task;
+        dmem_only_task.ucode_data_size = 0;
+        assert_eq!(
+            identify_presentation_ucode(&post_run_dmem, &rdram, &dmem_only_task),
+            Some(PresentationUcodeProfile::standard(
+                KnownGraphicsUcode::S2dEx2
+            ))
         );
     }
 

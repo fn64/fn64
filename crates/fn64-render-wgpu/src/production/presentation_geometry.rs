@@ -1552,6 +1552,13 @@ impl CommittedGeometry {
             .publish_committed(pending, committed_target_bytes)
     }
 
+    pub(in crate::production) fn can_append_hle_widescreen_overlay(
+        &self,
+        pending: &crate::hle::widescreen::PendingWidescreenPass,
+    ) -> bool {
+        self.hle_widescreen.can_append_overlay(pending)
+    }
+
     pub(in crate::production) fn publish_hle_widescreen_pass(
         &mut self,
         pending: crate::hle::widescreen::PendingWidescreenPass,

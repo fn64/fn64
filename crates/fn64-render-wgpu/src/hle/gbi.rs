@@ -332,8 +332,9 @@ impl LightingState {
     }
 
     /// Computes spherical reflection texcoords (`G_TEXTURE_GEN` /
-    /// `G_TEXTURE_GEN_LINEAR`) in S10.5 pre-scale units per Nintendo's public
-    /// *N64 Programming Manual*, Chapter 11.7.4.
+    /// `G_TEXTURE_GEN_LINEAR`) in S10.5 pre-scale units (`0..=32768`, matching
+    /// `fn64-render-reference/src/gbi/matrix.rs` and Nintendo's public *N64
+    /// Programming Manual*, Chapter 11.7.5).
     pub(crate) fn generate_texcoords(
         self,
         modelview: Mat4,
@@ -358,12 +359,12 @@ impl LightingState {
         let dot_x = (n[0] * lx[0] + n[1] * lx[1] + n[2] * lx[2]).clamp(-1.0, 1.0);
         let dot_y = (n[0] * ly[0] + n[1] * ly[1] + n[2] * ly[2]).clamp(-1.0, 1.0);
         if linear {
-            let s = (dot_x.acos() / std::f32::consts::PI) * 65536.0;
-            let t = (dot_y.acos() / std::f32::consts::PI) * 65536.0;
+            let s = (dot_x.acos() / std::f32::consts::PI) * 32768.0;
+            let t = (dot_y.acos() / std::f32::consts::PI) * 32768.0;
             (s, t)
         } else {
-            let s = (dot_x + 1.0) * 32768.0;
-            let t = (dot_y + 1.0) * 32768.0;
+            let s = (dot_x + 1.0) * 16384.0;
+            let t = (dot_y + 1.0) * 16384.0;
             (s, t)
         }
     }
@@ -2849,4 +2850,56 @@ fn push_coefficient_block(rdp_words: &mut Vec<u32>, planes: [(i32, i32, i32, i32
     rdp_words.push(pack_frac(planes[2].2, planes[3].2));
     rdp_words.push(pack_frac(planes[0].3, planes[1].3));
     rdp_words.push(pack_frac(planes[2].3, planes[3].3));
+}
+
+#[cfg(test)]
+mod texgen_tests {
+    use super::*;
+
+    #[test]
+    fn generate_texcoords_matches_reference_regular_and_linear_endpoints() {
+        let lighting = LightingState::default();
+        let identity = Mat4::identity();
+        let to_texels = |raw_q5: f32, tex_scale_u16: u16| -> f32 {
+            let scale = f32::from(tex_scale_u16) / 65536.0;
+            raw_q5 * scale / 32.0
+        };
+        let scale_32px: u16 = 31 << 6;
+
+        // Regular G_TEXTURE_GEN: dot in [-1, 0, +1] -> [0, 16384, 32768] pre-scale,
+        // mapping with scale = 31 << 6 to [0.0, 15.5, 31.0] texels.
+        let (s_neg, t_zero) = lighting.generate_texcoords(identity, [-127, 0, 0], false);
+        assert!((s_neg - 0.0).abs() < 1e-3, "s_neg={s_neg}");
+        assert!((t_zero - 16384.0).abs() < 1e-3, "t_zero={t_zero}");
+        assert!((to_texels(s_neg, scale_32px) - 0.0).abs() < 1e-4);
+        assert!((to_texels(t_zero, scale_32px) - 15.5).abs() < 1e-4);
+
+        let (s_pos, t_zero2) = lighting.generate_texcoords(identity, [127, 0, 0], false);
+        assert!((s_pos - 32768.0).abs() < 1e-3, "s_pos={s_pos}");
+        assert!((t_zero2 - 16384.0).abs() < 1e-3, "t_zero2={t_zero2}");
+        assert!((to_texels(s_pos, scale_32px) - 31.0).abs() < 1e-4);
+
+        let (s_zero, t_pos) = lighting.generate_texcoords(identity, [0, 127, 0], false);
+        assert!((s_zero - 16384.0).abs() < 1e-3, "s_zero={s_zero}");
+        assert!((t_pos - 32768.0).abs() < 1e-3, "t_pos={t_pos}");
+        assert!((to_texels(t_pos, scale_32px) - 31.0).abs() < 1e-4);
+
+        // Linear G_TEXTURE_GEN_LINEAR: acos(dot)/pi * 32768 ->
+        // dot=+1 -> 0, dot=0 -> 16384, dot=-1 -> 32768 (31.0 texels at scale 31<<6).
+        let (ls_pos, lt_zero) = lighting.generate_texcoords(identity, [127, 0, 0], true);
+        assert!((ls_pos - 0.0).abs() < 1e-2, "ls_pos={ls_pos}");
+        assert!((lt_zero - 16384.0).abs() < 1e-2, "lt_zero={lt_zero}");
+        assert!((to_texels(ls_pos, scale_32px) - 0.0).abs() < 1e-3);
+        assert!((to_texels(lt_zero, scale_32px) - 15.5).abs() < 1e-3);
+
+        let (ls_neg, lt_zero2) = lighting.generate_texcoords(identity, [-127, 0, 0], true);
+        assert!((ls_neg - 32768.0).abs() < 1e-2, "ls_neg={ls_neg}");
+        assert!((lt_zero2 - 16384.0).abs() < 1e-2, "lt_zero2={lt_zero2}");
+        assert!((to_texels(ls_neg, scale_32px) - 31.0).abs() < 1e-3);
+
+        let (ls_zero, lt_neg) = lighting.generate_texcoords(identity, [0, -127, 0], true);
+        assert!((ls_zero - 16384.0).abs() < 1e-2, "ls_zero={ls_zero}");
+        assert!((lt_neg - 32768.0).abs() < 1e-2, "lt_neg={lt_neg}");
+        assert!((to_texels(lt_neg, scale_32px) - 31.0).abs() < 1e-3);
+    }
 }
