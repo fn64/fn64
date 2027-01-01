@@ -54,8 +54,9 @@ SUITES = {
             "si::span_tests::motor_record_requires_twelve_aligned_bytes",
             "si::span_tests::raw_si_rejects_short_block_with_and_without_probe",
             "save::tests::eeprom_checks_complete_spans_before_waiting",
-            "debug::tests::debug_buffers_reject_short_spans_and_log_overflow",
+            "debug::tests::debug_buffers_reject_short_spans_and_drop_log_overflow",
             "debug::tests::empty_debug_packets_are_bounded_and_ignore_the_pointer",
+            "debug::tests::chatty_printf_survives_past_log_cap_without_drain",
             "save::tests::empty_eeprom_transfers_ignore_pointers_and_preserve_wait_semantics",
             "pfs::tests::pfs_validates_file_and_guest_extents_before_allocation",
         ),
@@ -88,23 +89,39 @@ def run(command: list[str], env: dict[str, str]) -> str:
     return result.stdout
 
 
-def check_suite(mode: str, package: str, names: tuple[str, ...], dry_run: bool) -> None:
-    env = os.environ.copy()
-    if dry_run:
-        command = ["cargo", "test"]
-    elif mode == "miri":
-        command = ["cargo", "+nightly", "miri", "test"]
-    else:
-        host = run(["rustc", "+nightly", "-vV"], env)
-        target = next(line.removeprefix("host: ") for line in host.splitlines() if line.startswith("host: "))
+def sanitize_env(base_env: dict[str, str], mode: str, target: str | None = None) -> dict[str, str]:
+    env = base_env.copy()
+    # Scrub inherited override vars so external settings (e.g. TSAN_OPTIONS=exitcode=0)
+    # cannot silently weaken sanitizer or Miri failure enforcement.
+    for key in ("ASAN_OPTIONS", "TSAN_OPTIONS", "MIRIFLAGS", "CARGO_ENCODED_RUSTFLAGS"):
+        env.pop(key, None)
+    if mode == "tsan":
+        env["TSAN_OPTIONS"] = "halt_on_error=1:exitcode=66"
+    elif mode == "asan":
+        env["ASAN_OPTIONS"] = "halt_on_error=1:exitcode=66"
+    if mode in ("asan", "tsan"):
         sanitizer = {"asan": "address", "tsan": "thread"}[mode]
-        # Cargo gives encoded flags precedence over RUSTFLAGS.
-        env.pop("CARGO_ENCODED_RUSTFLAGS", None)
         env["RUSTFLAGS"] = f"-Zsanitizer={sanitizer}"
-        if mode == "asan" and target.endswith("-apple-darwin"):
+        if mode == "asan" and target and target.endswith("-apple-darwin"):
             # Mach-O ld rejects ASan global redzones inside __DATA,__mod_init_func
             # (profile::ARM_BEFORE_MAIN); heap and stack redzones stay active.
             env["RUSTFLAGS"] += " -C llvm-args=-asan-globals=0"
+    elif mode == "miri":
+        env.pop("RUSTFLAGS", None)
+    return env
+
+
+def check_suite(mode: str, package: str, names: tuple[str, ...], dry_run: bool) -> None:
+    if dry_run:
+        env = os.environ.copy()
+        command = ["cargo", "test"]
+    elif mode == "miri":
+        env = sanitize_env(os.environ, mode)
+        command = ["cargo", "+nightly", "miri", "test"]
+    else:
+        host = run(["rustc", "+nightly", "-vV"], os.environ.copy())
+        target = next(line.removeprefix("host: ") for line in host.splitlines() if line.startswith("host: "))
+        env = sanitize_env(os.environ, mode, target)
         command = ["cargo", "+nightly", "test", "-Zbuild-std", "--target", target]
     if not dry_run:
         # Nightly 1.99 denies a cfg_aliases expansion in the vendored wgpu-hal
@@ -142,7 +159,25 @@ def self_test() -> None:
         except ValueError:
             continue
         raise AssertionError(f"accepted invalid {check.__name__} input {output!r}")
-    print(f"sanitizer self-test passed (2 positive, {len(invalid)} negative cases)")
+    hostile = {
+        "ASAN_OPTIONS": "exitcode=0:halt_on_error=0",
+        "TSAN_OPTIONS": "exitcode=0:halt_on_error=0",
+        "MIRIFLAGS": "-Zmiri-disable-isolation",
+        "CARGO_ENCODED_RUSTFLAGS": "-Cdebuginfo=0",
+        "RUSTFLAGS": "-Copt-level=0",
+    }
+    miri_env = sanitize_env(hostile, "miri")
+    for key in ("ASAN_OPTIONS", "TSAN_OPTIONS", "MIRIFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS"):
+        assert key not in miri_env, f"miri leaked {key}"
+    tsan_env = sanitize_env(hostile, "tsan", "aarch64-apple-darwin")
+    assert tsan_env["TSAN_OPTIONS"] == "halt_on_error=1:exitcode=66"
+    for key in ("ASAN_OPTIONS", "MIRIFLAGS", "CARGO_ENCODED_RUSTFLAGS"):
+        assert key not in tsan_env, f"tsan leaked {key}"
+    asan_env = sanitize_env(hostile, "asan", "aarch64-apple-darwin")
+    assert asan_env["ASAN_OPTIONS"] == "halt_on_error=1:exitcode=66"
+    for key in ("TSAN_OPTIONS", "MIRIFLAGS", "CARGO_ENCODED_RUSTFLAGS"):
+        assert key not in asan_env, f"asan leaked {key}"
+    print(f"sanitizer self-test passed (2 positive, {len(invalid)} negative, 3 env-scrubbing cases)")
 
 
 def main() -> int:

@@ -1218,9 +1218,14 @@ struct HostState {
     /// `__checkHardware_*` shims. A retail/default host reports none rather
     /// than pretending an unavailable debug transport exists.
     debug_hardware: debug::DebugHardware,
-    /// Lossless host side of the RDB/printf transport. Debug output must not
-    /// disappear into a silent no-op; shells consume this queue explicitly.
+    /// Bounded host side of the RDB/printf transport (up to 4,096 packets and
+    /// 1 MiB retained between drains). Overflowing packets are dropped and
+    /// counted in `debug_packets_dropped` with a one-time warning rather than
+    /// faulting the guest; shells consume this queue explicitly.
     debug_packets: Vec<debug::DebugPacket>,
+    /// Valid debug packets dropped after the retained log hit its packet or
+    /// byte cap before being drained.
+    debug_packets_dropped: usize,
     /// Successful authoritative save/PFS operations retained for the live
     /// release gate. Requests are appended only after their storage action
     /// succeeds; rejected calls and staging-only operations never appear.
@@ -1358,6 +1363,7 @@ impl Default for HostState {
             rdram_regs: pi::RdramChipRegisterFile::post_ipl3_8mib(),
             debug_hardware: debug::DebugHardware::default(),
             debug_packets: Vec::new(),
+            debug_packets_dropped: 0,
             save_operations: Vec::new(),
             controller_operations: Vec::new(),
             rsp_rdp_observations: Vec::new(),
@@ -1628,6 +1634,7 @@ fn classify_host_evidence_fields(host: &HostState) {
         // Append-only evidence/diagnostic outputs cannot affect a later ABI
         // result and are tested not to enter the snapshot.
         debug_packets: _,
+        debug_packets_dropped: _,
         save_operations: _,
         controller_operations: _,
         rsp_rdp_observations: _,
