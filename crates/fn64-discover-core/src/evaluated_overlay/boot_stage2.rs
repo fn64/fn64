@@ -553,6 +553,8 @@ struct Stage2RegTaint {
     entry_hi_saved_mask: u32,
     /// Which of the 32 VR4300 TLB entries were explicitly written via clean `tlbwi`.
     tlb_slot_written: [bool; 32],
+    /// Whether the `PageMask` latched by `tlbwi` into each TLB slot was initialized.
+    tlb_slot_page_mask_init: [bool; 32],
 }
 
 impl Stage2RegTaint {
@@ -576,6 +578,7 @@ impl Stage2RegTaint {
             fcsr_flags_init: true,
             entry_hi_saved_mask: 0,
             tlb_slot_written: [false; 32],
+            tlb_slot_page_mask_init: [false; 32],
         }
     }
 
@@ -1001,11 +1004,43 @@ impl Stage2RegTaint {
                     }
                 }
             }
-            Instruction::Ldl { rt, base, .. } | Instruction::Ldr { rt, base, .. } => {
+            Instruction::Ldl { rt, base, off } => {
                 if !self.gpr_init(base) {
-                    return Err("ldl/ldr base register uninitialized");
+                    return Err("ldl base register uninitialized");
                 }
-                self.set_gpr(rt, self.gpr_init(rt) && load_init);
+                if rt != 0 {
+                    // Match `host.rs::merge_dl`: big-endian LDL writes the top
+                    // `8 - (addr & 7)` bytes of `rt`, preserving the lower bytes.
+                    let addr = (ctx_before.r(base).wrapping_add(i64::from(off) as u64)) as u32;
+                    let rem = addr & 7;
+                    let byte_mask = FULL_INIT_MASK << (rem * 8);
+                    let old_bits = self.gpr_bits(rt);
+                    let new_bits = if load_init {
+                        old_bits | byte_mask
+                    } else {
+                        old_bits & !byte_mask
+                    };
+                    self.set_gpr_bits(rt, new_bits);
+                }
+            }
+            Instruction::Ldr { rt, base, off } => {
+                if !self.gpr_init(base) {
+                    return Err("ldr base register uninitialized");
+                }
+                if rt != 0 {
+                    // Match `host.rs::merge_dr`: big-endian LDR writes the low
+                    // `(addr & 7) + 1` bytes of `rt`, preserving the upper bytes.
+                    let addr = (ctx_before.r(base).wrapping_add(i64::from(off) as u64)) as u32;
+                    let rem = addr & 7;
+                    let byte_mask = FULL_INIT_MASK >> (56 - rem * 8);
+                    let old_bits = self.gpr_bits(rt);
+                    let new_bits = if load_init {
+                        old_bits | byte_mask
+                    } else {
+                        old_bits & !byte_mask
+                    };
+                    self.set_gpr_bits(rt, new_bits);
+                }
             }
             Instruction::Sb { base, .. }
             | Instruction::Sh { base, .. }
@@ -1286,10 +1321,14 @@ impl Stage2RegTaint {
                 }
             }
             Instruction::Tlbwi => {
+                let invalid_entry = self.cop0_entry_lo0_init
+                    && self.cop0_entry_lo1_init
+                    && (ctx_before.cop0_entry_lo0 & TLB_ENTRY_LO_VALID) == 0
+                    && (ctx_before.cop0_entry_lo1 & TLB_ENTRY_LO_VALID) == 0;
                 if !(self.cop0_index_init
                     && self.cop0_entry_lo0_init
                     && self.cop0_entry_lo1_init
-                    && self.cop0_page_mask_init
+                    && (self.cop0_page_mask_init || invalid_entry)
                     && self.cop0_entry_hi_init)
                 {
                     return Err("tlbwi with uninitialized CP0 TLB register");
@@ -1297,11 +1336,15 @@ impl Stage2RegTaint {
                 if ctx_before.cop0_index >= 32 {
                     return Err("tlbwi Index out of bounds");
                 }
-                let pm = ctx_before.cop0_page_mask;
-                if (pm & !TLB_PAGE_MASK_BITS) != 0 || !SUPPORTED_PAGE_MASKS.contains(&pm) {
-                    return Err("tlbwi unsupported PageMask");
+                if self.cop0_page_mask_init {
+                    let pm = ctx_before.cop0_page_mask;
+                    if (pm & !TLB_PAGE_MASK_BITS) != 0 || !SUPPORTED_PAGE_MASKS.contains(&pm) {
+                        return Err("tlbwi unsupported PageMask");
+                    }
                 }
-                self.tlb_slot_written[ctx_before.cop0_index as usize] = true;
+                let idx = ctx_before.cop0_index as usize;
+                self.tlb_slot_written[idx] = true;
+                self.tlb_slot_page_mask_init[idx] = self.cop0_page_mask_init;
             }
             Instruction::Tlbwr => {
                 return Err("tlbwr uses nondeterministic Random index");
@@ -1310,14 +1353,21 @@ impl Stage2RegTaint {
                 if !self.cop0_index_init || ctx_before.cop0_index >= 32 {
                     return Err("tlbr with uninitialized or out-of-bounds Index");
                 }
-                let written = self.tlb_slot_written[ctx_before.cop0_index as usize];
-                self.cop0_page_mask_init = written;
+                let idx = ctx_before.cop0_index as usize;
+                let written = self.tlb_slot_written[idx];
+                self.cop0_page_mask_init = written && self.tlb_slot_page_mask_init[idx];
                 self.cop0_entry_hi_init = written;
                 self.cop0_entry_lo0_init = written;
                 self.cop0_entry_lo1_init = written;
             }
             Instruction::Tlbp => {
-                if !self.cop0_entry_hi_init || !self.tlb_slot_written.iter().all(|&w| w) {
+                if !self.cop0_entry_hi_init
+                    || !self
+                        .tlb_slot_written
+                        .iter()
+                        .zip(self.tlb_slot_page_mask_init)
+                        .all(|(&w, pm)| w && pm)
+                {
                     return Err("tlbp with uninitialized EntryHi or incomplete TLB");
                 }
                 self.cop0_index_init = true;
@@ -3723,6 +3773,186 @@ mod tests {
                 .expect_err("KUSEG stage-2 transfer with Status.ERL=1 must fail");
             assert!(
                 err.contains("unsupported transfer-time CP0 Status address mode"),
+                "err={err}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave4a_ldl_ldr_byte_taint_covers_full_pair_and_rejects_partial_exposure() {
+        let stage2_words = vec![i_type(0x09, 2, 0, 11), JR_RA, NOP, NOP];
+
+        // Positive: unaligned `ldl $at, 0($t0); ldr $at, 7($t0)` from initialized
+        // RDRAM fully initializes `$at` (previously uninitialized) and lets
+        // `sdl`/`sdr` copy clean stage-2 bytes across contrasting fills.
+        for misalign in [0i16, 1, 3, 5, 7] {
+            let mut boot = Vec::new();
+            emit_pi_dma_stage2(&mut boot, 0x0001_0000, STAGE2_ROM_OFF, 32);
+            emit_const(&mut boot, 8, 0x8001_0000 + (misalign as u32)); // $t0 = initialized source
+            emit_const(&mut boot, 9, STAGE2_VA); // $t1 = dest
+            // Load 8 bytes via ldl/ldr into uninitialized $t2 ($10) and store via sdl/sdr.
+            boot.push(i_type(0x1a, 8, 10, 0)); // ldl $t2, 0($t0)
+            boot.push(i_type(0x1b, 8, 10, 7)); // ldr $t2, 7($t0)
+            boot.push(i_type(0x2c, 9, 10, 0)); // sdl $t2, 0($t1)
+            boot.push(i_type(0x2d, 9, 10, 7)); // sdr $t2, 7($t1)
+            // Copy clean stage2_words into STAGE2_VA so entry block decodes cleanly.
+            emit_pi_dma_stage2(
+                &mut boot,
+                0x0000_0400,
+                STAGE2_ROM_OFF,
+                (stage2_words.len() * 4) as u32,
+            );
+            emit_const(&mut boot, 1, STAGE2_VA);
+            boot.push(r_type(1, 0, 31, 0, 0x09)); // jalr $ra, $at
+            boot.push(NOP);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            run_two_contrast_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None)
+                .unwrap_or_else(|err| {
+                    panic!("ldl/ldr pair at misalign={misalign} must succeed: {err}")
+                });
+        }
+
+        // Negative 1: partial `ldl` at misalign=3 without matching `ldr` leaves
+        // low 3 bytes tainted, so branching on `$t2` must fail closed.
+        {
+            let mut boot = Vec::new();
+            emit_const(&mut boot, 8, BOOT_VA + 3); // initialized boot image, misalign=3
+            boot.push(i_type(0x1a, 8, 10, 0)); // ldl $t2, 0($t0) -> only upper 5 bytes init!
+            boot.push(i_type(0x04, 10, 0, 1)); // beq $t2, $zero, +1 -> MUST FAIL!
+            boot.push(NOP);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(
+                &rom,
+                boot_span.va_start,
+                boot_span.va_end,
+                BOOT_VA,
+                None,
+                0x55,
+            )
+            .expect_err("partial ldl without ldr must stay tainted");
+            assert!(
+                err.contains("branch condition register uninitialized"),
+                "err={err}"
+            );
+        }
+
+        // Negative 2: `ldl` from initialized RAM + `ldr` from uninitialized RAM
+        // must re-taint the low bytes and fail closed.
+        {
+            let mut boot = Vec::new();
+            emit_const(&mut boot, 8, BOOT_VA); // aligned initialized -> all 8 bytes init after ldl
+            emit_const(&mut boot, 9, 0x8015_0002); // uninitialized RDRAM
+            boot.push(i_type(0x1a, 8, 10, 0)); // ldl $t2, 0($t0) -> full 8 bytes init
+            boot.push(i_type(0x1b, 9, 10, 0)); // ldr $t2, 0($t1) -> low 3 bytes become UNINIT!
+            boot.push(i_type(0x04, 10, 0, 1)); // beq $t2, $zero, +1 -> MUST FAIL!
+            boot.push(NOP);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(
+                &rom,
+                boot_span.va_start,
+                boot_span.va_end,
+                BOOT_VA,
+                None,
+                0x55,
+            )
+            .expect_err("ldr from uninitialized memory must taint loaded low bytes");
+            assert!(
+                err.contains("branch condition register uninitialized"),
+                "err={err}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave4a_tlbwi_invalid_slot_exempts_pagemask_while_valid_slot_enforces_it() {
+        let stage2_words = vec![i_type(0x09, 2, 0, 13), JR_RA, NOP, NOP];
+        const TLBR: u32 = 0x4200_0001;
+        const TLBWI: u32 = 0x4200_0002;
+
+        // Positive: `tlbr` on unwritten slot 0 taints `cop0_page_mask_init`, then
+        // `tlbwi` writes an explicitly invalid entry (EntryLo0.V=0, EntryLo1.V=0)
+        // without reinitializing `PageMask` -> must succeed.
+        {
+            let mut boot = Vec::new();
+            boot.push(mtc0(0, 0)); // Index = 0
+            boot.push(TLBR); // sets cop0_page_mask_init = false!
+            emit_const(&mut boot, 8, 0x8000_0000);
+            boot.push(mtc0(8, 10)); // EntryHi = 0x8000_0000
+            boot.push(mtc0(0, 2)); // EntryLo0 = 0 (V=0)
+            boot.push(mtc0(0, 3)); // EntryLo1 = 0 (V=0)
+            boot.push(mtc0(0, 0)); // Index = 0
+            boot.push(TLBWI); // invalid-slot tlbwi with uninit PageMask -> ALLOWED
+            emit_pi_dma_stage2(
+                &mut boot,
+                0x0000_0400,
+                STAGE2_ROM_OFF,
+                (stage2_words.len() * 4) as u32,
+            );
+            emit_const(&mut boot, 1, STAGE2_VA);
+            boot.push(r_type(1, 0, 31, 0, 0x09));
+            boot.push(NOP);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            run_two_contrast_boot_stage2(&rom, boot_span.va_start, boot_span.va_end, BOOT_VA, None)
+                .expect("V=0 invalid-slot tlbwi must not fail on uninitialized PageMask");
+        }
+
+        // Negative 1: `tlbwi` with V=1 (`EntryLo0.V == 1`) while `cop0_page_mask_init == false`
+        // MUST still fail closed!
+        {
+            let mut boot = Vec::new();
+            boot.push(mtc0(0, 0)); // Index = 0
+            boot.push(TLBR); // cop0_page_mask_init = false
+            emit_const(&mut boot, 8, 0x8000_0000);
+            emit_const(&mut boot, 9, TLB_ENTRY_LO_VALID); // V=1!
+            boot.push(mtc0(8, 10)); // EntryHi
+            boot.push(mtc0(9, 2)); // EntryLo0 (V=1)
+            boot.push(mtc0(0, 3)); // EntryLo1 (V=0)
+            boot.push(mtc0(0, 0)); // Index = 0
+            boot.push(TLBWI); // MUST FAIL!
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(
+                &rom,
+                boot_span.va_start,
+                boot_span.va_end,
+                BOOT_VA,
+                None,
+                0x55,
+            )
+            .expect_err("V=1 tlbwi with uninitialized PageMask must fail");
+            assert!(
+                err.contains("tlbwi with uninitialized CP0 TLB register"),
+                "err={err}"
+            );
+        }
+
+        // Negative 2: `tlbr` after a `V=0` `tlbwi` with uninitialized `PageMask`
+        // must NOT launder `cop0_page_mask_init` back to true.
+        {
+            let mut boot = Vec::new();
+            boot.push(mtc0(0, 0));
+            boot.push(TLBR); // cop0_page_mask_init = false
+            emit_const(&mut boot, 8, 0x8000_0000);
+            boot.push(mtc0(8, 10));
+            boot.push(mtc0(0, 2)); // V=0
+            boot.push(mtc0(0, 3)); // V=0
+            boot.push(mtc0(0, 0));
+            boot.push(TLBWI); // records tlb_slot_page_mask_init[0] = false
+            boot.push(TLBR); // reloads slot 0 -> cop0_page_mask_init MUST stay false!
+            boot.push(mfc0(10, 5)); // mfc0 $t2, PageMask -> uninit!
+            boot.push(i_type(0x04, 10, 0, 1)); // beq $t2, $zero, +1 -> MUST FAIL!
+            boot.push(NOP);
+            let (rom, _, boot_span) = build_synthetic_rom(&boot, &stage2_words);
+            let err = run_single_boot_stage2(
+                &rom,
+                boot_span.va_start,
+                boot_span.va_end,
+                BOOT_VA,
+                None,
+                0x55,
+            )
+            .expect_err("tlbr after V=0 uninit-PageMask tlbwi must not launder PageMask");
+            assert!(
+                err.contains("branch condition register uninitialized"),
                 "err={err}"
             );
         }

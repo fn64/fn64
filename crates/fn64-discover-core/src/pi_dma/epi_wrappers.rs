@@ -63,6 +63,8 @@ pub struct ProvenCartHandles {
     /// records `$v0` immediately after an authoritative `jal osCartRomInit`, with
     /// no address escape (`addiu`/`ori`) anywhere in `boot`.
     pub global_slots: BTreeSet<u32>,
+    /// Entry VA of the uniquely recognized `osCartRomInit()` in `boot`, when available.
+    pub cart_rom_init_va: Option<u32>,
 }
 
 impl ProvenCartHandles {
@@ -107,6 +109,7 @@ pub fn discover_proven_cart_handles(
 ) -> ProvenCartHandles {
     let mut proven = ProvenCartHandles::default();
     proven.direct_handles.insert(cart_init.handle_vram);
+    proven.cart_rom_init_va = Some(cart_init.vram);
 
     // Map physical slot address -> (canonical VA, set of allowed store word indices).
     let mut candidate_slots: BTreeMap<u32, (u32, BTreeSet<usize>)> = BTreeMap::new();
@@ -124,12 +127,8 @@ pub fn discover_proven_cart_handles(
         let mut consts: [Option<u32>; 32] = [None; 32];
         consts[0] = Some(0);
         let limit = (call_idx + 10).min(boot_words.len());
-        for (idx, &word) in boot_words.iter().enumerate().take(limit).skip(call_idx + 2) {
-            if !matches!(classify_control(word), ControlOp::Plain) {
-                break;
-            }
-            let opcode = op(word);
-            if opcode == 0x2b && rt(word) == 2 {
+        let mut record_v0_store = |idx: usize, word: u32, consts: &[Option<u32>; 32]| {
+            if op(word) == 0x2b && rt(word) == 2 {
                 if let Some(base) = consts[rs(word) as usize] {
                     let slot_va = base.wrapping_add(i32::from(imm(word)) as u32);
                     if let Some(pa) = direct_mapped_physical_address(slot_va) {
@@ -146,6 +145,26 @@ pub fn discover_proven_cart_handles(
                         }
                     }
                 }
+            }
+        };
+        for (idx, &word) in boot_words.iter().enumerate().take(limit).skip(call_idx + 2) {
+            match classify_control(word) {
+                ControlOp::Plain => {}
+                ControlOp::Jal { .. } | ControlOp::Jalr { .. } => {
+                    // MIPS executes a subsequent call's delay slot before entering
+                    // the callee, so `sw $v0, lo($base)` in that delay slot still
+                    // stores `osCartRomInit()`'s return value.
+                    if let Some(&delay) = boot_words.get(idx + 1) {
+                        if matches!(classify_control(delay), ControlOp::Plain) {
+                            record_v0_store(idx + 1, delay, &consts);
+                        }
+                    }
+                    break;
+                }
+                _ => break,
+            }
+            if op(word) == 0x2b && rt(word) == 2 {
+                record_v0_store(idx, word, &consts);
                 continue;
             }
             // Stop if `$v0` is overwritten before being stored.
@@ -340,11 +359,13 @@ fn reads_gpr(word: u32, reg: u8) -> bool {
     }
 }
 
-/// Prove that a hoisted callee-saved register (`$s0..$s7`) initialized to a
-/// candidate `gCartHandle` slot address is used strictly as the base of plain
-/// load instructions until unconditionally killed/restored on every reachable
-/// path inside a bounded local function window (zero stores, zero copies, zero
-/// escapes across `jr $ra` or indirect jumps).
+/// Prove that a hoisted register (callee-saved `$s0..$s7` or non-argument
+/// temporary `$at/$v0/$v1/$t0..$t9`) initialized to a candidate `gCartHandle`
+/// slot address is used strictly as the base of plain load instructions until
+/// unconditionally killed/restored (or clobbered by a direct `jal` for
+/// non-argument temporaries) on every reachable path inside a bounded local
+/// function window (zero stores, zero copies, zero escapes across `jr $ra` or
+/// indirect jumps).
 fn is_hoisted_readonly_slot_pointer(
     boot_words: &[u32],
     boot_va_start: u32,
@@ -352,7 +373,8 @@ fn is_hoisted_readonly_slot_pointer(
     reg: u8,
 ) -> bool {
     const MAX_HOIST_WINDOW: usize = 160;
-    if !(16..=23).contains(&reg) {
+    let is_temp = is_temporary_or_at(reg);
+    if !((16..=23).contains(&reg) || is_temp) {
         return false;
     }
     if def_idx > 0 && !matches!(classify_control(boot_words[def_idx - 1]), ControlOp::Plain) {
@@ -409,7 +431,9 @@ fn is_hoisted_readonly_slot_pointer(
                 let Ok(killed) = check_word(delay) else {
                     return false;
                 };
-                if !killed {
+                // Non-argument temporary registers (`$at/$v0/$v1/$t0..$t9`) are
+                // not o32 call arguments and cannot survive across a `jal`.
+                if !killed && !is_temp {
                     worklist.push(pc_idx + 2);
                 }
             }
@@ -818,6 +842,36 @@ pub struct EpiLevel1Wrapper {
     pub dram: EpiParamSlot,
     pub device: EpiParamSlot,
     pub size: EpiParamSlot,
+    /// `true` when the wrapper passes `dram` through a pure `| 0x8000_0000`
+    /// KSEG0-normalization leaf before storing `mb.dramAddr`.
+    pub dram_or_kseg0: bool,
+}
+
+/// Pure leaf KSEG0-normalizer (`$v0 = $a0 | 0x8000_0000`): performs zero
+/// memory accesses, zero calls, zero branches, and writes only temporaries.
+fn is_kseg0_or_leaf(words: &[u32]) -> bool {
+    let is_or_v0_a0 = |w: u32, tmp: u8| -> bool {
+        op(w) == 0x00
+            && (w & 0x7ff) == 0x25
+            && rd(w) == 2
+            && ((rs(w) == 4 && rt(w) == tmp) || (rs(w) == tmp && rt(w) == 4))
+    };
+    let Some(&w0) = words.first() else {
+        return false;
+    };
+    if op(w0) != 0x0f || rs(w0) != 0 || (w0 & 0xffff) != 0x8000 {
+        return false;
+    }
+    let tmp = rt(w0);
+    if !is_temporary_or_at(tmp) {
+        return false;
+    }
+    // 3-instruction form: `lui $tmp, 0x8000; jr $ra; or $v0, $a0, $tmp`
+    if words.len() >= 3 && is_jr_ra(words[1]) && is_or_v0_a0(words[2], tmp) {
+        return true;
+    }
+    // 4-instruction form: `lui $tmp, 0x8000; or $v0, $a0, $tmp; jr $ra; nop`
+    words.len() >= 4 && is_or_v0_a0(words[1], tmp) && is_jr_ra(words[2]) && words[3] == 0
 }
 
 /// Pure leaf message-queue initializer (`osCreateMesgQueue(mq, msg, count)`):
@@ -875,6 +929,9 @@ pub struct EpiCartReadWrapper {
     /// Minimum transfer byte length required for the verified fast path (0 when
     /// unconditional; > 0 when a small-length bounce guard handles `len < min_size`).
     pub min_size: u32,
+    /// `true` when `dram_register` is ORed with `0x8000_0000` by a pure leaf
+    /// inside the wrapper before DMA submission.
+    pub dram_or_kseg0: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -883,6 +940,7 @@ enum EpiVal {
     Const(u32),
     Stack(i32),
     Arg(EpiParamSlot),
+    Kseg0Arg(EpiParamSlot),
     CartHandle,
 }
 
@@ -902,6 +960,7 @@ struct EpiObservedCall {
     handle: EpiHandleSource,
     direction: EpiDirectionSource,
     dram: EpiParamSlot,
+    dram_or_kseg0: bool,
     device: EpiParamSlot,
     size: EpiParamSlot,
 }
@@ -912,6 +971,9 @@ struct EpiState {
     stack: BTreeMap<i32, EpiVal>,
     mem: BTreeMap<u32, EpiVal>,
     saw_dma: Option<EpiObservedCall>,
+    /// Set on any store that writes PI MMIO or mutates routing fields
+    /// (`next`/`domain`/`baseAddress`) of a proven `OSPiHandle`.
+    unsafe_store: bool,
 }
 
 impl EpiState {
@@ -927,10 +989,14 @@ impl EpiState {
             stack: BTreeMap::new(),
             mem: BTreeMap::new(),
             saw_dma: None,
+            unsafe_store: false,
         }
     }
 
     fn join(&self, other: &Self) -> Option<Self> {
+        if self.unsafe_store || other.unsafe_store {
+            return None;
+        }
         let saw_dma = match (&self.saw_dma, &other.saw_dma) {
             (None, None) => None,
             (Some(a), Some(b)) if a == b => Some(a.clone()),
@@ -963,6 +1029,7 @@ impl EpiState {
             stack,
             mem,
             saw_dma,
+            unsafe_store: false,
         })
     }
 
@@ -1050,7 +1117,38 @@ impl EpiState {
                     }
                     EpiVal::Const(base) => {
                         let addr = base.wrapping_add(delta as u32);
+                        if direct_mapped_physical_address(addr)
+                            .is_some_and(|pa| (0x0460_0000..=0x0460_0038).contains(&pa))
+                        {
+                            self.unsafe_store = true;
+                        }
                         self.mem.insert(addr, val);
+                    }
+                    EpiVal::CartHandle => {
+                        // Permit benign non-routing `OSPiHandle` timing/cmdType
+                        // word writes at offsets +0x10 / +0x14 (strictly past
+                        // `domain` +0x09 and `baseAddress` +0x0c) only when
+                        // disjoint from tracked `mem` addresses. Reject any
+                        // store to routing fields (< 16) or out-of-range offsets.
+                        if matches!(delta, 16 | 20) && !proven.direct_handles.is_empty() {
+                            let overlaps_mem = proven.direct_handles.iter().any(|&h| {
+                                let Some(h_pa) = direct_mapped_physical_address(h) else {
+                                    return true;
+                                };
+                                self.mem.keys().any(|&a| {
+                                    direct_mapped_physical_address(a).is_none_or(|a_pa| {
+                                        a_pa >= h_pa && a_pa < h_pa.saturating_add(0x74)
+                                    })
+                                })
+                            });
+                            if overlaps_mem {
+                                self.mem.clear();
+                            }
+                        } else {
+                            self.unsafe_store = true;
+                            self.mem.clear();
+                            self.stack.clear();
+                        }
                     }
                     _ => {
                         self.mem.clear();
@@ -1071,8 +1169,20 @@ impl EpiState {
                     }
                     EpiVal::Const(base) => {
                         let addr = base.wrapping_add(delta as u32);
+                        if direct_mapped_physical_address(addr)
+                            .is_some_and(|pa| (0x0460_0000..=0x0460_0038).contains(&pa))
+                        {
+                            self.unsafe_store = true;
+                        }
                         let aligned = addr & !3;
                         self.mem.remove(&aligned);
+                    }
+                    EpiVal::CartHandle => {
+                        // Sub-word stores to `OSPiHandle` may alter `domain` (+0x09)
+                        // or `baseAddress` (+0x0c); fail closed.
+                        self.unsafe_store = true;
+                        self.mem.clear();
+                        self.stack.clear();
                     }
                     _ => {
                         self.mem.clear();
@@ -1135,6 +1245,204 @@ impl EpiState {
             },
         }
     }
+}
+
+/// Fallback structural recognizer for SDK 2.0H+ `osCartRomInit()` routines
+/// that read cartridge domain-1 timing via `osPiRawReadIo(0, &local)` rather
+/// than direct `0xa460_0010..0xa460_0020` MMIO loads. Proves the exact
+/// `OSPiHandle` field stores (`type = 0` at `+4`, timing bytes at `+5..+8`,
+/// `domain = 0` at `+9`, `baseAddress = 0xb000_0000 | 0x1000_0000` at `+12`,
+/// `speed = 0` at `+16`), frame restoration, and unique match across `boot`.
+pub fn discover_sdk20h_cart_rom_init_binding(
+    boot_words: &[u32],
+    boot_va_start: u32,
+) -> Option<CartRomInitBinding> {
+    const WINDOW: usize = 72;
+    let mut jal_targets = BTreeSet::<usize>::new();
+    for (idx, &word) in boot_words.iter().enumerate() {
+        let pc = boot_va_start.wrapping_add((idx as u32).wrapping_mul(4));
+        if let Some(target) = direct_jal_target(word, VirtualAddress::new(pc)) {
+            let delta = target.wrapping_sub(boot_va_start);
+            if delta.is_multiple_of(4) && (delta as usize) / 4 < boot_words.len() {
+                jal_targets.insert((delta as usize) / 4);
+            }
+        }
+    }
+
+    let mut matches: Vec<CartRomInitBinding> = Vec::new();
+    for index in 0..boot_words.len() {
+        let w0 = boot_words[index];
+        // Prologue must open a negative 8-byte-aligned stack frame.
+        if op(w0) != 0x09 || rs(w0) != 29 || rt(w0) != 29 {
+            continue;
+        }
+        let frame = imm(w0);
+        if frame >= 0 || (-frame) < 16 || (-frame) % 8 != 0 {
+            continue;
+        }
+        let restore = -frame;
+        let entry_idx = if jal_targets.contains(&index) {
+            index
+        } else {
+            let mut found = index;
+            for back in 1..=3usize {
+                if let Some(cand) = index.checked_sub(back) {
+                    if jal_targets.contains(&cand)
+                        && boot_words[cand..index].iter().all(|&w| {
+                            matches!(classify_control(w), ControlOp::Plain)
+                                && !(op(w) == 0x09 && rs(w) == 29 && rt(w) == 29)
+                        })
+                    {
+                        found = cand;
+                        break;
+                    }
+                }
+            }
+            found
+        };
+        let slice = &boot_words[index..(index + WINDOW).min(boot_words.len())];
+        if slice.len() < 24 {
+            continue;
+        }
+        let mut regs: [Option<u32>; 32] = [None; 32];
+        regs[0] = Some(0);
+        let mut zero_byte_stores = BTreeSet::<u32>::new();
+        let mut any_byte_stores = BTreeSet::<u32>::new();
+        let mut zero_word_stores = BTreeSet::<u32>::new();
+        let mut cart_base_stores = BTreeSet::<u32>::new();
+        let mut frame_restored = false;
+        let mut returned_handle = None;
+
+        let mut step = |word: u32, regs: &mut [Option<u32>; 32], restored: &mut bool| {
+            if op(word) == 0x09 && rs(word) == 29 && rt(word) == 29 && imm(word) == restore {
+                *restored = true;
+                return;
+            }
+            match op(word) {
+                0x0f => {
+                    let d = rt(word) as usize;
+                    if d != 0 {
+                        regs[d] = Some(u32::from(word as u16) << 16);
+                    }
+                }
+                0x09 => {
+                    let d = rt(word) as usize;
+                    if d != 0 {
+                        regs[d] = regs[rs(word) as usize]
+                            .map(|v| v.wrapping_add(i32::from(imm(word)) as u32));
+                    }
+                }
+                0x0d => {
+                    let d = rt(word) as usize;
+                    if d != 0 {
+                        regs[d] = regs[rs(word) as usize].map(|v| v | u32::from(word as u16));
+                    }
+                }
+                0x00 if matches!(word & 0x7ff, 0x21 | 0x25 | 0x2d) => {
+                    let d = rd(word) as usize;
+                    if d != 0 {
+                        regs[d] = if rt(word) == 0 {
+                            regs[rs(word) as usize]
+                        } else if rs(word) == 0 {
+                            regs[rt(word) as usize]
+                        } else {
+                            None
+                        };
+                    }
+                }
+                0x28 => {
+                    if let Some(base) = regs[rs(word) as usize] {
+                        let addr = base.wrapping_add(i32::from(imm(word)) as u32);
+                        any_byte_stores.insert(addr);
+                        if regs[rt(word) as usize] == Some(0) {
+                            zero_byte_stores.insert(addr);
+                        }
+                    }
+                }
+                0x2b => {
+                    if let Some(base) = regs[rs(word) as usize] {
+                        let addr = base.wrapping_add(i32::from(imm(word)) as u32);
+                        match regs[rt(word) as usize] {
+                            Some(0) => {
+                                zero_word_stores.insert(addr);
+                            }
+                            Some(0xb000_0000) | Some(0x1000_0000) => {
+                                cart_base_stores.insert(addr);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                0x01..=0x07 | 0x14..=0x17 => {}
+                _ => {
+                    if let Some(d) = written_gpr(word) {
+                        regs[d as usize] = None;
+                    }
+                }
+            }
+            regs[0] = Some(0);
+        };
+
+        let mut i = 1usize;
+        while i < slice.len() {
+            let w = slice[i];
+            if is_jr_ra(w) {
+                if let Some(&d) = slice.get(i + 1) {
+                    step(d, &mut regs, &mut frame_restored);
+                }
+                if frame_restored {
+                    returned_handle = regs[2];
+                }
+                break;
+            }
+            if matches!(classify_control(w), ControlOp::Jal { .. }) {
+                if let Some(&d) = slice.get(i + 1) {
+                    step(d, &mut regs, &mut frame_restored);
+                }
+                for r in 1..32u8 {
+                    if !is_callee_saved(r) {
+                        regs[r as usize] = None;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            step(w, &mut regs, &mut frame_restored);
+            i += 1;
+        }
+
+        let Some(handle_va) = returned_handle else {
+            continue;
+        };
+        if !handle_va.is_multiple_of(4) {
+            continue;
+        }
+        let Some(phys) = direct_mapped_physical_address(handle_va) else {
+            continue;
+        };
+        if phys.checked_add(0x74).is_none_or(|e| e > fn64_cpu_runtime::RDRAM_LEN as u32) {
+            continue;
+        }
+        let ok = zero_byte_stores.contains(&handle_va.wrapping_add(4))
+            && any_byte_stores.contains(&handle_va.wrapping_add(5))
+            && any_byte_stores.contains(&handle_va.wrapping_add(6))
+            && any_byte_stores.contains(&handle_va.wrapping_add(7))
+            && any_byte_stores.contains(&handle_va.wrapping_add(8))
+            && zero_byte_stores.contains(&handle_va.wrapping_add(9))
+            && cart_base_stores.contains(&handle_va.wrapping_add(12))
+            && zero_word_stores.contains(&handle_va.wrapping_add(16));
+        if ok {
+            let vram = boot_va_start.wrapping_add((entry_idx as u32).wrapping_mul(4));
+            matches.push(CartRomInitBinding {
+                vram,
+                handle_vram: handle_va,
+            });
+            if matches.len() > 1 {
+                return None;
+            }
+        }
+    }
+    (matches.len() == 1).then(|| matches[0])
 }
 
 /// Infer verified 1-level `osEPiStartDma` wrappers and 1-/2-level Cartridge-ROM
@@ -1224,6 +1532,7 @@ pub fn infer_epi_start_dma_wrappers(
                     size_register,
                     two_level_target: None,
                     min_size: 0,
+                    dram_or_kseg0: l1.dram_or_kseg0,
                 });
             }
         }
@@ -1308,7 +1617,7 @@ fn verify_epi_level1_wrapper(
                 return None;
             }
             state.step_plain(delay, proven);
-            if state.regs[29] != EpiVal::Stack(0) {
+            if state.unsafe_store || state.regs[29] != EpiVal::Stack(0) {
                 return None;
             }
             let obs = state.saw_dma?;
@@ -1324,6 +1633,9 @@ fn verify_epi_level1_wrapper(
         match classify_control(word) {
             ControlOp::Plain => {
                 state.step_plain(word, proven);
+                if state.unsafe_store {
+                    return None;
+                }
                 merge_state(&mut states, i + 1, state)?;
             }
             ControlOp::Jal { .. } => {
@@ -1333,14 +1645,19 @@ fn verify_epi_level1_wrapper(
                 }
                 let target = direct_jal_target(word, VirtualAddress::new(pc))?;
                 state.step_plain(delay, proven);
+                if state.unsafe_store {
+                    return None;
+                }
 
                 if target == os_epi_start_dma {
                     if state.saw_dma.is_some() {
                         return None;
                     }
                     let mb = state.regs[5];
-                    let EpiVal::Arg(dram) = state.read_msg_word(mb, 8) else {
-                        return None;
+                    let (dram, dram_or_kseg0) = match state.read_msg_word(mb, 8) {
+                        EpiVal::Arg(dram) => (dram, false),
+                        EpiVal::Kseg0Arg(dram) => (dram, true),
+                        _ => return None,
                     };
                     let EpiVal::Arg(device) = state.read_msg_word(mb, 12) else {
                         return None;
@@ -1378,6 +1695,7 @@ fn verify_epi_level1_wrapper(
                         handle,
                         direction,
                         dram,
+                        dram_or_kseg0,
                         device,
                         size,
                     });
@@ -1386,6 +1704,10 @@ fn verify_epi_level1_wrapper(
                 } else if Some(target) == os_recv_mesg && state.saw_dma.is_some() {
                     state.clobber_call(false);
                     merge_state(&mut states, i + 2, state)?;
+                } else if Some(target) == proven.cart_rom_init_va {
+                    state.clobber_call(false);
+                    state.regs[2] = EpiVal::CartHandle;
+                    merge_state(&mut states, i + 2, state)?;
                 } else {
                     let helper_delta = target.checked_sub(image_va_start)?;
                     if !helper_delta.is_multiple_of(4) {
@@ -1393,11 +1715,35 @@ fn verify_epi_level1_wrapper(
                     }
                     let helper_idx = (helper_delta / 4) as usize;
                     let helper_slice = words.get(helper_idx..)?;
-                    if !is_cache_maintenance_leaf(helper_slice) {
+                    if is_cache_maintenance_leaf(helper_slice) {
+                        state.clobber_call(true);
+                        merge_state(&mut states, i + 2, state)?;
+                    } else if is_create_mesg_queue_leaf(helper_slice) {
+                        match state.regs[4] {
+                            EpiVal::Stack(base) => {
+                                let end = base.checked_add(24)?;
+                                state.stack.retain(|&slot, _| slot + 4 <= base || slot >= end);
+                            }
+                            EpiVal::Const(addr) => {
+                                let end = addr.checked_add(24)?;
+                                state.mem.retain(|&a, _| a.saturating_add(4) <= addr || a >= end);
+                            }
+                            _ => return None,
+                        }
+                        state.clobber_call(true);
+                        merge_state(&mut states, i + 2, state)?;
+                    } else if is_kseg0_or_leaf(helper_slice) {
+                        let arg0 = state.regs[4];
+                        state.clobber_call(true);
+                        state.regs[2] = match arg0 {
+                            EpiVal::Arg(slot) | EpiVal::Kseg0Arg(slot) => EpiVal::Kseg0Arg(slot),
+                            EpiVal::Const(v) => EpiVal::Const(v | 0x8000_0000),
+                            _ => EpiVal::Unknown,
+                        };
+                        merge_state(&mut states, i + 2, state)?;
+                    } else {
                         return None;
                     }
-                    state.clobber_call(true);
-                    merge_state(&mut states, i + 2, state)?;
                 }
             }
             ControlOp::J { .. } => {
@@ -1459,6 +1805,7 @@ fn verify_epi_level1_wrapper(
         dram: obs.dram,
         device: obs.device,
         size: obs.size,
+        dram_or_kseg0: obs.dram_or_kseg0,
     })
 }
 
@@ -2076,6 +2423,7 @@ fn verify_chunked_epi_level1_wrapper(
                 dram: EpiParamSlot::Reg(dram_arg),
                 device: EpiParamSlot::Reg(dev_arg),
                 size: EpiParamSlot::Reg(size_arg_reg),
+                dram_or_kseg0: false,
             });
         }
         if !matches!(classify_control(word), ControlOp::Plain) {
@@ -2143,6 +2491,7 @@ fn verify_epi_level2_straight(
                 size_register,
                 two_level_target: Some(l1.entry_va),
                 min_size: 0,
+                dram_or_kseg0: l1.dram_or_kseg0,
             });
         }
         match classify_control(word) {
@@ -2364,6 +2713,7 @@ fn verify_epi_level2_small_guard_fast_path(
                 size_register,
                 two_level_target: Some(l1.entry_va),
                 min_size,
+                dram_or_kseg0: l1.dram_or_kseg0,
             });
         }
         match classify_control(word) {
@@ -2974,6 +3324,280 @@ mod tests {
         assert!(
             !run_case(Case::CachedClampCapMutated),
             "mutating loop-carried $s6 clamp cap after osRecvMesg must fail closed"
+        );
+    }
+
+    #[test]
+    fn wave4a_straight_line_epi_admits_cart_init_mq_kseg0_leaf_and_timing_store() {
+        let base = 0x8002_0000u32;
+        let epi_va = base + 0x040;
+        let recv_va = base + 0x060;
+        let cart_init_va = base + 0x080;
+        let mq_va = base + 0x0a0;
+        let cache_va = base + 0x0e0;
+        let kseg0_va = base + 0x120;
+        let w1_va = base + 0x160;
+        let w2_va = base + 0x260;
+
+        let mut words = vec![NOP; 0x120];
+        let mut proven = ProvenCartHandles::default();
+        proven.direct_handles.insert(0x800f_0800);
+        proven.global_slots.insert(0x800f_1000);
+        proven.cart_rom_init_va = Some(cart_init_va);
+
+        // Stubs
+        words[(epi_va - base) as usize / 4] = JR_RA;
+        words[(recv_va - base) as usize / 4] = JR_RA;
+        words[(cart_init_va - base) as usize / 4] = JR_RA;
+
+        // osCreateMesgQueue leaf
+        let mq_i = (mq_va - base) as usize / 4;
+        words[mq_i] = i_type(0x2b, 4, 0, 8);
+        words[mq_i + 1] = i_type(0x2b, 4, 6, 16);
+        words[mq_i + 2] = JR_RA;
+        words[mq_i + 3] = i_type(0x2b, 4, 5, 20);
+
+        // osInvalDCache leaf
+        let c_i = (cache_va - base) as usize / 4;
+        words[c_i] = (0x2f << 26) | (4 << 21) | (17 << 16); // cache 17, 0($a0)
+        words[c_i + 1] = JR_RA;
+
+        // 3-insn KSEG0-normalize leaf: lui $at, 0x8000; jr $ra; or $v0, $a0, $at
+        let k_i = (kseg0_va - base) as usize / 4;
+        words[k_i] = u_type(0x0f, 0, 1, 0x8000);
+        words[k_i + 1] = JR_RA;
+        words[k_i + 2] = r_type(4, 1, 2, 0x25);
+
+        // Wrapper 1: osCartRomInit() + osCreateMesgQueue(&local_mq) + osInvalDCache + osEPiStartDma + osRecvMesg
+        let w1 = [
+            i_type(0x09, 29, 29, -0x50),
+            i_type(0x2b, 29, 31, 0x4c),
+            r_type(4, 0, 16, 0x21), // $s0 = dev
+            r_type(5, 0, 17, 0x21), // $s1 = dram
+            r_type(6, 0, 18, 0x21), // $s2 = size
+            jal(cart_init_va),
+            NOP,
+            i_type(0x09, 29, 4, 0x28), // &local_mq
+            jal(mq_va),
+            r_type(2, 0, 19, 0x21), // delay: $s3 = $v0 (CartHandle!)
+            r_type(17, 0, 4, 0x21),
+            jal(cache_va),
+            r_type(18, 0, 5, 0x21),
+            r_type(19, 0, 4, 0x21), // $a0 = CartHandle
+            i_type(0x09, 29, 5, 0x10), // $a1 = &mb
+            r_type(0, 0, 6, 0x21), // $a2 = OS_READ
+            i_type(0x2b, 29, 17, 0x18), // mb.dramAddr
+            i_type(0x2b, 29, 16, 0x1c), // mb.devAddr
+            jal(epi_va),
+            i_type(0x2b, 29, 18, 0x20), // mb.size
+            i_type(0x09, 29, 4, 0x28),
+            jal(recv_va),
+            NOP,
+            i_type(0x23, 29, 31, 0x4c),
+            JR_RA,
+            i_type(0x09, 29, 29, 0x50),
+        ];
+        let w1_i = (w1_va - base) as usize / 4;
+        words[w1_i..w1_i + w1.len()].copy_from_slice(&w1);
+
+        // Wrapper 2: kseg0_or_leaf(dram) + sw const, 20(handle) + osEPiStartDma + osRecvMesg
+        let build_w2 = |handle_store_word: u32| -> Vec<u32> {
+            vec![
+                i_type(0x09, 29, 29, -0x20),
+                i_type(0x2b, 29, 31, 0x14),
+                i_type(0x2b, 29, 4, 0x20), // dev
+                i_type(0x2b, 29, 5, 0x24), // dram
+                i_type(0x2b, 29, 6, 0x28), // size
+                jal(kseg0_va),
+                i_type(0x23, 29, 4, 0x24), // $a0 = dram
+                u_type(0x0f, 0, 5, 0x800e),
+                i_type(0x09, 5, 5, 0x2000), // $a1 = &global_mb (0x800e_2000)
+                u_type(0x0f, 0, 3, 0x800f),
+                i_type(0x09, 3, 3, 0x1000), // $v1 = &gCartHandle (0x800f_1000)
+                i_type(0x23, 3, 8, 0), // $t0 = *gCartHandle (CartHandle)
+                i_type(0x23, 29, 9, 0x20), // $t1 = dev
+                i_type(0x23, 29, 10, 0x28), // $t2 = size
+                i_type(0x2b, 5, 2, 8), // mb.dramAddr = dram | 0x8000_0000
+                i_type(0x2b, 5, 9, 12), // mb.devAddr = dev
+                i_type(0x2b, 5, 10, 16), // mb.size = size
+                i_type(0x09, 0, 11, 2), // $t3 = 2
+                handle_store_word,
+                i_type(0x23, 3, 4, 0), // $a0 = *gCartHandle
+                jal(epi_va),
+                r_type(0, 0, 6, 0x25), // $a2 = OS_READ
+                jal(recv_va),
+                NOP,
+                i_type(0x23, 29, 31, 0x14),
+                JR_RA,
+                i_type(0x09, 29, 29, 0x20),
+            ]
+        };
+
+        let w2_ok = build_w2(i_type(0x2b, 8, 11, 20)); // sw $t3, 20($t0) -> benign timing/cmdType
+        let w2_i = (w2_va - base) as usize / 4;
+        words[w2_i..w2_i + w2_ok.len()].copy_from_slice(&w2_ok);
+        words[0] = jal(w1_va);
+        words[2] = jal(w2_va);
+        words[4] = JR_RA;
+
+        let (_, cart) = infer_epi_start_dma_wrappers(
+            &words,
+            base,
+            VirtualAddress::new(epi_va),
+            Some(VirtualAddress::new(recv_va)),
+            &proven,
+        );
+        let found1 = cart.iter().find(|w| w.entry_va == w1_va).expect("w1 admitted");
+        assert_eq!((found1.device_register, found1.dram_register, found1.size_register, found1.dram_or_kseg0), (4, 5, 6, false));
+        let found2 = cart.iter().find(|w| w.entry_va == w2_va).expect("w2 admitted");
+        assert_eq!((found2.device_register, found2.dram_register, found2.size_register, found2.dram_or_kseg0), (4, 5, 6, true));
+
+        // Adversarial negative 1: storing to handle+12 (`baseAddress`) MUST fail closed!
+        let w2_bad_base = build_w2(i_type(0x2b, 8, 11, 12));
+        words[w2_i..w2_i + w2_bad_base.len()].copy_from_slice(&w2_bad_base);
+        let (_, cart_bad_base) = infer_epi_start_dma_wrappers(
+            &words,
+            base,
+            VirtualAddress::new(epi_va),
+            Some(VirtualAddress::new(recv_va)),
+            &proven,
+        );
+        assert!(
+            !cart_bad_base.iter().any(|w| w.entry_va == w2_va),
+            "store to OSPiHandle+12 (baseAddress) must fail closed"
+        );
+
+        // Adversarial negative 2: byte store to handle+9 (`domain`) MUST fail closed!
+        let w2_bad_dom = build_w2(i_type(0x28, 8, 11, 9));
+        words[w2_i..w2_i + w2_bad_dom.len()].copy_from_slice(&w2_bad_dom);
+        let (_, cart_bad_dom) = infer_epi_start_dma_wrappers(
+            &words,
+            base,
+            VirtualAddress::new(epi_va),
+            Some(VirtualAddress::new(recv_va)),
+            &proven,
+        );
+        assert!(
+            !cart_bad_dom.iter().any(|w| w.entry_va == w2_va),
+            "store to OSPiHandle+9 (domain) must fail closed"
+        );
+
+        // Adversarial negative 3: kseg0 leaf writing callee-saved $s0 MUST fail closed!
+        words[w2_i..w2_i + w2_ok.len()].copy_from_slice(&w2_ok);
+        words[k_i] = u_type(0x0f, 0, 16, 0x8000); // lui $s0, 0x8000!
+        words[k_i + 2] = r_type(4, 16, 2, 0x25);
+        let (_, cart_bad_leaf) = infer_epi_start_dma_wrappers(
+            &words,
+            base,
+            VirtualAddress::new(epi_va),
+            Some(VirtualAddress::new(recv_va)),
+            &proven,
+        );
+        assert!(
+            !cart_bad_leaf.iter().any(|w| w.entry_va == w2_va),
+            "kseg0 leaf writing callee-saved $s0 must fail closed"
+        );
+    }
+
+    #[test]
+    fn wave4a_sdk20h_cart_rom_init_delay_slot_handle_and_temp_slot_pointer() {
+        let base = 0x8000_0000u32;
+        let mut words = vec![NOP; 0x160];
+        let idx = |va: u32| ((va - base) / 4) as usize;
+
+        // Regression test: empty/unrelated buffer must return None (never panic).
+        assert!(discover_sdk20h_cart_rom_init_binding(&words, base).is_none());
+
+        let init_va = base + 0x200;
+        let raw_read_va = base + 0x140;
+        let helper_va = base + 0x160;
+        let epi_va = base + 0x180;
+        let handle_va = 0x800f_b450u32; // lui 0x8010 + (-19376)
+        let slot_va = 0x800d_ccdcu32; // lui 0x800e + (-13092)
+
+        words[idx(raw_read_va)] = JR_RA;
+        words[idx(helper_va)] = JR_RA;
+        words[idx(epi_va)] = JR_RA;
+
+        // Caller calls osCartRomInit and stores returned $v0 into gCartHandle in
+        // the delay slot of the immediately following jal.
+        words[0] = jal(init_va);
+        words[1] = NOP;
+        words[2] = u_type(0x0f, 0, 1, 0x800e);
+        words[3] = jal(helper_va);
+        words[4] = i_type(0x2b, 1, 2, -13092); // sw $v0, gCartHandle($at)
+        // Reader hoists &gCartHandle into temporary $v1 and only reads 0($v1).
+        words[8] = u_type(0x0f, 0, 3, 0x800e);
+        words[9] = i_type(0x09, 3, 3, -13092);
+        words[10] = i_type(0x23, 3, 4, 0);
+        words[11] = jal(epi_va);
+        words[12] = NOP;
+        words[13] = JR_RA;
+
+        // SDK 2.0H osCartRomInit starting with 2-word fast-path check before
+        // `addiu $sp, $sp, -32`.
+        let build_init = |include_base_addr: bool| -> Vec<u32> {
+            vec![
+                u_type(0x0f, 0, 14, 0x8010),
+                i_type(0x23, 14, 14, -19364),
+                i_type(0x09, 29, 29, -32),
+                i_type(0x2b, 29, 31, 20),
+                u_type(0x0f, 0, 1, 0x8010),
+                i_type(0x28, 1, 0, -19372), // +4 = 0 (type)
+                u_type(0x0f, 0, 15, 0xb000),
+                if include_base_addr {
+                    i_type(0x2b, 1, 15, -19364) // +12 = 0xb000_0000
+                } else {
+                    NOP
+                },
+                jal(raw_read_va),
+                i_type(0x09, 29, 5, 28),
+                u_type(0x0f, 0, 1, 0x8010),
+                i_type(0x28, 1, 8, -19371), // +5
+                i_type(0x28, 1, 9, -19370), // +6
+                i_type(0x28, 1, 10, -19369), // +7
+                i_type(0x28, 1, 11, -19368), // +8
+                i_type(0x28, 1, 0, -19367), // +9 = 0 (domain)
+                i_type(0x2b, 1, 0, -19360), // +16 = 0 (speed)
+                u_type(0x0f, 0, 2, 0x8010),
+                i_type(0x09, 2, 2, -19376),
+                i_type(0x23, 29, 31, 20),
+                i_type(0x09, 29, 29, 32),
+                JR_RA,
+                NOP,
+                NOP,
+            ]
+        };
+
+        let init_ok = build_init(true);
+        words[idx(init_va)..idx(init_va) + init_ok.len()].copy_from_slice(&init_ok);
+        let binding = discover_sdk20h_cart_rom_init_binding(&words, base)
+            .expect("SDK 2.0H osCartRomInit must be discovered at jal entry");
+        assert_eq!(binding.vram, init_va);
+        assert_eq!(binding.handle_vram, handle_va);
+
+        let proven = discover_proven_cart_handles(&words, base, &[base], &binding);
+        assert!(proven.contains_direct_handle(handle_va));
+        assert!(
+            proven.contains_global_slot(slot_va),
+            "delay-slot gCartHandle store + readonly $v1 load must prove global slot"
+        );
+
+        // Adversarial negative 1: missing baseAddress store must fail closed.
+        let init_bad = build_init(false);
+        words[idx(init_va)..idx(init_va) + init_bad.len()].copy_from_slice(&init_bad);
+        assert!(
+            discover_sdk20h_cart_rom_init_binding(&words, base).is_none(),
+            "missing baseAddress store must reject SDK 2.0H osCartRomInit"
+        );
+
+        // Adversarial negative 2: writing through hoisted $v1 invalidates single-writer slot.
+        words[idx(init_va)..idx(init_va) + init_ok.len()].copy_from_slice(&init_ok);
+        words[10] = i_type(0x2b, 3, 4, 0); // sw $a0, 0($v1)
+        let proven_written = discover_proven_cart_handles(&words, base, &[base], &binding);
+        assert!(
+            !proven_written.contains_global_slot(slot_va),
+            "store through hoisted $v1 pointer must reject global handle slot"
         );
     }
 }

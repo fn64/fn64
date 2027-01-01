@@ -3348,3 +3348,41 @@ generic, fail-closed mechanisms across `overlay_regions`, `overlay_load_mapping`
    admitted supplementary bank through the same `GenerationTopologyV1` +
    `BackedPrecompiledGenerationCatalogV1` live SHA-256 verification and
    write-watch invalidation path.
+
+### Static AOT Wave 4a: PI/EPI Wrapper Verification & Boot Stage-2 Taint
+
+The cold static discovery pipeline extends three generic, fail-closed
+mechanisms across `evaluated_overlay::boot_stage2`, `pi_dma::boot_wrappers`,
+`pi_dma::epi_wrappers`, and `banks::boot_pi_dma`:
+
+1. **Byte-level `ldl`/`ldr` taint and invalid-slot `tlbwi` handling (`boot_stage2`):**
+   tracks exact 8-byte lane initialization masks for `ldl` and `ldr` matching
+   the host merge semantics (`lwl`/`lwr` discipline) so full unaligned 64-bit
+   load pairs clear taint while partial uninitialized bytes remain tainted;
+   exempts `PageMask` taint on `tlbwi` only when both `EntryLo0` and `EntryLo1`
+   are initialized with `V == 0` (explicit slot invalidation), while preserving
+   per-slot `PageMask` taint tracking across `tlbr`, `tlbp`, and all valid
+   (`V == 1`) TLB writes.
+2. **Straight-line `osPiStartDma` and `osEPiStartDma` wrapper extensions (`boot_wrappers`, `epi_wrappers`, `boot_pi_dma`):**
+   extends straight-line `osPiStartDma` verification to `end - start` length
+   derivation, post-DMA `.bss` zero-fill tails restricted to temporary/argument
+   registers, caller-constant zero-flag guards before blocking `osRecvMesg`
+   (`required_zero_arg`), and non-returning infinite-hang alignment assertions
+   (`required_align_mask`), with single-predecessor taken-branch constant
+   recovery in `DominatingChainIndex` (stopping at multi-predecessor merge
+   diamonds). Extends `osEPiStartDma` verification with fallback SDK 2.0H+
+   `osCartRomInit` recognition, delay-slot handle stores, readonly temporary
+   slot pointers, `osCreateMesgQueue` leaves, pure `| 0x8000_0000` KSEG0
+   normalization leaves (`dram_or_kseg0`), and disjoint non-routing
+   `OSPiHandle` timing-word stores while failing closed on PI MMIO writes and
+   handle routing-field writes.
+3. **Inductive chunked `osPiStartDma` single-loop verifier (`boot_wrappers`, `boot_pi_dma`):**
+   verifies single-loop chunked `osPiStartDma` wrappers (both callee-saved
+   `$s`-register and stack-spilled parameter-home cursors, including
+   `slti`/`sltiu`/`beql` clamps and two-phase fixed-chunk-plus-remainder loops)
+   under the same inductive backedge discipline as chunked `osEPiStartDma`:
+   per-iteration clamp recomputation, exact `dev += chunk` / `dram += chunk` /
+   `rem -= chunk` progression, strict loop-carried callee-saved and stack-slot
+   invariance, pre-loop non-returning hang / zero-flag / alignment guards,
+   cross-authenticated `osYieldThread` throttling, and fail-closed rejection of
+   unknown stores, PI MMIO writes, and unverified helper calls.

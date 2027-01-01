@@ -96,6 +96,12 @@ pub struct PiStartDmaWrapper {
     /// Admission relied on the recognized-`osStartThread` running-thread
     /// trust for a global load after an unproven thread-queue write.
     pub relies_on_thread_global_trust: bool,
+    /// Optional caller argument register (`$a0..$a3`) that must equal `0` at
+    /// the call site to select the verified synchronous/clean path.
+    pub required_zero_arg: Option<u8>,
+    /// Required low-bit zero alignment mask on `(dev, dram, size)` at the call
+    /// site (`0` = no extra alignment requirement; `7` = 8-byte aligned fast path).
+    pub required_align_mask: u32,
 }
 
 /// Optional recognized libultra runtime symbols in `boot` that refine
@@ -191,7 +197,27 @@ pub fn infer_pi_start_dma_wrappers_with_context(
             entry_va,
             os_pi_start_dma.get(),
             context,
-        ) {
+        )
+        .or_else(|| {
+            verify_straight_pi_wrapper_with_known_recv(
+                words,
+                image_va_start,
+                &words[entry_index..window_end],
+                entry_va,
+                os_pi_start_dma.get(),
+                context,
+            )
+        })
+        .or_else(|| {
+            verify_chunked_pi_wrapper(
+                words,
+                image_va_start,
+                &words[entry_index..window_end],
+                entry_va,
+                os_pi_start_dma.get(),
+                context,
+            )
+        }) {
             wrapper.callers = caller_sites.clone();
             admitted.push(wrapper);
         }
@@ -253,10 +279,12 @@ fn is_zero_fill_leaf(words: &[u32]) -> bool {
                 let rt = ((word >> 16) & 0x1f) as u8;
                 allowed_dst(rt)
             }
-            // Memory stores are permitted ONLY when storing `$zero` (`rt == 0`).
+            // Memory stores are permitted ONLY when storing `$zero` (`rt == 0`)
+            // and never targeting `$sp` (`rs == 29`).
             0x28 | 0x29 | 0x2a | 0x2b | 0x2e | 0x3f => {
+                let rs = ((word >> 21) & 0x1f) as u8;
                 let rt = ((word >> 16) & 0x1f) as u8;
-                if rt == 0 {
+                if rt == 0 && rs != 29 {
                     *saw_store = true;
                     true
                 } else {
@@ -350,7 +378,7 @@ fn infer_level2_pi_start_dma_wrappers(
     let mut out = Vec::new();
 
     for l1 in level1 {
-        if l1.size_is_end {
+        if l1.size_is_end || l1.required_zero_arg.is_some() || l1.required_align_mask != 0 {
             continue;
         }
         let l1_call_indices: Vec<usize> = words
@@ -536,6 +564,8 @@ fn verify_level2_pi_wrapper(
                     nested_dma_call_pc,
                     callers: Vec::new(),
                     relies_on_thread_global_trust: l1.relies_on_thread_global_trust,
+                    required_zero_arg: None,
+                    required_align_mask: 0,
                 });
             }
             ControlOp::Jal { .. } => {
@@ -7215,7 +7245,2939 @@ fn verify_wrapper_candidate(
         relies_on_thread_global_trust: callee_summaries
             .values()
             .any(|s: &CalleeSummary| s.trusted_global_words.is_some()),
+        required_zero_arg: None,
+        required_align_mask: 0,
     })
+}
+
+#[inline]
+fn is_callee_saved_gpr(reg: u8) -> bool {
+    matches!(reg, 16..=23 | 28 | 29 | 30)
+}
+
+#[inline]
+fn is_pi_mmio_addr(addr: u32) -> bool {
+    crate::hardware_address::direct_mapped_physical_address(addr)
+        .is_some_and(|pa| (0x0460_0000..=0x0460_0038).contains(&pa))
+}
+
+#[inline]
+fn is_pi_status_addr(addr: u32) -> bool {
+    crate::hardware_address::direct_mapped_physical_address(addr) == Some(0x0460_0010)
+}
+
+/// True iff `target_va` starts a 2-instruction pure infinite hang loop
+/// (`j target_va; nop` or `b target_va; nop`) that performs zero side effects
+/// and can never return.
+fn is_infinite_hang_target(words: &[u32], image_va_start: u32, target_va: u32) -> bool {
+    let Some(idx) = target_word_index(target_va, image_va_start, words.len()) else {
+        return false;
+    };
+    let Some(&w0) = words.get(idx) else {
+        return false;
+    };
+    let Some(&w1) = words.get(idx + 1) else {
+        return false;
+    };
+    if w1 != 0 {
+        return false;
+    }
+    match classify_control(w0) {
+        ControlOp::J { target } => {
+            let dest = (target_va.wrapping_add(4) & 0xf000_0000) | (target << 2);
+            dest == target_va
+        }
+        ControlOp::UnconditionalBranch { target } => {
+            target_va.wrapping_add(4).wrapping_add(target.wrapping_mul(4)) == target_va
+        }
+        _ => false,
+    }
+}
+
+/// Pure register-save leaf (`sw $r, off($a0)...; jr $ra; sw ...`): writes only
+/// aligned words inside `[0, 64)` relative to `$a0`, performs zero GPR writes
+/// or calls, and returns the exact byte extent `max_off + 4`.
+fn is_stack_reg_save_leaf(words: &[u32]) -> Option<i32> {
+    const MAX_SAVE_WORDS: usize = 16;
+    let mut max_end = 0i32;
+    let check_sw = |w: u32, max_end: &mut i32| -> bool {
+        let op = w >> 26;
+        let rs = ((w >> 21) & 0x1f) as u8;
+        let rt = ((w >> 16) & 0x1f) as u8;
+        let off = i32::from((w & 0xffff) as i16);
+        if op == 0x2b && rs == 4 && rt != 0 && (0..=60).contains(&off) && off % 4 == 0 {
+            *max_end = (*max_end).max(off + 4);
+            true
+        } else {
+            false
+        }
+    };
+    for (i, &word) in words.iter().take(MAX_SAVE_WORDS).enumerate() {
+        if word == 0x03e0_0008 {
+            let delay = *words.get(i + 1)?;
+            if delay == 0 || check_sw(delay, &mut max_end) {
+                return (max_end > 0).then_some(max_end);
+            }
+            return None;
+        }
+        if !matches!(classify_control(word), ControlOp::Plain) || !check_sw(word, &mut max_end) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Pure register-restore leaf (`lw $r, off($a0)...; jr $ra; lw ...`): reads
+/// only aligned words relative to `$a0` into non-`$sp`/non-`$ra` registers,
+/// performs zero memory stores and zero calls.
+fn is_stack_reg_restore_leaf(words: &[u32]) -> bool {
+    const MAX_RESTORE_WORDS: usize = 16;
+    let mut saw_load = false;
+    let check_lw = |w: u32, saw_load: &mut bool| -> bool {
+        let op = w >> 26;
+        let rs = ((w >> 21) & 0x1f) as u8;
+        let rt = ((w >> 16) & 0x1f) as u8;
+        let off = i32::from((w & 0xffff) as i16);
+        if op == 0x23
+            && rs == 4
+            && rt != 0
+            && rt != 29
+            && rt != 31
+            && (0..=60).contains(&off)
+            && off % 4 == 0
+        {
+            *saw_load = true;
+            true
+        } else {
+            false
+        }
+    };
+    for (i, &word) in words.iter().take(MAX_RESTORE_WORDS).enumerate() {
+        if word == 0x03e0_0008 {
+            return words
+                .get(i + 1)
+                .is_some_and(|&delay| (delay == 0 || check_lw(delay, &mut saw_load)) && saw_load);
+        }
+        if !matches!(classify_control(word), ControlOp::Plain) || !check_lw(word, &mut saw_load) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Verify a standard libultra `osYieldThread()` helper cross-authenticated
+/// against the uniquely recognized `osRecvMesg` in the same `boot` image:
+/// straight-line (`<= 24` words), calling ONLY scheduler primitives already
+/// called directly by `osRecvMesg` (`__osDisableInt`, `__osEnqueueAndYield`,
+/// `__osRestoreInt`), writing only to its own `$sp` frame plus
+/// `sh 2, 16(*__osRunningThread)` (`OS_STATE_RUNNABLE = 2`), zero PI MMIO
+/// writes, and restoring `$sp == 0` at `jr $ra`.
+fn is_os_yield_thread_helper(
+    words: &[u32],
+    image_va_start: u32,
+    target_va: u32,
+    os_recv_mesg_va: u32,
+    os_pi_start_dma_va: u32,
+) -> bool {
+    const MAX_RECV_SCAN: usize = 72;
+    const MAX_YIELD_WORDS: usize = 24;
+    if target_va == os_pi_start_dma_va || target_va == os_recv_mesg_va {
+        return false;
+    }
+    let Some(recv_idx) = target_word_index(os_recv_mesg_va, image_va_start, words.len()) else {
+        return false;
+    };
+    let mut recv_callees = BTreeSet::<u32>::new();
+    for (off, &w) in words[recv_idx..].iter().take(MAX_RECV_SCAN).enumerate() {
+        let pc = os_recv_mesg_va.wrapping_add((off as u32).wrapping_mul(4));
+        if let Some(t) = direct_jal_target(w, VirtualAddress::new(pc)) {
+            if t != os_pi_start_dma_va {
+                recv_callees.insert(t);
+            }
+        }
+    }
+    if recv_callees.len() < 2 {
+        return false;
+    }
+    let Some(y_idx) = target_word_index(target_va, image_va_start, words.len()) else {
+        return false;
+    };
+    let y_win = &words[y_idx..(y_idx + MAX_YIELD_WORDS).min(words.len())];
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum YVal {
+        Unknown,
+        Const(u32),
+        Stack(i32),
+        GlobalThreadPtr,
+    }
+    let mut regs = [YVal::Unknown; 32];
+    regs[0] = YVal::Const(0);
+    regs[29] = YVal::Stack(0);
+    let mut called = BTreeSet::<u32>::new();
+    let mut saw_runnable_sh = false;
+
+    let step_y = |w: u32, regs: &mut [YVal; 32], saw_runnable_sh: &mut bool| -> bool {
+        if w == 0 {
+            return true;
+        }
+        let op = w >> 26;
+        let rs = ((w >> 21) & 0x1f) as usize;
+        let rt = ((w >> 16) & 0x1f) as usize;
+        let rd = ((w >> 11) & 0x1f) as usize;
+        let imm = i32::from((w & 0xffff) as i16);
+        match op {
+            0x0f => {
+                if rt != 0 {
+                    regs[rt] = YVal::Const((w & 0xffff) << 16);
+                }
+            }
+            0x09 => {
+                if rt != 0 {
+                    regs[rt] = match regs[rs] {
+                        YVal::Const(v) => YVal::Const(v.wrapping_add(imm as u32)),
+                        YVal::Stack(sp) => sp.checked_add(imm).map_or(YVal::Unknown, YVal::Stack),
+                        other if imm == 0 => other,
+                        _ => YVal::Unknown,
+                    };
+                }
+            }
+            0x00 if matches!(w & 0x7ff, 0x21 | 0x25 | 0x2d) => {
+                if rd != 0 {
+                    regs[rd] = if rt == 0 {
+                        regs[rs]
+                    } else if rs == 0 {
+                        regs[rt]
+                    } else {
+                        YVal::Unknown
+                    };
+                }
+            }
+            0x23 => {
+                if rt != 0 {
+                    regs[rt] = match regs[rs] {
+                        YVal::Const(base) => {
+                            let addr = base.wrapping_add(imm as u32);
+                            if (0x8000_0000..0x8080_0000).contains(&addr) {
+                                YVal::GlobalThreadPtr
+                            } else {
+                                YVal::Unknown
+                            }
+                        }
+                        _ => YVal::Unknown,
+                    };
+                }
+            }
+            0x2b => {
+                // Only stack-frame saves inside the callee's own negative frame.
+                let YVal::Stack(sp) = regs[rs] else {
+                    return false;
+                };
+                if sp.checked_add(imm).is_none_or(|slot| slot >= 0) {
+                    return false;
+                }
+            }
+            0x29 => {
+                // `sh $r, 16(*__osRunningThread)` with `$r == 2` (`OS_STATE_RUNNABLE`).
+                if regs[rs] == YVal::GlobalThreadPtr && regs[rt] == YVal::Const(2) && imm == 16 {
+                    *saw_runnable_sh = true;
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        regs[0] = YVal::Const(0);
+        true
+    };
+
+    let mut i = 0usize;
+    while i < y_win.len() {
+        let w = y_win[i];
+        let pc = target_va.wrapping_add((i as u32).wrapping_mul(4));
+        if w == 0x03e0_0008 {
+            let Some(&delay) = y_win.get(i + 1) else {
+                return false;
+            };
+            if !matches!(classify_control(delay), ControlOp::Plain)
+                || !step_y(delay, &mut regs, &mut saw_runnable_sh)
+            {
+                return false;
+            }
+            return regs[29] == YVal::Stack(0) && called.len() >= 2 && saw_runnable_sh;
+        }
+        match classify_control(w) {
+            ControlOp::Plain => {
+                if !step_y(w, &mut regs, &mut saw_runnable_sh) {
+                    return false;
+                }
+                i += 1;
+            }
+            ControlOp::Jal { .. } => {
+                let Some(&delay) = y_win.get(i + 1) else {
+                    return false;
+                };
+                if !matches!(classify_control(delay), ControlOp::Plain)
+                    || !step_y(delay, &mut regs, &mut saw_runnable_sh)
+                {
+                    return false;
+                }
+                let Some(t) = direct_jal_target(w, VirtualAddress::new(pc)) else {
+                    return false;
+                };
+                if !recv_callees.contains(&t) {
+                    return false;
+                }
+                called.insert(t);
+                for r in 1..32u8 {
+                    if !is_callee_saved_gpr(r) {
+                        regs[r as usize] = YVal::Unknown;
+                    }
+                }
+                i += 2;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Verify a straight-line 1-shot `osPiStartDma(..., OS_READ)` wrapper calling
+/// a uniquely recognized `osRecvMesg` (alongside optional cache-maintenance
+/// leaves, alignment-assert non-returning hang guards, caller-zero blocking
+/// flag guard, and post-DMA `.bss` zero-fill tail).
+fn verify_straight_pi_wrapper_with_known_recv(
+    words: &[u32],
+    image_va_start: u32,
+    window: &[u32],
+    entry_va: u32,
+    os_pi_start_dma: u32,
+    context: DmaWrapperContext,
+) -> Option<PiStartDmaWrapper> {
+    let os_recv_mesg = context.os_recv_mesg?.get();
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SVal {
+        Unknown,
+        Const(u32),
+        Stack(i32),
+        Arg(u8),
+        EndMinusStart { start: u8, end: u8 },
+        EndPlusDram { end: u8, dram: u8 },
+        DramEnd {
+            start: Option<u8>,
+            end_or_size: u8,
+            dram: u8,
+        },
+        AlignTest { arg: u8, mask: u32 },
+    }
+
+    let mut regs = [SVal::Unknown; 32];
+    regs[0] = SVal::Const(0);
+    for r in 4..=7u8 {
+        regs[r as usize] = SVal::Arg(r);
+    }
+    regs[29] = SVal::Stack(0);
+    let mut stack = BTreeMap::<i32, SVal>::new();
+    let mut frame_escaped = false;
+    let mut unsafe_store = false;
+
+    let step_s = |word: u32,
+                  regs: &mut [SVal; 32],
+                  stack: &mut BTreeMap<i32, SVal>,
+                  frame_escaped: &mut bool,
+                  unsafe_store: &mut bool| {
+        if word == 0 {
+            return;
+        }
+        let op = word >> 26;
+        let rs = ((word >> 21) & 0x1f) as usize;
+        let rt = ((word >> 16) & 0x1f) as usize;
+        let rd = ((word >> 11) & 0x1f) as usize;
+        let imm = i32::from((word & 0xffff) as i16);
+        let uimm = word & 0xffff;
+        match op {
+            0x0f => {
+                if rt != 0 {
+                    regs[rt] = SVal::Const(uimm << 16);
+                }
+            }
+            0x08 | 0x09 => {
+                if rt != 0 {
+                    if rs == 29 && rt != 29 {
+                        *frame_escaped = true;
+                    }
+                    regs[rt] = match regs[rs] {
+                        SVal::Const(c) => SVal::Const(c.wrapping_add(imm as u32)),
+                        SVal::Stack(sp) => sp.checked_add(imm).map_or(SVal::Unknown, SVal::Stack),
+                        other if imm == 0 => other,
+                        _ => SVal::Unknown,
+                    };
+                }
+            }
+            0x0c => {
+                // `andi`
+                if rt != 0 {
+                    regs[rt] = match regs[rs] {
+                        SVal::Arg(arg) if matches!(uimm, 1 | 3 | 7 | 15) => {
+                            SVal::AlignTest { arg, mask: uimm }
+                        }
+                        SVal::Const(c) => SVal::Const(c & uimm),
+                        _ => SVal::Unknown,
+                    };
+                }
+            }
+            0x0d => {
+                if rt != 0 {
+                    regs[rt] = match regs[rs] {
+                        SVal::Const(c) => SVal::Const(c | uimm),
+                        other if uimm == 0 => other,
+                        _ => SVal::Unknown,
+                    };
+                }
+            }
+            0x00 if matches!(word & 0x7ff, 0x21 | 0x25 | 0x2d) => {
+                if rd != 0 {
+                    if (rs == 29 || rt == 29) && rd != 29 {
+                        *frame_escaped = true;
+                    }
+                    let a = regs[rs];
+                    let b = regs[rt];
+                    regs[rd] = if rt == 0 {
+                        a
+                    } else if rs == 0 {
+                        b
+                    } else if (word & 0x3f) == 0x21 {
+                        match (a, b) {
+                            (SVal::Const(x), SVal::Const(y)) => SVal::Const(x.wrapping_add(y)),
+                            (SVal::Arg(x), SVal::Arg(y)) if x != y => {
+                                SVal::EndPlusDram { end: x, dram: y }
+                            }
+                            (SVal::Arg(dram), SVal::EndMinusStart { start, end })
+                            | (SVal::EndMinusStart { start, end }, SVal::Arg(dram))
+                                if dram != start && dram != end =>
+                            {
+                                SVal::DramEnd {
+                                    start: Some(start),
+                                    end_or_size: end,
+                                    dram,
+                                }
+                            }
+                            _ => SVal::Unknown,
+                        }
+                    } else {
+                        SVal::Unknown
+                    };
+                }
+            }
+            0x00 if (word & 0x7ff) == 0x23 => {
+                // `subu`
+                if rd != 0 {
+                    regs[rd] = match (regs[rs], regs[rt]) {
+                        (SVal::Const(x), SVal::Const(y)) => SVal::Const(x.wrapping_sub(y)),
+                        (SVal::Arg(end), SVal::Arg(start)) if end != start => {
+                            SVal::EndMinusStart { start, end }
+                        }
+                        (SVal::EndPlusDram { end, dram }, SVal::Arg(start))
+                            if start != end && start != dram =>
+                        {
+                            SVal::DramEnd {
+                                start: Some(start),
+                                end_or_size: end,
+                                dram,
+                            }
+                        }
+                        _ => SVal::Unknown,
+                    };
+                }
+            }
+            0x23 => {
+                if rt != 0 {
+                    regs[rt] = match regs[rs] {
+                        SVal::Stack(sp) => sp
+                            .checked_add(imm)
+                            .and_then(|slot| stack.get(&slot).copied())
+                            .unwrap_or(SVal::Unknown),
+                        _ => SVal::Unknown,
+                    };
+                }
+            }
+            0x2b => {
+                if rt == 29 || matches!(regs[rt], SVal::Stack(_)) {
+                    *frame_escaped = true;
+                }
+                match regs[rs] {
+                    SVal::Stack(sp) => {
+                        if let Some(slot) = sp.checked_add(imm) {
+                            if slot % 4 == 0 {
+                                stack.insert(slot, regs[rt]);
+                            } else {
+                                *unsafe_store = true;
+                            }
+                        } else {
+                            *unsafe_store = true;
+                        }
+                    }
+                    SVal::Const(base) => {
+                        let addr = base.wrapping_add(imm as u32);
+                        if rt == 29 || matches!(regs[rt], SVal::Stack(_)) {
+                            *unsafe_store = true;
+                        } else if is_pi_mmio_addr(addr)
+                            && !(is_pi_status_addr(addr) && regs[rt] == SVal::Const(2))
+                        {
+                            *unsafe_store = true;
+                        }
+                    }
+                    _ => {
+                        *unsafe_store = true;
+                    }
+                }
+            }
+            0x28 | 0x29 | 0x2a | 0x2c | 0x2d | 0x2e | 0x38..=0x3f => {
+                match regs[rs] {
+                    SVal::Stack(sp) => {
+                        if let Some(slot) = sp.checked_add(imm) {
+                            stack.retain(|&s, _| s + 4 <= (slot & !7) || s >= (slot & !7) + 8);
+                        } else {
+                            *unsafe_store = true;
+                        }
+                    }
+                    SVal::Const(base) => {
+                        let addr = base.wrapping_add(imm as u32);
+                        if is_pi_mmio_addr(addr) {
+                            *unsafe_store = true;
+                        }
+                    }
+                    _ => {
+                        *unsafe_store = true;
+                    }
+                }
+                if let Some(dst) = crate::pi_dma::epi_wrappers::written_gpr_pub(word) {
+                    regs[dst as usize] = SVal::Unknown;
+                }
+            }
+            _ => {
+                if let Some(dst) = crate::pi_dma::epi_wrappers::written_gpr_pub(word) {
+                    regs[dst as usize] = SVal::Unknown;
+                }
+            }
+        }
+        regs[0] = SVal::Const(0);
+    };
+
+    #[derive(Clone, Copy)]
+    struct DmaObs {
+        call_pc: u32,
+        dev_reg: u8,
+        dram_reg: u8,
+        size_reg: u8,
+        size_is_end: bool,
+    }
+    let mut dma_obs: Option<DmaObs> = None;
+    let mut saw_recv = false;
+    let mut saw_bss_tail = false;
+    let mut required_zero_arg: Option<u8> = None;
+    let mut align_checks: Vec<(u8, u32)> = Vec::new();
+    let mut i = 0usize;
+
+    while i < window.len() {
+        let word = window[i];
+        let pc = entry_va.wrapping_add((i as u32).wrapping_mul(4));
+        if word == 0x03e0_0008 {
+            let delay = *window.get(i + 1)?;
+            if !is_valid_delay_slot(delay) {
+                return None;
+            }
+            step_s(
+                delay,
+                &mut regs,
+                &mut stack,
+                &mut frame_escaped,
+                &mut unsafe_store,
+            );
+            if unsafe_store || regs[29] != SVal::Stack(0) || !saw_recv {
+                return None;
+            }
+            let obs = dma_obs?;
+            if let Some(z) = required_zero_arg {
+                if z == obs.dev_reg || z == obs.dram_reg || z == obs.size_reg {
+                    return None;
+                }
+            }
+            let mut required_align_mask = 0u32;
+            for (arg, mask) in align_checks {
+                if arg != obs.dev_reg && arg != obs.dram_reg && arg != obs.size_reg {
+                    return None;
+                }
+                required_align_mask |= mask;
+            }
+            // Plain 3-arg `(dev, dram, size)` wrappers are verified exclusively
+            // by `verify_wrapper_candidate` (with full `osRecvMesg` / thread-trust
+            // verification); this fallback only admits extended W4-1a shapes.
+            if !obs.size_is_end
+                && !saw_bss_tail
+                && required_zero_arg.is_none()
+                && required_align_mask == 0
+            {
+                return None;
+            }
+            return Some(PiStartDmaWrapper {
+                entry_va,
+                dram_register: obs.dram_reg,
+                device_register: obs.dev_reg,
+                size_register: obs.size_reg,
+                size_is_end: obs.size_is_end,
+                chunked: false,
+                nested_dma_call_pc: obs.call_pc,
+                callers: Vec::new(),
+                relies_on_thread_global_trust: false,
+                required_zero_arg,
+                required_align_mask,
+            });
+        }
+        match classify_control(word) {
+            ControlOp::Plain => {
+                step_s(
+                    word,
+                    &mut regs,
+                    &mut stack,
+                    &mut frame_escaped,
+                    &mut unsafe_store,
+                );
+                if unsafe_store {
+                    return None;
+                }
+                i += 1;
+            }
+            ControlOp::Jal { .. } => {
+                let delay = *window.get(i + 1)?;
+                if !is_valid_delay_slot(delay) {
+                    return None;
+                }
+                let target = direct_jal_target(word, VirtualAddress::new(pc))?;
+                step_s(
+                    delay,
+                    &mut regs,
+                    &mut stack,
+                    &mut frame_escaped,
+                    &mut unsafe_store,
+                );
+                if unsafe_store {
+                    return None;
+                }
+                if target == os_pi_start_dma {
+                    if dma_obs.is_some() {
+                        return None;
+                    }
+                    if regs[6] != SVal::Const(0) {
+                        return None;
+                    }
+                    let SVal::Arg(dev_reg) = regs[7] else {
+                        return None;
+                    };
+                    let SVal::Stack(sp) = regs[29] else {
+                        return None;
+                    };
+                    let SVal::Arg(dram_reg) = stack.get(&sp.checked_add(0x10)?).copied()? else {
+                        return None;
+                    };
+                    let (size_reg, size_is_end) = match stack.get(&sp.checked_add(0x14)?).copied()?
+                    {
+                        SVal::Arg(sz) => (sz, false),
+                        SVal::EndMinusStart { start, end } if start == dev_reg => (end, true),
+                        _ => return None,
+                    };
+                    if dev_reg == dram_reg || dev_reg == size_reg || dram_reg == size_reg {
+                        return None;
+                    }
+                    dma_obs = Some(DmaObs {
+                        call_pc: pc,
+                        dev_reg,
+                        dram_reg,
+                        size_reg,
+                        size_is_end,
+                    });
+                } else if target == os_recv_mesg && dma_obs.is_some() && !saw_recv {
+                    if regs[6] != SVal::Const(1) {
+                        return None;
+                    }
+                    saw_recv = true;
+                } else {
+                    let helper_idx = target_word_index(target, image_va_start, words.len())?;
+                    let helper_slice = words.get(helper_idx..)?;
+                    let ok_helper =
+                        crate::pi_dma::epi_wrappers::is_cache_maintenance_leaf(helper_slice)
+                            || (dma_obs.is_some() && saw_recv && is_zero_fill_leaf(helper_slice));
+                    if !ok_helper {
+                        return None;
+                    }
+                }
+                for r in 1..32u8 {
+                    if !is_callee_saved_gpr(r) {
+                        regs[r as usize] = SVal::Unknown;
+                    }
+                }
+                if frame_escaped {
+                    stack.clear();
+                } else if let SVal::Stack(sp) = regs[29] {
+                    let arg_area = if target == os_pi_start_dma { 0x1c } else { 0x10 };
+                    if let Some(floor) = sp.checked_add(arg_area) {
+                        stack.retain(|&slot, _| slot >= floor);
+                    } else {
+                        stack.clear();
+                    }
+                } else {
+                    stack.clear();
+                }
+                i += 2;
+            }
+            ControlOp::J { target } => {
+                let delay = *window.get(i + 1)?;
+                if !is_valid_delay_slot(delay) {
+                    return None;
+                }
+                let target_va = (pc.wrapping_add(4) & 0xf000_0000) | (target << 2);
+                let target_idx = target_word_index(target_va, entry_va, window.len())?;
+                if target_idx <= i + 1 {
+                    return None;
+                }
+                step_s(
+                    delay,
+                    &mut regs,
+                    &mut stack,
+                    &mut frame_escaped,
+                    &mut unsafe_store,
+                );
+                if unsafe_store {
+                    return None;
+                }
+                i = target_idx;
+            }
+            ControlOp::UnconditionalBranch { target } => {
+                let delay = *window.get(i + 1)?;
+                if !is_valid_delay_slot(delay) {
+                    return None;
+                }
+                let target_va = pc.wrapping_add(4).wrapping_add(target.wrapping_mul(4));
+                let target_idx = target_word_index(target_va, entry_va, window.len())?;
+                if target_idx <= i + 1 {
+                    return None;
+                }
+                step_s(
+                    delay,
+                    &mut regs,
+                    &mut stack,
+                    &mut frame_escaped,
+                    &mut unsafe_store,
+                );
+                if unsafe_store {
+                    return None;
+                }
+                i = target_idx;
+            }
+            ControlOp::Branch { target, link: false } => {
+                let delay = *window.get(i + 1)?;
+                if !is_valid_delay_slot(delay) {
+                    return None;
+                }
+                let target_va = pc.wrapping_add(4).wrapping_add(target.wrapping_mul(4));
+                let target_idx = target_word_index(target_va, entry_va, window.len())?;
+                if target_idx <= i + 1 {
+                    return None;
+                }
+                let op = word >> 26;
+                let rs = ((word >> 21) & 0x1f) as usize;
+                let rt = ((word >> 16) & 0x1f) as usize;
+                let tested_zero_reg = if rt == 0 && rs != 0 {
+                    Some(rs)
+                } else if rs == 0 && rt != 0 {
+                    Some(rt)
+                } else {
+                    None
+                };
+
+                // Guard 1: Pre-DMA alignment assert (`beq $align_test, $0, ok`
+                // where the fallthrough calls a pure non-returning infinite hang).
+                if dma_obs.is_none() && op == 0x04 {
+                    if let Some(tr) = tested_zero_reg {
+                        if let SVal::AlignTest { arg, mask } = regs[tr] {
+                            let mut found_hang = false;
+                            let mut k = i + 2;
+                            while k < target_idx {
+                                let w = window[k];
+                                let kpc = entry_va.wrapping_add((k as u32).wrapping_mul(4));
+                                match classify_control(w) {
+                                    ControlOp::Plain => {
+                                        let wop = w >> 26;
+                                        if matches!(
+                                            wop,
+                                            0x28..=0x2e | 0x38..=0x3f
+                                        ) {
+                                            break;
+                                        }
+                                        k += 1;
+                                    }
+                                    ControlOp::Jal { .. } => {
+                                        let Some(t) = direct_jal_target(w, VirtualAddress::new(kpc))
+                                        else {
+                                            break;
+                                        };
+                                        if k + 1 < target_idx
+                                            && is_valid_delay_slot(window[k + 1])
+                                            && is_infinite_hang_target(words, image_va_start, t)
+                                        {
+                                            found_hang = true;
+                                        }
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            if found_hang {
+                                align_checks.push((arg, mask));
+                                step_s(
+                                    delay,
+                                    &mut regs,
+                                    &mut stack,
+                                    &mut frame_escaped,
+                                    &mut unsafe_store,
+                                );
+                                if unsafe_store {
+                                    return None;
+                                }
+                                i = target_idx;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // Guard 2: Post-DMA caller-zero blocking `osRecvMesg` guard
+                // (`bne $flag_arg, $0, noblock_path` -> require caller flag == 0).
+                if dma_obs.is_some() && !saw_recv && op == 0x05 {
+                    if let Some(tr) = tested_zero_reg {
+                        if let SVal::Arg(flag_arg) = regs[tr] {
+                            if required_zero_arg.is_none() || required_zero_arg == Some(flag_arg) {
+                                required_zero_arg = Some(flag_arg);
+                                step_s(
+                                    delay,
+                                    &mut regs,
+                                    &mut stack,
+                                    &mut frame_escaped,
+                                    &mut unsafe_store,
+                                );
+                                if unsafe_store {
+                                    return None;
+                                }
+                                i += 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // Guard 3: Post-DMA, post-osRecvMesg inline `.bss` zero-fill tail
+                // (`beq $cmp, $0, epilogue` skipping a pure `$zero`-store loop
+                // whose cursor starts at `dram + size` and advances positively).
+                if let (Some(obs), true, 0x04) = (dma_obs, saw_recv, op) {
+                    let expected_end = if obs.size_is_end {
+                        SVal::DramEnd {
+                            start: Some(obs.dev_reg),
+                            end_or_size: obs.size_reg,
+                            dram: obs.dram_reg,
+                        }
+                    } else {
+                        SVal::DramEnd {
+                            start: None,
+                            end_or_size: obs.size_reg,
+                            dram: obs.dram_reg,
+                        }
+                    };
+                    let cursor_reg = (1..32u8)
+                        .find(|&r| !is_callee_saved_gpr(r) && regs[r as usize] == expected_end);
+                    if let Some(cur_r) = cursor_reg {
+                        let allowed_dst = |r: u8| matches!(r, 0..=15 | 24..=25);
+                        let mut saw_zero_store = false;
+                        let mut saw_backedge = false;
+                        let mut stride = 0i32;
+                        let mut ok_loop = true;
+                        for k in (i + 1)..target_idx {
+                            let w = window[k];
+                            if w == 0 {
+                                continue;
+                            }
+                            let wop = w >> 26;
+                            let wrs = ((w >> 21) & 0x1f) as u8;
+                            let wrt = ((w >> 16) & 0x1f) as u8;
+                            let wrd = ((w >> 11) & 0x1f) as u8;
+                            let wimm = i32::from((w & 0xffff) as i16);
+                            match classify_control(w) {
+                                ControlOp::Plain => match wop {
+                                    0x00 => {
+                                        let funct = w & 0x3f;
+                                        if !allowed_dst(wrd)
+                                            || wrd == cur_r
+                                            || !matches!(
+                                                funct,
+                                                0x00 | 0x02
+                                                    | 0x03
+                                                    | 0x20..=0x27
+                                                    | 0x2a
+                                                    | 0x2b
+                                            )
+                                        {
+                                            ok_loop = false;
+                                            break;
+                                        }
+                                    }
+                                    0x08 | 0x09 => {
+                                        if !allowed_dst(wrt) {
+                                            ok_loop = false;
+                                            break;
+                                        }
+                                        if wrt == cur_r {
+                                            if wrs == cur_r
+                                                && matches!(wimm, 1 | 2 | 4 | 8)
+                                                && (stride == 0 || stride == wimm)
+                                            {
+                                                stride = wimm;
+                                            } else {
+                                                ok_loop = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    0x0a..=0x0f => {
+                                        if !allowed_dst(wrt) || wrt == cur_r {
+                                            ok_loop = false;
+                                            break;
+                                        }
+                                    }
+                                    0x28 | 0x29 | 0x2b | 0x3f => {
+                                        let min_off = if stride > 0 { -stride } else { 0 };
+                                        if wrt == 0 && wrs == cur_r && wimm >= min_off && wimm <= 8
+                                        {
+                                            saw_zero_store = true;
+                                        } else {
+                                            ok_loop = false;
+                                            break;
+                                        }
+                                    }
+                                    _ => {
+                                        ok_loop = false;
+                                        break;
+                                    }
+                                },
+                                ControlOp::Branch { target: bt, link: false }
+                                    if !saw_backedge =>
+                                {
+                                    let kpc = entry_va.wrapping_add((k as u32).wrapping_mul(4));
+                                    let bt_va =
+                                        kpc.wrapping_add(4).wrapping_add(bt.wrapping_mul(4));
+                                    let Some(bt_idx) =
+                                        target_word_index(bt_va, entry_va, window.len())
+                                    else {
+                                        ok_loop = false;
+                                        break;
+                                    };
+                                    if bt_idx > i && bt_idx <= k && k + 2 == target_idx {
+                                        saw_backedge = true;
+                                    } else {
+                                        ok_loop = false;
+                                        break;
+                                    }
+                                }
+                                _ => {
+                                    ok_loop = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok_loop && saw_zero_store && saw_backedge && stride > 0 {
+                            saw_bss_tail = true;
+                            for r in 1..32u8 {
+                                if !is_callee_saved_gpr(r) {
+                                    regs[r as usize] = SVal::Unknown;
+                                }
+                            }
+                            i = target_idx;
+                            continue;
+                        }
+                    }
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Verify a single-loop chunked `osPiStartDma(..., OS_READ)` wrapper (both
+/// min-clamp single-loop wrappers and two-phase fixed-chunk + remainder wrappers,
+/// supporting both `$s`-register and IDO `-O0` stack-spilled cursors) with the
+/// same R3-hardened inductive backedge proof discipline as
+/// `epi_wrappers::verify_chunked_epi_level1_wrapper`.
+fn verify_chunked_pi_wrapper(
+    words: &[u32],
+    image_va_start: u32,
+    window: &[u32],
+    entry_va: u32,
+    os_pi_start_dma: u32,
+    context: DmaWrapperContext,
+) -> Option<PiStartDmaWrapper> {
+    verify_chunked_pi_min_clamp_loop(
+        words,
+        image_va_start,
+        window,
+        entry_va,
+        os_pi_start_dma,
+        context,
+    )
+    .or_else(|| {
+        verify_chunked_pi_fixed_plus_rem_loop(
+            words,
+            image_va_start,
+            window,
+            entry_va,
+            os_pi_start_dma,
+            context,
+        )
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CVal {
+    Unknown,
+    Const(u32),
+    Stack(i32),
+    Arg(u8),
+    /// Masked single-argument flag (`andi $r, $arg, mask`) for pre-loop zero guard.
+    FlagArg(u8),
+    /// Alignment check (`andi $r, $arg, mask`) for pre-loop aligned fast path.
+    AlignTest { arg: u8, mask: u32 },
+    /// `rem < bound` boolean from `slti`/`sltiu`/`sltu`.
+    LtCapPlusOne { size_reg: u8, cap: u32, bound: u32 },
+    /// Verified `min(rem, cap)` chunk size.
+    Chunk { size_reg: u8, cap: u32 },
+    /// Cursor (`dev` or `dram`) advanced once by `chunk` (or fixed `cap`).
+    AdvancedCursor { base_reg: u8, cap: u32 },
+    /// Remainder reduced once by `chunk` (or fixed `cap`).
+    ReducedRem { size_reg: u8, cap: u32 },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Holder {
+    Reg(u8),
+    Stack(i32),
+}
+
+fn read_holder(regs: &[CVal; 32], stack: &BTreeMap<i32, CVal>, h: Holder) -> CVal {
+    match h {
+        Holder::Reg(r) => regs[r as usize],
+        Holder::Stack(slot) => stack.get(&slot).copied().unwrap_or(CVal::Unknown),
+    }
+}
+
+/// Step one plain instruction for chunked `osPiStartDma` verification.
+/// Returns `false` (fail-closed) on any disallowed PI MMIO store or unknown-base
+/// memory store.
+fn step_chunked_pi_word(
+    word: u32,
+    regs: &mut [CVal; 32],
+    stack: &mut BTreeMap<i32, CVal>,
+    allow_fixed_cap_step: Option<u32>,
+    allow_sp_escape: bool,
+    sp_escaped: &mut bool,
+) -> bool {
+    if word == 0 {
+        return true;
+    }
+    let op = word >> 26;
+    let rs = ((word >> 21) & 0x1f) as usize;
+    let rt = ((word >> 16) & 0x1f) as usize;
+    let rd = ((word >> 11) & 0x1f) as usize;
+    let imm = i32::from((word & 0xffff) as i16);
+    let uimm = word & 0xffff;
+
+    match op {
+        0x0f => {
+            if rt != 0 {
+                regs[rt] = CVal::Const(uimm << 16);
+            }
+        }
+        0x08 | 0x09 => {
+            if rt != 0 {
+                if rs == 29 && rt != 29 && !allow_sp_escape {
+                    *sp_escaped = true;
+                }
+                regs[rt] = match regs[rs] {
+                    CVal::Const(c) => CVal::Const(c.wrapping_add(imm as u32)),
+                    CVal::Stack(sp) => sp.checked_add(imm).map_or(CVal::Unknown, CVal::Stack),
+                    other if imm == 0 => other,
+                    _ => CVal::Unknown,
+                };
+            }
+        }
+        0x0a | 0x0b => {
+            // `slti` / `sltiu`
+            if rt != 0 {
+                regs[rt] = if imm > 0 {
+                    let bound = imm as u32;
+                    match regs[rs] {
+                        CVal::Arg(size_reg) | CVal::ReducedRem { size_reg, .. }
+                            if bound > 1
+                                && bound - 1 <= MAX_CHUNK_CAP_BYTES
+                                && (bound - 1).is_multiple_of(4) =>
+                        {
+                            CVal::LtCapPlusOne {
+                                size_reg,
+                                cap: bound - 1,
+                                bound,
+                            }
+                        }
+                        _ => CVal::Unknown,
+                    }
+                } else {
+                    CVal::Unknown
+                };
+            }
+        }
+        0x0c => {
+            // `andi`
+            if rt != 0 {
+                regs[rt] = match regs[rs] {
+                    CVal::Arg(arg) if matches!(uimm, 1 | 3 | 7 | 15) => {
+                        CVal::AlignTest { arg, mask: uimm }
+                    }
+                    CVal::Arg(arg) if uimm != 0 => CVal::FlagArg(arg),
+                    CVal::Const(c) => CVal::Const(c & uimm),
+                    _ => CVal::Unknown,
+                };
+            }
+        }
+        0x0d => {
+            if rt != 0 {
+                regs[rt] = match regs[rs] {
+                    CVal::Const(c) => CVal::Const(c | uimm),
+                    other if uimm == 0 => other,
+                    _ => CVal::Unknown,
+                };
+            }
+        }
+        0x00 if matches!(word & 0x7ff, 0x21 | 0x25 | 0x2d) => {
+            if rd != 0 {
+                if (rs == 29 || rt == 29) && rd != 29 && !allow_sp_escape {
+                    *sp_escaped = true;
+                }
+                let a = regs[rs];
+                let b = regs[rt];
+                regs[rd] = if rt == 0 {
+                    a
+                } else if rs == 0 {
+                    b
+                } else if (word & 0x3f) == 0x21 {
+                    match (a, b) {
+                        (CVal::Const(x), CVal::Const(y)) => CVal::Const(x.wrapping_add(y)),
+                        (CVal::Arg(base_reg), CVal::Chunk { cap, .. })
+                        | (CVal::Chunk { cap, .. }, CVal::Arg(base_reg)) => {
+                            CVal::AdvancedCursor { base_reg, cap }
+                        }
+                        (CVal::Arg(base_reg), CVal::Const(c))
+                        | (CVal::Const(c), CVal::Arg(base_reg))
+                            if allow_fixed_cap_step == Some(c) =>
+                        {
+                            CVal::AdvancedCursor { base_reg, cap: c }
+                        }
+                        (CVal::Arg(size_reg), CVal::Const(neg))
+                        | (CVal::Const(neg), CVal::Arg(size_reg))
+                            if allow_fixed_cap_step.is_some_and(|c| neg == c.wrapping_neg()) =>
+                        {
+                            CVal::ReducedRem {
+                                size_reg,
+                                cap: allow_fixed_cap_step.unwrap(),
+                            }
+                        }
+                        _ => CVal::Unknown,
+                    }
+                } else {
+                    CVal::Unknown
+                };
+            }
+        }
+        0x00 if (word & 0x7ff) == 0x23 => {
+            // `subu`
+            if rd != 0 {
+                regs[rd] = match (regs[rs], regs[rt]) {
+                    (CVal::Arg(size_reg), CVal::Chunk { size_reg: c_sz, cap })
+                        if size_reg == c_sz =>
+                    {
+                        CVal::ReducedRem { size_reg, cap }
+                    }
+                    (CVal::Arg(size_reg), CVal::Const(c)) if allow_fixed_cap_step == Some(c) => {
+                        CVal::ReducedRem { size_reg, cap: c }
+                    }
+                    _ => CVal::Unknown,
+                };
+            }
+        }
+        0x00 if (word & 0x7ff) == 0x2b => {
+            // `sltu`
+            if rd != 0 {
+                regs[rd] = match (regs[rs], regs[rt]) {
+                    (CVal::Arg(size_reg) | CVal::ReducedRem { size_reg, .. }, CVal::Const(bound)) => {
+                        if bound > 1
+                            && bound - 1 <= MAX_CHUNK_CAP_BYTES
+                            && (bound - 1).is_multiple_of(4)
+                        {
+                            CVal::LtCapPlusOne {
+                                size_reg,
+                                cap: bound - 1,
+                                bound,
+                            }
+                        } else if bound > 0
+                            && bound <= MAX_CHUNK_CAP_BYTES
+                            && bound.is_multiple_of(4)
+                        {
+                            CVal::LtCapPlusOne {
+                                size_reg,
+                                cap: bound,
+                                bound,
+                            }
+                        } else {
+                            CVal::Unknown
+                        }
+                    }
+                    _ => CVal::Unknown,
+                };
+            }
+        }
+        0x23 => {
+            if rt != 0 {
+                regs[rt] = match regs[rs] {
+                    CVal::Stack(sp) => sp
+                        .checked_add(imm)
+                        .and_then(|slot| stack.get(&slot).copied())
+                        .unwrap_or(CVal::Unknown),
+                    _ => CVal::Unknown,
+                };
+            }
+        }
+        0x2b => {
+            if rt == 29 || (!allow_sp_escape && matches!(regs[rt], CVal::Stack(_))) {
+                *sp_escaped = true;
+            }
+            match regs[rs] {
+                CVal::Stack(sp) => {
+                    let Some(slot) = sp.checked_add(imm) else {
+                        return false;
+                    };
+                    if slot % 4 != 0 {
+                        return false;
+                    }
+                    stack.insert(slot, regs[rt]);
+                }
+                CVal::Const(base) => {
+                    let addr = base.wrapping_add(imm as u32);
+                    if rt == 29 || matches!(regs[rt], CVal::Stack(_)) {
+                        return false;
+                    }
+                    if is_pi_mmio_addr(addr)
+                        && !(is_pi_status_addr(addr) && regs[rt] == CVal::Const(2))
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        0x28 | 0x29 | 0x2a | 0x2c | 0x2d | 0x2e | 0x38..=0x3f => {
+            match regs[rs] {
+                CVal::Stack(sp) => {
+                    let Some(slot) = sp.checked_add(imm) else {
+                        return false;
+                    };
+                    stack.retain(|&s, _| s + 4 <= (slot & !7) || s >= (slot & !7) + 8);
+                }
+                CVal::Const(base) => {
+                    let addr = base.wrapping_add(imm as u32);
+                    if is_pi_mmio_addr(addr) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+            if let Some(dst) = crate::pi_dma::epi_wrappers::written_gpr_pub(word) {
+                regs[dst as usize] = CVal::Unknown;
+            }
+        }
+        _ => {
+            if let Some(dst) = crate::pi_dma::epi_wrappers::written_gpr_pub(word) {
+                regs[dst as usize] = CVal::Unknown;
+            }
+        }
+    }
+    regs[0] = CVal::Const(0);
+    true
+}
+
+/// Check if `[start..end)` is a pure read-only global spin-wait block ending at
+/// `branch_idx` (`lui/addiu/lw` only, writing only temporaries, zero stores/calls).
+fn is_readonly_spin_wait_body(window: &[u32], start: usize, branch_idx: usize) -> bool {
+    if start >= branch_idx || branch_idx - start > 4 {
+        return false;
+    }
+    for &w in &window[start..branch_idx] {
+        if w == 0 {
+            continue;
+        }
+        if !matches!(classify_control(w), ControlOp::Plain) {
+            return false;
+        }
+        let op = w >> 26;
+        let rt = ((w >> 16) & 0x1f) as u8;
+        if !matches!(op, 0x0f | 0x09 | 0x23) || is_callee_saved_gpr(rt) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Check if `[start..end)` is an inescapable non-returning hang region (no
+/// `jr $ra`, no branch/jump escaping outside `[start..end)`, ending in a
+/// self-loop `j`/`b` inside `[start..end)` or a `jal` to `is_infinite_hang_target`).
+fn is_nonreturning_hang_region(
+    words: &[u32],
+    image_va_start: u32,
+    window: &[u32],
+    entry_va: u32,
+    start: usize,
+    end: usize,
+) -> bool {
+    if start >= end || end > window.len() {
+        return false;
+    }
+    let mut k = start;
+    while k < end {
+        let w = window[k];
+        let pc = entry_va.wrapping_add((k as u32).wrapping_mul(4));
+        match classify_control(w) {
+            ControlOp::Plain => {
+                k += 1;
+            }
+            ControlOp::Jal { .. } => {
+                let Some(t) = direct_jal_target(w, VirtualAddress::new(pc)) else {
+                    return false;
+                };
+                if k + 1 >= end || !is_valid_delay_slot(window[k + 1]) {
+                    return false;
+                }
+                if is_infinite_hang_target(words, image_va_start, t) {
+                    return true;
+                }
+                k += 2;
+            }
+            ControlOp::J { target } => {
+                if k + 1 >= end || !is_valid_delay_slot(window[k + 1]) {
+                    return false;
+                }
+                let dest_va = (pc.wrapping_add(4) & 0xf000_0000) | (target << 2);
+                let Some(dest_idx) = target_word_index(dest_va, entry_va, window.len()) else {
+                    return false;
+                };
+                return dest_idx >= start && dest_idx <= k && k + 2 == end;
+            }
+            ControlOp::UnconditionalBranch { target } => {
+                if k + 1 >= end || !is_valid_delay_slot(window[k + 1]) {
+                    return false;
+                }
+                let dest_va = pc.wrapping_add(4).wrapping_add(target.wrapping_mul(4));
+                let Some(dest_idx) = target_word_index(dest_va, entry_va, window.len()) else {
+                    return false;
+                };
+                return dest_idx >= start && dest_idx <= k && k + 2 == end;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn verify_chunked_pi_min_clamp_loop(
+    words: &[u32],
+    image_va_start: u32,
+    window: &[u32],
+    entry_va: u32,
+    os_pi_start_dma: u32,
+    context: DmaWrapperContext,
+) -> Option<PiStartDmaWrapper> {
+    let os_recv_mesg = context.os_recv_mesg?.get();
+
+    let mut regs = [CVal::Unknown; 32];
+    regs[0] = CVal::Const(0);
+    for r in 4..=7u8 {
+        regs[r as usize] = CVal::Arg(r);
+    }
+    regs[29] = CVal::Stack(0);
+    let mut stack = BTreeMap::<i32, CVal>::new();
+    let mut sp_escaped = false;
+    let mut required_zero_arg: Option<u8> = None;
+    let mut align_checks: Vec<(u8, u32)> = Vec::new();
+
+    // Phase 1: walk prologue until the loop's zero-length guard
+    // `beq $rem, $zero, exit_idx` (permitting pre-loop cache/save leaves,
+    // read-only spin-waits, non-returning hang guards, alignment fast-path
+    // guards, and caller-zero flag skip guards).
+    let mut i = 0usize;
+    let mut exit_idx: Option<usize> = None;
+    let mut size_arg_reg: Option<u8> = None;
+    let mut rem_holder: Option<Holder> = None;
+    let mut entry_slti_reg: Option<u8> = None;
+    let mut entry_delay_word: u32 = 0;
+
+    while i < window.len() {
+        let word = window[i];
+        let pc = entry_va.wrapping_add((i as u32).wrapping_mul(4));
+        match classify_control(word) {
+            ControlOp::Plain => {
+                if !step_chunked_pi_word(word, &mut regs, &mut stack, None, true, &mut sp_escaped) {
+                    return None;
+                }
+                i += 1;
+            }
+            ControlOp::Jal { .. } => {
+                let delay = *window.get(i + 1)?;
+                if !is_valid_delay_slot(delay) {
+                    return None;
+                }
+                let target = direct_jal_target(word, VirtualAddress::new(pc))?;
+                if !step_chunked_pi_word(delay, &mut regs, &mut stack, None, true, &mut sp_escaped)
+                {
+                    return None;
+                }
+                let helper_idx = target_word_index(target, image_va_start, words.len())?;
+                let helper_slice = words.get(helper_idx..)?;
+                if crate::pi_dma::epi_wrappers::is_cache_maintenance_leaf(helper_slice) {
+                    // Preserves stack slots above caller arg area.
+                    if let CVal::Stack(sp) = regs[29] {
+                        let floor = sp.checked_add(0x10)?;
+                        stack.retain(|&slot, _| slot >= floor);
+                    } else {
+                        stack.clear();
+                    }
+                } else if let Some(save_len) = is_stack_reg_save_leaf(helper_slice) {
+                    let CVal::Stack(buf_off) = regs[4] else {
+                        return None;
+                    };
+                    let buf_end = buf_off.checked_add(save_len)?;
+                    stack.retain(|&slot, _| slot + 4 <= buf_off || slot >= buf_end);
+                } else {
+                    return None;
+                }
+                for r in 1..32u8 {
+                    if !is_callee_saved_gpr(r) {
+                        regs[r as usize] = CVal::Unknown;
+                    }
+                }
+                i += 2;
+            }
+            ControlOp::Branch { target, link: false }
+            | ControlOp::BranchLikely { target, link: false } => {
+                let likely = matches!(classify_control(word), ControlOp::BranchLikely { .. });
+                let delay = *window.get(i + 1)?;
+                if !is_valid_delay_slot(delay) {
+                    return None;
+                }
+                let target_va = pc.wrapping_add(4).wrapping_add(target.wrapping_mul(4));
+                let target_idx = target_word_index(target_va, entry_va, window.len())?;
+                let op = word >> 26;
+                let rs = ((word >> 21) & 0x1f) as usize;
+                let rt = ((word >> 16) & 0x1f) as usize;
+
+                // Pre-loop read-only global spin-wait (`beq`/`bne` back <= 3 words).
+                if !likely && target_idx < i && is_readonly_spin_wait_body(window, target_idx, i) {
+                    if !step_chunked_pi_word(
+                        delay,
+                        &mut regs,
+                        &mut stack,
+                        None,
+                        true,
+                        &mut sp_escaped,
+                    ) {
+                        return None;
+                    }
+                    i += 2;
+                    continue;
+                }
+
+                if target_idx <= i + 1 {
+                    return None;
+                }
+                let tested_zero = if rt == 0 && rs != 0 {
+                    Some(rs as u8)
+                } else if rs == 0 && rt != 0 {
+                    Some(rt as u8)
+                } else {
+                    None
+                };
+
+                // Alignment fast-path guard (`bne`/`bnel $align_test, $0, slow_path`).
+                if matches!(op, 0x05 | 0x15) {
+                    if let Some(tr) = tested_zero {
+                        if let CVal::AlignTest { arg, mask } = regs[tr as usize] {
+                            align_checks.push((arg, mask));
+                            if !likely
+                                && !step_chunked_pi_word(
+                                    delay,
+                                    &mut regs,
+                                    &mut stack,
+                                    None,
+                                    true,
+                                    &mut sp_escaped,
+                                )
+                            {
+                                return None;
+                            }
+                            i += 2;
+                            continue;
+                        }
+                    }
+                }
+
+                if likely {
+                    return None;
+                }
+
+                // Pre-loop non-returning hang guard (`beq`/`bne` skipping hang region).
+                if matches!(op, 0x04 | 0x05)
+                    && is_nonreturning_hang_region(
+                        words,
+                        image_va_start,
+                        window,
+                        entry_va,
+                        i + 2,
+                        target_idx,
+                    )
+                {
+                    if !step_chunked_pi_word(
+                        delay,
+                        &mut regs,
+                        &mut stack,
+                        None,
+                        true,
+                        &mut sp_escaped,
+                    ) {
+                        return None;
+                    }
+                    i = target_idx;
+                    continue;
+                }
+
+                // Pre-loop caller-zero flag skip guard (`beq $flag, $0, skip_target`).
+                if op == 0x04 {
+                    if let Some(tr) = tested_zero {
+                        let flag_arg = match regs[tr as usize] {
+                            CVal::FlagArg(a) => Some(a),
+                            _ => None,
+                        };
+                        if let Some(a) = flag_arg {
+                            if required_zero_arg.is_none() || required_zero_arg == Some(a) {
+                                required_zero_arg = Some(a);
+                                if !step_chunked_pi_word(
+                                    delay,
+                                    &mut regs,
+                                    &mut stack,
+                                    None,
+                                    true,
+                                    &mut sp_escaped,
+                                ) {
+                                    return None;
+                                }
+                                i = target_idx;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // Zero-length guard (`beq $rem, $zero, exit_idx`).
+                if op == 0x04 {
+                    if let Some(tr) = tested_zero {
+                        if let CVal::Arg(sz_arg) = regs[tr as usize] {
+                            // If this is an early zero-length exit guard followed
+                            // later (strictly before the first `jal os_pi_start_dma`)
+                            // by another `beq $rem, $zero, exit_idx` targeting the
+                            // same epilogue, step delay slot and continue Phase 1.
+                            let first_dma_idx = window
+                                .iter()
+                                .enumerate()
+                                .position(|(k, &kw)| {
+                                    let kpc = entry_va.wrapping_add((k as u32).wrapping_mul(4));
+                                    direct_jal_target(kw, VirtualAddress::new(kpc))
+                                        == Some(os_pi_start_dma)
+                                })
+                                .unwrap_or(window.len());
+                            let scan_end = target_idx.min(first_dma_idx);
+                            let has_later_zero_guard = (i + 2..scan_end).any(|k| {
+                                let kw = window[k];
+                                if (kw >> 26) != 0x04 {
+                                    return false;
+                                }
+                                let disp = i32::from((kw & 0xffff) as i16);
+                                (k as isize + 1 + disp as isize) == target_idx as isize
+                            });
+                            if has_later_zero_guard {
+                                if !step_chunked_pi_word(
+                                    delay,
+                                    &mut regs,
+                                    &mut stack,
+                                    None,
+                                    true,
+                                    &mut sp_escaped,
+                                ) {
+                                    return None;
+                                }
+                                i += 2;
+                                continue;
+                            }
+
+                            // Determine whether `rem` lives in a callee-saved register
+                            // or in a unique stack-spilled slot above `$sp + 0x1c`.
+                            let holder = if is_callee_saved_gpr(tr) {
+                                Holder::Reg(tr)
+                            } else {
+                                let CVal::Stack(sp) = regs[29] else {
+                                    return None;
+                                };
+                                let min_slot = sp.checked_add(0x1c)?;
+                                let mut slots = stack.iter().filter_map(|(&slot, &v)| {
+                                    (slot >= min_slot && v == CVal::Arg(sz_arg)).then_some(slot)
+                                });
+                                let only = slots.next()?;
+                                if slots.next().is_some() {
+                                    return None;
+                                }
+                                Holder::Stack(only)
+                            };
+
+                            if !step_chunked_pi_word(
+                                delay,
+                                &mut regs,
+                                &mut stack,
+                                None,
+                                true,
+                                &mut sp_escaped,
+                            ) {
+                                return None;
+                            }
+                            if matches!(delay >> 26, 0x0a | 0x0b) {
+                                let dst = ((delay >> 16) & 0x1f) as u8;
+                                if dst != 0
+                                    && matches!(
+                                        regs[dst as usize],
+                                        CVal::LtCapPlusOne { size_reg, .. } if size_reg == sz_arg
+                                    )
+                                {
+                                    entry_slti_reg = Some(dst);
+                                }
+                            }
+                            entry_delay_word = delay;
+                            size_arg_reg = Some(sz_arg);
+                            rem_holder = Some(holder);
+                            exit_idx = Some(target_idx);
+                            i += 2;
+                            break;
+                        }
+                    }
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+
+    let (exit_idx, size_arg_reg, rem_holder) = (exit_idx?, size_arg_reg?, rem_holder?);
+    let stack_spilled = matches!(rem_holder, Holder::Stack(_));
+
+    // Step any hoisted loop-invariant constant setup (`lui`/`addiu`/`ori` into
+    // callee-saved registers like `&mq`, or a preceding `lui` into a temporary
+    // register that feeds it) situated between the zero-length guard and the
+    // actual `loop_head` clamp.
+    while i < exit_idx {
+        let w = window[i];
+        let wop = w >> 26;
+        let wrt = ((w >> 16) & 0x1f) as u8;
+        let is_hoisted_cs = matches!(wop, 0x0f | 0x09 | 0x0d)
+            && is_callee_saved_gpr(wrt)
+            && wrt != 29
+            && !matches!(regs[wrt as usize], CVal::Arg(_))
+            && entry_slti_reg != Some(wrt);
+        let is_hoisted_tmp_lui =
+            wop == 0x0f && !is_callee_saved_gpr(wrt) && wrt != 0 && entry_slti_reg != Some(wrt);
+        if matches!(classify_control(w), ControlOp::Plain) && (is_hoisted_cs || is_hoisted_tmp_lui)
+        {
+            if !step_chunked_pi_word(w, &mut regs, &mut stack, None, true, &mut sp_escaped) {
+                return None;
+            }
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let loop_head = i;
+
+    // Invariant #1: Clear caller-saved registers at `loop_head` (preserving ONLY
+    // a live `entry_slti_reg` from the entry delay slot), clear non-cursor stack
+    // slots in `$s`-reg mode, and snapshot `loop_regs`/`loop_sp`/`loop_stack`.
+    for r in 1..32u8 {
+        if !is_callee_saved_gpr(r) && entry_slti_reg != Some(r) {
+            regs[r as usize] = CVal::Unknown;
+        }
+    }
+    let CVal::Stack(loop_sp_val) = regs[29] else {
+        return None;
+    };
+    let min_preserved_slot = loop_sp_val.checked_add(0x1c)?;
+    if stack_spilled {
+        stack.retain(|&slot, _| slot >= min_preserved_slot);
+    } else {
+        stack.clear();
+    }
+    let loop_sp = regs[29];
+    let loop_regs = regs;
+    let loop_stack = stack.clone();
+    sp_escaped = false;
+
+    // Phase 2 (Invariant #2): Clamp `chunk = min(rem, cap)` at `loop_head`.
+    // Allow optional `lw`/`move` loading `rem` from its stack slot followed by
+    // `slti`/`sltiu $cmp, $rem, cap+1` inside `loop_head` (writing `cmp_reg`),
+    // OR `slti`/`sltiu` in BOTH entry delay slot AND backedge delay slot.
+    let mut header_cmp_dst: Option<u8> = None;
+    let mut header_steps = 0usize;
+    while i < exit_idx && header_steps < 4 {
+        let w = window[i];
+        if !matches!(classify_control(w), ControlOp::Plain) {
+            break;
+        }
+        let wop = w >> 26;
+        if matches!(wop, 0x0a | 0x0b) {
+            let dst = ((w >> 16) & 0x1f) as u8;
+            if !step_chunked_pi_word(w, &mut regs, &mut stack, None, false, &mut sp_escaped) {
+                return None;
+            }
+            header_cmp_dst = (dst != 0
+                && matches!(
+                    regs[dst as usize],
+                    CVal::LtCapPlusOne { size_reg, .. } if size_reg == size_arg_reg
+                ))
+            .then_some(dst);
+            i += 1;
+            break;
+        }
+        // Only allow loading/moving `rem` before `slti`/`sltiu` (e.g. IDO -O0
+        // `lw $fp, 100($sp); addu $v1, $fp, $0`).
+        if matches!(wop, 0x23) || (wop == 0x00 && matches!(w & 0x7ff, 0x21 | 0x25 | 0x2d)) {
+            if !step_chunked_pi_word(w, &mut regs, &mut stack, None, false, &mut sp_escaped) {
+                return None;
+            }
+            i += 1;
+            header_steps += 1;
+        } else {
+            return None;
+        }
+    }
+
+    let branch_word = *window.get(i)?;
+    let branch_op = branch_word >> 26;
+    if !matches!(branch_op, 0x04 | 0x05 | 0x14) {
+        return None;
+    }
+    let br_rs = ((branch_word >> 21) & 0x1f) as u8;
+    let br_rt = ((branch_word >> 16) & 0x1f) as u8;
+    let cmp_reg = if br_rt == 0 && br_rs != 0 {
+        br_rs
+    } else if br_rs == 0 && br_rt != 0 {
+        br_rt
+    } else {
+        return None;
+    };
+    let slti_in_loop_header = header_cmp_dst == Some(cmp_reg);
+    if !slti_in_loop_header && entry_slti_reg != Some(cmp_reg) {
+        return None;
+    }
+    let CVal::LtCapPlusOne {
+        size_reg: cmp_sz,
+        cap,
+        bound,
+    } = regs[cmp_reg as usize]
+    else {
+        return None;
+    };
+    if cmp_sz != size_arg_reg || bound != cap + 1 {
+        return None;
+    }
+    let br_disp = i32::from((branch_word & 0xffff) as i16);
+    let merge_idx = usize::try_from(i as isize + 1 + br_disp as isize).ok()?;
+    if merge_idx >= exit_idx {
+        return None;
+    }
+
+    // Evaluate both clamp arms symmetrically and identify the unique `chunk_gpr`
+    // that equals `Arg(size_arg_reg)` when `rem <= cap` and `Const(cap)` when `rem > cap`.
+    let (chunk_gpr, merged_regs, merged_stack) = match branch_op {
+        // `bne $cmp, $0, +2; move $chunk, $rem; li $chunk, cap`
+        0x05 => {
+            if merge_idx != i + 3 {
+                return None;
+            }
+            let d = window[i + 1];
+            let f = window[i + 2];
+            if !is_valid_delay_slot(d) || !matches!(classify_control(f), ControlOp::Plain) {
+                return None;
+            }
+            let mut taken_regs = regs;
+            let mut taken_stack = stack.clone();
+            let mut esc = sp_escaped;
+            if !step_chunked_pi_word(d, &mut taken_regs, &mut taken_stack, None, false, &mut esc) {
+                return None;
+            }
+            let mut fall_regs = taken_regs;
+            let mut fall_stack = taken_stack.clone();
+            if !step_chunked_pi_word(f, &mut fall_regs, &mut fall_stack, None, false, &mut esc) {
+                return None;
+            }
+            sp_escaped = esc;
+            let mut found = None;
+            for r in 1..32u8 {
+                if taken_regs[r as usize] == CVal::Arg(size_arg_reg)
+                    && fall_regs[r as usize] == CVal::Const(cap)
+                {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(r);
+                }
+            }
+            (found?, fall_regs, fall_stack)
+        }
+        // `beq $cmp, $0, +2; li $chunk, cap; move $chunk, $rem`
+        0x04 => {
+            if merge_idx != i + 3 {
+                return None;
+            }
+            let d = window[i + 1];
+            let f = window[i + 2];
+            if !is_valid_delay_slot(d) || !matches!(classify_control(f), ControlOp::Plain) {
+                return None;
+            }
+            let mut taken_regs = regs;
+            let mut taken_stack = stack.clone();
+            let mut esc = sp_escaped;
+            if !step_chunked_pi_word(d, &mut taken_regs, &mut taken_stack, None, false, &mut esc) {
+                return None;
+            }
+            let mut fall_regs = taken_regs;
+            let mut fall_stack = taken_stack.clone();
+            if !step_chunked_pi_word(f, &mut fall_regs, &mut fall_stack, None, false, &mut esc) {
+                return None;
+            }
+            sp_escaped = esc;
+            let mut found = None;
+            for r in 1..32u8 {
+                if taken_regs[r as usize] == CVal::Const(cap)
+                    && fall_regs[r as usize] == CVal::Arg(size_arg_reg)
+                {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(r);
+                }
+            }
+            (found?, fall_regs, fall_stack)
+        }
+        // `beql $cmp, $0, +1; li $chunk, cap` (fallthrough nullifies delay slot, keeping `rem`!)
+        0x14 => {
+            if merge_idx != i + 2 {
+                return None;
+            }
+            let d = window[i + 1];
+            if !is_valid_delay_slot(d) {
+                return None;
+            }
+            let fall_regs = regs;
+            let mut taken_regs = regs;
+            let mut taken_stack = stack.clone();
+            let mut esc = sp_escaped;
+            if !step_chunked_pi_word(d, &mut taken_regs, &mut taken_stack, None, false, &mut esc) {
+                return None;
+            }
+            sp_escaped = esc;
+            let mut found = None;
+            for r in 1..32u8 {
+                if taken_regs[r as usize] == CVal::Const(cap)
+                    && fall_regs[r as usize] == CVal::Arg(size_arg_reg)
+                {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(r);
+                }
+            }
+            (found?, taken_regs, taken_stack)
+        }
+        _ => return None,
+    };
+
+    if chunk_gpr == cmp_reg
+        || Holder::Reg(chunk_gpr) == rem_holder
+        || chunk_gpr == 29
+        || !is_callee_saved_gpr(chunk_gpr)
+    {
+        return None;
+    }
+    regs = merged_regs;
+    stack = merged_stack;
+    regs[chunk_gpr as usize] = CVal::Chunk {
+        size_reg: size_arg_reg,
+        cap,
+    };
+    // Refuse duplicate holders of the same argument across callee-saved
+    // registers (and tracked stack slots in stack-spilled mode) AFTER
+    // `chunk_gpr` is unconditionally overwritten with `CVal::Chunk` at
+    // `loop_head` so a dead pre-loop copy in `chunk_gpr` is ignored while any
+    // live non-advancing alias inside the loop body fails closed.
+    let mut arg_holder: [Option<Holder>; 8] = [None; 8];
+    for r in 1..32u8 {
+        if !is_callee_saved_gpr(r) || r == chunk_gpr {
+            continue;
+        }
+        if let CVal::Arg(arg) = loop_regs[r as usize] {
+            let slot = arg_holder.get_mut(arg as usize)?;
+            if slot.is_some() {
+                return None;
+            }
+            *slot = Some(Holder::Reg(r));
+        }
+    }
+    if stack_spilled {
+        for (&slot_off, &v) in &loop_stack {
+            if let CVal::Arg(arg) = v {
+                let slot = arg_holder.get_mut(arg as usize)?;
+                if slot.is_some() {
+                    return None;
+                }
+                *slot = Some(Holder::Stack(slot_off));
+            }
+        }
+    }
+    if arg_holder[size_arg_reg as usize] != Some(rem_holder) {
+        return None;
+    }
+    i = merge_idx;
+
+    // Phase 3: loop body through `jal osPiStartDma`, `jal osRecvMesg`, optional
+    // `osInvalDCache` / `osYieldThread` throttle, and backedge `bne $rem, $0, loop_head`.
+    let mut dma_obs: Option<(u32, u8, u8)> = None;
+    let mut saw_recv = false;
+    let mut dev_holder: Option<Holder> = None;
+    let mut dram_holder: Option<Holder> = None;
+    let mut yield_cnt_gpr: Option<u8> = None;
+    let mut body_read_regs: u32 = 0;
+
+    while i < exit_idx {
+        let word = window[i];
+        let pc = entry_va.wrapping_add((i as u32).wrapping_mul(4));
+        match classify_control(word) {
+            ControlOp::Plain => {
+                // Allow `&local_mb` / `&local_msg` address materialization only
+                // in `$s`-reg cursor mode (stack-spilled mode forbids escaping
+                // `&sp` inside the loop body).
+                let allow_esc = !stack_spilled;
+                // Record reads of callee-saved registers outside yield-throttle
+                // counter maintenance (`addiu $cnt, $cnt, 1` / `slti $tmp, $cnt, N`).
+                let op = word >> 26;
+                let rs = ((word >> 21) & 0x1f) as u8;
+                let rt = ((word >> 16) & 0x1f) as u8;
+                let is_yield_cnt_step = yield_cnt_gpr.is_some_and(|cnt| {
+                    (op == 0x09 && rs == cnt && rt == cnt)
+                        || (matches!(op, 0x0a | 0x0b) && rs == cnt && !is_callee_saved_gpr(rt))
+                });
+                if !is_yield_cnt_step {
+                    body_read_regs |= word_read_gprs(word);
+                }
+                if !step_chunked_pi_word(word, &mut regs, &mut stack, None, allow_esc, &mut sp_escaped)
+                {
+                    return None;
+                }
+                i += 1;
+            }
+            ControlOp::Jal { .. } => {
+                let delay = *window.get(i + 1)?;
+                if !is_valid_delay_slot(delay) {
+                    return None;
+                }
+                let target = direct_jal_target(word, VirtualAddress::new(pc))?;
+                let allow_esc = !stack_spilled;
+
+                if target == os_pi_start_dma {
+                    if dma_obs.is_some() {
+                        return None;
+                    }
+                    body_read_regs |= word_read_gprs(delay);
+                    if !step_chunked_pi_word(
+                        delay,
+                        &mut regs,
+                        &mut stack,
+                        None,
+                        allow_esc,
+                        &mut sp_escaped,
+                    ) {
+                        return None;
+                    }
+                    if regs[6] != CVal::Const(0) {
+                        return None;
+                    }
+                    let CVal::Arg(dev_arg) = regs[7] else {
+                        return None;
+                    };
+                    let CVal::Stack(sp) = regs[29] else {
+                        return None;
+                    };
+                    let CVal::Arg(dram_arg) = stack.get(&sp.checked_add(0x10)?).copied()? else {
+                        return None;
+                    };
+                    let CVal::Chunk {
+                        size_reg: mb_sz,
+                        cap: mb_cap,
+                    } = stack.get(&sp.checked_add(0x14)?).copied()?
+                    else {
+                        return None;
+                    };
+                    if mb_sz != size_arg_reg
+                        || mb_cap != cap
+                        || dram_arg == dev_arg
+                        || dram_arg == size_arg_reg
+                        || dev_arg == size_arg_reg
+                    {
+                        return None;
+                    }
+                    let expected_dev = arg_holder[dev_arg as usize]?;
+                    let expected_dram = arg_holder[dram_arg as usize]?;
+                    if expected_dev == expected_dram
+                        || expected_dev == rem_holder
+                        || expected_dram == rem_holder
+                    {
+                        return None;
+                    }
+                    dev_holder = Some(expected_dev);
+                    dram_holder = Some(expected_dram);
+                    dma_obs = Some((pc, dram_arg, dev_arg));
+                } else if target == os_recv_mesg && dma_obs.is_some() && !saw_recv {
+                    body_read_regs |= word_read_gprs(delay);
+                    if !step_chunked_pi_word(
+                        delay,
+                        &mut regs,
+                        &mut stack,
+                        None,
+                        allow_esc,
+                        &mut sp_escaped,
+                    ) {
+                        return None;
+                    }
+                    if regs[6] != CVal::Const(1) {
+                        return None;
+                    }
+                    saw_recv = true;
+                } else {
+                    let helper_idx = target_word_index(target, image_va_start, words.len())?;
+                    let helper_slice = words.get(helper_idx..)?;
+                    if crate::pi_dma::epi_wrappers::is_cache_maintenance_leaf(helper_slice) {
+                        body_read_regs |= word_read_gprs(delay);
+                        if !step_chunked_pi_word(
+                            delay,
+                            &mut regs,
+                            &mut stack,
+                            None,
+                            allow_esc,
+                            &mut sp_escaped,
+                        ) {
+                            return None;
+                        }
+                    } else if dma_obs.is_some()
+                        && saw_recv
+                        && !stack_spilled
+                        && yield_cnt_gpr.is_none()
+                        && is_os_yield_thread_helper(
+                            words,
+                            image_va_start,
+                            target,
+                            os_recv_mesg,
+                            os_pi_start_dma,
+                        )
+                    {
+                        // Permit `jal osYieldThread; addiu $cnt, $cnt, 1` where `$cnt`
+                        // is an unused callee-saved throttle counter.
+                        let d_op = delay >> 26;
+                        let d_rs = ((delay >> 21) & 0x1f) as u8;
+                        let d_rt = ((delay >> 16) & 0x1f) as u8;
+                        let d_imm = i32::from((delay & 0xffff) as i16);
+                        if d_op == 0x09
+                            && d_rs == d_rt
+                            && d_imm == 1
+                            && is_callee_saved_gpr(d_rt)
+                            && d_rt != 29
+                            && d_rt != chunk_gpr
+                            && Holder::Reg(d_rt) != rem_holder
+                            && Some(Holder::Reg(d_rt)) != dev_holder
+                            && Some(Holder::Reg(d_rt)) != dram_holder
+                        {
+                            yield_cnt_gpr = Some(d_rt);
+                        } else {
+                            body_read_regs |= word_read_gprs(delay);
+                        }
+                        if !step_chunked_pi_word(
+                            delay,
+                            &mut regs,
+                            &mut stack,
+                            None,
+                            allow_esc,
+                            &mut sp_escaped,
+                        ) {
+                            return None;
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                for r in 1..32u8 {
+                    if !is_callee_saved_gpr(r) {
+                        regs[r as usize] = CVal::Unknown;
+                    }
+                }
+                if stack_spilled {
+                    if sp_escaped {
+                        return None;
+                    }
+                    let arg_area = if target == os_pi_start_dma { 0x1c } else { 0x10 };
+                    let floor = loop_sp_val.checked_add(arg_area)?;
+                    stack.retain(|&slot, _| slot >= floor);
+                }
+                i += 2;
+            }
+            ControlOp::Branch { target, link: false } if (word >> 26) == 0x05 => {
+                let target_va = pc.wrapping_add(4).wrapping_add(target.wrapping_mul(4));
+                let target_idx = target_word_index(target_va, entry_va, window.len())?;
+                let delay = *window.get(i + 1)?;
+                if !is_valid_delay_slot(delay) {
+                    return None;
+                }
+
+                // Case A: Post-`osYieldThread` throttle skip (`bne $tmp, $0, backedge_idx`
+                // skipping a pure read-only global spin-wait + `addu $cnt, $0, $0`).
+                if let Some(cnt) = yield_cnt_gpr {
+                    if target_idx > i + 1 && target_idx < exit_idx && delay == 0 {
+                        let mut k = i + 2;
+                        let mut ok_throttle = true;
+                        while k < target_idx {
+                            let kw = window[k];
+                            let kop = kw >> 26;
+                            let krt = ((kw >> 16) & 0x1f) as u8;
+                            let krd = ((kw >> 11) & 0x1f) as u8;
+                            match classify_control(kw) {
+                                ControlOp::Plain => {
+                                    // Pure global read into `$cnt` or temp, or `addu $cnt, $0, $0`.
+                                    let is_cnt_load =
+                                        matches!(kop, 0x0f | 0x09 | 0x23) && (krt == cnt || !is_callee_saved_gpr(krt));
+                                    let is_cnt_zero = kop == 0x00
+                                        && matches!(kw & 0x7ff, 0x21 | 0x25)
+                                        && krd == cnt
+                                        && ((kw >> 21) & 0x1f) == 0
+                                        && ((kw >> 16) & 0x1f) == 0;
+                                    if !is_cnt_load && !is_cnt_zero && kw != 0 {
+                                        ok_throttle = false;
+                                        break;
+                                    }
+                                    k += 1;
+                                }
+                                ControlOp::Branch { target: bt, link: false } => {
+                                    let kpc = entry_va.wrapping_add((k as u32).wrapping_mul(4));
+                                    let bt_va =
+                                        kpc.wrapping_add(4).wrapping_add(bt.wrapping_mul(4));
+                                    let Some(bt_idx) =
+                                        target_word_index(bt_va, entry_va, window.len())
+                                    else {
+                                        ok_throttle = false;
+                                        break;
+                                    };
+                                    if bt_idx >= i + 2
+                                        && bt_idx < k
+                                        && k + 1 < target_idx
+                                        && window[k + 1] == 0
+                                        && is_readonly_spin_wait_body(window, bt_idx, k)
+                                    {
+                                        k += 2;
+                                    } else {
+                                        ok_throttle = false;
+                                        break;
+                                    }
+                                }
+                                _ => {
+                                    ok_throttle = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok_throttle {
+                            regs[cnt as usize] = CVal::Unknown;
+                            i = target_idx;
+                            continue;
+                        }
+                    }
+                }
+
+                // Case B: Inductive loop backedge (`bne $rem, $zero, loop_head`).
+                let br_rs = ((word >> 21) & 0x1f) as u8;
+                let br_rt = ((word >> 16) & 0x1f) as u8;
+                let tested = if br_rt == 0 && br_rs != 0 {
+                    br_rs
+                } else if br_rs == 0 && br_rt != 0 {
+                    br_rt
+                } else {
+                    return None;
+                };
+                if target_idx != loop_head {
+                    return None;
+                }
+                let (_, dram_arg, dev_arg) = dma_obs?;
+                let dev_h = dev_holder?;
+                let dram_h = dram_holder?;
+
+                // Verify the branch tests the exact reduced remainder before
+                // stepping the delay slot.
+                if regs[tested as usize]
+                    != (CVal::ReducedRem {
+                        size_reg: size_arg_reg,
+                        cap,
+                    })
+                {
+                    return None;
+                }
+                if let Holder::Reg(rem_r) = rem_holder {
+                    if tested != rem_r {
+                        return None;
+                    }
+                }
+
+                // Invariant #3: Step the backedge delay slot FIRST before
+                // verifying inductive preservation of `sp`, `dev`, `dram`, `rem`,
+                // and every other loop-carried callee-saved register / stack slot!
+                if !step_chunked_pi_word(
+                    delay,
+                    &mut regs,
+                    &mut stack,
+                    None,
+                    !stack_spilled,
+                    &mut sp_escaped,
+                ) {
+                    return None;
+                }
+                if regs[29] != loop_sp
+                    || read_holder(&regs, &stack, dev_h)
+                        != (CVal::AdvancedCursor {
+                            base_reg: dev_arg,
+                            cap,
+                        })
+                    || read_holder(&regs, &stack, dram_h)
+                        != (CVal::AdvancedCursor {
+                            base_reg: dram_arg,
+                            cap,
+                        })
+                    || read_holder(&regs, &stack, rem_holder)
+                        != (CVal::ReducedRem {
+                            size_reg: size_arg_reg,
+                            cap,
+                        })
+                {
+                    return None;
+                }
+                // Check yield counter was NEVER read by any DMA/clamp/cursor op.
+                if let Some(cnt) = yield_cnt_gpr {
+                    if (body_read_regs & (1u32 << cnt)) != 0 {
+                        return None;
+                    }
+                }
+                // Every other known loop-carried callee-saved register must be
+                // strictly invariant across the iteration.
+                let is_mutable_cs = |r: u8| -> bool {
+                    r == chunk_gpr
+                        || yield_cnt_gpr == Some(r)
+                        || Holder::Reg(r) == dev_h
+                        || Holder::Reg(r) == dram_h
+                        || Holder::Reg(r) == rem_holder
+                };
+                if (1..32u8).any(|r| {
+                    is_callee_saved_gpr(r)
+                        && !is_mutable_cs(r)
+                        && loop_regs[r as usize] != CVal::Unknown
+                        && regs[r as usize] != loop_regs[r as usize]
+                }) {
+                    return None;
+                }
+                // For stack-spilled mode, every other tracked stack slot in
+                // `loop_stack` must remain strictly invariant!
+                if stack_spilled {
+                    if sp_escaped {
+                        return None;
+                    }
+                    for (&slot_off, &orig_val) in &loop_stack {
+                        let h = Holder::Stack(slot_off);
+                        if h != dev_h && h != dram_h && h != rem_holder && orig_val != CVal::Unknown
+                        {
+                            if stack.get(&slot_off).copied() != Some(orig_val) {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                // Invariant #2 (backedge half): when `slti`/`sltiu` is not inside
+                // `loop_head`, the backedge delay slot MUST recompute the exact
+                // same `slti`/`sltiu` into `cmp_reg` on every iteration!
+                if !slti_in_loop_header
+                    && (delay != entry_delay_word
+                        || !matches!(delay >> 26, 0x0a | 0x0b)
+                        || regs[cmp_reg as usize]
+                            != (CVal::LtCapPlusOne {
+                                size_reg: size_arg_reg,
+                                cap,
+                                bound,
+                            }))
+                {
+                    return None;
+                }
+                i += 2;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    let (nested_dma_call_pc, dram_arg, dev_arg) = dma_obs?;
+    if !saw_recv {
+        return None;
+    }
+    // After the backedge, either we are directly at `exit_idx` or there is a
+    // single unconditional jump (`j exit_idx; nop`) over an unaligned slow path.
+    if i != exit_idx {
+        let jw = *window.get(i)?;
+        let jd = *window.get(i + 1)?;
+        if jd != 0 {
+            return None;
+        }
+        let jpc = entry_va.wrapping_add((i as u32).wrapping_mul(4));
+        let j_target = match classify_control(jw) {
+            ControlOp::J { target } => {
+                let va = (jpc.wrapping_add(4) & 0xf000_0000) | (target << 2);
+                target_word_index(va, entry_va, window.len())?
+            }
+            ControlOp::UnconditionalBranch { target } => {
+                let va = jpc.wrapping_add(4).wrapping_add(target.wrapping_mul(4));
+                target_word_index(va, entry_va, window.len())?
+            }
+            _ => return None,
+        };
+        if j_target != exit_idx {
+            return None;
+        }
+        i = exit_idx;
+    }
+
+    // Phase 4: epilogue at `exit_idx` restores `$sp == 0` and returns via `jr $ra`.
+    while i < window.len() {
+        let word = window[i];
+        let pc = entry_va.wrapping_add((i as u32).wrapping_mul(4));
+        if word == 0x03e0_0008 {
+            let delay = *window.get(i + 1)?;
+            if !is_valid_delay_slot(delay) {
+                return None;
+            }
+            if !step_chunked_pi_word(delay, &mut regs, &mut stack, None, true, &mut sp_escaped) {
+                return None;
+            }
+            if regs[29] != CVal::Stack(0) {
+                return None;
+            }
+            if let Some(z) = required_zero_arg {
+                if z == dev_arg || z == dram_arg || z == size_arg_reg {
+                    return None;
+                }
+            }
+            let mut required_align_mask = 0u32;
+            for (arg, mask) in align_checks {
+                if arg != dev_arg && arg != dram_arg && arg != size_arg_reg {
+                    return None;
+                }
+                required_align_mask |= mask;
+            }
+            return Some(PiStartDmaWrapper {
+                entry_va,
+                dram_register: dram_arg,
+                device_register: dev_arg,
+                size_register: size_arg_reg,
+                size_is_end: false,
+                chunked: true,
+                nested_dma_call_pc,
+                callers: Vec::new(),
+                relies_on_thread_global_trust: false,
+                required_zero_arg,
+                required_align_mask,
+            });
+        }
+        match classify_control(word) {
+            ControlOp::Plain => {
+                if !step_chunked_pi_word(word, &mut regs, &mut stack, None, true, &mut sp_escaped) {
+                    return None;
+                }
+                i += 1;
+            }
+            ControlOp::Jal { .. } => {
+                let delay = *window.get(i + 1)?;
+                if !is_valid_delay_slot(delay) {
+                    return None;
+                }
+                let target = direct_jal_target(word, VirtualAddress::new(pc))?;
+                if !step_chunked_pi_word(delay, &mut regs, &mut stack, None, true, &mut sp_escaped)
+                {
+                    return None;
+                }
+                let helper_idx = target_word_index(target, image_va_start, words.len())?;
+                if !is_stack_reg_restore_leaf(words.get(helper_idx..)?) {
+                    return None;
+                }
+                i += 2;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Verify a two-phase fixed-chunk loop + remainder `osPiStartDma(..., OS_READ)`
+/// wrapper (typical of IDO `-O0`):
+/// 1. `while (rem >= CAP)` (guarded by `sltu`/`sltiu` against `CAP` or `CAP+1`):
+///    calls `osPiStartDma(OS_READ, dev, dram, CAP)` + `osRecvMesg`, advances
+///    `dev += CAP`, `dram += CAP`, reduces `rem -= CAP`, re-checks exact same
+///    `sltu`/`sltiu` at backedge with inductive invariance of all other tracked
+///    callee-saved regs and stack slots.
+/// 2. `if (rem != 0)`: calls `osPiStartDma(OS_READ, dev, dram, rem)` + `osRecvMesg`.
+/// 3. Restores `$sp == 0` and returns via `jr $ra`.
+fn verify_chunked_pi_fixed_plus_rem_loop(
+    words: &[u32],
+    image_va_start: u32,
+    window: &[u32],
+    entry_va: u32,
+    os_pi_start_dma: u32,
+    context: DmaWrapperContext,
+) -> Option<PiStartDmaWrapper> {
+    let os_recv_mesg = context.os_recv_mesg?.get();
+
+    let mut regs = [CVal::Unknown; 32];
+    regs[0] = CVal::Const(0);
+    for r in 4..=7u8 {
+        regs[r as usize] = CVal::Arg(r);
+    }
+    regs[29] = CVal::Stack(0);
+    let mut stack = BTreeMap::<i32, CVal>::new();
+    let mut sp_escaped = false;
+
+    // Phase 1: prologue through `bne $cmp, $zero, rem_phase_idx` (`rem < bound`).
+    let mut i = 0usize;
+    let mut rem_phase_idx = None;
+    let mut size_arg_reg = None;
+    let mut cap_val = None;
+    let mut bound_val = None;
+
+    while i < window.len() {
+        let word = window[i];
+        let pc = entry_va.wrapping_add((i as u32).wrapping_mul(4));
+        match classify_control(word) {
+            ControlOp::Plain => {
+                if !step_chunked_pi_word(word, &mut regs, &mut stack, None, false, &mut sp_escaped)
+                {
+                    return None;
+                }
+                i += 1;
+            }
+            ControlOp::Jal { .. } => {
+                let delay = *window.get(i + 1)?;
+                if !is_valid_delay_slot(delay) {
+                    return None;
+                }
+                let target = direct_jal_target(word, VirtualAddress::new(pc))?;
+                if !step_chunked_pi_word(delay, &mut regs, &mut stack, None, false, &mut sp_escaped)
+                {
+                    return None;
+                }
+                let helper_idx = target_word_index(target, image_va_start, words.len())?;
+                if !crate::pi_dma::epi_wrappers::is_cache_maintenance_leaf(
+                    words.get(helper_idx..)?,
+                ) {
+                    return None;
+                }
+                for r in 1..32u8 {
+                    if !is_callee_saved_gpr(r) {
+                        regs[r as usize] = CVal::Unknown;
+                    }
+                }
+                if sp_escaped {
+                    return None;
+                }
+                if let CVal::Stack(sp) = regs[29] {
+                    let floor = sp.checked_add(0x10)?;
+                    stack.retain(|&slot, _| slot >= floor);
+                } else {
+                    stack.clear();
+                }
+                i += 2;
+            }
+            ControlOp::Branch { target, link: false } if (word >> 26) == 0x05 => {
+                let delay = *window.get(i + 1)?;
+                if !is_valid_delay_slot(delay) {
+                    return None;
+                }
+                let br_rs = ((word >> 21) & 0x1f) as u8;
+                let br_rt = ((word >> 16) & 0x1f) as u8;
+                let cmp_r = if br_rt == 0 && br_rs != 0 {
+                    br_rs
+                } else if br_rs == 0 && br_rt != 0 {
+                    br_rt
+                } else {
+                    return None;
+                };
+                let CVal::LtCapPlusOne {
+                    size_reg,
+                    cap,
+                    bound,
+                } = regs[cmp_r as usize]
+                else {
+                    return None;
+                };
+                let target_va = pc.wrapping_add(4).wrapping_add(target.wrapping_mul(4));
+                let target_idx = target_word_index(target_va, entry_va, window.len())?;
+                if target_idx <= i + 1 {
+                    return None;
+                }
+                if !step_chunked_pi_word(delay, &mut regs, &mut stack, None, false, &mut sp_escaped)
+                {
+                    return None;
+                }
+                size_arg_reg = Some(size_reg);
+                cap_val = Some(cap);
+                bound_val = Some(bound);
+                rem_phase_idx = Some(target_idx);
+                i += 2;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    let (rem_phase_idx, size_arg_reg, cap, bound) =
+        (rem_phase_idx?, size_arg_reg?, cap_val?, bound_val?);
+    if sp_escaped {
+        return None;
+    }
+    let loop_head = i;
+    let CVal::Stack(loop_sp_val) = regs[29] else {
+        return None;
+    };
+    let min_preserved_slot = loop_sp_val.checked_add(0x1c)?;
+    for r in 1..32u8 {
+        if !is_callee_saved_gpr(r) {
+            regs[r as usize] = CVal::Unknown;
+        }
+    }
+    stack.retain(|&slot, _| slot >= min_preserved_slot);
+
+    let mut arg_holder: [Option<Holder>; 8] = [None; 8];
+    for r in 1..32u8 {
+        if is_callee_saved_gpr(r) {
+            if let CVal::Arg(arg) = regs[r as usize] {
+                let slot = arg_holder.get_mut(arg as usize)?;
+                if slot.is_some() {
+                    return None;
+                }
+                *slot = Some(Holder::Reg(r));
+            }
+        }
+    }
+    for (&slot_off, &v) in &stack {
+        if let CVal::Arg(arg) = v {
+            let slot = arg_holder.get_mut(arg as usize)?;
+            if slot.is_some() {
+                return None;
+            }
+            *slot = Some(Holder::Stack(slot_off));
+        }
+    }
+    let rem_holder = arg_holder[size_arg_reg as usize]?;
+    let loop_sp = regs[29];
+    let loop_regs = regs;
+    let loop_stack = stack.clone();
+
+    // Phase 2: fixed-chunk loop body `[loop_head .. rem_phase_idx)`.
+    let mut dma_obs: Option<(u32, u8, u8)> = None;
+    let mut saw_recv = false;
+    let mut dev_holder: Option<Holder> = None;
+    let mut dram_holder: Option<Holder> = None;
+
+    while i < rem_phase_idx {
+        let word = window[i];
+        let pc = entry_va.wrapping_add((i as u32).wrapping_mul(4));
+        match classify_control(word) {
+            ControlOp::Plain => {
+                if !step_chunked_pi_word(
+                    word,
+                    &mut regs,
+                    &mut stack,
+                    Some(cap),
+                    false,
+                    &mut sp_escaped,
+                ) {
+                    return None;
+                }
+                i += 1;
+            }
+            ControlOp::Jal { .. } => {
+                let delay = *window.get(i + 1)?;
+                if !is_valid_delay_slot(delay) {
+                    return None;
+                }
+                let target = direct_jal_target(word, VirtualAddress::new(pc))?;
+                if !step_chunked_pi_word(
+                    delay,
+                    &mut regs,
+                    &mut stack,
+                    Some(cap),
+                    false,
+                    &mut sp_escaped,
+                ) {
+                    return None;
+                }
+                if target == os_pi_start_dma {
+                    if dma_obs.is_some() || regs[6] != CVal::Const(0) {
+                        return None;
+                    }
+                    let CVal::Arg(dev_arg) = regs[7] else {
+                        return None;
+                    };
+                    let CVal::Stack(sp) = regs[29] else {
+                        return None;
+                    };
+                    let CVal::Arg(dram_arg) = stack.get(&sp.checked_add(0x10)?).copied()? else {
+                        return None;
+                    };
+                    if stack.get(&sp.checked_add(0x14)?).copied() != Some(CVal::Const(cap)) {
+                        return None;
+                    }
+                    if dev_arg == dram_arg || dev_arg == size_arg_reg || dram_arg == size_arg_reg {
+                        return None;
+                    }
+                    let expected_dev = arg_holder[dev_arg as usize]?;
+                    let expected_dram = arg_holder[dram_arg as usize]?;
+                    if expected_dev == expected_dram
+                        || expected_dev == rem_holder
+                        || expected_dram == rem_holder
+                    {
+                        return None;
+                    }
+                    dev_holder = Some(expected_dev);
+                    dram_holder = Some(expected_dram);
+                    dma_obs = Some((pc, dram_arg, dev_arg));
+                } else if target == os_recv_mesg && dma_obs.is_some() && !saw_recv {
+                    if regs[6] != CVal::Const(1) {
+                        return None;
+                    }
+                    saw_recv = true;
+                } else {
+                    let helper_idx = target_word_index(target, image_va_start, words.len())?;
+                    if !crate::pi_dma::epi_wrappers::is_cache_maintenance_leaf(
+                        words.get(helper_idx..)?,
+                    ) {
+                        return None;
+                    }
+                }
+                for r in 1..32u8 {
+                    if !is_callee_saved_gpr(r) {
+                        regs[r as usize] = CVal::Unknown;
+                    }
+                }
+                if sp_escaped {
+                    return None;
+                }
+                let arg_area = if target == os_pi_start_dma { 0x1c } else { 0x10 };
+                let floor = loop_sp_val.checked_add(arg_area)?;
+                stack.retain(|&slot, _| slot >= floor);
+                i += 2;
+            }
+            ControlOp::Branch { target, link: false } if (word >> 26) == 0x04 => {
+                // `beq $cmp, $zero, loop_head` (`!(rem < bound)`)
+                let delay = *window.get(i + 1)?;
+                if !is_valid_delay_slot(delay) {
+                    return None;
+                }
+                let target_va = pc.wrapping_add(4).wrapping_add(target.wrapping_mul(4));
+                let target_idx = target_word_index(target_va, entry_va, window.len())?;
+                if target_idx != loop_head || i + 2 != rem_phase_idx {
+                    return None;
+                }
+                let br_rs = ((word >> 21) & 0x1f) as u8;
+                let br_rt = ((word >> 16) & 0x1f) as u8;
+                let cmp_r = if br_rt == 0 && br_rs != 0 {
+                    br_rs
+                } else if br_rs == 0 && br_rt != 0 {
+                    br_rt
+                } else {
+                    return None;
+                };
+                if regs[cmp_r as usize]
+                    != (CVal::LtCapPlusOne {
+                        size_reg: size_arg_reg,
+                        cap,
+                        bound,
+                    })
+                {
+                    return None;
+                }
+                let (_, dram_arg, dev_arg) = dma_obs?;
+                let dev_h = dev_holder?;
+                let dram_h = dram_holder?;
+                if !step_chunked_pi_word(
+                    delay,
+                    &mut regs,
+                    &mut stack,
+                    Some(cap),
+                    false,
+                    &mut sp_escaped,
+                ) {
+                    return None;
+                }
+                if sp_escaped
+                    || regs[29] != loop_sp
+                    || read_holder(&regs, &stack, dev_h)
+                        != (CVal::AdvancedCursor {
+                            base_reg: dev_arg,
+                            cap,
+                        })
+                    || read_holder(&regs, &stack, dram_h)
+                        != (CVal::AdvancedCursor {
+                            base_reg: dram_arg,
+                            cap,
+                        })
+                    || read_holder(&regs, &stack, rem_holder)
+                        != (CVal::ReducedRem {
+                            size_reg: size_arg_reg,
+                            cap,
+                        })
+                {
+                    return None;
+                }
+                if (1..32u8).any(|r| {
+                    is_callee_saved_gpr(r)
+                        && Holder::Reg(r) != dev_h
+                        && Holder::Reg(r) != dram_h
+                        && Holder::Reg(r) != rem_holder
+                        && loop_regs[r as usize] != CVal::Unknown
+                        && regs[r as usize] != loop_regs[r as usize]
+                }) {
+                    return None;
+                }
+                for (&slot_off, &orig_val) in &loop_stack {
+                    let h = Holder::Stack(slot_off);
+                    if h != dev_h
+                        && h != dram_h
+                        && h != rem_holder
+                        && orig_val != CVal::Unknown
+                        && stack.get(&slot_off).copied() != Some(orig_val)
+                    {
+                        return None;
+                    }
+                }
+                i += 2;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    let (nested_dma_call_pc, dram_arg, dev_arg) = dma_obs?;
+    if !saw_recv || i != rem_phase_idx {
+        return None;
+    }
+
+    // Phase 3: remainder DMA (`if (rem != 0) osPiStartDma(OS_READ, dev, dram, rem) + osRecvMesg`).
+    regs = loop_regs;
+    stack = loop_stack;
+    let mut exit_idx: Option<usize> = None;
+    while i < window.len() {
+        let word = window[i];
+        let pc = entry_va.wrapping_add((i as u32).wrapping_mul(4));
+        match classify_control(word) {
+            ControlOp::Plain => {
+                if !step_chunked_pi_word(word, &mut regs, &mut stack, None, false, &mut sp_escaped)
+                {
+                    return None;
+                }
+                i += 1;
+            }
+            ControlOp::Branch { target, link: false } if (word >> 26) == 0x04 => {
+                let delay = *window.get(i + 1)?;
+                if !is_valid_delay_slot(delay) {
+                    return None;
+                }
+                let br_rs = ((word >> 21) & 0x1f) as u8;
+                let br_rt = ((word >> 16) & 0x1f) as u8;
+                let rem_r = if br_rt == 0 && br_rs != 0 {
+                    br_rs
+                } else if br_rs == 0 && br_rt != 0 {
+                    br_rt
+                } else {
+                    return None;
+                };
+                if regs[rem_r as usize] != CVal::Arg(size_arg_reg) {
+                    return None;
+                }
+                let target_va = pc.wrapping_add(4).wrapping_add(target.wrapping_mul(4));
+                let target_idx = target_word_index(target_va, entry_va, window.len())?;
+                if target_idx <= i + 1 {
+                    return None;
+                }
+                if !step_chunked_pi_word(delay, &mut regs, &mut stack, None, false, &mut sp_escaped)
+                {
+                    return None;
+                }
+                exit_idx = Some(target_idx);
+                i += 2;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    let exit_idx = exit_idx?;
+    let mut rem_dma_ok = false;
+    let mut rem_recv_ok = false;
+    while i < exit_idx {
+        let word = window[i];
+        let pc = entry_va.wrapping_add((i as u32).wrapping_mul(4));
+        match classify_control(word) {
+            ControlOp::Plain => {
+                if !step_chunked_pi_word(word, &mut regs, &mut stack, None, false, &mut sp_escaped)
+                {
+                    return None;
+                }
+                i += 1;
+            }
+            ControlOp::Jal { .. } => {
+                let delay = *window.get(i + 1)?;
+                if !is_valid_delay_slot(delay) {
+                    return None;
+                }
+                let target = direct_jal_target(word, VirtualAddress::new(pc))?;
+                if !step_chunked_pi_word(delay, &mut regs, &mut stack, None, false, &mut sp_escaped)
+                {
+                    return None;
+                }
+                if target == os_pi_start_dma {
+                    if rem_dma_ok || regs[6] != CVal::Const(0) || regs[7] != CVal::Arg(dev_arg) {
+                        return None;
+                    }
+                    let CVal::Stack(sp) = regs[29] else {
+                        return None;
+                    };
+                    if stack.get(&sp.checked_add(0x10)?).copied() != Some(CVal::Arg(dram_arg))
+                        || stack.get(&sp.checked_add(0x14)?).copied() != Some(CVal::Arg(size_arg_reg))
+                    {
+                        return None;
+                    }
+                    rem_dma_ok = true;
+                } else if target == os_recv_mesg && rem_dma_ok && !rem_recv_ok {
+                    if regs[6] != CVal::Const(1) {
+                        return None;
+                    }
+                    rem_recv_ok = true;
+                } else {
+                    return None;
+                }
+                for r in 1..32u8 {
+                    if !is_callee_saved_gpr(r) {
+                        regs[r as usize] = CVal::Unknown;
+                    }
+                }
+                i += 2;
+            }
+            _ => return None,
+        }
+    }
+    if !rem_dma_ok || !rem_recv_ok || i != exit_idx {
+        return None;
+    }
+
+    // Phase 4: epilogue at `exit_idx` (allowing an optional unconditional branch
+    // over nothing, restoring `$sp == 0`, and returning via `jr $ra`).
+    while i < window.len() {
+        let word = window[i];
+        let pc = entry_va.wrapping_add((i as u32).wrapping_mul(4));
+        if word == 0x03e0_0008 {
+            let delay = *window.get(i + 1)?;
+            if !is_valid_delay_slot(delay) {
+                return None;
+            }
+            if !step_chunked_pi_word(delay, &mut regs, &mut stack, None, true, &mut sp_escaped) {
+                return None;
+            }
+            if regs[29] != CVal::Stack(0) {
+                return None;
+            }
+            return Some(PiStartDmaWrapper {
+                entry_va,
+                dram_register: dram_arg,
+                device_register: dev_arg,
+                size_register: size_arg_reg,
+                size_is_end: false,
+                chunked: true,
+                nested_dma_call_pc,
+                callers: Vec::new(),
+                relies_on_thread_global_trust: false,
+                required_zero_arg: None,
+                required_align_mask: 0,
+            });
+        }
+        match classify_control(word) {
+            ControlOp::Plain => {
+                if !step_chunked_pi_word(word, &mut regs, &mut stack, None, true, &mut sp_escaped) {
+                    return None;
+                }
+                i += 1;
+            }
+            ControlOp::UnconditionalBranch { target } => {
+                let delay = *window.get(i + 1)?;
+                if !is_valid_delay_slot(delay) {
+                    return None;
+                }
+                let target_va = pc.wrapping_add(4).wrapping_add(target.wrapping_mul(4));
+                let target_idx = target_word_index(target_va, entry_va, window.len())?;
+                if target_idx <= i + 1 {
+                    return None;
+                }
+                if !step_chunked_pi_word(delay, &mut regs, &mut stack, None, true, &mut sp_escaped)
+                {
+                    return None;
+                }
+                i = target_idx;
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -9675,5 +12637,709 @@ mod tests {
             !bad_cs_inferred.iter().any(|w| w.entry_va == l2_va),
             "zero-fill leaf clobbering callee-saved $s0 must reject L2 wrapper"
         );
+    }
+
+    #[test]
+    fn wave4a_straight_pi_wrappers_admit_bss_tail_flag_guard_and_align_hang() {
+        let base = 0x8000_0400u32;
+        let pi_va = base + 0x040;
+        let recv_va = base + 0x060;
+        let hang_va = base + 0x080;
+        let ret_helper_va = base + 0x0a0;
+        let w_bss_va = base + 0x100;
+        let w_flag_va = base + 0x200;
+        let w_align_va = base + 0x300;
+
+        let mut words = vec![NOP; 0x160];
+        let idx = |va: u32| ((va - base) / 4) as usize;
+        words[idx(pi_va)] = JR_RA;
+        words[idx(recv_va)] = 0x4200_0018; // eret: routes through known-recv straight-line verifier
+        // Pure infinite hang (`j hang_va; nop`).
+        words[idx(hang_va)] = (0x02 << 26) | ((hang_va >> 2) & 0x03ff_ffff);
+        words[idx(hang_va) + 1] = NOP;
+        // Returning helper that writes unknown memory (NOT a pure leaf or hang!).
+        words[idx(ret_helper_va)] = i_type(0x2b, 4, 5, 0);
+        words[idx(ret_helper_va) + 1] = JR_RA;
+        words[idx(ret_helper_va) + 2] = NOP;
+
+        let ctx = DmaWrapperContext {
+            os_recv_mesg: Some(VirtualAddress::new(recv_va)),
+            os_start_thread: None,
+        };
+
+        // 1. Straight-line end-start + post-DMA `.bss` zero-fill tail (backedge to delay slot).
+        let build_bss = |zero_from_dram_start: bool, nonzero_store: bool| -> Vec<u32> {
+            let mut w = vec![
+                i_type(0x09, 29, 29, -48),
+                i_type(0x2b, 29, 31, 44),
+                i_type(0x2b, 29, 16, 40),
+                i_type(0x2b, 29, 4, 48), // rom_start
+                i_type(0x2b, 29, 5, 52), // rom_end
+                i_type(0x2b, 29, 6, 56), // dram
+                r_type(7, 0, 16, 0x25),  // $s0 = bss_end
+                i_type(0x23, 29, 7, 48), // $a3 = rom_start
+                i_type(0x23, 29, 15, 52), // $t7 = rom_end
+                i_type(0x23, 29, 14, 56), // $t6 = dram
+                r_type(15, 7, 24, 0x23), // $t8 = rom_end - rom_start
+                i_type(0x2b, 29, 24, 20),
+                r_type(0, 0, 6, 0x25), // $a2 = OS_READ
+                jal(pi_va),
+                i_type(0x2b, 29, 14, 16), // 16($sp) = dram
+                jal(recv_va),
+                i_type(0x09, 0, 6, 1), // OS_MESG_BLOCK
+                i_type(0x23, 29, 8, 52), // rom_end
+                i_type(0x23, 29, 9, 56), // dram
+                i_type(0x23, 29, 11, 48), // rom_start
+                r_type(8, 9, 10, 0x21), // rom_end + dram
+            ];
+            if zero_from_dram_start {
+                w.push(r_type(9, 0, 2, 0x21)); // BUG: starts at `dram`, overwriting DMA'd code!
+            } else {
+                w.push(r_type(10, 11, 2, 0x23)); // $v0 = dram + (rom_end - rom_start)
+            }
+            w.extend_from_slice(&[
+                r_type(2, 16, 1, 0x2b), // sltu $at, $v0, $s0
+                i_type(0x04, 1, 0, 4),  // beq $at, $0, epilogue
+                i_type(0x09, 2, 2, 4),  // delay slot AND loop header!
+                r_type(2, 16, 1, 0x2b), // sltu $at, $v0, $s0
+                i_type(0x05, 1, 0, -3), // bne $at, $0, loop_hdr
+                if nonzero_store {
+                    i_type(0x2b, 2, 16, -4) // BUG: sw $s0, -4($v0)
+                } else {
+                    i_type(0x2b, 2, 0, -4) // sw $0, -4($v0)
+                },
+                i_type(0x23, 29, 31, 44),
+                i_type(0x23, 29, 16, 40),
+                JR_RA,
+                i_type(0x09, 29, 29, 48),
+            ]);
+            w
+        };
+
+        // 2. Straight-line end-start + `$a3 == 0` blocking `osRecvMesg` guard.
+        let w_flag = [
+            i_type(0x09, 29, 29, -40),
+            i_type(0x2b, 29, 31, 36),
+            r_type(4, 0, 16, 0x21), // $s0 = rom_start
+            r_type(6, 0, 17, 0x21), // $s1 = dram
+            r_type(5, 16, 18, 0x23), // $s2 = rom_end - rom_start
+            r_type(7, 0, 19, 0x21), // $s3 = flag ($a3)
+            r_type(0, 0, 6, 0x21), // $a2 = 0 (OS_READ)
+            r_type(16, 0, 7, 0x21), // $a3 = rom_start
+            i_type(0x2b, 29, 17, 16), // 16($sp) = dram
+            jal(pi_va),
+            i_type(0x2b, 29, 18, 20), // 20($sp) = size
+            i_type(0x05, 19, 0, 3), // bne $s3, $0, noblock
+            NOP,
+            (0x02 << 26) | (((w_flag_va + 16 * 4) >> 2) & 0x03ff_ffff), // j recv
+            i_type(0x09, 0, 6, 1), // OS_MESG_BLOCK
+            r_type(0, 0, 6, 0x21), // noblock: $a2 = 0
+            jal(recv_va),
+            NOP,
+            i_type(0x23, 29, 31, 36),
+            JR_RA,
+            i_type(0x09, 29, 29, 40),
+        ];
+
+        // 3. Straight-line alignment-assert guard calling pure infinite hang.
+        let build_align = |assert_target: u32| -> Vec<u32> {
+            vec![
+                i_type(0x09, 29, 29, -40),
+                i_type(0x2b, 29, 31, 36),
+                r_type(4, 0, 16, 0x21), // $s0 = dram
+                r_type(5, 0, 17, 0x21), // $s1 = dev
+                r_type(6, 0, 18, 0x21), // $s2 = size
+                i_type(0x0c, 16, 2, 7), // andi $v0, $s0, 7
+                i_type(0x04, 2, 0, 3),  // beq $v0, $0, ok
+                NOP,
+                jal(assert_target),
+                NOP,
+                r_type(0, 0, 6, 0x21),  // $a2 = 0
+                r_type(17, 0, 7, 0x21), // $a3 = dev
+                i_type(0x2b, 29, 16, 16),
+                jal(pi_va),
+                i_type(0x2b, 29, 18, 20),
+                jal(recv_va),
+                i_type(0x09, 0, 6, 1),
+                i_type(0x23, 29, 31, 36),
+                JR_RA,
+                i_type(0x09, 29, 29, 40),
+            ]
+        };
+
+        let bss_ok = build_bss(false, false);
+        words[idx(w_bss_va)..idx(w_bss_va) + bss_ok.len()].copy_from_slice(&bss_ok);
+        words[idx(w_flag_va)..idx(w_flag_va) + w_flag.len()].copy_from_slice(&w_flag);
+        let align_ok = build_align(hang_va);
+        words[idx(w_align_va)..idx(w_align_va) + align_ok.len()].copy_from_slice(&align_ok);
+        words[0] = jal(w_bss_va);
+        words[2] = jal(w_flag_va);
+        words[4] = jal(w_align_va);
+        words[6] = JR_RA;
+
+        let inferred = infer_pi_start_dma_wrappers_with_context(
+            &words,
+            base,
+            VirtualAddress::new(pi_va),
+            ctx,
+        );
+        let f_bss = inferred.iter().find(|w| w.entry_va == w_bss_va).expect("bss wrapper");
+        assert!(f_bss.size_is_end && !f_bss.chunked);
+        assert_eq!((f_bss.device_register, f_bss.size_register, f_bss.dram_register), (4, 5, 6));
+
+        let f_flag = inferred.iter().find(|w| w.entry_va == w_flag_va).expect("flag wrapper");
+        assert!(f_flag.size_is_end && f_flag.required_zero_arg == Some(7));
+
+        let f_align = inferred.iter().find(|w| w.entry_va == w_align_va).expect("align wrapper");
+        assert_eq!(f_align.required_align_mask, 7);
+
+        // Negatives: zeroing from `dram` start, non-zero store in `.bss` loop, or returning assert helper MUST fail closed!
+        let mut bad1 = words.clone();
+        let bss_bad_start = build_bss(true, false);
+        bad1[idx(w_bss_va)..idx(w_bss_va) + bss_bad_start.len()].copy_from_slice(&bss_bad_start);
+        assert!(
+            !infer_pi_start_dma_wrappers_with_context(&bad1, base, VirtualAddress::new(pi_va), ctx)
+                .iter()
+                .any(|w| w.entry_va == w_bss_va),
+            "post-DMA zero-fill starting at dram instead of dram+size must fail closed"
+        );
+
+        let mut bad2 = words.clone();
+        let bss_bad_nz = build_bss(false, true);
+        bad2[idx(w_bss_va)..idx(w_bss_va) + bss_bad_nz.len()].copy_from_slice(&bss_bad_nz);
+        assert!(
+            !infer_pi_start_dma_wrappers_with_context(&bad2, base, VirtualAddress::new(pi_va), ctx)
+                .iter()
+                .any(|w| w.entry_va == w_bss_va),
+            "post-DMA loop storing non-zero register must fail closed"
+        );
+
+        let mut bad3 = words.clone();
+        let align_bad = build_align(ret_helper_va);
+        bad3[idx(w_align_va)..idx(w_align_va) + align_bad.len()].copy_from_slice(&align_bad);
+        assert!(
+            !infer_pi_start_dma_wrappers_with_context(&bad3, base, VirtualAddress::new(pi_va), ctx)
+                .iter()
+                .any(|w| w.entry_va == w_align_va),
+            "alignment guard calling returning helper instead of non-returning hang must fail closed"
+        );
+    }
+
+    #[test]
+    fn wave4a_chunked_pi_inductive_verifier_positive_and_adversarial_negatives() {
+        let base = 0x8000_0400u32;
+        let pi_va = base + 0x040;
+        let recv_va = base + 0x060;
+        let unverified_va = base + 0x080;
+        let w_va = base + 0x100;
+
+        #[derive(Clone, Copy)]
+        enum Case {
+            ValidHeaderSltiu,
+            ValidEntryAndBackedgeSltiu,
+            PostRecvRomGap,
+            PostRecvDramGap,
+            SkippedHalfDoubleSub,
+            EntryOnlySltiuNopBackedge,
+            MismatchedHeaderSltiuDst,
+            MutatedLoopCarriedDirection,
+            PiStatusBadWrite,
+            UnknownAddrStore,
+            UnverifiedHelperCall,
+        }
+
+        let run_reg_case = |case: Case| -> bool {
+            let mut words = vec![NOP; 0x120];
+            let idx = |va: u32| ((va - base) / 4) as usize;
+            words[idx(pi_va)] = JR_RA;
+            // Realistic `osRecvMesg` body that `verify_wrapper_candidate` cannot
+            // inline-prove without scheduler context, routing through `verify_chunked_pi_wrapper`.
+            words[idx(recv_va)] = 0x4200_0018; // eret
+            words[idx(unverified_va)] = i_type(0x2b, 4, 5, 0); // sw $a1, 0($a0)
+            words[idx(unverified_va) + 1] = JR_RA;
+
+            let sltiu_v0 = i_type(0x0b, 18, 2, 0x1001); // sltiu $v0, $s2, 0x1001
+            let sltiu_v1 = i_type(0x0b, 18, 3, 0x1001); // sltiu $v1, $s2, 0x1001 (wrong dst!)
+
+            let mut body = vec![
+                i_type(0x09, 29, 29, -48),
+                i_type(0x2b, 29, 31, 44),
+                r_type(4, 0, 16, 0x21), // $s0 = dev
+                r_type(5, 0, 17, 0x21), // $s1 = dram
+                r_type(6, 0, 18, 0x21), // $s2 = rem
+                r_type(0, 0, 20, 0x21), // $s4 = 0 (cached OS_READ)
+            ];
+            let zero_br = body.len();
+            body.push(NOP); // patched beq $s2, $0, epilogue
+            body.push(match case {
+                Case::ValidEntryAndBackedgeSltiu
+                | Case::EntryOnlySltiuNopBackedge
+                | Case::MismatchedHeaderSltiuDst => sltiu_v0,
+                _ => NOP,
+            });
+            let loop_head = body.len();
+            match case {
+                Case::ValidEntryAndBackedgeSltiu | Case::EntryOnlySltiuNopBackedge => {}
+                Case::MismatchedHeaderSltiuDst => body.push(sltiu_v1),
+                _ => body.push(sltiu_v0),
+            }
+            body.extend_from_slice(&[
+                i_type(0x05, 2, 0, 2), // bne $v0, $0, +2
+                r_type(18, 0, 19, 0x21), // delay: $s3 = $s2
+                i_type(0x09, 0, 19, 0x1000), // $s3 = 0x1000
+                r_type(20, 0, 6, 0x21), // $a2 = $s4 (cached OS_READ)
+                r_type(16, 0, 7, 0x21), // $a3 = dev
+                i_type(0x2b, 29, 17, 16), // 16($sp) = dram
+                jal(pi_va),
+                i_type(0x2b, 29, 19, 20), // 20($sp) = chunk
+                jal(recv_va),
+                i_type(0x09, 0, 6, 1), // OS_MESG_BLOCK
+                r_type(16, 19, 16, 0x21), // dev += chunk
+                r_type(17, 19, 17, 0x21), // dram += chunk
+                r_type(18, 19, 18, 0x23), // rem -= chunk
+            ]);
+            match case {
+                Case::PostRecvRomGap => body.push(i_type(0x09, 16, 16, 4)),
+                Case::PostRecvDramGap => body.push(i_type(0x09, 17, 17, 4)),
+                Case::SkippedHalfDoubleSub => body.push(r_type(18, 19, 18, 0x23)),
+                Case::MutatedLoopCarriedDirection => body.push(i_type(0x09, 0, 20, 1)),
+                Case::PiStatusBadWrite => {
+                    body.push(i_type(0x0f, 0, 8, -23456)); // lui $t0, 0xa460
+                    body.push(i_type(0x09, 0, 9, 1)); // $t1 = 1 (!= PI_CLR_INTR=2)
+                    body.push(i_type(0x2b, 8, 9, 0x10)); // sw $t1, 0x10($t0)
+                }
+                Case::UnknownAddrStore => {
+                    body.push(i_type(0x2b, 12, 0, 0)); // sw $0, 0($t4) (unknown base!)
+                }
+                Case::UnverifiedHelperCall => {
+                    body.push(jal(unverified_va));
+                    body.push(NOP);
+                }
+                Case::ValidHeaderSltiu
+                | Case::ValidEntryAndBackedgeSltiu
+                | Case::EntryOnlySltiuNopBackedge
+                | Case::MismatchedHeaderSltiuDst => {}
+            }
+            let back_idx = body.len();
+            let back_disp = (loop_head as isize - (back_idx as isize + 1)) as i16;
+            body.push(i_type(0x05, 18, 0, back_disp)); // bne $s2, $0, loop_head
+            body.push(match case {
+                Case::ValidEntryAndBackedgeSltiu => sltiu_v0,
+                _ => NOP,
+            });
+            let epi_idx = body.len();
+            body[zero_br] = i_type(0x04, 18, 0, (epi_idx as isize - (zero_br as isize + 1)) as i16);
+            body.extend_from_slice(&[
+                i_type(0x23, 29, 31, 44),
+                JR_RA,
+                i_type(0x09, 29, 29, 48),
+            ]);
+            words[idx(w_va)..idx(w_va) + body.len()].copy_from_slice(&body);
+            words[0] = jal(w_va);
+            words[2] = JR_RA;
+
+            let ctx = DmaWrapperContext {
+                os_recv_mesg: Some(VirtualAddress::new(recv_va)),
+                os_start_thread: None,
+            };
+            infer_pi_start_dma_wrappers_with_context(&words, base, VirtualAddress::new(pi_va), ctx)
+                .iter()
+                .any(|w| w.entry_va == w_va && w.chunked)
+        };
+
+        assert!(run_reg_case(Case::ValidHeaderSltiu), "header sltiu loop must admit");
+        assert!(run_reg_case(Case::ValidEntryAndBackedgeSltiu), "entry+backedge sltiu loop must admit");
+        assert!(!run_reg_case(Case::PostRecvRomGap), "post-osRecvMesg ROM gap must reject");
+        assert!(!run_reg_case(Case::PostRecvDramGap), "post-osRecvMesg RDRAM gap must reject");
+        assert!(!run_reg_case(Case::SkippedHalfDoubleSub), "double rem reduction must reject");
+        assert!(!run_reg_case(Case::EntryOnlySltiuNopBackedge), "entry-only sltiu + NOP backedge must reject");
+        assert!(!run_reg_case(Case::MismatchedHeaderSltiuDst), "mismatched header sltiu dst reg must reject");
+        assert!(!run_reg_case(Case::MutatedLoopCarriedDirection), "mutated loop-carried direction reg must reject");
+        assert!(!run_reg_case(Case::PiStatusBadWrite), "PI_STATUS write != 2 inside loop must reject");
+        assert!(!run_reg_case(Case::UnknownAddrStore), "unknown-address store inside loop must reject");
+        assert!(!run_reg_case(Case::UnverifiedHelperCall), "unverified helper call inside loop must reject");
+    }
+
+    #[test]
+    fn wave4a_chunked_pi_stack_spilled_beql_and_fixed_plus_rem() {
+        let base = 0x8000_0400u32;
+        let pi_va = base + 0x040;
+        let recv_va = base + 0x060;
+        let w_beql_va = base + 0x100;
+        let w_fixed_va = base + 0x240;
+
+        let ctx = DmaWrapperContext {
+            os_recv_mesg: Some(VirtualAddress::new(recv_va)),
+            os_start_thread: None,
+        };
+        let idx = |va: u32| ((va - base) / 4) as usize;
+
+        // 1. IDO -O0 stack-spilled `beql` clamp loop (valid vs mutated spilled constant).
+        let run_beql = |mutate_spilled_const: bool| -> bool {
+            let mut words = vec![NOP; 0x160];
+            words[idx(pi_va)] = JR_RA;
+            words[idx(recv_va)] = JR_RA;
+            let mut body = vec![
+                i_type(0x09, 29, 29, -112),
+                i_type(0x2b, 29, 31, 108),
+                i_type(0x2b, 29, 30, 104),
+                i_type(0x2b, 29, 4, 84),  // dram -> 84($sp)
+                i_type(0x2b, 29, 5, 92),  // dev  -> 92($sp)
+                i_type(0x2b, 29, 6, 100), // rem  -> 100($sp)
+                i_type(0x2b, 29, 0, 88),  // cached direction=0 -> 88($sp)
+                i_type(0x23, 29, 3, 100), // lw $v1, 100($sp)
+            ];
+            let zero_br = body.len();
+            body.push(NOP);
+            body.push(NOP);
+            let loop_head = body.len();
+            body.extend_from_slice(&[
+                i_type(0x23, 29, 30, 100), // lw $fp, 100($sp)
+                r_type(30, 0, 3, 0x21),    // $v1 = $fp
+                i_type(0x0b, 3, 2, 0x4001), // sltiu $v0, $v1, 0x4001
+                i_type(0x14, 2, 0, 1),      // beql $v0, $0, +1
+                i_type(0x09, 0, 30, 0x4000), // delay (taken only): $fp = 0x4000
+                i_type(0x23, 29, 3, 84),   // dram
+                i_type(0x23, 29, 7, 92),   // dev
+                i_type(0x23, 29, 6, 88),   // cached direction=0
+                i_type(0x2b, 29, 30, 20),  // chunk
+                jal(pi_va),
+                i_type(0x2b, 29, 3, 16),   // dram
+                jal(recv_va),
+                i_type(0x09, 0, 6, 1),
+                i_type(0x23, 29, 3, 92),
+                r_type(3, 30, 3, 0x21),
+                i_type(0x2b, 29, 3, 92),   // dev += chunk
+                i_type(0x23, 29, 3, 84),
+                r_type(3, 30, 3, 0x21),
+                i_type(0x2b, 29, 3, 84),   // dram += chunk
+            ]);
+            if mutate_spilled_const {
+                body.push(i_type(0x09, 0, 8, 1));
+                body.push(i_type(0x2b, 29, 8, 88)); // mutate spilled direction=1!
+            }
+            body.push(i_type(0x23, 29, 3, 100));
+            body.push(r_type(3, 30, 3, 0x23)); // rem -= chunk
+            let back_idx = body.len();
+            let back_disp = (loop_head as isize - (back_idx as isize + 1)) as i16;
+            body.push(i_type(0x05, 3, 0, back_disp));
+            body.push(i_type(0x2b, 29, 3, 100)); // delay: store rem
+            let epi_idx = body.len();
+            body[zero_br] = i_type(0x04, 3, 0, (epi_idx as isize - (zero_br as isize + 1)) as i16);
+            body.extend_from_slice(&[
+                i_type(0x23, 29, 31, 108),
+                i_type(0x23, 29, 30, 104),
+                JR_RA,
+                i_type(0x09, 29, 29, 112),
+            ]);
+            words[idx(w_beql_va)..idx(w_beql_va) + body.len()].copy_from_slice(&body);
+            words[0] = jal(w_beql_va);
+            words[2] = JR_RA;
+
+            infer_pi_start_dma_wrappers_with_context(&words, base, VirtualAddress::new(pi_va), ctx)
+                .iter()
+                .any(|w| w.entry_va == w_beql_va && w.chunked && w.dram_register == 4 && w.device_register == 5)
+        };
+        assert!(run_beql(false), "stack-spilled beql clamp loop must admit");
+        assert!(!run_beql(true), "mutated stack-spilled constant must fail closed");
+
+        // 2. IDO -O0 two-phase fixed-chunk loop + remainder DMA (valid vs wrong backedge bound).
+        let run_fixed = |bad_backedge_bound: bool| -> bool {
+            let mut words = vec![NOP; 0x160];
+            words[idx(pi_va)] = JR_RA;
+            words[idx(recv_va)] = JR_RA;
+            let mut body = vec![
+                i_type(0x09, 29, 29, -40),
+                i_type(0x2b, 29, 31, 36),
+                i_type(0x2b, 29, 4, 40), // dev
+                i_type(0x2b, 29, 5, 44), // dram
+                i_type(0x2b, 29, 6, 48), // rem
+                i_type(0x23, 29, 14, 48),
+                i_type(0x0f, 0, 1, 1),      // lui $at, 1
+                i_type(0x0d, 1, 1, 0x4001), // ori $at, 0x4001
+                r_type(14, 1, 1, 0x2b),     // sltu $at, $t6, 0x14001
+            ];
+            let pre_br = body.len();
+            body.push(NOP);
+            body.push(NOP);
+            let loop_head = body.len();
+            body.extend_from_slice(&[
+                i_type(0x23, 29, 15, 44), // dram
+                i_type(0x0f, 0, 24, 1),
+                i_type(0x0d, 24, 24, 0x4000), // 0x14000
+                i_type(0x2b, 29, 24, 20),
+                r_type(0, 0, 6, 0x25), // OS_READ
+                i_type(0x23, 29, 7, 40), // dev
+                jal(pi_va),
+                i_type(0x2b, 29, 15, 16), // dram
+                jal(recv_va),
+                i_type(0x09, 0, 6, 1),
+                // dev += 0x14000
+                i_type(0x23, 29, 8, 40),
+                i_type(0x0f, 0, 1, 1),
+                i_type(0x0d, 1, 1, 0x4000),
+                r_type(8, 1, 9, 0x21),
+                i_type(0x2b, 29, 9, 40),
+                // dram += 0x14000
+                i_type(0x23, 29, 10, 44),
+                i_type(0x0f, 0, 1, 1),
+                i_type(0x0d, 1, 1, 0x4000),
+                r_type(10, 1, 11, 0x21),
+                i_type(0x2b, 29, 11, 44),
+                // rem += -0x14000 (0xfffe_c000)
+                i_type(0x23, 29, 12, 48),
+                i_type(0x0f, 0, 1, -2),     // 0xfffe_0000
+                i_type(0x0d, 1, 1, -16384), // 0xc000
+                r_type(12, 1, 13, 0x21),
+                i_type(0x2b, 29, 13, 48),
+                // re-test rem < 0x14001
+                i_type(0x23, 29, 14, 48),
+                i_type(0x0f, 0, 1, 1),
+                i_type(0x0d, 1, 1, if bad_backedge_bound { 0x2001 } else { 0x4001 }),
+                r_type(14, 1, 1, 0x2b),
+            ]);
+            let back_idx = body.len();
+            let back_disp = (loop_head as isize - (back_idx as isize + 1)) as i16;
+            body.push(i_type(0x04, 1, 0, back_disp));
+            body.push(NOP);
+            let rem_phase = body.len();
+            body[pre_br] = i_type(0x05, 1, 0, (rem_phase as isize - (pre_br as isize + 1)) as i16);
+            body.push(i_type(0x23, 29, 15, 48));
+            let rem_br = body.len();
+            body.push(NOP);
+            body.push(NOP);
+            body.extend_from_slice(&[
+                i_type(0x23, 29, 24, 44), // dram
+                i_type(0x23, 29, 25, 48), // rem
+                r_type(0, 0, 6, 0x25),    // OS_READ
+                i_type(0x23, 29, 7, 40),  // dev
+                i_type(0x2b, 29, 24, 16),
+                jal(pi_va),
+                i_type(0x2b, 29, 25, 20),
+                jal(recv_va),
+                i_type(0x09, 0, 6, 1),
+            ]);
+            let epi_idx = body.len();
+            body[rem_br] = i_type(0x04, 15, 0, (epi_idx as isize - (rem_br as isize + 1)) as i16);
+            body.extend_from_slice(&[
+                i_type(0x23, 29, 31, 36),
+                i_type(0x09, 29, 29, 40),
+                JR_RA,
+                NOP,
+            ]);
+            words[idx(w_fixed_va)..idx(w_fixed_va) + body.len()].copy_from_slice(&body);
+            words[0] = jal(w_fixed_va);
+            words[2] = JR_RA;
+
+            infer_pi_start_dma_wrappers_with_context(&words, base, VirtualAddress::new(pi_va), ctx)
+                .iter()
+                .any(|w| w.entry_va == w_fixed_va && w.chunked && w.device_register == 4 && w.dram_register == 5)
+        };
+        assert!(run_fixed(false), "two-phase fixed-chunk + remainder loop must admit");
+        assert!(!run_fixed(true), "mismatched backedge bound in fixed-chunk loop must fail closed");
+    }
+
+    #[test]
+    fn wave4a_chunked_pi_gcc_dead_copy_and_yield_throttle() {
+        let base = 0x8000_0000u32;
+        let pi_va = base + 0x40;
+        let recv_va = base + 0x80;
+        let yield_va = base + 0x100;
+        let w_gcc_va = base + 0x180;
+        let w_yield_va = base + 0x300;
+        let dis_va = base + 0x460;
+        let enq_va = base + 0x480;
+        let res_va = base + 0x4a0;
+        let idx = |va: u32| ((va - base) / 4) as usize;
+
+        // Test 1: GCC copies $a0 -> $s0 -> $s3 before loop and reuses $s0 as chunk_gpr.
+        let run_gcc_reuse = |mutate_extra_copy: bool| -> bool {
+            let mut words = vec![NOP; 0x160];
+            words[idx(pi_va)] = 0x4200_0018;
+            words[idx(recv_va)] = 0x4200_0018;
+            let body = [
+                i_type(0x09, 29, 29, -0x30),
+                i_type(0x2b, 29, 31, 0x2c),
+                i_type(0x2b, 29, 16, 0x18), // $s0
+                i_type(0x2b, 29, 17, 0x1c), // $s1
+                i_type(0x2b, 29, 18, 0x20), // $s2
+                i_type(0x2b, 29, 19, 0x24), // $s3
+                r_type(4, 0, 16, 0x21),     // $s0 = dev ($a0)
+                r_type(5, 0, 17, 0x21),     // $s1 = dram ($a1)
+                r_type(6, 0, 18, 0x21),     // $s2 = rem ($a2)
+                r_type(16, 0, 19, 0x21),    // $s3 = $s0 (now both $s0 & $s3 hold dev!)
+                i_type(0x04, 18, 0, 16),    // beq $s2, $zero, epilogue (idx 27)
+                NOP,
+                // loop_head (idx 12):
+                i_type(0x0a, 18, 2, 0x0801), // slti $v0, $s2, 0x801 (rem <= 0x800)
+                i_type(0x05, 2, 0, 2),       // bne $v0, $zero, use_rem
+                if mutate_extra_copy {
+                    r_type(18, 0, 20, 0x21) // write $s4 instead of $s0 -> $s0 stays duplicate!
+                } else {
+                    r_type(18, 0, 16, 0x21) // $s0 = rem (overwrites dead copy of dev!)
+                },
+                i_type(0x09, 0, if mutate_extra_copy { 20 } else { 16 }, 0x0800),
+                // use_rem (idx 16):
+                r_type(19, 0, 7, 0x21), // $a3 = dev ($s3)
+                r_type(0, 0, 6, 0x25),  // $a2 = OS_READ
+                i_type(0x2b, 29, 17, 16),
+                jal(pi_va),
+                i_type(0x2b, 29, if mutate_extra_copy { 20 } else { 16 }, 20),
+                jal(recv_va),
+                i_type(0x09, 0, 6, 1),
+                r_type(18, if mutate_extra_copy { 20 } else { 16 }, 18, 0x23),
+                r_type(19, if mutate_extra_copy { 20 } else { 16 }, 19, 0x21),
+                i_type(0x05, 18, 0, -14), // bne $s2, $zero, loop_head
+                r_type(17, if mutate_extra_copy { 20 } else { 16 }, 17, 0x21),
+                // epilogue (idx 27):
+                i_type(0x23, 29, 31, 0x2c),
+                i_type(0x23, 29, 16, 0x18),
+                i_type(0x23, 29, 17, 0x1c),
+                i_type(0x23, 29, 18, 0x20),
+                i_type(0x23, 29, 19, 0x24),
+                JR_RA,
+                i_type(0x09, 29, 29, 0x30),
+            ];
+            words[idx(w_gcc_va)..idx(w_gcc_va) + body.len()].copy_from_slice(&body);
+            words[0] = jal(w_gcc_va);
+            words[2] = JR_RA;
+            let ctx = DmaWrapperContext {
+                os_recv_mesg: Some(VirtualAddress::new(recv_va)),
+                ..DmaWrapperContext::default()
+            };
+            infer_pi_start_dma_wrappers_with_context(&words, base, VirtualAddress::new(pi_va), ctx)
+                .iter()
+                .any(|w| w.entry_va == w_gcc_va && w.chunked && w.device_register == 4 && w.dram_register == 5)
+        };
+        assert!(run_gcc_reuse(false), "dead pre-loop copy overwritten as chunk_gpr must admit");
+        assert!(!run_gcc_reuse(true), "duplicate callee-saved arg copy NOT overwritten as chunk_gpr must reject");
+
+        // Test 2: osYieldThread cross-authenticated throttle counter + slow-path trailing zero guard.
+        let run_yield = |bad_yield_callee: bool| -> bool {
+            let mut words = vec![NOP; 0x160];
+            words[idx(pi_va)] = 0x4200_0018;
+            words[idx(dis_va)] = JR_RA;
+            words[idx(enq_va)] = JR_RA;
+            words[idx(res_va)] = JR_RA;
+            // Minimal osRecvMesg calling dis/enq/res so osYieldThread cross-authenticates.
+            let recv_body = [
+                i_type(0x09, 29, 29, -0x20),
+                i_type(0x2b, 29, 31, 0x1c),
+                jal(dis_va),
+                NOP,
+                jal(enq_va),
+                NOP,
+                jal(res_va),
+                NOP,
+                i_type(0x23, 29, 31, 0x1c),
+                JR_RA,
+                i_type(0x09, 29, 29, 0x20),
+            ];
+            words[idx(recv_va)..idx(recv_va) + recv_body.len()].copy_from_slice(&recv_body);
+            // osYieldThread setting __osRunningThread->state = OS_STATE_RUNNABLE (2)
+            // and calling the exact same dis/enq/res triple (or bogus target in negative).
+            let yield_body = [
+                i_type(0x09, 29, 29, -0x18),
+                i_type(0x2b, 29, 31, 0x14),
+                jal(dis_va),
+                NOP,
+                i_type(0x0f, 0, 9, 0x8001u16 as i16), // lui $t1, 0x8001
+                i_type(0x23, 9, 9, 0),                // lw $t1, 0($t1) (__osRunningThread)
+                i_type(0x09, 0, 8, 2),                // addiu $t0, $0, 2 (OS_STATE_RUNNABLE)
+                i_type(0x29, 9, 8, 16),               // sh $t0, 16($t1)
+                jal(if bad_yield_callee { pi_va } else { enq_va }),
+                NOP,
+                jal(res_va),
+                NOP,
+                i_type(0x23, 29, 31, 0x14),
+                JR_RA,
+                i_type(0x09, 29, 29, 0x18),
+            ];
+            words[idx(yield_va)..idx(yield_va) + yield_body.len()].copy_from_slice(&yield_body);
+
+            let body = [
+                i_type(0x09, 29, 29, -0x30),
+                i_type(0x2b, 29, 31, 0x2c),
+                i_type(0x2b, 29, 16, 0x18), // $s0 = dram
+                i_type(0x2b, 29, 17, 0x1c), // $s1 = throttle counter
+                i_type(0x2b, 29, 18, 0x20), // $s2 = rem
+                i_type(0x2b, 29, 19, 0x24), // $s3 = dev
+                i_type(0x2b, 29, 20, 0x28), // $s4 = chunk
+                r_type(4, 0, 16, 0x21),     // $s0 = dram ($a0)
+                r_type(5, 0, 19, 0x21),     // $s3 = dev ($a1)
+                r_type(6, 0, 18, 0x21),     // $s2 = rem ($a2)
+                r_type(0, 0, 17, 0x21),     // $s1 = 0 (throttle counter)
+                // Alignment guard to slow path after the main loop.
+                i_type(0x0c, 16, 8, 7),  // andi $t0, $s0, 7
+                i_type(0x05, 8, 0, 21),  // bne $t0, $0, slow_path (idx 34)
+                NOP,
+                // Main loop entry guard.
+                i_type(0x04, 18, 0, 23), // beq $s2, $0, epilogue (idx 38)
+                NOP,
+                // loop_head (idx 16):
+                i_type(0x0b, 18, 2, 0x1001), // sltiu $v0, $s2, 0x1001 (rem <= 0x1000)
+                i_type(0x05, 2, 0, 2),       // bne $v0, $0, use_rem
+                r_type(18, 0, 20, 0x21),     // $s4 = rem
+                i_type(0x09, 0, 20, 0x1000), // $s4 = 0x1000
+                // use_rem (idx 20):
+                r_type(19, 0, 7, 0x21),
+                r_type(0, 0, 6, 0x25),
+                i_type(0x2b, 29, 16, 16),
+                jal(pi_va),
+                i_type(0x2b, 29, 20, 20),
+                jal(recv_va),
+                i_type(0x09, 0, 6, 1),
+                // Throttle counter: osYieldThread(); $s1 += 1; if $s1 >= 17 { $s1 = 0; }
+                jal(yield_va),
+                i_type(0x09, 17, 17, 1),
+                i_type(0x0a, 17, 2, 17),
+                i_type(0x05, 2, 0, 2),
+                NOP,
+                r_type(0, 0, 17, 0x21),
+                // Advance cursors and loop back (idx 33):
+                r_type(18, 20, 18, 0x23),
+                r_type(19, 20, 19, 0x21),
+                i_type(0x05, 18, 0, -20), // bne $s2, $0, loop_head (idx 16)
+                r_type(16, 20, 16, 0x21),
+                i_type(0x04, 0, 0, 3),    // b epilogue (idx 41)
+                NOP,
+                // slow_path (idx 39..40):
+                i_type(0x04, 18, 0, 0),   // beq $s2, $0, epilogue (trailing slow-path zero guard!)
+                NOP,
+                // epilogue (idx 41):
+                i_type(0x23, 29, 31, 0x2c),
+                i_type(0x23, 29, 16, 0x18),
+                i_type(0x23, 29, 17, 0x1c),
+                i_type(0x23, 29, 18, 0x20),
+                i_type(0x23, 29, 19, 0x24),
+                i_type(0x23, 29, 20, 0x28),
+                JR_RA,
+                i_type(0x09, 29, 29, 0x30),
+            ];
+            let mut body_fixed = body;
+            // Fix exact branch displacements to slow_path (39) and epilogue (41).
+            body_fixed[12] = i_type(0x05, 8, 0, (39 - 13) as i16);
+            body_fixed[14] = i_type(0x04, 18, 0, (41 - 15) as i16);
+            body_fixed[37] = i_type(0x04, 0, 0, (41 - 38) as i16);
+            body_fixed[39] = i_type(0x04, 18, 0, (41 - 40) as i16);
+            words[idx(w_yield_va)..idx(w_yield_va) + body_fixed.len()].copy_from_slice(&body_fixed);
+            words[0] = jal(w_yield_va);
+            words[2] = JR_RA;
+            let ctx = DmaWrapperContext {
+                os_recv_mesg: Some(VirtualAddress::new(recv_va)),
+                ..DmaWrapperContext::default()
+            };
+            infer_pi_start_dma_wrappers_with_context(&words, base, VirtualAddress::new(pi_va), ctx)
+                .iter()
+                .any(|w| {
+                    w.entry_va == w_yield_va
+                        && w.chunked
+                        && w.dram_register == 4
+                        && w.device_register == 5
+                        && w.required_align_mask == 7
+                })
+        };
+        assert!(run_yield(false), "cross-authenticated osYieldThread throttle + slow-path guard must admit");
+        assert!(!run_yield(true), "unauthenticated helper in throttle branch must fail closed");
     }
 }

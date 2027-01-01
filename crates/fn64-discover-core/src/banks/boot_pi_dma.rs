@@ -58,8 +58,8 @@ use crate::pi_dma::{
     discover_proven_cart_handles, infer_epi_start_dma_wrappers,
     infer_pi_start_dma_wrappers_with_context, is_proven_cart_handle_at_call,
     normalize_cart_rom_device_address, slice_load_request_calls, slice_os_epi_start_dma_calls,
-    slice_os_pi_start_dma_calls, DmaWrapperContext, EpiDirectionSource, EpiHandleSource,
-    EpiParamSlot, PiDmaDirection, ProvenCartHandles,
+    slice_os_pi_start_dma_calls, slice_pointer_arg_calls, DmaWrapperContext, EpiDirectionSource,
+    EpiHandleSource, EpiParamSlot, PiDmaDirection, ProvenCartHandles,
 };
 use crate::resolve::build_cfg_value_set_closed;
 use crate::rom::NormalizedRom;
@@ -477,6 +477,83 @@ impl<'a> DominatingChainIndex<'a> {
 
         Some(preheader_idx)
     }
+
+    /// Build the straight-line instruction words dominating `call_pc` from
+    /// `[slice_start, slice_end)`, additionally prepending a single-predecessor
+    /// non-contiguous taken-branch/jump dominator block (omitting the branch/jump
+    /// opcode itself while preserving its executed delay slot) when `slice_start`
+    /// has no external entry and exactly one CFG predecessor.
+    fn dominating_slice_words(
+        &self,
+        call_pc: u32,
+        slice_start: u32,
+        slice_end: u32,
+        boot_words: &[u32],
+        boot_va_start: u32,
+    ) -> Option<(u32, Vec<u32>)> {
+        let start_idx = ((slice_start.checked_sub(boot_va_start)?) / 4) as usize;
+        let end_idx = ((slice_end.checked_sub(boot_va_start)?) / 4) as usize;
+        let tail = boot_words.get(start_idx..end_idx)?;
+        if self.external_entries.contains(&slice_start) {
+            return Some((slice_start, tail.to_vec()));
+        }
+        let Some(preds) = self.in_edges.get(&slice_start) else {
+            return Some((slice_start, tail.to_vec()));
+        };
+        if preds.len() != 1 {
+            return Some((slice_start, tail.to_vec()));
+        }
+        let (pred_idx, is_straight_cont) = preds[0];
+        if is_straight_cont {
+            return Some((slice_start, tail.to_vec()));
+        }
+        let pred = &self.cfg.blocks[pred_idx];
+        let is_taken_edge = match &pred.terminator {
+            BlockTerminator::Branch {
+                target,
+                link: false,
+                ..
+            }
+            | BlockTerminator::BranchLikely {
+                target,
+                link: false,
+                ..
+            }
+            | BlockTerminator::UnconditionalBranch { target }
+            | BlockTerminator::Tail { target } => *target == slice_start,
+            _ => false,
+        };
+        if !is_taken_edge || pred.end_va == slice_start || pred.end_va < pred.start_va + 8 {
+            return Some((slice_start, tail.to_vec()));
+        }
+        let p_start = ((pred.start_va.checked_sub(boot_va_start)?) / 4) as usize;
+        let p_end = ((pred.end_va.checked_sub(boot_va_start)?) / 4) as usize;
+        let pred_words = boot_words.get(p_start..p_end)?;
+        if pred_words.len() < 2 {
+            return Some((slice_start, tail.to_vec()));
+        }
+        // Omit the branch/jump word at `pred_words.len() - 2` and retain the
+        // delay slot at `pred_words.len() - 1` (which executes on every taken edge).
+        let prepended_len = pred_words.len() - 1;
+        let total_len = prepended_len + tail.len();
+        if total_len > (MAX_DOMINATING_SLICE_WORDS as usize) + 2 {
+            return Some((slice_start, tail.to_vec()));
+        }
+        let Some(synth_start) = slice_start.checked_sub((prepended_len as u32).wrapping_mul(4))
+        else {
+            return Some((slice_start, tail.to_vec()));
+        };
+        // Keep `call_pc` in the same 256 MiB jump region so `direct_jal_target`
+        // resolves identically.
+        if (synth_start & 0xf000_0000) != (call_pc & 0xf000_0000) {
+            return Some((slice_start, tail.to_vec()));
+        }
+        let mut combined = Vec::with_capacity(total_len);
+        combined.extend_from_slice(&pred_words[..pred_words.len() - 2]);
+        combined.push(pred_words[pred_words.len() - 1]);
+        combined.extend_from_slice(tail);
+        Some((synth_start, combined))
+    }
 }
 
 fn reads_or_escapes_sp(word: u32) -> bool {
@@ -880,14 +957,19 @@ fn collect_boot_loads(rom: &NormalizedRom, db: &FactDb) -> Result<BootScan, Scan
                 )
             {
                 potential_writes += 1;
-                let start_idx = ((slice_start - boot_va_start) / 4) as usize;
-                let end_idx = ((slice_end - boot_va_start) / 4) as usize;
-                let Some(subslice) = boot_words.get(start_idx..end_idx) else {
+                let Some((eff_slice_start, slice_buf)) = dom_index.dominating_slice_words(
+                    call_pc,
+                    slice_start,
+                    slice_end,
+                    &boot_words,
+                    boot_va_start,
+                ) else {
                     continue;
                 };
+                let subslice = slice_buf.as_slice();
                 let Ok(slices) = slice_load_request_calls(
                     subslice,
-                    VirtualAddress::new(slice_start),
+                    VirtualAddress::new(eff_slice_start),
                     VirtualAddress::new(wrapper.entry_va),
                     RDRAM_WINDOW_BYTES,
                     wrapper.dram_register,
@@ -895,6 +977,23 @@ fn collect_boot_loads(rom: &NormalizedRom, db: &FactDb) -> Result<BootScan, Scan
                     wrapper.size_register,
                 ) else {
                     continue;
+                };
+                let zero_arg_ok = match wrapper.required_zero_arg {
+                    None => true,
+                    Some(flag_reg) => slice_pointer_arg_calls(
+                        subslice,
+                        VirtualAddress::new(eff_slice_start),
+                        VirtualAddress::new(wrapper.entry_va),
+                        RDRAM_WINDOW_BYTES,
+                        flag_reg,
+                    )
+                    .ok()
+                    .is_some_and(|arg_slices| {
+                        arg_slices.iter().any(|s| {
+                            s.call_pc.get() == call_pc
+                                && s.pointer.proven().is_some_and(|v| v.get() == 0)
+                        })
+                    }),
                 };
                 for slice in slices {
                     if slice.call_pc.get() != call_pc {
@@ -911,7 +1010,7 @@ fn collect_boot_loads(rom: &NormalizedRom, db: &FactDb) -> Result<BootScan, Scan
                     else {
                         continue;
                     };
-                    let (dev_addr, byte_len) = if wrapper.size_is_end {
+                    let (raw_dev_addr, byte_len) = if wrapper.size_is_end {
                         let Some(dev) = slice.device_address.proven() else {
                             continue;
                         };
@@ -925,6 +1024,11 @@ fn collect_boot_loads(rom: &NormalizedRom, db: &FactDb) -> Result<BootScan, Scan
                             raw_size.get(),
                         )
                     };
+                    let align_ok = wrapper.required_align_mask == 0
+                        || raw_dev_addr.is_some_and(|dev| {
+                            ((dev | dram_ptr.get() | byte_len) & wrapper.required_align_mask) == 0
+                        });
+                    let dev_addr = (zero_arg_ok && align_ok).then_some(raw_dev_addr).flatten();
                     record_candidate(
                         dev_addr,
                         byte_len,
@@ -943,8 +1047,16 @@ fn collect_boot_loads(rom: &NormalizedRom, db: &FactDb) -> Result<BootScan, Scan
     }
 
     if let Some(os_epi_start_dma) = os_epi_start_dma {
-        let proven_handles = match discover_cart_rom_init_binding(&boot_words, boot_va_start) {
-            Ok(Some(cart_init))
+        let cart_init_opt = match discover_cart_rom_init_binding(&boot_words, boot_va_start) {
+            Ok(Some(cart_init)) => Some(cart_init),
+            Ok(None) => crate::pi_dma::epi_wrappers::discover_sdk20h_cart_rom_init_binding(
+                &boot_words,
+                boot_va_start,
+            ),
+            Err(_) => None,
+        };
+        let proven_handles = match cart_init_opt {
+            Some(cart_init)
                 if boot_va_start <= cart_init.vram && cart_init.vram < boot_va_end =>
             {
                 let init_call_pcs: Vec<u32> = dom_index
@@ -1085,13 +1197,21 @@ fn collect_boot_loads(rom: &NormalizedRom, db: &FactDb) -> Result<BootScan, Scan
                     else {
                         continue;
                     };
-                    let dev_addr = (byte_count.get() >= wrapper.min_size)
+                    let (dram_va, dram_ok) = if wrapper.dram_or_kseg0 {
+                        let raw = dram_ptr.get();
+                        let valid_raw = raw < RDRAM_WINDOW_BYTES
+                            || (0x8000_0000..0x8000_0000 + RDRAM_WINDOW_BYTES).contains(&raw);
+                        (raw | 0x8000_0000, valid_raw)
+                    } else {
+                        (dram_ptr.get(), true)
+                    };
+                    let dev_addr = (dram_ok && byte_count.get() >= wrapper.min_size)
                         .then(|| slice.device_address.proven().map(|d| d.get()))
                         .flatten();
                     record_candidate(
                         dev_addr,
                         byte_count.get(),
-                        dram_ptr.get(),
+                        dram_va,
                         CandidateSource::VerifiedEPiWrapper {
                             call_pc,
                             wrapper_va: wrapper.entry_va,
@@ -3937,5 +4057,219 @@ mod tests {
         );
         assert_eq!(rep_ram.admitted_banks, 0);
         assert!(sup_ram.is_none());
+    }
+
+    #[test]
+    fn wave4a_dominating_taken_branch_and_wrapper_call_guards() {
+        // 1. DominatingChainIndex::dominating_slice_words recovers a constant set in a
+        //    single-predecessor non-contiguous taken-branch block (omitting branch word,
+        //    keeping its delay slot), and stops at a 2-predecessor diamond merge.
+        let mut boot = vec![NOP; 0x80];
+        let addr = |i: usize| BOOT_VA + (i as u32) * 4;
+        // Block A (0..3): sets $a2 = 0x8020_1234 across taken branch + delay slot to C (idx 10).
+        boot[0] = u_type(0x0f, 0, 6, 0x8020);
+        boot[1] = i_type(0x04, 0, 0, (10 - 2) as i16); // b target=10
+        boot[2] = i_type(0x09, 6, 6, 0x1234);          // delay slot: $a2 = 0x8020_1234
+        // Block C (10..15): sets $a0, $a1, calls wrapper at idx 12.
+        boot[10] = u_type(0x0f, 0, 4, 0x0010);
+        boot[11] = u_type(0x0f, 0, 5, 0x0011);
+        boot[12] = jal(addr(40));
+        boot[13] = NOP;
+        boot[14] = JR_RA;
+        boot[40] = JR_RA;
+
+        let boot_bytes: Vec<u8> = boot.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let cfg =
+            crate::resolve::build_cfg_value_set_closed(BOOT_BANK, &boot_bytes, BOOT_VA, &[BOOT_VA])
+                .cfg;
+        let dom = DominatingChainIndex::build(&cfg, &[BOOT_VA]);
+        let calls = dom.dominating_calls_to(addr(40));
+        assert_eq!(calls.len(), 1);
+        let (call_pc, slice_start, slice_end) = calls[0];
+        let (virt_start, slice_words) = dom
+            .dominating_slice_words(call_pc, slice_start, slice_end, &boot, BOOT_VA)
+            .expect("taken-branch single-predecessor chain must build slice");
+        let a2 = slice_pointer_arg_calls(
+            &slice_words,
+            VirtualAddress::new(virt_start),
+            VirtualAddress::new(addr(40)),
+            RDRAM_WINDOW_BYTES,
+            6,
+        )
+        .expect("slice $a2");
+        assert_eq!(a2.len(), 1);
+        assert_eq!(a2[0].pointer.proven().map(|v| v.get()), Some(0x8020_1234));
+
+        // 2-predecessor diamond merge: block 20 sets $a2=0x8020_0000 and branches to 30,
+        // block 23 falls through to 30 -> 30 has 2 predecessors, so $a2 must NOT be pulled.
+        let mut boot2 = boot.clone();
+        boot2[0] = i_type(0x04, 0, 0, (20 - 1) as i16);
+        boot2[1] = NOP;
+        boot2[20] = u_type(0x0f, 0, 6, 0x8020);
+        boot2[21] = i_type(0x05, 8, 0, (30 - 22) as i16);
+        boot2[22] = NOP;
+        boot2[23] = u_type(0x0f, 0, 6, 0x8030);
+        boot2[24] = i_type(0x04, 0, 0, (30 - 25) as i16);
+        boot2[25] = NOP;
+        boot2[30] = jal(addr(40));
+        boot2[31] = NOP;
+        boot2[32] = JR_RA;
+        let boot2_bytes: Vec<u8> = boot2.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let cfg2 = crate::resolve::build_cfg_value_set_closed(
+            BOOT_BANK,
+            &boot2_bytes,
+            BOOT_VA,
+            &[BOOT_VA],
+        )
+        .cfg;
+        let dom2 = DominatingChainIndex::build(&cfg2, &[BOOT_VA]);
+        let calls2 = dom2.dominating_calls_to(addr(40));
+        assert_eq!(calls2.len(), 1);
+        let (call_pc2, slice_start2, slice_end2) = calls2[0];
+        let (virt_start2, diamond_words) = dom2
+            .dominating_slice_words(call_pc2, slice_start2, slice_end2, &boot2, BOOT_VA)
+            .expect("diamond block still yields local slice");
+        let d_a2 = slice_pointer_arg_calls(
+            &diamond_words,
+            VirtualAddress::new(virt_start2),
+            VirtualAddress::new(addr(40)),
+            RDRAM_WINDOW_BYTES,
+            6,
+        )
+        .expect("slice diamond $a2");
+        assert_eq!(d_a2.len(), 1);
+        assert_eq!(
+            d_a2[0].pointer.proven().map(|v| v.get()),
+            None,
+            "2-predecessor merge diamond must NOT pull predecessor $a2 constant"
+        );
+
+        // 2. Call-site enforcement of required_zero_arg and required_align_mask.
+        let wrapper_va = BOOT_VA + 0x400;
+        let pi_va = BOOT_VA + 0x500;
+        let recv_va = BOOT_VA + 0x600;
+        let make_guarded_rom = |flag_val: u16, dram_va: u32| -> Vec<u32> {
+            let mut b = vec![NOP; BOOT_LEN / 4];
+            let mut entry = Vec::new();
+            emit_const32(&mut entry, 4, 0x0010_2000); // rom_start
+            emit_const32(&mut entry, 5, 0x0010_3000); // rom_end
+            emit_const32(&mut entry, 6, dram_va); // dram
+            entry.push(i_type(0x09, 0, 7, flag_val as i16)); // async flag ($a3)
+            entry.push(jal(wrapper_va));
+            entry.push(NOP);
+            entry.push(jal(dram_va));
+            entry.push(NOP);
+            entry.push(JR_RA);
+            entry.push(NOP);
+            b[..entry.len()].copy_from_slice(&entry);
+
+            // Straight-line wrapper: end - start, alignment assert (mask 7) on dram,
+            // and `bne $s3, $zero, skip_recv` guard requiring $a3 == 0.
+            let hang_va = wrapper_va + 24 * 4;
+            let w_clean = [
+                i_type(0x09, 29, 29, -0x30),
+                i_type(0x2b, 29, 31, 0x2c),
+                i_type(0x2b, 29, 19, 0x28),
+                r_type(7, 0, 19, 0x21), // $s3 = $a3 (flag)
+                i_type(0x0c, 6, 8, 7), // andi $t0, $a2 (dram), 7
+                i_type(0x04, 8, 0, 3), // beq $t0, $0, ok (idx 9)
+                NOP,
+                jal(hang_va),
+                NOP,
+                r_type(6, 0, 10, 0x21), // $t2 = dram
+                r_type(5, 4, 9, 0x23), // $t1 = rom_end - rom_start
+                r_type(4, 0, 7, 0x21), // $a3 = rom_start
+                r_type(0, 0, 6, 0x25), // $a2 = OS_READ
+                i_type(0x2b, 29, 10, 16), // arg4 = dram
+                jal(pi_va),
+                i_type(0x2b, 29, 9, 20), // arg5 = size
+                i_type(0x05, 19, 0, 3), // bne $s3, $0, epilogue (idx 20)
+                NOP,
+                jal(recv_va),
+                i_type(0x09, 0, 6, 1),
+                i_type(0x23, 29, 31, 0x2c),
+                i_type(0x23, 29, 19, 0x28),
+                JR_RA,
+                i_type(0x09, 29, 29, 0x30),
+                // hang_va (idx 24): non-returning infinite hang
+                0x0800_0000 | ((hang_va >> 2) & 0x03ff_ffff),
+                NOP,
+            ];
+            let wi = ((wrapper_va - BOOT_VA) / 4) as usize;
+            b[wi..wi + w_clean.len()].copy_from_slice(&w_clean);
+            let pi_i = ((pi_va - BOOT_VA) / 4) as usize;
+            let pi_body = pi_start_dma_body(pi_va + 0x40);
+            b[pi_i..pi_i + pi_body.len()].copy_from_slice(&pi_body);
+            b[pi_i + 0x10] = JR_RA;
+            let recv_i = ((recv_va - BOOT_VA) / 4) as usize;
+            b[recv_i] = 0x4200_0018;
+            b
+        };
+
+        let boot_ok = make_guarded_rom(0, 0x8020_0000);
+        let ctx = crate::pi_dma::DmaWrapperContext {
+            os_recv_mesg: Some(VirtualAddress::new(recv_va)),
+            ..crate::pi_dma::DmaWrapperContext::default()
+        };
+        let wrappers = crate::pi_dma::infer_pi_start_dma_wrappers_with_context(
+            &boot_ok,
+            BOOT_VA,
+            VirtualAddress::new(pi_va),
+            ctx,
+        );
+        let w = wrappers
+            .iter()
+            .find(|w| w.entry_va == wrapper_va)
+            .expect("guarded wrapper must verify");
+        assert_eq!(w.required_zero_arg, Some(7));
+        assert_eq!(w.required_align_mask, 7);
+
+        let eval_call = |boot_words: &[u32]| -> Option<u32> {
+            let sliced = slice_load_request_calls(
+                &boot_words[..24],
+                VirtualAddress::new(BOOT_VA),
+                VirtualAddress::new(wrapper_va),
+                RDRAM_WINDOW_BYTES,
+                w.dram_register,
+                w.device_register,
+                w.size_register,
+            )
+            .ok()?;
+            let c = sliced.into_iter().next()?;
+            if let Some(z) = w.required_zero_arg {
+                let z_calls = slice_pointer_arg_calls(
+                    &boot_words[..24],
+                    VirtualAddress::new(BOOT_VA),
+                    VirtualAddress::new(wrapper_va),
+                    RDRAM_WINDOW_BYTES,
+                    z,
+                )
+                .ok()?;
+                if z_calls.first().and_then(|x| x.pointer.proven()).map(|v| v.get()) != Some(0) {
+                    return None;
+                }
+            }
+            let dev = c.device_address.proven()?.get();
+            let dram = c.dram_pointer.proven()?.get();
+            let end = c.byte_count.proven()?.get();
+            let len = end.checked_sub(dev)?;
+            if w.required_align_mask != 0
+                && (((dev | dram | len) & w.required_align_mask) != 0)
+            {
+                return None;
+            }
+            Some(dram)
+        };
+        assert_eq!(eval_call(&boot_ok), Some(0x8020_0000));
+        assert_eq!(
+            eval_call(&make_guarded_rom(1, 0x8020_0000)),
+            None,
+            "nonzero flag must reject"
+        );
+        assert_eq!(
+            eval_call(&make_guarded_rom(0, 0x8020_0004)),
+            None,
+            "unaligned dram must reject"
+        );
     }
 }
